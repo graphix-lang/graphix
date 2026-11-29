@@ -108,6 +108,12 @@ fn walked(stmts: &str, interface: bool, cycles: usize) -> u64 {
 // same under any load; reproduce beside a load under `taskset -c 0` first.
 // `idle_module_statements_cost_a_cycle_nothing` measures the same way.
 // (idle-module-cost-01)
+// 2026-11-29 claude: Failed again in the gate of 11-29
+// (~/tmp/b2/xtest-n29a.txt), on a tree whose changes are the check's and the
+// fuzzer's alone: 'expressions with an interface: 216.3 instructions per walked
+// statement and cycle, expressions without an interface 199.0', the same kind
+// and nearly the same excess as on 11-18. Alone it passed three runs of three
+// right after.
 #[test]
 #[cfg(target_os = "linux")]
 fn walked_module_lets_cost_what_expression_statements_do() {
