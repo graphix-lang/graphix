@@ -2,7 +2,7 @@ use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use graphix_package_core::{
     ExitRequest, PrintSink, ProgramArgs, run,
-    testing::{self, FuseExpect, HANG_GUARD, Mode, is, refused},
+    testing::{self, FuseExpect, HANG_GUARD, Mode, is, prints, refused},
 };
 use graphix_rt::GXEvent;
 use netidx::publisher::Value;
@@ -184,6 +184,44 @@ run!(stdio_constructors_are_sync, r#"{
         && output(null) != output(null)
         && error(null) != error(null)
 }"#, is(Value::Bool(true)); FuseExpect::None);
+
+// A cursor reads bytes in memory as a stream. A fill shows what is unread
+// and takes nothing, a consume takes it, and a seek moves the one
+// position every read starts from.
+run!(a_cursor_reads_fills_and_seeks, r#"{
+    use sys::io::{Read, BufRead};
+    use sys::fs::Seek;
+    let c = sys::io::cursor("hello\nworld\n");
+    let a = Read::read(c, u64:3)$;
+    let f = BufRead::fill(a ~ c)$;
+    let k = BufRead::consume(f ~ c, u64:3)$;
+    let g = BufRead::fill(k ~ c)$;
+    let over = BufRead::consume(g ~ c, u64:99);
+    let at = Seek::seek(over ~ c, `Start(u64:0))$;
+    let all = Read::read_all(at ~ c)$;
+    let s = |b: bytes| buffer::to_string(b)$;
+    (s(a), s(f), s(g), over, at, s(all))
+}"#, prints(r#"["hel", "lo\nworld\n", "world\n", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n"]"#); FuseExpect::Jit);
+
+// A writable cursor is a file in memory: a write at its position
+// overwrites and grows it, a read reads what was written, and `take`
+// empties it.
+run!(a_cursor_mut_writes_grows_and_is_taken, r#"{
+    use sys::io::{Read, Write};
+    use sys::fs::Seek;
+    let m = sys::io::cursor_mut("ab");
+    let w = Write::write_exact(m, buffer::from_string("XYZ"))$;
+    let at = Seek::seek(w ~ m, `Start(u64:1))$;
+    let r = Read::read_all(at ~ m)$;
+    let t = sys::io::take(r ~ m)$;
+    let t2 = sys::io::take(t ~ m)$;
+    (buffer::to_string(r)$, buffer::to_string(t)$, buffer::len(t2))
+}"#, prints(r#"["YZ", "XYZ", u64:0]"#); FuseExpect::Jit);
+
+run!(a_cursor_does_not_write, r#"{
+    use sys::io::Write;
+    Write::write(sys::io::cursor("a"), buffer::from_string("b"))
+}"#, refused("type mismatch Write does not contain Cursor"); FuseExpect::None);
 
 // sys::exit under an embedder that seeded an ExitRequest and stopped
 // listening ends the program and not the process, which is the

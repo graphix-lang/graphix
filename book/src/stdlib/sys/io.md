@@ -51,21 +51,51 @@ A plain read of `lines` there gives the line before.
 
 ## Which stream implements what
 
-| type | Read | Lines | Write | Close | other |
-|------|------|-------|-------|-------|-------|
-| `sys::fs::File` | ✓ | ✓ | ✓ | ✓ | `sys::fs::Seek` |
-| `sys::tcp::TcpStream` | ✓ | ✓ | ✓ | ✓ | `sys::tcp::Socket` |
-| `sys::tls::TlsStream` | ✓ | ✓ | ✓ | ✓ | `sys::tcp::Socket` |
-| `sys::process::ChildStdin` | | | ✓ | ✓ | |
-| `sys::process::ChildStdout` | ✓ | ✓ | | ✓ | |
-| `sys::process::ChildStderr` | ✓ | ✓ | | ✓ | |
-| `sys::io::Stdin` | ✓ | ✓ | | ✓ | |
-| `sys::io::Stdout` | | | ✓ | ✓ | |
-| `sys::io::Stderr` | | | ✓ | ✓ | |
+| type | Read, Lines, BufRead | Write | Close | other |
+|------|------|-------|-------|-------|
+| `sys::fs::File` | ✓ | ✓ | ✓ | `sys::fs::Seek` |
+| `sys::tcp::TcpStream` | ✓ | ✓ | ✓ | `sys::tcp::Socket` |
+| `sys::tls::TlsStream` | ✓ | ✓ | ✓ | `sys::tcp::Socket` |
+| `sys::process::ChildStdin` | | ✓ | ✓ | |
+| `sys::process::ChildStdout` | ✓ | | ✓ | |
+| `sys::process::ChildStderr` | ✓ | | ✓ | |
+| `sys::io::Stdin` | ✓ | | ✓ | |
+| `sys::io::Stdout` | | ✓ | ✓ | |
+| `sys::io::Stderr` | | ✓ | ✓ | |
+| `sys::io::Cursor` | ✓ | | ✓ | `sys::fs::Seek` |
+| `sys::io::CursorMut` | ✓ | ✓ | ✓ | `sys::fs::Seek`, `sys::io::take` |
 
 A call in the wrong direction — writing to `stdin`, reading from a
 child's stdin pipe — does not compile: the check refuses it with
-`Stdin does not implement Write`.
+`Write does not contain Stdin`.
+
+## Memory as a stream
+
+`sys::io::cursor(data)` is a stream that reads a string or bytes from
+their start and copies nothing. `sys::io::cursor_mut(data)` is a file in
+memory: one position reads, writes and seeks, a write past the end grows
+it, and `sys::io::take` takes everything it holds and leaves it empty.
+Both are streams like any other, so code written over `Read`, `Lines`,
+`Write` or `Seek` runs over memory: a test's input, a reply built up
+before it is sent.
+
+```graphix,fragment
+use sys::io::{Read, Write};
+use sys::fs::Seek;
+
+let out = sys::io::cursor_mut("");
+let wrote = Write::write_exact(out, buffer::from_string("header\n"))?;
+let body = sys::io::take(wrote ~ out)?;
+```
+
+## Reading without taking
+
+A reader that frames its input with a parser finds a frame's end by
+reading, and what it read past that end belongs to the next reader.
+`BufRead::fill` shows the bytes a stream holds without taking them,
+reading once when it holds none (no bytes at the end of the stream), and
+`BufRead::consume` takes as many as the frame used. Every stream that
+reads implements it.
 
 ## Parsing and writing formats
 

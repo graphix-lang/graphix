@@ -14,6 +14,11 @@ impl Lines for TcpStream {
     let lines_batched = |s| 'sys_io_lines_batched
 };
 
+impl BufRead for TcpStream {
+    let fill = |s| 'sys_io_fill;
+    let consume = |s, n| 'sys_io_consume
+};
+
 impl Write for TcpStream {
     let write = |s, data| 'sys_io_write;
     let write_exact = |s, data| 'sys_io_write_exact;

@@ -48,6 +48,7 @@ pub(crate) mod dirs_mod;
 pub(crate) mod fs;
 pub(crate) mod io;
 pub mod loader;
+pub(crate) mod memory;
 pub(crate) mod metadata;
 pub(crate) mod net;
 pub mod netstate;
@@ -149,6 +150,7 @@ pub enum StreamKind {
     ChildStdin(tokio::process::ChildStdin),
     ChildStdout(tokio::process::ChildStdout),
     ChildStderr(tokio::process::ChildStderr),
+    Memory(memory::Memory),
 }
 
 impl std::fmt::Debug for StreamKind {
@@ -163,6 +165,7 @@ impl std::fmt::Debug for StreamKind {
             StreamKind::ChildStdin(_) => f.debug_tuple("ChildStdin").finish(),
             StreamKind::ChildStdout(_) => f.debug_tuple("ChildStdout").finish(),
             StreamKind::ChildStderr(_) => f.debug_tuple("ChildStderr").finish(),
+            StreamKind::Memory(_) => f.debug_tuple("Memory").finish(),
         }
     }
 }
@@ -193,6 +196,7 @@ impl AsyncRead for StreamKind {
             StreamKind::Stdin(s) => Pin::new(s).poll_read(cx, buf),
             StreamKind::ChildStdout(s) => Pin::new(s).poll_read(cx, buf),
             StreamKind::ChildStderr(s) => Pin::new(s).poll_read(cx, buf),
+            StreamKind::Memory(s) => Pin::new(s).poll_read(cx, buf),
             StreamKind::Stdout(_) | StreamKind::Stderr(_) | StreamKind::ChildStdin(_) => {
                 Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -216,6 +220,7 @@ impl AsyncWrite for StreamKind {
             StreamKind::Stdout(s) => Pin::new(s).poll_write(cx, buf),
             StreamKind::Stderr(s) => Pin::new(s).poll_write(cx, buf),
             StreamKind::ChildStdin(s) => Pin::new(s).poll_write(cx, buf),
+            StreamKind::Memory(s) => Pin::new(s).poll_write(cx, buf),
             StreamKind::Stdin(_)
             | StreamKind::ChildStdout(_)
             | StreamKind::ChildStderr(_) => Poll::Ready(Err(std::io::Error::new(
@@ -236,6 +241,7 @@ impl AsyncWrite for StreamKind {
             StreamKind::Stdout(s) => Pin::new(s).poll_flush(cx),
             StreamKind::Stderr(s) => Pin::new(s).poll_flush(cx),
             StreamKind::ChildStdin(s) => Pin::new(s).poll_flush(cx),
+            StreamKind::Memory(s) => Pin::new(s).poll_flush(cx),
             StreamKind::Stdin(_)
             | StreamKind::ChildStdout(_)
             | StreamKind::ChildStderr(_) => Poll::Ready(Ok(())),
@@ -253,6 +259,7 @@ impl AsyncWrite for StreamKind {
             StreamKind::Stdout(s) => Pin::new(s).poll_shutdown(cx),
             StreamKind::Stderr(s) => Pin::new(s).poll_shutdown(cx),
             StreamKind::ChildStdin(s) => Pin::new(s).poll_shutdown(cx),
+            StreamKind::Memory(s) => Pin::new(s).poll_shutdown(cx),
             StreamKind::Stdin(_)
             | StreamKind::ChildStdout(_)
             | StreamKind::ChildStderr(_) => Poll::Ready(Ok(())),
@@ -665,6 +672,8 @@ stream_kinds! {
     StdinMark => "sys::io::Stdin", STDIN_WRAPPER, wrap_stdin;
     StdoutMark => "sys::io::Stdout", STDOUT_WRAPPER, wrap_stdout;
     StderrMark => "sys::io::Stderr", STDERR_WRAPPER, wrap_stderr;
+    CursorMark => "sys::io::Cursor", CURSOR_WRAPPER, wrap_cursor;
+    CursorMutMark => "sys::io::CursorMut", CURSOR_MUT_WRAPPER, wrap_cursor_mut;
 }
 
 pub fn get_stream(cached: &CachedVals, idx: usize) -> Option<Arc<Halves>> {
@@ -937,6 +946,11 @@ graphix_derive::defpackage! {
         io::IoWriteExact,
         io::IoFlush,
         io::IoClose,
+        io::IoFill,
+        io::IoConsume,
+        io::IoCursor,
+        io::IoCursorMut,
+        io::IoTake,
         io::IoStdin,
         io::IoStdout,
         io::IoStderr,

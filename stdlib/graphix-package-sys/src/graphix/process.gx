@@ -38,6 +38,11 @@ impl Lines for ChildStdout {
     let lines_batched = |s| 'sys_io_lines_batched
 };
 
+impl BufRead for ChildStdout {
+    let fill = |s| 'sys_io_fill;
+    let consume = |s, n| 'sys_io_consume
+};
+
 impl Close for ChildStdout { let close = |s| 'sys_io_close };
 
 impl Read for ChildStderr {
@@ -49,6 +54,11 @@ impl Read for ChildStderr {
 impl Lines for ChildStderr {
     let lines = |s| 'sys_io_lines;
     let lines_batched = |s| 'sys_io_lines_batched
+};
+
+impl BufRead for ChildStderr {
+    let fill = |s| 'sys_io_fill;
+    let consume = |s, n| 'sys_io_consume
 };
 
 impl Close for ChildStderr { let close = |s| 'sys_io_close };

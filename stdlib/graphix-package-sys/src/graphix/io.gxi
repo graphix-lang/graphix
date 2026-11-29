@@ -7,6 +7,15 @@ type Stdout;
 /// The process's standard error, from [stderr]: it writes.
 type Stderr;
 
+/// Bytes in memory read as a stream, from [cursor]: it reads, frames
+/// lines and seeks, and copies nothing.
+type Cursor;
+
+/// A buffer in memory read and written as a stream, from [cursor_mut]:
+/// one position reads, writes and seeks, as a file's does, a write past
+/// the end grows it, and [take] takes what it holds.
+type CursorMut;
+
 /// A source of bytes.
 ///
 /// `read` is the only method an implementation must supply — the
@@ -135,6 +144,27 @@ trait Lines {
     val lines_batched: fn(self) -> Result<Array<string>, `IOError(string)>;
 };
 
+/// A source of bytes that holds what it has read until it is consumed.
+///
+/// A reader that frames its input with a parser (a JSON value, a packed
+/// record) finds a frame's end by reading, and what it read past that end
+/// belongs to the next reader. `fill` shows the bytes without taking
+/// them and `consume` takes as many as the frame used, so nothing is
+/// read twice and nothing is lost. The system streams and the memory
+/// cursors hold the bytes themselves, in the one buffer their reads and
+/// their line reader draw from, so a `fill` and a `read` of one stream
+/// follow each other in order. Two readers running at once take each
+/// other's bytes, as two line readers of one stream do.
+trait BufRead {
+    /// The bytes read and not yet consumed, after one read where there
+    /// are none: no bytes at the end of the stream. The bytes stay the
+    /// stream's until [BufRead::consume] or a read takes them.
+    val fill: fn(self) -> Result<bytes, `IOError(string)>;
+
+    /// Take the first n of the bytes [BufRead::fill] showed.
+    val consume: fn(self, n: u64) -> Result<null, `IOError(string)>;
+};
+
 /// A sink for bytes.
 ///
 /// `write` and `flush` are the required methods; `write_exact` loops
@@ -182,7 +212,17 @@ trait Close {
 
 impl Read for Stdin;
 impl Lines for Stdin;
+impl BufRead for Stdin;
 impl Close for Stdin;
+impl Read for Cursor;
+impl Lines for Cursor;
+impl BufRead for Cursor;
+impl Close for Cursor;
+impl Read for CursorMut;
+impl Lines for CursorMut;
+impl BufRead for CursorMut;
+impl Write for CursorMut;
+impl Close for CursorMut;
 impl Write for Stdout;
 impl Close for Stdout;
 impl Write for Stderr;
@@ -196,3 +236,14 @@ val stdout: fn(trigger: Any) -> Stdout;
 
 /// Return a handle to standard error.
 val stderr: fn(trigger: Any) -> Stderr;
+
+/// A stream that reads `data` from its start, sharing the bytes: each
+/// `data` is a new cursor.
+val cursor: fn(data: [string, bytes]) -> Cursor;
+
+/// A stream over a buffer of its own that holds a copy of `data` at
+/// first, positioned at its start: each `data` is a new one.
+val cursor_mut: fn(data: [string, bytes]) -> CursorMut;
+
+/// Take everything `c` holds, leaving it empty at its start.
+val take: fn(c: CursorMut) -> Result<bytes, `IOError(string)>;

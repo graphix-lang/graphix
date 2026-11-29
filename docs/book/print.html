@@ -8000,6 +8000,15 @@ type Stdout;
 /// The process's standard error, from [stderr]: it writes.
 type Stderr;
 
+/// Bytes in memory read as a stream, from [cursor]: it reads, frames
+/// lines and seeks, and copies nothing.
+type Cursor;
+
+/// A buffer in memory read and written as a stream, from [cursor_mut]:
+/// one position reads, writes and seeks, as a file's does, a write past
+/// the end grows it, and [take] takes what it holds.
+type CursorMut;
+
 /// A source of bytes.
 ///
 /// `read` is the only method an implementation must supply — the
@@ -8128,6 +8137,27 @@ trait Lines {
     val lines_batched: fn(self) -&gt; Result&lt;Array&lt;string&gt;, `IOError(string)&gt;;
 };
 
+/// A source of bytes that holds what it has read until it is consumed.
+///
+/// A reader that frames its input with a parser (a JSON value, a packed
+/// record) finds a frame's end by reading, and what it read past that end
+/// belongs to the next reader. `fill` shows the bytes without taking
+/// them and `consume` takes as many as the frame used, so nothing is
+/// read twice and nothing is lost. The system streams and the memory
+/// cursors hold the bytes themselves, in the one buffer their reads and
+/// their line reader draw from, so a `fill` and a `read` of one stream
+/// follow each other in order. Two readers running at once take each
+/// other's bytes, as two line readers of one stream do.
+trait BufRead {
+    /// The bytes read and not yet consumed, after one read where there
+    /// are none: no bytes at the end of the stream. The bytes stay the
+    /// stream's until [BufRead::consume] or a read takes them.
+    val fill: fn(self) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+
+    /// Take the first n of the bytes [BufRead::fill] showed.
+    val consume: fn(self, n: u64) -&gt; Result&lt;null, `IOError(string)&gt;;
+};
+
 /// A sink for bytes.
 ///
 /// `write` and `flush` are the required methods; `write_exact` loops
@@ -8175,7 +8205,17 @@ trait Close {
 
 impl Read for Stdin;
 impl Lines for Stdin;
+impl BufRead for Stdin;
 impl Close for Stdin;
+impl Read for Cursor;
+impl Lines for Cursor;
+impl BufRead for Cursor;
+impl Close for Cursor;
+impl Read for CursorMut;
+impl Lines for CursorMut;
+impl BufRead for CursorMut;
+impl Write for CursorMut;
+impl Close for CursorMut;
 impl Write for Stdout;
 impl Close for Stdout;
 impl Write for Stderr;
@@ -8189,23 +8229,58 @@ val stdout: fn(trigger: Any) -&gt; Stdout;
 
 /// Return a handle to standard error.
 val stderr: fn(trigger: Any) -&gt; Stderr;
+
+/// A stream that reads `data` from its start, sharing the bytes: each
+/// `data` is a new cursor.
+val cursor: fn(data: [string, bytes]) -&gt; Cursor;
+
+/// A stream over a buffer of its own that holds a copy of `data` at
+/// first, positioned at its start: each `data` is a new one.
+val cursor_mut: fn(data: [string, bytes]) -&gt; CursorMut;
+
+/// Take everything `c` holds, leaving it empty at its start.
+val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 </code></pre>
 <h2 id="which-stream-implements-what"><a class="header" href="#which-stream-implements-what">Which stream implements what</a></h2>
-<div class="table-wrapper"><table><thead><tr><th>type</th><th>Read</th><th>Lines</th><th>Write</th><th>Close</th><th>other</th></tr></thead><tbody>
-<tr><td><code>sys::fs::File</code></td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::fs::Seek</code></td></tr>
-<tr><td><code>sys::tcp::TcpStream</code></td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::tcp::Socket</code></td></tr>
-<tr><td><code>sys::tls::TlsStream</code></td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::tcp::Socket</code></td></tr>
-<tr><td><code>sys::process::ChildStdin</code></td><td></td><td></td><td>✓</td><td>✓</td><td></td></tr>
-<tr><td><code>sys::process::ChildStdout</code></td><td>✓</td><td>✓</td><td></td><td>✓</td><td></td></tr>
-<tr><td><code>sys::process::ChildStderr</code></td><td>✓</td><td>✓</td><td></td><td>✓</td><td></td></tr>
-<tr><td><code>sys::io::Stdin</code></td><td>✓</td><td>✓</td><td></td><td>✓</td><td></td></tr>
-<tr><td><code>sys::io::Stdout</code></td><td></td><td></td><td>✓</td><td>✓</td><td></td></tr>
-<tr><td><code>sys::io::Stderr</code></td><td></td><td></td><td>✓</td><td>✓</td><td></td></tr>
+<div class="table-wrapper"><table><thead><tr><th>type</th><th>Read, Lines, BufRead</th><th>Write</th><th>Close</th><th>other</th></tr></thead><tbody>
+<tr><td><code>sys::fs::File</code></td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::fs::Seek</code></td></tr>
+<tr><td><code>sys::tcp::TcpStream</code></td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::tcp::Socket</code></td></tr>
+<tr><td><code>sys::tls::TlsStream</code></td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::tcp::Socket</code></td></tr>
+<tr><td><code>sys::process::ChildStdin</code></td><td></td><td>✓</td><td>✓</td><td></td></tr>
+<tr><td><code>sys::process::ChildStdout</code></td><td>✓</td><td></td><td>✓</td><td></td></tr>
+<tr><td><code>sys::process::ChildStderr</code></td><td>✓</td><td></td><td>✓</td><td></td></tr>
+<tr><td><code>sys::io::Stdin</code></td><td>✓</td><td></td><td>✓</td><td></td></tr>
+<tr><td><code>sys::io::Stdout</code></td><td></td><td>✓</td><td>✓</td><td></td></tr>
+<tr><td><code>sys::io::Stderr</code></td><td></td><td>✓</td><td>✓</td><td></td></tr>
+<tr><td><code>sys::io::Cursor</code></td><td>✓</td><td></td><td>✓</td><td><code>sys::fs::Seek</code></td></tr>
+<tr><td><code>sys::io::CursorMut</code></td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::fs::Seek</code>, <code>sys::io::take</code></td></tr>
 </tbody></table>
 </div>
 <p>A call in the wrong direction — writing to <code>stdin</code>, reading from a
 child's stdin pipe — does not compile: the check refuses it with
-<code>Stdin does not implement Write</code>.</p>
+<code>Write does not contain Stdin</code>.</p>
+<h2 id="memory-as-a-stream"><a class="header" href="#memory-as-a-stream">Memory as a stream</a></h2>
+<p><code>sys::io::cursor(data)</code> is a stream that reads a string or bytes from
+their start and copies nothing. <code>sys::io::cursor_mut(data)</code> is a file in
+memory: one position reads, writes and seeks, a write past the end grows
+it, and <code>sys::io::take</code> takes everything it holds and leaves it empty.
+Both are streams like any other, so code written over <code>Read</code>, <code>Lines</code>,
+<code>Write</code> or <code>Seek</code> runs over memory: a test's input, a reply built up
+before it is sent.</p>
+<pre><code class="language-graphix fragment">use sys::io::{Read, Write};
+use sys::fs::Seek;
+
+let out = sys::io::cursor_mut("");
+let wrote = Write::write_exact(out, buffer::from_string("header\n"))?;
+let body = sys::io::take(wrote ~ out)?;
+</code></pre>
+<h2 id="reading-without-taking"><a class="header" href="#reading-without-taking">Reading without taking</a></h2>
+<p>A reader that frames its input with a parser finds a frame's end by
+reading, and what it read past that end belongs to the next reader.
+<code>BufRead::fill</code> shows the bytes a stream holds without taking them,
+reading once when it holds none (no bytes at the end of the stream), and
+<code>BufRead::consume</code> takes as many as the frame used. Every stream that
+reads implements it.</p>
 <h2 id="parsing-and-writing-formats"><a class="header" href="#parsing-and-writing-formats">Parsing and writing formats</a></h2>
 <p><code>json</code> and <code>toml</code> parse from <code>bytes</code> or a <code>string</code> and serialize to
 either; <code>pack</code> reads and writes <code>bytes</code>; <code>xls</code> reads <code>bytes</code> and has no
@@ -8222,7 +8297,7 @@ Write::write_exact(out, json::write_bytes(#pretty: true, config)?)?
 <div style="break-before: page; page-break-before: always;"></div><h1 id="sysfs---filesystem-operations"><a class="header" href="#sysfs---filesystem-operations">sys::fs - Filesystem Operations</a></h1>
 <p>The <code>sys::fs</code> module provides functions for reading, writing, and watching files and directories.</p>
 <h2 id="interface"><a class="header" href="#interface">Interface</a></h2>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close, Cursor, CursorMut};
 
 type FileType = [
     `Dir,
@@ -8275,9 +8350,12 @@ trait Seek {
 
 impl Read for File;
 impl Lines for File;
+impl BufRead for File;
 impl Write for File;
 impl Close for File;
 impl Seek for File;
+impl Seek for Cursor;
+impl Seek for CursorMut;
 
 mod watch;
 mod tempdir;
@@ -8497,7 +8575,7 @@ child stream redirected to <code>`Pipe</code> is the parent's end of the pipe,
 a type per direction: <code>ChildStdin</code> implements the <a href="stdlib/sys/io.html">sys::io</a>
 <code>Write</code> and <code>Close</code> traits, <code>ChildStdout</code> and <code>ChildStderr</code> implement
 <code>Read</code>, <code>Lines</code> and <code>Close</code>.</p>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 
 /// An opaque handle to a managed child process.
 type Proc;
@@ -8515,9 +8593,11 @@ impl Write for ChildStdin;
 impl Close for ChildStdin;
 impl Read for ChildStdout;
 impl Lines for ChildStdout;
+impl BufRead for ChildStdout;
 impl Close for ChildStdout;
 impl Read for ChildStderr;
 impl Lines for ChildStderr;
+impl BufRead for ChildStderr;
 impl Close for ChildStderr;
 
 /// Where one of the child's standard streams goes.
@@ -8636,7 +8716,7 @@ multiple concurrent waiters are fine.</p>
 }
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="systcp"><a class="header" href="#systcp">sys::tcp</a></h1>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 
 /// An opaque handle to a TCP listener. The listener is closed when
 /// there are no remaining references to the TcpListener value.
@@ -8660,6 +8740,7 @@ trait Socket {
 
 impl Read for TcpStream;
 impl Lines for TcpStream;
+impl BufRead for TcpStream;
 impl Write for TcpStream;
 impl Close for TcpStream;
 impl Socket for TcpStream;
@@ -8699,7 +8780,7 @@ Socket::peer_addr(s)?
 <p>TLS upgrades for TCP streams. A <code>TlsStream</code> implements the same io
 traits as a <code>TcpStream</code> — and <code>sys::tcp::Socket</code> as well, since a TLS
 session is still a socket — so nothing above the upgrade changes.</p>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 use sys::tcp::{Socket, TcpStream};
 
 /// A TLS session over a TCP stream. It is still a socket, so it
@@ -8708,6 +8789,7 @@ type TlsStream;
 
 impl Read for TlsStream;
 impl Lines for TlsStream;
+impl BufRead for TlsStream;
 impl Write for TlsStream;
 impl Close for TlsStream;
 impl Socket for TlsStream;

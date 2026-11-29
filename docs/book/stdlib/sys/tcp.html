@@ -156,7 +156,7 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="systcp"><a class="header" href="#systcp">sys::tcp</a></h1>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 
 /// An opaque handle to a TCP listener. The listener is closed when
 /// there are no remaining references to the TcpListener value.
@@ -180,6 +180,7 @@ trait Socket {
 
 impl Read for TcpStream;
 impl Lines for TcpStream;
+impl BufRead for TcpStream;
 impl Write for TcpStream;
 impl Close for TcpStream;
 impl Socket for TcpStream;

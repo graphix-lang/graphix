@@ -1,4 +1,4 @@
-use sys::io::{Read, Lines, Write, Close};
+use sys::io::{Read, Lines, BufRead, Write, Close};
 use sys::tcp::{Socket, TcpStream};
 
 /// A TLS session over a TCP stream. It is still a socket, so it
@@ -7,6 +7,7 @@ type TlsStream;
 
 impl Read for TlsStream;
 impl Lines for TlsStream;
+impl BufRead for TlsStream;
 impl Write for TlsStream;
 impl Close for TlsStream;
 impl Socket for TlsStream;

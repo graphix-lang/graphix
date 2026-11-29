@@ -158,7 +158,7 @@
                         <h1 id="sysfs---filesystem-operations"><a class="header" href="#sysfs---filesystem-operations">sys::fs - Filesystem Operations</a></h1>
 <p>The <code>sys::fs</code> module provides functions for reading, writing, and watching files and directories.</p>
 <h2 id="interface"><a class="header" href="#interface">Interface</a></h2>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close, Cursor, CursorMut};
 
 type FileType = [
     `Dir,
@@ -211,9 +211,12 @@ trait Seek {
 
 impl Read for File;
 impl Lines for File;
+impl BufRead for File;
 impl Write for File;
 impl Close for File;
 impl Seek for File;
+impl Seek for Cursor;
+impl Seek for CursorMut;
 
 mod watch;
 mod tempdir;

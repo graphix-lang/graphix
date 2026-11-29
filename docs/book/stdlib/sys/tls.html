@@ -159,7 +159,7 @@
 <p>TLS upgrades for TCP streams. A <code>TlsStream</code> implements the same io
 traits as a <code>TcpStream</code> — and <code>sys::tcp::Socket</code> as well, since a TLS
 session is still a socket — so nothing above the upgrade changes.</p>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 use sys::tcp::{Socket, TcpStream};
 
 /// A TLS session over a TCP stream. It is still a socket, so it
@@ -168,6 +168,7 @@ type TlsStream;
 
 impl Read for TlsStream;
 impl Lines for TlsStream;
+impl BufRead for TlsStream;
 impl Write for TlsStream;
 impl Close for TlsStream;
 impl Socket for TlsStream;

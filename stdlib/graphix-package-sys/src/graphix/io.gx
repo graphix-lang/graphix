@@ -9,7 +9,54 @@ impl Lines for Stdin {
     let lines_batched = |s| 'sys_io_lines_batched
 };
 
+impl BufRead for Stdin {
+    let fill = |s| 'sys_io_fill;
+    let consume = |s, n| 'sys_io_consume
+};
+
 impl Close for Stdin { let close = |s| 'sys_io_close };
+
+impl Read for Cursor {
+    let read = |s, n| 'sys_io_read;
+    let read_exact = |s, n| 'sys_io_read_exact;
+    let read_all = |s| 'sys_io_read_all
+};
+
+impl Lines for Cursor {
+    let lines = |s| 'sys_io_lines;
+    let lines_batched = |s| 'sys_io_lines_batched
+};
+
+impl BufRead for Cursor {
+    let fill = |s| 'sys_io_fill;
+    let consume = |s, n| 'sys_io_consume
+};
+
+impl Close for Cursor { let close = |s| 'sys_io_close };
+
+impl Read for CursorMut {
+    let read = |s, n| 'sys_io_read;
+    let read_exact = |s, n| 'sys_io_read_exact;
+    let read_all = |s| 'sys_io_read_all
+};
+
+impl Lines for CursorMut {
+    let lines = |s| 'sys_io_lines;
+    let lines_batched = |s| 'sys_io_lines_batched
+};
+
+impl BufRead for CursorMut {
+    let fill = |s| 'sys_io_fill;
+    let consume = |s, n| 'sys_io_consume
+};
+
+impl Write for CursorMut {
+    let write = |s, data| 'sys_io_write;
+    let write_exact = |s, data| 'sys_io_write_exact;
+    let flush = |s| 'sys_io_flush
+};
+
+impl Close for CursorMut { let close = |s| 'sys_io_close };
 
 impl Write for Stdout {
     let write = |s, data| 'sys_io_write;
@@ -29,4 +76,7 @@ impl Close for Stderr { let close = |s| 'sys_io_close };
 
 let stdin = |trigger: Any| -> Stdin 'sys_io_stdin;
 let stdout = |trigger: Any| -> Stdout 'sys_io_stdout;
-let stderr = |trigger: Any| -> Stderr 'sys_io_stderr
+let stderr = |trigger: Any| -> Stderr 'sys_io_stderr;
+let cursor = |data: [string, bytes]| -> Cursor 'sys_io_cursor;
+let cursor_mut = |data: [string, bytes]| -> CursorMut 'sys_io_cursor_mut;
+let take = |c: CursorMut| -> Result<bytes, `IOError(string)> 'sys_io_take

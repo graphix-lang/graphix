@@ -161,7 +161,7 @@ child stream redirected to <code>`Pipe</code> is the parent's end of the pipe,
 a type per direction: <code>ChildStdin</code> implements the <a href="io.html">sys::io</a>
 <code>Write</code> and <code>Close</code> traits, <code>ChildStdout</code> and <code>ChildStderr</code> implement
 <code>Read</code>, <code>Lines</code> and <code>Close</code>.</p>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, Write, Close};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 
 /// An opaque handle to a managed child process.
 type Proc;
@@ -179,9 +179,11 @@ impl Write for ChildStdin;
 impl Close for ChildStdin;
 impl Read for ChildStdout;
 impl Lines for ChildStdout;
+impl BufRead for ChildStdout;
 impl Close for ChildStdout;
 impl Read for ChildStderr;
 impl Lines for ChildStderr;
+impl BufRead for ChildStderr;
 impl Close for ChildStderr;
 
 /// Where one of the child's standard streams goes.

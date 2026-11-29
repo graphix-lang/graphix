@@ -27,8 +27,8 @@ use tokio::{
 };
 
 use crate::{
-    Halves, ReadTicket, StreamKind, get_stream, stream_of, wrap_stderr, wrap_stdin,
-    wrap_stdout,
+    Halves, ReadTicket, StreamKind, get_stream, memory::Memory, stream_of, wrap_cursor,
+    wrap_cursor_mut, wrap_stderr, wrap_stdin, wrap_stdout,
 };
 
 #[derive(Debug, Default)]
@@ -605,6 +605,148 @@ impl EvalCachedAsync for IoCloseEv {
 
 pub(crate) type IoClose = CachedArgsAsync<IoCloseEv>;
 
+/// The most a `fill` reads when its stream holds nothing.
+const FILL: usize = 65536;
+
+#[derive(Debug, Default)]
+pub(crate) struct IoFillEv;
+
+impl EvalCachedAsync for IoFillEv {
+    type Args = Arc<Halves>;
+
+    const NAME: &str = "sys_io_fill";
+
+    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+        get_stream(cached, 0)
+    }
+
+    /// What the stream holds unread, after one read when it holds nothing.
+    /// The bytes stay the stream's: a `consume`, or any read, takes them.
+    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
+        async move {
+            stream
+                .on_reader("IOError", "read", async |s| {
+                    s.compact();
+                    if s.pending.is_empty() {
+                        s.pending.reserve(FILL);
+                        s.stream.read_buf(&mut (&mut *s.pending).limit(FILL)).await?;
+                    }
+                    Ok(Bytes::copy_from_slice(&s.pending))
+                })
+                .await
+                .map_or_else(|e| e, |bytes| Value::Bytes(PBytes::new(bytes)))
+        }
+    }
+}
+
+pub(crate) type IoFill = CachedArgsAsync<IoFillEv>;
+
+#[derive(Debug, Default)]
+pub(crate) struct IoConsumeEv;
+
+impl EvalCachedAsync for IoConsumeEv {
+    type Args = (Arc<Halves>, u64);
+
+    const NAME: &str = "sys_io_consume";
+    const CANCEL_SAFE: bool = false;
+
+    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+        Some((get_stream(cached, 0)?, cached.get::<u64>(1)?))
+    }
+
+    fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
+        async move {
+            let consumed = stream
+                .on_reader("IOError", "consume", async |s| {
+                    s.compact();
+                    match usize::try_from(n).ok().filter(|n| *n <= s.pending.len()) {
+                        Some(n) => {
+                            s.consumed = n;
+                            Ok(Some(()))
+                        }
+                        None => Ok(None),
+                    }
+                })
+                .await;
+            match consumed {
+                Err(e) => e,
+                Ok(Some(())) => Value::Null,
+                Ok(None) => errf!("IOError", "consume of more than the stream holds"),
+            }
+        }
+    }
+}
+
+pub(crate) type IoConsume = CachedArgsAsync<IoConsumeEv>;
+
+/// The bytes of a string or of bytes, shared with the value.
+fn shared_bytes(v: &Value) -> Option<Bytes> {
+    match v {
+        Value::String(s) => Some(Bytes::from_owner(s.clone())),
+        Value::Bytes(b) => Some((**b).clone()),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct IoCursorEv;
+
+impl<R: Rt> EvalCached<R> for IoCursorEv {
+    const NAME: &str = "sys_io_cursor";
+    const EFFECT: Effect = Effect::Sync;
+
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+        let data = shared_bytes(cached.value(0)?)?;
+        Some(wrap_cursor(StreamKind::Memory(Memory::fixed(data))))
+    }
+}
+
+pub(crate) type IoCursor = CachedArgs<IoCursorEv>;
+
+#[derive(Debug, Default)]
+pub(crate) struct IoCursorMutEv;
+
+impl<R: Rt> EvalCached<R> for IoCursorMutEv {
+    const NAME: &str = "sys_io_cursor_mut";
+    const EFFECT: Effect = Effect::Sync;
+
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+        let data = shared_bytes(cached.value(0)?)?;
+        Some(wrap_cursor_mut(StreamKind::Memory(Memory::growable(&data))))
+    }
+}
+
+pub(crate) type IoCursorMut = CachedArgs<IoCursorMutEv>;
+
+#[derive(Debug, Default)]
+pub(crate) struct IoTakeEv;
+
+impl EvalCachedAsync for IoTakeEv {
+    type Args = Arc<Halves>;
+
+    const NAME: &str = "sys_io_take";
+    const CANCEL_SAFE: bool = false;
+
+    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+        get_stream(cached, 0)
+    }
+
+    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
+        async move {
+            stream.stop_lines();
+            let Some(mut kind) = stream.take().await else {
+                return errf!("IOError", "stream unavailable");
+            };
+            match &mut *kind {
+                StreamKind::Memory(m) => Value::Bytes(PBytes::new(m.take_all())),
+                _ => errf!("IOError", "only a memory cursor's contents are taken"),
+            }
+        }
+    }
+}
+
+pub(crate) type IoTake = CachedArgsAsync<IoTakeEv>;
+
 macro_rules! stdio {
     ($name:ident, $ev:ident, $builtin:literal, $kind:ident, $constructor:ident, $wrap:ident) => {
         #[derive(Debug, Default)]
@@ -653,6 +795,11 @@ graphix_package_core::unit_image_state!(
     IoWriteExactEv,
     IoFlushEv,
     IoCloseEv,
+    IoFillEv,
+    IoConsumeEv,
+    IoCursorEv,
+    IoCursorMutEv,
+    IoTakeEv,
     IoStdinEv,
     IoStdoutEv,
     IoStderrEv

@@ -90,7 +90,11 @@ impl EvalCachedAsync for FileSeekEv {
                     Ok(n) => Value::U64(n),
                     Err(e) => errf!("IOError", "seek failed: {e}"),
                 },
-                _ => errf!("IOError", "seek is only supported on file streams"),
+                StreamKind::Memory(m) => match m.seek(pos) {
+                    Ok(n) => Value::U64(n),
+                    Err(e) => errf!("IOError", "seek failed: {e}"),
+                },
+                _ => errf!("IOError", "this stream has no position to seek"),
             }
         }
     }

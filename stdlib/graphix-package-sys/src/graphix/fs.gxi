@@ -1,4 +1,4 @@
-use sys::io::{Read, Lines, Write, Close};
+use sys::io::{Read, Lines, BufRead, Write, Close, Cursor, CursorMut};
 
 type FileType = [
     `Dir,
@@ -51,9 +51,12 @@ trait Seek {
 
 impl Read for File;
 impl Lines for File;
+impl BufRead for File;
 impl Write for File;
 impl Close for File;
 impl Seek for File;
+impl Seek for Cursor;
+impl Seek for CursorMut;
 
 mod watch;
 mod tempdir;

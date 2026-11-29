@@ -1,4 +1,4 @@
-use sys::io::{Read, Lines, Write, Close};
+use sys::io::{Read, Lines, BufRead, Write, Close};
 
 /// An opaque handle to a managed child process.
 type Proc;
@@ -16,9 +16,11 @@ impl Write for ChildStdin;
 impl Close for ChildStdin;
 impl Read for ChildStdout;
 impl Lines for ChildStdout;
+impl BufRead for ChildStdout;
 impl Close for ChildStdout;
 impl Read for ChildStderr;
 impl Lines for ChildStderr;
+impl BufRead for ChildStderr;
 impl Close for ChildStderr;
 
 /// Where one of the child's standard streams goes.

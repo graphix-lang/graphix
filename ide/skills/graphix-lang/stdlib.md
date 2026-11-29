@@ -43,6 +43,14 @@ data remains readable but cannot recover a kind that was erased.
 A sync variadic builtin called with no positional argument is a compile
 error (`str::concat()`); it could never fire.
 
+## Memory streams
+
+`sys::io::cursor(text)` reads a string or bytes as a stream and
+`sys::io::cursor_mut(text)` is a file in memory (`Read`, `Lines`,
+`Write`, `sys::fs::Seek`; `sys::io::take(c)` takes its contents);
+`BufRead::fill(s)` shows the bytes a stream holds without taking them and
+`BufRead::consume(s, n)` takes n of them.
+
 ## Line reader retries
 
 `sys::io::Lines::lines` and `lines_batched` stop at EOF or an error.
