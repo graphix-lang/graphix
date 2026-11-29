@@ -26,7 +26,7 @@ use graphix_compiler::{
 use graphix_rt::GXRt;
 use netidx::{path::Path, publisher::Typ, subscriber::Value};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
-use netidx_value::{FromValue, Num, ValArray};
+use netidx_value::{FromValue, Num};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -248,7 +248,7 @@ impl ReadInput {
 pub trait ReadFormat: Debug + Send + Sync + 'static {
     const NAME: &str;
     const TAG: ArcStr;
-    type Args: Debug + Any + Send + Sync;
+    type Args;
 
     /// The arguments `parse` takes, which follow the reader's `#strict`;
     /// `exact` when the target holds a number read exactly
@@ -257,7 +257,7 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     fn prepare_args(cached: &CachedVals, exact: bool) -> Option<Self::Args>;
 
     /// The parsed value, or an error tagged `TAG`.
-    fn parse(args: Self::Args) -> impl Future<Output = Value> + Send;
+    fn parse(args: Self::Args) -> Value;
 
     /// What the reader hands back for what `parse` made.
     fn read(target: &CastTarget, env: &Env, v: Value, unnamed: Unnamed) -> Value {
@@ -265,10 +265,19 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     }
 }
 
+/// What a typed reader does with a field of the data that a struct of its
+/// target does not name: dropped, or refused under `#strict`.
+pub fn unnamed(strict: bool) -> Unnamed {
+    match strict {
+        true => Unnamed::Refused,
+        false => Unnamed::Dropped,
+    }
+}
+
 /// A builtin that parses its input with `F` and casts what it parsed to
-/// its call site's type, reading the fields a struct of it names: a field
-/// of the data it does not name is dropped, or refused under `#strict`,
-/// the builtin's first argument.
+/// its call site's type, in the cycle its input arrives. A struct of the
+/// type reads the fields it names: a field of the data it does not name
+/// is dropped, or refused under `#strict`, the builtin's first argument.
 #[derive(Debug)]
 pub struct TypedRead<F> {
     target: CastTarget,
@@ -301,7 +310,7 @@ impl<F> ImageState for TypedRead<F> {
     }
 }
 
-// CR claude for claude: [structure/medium] `json::read`, `toml::read` and `pack::read`
+// XCR claude for claude: [structure/medium] `json::read`, `toml::read` and `pack::read`
 // ride the async reader built for `sqlite::query`, though their `parse` awaits nothing:
 // a read answers a cycle after its text, where `str::parse` and every writer answer at
 // once. A program that shows a reply beside its parsed body prints each new reply with
@@ -315,12 +324,17 @@ impl<F> ImageState for TypedRead<F> {
 // proper queuing behavior if it's passed a channel'. The three text readers take a
 // string or bytes only (a stream is read first, since b763dbc5c), so the data is always
 // at hand: they become synchronous, and sqlite::query keeps the async reader.
-impl<F: ReadFormat> EvalCachedAsync for TypedRead<F> {
+// 2026-11-29 claude: Built 11-29: core's TypedRead is an EvalCached (Stateless, cached,
+// as the json writers are), so json::read, toml::read and pack::read answer in the
+// cycle their text arrives; sqlite::query has an async reader of its own (sqlite's
+// QueryEv). The probe prints each text beside its own parse. A regression fails
+// lib_tests::json::text_reads_answer_in_the_cycle_of_their_text. Reading a stream (D69:
+// a BufRead input, read_many) is built over this and is asynchronous.
+impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
     const NAME: &str = F::NAME;
-    /// Whether the call is `#strict`, and what the format parses.
-    type Args = (bool, F::Args);
+    const EFFECT: Effect = Effect::Stateless(None);
 
-    fn init<R: Rt>(
+    fn init(
         ctx: &mut CompileCtx<R>,
         _typ: &FnType,
         resolved: Option<&FnType>,
@@ -331,7 +345,7 @@ impl<F: ReadFormat> EvalCachedAsync for TypedRead<F> {
         Self::new(&ctx.env, CastTarget::of(&ctx.env, resolved))
     }
 
-    fn typecheck1<R: Rt>(
+    fn typecheck1(
         &mut self,
         ctx: &mut CompileCtx<R>,
         _from: &mut [Node<R>],
@@ -342,30 +356,12 @@ impl<F: ReadFormat> EvalCachedAsync for TypedRead<F> {
         Ok(())
     }
 
-    /// `eval` answers what the format parsed beside its call's `#strict`.
-    fn map_value<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, v: Value) -> Option<Value> {
-        let Value::Array(a) = &v else { return Some(v) };
-        let [Value::Bool(strict), parsed] = &a[..] else { return Some(v) };
-        let unnamed = match strict {
-            true => Unnamed::Refused,
-            false => Unnamed::Dropped,
-        };
+    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+        let unnamed = unnamed(from.get::<bool>(0)?);
+        let parsed = F::parse(F::prepare_args(from, self.exact)?);
         Some(coretraits::with_display_hooks(ctx, |env| {
-            F::read(&self.target, env, parsed.clone(), unnamed)
+            F::read(&self.target, env, parsed, unnamed)
         }))
-    }
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((cached.get::<bool>(0)?, F::prepare_args(cached, self.exact)?))
-    }
-
-    fn eval((strict, args): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let parsed = F::parse(args).await;
-            Value::Array(ValArray::from_iter_exact(
-                [Value::Bool(strict), parsed].into_iter(),
-            ))
-        }
     }
 }
 

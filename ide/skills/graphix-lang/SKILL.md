@@ -81,7 +81,7 @@ body the attribute waits for an instance: an uncalled definition is valid,
 and a dynamic call or a later REPL call checks the attribute when it builds
 that instance.
 
-`str::parse`, `hbs::render`, the json/toml/pack writers, `array::sort`,
+`str::parse`, `hbs::render`, the json/toml/pack readers and writers, `array::sort`,
 `array::sort_by`, `list::sort`, `array::dedup` and every `re::*` builtin run
 in the node-walk.
 They keep their last result while their own arguments are stale; a fused

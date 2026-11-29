@@ -108,7 +108,7 @@ keeps the stateless fact (the JIT's native tail loop, a sleep-free arm)
 for a pure builtin without a direct entry: a raw `Apply` that answers
 before all its args arrive, or a data operation whose cost warrants
 keeping its last result when its own arguments stand stale. The latter
-are `str::parse`, `hbs::render`, the json/toml/pack writers,
+are `str::parse`, `hbs::render`, the json/toml/pack readers and writers,
 `array::sort`, `list::sort`, `array::dedup` and every `re::*` builtin.
 They use `CachedArgs` with `Effect::Stateless(None)`.
 An effect is never `Stateless`: an arm holding only stateless calls

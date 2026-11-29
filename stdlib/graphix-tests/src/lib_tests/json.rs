@@ -59,6 +59,18 @@ run!(json_optional_fields_read_exactly, r#"{
     (w, select r { error as e => "[e]", _ => "read" })
 }"#, prints(r#"[[["small", i8:7], ["weights", [f64:1., f64:2.]]], "error:`InvalidCast(\"small: can't cast 300 to [i8, null]: no primitive conversion\")"]"#); FuseExpect::Jit);
 
+// A typed read of text answers in the cycle its text arrives, as
+// `str::parse` does: each text is beside its own reading, never the one
+// before.
+run!(text_reads_answer_in_the_cycle_of_their_text, r#"{
+    let step = 0;
+    step <- select step { n if n < 3 => n + 1, _ => never() };
+    let j: i64 = json::read("[step]")$;
+    let t: {v: i64} = toml::read("v = [step]")$;
+    let p: i64 = pack::read(pack::write_bytes(step)$)$;
+    array::group((step, j, t.v, p), |i, _| i == 4)
+}"#, prints("[[i64:0, i64:0, i64:0, i64:0], [i64:1, i64:1, i64:1, i64:1], [i64:2, i64:2, i64:2, i64:2], [i64:3, i64:3, i64:3, i64:3]]"); FuseExpect::Jit);
+
 // A typed read takes the fields its target names and drops the rest, at
 // every depth. `#strict` refuses a field the target does not name, and
 // either way a refusal names the field and the path to it.

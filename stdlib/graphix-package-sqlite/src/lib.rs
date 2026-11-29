@@ -3,10 +3,14 @@
     html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
 )]
 use arcstr::{ArcStr, literal};
-use graphix_compiler::errf;
-use graphix_package_core::{
-    CachedArgsAsync, CachedVals, EvalCachedAsync, ReadFormat, Reaped, TypedRead,
+use graphix_compiler::{
+    CompileCtx, ExecCtx, Node, Rt, Scope, errf, expr::ExprId, image::ImageBuf,
+    node::coretraits, typ::FnType,
 };
+use graphix_package_core::{
+    CachedArgsAsync, CachedVals, CastTarget, EvalCachedAsync, ImageState, Reaped, unnamed,
+};
+use netidx_core::pack::{Pack, PackError};
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
@@ -188,10 +192,31 @@ impl EvalCachedAsync for SqliteExecBatchEv {
 
 type SqliteExecBatch = CachedArgsAsync<SqliteExecBatchEv>;
 
-#[derive(Debug)]
-struct Query;
+/// The tag of an error sqlite gives.
+const TAG: ArcStr = literal!("SqliteError");
 
-// CR claude for claude: [risk/low] sqlite::query runs through TypedRead, which takes
+/// `sqlite::query`: the rows a statement gives, each read into the call
+/// site's row type. A struct reads the columns it names: one it does not
+/// name is dropped, or refused under `#strict`, the first argument.
+#[derive(Debug, Default)]
+struct QueryEv {
+    target: CastTarget,
+}
+
+impl ImageState for QueryEv {
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        self.target.encode(buf)
+    }
+
+    fn image_decode<R: Rt>(
+        _ctx: &mut ExecCtx<'_, R>,
+        buf: &mut &[u8],
+    ) -> Result<Self, PackError> {
+        Ok(Self { target: CastTarget::decode(buf)? })
+    }
+}
+
+// XCR claude for claude: [risk/low] sqlite::query runs through TypedRead, which takes
 // EvalCachedAsync's default CANCEL_SAFE = true, unlike exec, exec_batch, begin, commit,
 // rollback and close. Its blocking work cannot be stopped, so at a sleep the query
 // keeps running while the site forgets it, and after the wake the site's next call does
@@ -199,21 +224,58 @@ struct Query;
 // next one. async_sleep_outputs.md lists every sqlite op as not cancel-safe. Fix: give
 // ReadFormat a CANCEL_SAFE const (default true) that TypedRead forwards, and set it
 // false for Query. Found by reading; not run. (http-sqlite-db1-06)
-impl ReadFormat for Query {
+// 2026-11-29 claude: 11-29: sqlite::query no longer rides TypedRead: its own reader
+// (QueryEv) sets CANCEL_SAFE = false, as the other sqlite calls do. No test pins it:
+// the overtaking the CR describes was found by reading and is not reproduced, so a
+// revert to true would pass the suite.
+impl EvalCachedAsync for QueryEv {
     const NAME: &str = "sqlite_query";
-    const TAG: ArcStr = literal!("SqliteError");
-    type Args = (Conn, ArcStr, ValArray);
+    const CANCEL_SAFE: bool = false;
+    type Args = (bool, Conn, ArcStr, ValArray);
 
-    fn prepare_args(cached: &CachedVals, _exact: bool) -> Option<Self::Args> {
+    fn init<R: Rt>(
+        ctx: &mut CompileCtx<R>,
+        _typ: &FnType,
+        resolved: Option<&FnType>,
+        _scope: &Scope,
+        _from: &[Node<R>],
+        _top_id: ExprId,
+    ) -> Self {
+        Self { target: CastTarget::of(&ctx.env, resolved) }
+    }
+
+    fn typecheck1<R: Rt>(
+        &mut self,
+        ctx: &mut CompileCtx<R>,
+        _from: &mut [Node<R>],
+        resolved: &FnType,
+    ) -> anyhow::Result<()> {
+        self.target.refresh(&ctx.env, resolved);
+        Ok(())
+    }
+
+    /// `eval` answers the rows beside its call's `#strict`.
+    fn map_value<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, v: Value) -> Option<Value> {
+        let Value::Array(a) = &v else { return Some(v) };
+        let [Value::Bool(strict), rows] = &a[..] else { return Some(v) };
+        Some(coretraits::with_display_hooks(ctx, |env| {
+            self.target.read(env, &TAG, rows.clone(), unnamed(*strict))
+        }))
+    }
+
+    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+        let strict = cached.get::<bool>(0)?;
         let conn = conn_at(cached, 1)?;
         let sql = cached.get::<ArcStr>(2)?;
         let params = cached.get::<ValArray>(3)?;
-        Some((conn, sql, params))
+        Some((strict, conn, sql, params))
     }
 
-    fn parse((conn_arc, sql, params): Self::Args) -> impl Future<Output = Value> + Send {
+    fn eval(
+        (strict, conn_arc, sql, params): Self::Args,
+    ) -> impl Future<Output = Value> + Send {
         async move {
-            with_conn(conn_arc, move |conn| {
+            let rows = with_conn(conn_arc, move |conn| {
                 let mut stmt = match conn.prepare_cached(&sql) {
                     Ok(s) => s,
                     Err(e) => return errf!("SqliteError", "{e}"),
@@ -264,12 +326,15 @@ impl ReadFormat for Query {
                 }
                 Value::Array(ValArray::from_iter_exact(result_rows.drain(..)))
             })
-            .await
+            .await;
+            Value::Array(ValArray::from_iter_exact(
+                [Value::Bool(strict), rows].into_iter(),
+            ))
         }
     }
 }
 
-type SqliteQuery = CachedArgsAsync<TypedRead<Query>>;
+type SqliteQuery = CachedArgsAsync<QueryEv>;
 
 macro_rules! simple_sql_builtin {
     ($ev_name:ident, $type_name:ident, $builtin_name:literal, $sql:literal) => {

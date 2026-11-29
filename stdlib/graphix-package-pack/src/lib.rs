@@ -7,9 +7,7 @@ use bytes::Bytes;
 use graphix_compiler::{
     abstract_value::to_marked_data, env::Env, errf, rep, typ::Unnamed,
 };
-use graphix_package_core::{
-    CachedArgsAsync, CachedVals, CastTarget, ReadFormat, TypedRead,
-};
+use graphix_package_core::{CachedArgs, CachedVals, CastTarget, ReadFormat, TypedRead};
 use netidx_core::pack::Pack;
 use netidx_value::{PBytes, ValArray, Value};
 
@@ -27,16 +25,14 @@ impl ReadFormat for Packed {
 
     /// A decoded value comes back as the one element of an array, so an
     /// error value decoded from the bytes is data, never the reader's own.
-    fn parse(b: Bytes) -> impl Future<Output = Value> + Send {
-        async move {
-            let mut rest = b.as_ref();
-            match rep::decode_marked_data(&mut rest) {
-                Ok(_) if !rest.is_empty() => {
-                    errf!(Self::TAG, "{} bytes follow the value", rest.len())
-                }
-                Ok(v) => Value::Array(ValArray::from_iter([v])),
-                Err(e) => errf!(Self::TAG, "{e}"),
+    fn parse(b: Bytes) -> Value {
+        let mut rest = b.as_ref();
+        match rep::decode_marked_data(&mut rest) {
+            Ok(_) if !rest.is_empty() => {
+                errf!(Self::TAG, "{} bytes follow the value", rest.len())
             }
+            Ok(v) => Value::Array(ValArray::from_iter([v])),
+            Err(e) => errf!(Self::TAG, "{e}"),
         }
     }
 
@@ -50,7 +46,7 @@ impl ReadFormat for Packed {
     }
 }
 
-type PackRead = CachedArgsAsync<TypedRead<Packed>>;
+type PackRead = CachedArgs<TypedRead<Packed>>;
 
 fn fc_write_bytes(args: &[Value]) -> Option<Value> {
     let v = match to_marked_data(args.first()?) {

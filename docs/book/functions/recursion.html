@@ -186,7 +186,7 @@ and a <code>?</code> raising to a handler compile and run in the loop, each pass
 performing or raising as its own call would: when what it reads fires
 (<code>println("n=[n]")</code>, <code>(acc +? n)?</code>), and never for a constant
 (<code>println("step")</code>) once the program has started.</p>
-<p><code>str::parse</code>, <code>hbs::render</code>, the json/toml/pack writers, <code>array::sort</code>,
+<p><code>str::parse</code>, <code>hbs::render</code>, the json/toml/pack readers and writers, <code>array::sort</code>,
 <code>list::sort</code>, <code>array::dedup</code> and every <code>re::*</code> builtin run in the node-walk.
 They keep their last result while their own arguments are stale; a fused
 fast call can run again whenever any input of its kernel fires. Bind these

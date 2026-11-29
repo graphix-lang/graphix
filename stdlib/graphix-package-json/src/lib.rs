@@ -13,8 +13,8 @@ use graphix_compiler::{
     typ::{FnType, Type, Unnamed},
 };
 use graphix_package_core::{
-    CachedArgsAsync, CachedVals, CastTarget, Form, ReadFormat, ReadInput, Shape,
-    TypedRead, f32_as_written, shape,
+    CachedArgs, CachedVals, CastTarget, Form, ReadFormat, ReadInput, Shape, TypedRead,
+    f32_as_written, shape,
 };
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
@@ -338,17 +338,15 @@ impl ReadFormat for Json {
         Some((ReadInput::of(cached)?, exact))
     }
 
-    fn parse((input, exact): (ReadInput, bool)) -> impl Future<Output = Value> + Send {
-        async move {
-            let seed = JsonValue { exact };
-            let json = match &input {
-                ReadInput::Str(s) => seed.read(serde_json::Deserializer::from_str(s)),
-                ReadInput::Bytes(b) => seed.read(serde_json::Deserializer::from_slice(b)),
-            };
-            match json {
-                Ok(v) => v,
-                Err(e) => errf!(Self::TAG, "{e}"),
-            }
+    fn parse((input, exact): (ReadInput, bool)) -> Value {
+        let seed = JsonValue { exact };
+        let json = match &input {
+            ReadInput::Str(s) => seed.read(serde_json::Deserializer::from_str(s)),
+            ReadInput::Bytes(b) => seed.read(serde_json::Deserializer::from_slice(b)),
+        };
+        match json {
+            Ok(v) => v,
+            Err(e) => errf!(Self::TAG, "{e}"),
         }
     }
 
@@ -358,7 +356,7 @@ impl ReadFormat for Json {
     }
 }
 
-type JsonRead = CachedArgsAsync<TypedRead<Json>>;
+type JsonRead = CachedArgs<TypedRead<Json>>;
 
 /// `[pretty, value]` as JSON, `value` written as its type at the call
 /// site says, or the error to answer with.

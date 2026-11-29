@@ -13,7 +13,7 @@ use graphix_compiler::{
     typ::{FnType, Type, Unnamed, toml_root_refusal},
 };
 use graphix_package_core::{
-    CachedArgsAsync, CachedVals, CastTarget, Form, Keys, ReadFormat, ReadInput, Shape,
+    CachedArgs, CachedVals, CastTarget, Form, Keys, ReadFormat, ReadInput, Shape,
     TypedRead, f32_as_written, shape,
 };
 use netidx_value::{PBytes, ValArray, Value};
@@ -212,19 +212,17 @@ impl ReadFormat for Toml {
         ReadInput::of(cached)
     }
 
-    fn parse(input: ReadInput) -> impl Future<Output = Value> + Send {
-        async move {
-            let text = match &input {
-                ReadInput::Str(s) => Ok(&**s),
-                ReadInput::Bytes(b) => std::str::from_utf8(b),
-            };
-            match text {
-                Err(e) => errf!(Self::TAG, "invalid UTF-8: {e}"),
-                Ok(s) => match toml::from_str::<toml::Value>(s) {
-                    Ok(t) => toml_to_value(t),
-                    Err(e) => errf!(Self::TAG, "{e}"),
-                },
-            }
+    fn parse(input: ReadInput) -> Value {
+        let text = match &input {
+            ReadInput::Str(s) => Ok(&**s),
+            ReadInput::Bytes(b) => std::str::from_utf8(b),
+        };
+        match text {
+            Err(e) => errf!(Self::TAG, "invalid UTF-8: {e}"),
+            Ok(s) => match toml::from_str::<toml::Value>(s) {
+                Ok(t) => toml_to_value(t),
+                Err(e) => errf!(Self::TAG, "{e}"),
+            },
         }
     }
 
@@ -233,7 +231,7 @@ impl ReadFormat for Toml {
     }
 }
 
-type TomlRead = CachedArgsAsync<TypedRead<Toml>>;
+type TomlRead = CachedArgs<TypedRead<Toml>>;
 
 /// `[pretty, value]` as TOML, `value` written as its type at the call
 /// site says, or the error to answer with.
