@@ -183,11 +183,12 @@ type ReadError = [`PackErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
 /// `#strict: true`.
-val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
+val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the packed values of a stream to its end, delivering them in
-/// batches paced by `clock`, as `json::read_many` does.
-val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackErr(string), `InvalidCast(string), `IOError(string)]&gt;;
+/// batches paced by `clock`, `buf_size` bytes asked of the stream at
+/// once, as `json::read_many` does.
+val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackErr(string), `InvalidCast(string), `IOError(string)]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.
@@ -200,7 +201,8 @@ next value of a stream (<a href="sys/io.html">sys::io</a>), one a call: packed v
 written one after another need no separator, and the end of the stream
 is the error <code>`Eof</code>. <code>pack::read_many</code> reads a stream of them to its
 end in batches, paced by a clock where the consumer is slow, as
-<a href="json.html#a-stream-of-records"><code>json::read_many</code></a> does.</p>
+<a href="json.html#a-stream-of-records"><code>json::read_many</code></a> does, and both take its
+<code>#buf_size</code>.</p>
 <pre><code class="language-graphix fragment">type Rec = {id: i64, tag: string};
 let f = sys::fs::open(`Read, path)?;
 let header: {version: i64} = pack::read(f)?;

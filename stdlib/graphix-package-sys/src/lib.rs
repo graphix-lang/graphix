@@ -3,7 +3,7 @@
     html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
 )]
 use arcstr::ArcStr;
-use bytes::{Buf, BufMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use compact_str::CompactString;
 use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
@@ -27,6 +27,7 @@ use std::{
     hash::{Hash, Hasher},
     io::{ErrorKind, Result as IoResult},
     marker::PhantomData,
+    mem,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     pin::Pin,
@@ -58,17 +59,20 @@ pub(crate) mod time;
 pub(crate) mod tls;
 pub(crate) mod watch;
 
-/// A stream with bytes retained by an interrupted line reader.
+/// A stream with the bytes read ahead of its reader in front of it: what
+/// a fill showed (`shown`, shared with whoever it was shown to), then what
+/// an interrupted reader left (`pending` past `consumed`).
 #[derive(Debug)]
 pub struct BufferedRead<S> {
     stream: S,
+    shown: Bytes,
     pending: GPooled<Vec<u8>>,
     consumed: usize,
 }
 
 impl<S> BufferedRead<S> {
     fn new(stream: S, pending: GPooled<Vec<u8>>) -> Self {
-        Self { stream, pending, consumed: 0 }
+        Self { stream, shown: Bytes::new(), pending, consumed: 0 }
     }
 
     fn compact(&mut self) {
@@ -76,14 +80,81 @@ impl<S> BufferedRead<S> {
         self.consumed = 0;
     }
 
+    /// How many bytes are read ahead.
+    fn held(&self) -> usize {
+        self.shown.len() + self.pending.len() - self.consumed
+    }
+
+    /// Move everything read ahead into `pending`, for a reader that edits
+    /// it in place.
+    fn settle(&mut self) {
+        self.compact();
+        if !self.shown.is_empty() {
+            let shown = mem::take(&mut self.shown);
+            self.pending.splice(0..0, shown.iter().copied());
+        }
+    }
+
+    /// Everything read ahead, as bytes shared with the stream: none are
+    /// taken, and none are copied unless a reader left some behind what
+    /// was shown before.
+    fn show(&mut self) -> Bytes {
+        self.compact();
+        if !self.pending.is_empty() {
+            let pending = mem::take(&mut *self.pending);
+            self.shown = match self.shown.is_empty() {
+                true => Bytes::from(pending),
+                false => {
+                    let mut all =
+                        BytesMut::with_capacity(self.shown.len() + pending.len());
+                    all.extend_from_slice(&self.shown);
+                    all.extend_from_slice(&pending);
+                    all.freeze()
+                }
+            };
+        }
+        self.shown.clone()
+    }
+
+    /// Take the first `n` bytes read ahead; false, taking none, where
+    /// fewer are held.
+    fn consume(&mut self, n: usize) -> bool {
+        if n > self.held() {
+            return false;
+        }
+        let shown = n.min(self.shown.len());
+        self.take_shown(shown);
+        self.consumed += n - shown;
+        true
+    }
+
+    /// An emptied `shown` lets go of the buffer it was a view of.
+    fn take_shown(&mut self, n: usize) {
+        self.shown.advance(n);
+        if self.shown.is_empty() {
+            self.shown = Bytes::new()
+        }
+    }
+
+    /// Add `data` after everything read ahead.
+    fn feed(&mut self, data: &Bytes) {
+        match self.held() {
+            0 => {
+                self.compact();
+                self.shown = data.clone()
+            }
+            _ => self.pending.extend_from_slice(data),
+        }
+    }
+
     /// Put `bytes` back in front of what has not been read.
     fn unread(&mut self, bytes: &[u8]) {
-        self.compact();
+        self.settle();
         self.pending.splice(0..0, bytes.iter().copied());
     }
 
     fn into_parts(mut self) -> (S, GPooled<Vec<u8>>) {
-        self.compact();
+        self.settle();
         (self.stream, self.pending)
     }
 }
@@ -95,7 +166,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for BufferedRead<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<IoResult<()>> {
         let this = self.get_mut();
-        if this.consumed < this.pending.len() {
+        if !this.shown.is_empty() {
+            let n = buf.remaining().min(this.shown.len());
+            buf.put_slice(&this.shown[..n]);
+            this.take_shown(n);
+            Poll::Ready(Ok(()))
+        } else if this.consumed < this.pending.len() {
             let n = buf.remaining().min(this.pending.len() - this.consumed);
             buf.put_slice(&this.pending[this.consumed..this.consumed + n]);
             this.consumed += n;
@@ -1062,5 +1138,37 @@ mod test {
         let mut written = [0; 5];
         peer.read_exact(&mut written).await.unwrap();
         assert_eq!(&written, b"reply");
+    }
+
+    // What is read ahead is read in one order however it is held: what a
+    // fill showed, then what a reader left, then what was fed, then the
+    // stream. A show takes nothing, and a consume of more than is held
+    // takes nothing.
+    #[tokio::test]
+    async fn bytes_read_ahead_keep_their_order() {
+        use tokio::io::AsyncReadExt;
+
+        let (inner, mut peer) = tokio::io::duplex(16);
+        let mut pending: GPooled<Vec<u8>> = GPooled::take();
+        pending.extend_from_slice(b"ab");
+        let mut stream = BufferedRead::new(inner, pending);
+        assert_eq!(&stream.show()[..], b"ab");
+        stream.pending.extend_from_slice(b"cd");
+        assert_eq!(stream.held(), 4);
+        stream.feed(&Bytes::from_static(b"ef"));
+        assert!(!stream.consume(7));
+        assert!(stream.consume(1));
+        assert_eq!(&stream.show()[..], b"bcdef");
+        stream.unread(b"<");
+        assert_eq!(&stream.show()[..], b"<bcdef");
+        assert!(stream.consume(3));
+        peer.write_all(b"gh").await.unwrap();
+        let mut read = [0; 5];
+        stream.read_exact(&mut read).await.unwrap();
+        assert_eq!(&read, b"defgh");
+        assert_eq!(stream.held(), 0);
+        stream.feed(&Bytes::from_static(b"ij"));
+        let (_, pending) = stream.into_parts();
+        assert_eq!(&pending[..], b"ij");
     }
 }

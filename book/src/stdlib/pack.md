@@ -13,7 +13,8 @@ next value of a stream ([sys::io](sys/io.md)), one a call: packed values
 written one after another need no separator, and the end of the stream
 is the error `` `Eof ``. `pack::read_many` reads a stream of them to its
 end in batches, paced by a clock where the consumer is slow, as
-[`json::read_many`](json.md#a-stream-of-records) does.
+[`json::read_many`](json.md#a-stream-of-records) does, and both take its
+`#buf_size`.
 
 ```graphix,fragment
 type Rec = {id: i64, tag: string};

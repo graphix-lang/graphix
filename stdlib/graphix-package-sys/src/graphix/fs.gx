@@ -33,7 +33,7 @@ impl Lines for File {
 };
 
 impl BufRead for File {
-    let fill = |s| 'sys_io_fill;
+    let fill = |s, n| 'sys_io_fill;
     let consume = |s, n| 'sys_io_consume
 };
 

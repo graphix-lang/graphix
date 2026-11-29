@@ -352,10 +352,12 @@ trait Lines {
 /// follow each other in order. Two readers running at once take each
 /// other's bytes, as two line readers of one stream do.
 trait BufRead {
-    /// The bytes read and not yet consumed, after one read where there
-    /// are none: no bytes at the end of the stream. The bytes stay the
-    /// stream's until [BufRead::consume] or a read takes them.
-    val fill: fn(self) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+    /// The bytes read and not yet consumed, after one read of up to `n`
+    /// bytes where there are none: no bytes at the end of the stream. The
+    /// bytes stay the stream's until [BufRead::consume] or a read takes
+    /// them, and are shared with it: showing them copies nothing. A system
+    /// stream reads 64 MiB at once at most.
+    val fill: fn(self, n: u64) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 
     /// Take the first n of the bytes [BufRead::fill] showed.
     val consume: fn(self, n: u64) -&gt; Result&lt;null, `IOError(string)&gt;;
@@ -444,6 +446,10 @@ val cursor_mut: fn(data: [string, bytes]) -&gt; CursorMut;
 /// Take everything `c` holds, leaving it empty at its start.
 val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 
+/// The bytes a stream reader asks of its stream at once where nothing
+/// says otherwise: 4 MiB.
+val default_buf_size: u64;
+
 /// What a parser of the front of a buffer found: the bytes after the
 /// whole values there, how many bytes those took, and the values, or why
 /// they are refused. A refusal in `values` is of values that were whole:
@@ -466,7 +472,14 @@ type Batch = [i64, `All];
 /// A value the bytes cut short it leaves for the next read, unless
 /// `at_end`, where that is its error. Calls of one site are answered in
 /// order, each after the one before.
+///
+/// `buf_size` is how many bytes a read asks of the stream at once
+/// ([default_buf_size] unless said). A value that fits in it is parsed
+/// once, or twice where a read cut it; a larger one is parsed again from
+/// its start as each read arrives, so a stream of larger values wants a
+/// larger buffer. A stream being read holds a buffer of this size.
 val frames: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
+    ?#buf_size: u64,
     #batch: Batch,
     #parse: fn(#at_end: bool, #max: Batch, data: bytes) -&gt; Result&lt;Framed&lt;'v, 'e&gt;, 'e&gt;,
     s: 'r
@@ -492,6 +505,7 @@ type Clock = [`Next, `Stop, `Free];
 /// delivered again during a run is ignored, and after one starts another
 /// from where the stream stands.
 val batches: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
+    ?#buf_size: u64,
     #batch: Batch,
     #clock: Clock,
     #parse: fn(#at_end: bool, #max: Batch, data: bytes) -&gt; Result&lt;Framed&lt;'v, 'e&gt;, 'e&gt;,
@@ -555,9 +569,10 @@ let body = sys::io::take(wrote ~ out)?;
 <h2 id="reading-without-taking"><a class="header" href="#reading-without-taking">Reading without taking</a></h2>
 <p>A reader that frames its input with a parser finds a frame's end by
 reading, and what it read past that end belongs to the next reader.
-<code>BufRead::fill</code> shows the bytes a stream holds without taking them,
-reading once when it holds none (no bytes at the end of the stream), and
-<code>BufRead::consume</code> takes as many as the frame used. Every stream that
+<code>BufRead::fill(s, n)</code> shows the bytes a stream holds without taking them,
+reading once, up to <code>n</code> bytes, when it holds none (no bytes at the end of
+the stream), and <code>BufRead::consume</code> takes as many as the frame used. What
+a fill shows is shared with the stream, never copied. Every stream that
 reads implements it.</p>
 <p>A stream written in Graphix, a decoder or a framer that implements <code>Read</code>
 alone, takes a buffer from <code>sys::io::buffered(r)</code>: the wrapper fills from
@@ -599,6 +614,12 @@ let batch = sys::io::batches(#batch: 100, #clock: `Free, #parse: lines, f)
 <a href="../json.html#a-stream-of-records"><code>json::read_many</code></a>: <code>`Free</code> is a batch
 every cycle, and under a clock of your own each <code>`Next</code> gives one
 batch and <code>`Stop</code> ends the reading.</p>
+<p>Both ask the stream for <code>#buf_size</code> bytes at a time,
+<code>sys::io::default_buf_size</code> (4 MiB) unless said, and every reader built on
+them takes the same label. The parser is given a value the buffer cut
+short again, from its start, with each read that follows, so the buffer
+wants to be larger than the values: one that fits is parsed at most
+twice.</p>
 <h2 id="parsing-and-writing-formats"><a class="header" href="#parsing-and-writing-formats">Parsing and writing formats</a></h2>
 <p><code>json</code> and <code>toml</code> parse from <code>bytes</code> or a <code>string</code> and serialize to
 either; <code>pack</code> reads and writes <code>bytes</code>; <code>xls</code> reads <code>bytes</code> and has no

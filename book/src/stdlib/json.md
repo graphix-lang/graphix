@@ -72,10 +72,15 @@ delivered again reads on from the value after it. The stream delivered
 while it is being read is ignored. Text is read through
 `sys::io::cursor(text)`.
 
-A stream read is for values that are small beside what one read of the
-stream gives (64 KiB). A larger value is parsed again from its start as
-each part of it arrives, so one large document is read whole:
-`json::read(Read::read_all(f)?)`.
+A reader asks its stream for `#buf_size` bytes at a time, 4 MiB unless
+said. A value that fits in the buffer is parsed once, or twice where a
+read cut it. A larger one is parsed again from its start as each read
+arrives, so a stream of larger values wants a larger buffer
+(`#buf_size: u64:67108864` is 64 MiB, the most a system stream reads at
+once), and one very large document is read whole:
+`json::read(Read::read_all(f)?)`. A stream being read holds a buffer of
+that size, so a program that reads many streams of small values at once
+asks for less.
 
 ## Type-directed deserialization
 

@@ -186,22 +186,24 @@ run!(stdio_constructors_are_sync, r#"{
 }"#, is(Value::Bool(true)); FuseExpect::None);
 
 // A cursor reads bytes in memory as a stream. A fill shows what is unread
-// and takes nothing, a consume takes it, and a seek moves the one
-// position every read starts from.
+// and takes nothing: it reads as many bytes as it is asked where the
+// stream holds none, and reads none where it holds some. A consume takes
+// what was shown, and a seek moves the one position every read starts
+// from.
 run!(a_cursor_reads_fills_and_seeks, r#"{
     use sys::io::{Read, BufRead};
     use sys::fs::Seek;
     let c = sys::io::cursor("hello\nworld\n");
     let a = Read::read(c, u64:3)$;
-    let f = BufRead::fill(a ~ c)$;
+    let f = BufRead::fill(a ~ c, u64:4)$;
     let k = BufRead::consume(f ~ c, u64:3)$;
-    let g = BufRead::fill(k ~ c)$;
+    let g = BufRead::fill(k ~ c, u64:100)$;
     let over = BufRead::consume(g ~ c, u64:99);
     let at = Seek::seek(over ~ c, `Start(u64:0))$;
     let all = Read::read_all(at ~ c)$;
     let s = |b: bytes| buffer::to_string(b)$;
     (s(a), s(f), s(g), over, at, s(all))
-}"#, prints(r#"["hel", "lo\nworld\n", "world\n", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n"]"#); FuseExpect::Jit);
+}"#, prints(r#"["hel", "lo\nw", "w", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n"]"#); FuseExpect::Jit);
 
 // `sys::io::batches` reads any format a function can find the values
 // of: here a line is a value, and the parser says what it took and what
@@ -243,7 +245,7 @@ run!(a_stream_of_ones_own_reads_under_a_buffer, r##"{
     let b = sys::io::buffered(Slow(sys::io::cursor("10 20 30 40 50 60 70")));
     let one: Result<i64, json::ReadError> = json::read(b);
     let gap = BufRead::consume(one ~ b, u64:1)$;
-    let ahead = BufRead::fill(gap ~ b)$;
+    let ahead = BufRead::fill(gap ~ b, u64:100)$;
     let two = Read::read(ahead ~ b, u64:2)$;
     let rest: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, two ~ b);
     (one, buffer::to_string(ahead)$, buffer::to_string(two)$, array::group(rest, |n, _| n == 4))

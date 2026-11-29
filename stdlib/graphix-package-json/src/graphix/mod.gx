@@ -6,17 +6,17 @@ let front = 'b: Concrete |#strict: bool, #max: Batch, #at_end: bool, data: [stri
 // text and a stream are two events, each read outside the select that
 // tells them apart: an arm that held the stream's read would give its
 // last value again at every new input
-let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, input: [string, bytes, 'r]| -> Result<'b, ReadError> {
+let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, input: [string, bytes, 'r]| -> Result<'b, ReadError> {
     let text: [string, bytes] = select input { string as s => s, bytes as b => b, _ => never() };
     let stream = select input { string as _ => never(), bytes as _ => never(), r => r };
     let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`JsonErr(string), `InvalidCast(string)]>, [`JsonErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
-    let one = sys::io::frames(#batch: 1, #parse: parse, stream);
+    let one = sys::io::frames(#buf_size, #batch: 1, #parse: parse, stream);
     let from_stream = select one { error as e => e, [v] => v, end => end ~ error(`Eof) };
     any(read_text(#strict, text), from_stream)
 };
-let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #batch: Batch = 1024, #clock: Clock = `Free, s: 'r| -> Result<[`Eof, Array<'b>], [`JsonErr(string), `InvalidCast(string), `IOError(string)]> {
+let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, #batch: Batch = 1024, #clock: Clock = `Free, s: 'r| -> Result<[`Eof, Array<'b>], [`JsonErr(string), `InvalidCast(string), `IOError(string)]> {
     let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`JsonErr(string), `InvalidCast(string)]>, [`JsonErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
-    sys::io::batches(#batch, #clock, #parse: parse, s)
+    sys::io::batches(#buf_size, #batch, #clock, #parse: parse, s)
 };
 let write_str = 'a: Data |#pretty: bool = false, value: 'a| -> Result<string, `JsonErr(string)> 'json_write_str;
 let write_bytes = 'a: Data |#pretty: bool = false, value: 'a| -> Result<bytes, `JsonErr(string)> 'json_write_bytes

@@ -39,7 +39,7 @@ impl Lines for ChildStdout {
 };
 
 impl BufRead for ChildStdout {
-    let fill = |s| 'sys_io_fill;
+    let fill = |s, n| 'sys_io_fill;
     let consume = |s, n| 'sys_io_consume
 };
 
@@ -57,7 +57,7 @@ impl Lines for ChildStderr {
 };
 
 impl BufRead for ChildStderr {
-    let fill = |s| 'sys_io_fill;
+    let fill = |s, n| 'sys_io_fill;
     let consume = |s, n| 'sys_io_consume
 };
 

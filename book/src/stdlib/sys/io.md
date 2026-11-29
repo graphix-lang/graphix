@@ -95,9 +95,10 @@ let body = sys::io::take(wrote ~ out)?;
 
 A reader that frames its input with a parser finds a frame's end by
 reading, and what it read past that end belongs to the next reader.
-`BufRead::fill` shows the bytes a stream holds without taking them,
-reading once when it holds none (no bytes at the end of the stream), and
-`BufRead::consume` takes as many as the frame used. Every stream that
+`BufRead::fill(s, n)` shows the bytes a stream holds without taking them,
+reading once, up to `n` bytes, when it holds none (no bytes at the end of
+the stream), and `BufRead::consume` takes as many as the frame used. What
+a fill shows is shared with the stream, never copied. Every stream that
 reads implements it.
 
 A stream written in Graphix, a decoder or a framer that implements `Read`
@@ -145,6 +146,13 @@ let batch = sys::io::batches(#batch: 100, #clock: `Free, #parse: lines, f)
 [`json::read_many`](../json.md#a-stream-of-records): `` `Free `` is a batch
 every cycle, and under a clock of your own each `` `Next `` gives one
 batch and `` `Stop `` ends the reading.
+
+Both ask the stream for `#buf_size` bytes at a time,
+`sys::io::default_buf_size` (4 MiB) unless said, and every reader built on
+them takes the same label. The parser is given a value the buffer cut
+short again, from its start, with each read that follows, so the buffer
+wants to be larger than the values: one that fits is parsed at most
+twice.
 
 ## Parsing and writing formats
 

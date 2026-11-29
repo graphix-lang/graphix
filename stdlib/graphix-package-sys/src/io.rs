@@ -182,7 +182,7 @@ fn line_reader(
             loop {
                 let mut guard = stream.reader().await;
                 let Some(s) = guard.as_mut() else { break };
-                s.compact();
+                s.settle();
                 // CR claude for claude: [bug/medium] The scan for newlines starts at
                 // pending.len(), which assumes pending holds only this reader's own
                 // leftover partial line. But Halves::reader splices into its front the
@@ -605,33 +605,36 @@ impl EvalCachedAsync for IoCloseEv {
 
 pub(crate) type IoClose = CachedArgsAsync<IoCloseEv>;
 
-/// The most a `fill` reads when its stream holds nothing.
-const FILL: usize = 65536;
+/// The most one `fill` reads, whatever it asks for: the request must not
+/// size the allocation past it. A file read is given as much at once.
+pub(crate) const MAX_FILL: u64 = 64 << 20;
 
 #[derive(Debug, Default)]
 pub(crate) struct IoFillEv;
 
 impl EvalCachedAsync for IoFillEv {
-    type Args = Arc<Halves>;
+    type Args = (Arc<Halves>, u64);
 
     const NAME: &str = "sys_io_fill";
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, 0)
+        Some((get_stream(cached, 0)?, cached.get::<u64>(1)?))
     }
 
-    /// What the stream holds unread, after one read when it holds nothing.
-    /// The bytes stay the stream's: a `consume`, or any read, takes them.
-    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
+    /// What the stream holds unread, after one read of up to `n` bytes
+    /// when it holds nothing. The bytes stay the stream's, shared with the
+    /// answer: a `consume`, or any read, takes them.
+    fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             stream
                 .on_reader("IOError", "read", async |s| {
-                    s.compact();
-                    if s.pending.is_empty() {
-                        s.pending.reserve(FILL);
-                        s.stream.read_buf(&mut (&mut *s.pending).limit(FILL)).await?;
+                    if s.held() == 0 {
+                        let n = n.clamp(1, MAX_FILL) as usize;
+                        s.compact();
+                        s.pending.reserve(n);
+                        s.stream.read_buf(&mut (&mut *s.pending).limit(n)).await?;
                     }
-                    Ok(Bytes::copy_from_slice(&s.pending))
+                    Ok(s.show())
                 })
                 .await
                 .map_or_else(|e| e, |bytes| Value::Bytes(PBytes::new(bytes)))
@@ -658,20 +661,13 @@ impl EvalCachedAsync for IoConsumeEv {
         async move {
             let consumed = stream
                 .on_reader("IOError", "consume", async |s| {
-                    s.compact();
-                    match usize::try_from(n).ok().filter(|n| *n <= s.pending.len()) {
-                        Some(n) => {
-                            s.consumed = n;
-                            Ok(Some(()))
-                        }
-                        None => Ok(None),
-                    }
+                    Ok(usize::try_from(n).is_ok_and(|n| s.consume(n)))
                 })
                 .await;
             match consumed {
                 Err(e) => e,
-                Ok(Some(())) => Value::Null,
-                Ok(None) => errf!("IOError", "consume of more than the stream holds"),
+                Ok(true) => Value::Null,
+                Ok(false) => errf!("IOError", "consume of more than the stream holds"),
             }
         }
     }
@@ -698,8 +694,7 @@ impl EvalCachedAsync for IoFeedEv {
         async move {
             stream
                 .on_reader("IOError", "feed", async move |s| {
-                    s.compact();
-                    s.pending.extend_from_slice(&data);
+                    s.feed(&data);
                     Ok(data)
                 })
                 .await

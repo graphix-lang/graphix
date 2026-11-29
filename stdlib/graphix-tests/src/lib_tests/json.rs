@@ -140,6 +140,21 @@ run!(json_read_many_ends_at_an_error, r##"{
     array::group(r, |_, v| select v { `Eof => true, _ => false })
 }"##, prints(r#"[[i64:1, i64:2], error:["InvalidCast", "[0]: can't cast \"x\" to i64: no primitive conversion"], [i64:5], "Eof"]"#); FuseExpect::Jit);
 
+// A value larger than the buffer its reader asks for is read all the
+// same: what a read cut short is carried in front of the next.
+run!(stream_reads_carry_a_value_across_its_buffers, r##"{
+    type Rec = {id: i64, name: string};
+    let text = r#"{"id": 1, "name": "a"} {"id": 2, "name": "bb"} {"id": 3, "name": "ccc"}"#;
+    let j: Result<[`Eof, Array<Rec>], json::ReadError> =
+        json::read_many(#buf_size: u64:5, #batch: 2, sys::io::cursor(text));
+    let one: Result<Array<i64>, json::ReadError> =
+        json::read(#buf_size: u64:3, sys::io::cursor(r#"[10, 20, 30, 40]"#));
+    let packed = buffer::concat(pack::write_bytes("longer than the buffer")$, pack::write_bytes("b")$);
+    let p: Result<[`Eof, Array<string>], pack::ReadError> =
+        pack::read_many(#buf_size: u64:4, #batch: `All, sys::io::cursor(packed));
+    (array::group(j, |n, _| n == 3), one, array::group(p, |n, _| n == 2))
+}"##, prints(r#"[[[[["id", i64:1], ["name", "a"]], [["id", i64:2], ["name", "bb"]]], [[["id", i64:3], ["name", "ccc"]]], "Eof"], [i64:10, i64:20, i64:30, i64:40], [["longer than the buffer", "b"], "Eof"]]"#); FuseExpect::Jit);
+
 // Packed values read off a stream as JSON values do: one a call, then
 // the rest in batches.
 run!(pack_reads_a_stream, r##"{

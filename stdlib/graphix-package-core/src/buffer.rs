@@ -30,15 +30,16 @@ fn fc_bytes_from_string(args: &[Value]) -> Option<Value> {
 
 crate::fast_builtin!(pub(crate) BytesFromString, BytesFromStringEv, "core_bytes_from_string", fc_bytes_from_string);
 
-fn fc_bytes_concat(args: &[Value]) -> Option<Value> {
-    let mut buf = BytesMut::new();
+/// Each run of bytes in `args`, in order; `None` where an argument holds
+/// anything else.
+fn each_piece<'a>(args: &'a [Value], f: &mut impl FnMut(&'a PBytes)) -> Option<()> {
     for v in args {
         match v {
-            Value::Bytes(b) => buf.extend_from_slice(b),
+            Value::Bytes(b) => f(b),
             Value::Array(a) => {
                 for elem in a.iter() {
                     match elem {
-                        Value::Bytes(b) => buf.extend_from_slice(b),
+                        Value::Bytes(b) => f(b),
                         _ => return None,
                     }
                 }
@@ -48,7 +49,7 @@ fn fc_bytes_concat(args: &[Value]) -> Option<Value> {
             Value::Map(m) => {
                 for (_, elem) in m.into_iter() {
                     match elem {
-                        Value::Bytes(b) => buf.extend_from_slice(b),
+                        Value::Bytes(b) => f(b),
                         _ => return None,
                     }
                 }
@@ -56,6 +57,25 @@ fn fc_bytes_concat(args: &[Value]) -> Option<Value> {
             _ => return None,
         }
     }
+    Some(())
+}
+
+/// One piece joined to nothing is that piece, shared: nothing is copied.
+fn fc_bytes_concat(args: &[Value]) -> Option<Value> {
+    let (mut held, mut len, mut last) = (0, 0, None);
+    each_piece(args, &mut |b| {
+        if !b.is_empty() {
+            held += 1;
+            len += b.len();
+            last = Some(b)
+        }
+    })?;
+    if held <= 1 {
+        let empty = || PBytes::new(Bytes::new());
+        return Some(Value::Bytes(last.cloned().unwrap_or_else(empty)));
+    }
+    let mut buf = BytesMut::with_capacity(len);
+    each_piece(args, &mut |b| buf.extend_from_slice(b))?;
     Some(Value::Bytes(PBytes::new(buf.freeze())))
 }
 
@@ -351,3 +371,29 @@ fn decode<R: Rt>(
 }
 
 pub(crate) type BufferDecode = CachedArgs<DecodeEv>;
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn bytes(b: &'static [u8]) -> Value {
+        Value::Bytes(PBytes::new(Bytes::from_static(b)))
+    }
+
+    // One piece beside empty ones is answered as it is, sharing its
+    // bytes; two are joined in order, an array's and a map's among them.
+    #[test]
+    fn concat_shares_a_lone_piece() {
+        let piece = bytes(b"abc");
+        let Value::Bytes(held) = &piece else { unreachable!() };
+        let args = [bytes(b""), piece.clone(), Value::Array(ValArray::from_iter([]))];
+        let Some(Value::Bytes(lone)) = fc_bytes_concat(&args) else { panic!() };
+        assert_eq!(lone.as_ptr(), held.as_ptr());
+        let args = [piece, Value::Array(ValArray::from_iter([bytes(b"de"), bytes(b"")]))];
+        let Some(Value::Bytes(joined)) = fc_bytes_concat(&args) else { panic!() };
+        assert_eq!(&joined[..], b"abcde");
+        let Some(Value::Bytes(none)) = fc_bytes_concat(&[bytes(b"")]) else { panic!() };
+        assert!(none.is_empty());
+        assert!(fc_bytes_concat(&[Value::I64(1)]).is_none());
+    }
+}

@@ -17,8 +17,15 @@ Notes on single packages that span more than one file.
   wait-status ones have `cmd.exe` twins.
 
 - `sys::io` readers: a reading stream reads through one buffer of its
-  own (`BufferedRead::pending`), so `BufRead::fill`/`consume` and every
-  other read of it take bytes in one order; `sys::io::buffered` gives a
+  own (`BufferedRead`), so `BufRead::fill`/`consume` and every other read
+  of it take bytes in one order. A fill reads up to the size it is asked
+  (`MAX_FILL` at most, and a file read is given as much at once) and
+  answers a view shared with the stream (`BufferedRead::shown`), so a
+  large buffer costs no copy a call; a reader that edits the buffer in
+  place (the line reader, an unread) moves it back first (`settle`). The
+  readers ask for `sys::io::default_buf_size`, 4 MiB, or their
+  `#buf_size`: a value larger than a read is parsed again from its start
+  at each read, the cost the size is there to avoid. `sys::io::buffered` gives a
   `Read` written in Graphix the same, an empty cursor whose buffer the
   wrapper feeds (`sys_io_feed`). A format reads a stream through a
   synchronous builtin that takes whole values off the front of a buffer

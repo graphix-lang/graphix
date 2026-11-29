@@ -47,7 +47,10 @@ impl EvalCachedAsync for FileOpenEv {
                 other => return errf!("IOError", "unknown mode: {other}"),
             };
             match opts.open(&*path).await {
-                Ok(file) => wrap_file(StreamKind::File(file)),
+                Ok(mut file) => {
+                    file.set_max_buf_size(crate::io::MAX_FILL as usize);
+                    wrap_file(StreamKind::File(file))
+                }
                 Err(e) => errf!("IOError", "could not open {path}: {e}"),
             }
         }

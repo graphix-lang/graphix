@@ -156,10 +156,12 @@ trait Lines {
 /// follow each other in order. Two readers running at once take each
 /// other's bytes, as two line readers of one stream do.
 trait BufRead {
-    /// The bytes read and not yet consumed, after one read where there
-    /// are none: no bytes at the end of the stream. The bytes stay the
-    /// stream's until [BufRead::consume] or a read takes them.
-    val fill: fn(self) -> Result<bytes, `IOError(string)>;
+    /// The bytes read and not yet consumed, after one read of up to `n`
+    /// bytes where there are none: no bytes at the end of the stream. The
+    /// bytes stay the stream's until [BufRead::consume] or a read takes
+    /// them, and are shared with it: showing them copies nothing. A system
+    /// stream reads 64 MiB at once at most.
+    val fill: fn(self, n: u64) -> Result<bytes, `IOError(string)>;
 
     /// Take the first n of the bytes [BufRead::fill] showed.
     val consume: fn(self, n: u64) -> Result<null, `IOError(string)>;
@@ -248,6 +250,10 @@ val cursor_mut: fn(data: [string, bytes]) -> CursorMut;
 /// Take everything `c` holds, leaving it empty at its start.
 val take: fn(c: CursorMut) -> Result<bytes, `IOError(string)>;
 
+/// The bytes a stream reader asks of its stream at once where nothing
+/// says otherwise: 4 MiB.
+val default_buf_size: u64;
+
 /// What a parser of the front of a buffer found: the bytes after the
 /// whole values there, how many bytes those took, and the values, or why
 /// they are refused. A refusal in `values` is of values that were whole:
@@ -270,7 +276,14 @@ type Batch = [i64, `All];
 /// A value the bytes cut short it leaves for the next read, unless
 /// `at_end`, where that is its error. Calls of one site are answered in
 /// order, each after the one before.
+///
+/// `buf_size` is how many bytes a read asks of the stream at once
+/// ([default_buf_size] unless said). A value that fits in it is parsed
+/// once, or twice where a read cut it; a larger one is parsed again from
+/// its start as each read arrives, so a stream of larger values wants a
+/// larger buffer. A stream being read holds a buffer of this size.
 val frames: fn<'r: BufRead, 'v: Any, 'e: Any>(
+    ?#buf_size: u64,
     #batch: Batch,
     #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
     s: 'r
@@ -296,6 +309,7 @@ type Clock = [`Next, `Stop, `Free];
 /// delivered again during a run is ignored, and after one starts another
 /// from where the stream stands.
 val batches: fn<'r: BufRead, 'v: Any, 'e: Any>(
+    ?#buf_size: u64,
     #batch: Batch,
     #clock: Clock,
     #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
