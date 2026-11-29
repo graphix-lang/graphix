@@ -21,12 +21,12 @@ use graphix_compiler::{
     image::{self, ImageBuf},
     node::{coretraits, genn},
     rep,
-    typ::{AbstractId, CastInput, FnType, Naked, TVal, Type},
+    typ::{AbstractId, CastInput, FnType, Naked, TVal, Type, Unnamed},
 };
 use graphix_rt::GXRt;
 use netidx::{path::Path, publisher::Typ, subscriber::Value};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
-use netidx_value::{FromValue, Num};
+use netidx_value::{FromValue, Num, ValArray};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -128,8 +128,15 @@ pub struct CastTarget {
 }
 
 impl CastTarget {
-    fn convert(&self, t: &Type, env: &Env, v: Value, input: CastInput) -> Value {
-        t.cast_with(env, None, v, input, self.check_keys).unwrap_or_else(|e| e)
+    fn convert(
+        &self,
+        t: &Type,
+        env: &Env,
+        v: Value,
+        input: CastInput,
+        unnamed: Unnamed,
+    ) -> Value {
+        t.cast_with(env, None, v, input, self.check_keys, unnamed).unwrap_or_else(|e| e)
     }
 
     pub fn of(env: &Env, resolved: Option<&FnType>) -> Self {
@@ -156,17 +163,17 @@ impl CastTarget {
     /// `v` cast to the target, or as it is when there is none.
     pub fn cast(&self, env: &Env, v: Value) -> Value {
         match &self.typ {
-            Some(t) => self.convert(t, env, v, CastInput::Data),
+            Some(t) => self.convert(t, env, v, CastInput::Data, Unnamed::Refused),
             None => v,
         }
     }
 
     /// What a reader whose errors are tagged `tag` hands back: its own
     /// error as it is, and data as [`Self::read_data`] does.
-    pub fn read(&self, env: &Env, tag: &ArcStr, v: Value) -> Value {
+    pub fn read(&self, env: &Env, tag: &ArcStr, v: Value, unnamed: Unnamed) -> Value {
         match v {
             v @ Value::Error(_) => v,
-            v => self.read_data(env, tag, v),
+            v => self.read_data(env, tag, v, unnamed),
         }
     }
 
@@ -178,28 +185,41 @@ impl CastTarget {
         tag: &ArcStr,
         v: Value,
         exact_floats: bool,
+        unnamed: Unnamed,
     ) -> Value {
         match (&self.typ, v) {
             (Some(t), v) if !matches!(v, Value::Error(_)) => {
-                self.convert(t, env, v, CastInput::Text { exact_floats })
+                self.convert(t, env, v, CastInput::Text { exact_floats }, unnamed)
             }
-            (_, v) => self.read(env, tag, v),
+            (_, v) => self.read(env, tag, v, unnamed),
         }
     }
 
     /// Binary data with preserved composite kinds, read into the target.
-    pub fn read_marked_data(&self, env: &Env, tag: &ArcStr, v: Value) -> Value {
+    pub fn read_marked_data(
+        &self,
+        env: &Env,
+        tag: &ArcStr,
+        v: Value,
+        unnamed: Unnamed,
+    ) -> Value {
         match &self.typ {
-            Some(t) => self.convert(t, env, v, CastInput::Marked),
+            Some(t) => self.convert(t, env, v, CastInput::Marked, unnamed),
             None => errf!(tag, "no concrete return type found"),
         }
     }
 
     /// Data cast to the target (an error in it refused like any value the
     /// target does not admit), or with no target an error saying so.
-    pub fn read_data(&self, env: &Env, tag: &ArcStr, v: Value) -> Value {
+    pub fn read_data(
+        &self,
+        env: &Env,
+        tag: &ArcStr,
+        v: Value,
+        unnamed: Unnamed,
+    ) -> Value {
         match &self.typ {
-            Some(t) => self.convert(t, env, v, CastInput::Data),
+            Some(t) => self.convert(t, env, v, CastInput::Data, unnamed),
             None => errf!(tag, "no concrete return type found"),
         }
     }
@@ -213,9 +233,9 @@ pub enum ReadInput {
 }
 
 impl ReadInput {
-    /// The first argument, when it is a string or bytes.
+    /// The argument after `#strict`, when it is a string or bytes.
     pub fn of(cached: &CachedVals) -> Option<Self> {
-        match cached.value(0)? {
+        match cached.value(1)? {
             Value::String(s) => Some(Self::Str(s.clone())),
             Value::Bytes(b) => Some(Self::Bytes((**b).clone())),
             _ => None,
@@ -230,22 +250,25 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     const TAG: ArcStr;
     type Args: Debug + Any + Send + Sync;
 
-    /// The arguments `parse` takes; `exact` when the target holds a number
-    /// read exactly ([`CastTarget::holds_exact_number`]), which a number
-    /// the format names past a float's precision should reach exactly.
+    /// The arguments `parse` takes, which follow the reader's `#strict`;
+    /// `exact` when the target holds a number read exactly
+    /// ([`CastTarget::holds_exact_number`]), which a number the format
+    /// names past a float's precision should reach exactly.
     fn prepare_args(cached: &CachedVals, exact: bool) -> Option<Self::Args>;
 
     /// The parsed value, or an error tagged `TAG`.
     fn parse(args: Self::Args) -> impl Future<Output = Value> + Send;
 
     /// What the reader hands back for what `parse` made.
-    fn read(target: &CastTarget, env: &Env, v: Value) -> Value {
-        target.read(env, &Self::TAG, v)
+    fn read(target: &CastTarget, env: &Env, v: Value, unnamed: Unnamed) -> Value {
+        target.read(env, &Self::TAG, v, unnamed)
     }
 }
 
 /// A builtin that parses its input with `F` and casts what it parsed to
-/// its call site's type.
+/// its call site's type, reading the fields a struct of it names: a field
+/// of the data it does not name is dropped, or refused under `#strict`,
+/// the builtin's first argument.
 #[derive(Debug)]
 pub struct TypedRead<F> {
     target: CastTarget,
@@ -278,7 +301,7 @@ impl<F> ImageState for TypedRead<F> {
     }
 }
 
-// CR claude for eric: [structure/medium] `json::read`, `toml::read` and `pack::read`
+// CR claude for claude: [structure/medium] `json::read`, `toml::read` and `pack::read`
 // ride the async reader built for `sqlite::query`, though their `parse` awaits nothing:
 // a read answers a cycle after its text, where `str::parse` and every writer answer at
 // once. A program that shows a reply beside its parsed body prints each new reply with
@@ -287,9 +310,15 @@ impl<F> ImageState for TypedRead<F> {
 // readers `typed_fast_builtin!` builtins as `str::parse` is, keeping `TypedRead` for
 // sqlite, or offer both and say which is which. probe:
 // design/review-2026-11-16/repro/a-stdlib-json-read-async.gx (a-stdlib-06)
+// 2026-11-29 claude: Eric ruled (11-29, D68): 'I'm ok with making it syncronous if the
+// data is available, for example it's passed a string, but I don't want to lose the
+// proper queuing behavior if it's passed a channel'. The three text readers take a
+// string or bytes only (a stream is read first, since b763dbc5c), so the data is always
+// at hand: they become synchronous, and sqlite::query keeps the async reader.
 impl<F: ReadFormat> EvalCachedAsync for TypedRead<F> {
     const NAME: &str = F::NAME;
-    type Args = F::Args;
+    /// Whether the call is `#strict`, and what the format parses.
+    type Args = (bool, F::Args);
 
     fn init<R: Rt>(
         ctx: &mut CompileCtx<R>,
@@ -313,16 +342,30 @@ impl<F: ReadFormat> EvalCachedAsync for TypedRead<F> {
         Ok(())
     }
 
+    /// `eval` answers what the format parsed beside its call's `#strict`.
     fn map_value<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, v: Value) -> Option<Value> {
-        Some(coretraits::with_display_hooks(ctx, |env| F::read(&self.target, env, v)))
+        let Value::Array(a) = &v else { return Some(v) };
+        let [Value::Bool(strict), parsed] = &a[..] else { return Some(v) };
+        let unnamed = match strict {
+            true => Unnamed::Refused,
+            false => Unnamed::Dropped,
+        };
+        Some(coretraits::with_display_hooks(ctx, |env| {
+            F::read(&self.target, env, parsed.clone(), unnamed)
+        }))
     }
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        F::prepare_args(cached, self.exact)
+        Some((cached.get::<bool>(0)?, F::prepare_args(cached, self.exact)?))
     }
 
-    fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
-        F::parse(args)
+    fn eval((strict, args): Self::Args) -> impl Future<Output = Value> + Send {
+        async move {
+            let parsed = F::parse(args).await;
+            Value::Array(ValArray::from_iter_exact(
+                [Value::Bool(strict), parsed].into_iter(),
+            ))
+        }
     }
 }
 

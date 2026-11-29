@@ -250,7 +250,7 @@ run!(net_rpc_refused_cast_answered, r#"{
   let good: i64 = sys::net::call(bad ~ p, {a: 3, b: 4}).1?;
   (bad, good)
 }"#, |v: Result<&Value>| {
-    let bad = r#"error:["RpcError", "can't cast \"x\" to i64: no primitive conversion"]"#;
+    let bad = r#"error:["RpcError", "a: can't cast \"x\" to i64: no primitive conversion"]"#;
     matches!(v, Ok(Value::Array(a))
         if a.len() == 2 && a[0].to_string() == bad && a[1] == Value::I64(7))
 }; FuseExpect::Jit);

@@ -25,7 +25,7 @@ use crate::{
     prune::ReadStamp,
     typ::{
         AmbiguousMember, Brief, CastInput, Mutability, NodeKey, TVal, TVar, Type,
-        TypeMismatch, TypeRef,
+        TypeMismatch, TypeRef, Unnamed,
         bounds::{self, Keeps, Solving},
         tvar::{
             Arena, ArenaRef, AtLevel, AtStatement, BoundAt, InArena, InTask, Level,
@@ -3667,7 +3667,14 @@ impl<R: Rt> Update<R> for TypeCast<R> {
             // (x-traits-abstract-04)
             coretraits::with_display_hooks(ctx, |env| {
                 target
-                    .cast_with(env, Some(src), v, CastInput::Data, self.check_keys)
+                    .cast_with(
+                        env,
+                        Some(src),
+                        v,
+                        CastInput::Data,
+                        self.check_keys,
+                        Unnamed::Refused,
+                    )
                     .unwrap_or_else(|e| e)
             })
         };

@@ -36,6 +36,25 @@ let items: Array<{id: i64, label: string}> = json::read(data)?;
 let maybe: [string, null] = json::read(data)?;
 ```
 
+### Fields and refusals
+
+A struct in the target reads the fields it names and drops any other the
+document holds, at every depth, so a program takes the three fields it
+wants out of a reply that has thirty. `#strict: true` refuses a field the
+target does not name. Either way a field the document omits reads as
+`null` where its type admits `null` and is refused by name otherwise, and
+a refusal names the path to what it refused. A `cast` reads a struct
+exactly: it drops nothing.
+
+```graphix,fragment
+type Item = {name: string, qty: i64};
+let doc = r#"{"name": "a", "qty": 2, "sku": 9}"#;
+let item: Item = json::read(doc)?;                  // {name: "a", qty: 2}
+let exact: Item = json::read(#strict: true, doc)?;  // the type names no field sku
+let items: Array<Item> = json::read(r#"[{"name": "a", "qty": []}]"#)?;
+// [0].qty: can't cast [] to i64: no primitive conversion
+```
+
 ### Unions and abstract types
 
 JSON keeps no record of which member of a union a value was written as,

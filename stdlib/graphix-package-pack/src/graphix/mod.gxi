@@ -11,7 +11,10 @@
 /// Decode a value from packed binary bytes.
 ///
 /// To decode from a stream, read it first — `pack::read(Read::read_all(f)?)`.
-val read: fn<'b: Concrete>(input: bytes) -> Result<'b, [`PackErr(string), `InvalidCast(string)]>;
+/// A struct of the target reads the fields it names and drops the rest
+/// (data a newer writer gave a field more), or refuses one under
+/// `#strict: true`.
+val read: fn<'b: Concrete>(?#strict: bool, input: bytes) -> Result<'b, [`PackErr(string), `InvalidCast(string)]>;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.

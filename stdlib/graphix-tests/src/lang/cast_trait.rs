@@ -53,7 +53,7 @@ let bad: Result<Doc, [`JsonErr(string), `InvalidCast(string)]> =
     json::read(r#"{"name": "b", "nums": {"Sorted": [2, 1]}, "at": {"Pt": {"x": 3}}}"#);
 "[j] [back] [bad]"
 "##), |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == r#"{"at":{"Pt":{"x":1,"y":null}},"name":"a","nums":{"Sorted":[1,2]}} {at: Pt({x: 1, y: null}), name: "a", nums: Sorted([1, 2])} error:`InvalidCast("can't cast [2, 1] to Sorted: not sorted")"#)
+    matches!(v, Ok(Value::String(s)) if &**s == r#"{"at":{"Pt":{"x":1,"y":null}},"name":"a","nums":{"Sorted":[1,2]}} {at: Pt({x: 1, y: null}), name: "a", nums: Sorted([1, 2])} error:`InvalidCast("nums: can't cast [2, 1] to Sorted: not sorted")"#)
 }; FuseExpect::Jit);
 
 // pack and toml carry the data too, never the abstract value.

@@ -57,7 +57,36 @@ run!(json_optional_fields_read_exactly, r#"{
     let r: Result<{small: [i8, null]}, [`JsonErr(string), `InvalidCast(string)]> =
         json::read("{\"small\": 300}");
     (w, select r { error as e => "[e]", _ => "read" })
-}"#, prints(r#"[[["small", i8:7], ["weights", [f64:1., f64:2.]]], "error:`InvalidCast(\"can't cast 300 to [i8, null]: no primitive conversion\")"]"#); FuseExpect::Jit);
+}"#, prints(r#"[[["small", i8:7], ["weights", [f64:1., f64:2.]]], "error:`InvalidCast(\"small: can't cast 300 to [i8, null]: no primitive conversion\")"]"#); FuseExpect::Jit);
+
+// A typed read takes the fields its target names and drops the rest, at
+// every depth. `#strict` refuses a field the target does not name, and
+// either way a refusal names the field and the path to it.
+run!(json_reads_the_fields_its_target_names, r##"{
+    type Item = {name: string, qty: i64};
+    type Order = {id: i64, items: Array<Item>};
+    type R = Result<Order, [`JsonErr(string), `InvalidCast(string)]>;
+    let doc = r#"{"id": 1, "at": "now", "items": [{"name": "a", "qty": 2, "sku": 9}]}"#;
+    let o: Order = json::read(doc)?;
+    let strict: R = json::read(#strict: true, doc);
+    let missing: R = json::read(r#"{"id": 1, "items": [{"name": "a"}]}"#);
+    let bad: R = json::read(r#"{"id": 1, "items": [{"name": "a", "qty": []}]}"#);
+    let said = |r: R| select r { error as e => "[e]", _ => "read" };
+    (o, said(strict), said(missing), said(bad))
+}"##, prints(r##"[[["id", i64:1], ["items", [[["name", "a"], ["qty", i64:2]]]]], "error:`InvalidCast(\"can't cast [[\\\"at\\\", \\\"now\\\"], [\\\"id\\\", 1], [\\\"items\\\", [[[\\\"name\\\", \\\"a\\\"], [\\\"qty\\\", 2], [\\\"sku\\\", 9]]]]] to { id: i64, items: Array<Item> }: the type names no field at\")", "error:`InvalidCast(\"items[0]: can't cast [[\\\"name\\\", \\\"a\\\"]] to { name: string, qty: i64 }: the field qty is missing\")", "error:`InvalidCast(\"items[0].qty: can't cast [] to i64: no primitive conversion\")"]"##); FuseExpect::Jit);
+
+// TOML, pack and a sqlite row read the fields the target names too.
+run!(toml_and_pack_read_the_fields_their_target_names, r#"{
+    type T = {a: i64};
+    type R = Result<T, [`TomlErr(string), `InvalidCast(string)]>;
+    type P = Result<T, [`PackErr(string), `InvalidCast(string)]>;
+    let t: T = toml::read("a = 1\nb = 2")?;
+    let ts: R = toml::read(#strict: true, "a = 1\nb = 2");
+    let packed = pack::write_bytes({a: 1, b: "x"})?;
+    let p: T = pack::read(packed)?;
+    let ps: P = pack::read(#strict: true, packed);
+    (t, select ts { error as e => "[e]", _ => "read" }, p, select ps { error as e => "[e]", _ => "read" })
+}"#, prints(r##"[[["a", i64:1]], "error:`InvalidCast(\"can't cast [[\\\"a\\\", 1], [\\\"b\\\", 2]] to { a: i64 }: the type names no field b\")", [["a", i64:1]], "error:`InvalidCast(\"can't cast {a: 1, b: \\\"x\\\"} to { a: i64 }: the type names no field b\")"]"##); FuseExpect::Jit);
 
 run!(json_read_bytes, r#"{
     let b = json::write_bytes(42)$;

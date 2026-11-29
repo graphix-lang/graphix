@@ -113,6 +113,7 @@ pub(crate) fn cast_typed(
                 args[0].clone(),
                 crate::typ::CastInput::Data,
                 check_keys,
+                crate::typ::Unnamed::Refused,
             )
             .unwrap_or_else(|e| e),
     )

@@ -1,5 +1,8 @@
 use anyhow::Result;
-use graphix_package_core::{run, testing::FuseExpect};
+use graphix_package_core::{
+    run,
+    testing::{FuseExpect, prints},
+};
 use netidx::subscriber::Value;
 
 run!(sqlite_open_memory, r#"{
@@ -24,6 +27,22 @@ run!(sqlite_typed_query, r#"{
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
+
+// A row reads the columns its target names: `select *` over a table with
+// more columns reads, and `#strict` refuses the column the target does
+// not name.
+run!(sqlite_query_reads_the_columns_its_target_names, r#"{
+    let db = sqlite::open(":memory:")$;
+    let setup = sqlite::exec_batch(db, "
+        CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT);
+        INSERT INTO t(id, name, note) VALUES(1, 'alice', 'x');
+    ")$;
+    type Row = {id: i64, name: string};
+    let rows: Array<Row> = sqlite::query(setup ~ db, "SELECT * FROM t", [])$;
+    let strict: Result<Array<Row>, [`SqliteError(string), `InvalidCast(string)]> =
+        sqlite::query(#strict: true, setup ~ db, "SELECT * FROM t", []);
+    (rows, select strict { error as e => "[e]", _ => "read" })
+}"#, prints(r##"[[[["id", i64:1], ["name", "alice"]]], "error:`InvalidCast(\"[0]: can't cast [[\\\"id\\\", 1], [\\\"name\\\", \\\"alice\\\"], [\\\"note\\\", \\\"x\\\"]] to { id: i64, name: string }: the type names no field note\")"]"##); FuseExpect::Jit);
 
 // A raw map query: the same data annotated as Map.
 run!(sqlite_raw_map_query, r#"{

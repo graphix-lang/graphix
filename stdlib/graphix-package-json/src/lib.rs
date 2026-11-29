@@ -10,7 +10,7 @@ use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
     env::Env,
     errf,
-    typ::{FnType, Type},
+    typ::{FnType, Type, Unnamed},
 };
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, CastTarget, Form, ReadFormat, ReadInput, Shape,
@@ -353,8 +353,8 @@ impl ReadFormat for Json {
     }
 
     /// Every decimal `parse` makes is a float it read exactly.
-    fn read(target: &CastTarget, env: &Env, v: Value) -> Value {
-        target.read_text(env, &Self::TAG, v, true)
+    fn read(target: &CastTarget, env: &Env, v: Value, unnamed: Unnamed) -> Value {
+        target.read_text(env, &Self::TAG, v, true, unnamed)
     }
 }
 

@@ -19,6 +19,9 @@ SQL injection. SQL that itself holds a `[` (a JSON path such as
 
 The return type of `sqlite::query` determines how rows are deserialized.
 Use struct types for named columns, or `Map<string, SqlVal>` for raw access.
+A struct reads the columns it names and drops the rest, so `select *` reads
+into a row type that names a few of them; `#strict: true` refuses a column
+the type does not name.
 
 Calls on one connection are independent async calls, ordered only when
 something sequences them: here a `seq`, so the table exists before the

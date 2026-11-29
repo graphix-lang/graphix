@@ -1,10 +1,12 @@
 /// Parse TOML from a string or bytes.
 ///
 /// To parse a stream, read it first — `toml::read(Read::read_all(f)?)`.
+/// A struct of the target reads the keys it names and drops the rest, or
+/// refuses one under `#strict: true`, as `json::read` does.
 /// The target reads back what `write_str` writes of it (`TomlData`), as
 /// `json::read`'s does: every union in it tells its members apart by a
 /// tag, or is one member and null.
-val read: fn<'b: Concrete + TomlData>(input: [string, bytes]) -> Result<'b, [`TomlErr(string), `InvalidCast(string)]>;
+val read: fn<'b: Concrete + TomlData>(?#strict: bool, input: [string, bytes]) -> Result<'b, [`TomlErr(string), `InvalidCast(string)]>;
 
 /// Serialize a value to a TOML string, as `json::write_str` does: a map
 /// is a table when its key type is `string` and an array of `[key,

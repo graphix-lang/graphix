@@ -28,7 +28,11 @@ graphix_package_core::impl_abstract_arc!(
 
 /// The connection argument `cached` holds first.
 fn conn(cached: &CachedVals) -> Option<Conn> {
-    cached.abstract_arg::<ConnectionValue>(0).map(|c| c.inner.clone())
+    conn_at(cached, 0)
+}
+
+fn conn_at(cached: &CachedVals, i: usize) -> Option<Conn> {
+    cached.abstract_arg::<ConnectionValue>(i).map(|c| c.inner.clone())
 }
 
 /// A TEXT that is not UTF-8 is refused, naming its column: read as "" it
@@ -201,9 +205,9 @@ impl ReadFormat for Query {
     type Args = (Conn, ArcStr, ValArray);
 
     fn prepare_args(cached: &CachedVals, _exact: bool) -> Option<Self::Args> {
-        let conn = conn(cached)?;
-        let sql = cached.get::<ArcStr>(1)?;
-        let params = cached.get::<ValArray>(2)?;
+        let conn = conn_at(cached, 1)?;
+        let sql = cached.get::<ArcStr>(2)?;
+        let params = cached.get::<ValArray>(3)?;
         Some((conn, sql, params))
     }
 

@@ -4,7 +4,9 @@
 )]
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
-use graphix_compiler::{abstract_value::to_marked_data, env::Env, errf, rep};
+use graphix_compiler::{
+    abstract_value::to_marked_data, env::Env, errf, rep, typ::Unnamed,
+};
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, CastTarget, ReadFormat, TypedRead,
 };
@@ -20,7 +22,7 @@ impl ReadFormat for Packed {
     type Args = Bytes;
 
     fn prepare_args(cached: &CachedVals, _exact: bool) -> Option<Bytes> {
-        cached.get::<Bytes>(0)
+        cached.get::<Bytes>(1)
     }
 
     /// A decoded value comes back as the one element of an array, so an
@@ -38,12 +40,12 @@ impl ReadFormat for Packed {
         }
     }
 
-    fn read(target: &CastTarget, env: &Env, v: Value) -> Value {
+    fn read(target: &CastTarget, env: &Env, v: Value, unnamed: Unnamed) -> Value {
         match v {
             Value::Array(a) if a.len() == 1 => {
-                target.read_marked_data(env, &Self::TAG, a[0].clone())
+                target.read_marked_data(env, &Self::TAG, a[0].clone(), unnamed)
             }
-            v => target.read(env, &Self::TAG, v),
+            v => target.read(env, &Self::TAG, v, unnamed),
         }
     }
 }

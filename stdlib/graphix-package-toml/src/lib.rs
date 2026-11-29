@@ -10,7 +10,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use graphix_compiler::{
     env::Env,
     errf,
-    typ::{FnType, Type, toml_root_refusal},
+    typ::{FnType, Type, Unnamed, toml_root_refusal},
 };
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, CastTarget, Form, Keys, ReadFormat, ReadInput, Shape,
@@ -228,8 +228,8 @@ impl ReadFormat for Toml {
         }
     }
 
-    fn read(target: &CastTarget, env: &Env, v: Value) -> Value {
-        target.read_text(env, &Self::TAG, v, false)
+    fn read(target: &CastTarget, env: &Env, v: Value, unnamed: Unnamed) -> Value {
+        target.read_text(env, &Self::TAG, v, false, unnamed)
     }
 }
 

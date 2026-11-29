@@ -233,7 +233,7 @@ run!(
     (r1, r2)
 }"##,
     prints(
-        r#"[["Z", ["Cons", i64:1, "Nil"]], error:["InvalidCast", "can't cast [\"X\", 1] to [`Cons(i64, L), `Nil]: no member admits it"]]"#
+        r#"[["Z", ["Cons", i64:1, "Nil"]], error:["InvalidCast", ".0: can't cast [\"X\", 1] to [`Cons(i64, L), `Nil]: no member admits it"]]"#
     )
 );
 

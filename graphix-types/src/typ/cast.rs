@@ -54,23 +54,74 @@ pub enum IsAFlags {
     Strict,
 }
 
+/// A step from a value to one it holds, as a refusal's path names it.
+#[derive(Debug, Clone)]
+enum Step {
+    Field(ArcStr),
+    /// An element of a tuple or of a variant's payload.
+    Part(usize),
+    Index(usize),
+    Key(Value),
+}
+
 /// A failed cast. Formatting is deferred to the report: a union tries
-/// its members and discards every failure but the last.
+/// its members and keeps the refusal raised deepest in the value.
 #[derive(Debug, Clone)]
 struct CastFail {
     why: Cow<'static, str>,
     to: Type,
     v: Value,
+    /// The steps from the cast's value down to `v`, innermost first.
+    path: Option<LPooled<Vec<Step>>>,
+    /// Whether `why` is what the type's own `Cast` implementation said.
+    told: bool,
+}
+
+impl CastFail {
+    /// This refusal, raised in the part of a value `step` reaches.
+    fn under(mut self, step: Step) -> Self {
+        self.path.get_or_insert_with(LPooled::take).push(step);
+        self
+    }
+
+    /// How far below the value a union read this refusal was raised: a
+    /// union reports its member's refusal only where that says more than
+    /// that no member admits the value.
+    fn depth(&self) -> usize {
+        self.path.as_ref().map_or(0, |p| p.len()) + self.told as usize
+    }
 }
 
 impl fmt::Display for CastFail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(path) = &self.path {
+            for (i, step) in path.iter().rev().enumerate() {
+                match step {
+                    Step::Field(n) if i == 0 => write!(f, "{n}")?,
+                    Step::Field(n) => write!(f, ".{n}")?,
+                    Step::Part(n) => write!(f, ".{n}")?,
+                    Step::Index(n) => write!(f, "[{n}]")?,
+                    Step::Key(k) => write!(f, "{{{}}}", NakedPrefix(k))?,
+                }
+            }
+            write!(f, ": ")?
+        }
         write!(f, "can't cast {} to {}: {}", NakedPrefix(&self.v), self.to, self.why)
     }
 }
 
 /// A cast level's result: `None` when the value already has the type.
 type Cast = std::result::Result<Option<Value>, CastFail>;
+
+/// Keep in `kept` the refusal raised deepest in the value, the first of
+/// those raised as deep.
+fn deepest(kept: &mut Option<CastFail>, e: Option<CastFail>) {
+    if let Some(e) = e
+        && kept.as_ref().is_none_or(|k| e.depth() > k.depth())
+    {
+        *kept = Some(e)
+    }
+}
 
 /// The static source type of `v` at a cast position, with names, cells
 /// and applications looked through; `None` when unknown. Of a union,
@@ -108,16 +159,18 @@ fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option
     }
 }
 
-/// `f` over the values of `elts`, rebuilt only if some value changed.
+/// `f` over the values of `elts`, rebuilt only if some value changed; a
+/// refusal is under the step `at` names its element by.
 fn cast_elts<T>(
     elts: &[T],
     get: impl Fn(&T) -> &Value,
+    at: impl Fn(usize, &T) -> Step,
     mut f: impl FnMut(usize, &Value) -> Cast,
 ) -> std::result::Result<Option<LPooled<Vec<Value>>>, CastFail> {
     let mut out: Option<LPooled<Vec<Value>>> = None;
     for (i, e) in elts.iter().enumerate() {
         let v = get(e);
-        match f(i, v)? {
+        match f(i, v).map_err(|fail| fail.under(at(i, e)))? {
             Some(c) => out
                 .get_or_insert_with(|| elts[..i].iter().map(|e| get(e).clone()).collect())
                 .push(c),
@@ -146,6 +199,15 @@ pub enum CastInput {
         exact_floats: bool,
     },
     Marked,
+}
+
+/// What a cast does with a field of the data that its struct target does
+/// not name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unnamed {
+    Refused,
+    /// The target reads the fields it names: a document with more reads.
+    Dropped,
 }
 
 /// A cast in progress: the refs expanded on the way to each value.
@@ -186,6 +248,7 @@ struct CastCx {
     text: Option<(ArcStr, Option<Value>)>,
     input: CastInput,
     check_keys: bool,
+    unnamed: Unnamed,
 }
 
 /// How much of a value a reading keeps, the most first: all of it, all of
@@ -302,7 +365,7 @@ impl Choice {
 }
 
 impl CastCx {
-    fn new(input: CastInput, check_keys: bool) -> Self {
+    fn new(input: CastInput, check_keys: bool, unnamed: Unnamed) -> Self {
         CastCx {
             hist: LPooled::take(),
             expanded: LPooled::take(),
@@ -318,6 +381,7 @@ impl CastCx {
             text: None,
             input,
             check_keys,
+            unnamed,
         }
     }
 
@@ -969,7 +1033,13 @@ impl Type {
     }
 
     fn cast_fail(&self, why: impl Into<Cow<'static, str>>, v: &Value) -> CastFail {
-        CastFail { why: why.into(), to: self.clone(), v: v.clone() }
+        CastFail {
+            why: why.into(),
+            to: self.clone(),
+            v: v.clone(),
+            path: None,
+            told: false,
+        }
     }
 
     fn cast_inner(
@@ -1135,8 +1205,10 @@ impl Type {
                 match v {
                     v if list::is_list(v) => {
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
-                        for el in list::heads(v) {
-                            let c = et.cast_int(env, cx, src, el)?;
+                        for (i, el) in list::heads(v).enumerate() {
+                            let c = et
+                                .cast_int(env, cx, src, el)
+                                .map_err(|e| e.under(Step::Index(i)))?;
                             out.push(c.unwrap_or_else(|| el.clone()));
                         }
                         Ok(Some(Value::Array(ValArray::from_iter_exact(out.drain(..)))))
@@ -1144,6 +1216,7 @@ impl Type {
                     v if let Some(elts) = rep::array_elems(v) => Ok(cast_elts(
                         &elts[..],
                         |v| v,
+                        |i, _| Step::Index(i),
                         |_, el| et.cast_int(env, cx, src, el),
                     )?
                     .map(|mut a| Value::Array(ValArray::from_iter_exact(a.drain(..))))),
@@ -1151,8 +1224,9 @@ impl Type {
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
                         for (k, val) in m.into_iter() {
                             let pair = rep::tuple([k.clone(), val.clone()]);
-                            let c =
-                                cx.over_built(|cx| et.cast_int(env, cx, None, &pair))?;
+                            let c = cx
+                                .over_built(|cx| et.cast_int(env, cx, None, &pair))
+                                .map_err(|e| e.under(Step::Key(k.clone())))?;
                             out.push(c.unwrap_or(pair));
                         }
                         Ok(Some(Value::Array(ValArray::from_iter_exact(out.drain(..)))))
@@ -1170,8 +1244,11 @@ impl Type {
                     v if list::is_list(v) => {
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
                         let mut changed = false;
-                        for el in list::heads(v) {
-                            match et.cast_int(env, cx, src, el)? {
+                        for (i, el) in list::heads(v).enumerate() {
+                            let read = et
+                                .cast_int(env, cx, src, el)
+                                .map_err(|e| e.under(Step::Index(i)))?;
+                            match read {
                                 Some(c) => {
                                     changed = true;
                                     out.push(c)
@@ -1183,8 +1260,10 @@ impl Type {
                     }
                     v if let Some(elts) = rep::array_elems(v) => {
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
-                        for el in elts.iter() {
-                            let c = et.cast_int(env, cx, src, el)?;
+                        for (i, el) in elts.iter().enumerate() {
+                            let c = et
+                                .cast_int(env, cx, src, el)
+                                .map_err(|e| e.under(Step::Index(i)))?;
                             out.push(c.unwrap_or_else(|| el.clone()));
                         }
                         Ok(Some(list::from_iter(out.drain(..))))
@@ -1203,7 +1282,8 @@ impl Type {
                 let mut entry = |k: &Value,
                                  v: &Value|
                  -> std::result::Result<_, CastFail> {
-                    let ck = key.cast_int(env, cx, ks, k)?;
+                    let under = |e: CastFail| e.under(Step::Key(k.clone()));
+                    let ck = key.cast_int(env, cx, ks, k).map_err(under)?;
                     if check_keys
                         && !crate::reference::orderable(ck.as_ref().unwrap_or(k))
                     {
@@ -1212,7 +1292,7 @@ impl Type {
                             k,
                         ));
                     }
-                    let cv = value.cast_int(env, cx, vs, v)?;
+                    let cv = value.cast_int(env, cx, vs, v).map_err(under)?;
                     Ok((ck.is_some() || cv.is_some()).then(|| {
                         (ck.unwrap_or_else(|| k.clone()), cv.unwrap_or_else(|| v.clone()))
                     }))
@@ -1281,6 +1361,7 @@ impl Type {
                         let cast = cast_elts(
                             elts,
                             |v| v,
+                            |i, _| Step::Part(i),
                             |i, el| ts[i].cast_int(env, cx, ss.map(|ss| &ss[i]), el),
                         )?;
                         Ok(match (cast, parts.held()) {
@@ -1298,9 +1379,6 @@ impl Type {
                     return Err(self.cast_fail("not a struct", v));
                 };
                 let elts = parts.elems();
-                if elts.len() > ts.len() {
-                    return Err(self.cast_fail("struct size mismatch", v));
-                }
                 let mut fields: SmallVec<[(&ArcStr, &Value); 8]> =
                     match elts.iter().map(rep::field).collect::<Option<_>>() {
                         Some(f) => f,
@@ -1313,35 +1391,51 @@ impl Type {
                     fields.sort_by_key(|(n, _)| *n);
                 }
                 // a field the data omits reads as null where its type admits
-                // null (an optional field, a key a document leaves out)
+                // null (an optional field, a key a document leaves out); one
+                // the type does not name is dropped where the cast reads the
+                // fields it names, which keeps part of the value
                 static NULL: Value = Value::Null;
                 let mut omitted: SmallVec<[(usize, Option<Value>); 2]> = SmallVec::new();
-                if fields.len() < ts.len() {
+                let as_named = fields.len() == ts.len()
+                    && ts.iter().zip(fields.iter()).all(|((n, _, _), (f, _))| n == *f);
+                if !as_named {
+                    let drops =
+                        cx.unnamed == Unnamed::Dropped && cx.holds >= Holds::Partly;
+                    let unnamed = |n: &ArcStr, last: Option<&ArcStr>| match last {
+                        Some(l) if l == n => {
+                            Err(self
+                                .cast_fail(format!("the field {n} is given twice"), v))
+                        }
+                        _ if drops => Ok(()),
+                        _ => {
+                            Err(self.cast_fail(format!("the type names no field {n}"), v))
+                        }
+                    };
                     let mut filled: SmallVec<[(&ArcStr, &Value); 8]> = SmallVec::new();
                     let mut have = fields.iter().copied().peekable();
                     for (i, (fname, ftyp, _)) in ts.iter().enumerate() {
-                        match have.peek() {
-                            Some((n, _)) if *n == fname => filled.extend(have.next()),
-                            _ => match ftyp.cast_int(env, cx, None, &NULL) {
+                        while let Some((n, _)) = have.next_if(|(n, _)| *n < fname) {
+                            unnamed(n, filled.last().map(|(l, _)| *l))?
+                        }
+                        match have.next_if(|(n, _)| *n == fname) {
+                            Some(field) => filled.push(field),
+                            None => match ftyp.cast_int(env, cx, None, &NULL) {
                                 Ok(read) => {
                                     omitted.push((i, read));
                                     filled.push((fname, &NULL))
                                 }
                                 Err(_) => {
-                                    return Err(self.cast_fail("struct size mismatch", v));
+                                    let why = format!("the field {fname} is missing");
+                                    return Err(self.cast_fail(why, v));
                                 }
                             },
                         }
                     }
-                    if have.next().is_some() {
-                        return Err(self.cast_fail("struct fields mismatch", v));
+                    for (n, _) in have {
+                        unnamed(n, filled.last().map(|(l, _)| *l))?
                     }
                     fields = filled;
                     sorted = false;
-                }
-                if ts.iter().zip(fields.iter()).any(|((fname, _, _), (n, _))| n != &fname)
-                {
-                    return Err(self.cast_fail("struct fields mismatch", v));
                 }
                 let src = src_head(cx, src, env, v);
                 let ss = match &src {
@@ -1351,6 +1445,7 @@ impl Type {
                 let cast = cast_elts(
                     &fields[..],
                     |(_, fv)| *fv,
+                    |_, (n, _)| Step::Field((*n).clone()),
                     |i, fv| match omitted.iter_mut().find(|(j, _)| *j == i) {
                         Some((_, read)) => Ok(read.take()),
                         None => ts[i].1.cast_int(env, cx, ss.map(|ss| &ss[i].1), fv),
@@ -1396,6 +1491,7 @@ impl Type {
                         let cast = cast_elts(
                             elts,
                             |v| v,
+                            |i, _| Step::Part(i),
                             |i, el| ts[i].cast_int(env, cx, payload(i), el),
                         )?;
                         Ok(match (cast, parts.held()) {
@@ -1546,7 +1642,7 @@ impl Type {
                 Err(self.cast_fail("its Cast implementation produced nothing", v))
             }
             Some(CastHook::Ran(Some(Value::Error(e)))) => {
-                Err(self.cast_fail(refusal(&e), v))
+                Err(CastFail { told: true, ..self.cast_fail(refusal(&e), v) })
             }
             Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
             Some(CastHook::Representation) => {
@@ -1619,8 +1715,10 @@ impl Type {
         // does for `Marked` input. probe:
         // design/review-2026-11-16/repro/t-cast-static-array-reads-as-tuple.gx
         // (t-cast-06)
-        if let Ok(r) = self.tier(env, cx, src, v, &[&arrays], converts, &Holds::KEEPING) {
-            return Ok(r);
+        let mut refused = None;
+        match self.tier(env, cx, src, v, &[&arrays], converts, &Holds::KEEPING) {
+            Ok(r) => return Ok(r),
+            Err(e) => deepest(&mut refused, e),
         }
         // a member whose tag the value carries is its reading, whatever a
         // tagless reading of an earlier member says
@@ -1669,19 +1767,21 @@ impl Type {
         }
         let [tuples, structs, own, as_parsed, rest] = groups;
         for tier in [&[&tuples, &structs, &own][..], &[&as_parsed], &[&rest]] {
-            if let Ok(r) = self.tier(env, cx, src, v, tier, true, &Holds::KEEPING) {
-                return Ok(r);
+            match self.tier(env, cx, src, v, tier, true, &Holds::KEEPING) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
             }
         }
         let none = SmallVec::new();
         let arrays = if converts { &arrays } else { &none };
         let last = [arrays, &tuples, &structs, &own, &as_parsed, &rest];
-        if cx.overflow_refused
-            && let Ok(r) = self.tier(env, cx, src, v, &last, true, &[Holds::Overflowed])
-        {
-            return Ok(r);
+        if cx.overflow_refused {
+            match self.tier(env, cx, src, v, &last, true, &[Holds::Overflowed]) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
+            }
         }
-        // CR claude for claude: [bug/medium] A union that reads no member answers this
+        // XCR claude for claude: [bug/medium] A union that reads no member answers this
         // and drops what its members said: `tier` returns a refusal and every caller
         // but the tagged one discards it. So `cast<[Sorted, null]>` and a json read of
         // an optional `Sorted` field lose the reason its `from_value` gave ("not
@@ -1692,7 +1792,19 @@ impl Type {
         // member was tried. `CastFail`'s doc says a union keeps its last failure; it
         // keeps none. probe:
         // design/review-2026-11-16/repro/t-cast-union-drops-refusal.gx (t-cast-02)
-        Err(self.cast_fail("no member admits it", v))
+        // a member's refusal says more than this only where it was raised
+        // inside the value, or by the member's own `Cast` implementation
+        // 2026-11-29 claude: Built 11-29 with D68's error paths: a union keeps the
+        // refusal raised deepest in the value (CastFail::depth: the steps of its path,
+        // and one more where a Cast implementation gave the reason) and reports it in
+        // place of 'no member admits it'. The probe prints 'not sorted' on all three
+        // lines, the json one under its path 's:'. A regression fails
+        // typ::cast::tests::a_refusal_names_the_path_of_what_it_refused and
+        // lang::cast_trait::json_round_trip_through_cast.
+        match refused {
+            Some(e) if e.depth() > 0 => Err(e),
+            _ => Err(self.cast_fail("no member admits it", v)),
+        }
     }
 
     /// The reading of `v` by the members `groups` hold, each of `rounds`
@@ -1700,7 +1812,7 @@ impl Type {
     /// round's [`Choice`] took, offered each member's conversion (only
     /// where `converts`) in order, a group at a time, the next group only
     /// where the choice may still change. `Err` when no round read it,
-    /// with the last refusal when a member was tried.
+    /// with the refusal raised deepest in `v` when a member was tried.
     fn tier(
         &self,
         env: &Env,
@@ -1732,7 +1844,7 @@ impl Type {
                         }
                         (Ok(Some(c)), d) if converts => choice.offer(c, d),
                         (Ok(Some(_)), _) => (),
-                        (Err(e), _) => refused = Some(e),
+                        (Err(e), _) => deepest(&mut refused, Some(e)),
                     }
                 }
                 if choice.settled() {
@@ -1752,19 +1864,21 @@ impl Type {
     /// data: a union reads it as a tagged variant, a tuple or a struct
     /// before an array.
     pub fn cast_value(&self, env: &Env, v: Value) -> Value {
-        self.cast_with(env, None, v, CastInput::Data, true).unwrap_or_else(|e| e)
+        self.cast_with(env, None, v, CastInput::Data, true, Unnamed::Refused)
+            .unwrap_or_else(|e| e)
     }
 
     /// Read binary data whose composite kinds are preserved: an unmarked
     /// array is an array, including at nested union positions.
     pub fn cast_marked_value(&self, env: &Env, v: Value) -> Value {
-        self.cast_with(env, None, v, CastInput::Marked, true).unwrap_or_else(|e| e)
+        self.cast_with(env, None, v, CastInput::Marked, true, Unnamed::Refused)
+            .unwrap_or_else(|e| e)
     }
 
     /// [`Self::cast_value`] with its refusal apart from a cast value that
     /// is an error: `Err` is the `InvalidCast` error value.
     pub fn try_cast_value(&self, env: &Env, v: Value) -> Result<Value, Value> {
-        self.cast_with(env, None, v, CastInput::Data, true)
+        self.cast_with(env, None, v, CastInput::Data, true, Unnamed::Refused)
     }
 
     // CR claude for claude: [dead/low] Nothing calls this in either repository:
@@ -1790,8 +1904,10 @@ impl Type {
         v: Value,
         input: CastInput,
         check_keys: bool,
+        unnamed: Unnamed,
     ) -> Result<Value, Value> {
-        match self.cast_int(env, &mut CastCx::new(input, check_keys), src, &v) {
+        let mut cx = CastCx::new(input, check_keys, unnamed);
+        match self.cast_int(env, &mut cx, src, &v) {
             Ok(None) => Ok(v),
             Ok(Some(v)) => Ok(v),
             Err(e) => Err(errf!(CAST_ERR_TAG, "{e}")),
@@ -4042,7 +4158,7 @@ pub(crate) mod tests {
     use crate::{
         env::Env,
         expr::{ModPath, parser::parse_type},
-        typ::{TVar, Type},
+        typ::{CastInput, TVar, Type, Unnamed},
     };
     use ahash::AHashMap;
     use arcstr::literal;
@@ -4467,5 +4583,81 @@ pub(crate) mod tests {
         let r = j.cast_value(&env, v);
         assert!(format!("{r}").contains("no member admits it"), "{r}");
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// Struct data as a text format hands it over: `[name, value]` pairs.
+    fn object(fields: &[(&str, Value)]) -> Value {
+        let pairs = fields.iter().map(|(n, v)| {
+            Value::Array([Value::String((*n).into()), v.clone()].into_iter().collect())
+        });
+        Value::Array(pairs.collect())
+    }
+
+    /// What `t` reads of `v`, or the text of its refusal.
+    fn read(env: &Env, t: &Type, v: Value, unnamed: Unnamed) -> Result<Value, String> {
+        t.cast_with(env, None, v, CastInput::Data, true, unnamed).map_err(|e| match &e {
+            Value::Error(inner) => match crate::rep::variant(inner) {
+                Some((_, [Value::String(why)])) => why.to_string(),
+                _ => format!("{e}"),
+            },
+            _ => format!("{e}"),
+        })
+    }
+
+    // A struct reads the fields it names. A field of the data it does not
+    // name is dropped where the cast is told to drop it and refused by its
+    // name otherwise, as a field the data omits is.
+    #[test]
+    fn a_struct_reads_the_fields_it_names() {
+        let (env, t) = typed(&[], "{name: string, qty: i64}");
+        let named = [("name", Value::from("a")), ("qty", Value::I64(1))];
+        let more = [named[0].clone(), ("note", Value::from("hi")), named[1].clone()];
+        let whole = read(&env, &t, object(&named), Unnamed::Refused).unwrap();
+        assert_eq!(read(&env, &t, object(&more), Unnamed::Dropped), Ok(whole));
+        let refused = read(&env, &t, object(&more), Unnamed::Refused).unwrap_err();
+        assert!(refused.ends_with("the type names no field note"), "{refused}");
+        for unnamed in [Unnamed::Dropped, Unnamed::Refused] {
+            let missing = read(&env, &t, object(&named[..1]), unnamed).unwrap_err();
+            assert!(missing.ends_with("the field qty is missing"), "{missing}");
+        }
+    }
+
+    // A member of a union that names every field of the data reads it
+    // before one that would drop a field.
+    #[test]
+    fn a_union_reads_a_struct_whole_before_it_drops_a_field() {
+        let (env, t) = typed(&[], "[{a: i64}, {a: i64, b: string}]");
+        let (_, both) = typed(&[], "{a: i64, b: string}");
+        let doc = object(&[("a", Value::I64(1)), ("b", Value::from("x"))]);
+        let whole = read(&env, &both, doc.clone(), Unnamed::Refused).unwrap();
+        assert_eq!(read(&env, &t, doc, Unnamed::Dropped), Ok(whole));
+    }
+
+    // A refusal names the path from the cast's value to what it refused,
+    // through a union too, whose own refusal stands where no member's was
+    // raised inside the value.
+    #[test]
+    fn a_refusal_names_the_path_of_what_it_refused() {
+        let array = |vs: &[Value]| Value::Array(vs.iter().cloned().collect());
+        let order = "{id: i64, items: Array<{name: string, qty: i64}>, \
+                     ship: [{city: string, zip: i64}, null]}";
+        let (env, t) = typed(&[], order);
+        let item = |q: Value| object(&[("name", Value::from("a")), ("qty", q)]);
+        let items = array(&[item(Value::I64(1)), item(Value::from("x"))]);
+        let doc = object(&[("id", Value::I64(1)), ("items", items)]);
+        let e = read(&env, &t, doc, Unnamed::Dropped).unwrap_err();
+        assert!(e.starts_with(r#"items[1].qty: can't cast "x" to i64"#), "{e}");
+        let ship = object(&[("city", Value::from("x")), ("zip", Value::from("no"))]);
+        let doc = object(&[("id", Value::I64(1)), ("items", array(&[])), ("ship", ship)]);
+        let e = read(&env, &t, doc, Unnamed::Dropped).unwrap_err();
+        assert!(e.starts_with(r#"ship.zip: can't cast "no" to i64"#), "{e}");
+        let (env, t) = typed(&[], "(i64, (i64, Map<string, i64>))");
+        let map = object(&[("k", array(&[]))]);
+        let doc = array(&[Value::I64(1), array(&[Value::I64(2), map])]);
+        let e = read(&env, &t, doc, Unnamed::Refused).unwrap_err();
+        assert!(e.starts_with(r#".1.1{"k"}: can't cast [] to i64"#), "{e}");
+        let (env, t) = typed(&[], "[`A(i64), `B]");
+        let e = read(&env, &t, Value::from("x"), Unnamed::Refused).unwrap_err();
+        assert!(e.ends_with("no member admits it"), "{e}");
     }
 }

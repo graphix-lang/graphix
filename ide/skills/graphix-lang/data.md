@@ -17,8 +17,15 @@ target reads the text as a Graphix literal (`(1, "a")`, `{x: 1}`,
 (`"42"`, an RFC3339 datetime). `json::read` into a target holding an
 integer or `decimal` reads a number's text exactly (past `i64` is an
 `InvalidCast`); a read into neither, `Array<Any>`, gives `f64`. A struct
-target reads a field the data omits as null where the field's type
-admits null. Excess decimal fractional precision rounds to the nearest
+target reads the fields it names: `json::read`, `toml::read`, `pack::read`
+and `sqlite::query` drop a field of the data it does not name (an API
+reply with more, `select *`), at every depth, and `#strict: true` refuses
+one ("the type names no field note"). A field the data omits reads as
+null where the field's type admits null, and is refused by name
+otherwise. `cast` reads a struct exactly, with no field dropped. A
+refusal names the path to what it refused (`items[3].qty: can't cast "x"
+to i64`), through an optional field too. Scalars are coerced as a cast
+coerces them: `"qty": "5"` reads as 5. Excess decimal fractional precision rounds to the nearest
 representable decimal in JSON reads, string casts and `str::parse`.
 JSON/TOML write a map as an object/table only when its key type is
 `string`; any other key type writes an array of `[key, value]` pairs. TOML

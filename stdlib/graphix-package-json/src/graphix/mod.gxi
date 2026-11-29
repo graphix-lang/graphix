@@ -1,4 +1,4 @@
-// CR claude for eric: [structure/high] A struct target refuses an object holding a
+// XCR claude for claude: [structure/high] A struct target refuses an object holding a
 // field it does not name (the struct arm of `Type::cast_int`: "struct size mismatch"),
 // so a program cannot read the three fields it wants out of a document that has more,
 // as most API replies `http::rest` fetches do. `toml::read` of a config with one extra
@@ -9,9 +9,29 @@
 // closed reading, and put the field path in the error; `cast` can stay exact. The
 // book's json chapter says none of this. probe:
 // design/review-2026-11-16/repro/a-stdlib-json-extra-field.gx (a-stdlib-02)
+// 2026-11-29 claude: Eric ruled (11-29, D68): the typed readers take the fields the
+// target names and drop the rest, with an optional #strict: bool, default false, for
+// the closed reading ('adding a #strict bool optional arg default false was my thought
+// exactly'); cast stays exact; scalars stay coerced ('yes keep coercion'). The error
+// naming the path is mine to build with it.
+// 2026-11-29 claude: Built 11-29 as ruled: the typed readers (json, toml, pack,
+// sqlite::query) drop a field the target does not name and take ?#strict: bool for the
+// closed reading (typ::cast's Unnamed, read by the struct arm); a refusal names the
+// field and the path (CastFail's path); cast stays exact; the json chapter and data.md
+// say it. A regression fails lib_tests::json::json_reads_the_fields_its_target_names,
+// toml_and_pack_read_the_fields_their_target_names,
+// sqlite::sqlite_query_reads_the_columns_its_target_names and
+// typ::cast::tests::a_struct_reads_the_fields_it_names. The probe now prints what it
+// expected.
 /// Parse JSON from a string or bytes.
 ///
 /// To parse a stream, read it first — `json::read(Read::read_all(f)?)`.
+/// A struct of the target reads the fields it names, at every depth: a
+/// field of the data it does not name is dropped, or refused under
+/// `#strict: true`. A field the data omits reads as null where its type
+/// admits null. Scalars are coerced as a cast coerces them (`"5"` reads
+/// as the integer 5). A refusal names the path to what it refused:
+/// `items[3].qty: can't cast "x" to i64: no primitive conversion`.
 /// Numbers are read exactly, so an object whose only key is
 /// `$serde_json::private::Number` reads as the number its value spells
 /// (`{"$serde_json::private::Number": "42"}` is 42), not as an object.
@@ -21,7 +41,7 @@
 /// `[Port, u8]` and `` [Transparent<Port>, `A] `` are refused. Inside the
 /// data an abstract type's `from_value` reads, abstract values are bare
 /// and carry no tag.
-val read: fn<'b: Concrete + JsonData>(input: [string, bytes]) -> Result<'b, [`JsonErr(string), `InvalidCast(string)]>;
+val read: fn<'b: Concrete + JsonData>(?#strict: bool, input: [string, bytes]) -> Result<'b, [`JsonErr(string), `InvalidCast(string)]>;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of

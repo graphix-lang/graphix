@@ -172,7 +172,10 @@ deserialization.</p>
 /// Decode a value from packed binary bytes.
 ///
 /// To decode from a stream, read it first — `pack::read(Read::read_all(f)?)`.
-val read: fn&lt;'b: Concrete&gt;(input: bytes) -&gt; Result&lt;'b, [`PackErr(string), `InvalidCast(string)]&gt;;
+/// A struct of the target reads the fields it names and drops the rest
+/// (data a newer writer gave a field more), or refuses one under
+/// `#strict: true`.
+val read: fn&lt;'b: Concrete&gt;(?#strict: bool, input: bytes) -&gt; Result&lt;'b, [`PackErr(string), `InvalidCast(string)]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.

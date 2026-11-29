@@ -7141,6 +7141,14 @@ conversion between bytes and strings/arrays, concatenation, and a
 flexible binary encode/decode system with control over endianness and
 variable-length encoding.</p>
 <pre><code class="language-graphix">use super::Result;
+// CR claude for claude: [structure/medium] Eric (11-29): "we should add read only
+// memory mapping of files to Buf". Nothing maps a file today: `sys::fs::read_all`
+// copies it into memory. Add a read-only mapping that answers `bytes` backed by the
+// mapping (`bytes::Bytes::from_owner` over a `memmap2::Mmap`, so slices of it share
+// it), in `sys::fs` beside the other file calls or here if core may open a file.
+// To settle when it is built: a file truncated under a mapping faults the process
+// (SIGBUS), which a doc line or a private copy-on-write mapping has to answer for, and
+// a mapped `bytes` passed to a kernel is read like any other. (buffer-mmap-01)
 /// Convert bytes to a UTF-8 string.
 val to_string: fn(b: bytes) -&gt; Result&lt;string, `EncodingError(string)&gt;;
 
@@ -9166,7 +9174,7 @@ val patch: fn(
 <p>The <code>json</code> module provides JSON serialization and deserialization.
 <code>json::read</code> uses type-directed deserialization — the target type is
 inferred from the type annotation at the call site.</p>
-<pre><code class="language-graphix">// CR claude for eric: [structure/high] A struct target refuses an object holding a
+<pre><code class="language-graphix">// XCR claude for claude: [structure/high] A struct target refuses an object holding a
 // field it does not name (the struct arm of `Type::cast_int`: "struct size mismatch"),
 // so a program cannot read the three fields it wants out of a document that has more,
 // as most API replies `http::rest` fetches do. `toml::read` of a config with one extra
@@ -9177,9 +9185,29 @@ inferred from the type annotation at the call site.</p>
 // closed reading, and put the field path in the error; `cast` can stay exact. The
 // book's json chapter says none of this. probe:
 // design/review-2026-11-16/repro/a-stdlib-json-extra-field.gx (a-stdlib-02)
+// 2026-11-29 claude: Eric ruled (11-29, D68): the typed readers take the fields the
+// target names and drop the rest, with an optional #strict: bool, default false, for
+// the closed reading ('adding a #strict bool optional arg default false was my thought
+// exactly'); cast stays exact; scalars stay coerced ('yes keep coercion'). The error
+// naming the path is mine to build with it.
+// 2026-11-29 claude: Built 11-29 as ruled: the typed readers (json, toml, pack,
+// sqlite::query) drop a field the target does not name and take ?#strict: bool for the
+// closed reading (typ::cast's Unnamed, read by the struct arm); a refusal names the
+// field and the path (CastFail's path); cast stays exact; the json chapter and data.md
+// say it. A regression fails lib_tests::json::json_reads_the_fields_its_target_names,
+// toml_and_pack_read_the_fields_their_target_names,
+// sqlite::sqlite_query_reads_the_columns_its_target_names and
+// typ::cast::tests::a_struct_reads_the_fields_it_names. The probe now prints what it
+// expected.
 /// Parse JSON from a string or bytes.
 ///
 /// To parse a stream, read it first — `json::read(Read::read_all(f)?)`.
+/// A struct of the target reads the fields it names, at every depth: a
+/// field of the data it does not name is dropped, or refused under
+/// `#strict: true`. A field the data omits reads as null where its type
+/// admits null. Scalars are coerced as a cast coerces them (`"5"` reads
+/// as the integer 5). A refusal names the path to what it refused:
+/// `items[3].qty: can't cast "x" to i64: no primitive conversion`.
 /// Numbers are read exactly, so an object whose only key is
 /// `$serde_json::private::Number` reads as the number its value spells
 /// (`{"$serde_json::private::Number": "42"}` is 42), not as an object.
@@ -9189,7 +9217,7 @@ inferred from the type annotation at the call site.</p>
 /// `[Port, u8]` and `` [Transparent&lt;Port&gt;, `A] `` are refused. Inside the
 /// data an abstract type's `from_value` reads, abstract values are bare
 /// and carry no tag.
-val read: fn&lt;'b: Concrete + JsonData&gt;(input: [string, bytes]) -&gt; Result&lt;'b, [`JsonErr(string), `InvalidCast(string)]&gt;;
+val read: fn&lt;'b: Concrete + JsonData&gt;(?#strict: bool, input: [string, bytes]) -&gt; Result&lt;'b, [`JsonErr(string), `InvalidCast(string)]&gt;;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of
@@ -9229,6 +9257,21 @@ let s: string = json::read("\"hello\"")?;
 let user: {name: string, age: i64} = json::read("{\"name\": \"Alice\", \"age\": 30}")?;
 let items: Array&lt;{id: i64, label: string}&gt; = json::read(data)?;
 let maybe: [string, null] = json::read(data)?;
+</code></pre>
+<h3 id="fields-and-refusals"><a class="header" href="#fields-and-refusals">Fields and refusals</a></h3>
+<p>A struct in the target reads the fields it names and drops any other the
+document holds, at every depth, so a program takes the three fields it
+wants out of a reply that has thirty. <code>#strict: true</code> refuses a field the
+target does not name. Either way a field the document omits reads as
+<code>null</code> where its type admits <code>null</code> and is refused by name otherwise, and
+a refusal names the path to what it refused. A <code>cast</code> reads a struct
+exactly: it drops nothing.</p>
+<pre><code class="language-graphix fragment">type Item = {name: string, qty: i64};
+let doc = r#"{"name": "a", "qty": 2, "sku": 9}"#;
+let item: Item = json::read(doc)?;                  // {name: "a", qty: 2}
+let exact: Item = json::read(#strict: true, doc)?;  // the type names no field sku
+let items: Array&lt;Item&gt; = json::read(r#"[{"name": "a", "qty": []}]"#)?;
+// [0].qty: can't cast [] to i64: no primitive conversion
 </code></pre>
 <h3 id="unions-and-abstract-types"><a class="header" href="#unions-and-abstract-types">Unions and abstract types</a></h3>
 <p>JSON keeps no record of which member of a union a value was written as,
@@ -9343,10 +9386,12 @@ Bytes write as an array of byte integers.</p>
 <pre><code class="language-graphix">/// Parse TOML from a string or bytes.
 ///
 /// To parse a stream, read it first — `toml::read(Read::read_all(f)?)`.
+/// A struct of the target reads the keys it names and drops the rest, or
+/// refuses one under `#strict: true`, as `json::read` does.
 /// The target reads back what `write_str` writes of it (`TomlData`), as
 /// `json::read`'s does: every union in it tells its members apart by a
 /// tag, or is one member and null.
-val read: fn&lt;'b: Concrete + TomlData&gt;(input: [string, bytes]) -&gt; Result&lt;'b, [`TomlErr(string), `InvalidCast(string)]&gt;;
+val read: fn&lt;'b: Concrete + TomlData&gt;(?#strict: bool, input: [string, bytes]) -&gt; Result&lt;'b, [`TomlErr(string), `InvalidCast(string)]&gt;;
 
 /// Serialize a value to a TOML string, as `json::write_str` does: a map
 /// is a table when its key type is `string` and an array of `[key,
@@ -9396,7 +9441,10 @@ deserialization.</p>
 /// Decode a value from packed binary bytes.
 ///
 /// To decode from a stream, read it first — `pack::read(Read::read_all(f)?)`.
-val read: fn&lt;'b: Concrete&gt;(input: bytes) -&gt; Result&lt;'b, [`PackErr(string), `InvalidCast(string)]&gt;;
+/// A struct of the target reads the fields it names and drops the rest
+/// (data a newer writer gave a field more), or refuses one under
+/// `#strict: true`.
+val read: fn&lt;'b: Concrete&gt;(?#strict: bool, input: bytes) -&gt; Result&lt;'b, [`PackErr(string), `InvalidCast(string)]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.
@@ -9482,7 +9530,9 @@ val exec_batch: fn(conn: Connection, sql: string) -&gt; Result&lt;null, `SqliteE
 
 /// Query rows, deserializing each into the annotated type.
 /// Annotate as Array&lt;{...}&gt; for typed structs, or Array&lt;Map&lt;string, SqlVal&gt;&gt; for raw maps.
-val query: fn&lt;'a: Concrete&gt;(conn: Connection, sql: string, params: Array&lt;SqlVal&gt;) -&gt; Result&lt;Array&lt;'a&gt;, [`SqliteError(string), `InvalidCast(string)]&gt;;
+/// A struct reads the columns it names and drops the rest, or refuses one
+/// under `#strict: true`.
+val query: fn&lt;'a: Concrete&gt;(?#strict: bool, conn: Connection, sql: string, params: Array&lt;SqlVal&gt;) -&gt; Result&lt;Array&lt;'a&gt;, [`SqliteError(string), `InvalidCast(string)]&gt;;
 
 /// Begin a transaction.
 val begin: fn(conn: Connection) -&gt; Result&lt;null, `SqliteError(string)&gt;;
@@ -9504,7 +9554,10 @@ SQL injection. SQL that itself holds a <code>[</code> (a JSON path such as
 <code>"""..."""</code>, where brackets are content.</p>
 <h2 id="type-directed-queries"><a class="header" href="#type-directed-queries">Type-directed queries</a></h2>
 <p>The return type of <code>sqlite::query</code> determines how rows are deserialized.
-Use struct types for named columns, or <code>Map&lt;string, SqlVal&gt;</code> for raw access.</p>
+Use struct types for named columns, or <code>Map&lt;string, SqlVal&gt;</code> for raw access.
+A struct reads the columns it names and drops the rest, so <code>select *</code> reads
+into a row type that names a few of them; <code>#strict: true</code> refuses a column
+the type does not name.</p>
 <p>Calls on one connection are independent async calls, ordered only when
 something sequences them: here a <code>seq</code>, so the table exists before the
 insert and the row before the queries.</p>
