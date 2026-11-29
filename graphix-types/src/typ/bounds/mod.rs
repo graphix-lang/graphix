@@ -1459,7 +1459,7 @@ impl Solving {
         let given = b;
         let (a, b) = (applied(shallow(a)), applied(shallow(b)));
         let (a, b) = (flat(env, a)?, flat(env, b)?);
-        debug(|| format!("relate {a} <= {b}"));
+        debug(|| format!("relate {a} <= {b}{}", traced_cells(&[&a, &b])));
         // one type fits itself, whatever it holds
         if one_node(&a, &b) {
             return Ok(());
@@ -2567,6 +2567,26 @@ fn members_of(env: &Env, t: &Type, out: &mut SmallVec<[Type; 4]>) -> Result<()> 
     go(env, t, out, &mut seen)
 }
 
+/// Whether a member of the union `u` is a variable nothing decided: a
+/// value of any type asked to be of `u` would have decided it, so `u`
+/// asks nothing that a use as another type contradicts.
+fn undecided_member(env: &Env, u: &Type) -> Result<bool> {
+    let undecided =
+        |t: &Type| matches!(t, Type::TVar(_)) && matches!(shallow(t), Type::Bottom);
+    Ok(match u {
+        Type::Set(ms) => ms.iter().any(undecided),
+        Type::Ref(r) if r.params.iter().any(undecided) => {
+            let params = r.params.iter().map(|p| match undecided(p) {
+                true => Type::Any,
+                false => p.clone(),
+            });
+            let any = Type::Ref(Arc::new(r.with_params(Arc::from_iter(params))));
+            matches!(stands_for(env, &any)?, Type::Any)
+        }
+        _ => false,
+    })
+}
+
 /// The declared variables of `t` that a comparison of two of its values
 /// reaches: those not behind a function, a reference or an abstract type,
 /// which compare by identity.
@@ -2801,12 +2821,46 @@ pub fn scheme(t: &Type) -> bool {
 }
 
 /// Print `what` to stderr where `GRAPHIX_BOUNDS_DEBUG` is set.
+/// Whether the solver's trace is on (`GRAPHIX_BOUNDS_DEBUG`), and if so
+/// whether it names each line's cells apart (`=cells`).
+fn tracing() -> Option<bool> {
+    static ON: LazyLock<Option<bool>> =
+        LazyLock::new(|| std::env::var_os("GRAPHIX_BOUNDS_DEBUG").map(|v| v == "cells"));
+    *ON
+}
+
 pub fn debug(what: impl FnOnce() -> String) {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("GRAPHIX_BOUNDS_DEBUG").is_some());
-    if *ON {
+    if tracing().is_some() {
         eprintln!("{}", what())
     }
+}
+
+/// The cells of `ts` as a trace tells them apart: a copy prints under its
+/// scheme variable's name, so each is named with its address, its level
+/// and whether it is quantified (`Q`), a copy (`C`) or bound (`B`).
+fn traced_cells(ts: &[&Type]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if tracing() != Some(true) {
+        return out;
+    }
+    for t in ts {
+        let mut cells = SmallVec::new();
+        cells_of(t, true, &mut cells);
+        for c in cells.iter() {
+            let _ = write!(
+                out,
+                " ['{}@{:x} {:?}{}{}{}]",
+                ShortName(&c.name),
+                c.cell_addr() & 0xffffff,
+                c.level(),
+                if quantified(c) { " Q" } else { "" },
+                if copied(c) { " C" } else { "" },
+                if c.is_bound() { " B" } else { "" },
+            );
+        }
+    }
+    out
 }
 
 /// The types of the instance of the scheme `def` that is used as `at`, a
@@ -5665,7 +5719,10 @@ impl Solving {
         {
             self.constrain(env, &r, &Type::TVar(v.clone()))?
         }
-        debug(|| format!("fix '{} := {r}", ShortName(&v.name)));
+        debug(|| {
+            let cells = traced_cells(&[&Type::TVar(v.clone()), &r]);
+            format!("fix '{} := {r}{cells}", ShortName(&v.name))
+        });
         v.cell().write().set_binding(Some(r.clone()));
         // a cell still open that flows into this one is decided later, by
         // its own scope: whatever decides it must fit what this one now is.
@@ -6152,7 +6209,21 @@ impl Solving {
                     Ok(t) => t,
                     Err(_) if copied(v) => Type::Bottom,
                     Err(_) => {
-                        let t = self.meet(env, &written)?;
+                        let t = match self.meet(env, &written) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                let mut asked: SmallVec<[Type; 4]> = SmallVec::new();
+                                for u in written.iter() {
+                                    if !undecided_member(env, u)? {
+                                        asked.push(u.clone())
+                                    }
+                                }
+                                if asked.len() == written.len() {
+                                    return Err(e);
+                                }
+                                self.meet(env, &asked)?
+                            }
+                        };
                         match made {
                             true => t,
                             false => Type::Bottom,

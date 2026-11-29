@@ -13640,6 +13640,40 @@ run!(
     FuseExpect::None
 );
 
+// A use as a union that holds a variable nothing decided asks nothing of a
+// value nothing flows into: whatever the value had been would have decided
+// the variable, so the use shares a value with any other. It is the same
+// whether the use arrives through a lambda in place or one a `let` names.
+run!(
+    a_never_let_is_an_array_and_the_option_a_callback_returns,
+    "{ let a = never(); array::find_map(a, |x: i64| a); 1 }",
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+run!(
+    a_never_let_is_an_array_and_the_option_a_named_callback_returns,
+    "{ let a = never(); let g = |x: i64| a; array::find_map(a, g); 1 }",
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+run!(
+    a_never_let_is_a_string_and_an_option_of_a_variable,
+    "{ let v = never(); let g = |o: Option<'a>| 0; (g(v), str::len(v)); 1 }",
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+run!(
+    a_never_let_is_no_string_and_option_of_a_number,
+    "{ let v = never(); let g = |o: [i64, null]| 0; (g(v), str::len(v)); 1 }",
+    refused(
+        "a value here is used as [i64, null] and as string, and no value is both"
+    );
+    FuseExpect::None
+);
+
 // A read-only reference bound holds a writable reference's referent
 // within its own, a writable one makes it its own exactly, and a map
 // bound passes its key down as it does its value.

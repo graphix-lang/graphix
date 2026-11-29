@@ -638,6 +638,7 @@
 0	typedef-cell-mode-parity-aug2026/00_stdlib_alias_partial_bind.gx
 0	typedef-cell-mode-parity-aug2026/01_labeled_args_sort.gx
 0	typedef-cell-mode-parity-aug2026/02_fold_seeded_acc.gx
+0	undecided-demand-nov2026/01_a_never_let_an_array_and_a_callbacks_option.gx
 0	undecided-struct-read-nov2026/00_catch_binder_field_read.gx
 1	undecided-struct-read-nov2026/01_let_nothing_decides.gx
 1	union-struct-field-jul2026/01_dyncall_union_field_leak.gx

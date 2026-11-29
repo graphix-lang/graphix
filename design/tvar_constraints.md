@@ -147,7 +147,7 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | an order asked of a function is refused where the definition asking it closes, called or not | `Solving::generalize` (`hold_shape`) |
 | a cell of a definition that a variable of its scheme flows into (a call's cell in a function inside it) is the scheme's too, so each instance has its own | `Solving::quantify_fed` |
 | a cell a definition leaves undecided that must be one type is left to its instances only where it reaches a variable of its scheme; one that waits on a cell of the code around (arithmetic over an outer function's parameter) is left by the definition around whose variable it reaches | `Solving::generalize` |
-| a cell nothing flows into takes the type of the cells it flows into and of what is written above it; where those cells, fixed apart, agree on no type it is no type, and only two types written for it are refused (a bound that is no cell, and what a function's instance requires of its argument) | `Solving::fixed`, `Solving::meets_demands` |
+| a cell nothing flows into takes the type of the cells it flows into and of what is written above it; where those cells, fixed apart, agree on no type it is no type, and only two types written for it are refused (a bound that is no cell, and what a function's instance requires of its argument). A union written for it that holds a variable nothing decided is no such type: whatever the cell had been would have decided the variable, so the union shares a value with any other use, however the use reached the cell (a `never()` let is an array and what a callback returns as `Option<'b>`, the callback in place or bound by a `let`) | `Solving::fixed`, `Solving::meets_demands`, `bounds::undecided_member` |
 | a variable that no value reaches, a use of which read nothing (an element read, a select's arms), is bottom, not what the use demands: an instance's, and any cell no operation makes values at | `Solving::fixed` |
 | a cell nothing flows into is no type where the type demanded of it holds a cell it flows into: fixed at that type it would hold itself | `Solving::fixed`, `bounds::takes` |
 | the types demanded of a cell nothing flows into are met through their names: a named union and a set of primitives share what the union's members and the set share | `Solving::meet` |
@@ -213,6 +213,9 @@ no "used as string and as Number, and no value is both" let f = 'b: Number, 'c: 
 ok (|v| -> [i64, Error<`Oops>] select v { 1 => error(`Oops), _ => v }); 0
 ok let a = []; let b: Array<i64> = a; array::len(array::push(a, "s"))
 no "used as i64 and as string, and no value is both" let a = []; let b: Array<i64> = a; let c: Array<string> = a; 0
+ok let a = never(); let g = |x: i64| a; array::find_map(a, g); 0
+ok let v = never(); let g = |o: Option<'a>| 0; (g(v), str::len(v)); 0
+no "used as [i64, null] and as string, and no value is both" let v = never(); let g = |o: [i64, null]| 0; (g(v), str::len(v)); 0
 ok let x = never(); let f = |i| array::map([0, x], |j| x); let r = array::map([2], f); 1
 ok let s = json::read("1")$; let u = { let t = s; t } + 1; (u, once(s))
 ok let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = {a: s, b: seqq 1 { k(s) }}; t.a.f("x")
@@ -315,6 +318,8 @@ Budgets: `graphix-shell/tests/deep_nesting.rs`, `lang::types::holder_chain_*`.
 
 ## Debugging
 
-`GRAPHIX_BOUNDS_DEBUG=1` prints each relation and each fixed cell (same-named copies
-print alike). `GRAPHIX_ELAB_AUDIT=1` reports a build refusing what the check accepted,
+`GRAPHIX_BOUNDS_DEBUG=1` prints each relation and each fixed cell. A copy prints under
+its scheme variable's name: `GRAPHIX_BOUNDS_DEBUG=cells` adds each line's cells with
+their address, level and whether each is quantified (`Q`), a copy (`C`) or bound (`B`).
+`GRAPHIX_ELAB_AUDIT=1` reports a build refusing what the check accepted,
 which is a checker bug.

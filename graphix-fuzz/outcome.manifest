@@ -638,6 +638,7 @@ trace	typecheck-liveness-jul2026/01_builtin_as_value_filter_map.gx
 reject	N: type mismatch List<'a: unbound> does not contain `Cons(bool, bool)	typedef-cell-mode-parity-aug2026/00_stdlib_alias_partial_bind.gx
 reject	N: type mismatch List<'a: unbound within Ordered> does not contain `Cons(bool, string)	typedef-cell-mode-parity-aug2026/01_labeled_args_sort.gx
 reject	N: type mismatch List<'a: unbound> does not contain `Cons(bool, bool)	typedef-cell-mode-parity-aug2026/02_fold_seeded_acc.gx
+trace	undecided-demand-nov2026/01_a_never_let_an_array_and_a_callbacks_option.gx
 trace	undecided-struct-read-nov2026/00_catch_binder_field_read.gx
 trace	undecided-struct-read-nov2026/01_let_nothing_decides.gx
 trace	union-struct-field-jul2026/01_dyncall_union_field_leak.gx

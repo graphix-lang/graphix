@@ -1,0 +1,11 @@
+// A use as a union that holds a variable nothing decided asks nothing of a
+// value nothing flows into (design/tvar_constraints.md, Fixing;
+// bounds::undecided_member). `a` is used as find_map's array and as what its
+// callback returns, an `Option<'b>` whose `'b` nothing decides: an array is an
+// `Option<Array<..>>`, so the two uses share a value. With the callback bound by a
+// `let` the second use reached `a` through the definition's variable, as a type
+// written for it, and the check refused "a value here is used as Array<'a> and as
+// Option<'b>, and no value is both" where the lambda in place checked: typemorph's
+// let-extract flipped.
+// Expected: accepted, and no probe flips.
+{ let a = never(); array::find_map(a, |x: i64| a) }
