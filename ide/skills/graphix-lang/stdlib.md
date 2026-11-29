@@ -67,6 +67,11 @@ implements `Read` becomes one by `sys::io::buffered(r)`: the call feeds the
 stream from `r` and must stay awake while it is read, so wrap it once,
 outside any arm that sleeps, and read it through the stream only.
 
+```graphix,cases
+no "BufRead is a stream the runtime provides" type M = Abstract<i64>; impl sys::io::BufRead for M { let fill = |s, n| buffer::from_string("x"); let consume = |s, n| null }; 0
+ok let r: Result<i64, json::ReadError> = json::read(sys::io::cursor("1")); r
+```
+
 ## Line reader retries
 
 `sys::io::Lines::lines` and `lines_batched` stop at EOF or an error.

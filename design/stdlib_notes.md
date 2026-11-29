@@ -23,7 +23,7 @@ Notes on single packages that span more than one file.
   trait registry, so a builtin of any package finds the handle of a stream
   of any other (`stream_of`). An operation on the whole object asks for
   the type it needs. `BufRead` is such a stream: a Graphix type does not
-  implement it. A reader written in Graphix goes through
+  implement it (the check refuses the impl, `design/traits.md` section 8). A reader written in Graphix goes through
   `sys::io::buffered`, a stream whose reads ask the graph for bytes
   (`fed.rs`: a read that finds nothing says how many it wants, the call
   that made the stream reads its reader and feeds what comes).

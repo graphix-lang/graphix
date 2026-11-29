@@ -256,15 +256,6 @@ fn eof() -> Value {
     rep::make_variant(literal!("Eof"), std::iter::empty())
 }
 
-/// What a reader answers a value typed `BufRead` that is no stream of the
-/// runtime's: a type written in Graphix that implements the trait.
-fn no_stream() -> Value {
-    errf!(
-        "IOError",
-        "not a stream the runtime provides: make one of a reader with sys::io::buffered"
-    )
-}
-
 /// `read`: text is read whole in the cycle it arrives; a stream gives its
 /// next value, each delivery of one a request answered in order, and the
 /// error `` `Eof `` at its end.
@@ -341,9 +332,8 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
         if let (Some(input), true) = seam_arg(ctx, &mut from[2]) {
             match stream_of(&input) {
                 Some(stream) => self.asked.push_back(stream),
-                None => match S::Text::args(&input, self.site.exact) {
-                    None => self.ready.push_back(no_stream()),
-                    Some(args) => {
+                None => {
+                    if let Some(args) = S::Text::args(&input, self.site.exact) {
                         let (parsed, unnamed) =
                             (S::Text::parse(args), unnamed(self.site.strict));
                         let target = &self.site.target;
@@ -351,7 +341,7 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
                             S::Text::read(target, env, parsed, unnamed)
                         }))
                     }
-                },
+                }
             }
         }
         if let Some(read) = self.site.found::<R, S::Front>(ctx, 1) {
@@ -506,16 +496,11 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
         let (clock, clock_fired) = seam_arg(ctx, &mut from[3]);
         let clock = clock.as_ref().and_then(rep::variant).map(|(tag, _)| tag.clone());
         self.free = clock.as_deref() == Some("Free");
-        let mut out = None;
         if let (Some(stream), true) = seam_arg(ctx, &mut from[4])
             && self.run.is_none()
+            && let Some(stream) = stream_of(&stream)
         {
-            match stream_of(&stream) {
-                Some(stream) => {
-                    self.run = Some(Run { stream, asked: 1, started: 0, reading: None })
-                }
-                None => out = Some(no_stream()),
-            }
+            self.run = Some(Run { stream, asked: 1, started: 0, reading: None })
         }
         if clock_fired {
             match clock.as_deref() {
@@ -528,6 +513,7 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
                 _ => (),
             }
         }
+        let mut out = None;
         if let Some(read) = self.site.found::<R, S::Front>(ctx, self.batch)
             && let Some(run) = &mut self.run
         {

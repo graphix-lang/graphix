@@ -23,6 +23,7 @@ use parking_lot::Mutex;
 use poolshark::{IsoPoolable, local::LPooled};
 use smallvec::SmallVec;
 use std::{
+    any::TypeId,
     cell::{OnceCell, RefCell},
     cmp::Ordering,
     collections::hash_map::Entry,
@@ -923,6 +924,44 @@ const ABSTRACT_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
 /// Rust-backed abstract types register their wrapper under it.
 pub fn abstract_uuid(path: &str) -> uuid::Uuid {
     uuid::Uuid::new_v5(&ABSTRACT_NAMESPACE, path.as_bytes())
+}
+
+/// A trait a Rust trait object stands behind: a builtin handed a value of
+/// the trait asks the value for the object
+/// ([`netidx_value::Abstract::as_dyn`]). So an impl of it is admitted only
+/// for an abstract type whose registration has the object.
+#[derive(Debug, Clone)]
+pub struct NativeTrait {
+    /// `TypeId::of::<dyn Tr>()`, as the types register it.
+    pub object: TypeId,
+    /// What an impl for any other type is told to do instead.
+    pub instead: ArcStr,
+}
+
+/// By the trait's path, `package::module::Name`. What a path names is a
+/// fact of the code linked into the process, the same for every context
+/// in it.
+static NATIVE_TRAITS: LazyLock<Mutex<AHashMap<CompactString, NativeTrait>>> =
+    LazyLock::new(|| Mutex::new(AHashMap::default()));
+
+/// Say that the trait at `path` (`package::module::Name`) is backed by
+/// the trait object type whose id is `object`; `instead` ends the refusal
+/// of an impl for a type that did not register it.
+pub fn register_native_trait(path: &str, object: TypeId, instead: &str) {
+    let native = NativeTrait { object, instead: ArcStr::from(instead) };
+    NATIVE_TRAITS.lock().insert(CompactString::from(path), native);
+}
+
+/// The Rust trait object behind the trait at `path`, if it has one.
+pub fn native_trait(path: &ModPath) -> Option<NativeTrait> {
+    NATIVE_TRAITS.lock().get(format_compact!("{path}").as_str()).cloned()
+}
+
+/// Whether the abstract type `name` of `scope`, one Rust backs, registered
+/// the object of `native`.
+pub fn registered_native(scope: &ModPath, name: &str, native: &NativeTrait) -> bool {
+    let id = abstract_uuid(&format_compact!("{scope}::{name}"));
+    netidx_value::Abstract::has_trait(id, native.object)
 }
 
 /// Where a declaration is written, the same in every process: its source

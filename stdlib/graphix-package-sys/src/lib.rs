@@ -816,6 +816,12 @@ macro_rules! stream_kinds {
                 $wrapper.wrap(Stream::<$mark>::new(kind))
             }
         )*
+
+        /// Register every stream type, so that the check finds the stream
+        /// trait on each before any value of one is made.
+        fn register_streams() {
+            $( LazyLock::force(&$wrapper); )*
+        }
     };
 }
 
@@ -1069,7 +1075,20 @@ impl<R: Rt> Apply<R> for Exit {
 // prefixes applied at registration. probe:
 // design/review-2026-11-16/repro/a-packages-marker-reaches-any-builtin.gx
 // (a-packages-09)
+/// `sys::io::BufRead` is a stream of the runtime's: the readers written
+/// in Rust ask a value of it for its handle.
+fn registered() {
+    register_streams();
+    graphix_compiler::typ::register_native_trait(
+        "sys::io::BufRead",
+        std::any::TypeId::of::<DynStream>(),
+        "BufRead is a stream the runtime provides, which a type written in Graphix is \
+         not: implement Read, and make a stream of the reader with sys::io::buffered",
+    )
+}
+
 graphix_derive::defpackage! {
+    registered => || registered(),
     builtins => [
         Args,
         Exit,

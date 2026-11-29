@@ -890,6 +890,21 @@ pub(crate) fn check_target(
         }
         t => t.clone(),
     };
+    if let Some(native) = crate::typ::native_trait(&trait_def.path) {
+        let registered = match (&canonical, target) {
+            (Type::Abstract { id, .. }, Type::Ref(tr)) if !env.abstract_minted(*id) => {
+                tr.resolve_in(env).is_some_and(|r| {
+                    let name =
+                        netidx_core::path::Path::basename(&*tr.name).unwrap_or(&*tr.name);
+                    crate::typ::registered_native(r.canonical_scope(), name, &native)
+                })
+            }
+            _ => false,
+        };
+        if !registered {
+            bail!("impl {} for {target}: {}", trait_def.name, native.instead)
+        }
+    }
     // a core-trait impl is consulted through a Graphix-minted box; a
     // Rust-backed abstract carries no payload, so its impl would
     // never be called

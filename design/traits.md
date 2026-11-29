@@ -716,24 +716,41 @@ io was the feature's first client and its acceptance test; the old
 `Stream<'a>` and its phantom tag are gone and the API break was
 accepted pre-release.
 
-**Nine nominal types, one representation.** `sys::fs::File`,
+**A nominal type a stream, one representation.** `sys::fs::File`,
 `sys::tcp::TcpStream`, `sys::tls::TlsStream`, a type per direction of a
 child's pipes (`sys::process::ChildStdin`, `ChildStdout`,
 `ChildStderr`) and of the process's own streams (`sys::io::Stdin`,
-`Stdout`, `Stderr`) are Rust-backed abstract types (body-less in their
-`.gxi`s), each implementing only the traits its direction allows, so a
-read of a write-only stream is a type error. Behind them `StreamKind`
-survives as ONE enum — read/write/close is the same code whatever the
-descriptor, and nine copies would buy nothing the nominal split does
-not; its arms refusing the wrong direction are a backstop no Graphix
-program reaches. What makes them nine distinct
-Rust types (which is what the abstract registry keys a UUID on) is a
-marker parameter: `Stream<K: StreamMark>` with a `stream_kinds!` list
-minting the markers, wrappers and accessor
-(`graphix-package-sys/src/lib.rs`); `get_stream` reaches the shared
-cell from any of the nine, so the io builtins are shared. The TYPE
-says which operations are legal and the trait implementations enforce
-it.
+`Stdout`, `Stderr`), the memory cursors and `sys::io::Buffered` are
+Rust-backed abstract types (body-less in their `.gxi`s), each
+implementing only the traits its direction allows, so a read of a
+write-only stream is a type error. Behind each is one handle (`Halves`:
+the two halves locked apart, the read buffer, close) over a boxed tokio
+IO object of whatever type its maker gives (`StreamKind`): read, write
+and close are the same code whatever the object, and an operation on
+the whole object (a seek, a TLS upgrade) asks for the type it needs.
+What makes them distinct Rust types (which is what the abstract
+registry keys a UUID on) is a marker parameter: `Stream<K: StreamMark>`
+with a `stream_kinds!` list minting the markers and wrappers
+(`graphix-package-sys/src/lib.rs`). Each registers the trait object
+`dyn StreamHandle` with netidx-value's trait registry, and `stream_of`
+asks a value for it (`Abstract::as_dyn`), so the io builtins are shared
+and a stream type of another package joins by registering the same
+trait. The TYPE says which operations are legal and the trait
+implementations enforce it.
+
+**A trait a Rust object stands behind.** A builtin handed a value typed
+by a trait can use it through a Rust trait object only if every type
+that implements the trait registered the object. A package says so of a
+trait (`typ::register_native_trait(path, TypeId::of::<dyn Tr>(),
+instead)`, from its `defpackage!`'s `registered` hook, which also
+forces its wrappers so the registry is full before any check), and
+`check_target` then admits an impl of that trait only for a Rust-backed
+abstract type whose registration has the object
+(`Abstract::has_trait`), refusing any other with what to do instead.
+`sys::io::BufRead` is the one such trait: the readers written in Rust
+take any `BufRead`, a type written in Graphix does not implement it, and
+a reader written in Graphix becomes one through `sys::io::buffered`
+(`design/stdlib_notes.md`). `Read`, `Write` and `Lines` stay open.
 
 **The traits** (`sys/graphix/io.gxi`): `Read { read; read_exact =
 default; read_all = default }`, `Lines { lines; lines_batched }`,
@@ -760,12 +777,13 @@ must be gated on the chunk: `acc <- b ~ buffer::concat(acc, b)`, never
 so the ungated form re-fires on its own write — the counter idiom
 (`x <- x + 1`) by accident.
 
-**Consumers split**: `json`, `toml`, `pack` and `xls` parse from
-`bytes`/`string` and serialize to them — no stream input arm, and no
-dependency on `graphix-package-sys`. Reading a document from a stream
-is `json::read(Read::read_all(f)?)` and writing one is
-`Write::write_exact(f, json::write_bytes(v)?)`, the same code for a
-file, a socket and a pipe.
+**Consumers**: `toml` and `xls` parse from `bytes`/`string` and
+serialize to them. `json` and `pack` do too, and read and write a stream
+of values besides: `read` takes text, or the next value of a `BufRead`,
+`read_many` reads one to its end in batches, and `write`/`write_many`
+write to a `Write`. The stream readers are Rust over the stream handle
+(`graphix-package-sys/src/typed.rs`), so the two packages depend on
+`graphix-package-sys`.
 
 **Rust-backed abstracts register path-derived UUIDs**
 (`abstract_wrapper!`, `impl_abstract_arc!`'s path form), which makes a

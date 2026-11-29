@@ -239,6 +239,18 @@ run!(a_cursor_mut_writes_grows_and_is_taken, r#"{
     (buffer::to_string(r)$, buffer::to_string(t)$, buffer::len(t2))
 }"#, prints(r#"["YZ", "XYZ", u64:0]"#); FuseExpect::Jit);
 
+// A `BufRead` is a stream the runtime provides, which the readers written
+// in Rust ask for its handle: a type written in Graphix is refused the
+// impl, and told how its reader becomes one.
+run!(a_graphix_type_does_not_implement_bufread, r#"{
+    type Mine = Abstract<i64>;
+    impl sys::io::BufRead for Mine {
+        let fill = |s, n| buffer::from_string("x");
+        let consume = |s, n| null
+    };
+    0
+}"#, refused("BufRead is a stream the runtime provides"); FuseExpect::None);
+
 run!(a_cursor_does_not_write, r#"{
     use sys::io::Write;
     Write::write(sys::io::cursor("a"), buffer::from_string("b"))

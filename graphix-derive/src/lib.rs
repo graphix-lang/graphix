@@ -94,6 +94,9 @@ defpackage! {
     init_custom => |gx, env, stop, e, run_on_main| {
         todo!()
     },
+    registered => || {
+        todo!()
+    },
 }
 */
 
@@ -127,6 +130,9 @@ struct DefPackage {
     shutdown: Option<syn::ExprClosure>,
     /// `output_chosen`, told whether this package's display shows the output
     output_chosen: Option<syn::ExprClosure>,
+    /// `registered`, run once the package's builtins are registered: what
+    /// its Rust side tells the compiler beyond them
+    registered: Option<syn::ExprClosure>,
 }
 
 impl syn::parse::Parse for DefPackage {
@@ -136,6 +142,7 @@ impl syn::parse::Parse for DefPackage {
         let mut init_custom = None;
         let mut shutdown = None;
         let mut output_chosen = None;
+        let mut registered = None;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             let _arrow: Token![=>] = input.parse()?;
@@ -156,6 +163,8 @@ impl syn::parse::Parse for DefPackage {
                 shutdown.replace(input.parse::<syn::ExprClosure>()?).is_some()
             } else if key == "output_chosen" {
                 output_chosen.replace(input.parse::<syn::ExprClosure>()?).is_some()
+            } else if key == "registered" {
+                registered.replace(input.parse::<syn::ExprClosure>()?).is_some()
             } else {
                 return Err(syn::Error::new(key.span(), "unknown key"));
             };
@@ -181,6 +190,7 @@ impl syn::parse::Parse for DefPackage {
             custom,
             shutdown,
             output_chosen,
+            registered,
         })
     }
 }
@@ -436,6 +446,12 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DefPackage);
     let p = private();
     let register_builtins = register_builtins(&c, &input.builtins);
+    let registered = input.registered.as_ref().map(|registered| {
+        quote! {
+            let registered: fn() = #registered;
+            registered();
+        }
+    });
     let (custom_helpers, maybe_init_custom) = custom(&input.custom);
     let graphix_files = graphix_files();
     let main_program = main_program_impl(&c);
@@ -490,6 +506,7 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 }
                 #(#dep_registers)*
                 #(#register_builtins;)*
+                #registered
                 #(#graphix_files;)*
                 root_mods.insert(#p::arcstr::literal!(#package_name));
                 ctx.env
