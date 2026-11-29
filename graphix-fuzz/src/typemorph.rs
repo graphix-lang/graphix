@@ -116,6 +116,25 @@ fn holds_lambda(e: &Expr) -> bool {
     }
 }
 
+/// Whether `e` holds a lambda with an unannotated parameter and a select
+/// in its body: a binding that names it is judged at each call, where the
+/// lambda in place is one instance, in which an arm no value reaches is
+/// dead.
+fn judged_at_calls(e: &Expr) -> bool {
+    let selects = |body: &Expr| {
+        body.fold(false, &mut |m, n| m || matches!(n.kind, ExprKind::Select(_)))
+    };
+    e.fold(false, &mut |m, n| {
+        m || match &n.kind {
+            ExprKind::Lambda(l) => {
+                l.args.iter().any(|a| a.constraint.is_none())
+                    && matches!(&l.body, LambdaBody::Expr(body) if selects(body))
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Whether `body` already holds a name the mutations write (`tm__0`,
 /// `Tm__1`): a mutant's would shadow it or meet it.
 pub(crate) fn holds_synthetic(body: &str) -> bool {
@@ -285,6 +304,9 @@ pub fn probes(body: &str, cap: usize) -> (Vec<TmProbe>, usize) {
             if b.rec || b.typ.is_some() || open_value(&b.value) || leaks_binds(&b.value) {
                 continue;
             }
+            if judged_at_calls(&b.value) {
+                continue;
+            }
             let StructurePattern::Bind(name) = &b.pattern else { continue };
             let nm = name.to_string();
             let vrefs = stmt_names(&stmts[si]).refs;
@@ -408,7 +430,9 @@ pub fn probes(body: &str, cap: usize) -> (Vec<TmProbe>, usize) {
     // default-materialize / default-elide: write an omitted default out
     // at a call, or drop an explicit argument that is the default. Only
     // a default that reads no name moves (elsewhere a name could be
-    // captured), and only to a call the lambda's own binding reaches.
+    // captured), and only to a call the lambda's own binding reaches,
+    // where nothing writes the binding: one written may hold a function
+    // that takes other labels.
     {
         let mut defaults: Vec<(usize, ArcStr, ArcStr, Expr)> = Vec::new();
         for (si, stmt) in stmts.iter().enumerate() {
@@ -418,6 +442,9 @@ pub fn probes(body: &str, cap: usize) -> (Vec<TmProbe>, usize) {
             else {
                 continue;
             };
+            if crate::mustreject::writes(&stmts, &f.name) {
+                continue;
+            }
             for a in l.args.iter() {
                 if let (ArgKind::Defaulted(d), StructurePattern::Bind(label)) =
                     (&a.kind, &a.pattern)
@@ -1357,6 +1384,23 @@ mod test {
         let hidden = "{ let f = |#a: i64 = 3, x: i64| -> i64 a + x; \
                       let g = |f: fn(x: i64) -> i64| f(4); g(|x| x) }";
         assert!(bodies(hidden, TmKind::DefaultMaterialize).is_empty());
+        // something writes `f`: it may hold a function that takes no `#a`
+        let written = "{ let f = |#a: i64 = 3, x: i64| -> i64 a + x; f <- once; f(4) }";
+        assert!(bodies(written, TmKind::DefaultMaterialize).is_empty());
+    }
+
+    #[test]
+    fn inline_keeps_a_function_judged_at_its_calls() {
+        let body = "{ let f = |v| select v { `Red => true, _ => false }; \
+                    let a = [1, 2]; array::map(a, f) }";
+        let (probes, _) = probes(body, 8);
+        assert!(probes.iter().any(|p| p.kind == TmKind::LetInline), "{body}");
+        assert!(
+            probes
+                .iter()
+                .all(|p| p.kind != TmKind::LetInline || p.body.contains("let f")),
+            "inlined a function whose select its calls judge: {body}"
+        );
     }
 
     #[test]

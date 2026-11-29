@@ -694,13 +694,16 @@ value goes in parenthesized, never a `never()`, never where a later
 binder at any depth rebinds the name or a name the value reads, and never
 what may be a generic function into a field or tuple read, where a `let`
 of the read names a generalized binding's field but of a literal's holds
-one instance),
+one instance, and never a lambda with an unannotated parameter and a
+select in its body: a binding that names it is judged at each call, where
+in place it is one instance, in which an arm no value reaches is dead),
 stmt-permute (adjacent independent statements of the top block, the
 block's value never moved; declarations, connects and catches stay put
 — tvar allocation order), default-materialize and default-elide (write
 an omitted default out at a call its lambda's binding reaches, or drop
 an explicit argument equal to the default; only a default that reads no
-name) and alias-swap (hoist a `let` annotation free of type variables
+name, and only where nothing writes the binding, which may then hold a
+function that takes other labels) and alias-swap (hoist a `let` annotation free of type variables
 into `type Tm__0 = T` — the Ref-vs-expansion channel; the reverse is
 not built) are EXPECTED (a flip files for triage: compiler bug,
 transform-precondition bug, or a language rule that needed words — "a

@@ -1705,7 +1705,7 @@ fn retype(
 
 /// Whether a statement of `stmts` writes `v`: a connect to it, or a `&mut`
 /// of it.
-fn writes(stmts: &[Expr], v: &str) -> bool {
+pub(crate) fn writes(stmts: &[Expr], v: &str) -> bool {
     let is_v =
         |e: &Expr| matches!(&e.kind, ExprKind::Ref { name } if name.to_string() == v);
     stmts.iter().any(|s| {
