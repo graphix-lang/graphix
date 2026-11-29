@@ -90,13 +90,17 @@ run!(json_read_many_delivers_a_stream_in_batches, r##"{
     array::group(r, |n, _| n == 4)
 }"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
 
-// `All is the whole stream in one batch, and a stream with no value
-// answers `Eof first.
+// `All is no cap on a batch: every value the stream holds. A number at
+// the end of what was read may go on, so it waits for what follows it.
+// A stream with no value answers `Eof first.
 run!(json_read_many_reads_all_and_an_empty_stream, r##"{
-    let a: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: `All, sys::io::cursor("1 2 3"));
+    let a: Result<[`Eof, Array<string>], json::ReadError> =
+        json::read_many(#batch: `All, sys::io::cursor(r#""a" "b" "c""#));
+    let n: Result<[`Eof, Array<i64>], json::ReadError> =
+        json::read_many(#batch: `All, sys::io::cursor("1 2 3"));
     let b: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(sys::io::cursor(""));
-    (array::group(a, |n, _| n == 2), b)
-}"##, prints(r#"[[[i64:1, i64:2, i64:3], "Eof"], "Eof"]"#); FuseExpect::Jit);
+    (array::group(a, |n, _| n == 2), array::group(n, |n, _| n == 3), b)
+}"##, prints(r#"[[["a", "b", "c"], "Eof"], [[i64:1, i64:2], [i64:3], "Eof"], "Eof"]"#); FuseExpect::Jit);
 
 // A clock paces the reading: one batch for the stream, one for the `Next,
 // and none read ahead, so after `Stop the stream stands right after the
@@ -127,18 +131,32 @@ run!(json_read_many_counts_the_nexts_of_a_burst, r##"{
     array::group(r, |n, _| n == 4)
 }"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
 
-// A value that does not read as its type is an error naming its place in
-// the batch. The error ends the reading with its batch taken, and the
-// stream delivered again reads on from there.
+// The values before one that does not read as its type are delivered,
+// and the next request answers its error and takes it alone: the error
+// ends the reading, and the stream delivered again reads on past it.
 run!(json_read_many_ends_at_an_error, r##"{
     let c = sys::io::cursor(r#"1 2 "x" 4 5"#);
     let s = c;
-    let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, s);
+    let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 4, s);
     let failed = never();
     failed <- select r { error as e => e ~ null, _ => never() };
     s <- failed ~ c;
     array::group(r, |_, v| select v { `Eof => true, _ => false })
-}"##, prints(r#"[[i64:1, i64:2], error:["InvalidCast", "[0]: can't cast \"x\" to i64: no primitive conversion"], [i64:5], "Eof"]"#); FuseExpect::Jit);
+}"##, prints(r#"[[i64:1, i64:2], error:["InvalidCast", "can't cast \"x\" to i64: no primitive conversion"], [i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
+
+// A batch is what the stream holds, up to its size: a reader waits for
+// one value at most, never for a batch to fill. Here the writer stays
+// open, and the value it wrote arrives all the same.
+run!(json_read_many_does_not_wait_for_a_batch, r##"{
+    use sys::io::Write;
+    let listener = sys::tcp::listen("127.0.0.1:0")?;
+    let addr = sys::tcp::listener_addr(listener)?;
+    let client = sys::tcp::connect(addr)?;
+    let server = sys::tcp::accept(listener, client)?;
+    let written = Write::write_exact(client, buffer::from_string("42 "))?;
+    let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(written ~ server);
+    r
+}"##, prints(r#"[i64:42]"#); FuseExpect::Jit);
 
 // A value larger than the buffer its reader asks for is read all the
 // same: what a read cut short is carried in front of the next.
@@ -152,8 +170,8 @@ run!(stream_reads_carry_a_value_across_its_buffers, r##"{
     let packed = buffer::concat(pack::write_bytes("longer than the buffer")$, pack::write_bytes("b")$);
     let p: Result<[`Eof, Array<string>], pack::ReadError> =
         pack::read_many(#buf_size: u64:4, #batch: `All, sys::io::cursor(packed));
-    (array::group(j, |n, _| n == 3), one, array::group(p, |n, _| n == 2))
-}"##, prints(r#"[[[[["id", i64:1], ["name", "a"]], [["id", i64:2], ["name", "bb"]]], [[["id", i64:3], ["name", "ccc"]]], "Eof"], [i64:10, i64:20, i64:30, i64:40], [["longer than the buffer", "b"], "Eof"]]"#); FuseExpect::Jit);
+    (array::group(j, |n, _| n == 4), one, array::group(p, |n, _| n == 3))
+}"##, prints(r#"[[[[["id", i64:1], ["name", "a"]]], [[["id", i64:2], ["name", "bb"]]], [[["id", i64:3], ["name", "ccc"]]], "Eof"], [i64:10, i64:20, i64:30, i64:40], [["longer than the buffer"], ["b"], "Eof"]]"#); FuseExpect::Jit);
 
 // Packed values read off a stream as JSON values do: one a call, then
 // the rest in batches.

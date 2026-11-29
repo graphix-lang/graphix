@@ -74,14 +74,13 @@ impl Write for Stderr {
 
 impl Close for Stderr { let close = |s| 'sys_io_close };
 
-// What one fill of a frame reader decides: the batch is whole (its parts,
-// and how many bytes of the fill to take), more is needed (what the parse
-// left, the parts so far and their count, and the whole fill taken), the
-// values were refused (the refusal, and the bytes of the fill they took),
-// or the parse failed.
+// What one fill of a frame reader decides: values were found (them, and how
+// many bytes of the fill they take), none was and more is needed (what
+// the parse left, and the whole fill taken), the first value was refused
+// (the refusal, and the bytes of the fill it took), or the parse failed.
 type Step<'v, 'e> = [
-    `Done(Array<Array<'v>>, u64),
-    `More(bytes, Array<Array<'v>>, i64, u64),
+    `Done(Array<'v>, u64),
+    `More(bytes, u64),
     `Refused(Error<'e>, u64),
     `Failed(Error<'e>)
 ];
@@ -116,6 +115,13 @@ type Step<'v, 'e> = [
 // us for one value a call, 1.2 ms to build a call site. What this CR first asked stands
 // open: a value that never ends is buffered to the end of the stream, now copied once a
 // read of `buf_size` bytes.
+// 2026-11-29 claude: The call site: the 1.2 ms was paid by every instance, and a
+// collection callback is an instance an element (`array::map(texts, |s| json::read(s))`
+// over 1,000 strings took 1.17 s against 13 ms for `toml::read`). `json::read` and
+// `pack::read` now call the stream loop through a function delivered with the first
+// stream, so a site that reads only text builds none of it. Eric ruled two more bugs
+// (D71): a batch is what the stream holds, up to its size, waiting for one value at
+// most; and the values before one refused are delivered, its error next.
 
 // Each fill decides once, in the cycle it arrives (`on c`), and each
 // consume is asked by that decision alone (a `fresh` arm, its stream
@@ -128,9 +134,7 @@ let rec gather = 'r: BufRead, 'v: Any, 'e: Any |
     max: Batch,
     size: u64,
     s: 'r,
-    carry: bytes,
-    acc: Array<Array<'v>>,
-    have: i64
+    carry: bytes
 | -> Result<Array<'v>, ['e, `IOError(string)]> {
     let chunk = BufRead::fill(s, s ~ size);
     select chunk {
@@ -138,34 +142,28 @@ let rec gather = 'r: BufRead, 'v: Any, 'e: Any |
         bytes as c => {
             let step: Step<'v, 'e> = on c {
                 let at_end = buffer::len(c) == u64:0;
-                let left: Batch = select max { `All => `All, i64 as m => m - have };
-                select parse(#at_end, #max: left, buffer::concat(carry, c)) {
+                select parse(#at_end, #max, buffer::concat(carry, c)) {
                     error as e => `Failed(e),
                     f => select f.values {
                         error as e => `Refused(e, f.used - buffer::len(carry)),
-                        vs => {
-                            let got = array::len(vs);
-                            let full = select left { `All => false, i64 as m => got >= m };
-                            let all = array::push(acc, vs);
-                            select (full, at_end) {
-                                (true, _) => `Done(all, f.used - buffer::len(carry)),
-                                (false, true) => `Done(all, u64:0),
-                                (false, false) => `More(f.rest, all, have + got, buffer::len(c))
-                            }
+                        vs => select (array::len(vs) > 0, at_end) {
+                            (true, _) => `Done(vs, f.used - buffer::len(carry)),
+                            (false, true) => `Done(vs, u64:0),
+                            (false, false) => `More(f.rest, buffer::len(c))
                         }
                     }
                 }
             };
             select step {
-                d@ `Done(all, n) => fresh d {
+                d@ `Done(vs, n) => fresh d {
                     let k = BufRead::consume(d ~ s, n);
-                    select k { error as e => e, null as z => z ~ array::flatten(all) }
+                    select k { error as e => e, null as z => z ~ vs }
                 },
-                m@ `More(rest, all, had, n) => fresh m {
+                m@ `More(rest, n) => fresh m {
                     let k = BufRead::consume(m ~ s, n);
                     select k {
                         error as e => e,
-                        null as z => gather(parse, max, size, z ~ s, z ~ rest, z ~ all, z ~ had)
+                        null as z => gather(parse, max, size, z ~ s, z ~ rest)
                     }
                 },
                 r@ `Refused(why, n) => fresh r {
@@ -187,7 +185,7 @@ let frames = 'r: BufRead, 'v: Any, 'e: Any |
     s: 'r
 | -> Result<Array<'v>, ['e, `IOError(string)]> {
     let done = never();
-    let one = |s: 'r| gather(parse, batch, buf_size, s, s ~ buffer::from_string(""), s ~ [], s ~ 0);
+    let one = |s: 'r| gather(parse, batch, buf_size, s, s ~ buffer::from_string(""));
     let queued = queuefn(#trigger: done, one);
     let r = queued(s);
     done <- r;

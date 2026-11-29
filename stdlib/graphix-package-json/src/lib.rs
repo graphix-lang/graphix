@@ -10,7 +10,7 @@ use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
     env::Env,
     errf,
-    typ::{FnType, Type, Unnamed},
+    typ::{CastInput, FnType, Type, Unnamed},
 };
 use graphix_package_core::{
     CachedArgs, CachedVals, CastTarget, Form, FrontFormat, ReadFormat, ReadInput, Shape,
@@ -372,8 +372,8 @@ fn front<const EXACT: bool>(
     data: &[u8],
     max: usize,
     at_end: bool,
-) -> serde_json::Result<(LPooled<Vec<Value>>, usize)> {
-    let mut values: LPooled<Vec<Value>> = LPooled::take();
+) -> serde_json::Result<(LPooled<Vec<(Value, usize)>>, usize)> {
+    let mut values: LPooled<Vec<(Value, usize)>> = LPooled::take();
     let mut used = 0;
     let mut stream =
         serde_json::Deserializer::from_slice(data).into_iter::<Front<EXACT>>();
@@ -392,7 +392,7 @@ fn front<const EXACT: bool>(
                 if end == data.len() && !at_end && !closed {
                     break;
                 }
-                values.push(v);
+                values.push((v, end));
                 used = end
             }
             Some(Err(e)) if e.is_eof() && !at_end => break,
@@ -408,22 +408,19 @@ struct JsonFront;
 impl FrontFormat for JsonFront {
     const NAME: &str = "json_read_front";
     const TAG: ArcStr = literal!("JsonErr");
+    const INPUT: CastInput = CastInput::Text { exact_floats: true };
 
     fn front(
         data: &[u8],
         max: usize,
         at_end: bool,
         exact: bool,
-    ) -> std::result::Result<(LPooled<Vec<Value>>, usize), Value> {
+    ) -> std::result::Result<(LPooled<Vec<(Value, usize)>>, usize), Value> {
         let found = match exact {
             true => front::<true>(data, max, at_end),
             false => front::<false>(data, max, at_end),
         };
         found.map_err(|e| errf!(Self::TAG, "{e}"))
-    }
-
-    fn read(target: &CastTarget, env: &Env, values: Value, unnamed: Unnamed) -> Value {
-        target.read_text(env, &Self::TAG, values, true, unnamed)
     }
 }
 
@@ -492,7 +489,7 @@ mod test {
 
     fn whole(data: &str, max: usize, at_end: bool) -> (Vec<Value>, usize) {
         let (mut values, used) = front::<false>(data.as_bytes(), max, at_end).unwrap();
-        (values.drain(..).collect(), used)
+        (values.drain(..).map(|(v, _)| v).collect(), used)
     }
 
     // The front of a buffer gives its whole values and no more: a value
@@ -511,6 +508,11 @@ mod test {
         assert_eq!(whole("[1, 2]", usize::MAX, false).1, 6);
         assert_eq!(whole("[1, 2", usize::MAX, false), (vec![], 0));
         assert_eq!(whole(" \n ", usize::MAX, false), (vec![], 3));
+        let ends = |data: &str| -> Vec<usize> {
+            let (found, _) = front::<false>(data.as_bytes(), usize::MAX, true).unwrap();
+            found.iter().map(|(_, end)| *end).collect()
+        };
+        assert_eq!(ends("1 [2] \"three\"  4"), [1, 5, 13, 16]);
         assert!(front::<false>(b"[1, 2", usize::MAX, true).is_err());
         assert!(front::<false>(b"[1, }", usize::MAX, false).is_err());
     }

@@ -451,20 +451,23 @@ val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 val default_buf_size: u64;
 
 /// What a parser of the front of a buffer found: the bytes after the
-/// whole values there, how many bytes those took, and the values, or why
-/// they are refused. A refusal in `values` is of values that were whole:
-/// the reader takes their bytes and answers it, so the next read is past
-/// them. A parser that cannot tell where a value ends answers its error
-/// alone, and the stream stays where it was.
+/// whole values it answers, how many bytes those took, and the values. A
+/// parser that refuses a value (it is whole, and not what the reader
+/// asked for) answers the values before it; where it is the first,
+/// `values` is its refusal and `used` its bytes alone, so the reader
+/// answers the refusal and the next read is past it. A parser that cannot
+/// tell where a value ends answers its error alone, and the stream stays
+/// where it was.
 type Framed&lt;'v, 'e&gt; = {rest: bytes, used: u64, values: Result&lt;Array&lt;'v&gt;, 'e&gt;};
 
-/// How many values a reader of frames takes at once.
+/// The most values a reader of frames takes at once: a count, or no cap.
 type Batch = [i64, `All];
 
-/// One batch of the values `parse` finds at the front of `s`: `batch` of
-/// them, or fewer where the stream ends first, none at its end; `` `All ``
-/// is every value up to the end. The stream is left after the last value
-/// taken.
+/// One batch of the values `parse` finds at the front of `s`: the values
+/// the stream holds, at most `batch` of them, and none at its end. It
+/// waits for one value where the stream holds none whole, never for a
+/// batch to fill, so what a slow stream has sent is delivered. The stream
+/// is left after the last value taken.
 ///
 /// `parse` is given the bytes the stream holds, with whatever an earlier
 /// read left incomplete in front, and whether the stream has ended
@@ -501,9 +504,11 @@ type Clock = [`Next, `Stop, `Free];
 /// has dealt with the batch before holds one batch at a time however slow
 /// it is. A request that finds no value left answers `` `Eof `` and ends
 /// the run; `` `Stop `` ends it with no event, the stream left after the
-/// last value delivered; an error is delivered and ends it. The stream
-/// delivered again during a run is ignored, and after one starts another
-/// from where the stream stands.
+/// last value delivered; an error is delivered and ends it. A value
+/// refused is answered by itself, after the values before it: its error
+/// ends the run with the stream past it. The stream delivered again
+/// during a run is ignored, and after one starts another from where the
+/// stream stands.
 val batches: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
     ?#buf_size: u64,
     #batch: Batch,

@@ -5,12 +5,16 @@ let front = 'b: Concrete |#strict: bool, #max: Batch, #at_end: bool, data: [stri
 
 // text and a stream are two events, each read outside the select that
 // tells them apart: an arm that held the stream's read would give its
-// last value again at every new input
+// last value again at every new input. The stream's reader is called
+// through a function delivered once, with the first stream, so a site
+// that reads only text never builds it.
 let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, input: [string, bytes, 'r]| -> Result<'b, ReadError> {
     let text: [string, bytes] = select input { string as s => s, bytes as b => b, _ => never() };
     let stream = select input { string as _ => never(), bytes as _ => never(), r => r };
     let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`JsonErr(string), `InvalidCast(string)]>, [`JsonErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
-    let one = sys::io::frames(#buf_size, #batch: 1, #parse: parse, stream);
+    let reader = |s: 'r| sys::io::frames(#buf_size, #batch: 1, #parse: parse, s);
+    let late = once(stream ~ reader);
+    let one = late(stream);
     let from_stream = select one { error as e => e, [v] => v, end => end ~ error(`Eof) };
     any(read_text(#strict, text), from_stream)
 };

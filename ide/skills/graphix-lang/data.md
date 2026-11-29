@@ -17,11 +17,14 @@ the next value, one a call, answered in order, and the error `` `Eof ``
 at the end. Its error type is `json::ReadError`. `pack::read` reads
 `bytes` or a stream the same way (`pack::ReadError`). `json::read_many(s)`
 and `pack::read_many(s)` read a stream to its end, each batch an event of
-type `Result<[`Eof, Array<T>], ..>`: `#batch` values a batch (1024, or
-`` `All ``), a batch a cycle, or under `#clock: c` (`sys::io::Clock`) one
-for the stream and one for each `` `Next `` written to `c` (`c <- stored
-~ `Next` paces it to a slow consumer; `` `Stop `` ends it). A value
-refused for its type ends the reading with its batch taken. A stream
+type `Result<[`Eof, Array<T>], ..>`: what the stream holds, at most
+`#batch` values (1024, or `` `All `` for no cap; it waits for one value,
+never for a full batch), a batch a cycle, or under `#clock: c`
+(`sys::io::Clock`) one for the stream and one for each `` `Next ``
+written to `c` (`c <- stored ~ `Next` paces it to a slow consumer;
+`` `Stop `` ends it). A value refused for its type is answered alone,
+after the values before it: its error ends the reading, and the stream
+delivered again reads on past it. A stream
 reader asks for `#buf_size` bytes at a time (4 MiB unless said, 64 MiB at
 most) and parses a value larger than that again at every read: give a
 stream of large values a larger `#buf_size`, and read one very large

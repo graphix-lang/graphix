@@ -206,6 +206,22 @@ impl CastTarget {
         }
     }
 
+    /// One value of `input` data read into the target. `Err` is the
+    /// refusal, so an error value the data holds is told from it.
+    pub fn read_one(
+        &self,
+        env: &Env,
+        tag: &ArcStr,
+        v: Value,
+        input: CastInput,
+        unnamed: Unnamed,
+    ) -> std::result::Result<Value, Value> {
+        match &self.typ {
+            Some(t) => t.cast_with(env, None, v, input, self.check_keys, unnamed),
+            None => Err(errf!(tag, "no concrete return type found")),
+        }
+    }
+
     /// What a reader whose errors are tagged `tag` hands back: its own
     /// error as it is, and data as [`Self::read_data`] does.
     pub fn read(&self, env: &Env, tag: &ArcStr, v: Value, unnamed: Unnamed) -> Value {
@@ -409,32 +425,33 @@ pub trait FrontFormat: Debug + Send + Sync + 'static {
     const NAME: &str;
     const TAG: ArcStr;
 
+    /// The data a value `front` found is, to the cast that reads it.
+    const INPUT: CastInput;
+
     /// The whole values at the front of `data`, at most `max` of them,
-    /// and how many bytes they take. Where more data may follow
-    /// (`!at_end`), a value the data cuts short is left for it, as is one
-    /// that runs to the data's end and may go on; at the end the first is
-    /// an error tagged `TAG` and the second is whole. `exact` as
+    /// each with the offset it ends at, and how many bytes all of them
+    /// take with what separates them from the next. Where more data may
+    /// follow (`!at_end`), a value the data cuts short is left for it, as
+    /// is one that runs to the data's end and may go on; at the end the
+    /// first is an error tagged `TAG` and the second is whole. `exact` as
     /// [`ReadFormat::prepare_args`] has it.
     fn front(
         data: &[u8],
         max: usize,
         at_end: bool,
         exact: bool,
-    ) -> std::result::Result<(LPooled<Vec<Value>>, usize), Value>;
-
-    /// The array of what `front` found, read into the reader's type.
-    fn read(target: &CastTarget, env: &Env, values: Value, unnamed: Unnamed) -> Value;
+    ) -> std::result::Result<(LPooled<Vec<(Value, usize)>>, usize), Value>;
 }
 
 /// A builtin over `(#strict, #max, #at_end, data)` that takes the values
 /// at the front of `data` with `F` and answers `{rest, used, values}`: the
-/// bytes after them, the bytes they took, and the values cast to its call
-/// site's element type, or the cast's refusal. A refusal is of values the
-/// data held whole, so `used` counts them and a reader moves past them.
+/// bytes after them, the bytes they took, and the values, each cast to
+/// its call site's element type. The values stop before one the cast
+/// refuses; where the first is refused, `values` is its refusal and
+/// `used` counts it alone, so a reader moves past it.
 #[derive(Debug)]
 pub struct TypedFront<F> {
     target: CastTarget,
-    /// The target of one value: a read of one refuses it by itself.
     element: CastTarget,
     exact: bool,
     format: PhantomData<fn() -> F>,
@@ -513,20 +530,35 @@ impl<R: Rt, F: FrontFormat> EvalCached<R> for TypedFront<F> {
             Value::Bytes(b) => (**b).clone(),
             _ => return None,
         };
-        let (mut values, used) = match F::front(&data, max, at_end, self.exact) {
+        let (mut found, all) = match F::front(&data, max, at_end, self.exact) {
             Ok(found) => found,
             Err(e) => return Some(e),
         };
-        let values = coretraits::with_display_hooks(ctx, |env| match &mut values[..] {
-            [one] => match F::read(&self.element, env, one.clone(), unnamed) {
-                e @ Value::Error(_) => e,
-                v => Value::Array(ValArray::from_iter_exact([v].into_iter())),
-            },
-            _ => {
-                let all = Value::Array(ValArray::from_iter_exact(values.drain(..)));
-                F::read(&self.target, env, all, unnamed)
+        let mut read: LPooled<Vec<Value>> = LPooled::take();
+        let mut used = all;
+        let mut refused = None;
+        coretraits::with_display_hooks(ctx, |env| {
+            let mut before = 0;
+            for (v, end) in found.drain(..) {
+                match self.element.read_one(env, &F::TAG, v, F::INPUT, unnamed) {
+                    Ok(v) => {
+                        read.push(v);
+                        before = end
+                    }
+                    Err(e) => {
+                        (used, refused) = match read.is_empty() {
+                            true => (end, Some(e)),
+                            false => (before, None),
+                        };
+                        break;
+                    }
+                }
             }
         });
+        let values = match refused {
+            Some(e) => e,
+            None => Value::Array(ValArray::from_iter_exact(read.drain(..))),
+        };
         Some(rep::structure_of_fields([
             rep::make_field(literal!("rest"), Value::Bytes(data.slice(used..).into())),
             rep::make_field(literal!("used"), Value::U64(used as u64)),

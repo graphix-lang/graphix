@@ -32,9 +32,11 @@ Write::write_exact(out, json::write_bytes(user)?)?
 `json::read_many` reads the values of a stream to its end and delivers
 them in batches, each an event, so a file of records far larger than
 memory is one call that holds a batch at a time. The stream delivered
-starts the reading and gives the first batch. `#batch` is how many values
-a batch holds (1024 unless said, `` `All `` for everything at once), and
-the request that finds no value left answers `` `Eof ``.
+starts the reading and gives the first batch. A batch is the values the
+stream holds, at most `#batch` of them (1024 unless said, `` `All `` for
+no cap): a reader waits for one value, never for a batch to fill, so a
+socket that sends a record now and then delivers each as it comes. The
+request that finds no value left answers `` `Eof ``.
 
 ```graphix,fragment
 type Rec = {id: i64, name: string};
@@ -66,11 +68,11 @@ clock <- stored ~ `Next
 ```
 
 An error is delivered and ends the reading. A value that does not read as
-its type is named by its place in its batch (`[499].qty: can't cast ..`),
-and that batch is taken from the stream and not delivered: the stream
-delivered again reads on from the value after it. The stream delivered
-while it is being read is ignored. Text is read through
-`sys::io::cursor(text)`.
+its type loses no other: the values before it are delivered, the next
+request answers its error (`qty: can't cast ..`) and takes that value
+alone, and the stream delivered again reads on from the value after it.
+The stream delivered while it is being read is ignored. Text is read
+through `sys::io::cursor(text)`.
 
 A reader asks its stream for `#buf_size` bytes at a time, 4 MiB unless
 said. A value that fits in the buffer is parsed once, or twice where a

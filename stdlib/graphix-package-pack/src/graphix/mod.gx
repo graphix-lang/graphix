@@ -4,12 +4,15 @@ let read_bytes = 'b: Concrete |#strict: bool, input: bytes| -> Result<'b, [`Pack
 let front = 'b: Concrete |#strict: bool, #max: Batch, #at_end: bool, data: bytes| -> Result<Framed<'b, [`PackErr(string), `InvalidCast(string)]>, [`PackErr(string), `InvalidCast(string)]> 'pack_read_front;
 
 // bytes and a stream are two events, each read outside the select that
-// tells them apart, as `json::read` reads them
+// tells them apart, and the stream's reader is built with the first
+// stream, as `json::read` reads them
 let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, input: [bytes, 'r]| -> Result<'b, ReadError> {
     let whole = select input { bytes as b => b, _ => never() };
     let stream = select input { bytes as _ => never(), r => r };
     let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`PackErr(string), `InvalidCast(string)]>, [`PackErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
-    let one = sys::io::frames(#buf_size, #batch: 1, #parse: parse, stream);
+    let reader = |s: 'r| sys::io::frames(#buf_size, #batch: 1, #parse: parse, s);
+    let late = once(stream ~ reader);
+    let one = late(stream);
     let from_stream = select one { error as e => e, [v] => v, end => end ~ error(`Eof) };
     any(read_bytes(#strict, whole), from_stream)
 };

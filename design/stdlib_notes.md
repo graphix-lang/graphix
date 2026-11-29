@@ -37,9 +37,14 @@ Notes on single packages that span more than one file.
   counted in variables so one that arrives during a read is kept. Each
   async step there is asked by one event, in a `fresh` arm or outside
   any arm: a select gives its arm's last value again when its scrutinee
-  fires, and a call fires for each argument that does. A value that does
-  not read as its type is consumed before its refusal is answered; a
-  parse error leaves the stream where it was. Pins: `lib_tests::json`
+  fires, and a call fires for each argument that does. A batch is what
+  the stream holds, up to its size: the loop waits while it has no whole
+  value, never for more. The format builtin casts value by value and
+  stops before one refused, which the next call answers and consumes
+  alone; a parse error leaves the stream where it was. `json::read` and
+  `pack::read` call the loop through a function delivered with the first
+  stream, so a site that reads only text builds none of it (a collection
+  callback is an instance an element). Pins: `lib_tests::json`
   (`json_read_many_*`, `json_reads_a_stream_one_value_a_call`,
   `pack_reads_a_stream`), `lib_tests::sys` (`batches_read_what_a_parser_finds`,
   `a_stream_of_ones_own_reads_under_a_buffer`).

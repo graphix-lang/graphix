@@ -146,7 +146,7 @@ run_with_tempdir! {
     }}"#,
     setup: |temp_dir| {
         let test_file = temp_dir.path().join("values.json");
-        fs::write(&test_file, b"1 2 3").await?;
+        fs::write(&test_file, b"1 2 3\n").await?;
         test_file
     },
     expect: |v: Value| -> Result<()> {

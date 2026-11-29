@@ -61,17 +61,21 @@ val read: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u
 /// Read the values of a stream to its end, delivering them in batches: a
 /// file of records far larger than memory is one call.
 ///
-/// The stream delivered starts the reading and gives the first batch of
-/// `batch` values (1024 unless said; `` `All `` is everything in one
-/// batch). With no `clock` a batch follows every cycle. With one, each
-/// `` `Next `` gives one more batch, so a consumer that asks when it has
-/// dealt with the batch before, a database write or a request to a
-/// server, holds one batch at a time; `` `Stop `` ends the reading, the
-/// stream left after the last value delivered. A request that finds no
-/// value left answers `` `Eof ``. An error is delivered and ends the
-/// reading: the values of its batch are lost, and a value that does not
-/// read as its type is named by its place in the batch (`[499].qty: ..`).
-/// See [sys::io::batches]. Text is read through `sys::io::cursor(text)`.
+/// The stream delivered starts the reading and gives the first batch. A
+/// batch is the values the stream holds, at most `batch` of them (1024
+/// unless said; `` `All `` is no cap): a reader waits for one value,
+/// never for a batch to fill, so a stream that sends a value now and then
+/// delivers each as it comes. With no `clock` a batch follows every
+/// cycle. With one, each `` `Next `` gives one more batch, so a consumer
+/// that asks when it has dealt with the batch before, a database write or
+/// a request to a server, holds one batch at a time; `` `Stop `` ends the
+/// reading, the stream left after the last value delivered. A request
+/// that finds no value left answers `` `Eof ``. An error is delivered and
+/// ends the reading. A value that does not read as its type loses no
+/// other: the values before it are delivered, the next request answers
+/// its error and takes it alone, and the stream delivered again reads on
+/// past it. See [sys::io::batches]. Text is read through
+/// `sys::io::cursor(text)`.
 ///
 /// `buf_size` is how many bytes are asked of the stream at once (4 MiB
 /// unless said): values larger than it are parsed again at each read, so

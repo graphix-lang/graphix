@@ -5,7 +5,10 @@
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
 use graphix_compiler::{
-    abstract_value::to_marked_data, env::Env, errf, rep, typ::Unnamed,
+    abstract_value::to_marked_data,
+    env::Env,
+    errf, rep,
+    typ::{CastInput, Unnamed},
 };
 use graphix_package_core::{
     CachedArgs, CachedVals, CastTarget, FrontFormat, ReadFormat, TypedFront, TypedRead,
@@ -57,6 +60,7 @@ struct PackedFront;
 impl FrontFormat for PackedFront {
     const NAME: &str = "pack_read_front";
     const TAG: ArcStr = literal!("PackErr");
+    const INPUT: CastInput = CastInput::Marked;
 
     /// A length that runs past the data is `TooBig` to the decoder, which
     /// reads whole messages: here it is a value still arriving.
@@ -65,14 +69,14 @@ impl FrontFormat for PackedFront {
         max: usize,
         at_end: bool,
         _exact: bool,
-    ) -> std::result::Result<(LPooled<Vec<Value>>, usize), Value> {
-        let mut values: LPooled<Vec<Value>> = LPooled::take();
+    ) -> std::result::Result<(LPooled<Vec<(Value, usize)>>, usize), Value> {
+        let mut values: LPooled<Vec<(Value, usize)>> = LPooled::take();
         let mut rest = data;
         while values.len() < max && !rest.is_empty() {
             let mut after = rest;
             match rep::decode_marked_data(&mut after) {
                 Ok(v) => {
-                    values.push(v);
+                    values.push((v, data.len() - after.len()));
                     rest = after
                 }
                 Err(PackError::BufferShort | PackError::TooBig) if !at_end => break,
@@ -80,10 +84,6 @@ impl FrontFormat for PackedFront {
             }
         }
         Ok((values, data.len() - rest.len()))
-    }
-
-    fn read(target: &CastTarget, env: &Env, values: Value, unnamed: Unnamed) -> Value {
-        target.read_marked_data(env, &Self::TAG, values, unnamed)
     }
 }
 
@@ -138,12 +138,15 @@ mod test {
             let (found, used) =
                 PackedFront::front(&data[..cut], usize::MAX, false, false).unwrap();
             let whole = ends.iter().filter(|e| **e <= cut).count();
-            assert_eq!(&found[..], &values[..whole], "cut at {cut}");
+            let read: Vec<Value> = found.iter().map(|(v, _)| v.clone()).collect();
+            assert_eq!(&read[..], &values[..whole], "cut at {cut}");
+            let at: Vec<usize> = found.iter().map(|(_, end)| *end).collect();
+            assert_eq!(&at[..], &ends[..whole], "cut at {cut}");
             assert_eq!(used, ends[..whole].last().copied().unwrap_or(0), "cut at {cut}");
             let at_end = PackedFront::front(&data[..cut], usize::MAX, true, false);
             assert_eq!(at_end.is_ok(), ends.contains(&cut) || cut == 0, "cut at {cut}");
         }
         let (found, used) = PackedFront::front(&data, 2, false, false).unwrap();
-        assert_eq!((&found[..], used), (&values[..2], ends[1]));
+        assert_eq!((found.len(), used), (2, ends[1]));
     }
 }

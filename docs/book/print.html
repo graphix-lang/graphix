@@ -8262,20 +8262,23 @@ val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 val default_buf_size: u64;
 
 /// What a parser of the front of a buffer found: the bytes after the
-/// whole values there, how many bytes those took, and the values, or why
-/// they are refused. A refusal in `values` is of values that were whole:
-/// the reader takes their bytes and answers it, so the next read is past
-/// them. A parser that cannot tell where a value ends answers its error
-/// alone, and the stream stays where it was.
+/// whole values it answers, how many bytes those took, and the values. A
+/// parser that refuses a value (it is whole, and not what the reader
+/// asked for) answers the values before it; where it is the first,
+/// `values` is its refusal and `used` its bytes alone, so the reader
+/// answers the refusal and the next read is past it. A parser that cannot
+/// tell where a value ends answers its error alone, and the stream stays
+/// where it was.
 type Framed&lt;'v, 'e&gt; = {rest: bytes, used: u64, values: Result&lt;Array&lt;'v&gt;, 'e&gt;};
 
-/// How many values a reader of frames takes at once.
+/// The most values a reader of frames takes at once: a count, or no cap.
 type Batch = [i64, `All];
 
-/// One batch of the values `parse` finds at the front of `s`: `batch` of
-/// them, or fewer where the stream ends first, none at its end; `` `All ``
-/// is every value up to the end. The stream is left after the last value
-/// taken.
+/// One batch of the values `parse` finds at the front of `s`: the values
+/// the stream holds, at most `batch` of them, and none at its end. It
+/// waits for one value where the stream holds none whole, never for a
+/// batch to fill, so what a slow stream has sent is delivered. The stream
+/// is left after the last value taken.
 ///
 /// `parse` is given the bytes the stream holds, with whatever an earlier
 /// read left incomplete in front, and whether the stream has ended
@@ -8312,9 +8315,11 @@ type Clock = [`Next, `Stop, `Free];
 /// has dealt with the batch before holds one batch at a time however slow
 /// it is. A request that finds no value left answers `` `Eof `` and ends
 /// the run; `` `Stop `` ends it with no event, the stream left after the
-/// last value delivered; an error is delivered and ends it. The stream
-/// delivered again during a run is ignored, and after one starts another
-/// from where the stream stands.
+/// last value delivered; an error is delivered and ends it. A value
+/// refused is answered by itself, after the values before it: its error
+/// ends the run with the stream past it. The stream delivered again
+/// during a run is ignored, and after one starts another from where the
+/// stream stands.
 val batches: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
     ?#buf_size: u64,
     #batch: Batch,
@@ -9503,17 +9508,21 @@ val read: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_s
 /// Read the values of a stream to its end, delivering them in batches: a
 /// file of records far larger than memory is one call.
 ///
-/// The stream delivered starts the reading and gives the first batch of
-/// `batch` values (1024 unless said; `` `All `` is everything in one
-/// batch). With no `clock` a batch follows every cycle. With one, each
-/// `` `Next `` gives one more batch, so a consumer that asks when it has
-/// dealt with the batch before, a database write or a request to a
-/// server, holds one batch at a time; `` `Stop `` ends the reading, the
-/// stream left after the last value delivered. A request that finds no
-/// value left answers `` `Eof ``. An error is delivered and ends the
-/// reading: the values of its batch are lost, and a value that does not
-/// read as its type is named by its place in the batch (`[499].qty: ..`).
-/// See [sys::io::batches]. Text is read through `sys::io::cursor(text)`.
+/// The stream delivered starts the reading and gives the first batch. A
+/// batch is the values the stream holds, at most `batch` of them (1024
+/// unless said; `` `All `` is no cap): a reader waits for one value,
+/// never for a batch to fill, so a stream that sends a value now and then
+/// delivers each as it comes. With no `clock` a batch follows every
+/// cycle. With one, each `` `Next `` gives one more batch, so a consumer
+/// that asks when it has dealt with the batch before, a database write or
+/// a request to a server, holds one batch at a time; `` `Stop `` ends the
+/// reading, the stream left after the last value delivered. A request
+/// that finds no value left answers `` `Eof ``. An error is delivered and
+/// ends the reading. A value that does not read as its type loses no
+/// other: the values before it are delivered, the next request answers
+/// its error and takes it alone, and the stream delivered again reads on
+/// past it. See [sys::io::batches]. Text is read through
+/// `sys::io::cursor(text)`.
 ///
 /// `buf_size` is how many bytes are asked of the stream at once (4 MiB
 /// unless said): values larger than it are parsed again at each read, so
@@ -9558,9 +9567,11 @@ Write::write_exact(out, json::write_bytes(user)?)?
 <p><code>json::read_many</code> reads the values of a stream to its end and delivers
 them in batches, each an event, so a file of records far larger than
 memory is one call that holds a batch at a time. The stream delivered
-starts the reading and gives the first batch. <code>#batch</code> is how many values
-a batch holds (1024 unless said, <code>`All</code> for everything at once), and
-the request that finds no value left answers <code>`Eof</code>.</p>
+starts the reading and gives the first batch. A batch is the values the
+stream holds, at most <code>#batch</code> of them (1024 unless said, <code>`All</code> for
+no cap): a reader waits for one value, never for a batch to fill, so a
+socket that sends a record now and then delivers each as it comes. The
+request that finds no value left answers <code>`Eof</code>.</p>
 <pre><code class="language-graphix fragment">type Rec = {id: i64, name: string};
 let f = sys::fs::open(`Read, path)?;
 let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#batch: 1000, f);
@@ -9586,11 +9597,11 @@ let stored = store(recs)?;
 clock &lt;- stored ~ `Next
 </code></pre>
 <p>An error is delivered and ends the reading. A value that does not read as
-its type is named by its place in its batch (<code>[499].qty: can't cast ..</code>),
-and that batch is taken from the stream and not delivered: the stream
-delivered again reads on from the value after it. The stream delivered
-while it is being read is ignored. Text is read through
-<code>sys::io::cursor(text)</code>.</p>
+its type loses no other: the values before it are delivered, the next
+request answers its error (<code>qty: can't cast ..</code>) and takes that value
+alone, and the stream delivered again reads on from the value after it.
+The stream delivered while it is being read is ignored. Text is read
+through <code>sys::io::cursor(text)</code>.</p>
 <p>A reader asks its stream for <code>#buf_size</code> bytes at a time, 4 MiB unless
 said. A value that fits in the buffer is parsed once, or twice where a
 read cut it. A larger one is parsed again from its start as each read

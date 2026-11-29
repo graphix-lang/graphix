@@ -248,8 +248,8 @@ run!(a_stream_of_ones_own_reads_under_a_buffer, r##"{
     let ahead = BufRead::fill(gap ~ b, u64:100)$;
     let two = Read::read(ahead ~ b, u64:2)$;
     let rest: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, two ~ b);
-    (one, buffer::to_string(ahead)$, buffer::to_string(two)$, array::group(rest, |n, _| n == 4))
-}"##, prints(r#"[i64:10, "20 ", "20", [[i64:30, i64:40], [i64:50, i64:60], [i64:70], "Eof"]]"#); FuseExpect::Jit);
+    (one, buffer::to_string(ahead)$, buffer::to_string(two)$, array::group(rest, |n, _| n == 6))
+}"##, prints(r#"[i64:10, "20 ", "20", [[i64:30], [i64:40], [i64:50], [i64:60], [i64:70], "Eof"]]"#); FuseExpect::Jit);
 
 // A writable cursor is a file in memory: a write at its position
 // overwrites and grows it, a read reads what was written, and `take`
