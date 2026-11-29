@@ -26,7 +26,7 @@ use graphix_compiler::{
 use graphix_rt::GXRt;
 use netidx::{path::Path, publisher::Typ, subscriber::Value};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
-use netidx_value::{FromValue, Num};
+use netidx_value::{FromValue, Num, ValArray};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -146,6 +146,44 @@ impl CastTarget {
     /// The target of a value of the `Result` type `result`.
     pub fn of_result(env: &Env, result: Option<&Type>) -> Self {
         let typ = result.and_then(|t| result_cast_type(env, t));
+        let check_keys = typ.as_ref().is_some_and(|t| t.holds_abstract(env));
+        Self { typ, check_keys }
+    }
+
+    /// The target of an element of this target, an array.
+    pub fn element(&self, env: &Env) -> Self {
+        let elem = self.typ.as_ref().and_then(|t| {
+            t.with_deref(|t| match t? {
+                Type::Array(e) => Some((**e).clone()),
+                _ => None,
+            })
+        });
+        let typ = elem.filter(|t| castable(env, t));
+        let check_keys = typ.as_ref().is_some_and(|t| t.holds_abstract(env));
+        Self { typ, check_keys }
+    }
+
+    /// The target of the field `name` of the struct the `Result` a call
+    /// returns holds, past a `Result` the field itself may be.
+    pub fn of_field(env: &Env, resolved: Option<&FnType>, name: &str) -> Self {
+        let mut held = resolved.and_then(|ft| cast_target(&ft.rtype));
+        // the struct may be written by a name
+        while let Some(named) = held.as_ref().and_then(|t| {
+            t.with_deref(|t| t.filter(|t| matches!(t, Type::Ref(_))).cloned())
+        }) {
+            held = named.lookup_ref(env).ok()
+        }
+        let field = held.and_then(|t| {
+            t.with_deref(|t| match t? {
+                Type::Struct(fields) => {
+                    fields.iter().find(|(n, _, _)| n == name).map(|(_, t, _)| t.clone())
+                }
+                _ => None,
+            })
+        });
+        // the field may hold a `Result` of what is read
+        let field = field.map(|t| cast_target(&t).unwrap_or(t));
+        let typ = field.filter(|t| castable(env, t));
         let check_keys = typ.as_ref().is_some_and(|t| t.holds_abstract(env));
         Self { typ, check_keys }
     }
@@ -362,6 +400,138 @@ impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
         Some(coretraits::with_display_hooks(ctx, |env| {
             F::read(&self.target, env, parsed, unnamed)
         }))
+    }
+}
+
+/// A format whose values a reader takes off the front of a buffer: what
+/// frames a stream of them.
+pub trait FrontFormat: Debug + Send + Sync + 'static {
+    const NAME: &str;
+    const TAG: ArcStr;
+
+    /// The whole values at the front of `data`, at most `max` of them,
+    /// and how many bytes they take. Where more data may follow
+    /// (`!at_end`), a value the data cuts short is left for it, as is one
+    /// that runs to the data's end and may go on; at the end the first is
+    /// an error tagged `TAG` and the second is whole. `exact` as
+    /// [`ReadFormat::prepare_args`] has it.
+    fn front(
+        data: &[u8],
+        max: usize,
+        at_end: bool,
+        exact: bool,
+    ) -> std::result::Result<(LPooled<Vec<Value>>, usize), Value>;
+
+    /// The array of what `front` found, read into the reader's type.
+    fn read(target: &CastTarget, env: &Env, values: Value, unnamed: Unnamed) -> Value;
+}
+
+/// A builtin over `(#strict, #max, #at_end, data)` that takes the values
+/// at the front of `data` with `F` and answers `{rest, used, values}`: the
+/// bytes after them, the bytes they took, and the values cast to its call
+/// site's element type, or the cast's refusal. A refusal is of values the
+/// data held whole, so `used` counts them and a reader moves past them.
+#[derive(Debug)]
+pub struct TypedFront<F> {
+    target: CastTarget,
+    /// The target of one value: a read of one refuses it by itself.
+    element: CastTarget,
+    exact: bool,
+    format: PhantomData<fn() -> F>,
+}
+
+impl<F> TypedFront<F> {
+    fn new(env: &Env, target: CastTarget) -> Self {
+        Self {
+            exact: target.holds_exact_number(env),
+            element: target.element(env),
+            target,
+            format: PhantomData,
+        }
+    }
+}
+
+impl<F> Default for TypedFront<F> {
+    fn default() -> Self {
+        Self {
+            target: CastTarget::default(),
+            element: CastTarget::default(),
+            exact: false,
+            format: PhantomData,
+        }
+    }
+}
+
+impl<F> ImageState for TypedFront<F> {
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        self.target.encode(buf)
+    }
+
+    fn image_decode<R: Rt>(
+        ctx: &mut ExecCtx<'_, R>,
+        buf: &mut &[u8],
+    ) -> Result<Self, PackError> {
+        Ok(Self::new(&ctx.env, CastTarget::decode(buf)?))
+    }
+}
+
+impl<R: Rt, F: FrontFormat> EvalCached<R> for TypedFront<F> {
+    const NAME: &str = F::NAME;
+    const EFFECT: Effect = Effect::Stateless(None);
+
+    fn init(
+        ctx: &mut CompileCtx<R>,
+        _typ: &FnType,
+        resolved: Option<&FnType>,
+        _scope: &Scope,
+        _from: &[Node<R>],
+        _top_id: ExprId,
+    ) -> Self {
+        Self::new(&ctx.env, CastTarget::of_field(&ctx.env, resolved, "values"))
+    }
+
+    fn typecheck1(
+        &mut self,
+        ctx: &mut CompileCtx<R>,
+        _from: &mut [Node<R>],
+        resolved: &FnType,
+    ) -> Result<()> {
+        *self =
+            Self::new(&ctx.env, CastTarget::of_field(&ctx.env, Some(resolved), "values"));
+        Ok(())
+    }
+
+    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+        let unnamed = unnamed(from.get::<bool>(0)?);
+        let max = match from.value(1)? {
+            Value::I64(n) => usize::try_from(*n).unwrap_or(0),
+            _ => usize::MAX,
+        };
+        let at_end = from.get::<bool>(2)?;
+        let data = match from.value(3)? {
+            Value::String(s) => bytes::Bytes::from_owner(s.clone()),
+            Value::Bytes(b) => (**b).clone(),
+            _ => return None,
+        };
+        let (mut values, used) = match F::front(&data, max, at_end, self.exact) {
+            Ok(found) => found,
+            Err(e) => return Some(e),
+        };
+        let values = coretraits::with_display_hooks(ctx, |env| match &mut values[..] {
+            [one] => match F::read(&self.element, env, one.clone(), unnamed) {
+                e @ Value::Error(_) => e,
+                v => Value::Array(ValArray::from_iter_exact([v].into_iter())),
+            },
+            _ => {
+                let all = Value::Array(ValArray::from_iter_exact(values.drain(..)));
+                F::read(&self.target, env, all, unnamed)
+            }
+        });
+        Some(rep::structure_of_fields([
+            rep::make_field(literal!("rest"), Value::Bytes(data.slice(used..).into())),
+            rep::make_field(literal!("used"), Value::U64(used as u64)),
+            rep::make_field(literal!("values"), values),
+        ]))
     }
 }
 

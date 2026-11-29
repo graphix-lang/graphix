@@ -430,7 +430,7 @@ impl Cast for Sorted {
         }
     }
 };
-let s: Result<Sorted, [`JsonErr(string), `InvalidCast(string)]> =
+let s: Result<Sorted, json::ReadError> =
     json::read("{\"Sorted\": \[2, 1\]}")
 ```
 

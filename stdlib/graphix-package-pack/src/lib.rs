@@ -7,9 +7,12 @@ use bytes::Bytes;
 use graphix_compiler::{
     abstract_value::to_marked_data, env::Env, errf, rep, typ::Unnamed,
 };
-use graphix_package_core::{CachedArgs, CachedVals, CastTarget, ReadFormat, TypedRead};
-use netidx_core::pack::Pack;
+use graphix_package_core::{
+    CachedArgs, CachedVals, CastTarget, FrontFormat, ReadFormat, TypedFront, TypedRead,
+};
+use netidx_core::pack::{Pack, PackError};
 use netidx_value::{PBytes, ValArray, Value};
+use poolshark::local::LPooled;
 
 #[derive(Debug)]
 struct Packed;
@@ -48,6 +51,42 @@ impl ReadFormat for Packed {
 
 type PackRead = CachedArgs<TypedRead<Packed>>;
 
+#[derive(Debug)]
+struct PackedFront;
+
+impl FrontFormat for PackedFront {
+    const NAME: &str = "pack_read_front";
+    const TAG: ArcStr = literal!("PackErr");
+
+    fn front(
+        data: &[u8],
+        max: usize,
+        at_end: bool,
+        _exact: bool,
+    ) -> std::result::Result<(LPooled<Vec<Value>>, usize), Value> {
+        let mut values: LPooled<Vec<Value>> = LPooled::take();
+        let mut rest = data;
+        while values.len() < max && !rest.is_empty() {
+            let mut after = rest;
+            match rep::decode_marked_data(&mut after) {
+                Ok(v) => {
+                    values.push(v);
+                    rest = after
+                }
+                Err(PackError::BufferShort) if !at_end => break,
+                Err(e) => return Err(errf!(Self::TAG, "{e}")),
+            }
+        }
+        Ok((values, data.len() - rest.len()))
+    }
+
+    fn read(target: &CastTarget, env: &Env, values: Value, unnamed: Unnamed) -> Value {
+        target.read_marked_data(env, &Self::TAG, values, unnamed)
+    }
+}
+
+type PackReadFront = CachedArgs<TypedFront<PackedFront>>;
+
 fn fc_write_bytes(args: &[Value]) -> Option<Value> {
     let v = match to_marked_data(args.first()?) {
         Ok(v) => v,
@@ -71,6 +110,7 @@ graphix_package_core::fast_builtin!(
 graphix_derive::defpackage! {
     builtins => [
         PackRead,
+        PackReadFront,
         PackWriteBytes,
     ],
 }

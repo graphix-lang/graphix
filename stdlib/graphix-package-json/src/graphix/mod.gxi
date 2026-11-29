@@ -23,9 +23,22 @@
 // sqlite::sqlite_query_reads_the_columns_its_target_names and
 // typ::cast::tests::a_struct_reads_the_fields_it_names. The probe now prints what it
 // expected.
-/// Parse JSON from a string or bytes.
+use sys::io::BufRead;
+
+/// What a read answers when it fails: the text is not JSON, a value does
+/// not read as the type asked, the stream failed, or the stream has ended.
+type ReadError = [`JsonErr(string), `InvalidCast(string), `IOError(string), `Eof];
+
+/// Read one JSON value: the whole of a string or bytes, in the cycle the
+/// text arrives, or the next value of a stream that reads with a buffer
+/// ([sys::io::BufRead]: a file, a socket, a memory cursor).
 ///
-/// To parse a stream, read it first — `json::read(Read::read_all(f)?)`.
+/// A stream gives one value a call and is left right after it, so the
+/// next call, or any other read, takes what follows; calls of one site
+/// are answered in order. At the end of the stream the answer is the
+/// error `` `Eof ``. A value that is JSON and does not read as the type
+/// asked is taken, so the next call is past it; text that is not JSON
+/// leaves the stream where it was, and every later read fails as it did.
 /// A struct of the target reads the fields it names, at every depth: a
 /// field of the data it does not name is dropped, or refused under
 /// `#strict: true`. A field the data omits reads as null where its type
@@ -41,7 +54,7 @@
 /// `[Port, u8]` and `` [Transparent<Port>, `A] `` are refused. Inside the
 /// data an abstract type's `from_value` reads, abstract values are bare
 /// and carry no tag.
-val read: fn<'b: Concrete + JsonData>(?#strict: bool, input: [string, bytes]) -> Result<'b, [`JsonErr(string), `InvalidCast(string)]>;
+val read: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, input: [string, bytes, 'r]) -> Result<'b, ReadError>;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of

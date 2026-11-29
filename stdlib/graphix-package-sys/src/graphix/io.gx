@@ -74,6 +74,91 @@ impl Write for Stderr {
 
 impl Close for Stderr { let close = |s| 'sys_io_close };
 
+// What one fill of a frame reader decides: the batch is whole (its parts,
+// and how many bytes of the fill to take), more is needed (what the parse
+// left, the parts so far and their count, and the whole fill taken), the
+// values were refused (the refusal, and the bytes of the fill they took),
+// or the parse failed.
+type Step<'v, 'e> = [
+    `Done(Array<Array<'v>>, u64),
+    `More(bytes, Array<Array<'v>>, i64, u64),
+    `Refused(Error<'e>, u64),
+    `Failed(Error<'e>)
+];
+
+// Each fill decides once, in the cycle it arrives (`on c`), and each
+// consume is asked by that decision alone (a `fresh` arm, its stream
+// sampled on the decision): a select gives its arm's last value again
+// when its scrutinee fires, and a call fires once for each argument that
+// does. `parse` and `max` are passed as they stand, never delivered again:
+// a function delivered again fires its calls with what they last gave.
+let rec gather = 'r: BufRead, 'v: Any, 'e: Any |
+    parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
+    max: Batch,
+    s: 'r,
+    carry: bytes,
+    acc: Array<Array<'v>>,
+    have: i64
+| -> Result<Array<'v>, ['e, `IOError(string)]> {
+    let chunk = BufRead::fill(s);
+    select chunk {
+        error as e => e,
+        bytes as c => {
+            let step: Step<'v, 'e> = on c {
+                let at_end = buffer::len(c) == u64:0;
+                let left: Batch = select max { `All => `All, i64 as m => m - have };
+                select parse(#at_end, #max: left, buffer::concat(carry, c)) {
+                    error as e => `Failed(e),
+                    f => select f.values {
+                        error as e => `Refused(e, f.used - buffer::len(carry)),
+                        vs => {
+                            let got = array::len(vs);
+                            let full = select left { `All => false, i64 as m => got >= m };
+                            let all = array::push(acc, vs);
+                            select (full, at_end) {
+                                (true, _) => `Done(all, f.used - buffer::len(carry)),
+                                (false, true) => `Done(all, u64:0),
+                                (false, false) => `More(f.rest, all, have + got, buffer::len(c))
+                            }
+                        }
+                    }
+                }
+            };
+            select step {
+                d@ `Done(all, n) => fresh d {
+                    let k = BufRead::consume(d ~ s, n);
+                    select k { error as e => e, null as z => z ~ array::flatten(all) }
+                },
+                m@ `More(rest, all, had, n) => fresh m {
+                    let k = BufRead::consume(m ~ s, n);
+                    select k {
+                        error as e => e,
+                        null as z => gather(parse, max, z ~ s, z ~ rest, z ~ all, z ~ had)
+                    }
+                },
+                r@ `Refused(why, n) => fresh r {
+                    let k = BufRead::consume(r ~ s, n);
+                    select k { error as e => e, null as z => z ~ why }
+                },
+                `Failed(e) => e
+            }
+        }
+    }
+};
+
+let frames = 'r: BufRead, 'v: Any, 'e: Any |
+    #batch: Batch,
+    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
+    s: 'r
+| -> Result<Array<'v>, ['e, `IOError(string)]> {
+    let done = never();
+    let one = |s: 'r| gather(parse, batch, s, s ~ buffer::from_string(""), s ~ [], s ~ 0);
+    let queued = queuefn(#trigger: done, one);
+    let r = queued(s);
+    done <- r;
+    r
+};
+
 let stdin = |trigger: Any| -> Stdin 'sys_io_stdin;
 let stdout = |trigger: Any| -> Stdout 'sys_io_stdout;
 let stderr = |trigger: Any| -> Stderr 'sys_io_stderr;

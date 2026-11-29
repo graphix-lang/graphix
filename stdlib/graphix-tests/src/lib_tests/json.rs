@@ -8,23 +8,23 @@ use netidx::subscriber::Value;
 
 run!(json_i64, r#"{let v: i64 = json::read(json::write_str(42)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(42)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(json_f64, r#"{let v: f64 = json::read(json::write_str(3.14)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::F64(f)) if *f == 3.14)
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(json_bool, r#"{let v: bool = json::read(json::write_str(true)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(json_null, r#"{let v: null = json::read(json::write_str(null)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Null))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(json_string, r#"{let v: string = json::read(json::write_str("hello")$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(json_array, r#"{
     let arr: Array<i64> = json::read(json::write_str([1, 2, 3])$)?;
@@ -38,7 +38,7 @@ run!(json_array, r#"{
     } else {
         false
     }
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(json_struct, r#"{
     type S = {x: i64, y: string};
@@ -47,17 +47,40 @@ run!(json_struct, r#"{
 }"#, |v: Result<&Value>| {
     // a struct comes back as a sorted array of pairs
     format!("{}", v.unwrap()) == r#"[["x", i64:42], ["y", "hi"]]"#
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // An optional field reads the array it holds, and an optional small
 // integer that does not hold the number is an InvalidCast, never absent.
 run!(json_optional_fields_read_exactly, r#"{
     type W = {small: [i8, null], weights: [Array<f64>, null]};
     let w: W = json::read("{\"small\": 7, \"weights\": \[1, 2\]}")?;
-    let r: Result<{small: [i8, null]}, [`JsonErr(string), `InvalidCast(string)]> =
+    let r: Result<{small: [i8, null]}, json::ReadError> =
         json::read("{\"small\": 300}");
     (w, select r { error as e => "[e]", _ => "read" })
 }"#, prints(r#"[[["small", i8:7], ["weights", [f64:1., f64:2.]]], "error:`InvalidCast(\"small: can't cast 300 to [i8, null]: no primitive conversion\")"]"#); FuseExpect::Jit);
+
+// A stream that reads with a buffer gives one JSON value a call and is
+// left right after it. A value refused for its type is taken, so the next
+// call is past it, and the end of the stream is the error `Eof.
+run!(json_reads_a_stream_one_value_a_call, r##"{
+    type Rec = {id: i64, name: string};
+    let c = sys::io::cursor(r#"{"id": 1, "name": "a", "x": 0}
+{"id": 2, "name": "b"} 4 {"id": 3, "name": "c"}"#);
+    let go = 0;
+    let r: Result<Rec, json::ReadError> = json::read(go ~ c);
+    go <- select count(r) { n if n < 5 => n, _ => never() };
+    array::group(r, |i, _| i == 5)
+}"##, prints(r#"[[["id", i64:1], ["name", "a"]], [["id", i64:2], ["name", "b"]], error:["InvalidCast", "can't cast 4 to { id: i64, name: string }: not a struct"], [["id", i64:3], ["name", "c"]], error:"Eof"]"#); FuseExpect::Jit);
+
+// Calls made faster than a stream answers are answered in order, each
+// after the one before.
+run!(json_stream_reads_of_one_site_queue, r##"{
+    let c = sys::io::cursor("1 2 3 4");
+    let step = 0;
+    step <- select step { n if n < 3 => n + 1, _ => never() };
+    let r: Result<i64, json::ReadError> = json::read(step ~ c);
+    array::group(r, |i, _| i == 4)
+}"##, prints("[i64:1, i64:2, i64:3, i64:4]"); FuseExpect::Jit);
 
 // A typed read of text answers in the cycle its text arrives, as
 // `str::parse` does: each text is beside its own reading, never the one
@@ -77,7 +100,7 @@ run!(text_reads_answer_in_the_cycle_of_their_text, r#"{
 run!(json_reads_the_fields_its_target_names, r##"{
     type Item = {name: string, qty: i64};
     type Order = {id: i64, items: Array<Item>};
-    type R = Result<Order, [`JsonErr(string), `InvalidCast(string)]>;
+    type R = Result<Order, json::ReadError>;
     let doc = r#"{"id": 1, "at": "now", "items": [{"name": "a", "qty": 2, "sku": 9}]}"#;
     let o: Order = json::read(doc)?;
     let strict: R = json::read(#strict: true, doc);
@@ -106,7 +129,7 @@ run!(json_read_bytes, r#"{
     v
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(42)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(json_pretty, r#"{
     let compact = json::write_str({a: 1, b: 2})$;
@@ -117,7 +140,7 @@ run!(json_pretty, r#"{
 }; FuseExpect::Jit);
 
 run!(json_invalid, r#"{
-    let r: Result<i64, [`JsonErr(string), `InvalidCast(string)]> = json::read("not json{{{");
+    let r: Result<i64, json::ReadError> = json::read("not json{{{");
     is_err(r)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
@@ -127,7 +150,7 @@ run!(json_nested, r#"{
     type Nested = {items: Array<i64>, meta: {count: i64}};
     let obj: Nested = json::read(json::write_str({items: [1, 2], meta: {count: 2}})$)?;
     obj
-}"#, prints(r#"[["items", [i64:1, i64:2]], ["meta", [["count", i64:2]]]]"#); FuseExpect::None);
+}"#, prints(r#"[["items", [i64:1, i64:2]], ["meta", [["count", i64:2]]]]"#); FuseExpect::Jit);
 
 // json over a tcp stream, read back from the other end.
 run!(json_stream_tcp, r#"{
@@ -193,7 +216,7 @@ run!(json_nested_struct_cast, r#"{
 // data is never read into an error, and an error never casts into data
 const JSON_READ_NEVER_AN_ERROR: &str = r##"
 {
-  type JE = [`JsonErr(string), `InvalidCast(string)];
+  type JE = json::ReadError;
   let forged: Result<{port: i64}, JE> = json::read(r#"["JsonErr", "forged"]"#);
   let sel = select json::read(r#"{"x": 1, "y": 2}"#) {
     error as _ => "err",
@@ -274,7 +297,7 @@ async fn deepest_written_reads_back(
             "{{ let v: {typ} = {v}; \
              select json::write_str(v) {{ \
                error as e => \"WRITE [e]\", \
-               s => {{ let r: Result<{typ}, [`JsonErr(string), `InvalidCast(string)]> = json::read(s); \
+               s => {{ let r: Result<{typ}, json::ReadError> = json::read(s); \
                  select r {{ error as e => \"READ [e]\", _ => \"ok\" }} }} \
              }} }}"
         )
@@ -425,7 +448,7 @@ run!(writers_choose_members_by_kind, r#"{
 // A map keyed by datetimes or durations is written as its pairs, each key
 // as such a value is, so it reads back into its type (x-rerun-3-01).
 run!(time_map_keys_read_back, r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let m: Map<datetime, i64> = {datetime:"2020-01-01T00:00:00Z" => 1};
     let d: Map<duration, i64> = {duration:1.5s => 2};
     let m2: Result<Map<datetime, i64>, E> = json::read(json::write_str(m)$);
@@ -440,7 +463,7 @@ run!(time_map_keys_read_back, r#"{
 // write as: one keyed by bare variants or by an abstract string type is
 // written as its pairs, and reads back into its type.
 run!(string_data_map_keys_read_back, r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     type Id = Abstract<string>;
     impl Cast for Id {};
     let m: Map<[`A, `B], i64> = {`A => 1, `B => 2};
@@ -456,7 +479,7 @@ run!(string_data_map_keys_read_back, r#"{
 // what does not fit, a float target the float nearest it, and a read with
 // neither an f64 (small-pkgs-02).
 run!(json_number_read_exactly, r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let show = |r: Result<[i64, decimal, f64], E>| select r { error as _ => "refused", v => "[v]" };
     let a: Result<i64, E> = json::read("-9223372036854775809");
     let b: Result<i64, E> = json::read("-9223372036854776000");
@@ -471,7 +494,7 @@ run!(json_number_read_exactly, r#"{
 // into Any or a string is the f64 a read with no integer gives, and one
 // read into a decimal stays exact (x-kind-markers-06).
 run!(json_exact_number_is_per_position, r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let a: Result<{n: i64, s: string, xs: Array<Any>}, E> = json::read(
         "{\"n\": 1, \"s\": 0.1000000000000000000001, \"xs\": \[0.1000000000000000000001, 9007199254740993.5\]}"
     );
@@ -479,12 +502,12 @@ run!(json_exact_number_is_per_position, r#"{
         "{\"d\": 0.1000000000000000000001, \"x\": 0.1000000000000000000001}"
     );
     (a$.s, a$.xs, b$.d, b$.x)
-}"#, prints(r#"["0.1", [f64:0.1, f64:9007199254740994.], decimal:0.1000000000000000000001, f64:0.1]"#); FuseExpect::None);
+}"#, prints(r#"["0.1", [f64:0.1, f64:9007199254740994.], decimal:0.1000000000000000000001, f64:0.1]"#); FuseExpect::Jit);
 
 // A number past f64's range is an error, never a NaN the text never held
 // (x-engine-collections-05).
 run!(json_number_out_of_range, r#"{
-    let r: Result<f64, [`JsonErr(string), `InvalidCast(string)]> = json::read("1e400");
+    let r: Result<f64, json::ReadError> = json::read("1e400");
     select r { error as e => "[e]", v => "[v]" }
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if s.starts_with("error:`JsonErr(\"number out of range"))
@@ -499,7 +522,7 @@ async fn written_bytes_count_as_a_container() -> Result<()> {
 run!(
     composite_map_keys_use_pairs,
     r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let round_trip = 'k: Ordered + Concrete |m: Map<'k, i64>| {
         let r: Result<Map<'k, i64>, E> = json::read(json::write_str(m)$);
         select r { error as _ => false, v => v == m }
@@ -518,7 +541,7 @@ run!(
 run!(
     mixed_class_map_keys_use_pairs,
     r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let round_trip = 'k: Ordered + Concrete |m: Map<'k, i64>| {
         let r: Result<Map<'k, i64>, E> = json::read(json::write_str(m)$);
         select r { error as _ => false, v => v == m }
@@ -543,7 +566,7 @@ run!(
 run!(
     json_target_float_beside_an_integer_refused,
     r#"{
-    let r: Result<[duration, i64], [`JsonErr(string), `InvalidCast(string)]> =
+    let r: Result<[duration, i64], json::ReadError> =
         json::read("2.0");
     r
 }"#,
@@ -580,7 +603,7 @@ run!(
     json_applied_recursive_typedef_reads_back,
     r#"{
     type R<'a> = [`Nil, `Cons('a, R<'a>)];
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let v: R<u64> = `Cons(u64:1, `Cons(u64:2, `Nil));
     let r: Result<R<u64>, E> = json::read(json::write_str(v)$);
     (r$ == v, r$)
@@ -601,7 +624,7 @@ run!(
             i => Id(i)
         }
     };
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let rt = |v: [Id, `B(string)]| -> bool {
         let r: Result<[Id, `B(string)], E> = json::read(json::write_str(v)$);
         r$ == v
@@ -609,7 +632,7 @@ run!(
     [rt(Id(3)), rt(`B("x")), rt(`B("12"))]
 }"#,
     prints("[true, true, true]");
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // Two keys of a map under `Any` that write as one value are refused when
@@ -637,7 +660,7 @@ run!(colliding_bytes_and_array_keys_are_refused, r#"{
 run!(decimal_excess_precision_rounds, r#"{
     let text = "12345678901234567890.123456789123";
     let expected = decimal:12345678901234567890.123456789;
-    let a: Result<decimal, [`JsonErr(string), `InvalidCast(string)]> = json::read(text);
+    let a: Result<decimal, json::ReadError> = json::read(text);
     let b: Result<decimal, `ParseError(string)> = str::parse(text);
     let c = cast<decimal>(text);
     [a$ == expected, b$ == expected, c$ == expected]
@@ -646,19 +669,19 @@ run!(decimal_excess_precision_rounds, r#"{
 // A decimal is written as an exact JSON number, so it reads back as
 // itself (small-pkgs-08).
 run!(json_decimal_written_as_an_exact_number, r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let d = decimal:12345678901234567890.123456789;
     let u: [decimal, null] = decimal:1.10;
     let back: Result<[decimal, null], E> = json::read(json::write_str(u)$);
     let exact: Result<decimal, E> = json::read(json::write_str(d)$);
     (json::write_str(d)$, json::write_str(u)$, back$ == u, exact$ == d)
-}"#, prints(r#"["12345678901234567890.123456789", "1.10", true, true]"#); FuseExpect::None);
+}"#, prints(r#"["12345678901234567890.123456789", "1.10", true, true]"#); FuseExpect::Jit);
 
 // A decimal of seventeen significant digits round trips: JSON reads its
 // text as the f64 it names, which casts to the decimal by its shortest
 // text.
 run!(json_seventeen_digit_decimal_round_trips, r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let v: Array<decimal> = [decimal:0.30000000000000004, decimal:1.0000000000000002, decimal:0.1234567890123456];
     let j = json::write_str(v)$;
     let back: Result<Array<decimal>, E> = json::read(j);
@@ -670,7 +693,7 @@ run!(json_seventeen_digit_decimal_round_trips, r#"{
 // over it (`NoError`), json's member choice and the typed printer each
 // expand a name once a walk.
 run!(json_and_print_over_a_dag_of_named_unions, r#"{
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     type L1 = [`A, `B];
     type M1 = [`A, `C];
     type L2 = [L1, M1];
@@ -745,7 +768,7 @@ fn with_forms(body: &str) -> String {
 // and `Transparent<T>` writes T's data bare; a union of tags beside null
 // and a map keyed by an abstract type, written as its pairs, read back.
 run!(json_forms_read_back, &with_forms(r#"
-type E = [`JsonErr(string), `InvalidCast(string)];
+type E = json::ReadError;
 let e: Doc = {d with o: Transparent(Port(u16:83))};
 let j = json::write_str(d)$;
 let back: Result<Doc, E> = json::read(j);
@@ -756,7 +779,7 @@ let eb: Result<Doc, E> = json::read(json::write_str(e)$);
 // A read takes an abstract value only from the object its type's name
 // keys, and under `Transparent` only its data bare.
 run!(json_abstract_reads_only_its_object, &with_forms(r#"
-type E = [`JsonErr(string), `InvalidCast(string)];
+type E = json::ReadError;
 let bare: Result<Ito, E> = json::read("3");
 let other: Result<Ito, E> = json::read("{\"Port\": 3}");
 let t: Result<Transparent<Ito>, E> = json::read("3");
@@ -776,7 +799,7 @@ run!(json_transparent_null_reads_back_as_the_option, r#"{
             n => Z(n)
         }
     };
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let a: [Transparent<Z>, null] = Transparent(Z(0));
     let b: [Transparent<Z>, null] = Transparent(Z(5));
     let ra: Result<[Transparent<Z>, null], E> = json::read(json::write_str(a)$);
@@ -789,7 +812,7 @@ run!(json_transparent_null_reads_back_as_the_option, r#"{
 run!(json_abstract_holding_itself_reads_back, r#"{
     type N = Abstract<[N, `L(i64)]>;
     impl Cast for N {};
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let v = N(N(`L(1)));
     let r: Result<N, E> = json::read(json::write_str(v)$);
     (json::write_str(v)$, r$ == v)
@@ -841,7 +864,7 @@ run!(
     r#"{
     type K = string;
     type AK = [`A(K), `B];
-    type E = [`JsonErr(string), `InvalidCast(string)];
+    type E = json::ReadError;
     let x: Array<[`A(K), `A(string), `B]> = [`A("x"), `B];
     let y: Array<[AK, `A(string)]> = [`A("y"), `B];
     let (jx, jy) = (json::write_str(x)$, json::write_str(y)$);
@@ -963,7 +986,7 @@ pub(crate) fn with_nested_abstracts(body: &str) -> String {
 // are wrapped. `Transparent` around a `Transparent` writes what the inner
 // one does.
 run!(json_abstract_data_holding_abstracts_reads_back, &with_nested_abstracts(r#"
-type E = [`JsonErr(string), `InvalidCast(string)];
+type E = json::ReadError;
 let j = json::write_str(d)$;
 let back: Result<Doc, E> = json::read(j);
 (j, back$ == d)
@@ -1010,7 +1033,7 @@ run!(
     json_from_value_data_abstract_beside_a_tag_refused,
     &with_from_value_data(
         r#"
-type E = [`JsonErr(string), `InvalidCast(string)];
+type E = json::ReadError;
 type Bx = Abstract<{s: Array<[S, `A]>}>;
 impl Cast for Bx {
     let from_value = |v| select cast<{s: Array<[S, `A]>}>(v) { error as e => e, r => Bx(r) }
@@ -1077,7 +1100,7 @@ json::write_str(d)
 // read back; there a member that writes null reads back as the outer
 // null, as under Transparent.
 run!(json_from_value_data_tags_read_back, &with_from_value_data(r#"
-type E = [`JsonErr(string), `InvalidCast(string)];
+type E = json::ReadError;
 type Rep = {t: Array<[`A, `B(i64), null]>, p: [Port, null], n: [N, null]};
 type Bx = Abstract<Rep>;
 impl Cast for Bx {

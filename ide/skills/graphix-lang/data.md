@@ -10,7 +10,11 @@ i64 (u64 past it) and any other number is f64. probe:
 design/review-2026-11-16/repro/lang-skill-json-any-integers.gx (lang-skill-03) -->
 A type-directed read (`json::read`,
 `str::parse`) takes its target from the annotation it reaches, and the
-target must settle concrete (its `'b: Concrete` bound). `str::parse` reads
+target must settle concrete (its `'b: Concrete` bound). `json::read` of a
+string or bytes reads the whole text in the same cycle; of a stream
+(`sys::io::BufRead`: a file, a socket, `sys::io::cursor(text)`) it reads
+the next value, one a call, answered in order, and the error `` `Eof ``
+at the end. Its error type is `json::ReadError`. `str::parse` reads
 what Graphix prints: a `string` target is the text itself; any other
 target reads the text as a Graphix literal (`(1, "a")`, `{x: 1}`,
 `` `B(3) ``, `[<1, 2>]`, `{"k" => 1}`) cast to it, else the bare text cast

@@ -13,8 +13,8 @@ use graphix_compiler::{
     typ::{FnType, Type, Unnamed},
 };
 use graphix_package_core::{
-    CachedArgs, CachedVals, CastTarget, Form, ReadFormat, ReadInput, Shape, TypedRead,
-    f32_as_written, shape,
+    CachedArgs, CachedVals, CastTarget, Form, FrontFormat, ReadFormat, ReadInput, Shape,
+    TypedFront, TypedRead, f32_as_written, shape,
 };
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
@@ -358,6 +358,77 @@ impl ReadFormat for Json {
 
 type JsonRead = CachedArgs<TypedRead<Json>>;
 
+/// One JSON value, read as [`JsonValue`] reads it with `EXACT`.
+struct Front<const EXACT: bool>(Value);
+
+impl<'de, const EXACT: bool> Deserialize<'de> for Front<EXACT> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        JsonValue { exact: EXACT }.deserialize(d).map(Front)
+    }
+}
+
+/// The whole values at the front of `data` ([`FrontFormat::front`]).
+fn front<const EXACT: bool>(
+    data: &[u8],
+    max: usize,
+    at_end: bool,
+) -> serde_json::Result<(LPooled<Vec<Value>>, usize)> {
+    let mut values: LPooled<Vec<Value>> = LPooled::take();
+    let mut used = 0;
+    let mut stream =
+        serde_json::Deserializer::from_slice(data).into_iter::<Front<EXACT>>();
+    while values.len() < max {
+        match stream.next() {
+            // nothing but space is left
+            None => {
+                used = data.len();
+                break;
+            }
+            Some(Ok(Front(v))) => {
+                let end = stream.byte_offset();
+                // a number or a literal has no closing byte: one that runs
+                // to the end of the data may go on in what follows it
+                let closed = matches!(data[end - 1], b'}' | b']' | b'"');
+                if end == data.len() && !at_end && !closed {
+                    break;
+                }
+                values.push(v);
+                used = end
+            }
+            Some(Err(e)) if e.is_eof() && !at_end => break,
+            Some(Err(e)) => return Err(e),
+        }
+    }
+    Ok((values, used))
+}
+
+#[derive(Debug)]
+struct JsonFront;
+
+impl FrontFormat for JsonFront {
+    const NAME: &str = "json_read_front";
+    const TAG: ArcStr = literal!("JsonErr");
+
+    fn front(
+        data: &[u8],
+        max: usize,
+        at_end: bool,
+        exact: bool,
+    ) -> std::result::Result<(LPooled<Vec<Value>>, usize), Value> {
+        let found = match exact {
+            true => front::<true>(data, max, at_end),
+            false => front::<false>(data, max, at_end),
+        };
+        found.map_err(|e| errf!(Self::TAG, "{e}"))
+    }
+
+    fn read(target: &CastTarget, env: &Env, values: Value, unnamed: Unnamed) -> Value {
+        target.read_text(env, &Self::TAG, values, true, unnamed)
+    }
+}
+
+type JsonReadFront = CachedArgs<TypedFront<JsonFront>>;
+
 /// `[pretty, value]` as JSON, `value` written as its type at the call
 /// site says, or the error to answer with.
 fn encode(
@@ -409,6 +480,7 @@ graphix_package_core::typed_fast_builtin!(
 graphix_derive::defpackage! {
     builtins => [
         JsonRead,
+        JsonReadFront,
         JsonWriteStr,
         JsonWriteBytes,
     ],

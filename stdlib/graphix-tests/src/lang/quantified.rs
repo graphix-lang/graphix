@@ -2211,7 +2211,7 @@ run!(
     a_read_asked_through_an_instance_of_generic_data_is_decided,
     r#"{ let t = (|n| n, json::read("7")$); let u: (fn(n: i64) -> i64, i64) = t; u.1 }"#,
     is(Value::I64(7));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // What a definition's own cell became is no type asked of a value outside

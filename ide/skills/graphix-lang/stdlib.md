@@ -49,7 +49,9 @@ error (`str::concat()`); it could never fire.
 `sys::io::cursor_mut(text)` is a file in memory (`Read`, `Lines`,
 `Write`, `sys::fs::Seek`; `sys::io::take(c)` takes its contents);
 `BufRead::fill(s)` shows the bytes a stream holds without taking them and
-`BufRead::consume(s, n)` takes n of them.
+`BufRead::consume(s, n)` takes n of them. `sys::io::frames(#batch,
+#parse, s)` reads one batch of values from a stream with a parser of the
+front of a buffer; `json::read(s)` is built on it.
 
 ## Line reader retries
 

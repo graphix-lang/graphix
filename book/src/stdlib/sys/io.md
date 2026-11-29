@@ -101,8 +101,9 @@ reads implements it.
 
 `json` and `toml` parse from `bytes` or a `string` and serialize to
 either; `pack` reads and writes `bytes`; `xls` reads `bytes` and has no
-writer. Reading a document from a stream is therefore just
-reading the stream:
+writer. `json::read` also reads the next value of any stream that
+implements `BufRead`. Reading a whole document from a stream is reading
+the stream:
 
 ```graphix,fragment
 use sys::io::{Read, Write};

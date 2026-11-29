@@ -443,6 +443,34 @@ val cursor_mut: fn(data: [string, bytes]) -&gt; CursorMut;
 
 /// Take everything `c` holds, leaving it empty at its start.
 val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+
+/// What a parser of the front of a buffer found: the bytes after the
+/// whole values there, how many bytes those took, and the values, or why
+/// they are refused. A refusal in `values` is of values that were whole:
+/// the reader takes their bytes and answers it, so the next read is past
+/// them. A parser that cannot tell where a value ends answers its error
+/// alone, and the stream stays where it was.
+type Framed&lt;'v, 'e&gt; = {rest: bytes, used: u64, values: Result&lt;Array&lt;'v&gt;, 'e&gt;};
+
+/// How many values a reader of frames takes at once.
+type Batch = [i64, `All];
+
+/// One batch of the values `parse` finds at the front of `s`: `batch` of
+/// them, or fewer where the stream ends first, none at its end; `` `All ``
+/// is every value up to the end. The stream is left after the last value
+/// taken.
+///
+/// `parse` is given the bytes the stream holds, with whatever an earlier
+/// read left incomplete in front, and whether the stream has ended
+/// (`at_end`). It answers the whole values at their front, at most `max`.
+/// A value the bytes cut short it leaves for the next read, unless
+/// `at_end`, where that is its error. Calls of one site are answered in
+/// order, each after the one before.
+val frames: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
+    #batch: Batch,
+    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -&gt; Result&lt;Framed&lt;'v, 'e&gt;, 'e&gt;,
+    s: 'r
+) -&gt; Result&lt;Array&lt;'v&gt;, ['e, `IOError(string)]&gt;;
 </code></pre>
 <h2 id="which-stream-implements-what"><a class="header" href="#which-stream-implements-what">Which stream implements what</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>type</th><th>Read, Lines, BufRead</th><th>Write</th><th>Close</th><th>other</th></tr></thead><tbody>
@@ -487,8 +515,9 @@ reads implements it.</p>
 <h2 id="parsing-and-writing-formats"><a class="header" href="#parsing-and-writing-formats">Parsing and writing formats</a></h2>
 <p><code>json</code> and <code>toml</code> parse from <code>bytes</code> or a <code>string</code> and serialize to
 either; <code>pack</code> reads and writes <code>bytes</code>; <code>xls</code> reads <code>bytes</code> and has no
-writer. Reading a document from a stream is therefore just
-reading the stream:</p>
+writer. <code>json::read</code> also reads the next value of any stream that
+implements <code>BufRead</code>. Reading a whole document from a stream is reading
+the stream:</p>
 <pre><code class="language-graphix fragment">use sys::io::{Read, Write};
 
 let f = sys::fs::open(`Read, path)?;

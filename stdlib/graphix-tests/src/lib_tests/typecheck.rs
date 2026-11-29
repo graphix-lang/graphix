@@ -22,7 +22,7 @@ run!(str_parse_no_type, r#"str::parse("42")"#, refused("the type 'b must be know
 // json::read with a concrete type.
 run!(json_typed_i64, r#"{let v: i64 = json::read("42")?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(42)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // json::read with a struct type.
 run!(
@@ -44,23 +44,23 @@ run!(
     let v: i64 = decoder("42")?;
     v
 }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::None);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::Jit);
 
 // A function wrapping a deserializer with an explicit return type.
 run!(
     late_bind_wrap,
     r#"{
-    let decode = |data: [string, bytes]| -> Result<i64, [`JsonErr(string), `IOErr(string), `InvalidCast(string)]> json::read(data);
+    let decode = |data: [string, bytes]| -> Result<i64, json::ReadError> json::read(data);
     let v: i64 = decode(json::write_str(99)$)?;
     v
 }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(99))) }; FuseExpect::None);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(99))) }; FuseExpect::Jit);
 
 // Multiple calls to the same typed wrapper.
 run!(
     late_bind_multi_json,
     r#"{
-    let apply = |f: fn(x: [string, bytes]) -> Result<i64, [`JsonErr(string), `IOErr(string), `InvalidCast(string)]>, data| f(data);
+    let apply = |f: fn(x: [string, bytes]) -> Result<i64, json::ReadError>, data| f(data);
     let a: i64 = apply(json::read, json::write_str(42)$)?;
     let b: i64 = apply(json::read, json::write_str(42)$)?;
     a + b
@@ -72,7 +72,7 @@ run!(
 run!(
     late_bind_mixed_deser,
     r#"{
-    let apply = |f: fn(x: bytes) -> Result<i64, [`JsonErr(string), `PackErr(string), `IOErr(string), `InvalidCast(string)]>, data| f(data);
+    let apply = |f: fn(x: bytes) -> Result<i64, [`JsonErr(string), `PackErr(string), `InvalidCast(string), `IOError(string), `Eof]>, data| f(data);
     let a: i64 = apply(json::read, json::write_bytes(42)$)?;
     let b: i64 = apply(pack::read, pack::write_bytes(42)$)?;
     a + b
@@ -84,7 +84,7 @@ run!(
     late_bind_struct,
     r#"{
     type Point = {x: i64, y: i64};
-    let decode = |data: [string, bytes]| -> Result<Point, [`JsonErr(string), `IOErr(string), `InvalidCast(string)]> json::read(data);
+    let decode = |data: [string, bytes]| -> Result<Point, json::ReadError> json::read(data);
     let p: Point = decode(json::write_str({x: 10, y: 20})$)?;
     p.x + p.y
 }"#,
@@ -98,7 +98,7 @@ run!(
     hof_map_json_read,
     r#"{
     let data = [json::write_str(42)$];
-    let results: Array<Result<i64, [`JsonErr(string), `IOErr(string), `InvalidCast(string)]>> =
+    let results: Array<Result<i64, json::ReadError>> =
         array::map(data, json::read);
     results[0]
 }"#,
@@ -127,7 +127,7 @@ run!(
         ];
         array::fold(data, 0, |acc, s| acc + json::read(s)$)
     }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::None);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::Jit);
 
 // array::init: json::read in an unannotated init closure.
 run!(
@@ -135,7 +135,7 @@ run!(
     r#"{
     let s = json::write_str(42)$;
     let results =
-        array::init(1, |i| -> Result<i64, [`JsonErr(string), `IOErr(string), `InvalidCast(string)]> json::read(s));
+        array::init(1, |i| -> Result<i64, json::ReadError> json::read(s));
     results[0]
 }"#,
     |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::Jit);
@@ -147,7 +147,7 @@ run!(
     use list::*;
     let s = json::write_str(7)$;
     let results =
-        list::init(1, |i| -> Result<i64, [`JsonErr(string), `IOErr(string), `InvalidCast(string)]> json::read(s));
+        list::init(1, |i| -> Result<i64, json::ReadError> json::read(s));
     list::head(results)
 }"#,
     |v: Result<&Value>| { matches!(v, Ok(Value::I64(7))) }; FuseExpect::Jit);
@@ -159,7 +159,7 @@ run!(
     hof_nested_map_json_read,
     r#"{
     let data = [[json::write_str(1)$, json::write_str(2)$], [json::write_str(3)$]];
-    let results: Array<Array<Result<i64, [`JsonErr(string), `IOErr(string), `InvalidCast(string)]>>> =
+    let results: Array<Array<Result<i64, json::ReadError>>> =
         array::map(data, |x| array::map(x, json::read));
     let row = results[0]$;
     row[0]$
@@ -175,7 +175,7 @@ run!(
     let v: i64 = filter(json::read(s)$, |x| x > 0);
     v
 }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::None);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::Jit);
 
 // Subscribe type-aware casting.
 

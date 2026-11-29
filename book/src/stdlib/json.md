@@ -8,14 +8,20 @@ inferred from the type annotation at the call site.
 {{#include ../../../stdlib/graphix-package-json/src/graphix/mod.gxi}}
 ```
 
-Parsing takes `bytes` or a `string`, so parsing from a stream is
-reading the stream ([sys::io](sys/io.md)):
+`json::read` reads the whole of a `string` or `bytes`, in the cycle the
+text arrives, or the next value of a stream ([sys::io](sys/io.md)): a
+file, a socket, a memory cursor, anything that implements
+`sys::io::BufRead`. A stream gives one value a call and is left right
+after it, so a file of records far larger than memory is read a record at
+a time, and a protocol that sends a JSON header and then raw bytes reads
+the header with `json::read` and the rest with `Read::read_exact`. At the
+end of the stream the answer is the error `` `Eof ``.
 
 ```graphix,fragment
-use sys::io::{Read, Write};
+use sys::io::Write;
 
 let f = sys::fs::open(`Read, path)?;
-let user: {name: string, age: i64} = json::read(Read::read_all(f)?)?;
+let user: {name: string, age: i64} = json::read(f)?;
 
 let out = sys::tcp::connect(addr)?;
 Write::write_exact(out, json::write_bytes(user)?)?

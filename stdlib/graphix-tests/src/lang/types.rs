@@ -562,10 +562,7 @@ async fn concrete_targets_are_known_where_they_settle() -> Result<()> {
             r#"{ let p = |s| str::parse(s); let x: Result<i64, `ParseError(string)> = p("41"); x$ + 1 }"#,
             42,
         ),
-        (
-            r#"{ let r: Result<i64, [`JsonErr(string), `InvalidCast(string)]> = json::read("41"); r$ + 1 }"#,
-            42,
-        ),
+        (r#"{ let r: Result<i64, json::ReadError> = json::read("41"); r$ + 1 }"#, 42),
         (
             r#"{ let p = |s: string| -> Result<i64, `ParseError(string)> str::parse(s); p("41")$ + 1 }"#,
             42,
@@ -1135,7 +1132,7 @@ run!(
     json_target_union_its_data_cannot_tell_apart_refused,
     r#"{
   type S = [{a: i64}, Array<(string, i64)>];
-  let r: Result<S, [`InvalidCast(string), `JsonErr(string)]> = json::read("{}");
+  let r: Result<S, json::ReadError> = json::read("{}");
   r
 }"#,
     refused("'b: JsonData refuses [Array<(string, i64)>, { a: i64 }]")
@@ -1156,10 +1153,10 @@ const JSON_TARGET_MEMBERS_WRITTEN_APART: &str = r#"
 {
   type V = [`I(i64), `F(f64), `A, `B(string), `S({n: string}), `T((string, i64)), null];
   let vs: Array<V> = [`I(1), `F(f64:1.0), `A, `B("x"), `S({n: "y"}), `T(("k", 1)), null];
-  let back: Result<Array<V>, [`InvalidCast(string), `JsonErr(string)]> =
+  let back: Result<Array<V>, json::ReadError> =
     json::read(json::write_str(vs)$);
   let w: [Array<string>, null] = ["k"];
-  let wb: Result<[Array<string>, null], [`InvalidCast(string), `JsonErr(string)]> =
+  let wb: Result<[Array<string>, null], json::ReadError> =
     json::read(json::write_str(w)$);
   (back$ == vs, wb$ == w)
 }
@@ -13319,18 +13316,18 @@ run!(
 // an error.
 run!(typed_reads_exact_or_refused, r##"{
     let refused = |r: Any| select r { error as _ => true, _ => false };
-    let b: Result<i64, [`JsonErr(string), `InvalidCast(string)]> = json::read(r"[[7, 8], 9]");
+    let b: Result<i64, json::ReadError> = json::read(r"[[7, 8], 9]");
     let c: Result<{port: i64}, [`TomlErr(string), `InvalidCast(string)]> =
         toml::read(r"port = [8080, 1]");
-    let d: Result<null, [`JsonErr(string), `InvalidCast(string)]> = json::read("42");
-    let e: Result<{x: [null, i64]}, [`JsonErr(string), `InvalidCast(string)]> =
+    let d: Result<null, json::ReadError> = json::read("42");
+    let e: Result<{x: [null, i64]}, json::ReadError> =
         json::read(r#"{"x": [1, 2]}"#);
-    let f: Result<{a: [i64, Error<string>]}, [`JsonErr(string), `InvalidCast(string)]> =
+    let f: Result<{a: [i64, Error<string>]}, json::ReadError> =
         json::read(r#"{"a": "oops"}"#);
     [refused(b), refused(c), refused(d), refused(e), refused(f)]
 }"##, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == "[true, true, true, true, true]")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A finite type whose parameters grow a few times is decided as usual.
 run!(
@@ -14567,11 +14564,11 @@ run!(
 run!(
     a_variant_reads_only_its_own_tag,
     r#"{
-  let other: Result<`A(string, i64), [`InvalidCast(string), `JsonErr(string)]> =
+  let other: Result<`A(string, i64), json::ReadError> =
     json::read(json::write_str(`B(2))$);
-  let bare: Result<[`A(i64, i64), `B(i64, i64)], [`InvalidCast(string), `JsonErr(string)]> =
+  let bare: Result<[`A(i64, i64), `B(i64, i64)], json::ReadError> =
     json::read(r"[1, 2]");
-  let own: Result<`A(string, i64), [`InvalidCast(string), `JsonErr(string)]> =
+  let own: Result<`A(string, i64), json::ReadError> =
     json::read(json::write_str(`A("x", 2))$);
   (select other { error as _ => "refused", _ => "read" },
    select bare { error as _ => "refused", _ => "read" },
@@ -14626,14 +14623,14 @@ run!(
 run!(
     any_mixed_numbers_order_by_value,
     r#"{
-  let xs: Result<Array<Any>, [`JsonErr(string), `InvalidCast(string)]> =
+  let xs: Result<Array<Any>, json::ReadError> =
     json::read(r"[3, 2.5, 1, 0.5]");
   let a: Any = i64:3;
   let b: Any = f64:2.5;
   (array::sort(xs$), a < b, a > b)
 }"#,
     prints("[[f64:0.5, i64:1, f64:2.5, i64:3], false, true]");
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // A float against a decimal is compared as the binary fraction it is:

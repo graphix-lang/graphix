@@ -247,3 +247,31 @@ val cursor_mut: fn(data: [string, bytes]) -> CursorMut;
 
 /// Take everything `c` holds, leaving it empty at its start.
 val take: fn(c: CursorMut) -> Result<bytes, `IOError(string)>;
+
+/// What a parser of the front of a buffer found: the bytes after the
+/// whole values there, how many bytes those took, and the values, or why
+/// they are refused. A refusal in `values` is of values that were whole:
+/// the reader takes their bytes and answers it, so the next read is past
+/// them. A parser that cannot tell where a value ends answers its error
+/// alone, and the stream stays where it was.
+type Framed<'v, 'e> = {rest: bytes, used: u64, values: Result<Array<'v>, 'e>};
+
+/// How many values a reader of frames takes at once.
+type Batch = [i64, `All];
+
+/// One batch of the values `parse` finds at the front of `s`: `batch` of
+/// them, or fewer where the stream ends first, none at its end; `` `All ``
+/// is every value up to the end. The stream is left after the last value
+/// taken.
+///
+/// `parse` is given the bytes the stream holds, with whatever an earlier
+/// read left incomplete in front, and whether the stream has ended
+/// (`at_end`). It answers the whole values at their front, at most `max`.
+/// A value the bytes cut short it leaves for the next read, unless
+/// `at_end`, where that is its error. Calls of one site are answered in
+/// order, each after the one before.
+val frames: fn<'r: BufRead, 'v: Any, 'e: Any>(
+    #batch: Batch,
+    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
+    s: 'r
+) -> Result<Array<'v>, ['e, `IOError(string)]>;

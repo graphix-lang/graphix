@@ -48,8 +48,8 @@ let p: Any = {x: 5};
 run!(json_round_trip_through_cast, &with_sorted(r##"
 let d: Doc = {name: "a", nums: Sorted([1, 2]), at: Pt({x: 1, y: null})};
 let j = json::write_str(d)$;
-let back: Result<Doc, [`JsonErr(string), `InvalidCast(string)]> = json::read(j);
-let bad: Result<Doc, [`JsonErr(string), `InvalidCast(string)]> =
+let back: Result<Doc, json::ReadError> = json::read(j);
+let bad: Result<Doc, json::ReadError> =
     json::read(r#"{"name": "b", "nums": {"Sorted": [2, 1]}, "at": {"Pt": {"x": 3}}}"#);
 "[j] [back] [bad]"
 "##), |v: Result<&Value>| {
@@ -78,7 +78,7 @@ run!(cast_without_cast_refused, r#"{
 
 run!(read_without_cast_refused, r#"{
     type Box = Abstract<i64>;
-    let r: Result<Box, [`JsonErr(string), `InvalidCast(string)]> = json::read("3");
+    let r: Result<Box, json::ReadError> = json::read("3");
     r
 }"#, refused("Box has no Cast implementation, so no read, cast or writer reaches it"); FuseExpect::None);
 
@@ -181,9 +181,9 @@ run!(
     "/test.gx" => r#"
         mod inner;
         let w = json::write_str(inner::mk(3))$;
-        let bad: Result<inner::Pos, [`JsonErr(string), `InvalidCast(string)]> =
+        let bad: Result<inner::Pos, json::ReadError> =
             json::read("{\"Pos\": \[-1\]}");
-        let good: Result<inner::Pos, [`JsonErr(string), `InvalidCast(string)]> =
+        let good: Result<inner::Pos, json::ReadError> =
             json::read("{\"Pos\": \[5\]}");
         let result = "[w] [bad] [good]"
     "#,

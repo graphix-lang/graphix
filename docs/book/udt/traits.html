@@ -500,7 +500,7 @@ impl Cast for Sorted {
         }
     }
 };
-let s: Result&lt;Sorted, [`JsonErr(string), `InvalidCast(string)]&gt; =
+let s: Result&lt;Sorted, json::ReadError&gt; =
     json::read("{\"Sorted\": \[2, 1\]}")
 </code></pre>
 <p><code>s</code> is the error <code>can't cast [2, 1] to Sorted: not sorted</code>. JSON and TOML

@@ -190,18 +190,18 @@ run!(
 // [null].
 run!(omitted_required_field_refused, r##"{
     let refused = |r: Any| select r { error as _ => true, _ => false };
-    let c: Result<{a: i64, b: string}, [`JsonErr(string), `InvalidCast(string)]> =
+    let c: Result<{a: i64, b: string}, json::ReadError> =
         json::read(r#"{"a": 1}"#);
-    let n: Result<{a: i64, b: Array<[i64, null]>}, [`JsonErr(string), `InvalidCast(string)]> =
+    let n: Result<{a: i64, b: Array<[i64, null]>}, json::ReadError> =
         json::read(r#"{"a": 1}"#);
     let t: Result<{a: i64, b: string}, [`TomlErr(string), `InvalidCast(string)]> =
         toml::read("a = 1");
-    let o: Result<{a: i64, b: [string, null]}, [`JsonErr(string), `InvalidCast(string)]> =
+    let o: Result<{a: i64, b: [string, null]}, json::ReadError> =
         json::read(r#"{"a": 1}"#);
     (refused(c), refused(n), refused(t), o$)
 }"##, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == r#"[true, true, true, [["a", i64:1], ["b", null]]]"#)
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 /// What toml::write_str writes, toml::read reads back: a table holding
 /// the deepest arrays the reader takes round-trips, and one array
