@@ -43,6 +43,15 @@ data remains readable but cannot recover a kind that was erased.
 A sync variadic builtin called with no positional argument is a compile
 error (`str::concat()`); it could never fire.
 
+## Mapping a file
+
+`sys::fs::mmap(path)` is a file's contents as `bytes` that are its mapping,
+read only: nothing is copied, a file larger than memory maps, and
+`sys::io::cursor(bytes)` reads it as a stream. The bytes are the file's:
+another process truncating it stops the program at the next read past
+the new end (a bus error, no error value). Use it on a file nothing else
+writes; `sys::fs::read_all_bin` copies.
+
 ## Memory streams
 
 `sys::io::cursor(text)` reads a string or bytes as a stream and

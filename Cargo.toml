@@ -59,6 +59,7 @@ immutable-chunkmap = { version = "2.1.5", features = ["pool", "serde"] }
 imhm = "0.1.0"
 indexmap = "2"
 log = "0.4"
+memmap2 = "0.9"
 lsp-server = "0.7"
 crossbeam-channel = "0.5"
 crossbeam-deque = "0.8"

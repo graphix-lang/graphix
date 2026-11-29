@@ -1003,6 +1003,7 @@ graphix_derive::defpackage! {
         watch::WatchEvents,
         fs::ReadAll,
         fs::ReadAllBin,
+        fs::Mmap,
         fs::WriteAll,
         fs::WriteAllBin,
         fs::RemoveFile,

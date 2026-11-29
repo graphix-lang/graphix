@@ -72,7 +72,7 @@ libc = { workspace = true }
 tempfile = { workspace = true }
 bytes = { workspace = true }
 dirs = { workspace = true }
-memmap2 = "0.9"
+memmap2 = { workspace = true }
 anyhow = { workspace = true }
 arcstr = { workspace = true }
 clap = { workspace = true }

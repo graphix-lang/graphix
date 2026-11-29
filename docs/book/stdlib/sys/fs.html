@@ -243,6 +243,21 @@ val read_all: fn(path: string) -&gt; Result&lt;string, `IOError(string)&gt;;
 /// - an OS specific error occurs while trying to read path
 val read_all_bin: fn(path: string) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 
+/// Map the file at `path` into memory, read only, and return its contents
+/// as bytes that are the mapping itself: no byte is read until something
+/// uses it, none is copied, and a file larger than memory maps. Every
+/// part of the bytes shares the mapping, which lasts as long as any of
+/// them does. `sys::io::cursor(bytes)` reads it as a stream.
+///
+/// The bytes are the file's, not a copy of it: where another process
+/// writes the file they change, and where one truncates it a later read
+/// of the bytes past the new end stops this process (a bus error; no
+/// error value is raised). Map a file nothing else is writing, and read a
+/// file that something may with [read_all_bin].
+///
+/// An error if path is not a regular file, or the OS refuses the mapping.
+val mmap: fn(path: string) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+
 /// Write data to path. If path does not exist it will be created. If path exists it
 /// will be truncated and it's contents will be replaced with data.
 val write_all: fn(#path: string, data: string) -&gt; Result&lt;null, `IOError(string)&gt;;
@@ -305,6 +320,23 @@ let rewound = Seek::seek(f, written ~ `Start(u64:0))?;
 let text = buffer::to_string(Read::read_all(rewound ~ f)?)?;
 Close::close(text ~ f)?
 </code></pre>
+<h2 id="mapping-a-file"><a class="header" href="#mapping-a-file">Mapping a file</a></h2>
+<p><code>sys::fs::mmap(path)</code> answers a file's contents as <code>bytes</code> that are the
+file's pages in memory, read only: nothing is read until it is used and
+nothing is copied, so a file larger than memory maps, and a program that
+looks at a part of a large file pays for that part. Every part of the
+bytes shares the mapping. They are bytes like any other: <code>sys::io::cursor</code>
+reads them as a stream, so a typed reader reads a mapped file of records.</p>
+<pre><code class="language-graphix fragment">type Rec = {id: i64, name: string};
+let data = sys::fs::mmap(path)?;
+let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; =
+    json::read_many(sys::io::cursor(data))
+</code></pre>
+<p>The bytes are the file, not a copy of it. Where another process writes
+the file they change under the program, and where one truncates it, a
+read of the bytes past the new end stops the program with a bus error:
+no error value is raised. Map a file that nothing else is writing, and
+read one that something may with <code>read_all_bin</code>.</p>
 <h2 id="sysfswatch"><a class="header" href="#sysfswatch">sys::fs::watch</a></h2>
 <pre><code class="language-graphix">/// The type of file system events you are interested in.
 /// The short names, e.g. `Access mean ANY kind of access event.

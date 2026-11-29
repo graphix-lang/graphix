@@ -3,7 +3,10 @@ use bytes::Bytes;
 use graphix_compiler::{errf, rep};
 use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_value::Value;
-use std::{io::SeekFrom, sync::Arc};
+use std::{
+    io::{Error, ErrorKind, SeekFrom},
+    sync::Arc,
+};
 use tokio::io::AsyncSeekExt;
 
 use crate::{Halves, StreamKind, get_stream, metadata::convert_metadata, wrap_file};
@@ -226,6 +229,52 @@ impl EvalCachedAsync for ReadAllBinOp {
 
 pub(crate) type ReadAllBin = CachedArgsAsync<ReadAllBinOp>;
 
+/// The contents of the file at `path` as bytes that are its mapping: no
+/// byte is read until it is used, and none is copied. An empty file maps
+/// to no bytes, since a mapping of none is refused.
+fn map_file(path: &str) -> std::io::Result<Bytes> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Ok(Bytes::new());
+    }
+    // SAFETY: nothing writes through the mapping, which is read only. What
+    // `Mmap::map` cannot promise is that no other process changes the
+    // file: bytes then change under their reader, and a read past a
+    // truncation faults. `sys::fs::mmap` says so to its caller.
+    let map = unsafe { memmap2::Mmap::map(&file)? };
+    Ok(Bytes::from_owner(map))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MmapOp;
+
+impl EvalCachedAsync for MmapOp {
+    type Args = ArcStr;
+
+    const NAME: &str = "sys_fs_mmap";
+
+    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+        cached.get::<ArcStr>(0)
+    }
+
+    fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
+        async move {
+            let opened = path.clone();
+            match tokio::task::spawn_blocking(move || map_file(&opened)).await {
+                Ok(Ok(bytes)) => Value::from(bytes),
+                Ok(Err(e)) => errf!("IOError", "could not map {path}: {e}"),
+                Err(e) => errf!("IOError", "could not map {path}: {e}"),
+            }
+        }
+    }
+}
+
+pub(crate) type Mmap = CachedArgsAsync<MmapOp>;
+
 #[derive(Debug, Default)]
 pub(crate) struct WriteAllOp;
 
@@ -330,6 +379,7 @@ graphix_package_core::unit_image_state!(
     FileTruncateEv,
     ReadAllOp,
     ReadAllBinOp,
+    MmapOp,
     WriteAllOp,
     WriteAllBinOp,
     RemoveFileOp
@@ -344,6 +394,21 @@ mod test {
         pin::pin,
     };
     use tokio::{io::AsyncReadExt, runtime::Builder, sync::oneshot};
+
+    // A part of mapped bytes holds the mapping after the whole is gone.
+    #[test]
+    fn a_part_of_mapped_bytes_keeps_the_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mapped");
+        std::fs::write(&path, b"hello world").unwrap();
+        let all = map_file(path.to_str().unwrap()).unwrap();
+        let part = all.slice(6..);
+        drop(all);
+        assert_eq!(&part[..], b"world");
+        std::fs::write(&path, b"").unwrap();
+        assert!(map_file(path.to_str().unwrap()).unwrap().is_empty());
+        assert!(map_file(dir.path().to_str().unwrap()).is_err());
+    }
 
     fn abort_file_op<F: Future<Output = Value>>(op: impl FnOnce(Arc<Halves>) -> F) {
         Builder::new_current_thread()

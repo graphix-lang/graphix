@@ -83,6 +83,21 @@ val read_all: fn(path: string) -> Result<string, `IOError(string)>;
 /// - an OS specific error occurs while trying to read path
 val read_all_bin: fn(path: string) -> Result<bytes, `IOError(string)>;
 
+/// Map the file at `path` into memory, read only, and return its contents
+/// as bytes that are the mapping itself: no byte is read until something
+/// uses it, none is copied, and a file larger than memory maps. Every
+/// part of the bytes shares the mapping, which lasts as long as any of
+/// them does. `sys::io::cursor(bytes)` reads it as a stream.
+///
+/// The bytes are the file's, not a copy of it: where another process
+/// writes the file they change, and where one truncates it a later read
+/// of the bytes past the new end stops this process (a bus error; no
+/// error value is raised). Map a file nothing else is writing, and read a
+/// file that something may with [read_all_bin].
+///
+/// An error if path is not a regular file, or the OS refuses the mapping.
+val mmap: fn(path: string) -> Result<bytes, `IOError(string)>;
+
 /// Write data to path. If path does not exist it will be created. If path exists it
 /// will be truncated and it's contents will be replaced with data.
 val write_all: fn(#path: string, data: string) -> Result<null, `IOError(string)>;

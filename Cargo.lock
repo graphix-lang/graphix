@@ -3106,6 +3106,7 @@ dependencies = [
  "graphix-rt",
  "immutable-chunkmap",
  "log",
+ "memmap2",
  "netidx",
  "netidx-activation",
  "netidx-core",
