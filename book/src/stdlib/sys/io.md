@@ -65,8 +65,8 @@ A plain read of `lines` there gives the line before.
 | `sys::io::Cursor` | ✓ | | ✓ | `sys::fs::Seek` |
 | `sys::io::CursorMut` | ✓ | ✓ | ✓ | `sys::fs::Seek`, `sys::io::take` |
 
-`sys::io::Buffered<'r>`, a stream of your own under a buffer (below),
-implements `Read` and `BufRead`.
+`sys::io::Buffered`, a reader of your own as a stream (below), implements
+`Read`, `Lines` and `BufRead`, and closes.
 
 A call in the wrong direction — writing to `stdin`, reading from a
 child's stdin pipe — does not compile: the check refuses it with
@@ -101,62 +101,35 @@ the stream), and `BufRead::consume` takes as many as the frame used. What
 a fill shows is shared with the stream, never copied. Every stream that
 reads implements it.
 
-A stream written in Graphix, a decoder or a framer that implements `Read`
-alone, takes a buffer from `sys::io::buffered(r)`: the wrapper fills from
-the stream, consumes, and reads what it holds before it reads more. What a
-fill read ahead is the wrapper's, so a stream once wrapped is read through
-its wrapper alone, and it is wrapped once: each stream delivered to
-`buffered` makes a wrapper with a buffer of its own.
-
-## A reader for a format of your own
-
-`sys::io::frames` reads one batch of values off a stream, and
-`sys::io::batches` reads a stream to its end in batches, for any format a
-function can find the values of. The function is given what the stream
-holds and answers the values at its front, how many bytes they took, and
-what is left: a frame cut short by the end of the buffer is left for the
-next fill, which arrives with it in front. `json::read`, `pack::read` and
-their `read_many` are these two over a parser of their format.
+`BufRead` is a stream the runtime provides: the system streams, the
+memory cursors, another package's stream. The readers written in Rust
+(`json::read_many`, `pack::read`, a line reader) take any of them, and a
+type written in Graphix does not implement it. A reader written in
+Graphix, a decoder or a framer that implements `Read`, becomes such a
+stream by `sys::io::buffered(r)`: each time a read of the stream finds
+nothing, `r` is read and what it gives is fed in. The call that made the
+stream feeds it, so it must stay awake while the stream is read, and a
+reader once wrapped is read through its stream alone.
 
 ```graphix,fragment
-use sys::io::{Batch, Framed};
-
-// a line is a value; a last line with no newline is one at the end of the stream
-let lines = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<string, `Bad(string)>, `Bad(string)> {
-    let text = buffer::to_string_lossy(data);
-    let parts = str::split(#pat: "\n", text);
-    let n = array::len(parts) - 1;
-    let whole = select at_end && str::len(parts[n]$) > 0 { true => parts, false => parts[0..n]$ };
-    let kept = select max {
-        `All => whole,
-        i64 as m => select m < array::len(whole) { true => whole[0..m]$, false => whole }
-    };
-    let used = array::fold(kept, 0, |a, l| a + str::len(l) + 1);
-    let used = select used > str::len(text) { true => str::len(text), false => used };
-    {
-        rest: buffer::from_string(str::sub(#start: used, #len: str::len(text) - used, text)$),
-        used: cast<u64>(used)$,
-        values: kept
-    }
-};
-let batch = sys::io::batches(#batch: 100, #clock: `Free, #parse: lines, f)
+let records = sys::io::buffered(my_decoder);
+let batch: Result<[`Eof, Array<Rec>], json::ReadError> = json::read_many(records)
 ```
 
-`#clock` paces `batches` as it paces
-[`json::read_many`](../json.md#a-stream-of-records): `` `Free `` is a batch
-every cycle, and under a clock of your own each `` `Next `` gives one
-batch and `` `Stop `` ends the reading.
+## Formats over a stream
 
-The other way, `sys::io::write_result(s, data)` writes bytes to a stream
-whole or answers the error they are, which is all a format's writer to a
-stream needs: `json::write` and `pack::write` are it over their encoders.
+`json` and `pack` read and write a stream of values, in Rust, on the
+stream's own buffer: `read` takes the next value, `read_many` reads to the
+end in batches paced by a clock ([json](../json.md#a-stream-of-records)),
+`write` and `write_many` write them. A reader asks its stream for
+`#buf_size` bytes at a time, `sys::io::default_buf_size` (4 MiB) unless
+said. A value the buffer cut short is parsed again, from its start, with
+each read that follows, so the buffer wants to be larger than the values:
+one that fits is parsed at most twice.
 
-Both readers ask the stream for `#buf_size` bytes at a time,
-`sys::io::default_buf_size` (4 MiB) unless said, and every reader built on
-them takes the same label. The parser is given a value the buffer cut
-short again, from its start, with each read that follows, so the buffer
-wants to be larger than the values: one that fits is parsed at most
-twice.
+`sys::io::write_result(s, data)` writes bytes to a stream whole or answers
+the error they are, which is all a format's writer to a stream needs:
+`json::write` and `pack::write` are it over their encoders.
 
 ## Parsing and writing formats
 

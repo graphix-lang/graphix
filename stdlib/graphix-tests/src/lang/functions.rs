@@ -7144,7 +7144,7 @@ run!(
     a_named_callback_returning_a_typed_read_is_decided_by_the_collection,
     r#"{ let t = |s| json::read(s)$; let a: Array<bool> = array::map(["true"], t); a }"#,
     prints("[true]");
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 run!(

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use bytes::{BufMut, Bytes};
+use compact_str::format_compact;
 use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
@@ -10,8 +11,8 @@ use graphix_compiler::{
     typ::FnType,
 };
 use graphix_package_core::{
-    CachedArgs, CachedArgsAsync, CachedVals, EvalCached, EvalCachedAsync, Reclaim, RtVar,
-    seam_value,
+    CachedArgs, CachedArgsAsync, CachedVals, ErrorText, EvalCached, EvalCachedAsync,
+    Reclaim, RtVar, seam_value,
 };
 use netidx_core::pack::PackError;
 use netidx_value::{PBytes, ValArray, Value};
@@ -27,8 +28,12 @@ use tokio::{
 };
 
 use crate::{
-    Halves, ReadTicket, StreamKind, get_stream, memory::Memory, stream_of, wrap_cursor,
-    wrap_cursor_mut, wrap_stderr, wrap_stdin, wrap_stdout,
+    Halves, ReadTicket, StreamKind,
+    fed::{Chunk, Feed},
+    get_stream,
+    memory::Memory,
+    stream_of, wrap_buffered, wrap_cursor, wrap_cursor_mut, wrap_stderr, wrap_stdin,
+    wrap_stdout,
 };
 
 #[derive(Debug, Default)]
@@ -99,7 +104,7 @@ const MAX_READ: u64 = 1 << 20;
 /// peer that never sends a newline cannot grow it without bound.
 const MAX_LINE: usize = 16 << 20;
 
-static LBATCH: LazyLock<Pool<Vec<(BindId, Value)>>> =
+pub(crate) static LBATCH: LazyLock<Pool<Vec<(BindId, Value)>>> =
     LazyLock::new(|| Pool::new(32, 65536));
 
 #[derive(Debug)]
@@ -629,10 +634,7 @@ impl EvalCachedAsync for IoFillEv {
             stream
                 .on_reader("IOError", "read", async |s| {
                     if s.held() == 0 {
-                        let n = n.clamp(1, MAX_FILL) as usize;
-                        s.compact();
-                        s.pending.reserve(n);
-                        s.stream.read_buf(&mut (&mut *s.pending).limit(n)).await?;
+                        s.read_more(n.clamp(1, MAX_FILL) as usize).await?;
                     }
                     Ok(s.show())
                 })
@@ -676,34 +678,108 @@ impl EvalCachedAsync for IoConsumeEv {
 pub(crate) type IoConsume = CachedArgsAsync<IoConsumeEv>;
 
 #[derive(Debug, Default)]
-pub(crate) struct IoFeedEv;
+pub(crate) struct IoFedEv;
 
-impl EvalCachedAsync for IoFeedEv {
-    type Args = (Arc<Halves>, Bytes);
+impl<R: Rt> EvalCached<R> for IoFedEv {
+    const NAME: &str = "sys_io_fed";
+    const EFFECT: Effect = Effect::Sync;
 
-    const NAME: &str = "sys_io_feed";
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((get_stream(cached, 0)?, cached.get::<Bytes>(1)?))
-    }
-
-    /// Add `data` after what the stream holds unread and answer it: the
-    /// stream is the buffer of one that reads from somewhere else.
-    fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            stream
-                .on_reader("IOError", "feed", async move |s| {
-                    s.feed(&data);
-                    Ok(data)
-                })
-                .await
-                .map_or_else(|e| e, |data| Value::Bytes(PBytes::new(data)))
-        }
+    /// A new fed stream for each reader delivered.
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+        cached.value(0)?;
+        let (fed, feed) = crate::fed::fed();
+        Some(wrap_buffered(StreamKind::reader(fed).sharing(feed)))
     }
 }
 
-pub(crate) type IoFeed = CachedArgsAsync<IoFeedEv>;
+pub(crate) type IoFed = CachedArgs<IoFedEv>;
+
+#[derive(Debug, Default)]
+pub(crate) struct IoFeedEv;
+
+impl<R: Rt> EvalCached<R> for IoFeedEv {
+    const NAME: &str = "sys_io_feed";
+    const EFFECT: Effect = Effect::Sync;
+
+    /// Feed a stream what its reader read: bytes, none at its end, or
+    /// its error.
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+        let stream = get_stream(cached, 0)?;
+        let chunk = match cached.value(1)? {
+            Value::Bytes(b) => Chunk::Bytes((**b).clone()),
+            Value::Error(e) => Chunk::Failed(format_compact!("{}", ErrorText(e))),
+            _ => return None,
+        };
+        stream.shared::<Feed>()?.feed(chunk);
+        Some(Value::Null)
+    }
+}
+
+pub(crate) type IoFeed = CachedArgs<IoFeedEv>;
+
+/// `starved`: an event, the bytes wanted, each time a read of a fed
+/// stream finds none.
+#[derive(Debug)]
+pub(crate) struct IoStarved {
+    var: RtVar,
+    out: TagValue,
+}
+
+impl<R: Rt> BuiltIn<R> for IoStarved {
+    const EFFECT: Effect = Effect::Async;
+    const NAME: &str = "sys_io_starved";
+
+    fn init<'a, 'b, 'c, 'd>(
+        ctx: &'a mut CompileCtx<R>,
+        _typ: &'a FnType,
+        _resolved: Option<&'d FnType>,
+        _scope: &'b Scope,
+        _from: &'c [Node<R>],
+        top_id: ExprId,
+    ) -> Result<Box<dyn Apply<R>>> {
+        Ok(Box::new(Self { var: RtVar::new(ctx, top_id), out: TagValue::phantom() }))
+    }
+
+    fn image_decode(
+        ctx: &mut ExecCtx<'_, R>,
+        _from: &[Node<R>],
+        buf: &mut &[u8],
+    ) -> Result<Box<dyn Apply<R>>, PackError> {
+        let var = RtVar::image_decode(ctx, buf)?;
+        Ok(Box::new(Self { var, out: TagValue::phantom() }))
+    }
+}
+
+impl<R: Rt> Apply<R> for IoStarved {
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        self.var.image_encode(buf)
+    }
+
+    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+        if let Some(tv) = seam_value(from[0].update(ctx))
+            && tv.is_fired()
+            && let Some(stream) = stream_of(&tv.value_cloned())
+            && let Some(feed) = stream.shared::<Feed>()
+        {
+            self.var.remint(ctx);
+            let (asks, heard) = mpsc::channel(3);
+            ctx.rt.watch_var(heard);
+            feed.listen(self.var.id, asks)
+        }
+        match ctx.event.variables.get(&self.var.id).map(|v| v.value_cloned()) {
+            Some(want) => self.out.set(TagValue::fired(want)),
+            None => self.out.ride(),
+        }
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+        self.var.release(ctx)
+    }
+
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+        self.out = TagValue::phantom()
+    }
+}
 
 /// The bytes of a string or of bytes, shared with the value.
 fn shared_bytes(v: &Value) -> Option<Bytes> {
@@ -823,6 +899,7 @@ graphix_package_core::unit_image_state!(
     IoCloseEv,
     IoFillEv,
     IoConsumeEv,
+    IoFedEv,
     IoFeedEv,
     IoCursorEv,
     IoCursorMutEv,

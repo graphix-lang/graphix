@@ -13327,7 +13327,7 @@ run!(typed_reads_exact_or_refused, r##"{
     [refused(b), refused(c), refused(d), refused(e), refused(f)]
 }"##, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == "[true, true, true, true, true]")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A finite type whose parameters grow a few times is decided as usual.
 run!(
@@ -14630,7 +14630,7 @@ run!(
   (array::sort(xs$), a < b, a > b)
 }"#,
     prints("[[f64:0.5, i64:1, f64:2.5, i64:3], false, true]");
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 // A float against a decimal is compared as the binary fraction it is:

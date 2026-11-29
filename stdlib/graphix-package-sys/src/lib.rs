@@ -47,6 +47,7 @@ use tokio::{
 
 pub(crate) mod dir;
 pub(crate) mod dirs_mod;
+pub(crate) mod fed;
 pub(crate) mod fs;
 pub(crate) mod io;
 pub mod loader;
@@ -58,6 +59,7 @@ pub(crate) mod process;
 pub(crate) mod tcp;
 pub(crate) mod time;
 pub(crate) mod tls;
+pub mod typed;
 pub(crate) mod watch;
 
 /// A stream with the bytes read ahead of its reader in front of it: what
@@ -137,17 +139,6 @@ impl<S> BufferedRead<S> {
         }
     }
 
-    /// Add `data` after everything read ahead.
-    fn feed(&mut self, data: &Bytes) {
-        match self.held() {
-            0 => {
-                self.compact();
-                self.shown = data.clone()
-            }
-            _ => self.pending.extend_from_slice(data),
-        }
-    }
-
     /// Put `bytes` back in front of what has not been read.
     fn unread(&mut self, bytes: &[u8]) {
         self.settle();
@@ -157,6 +148,17 @@ impl<S> BufferedRead<S> {
     fn into_parts(mut self) -> (S, GPooled<Vec<u8>>) {
         self.settle();
         (self.stream, self.pending)
+    }
+}
+
+impl<S: AsyncRead + Unpin> BufferedRead<S> {
+    /// Read up to `n` more bytes behind everything read ahead: how many
+    /// came, none at the end of the stream.
+    async fn read_more(&mut self, n: usize) -> IoResult<usize> {
+        use tokio::io::AsyncReadExt;
+        self.settle();
+        self.pending.reserve(n);
+        self.stream.read_buf(&mut (&mut *self.pending).limit(n)).await
     }
 }
 
@@ -230,6 +232,8 @@ pub struct StreamKind {
     io: Box<dyn Io>,
     /// The (peer, local) addresses of the socket the object is over.
     addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    /// What the stream's maker shares with the builtins of its type.
+    shared: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for StreamKind {
@@ -247,7 +251,14 @@ struct WriteOnly<W>(W);
 impl StreamKind {
     /// A stream that reads and writes `io`.
     pub fn duplex(io: impl AsyncRead + AsyncWrite + Any + Send + Unpin) -> Self {
-        Self { io: Box::new(io), addrs: None }
+        Self { io: Box::new(io), addrs: None, shared: None }
+    }
+
+    /// The stream with `shared` beside it, which a builtin given the
+    /// handle reads with no lock ([`Halves::shared`]).
+    pub fn sharing(mut self, shared: Arc<dyn Any + Send + Sync>) -> Self {
+        self.shared = Some(shared);
+        self
     }
 
     /// A stream that reads `io`.
@@ -268,14 +279,14 @@ impl StreamKind {
 
     pub(crate) fn tcp(tcp: tokio::net::TcpStream) -> Self {
         let addrs = Self::socket(&tcp);
-        Self { io: Box::new(tcp), addrs }
+        Self { io: Box::new(tcp), addrs, shared: None }
     }
 
     pub(crate) fn tls(
         tls: tokio_rustls::TlsStream<BufferedRead<tokio::net::TcpStream>>,
     ) -> Self {
         let addrs = Self::socket(&tls.get_ref().0.stream);
-        Self { io: Box::new(tls), addrs }
+        Self { io: Box::new(tls), addrs, shared: None }
     }
 
     /// The object, if it is a `T`.
@@ -290,13 +301,13 @@ impl StreamKind {
 
     /// The object taken out, if it is a `T`; else the stream as it was.
     pub fn downcast<T: Any>(self) -> Result<T, Self> {
-        let Self { io, addrs } = self;
+        let Self { io, addrs, shared } = self;
         match (&*io as &dyn Any).is::<T>() {
             true => {
                 let io: Box<dyn Any> = io;
                 Ok(*io.downcast::<T>().unwrap())
             }
-            false => Err(Self { io, addrs }),
+            false => Err(Self { io, addrs, shared }),
         }
     }
 }
@@ -445,6 +456,7 @@ pub struct Halves {
     w: Mutex<Option<WriteHalf<StreamKind>>>,
     /// A socket's (peer, local) addresses, read when it was made.
     addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    shared: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Halves {
@@ -508,7 +520,7 @@ impl Drop for Whole<'_> {
 
 impl Halves {
     fn new(kind: StreamKind) -> Self {
-        let addrs = kind.addrs;
+        let (addrs, shared) = (kind.addrs, kind.shared.clone());
         let (r, w) = tokio::io::split(kind);
         Self {
             closing: AtomicBool::new(false),
@@ -520,6 +532,7 @@ impl Halves {
             stop_lines: OnceLock::new(),
             w: Mutex::new(Some(w)),
             addrs,
+            shared,
         }
     }
 
@@ -624,6 +637,12 @@ impl Halves {
 
     pub(crate) fn addrs(&self) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
         self.addrs
+    }
+
+    /// What the stream's maker shares with the builtins of its type, if
+    /// it is a `T`.
+    pub fn shared<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.shared.as_ref()?.downcast_ref()
     }
 
     pub(crate) fn lines_stopped(&self) -> tokio_watch::Receiver<()> {
@@ -812,6 +831,7 @@ stream_kinds! {
     StderrMark => "sys::io::Stderr", STDERR_WRAPPER, wrap_stderr;
     CursorMark => "sys::io::Cursor", CURSOR_WRAPPER, wrap_cursor;
     CursorMutMark => "sys::io::CursorMut", CURSOR_MUT_WRAPPER, wrap_cursor_mut;
+    BufferedMark => "sys::io::Buffered", BUFFERED_WRAPPER, wrap_buffered;
 }
 
 pub fn get_stream(cached: &CachedVals, idx: usize) -> Option<Arc<Halves>> {
@@ -1087,6 +1107,8 @@ graphix_derive::defpackage! {
         io::IoClose,
         io::IoFill,
         io::IoConsume,
+        io::IoFed,
+        io::IoStarved,
         io::IoFeed,
         io::IoCursor,
         io::IoCursorMut,
@@ -1232,9 +1254,8 @@ mod test {
     }
 
     // What is read ahead is read in one order however it is held: what a
-    // fill showed, then what a reader left, then what was fed, then the
-    // stream. A show takes nothing, and a consume of more than is held
-    // takes nothing.
+    // fill showed, then what a reader left, then the stream. A show takes
+    // nothing, and a consume of more than is held takes nothing.
     #[tokio::test]
     async fn bytes_read_ahead_keep_their_order() {
         use tokio::io::AsyncReadExt;
@@ -1244,9 +1265,8 @@ mod test {
         pending.extend_from_slice(b"ab");
         let mut stream = BufferedRead::new(inner, pending);
         assert_eq!(&stream.show()[..], b"ab");
-        stream.pending.extend_from_slice(b"cd");
-        assert_eq!(stream.held(), 4);
-        stream.feed(&Bytes::from_static(b"ef"));
+        stream.pending.extend_from_slice(b"cdef");
+        assert_eq!(stream.held(), 6);
         assert!(!stream.consume(7));
         assert!(stream.consume(1));
         assert_eq!(&stream.show()[..], b"bcdef");
@@ -1258,7 +1278,9 @@ mod test {
         stream.read_exact(&mut read).await.unwrap();
         assert_eq!(&read, b"defgh");
         assert_eq!(stream.held(), 0);
-        stream.feed(&Bytes::from_static(b"ij"));
+        peer.write_all(b"ij").await.unwrap();
+        assert_eq!(stream.read_more(8).await.unwrap(), 2);
+        assert_eq!(&stream.show()[..], b"ij");
         let (_, pending) = stream.into_parts();
         assert_eq!(&pending[..], b"ij");
     }

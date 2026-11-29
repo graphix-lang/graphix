@@ -201,7 +201,7 @@ run!(omitted_required_field_refused, r##"{
     (refused(c), refused(n), refused(t), o$)
 }"##, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == r#"[true, true, true, [["a", i64:1], ["b", null]]]"#)
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 /// What toml::write_str writes, toml::read reads back: a table holding
 /// the deepest arrays the reader takes round-trips, and one array

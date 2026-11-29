@@ -26,7 +26,7 @@ use graphix_compiler::{
 use graphix_rt::GXRt;
 use netidx::{path::Path, publisher::Typ, subscriber::Value};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
-use netidx_value::{FromValue, Num, ValArray};
+use netidx_value::{FromValue, Num};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -222,6 +222,50 @@ impl CastTarget {
         }
     }
 
+    /// The target of one value of a reader that answers batches,
+    /// `` [`Eof, Array<T>] ``: T.
+    pub fn of_batch(env: &Env, resolved: Option<&FnType>) -> Self {
+        fn element(t: &Type) -> Option<Type> {
+            t.with_deref(|t| match t? {
+                Type::Array(e) => Some((**e).clone()),
+                Type::Set(ts) => ts.iter().find_map(element),
+                _ => None,
+            })
+        }
+        let typ = resolved
+            .and_then(|ft| cast_target(&ft.rtype))
+            .and_then(|t| element(&t))
+            .filter(|t| castable(env, t));
+        let check_keys = typ.as_ref().is_some_and(|t| t.holds_abstract(env));
+        Self { typ, check_keys }
+    }
+
+    /// The values `found` at the front of a buffer, each read into the
+    /// target, and the bytes they take. They stop before one the cast
+    /// refuses; where the first is refused, the answer is its refusal and
+    /// its bytes alone, so the reader that takes them is past it.
+    pub fn read_front<F: FrontFormat>(
+        &self,
+        env: &Env,
+        found: &mut Vec<(Value, usize)>,
+        all: usize,
+        unnamed: Unnamed,
+    ) -> (std::result::Result<LPooled<Vec<Value>>, Value>, usize) {
+        let mut read: LPooled<Vec<Value>> = LPooled::take();
+        let mut before = 0;
+        for (v, end) in found.drain(..) {
+            match self.read_one(env, &F::TAG, v, F::INPUT, unnamed) {
+                Ok(v) => {
+                    read.push(v);
+                    before = end
+                }
+                Err(e) if read.is_empty() => return (Err(e), end),
+                Err(_) => return (Ok(read), before),
+            }
+        }
+        (Ok(read), all)
+    }
+
     /// What a reader whose errors are tagged `tag` hands back: its own
     /// error as it is, and data as [`Self::read_data`] does.
     pub fn read(&self, env: &Env, tag: &ArcStr, v: Value, unnamed: Unnamed) -> Value {
@@ -287,9 +331,9 @@ pub enum ReadInput {
 }
 
 impl ReadInput {
-    /// The argument after `#strict`, when it is a string or bytes.
-    pub fn of(cached: &CachedVals) -> Option<Self> {
-        match cached.value(1)? {
+    /// `v`, when it is a string or bytes.
+    pub fn of(v: &Value) -> Option<Self> {
+        match v {
             Value::String(s) => Some(Self::Str(s.clone())),
             Value::Bytes(b) => Some(Self::Bytes((**b).clone())),
             _ => None,
@@ -304,11 +348,11 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     const TAG: ArcStr;
     type Args;
 
-    /// The arguments `parse` takes, which follow the reader's `#strict`;
-    /// `exact` when the target holds a number read exactly
-    /// ([`CastTarget::holds_exact_number`]), which a number the format
-    /// names past a float's precision should reach exactly.
-    fn prepare_args(cached: &CachedVals, exact: bool) -> Option<Self::Args>;
+    /// What `parse` takes for the reader's `input`, none where the format
+    /// does not read such a value; `exact` when the target holds a number
+    /// read exactly ([`CastTarget::holds_exact_number`]), which a number
+    /// the format names past a float's precision should reach exactly.
+    fn args(input: &Value, exact: bool) -> Option<Self::Args>;
 
     /// The parsed value, or an error tagged `TAG`.
     fn parse(args: Self::Args) -> Value;
@@ -412,7 +456,7 @@ impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
         let unnamed = unnamed(from.get::<bool>(0)?);
-        let parsed = F::parse(F::prepare_args(from, self.exact)?);
+        let parsed = F::parse(F::args(from.value(1)?, self.exact)?);
         Some(coretraits::with_display_hooks(ctx, |env| {
             F::read(&self.target, env, parsed, unnamed)
         }))
@@ -422,7 +466,6 @@ impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
 /// A format whose values a reader takes off the front of a buffer: what
 /// frames a stream of them.
 pub trait FrontFormat: Debug + Send + Sync + 'static {
-    const NAME: &str;
     const TAG: ArcStr;
 
     /// The data a value `front` found is, to the cast that reads it.
@@ -441,130 +484,6 @@ pub trait FrontFormat: Debug + Send + Sync + 'static {
         at_end: bool,
         exact: bool,
     ) -> std::result::Result<(LPooled<Vec<(Value, usize)>>, usize), Value>;
-}
-
-/// A builtin over `(#strict, #max, #at_end, data)` that takes the values
-/// at the front of `data` with `F` and answers `{rest, used, values}`: the
-/// bytes after them, the bytes they took, and the values, each cast to
-/// its call site's element type. The values stop before one the cast
-/// refuses; where the first is refused, `values` is its refusal and
-/// `used` counts it alone, so a reader moves past it.
-#[derive(Debug)]
-pub struct TypedFront<F> {
-    target: CastTarget,
-    element: CastTarget,
-    exact: bool,
-    format: PhantomData<fn() -> F>,
-}
-
-impl<F> TypedFront<F> {
-    fn new(env: &Env, target: CastTarget) -> Self {
-        Self {
-            exact: target.holds_exact_number(env),
-            element: target.element(env),
-            target,
-            format: PhantomData,
-        }
-    }
-}
-
-impl<F> Default for TypedFront<F> {
-    fn default() -> Self {
-        Self {
-            target: CastTarget::default(),
-            element: CastTarget::default(),
-            exact: false,
-            format: PhantomData,
-        }
-    }
-}
-
-impl<F> ImageState for TypedFront<F> {
-    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        self.target.encode(buf)
-    }
-
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
-        Ok(Self::new(&ctx.env, CastTarget::decode(buf)?))
-    }
-}
-
-impl<R: Rt, F: FrontFormat> EvalCached<R> for TypedFront<F> {
-    const NAME: &str = F::NAME;
-    const EFFECT: Effect = Effect::Stateless(None);
-
-    fn init(
-        ctx: &mut CompileCtx<R>,
-        _typ: &FnType,
-        resolved: Option<&FnType>,
-        _scope: &Scope,
-        _from: &[Node<R>],
-        _top_id: ExprId,
-    ) -> Self {
-        Self::new(&ctx.env, CastTarget::of_field(&ctx.env, resolved, "values"))
-    }
-
-    fn typecheck1(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-        resolved: &FnType,
-    ) -> Result<()> {
-        *self =
-            Self::new(&ctx.env, CastTarget::of_field(&ctx.env, Some(resolved), "values"));
-        Ok(())
-    }
-
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
-        let unnamed = unnamed(from.get::<bool>(0)?);
-        let max = match from.value(1)? {
-            Value::I64(n) => usize::try_from(*n).unwrap_or(0),
-            _ => usize::MAX,
-        };
-        let at_end = from.get::<bool>(2)?;
-        let data = match from.value(3)? {
-            Value::String(s) => bytes::Bytes::from_owner(s.clone()),
-            Value::Bytes(b) => (**b).clone(),
-            _ => return None,
-        };
-        let (mut found, all) = match F::front(&data, max, at_end, self.exact) {
-            Ok(found) => found,
-            Err(e) => return Some(e),
-        };
-        let mut read: LPooled<Vec<Value>> = LPooled::take();
-        let mut used = all;
-        let mut refused = None;
-        coretraits::with_display_hooks(ctx, |env| {
-            let mut before = 0;
-            for (v, end) in found.drain(..) {
-                match self.element.read_one(env, &F::TAG, v, F::INPUT, unnamed) {
-                    Ok(v) => {
-                        read.push(v);
-                        before = end
-                    }
-                    Err(e) => {
-                        (used, refused) = match read.is_empty() {
-                            true => (end, Some(e)),
-                            false => (before, None),
-                        };
-                        break;
-                    }
-                }
-            }
-        });
-        let values = match refused {
-            Some(e) => e,
-            None => Value::Array(ValArray::from_iter_exact(read.drain(..))),
-        };
-        Some(rep::structure_of_fields([
-            rep::make_field(literal!("rest"), Value::Bytes(data.slice(used..).into())),
-            rep::make_field(literal!("used"), Value::U64(used as u64)),
-            rep::make_field(literal!("values"), values),
-        ]))
-    }
 }
 
 /// Program arguments stored in LibState. Index 0 is the script filename.

@@ -13,9 +13,9 @@ use graphix_compiler::{
     typ::{CastInput, FnType, Type, Unnamed},
 };
 use graphix_package_core::{
-    CachedArgs, CachedVals, CastTarget, Form, FrontFormat, ReadFormat, ReadInput, Shape,
-    TypedFront, TypedRead, f32_as_written, shape,
+    CastTarget, Form, FrontFormat, ReadFormat, ReadInput, Shape, f32_as_written, shape,
 };
+use graphix_package_sys::typed::{ReadMany, ReadOne, StreamFormat};
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -334,8 +334,8 @@ impl ReadFormat for Json {
     const TAG: ArcStr = literal!("JsonErr");
     type Args = (ReadInput, bool);
 
-    fn prepare_args(cached: &CachedVals, exact: bool) -> Option<(ReadInput, bool)> {
-        Some((ReadInput::of(cached)?, exact))
+    fn args(input: &Value, exact: bool) -> Option<(ReadInput, bool)> {
+        Some((ReadInput::of(input)?, exact))
     }
 
     fn parse((input, exact): (ReadInput, bool)) -> Value {
@@ -355,8 +355,6 @@ impl ReadFormat for Json {
         target.read_text(env, &Self::TAG, v, true, unnamed)
     }
 }
-
-type JsonRead = CachedArgs<TypedRead<Json>>;
 
 /// One JSON value, read as [`JsonValue`] reads it with `EXACT`.
 struct Front<const EXACT: bool>(Value);
@@ -406,7 +404,6 @@ fn front<const EXACT: bool>(
 struct JsonFront;
 
 impl FrontFormat for JsonFront {
-    const NAME: &str = "json_read_front";
     const TAG: ArcStr = literal!("JsonErr");
     const INPUT: CastInput = CastInput::Text { exact_floats: true };
 
@@ -424,7 +421,21 @@ impl FrontFormat for JsonFront {
     }
 }
 
-type JsonReadFront = CachedArgs<TypedFront<JsonFront>>;
+/// JSON as its readers take it: text read whole, or the values of a
+/// stream.
+#[derive(Debug)]
+struct JsonStream;
+
+impl StreamFormat for JsonStream {
+    type Text = Json;
+    type Front = JsonFront;
+
+    const READ: &str = "json_read";
+    const READ_MANY: &str = "json_read_many";
+}
+
+type JsonRead = ReadOne<JsonStream>;
+type JsonReadMany = ReadMany<JsonStream>;
 
 /// `[pretty, value]` as JSON, `value` written as its type at the call
 /// site says, or the error to answer with.
@@ -512,7 +523,7 @@ graphix_package_core::typed_fast_builtin!(
 graphix_derive::defpackage! {
     builtins => [
         JsonRead,
-        JsonReadFront,
+        JsonReadMany,
         JsonWriteStr,
         JsonWriteBytes,
         JsonWriteLines,

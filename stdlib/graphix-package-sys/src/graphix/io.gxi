@@ -155,6 +155,12 @@ trait Lines {
 /// their line reader draw from, so a `fill` and a `read` of one stream
 /// follow each other in order. Two readers running at once take each
 /// other's bytes, as two line readers of one stream do.
+///
+/// A `BufRead` is a stream the runtime provides, which the readers
+/// written in Rust take (`json::read_many`, a line reader): a system
+/// stream, a memory cursor, a stream of another package. A type written
+/// in Graphix does not implement it. A reader written in Graphix becomes
+/// one through [buffered].
 trait BufRead {
     /// The bytes read and not yet consumed, after one read of up to `n`
     /// bytes where there are none: no bytes at the end of the stream. The
@@ -254,91 +260,36 @@ val take: fn(c: CursorMut) -> Result<bytes, `IOError(string)>;
 /// says otherwise: 4 MiB.
 val default_buf_size: u64;
 
-/// What a parser of the front of a buffer found: the bytes after the
-/// whole values it answers, how many bytes those took, and the values. A
-/// parser that refuses a value (it is whole, and not what the reader
-/// asked for) answers the values before it; where it is the first,
-/// `values` is its refusal and `used` its bytes alone, so the reader
-/// answers the refusal and the next read is past it. A parser that cannot
-/// tell where a value ends answers its error alone, and the stream stays
-/// where it was.
-type Framed<'v, 'e> = {rest: bytes, used: u64, values: Result<Array<'v>, 'e>};
-
-/// The most values a reader of frames takes at once: a count, or no cap.
+/// The most values a reader takes at once: a count, or no cap.
 type Batch = [i64, `All];
-
-/// One batch of the values `parse` finds at the front of `s`: the values
-/// the stream holds, at most `batch` of them, and none at its end. It
-/// waits for one value where the stream holds none whole, never for a
-/// batch to fill, so what a slow stream has sent is delivered. The stream
-/// is left after the last value taken.
-///
-/// `parse` is given the bytes the stream holds, with whatever an earlier
-/// read left incomplete in front, and whether the stream has ended
-/// (`at_end`). It answers the whole values at their front, at most `max`.
-/// A value the bytes cut short it leaves for the next read, unless
-/// `at_end`, where that is its error. Calls of one site are answered in
-/// order, each after the one before.
-///
-/// `buf_size` is how many bytes a read asks of the stream at once
-/// ([default_buf_size] unless said). A value that fits in it is parsed
-/// once, or twice where a read cut it; a larger one is parsed again from
-/// its start as each read arrives, so a stream of larger values wants a
-/// larger buffer. A stream being read holds a buffer of this size.
-val frames: fn<'r: BufRead, 'v: Any, 'e: Any>(
-    ?#buf_size: u64,
-    #batch: Batch,
-    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
-    s: 'r
-) -> Result<Array<'v>, ['e, `IOError(string)]>;
 
 /// What paces a reader that keeps delivering: `` `Next `` asks for one
 /// more batch, `` `Stop `` ends the run, and `` `Free `` is a batch every
 /// cycle with nothing asking.
 type Clock = [`Next, `Stop, `Free];
 
-/// Read `s` to its end in batches of the values `parse` finds (as
-/// [frames] does), delivering each as an event: the stream delivered
-/// starts a run and gives its first batch, and every batch after it is
-/// asked for.
+/// A reader written in Graphix as a stream the readers written in Rust
+/// take, from [buffered]: it reads, fills and consumes, frames lines and
+/// closes, as a system stream does.
+type Buffered;
+
+impl Read for Buffered;
+impl Lines for Buffered;
+impl BufRead for Buffered;
+impl Close for Buffered;
+
+/// Make a stream of a reader written in Graphix, a decoder or a framer
+/// that implements [Read], so that whatever takes a [BufRead] takes it:
+/// `json::read_many`, a line reader. A [BufRead] is a stream the runtime
+/// provides, and every system stream is one already.
 ///
-/// With `clock` at `` `Free `` the run asks for itself, a batch a cycle.
-/// Otherwise each `` `Next `` of `clock` gives one batch, counted where it
-/// arrives while a batch is being read, so a consumer that asks when it
-/// has dealt with the batch before holds one batch at a time however slow
-/// it is. A request that finds no value left answers `` `Eof `` and ends
-/// the run; `` `Stop `` ends it with no event, the stream left after the
-/// last value delivered; an error is delivered and ends it. A value
-/// refused is answered by itself, after the values before it: its error
-/// ends the run with the stream past it. The stream delivered again
-/// during a run is ignored, and after one starts another from where the
-/// stream stands.
-val batches: fn<'r: BufRead, 'v: Any, 'e: Any>(
-    ?#buf_size: u64,
-    #batch: Batch,
-    #clock: Clock,
-    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
-    s: 'r
-) -> Result<[`Eof, Array<'v>], ['e, `IOError(string)]>;
-
-/// A stream that only reads, under a buffer, from [buffered]: it fills
-/// and consumes, so whatever takes a [BufRead] takes it, and it reads.
-type Buffered<'r>;
-
-impl<'r: Read> BufRead for Buffered<'r>;
-
-impl<'r: Read> Read for Buffered<'r>;
-
-/// Put a buffer over a stream that only reads. Every system stream has
-/// one of its own (it implements [BufRead] itself): this is for a stream
-/// written in Graphix, a decoder or a framer that implements [Read].
-///
-/// What a fill reads ahead is held by the wrapper, so once a stream is
-/// wrapped, read it through the wrapper alone: a read of the stream
-/// itself misses what the wrapper holds. Each stream delivered makes a
-/// wrapper with a buffer of its own: wrap a stream once and keep what
-/// this returns.
-val buffered: fn<'r: Read>(r: 'r) -> Buffered<'r>;
+/// The stream is fed by the call that made it: each time a read of it
+/// finds nothing, `r` is read and what it gives is fed in, its end and
+/// its error with it. So the call must stay awake while the stream is
+/// read (a select arm that sleeps stops feeding it), `r` is read through
+/// the stream alone from then on, and each reader delivered makes a new
+/// stream: wrap a reader once and keep what this returns.
+val buffered: fn<'r: Read>(r: 'r) -> Buffered;
 
 /// Write `data` to `s` whole, as [Write::write_exact] does, or answer the
 /// error `data` is: what a format's writer to a stream is made of.

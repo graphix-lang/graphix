@@ -74,201 +74,29 @@ impl Write for Stderr {
 
 impl Close for Stderr { let close = |s| 'sys_io_close };
 
-// What one fill of a frame reader decides: values were found (them, and how
-// many bytes of the fill they take), none was and more is needed (what
-// the parse left, and the whole fill taken), the first value was refused
-// (the refusal, and the bytes of the fill it took), or the parse failed.
-type Step<'v, 'e> = [
-    `Done(Array<'v>, u64),
-    `More(bytes, u64),
-    `Refused(Error<'e>, u64),
-    `Failed(Error<'e>)
-];
-
-// CR claude for eric: [risk/medium] A value that never ends is buffered without bound.
-// A fill that completes no value is carried in front of the next one, so a JSON string
-// with no closing quote, or a packed length larger than the stream, grows `carry` to
-// the end of the stream, and each fill copies all of it (`buffer::concat`): a peer on a
-// socket holds memory as long as it sends, and one corrupt length in a large file reads
-// the rest of the file into memory, quadratically. `Lines` bounds a line at 16 MiB.
-// Decide: a bound on one value's bytes (a label on `frames` and `batches`, with a
-// default the format readers pass through, an `IOError` past it), or accept it and say
-// so in the book. Found by reading; not run. (stream-read-01)
-// 2026-11-29 claude: Run, quick profile on cores 0-3. One JSON array read by
-// `json::read(f)` against `json::read(Read::read_all(f)$)`: 1.3 MB in 265 ms against 46
-// ms, 5.5 MB in 3.7 s against 0.18 s, 22.7 MB in 58 s against 0.73 s: a value larger
-// than a fill is parsed from its start at every 64 KiB fill. Small records do not meet
-// it: 1M records (55 MB) by `json::read_many` take 2.16 s at batch 10000, 2.35 s at
-// 1000, 4.19 s at 100 and 3.79 s at `All` (the recursion of `gather` is as deep as the
-// batch has fills), against 1.35 s to parse and cast the same records as one document;
-// `json::read` one value a call is 211 us a value. A call site of `json::read` or
-// `pack::read` costs about 1.2 ms to build against 0.2 ms for `toml::read` (200 sites:
-// 353 ms against 118 ms), text sites included. The book and the skill say to read one
-// large document whole. Options are D70 in ~/ptmp/cr-discuss.md.
-// 2026-11-29 claude: Eric ruled (2026-11-29) on the large value: `frames` asks its
-// stream for 4 MiB at once and takes `?#buf_size`, as every reader over it does. Built:
-// `BufRead::fill(s, n)`, a fill that shares the stream buffer in place of copying it, a
-// file read of up to 64 MiB at once. The same measurements now: one JSON value of 1.3,
-// 5.5 and 22.7 MB in 47 ms, 0.25 s and 1.7 s (0.76 s for the last under a 32 MiB
-// buffer, as fast as read whole); 1M records in 1.37 s at batch 1000, which is the
-// parse and cast alone, 1.29 s at 10000, 1.44 s at `All`, 3.15 s at 100. Not moved: 211
-// us for one value a call, 1.2 ms to build a call site. What this CR first asked stands
-// open: a value that never ends is buffered to the end of the stream, now copied once a
-// read of `buf_size` bytes.
-// 2026-11-29 claude: The call site: the 1.2 ms was paid by every instance, and a
-// collection callback is an instance an element (`array::map(texts, |s| json::read(s))`
-// over 1,000 strings took 1.17 s against 13 ms for `toml::read`). `json::read` and
-// `pack::read` now call the stream loop through a function delivered with the first
-// stream, so a site that reads only text builds none of it. Eric ruled two more bugs
-// (D71): a batch is what the stream holds, up to its size, waiting for one value at
-// most; and the values before one refused are delivered, its error next.
-
-// Each fill decides once, in the cycle it arrives (`on c`), and each
-// consume is asked by that decision alone (a `fresh` arm, its stream
-// sampled on the decision): a select gives its arm's last value again
-// when its scrutinee fires, and a call fires once for each argument that
-// does. `parse` and `max` are passed as they stand, never delivered again:
-// a function delivered again fires its calls with what they last gave.
-let rec gather = 'r: BufRead, 'v: Any, 'e: Any |
-    parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
-    max: Batch,
-    size: u64,
-    s: 'r,
-    carry: bytes
-| -> Result<Array<'v>, ['e, `IOError(string)]> {
-    let chunk = BufRead::fill(s, s ~ size);
-    select chunk {
-        error as e => e,
-        bytes as c => {
-            let step: Step<'v, 'e> = on c {
-                let at_end = buffer::len(c) == u64:0;
-                select parse(#at_end, #max, buffer::concat(carry, c)) {
-                    error as e => `Failed(e),
-                    f => select f.values {
-                        error as e => `Refused(e, f.used - buffer::len(carry)),
-                        vs => select (array::len(vs) > 0, at_end) {
-                            (true, _) => `Done(vs, f.used - buffer::len(carry)),
-                            (false, true) => `Done(vs, u64:0),
-                            (false, false) => `More(f.rest, buffer::len(c))
-                        }
-                    }
-                }
-            };
-            select step {
-                d@ `Done(vs, n) => fresh d {
-                    let k = BufRead::consume(d ~ s, n);
-                    select k { error as e => e, null as z => z ~ vs }
-                },
-                m@ `More(rest, n) => fresh m {
-                    let k = BufRead::consume(m ~ s, n);
-                    select k {
-                        error as e => e,
-                        null as z => gather(parse, max, size, z ~ s, z ~ rest)
-                    }
-                },
-                r@ `Refused(why, n) => fresh r {
-                    let k = BufRead::consume(r ~ s, n);
-                    select k { error as e => e, null as z => z ~ why }
-                },
-                `Failed(e) => e
-            }
-        }
-    }
-};
-
 let default_buf_size = u64:4194304;
 
-let frames = 'r: BufRead, 'v: Any, 'e: Any |
-    #buf_size: u64 = default_buf_size,
-    #batch: Batch,
-    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
-    s: 'r
-| -> Result<Array<'v>, ['e, `IOError(string)]> {
-    let done = never();
-    let one = |s: 'r| gather(parse, batch, buf_size, s, s ~ buffer::from_string(""));
-    let queued = queuefn(#trigger: done, one);
-    let r = queued(s);
-    done <- r;
-    r
+impl Read for Buffered {
+    let read = |s, n| 'sys_io_read;
+    let read_exact = |s, n| 'sys_io_read_exact;
+    let read_all = |s| 'sys_io_read_all
 };
 
-// One run's state, each variable written by one statement. A request is
-// the run's start, a `Next of the clock during it, or a batch delivered
-// under a free clock; `fire` launches one where the run is on, no batch
-// is being read, and more were asked than launched. The end of a run
-// forgets what was asked and not launched (`floor`). Nothing here is a
-// count of a select: one that takes its `never()` arm is bottom, and so
-// is everything computed from it.
-let batches = 'r: BufRead, 'v: Any, 'e: Any |
-    #buf_size: u64 = default_buf_size,
-    #batch: Batch,
-    #clock: Clock,
-    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
-    s: 'r
-| -> Result<[`Eof, Array<'v>], ['e, `IOError(string)]> {
-    let running = false;
-    let busy = false;
-    let asked = 0;
-    let launched = 0;
-    let floor = 0;
-    let begin = select (s, s ~ running) { t@ (_, false) => t ~ null, _ => never() };
-    let stream = begin ~ s;
-    let next = select (clock, clock ~ running) { t@ (`Next, true) => t ~ null, _ => never() };
-    let stop = select (clock, clock ~ running) { t@ (`Stop, true) => t ~ null, _ => never() };
-    let free = select clock { `Free => true, _ => false };
-    let r = never();
-    let more = select r { error as _ => never(), vs if array::len(vs) > 0 => vs, _ => never() };
-    let over = select r { error as e => e ~ null, vs if array::len(vs) == 0 => vs ~ null, _ => never() };
-    let tick = select (more ~! free, more ~ running) { t@ (true, true) => t ~ null, _ => never() };
-    let ended = any(stop, over);
-    asked <- any(begin, next, tick) ~ asked + 1;
-    running <- any(begin ~ true, ended ~ false);
-    floor <- ended ~ asked;
-    let pending = asked - select launched > floor { true => launched, false => floor };
-    let ready = running && !busy && pending > 0;
-    let fire = select uniq(ready) { t@ true => t, false => never() };
-    launched <- fire ~ launched + 1;
-    busy <- any(fire ~ true, r ~ false);
-    r <- frames(#buf_size, #batch, #parse, fire ~ stream);
-    select r { error as e => e, vs if array::len(vs) == 0 => vs ~ `Eof, vs => vs }
+impl Lines for Buffered {
+    let lines = |s| 'sys_io_lines;
+    let lines_batched = |s| 'sys_io_lines_batched
 };
 
-type Buffered<'r> = Abstract<{held: Cursor, inner: 'r}>;
-
-let feed = |held: Cursor, data: bytes| -> Result<bytes, `IOError(string)> 'sys_io_feed;
-
-// The buffer is an empty cursor's: what the inner stream reads is fed to
-// it, and its fills, consumes and reads are the wrapper's. Each select
-// picks an event and every call is made outside one, on that event alone.
-impl<'r: Read> BufRead for Buffered<'r> {
-    let fill = |b, n| {
-        let have = BufRead::fill(b.0.held, b ~ n);
-        let hit = select have {
-            error as e => e,
-            bytes as c if buffer::len(c) > u64:0 => c,
-            _ => never()
-        };
-        let miss = select have {
-            bytes as c if buffer::len(c) == u64:0 => c ~ null,
-            _ => never()
-        };
-        let chunk = Read::read(miss ~ b.0.inner, miss ~ n);
-        let failed = select chunk { error as e => e, _ => never() };
-        let got = select chunk { error as _ => never(), bytes as d => d };
-        any(hit, failed, feed(got ~ b.0.held, got))
-    };
-    let consume = |b, n| BufRead::consume(b.0.held, n)
+impl BufRead for Buffered {
+    let fill = |s, n| 'sys_io_fill;
+    let consume = |s, n| 'sys_io_consume
 };
 
-impl<'r: Read> Read for Buffered<'r> {
-    let read = |b, n| {
-        let req = (b, n) ~ b;
-        let have = BufRead::fill(req, req ~ u64:65536);
-        let failed = select have { error as e => e, _ => never() };
-        let ok = select have { error as _ => never(), bytes as c => c ~ null };
-        any(failed, Read::read(ok ~ b.0.held, ok ~ n))
-    }
-};
+impl Close for Buffered { let close = |s| 'sys_io_close };
+
+let fed = |r: Any| -> Buffered 'sys_io_fed;
+let starved = |b: Buffered| -> u64 'sys_io_starved;
+let feed = |b: Buffered, chunk: Result<bytes, `IOError(string)>| -> null 'sys_io_feed;
 
 let write_result = 'w: Write, 'e: Any |s: 'w, data: Result<bytes, 'e>| -> Result<null, ['e, `IOError(string)]> {
     let failed = select data { error as e => e, _ => never() };
@@ -282,4 +110,13 @@ let stderr = |trigger: Any| -> Stderr 'sys_io_stderr;
 let cursor = |data: [string, bytes]| -> Cursor 'sys_io_cursor;
 let cursor_mut = |data: [string, bytes]| -> CursorMut 'sys_io_cursor_mut;
 let take = |c: CursorMut| -> Result<bytes, `IOError(string)> 'sys_io_take;
-let buffered = 'r: Read |r: 'r| -> Buffered<'r> Buffered({held: cursor(r ~ ""), inner: r})
+// The stream is fed by this call: each time a read of it finds nothing it
+// says how many bytes it wants, the reader reads that many, and what it
+// read is fed in, sampled on the chunk so one chunk is one feed.
+let buffered = 'r: Read |r: 'r| -> Buffered {
+    let b = fed(r);
+    let want = starved(b);
+    let chunk = Read::read(want ~ r, want);
+    feed(chunk ~ b, chunk);
+    b
+}

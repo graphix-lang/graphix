@@ -205,33 +205,6 @@ run!(a_cursor_reads_fills_and_seeks, r#"{
     (s(a), s(f), s(g), over, at, s(all))
 }"#, prints(r#"["hel", "lo\nw", "w", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n"]"#); FuseExpect::Jit);
 
-// `sys::io::batches` reads any format a function can find the values
-// of: here a line is a value, and the parser says what it took and what
-// it leaves for the next fill.
-run!(batches_read_what_a_parser_finds, r##"{
-    use sys::io::{Batch, Framed};
-    let lines = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<string, `Bad(string)>, `Bad(string)> {
-        let text = buffer::to_string_lossy(data);
-        let parts = str::split(#pat: "\n", text);
-        let n = array::len(parts) - 1;
-        let whole = select at_end && str::len(parts[n]$) > 0 { true => parts, false => parts[0..n]$ };
-        let kept = select max {
-            `All => whole,
-            i64 as m => select m < array::len(whole) { true => whole[0..m]$, false => whole }
-        };
-        let used = array::fold(kept, 0, |a, l| a + str::len(l) + 1);
-        let used = select used > str::len(text) { true => str::len(text), false => used };
-        {
-            rest: buffer::from_string(str::sub(#start: used, #len: str::len(text) - used, text)$),
-            used: cast<u64>(used)$,
-            values: kept
-        }
-    };
-    let c = sys::io::cursor("a\nbb\nccc\ndddd\neeeee");
-    let r = sys::io::batches(#batch: 2, #clock: `Free, #parse: lines, c);
-    array::group(r, |n, _| n == 4)
-}"##, prints(r#"[["a", "bb"], ["ccc", "dddd"], ["eeeee"], "Eof"]"#); FuseExpect::Jit);
-
 // A stream written in Graphix that only reads, here three bytes a read,
 // takes a buffer from `buffered`. The wrapper fills from it, consumes,
 // reads what it holds before it reads more, and is what a typed reader

@@ -10,9 +10,8 @@ use graphix_compiler::{
     errf, rep,
     typ::{CastInput, Unnamed},
 };
-use graphix_package_core::{
-    CachedArgs, CachedVals, CastTarget, FrontFormat, ReadFormat, TypedFront, TypedRead,
-};
+use graphix_package_core::{CastTarget, FrontFormat, ReadFormat};
+use graphix_package_sys::typed::{ReadMany, ReadOne, StreamFormat};
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
@@ -25,8 +24,11 @@ impl ReadFormat for Packed {
     const TAG: ArcStr = literal!("PackErr");
     type Args = Bytes;
 
-    fn prepare_args(cached: &CachedVals, _exact: bool) -> Option<Bytes> {
-        cached.get::<Bytes>(1)
+    fn args(input: &Value, _exact: bool) -> Option<Bytes> {
+        match input {
+            Value::Bytes(b) => Some((**b).clone()),
+            _ => None,
+        }
     }
 
     /// A decoded value comes back as the one element of an array, so an
@@ -52,13 +54,10 @@ impl ReadFormat for Packed {
     }
 }
 
-type PackRead = CachedArgs<TypedRead<Packed>>;
-
 #[derive(Debug)]
 struct PackedFront;
 
 impl FrontFormat for PackedFront {
-    const NAME: &str = "pack_read_front";
     const TAG: ArcStr = literal!("PackErr");
     const INPUT: CastInput = CastInput::Marked;
 
@@ -87,7 +86,21 @@ impl FrontFormat for PackedFront {
     }
 }
 
-type PackReadFront = CachedArgs<TypedFront<PackedFront>>;
+/// Packed values as their readers take them: bytes read whole, or the
+/// values of a stream.
+#[derive(Debug)]
+struct PackStream;
+
+impl StreamFormat for PackStream {
+    type Text = Packed;
+    type Front = PackedFront;
+
+    const READ: &str = "pack_read";
+    const READ_MANY: &str = "pack_read_many";
+}
+
+type PackRead = ReadOne<PackStream>;
+type PackReadMany = ReadMany<PackStream>;
 
 fn fc_write_bytes(args: &[Value]) -> Option<Value> {
     let v = match to_marked_data(args.first()?) {
@@ -136,7 +149,7 @@ graphix_package_core::fast_builtin!(
 graphix_derive::defpackage! {
     builtins => [
         PackRead,
-        PackReadFront,
+        PackReadMany,
         PackWriteBytes,
         PackWriteMany,
     ],

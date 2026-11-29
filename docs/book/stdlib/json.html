@@ -235,12 +235,12 @@ val read: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_s
 /// ends the reading. A value that does not read as its type loses no
 /// other: the values before it are delivered, the next request answers
 /// its error and takes it alone, and the stream delivered again reads on
-/// past it. See [sys::io::batches]. Text is read through
-/// `sys::io::cursor(text)`.
+/// past it. Text is read through `sys::io::cursor(text)`.
 ///
 /// `buf_size` is how many bytes are asked of the stream at once (4 MiB
 /// unless said): values larger than it are parsed again at each read, so
-/// a stream of them wants more. See [sys::io::frames].
+/// a stream of them wants more. A stream being read holds a buffer of
+/// that size.
 val read_many: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`JsonErr(string), `InvalidCast(string), `IOError(string)]&gt;;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an

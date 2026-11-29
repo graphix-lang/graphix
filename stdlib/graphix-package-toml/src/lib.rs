@@ -13,8 +13,8 @@ use graphix_compiler::{
     typ::{FnType, Type, Unnamed, toml_root_refusal},
 };
 use graphix_package_core::{
-    CachedArgs, CachedVals, CastTarget, Form, Keys, ReadFormat, ReadInput, Shape,
-    TypedRead, f32_as_written, shape,
+    CachedArgs, CastTarget, Form, Keys, ReadFormat, ReadInput, Shape, TypedRead,
+    f32_as_written, shape,
 };
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
@@ -208,8 +208,8 @@ impl ReadFormat for Toml {
     const TAG: ArcStr = literal!("TomlErr");
     type Args = ReadInput;
 
-    fn prepare_args(cached: &CachedVals, _exact: bool) -> Option<ReadInput> {
-        ReadInput::of(cached)
+    fn args(input: &Value, _exact: bool) -> Option<ReadInput> {
+        ReadInput::of(input)
     }
 
     fn parse(input: ReadInput) -> Value {

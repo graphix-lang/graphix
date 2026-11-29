@@ -16,6 +16,17 @@ Notes on single packages that span more than one file.
   `kill_on_drop` child; redirects are `Pipe`/`Inherit`/`Null`. Shell tests are Unix-gated; the stdout and
   wait-status ones have `cmd.exe` twins.
 
+- `sys::io` streams: a stream is one handle
+  (`Halves`: the two halves locked apart, the read buffer, close) over a
+  boxed tokio IO object of whatever type its maker gives (`StreamKind`),
+  and every stream type registers `dyn StreamHandle` with netidx-value's
+  trait registry, so a builtin of any package finds the handle of a stream
+  of any other (`stream_of`). An operation on the whole object asks for
+  the type it needs. `BufRead` is such a stream: a Graphix type does not
+  implement it. A reader written in Graphix goes through
+  `sys::io::buffered`, a stream whose reads ask the graph for bytes
+  (`fed.rs`: a read that finds nothing says how many it wants, the call
+  that made the stream reads its reader and feeds what comes).
 - `sys::io` readers: a reading stream reads through one buffer of its
   own (`BufferedRead`), so `BufRead::fill`/`consume` and every other read
   of it take bytes in one order. A fill reads up to the size it is asked
@@ -23,31 +34,26 @@ Notes on single packages that span more than one file.
   answers a view shared with the stream (`BufferedRead::shown`), so a
   large buffer costs no copy a call; a reader that edits the buffer in
   place (the line reader, an unread) moves it back first (`settle`). The
-  readers ask for `sys::io::default_buf_size`, 4 MiB, or their
-  `#buf_size`: a value larger than a read is parsed again from its start
-  at each read, the cost the size is there to avoid. `sys::io::buffered` gives a
-  `Read` written in Graphix the same, an empty cursor whose buffer the
-  wrapper feeds (`sys_io_feed`). A format reads a stream through a
-  synchronous builtin that takes whole values off the front of a buffer
-  (core's `FrontFormat`/`TypedFront`: JSON by serde's stream
-  deserializer, where a number or literal at the buffer's end waits; pack
-  by its decoder, where a length past the data waits). The loops are
-  Graphix (`io.gx`): `frames` is fill, parse, consume, one batch a call,
-  the calls of a site queued; `batches` is a run of them, its requests
-  counted in variables so one that arrives during a read is kept. Each
-  async step there is asked by one event, in a `fresh` arm or outside
-  any arm: a select gives its arm's last value again when its scrutinee
-  fires, and a call fires for each argument that does. A batch is what
-  the stream holds, up to its size: the loop waits while it has no whole
-  value, never for more. The format builtin casts value by value and
-  stops before one refused, which the next call answers and consumes
-  alone; a parse error leaves the stream where it was. `json::read` and
-  `pack::read` call the loop through a function delivered with the first
-  stream, so a site that reads only text builds none of it (a collection
-  callback is an instance an element). Pins: `lib_tests::json`
+  typed readers of a stream are Rust (`typed.rs`, generic over core's
+  `ReadFormat` and `FrontFormat`, which `json` and `pack` give): a task
+  takes the read half, reads `#buf_size` bytes where the stream holds
+  none, and posts the bytes it holds; the node parses the values at their
+  front and casts them, on the runtime's thread where they are used (a
+  value parsed on the task is freed across threads: 2.3 s against 1.1 s
+  a million records), and tells the task how many bytes to take, or to
+  read more where they hold no whole value. The task keeps the read half
+  until then, so nothing reads between the parse and the take. A batch is
+  what the stream holds, up to its size. The cast stops before a value
+  it refuses, which the next request answers and takes alone; a parse
+  error takes nothing. `read` answers text in the cycle it arrives and
+  queues its stream reads; `read_many` is a run: the stream starts it,
+  `` `Next `` and a free clock ask batches, an empty batch is `` `Eof ``
+  and ends it, as an error, a `` `Stop `` and a sleep do. A value larger
+  than a read is parsed again from its start at each read, the cost
+  `#buf_size` is there to avoid. Pins: `lib_tests::json`
   (`json_read_many_*`, `json_reads_a_stream_one_value_a_call`,
-  `pack_reads_a_stream`), `lib_tests::sys` (`batches_read_what_a_parser_finds`,
-  `a_stream_of_ones_own_reads_under_a_buffer`).
+  `stream_reads_carry_a_value_across_its_buffers`, `pack_reads_a_stream`),
+  `lib_tests::sys` (`a_stream_of_ones_own_reads_under_a_buffer`).
 
 - `tui`: a display holds no descriptor: what is written to stdout or
   stderr while it runs goes where the stream points, over the display on

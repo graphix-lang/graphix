@@ -8,23 +8,23 @@ use netidx::subscriber::Value;
 
 run!(json_i64, r#"{let v: i64 = json::read(json::write_str(42)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(42)))
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(json_f64, r#"{let v: f64 = json::read(json::write_str(3.14)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::F64(f)) if *f == 3.14)
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(json_bool, r#"{let v: bool = json::read(json::write_str(true)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(json_null, r#"{let v: null = json::read(json::write_str(null)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Null))
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(json_string, r#"{let v: string = json::read(json::write_str("hello")$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(json_array, r#"{
     let arr: Array<i64> = json::read(json::write_str([1, 2, 3])$)?;
@@ -38,7 +38,7 @@ run!(json_array, r#"{
     } else {
         false
     }
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(json_struct, r#"{
     type S = {x: i64, y: string};
@@ -47,7 +47,7 @@ run!(json_struct, r#"{
 }"#, |v: Result<&Value>| {
     // a struct comes back as a sorted array of pairs
     format!("{}", v.unwrap()) == r#"[["x", i64:42], ["y", "hi"]]"#
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // An optional field reads the array it holds, and an optional small
 // integer that does not hold the number is an InvalidCast, never absent.
@@ -88,7 +88,7 @@ run!(json_read_many_delivers_a_stream_in_batches, r##"{
     let c = sys::io::cursor("1 2 3 4 5");
     let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, c);
     array::group(r, |n, _| n == 4)
-}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
+}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::None);
 
 // `All is no cap on a batch: every value the stream holds. A number at
 // the end of what was read may go on, so it waits for what follows it.
@@ -100,7 +100,7 @@ run!(json_read_many_reads_all_and_an_empty_stream, r##"{
         json::read_many(#batch: `All, sys::io::cursor("1 2 3"));
     let b: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(sys::io::cursor(""));
     (array::group(a, |n, _| n == 2), array::group(n, |n, _| n == 3), b)
-}"##, prints(r#"[[["a", "b", "c"], "Eof"], [[i64:1, i64:2], [i64:3], "Eof"], "Eof"]"#); FuseExpect::Jit);
+}"##, prints(r#"[[["a", "b", "c"], "Eof"], [[i64:1, i64:2], [i64:3], "Eof"], "Eof"]"#); FuseExpect::None);
 
 // A clock paces the reading: one batch for the stream, one for the `Next,
 // and none read ahead, so after `Stop the stream stands right after the
@@ -116,7 +116,7 @@ run!(json_read_many_reads_a_batch_a_next, r##"{
     stopped <- stopping;
     let rest: Result<i64, json::ReadError> = json::read(stopped ~ c);
     array::group(any(r, rest), |n, _| n == 3)
-}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], i64:5]"#); FuseExpect::Jit);
+}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], i64:5]"#); FuseExpect::None);
 
 // A `Next that arrives while a batch is being read is counted, never
 // lost: three asked at once are three batches.
@@ -129,7 +129,7 @@ run!(json_read_many_counts_the_nexts_of_a_burst, r##"{
     clock <- first;
     clock <- first;
     array::group(r, |n, _| n == 4)
-}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
+}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::None);
 
 // The values before one that does not read as its type are delivered,
 // and the next request answers its error and takes it alone: the error
@@ -142,7 +142,7 @@ run!(json_read_many_ends_at_an_error, r##"{
     failed <- select r { error as e => e ~ null, _ => never() };
     s <- failed ~ c;
     array::group(r, |_, v| select v { `Eof => true, _ => false })
-}"##, prints(r#"[[i64:1, i64:2], error:["InvalidCast", "can't cast \"x\" to i64: no primitive conversion"], [i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
+}"##, prints(r#"[[i64:1, i64:2], error:["InvalidCast", "can't cast \"x\" to i64: no primitive conversion"], [i64:4], [i64:5], "Eof"]"#); FuseExpect::None);
 
 // A batch is what the stream holds, up to its size: a reader waits for
 // one value at most, never for a batch to fill. Here the writer stays
@@ -171,7 +171,7 @@ run!(stream_reads_carry_a_value_across_its_buffers, r##"{
     let p: Result<[`Eof, Array<string>], pack::ReadError> =
         pack::read_many(#buf_size: u64:4, #batch: `All, sys::io::cursor(packed));
     (array::group(j, |n, _| n == 4), one, array::group(p, |n, _| n == 3))
-}"##, prints(r#"[[[[["id", i64:1], ["name", "a"]]], [[["id", i64:2], ["name", "bb"]]], [[["id", i64:3], ["name", "ccc"]]], "Eof"], [i64:10, i64:20, i64:30, i64:40], [["longer than the buffer"], ["b"], "Eof"]]"#); FuseExpect::Jit);
+}"##, prints(r#"[[[[["id", i64:1], ["name", "a"]]], [[["id", i64:2], ["name", "bb"]]], [[["id", i64:3], ["name", "ccc"]]], "Eof"], [i64:10, i64:20, i64:30, i64:40], [["longer than the buffer"], ["b"], "Eof"]]"#); FuseExpect::None);
 
 // Packed values read off a stream as JSON values do: one a call, then
 // the rest in batches.
@@ -186,7 +186,7 @@ run!(pack_reads_a_stream, r##"{
     let first: Result<Rec, pack::ReadError> = pack::read(c);
     let rest: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(#batch: 1, first ~ c);
     array::group(any(first, rest), |n, _| n == 4)
-}"##, prints(r#"[[["id", i64:1], ["tag", "a"]], [[["id", i64:2], ["tag", "b"]]], [[["id", i64:3], ["tag", "c"]]], "Eof"]"#); FuseExpect::Jit);
+}"##, prints(r#"[[["id", i64:1], ["tag", "a"]], [[["id", i64:2], ["tag", "b"]]], [[["id", i64:3], ["tag", "c"]]], "Eof"]"#); FuseExpect::None);
 
 // A value written to a stream is a line of JSON and a batch is a line a
 // value, so values written one after another read back apart; packed
@@ -257,7 +257,7 @@ run!(json_read_bytes, r#"{
     v
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(42)))
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(json_pretty, r#"{
     let compact = json::write_str({a: 1, b: 2})$;
@@ -278,7 +278,7 @@ run!(json_nested, r#"{
     type Nested = {items: Array<i64>, meta: {count: i64}};
     let obj: Nested = json::read(json::write_str({items: [1, 2], meta: {count: 2}})$)?;
     obj
-}"#, prints(r#"[["items", [i64:1, i64:2]], ["meta", [["count", i64:2]]]]"#); FuseExpect::Jit);
+}"#, prints(r#"[["items", [i64:1, i64:2]], ["meta", [["count", i64:2]]]]"#); FuseExpect::None);
 
 // json over a tcp stream, read back from the other end.
 run!(json_stream_tcp, r#"{
@@ -630,7 +630,7 @@ run!(json_exact_number_is_per_position, r#"{
         "{\"d\": 0.1000000000000000000001, \"x\": 0.1000000000000000000001}"
     );
     (a$.s, a$.xs, b$.d, b$.x)
-}"#, prints(r#"["0.1", [f64:0.1, f64:9007199254740994.], decimal:0.1000000000000000000001, f64:0.1]"#); FuseExpect::Jit);
+}"#, prints(r#"["0.1", [f64:0.1, f64:9007199254740994.], decimal:0.1000000000000000000001, f64:0.1]"#); FuseExpect::None);
 
 // A number past f64's range is an error, never a NaN the text never held
 // (x-engine-collections-05).
@@ -760,7 +760,7 @@ run!(
     [rt(Id(3)), rt(`B("x")), rt(`B("12"))]
 }"#,
     prints("[true, true, true]");
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 // Two keys of a map under `Any` that write as one value are refused when
@@ -803,7 +803,7 @@ run!(json_decimal_written_as_an_exact_number, r#"{
     let back: Result<[decimal, null], E> = json::read(json::write_str(u)$);
     let exact: Result<decimal, E> = json::read(json::write_str(d)$);
     (json::write_str(d)$, json::write_str(u)$, back$ == u, exact$ == d)
-}"#, prints(r#"["12345678901234567890.123456789", "1.10", true, true]"#); FuseExpect::Jit);
+}"#, prints(r#"["12345678901234567890.123456789", "1.10", true, true]"#); FuseExpect::None);
 
 // A decimal of seventeen significant digits round trips: JSON reads its
 // text as the f64 it names, which casts to the decimal by its shortest

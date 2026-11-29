@@ -22,7 +22,7 @@ run!(str_parse_no_type, r#"str::parse("42")"#, refused("the type 'b must be know
 // json::read with a concrete type.
 run!(json_typed_i64, r#"{let v: i64 = json::read("42")?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(42)))
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // json::read with a struct type.
 run!(
@@ -44,7 +44,7 @@ run!(
     let v: i64 = decoder("42")?;
     v
 }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::Jit);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::None);
 
 // A function wrapping a deserializer with an explicit return type.
 run!(
@@ -54,7 +54,7 @@ run!(
     let v: i64 = decode(json::write_str(99)$)?;
     v
 }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(99))) }; FuseExpect::Jit);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(99))) }; FuseExpect::None);
 
 // Multiple calls to the same typed wrapper.
 run!(
@@ -127,7 +127,7 @@ run!(
         ];
         array::fold(data, 0, |acc, s| acc + json::read(s)$)
     }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::Jit);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::None);
 
 // array::init: json::read in an unannotated init closure.
 run!(
@@ -175,7 +175,7 @@ run!(
     let v: i64 = filter(json::read(s)$, |x| x > 0);
     v
 }"#,
-    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::Jit);
+    |v: Result<&Value>| { matches!(v, Ok(Value::I64(42))) }; FuseExpect::None);
 
 // Subscribe type-aware casting.
 

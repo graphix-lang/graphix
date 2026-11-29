@@ -59,13 +59,13 @@ writes; `sys::fs::read_all_bin` copies.
 `Write`, `sys::fs::Seek`; `sys::io::take(c)` takes its contents);
 `BufRead::fill(s, n)` shows the bytes a stream holds without taking them
 (after one read of up to n bytes when it holds none) and
-`BufRead::consume(s, n)` takes n of them. `sys::io::frames(#batch,
-#parse, s)` reads one batch of values from a stream with a parser of the
-front of a buffer, and `sys::io::batches(#batch, #clock, #parse, s)`
-reads the stream to its end in batches; `json::read(s)`, `pack::read(s)`
-and their `read_many` are built on them. A type of your own that
-implements `Read` alone becomes a `BufRead` by `sys::io::buffered(r)`:
-wrap it once and read it through the wrapper only.
+`BufRead::consume(s, n)` takes n of them. A `BufRead` is a stream the
+runtime provides (a system stream, a cursor, another package's stream):
+the Rust readers (`json::read`, `pack::read`, their `read_many`) take one,
+and a Graphix type does not implement it. A type of your own that
+implements `Read` becomes one by `sys::io::buffered(r)`: the call feeds the
+stream from `r` and must stay awake while it is read, so wrap it once,
+outside any arm that sleeps, and read it through the stream only.
 
 ## Line reader retries
 
