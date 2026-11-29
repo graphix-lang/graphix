@@ -1,4 +1,12 @@
 use super::Result;
+// CR claude for claude: [structure/medium] Eric (11-29): "we should add read only
+// memory mapping of files to Buf". Nothing maps a file today: `sys::fs::read_all`
+// copies it into memory. Add a read-only mapping that answers `bytes` backed by the
+// mapping (`bytes::Bytes::from_owner` over a `memmap2::Mmap`, so slices of it share
+// it), in `sys::fs` beside the other file calls or here if core may open a file.
+// To settle when it is built: a file truncated under a mapping faults the process
+// (SIGBUS), which a doc line or a private copy-on-write mapping has to answer for, and
+// a mapped `bytes` passed to a kernel is read like any other. (buffer-mmap-01)
 /// Convert bytes to a UTF-8 string.
 val to_string: fn(b: bytes) -> Result<string, `EncodingError(string)>;
 
