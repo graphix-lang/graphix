@@ -948,6 +948,7 @@ graphix_derive::defpackage! {
         io::IoClose,
         io::IoFill,
         io::IoConsume,
+        io::IoFeed,
         io::IoCursor,
         io::IoCursorMut,
         io::IoTake,

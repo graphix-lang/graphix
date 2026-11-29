@@ -471,6 +471,51 @@ val frames: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
     #parse: fn(#at_end: bool, #max: Batch, data: bytes) -&gt; Result&lt;Framed&lt;'v, 'e&gt;, 'e&gt;,
     s: 'r
 ) -&gt; Result&lt;Array&lt;'v&gt;, ['e, `IOError(string)]&gt;;
+
+/// What paces a reader that keeps delivering: `` `Next `` asks for one
+/// more batch, `` `Stop `` ends the run, and `` `Free `` is a batch every
+/// cycle with nothing asking.
+type Clock = [`Next, `Stop, `Free];
+
+/// Read `s` to its end in batches of the values `parse` finds (as
+/// [frames] does), delivering each as an event: the stream delivered
+/// starts a run and gives its first batch, and every batch after it is
+/// asked for.
+///
+/// With `clock` at `` `Free `` the run asks for itself, a batch a cycle.
+/// Otherwise each `` `Next `` of `clock` gives one batch, counted where it
+/// arrives while a batch is being read, so a consumer that asks when it
+/// has dealt with the batch before holds one batch at a time however slow
+/// it is. A request that finds no value left answers `` `Eof `` and ends
+/// the run; `` `Stop `` ends it with no event, the stream left after the
+/// last value delivered; an error is delivered and ends it. The stream
+/// delivered again during a run is ignored, and after one starts another
+/// from where the stream stands.
+val batches: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
+    #batch: Batch,
+    #clock: Clock,
+    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -&gt; Result&lt;Framed&lt;'v, 'e&gt;, 'e&gt;,
+    s: 'r
+) -&gt; Result&lt;[`Eof, Array&lt;'v&gt;], ['e, `IOError(string)]&gt;;
+
+/// A stream that only reads, under a buffer, from [buffered]: it fills
+/// and consumes, so whatever takes a [BufRead] takes it, and it reads.
+type Buffered&lt;'r&gt;;
+
+impl&lt;'r: Read&gt; BufRead for Buffered&lt;'r&gt;;
+
+impl&lt;'r: Read&gt; Read for Buffered&lt;'r&gt;;
+
+/// Put a buffer over a stream that only reads. Every system stream has
+/// one of its own (it implements [BufRead] itself): this is for a stream
+/// written in Graphix, a decoder or a framer that implements [Read].
+///
+/// What a fill reads ahead is held by the wrapper, so once a stream is
+/// wrapped, read it through the wrapper alone: a read of the stream
+/// itself misses what the wrapper holds. Each stream delivered makes a
+/// wrapper with a buffer of its own: wrap a stream once and keep what
+/// this returns.
+val buffered: fn&lt;'r: Read&gt;(r: 'r) -&gt; Buffered&lt;'r&gt;;
 </code></pre>
 <h2 id="which-stream-implements-what"><a class="header" href="#which-stream-implements-what">Which stream implements what</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>type</th><th>Read, Lines, BufRead</th><th>Write</th><th>Close</th><th>other</th></tr></thead><tbody>
@@ -487,6 +532,8 @@ val frames: fn&lt;'r: BufRead, 'v: Any, 'e: Any&gt;(
 <tr><td><code>sys::io::CursorMut</code></td><td>✓</td><td>✓</td><td>✓</td><td><code>sys::fs::Seek</code>, <code>sys::io::take</code></td></tr>
 </tbody></table>
 </div>
+<p><code>sys::io::Buffered&lt;'r&gt;</code>, a stream of your own under a buffer (below),
+implements <code>Read</code> and <code>BufRead</code>.</p>
 <p>A call in the wrong direction — writing to <code>stdin</code>, reading from a
 child's stdin pipe — does not compile: the check refuses it with
 <code>Write does not contain Stdin</code>.</p>
@@ -512,12 +559,53 @@ reading, and what it read past that end belongs to the next reader.
 reading once when it holds none (no bytes at the end of the stream), and
 <code>BufRead::consume</code> takes as many as the frame used. Every stream that
 reads implements it.</p>
+<p>A stream written in Graphix, a decoder or a framer that implements <code>Read</code>
+alone, takes a buffer from <code>sys::io::buffered(r)</code>: the wrapper fills from
+the stream, consumes, and reads what it holds before it reads more. What a
+fill read ahead is the wrapper's, so a stream once wrapped is read through
+its wrapper alone, and it is wrapped once: each stream delivered to
+<code>buffered</code> makes a wrapper with a buffer of its own.</p>
+<h2 id="a-reader-for-a-format-of-your-own"><a class="header" href="#a-reader-for-a-format-of-your-own">A reader for a format of your own</a></h2>
+<p><code>sys::io::frames</code> reads one batch of values off a stream, and
+<code>sys::io::batches</code> reads a stream to its end in batches, for any format a
+function can find the values of. The function is given what the stream
+holds and answers the values at its front, how many bytes they took, and
+what is left: a frame cut short by the end of the buffer is left for the
+next fill, which arrives with it in front. <code>json::read</code>, <code>pack::read</code> and
+their <code>read_many</code> are these two over a parser of their format.</p>
+<pre><code class="language-graphix fragment">use sys::io::{Batch, Framed};
+
+// a line is a value; a last line with no newline is one at the end of the stream
+let lines = |#at_end: bool, #max: Batch, data: bytes| -&gt; Result&lt;Framed&lt;string, `Bad(string)&gt;, `Bad(string)&gt; {
+    let text = buffer::to_string_lossy(data);
+    let parts = str::split(#pat: "\n", text);
+    let n = array::len(parts) - 1;
+    let whole = select at_end &amp;&amp; str::len(parts[n]$) &gt; 0 { true =&gt; parts, false =&gt; parts[0..n]$ };
+    let kept = select max {
+        `All =&gt; whole,
+        i64 as m =&gt; select m &lt; array::len(whole) { true =&gt; whole[0..m]$, false =&gt; whole }
+    };
+    let used = array::fold(kept, 0, |a, l| a + str::len(l) + 1);
+    let used = select used &gt; str::len(text) { true =&gt; str::len(text), false =&gt; used };
+    {
+        rest: buffer::from_string(str::sub(#start: used, #len: str::len(text) - used, text)$),
+        used: cast&lt;u64&gt;(used)$,
+        values: kept
+    }
+};
+let batch = sys::io::batches(#batch: 100, #clock: `Free, #parse: lines, f)
+</code></pre>
+<p><code>#clock</code> paces <code>batches</code> as it paces
+<a href="../json.html#a-stream-of-records"><code>json::read_many</code></a>: <code>`Free</code> is a batch
+every cycle, and under a clock of your own each <code>`Next</code> gives one
+batch and <code>`Stop</code> ends the reading.</p>
 <h2 id="parsing-and-writing-formats"><a class="header" href="#parsing-and-writing-formats">Parsing and writing formats</a></h2>
 <p><code>json</code> and <code>toml</code> parse from <code>bytes</code> or a <code>string</code> and serialize to
 either; <code>pack</code> reads and writes <code>bytes</code>; <code>xls</code> reads <code>bytes</code> and has no
-writer. <code>json::read</code> also reads the next value of any stream that
-implements <code>BufRead</code>. Reading a whole document from a stream is reading
-the stream:</p>
+writer. <code>json::read</code> and <code>pack::read</code> also read the next value of any
+stream that implements <code>BufRead</code>, and their <code>read_many</code> reads a stream of
+values to its end in batches. Reading a whole document from a stream is
+reading the stream:</p>
 <pre><code class="language-graphix fragment">use sys::io::{Read, Write};
 
 let f = sys::fs::open(`Read, path)?;

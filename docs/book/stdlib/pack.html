@@ -169,19 +169,42 @@ deserialization.</p>
 // or carry the tag in pack. probe:
 // design/review-2026-11-16/repro/x-traits-abstract-pack-union-of-abstracts.gx
 // (x-traits-abstract-02)
-/// Decode a value from packed binary bytes.
-///
-/// To decode from a stream, read it first — `pack::read(Read::read_all(f)?)`.
+use sys::io::BufRead;
+
+/// What a read answers when it fails: the bytes are no packed value, a
+/// value does not read as the type asked, the stream failed, or the
+/// stream has ended.
+type ReadError = [`PackErr(string), `InvalidCast(string), `IOError(string), `Eof];
+
+/// Decode one packed value: the whole of `bytes`, in the cycle they
+/// arrive, or the next value of a stream that reads with a buffer
+/// ([sys::io::BufRead]), one a call, the stream left right after it and
+/// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
 /// `#strict: true`.
-val read: fn&lt;'b: Concrete&gt;(?#strict: bool, input: bytes) -&gt; Result&lt;'b, [`PackErr(string), `InvalidCast(string)]&gt;;
+val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
+
+/// Read the packed values of a stream to its end, delivering them in
+/// batches paced by `clock`, as `json::read_many` does.
+val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackErr(string), `InvalidCast(string), `IOError(string)]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
 val write_bytes: fn&lt;'a: Data&gt;(value: 'a) -&gt; Result&lt;bytes, `PackErr(string)&gt;;
+</code></pre>
+<p><code>pack::read</code> reads the whole of <code>bytes</code>, in the cycle they arrive, or the
+next value of a stream (<a href="sys/io.html">sys::io</a>), one a call: packed values
+written one after another need no separator, and the end of the stream
+is the error <code>`Eof</code>. <code>pack::read_many</code> reads a stream of them to its
+end in batches, paced by a clock where the consumer is slow, as
+<a href="json.html#a-stream-of-records"><code>json::read_many</code></a> does.</p>
+<pre><code class="language-graphix fragment">type Rec = {id: i64, tag: string};
+let f = sys::fs::open(`Read, path)?;
+let header: {version: i64} = pack::read(f)?;
+let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], pack::ReadError&gt; = pack::read_many(header ~ f)
 </code></pre>
 <p>The Pack format is a compact binary encoding native to netidx. It is
 more space-efficient than JSON or TOML and supports the full range of

@@ -8,13 +8,25 @@
 // or carry the tag in pack. probe:
 // design/review-2026-11-16/repro/x-traits-abstract-pack-union-of-abstracts.gx
 // (x-traits-abstract-02)
-/// Decode a value from packed binary bytes.
-///
-/// To decode from a stream, read it first — `pack::read(Read::read_all(f)?)`.
+use sys::io::BufRead;
+
+/// What a read answers when it fails: the bytes are no packed value, a
+/// value does not read as the type asked, the stream failed, or the
+/// stream has ended.
+type ReadError = [`PackErr(string), `InvalidCast(string), `IOError(string), `Eof];
+
+/// Decode one packed value: the whole of `bytes`, in the cycle they
+/// arrive, or the next value of a stream that reads with a buffer
+/// ([sys::io::BufRead]), one a call, the stream left right after it and
+/// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
 /// `#strict: true`.
-val read: fn<'b: Concrete>(?#strict: bool, input: bytes) -> Result<'b, [`PackErr(string), `InvalidCast(string)]>;
+val read: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, input: [bytes, 'r]) -> Result<'b, ReadError>;
+
+/// Read the packed values of a stream to its end, delivering them in
+/// batches paced by `clock`, as `json::read_many` does.
+val read_many: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`PackErr(string), `InvalidCast(string), `IOError(string)]>;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.

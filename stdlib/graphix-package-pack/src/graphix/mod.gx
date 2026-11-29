@@ -1,2 +1,20 @@
-let read = 'b: Concrete |#strict: bool = false, input: bytes| -> Result<'b, [`PackErr(string), `InvalidCast(string)]> 'pack_read;
+use sys::io::{Batch, Clock, Framed};
+
+let read_bytes = 'b: Concrete |#strict: bool, input: bytes| -> Result<'b, [`PackErr(string), `InvalidCast(string)]> 'pack_read;
+let front = 'b: Concrete |#strict: bool, #max: Batch, #at_end: bool, data: bytes| -> Result<Framed<'b, [`PackErr(string), `InvalidCast(string)]>, [`PackErr(string), `InvalidCast(string)]> 'pack_read_front;
+
+// bytes and a stream are two events, each read outside the select that
+// tells them apart, as `json::read` reads them
+let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, input: [bytes, 'r]| -> Result<'b, ReadError> {
+    let whole = select input { bytes as b => b, _ => never() };
+    let stream = select input { bytes as _ => never(), r => r };
+    let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`PackErr(string), `InvalidCast(string)]>, [`PackErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
+    let one = sys::io::frames(#batch: 1, #parse: parse, stream);
+    let from_stream = select one { error as e => e, [v] => v, end => end ~ error(`Eof) };
+    any(read_bytes(#strict, whole), from_stream)
+};
+let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #batch: Batch = 1024, #clock: Clock = `Free, s: 'r| -> Result<[`Eof, Array<'b>], [`PackErr(string), `InvalidCast(string), `IOError(string)]> {
+    let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`PackErr(string), `InvalidCast(string)]>, [`PackErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
+    sys::io::batches(#batch, #clock, #parse: parse, s)
+};
 let write_bytes = 'a: Data |value: 'a| -> Result<bytes, `PackErr(string)> 'pack_write_bytes

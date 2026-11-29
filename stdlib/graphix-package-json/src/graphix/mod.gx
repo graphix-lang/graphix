@@ -1,4 +1,4 @@
-use sys::io::{Batch, Framed};
+use sys::io::{Batch, Clock, Framed};
 
 let read_text = 'b: Concrete |#strict: bool, input: [string, bytes]| -> Result<'b, [`JsonErr(string), `InvalidCast(string)]> 'json_read;
 let front = 'b: Concrete |#strict: bool, #max: Batch, #at_end: bool, data: [string, bytes]| -> Result<Framed<'b, [`JsonErr(string), `InvalidCast(string)]>, [`JsonErr(string), `InvalidCast(string)]> 'json_read_front;
@@ -13,6 +13,10 @@ let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, input: [string, byt
     let one = sys::io::frames(#batch: 1, #parse: parse, stream);
     let from_stream = select one { error as e => e, [v] => v, end => end ~ error(`Eof) };
     any(read_text(#strict, text), from_stream)
+};
+let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #batch: Batch = 1024, #clock: Clock = `Free, s: 'r| -> Result<[`Eof, Array<'b>], [`JsonErr(string), `InvalidCast(string), `IOError(string)]> {
+    let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`JsonErr(string), `InvalidCast(string)]>, [`JsonErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
+    sys::io::batches(#batch, #clock, #parse: parse, s)
 };
 let write_str = 'a: Data |#pretty: bool = false, value: 'a| -> Result<string, `JsonErr(string)> 'json_write_str;
 let write_bytes = 'a: Data |#pretty: bool = false, value: 'a| -> Result<bytes, `JsonErr(string)> 'json_write_bytes

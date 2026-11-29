@@ -27,6 +27,56 @@ let out = sys::tcp::connect(addr)?;
 Write::write_exact(out, json::write_bytes(user)?)?
 ```
 
+## A stream of records
+
+`json::read_many` reads the values of a stream to its end and delivers
+them in batches, each an event, so a file of records far larger than
+memory is one call that holds a batch at a time. The stream delivered
+starts the reading and gives the first batch. `#batch` is how many values
+a batch holds (1024 unless said, `` `All `` for everything at once), and
+the request that finds no value left answers `` `Eof ``.
+
+```graphix,fragment
+type Rec = {id: i64, name: string};
+let f = sys::fs::open(`Read, path)?;
+let batch: Result<[`Eof, Array<Rec>], json::ReadError> = json::read_many(#batch: 1000, f);
+let said = select batch {
+    error as e => "failed: [e]",
+    `Eof => "done",
+    recs => "[array::len(recs)] more"
+};
+println(said)
+```
+
+With no `#clock` a batch follows every cycle, which suits work done in
+the cycle a batch arrives. Where each batch goes somewhere slower, a
+database write or a request to a server, a clock paces the reading: each
+`` `Next `` gives one more batch, so a consumer that asks when it has
+dealt with the batch before holds one batch at a time however slow it is.
+A `` `Next `` that arrives while a batch is being read is counted, never
+lost. `` `Stop `` ends the reading with no event, the stream left right
+after the last value delivered.
+
+```graphix,fragment
+let clock: sys::io::Clock = never();
+let batch: Result<[`Eof, Array<Rec>], json::ReadError> = json::read_many(#clock: clock, f);
+let recs = select batch { error as _ => never(), `Eof => never(), recs => recs };
+let stored = store(recs)?;
+clock <- stored ~ `Next
+```
+
+An error is delivered and ends the reading. A value that does not read as
+its type is named by its place in its batch (`[499].qty: can't cast ..`),
+and that batch is taken from the stream and not delivered: the stream
+delivered again reads on from the value after it. The stream delivered
+while it is being read is ignored. Text is read through
+`sys::io::cursor(text)`.
+
+A stream read is for values that are small beside what one read of the
+stream gives (64 KiB). A larger value is parsed again from its start as
+each part of it arrives, so one large document is read whole:
+`json::read(Read::read_all(f)?)`.
+
 ## Type-directed deserialization
 
 The return type of `json::read` is determined by the type annotation on

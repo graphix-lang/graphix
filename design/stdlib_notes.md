@@ -16,6 +16,27 @@ Notes on single packages that span more than one file.
   `kill_on_drop` child; redirects are `Pipe`/`Inherit`/`Null`. Shell tests are Unix-gated; the stdout and
   wait-status ones have `cmd.exe` twins.
 
+- `sys::io` readers: a reading stream reads through one buffer of its
+  own (`BufferedRead::pending`), so `BufRead::fill`/`consume` and every
+  other read of it take bytes in one order; `sys::io::buffered` gives a
+  `Read` written in Graphix the same, an empty cursor whose buffer the
+  wrapper feeds (`sys_io_feed`). A format reads a stream through a
+  synchronous builtin that takes whole values off the front of a buffer
+  (core's `FrontFormat`/`TypedFront`: JSON by serde's stream
+  deserializer, where a number or literal at the buffer's end waits; pack
+  by its decoder, where a length past the data waits). The loops are
+  Graphix (`io.gx`): `frames` is fill, parse, consume, one batch a call,
+  the calls of a site queued; `batches` is a run of them, its requests
+  counted in variables so one that arrives during a read is kept. Each
+  async step there is asked by one event, in a `fresh` arm or outside
+  any arm: a select gives its arm's last value again when its scrutinee
+  fires, and a call fires for each argument that does. A value that does
+  not read as its type is consumed before its refusal is answered; a
+  parse error leaves the stream where it was. Pins: `lib_tests::json`
+  (`json_read_many_*`, `json_reads_a_stream_one_value_a_call`,
+  `pack_reads_a_stream`), `lib_tests::sys` (`batches_read_what_a_parser_finds`,
+  `a_stream_of_ones_own_reads_under_a_buffer`).
+
 - `tui`: a display holds no descriptor: what is written to stdout or
   stderr while it runs goes where the stream points, over the display on
   a terminal. It reads the terminal's events on a thread of its own whose

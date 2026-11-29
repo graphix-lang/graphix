@@ -1115,9 +1115,9 @@ const DATA_READS_BACK_AS_WRITTEN: &str = r#"
 {
   type U = [(i64, i64), Array<f64>];
   let v: U = (1, 2);
-  let p: Result<U, [`InvalidCast(string), `PackErr(string)]> = pack::read(pack::write_bytes(v)$);
+  let p: Result<U, pack::ReadError> = pack::read(pack::write_bytes(v)$);
   let a: U = [f64:1.5];
-  let pa: Result<U, [`InvalidCast(string), `PackErr(string)]> = pack::read(pack::write_bytes(a)$);
+  let pa: Result<U, pack::ReadError> = pack::read(pack::write_bytes(a)$);
   (p$ == v, pa$ == a)
 }
 "#;

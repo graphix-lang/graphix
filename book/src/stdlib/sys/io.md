@@ -65,6 +65,9 @@ A plain read of `lines` there gives the line before.
 | `sys::io::Cursor` | ✓ | | ✓ | `sys::fs::Seek` |
 | `sys::io::CursorMut` | ✓ | ✓ | ✓ | `sys::fs::Seek`, `sys::io::take` |
 
+`sys::io::Buffered<'r>`, a stream of your own under a buffer (below),
+implements `Read` and `BufRead`.
+
 A call in the wrong direction — writing to `stdin`, reading from a
 child's stdin pipe — does not compile: the check refuses it with
 `Write does not contain Stdin`.
@@ -97,13 +100,60 @@ reading once when it holds none (no bytes at the end of the stream), and
 `BufRead::consume` takes as many as the frame used. Every stream that
 reads implements it.
 
+A stream written in Graphix, a decoder or a framer that implements `Read`
+alone, takes a buffer from `sys::io::buffered(r)`: the wrapper fills from
+the stream, consumes, and reads what it holds before it reads more. What a
+fill read ahead is the wrapper's, so a stream once wrapped is read through
+its wrapper alone, and it is wrapped once: each stream delivered to
+`buffered` makes a wrapper with a buffer of its own.
+
+## A reader for a format of your own
+
+`sys::io::frames` reads one batch of values off a stream, and
+`sys::io::batches` reads a stream to its end in batches, for any format a
+function can find the values of. The function is given what the stream
+holds and answers the values at its front, how many bytes they took, and
+what is left: a frame cut short by the end of the buffer is left for the
+next fill, which arrives with it in front. `json::read`, `pack::read` and
+their `read_many` are these two over a parser of their format.
+
+```graphix,fragment
+use sys::io::{Batch, Framed};
+
+// a line is a value; a last line with no newline is one at the end of the stream
+let lines = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<string, `Bad(string)>, `Bad(string)> {
+    let text = buffer::to_string_lossy(data);
+    let parts = str::split(#pat: "\n", text);
+    let n = array::len(parts) - 1;
+    let whole = select at_end && str::len(parts[n]$) > 0 { true => parts, false => parts[0..n]$ };
+    let kept = select max {
+        `All => whole,
+        i64 as m => select m < array::len(whole) { true => whole[0..m]$, false => whole }
+    };
+    let used = array::fold(kept, 0, |a, l| a + str::len(l) + 1);
+    let used = select used > str::len(text) { true => str::len(text), false => used };
+    {
+        rest: buffer::from_string(str::sub(#start: used, #len: str::len(text) - used, text)$),
+        used: cast<u64>(used)$,
+        values: kept
+    }
+};
+let batch = sys::io::batches(#batch: 100, #clock: `Free, #parse: lines, f)
+```
+
+`#clock` paces `batches` as it paces
+[`json::read_many`](../json.md#a-stream-of-records): `` `Free `` is a batch
+every cycle, and under a clock of your own each `` `Next `` gives one
+batch and `` `Stop `` ends the reading.
+
 ## Parsing and writing formats
 
 `json` and `toml` parse from `bytes` or a `string` and serialize to
 either; `pack` reads and writes `bytes`; `xls` reads `bytes` and has no
-writer. `json::read` also reads the next value of any stream that
-implements `BufRead`. Reading a whole document from a stream is reading
-the stream:
+writer. `json::read` and `pack::read` also read the next value of any
+stream that implements `BufRead`, and their `read_many` reads a stream of
+values to its end in batches. Reading a whole document from a stream is
+reading the stream:
 
 ```graphix,fragment
 use sys::io::{Read, Write};

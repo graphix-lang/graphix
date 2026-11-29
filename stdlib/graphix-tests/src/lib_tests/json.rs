@@ -82,6 +82,79 @@ run!(json_stream_reads_of_one_site_queue, r##"{
     array::group(r, |i, _| i == 4)
 }"##, prints("[i64:1, i64:2, i64:3, i64:4]"); FuseExpect::Jit);
 
+// A stream's values arrive in batches to its end, a batch a cycle where no
+// clock paces them, and the request that finds none left answers `Eof.
+run!(json_read_many_delivers_a_stream_in_batches, r##"{
+    let c = sys::io::cursor("1 2 3 4 5");
+    let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, c);
+    array::group(r, |n, _| n == 4)
+}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
+
+// `All is the whole stream in one batch, and a stream with no value
+// answers `Eof first.
+run!(json_read_many_reads_all_and_an_empty_stream, r##"{
+    let a: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: `All, sys::io::cursor("1 2 3"));
+    let b: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(sys::io::cursor(""));
+    (array::group(a, |n, _| n == 2), b)
+}"##, prints(r#"[[[i64:1, i64:2, i64:3], "Eof"], "Eof"]"#); FuseExpect::Jit);
+
+// A clock paces the reading: one batch for the stream, one for the `Next,
+// and none read ahead, so after `Stop the stream stands right after the
+// last value delivered.
+run!(json_read_many_reads_a_batch_a_next, r##"{
+    let c = sys::io::cursor("1 2 3 4 5 6");
+    let clock: sys::io::Clock = never();
+    let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, #clock: clock, c);
+    clock <- select count(r) { n@ 1 => n ~ `Next, n@ 2 => n ~ `Stop, _ => never() };
+    let stopping = never();
+    stopping <- select count(r) { n@ 2 => n ~ null, _ => never() };
+    let stopped = never();
+    stopped <- stopping;
+    let rest: Result<i64, json::ReadError> = json::read(stopped ~ c);
+    array::group(any(r, rest), |n, _| n == 3)
+}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], i64:5]"#); FuseExpect::Jit);
+
+// A `Next that arrives while a batch is being read is counted, never
+// lost: three asked at once are three batches.
+run!(json_read_many_counts_the_nexts_of_a_burst, r##"{
+    let c = sys::io::cursor("1 2 3 4 5");
+    let clock: sys::io::Clock = never();
+    let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, #clock: clock, c);
+    let first = select count(r) { n@ 1 => n ~ `Next, _ => never() };
+    clock <- first;
+    clock <- first;
+    clock <- first;
+    array::group(r, |n, _| n == 4)
+}"##, prints(r#"[[i64:1, i64:2], [i64:3, i64:4], [i64:5], "Eof"]"#); FuseExpect::Jit);
+
+// A value that does not read as its type is an error naming its place in
+// the batch. The error ends the reading with its batch taken, and the
+// stream delivered again reads on from there.
+run!(json_read_many_ends_at_an_error, r##"{
+    let c = sys::io::cursor(r#"1 2 "x" 4 5"#);
+    let s = c;
+    let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, s);
+    let failed = never();
+    failed <- select r { error as e => e ~ null, _ => never() };
+    s <- failed ~ c;
+    array::group(r, |_, v| select v { `Eof => true, _ => false })
+}"##, prints(r#"[[i64:1, i64:2], error:["InvalidCast", "[0]: can't cast \"x\" to i64: no primitive conversion"], [i64:5], "Eof"]"#); FuseExpect::Jit);
+
+// Packed values read off a stream as JSON values do: one a call, then
+// the rest in batches.
+run!(pack_reads_a_stream, r##"{
+    use sys::io::Write;
+    type Rec = {id: i64, tag: string};
+    let out = sys::io::cursor_mut("");
+    let w1 = Write::write_exact(out, pack::write_bytes({id: 1, tag: "a"})$)$;
+    let w2 = Write::write_exact(w1 ~ out, pack::write_bytes({id: 2, tag: "b"})$)$;
+    let w3 = Write::write_exact(w2 ~ out, pack::write_bytes({id: 3, tag: "c"})$)$;
+    let c = sys::io::cursor(sys::io::take(w3 ~ out)$);
+    let first: Result<Rec, pack::ReadError> = pack::read(c);
+    let rest: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(#batch: 1, first ~ c);
+    array::group(any(first, rest), |n, _| n == 4)
+}"##, prints(r#"[[["id", i64:1], ["tag", "a"]], [[["id", i64:2], ["tag", "b"]]], [[["id", i64:3], ["tag", "c"]]], "Eof"]"#); FuseExpect::Jit);
+
 // A typed read of text answers in the cycle its text arrives, as
 // `str::parse` does: each text is beside its own reading, never the one
 // before.
@@ -114,7 +187,7 @@ run!(json_reads_the_fields_its_target_names, r##"{
 run!(toml_and_pack_read_the_fields_their_target_names, r#"{
     type T = {a: i64};
     type R = Result<T, [`TomlErr(string), `InvalidCast(string)]>;
-    type P = Result<T, [`PackErr(string), `InvalidCast(string)]>;
+    type P = Result<T, pack::ReadError>;
     let t: T = toml::read("a = 1\nb = 2")?;
     let ts: R = toml::read(#strict: true, "a = 1\nb = 2");
     let packed = pack::write_bytes({a: 1, b: "x"})?;

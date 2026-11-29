@@ -203,6 +203,52 @@ run!(a_cursor_reads_fills_and_seeks, r#"{
     (s(a), s(f), s(g), over, at, s(all))
 }"#, prints(r#"["hel", "lo\nworld\n", "world\n", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n"]"#); FuseExpect::Jit);
 
+// `sys::io::batches` reads any format a function can find the values
+// of: here a line is a value, and the parser says what it took and what
+// it leaves for the next fill.
+run!(batches_read_what_a_parser_finds, r##"{
+    use sys::io::{Batch, Framed};
+    let lines = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<string, `Bad(string)>, `Bad(string)> {
+        let text = buffer::to_string_lossy(data);
+        let parts = str::split(#pat: "\n", text);
+        let n = array::len(parts) - 1;
+        let whole = select at_end && str::len(parts[n]$) > 0 { true => parts, false => parts[0..n]$ };
+        let kept = select max {
+            `All => whole,
+            i64 as m => select m < array::len(whole) { true => whole[0..m]$, false => whole }
+        };
+        let used = array::fold(kept, 0, |a, l| a + str::len(l) + 1);
+        let used = select used > str::len(text) { true => str::len(text), false => used };
+        {
+            rest: buffer::from_string(str::sub(#start: used, #len: str::len(text) - used, text)$),
+            used: cast<u64>(used)$,
+            values: kept
+        }
+    };
+    let c = sys::io::cursor("a\nbb\nccc\ndddd\neeeee");
+    let r = sys::io::batches(#batch: 2, #clock: `Free, #parse: lines, c);
+    array::group(r, |n, _| n == 4)
+}"##, prints(r#"[["a", "bb"], ["ccc", "dddd"], ["eeeee"], "Eof"]"#); FuseExpect::Jit);
+
+// A stream written in Graphix that only reads, here three bytes a read,
+// takes a buffer from `buffered`. The wrapper fills from it, consumes,
+// reads what it holds before it reads more, and is what a typed reader
+// takes.
+run!(a_stream_of_ones_own_reads_under_a_buffer, r##"{
+    use sys::io::{Read, BufRead};
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let b = sys::io::buffered(Slow(sys::io::cursor("10 20 30 40 50 60 70")));
+    let one: Result<i64, json::ReadError> = json::read(b);
+    let gap = BufRead::consume(one ~ b, u64:1)$;
+    let ahead = BufRead::fill(gap ~ b)$;
+    let two = Read::read(ahead ~ b, u64:2)$;
+    let rest: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, two ~ b);
+    (one, buffer::to_string(ahead)$, buffer::to_string(two)$, array::group(rest, |n, _| n == 4))
+}"##, prints(r#"[i64:10, "20 ", "20", [[i64:30, i64:40], [i64:50, i64:60], [i64:70], "Eof"]]"#); FuseExpect::Jit);
+
 // A writable cursor is a file in memory: a write at its position
 // overwrites and grows it, a read reads what was written, and `take`
 // empties it.

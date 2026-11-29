@@ -217,6 +217,22 @@ type ReadError = [`JsonErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// and carry no tag.
 val read: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, input: [string, bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
+/// Read the values of a stream to its end, delivering them in batches: a
+/// file of records far larger than memory is one call.
+///
+/// The stream delivered starts the reading and gives the first batch of
+/// `batch` values (1024 unless said; `` `All `` is everything in one
+/// batch). With no `clock` a batch follows every cycle. With one, each
+/// `` `Next `` gives one more batch, so a consumer that asks when it has
+/// dealt with the batch before, a database write or a request to a
+/// server, holds one batch at a time; `` `Stop `` ends the reading, the
+/// stream left after the last value delivered. A request that finds no
+/// value left answers `` `Eof ``. An error is delivered and ends the
+/// reading: the values of its batch are lost, and a value that does not
+/// read as its type is named by its place in the batch (`[499].qty: ..`).
+/// See [sys::io::batches]. Text is read through `sys::io::cursor(text)`.
+val read_many: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`JsonErr(string), `InvalidCast(string), `IOError(string)]&gt;;
+
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of
 /// `[key, value]` pairs under any other, an array, tuple or list an
@@ -251,6 +267,47 @@ let user: {name: string, age: i64} = json::read(f)?;
 let out = sys::tcp::connect(addr)?;
 Write::write_exact(out, json::write_bytes(user)?)?
 </code></pre>
+<h2 id="a-stream-of-records"><a class="header" href="#a-stream-of-records">A stream of records</a></h2>
+<p><code>json::read_many</code> reads the values of a stream to its end and delivers
+them in batches, each an event, so a file of records far larger than
+memory is one call that holds a batch at a time. The stream delivered
+starts the reading and gives the first batch. <code>#batch</code> is how many values
+a batch holds (1024 unless said, <code>`All</code> for everything at once), and
+the request that finds no value left answers <code>`Eof</code>.</p>
+<pre><code class="language-graphix fragment">type Rec = {id: i64, name: string};
+let f = sys::fs::open(`Read, path)?;
+let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#batch: 1000, f);
+let said = select batch {
+    error as e =&gt; "failed: [e]",
+    `Eof =&gt; "done",
+    recs =&gt; "[array::len(recs)] more"
+};
+println(said)
+</code></pre>
+<p>With no <code>#clock</code> a batch follows every cycle, which suits work done in
+the cycle a batch arrives. Where each batch goes somewhere slower, a
+database write or a request to a server, a clock paces the reading: each
+<code>`Next</code> gives one more batch, so a consumer that asks when it has
+dealt with the batch before holds one batch at a time however slow it is.
+A <code>`Next</code> that arrives while a batch is being read is counted, never
+lost. <code>`Stop</code> ends the reading with no event, the stream left right
+after the last value delivered.</p>
+<pre><code class="language-graphix fragment">let clock: sys::io::Clock = never();
+let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#clock: clock, f);
+let recs = select batch { error as _ =&gt; never(), `Eof =&gt; never(), recs =&gt; recs };
+let stored = store(recs)?;
+clock &lt;- stored ~ `Next
+</code></pre>
+<p>An error is delivered and ends the reading. A value that does not read as
+its type is named by its place in its batch (<code>[499].qty: can't cast ..</code>),
+and that batch is taken from the stream and not delivered: the stream
+delivered again reads on from the value after it. The stream delivered
+while it is being read is ignored. Text is read through
+<code>sys::io::cursor(text)</code>.</p>
+<p>A stream read is for values that are small beside what one read of the
+stream gives (64 KiB). A larger value is parsed again from its start as
+each part of it arrives, so one large document is read whole:
+<code>json::read(Read::read_all(f)?)</code>.</p>
 <h2 id="type-directed-deserialization"><a class="header" href="#type-directed-deserialization">Type-directed deserialization</a></h2>
 <p>The return type of <code>json::read</code> is determined by the type annotation on
 the binding. The compiler resolves the concrete type at compile time and

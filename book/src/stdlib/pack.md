@@ -8,6 +8,20 @@ deserialization.
 {{#include ../../../stdlib/graphix-package-pack/src/graphix/mod.gxi}}
 ```
 
+`pack::read` reads the whole of `bytes`, in the cycle they arrive, or the
+next value of a stream ([sys::io](sys/io.md)), one a call: packed values
+written one after another need no separator, and the end of the stream
+is the error `` `Eof ``. `pack::read_many` reads a stream of them to its
+end in batches, paced by a clock where the consumer is slow, as
+[`json::read_many`](json.md#a-stream-of-records) does.
+
+```graphix,fragment
+type Rec = {id: i64, tag: string};
+let f = sys::fs::open(`Read, path)?;
+let header: {version: i64} = pack::read(f)?;
+let batch: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(header ~ f)
+```
+
 The Pack format is a compact binary encoding native to netidx. It is
 more space-efficient than JSON or TOML and supports the full range of
 data types including bytes, datetime, and duration. Tuple, struct, variant

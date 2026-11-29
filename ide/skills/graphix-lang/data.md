@@ -14,7 +14,16 @@ target must settle concrete (its `'b: Concrete` bound). `json::read` of a
 string or bytes reads the whole text in the same cycle; of a stream
 (`sys::io::BufRead`: a file, a socket, `sys::io::cursor(text)`) it reads
 the next value, one a call, answered in order, and the error `` `Eof ``
-at the end. Its error type is `json::ReadError`. `str::parse` reads
+at the end. Its error type is `json::ReadError`. `pack::read` reads
+`bytes` or a stream the same way (`pack::ReadError`). `json::read_many(s)`
+and `pack::read_many(s)` read a stream to its end, each batch an event of
+type `Result<[`Eof, Array<T>], ..>`: `#batch` values a batch (1024, or
+`` `All ``), a batch a cycle, or under `#clock: c` (`sys::io::Clock`) one
+for the stream and one for each `` `Next `` written to `c` (`c <- stored
+~ `Next` paces it to a slow consumer; `` `Stop `` ends it). A value
+refused for its type ends the reading with its batch taken. A stream
+read parses a value larger than 64 KiB again at every fill: read one
+large document whole, `json::read(Read::read_all(f)?)`. `str::parse` reads
 what Graphix prints: a `string` target is the text itself; any other
 target reads the text as a Graphix literal (`(1, "a")`, `{x: 1}`,
 `` `B(3) ``, `[<1, 2>]`, `{"k" => 1}`) cast to it, else the bare text cast

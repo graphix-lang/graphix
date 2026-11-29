@@ -2965,6 +2965,7 @@ dependencies = [
  "graphix-derive",
  "graphix-package",
  "graphix-package-core",
+ "graphix-package-sys",
  "graphix-rt",
  "netidx",
  "netidx-core",

@@ -51,7 +51,11 @@ error (`str::concat()`); it could never fire.
 `BufRead::fill(s)` shows the bytes a stream holds without taking them and
 `BufRead::consume(s, n)` takes n of them. `sys::io::frames(#batch,
 #parse, s)` reads one batch of values from a stream with a parser of the
-front of a buffer; `json::read(s)` is built on it.
+front of a buffer, and `sys::io::batches(#batch, #clock, #parse, s)`
+reads the stream to its end in batches; `json::read(s)`, `pack::read(s)`
+and their `read_many` are built on them. A type of your own that
+implements `Read` alone becomes a `BufRead` by `sys::io::buffered(r)`:
+wrap it once and read it through the wrapper only.
 
 ## Line reader retries
 

@@ -102,7 +102,7 @@ fn an_abstract_value_reads_before_any_is_minted() {
     let program = "type Box = Abstract<i64>;\n\
         impl Cast for Box {};\n\
         let t = sys::time::after_idle(duration:50.ms, null);\n\
-        let r: Result<Box, [`PackErr(string), `InvalidCast(string)]> = \
+        let r: Result<Box, pack::ReadError> = \
         pack::read(t ~ bytes:GydaDDF+kktOYbgtbxPJpH0IgVt4u3Lm5Q8DQm94AAYAAAAAAAAABQ==);\n\
         sys::exit(r ~ 0);\n\
         select r { error as e => \"refused: [e]\", b => \"accepted: [b.0]\" }\n";

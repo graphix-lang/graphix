@@ -485,3 +485,33 @@ graphix_derive::defpackage! {
         JsonWriteBytes,
     ],
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn whole(data: &str, max: usize, at_end: bool) -> (Vec<Value>, usize) {
+        let (mut values, used) = front::<false>(data.as_bytes(), max, at_end).unwrap();
+        (values.drain(..).collect(), used)
+    }
+
+    // The front of a buffer gives its whole values and no more: a value
+    // the buffer cuts short waits, and so does a number or a literal that
+    // runs to the buffer's end, which may go on; at the end of the data
+    // the first is an error and the second is whole.
+    #[test]
+    fn the_front_of_a_buffer_gives_whole_values() {
+        let ints = |vs: &[i64]| vs.iter().map(|v| Value::I64(*v)).collect::<Vec<_>>();
+        assert_eq!(whole("1 2 3", 2, false), (ints(&[1, 2]), 3));
+        assert_eq!(whole("1 2 3", usize::MAX, false), (ints(&[1, 2]), 3));
+        assert_eq!(whole("1 2 3", usize::MAX, true), (ints(&[1, 2, 3]), 5));
+        assert_eq!(whole("12", usize::MAX, false), (vec![], 0));
+        assert_eq!(whole("12 ", usize::MAX, false), (ints(&[12]), 3));
+        assert_eq!(whole("tru", usize::MAX, false), (vec![], 0));
+        assert_eq!(whole("[1, 2]", usize::MAX, false).1, 6);
+        assert_eq!(whole("[1, 2", usize::MAX, false), (vec![], 0));
+        assert_eq!(whole(" \n ", usize::MAX, false), (vec![], 3));
+        assert!(front::<false>(b"[1, 2", usize::MAX, true).is_err());
+        assert!(front::<false>(b"[1, }", usize::MAX, false).is_err());
+    }
+}

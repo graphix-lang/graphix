@@ -12,12 +12,12 @@ run!(bytes_const_local, r#"{ let x = bytes:SGVsbG8=; x }"#, |v: Result<&Value>| 
 
 run!(pack_i64, r#"{let v: i64 = pack::read(pack::write_bytes(42)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(42)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // Bytes left after the value are refused, as json and toml refuse
 // trailing input (small-pkgs-05).
 run!(pack_refuses_trailing_bytes, r#"{
-    let a: Result<i64, [`PackErr(string), `InvalidCast(string)]> = pack::read(buffer::from_array(
+    let a: Result<i64, pack::ReadError> = pack::read(buffer::from_array(
         [u8:6, u8:0, u8:0, u8:0, u8:0, u8:0, u8:0, u8:0, u8:42, u8:99, u8:99, u8:99]
     ));
     select a { error as e => "[e]", v => "[v]" }
@@ -27,19 +27,19 @@ run!(pack_refuses_trailing_bytes, r#"{
 
 run!(pack_f64, r#"{let v: f64 = pack::read(pack::write_bytes(3.14)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::F64(f)) if (*f - 3.14).abs() < 1e-10)
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(pack_bool, r#"{let v: bool = pack::read(pack::write_bytes(true)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(pack_null, r#"{let v: null = pack::read(pack::write_bytes(null)$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Null))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(pack_string, r#"{let v: string = pack::read(pack::write_bytes("hello")$)?; v}"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(pack_array, r#"{
     let arr: Array<i64> = pack::read(pack::write_bytes([1, 2, 3])$)?;
@@ -53,13 +53,13 @@ run!(pack_array, r#"{
     } else {
         false
     }
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(pack_struct, r#"{
     type S = {x: i64, y: string};
     let obj: S = pack::read(pack::write_bytes({x: 42, y: "hi"})$)?;
     obj
-}"#, prints(r#"[["x", i64:42], ["y", "hi"]]"#); FuseExpect::None);
+}"#, prints(r#"[["x", i64:42], ["y", "hi"]]"#); FuseExpect::Jit);
 
 run!(pack_bytes, r#"{
     let b = buffer::from_string("abc");
@@ -87,7 +87,7 @@ run!(pack_stream_tcp, r#"{
 }; FuseExpect::Jit);
 
 run!(pack_invalid, r#"{
-    let r: Result<i64, [`PackErr(string), `InvalidCast(string)]> = pack::read(buffer::from_array([u8:255, u8:255, u8:255]));
+    let r: Result<i64, pack::ReadError> = pack::read(buffer::from_array([u8:255, u8:255, u8:255]));
     is_err(r)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
@@ -144,7 +144,7 @@ reader_error!(
 // read's declared error, and no panic.
 run!(pack_read_oversize_duration_nanos, r#"{
     let b = buffer::encode([`U8(u8:11), `U64(u64:18446744073709551615), `U32(u32:1000000000)]);
-    let d: Result<duration, [`PackErr(string), `InvalidCast(string)]> = pack::read(b);
+    let d: Result<duration, pack::ReadError> = pack::read(b);
     select d { error as e => "[e]", d => "[d]" }
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == r#"error:`PackErr("InvalidFormat")"#)
@@ -185,7 +185,7 @@ async fn pack_abstract_read_checks_the_payload() -> Result<()> {
     let read = result(&format!(
         r#"type Box = Abstract<i64>;
         impl Cast for Box {{}};
-        let r: Result<Box, [`InvalidCast(string), `PackErr(string)]> = pack::read({written});
+        let r: Result<Box, pack::ReadError> = pack::read({written});
         let result = select r {{ error as e => "[e]", b => "[b.0 + 1]" }}"#
     ))
     .await?;
@@ -197,7 +197,7 @@ async fn pack_abstract_read_checks_the_payload() -> Result<()> {
 }
 
 run!(pack_preserves_union_member_kinds, r#"{
-    type E = [`PackErr(string), `InvalidCast(string)];
+    type E = pack::ReadError;
     let round = 'a: Data + Concrete + Discernible + NoError |v: 'a| {
         let r: Result<'a, E> = pack::read(pack::write_bytes(v)$);
         select r { error as _ => false, got => got == v }

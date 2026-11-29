@@ -58,6 +58,8 @@ impl FrontFormat for PackedFront {
     const NAME: &str = "pack_read_front";
     const TAG: ArcStr = literal!("PackErr");
 
+    /// A length that runs past the data is `TooBig` to the decoder, which
+    /// reads whole messages: here it is a value still arriving.
     fn front(
         data: &[u8],
         max: usize,
@@ -73,7 +75,7 @@ impl FrontFormat for PackedFront {
                     values.push(v);
                     rest = after
                 }
-                Err(PackError::BufferShort) if !at_end => break,
+                Err(PackError::BufferShort | PackError::TooBig) if !at_end => break,
                 Err(e) => return Err(errf!(Self::TAG, "{e}")),
             }
         }
@@ -113,4 +115,35 @@ graphix_derive::defpackage! {
         PackReadFront,
         PackWriteBytes,
     ],
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use graphix_package_core::FrontFormat;
+
+    // Packed values cut at any byte give the whole ones before the cut
+    // and wait for the rest; at the end of the data a cut value is an
+    // error.
+    #[test]
+    fn the_front_of_a_buffer_gives_whole_values() {
+        let values = [Value::I64(7), Value::String("hello".into()), Value::Null];
+        let mut data: Vec<u8> = Vec::new();
+        let mut ends: Vec<usize> = Vec::new();
+        for v in values.iter() {
+            v.encode(&mut data).unwrap();
+            ends.push(data.len())
+        }
+        for cut in 0..=data.len() {
+            let (found, used) =
+                PackedFront::front(&data[..cut], usize::MAX, false, false).unwrap();
+            let whole = ends.iter().filter(|e| **e <= cut).count();
+            assert_eq!(&found[..], &values[..whole], "cut at {cut}");
+            assert_eq!(used, ends[..whole].last().copied().unwrap_or(0), "cut at {cut}");
+            let at_end = PackedFront::front(&data[..cut], usize::MAX, true, false);
+            assert_eq!(at_end.is_ok(), ends.contains(&cut) || cut == 0, "cut at {cut}");
+        }
+        let (found, used) = PackedFront::front(&data, 2, false, false).unwrap();
+        assert_eq!((&found[..], used), (&values[..2], ends[1]));
+    }
 }

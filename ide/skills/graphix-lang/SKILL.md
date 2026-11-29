@@ -242,6 +242,15 @@ design/review-2026-11-16/repro/lang-skill-select-result-fires.gx (lang-skill-02)
   { .. }`. Better, carry it: `seqq let a = select run { `X(a) => a, _ =>
   never() } { let r = call(a)?; toast <- "[a.name] done" }`, and never
   re-read `run` after the call to learn what was asked.
+  Everything computed from it is bottom with it, a `count` included:
+  `count(ev)` shows nothing while `ev`'s select stands on its `never()`
+  arm. Count in a variable: `let n = 0; n <- ev ~ n + 1`.
+- **A select fires when its scrutinee fires, with what its arm holds.**
+  An arm whose value comes from an async call gives the call's LAST
+  answer at once and the new one when it arrives: `select go { n =>
+  read(n ~ s) }` yields each answer twice, the old one first. Start the
+  arm over at each event, `n => fresh n { read(n ~ s) }`, or select the
+  event and make the call outside the arm.
 - **State never holds a value that re-fires.** A `let` keeps tracking its
   initialiser, and a struct fires when any field does, so `let order =
   [`Local(loc), `Remote(rem)]` written by a key snaps back to the initial

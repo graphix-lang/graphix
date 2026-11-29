@@ -59,7 +59,7 @@ let bad: Result<Doc, json::ReadError> =
 // pack and toml carry the data too, never the abstract value.
 run!(pack_and_toml_round_trip_through_cast, &with_sorted(r#"
 let d: Doc = {name: "a", nums: Sorted([1, 2]), at: Pt({x: 1, y: null})};
-let pb: Result<Doc, [`PackErr(string), `InvalidCast(string)]> =
+let pb: Result<Doc, pack::ReadError> =
     pack::read(pack::write_bytes(d)$);
 let tb: Result<Doc, [`TomlErr(string), `InvalidCast(string)]> =
     toml::read(toml::write_str(d)$);
@@ -267,7 +267,7 @@ run!(transparent_is_its_representation_elsewhere, r#"{
     impl Cast for Port {};
     let t = Transparent(Port(u16:80));
     let c: Any = 80;
-    let back: Result<Transparent<Port>, [`PackErr(string), `InvalidCast(string)]> =
+    let back: Result<Transparent<Port>, pack::ReadError> =
         pack::read(pack::write_bytes(t)$);
     let shown = hbs::render("{{p}}", {p: Port(u16:80)})$;
     "[cast<Transparent<Port>>(c)$ == t] [back$ == t] [t.0 == Port(u16:80)] [shown]"

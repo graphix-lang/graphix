@@ -275,3 +275,48 @@ val frames: fn<'r: BufRead, 'v: Any, 'e: Any>(
     #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
     s: 'r
 ) -> Result<Array<'v>, ['e, `IOError(string)]>;
+
+/// What paces a reader that keeps delivering: `` `Next `` asks for one
+/// more batch, `` `Stop `` ends the run, and `` `Free `` is a batch every
+/// cycle with nothing asking.
+type Clock = [`Next, `Stop, `Free];
+
+/// Read `s` to its end in batches of the values `parse` finds (as
+/// [frames] does), delivering each as an event: the stream delivered
+/// starts a run and gives its first batch, and every batch after it is
+/// asked for.
+///
+/// With `clock` at `` `Free `` the run asks for itself, a batch a cycle.
+/// Otherwise each `` `Next `` of `clock` gives one batch, counted where it
+/// arrives while a batch is being read, so a consumer that asks when it
+/// has dealt with the batch before holds one batch at a time however slow
+/// it is. A request that finds no value left answers `` `Eof `` and ends
+/// the run; `` `Stop `` ends it with no event, the stream left after the
+/// last value delivered; an error is delivered and ends it. The stream
+/// delivered again during a run is ignored, and after one starts another
+/// from where the stream stands.
+val batches: fn<'r: BufRead, 'v: Any, 'e: Any>(
+    #batch: Batch,
+    #clock: Clock,
+    #parse: fn(#at_end: bool, #max: Batch, data: bytes) -> Result<Framed<'v, 'e>, 'e>,
+    s: 'r
+) -> Result<[`Eof, Array<'v>], ['e, `IOError(string)]>;
+
+/// A stream that only reads, under a buffer, from [buffered]: it fills
+/// and consumes, so whatever takes a [BufRead] takes it, and it reads.
+type Buffered<'r>;
+
+impl<'r: Read> BufRead for Buffered<'r>;
+
+impl<'r: Read> Read for Buffered<'r>;
+
+/// Put a buffer over a stream that only reads. Every system stream has
+/// one of its own (it implements [BufRead] itself): this is for a stream
+/// written in Graphix, a decoder or a framer that implements [Read].
+///
+/// What a fill reads ahead is held by the wrapper, so once a stream is
+/// wrapped, read it through the wrapper alone: a read of the stream
+/// itself misses what the wrapper holds. Each stream delivered makes a
+/// wrapper with a buffer of its own: wrap a stream once and keep what
+/// this returns.
+val buffered: fn<'r: Read>(r: 'r) -> Buffered<'r>;

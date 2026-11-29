@@ -679,6 +679,37 @@ impl EvalCachedAsync for IoConsumeEv {
 
 pub(crate) type IoConsume = CachedArgsAsync<IoConsumeEv>;
 
+#[derive(Debug, Default)]
+pub(crate) struct IoFeedEv;
+
+impl EvalCachedAsync for IoFeedEv {
+    type Args = (Arc<Halves>, Bytes);
+
+    const NAME: &str = "sys_io_feed";
+    const CANCEL_SAFE: bool = false;
+
+    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+        Some((get_stream(cached, 0)?, cached.get::<Bytes>(1)?))
+    }
+
+    /// Add `data` after what the stream holds unread and answer it: the
+    /// stream is the buffer of one that reads from somewhere else.
+    fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
+        async move {
+            stream
+                .on_reader("IOError", "feed", async move |s| {
+                    s.compact();
+                    s.pending.extend_from_slice(&data);
+                    Ok(data)
+                })
+                .await
+                .map_or_else(|e| e, |data| Value::Bytes(PBytes::new(data)))
+        }
+    }
+}
+
+pub(crate) type IoFeed = CachedArgsAsync<IoFeedEv>;
+
 /// The bytes of a string or of bytes, shared with the value.
 fn shared_bytes(v: &Value) -> Option<Bytes> {
     match v {
@@ -797,6 +828,7 @@ graphix_package_core::unit_image_state!(
     IoCloseEv,
     IoFillEv,
     IoConsumeEv,
+    IoFeedEv,
     IoCursorEv,
     IoCursorMutEv,
     IoTakeEv,
