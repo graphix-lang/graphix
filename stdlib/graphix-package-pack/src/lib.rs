@@ -109,11 +109,36 @@ graphix_package_core::fast_builtin!(
     fc_write_bytes; cached
 );
 
+/// `[values]` packed one after another: they frame themselves.
+fn fc_write_many(args: &[Value]) -> Option<Value> {
+    let Value::Array(values) = args.first()? else { return None };
+    let mut buf: Vec<u8> = Vec::new();
+    for v in values.iter() {
+        let packed = to_marked_data(v).map_err(|e| errf!("PackErr", "{e}"));
+        let packed = packed.and_then(|v| {
+            buf.reserve(v.encoded_len());
+            v.encode(&mut buf).map_err(|e| errf!("PackErr", "{e}"))
+        });
+        if let Err(e) = packed {
+            return Some(e);
+        }
+    }
+    Some(Value::Bytes(PBytes::new(Bytes::from(buf))))
+}
+
+graphix_package_core::fast_builtin!(
+    PackWriteMany,
+    PackWriteManyEv,
+    "pack_write_many",
+    fc_write_many; cached
+);
+
 graphix_derive::defpackage! {
     builtins => [
         PackRead,
         PackReadFront,
         PackWriteBytes,
+        PackWriteMany,
     ],
 }
 

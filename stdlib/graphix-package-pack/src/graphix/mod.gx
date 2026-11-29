@@ -20,4 +20,9 @@ let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64
     let parse = |#at_end: bool, #max: Batch, data: bytes| -> Result<Framed<'b, [`PackErr(string), `InvalidCast(string)]>, [`PackErr(string), `InvalidCast(string)]> front(#strict, #max, #at_end, data);
     sys::io::batches(#buf_size, #batch, #clock, #parse: parse, s)
 };
-let write_bytes = 'a: Data |value: 'a| -> Result<bytes, `PackErr(string)> 'pack_write_bytes
+let write_bytes = 'a: Data |value: 'a| -> Result<bytes, `PackErr(string)> 'pack_write_bytes;
+let many = 'a: Data |values: Array<'a>| -> Result<bytes, `PackErr(string)> 'pack_write_many;
+let write = 'a: Data, 'w: Write |s: 'w, value: 'a| -> Result<null, WriteError>
+    sys::io::write_result(s, write_bytes(value));
+let write_many = 'a: Data, 'w: Write |s: 'w, values: Array<'a>| -> Result<null, WriteError>
+    sys::io::write_result(s, many(values))

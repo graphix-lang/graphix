@@ -270,6 +270,12 @@ impl<'r: Read> Read for Buffered<'r> {
     }
 };
 
+let write_result = 'w: Write, 'e: Any |s: 'w, data: Result<bytes, 'e>| -> Result<null, ['e, `IOError(string)]> {
+    let failed = select data { error as e => e, _ => never() };
+    let ok = select data { error as _ => never(), bytes as d => d };
+    any(failed, Write::write_exact(s, ok))
+};
+
 let stdin = |trigger: Any| -> Stdin 'sys_io_stdin;
 let stdout = |trigger: Any| -> Stdout 'sys_io_stdout;
 let stderr = |trigger: Any| -> Stderr 'sys_io_stderr;

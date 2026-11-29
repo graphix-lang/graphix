@@ -24,7 +24,10 @@ never for a full batch), a batch a cycle, or under `#clock: c`
 written to `c` (`c <- stored ~ `Next` paces it to a slow consumer;
 `` `Stop `` ends it). A value refused for its type is answered alone,
 after the values before it: its error ends the reading, and the stream
-delivered again reads on past it. A stream
+delivered again reads on past it. The writers to a stream are
+`json::write(s, v)` and `json::write_many(s, vs)` (a line a value, one
+write a batch) and `pack::write`/`pack::write_many` (no separator); each
+writes when the stream or the value fires, as `Write::write_exact` does. A stream
 reader asks for `#buf_size` bytes at a time (4 MiB unless said, 64 MiB at
 most) and parses a value larger than that again at every read: give a
 stream of large values a larger `#buf_size`, and read one very large
@@ -35,10 +38,12 @@ target reads the text as a Graphix literal (`(1, "a")`, `{x: 1}`,
 (`"42"`, an RFC3339 datetime). `json::read` into a target holding an
 integer or `decimal` reads a number's text exactly (past `i64` is an
 `InvalidCast`); a read into neither, `Array<Any>`, gives `f64`. A struct
-target reads the fields it names: `json::read`, `toml::read`, `pack::read`
-and `sqlite::query` drop a field of the data it does not name (an API
-reply with more, `select *`), at every depth, and `#strict: true` refuses
-one ("the type names no field note"). A field the data omits reads as
+target reads the fields it names: `json::read`, `toml::read`, `pack::read`,
+`sqlite::query` and `sys::net` (`subscribe`, `call`/`callq` replies, an
+`rpc`'s arguments, a `publish`'s writes) drop a field of the data it does
+not name (an API reply with more, `select *`, a publisher that grew a
+field), at every depth, and `#strict: true` refuses one ("the type names
+no field note"). A field the data omits reads as
 null where the field's type admits null, and is refused by name
 otherwise. `cast` reads a struct exactly, with no field dropped. A
 refusal names the path to what it refused (`items[3].qty: can't cast "x"

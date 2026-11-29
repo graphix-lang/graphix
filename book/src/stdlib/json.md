@@ -84,6 +84,22 @@ once), and one very large document is read whole:
 that size, so a program that reads many streams of small values at once
 asks for less.
 
+## Writing to a stream
+
+`json::write(s, value)` writes a value to a stream as a line of JSON, and
+`json::write_many(s, values)` writes an array of them, a line a value, in
+one write. The newline is what keeps values written one after another
+apart: two numbers with nothing between them would read back as one. What
+they write is what `json::read` and `json::read_many` read.
+
+```graphix,fragment
+let out = sys::fs::open(`Create, out_path)?;
+let batch: Result<[`Eof, Array<Rec>], json::ReadError> = json::read_many(#clock: clock, f);
+let recs = select batch { error as _ => never(), `Eof => never(), recs => recs };
+let written = json::write_many(out, recs)?;
+clock <- written ~ `Next
+```
+
 ## Type-directed deserialization
 
 The return type of `json::read` is determined by the type annotation on

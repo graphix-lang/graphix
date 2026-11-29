@@ -23,4 +23,9 @@ let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64
     sys::io::batches(#buf_size, #batch, #clock, #parse: parse, s)
 };
 let write_str = 'a: Data |#pretty: bool = false, value: 'a| -> Result<string, `JsonErr(string)> 'json_write_str;
-let write_bytes = 'a: Data |#pretty: bool = false, value: 'a| -> Result<bytes, `JsonErr(string)> 'json_write_bytes
+let write_bytes = 'a: Data |#pretty: bool = false, value: 'a| -> Result<bytes, `JsonErr(string)> 'json_write_bytes;
+let lines = 'a: Data |#pretty: bool, values: Array<'a>| -> Result<bytes, `JsonErr(string)> 'json_write_lines;
+let write = 'a: Data, 'w: Write |#pretty: bool = false, s: 'w, value: 'a| -> Result<null, WriteError>
+    sys::io::write_result(s, lines(#pretty, [value]));
+let write_many = 'a: Data, 'w: Write |#pretty: bool = false, s: 'w, values: Array<'a>| -> Result<null, WriteError>
+    sys::io::write_result(s, lines(#pretty, values))

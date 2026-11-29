@@ -474,12 +474,48 @@ graphix_package_core::typed_fast_builtin!(
     fc_write_bytes; cached
 );
 
+/// `[pretty, values]` as JSON, each value followed by a newline and
+/// written as the array's element type at the call site says: values
+/// written one after another read back apart.
+fn fc_write_lines(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
+    let pretty = graphix_package_core::fast_get::<bool>(args, 0)?;
+    let Value::Array(values) = args.get(1)? else { return None };
+    let elem = ft.args.get(1).and_then(|a| {
+        a.typ.with_deref(|t| match t? {
+            Type::Array(e) => Some((**e).clone()),
+            _ => None,
+        })
+    });
+    let mut buf: LPooled<Vec<u8>> = LPooled::take();
+    for v in values.iter() {
+        let json = JsonView::new(env, elem.as_ref(), v, Form::Text);
+        let res = if pretty {
+            serde_json::to_writer_pretty(&mut *buf, &json)
+        } else {
+            serde_json::to_writer(&mut *buf, &json)
+        };
+        if let Err(e) = res {
+            return Some(errf!("JsonErr", "{e}"));
+        }
+        buf.push(b'\n')
+    }
+    Some(Value::Bytes(PBytes::new(Bytes::copy_from_slice(&buf))))
+}
+
+graphix_package_core::typed_fast_builtin!(
+    JsonWriteLines,
+    JsonWriteLinesEv,
+    "json_write_lines",
+    fc_write_lines; cached
+);
+
 graphix_derive::defpackage! {
     builtins => [
         JsonRead,
         JsonReadFront,
         JsonWriteStr,
         JsonWriteBytes,
+        JsonWriteLines,
     ],
 }
 

@@ -7,8 +7,12 @@ type RpcArg<'a> = { default: 'a, doc: string };
 /// to the path again and writes only when the value or the path fires.
 val write: fn<'a: Data>(path: string, value: 'a) -> Result<_, `WriteError(string)>;
 
-/// subscribe to the specified path
-val subscribe: fn<'a: Concrete>(path: string) -> Result<'a, [`SubscribeError(string), `InvalidCast(string)]>;
+/// Subscribe to the specified path. Each value is read as the type asked:
+/// a struct of it takes the fields it names and drops any other the
+/// publisher sends (one that has since grown a field), or refuses one
+/// under `#strict: true`, as a typed read of JSON does. `call`, `callq`,
+/// `rpc` and `publish` read what arrives the same way.
+val subscribe: fn<'a: Concrete>(?#strict: bool, path: string) -> Result<'a, [`SubscribeError(string), `InvalidCast(string)]>;
 
 /// A call's id: equal only to itself, ordered by when it was minted, so
 /// it keys a map. It is not data: no writer takes it, and it prints as
@@ -34,6 +38,7 @@ val call_id: fn(e: Any) -> RpcId;
 /// were made and no call is aborted, `callq` is simpler.
 val call: fn<'a: Data, 'b: Concrete>(
     ?#id: [RpcId, null],
+    ?#strict: bool,
     path: string,
     args: 'a
 ) -> (RpcId, Result<'b, [`RpcError(string), `InvalidCast(string), `Aborted]>);
@@ -50,6 +55,7 @@ val call: fn<'a: Data, 'b: Concrete>(
 /// still runs and its effects still happen. A completed result survives
 /// a sleep; waking starts no call unless an argument fires.
 val callq: fn<'a: Data, 'b: Concrete>(
+    ?#strict: bool,
     path: string,
     args: 'a
 ) -> Result<'b, [`RpcError(string), `InvalidCast(string)]>;
@@ -80,7 +86,8 @@ val rpc: fn<'spec: Data, 'result: Data, 'args: Concrete + Data>(
     #doc:string,
     #spec:'spec,
     ?#max_inflight:i64,
-    #f:fn(args: 'args) -> 'result throws 'e
+    #f:fn(args: 'args) -> 'result throws 'e,
+    ?#strict:bool
 ) -> Result<_, `PublishRpcError(string)> throws 'e;
 
 /// list paths under the specified path, in order, again at each `#update`
@@ -100,4 +107,4 @@ val list_table: fn(?#update:Any, path: string) -> Result<Table, `ListError(strin
 /// writer with the cast's message as its error. Without a handler the
 /// publication takes no writes, and while the handler is null a write
 /// answers the writer with an error.
-val publish: fn<'v: Data, 'a: Concrete + Data>(?#on_write:[fn(v: 'a) -> _ throws 'e, null], path: string, v: 'v) -> Result<_, `PublishError(string)> throws 'e;
+val publish: fn<'v: Data, 'a: Concrete + Data>(?#on_write:[fn(v: 'a) -> _ throws 'e, null], ?#strict: bool, path: string, v: 'v) -> Result<_, `PublishError(string)> throws 'e;

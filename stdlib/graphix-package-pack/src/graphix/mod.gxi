@@ -8,7 +8,7 @@
 // or carry the tag in pack. probe:
 // design/review-2026-11-16/repro/x-traits-abstract-pack-union-of-abstracts.gx
 // (x-traits-abstract-02)
-use sys::io::BufRead;
+use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the bytes are no packed value, a
 /// value does not read as the type asked, the stream failed, or the
@@ -34,3 +34,17 @@ val read_many: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
 val write_bytes: fn<'a: Data>(value: 'a) -> Result<bytes, `PackErr(string)>;
+
+/// What a write to a stream answers when it fails: the value does not
+/// pack, or the stream failed.
+type WriteError = [`PackErr(string), `IOError(string)];
+
+/// Write a packed value to a stream. Packed values frame themselves, so
+/// values written one after another read back apart ([read],
+/// [read_many]). It writes when the stream or the value fires, as
+/// `Write::write_exact(s, pack::write_bytes(value)?)` does.
+val write: fn<'a: Data, 'w: Write>(s: 'w, value: 'a) -> Result<null, WriteError>;
+
+/// Write an array of values to a stream, packed one after another, in one
+/// write.
+val write_many: fn<'a: Data, 'w: Write>(s: 'w, values: Array<'a>) -> Result<null, WriteError>;

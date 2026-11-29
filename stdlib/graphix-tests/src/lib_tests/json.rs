@@ -188,6 +188,28 @@ run!(pack_reads_a_stream, r##"{
     array::group(any(first, rest), |n, _| n == 4)
 }"##, prints(r#"[[["id", i64:1], ["tag", "a"]], [[["id", i64:2], ["tag", "b"]]], [[["id", i64:3], ["tag", "c"]]], "Eof"]"#); FuseExpect::Jit);
 
+// A value written to a stream is a line of JSON and a batch is a line a
+// value, so values written one after another read back apart; packed
+// values frame themselves. A value the writer refuses is the write's
+// error, and nothing is written.
+run!(stream_writers_write_what_the_readers_read, r##"{
+    type Rec = {id: i64, name: string};
+    let out = sys::io::cursor_mut("");
+    let w1 = json::write(out, {id: 1, name: "a"})?;
+    let w2 = json::write_many(w1 ~ out, w1 ~ [{id: 2, name: "b"}, {id: 3, name: "c"}])?;
+    let w3 = json::write(w2 ~ out, w2 ~ 4)?;
+    let w4 = json::write(w3 ~ out, w3 ~ 5)?;
+    let n: Map<Any, i64> = {`A => 1, "A" => 2};
+    let refused = json::write(w4 ~ out, w4 ~ n);
+    let text = buffer::to_string(sys::io::take(refused ~ out)?)?;
+    let pout = sys::io::cursor_mut("");
+    let p1 = pack::write(pout, {id: 9, name: "z"})?;
+    let p2 = pack::write_many(p1 ~ pout, p1 ~ [{id: 10, name: "y"}, {id: 11, name: "x"}])?;
+    let packed = sys::io::take(p2 ~ pout)?;
+    let back: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(sys::io::cursor(packed));
+    (text, refused, array::group(back, |n, _| n == 2))
+}"##, prints(r###"["{\"id\":1,\"name\":\"a\"}\n{\"id\":2,\"name\":\"b\"}\n{\"id\":3,\"name\":\"c\"}\n4\n5\n", error:["JsonErr", "two keys write as the same JSON data"], [[[["id", i64:9], ["name", "z"]], [["id", i64:10], ["name", "y"]], [["id", i64:11], ["name", "x"]]], "Eof"]]"###); FuseExpect::Jit);
+
 // A typed read of text answers in the cycle its text arrives, as
 // `str::parse` does: each text is beside its own reading, never the one
 // before.

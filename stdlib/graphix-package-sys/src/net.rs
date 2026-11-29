@@ -11,11 +11,11 @@ use graphix_compiler::{
     image::{self, ImageBuf},
     node::{WakeBit, coretraits, genn},
     rep,
-    typ::{FnType, Naked, Type},
+    typ::{CastInput, FnType, Naked, Type},
 };
 use graphix_package_core::{
     CastTarget, ErrorText, Handler, Inbox, Reply, RtVar, castable, seam_arg, seam_value,
-    write_data,
+    unnamed, write_data,
 };
 use netidx::{
     path::Path,
@@ -235,6 +235,13 @@ impl<R: Rt> Apply<R> for Write {
     }
 }
 
+/// The `#strict` label at `node`, read every cycle as every argument is.
+fn strict_arg<R: Rt>(ctx: &mut ExecCtx<'_, R>, node: &mut Node<R>, strict: &mut bool) {
+    if let (Some(Value::Bool(b)), _) = seam_arg(ctx, node) {
+        *strict = b
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Subscribe {
     /// `sleep()` tears the subscription down, so the first update after
@@ -243,6 +250,7 @@ pub(crate) struct Subscribe {
     cur: Option<(Path, Reader)>,
     var: RtVar,
     target: CastTarget,
+    strict: bool,
     out: TagValue,
 }
 
@@ -253,6 +261,7 @@ impl Subscribe {
             cur: None,
             var,
             target,
+            strict: false,
             out: TagValue::phantom(),
         }
     }
@@ -299,7 +308,8 @@ impl<R: Rt> Apply<R> for Subscribe {
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         static ERR_TAG: ArcStr = literal!("SubscribeError");
         let woke = self.slept.take();
-        let (path, path_fired) = seam_arg(ctx, &mut from[0]);
+        strict_arg(ctx, &mut from[0], &mut self.strict);
+        let (path, path_fired) = seam_arg(ctx, &mut from[1]);
         match (path, path_fired || woke) {
             (_, false) | (None, true) => (),
             (Some(Value::String(path)), true) => {
@@ -357,7 +367,9 @@ impl<R: Rt> Apply<R> for Subscribe {
             // to tag. probe:
             // design/review-2026-11-16/repro/x-kind-markers-netidx-union-roundtrip.gx
             // (x-kind-markers-01)
-            v => coretraits::with_display_hooks(ctx, |env| self.target.cast(env, v)),
+            v => coretraits::with_display_hooks(ctx, |env| {
+                self.target.cast(env, v, unnamed(self.strict))
+            }),
         });
         match res {
             Some(v) => self.out.set(TagValue::fired(v)),
@@ -567,6 +579,8 @@ struct RpcSite {
     /// land nowhere.
     var: RtVar,
     target: CastTarget,
+    /// The site's `#strict`, as of its last cycle.
+    strict: bool,
 }
 
 impl RpcSite {
@@ -581,7 +595,7 @@ impl RpcSite {
     ) -> Result<Self, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         let target = CastTarget::decode(buf)?;
-        Ok(Self { var, target })
+        Ok(Self { var, target, strict: false })
     }
 
     /// Call the procedure at `path` with `args` as `id`, answering here.
@@ -605,7 +619,9 @@ impl RpcSite {
         let id = answer.id;
         let result = NetState::get(ctx).settle_call(answer).map(|reply| match reply {
             Value::Error(e) => remote_err(&literal!("RpcError"), &e),
-            v => coretraits::with_display_hooks(ctx, |env| self.target.cast(env, v)),
+            v => coretraits::with_display_hooks(ctx, |env| {
+                self.target.cast(env, v, unnamed(self.strict))
+            }),
         });
         Some((id, result))
     }
@@ -653,7 +669,8 @@ impl<R: Rt> BuiltIn<R> for RpcCall {
     ) -> Result<Box<dyn Apply<R>>> {
         let var = RtVar::new(ctx, top_id);
         let target = reply_target(&ctx.env, resolved);
-        Ok(Box::new(Self { site: RpcSite { var, target }, out: TagValue::phantom() }))
+        let site = RpcSite { var, target, strict: false };
+        Ok(Box::new(Self { site, out: TagValue::phantom() }))
     }
 
     fn image_decode(
@@ -673,8 +690,9 @@ impl<R: Rt> Apply<R> for RpcCall {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         let (id, id_fired) = seam_arg(ctx, &mut from[0]);
-        let (path, path_fired) = seam_arg(ctx, &mut from[1]);
-        let (args, args_fired) = seam_arg(ctx, &mut from[2]);
+        strict_arg(ctx, &mut from[1], &mut self.site.strict);
+        let (path, path_fired) = seam_arg(ctx, &mut from[2]);
+        let (args, args_fired) = seam_arg(ctx, &mut from[3]);
         if (id_fired || path_fired || args_fired)
             && let (Some(id), Some(path), Some(args)) = (&id, &path, &args)
         {
@@ -760,7 +778,7 @@ impl<R: Rt> BuiltIn<R> for RpcCallQ {
     ) -> Result<Box<dyn Apply<R>>> {
         let var = RtVar::new(ctx, top_id);
         let target = CastTarget::of(&ctx.env, resolved);
-        Ok(Box::new(Self::new(RpcSite { var, target })))
+        Ok(Box::new(Self::new(RpcSite { var, target, strict: false })))
     }
 
     fn image_decode(
@@ -782,8 +800,9 @@ impl<R: Rt> Apply<R> for RpcCallQ {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let (path, path_fired) = seam_arg(ctx, &mut from[0]);
-        let (args, args_fired) = seam_arg(ctx, &mut from[1]);
+        strict_arg(ctx, &mut from[0], &mut self.site.strict);
+        let (path, path_fired) = seam_arg(ctx, &mut from[1]);
+        let (args, args_fired) = seam_arg(ctx, &mut from[2]);
         if (path_fired || args_fired)
             && let (Some(path), Some(args)) = (&path, &args)
         {
@@ -1046,6 +1065,7 @@ pub(crate) struct Publish<R: Rt> {
     write_typ: Option<Type>,
     /// The handler is a function now, not null.
     handler: bool,
+    strict: bool,
     out: TagValue,
 }
 
@@ -1064,6 +1084,7 @@ impl<R: Rt> Publish<R> {
             on_write,
             write_typ,
             handler: false,
+            strict: false,
             out: TagValue::phantom(),
         }
     }
@@ -1082,7 +1103,7 @@ impl<R: Rt> BuiltIn<R> for Publish<R> {
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
         match from {
-            [_, _, _] => {
+            [_, _, _, _] => {
                 let typ = resolved.unwrap_or(typ);
                 let scope = scope.append_block("fn", LambdaId::new().inner());
                 let Some(mftyp) = on_write_ftype(typ) else {
@@ -1094,7 +1115,7 @@ impl<R: Rt> BuiltIn<R> for Publish<R> {
                 let write_typ = write_type(&ctx.env, resolved);
                 Ok(Box::new(Self::with(top_id, wid, on_write, write_typ)))
             }
-            _ => bail!("expected three arguments"),
+            _ => bail!("expected four arguments"),
         }
     }
 
@@ -1153,8 +1174,9 @@ impl<R: Rt> Apply<R> for Publish<R> {
         }
         let woke = self.slept.take();
         let (fv, f_fired) = seam_arg(ctx, &mut from[0]);
-        let (pathv, path_fired) = seam_arg(ctx, &mut from[1]);
-        let (val, val_fired) = seam_arg(ctx, &mut from[2]);
+        strict_arg(ctx, &mut from[1], &mut self.strict);
+        let (pathv, path_fired) = seam_arg(ctx, &mut from[2]);
+        let (val, val_fired) = seam_arg(ctx, &mut from[3]);
         if f_fired && let Some(v) = fv {
             self.handler = !matches!(v, Value::Null);
             if self.handler {
@@ -1195,8 +1217,16 @@ impl<R: Rt> Apply<R> for Publish<R> {
                     // a write the handler cannot take is the writer's error
                     let taken = match &self.write_typ {
                         Some(typ) if self.handler => {
+                            let (v, unnamed) = (req.value.clone(), unnamed(self.strict));
                             coretraits::with_display_hooks(ctx, |env| {
-                                typ.try_cast_value(env, req.value.clone())
+                                typ.cast_with(
+                                    env,
+                                    None,
+                                    v,
+                                    CastInput::Data,
+                                    true,
+                                    unnamed,
+                                )
                             })
                             .map_err(|e| refusal(&e))
                         }
@@ -1361,6 +1391,7 @@ pub(crate) struct PublishRpc<R: Rt> {
     /// `#max_inflight`: calls past it are answered an error; none is
     /// refused before the argument has arrived.
     max_inflight: usize,
+    strict: bool,
     out: TagValue,
 }
 
@@ -1375,6 +1406,7 @@ impl<R: Rt> PublishRpc<R> {
             cast_typ,
             defaults: Vec::new(),
             max_inflight: usize::MAX,
+            strict: false,
             out: TagValue::phantom(),
         }
     }
@@ -1404,7 +1436,10 @@ impl<R: Rt> PublishRpc<R> {
         let args = args_struct(&mut args);
         match &self.cast_typ {
             Some(typ) => {
-                coretraits::with_display_hooks(ctx, |env| typ.try_cast_value(env, args))
+                let unnamed = unnamed(self.strict);
+                coretraits::with_display_hooks(ctx, |env| {
+                    typ.cast_with(env, None, args, CastInput::Data, true, unnamed)
+                })
             }
             None => Ok(args),
         }
@@ -1457,7 +1492,7 @@ impl<R: Rt> BuiltIn<R> for PublishRpc<R> {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        let [_, _, _, _, _] = from else { bail!("expected five arguments") };
+        let [_, _, _, _, _, _] = from else { bail!("expected six arguments") };
         let typ = resolved.unwrap_or(typ);
         let handler = Handler::new(ctx, &typ.args[4].typ, scope, top_id)?;
         let var = RtVar::new(ctx, top_id);
@@ -1495,6 +1530,7 @@ impl<R: Rt> Apply<R> for PublishRpc<R> {
         let (specv, spec_fired) = seam_arg(ctx, &mut from[2]);
         let (maxv, max_fired) = seam_arg(ctx, &mut from[3]);
         let (fv, f_fired) = seam_arg(ctx, &mut from[4]);
+        strict_arg(ctx, &mut from[5], &mut self.strict);
         self.handler.set_fn(ctx, fv, f_fired);
         let mut failed = None;
         if max_fired && let Some(Value::I64(n)) = maxv {

@@ -147,7 +147,11 @@ let batch = sys::io::batches(#batch: 100, #clock: `Free, #parse: lines, f)
 every cycle, and under a clock of your own each `` `Next `` gives one
 batch and `` `Stop `` ends the reading.
 
-Both ask the stream for `#buf_size` bytes at a time,
+The other way, `sys::io::write_result(s, data)` writes bytes to a stream
+whole or answers the error they are, which is all a format's writer to a
+stream needs: `json::write` and `pack::write` are it over their encoders.
+
+Both readers ask the stream for `#buf_size` bytes at a time,
 `sys::io::default_buf_size` (4 MiB) unless said, and every reader built on
 them takes the same label. The parser is given a value the buffer cut
 short again, from its start, with each read that follows, so the buffer

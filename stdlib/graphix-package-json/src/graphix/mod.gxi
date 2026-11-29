@@ -23,7 +23,7 @@
 // sqlite::sqlite_query_reads_the_columns_its_target_names and
 // typ::cast::tests::a_struct_reads_the_fields_it_names. The probe now prints what it
 // expected.
-use sys::io::BufRead;
+use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the text is not JSON, a value does
 /// not read as the type asked, the stream failed, or the stream has ended.
@@ -99,3 +99,18 @@ val write_str: fn<'a: Data + JsonData>(?#pretty: bool, value: 'a) -> Result<stri
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, json::write_bytes(v)?)`.
 val write_bytes: fn<'a: Data + JsonData>(?#pretty: bool, value: 'a) -> Result<bytes, `JsonErr(string)>;
+
+/// What a write to a stream answers when it fails: the value is not
+/// JSON's to write, or the stream failed.
+type WriteError = [`JsonErr(string), `IOError(string)];
+
+/// Write a value to a stream as JSON, followed by a newline, so values
+/// written one after another read back apart ([read], [read_many]): two
+/// numbers written with nothing between them would read as one. It
+/// writes when the stream or the value fires, as
+/// `Write::write_exact(s, json::write_bytes(value)?)` does.
+val write: fn<'a: Data + JsonData, 'w: Write>(?#pretty: bool, s: 'w, value: 'a) -> Result<null, WriteError>;
+
+/// Write an array of values to a stream as JSON, a value a line, in one
+/// write: what [read_many] reads, written a batch at a time.
+val write_many: fn<'a: Data + JsonData, 'w: Write>(?#pretty: bool, s: 'w, values: Array<'a>) -> Result<null, WriteError>;

@@ -199,9 +199,9 @@ impl CastTarget {
     }
 
     /// `v` cast to the target, or as it is when there is none.
-    pub fn cast(&self, env: &Env, v: Value) -> Value {
+    pub fn cast(&self, env: &Env, v: Value, unnamed: Unnamed) -> Value {
         match &self.typ {
-            Some(t) => self.convert(t, env, v, CastInput::Data, Unnamed::Refused),
+            Some(t) => self.convert(t, env, v, CastInput::Data, unnamed),
             None => v,
         }
     }

@@ -184,7 +184,7 @@ inferred from the type annotation at the call site.</p>
 // sqlite::sqlite_query_reads_the_columns_its_target_names and
 // typ::cast::tests::a_struct_reads_the_fields_it_names. The probe now prints what it
 // expected.
-use sys::io::BufRead;
+use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the text is not JSON, a value does
 /// not read as the type asked, the stream failed, or the stream has ended.
@@ -260,6 +260,21 @@ val write_str: fn&lt;'a: Data + JsonData&gt;(?#pretty: bool, value: 'a) -&gt; Re
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, json::write_bytes(v)?)`.
 val write_bytes: fn&lt;'a: Data + JsonData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;bytes, `JsonErr(string)&gt;;
+
+/// What a write to a stream answers when it fails: the value is not
+/// JSON's to write, or the stream failed.
+type WriteError = [`JsonErr(string), `IOError(string)];
+
+/// Write a value to a stream as JSON, followed by a newline, so values
+/// written one after another read back apart ([read], [read_many]): two
+/// numbers written with nothing between them would read as one. It
+/// writes when the stream or the value fires, as
+/// `Write::write_exact(s, json::write_bytes(value)?)` does.
+val write: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, value: 'a) -&gt; Result&lt;null, WriteError&gt;;
+
+/// Write an array of values to a stream as JSON, a value a line, in one
+/// write: what [read_many] reads, written a batch at a time.
+val write_many: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, values: Array&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
 <p><code>json::read</code> reads the whole of a <code>string</code> or <code>bytes</code>, in the cycle the
 text arrives, or the next value of a stream (<a href="sys/io.html">sys::io</a>): a
@@ -325,6 +340,18 @@ once), and one very large document is read whole:
 <code>json::read(Read::read_all(f)?)</code>. A stream being read holds a buffer of
 that size, so a program that reads many streams of small values at once
 asks for less.</p>
+<h2 id="writing-to-a-stream"><a class="header" href="#writing-to-a-stream">Writing to a stream</a></h2>
+<p><code>json::write(s, value)</code> writes a value to a stream as a line of JSON, and
+<code>json::write_many(s, values)</code> writes an array of them, a line a value, in
+one write. The newline is what keeps values written one after another
+apart: two numbers with nothing between them would read back as one. What
+they write is what <code>json::read</code> and <code>json::read_many</code> read.</p>
+<pre><code class="language-graphix fragment">let out = sys::fs::open(`Create, out_path)?;
+let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#clock: clock, f);
+let recs = select batch { error as _ =&gt; never(), `Eof =&gt; never(), recs =&gt; recs };
+let written = json::write_many(out, recs)?;
+clock &lt;- written ~ `Next
+</code></pre>
 <h2 id="type-directed-deserialization"><a class="header" href="#type-directed-deserialization">Type-directed deserialization</a></h2>
 <p>The return type of <code>json::read</code> is determined by the type annotation on
 the binding. The compiler resolves the concrete type at compile time and

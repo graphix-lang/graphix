@@ -535,6 +535,10 @@ impl&lt;'r: Read&gt; Read for Buffered&lt;'r&gt;;
 /// wrapper with a buffer of its own: wrap a stream once and keep what
 /// this returns.
 val buffered: fn&lt;'r: Read&gt;(r: 'r) -&gt; Buffered&lt;'r&gt;;
+
+/// Write `data` to `s` whole, as [Write::write_exact] does, or answer the
+/// error `data` is: what a format's writer to a stream is made of.
+val write_result: fn&lt;'w: Write, 'e: Any&gt;(s: 'w, data: Result&lt;bytes, 'e&gt;) -&gt; Result&lt;null, ['e, `IOError(string)]&gt;;
 </code></pre>
 <h2 id="which-stream-implements-what"><a class="header" href="#which-stream-implements-what">Which stream implements what</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>type</th><th>Read, Lines, BufRead</th><th>Write</th><th>Close</th><th>other</th></tr></thead><tbody>
@@ -619,7 +623,10 @@ let batch = sys::io::batches(#batch: 100, #clock: `Free, #parse: lines, f)
 <a href="../json.html#a-stream-of-records"><code>json::read_many</code></a>: <code>`Free</code> is a batch
 every cycle, and under a clock of your own each <code>`Next</code> gives one
 batch and <code>`Stop</code> ends the reading.</p>
-<p>Both ask the stream for <code>#buf_size</code> bytes at a time,
+<p>The other way, <code>sys::io::write_result(s, data)</code> writes bytes to a stream
+whole or answers the error they are, which is all a format's writer to a
+stream needs: <code>json::write</code> and <code>pack::write</code> are it over their encoders.</p>
+<p>Both readers ask the stream for <code>#buf_size</code> bytes at a time,
 <code>sys::io::default_buf_size</code> (4 MiB) unless said, and every reader built on
 them takes the same label. The parser is given a value the buffer cut
 short again, from its start, with each read that follows, so the buffer

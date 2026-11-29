@@ -23,6 +23,47 @@ run!(net_pub_sub, NET_PUB_SUB, |v: Result<&Value>| {
     }
 }; FuseExpect::None);
 
+// What arrives over netidx is read as a typed read of JSON is: a struct
+// takes the fields it names and drops the rest, in a subscription, an
+// rpc's arguments and its reply, and `#strict` refuses one.
+run!(net_reads_the_fields_its_target_names, r#"{
+  type Small = {id: i64};
+  sys::net::publish("/local/strict/v", {id: 1, more: "x"});
+  let open: Small = sys::net::subscribe("/local/strict/v")?;
+  let exact: Result<Small, [`SubscribeError(string), `InvalidCast(string)]> =
+    sys::net::subscribe(#strict: true, "/local/strict/v");
+  sys::net::rpc(
+    #path: "/local/strict/echo",
+    #doc: "echo",
+    #spec: {v: {default: {id: 0}, doc: "v"}},
+    #f: |args: {v: Small}| {id: args.v.id, extra: true});
+  let reply: Small = sys::net::call("/local/strict/echo", {v: {id: 7, more: "y"}}).1?;
+  let refused: Result<Small, [`RpcError(string), `InvalidCast(string)]> =
+    sys::net::callq(#strict: true, reply ~ "/local/strict/echo", {v: {id: 8}});
+  (open, exact, reply, refused)
+}"#, prints(r##"[[["id", i64:1]], error:["InvalidCast", "can't cast [[\"id\", 1], [\"more\", \"x\"]] to { id: i64 }: the type names no field more"], [["id", i64:7]], error:["InvalidCast", "can't cast [[\"extra\", true], [\"id\", 8]] to { id: i64 }: the type names no field extra"]]"##); FuseExpect::Jit);
+
+// A server that is strict refuses a field it does not name: an rpc
+// answers the caller the cast's message, and a publication's handler
+// never sees the write, where the next one, of the fields it names, does.
+run!(net_strict_servers_refuse_a_field, r#"{
+  type Small = {id: i64};
+  sys::net::rpc(
+    #path: "/local/strict2/f",
+    #doc: "f",
+    #spec: {v: {default: {id: 0}, doc: "v"}},
+    #f: |args: {v: Small}| args.v.id,
+    #strict: true);
+  let bad: Result<i64, [`RpcError(string), `InvalidCast(string), `Aborted]> =
+    sys::net::call("/local/strict2/f", {v: {id: 7, more: "y"}}).1;
+  let x = 0;
+  sys::net::publish(#on_write: |v: Small| x <- v.id, #strict: true, "/local/strict2/w", x);
+  let s: i64 = sys::net::subscribe("/local/strict2/w")?;
+  sys::net::write("/local/strict2/w", once(s ~ {id: 5, more: "z"}));
+  sys::net::write("/local/strict2/w", sys::time::after_idle(duration:50.ms, once(s)) ~ {id: 6});
+  (bad, array::group(s, |n, _| n == 2))
+}"#, prints(r##"[error:["RpcError", "v: can't cast [[\"id\", 7], [\"more\", \"y\"]] to { id: i64 }: the type names no field more"], [i64:0, i64:6]]"##); FuseExpect::None);
+
 // A publication carries the data an abstract value's `Cast` writes, and
 // a subscriber reads it back through `from_value`, which refuses what the
 // type does not hold: here a plain array that is not sorted.

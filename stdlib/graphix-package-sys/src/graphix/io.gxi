@@ -339,3 +339,7 @@ impl<'r: Read> Read for Buffered<'r>;
 /// wrapper with a buffer of its own: wrap a stream once and keep what
 /// this returns.
 val buffered: fn<'r: Read>(r: 'r) -> Buffered<'r>;
+
+/// Write `data` to `s` whole, as [Write::write_exact] does, or answer the
+/// error `data` is: what a format's writer to a stream is made of.
+val write_result: fn<'w: Write, 'e: Any>(s: 'w, data: Result<bytes, 'e>) -> Result<null, ['e, `IOError(string)]>;

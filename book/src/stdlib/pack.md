@@ -23,6 +23,10 @@ let header: {version: i64} = pack::read(f)?;
 let batch: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(header ~ f)
 ```
 
+`pack::write(s, value)` writes a packed value to a stream and
+`pack::write_many(s, values)` an array of them in one write. Packed values
+frame themselves, so nothing separates them.
+
 The Pack format is a compact binary encoding native to netidx. It is
 more space-efficient than JSON or TOML and supports the full range of
 data types including bytes, datetime, and duration. Tuple, struct, variant

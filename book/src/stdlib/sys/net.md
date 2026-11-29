@@ -3,6 +3,21 @@
 The `sys::net` module provides publish/subscribe and RPC operations via
 [netidx](https://netidx.github.io/netidx-book).
 
+What arrives over netidx is read as a typed read of JSON is. A struct in
+the type asked takes the fields it names and drops any other the sender
+gives, at every depth, so a publisher or a server can grow a field
+without breaking the programs that read it; `#strict: true` refuses one,
+with the cast's message. That holds for a subscription, an rpc's reply
+(`call`, `callq`), an rpc's arguments as its handler takes them (`rpc`)
+and a publication's writes (`publish`).
+
+```graphix,fragment
+type Quote = {bid: f64, ask: f64};
+let q: Quote = sys::net::subscribe("/market/acme")?;
+let exact: Result<Quote, [`SubscribeError(string), `InvalidCast(string)]> =
+    sys::net::subscribe(#strict: true, "/market/acme")
+```
+
 `sys::net::call` runs calls side by side. Each fire of its arguments
 starts a call, named by `#id` (an id `call_id` minted) or by a fresh id,
 and every call answers `(id, result)` once: its reply, an error,
