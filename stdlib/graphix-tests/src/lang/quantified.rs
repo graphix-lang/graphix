@@ -1017,6 +1017,36 @@ run!(
     FuseExpect::None
 );
 
+// Grouping parentheses around the holder's literal change nothing: its
+// value still reads each generic name once.
+run!(
+    a_plain_part_of_a_parenthesized_holder_decides_the_holders_copy,
+    "{ let k = |p: {g: fn(x: i64) -> i64}| 0; let s = {g: |x| x}; \
+       let t = ({a: s, b: k(s)}); (t.a.g(\"x\"), t.b) }",
+    refused("type mismatch i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    two_reads_in_a_holder_are_one_copy_under_parentheses_too,
+    "{ let f = |x| x; let s = ((f, f)); \
+       let w: (fn(x: i64) -> i64, fn(x: string) -> string) = s; 0 }",
+    refused("type mismatch i64 does not contain string");
+    FuseExpect::None
+);
+
+// A function a once-computed part of a holder writes into a binding leaves
+// the holder's level with a parameter of its own, so the binding's type is
+// finite with parentheses around the literal as without them.
+run!(
+    a_function_written_from_a_holders_part_checks_under_parentheses_too,
+    "{ let b = [|x| 1]; let f = |x| { x <- b[0]$; 2 }; \
+       let r = ({ b <- [f]; 0 }, |z| z); let q = (({ b <- [f]; 0 }, |z| z)); \
+       (r.0, q.0) }",
+    prints("[i64:0, i64:0]");
+    FuseExpect::None
+);
+
 run!(
     a_seqq_step_in_a_holder_decides_nothing_of_the_holders_copy,
     "{ let k = |p: {g: fn(x: i64) -> i64}| 0; let s = {g: |x| x}; \

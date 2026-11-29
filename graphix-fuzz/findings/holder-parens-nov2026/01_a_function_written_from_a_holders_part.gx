@@ -1,0 +1,10 @@
+// A `let` of a data literal reads each generic name once in its value, with
+// grouping parentheses around the literal or without (generics.md, Functions in
+// data; node::bind::holds_literally). This subject is bound as `let result = (..)`,
+// a holder since `buffer::from_string` is generic: the copy of `f` its first part
+// writes into `b` leaves the holder's level with a parameter of its own, and `b`'s
+// type is finite. Parentheses around the tuple switched the rule off, the copy was
+// made where the write is, and the check refused "infinite type: a variable holds
+// itself in fn(x: ..) -> ..": typemorph's parens-wrap flipped.
+// Expected: accepted, and no probe flips.
+({ let b = [|x| 1]; let f = |x| { x <- b[0]$; 2 }; b <- [f]; 0 }, buffer::from_string)

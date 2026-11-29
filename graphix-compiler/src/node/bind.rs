@@ -105,11 +105,11 @@ impl HolderReads {
     }
 }
 
-/// Whether `e` is a literal that holds its parts: an array, list, map,
-/// tuple, variant or struct.
+/// Whether `e` is a literal that holds its parts, under any grouping
+/// parentheses: an array, list, map, tuple, variant or struct.
 fn holds_literally(e: &Expr) -> bool {
     matches!(
-        e.kind,
+        e.unparen().kind,
         ExprKind::Array { .. }
             | ExprKind::List { .. }
             | ExprKind::Map { .. }
