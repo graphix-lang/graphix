@@ -52,7 +52,7 @@ impl EvalCachedAsync for FileOpenEv {
             match opts.open(&*path).await {
                 Ok(mut file) => {
                     file.set_max_buf_size(crate::io::MAX_FILL as usize);
-                    wrap_file(StreamKind::File(file))
+                    wrap_file(StreamKind::duplex(file))
                 }
                 Err(e) => errf!("IOError", "could not open {path}: {e}"),
             }
@@ -91,16 +91,19 @@ impl EvalCachedAsync for FileSeekEv {
                 },
                 pos => pos,
             };
-            match &mut *kind {
-                StreamKind::File(f) => match f.seek(pos).await {
-                    Ok(n) => Value::U64(n),
-                    Err(e) => errf!("IOError", "seek failed: {e}"),
+            let kind = &mut *kind;
+            let at = match kind.downcast_mut::<tokio::fs::File>() {
+                Some(f) => f.seek(pos).await,
+                None => match kind.downcast_mut::<crate::memory::Memory>() {
+                    Some(m) => m.seek(pos),
+                    None => {
+                        return errf!("IOError", "this stream has no position to seek");
+                    }
                 },
-                StreamKind::Memory(m) => match m.seek(pos) {
-                    Ok(n) => Value::U64(n),
-                    Err(e) => errf!("IOError", "seek failed: {e}"),
-                },
-                _ => errf!("IOError", "this stream has no position to seek"),
+            };
+            match at {
+                Ok(n) => Value::U64(n),
+                Err(e) => errf!("IOError", "seek failed: {e}"),
             }
         }
     }
@@ -137,12 +140,12 @@ impl EvalCachedAsync for FileFstatEv {
             let Some(kind) = stream.take().await else {
                 return errf!("IOError", "stream unavailable");
             };
-            match &*kind {
-                StreamKind::File(f) => match f.metadata().await {
+            match kind.downcast_ref::<tokio::fs::File>() {
+                Some(f) => match f.metadata().await {
                     Ok(m) => convert_metadata(m),
                     Err(e) => errf!("IOError", "fstat failed: {e}"),
                 },
-                _ => errf!("IOError", "fstat is only supported on file streams"),
+                None => errf!("IOError", "fstat is only supported on file streams"),
             }
         }
     }
@@ -168,12 +171,12 @@ impl EvalCachedAsync for FileTruncateEv {
             let Some(kind) = stream.take().await else {
                 return errf!("IOError", "stream unavailable");
             };
-            match &*kind {
-                StreamKind::File(f) => match f.set_len(len).await {
+            match kind.downcast_ref::<tokio::fs::File>() {
+                Some(f) => match f.set_len(len).await {
                     Ok(()) => Value::Null,
                     Err(e) => errf!("IOError", "truncate failed: {e}"),
                 },
-                _ => errf!("IOError", "truncate is only supported on file streams"),
+                None => errf!("IOError", "truncate is only supported on file streams"),
             }
         }
     }
@@ -420,7 +423,7 @@ mod test {
                 let mut file = tempfile::tempfile().unwrap();
                 file.write_all(b"hello").unwrap();
                 file.rewind().unwrap();
-                let stream = Arc::new(Halves::new(StreamKind::File(
+                let stream = Arc::new(Halves::new(StreamKind::duplex(
                     tokio::fs::File::from_std(file),
                 )));
                 let (release, blocked) = std::sync::mpsc::channel();
@@ -473,7 +476,7 @@ mod test {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"hello").unwrap();
         let stream =
-            Arc::new(Halves::new(StreamKind::File(tokio::fs::File::from_std(file))));
+            Arc::new(Halves::new(StreamKind::duplex(tokio::fs::File::from_std(file))));
         stream.reader().await.as_mut().unwrap().pending.extend_from_slice(b"hello");
         assert_eq!(
             FileSeekEv::eval((stream.clone(), SeekFrom::Current(0))).await,

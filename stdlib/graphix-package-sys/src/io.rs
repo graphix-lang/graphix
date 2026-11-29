@@ -723,7 +723,7 @@ impl<R: Rt> EvalCached<R> for IoCursorEv {
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
         let data = shared_bytes(cached.value(0)?)?;
-        Some(wrap_cursor(StreamKind::Memory(Memory::fixed(data))))
+        Some(wrap_cursor(StreamKind::duplex(Memory::fixed(data))))
     }
 }
 
@@ -738,7 +738,7 @@ impl<R: Rt> EvalCached<R> for IoCursorMutEv {
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
         let data = shared_bytes(cached.value(0)?)?;
-        Some(wrap_cursor_mut(StreamKind::Memory(Memory::growable(&data))))
+        Some(wrap_cursor_mut(StreamKind::duplex(Memory::growable(&data))))
     }
 }
 
@@ -763,9 +763,9 @@ impl EvalCachedAsync for IoTakeEv {
             let Some(mut kind) = stream.take().await else {
                 return errf!("IOError", "stream unavailable");
             };
-            match &mut *kind {
-                StreamKind::Memory(m) => Value::Bytes(PBytes::new(m.take_all())),
-                _ => errf!("IOError", "only a memory cursor's contents are taken"),
+            match kind.downcast_mut::<Memory>() {
+                Some(m) => Value::Bytes(PBytes::new(m.take_all())),
+                None => errf!("IOError", "only a memory cursor's contents are taken"),
             }
         }
     }
@@ -809,9 +809,9 @@ macro_rules! stdio {
     };
 }
 
-stdio!(IoStdin, IoStdinEv, "sys_io_stdin", Stdin, stdin, wrap_stdin);
-stdio!(IoStdout, IoStdoutEv, "sys_io_stdout", Stdout, stdout, wrap_stdout);
-stdio!(IoStderr, IoStderrEv, "sys_io_stderr", Stderr, stderr, wrap_stderr);
+stdio!(IoStdin, IoStdinEv, "sys_io_stdin", reader, stdin, wrap_stdin);
+stdio!(IoStdout, IoStdoutEv, "sys_io_stdout", writer, stdout, wrap_stdout);
+stdio!(IoStderr, IoStderrEv, "sys_io_stderr", writer, stderr, wrap_stderr);
 
 graphix_package_core::unit_image_state!(
     IoReadEv,
@@ -909,7 +909,7 @@ mod test {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"new\n").unwrap();
         let file = tokio::fs::File::open(file.path()).await.unwrap();
-        let stream = Arc::new(Halves::new(StreamKind::File(file)));
+        let stream = Arc::new(Halves::new(StreamKind::duplex(file)));
         let queue = Arc::new(LineQueue::new());
         queue.pending.lock().push((BindId::new(), Value::String(literal!("old"))));
         let (tx, mut rx) = mpsc::channel(3);
@@ -931,7 +931,7 @@ mod test {
     #[tokio::test]
     async fn a_stopped_reader_is_inactive_before_its_task_finishes() {
         let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-        let stream = Arc::new(Halves::new(StreamKind::File(file)));
+        let stream = Arc::new(Halves::new(StreamKind::duplex(file)));
         let task = tokio::spawn(std::future::pending::<()>());
         let reading = Reading {
             stopped: stream.lines_stopped(),
@@ -958,7 +958,7 @@ mod test {
             .spawn()
             .unwrap();
         let stream =
-            Arc::new(Halves::new(StreamKind::ChildStdout(child.stdout.take().unwrap())));
+            Arc::new(Halves::new(StreamKind::reader(child.stdout.take().unwrap())));
         let mut read = pin!(read(stream.clone()));
         assert!(poll!(read.as_mut()).is_pending());
         let mut close = pin!(stream.close());
@@ -990,7 +990,7 @@ mod test {
             .spawn()
             .unwrap();
         let stream =
-            Arc::new(Halves::new(StreamKind::ChildStdout(child.stdout.take().unwrap())));
+            Arc::new(Halves::new(StreamKind::reader(child.stdout.take().unwrap())));
         {
             let mut read = pin!(IoReadEv::eval((stream.clone(), 10, stream.ticket())));
             assert!(poll!(read.as_mut()).is_pending());
@@ -1052,7 +1052,7 @@ mod test {
             .spawn()
             .unwrap();
         let stream =
-            Arc::new(Halves::new(StreamKind::ChildStdin(child.stdin.take().unwrap())));
+            Arc::new(Halves::new(StreamKind::writer(child.stdin.take().unwrap())));
         let fill = [b'x'; 1 << 20];
         {
             let mut w = stream.writer().await;
@@ -1122,7 +1122,7 @@ mod test {
             .spawn()
             .unwrap();
         let stream =
-            Arc::new(Halves::new(StreamKind::ChildStdout(child.stdout.take().unwrap())));
+            Arc::new(Halves::new(StreamKind::reader(child.stdout.take().unwrap())));
         let (tx, mut rx) = mpsc::channel(3);
         let queue = Arc::new(LineQueue::new());
         let reader = line_reader(

@@ -216,7 +216,7 @@ impl EvalCachedAsync for TlsConnectEv {
             .await
             {
                 Ok(tls_stream) => {
-                    wrap_tls(StreamKind::Tls(tokio_rustls::TlsStream::Client(tls_stream)))
+                    wrap_tls(StreamKind::tls(tokio_rustls::TlsStream::Client(tls_stream)))
                 }
                 Err(error) => error,
             }
@@ -280,7 +280,7 @@ impl EvalCachedAsync for TlsAcceptEv {
             .await
             {
                 Ok(tls_stream) => {
-                    wrap_tls(StreamKind::Tls(tokio_rustls::TlsStream::Server(tls_stream)))
+                    wrap_tls(StreamKind::tls(tokio_rustls::TlsStream::Server(tls_stream)))
                 }
                 Err(error) => error,
             }
@@ -305,7 +305,7 @@ mod test {
             Value::Array(ValArray::from([Value::I64(1)])),
         ] {
             let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-            let stream = crate::wrap_tcp(StreamKind::File(file));
+            let stream = crate::wrap_tcp(StreamKind::duplex(file));
             let halves = crate::stream_of(&stream).unwrap();
             let host = Value::String(literal!("localhost"));
             let cached = CachedVals::from_values([
@@ -333,7 +333,7 @@ mod test {
         let mut connect = TlsConnectEv::default();
         let mut config = || {
             let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-            let stream = crate::wrap_tcp(StreamKind::File(file));
+            let stream = crate::wrap_tcp(StreamKind::duplex(file));
             let host = Value::String(literal!("localhost"));
             let cached =
                 CachedVals::from_values([Some(Value::Null), Some(host), Some(stream)]);
@@ -346,7 +346,7 @@ mod test {
     #[tokio::test]
     async fn handshake_deadline_includes_stream_lock() {
         let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-        let stream = Halves::new(StreamKind::File(file));
+        let stream = Halves::new(StreamKind::duplex(file));
         let _reader = stream.reader().await;
         let result = timeout(
             Duration::from_millis(100),

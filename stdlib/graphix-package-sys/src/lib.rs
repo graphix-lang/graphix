@@ -22,6 +22,7 @@ use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Abstract, Value, abstract_type::AbstractWrapper};
 use poolshark::{global::GPooled, local::LPooled};
 use std::{
+    any::Any,
     cell::RefCell,
     cmp::Ordering,
     hash::{Hash, Hasher},
@@ -216,45 +217,86 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BufferedRead<S> {
     }
 }
 
-pub enum StreamKind {
-    File(tokio::fs::File),
-    Tcp(tokio::net::TcpStream),
-    Tls(tokio_rustls::TlsStream<BufferedRead<tokio::net::TcpStream>>),
-    Stdin(tokio::io::Stdin),
-    Stdout(tokio::io::Stdout),
-    Stderr(tokio::io::Stderr),
-    ChildStdin(tokio::process::ChildStdin),
-    ChildStdout(tokio::process::ChildStdout),
-    ChildStderr(tokio::process::ChildStderr),
-    Memory(memory::Memory),
+/// What a stream reads from and writes to: any tokio IO object.
+trait Io: AsyncRead + AsyncWrite + Any + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Any + Send + Unpin> Io for T {}
+
+/// The IO object behind a stream handle, of whatever type the package
+/// that made the stream gave it. The handle's Graphix type and its trait
+/// impls decide which operations are legal; an operation on the whole
+/// object (a seek, a TLS upgrade) asks for the type it needs.
+pub struct StreamKind {
+    io: Box<dyn Io>,
+    /// The (peer, local) addresses of the socket the object is over.
+    addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 }
 
 impl std::fmt::Debug for StreamKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StreamKind::File(_) => f.debug_tuple("File").finish(),
-            StreamKind::Tcp(s) => f.debug_tuple("Tcp").field(s).finish(),
-            StreamKind::Tls(_) => f.debug_tuple("Tls").finish(),
-            StreamKind::Stdin(_) => f.debug_tuple("Stdin").finish(),
-            StreamKind::Stdout(_) => f.debug_tuple("Stdout").finish(),
-            StreamKind::Stderr(_) => f.debug_tuple("Stderr").finish(),
-            StreamKind::ChildStdin(_) => f.debug_tuple("ChildStdin").finish(),
-            StreamKind::ChildStdout(_) => f.debug_tuple("ChildStdout").finish(),
-            StreamKind::ChildStderr(_) => f.debug_tuple("ChildStderr").finish(),
-            StreamKind::Memory(_) => f.debug_tuple("Memory").finish(),
-        }
+        f.debug_struct("StreamKind").field("addrs", &self.addrs).finish()
     }
 }
 
+/// An object that only reads: a write to it is refused.
+struct ReadOnly<R>(R);
+
+/// An object that only writes: a read of it is refused.
+struct WriteOnly<W>(W);
+
 impl StreamKind {
-    pub(crate) fn tcp_ref(&self) -> Option<&tokio::net::TcpStream> {
-        match self {
-            StreamKind::Tcp(s) => Some(s),
-            StreamKind::Tls(s) => {
-                let (tcp, _) = s.get_ref();
-                Some(&tcp.stream)
+    /// A stream that reads and writes `io`.
+    pub fn duplex(io: impl AsyncRead + AsyncWrite + Any + Send + Unpin) -> Self {
+        Self { io: Box::new(io), addrs: None }
+    }
+
+    /// A stream that reads `io`.
+    pub fn reader(io: impl AsyncRead + Any + Send + Unpin) -> Self {
+        Self::duplex(ReadOnly(io))
+    }
+
+    /// A stream that writes `io`.
+    pub fn writer(io: impl AsyncWrite + Any + Send + Unpin) -> Self {
+        Self::duplex(WriteOnly(io))
+    }
+
+    fn socket(
+        tcp: &tokio::net::TcpStream,
+    ) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
+        Some((tcp.peer_addr().ok()?, tcp.local_addr().ok()?))
+    }
+
+    pub(crate) fn tcp(tcp: tokio::net::TcpStream) -> Self {
+        let addrs = Self::socket(&tcp);
+        Self { io: Box::new(tcp), addrs }
+    }
+
+    pub(crate) fn tls(
+        tls: tokio_rustls::TlsStream<BufferedRead<tokio::net::TcpStream>>,
+    ) -> Self {
+        let addrs = Self::socket(&tls.get_ref().0.stream);
+        Self { io: Box::new(tls), addrs }
+    }
+
+    /// The object, if it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        (&*self.io as &dyn Any).downcast_ref()
+    }
+
+    /// The object, if it is a `T`.
+    pub fn downcast_mut<T: Any>(&mut self) -> Option<&mut T> {
+        (&mut *self.io as &mut dyn Any).downcast_mut()
+    }
+
+    /// The object taken out, if it is a `T`; else the stream as it was.
+    pub fn downcast<T: Any>(self) -> Result<T, Self> {
+        let Self { io, addrs } = self;
+        match (&*io as &dyn Any).is::<T>() {
+            true => {
+                let io: Box<dyn Any> = io;
+                Ok(*io.downcast::<T>().unwrap())
             }
-            _ => None,
+            false => Err(Self { io, addrs }),
         }
     }
 }
@@ -264,22 +306,8 @@ impl AsyncRead for StreamKind {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            StreamKind::File(s) => Pin::new(s).poll_read(cx, buf),
-            StreamKind::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            StreamKind::Tls(s) => Pin::new(s).poll_read(cx, buf),
-            StreamKind::Stdin(s) => Pin::new(s).poll_read(cx, buf),
-            StreamKind::ChildStdout(s) => Pin::new(s).poll_read(cx, buf),
-            StreamKind::ChildStderr(s) => Pin::new(s).poll_read(cx, buf),
-            StreamKind::Memory(s) => Pin::new(s).poll_read(cx, buf),
-            StreamKind::Stdout(_) | StreamKind::Stderr(_) | StreamKind::ChildStdin(_) => {
-                Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "cannot read from write-only stream",
-                )))
-            }
-        }
+    ) -> Poll<IoResult<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_read(cx, buf)
     }
 }
 
@@ -288,69 +316,106 @@ impl AsyncWrite for StreamKind {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            StreamKind::File(s) => Pin::new(s).poll_write(cx, buf),
-            StreamKind::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            StreamKind::Tls(s) => Pin::new(s).poll_write(cx, buf),
-            StreamKind::Stdout(s) => Pin::new(s).poll_write(cx, buf),
-            StreamKind::Stderr(s) => Pin::new(s).poll_write(cx, buf),
-            StreamKind::ChildStdin(s) => Pin::new(s).poll_write(cx, buf),
-            StreamKind::Memory(s) => Pin::new(s).poll_write(cx, buf),
-            StreamKind::Stdin(_)
-            | StreamKind::ChildStdout(_)
-            | StreamKind::ChildStderr(_) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "cannot write to read-only stream",
-            ))),
-        }
+    ) -> Poll<IoResult<usize>> {
+        Pin::new(&mut *self.get_mut().io).poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            StreamKind::File(s) => Pin::new(s).poll_flush(cx),
-            StreamKind::Tcp(s) => Pin::new(s).poll_flush(cx),
-            StreamKind::Tls(s) => Pin::new(s).poll_flush(cx),
-            StreamKind::Stdout(s) => Pin::new(s).poll_flush(cx),
-            StreamKind::Stderr(s) => Pin::new(s).poll_flush(cx),
-            StreamKind::ChildStdin(s) => Pin::new(s).poll_flush(cx),
-            StreamKind::Memory(s) => Pin::new(s).poll_flush(cx),
-            StreamKind::Stdin(_)
-            | StreamKind::ChildStdout(_)
-            | StreamKind::ChildStderr(_) => Poll::Ready(Ok(())),
-        }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_flush(cx)
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            StreamKind::File(s) => Pin::new(s).poll_shutdown(cx),
-            StreamKind::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-            StreamKind::Tls(s) => Pin::new(s).poll_shutdown(cx),
-            StreamKind::Stdout(s) => Pin::new(s).poll_shutdown(cx),
-            StreamKind::Stderr(s) => Pin::new(s).poll_shutdown(cx),
-            StreamKind::ChildStdin(s) => Pin::new(s).poll_shutdown(cx),
-            StreamKind::Memory(s) => Pin::new(s).poll_shutdown(cx),
-            StreamKind::Stdin(_)
-            | StreamKind::ChildStdout(_)
-            | StreamKind::ChildStderr(_) => Poll::Ready(Ok(())),
-        }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_shutdown(cx)
     }
 }
 
-/// Which kind of stream a handle is.
+impl<R: AsyncRead + Unpin> AsyncRead for ReadOnly<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl<R: Unpin> AsyncWrite for ReadOnly<R> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<IoResult<usize>> {
+        Poll::Ready(Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot write to read-only stream",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: Unpin> AsyncRead for WriteOnly<W> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        Poll::Ready(Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot read from write-only stream",
+        )))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for WriteOnly<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<IoResult<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+/// An abstract value that is a stream. Every stream type registers it
+/// ([`netidx_value::abstract_type::AbstractWrapper::register_trait`]), so a
+/// builtin of any package reads the handle of a stream of any other.
+pub trait StreamHandle: Send + Sync {
+    fn halves(&self) -> &Arc<Halves>;
+}
+
+/// The trait object type a stream is registered and asked for as.
+pub type DynStream = dyn StreamHandle;
+
+/// The stream behind `v`, whatever type of handle it is: the Graphix type
+/// and its trait impls decide which operations are legal.
+pub fn stream_of(v: &Value) -> Option<Arc<Halves>> {
+    let Value::Abstract(a) = v else { return None };
+    Some(a.as_dyn::<DynStream>()?.halves().clone())
+}
+
+/// Which type of stream a handle is.
 ///
-/// One representation, nine nominal Graphix types (`sys::fs::File`,
-/// `sys::tcp::TcpStream`, `sys::tls::TlsStream`, a type per direction of
-/// `sys::process::Child*` and `sys::io::Std*`): the io code is shared,
-/// each type carries the trait impls that say what it can do, so a read
-/// of a write-only stream is a type error, and the marker is what the
-/// abstract registry keys a UUID on.
+/// One representation, a nominal Graphix type for each mark
+/// (`sys::fs::File`, `sys::tcp::TcpStream`, a type per direction of
+/// `sys::process::Child*` and `sys::io::Std*`, a stream type of another
+/// package): the io code is shared, each type carries the trait impls
+/// that say what it can do, so a read of a write-only stream is a type
+/// error, and the marker is what the abstract registry keys a UUID on.
 pub trait StreamMark: 'static + Send + Sync {
     /// The type's canonical Graphix path. Its UUID is derived from it
     /// ([`abstract_uuid`]), so a type test (`File as f`) recognizes
@@ -402,11 +467,13 @@ impl Whole<'_> {
 
     pub(crate) fn into_tcp(mut self) -> Option<BufferedRead<tokio::net::TcpStream>> {
         match self.kind.take()? {
-            (StreamKind::Tcp(tcp), pending) => Some(BufferedRead::new(tcp, pending)),
-            other => {
-                self.kind = Some(other);
-                None
-            }
+            (kind, pending) => match kind.downcast::<tokio::net::TcpStream>() {
+                Ok(tcp) => Some(BufferedRead::new(tcp, pending)),
+                Err(kind) => {
+                    self.kind = Some((kind, pending));
+                    None
+                }
+            },
         }
     }
 }
@@ -441,9 +508,7 @@ impl Drop for Whole<'_> {
 
 impl Halves {
     fn new(kind: StreamKind) -> Self {
-        let addrs = kind
-            .tcp_ref()
-            .and_then(|t| Some((t.peer_addr().ok()?, t.local_addr().ok()?)));
+        let addrs = kind.addrs;
         let (r, w) = tokio::io::split(kind);
         Self {
             closing: AtomicBool::new(false),
@@ -652,8 +717,14 @@ pub struct Stream<K: StreamMark> {
 }
 
 impl<K: StreamMark> Stream<K> {
-    fn new(kind: StreamKind) -> Self {
+    pub fn new(kind: StreamKind) -> Self {
         Stream { inner: Arc::new(Halves::new(kind)), mark: PhantomData }
+    }
+}
+
+impl<K: StreamMark> StreamHandle for Stream<K> {
+    fn halves(&self) -> &Arc<Halves> {
+        &self.inner
     }
 }
 
@@ -715,26 +786,17 @@ macro_rules! stream_kinds {
 
             pub(crate) static $wrapper: LazyLock<AbstractWrapper<Stream<$mark>>> =
                 LazyLock::new(|| {
-                    Abstract::register::<Stream<$mark>>(abstract_uuid($path))
-                        .expect(concat!("failed to register ", $path))
+                    let wrapper =
+                        Abstract::register::<Stream<$mark>>(abstract_uuid($path))
+                            .expect(concat!("failed to register ", $path));
+                    wrapper.register_trait::<DynStream>(|s| s);
+                    wrapper
                 });
 
             pub(crate) fn $wrap(kind: StreamKind) -> Value {
                 $wrapper.wrap(Stream::<$mark>::new(kind))
             }
         )*
-
-        /// The stream behind `v`, whatever kind of handle it is; the Graphix
-        /// type and its trait impls decide which operations are legal.
-        pub fn stream_of(v: &Value) -> Option<Arc<Halves>> {
-            let Value::Abstract(a) = v else { return None };
-            $(
-                if let Some(s) = a.downcast_ref::<Stream<$mark>>() {
-                    return Some(s.inner.clone());
-                }
-            )*
-            None
-        }
     };
 }
 
@@ -1095,7 +1157,7 @@ mod test {
     #[tokio::test]
     async fn close_waits_for_whole_stream_operation() {
         let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-        let stream = Arc::new(Halves::new(StreamKind::File(file)));
+        let stream = Arc::new(Halves::new(StreamKind::duplex(file)));
         let whole = stream.take().await.unwrap();
         let mut close = pin!(stream.close());
         assert!(poll!(close.as_mut()).is_pending());
@@ -1109,7 +1171,7 @@ mod test {
     #[tokio::test]
     async fn rejecting_non_tcp_restores_stream() {
         let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-        let stream = Halves::new(StreamKind::File(file));
+        let stream = Halves::new(StreamKind::duplex(file));
         assert!(stream.take().await.unwrap().into_tcp().is_none());
         assert!(stream.reader().await.is_some());
         assert!(stream.writer().await.is_some());
@@ -1117,10 +1179,38 @@ mod test {
     #[tokio::test]
     async fn closed_stream_refuses_late_reads() {
         let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-        let stream = Arc::new(Halves::new(StreamKind::File(file)));
+        let stream = Arc::new(Halves::new(StreamKind::duplex(file)));
         stream.close().await.unwrap();
         let error = stream.until_closed(std::future::ready(Ok(()))).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    }
+
+    // A stream value of any type answers its handle through the trait its
+    // type registered; an object taken whole is the type it was made of,
+    // and a stream that only reads refuses a write.
+    #[tokio::test]
+    async fn a_stream_value_answers_its_handle() {
+        use tokio::io::AsyncReadExt;
+
+        let cursor = wrap_cursor(StreamKind::duplex(memory::Memory::fixed(
+            Bytes::from_static(b"abc"),
+        )));
+        let (inner, _peer) = tokio::io::duplex(16);
+        let child = wrap_child_stdout(StreamKind::reader(inner));
+        assert!(stream_of(&cursor).is_some() && stream_of(&child).is_some());
+        assert!(stream_of(&Value::I64(1)).is_none());
+        let mut kind =
+            StreamKind::duplex(memory::Memory::fixed(Bytes::from_static(b"abc")));
+        assert!(kind.downcast_mut::<tokio::fs::File>().is_none());
+        assert!(kind.downcast_ref::<memory::Memory>().is_some());
+        let mut memory = kind.downcast::<memory::Memory>().unwrap();
+        let mut all = Vec::new();
+        memory.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"abc");
+        let mut reader = StreamKind::reader(memory);
+        let refused = reader.write_all(b"x").await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Unsupported);
+        assert!(reader.downcast::<tokio::net::TcpStream>().is_err());
     }
 
     #[tokio::test]

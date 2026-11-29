@@ -58,7 +58,7 @@ impl EvalCachedAsync for TcpConnectEv {
     fn eval(addr: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             match TcpStream::connect(&*addr).await {
-                Ok(stream) => wrap_tcp(StreamKind::Tcp(stream)),
+                Ok(stream) => wrap_tcp(StreamKind::tcp(stream)),
                 Err(e) => errf!("TCPError", "connect to {addr} failed: {e}"),
             }
         }
@@ -110,7 +110,7 @@ impl EvalCachedAsync for TcpAcceptEv {
     fn eval(listener: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             match listener.accept().await {
-                Ok((stream, _addr)) => wrap_tcp(StreamKind::Tcp(stream)),
+                Ok((stream, _addr)) => wrap_tcp(StreamKind::tcp(stream)),
                 Err(e) => errf!("TCPError", "accept failed: {e}"),
             }
         }
