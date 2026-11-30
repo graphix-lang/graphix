@@ -1,8 +1,8 @@
 use sys::io::{Read, Lines, BufRead, Write, Close};
 
-/// An opaque handle to a TCP listener. The listener is closed when
-/// there are no remaining references to the TcpListener value.
-type TcpListener;
+/// A running TCP server. It stops, and closes its connections, when
+/// there are no remaining references to it.
+type Server;
 
 /// A connected TCP stream.
 type TcpStream;
@@ -30,20 +30,31 @@ impl Socket for TcpStream;
 /// Connect to a TCP server at the given address (host:port).
 val connect: fn(addr: string) -> Result<TcpStream, `TCPError(string)>;
 
-/// Bind a TCP listener to the given address (host:port).
-val listen: fn(addr: string) -> Result<TcpListener, `TCPError(string)>;
+/// Serve TCP connections at `#addr` (host:port; port 0 takes a free
+/// port, which `server_addr` names). Each connection runs an instance of
+/// `#handler` of its own, concurrently with the others, given the
+/// connected stream, and what the handler holds is that connection's
+/// alone.
+///
+/// A connection is its handler's: the instance's first value ends it, and
+/// the server then deletes the instance and closes the stream. So a
+/// handler's value is its last word. One that answers a request and is
+/// done gives the write's result; one that serves until its peer leaves
+/// has no value until then, and one whose value is every reply it writes
+/// is cut off after the first. A handler that raises ends the same way,
+/// its error logged here. Closing the stream (`Close::close`) ends the
+/// instance too, so a handler that never has a value (`never()` as its
+/// last expression) lives until it closes its stream or the server stops.
+///
+/// At most `#max_connections` (768 unless said) are served at once; a
+/// connection past them waits to be accepted. A server whose arm sleeps
+/// closes its connections and starts again at the wake, on the same
+/// socket.
+val serve: fn(
+    #addr: string,
+    ?#max_connections: i64,
+    #handler: fn(conn: TcpStream) -> 'a throws 'e
+) -> Result<Server, `TCPError(string)> throws 'e;
 
-// CR claude for eric: [structure/medium] A tcp server is the one server a program
-// builds by hand: `http::serve` and `sys::net::rpc` give each request an instance of a
-// handler of its own through core's `Handler`, while here the program feeds `accept`'s
-// result back into its trigger, keeps the streams in an array that can only grow and
-// maps a function over it. No doc, example or test shows it: every fixture accepts
-// once. Add `serve(#addr, #handler: fn(c: TcpStream) -> 'a)` in `http::serve`'s shape:
-// an instance per connection, deleted and the stream closed at the handler's first
-// value. probe: design/review-2026-11-16/repro/a-stdlib-tcp-server.gx (a-stdlib-05)
-/// Accept a new connection from the listener. The second argument
-/// is a trigger — each time it updates, a new accept is performed.
-val accept: fn(listener: TcpListener, trigger: Any) -> Result<TcpStream, `TCPError(string)>;
-
-/// Get the local address that the listener is bound to.
-val listener_addr: fn(listener: TcpListener) -> Result<string, `TCPError(string)>;
+/// The address a running server is bound to.
+val server_addr: fn(server: Server) -> string;

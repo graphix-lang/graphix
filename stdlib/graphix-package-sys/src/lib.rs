@@ -51,6 +51,7 @@ pub(crate) mod metadata;
 pub(crate) mod net;
 pub mod netstate;
 pub(crate) mod process;
+pub mod serve;
 pub(crate) mod tcp;
 pub(crate) mod time;
 pub(crate) mod tls;
@@ -730,6 +731,16 @@ impl Halves {
         }
     }
 
+    /// Wait until the stream is closed.
+    pub(crate) async fn closed(&self) {
+        let closed = self.closed.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if !self.closing.load(AtomicOrdering::Acquire) {
+            closed.await
+        }
+    }
+
     /// Cancel pending reads and writes, shut down the writer, at most
     /// `CLOSE_SHUTDOWN` (a peer that does not read can hold up a flush or
     /// a TLS close_notify), and release both halves.
@@ -1210,12 +1221,11 @@ graphix_derive::defpackage! {
         io::IoStdout,
         io::IoStderr,
         tcp::TcpConnect,
-        tcp::TcpListen,
-        tcp::TcpAccept,
+        tcp::TcpServe as tcp::TcpServe<GXRt<X>>,
+        tcp::TcpServerAddr,
         tcp::TcpShutdown,
         tcp::TcpPeerAddr,
         tcp::TcpLocalAddr,
-        tcp::TcpListenerAddr,
         process::ProcessSpawn,
         process::ProcessWait,
         process::ProcessKill,

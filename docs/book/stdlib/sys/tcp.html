@@ -158,9 +158,9 @@
                         <h1 id="systcp"><a class="header" href="#systcp">sys::tcp</a></h1>
 <pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 
-/// An opaque handle to a TCP listener. The listener is closed when
-/// there are no remaining references to the TcpListener value.
-type TcpListener;
+/// A running TCP server. It stops, and closes its connections, when
+/// there are no remaining references to it.
+type Server;
 
 /// A connected TCP stream.
 type TcpStream;
@@ -188,24 +188,63 @@ impl Socket for TcpStream;
 /// Connect to a TCP server at the given address (host:port).
 val connect: fn(addr: string) -&gt; Result&lt;TcpStream, `TCPError(string)&gt;;
 
-/// Bind a TCP listener to the given address (host:port).
-val listen: fn(addr: string) -&gt; Result&lt;TcpListener, `TCPError(string)&gt;;
+/// Serve TCP connections at `#addr` (host:port; port 0 takes a free
+/// port, which `server_addr` names). Each connection runs an instance of
+/// `#handler` of its own, concurrently with the others, given the
+/// connected stream, and what the handler holds is that connection's
+/// alone.
+///
+/// A connection is its handler's: the instance's first value ends it, and
+/// the server then deletes the instance and closes the stream. So a
+/// handler's value is its last word. One that answers a request and is
+/// done gives the write's result; one that serves until its peer leaves
+/// has no value until then, and one whose value is every reply it writes
+/// is cut off after the first. A handler that raises ends the same way,
+/// its error logged here. Closing the stream (`Close::close`) ends the
+/// instance too, so a handler that never has a value (`never()` as its
+/// last expression) lives until it closes its stream or the server stops.
+///
+/// At most `#max_connections` (768 unless said) are served at once; a
+/// connection past them waits to be accepted. A server whose arm sleeps
+/// closes its connections and starts again at the wake, on the same
+/// socket.
+val serve: fn(
+    #addr: string,
+    ?#max_connections: i64,
+    #handler: fn(conn: TcpStream) -&gt; 'a throws 'e
+) -&gt; Result&lt;Server, `TCPError(string)&gt; throws 'e;
 
-// CR claude for eric: [structure/medium] A tcp server is the one server a program
-// builds by hand: `http::serve` and `sys::net::rpc` give each request an instance of a
-// handler of its own through core's `Handler`, while here the program feeds `accept`'s
-// result back into its trigger, keeps the streams in an array that can only grow and
-// maps a function over it. No doc, example or test shows it: every fixture accepts
-// once. Add `serve(#addr, #handler: fn(c: TcpStream) -&gt; 'a)` in `http::serve`'s shape:
-// an instance per connection, deleted and the stream closed at the handler's first
-// value. probe: design/review-2026-11-16/repro/a-stdlib-tcp-server.gx (a-stdlib-05)
-/// Accept a new connection from the listener. The second argument
-/// is a trigger — each time it updates, a new accept is performed.
-val accept: fn(listener: TcpListener, trigger: Any) -&gt; Result&lt;TcpStream, `TCPError(string)&gt;;
-
-/// Get the local address that the listener is bound to.
-val listener_addr: fn(listener: TcpListener) -&gt; Result&lt;string, `TCPError(string)&gt;;
+/// The address a running server is bound to.
+val server_addr: fn(server: Server) -&gt; string;
 </code></pre>
+<h2 id="a-server"><a class="header" href="#a-server">A server</a></h2>
+<p><code>serve</code> gives each connection an instance of its handler, so what a
+handler holds is one connection's: here <code>n</code>, a count of that client's
+lines.</p>
+<pre><code class="language-graphix">use sys::io::{Lines, Write};
+use sys::tcp::TcpStream;
+
+let handler = |c: TcpStream| {
+    let n = 0;
+    let said = seqq let line = Lines::lines(c)$ {
+        n &lt;- n + 1;
+        Write::write_exact(c, buffer::from_string("[n] [line]\n"))$;
+        line
+    };
+    select said { "bye" =&gt; said, _ =&gt; never() }
+};
+let server = sys::tcp::serve(#addr: "127.0.0.1:7000", #handler: handler)?;
+println("serving at [sys::tcp::server_addr(server)]")
+</code></pre>
+<p>A connection is its handler's: the instance's first value ends it, and
+the server then closes the stream. So a handler's value is its last
+word. This one has none until a line says <code>bye</code>; a handler whose value
+were every reply it wrote would be cut off after the first, and one that
+answers a single request gives the write's result. The <code>seqq</code> answers
+each line in turn, so the reply to <code>bye</code> is written before the handler
+has its value. A handler that closes its stream ends too, and one with no
+value at all (<code>never()</code>) lives until it does, or the server stops.</p>
+<h2 id="a-client"><a class="header" href="#a-client">A client</a></h2>
 <p><code>TcpStream</code> implements the <code>sys::io</code> traits, so reading and writing a
 socket is the same code as reading and writing a file:</p>
 <pre><code class="language-graphix">use sys::io::{Read, Write};

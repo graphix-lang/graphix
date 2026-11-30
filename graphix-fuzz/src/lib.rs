@@ -1269,7 +1269,7 @@ pub fn oracle_tier(code: &str) -> OracleTier {
         "sys::process::spawn",
         "::tempdir",
         "tempdir::",
-        "::listener_addr",
+        "::server_addr",
         "::local_addr",
         "::peer_addr",
     ];
@@ -6518,7 +6518,7 @@ mod tests {
     fn addr_getters_are_excluded_tier() {
         // OS-assigned ephemeral ports leak into values through the addr
         // getters
-        for getter in ["listener_addr", "local_addr", "peer_addr"] {
+        for getter in ["server_addr", "local_addr", "peer_addr"] {
             let prog = format!("{{let a = sys::tcp::{getter}(s)?; a}}");
             assert_eq!(oracle_tier(&prog), OracleTier::Excluded);
         }

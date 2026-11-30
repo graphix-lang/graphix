@@ -90,6 +90,16 @@ calls'). Nothing aborts a `callq` call; an arm's sleep drops its calls in
 flight and the answers waiting behind them. A fan-out over `callq` can run
 in parallel; one over `call` runs in order.
 
+A tcp server is `sys::tcp::serve(#addr, #handler: |c: TcpStream| ..)`:
+an instance of the handler a connection, with state of its own, and
+there is no `listen` or `accept`. The handler's FIRST VALUE ends its
+connection (the server closes the stream), so its value is its last
+word: a handler whose value is every reply it writes serves one. Answer
+lines in a `seqq` and filter its value for the line that ends things
+(`select said { "bye" => said, _ => never() }`); `never()` as the value
+is a handler that lives until it closes its stream. `server_addr(s)` is
+the bound address (serve at port 0 for a free one).
+
 A request handler (`http::serve`'s `#handler`, `sys::net::rpc`'s `#f`) is
 called once a request, each call an activation of its own, and the
 request is answered by the reply's first fire. A reply that does not

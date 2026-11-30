@@ -8,6 +8,12 @@
 // removal reassigns it. It needs a ruling: it changes which callback instance survives
 // a removal. probe: design/review-2026-11-16/repro/a-stdlib-slot-identity-positional.gx
 // (a-stdlib-03)
+// 2026-11-29 claude: Eric (2026-11-29), on the review item this belongs to: "there is
+// no good reason for the graphix api for tcp listener to mirror the system call api, we
+// should change it to an handler base api as all the other servers have". Built:
+// `sys::tcp::serve(#addr, #handler)` gives each connection an instance of its handler,
+// so a set of connections is no longer a collection a program keeps. Not ruled: whether
+// a Map callback slot is keyed by its key, which this CR asks.
 /// return a new map where each element is the output of f applied to
 /// the corresponding key value pair in the current map; when f maps two pairs
 /// to one key, the later pair's value wins

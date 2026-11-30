@@ -74,10 +74,10 @@ run!(pack_stream_tcp, r#"{
     use sys::io::{Read, Write};
     use sys::tcp::Socket;
     type Msg = {age: i64, name: string};
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
-    let server = sys::tcp::accept(listener, client)?;
     let written = Write::write_exact(client, pack::write_bytes({name: "alice", age: 30})?)?;
     Socket::shutdown(written ~ client)?;
     let msg: Msg = pack::read(Read::read_all(server)?)?;

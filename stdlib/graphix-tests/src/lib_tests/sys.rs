@@ -155,10 +155,10 @@ run!(handle_accessors_are_sync, r#"{
     #[sync]
     let local = |s: sys::tcp::TcpStream| sys::tcp::Socket::local_addr(s);
     #[sync]
-    let listener = |l: sys::tcp::TcpListener| sys::tcp::listener_addr(l);
+    let server = |s: sys::tcp::Server| sys::tcp::server_addr(s);
     #[sync]
     let pid = |p: sys::process::Proc| sys::process::pid(p);
-    (peer(never()), local(never()), listener(never()), pid(never()));
+    (peer(never()), local(never()), server(never()), pid(never()));
     true
 }"#, is(Value::Bool(true)); FuseExpect::Jit; build_only);
 

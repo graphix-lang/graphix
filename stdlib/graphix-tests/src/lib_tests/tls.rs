@@ -12,10 +12,10 @@ run!(tls_round_trip, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server_tcp: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {{ server_tcp <- c; never() }})?;
+    let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
-    let server_tcp = sys::tcp::accept(listener, client_tcp)?;
     let server = sys::tls::accept(#cert: cert, #key: key, server_tcp)?;
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", client_tcp)?;
     Write::write_exact(client ~ server, buffer::from_string("hello tls"))?;
@@ -32,10 +32,10 @@ run!(socket_union_dispatch, { let cd = crate::lib_tests::cert_dir(); format!(r#"
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server_tcp: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {{ server_tcp <- c; never() }})?;
+    let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
-    let server_tcp = sys::tcp::accept(listener, client_tcp)?;
     let server = sys::tls::accept(#cert: cert, #key: key, server_tcp)?;
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", client_tcp)?;
     let either: [sys::tcp::TcpStream, sys::tls::TlsStream] = client;
@@ -59,12 +59,11 @@ run!(tls_accept_silent_client, { let cd = crate::lib_tests::cert_dir(); format!(
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
-    let n = 0;
-    let conn = sys::tcp::accept(listener, n)?;
-    n <- conn ~ n + 1;
-    let server = sys::tls::accept(#cert: cert, #key: key, conn);
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {{
+        sys::tls::accept(#cert: cert, #key: key, c);
+        never()
+    }})?;
+    let addr = sys::tcp::server_addr(srv);
     let silent = sys::tcp::connect(addr)?;
     let c2 = sys::tcp::connect(sys::time::timer(duration:200.ms, false) ~ addr)?;
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", c2)?;
@@ -79,10 +78,10 @@ run!(tls_config_update_no_rehandshake, { let cd = crate::lib_tests::cert_dir(); 
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server_tcp: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {{ server_tcp <- c; never() }})?;
+    let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
-    let server_tcp = sys::tcp::accept(listener, client_tcp)?;
     let server = sys::tls::accept(#cert: cert, #key: key, server_tcp);
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", client_tcp);
     cert <- client ~ cert;
@@ -100,10 +99,10 @@ run!(tls_stream_before_cert, { let cd = crate::lib_tests::cert_dir(); format!(r#
     let cert = late ~ sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = late ~ sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server_tcp: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {{ server_tcp <- c; never() }})?;
+    let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
-    let server_tcp = sys::tcp::accept(listener, client_tcp)?;
     let server = sys::tls::accept(#cert: cert, #key: key, server_tcp)?;
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", client_tcp)?;
     (server, client) ~ true
@@ -114,8 +113,8 @@ run!(tls_stream_before_cert, { let cd = crate::lib_tests::cert_dir(); format!(r#
 // A #ca_cert holding no certificate is refused, never an empty trust
 // store every handshake then fails against (x-security-07).
 run!(tls_connect_refuses_a_ca_without_certificate, r#"{
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let client_tcp = sys::tcp::connect(sys::tcp::listener_addr(listener)?)?;
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| c ~ never())?;
+    let client_tcp = sys::tcp::connect(sys::tcp::server_addr(srv))?;
     let ca = buffer::from_string("this is not a certificate");
     let c = sys::tls::connect(#ca_cert: ca, "127.0.0.1", client_tcp);
     select c { error as e => "[e]", _ => "connected" }
@@ -135,10 +134,13 @@ async fn tls_accept_times_out() -> Result<()> {
         r#"{{
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let silent = sys::tcp::connect(sys::tcp::listener_addr(listener)?)?;
-    let conn = sys::tcp::accept(listener, silent)?;
-    sys::tls::accept(#cert: cert, #key: key, conn)
+    let shaken = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {{
+        shaken <- sys::tls::accept(#cert: cert, #key: key, c);
+        never()
+    }})?;
+    let silent = sys::tcp::connect(sys::tcp::server_addr(srv))?;
+    shaken
 }}"#
     );
     // the modes wait out the timeout together
@@ -160,10 +162,10 @@ async fn tls_accept_times_out() -> Result<()> {
 
 run!(tls_upgrade_after_lines, r#"{
     use sys::io::{Read, Write, Lines, Close};
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let address = sys::tcp::listener_addr(listener)?;
+    let server: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let address = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(address)?;
-    let server = sys::tcp::accept(listener, client)?;
     let greeted = Write::write_exact(server, buffer::from_string("STARTTLS\n"))?;
     let line = Lines::lines(client)?;
     let upgrade = sys::tls::connect(#ca_cert:null, "localhost", line ~ client);

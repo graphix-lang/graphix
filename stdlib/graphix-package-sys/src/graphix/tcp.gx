@@ -1,7 +1,6 @@
 let connect = |addr: string| -> Result<TcpStream, `TCPError(string)> 'sys_tcp_connect;
-let listen = |addr: string| -> Result<TcpListener, `TCPError(string)> 'sys_tcp_listen;
-let accept = |listener: TcpListener, trigger: Any| -> Result<TcpStream, `TCPError(string)> 'sys_tcp_accept;
-let listener_addr = |listener: TcpListener| -> Result<string, `TCPError(string)> 'sys_tcp_listener_addr;
+let serve = |#addr: string, #max_connections: i64 = 768, #handler: fn(conn: TcpStream) -> 'a throws 'e| -> Result<Server, `TCPError(string)> throws 'e 'sys_tcp_serve;
+let server_addr = |server: Server| -> string 'sys_tcp_server_addr;
 
 impl Read for TcpStream {
     let read = |s, n| 'sys_io_read;

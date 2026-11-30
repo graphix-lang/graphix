@@ -2,36 +2,26 @@
     html_logo_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg",
     html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
 )]
-use anyhow::{Result, bail};
+use anyhow::Result;
 use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
-use futures::channel::mpsc;
 use futures::{StreamExt, TryStreamExt};
-use graphix_compiler::{
-    Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
-    Rt, Scope, TagValue,
-    effects::Effect,
-    errf,
-    expr::ExprId,
-    image::{self, ImageBuf},
-    node::WakeBit,
-    rep,
-    typ::FnType,
-};
+use graphix_compiler::{ExecCtx, Rt, effects::Effect, errf, rep};
 use graphix_package_core::{
-    CachedArgs, CachedArgsAsync, CachedVals, Calls, EvalCached, EvalCachedAsync, Handler,
-    Held, Inbox, Release, Reply, RtVar, seam_arg,
+    CachedArgs, CachedArgsAsync, CachedVals, Calls, EvalCached, EvalCachedAsync, Held,
+    Release, Reply,
 };
-use graphix_package_sys::{Chunks, Halves, StreamKind, chunks, stream_of};
+use graphix_package_sys::{
+    Chunks, Halves, StreamKind, chunks,
+    serve::{Post, Running, Serve, Service, max_connections},
+    stream_of,
+};
 use graphix_rt::GXRt;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{StatusCode, body::Frame};
-use netidx_core::pack::PackError;
 use netidx_derive::{FromValue, IntoValue};
 use netidx_value::{ValArray, Value};
-use parking_lot::Mutex;
-use poolshark::{global::GPooled, local::LPooled};
 use std::{
     fmt,
     io::{Error, ErrorKind},
@@ -42,8 +32,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Semaphore, oneshot, watch},
-    task::JoinSet,
+    sync::{oneshot, watch},
 };
 
 #[derive(Debug, Clone)]
@@ -61,21 +50,9 @@ graphix_package_core::impl_abstract_arc!(
     static CLIENT_WRAPPER = "http::Client"
 );
 
-#[derive(Debug)]
-struct ServerHandle {
-    abort: tokio::task::AbortHandle,
-    addr: std::net::SocketAddr,
-}
-
-impl Drop for ServerHandle {
-    fn drop(&mut self) {
-        self.abort.abort();
-    }
-}
-
 #[derive(Debug, Clone)]
 struct ServerValue {
-    inner: Arc<ServerHandle>,
+    inner: Arc<Running>,
 }
 
 graphix_package_core::impl_abstract_arc!(
@@ -297,7 +274,7 @@ impl<R: Rt> EvalCached<R> for HttpServerAddrEv {
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
         let sv = cached.abstract_arg::<ServerValue>(0)?;
-        Some(Value::String(ArcStr::from(sv.inner.addr.to_string().as_str())))
+        Some(Value::String(ArcStr::from(sv.inner.addr().to_string().as_str())))
     }
 }
 
@@ -423,42 +400,11 @@ impl Reply for Asker {
     }
 }
 
-/// A request and where its answer goes.
-type Asked = (Value, Asker);
-
-/// Requests are waiting in the server's inbox, or an asker stopped
-/// waiting.
-#[derive(Debug)]
-struct HttpWake;
-
-impl CustomBuiltinType for HttpWake {}
-
-type Batches = mpsc::Sender<GPooled<Vec<(BindId, Box<dyn CustomBuiltinType>)>>>;
-
-/// Where a connection posts its requests: the server's inbox, and the
-/// event that wakes it under its id.
-#[derive(Clone)]
-struct Post {
-    tx: Batches,
-    id: BindId,
-    inbox: Arc<Inbox<Asked>>,
-}
-
-impl Post {
-    /// Wake the server; false when its runtime is gone. Every batch on
-    /// `tx` wakes this server, so a full channel holds a wake already.
-    fn wake(&mut self) -> bool {
-        let mut batch = CBATCH_POOL.take();
-        batch.push((self.id, Box::new(HttpWake) as Box<dyn CustomBuiltinType>));
-        self.tx.try_send(batch).map_or_else(|e| e.is_full(), |()| true)
-    }
-}
-
 /// Where a request's answer arrives. Dropped before it does (the client
 /// went away), it wakes the server, which drops the request.
 struct Awaiting {
     rx: oneshot::Receiver<(Value, Option<Release>)>,
-    post: Post,
+    post: Post<Asker>,
 }
 
 impl Drop for Awaiting {
@@ -466,9 +412,7 @@ impl Drop for Awaiting {
         if !self.rx.is_terminated() {
             // closed before the wake, so the cycle it starts sees the asker gone
             self.rx.close();
-            if self.post.inbox.wake() {
-                self.post.wake();
-            }
+            self.post.left()
         }
     }
 }
@@ -516,22 +460,20 @@ impl ReplyFields {
 /// drop it.
 struct Sent {
     release: Option<Release>,
-    post: Post,
+    post: Post<Asker>,
 }
 
 impl Drop for Sent {
     fn drop(&mut self) {
         drop(self.release.take());
-        if self.post.inbox.wake() {
-            self.post.wake();
-        }
+        self.post.left()
     }
 }
 
 fn build_hyper_response(
     v: &Value,
     release: Option<Release>,
-    post: &Post,
+    post: &Post<Asker>,
 ) -> hyper::Response<ResBody> {
     if let Value::Error(_) = v {
         log::error!(
@@ -595,7 +537,7 @@ fn build_hyper_response(
 /// is 413, not dispatched.
 async fn handle_http_request(
     req: hyper::Request<hyper::body::Incoming>,
-    post: Post,
+    post: Post<Asker>,
     max_body: usize,
     body_timeout: Duration,
 ) -> hyper::Response<ResBody> {
@@ -646,9 +588,9 @@ async fn handle_http_request(
 }
 
 /// Post a request to the server and wait for its answer.
-async fn ask(mut post: Post, request: Value) -> hyper::Response<ResBody> {
+async fn ask(mut post: Post<Asker>, request: Value) -> hyper::Response<ResBody> {
     let (reply_tx, rx) = oneshot::channel();
-    if post.inbox.post((request, Asker(reply_tx))) && !post.wake() {
+    if !post.ask(request, Asker(reply_tx)) {
         return text_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
     }
     let mut awaiting = Awaiting { rx, post };
@@ -733,7 +675,7 @@ impl AsyncWrite for MaybeTls {
 async fn serve_connection(
     stream: tokio::net::TcpStream,
     tls: Option<tokio_rustls::TlsAcceptor>,
-    post: Post,
+    post: Post<Asker>,
     limits: Limits,
     mut closing: watch::Receiver<bool>,
 ) {
@@ -784,88 +726,6 @@ async fn serve_connection(
     }
 }
 
-/// How long a closing connection has to write what it holds.
-const CLOSE_GRACE: Duration = Duration::from_secs(5);
-
-/// The connections accepted since the last close, and their signal to
-/// close.
-#[derive(Debug)]
-struct Generation {
-    set: JoinSet<()>,
-    closing: watch::Sender<bool>,
-}
-
-impl Default for Generation {
-    fn default() -> Self {
-        Self { set: JoinSet::new(), closing: watch::Sender::new(false) }
-    }
-}
-
-/// The connections a socket has accepted: they outlive a restart on the
-/// socket and close with the server's sleep or the socket.
-#[derive(Debug, Clone, Default)]
-struct Conns(Arc<Mutex<Generation>>);
-
-impl Conns {
-    fn spawn<F: Future<Output = ()> + Send + 'static>(
-        &self,
-        f: impl FnOnce(watch::Receiver<bool>) -> F,
-    ) {
-        let mut g = self.0.lock();
-        let closing = g.closing.subscribe();
-        g.set.spawn(f(closing));
-    }
-
-    fn reap(&self) {
-        while self.0.lock().set.try_join_next().is_some() {}
-    }
-
-    /// Every connection answers the requests it holds and closes; one
-    /// still open after `CLOSE_GRACE` is aborted.
-    fn close(&self) {
-        let Generation { mut set, closing } = std::mem::take(&mut *self.0.lock());
-        closing.send_replace(true);
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let drained = async { while set.join_next().await.is_some() {} };
-                let _ = tokio::time::timeout(CLOSE_GRACE, drained).await;
-            });
-        }
-    }
-}
-
-/// How long the server waits after a failed accept before the next.
-const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-
-/// Accept connections until aborted.
-async fn serve_loop(
-    listener: tokio::net::TcpListener,
-    conns: Conns,
-    tls: Option<tokio_rustls::TlsAcceptor>,
-    post: Post,
-    max_connections: Arc<Semaphore>,
-    limits: Limits,
-) {
-    loop {
-        conns.reap();
-        let Ok(permit) = max_connections.clone().acquire_owned().await else { return };
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(e) => {
-                log::error!("HTTP accept error: {e}");
-                drop(permit);
-                tokio::time::sleep(ACCEPT_RETRY).await;
-                continue;
-            }
-        };
-        let (tls, post) = (tls.clone(), post.clone());
-        conns.spawn(|closing| async move {
-            let _permit = permit;
-            serve_connection(stream, tls, post, limits, closing).await
-        });
-    }
-}
-
 /// What a connection may take: a request's body, at most `max_body`
 /// bytes in `body_timeout`, and its headers in `header_timeout`, counted
 /// from when it may send them (a new connection, or the last response),
@@ -877,17 +737,28 @@ struct Limits {
     body_timeout: Duration,
 }
 
-/// The server's settings, as its arguments give them.
-struct Settings<'a> {
-    addr: &'a ArcStr,
+/// What every connection of a server is served under.
+#[derive(Clone)]
+pub(crate) struct Settings {
     tls: Option<tokio_rustls::TlsAcceptor>,
-    max_connections: usize,
     limits: Limits,
 }
 
-impl<'a> Settings<'a> {
-    fn of(addr: &'a ArcStr, args: [&Value; 6]) -> std::result::Result<Self, Value> {
-        let [cert, key, max_connections, max_body, header_timeout, body_timeout] = args;
+#[derive(Debug)]
+pub(crate) struct Http;
+
+impl Service for Http {
+    type Asker = Asker;
+    type Settings = Settings;
+
+    const NAME: &str = "http_serve";
+    const TAG: &str = "HTTPError";
+    const SETTINGS: usize = 6;
+
+    fn settings(args: &[Value]) -> std::result::Result<(usize, Settings), Value> {
+        let [cert, key, max_conns, max_body, header_timeout, body_timeout] = args else {
+            return Err(http_err("expected six settings"));
+        };
         let tls = match (cert, key) {
             (Value::Bytes(cert), Value::Bytes(key)) => {
                 Some(build_tls_acceptor(cert, key)?)
@@ -903,14 +774,7 @@ impl<'a> Settings<'a> {
             Value::Duration(d) => Ok(**d),
             v => Err(http_err(format_args!("expected a duration, got {v}"))),
         };
-        let n = int(max_connections)?;
-        let max_connections = usize::try_from(n)
-            .ok()
-            .filter(|n| (1..=Semaphore::MAX_PERMITS).contains(n))
-            .ok_or_else(|| {
-                let max = Semaphore::MAX_PERMITS;
-                http_err(format_args!("max_connections must be in 1..={max}, got {n}"))
-            })?;
+        let max_conns = max_connections(Self::TAG, max_conns)?;
         let n = int(max_body)?;
         let max_body = usize::try_from(n).map_err(|_| {
             http_err(format_args!("max_body must be at least 0, got {n}"))
@@ -920,248 +784,24 @@ impl<'a> Settings<'a> {
             header_timeout: duration(header_timeout)?,
             body_timeout: duration(body_timeout)?,
         };
-        Ok(Self { addr, tls, max_connections, limits })
+        Ok((max_conns, Settings { tls, limits }))
+    }
+
+    fn connection(
+        stream: tokio::net::TcpStream,
+        settings: Settings,
+        post: Post<Asker>,
+        closing: watch::Receiver<bool>,
+    ) -> impl Future<Output = ()> + Send {
+        serve_connection(stream, settings.tls, post, settings.limits, closing)
+    }
+
+    fn value(server: Arc<Running>) -> Value {
+        SERVER_WRAPPER.wrap(ServerValue { inner: server })
     }
 }
 
-/// The bound socket, kept across restarts so one on the same address
-/// reuses it rather than racing the old loop's drop, and the connections
-/// it accepted, which end with it.
-#[derive(Debug)]
-struct Listening {
-    addr: ArcStr,
-    socket: std::net::TcpListener,
-    conns: Conns,
-}
-
-impl Drop for Listening {
-    fn drop(&mut self) {
-        self.conns.close()
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct HttpServe<R: Rt> {
-    var: RtVar,
-    handler: Handler<R, Asker>,
-    /// Requests posted under `id`, taken at each wake.
-    inbox: Arc<Inbox<Asked>>,
-    listening: Option<Listening>,
-    abort: Option<tokio::task::AbortHandle>,
-    /// Set by `sleep`, taken by the next update as a restart.
-    slept: WakeBit,
-    out: TagValue,
-}
-
-impl<R: Rt> BuiltIn<R> for HttpServe<R> {
-    const NAME: &str = "http_serve";
-
-    fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
-        typ: &'a FnType,
-        resolved: Option<&'d FnType>,
-        scope: &'b Scope,
-        from: &'c [Node<R>],
-        top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
-        let [_, _, _, _, _, _, _, _] = from else { bail!("expected eight arguments") };
-        let typ = resolved.unwrap_or(typ);
-        let handler = Handler::new(ctx, &typ.args[7].typ, scope, top_id)?;
-        let var = RtVar::new(ctx, top_id);
-        Ok(Box::new(Self::with(var, handler)))
-    }
-
-    fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
-        buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
-        let var = RtVar::image_decode(ctx, buf)?;
-        let handler = Handler::image_decode(ctx, buf)?;
-        Ok(Box::new(Self::with(var, handler)))
-    }
-}
-
-impl<R: Rt> HttpServe<R> {
-    fn with(var: RtVar, handler: Handler<R, Asker>) -> Self {
-        Self {
-            var,
-            handler,
-            inbox: Arc::default(),
-            listening: None,
-            abort: None,
-            slept: WakeBit::default(),
-            out: TagValue::phantom(),
-        }
-    }
-
-    fn stop(&mut self) {
-        if let Some(abort) = self.abort.take() {
-            abort.abort();
-        }
-    }
-
-    fn start(
-        &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        s: Settings,
-    ) -> std::result::Result<Value, Value> {
-        self.stop();
-        let l = match &mut self.listening {
-            Some(l) if l.addr == *s.addr => l,
-            slot => {
-                *slot = None;
-                let socket = std::net::TcpListener::bind(&**s.addr)
-                    .and_then(|l| l.set_nonblocking(true).map(|()| l))
-                    .map_err(|e| {
-                        http_err(format_args!("bind to {} failed: {e}", s.addr))
-                    })?;
-                let conns = Conns::default();
-                slot.insert(Listening { addr: s.addr.clone(), socket, conns })
-            }
-        };
-        let conns = l.conns.clone();
-        // a clone does not share the original's non-blocking mode on Windows
-        let std_listener = l
-            .socket
-            .try_clone()
-            .and_then(|c| c.set_nonblocking(true).map(|()| c))
-            .map_err(|e| http_err(format_args!("bind to {} failed: {e}", s.addr)))?;
-        let addr = std_listener
-            .local_addr()
-            .map_err(|e| http_err(format_args!("local_addr failed: {e}")))?;
-        let listener = tokio::net::TcpListener::from_std(std_listener)
-            .map_err(|e| http_err(format_args!("tokio listener failed: {e}")))?;
-        let (tx, rx) = mpsc::channel(100);
-        ctx.rt.watch(rx);
-        // CR claude for claude: [bug/medium] Each start makes a new semaphore with
-        // max_connections permits, but connections accepted before a restart on the
-        // same socket live on, holding permits of the old one. After a restart (any
-        // change of cert, key, limits or max_connections) the server therefore admits
-        // max_connections more on top of those still open, and those keep their old
-        // Limits too. With #max_connections: 1 and a silent connection, a restart for a
-        // new #max_body lets a second connection be served at once. Fix: keep the
-        // semaphore in Listening beside the socket and conns, and on restart grow it
-        // with add_permits or shrink it with forget_permits instead of replacing it.
-        // probe:
-        // design/review-2026-11-16/repro/http-sqlite-db1-max-connections-restart.gx
-        // (http-sqlite-db1-04)
-        let semaphore = Arc::new(Semaphore::new(s.max_connections));
-        let post = Post { tx, id: self.var.id, inbox: self.inbox.clone() };
-        let serve = serve_loop(listener, conns, s.tls, post, semaphore, s.limits);
-        let abort = tokio::spawn(serve).abort_handle();
-        self.abort = Some(abort.clone());
-        Ok(SERVER_WRAPPER
-            .wrap(ServerValue { inner: Arc::new(ServerHandle { abort, addr }) }))
-    }
-}
-
-impl<R: Rt> Apply<R> for HttpServe<R> {
-    /// `abort` is a running server.
-    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.abort.is_some() {
-            return Err(PackError::Application(image::NOT_QUIESCENT));
-        }
-        self.var.image_encode(buf)?;
-        self.handler.image_encode(buf)
-    }
-
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let woke = self.slept.take();
-        let (addr, mut fired) = seam_arg(ctx, &mut from[0]);
-        // CR claude for eric: [bug/medium] A wake counts as an argument fire, so the
-        // server restarts and its new handle goes out Fired. A reader in the woken arm
-        // (a `<-` sampling the server, or a client built over it and the request after
-        // that) acts at the wake with no event behind it, against 'a wake fires nothing
-        // for anyone'; a CachedArgs builtin in the same arm stays quiet. Re-serving at
-        // the wake is documented (async_sleep_outputs.md), but its output should then
-        // be MOVED (TagValue::tagged(v, Tag::MOVED)), and a bottom argument at the wake
-        // a stale bottom, keeping Fired for a restart an argument fire caused. Needs a
-        // ruling on whether a re-attached server's handle is an event. probe:
-        // design/review-2026-11-16/repro/http-sqlite-db1-serve-fires-at-wake.gx Also
-        // reported as (x-async-io-08). (http-sqlite-db1-03)
-        fired |= woke;
-        let mut args: [Option<Value>; 6] = Default::default();
-        for (i, arg) in args.iter_mut().enumerate() {
-            let (v, f) = seam_arg(ctx, &mut from[i + 1]);
-            *arg = v;
-            fired |= f;
-        }
-        let (f, f_fired) = seam_arg(ctx, &mut from[7]);
-        self.handler.set_fn(ctx, f, f_fired);
-        let mut started = None;
-        if fired {
-            self.stop();
-            // a bottom argument bottoms the call, and no server runs
-            let [a, b, c, d, e, g] = &args;
-            started = Some(match (&addr, a, b, c, d, e, g) {
-                (
-                    Some(Value::String(addr)),
-                    Some(a),
-                    Some(b),
-                    Some(c),
-                    Some(d),
-                    Some(e),
-                    Some(g),
-                ) => {
-                    let s = Settings::of(addr, [a, b, c, d, e, g]);
-                    Some(s.and_then(|s| self.start(ctx, s)).unwrap_or_else(|e| e))
-                }
-                _ => None,
-            });
-        }
-        if ctx.event.take_custom(&self.var.id).is_some() {
-            let mut asked: LPooled<Vec<Asked>> = LPooled::take();
-            self.inbox.take(&mut *asked);
-            for (request, reply) in asked.drain(..) {
-                self.handler.push(request, reply);
-            }
-            self.handler.drop_abandoned(ctx);
-        }
-        self.handler.update(ctx);
-        match started {
-            Some(Some(v)) => self.out.set(TagValue::fired(v)),
-            Some(None) => self.out.set_bottom(true),
-            None => self.out.ride(),
-        }
-    }
-
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
-        self.handler.typecheck0(ctx)
-    }
-
-    fn refs(&self, refs: &mut graphix_compiler::Refs) {
-        self.handler.refs(refs)
-    }
-
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
-        self.var.release(ctx);
-        self.stop();
-        self.inbox.close();
-        self.handler.delete(ctx);
-        self.listening = None;
-    }
-
-    /// The server stops, its pending requests answered 500 and its
-    /// connections closed, and starts again at the wake on the socket it
-    /// keeps.
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
-        self.var.remint(ctx);
-        self.stop();
-        self.inbox.close();
-        self.inbox = Arc::default();
-        self.handler.sleep(ctx);
-        if let Some(l) = &self.listening {
-            l.conns.close();
-        }
-        self.slept.set();
-        self.out = TagValue::phantom();
-    }
-}
+pub(crate) type HttpServe<R> = Serve<R, Http>;
 
 graphix_derive::defpackage! {
     registered => || {
@@ -1179,7 +819,12 @@ graphix_derive::defpackage! {
 #[cfg(test)]
 mod test {
     use super::*;
-    use futures::FutureExt;
+    use futures::{FutureExt, channel::mpsc};
+    use graphix_compiler::BindId;
+    use graphix_package_core::Inbox;
+
+    /// A request and where its answer goes.
+    type Asked = (Value, Asker);
 
     /// An asker that leaves after the server took its request wakes the
     /// server, its request's reply closed by then.
@@ -1188,8 +833,7 @@ mod test {
         let (tx, mut woken) = mpsc::channel(1);
         let inbox: Arc<Inbox<Asked>> = Arc::default();
         let id = BindId::new();
-        let mut asking =
-            Box::pin(ask(Post { tx, id, inbox: inbox.clone() }, Value::Null));
+        let mut asking = Box::pin(ask(Post::new(tx, id, inbox.clone()), Value::Null));
         assert!(asking.as_mut().now_or_never().is_none());
         let posted = woken.try_recv().expect("the post's wake");
         assert_eq!(posted[0].0, id);

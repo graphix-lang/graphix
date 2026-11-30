@@ -44,11 +44,11 @@ builtin handles the bit. An async call site (`CachedArgsAsync`) runs its
 invocations as its `EvalCachedAsync::CALLS` says: one at a time in
 order (`Fifo`, the default), the latest only, a new one aborting those in
 flight, though one that completed before the abort reached it still
-answers, a cycle later if need be (`Latest`: `accept`, `wait`), or each at once, answered in
+answers, a cycle later if need be (`Latest`: `wait`), or each at once, answered in
 completion order (`Concurrent`: the tls handshakes and `http::request`); `delete` and `sleep`
 abort every call in flight, except that a sleep lets the calls of an eval
 not `CANCEL_SAFE` (a stream read or write, a cursor read, a handshake, a
-file open or seek, a db or sqlite op, a spawn, a tcp connect or listen:
+file open or seek, a db or sqlite op, a spawn, a tcp connect:
 whatever stopping mid-way would lose) finish; nothing answers a call after
 its site's sleep, so such a reply is dropped, or settled by
 `EvalCachedAsync::reclaim` (a stream read's bytes return to the stream,

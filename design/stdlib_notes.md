@@ -59,6 +59,20 @@ Notes on single packages that span more than one file.
   `stream_reads_carry_a_value_across_its_buffers`, `pack_reads_a_stream`),
   `lib_tests::sys` (`a_stream_of_ones_own_reads_under_a_buffer`).
 
+- Servers on a tcp socket: `http::serve` and `sys::tcp::serve` are one
+  node (`sys::serve::Serve<R, S>`): the socket kept across restarts, the
+  accept loop under `max_connections`, the inbox a connection posts its
+  requests to and core's `Handler`, which gives each request an instance
+  of the handler. A `Service` says what a connection does: http runs
+  hyper over it and posts each request with where its response goes; tcp
+  posts the connection itself, as a stream, and holds it (and its
+  `max_connections` permit) until the handler's instance ends (its first
+  value, a raise, the server's stop: the asker's drop), the program
+  closes the stream, or the server closes its connections, and then
+  closes it. There is no `listen` or `accept`: a set of connections is
+  not a collection a program keeps. Pins: `lib_tests::tcp::tcp_serve_*`,
+  `lib_tests::http`.
+
 - `http` bodies: a body that arrives is a stream type of http's own
   (`http::Body`, made by sys's `stream_type!`, so every stream reader
   finds its handle) over the chunks hyper or reqwest delivers (`Chunks`);

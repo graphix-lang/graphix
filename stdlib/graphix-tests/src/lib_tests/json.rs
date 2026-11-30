@@ -193,10 +193,10 @@ run!(pack_reads_refuse_a_value_over_the_limit, r##"{
 // open, and the value it wrote arrives all the same.
 run!(json_read_many_does_not_wait_for_a_batch, r##"{
     use sys::io::Write;
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
-    let server = sys::tcp::accept(listener, client)?;
     let written = Write::write_exact(client, buffer::from_string("42 "))?;
     let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(written ~ server);
     r
@@ -329,10 +329,10 @@ run!(json_stream_tcp, r#"{
     use sys::io::{Read, Write};
     use sys::tcp::Socket;
     type Msg = {age: i64, name: string};
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
-    let server = sys::tcp::accept(listener, client)?;
     let written = Write::write_exact(client, json::write_bytes({name: "alice", age: 30})?)?;
     Socket::shutdown(written ~ client)?;
     let msg: Msg = json::read(Read::read_all(server)?)?;
@@ -347,10 +347,10 @@ run!(json_stream_nested, r#"{
     use sys::tcp::Socket;
     type Inner = {label: string, value: i64};
     type Outer = {items: Array<Inner>, count: i64};
-    let listener = sys::tcp::listen("127.0.0.1:0")?;
-    let addr = sys::tcp::listener_addr(listener)?;
+    let server: sys::tcp::TcpStream = never();
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
-    let server = sys::tcp::accept(listener, client)?;
     let data: Outer = {items: [{label: "a", value: 1}, {label: "b", value: 2}], count: 2};
     let written = Write::write_exact(client, json::write_bytes(data)?)?;
     Socket::shutdown(written ~ client)?;

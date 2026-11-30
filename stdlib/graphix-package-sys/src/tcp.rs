@@ -1,34 +1,18 @@
+use crate::{
+    Halves, StreamKind, get_stream,
+    serve::{Post, Running, Serve, Service, max_connections},
+    stream_of, wrap_tcp,
+};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::errf;
-use graphix_package_core::{CachedArgsAsync, CachedVals, Calls, EvalCachedAsync};
+use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync, Reply};
 use netidx_value::Value;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
-
-use crate::{Halves, StreamKind, get_stream, stream_of, wrap_tcp};
-
-#[derive(Debug, Clone)]
-pub(crate) struct TcpListenerValue {
-    listener: Arc<TcpListener>,
-}
-
-graphix_package_core::impl_abstract_arc!(@identity TcpListenerValue.listener);
-
-graphix_package_core::abstract_wrapper!(
-    TcpListenerValue,
-    static LISTENER_WRAPPER = "sys::tcp::TcpListener"
-);
-
-fn get_listener(cached: &CachedVals, idx: usize) -> Option<Arc<TcpListener>> {
-    match cached.value(idx)? {
-        Value::Abstract(a) => {
-            let lv = a.downcast_ref::<TcpListenerValue>()?;
-            Some(lv.listener.clone())
-        }
-        _ => None,
-    }
-}
+use tokio::{
+    net::TcpStream,
+    sync::{oneshot, watch},
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct TcpConnectEv;
@@ -49,6 +33,9 @@ impl EvalCachedAsync for TcpConnectEv {
     // connection or a bound listener' from the rationale in
     // design/async_sleep_outputs.md. probe:
     // design/review-2026-11-16/repro/sys-io-connect-held-after-sleep.sh (sys-io-05)
+    // 2026-11-29 claude: TcpListenEv is gone: `sys::tcp::listen` and `accept` were
+    // replaced by `sys::tcp::serve` (Eric, 11-29), whose socket is bound in the node,
+    // not by an async call. The finding stands for connect.
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
@@ -66,58 +53,6 @@ impl EvalCachedAsync for TcpConnectEv {
 }
 
 pub(crate) type TcpConnect = CachedArgsAsync<TcpConnectEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct TcpListenEv;
-
-impl EvalCachedAsync for TcpListenEv {
-    type Args = ArcStr;
-
-    const NAME: &str = "sys_tcp_listen";
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<ArcStr>(0)
-    }
-
-    fn eval(addr: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match TcpListener::bind(&*addr).await {
-                Ok(listener) => LISTENER_WRAPPER
-                    .wrap(TcpListenerValue { listener: Arc::new(listener) }),
-                Err(e) => errf!("TCPError", "bind to {addr} failed: {e}"),
-            }
-        }
-    }
-}
-
-pub(crate) type TcpListen = CachedArgsAsync<TcpListenEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct TcpAcceptEv;
-
-impl EvalCachedAsync for TcpAcceptEv {
-    type Args = Arc<TcpListener>;
-
-    const NAME: &str = "sys_tcp_accept";
-    const CALLS: Calls = Calls::Latest;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let _ = cached.value(1)?;
-        get_listener(cached, 0)
-    }
-
-    fn eval(listener: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match listener.accept().await {
-                Ok((stream, _addr)) => wrap_tcp(StreamKind::tcp(stream)),
-                Err(e) => errf!("TCPError", "accept failed: {e}"),
-            }
-        }
-    }
-}
-
-pub(crate) type TcpAccept = CachedArgsAsync<TcpAcceptEv>;
 
 #[derive(Debug, Default)]
 pub(crate) struct TcpShutdownEv;
@@ -162,20 +97,93 @@ fn fc_local_addr(args: &[Value]) -> Option<Value> {
 
 graphix_package_core::fast_builtin!(pub(crate) TcpLocalAddr, TcpLocalAddrEv, "sys_tcp_local_addr", fc_local_addr);
 
-fn fc_listener_addr(args: &[Value]) -> Option<Value> {
-    let Value::Abstract(a) = &args[0] else { return None };
-    let listener = &a.downcast_ref::<TcpListenerValue>()?.listener;
-    Some(match listener.local_addr() {
-        Ok(addr) => Value::String(format_compact!("{addr}").as_str().into()),
-        Err(e) => errf!("TCPError", "listener_addr failed: {e}"),
-    })
+#[derive(Debug, Clone)]
+struct ServerValue {
+    inner: Arc<Running>,
 }
 
-graphix_package_core::fast_builtin!(pub(crate) TcpListenerAddr, TcpListenerAddrEv, "sys_tcp_listener_addr", fc_listener_addr);
-
-graphix_package_core::unit_image_state!(
-    TcpConnectEv,
-    TcpListenEv,
-    TcpAcceptEv,
-    TcpShutdownEv
+graphix_package_core::impl_abstract_arc!(
+    ServerValue,
+    static SERVER_WRAPPER = "sys::tcp::Server"
 );
+
+/// A connection's hold on its handler's instance: dropped when the
+/// instance ends, by its first value, a raise or the server, which tells
+/// the connection to close.
+#[derive(Debug)]
+pub(crate) struct Conn(oneshot::Sender<()>);
+
+impl Reply for Conn {
+    fn reply(self, _: Value) {}
+
+    fn raised(self, e: Value) {
+        log::error!(
+            target: graphix_compiler::FAILURE_TARGET,
+            "a tcp handler raised: {}",
+            graphix_compiler::typ::Naked(&e)
+        )
+    }
+
+    /// The stream was closed, or the server is closing its connections.
+    fn abandoned(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Tcp;
+
+impl Service for Tcp {
+    type Asker = Conn;
+    type Settings = ();
+
+    const NAME: &str = "sys_tcp_serve";
+    const TAG: &str = "TCPError";
+    const SETTINGS: usize = 1;
+
+    fn settings(args: &[Value]) -> Result<(usize, ()), Value> {
+        Ok((max_connections(Self::TAG, &args[0])?, ()))
+    }
+
+    /// The connection is its handler's: it is posted as a stream, and
+    /// closed when the handler's instance ends, when the program closes
+    /// the stream, or with the server.
+    async fn connection(
+        stream: TcpStream,
+        (): (),
+        mut post: Post<Conn>,
+        mut closing: watch::Receiver<bool>,
+    ) {
+        let conn = wrap_tcp(StreamKind::tcp(stream));
+        let Some(stream) = stream_of(&conn) else { return };
+        let (held, mut ended) = oneshot::channel();
+        if !post.ask(conn, Conn(held)) {
+            return;
+        }
+        tokio::select! {
+            _ = &mut ended => (),
+            () = stream.closed() => (),
+            _ = closing.wait_for(|closing| *closing) => (),
+        }
+        // closed before the wake, so the cycle it starts sees the connection gone
+        ended.close();
+        post.left();
+        let _ = stream.close().await;
+    }
+
+    fn value(server: Arc<Running>) -> Value {
+        SERVER_WRAPPER.wrap(ServerValue { inner: server })
+    }
+}
+
+pub(crate) type TcpServe<R> = Serve<R, Tcp>;
+
+fn fc_server_addr(args: &[Value]) -> Option<Value> {
+    let Value::Abstract(a) = &args[0] else { return None };
+    let addr = a.downcast_ref::<ServerValue>()?.inner.addr();
+    Some(Value::String(format_compact!("{addr}").as_str().into()))
+}
+
+graphix_package_core::fast_builtin!(pub(crate) TcpServerAddr, TcpServerAddrEv, "sys_tcp_server_addr", fc_server_addr);
+
+graphix_package_core::unit_image_state!(TcpConnectEv, TcpShutdownEv);
