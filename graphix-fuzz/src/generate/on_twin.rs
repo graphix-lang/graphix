@@ -29,6 +29,9 @@ pub(crate) enum Fault {
     LiveOuter,
     /// Nothing is fired by the event.
     NoRoot,
+    /// A constant a call takes beside an argument that fires is left as
+    /// written, so a callee driven by that parameter runs once.
+    BareArg,
 }
 
 #[derive(Clone)]
@@ -47,6 +50,9 @@ enum E {
     Bin(Box<E>, &'static str, Box<E>),
     /// A call by name: of `h`, defined outside, or a lambda the block made.
     Call(String, Box<E>),
+    /// A call of `h2`, defined outside, which counts the fires of its
+    /// second argument: every argument a call takes is the event's.
+    Call2(Box<E>, Box<E>),
     Sel(Box<E>, Vec<(Pat, Option<E>, E)>),
     /// `{ let n = v; e }`
     Blk(String, Box<E>, Box<E>),
@@ -158,12 +164,20 @@ impl Gen<'_> {
                 let (a, b) = (self.expr(sc, depth - 1), self.expr(sc, depth - 1));
                 self.bin(a, b)
             }
-            5 | 6 => {
+            5 => {
                 let f = match sc.lams.is_empty() || chance(self.rng, 0.5) {
                     true => "h".to_string(),
                     false => self.pick(&sc.lams),
                 };
                 E::Call(f, Box::new(self.value(sc, depth - 1)))
+            }
+            6 => {
+                let a = self.value(sc, depth - 1);
+                let b = match chance(self.rng, 0.7) {
+                    true => self.lit(),
+                    false => self.value(sc, depth - 1),
+                };
+                E::Call2(Box::new(a), Box::new(b))
             }
             7 | 8 => {
                 let scrutinee = self.scrutinee(sc, depth - 1);
@@ -379,6 +393,7 @@ fn on_e(e: &E) -> String {
         E::Deref => "*r".to_string(),
         E::Bin(a, op, b) => format!("({} {op} {})", on_e(a), on_e(b)),
         E::Call(f, a) => format!("{f}({})", on_e(a)),
+        E::Call2(a, b) => format!("h2({}, {})", on_e(a), on_e(b)),
         E::Sel(s, arms) => {
             let arms: Vec<String> = arms
                 .iter()
@@ -490,6 +505,17 @@ impl Hand<'_> {
                 format!("({} {op} {})", self.e(a, lambda), self.e(b, lambda))
             }
             E::Call(f, a) => self.call(f, a, lambda),
+            E::Call2(a, b) => {
+                let (sa, sb) = (self.e(a, lambda), self.e(b, lambda));
+                // the fault leaves a constant bare beside an argument that fires
+                let bare = self.fault == Fault::BareArg && (fires(a) || fires(b));
+                match lambda || bare {
+                    true => format!("h2({sa}, {sb})"),
+                    false => {
+                        format!("h2({}, {})", self.fired(a, sa), self.fired(b, sb))
+                    }
+                }
+            }
             E::Sel(s, arms) => {
                 let s = self.root(s);
                 let arms: Vec<String> = arms
@@ -596,6 +622,7 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
   let late = select c >= {late} {{ true => c - {late}, false => never() }};
   let r = &x;
   let h = |q: i64| q * 2 + y;
+  let h2 = |p: i64, q: i64| p + count(q);
 "
     );
     for side in ["a", "b"] {
@@ -649,12 +676,12 @@ mod test {
 
     /// The shapes the rule turns on are all drawn: a shadowed read, a
     /// lambda and a writer made in the block, a nested block, a constant
-    /// the event fires, and every clock form.
+    /// the event fires, a call of two arguments, and every clock form.
     #[test]
     fn on_twin_shapes_are_drawn() {
         let mut rng = Rng::new(7);
         const N: usize = 400;
-        let mut seen = [0usize; 7];
+        let mut seen = [0usize; 8];
         for _ in 0..N {
             let p = gen_on_twin(&mut rng);
             let on = p.lines().find(|l| l.starts_with("  let va = ")).unwrap();
@@ -666,6 +693,7 @@ mod test {
                 on.contains("live("),
                 on.contains("*r"),
                 hand.contains("(ev1 ~! "),
+                on.contains("h2("),
                 ["x", "y", "late", "c"]
                     .iter()
                     .any(|v| on.contains(&format!("let {v} ="))),

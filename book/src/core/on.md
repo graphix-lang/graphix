@@ -51,8 +51,11 @@ not made up later when the value arrives. The rest of the block is not
 held back.
 
 **A constant acts once an event.** `menu_sel <- 0` writes at every key,
-`` `Stop `` is answered at every key, and a call whose arguments are all
-constants is made at every event.
+`` `Stop `` is answered at every key, and every argument of a call is the
+event's, a constant among them. So a function whose work follows one of
+its parameters does that work at every event, whichever arguments the
+block writes as literals: with `let bump = |label, by| total <- by ~
+total + by`, `on k { bump(name, 1) }` adds one at every key.
 
 **A write lands after the event.** `<-` takes effect in the next cycle
 as always, so every read in the block sees the value from before the

@@ -164,19 +164,6 @@ impl<R: Rt> Apply<R> for Write {
         let woke = self.slept.take();
         let (path, path_fired) = seam_arg(ctx, &mut from[0]);
         let (val, val_fired) = seam_arg(ctx, &mut from[1]);
-        // CR claude for claude: [bug/high] A path that fires with the path it already
-        // holds writes nothing: the block below runs only for a new path or a wake, and
-        // `standing` starts as `val_fired`. So `net::write(c ~ p, 1)` and `on c {
-        // net::write(p, 1)$ }` write at the first event and never again, though write's
-        // doc says it "writes only when the value or the path fires" and RpcCall and
-        // RpcCallQ fire on `path_fired || args_fired`. Found in ~/proj/haunted-forest
-        // (assets/gui/starmap.gx: nine buttons with a constant payload went dead after
-        // one press). Fix: a path fire on an unchanged, attached path writes the
-        // standing value (`standing |= path_fired` there); a wake still writes nothing.
-        // Pin it in lib_tests::net beside net_write_refused_cast: a subscriber counts
-        // the writes of `net::write(tick ~ path, 1)`. Options in D78,
-        // ~/ptmp/cr-discuss.md. (net-write-01)
-
         // the standing value goes to a new path when nothing queued is newer
         let mut standing = val_fired;
         if (woke || path_fired)

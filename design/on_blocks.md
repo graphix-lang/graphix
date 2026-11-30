@@ -25,8 +25,15 @@ the clock's pulse. `on x { y <- z }` is `y <- x ~! z`.
    last event took.
 2. **A constant acts once an event.** A connect's right side, a `let`'s
    value, a select's scrutinee and a block's value that read no variable
-   are fired by the event, and a call none of whose arguments fires is
-   issued by it (each argument is fired).
+   are fired by the event, and so is every argument of a call that reads
+   none: each argument a call takes is the event's, so a callee driven
+   by one of its parameters runs at every event whichever argument its
+   caller wrote as a literal (`on c { bump(name, 1) }` as `on c {
+   bump("hits", 1) }`). A fired argument is a cell ahead of the block's
+   body (`let #onc = e ~! 1`), never a sample among the call's arguments,
+   so a pure call over it is native. A function an argument is stands as
+   written; it is fired only where the call has nothing else to be issued
+   by.
 3. **What the block makes is left alone.** A `let` in the block, a
    pattern bind and the result of an async call the block starts derive
    from 1 and 2, or arrive later, off the clock.

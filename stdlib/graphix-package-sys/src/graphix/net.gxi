@@ -1,10 +1,15 @@
 type Table = { rows: Array<string>, columns: Array<string> };
 type RpcArg<'a> = { default: 'a, doc: string };
 
-/// Write the value to the specified path. Values that fire while the path
-/// is bottom or invalid queue, the most recent 1024, and are written in
-/// order when a valid path arrives. When its arm wakes, the write attaches
-/// to the path again and writes only when the value or the path fires.
+/// Write the value to the specified path, each time the VALUE fires. The
+/// path says where it goes and is no event: when the path moves, the
+/// value that stands is written to the new one, and a path that fires
+/// again with the path it holds writes nothing, so a handler samples its
+/// value on its event (`write(p, c ~ 1)`), not its path. Values that fire
+/// while the path is bottom or invalid queue, the most recent 1024, and
+/// are written in order when a valid path arrives. When its arm wakes,
+/// the write attaches to the path again and writes nothing until the
+/// value fires or the path moves.
 val write: fn<'a: Data>(path: string, value: 'a) -> Result<_, `WriteError(string)>;
 
 /// Subscribe to the specified path. Each value is read as the type asked:

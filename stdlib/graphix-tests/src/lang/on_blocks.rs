@@ -73,6 +73,45 @@ run!(
     prints(r#"[[i64:0, ""], [i64:10, "a"], [i64:20, "b"]]"#)
 );
 
+// Every argument a call takes is the event's, a constant beside a read
+// included, so which argument is written as a literal changes nothing: a
+// callee driven by one of its parameters runs at each event either way.
+// Here the count of a constant argument's fires, beside a literal and
+// beside a read.
+run!(
+    a_constant_argument_beside_a_read_is_the_events_too,
+    clocked!(
+        "let seen = |tag: string, ev: i64| count(ev); let p = \"read\"; \
+         let lit = on k { seen(\"literal\", 1) }; let var = on k { seen(p, 1) }; \
+         array::group((lit, var), |i, _| i == 3)"
+    ),
+    prints("[[i64:1, i64:1], [i64:2, i64:2], [i64:3, i64:3]]")
+);
+
+// A helper whose effect follows one parameter is driven at every event,
+// whichever of its arguments the handler writes as a constant.
+run!(
+    a_callee_driven_by_a_constant_argument_runs_at_each_event,
+    clocked!(
+        "let total = 0; let bump = |label: string, by: i64| total <- by ~ total + by; \
+         let name = \"hits\"; on k { bump(name, 1) }; array::group(total, |i, _| i == 4)"
+    ),
+    prints("[i64:0, i64:1, i64:2, i64:3]")
+);
+
+// A fired constant is a cell ahead of the block's body, never a sample
+// among a call's arguments, so a pure call over constants is native,
+// beside a read and alone.
+run!(
+    a_call_over_fired_constants_is_native,
+    clocked!(
+        "let add = |a: i64, b: i64| a * 10 + b; let p = 4; \
+         let one = on k { #[native] add(p, 1) }; let both = on k { #[native] add(2, 1) }; \
+         array::group((one, both), |i, _| i == 3)"
+    ),
+    prints("[[i64:41, i64:21], [i64:41, i64:21], [i64:41, i64:21]]")
+);
+
 // A call none of whose arguments fires is issued by the event.
 run!(
     a_call_over_constants_is_issued_at_each_event,

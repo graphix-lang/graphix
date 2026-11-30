@@ -3004,8 +3004,10 @@ still empty releases nothing: what reads it does not happen, and it is
 not made up later when the value arrives. The rest of the block is not
 held back.</p>
 <p><strong>A constant acts once an event.</strong> <code>menu_sel &lt;- 0</code> writes at every key,
-<code>`Stop</code> is answered at every key, and a call whose arguments are all
-constants is made at every event.</p>
+<code>`Stop</code> is answered at every key, and every argument of a call is the
+event's, a constant among them. So a function whose work follows one of
+its parameters does that work at every event, whichever arguments the
+block writes as literals: with <code>let bump = |label, by| total &lt;- by ~ total + by</code>, <code>on k { bump(name, 1) }</code> adds one at every key.</p>
 <p><strong>A write lands after the event.</strong> <code>&lt;-</code> takes effect in the next cycle
 as always, so every read in the block sees the value from before the
 event. That is what makes a counter work:</p>
@@ -9147,10 +9149,15 @@ never starts.</p>
 <pre><code class="language-graphix">type Table = { rows: Array&lt;string&gt;, columns: Array&lt;string&gt; };
 type RpcArg&lt;'a&gt; = { default: 'a, doc: string };
 
-/// Write the value to the specified path. Values that fire while the path
-/// is bottom or invalid queue, the most recent 1024, and are written in
-/// order when a valid path arrives. When its arm wakes, the write attaches
-/// to the path again and writes only when the value or the path fires.
+/// Write the value to the specified path, each time the VALUE fires. The
+/// path says where it goes and is no event: when the path moves, the
+/// value that stands is written to the new one, and a path that fires
+/// again with the path it holds writes nothing, so a handler samples its
+/// value on its event (`write(p, c ~ 1)`), not its path. Values that fire
+/// while the path is bottom or invalid queue, the most recent 1024, and
+/// are written in order when a valid path arrives. When its arm wakes,
+/// the write attaches to the path again and writes nothing until the
+/// value fires or the path moves.
 val write: fn&lt;'a: Data&gt;(path: string, value: 'a) -&gt; Result&lt;_, `WriteError(string)&gt;;
 
 /// Subscribe to the specified path. Each value is read as the type asked:

@@ -551,14 +551,17 @@ through a reference, and what reads no variable fired by the clock).
 Each state variable's writes and each block's value fold into a checksum
 with the cycle they land in, and the program settles on the tag where
 the two sides' checksums differ. The tree draws shadowing lets and
-binders, lambdas and writers made in the block, calls by name, selects
-whose scrutinee moves between events, `live`, reads through a reference,
-nested blocks and every head form. Not drawn: a glob `use` (CR
+binders, lambdas and writers made in the block, calls by name, a call of
+two arguments whose callee counts the fires of one (`h2`: every argument
+a call takes is the event's, so the count is the events whichever
+argument is a literal), selects whose scrutinee moves between events,
+`live`, reads through a reference, nested blocks and every head form. Not drawn: a glob `use` (CR
 `t-seq-03` stands), a nested `seq`, and what the block refuses.
 `on_twin::Fault` makes the hand side wrong the way a lowering bug would
 make the block wrong (a read left live, constants the event does not
-fire), and `on_twins_hold_and_settle` asserts the twin sees each in at
-least two thirds and half of its programs. Pins:
+fire, a constant argument left bare beside one that fires), and
+`on_twins_hold_and_settle` asserts the twin sees them in at least two
+thirds, half and a quarter of its programs. Pins:
 `findings/on-block-nov2026/08` and `09`.
 
 An **await twin** (`await_twin::gen_await_twin`, a slice of the same

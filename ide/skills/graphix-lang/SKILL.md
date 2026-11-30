@@ -764,6 +764,10 @@ on let (x, y) = click { cursor <- (x, y) }
 - It answers in the event's cycle and never waits or orders its
   statements. Steps one after another are a `seq`; an async call started
   in the block answers later, off the clock.
+- Every argument of a call in the block is the event's, a constant
+  included: `on c { sys::net::write(path, 1)$ }` and `on c { bump(name,
+  1) }` act at every event (outside a block, `f(c ~ p, 1)` delivers only
+  `p`: sample the argument the callee is driven by, `f(p, c ~ 1)`).
 - State in the block advances once an event: `on k { count(x) }` counts
   the events, `k ~ count(x)` counts every `x`. Accumulate outside the
   block and read the result inside.

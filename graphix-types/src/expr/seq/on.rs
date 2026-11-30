@@ -18,6 +18,30 @@ pub(super) const SAMPLE: &str = "#ons";
 /// #ond<id>_<n>_<r> = #onk<id> ~! *#ons<id>_<n>_<r>`.
 pub(super) const TARGET: &str = "#ond";
 
+/// The prefix of a constant a call takes, fired by the event, `let
+/// #onc<id>_<n> = #onk<id> ~! c`.
+const FIRED: &str = "#onc";
+
+/// A block's clock and the constants its calls take, each a cell of its
+/// own ahead of the body: a constant fired where it is written is a
+/// sample among a call's arguments, which no pure call fuses over.
+struct Clock<'a> {
+    name: &'a str,
+    id: u64,
+    fired: Vec<(ArcStr, Expr)>,
+}
+
+impl Clock<'_> {
+    /// The cell of `constant` fired by the event.
+    fn fired(&mut self, constant: Expr) -> Expr {
+        let pos = constant.pos;
+        let n = self.fired.len();
+        let cell = ArcStr::from(format_compact!("{FIRED}{}_{n}", self.id).as_str());
+        self.fired.push((cell.clone(), constant));
+        r#ref(pos, &cell)
+    }
+}
+
 fn refuse(e: &Expr) -> Result<()> {
     let dynamic = |x: &Expr| {
         matches!(&x.kind, ExprKind::Module { value, .. }
@@ -100,25 +124,15 @@ fn through(e: &Expr, targets: &AHashMap<ArcStr, ArcStr>) -> Expr {
     })
 }
 
-// CR claude for eric: [structure/medium] A constant argument of a call is fired by the
-// event only where no argument of the call fires. `on c { f(p, 1) }` lowers to
-// `f(#ons_p, 1)`, the constant bare, and `on c { f("lit", 1) }` to `f(c ~! "lit", c ~!
-// 1)`, so moving a literal into a `let` changes which arguments fire. A callee that
-// tells its arguments apart sees it: with `let seen = |tag: string, ev: i64| count(ev)`
-// three events give 4 for the literal form and 1 for the `let` form, and
-// `sys::net::write(p, 1)` in a handler wrote once (found in ~/proj/haunted-forest;
-// write's own half is (net-write-01)). design/on_blocks.md rule 2 is headed "A constant
-// acts once an event". Should every constant argument of a call in the block be fired
-// by the event, hoisted as the reads are so a pure call still fuses? D78 in
-// ~/ptmp/cr-discuss.md. (on-const-arg-01)
-
-/// `e` with what reads no variable fired by `clock`: the arguments of a
-/// call none of which fires, so the call is issued at the event, and the
-/// value of a connect, a `let`, a select's scrutinee and a block that
-/// nothing fires. A read through a reference the block made follows its
-/// target, so it is taken at the event. A lambda literal's body, a nested
-/// seq and what a `live` reads are their own.
-fn clocked(e: &Expr, clock: &str) -> Expr {
+/// `e` with what reads no variable fired by `clock`: each argument of a
+/// call that reads none, so every argument a call takes is the event's,
+/// whichever the callee is driven by, and the value of a connect, a
+/// `let`, a select's scrutinee and a block that nothing fires. A function
+/// an argument is stands, and is fired only where the call has nothing
+/// else to be issued by. A read through a reference the block made
+/// follows its target, so it is taken at the event. A lambda literal's
+/// body, a nested seq and what a `live` reads are their own.
+fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
         ExprKind::Lambda(_)
         | ExprKind::Seq(_)
@@ -126,7 +140,7 @@ fn clocked(e: &Expr, clock: &str) -> Expr {
         | ExprKind::Live(_) => e.clone(),
         ExprKind::Deref(x) => {
             let read = renewed(e, ExprKind::Deref(Arc::new(clocked(x, clock))));
-            at(clock, read)
+            at(clock.name, read)
         }
         ExprKind::Apply(a) => {
             let function = match callee_ref(e) {
@@ -138,10 +152,17 @@ fn clocked(e: &Expr, clock: &str) -> Expr {
                 .iter()
                 .map(|(label, arg)| (label.clone(), clocked(arg, clock)))
                 .collect();
-            if !args.iter().any(|(_, arg)| fires(arg)) {
+            let mut issued = false;
+            for (_, arg) in args.iter_mut() {
+                if !fires(arg) && !standing(arg) {
+                    *arg = clock.fired(arg.clone())
+                }
+                issued |= fires(arg)
+            }
+            if !issued {
                 for (_, arg) in args.iter_mut() {
                     if !matches!(arg.kind, ExprKind::Never { .. }) {
-                        *arg = at(clock, arg.clone())
+                        *arg = at(clock.name, arg.clone())
                     }
                 }
             }
@@ -152,12 +173,12 @@ fn clocked(e: &Expr, clock: &str) -> Expr {
             renewed(e, ExprKind::Apply(call))
         }
         ExprKind::Bind(b) => {
-            let value = root(clocked(&b.value, clock), clock);
+            let value = root(clocked(&b.value, clock), clock.name);
             let bind = BindExpr { value, ..(**b).clone() };
             renewed(e, ExprKind::Bind(Arc::new(bind)))
         }
         ExprKind::Connect { name, at: written, value, deref } => {
-            let value = Arc::new(root(clocked(value, clock), clock));
+            let value = Arc::new(root(clocked(value, clock), clock.name));
             let kind = ExprKind::Connect {
                 name: name.clone(),
                 at: *written,
@@ -167,16 +188,13 @@ fn clocked(e: &Expr, clock: &str) -> Expr {
             renewed(e, kind)
         }
         ExprKind::Select(s) => {
-            let arms = s.arms.iter().map(|(p, body)| {
+            let arg = Arc::new(root(clocked(&s.arg, clock), clock.name));
+            let arms = Arc::from_iter(s.arms.iter().map(|(p, body)| {
                 let mut p = p.clone();
                 p.guard = p.guard.as_ref().map(|g| clocked(g, clock));
                 (p, clocked(body, clock))
-            });
-            let select = SelectExpr {
-                arg: Arc::new(root(clocked(&s.arg, clock), clock)),
-                arms: Arc::from_iter(arms),
-            };
-            renewed(e, ExprKind::Select(select))
+            }));
+            renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
         }
         ExprKind::Block { exprs } => {
             let exprs = clocked_stmts(exprs, clock);
@@ -187,7 +205,7 @@ fn clocked(e: &Expr, clock: &str) -> Expr {
 }
 
 /// The statements of one block, the last of which is its value.
-fn clocked_stmts(stmts: &[Expr], clock: &str) -> Arc<[Expr]> {
+fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
     let last = stmts.len().saturating_sub(1);
     Arc::from_iter(stmts.iter().enumerate().map(|(i, x)| {
         let x = clocked(x, clock);
@@ -200,7 +218,7 @@ fn clocked_stmts(stmts: &[Expr], clock: &str) -> Arc<[Expr]> {
                 | ExprKind::TypeDef(_)
         );
         match i == last && value {
-            true => root(x, clock),
+            true => root(x, clock.name),
             false => x,
         }
     }))
@@ -267,7 +285,8 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     }
     let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings);
     let body: LPooled<Vec<Expr>> = body.iter().map(|x| through(x, &targets)).collect();
-    let body = clocked_stmts(&body, &clock);
+    let mut fired = Clock { name: &clock, id, fired: Vec::new() };
+    let body = clocked_stmts(&body, &mut fired);
     let body: LPooled<Vec<Expr>> = body.iter().map(strip_live).collect();
     // a name every read of which the block shadows takes no sample
     let mut used: LPooled<AHashSet<ArcStr>> = LPooled::take();
@@ -288,6 +307,10 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
                 out.push(let_bind(pos, target, None, at(&clock, read)))
             }
         }
+    }
+    for (cell, constant) in fired.fired.drain(..) {
+        let pos = constant.pos;
+        out.push(let_bind(pos, &cell, None, at(&clock, constant)))
     }
     out.extend(body.iter().cloned());
     Ok(block(pos, out.drain(..)))
@@ -318,10 +341,12 @@ mod test {
             &ModPath::root(),
         )
         .unwrap_or_else(|e| panic!("{src}: {e:#}"));
-        // the clock without the block's id
+        // the clock and the fired constants without the block's id
         let clock = format_compact!("{CLOCK}{}", e.id.inner());
+        let fired = format_compact!("{FIRED}{}", e.id.inner());
         crate::format_with_flags(PrintFlag::Lowered, || l.to_string())
             .replace(clock.as_str(), CLOCK)
+            .replace(fired.as_str(), FIRED)
     }
 
     fn refused(src: &str) -> String {
@@ -344,12 +369,26 @@ mod test {
     }
 
     /// A call none of whose arguments fires is issued by the event: each
-    /// argument is, and its result needs no second sample.
+    /// argument is, as a cell ahead of the body, and its result needs no
+    /// second sample.
     #[test]
     fn a_call_over_constants_is_issued_by_the_event() {
         let l = lowered("on k { x <- f(1, \"a\"); g(x) }");
-        assert!(l.contains("x <- f(#onk ~! 1, #onk ~! \"a\")"), "{l}");
+        assert!(l.contains("let #onc_0 = #onk ~! 1; let #onc_1 = #onk ~! \"a\";"), "{l}");
+        assert!(l.contains("x <- f(#onc_0, #onc_1)"), "{l}");
         assert!(l.ends_with("g(x) }"), "{l}");
+    }
+
+    /// A constant a call takes beside an argument that fires is the
+    /// event's too: which argument is written as a literal changes nothing
+    /// a callee can see. A function an argument is stands.
+    #[test]
+    fn a_constant_beside_an_argument_that_fires_is_fired_too() {
+        let l = lowered("on k { f(x, 1, |y| y) }");
+        assert!(l.contains("let #onc_0 = #onk ~! 1;"), "{l}");
+        assert!(l.ends_with("f(x, #onc_0, |y| y) }"), "{l}");
+        let l = lowered("on k { f(|y| y) }");
+        assert!(l.ends_with("f(#onk ~! |y| y) }"), "{l}");
     }
 
     /// A function is a value the event does not fire, and its body is its
@@ -362,7 +401,8 @@ mod test {
         assert!(l.contains("let f = |x| x + 1"), "{l}");
         assert!(l.contains("seq t { a <- 1 }"), "{l}");
         assert!(l.contains("on j { b <- 2 }"), "{l}");
-        assert!(l.ends_with("f(#onk ~! 3) }"), "{l}");
+        assert!(l.contains("let #onc_0 = #onk ~! 3;"), "{l}");
+        assert!(l.ends_with("f(#onc_0) }"), "{l}");
     }
 
     /// `on let` names the event's value, and `live` is read where it stands.

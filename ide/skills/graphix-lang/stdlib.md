@@ -121,6 +121,12 @@ calls'). Nothing aborts a `callq` call; an arm's sleep drops its calls in
 flight and the answers waiting behind them. A fan-out over `callq` can run
 in parallel; one over `call` runs in order.
 
+`sys::net::write(path, v)` writes when `v` FIRES. Its path is where the
+value goes and is no event: a path that fires again unchanged writes
+nothing, so a handler written `|c| write(c ~ p, 1)` writes once and goes
+dead. Sample the value (`write(p, c ~ 1)`) or clock the handler (`|c| on
+c { write(p, 1)$ }`).
+
 A tcp server is `sys::tcp::serve(#addr, #handler: |c: TcpStream| ..)`:
 an instance of the handler a connection, with state of its own, and
 there is no `listen` or `accept`. The stream is the program's: the

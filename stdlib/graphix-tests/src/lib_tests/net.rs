@@ -122,6 +122,42 @@ const NET_WRITE_QUEUED: &str = r#"
 
 run!(net_write_queued, NET_WRITE_QUEUED, prints("[i64:1, i64:2, i64:3]"); FuseExpect::Jit);
 
+// A write's path is where its value goes, not an event: a path that
+// fires again with the path it holds writes nothing, so a path rebuilt
+// when one of its parts is refreshed does not send the last value again.
+// The path fires three times and the value twice, and two values arrive.
+const NET_WRITE_PATH_IS_AN_ADDRESS: &str = r#"
+{
+  let got: Array<i64> = [];
+  let p = "/local/wpa";
+  sys::net::publish(#on_write: |v: i64| got <- v ~ array::push(got, v), p, 0);
+  let tick = array::iter([1, 2, 3]);
+  let v = 7;
+  v <- select tick { n@ 3 => n ~ 9, _ => never() };
+  sys::net::write(tick ~ p, v);
+  select array::len(got) { 2 => got, _ => never() }
+}
+"#;
+
+run!(net_write_path_is_an_address, NET_WRITE_PATH_IS_AN_ADDRESS,
+    prints("[i64:7, i64:9]"); FuseExpect::Jit);
+
+// A handler clocked to its event writes a constant at each one: the
+// value is the event's as the path is.
+const NET_WRITE_IN_A_CLOCKED_HANDLER: &str = r#"
+{
+  let got: Array<i64> = [];
+  let p = "/local/wch";
+  sys::net::publish(#on_write: |v: i64| got <- v ~ array::push(got, v), p, 0);
+  let press = |c: i64| on c { sys::net::write(p, 1)$ };
+  press(array::iter([1, 2, 3]));
+  select array::len(got) { 3 => got, _ => never() }
+}
+"#;
+
+run!(net_write_in_a_clocked_handler, NET_WRITE_IN_A_CLOCKED_HANDLER,
+    prints("[i64:1, i64:1, i64:1]"); FuseExpect::Jit);
+
 const NET_WRITE1: &str = r#"
 {
   let p = "/local/foo";

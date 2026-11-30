@@ -6634,7 +6634,8 @@ mod tests {
 
     /// An on twin holds, and settles on the tag where the hand-written
     /// form is made wrong the way a bug in the lowering would make the
-    /// block wrong: a read left live, a constant the event does not fire.
+    /// block wrong: a read left live, a constant the event does not fire,
+    /// a constant argument left bare beside one that fires.
     #[tokio::test(flavor = "multi_thread")]
     async fn on_twins_hold_and_settle() {
         use generate::on_twin::{Fault, gen_on_twin, gen_on_twin_faulty};
@@ -6646,7 +6647,9 @@ mod tests {
             let d = check(&prog, t).await;
             assert!(d.is_none(), "{prog}: {d:?}");
         }
-        for (fault, least) in [(Fault::LiveOuter, 16), (Fault::NoRoot, 12)] {
+        for (fault, least) in
+            [(Fault::LiveOuter, 16), (Fault::NoRoot, 12), (Fault::BareArg, 6)]
+        {
             let mut rng = mutate::Rng::new(47);
             let mut seen = 0;
             for _ in 0..N {
