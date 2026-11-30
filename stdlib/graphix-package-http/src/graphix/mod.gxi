@@ -66,13 +66,18 @@ val default_client: fn(trigger: Any) -> Result<Client, `HTTPError(string)>;
 /// in the memory its reader chooses. A request's body is text or bytes,
 /// sent whole, or anything that reads, sent as it is read. `#timeout`
 /// bounds the request whole, the reading of the response's body with it.
-/// A call site's requests run at once and answer in the order they
-/// complete.
+/// `#max_body` bounds the response's body: a read of it past that many
+/// bytes is an error, the first read where the response declares more.
+/// With none a body is as long as its server makes it, which suits one
+/// read as it comes; a program that reads bodies whole (`read_all`,
+/// `read_all_str`) says its bound. A call site's requests run at once and
+/// answer in the order they complete.
 val request: fn<'r: sys::io::Read>(
     ?#method: Method,
     ?#headers: Array<(string, string)>,
     ?#body: [bytes, string, 'r, null],
     ?#timeout: [duration, null],
+    ?#max_body: [i64, null],
     client: Client,
     url: string
 ) -> Result<Response, `HTTPError(string)>;

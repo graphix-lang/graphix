@@ -1,7 +1,7 @@
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{Collect, FuseExpect, Mode, collect},
+    testing::{Collect, FuseExpect, Mode, collect, prints},
 };
 use netidx::subscriber::Value;
 
@@ -614,6 +614,31 @@ run!(http_a_streamed_reply_lets_its_instance_go, r#"{
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "a streamed reply")
 }; FuseExpect::None);
+
+// A client's #max_body bounds a response's body: a read past it is an
+// error, whether the server declares the body's length or sends it as it
+// comes, and the response's head is answered all the same.
+run!(http_client_max_body, r#"{
+    use sys::io::Read;
+    let handler = |req: http::Request| select req.path {
+        "/chunked" => req ~ {body: sys::io::cursor("hello"), headers: [], status: u16:200},
+        _ => req ~ {body: "hello", headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let small = http::request(#max_body: 4, client, "http://[addr]/")$;
+    let fits = http::request(#max_body: 5, client, "http://[addr]/")$;
+    let chunked = http::request(#max_body: 4, client, "http://[addr]/chunked")$;
+    let negative = http::request(#max_body: -1, client, "http://[addr]/");
+    (
+        small.status,
+        Read::read_all_str(small.body),
+        Read::read_all_str(fits.body),
+        Read::read_all_str(chunked.body),
+        negative
+    )
+}"#, prints(r#"[u16:200, error:["IOError", "read_all failed: body over #max_body (4 bytes)"], "hello", error:["IOError", "read_all failed: body over #max_body (4 bytes)"], error:["HTTPError", "max_body must be at least 0, got -1"]]"#); FuseExpect::Jit);
 
 // A body's text is `Read::read_all_str` of it, in a handler and in a
 // client.

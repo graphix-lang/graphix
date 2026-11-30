@@ -25,15 +25,15 @@ impl sys::io::Close for Body { let close = |s| 'sys_io_close };
 // stream this call feeds where it is written in Graphix.
 type Sent = [bytes, string, sys::io::Buffered];
 
-let send = |#method: Method, #headers: Array<(string, string)>, #body: [Sent, null], #timeout: [duration, null], client: Client, url: string| -> Result<Response, `HTTPError(string)> 'http_request;
-let request = 'r: sys::io::Read |#method: Method = `GET, #headers: Array<(string, string)> = [], #body: [bytes, string, 'r, null] = null, #timeout: [duration, null] = null, client: Client, url: string| -> Result<Response, `HTTPError(string)> {
+let send = |#method: Method, #headers: Array<(string, string)>, #body: [Sent, null], #timeout: [duration, null], #max_body: [i64, null], client: Client, url: string| -> Result<Response, `HTTPError(string)> 'http_request;
+let request = 'r: sys::io::Read |#method: Method = `GET, #headers: Array<(string, string)> = [], #body: [bytes, string, 'r, null] = null, #timeout: [duration, null] = null, #max_body: [i64, null] = null, client: Client, url: string| -> Result<Response, `HTTPError(string)> {
     let sent: [Sent, null] = select body {
         null as n => n,
         bytes as b => b,
         string as s => s,
         r => sys::io::buffered(r)
     };
-    send(#method, #headers, #body: sent, #timeout, client, url)
+    send(#method, #headers, #body: sent, #timeout, #max_body, client, url)
 };
 let get = |client: Client, url: string| -> Result<Response, `HTTPError(string)> request(client, url);
 let serve_sent = |#addr: string, #cert: [bytes, null], #key: [bytes, null], #max_connections: i64, #max_body: i64, #header_timeout: duration, #body_timeout: duration, #handler: fn(req: Request) -> Reply<sys::io::Buffered> throws 'e| -> Result<Server, `HTTPError(string)> throws 'e 'http_serve;

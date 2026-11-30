@@ -226,13 +226,18 @@ val default_client: fn(trigger: Any) -&gt; Result&lt;Client, `HTTPError(string)&
 /// in the memory its reader chooses. A request's body is text or bytes,
 /// sent whole, or anything that reads, sent as it is read. `#timeout`
 /// bounds the request whole, the reading of the response's body with it.
-/// A call site's requests run at once and answer in the order they
-/// complete.
+/// `#max_body` bounds the response's body: a read of it past that many
+/// bytes is an error, the first read where the response declares more.
+/// With none a body is as long as its server makes it, which suits one
+/// read as it comes; a program that reads bodies whole (`read_all`,
+/// `read_all_str`) says its bound. A call site's requests run at once and
+/// answer in the order they complete.
 val request: fn&lt;'r: sys::io::Read&gt;(
     ?#method: Method,
     ?#headers: Array&lt;(string, string)&gt;,
     ?#body: [bytes, string, 'r, null],
     ?#timeout: [duration, null],
+    ?#max_body: [i64, null],
     client: Client,
     url: string
 ) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
@@ -327,6 +332,14 @@ http::serve(#addr: "127.0.0.1:8080", #handler: handler)
 than <code>#max_body</code> bytes is answered 413 before the handler is called, a
 read past that many is the reader's error, and each part of a body has
 <code>#body_timeout</code> to arrive.</p>
+<p>A client's response has no bound unless <code>request</code> is given one: with
+<code>#max_body: n</code> a read of the body past <code>n</code> bytes is an error, the first
+read where the response declares more. A body read as it comes (to a
+file, a batch of records at a time) needs none; a program that reads
+bodies whole says how much it will hold:</p>
+<pre><code class="language-graphix fragment">let page = http::request(#max_body: 1048576, client, url)$;
+let text = Read::read_all_str(page.body)$;
+</code></pre>
 <h2 id="httprest"><a class="header" href="#httprest">http::rest</a></h2>
 <p>Convenience functions for JSON REST APIs with optional bearer token authentication.</p>
 <pre><code class="language-graphix">use super::{Client, Method, Response, request};

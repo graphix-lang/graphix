@@ -103,7 +103,9 @@ stream, `http::Body`, never text: `Read::read_all_str(resp.body)` is the
 whole of it as text (`Read::read_all` as bytes; both are methods of
 every `Read`), and
 `json::read(resp.body)`, `json::read_many`, `Lines::lines` read it as it
-comes. `request` answers with the head, before the body. A body that goes
+comes. `request` answers with the head, before the body, and its
+`#max_body: n` makes a read of the body past `n` bytes an error (no
+bound unless said: give one where a body is read whole). A body that goes
 out (a reply's `body`, `request`'s `#body`) is `bytes`, a `string`, or
 anything `sys::io::Read`, sent as it is read: a file, a cursor, a reader
 of your own.

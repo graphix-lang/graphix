@@ -65,6 +65,17 @@ than `#max_body` bytes is answered 413 before the handler is called, a
 read past that many is the reader's error, and each part of a body has
 `#body_timeout` to arrive.
 
+A client's response has no bound unless `request` is given one: with
+`#max_body: n` a read of the body past `n` bytes is an error, the first
+read where the response declares more. A body read as it comes (to a
+file, a batch of records at a time) needs none; a program that reads
+bodies whole says how much it will hold:
+
+```graphix,fragment
+let page = http::request(#max_body: 1048576, client, url)$;
+let text = Read::read_all_str(page.body)$;
+```
+
 ## http::rest
 
 Convenience functions for JSON REST APIs with optional bearer token authentication.

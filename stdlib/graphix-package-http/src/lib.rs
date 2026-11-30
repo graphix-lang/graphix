@@ -141,6 +141,30 @@ fn incoming(
     wrap_body(StreamKind::reader(Chunks::new(Box::pin(arriving))))
 }
 
+/// `arriving` as a body of at most `max` bytes: a read past them fails,
+/// and the first one where the response declares more.
+fn capped(
+    arriving: impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    max: u64,
+    declared: Option<u64>,
+) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    let over = move || Error::other(format!("body over #max_body ({max} bytes)"));
+    let left = declared.is_none_or(|n| n <= max).then_some(max);
+    futures::stream::try_unfold(
+        (Box::pin(arriving), left),
+        move |(mut arriving, left)| async move {
+            let left = left.ok_or_else(over)?;
+            match arriving.try_next().await? {
+                None => Ok(None),
+                Some(chunk) => match left.checked_sub(chunk.len() as u64) {
+                    None => Err(over()),
+                    Some(left) => Ok(Some((chunk, (arriving, Some(left))))),
+                },
+            }
+        },
+    )
+}
+
 /// A body that goes out: none, bytes sent whole under their length, or a
 /// stream sent as it is read.
 #[derive(Debug)]
@@ -291,6 +315,7 @@ pub(crate) struct RequestArgs {
     headers: Value,
     body: Outgoing,
     timeout: Option<Duration>,
+    max_body: Option<i64>,
     client: Arc<reqwest::Client>,
     url: ArcStr,
 }
@@ -313,8 +338,9 @@ impl EvalCachedAsync for HttpRequestEv {
             headers: cached.value(1)?.clone(),
             body: Outgoing::of(cached.value(2)?)?,
             timeout: cached.get::<Option<Duration>>(3)?,
-            client: cached.abstract_arg::<ClientValue>(4)?.inner.clone(),
-            url: cached.get::<ArcStr>(5)?,
+            max_body: cached.get::<Option<i64>>(4)?,
+            client: cached.abstract_arg::<ClientValue>(5)?.inner.clone(),
+            url: cached.get::<ArcStr>(6)?,
         })
     }
 
@@ -323,6 +349,12 @@ impl EvalCachedAsync for HttpRequestEv {
     fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             let send = async {
+                let max_body = match args.max_body {
+                    None => None,
+                    Some(n) => Some(u64::try_from(n).map_err(|_| {
+                        http_err(format_args!("max_body must be at least 0, got {n}"))
+                    })?),
+                };
                 let mut req =
                     args.client.request(parse_method(&args.method)?, &*args.url);
                 let headers = value_to_header_map(&args.headers)?;
@@ -345,7 +377,12 @@ impl EvalCachedAsync for HttpRequestEv {
                 let status = resp.status().as_u16();
                 let url = ArcStr::from(resp.url().as_str());
                 let headers = headers_to_value(resp.headers().iter());
-                let body = incoming(resp.bytes_stream().map_err(Error::other));
+                let declared = resp.content_length();
+                let arriving = resp.bytes_stream().map_err(Error::other);
+                let body = match max_body {
+                    None => incoming(arriving),
+                    Some(max) => incoming(capped(arriving, max, declared)),
+                };
                 Ok(Response { body, headers, status, url }.into())
             };
             send.await.unwrap_or_else(|e: Value| e)
