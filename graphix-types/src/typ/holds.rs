@@ -261,7 +261,10 @@ impl<'e> Holds<'e> {
         {
             return Ok(match a {
                 T::Any => true,
-                T::Ref(tr0) => self.env.trait_of_ref(tr0) == Some(tid),
+                T::Ref(tr0) => self
+                    .env
+                    .trait_of_ref(tr0)
+                    .is_some_and(|o| self.env.trait_extends(o, tid)),
                 _ => false,
             });
         }

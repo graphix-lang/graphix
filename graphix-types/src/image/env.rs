@@ -217,8 +217,20 @@ impl Pack for ImportEntry {
 
 impl Pack for TraitDef {
     fn encoded_len(&self) -> usize {
-        let TraitDef { id, name, scope, path, methods, anchor, hole, doc, pos, ori } =
-            self;
+        let TraitDef {
+            id,
+            name,
+            scope,
+            path,
+            methods,
+            anchor,
+            hole,
+            supers,
+            sealed,
+            doc,
+            pos,
+            ori,
+        } = self;
         id.encoded_len()
             + name.encoded_len()
             + scope.encoded_len()
@@ -226,14 +238,28 @@ impl Pack for TraitDef {
             + methods.encoded_len()
             + anchor.encoded_len()
             + hole.encoded_len()
+            + supers.encoded_len()
+            + sealed.encoded_len()
             + doc.encoded_len()
             + pos_len(pos)
             + origin_len(ori)
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let TraitDef { id, name, scope, path, methods, anchor, hole, doc, pos, ori } =
-            self;
+        let TraitDef {
+            id,
+            name,
+            scope,
+            path,
+            methods,
+            anchor,
+            hole,
+            supers,
+            sealed,
+            doc,
+            pos,
+            ori,
+        } = self;
         id.encode(buf)?;
         name.encode(buf)?;
         scope.encode(buf)?;
@@ -241,6 +267,8 @@ impl Pack for TraitDef {
         methods.encode(buf)?;
         anchor.encode(buf)?;
         hole.encode(buf)?;
+        supers.encode(buf)?;
+        sealed.encode(buf)?;
         doc.encode(buf)?;
         pos_encode(pos, buf)?;
         origin_encode(ori, buf)
@@ -255,6 +283,8 @@ impl Pack for TraitDef {
             methods: Pack::decode(buf)?,
             anchor: Pack::decode(buf)?,
             hole: Pack::decode(buf)?,
+            supers: Pack::decode(buf)?,
+            sealed: Pack::decode(buf)?,
             doc: Pack::decode(buf)?,
             pos: pos_decode(buf)?,
             ori: origin_decode(buf)?,

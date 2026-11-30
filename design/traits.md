@@ -816,6 +816,67 @@ CONSUMES the TCP handle: the session moves into the returned
 plaintext read on it errors instead of silently reading the encrypted
 session; a failed upgrade leaves it untouched.
 
+## 9. Supertraits, markers and sealed traits
+
+Built 2026-11-30 (Eric, D66 in the CR discussion file), for
+`CoreCollection`: the type a builtin written in Rust takes where it
+walks any of the runtime's own collections.
+
+**Supertraits.** `trait Sub: Base + Other { .. }` names traits a type
+that implements `Sub` implements too (`TraitExpr::supers`,
+`TraitDef::supers`, resolved where the trait is declared by
+`traits::supertraits`). Two rules carry it:
+
+- *What holds the trait holds its supertraits.* A declared variable
+  bounded by `Sub`, and a parameter typed by it, is used where `Base` is
+  asked for: a call of `Base::f`, a function bounded by `Base`. One
+  question answers it, `Env::trait_extends(sub, sup)`, asked where a
+  rigid variable's conjuncts are read (`Type::trait_holds_inner`) and
+  where one trait is held to another (`holds::step`, through which
+  `Type::implies` goes). A method is still named through its own trait
+  (`Base::f`, never `Sub::f`).
+- *An implementation stands on its supertraits'.* `impl Sub for T` is
+  refused unless `T` implements each supertrait, naming the impl to
+  write. It is judged at the impl's check (`Impl::supertraits_implemented`),
+  when every impl of the block is registered, so the order they are
+  written in decides nothing.
+
+A supertrait is a trait already declared, named once. That makes a
+cycle unwritable, and it is why an interface's trait with a supertrait
+is spliced into the body in interface order and not ahead of it
+(`resolver::needs_no_value`).
+
+**A marker.** A trait's receiver is a type or a type constructor
+(`TraitDef::hole`), and a trait inherits which from its supertraits: one
+with no method of its own over a constructor trait is a constructor
+trait, so `impl Mine for Array<'_> {}` and `c: Mine<string>` are
+written. Supertraits that disagree, and methods that disagree with
+them, are refused (`Env::deftrait`).
+
+**The element of a trait-typed parameter.** `c: Collection<string>` is
+`'c: Collection, c: 'c<string>`: the one argument a constructor trait's
+name takes is its element (`Type::trait_param`, in a definition's own
+parameters and in a signature's, `rewrite_trait_args_inner`). The
+argument was accepted and ignored before, so `|c: Collection<string>|`
+took an array of anything. More than one argument, and any argument to
+a trait over a type, is refused. The bound itself names no element
+(`TypeRef::unapplied`).
+
+**Sealed.** `#[sealed]` above `trait` (the one attribute a trait
+declaration takes; `TraitExpr::sealed`, read by the declaration in an
+interface and from the expression's decorations elsewhere,
+`parser::traitexp::sealed_above`) leaves the trait to its own package
+to implement, for a type of any package (`check_target`). What holds a
+sealed trait is then a set its author closed, which is what lets code
+that cannot call a Graphix method take it. Sealing is by package: any
+module of the package implements it. The native-trait rule of section 8
+is the other closed kind, for a trait a Rust object stands behind.
+
+**`CoreCollection`** (`core/graphix/mod.gxi`) is `#[sealed] trait
+CoreCollection: Collection {}`, implemented for `Array`, `List` and
+`Map`. Pins: `lang::traits` (`a_trait_stands_for_its_supertraits`
+through `an_interface_signature_holds_the_element_of_its_trait_parameter`).
+
 ## The rules in brief
 
 - **Traits v1** (`design/traits.md`): static dispatch on the self
@@ -834,4 +895,8 @@ session; a failed upgrade leaves it untouched.
   (`'c<'c#elem>`), as a trait-typed parameter (`c: Collection`) is, and
   an interface's bounds pair with the implementation's through the
   matched types, whichever form each side writes. The io traits `Read`/`Lines`/
-  `Write`/`Close`/`Seek`/`Socket` over five stream types.
+  `Write`/`Close`/`Seek`/`Socket` over five stream types. `trait Sub:
+  Base` makes what holds `Sub` hold `Base`, and an impl of `Sub` stand on
+  one of `Base`; a trait with no method over a constructor trait is one;
+  `c: Collection<string>` writes the element; `#[sealed]` leaves a trait
+  to its own package (section 9).

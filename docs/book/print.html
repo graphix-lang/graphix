@@ -4866,6 +4866,34 @@ element — is an error, since no value has a trait as its type.</p>
 <p>A function whose signature was written before an implementation
 existed still accepts the new type: bounds are checked at each use,
 against the implementations known then.</p>
+<h2 id="supertraits"><a class="header" href="#supertraits">Supertraits</a></h2>
+<p>A trait can name others after its name. A type that implements it
+implements each of them too:</p>
+<pre><code class="language-graphix fragment">trait Shape { val area: fn(self) -&gt; f64 };
+trait Solid: Shape { val height: fn(self) -&gt; f64 };
+
+let volume = |s: Solid| Shape::area(s) * Solid::height(s)
+</code></pre>
+<p><code>volume</code> asks only for a <code>Solid</code>, and calls <code>Shape::area</code> on it: what
+is bounded by a trait can be used wherever one of its supertraits is
+asked for. A method is still called through the trait that declares it
+(<code>Shape::area</code>, never <code>Solid::area</code>). Several supertraits are joined
+with <code>+</code>, and each must be declared before the trait that names it.</p>
+<p>An implementation needs the supertraits' implementations for the same
+type. <code>impl Solid for Box</code> without an <code>impl Shape for Box</code> is refused,
+and the message names the impl to write. The two can be written in
+either order.</p>
+<p>A trait may have no methods at all. Such a marker says something about
+the types that implement it, and with a supertrait it stands for that
+trait's methods under a narrower name.</p>
+<h2 id="sealed-traits"><a class="header" href="#sealed-traits">Sealed Traits</a></h2>
+<p><code>#[sealed]</code> above a trait leaves it to its own package to implement:</p>
+<pre><code class="language-graphix fragment">#[sealed]
+trait Native: Shape {}
+</code></pre>
+<p>Any module of the package can write <code>impl Native for ..</code>. Another
+package cannot, whatever the type. The set of types that hold a sealed
+trait is then closed by its author, which a function can rely on.</p>
 <h2 id="traits-in-interface-files"><a class="header" href="#traits-in-interface-files">Traits in Interface Files</a></h2>
 <pre><code class="language-graphix sig">// m.gxi
 trait Show { val show: fn(self) -&gt; string };
@@ -5114,9 +5142,28 @@ a struct or a bare primitive is not a constructor, and an impl head
 whose last parameter is filled (<code>impl Collection for Bag&lt;i64&gt;</code>) is
 refused. A trait spells its receiver one way throughout — <code>self&lt;'a&gt;</code>
 in every signature, or <code>self</code> in every signature.</p>
+<p>A parameter typed by a constructor trait can say what the elements
+are: <code>|c: Collection&lt;string&gt;|</code> takes any collection of strings, and
+<code>|c: Collection&lt;'a&gt;, x: 'a|</code> ties the element to another parameter.
+With no argument (<code>|c: Collection|</code>) the element is whatever the
+collection holds.</p>
+<h3 id="corecollection"><a class="header" href="#corecollection"><code>CoreCollection</code></a></h3>
+<p><code>Array</code>, <code>List</code> and <code>Map</code> are the collections the runtime provides, and
+<code>CoreCollection</code> is the sealed trait the three implement, with
+<code>Collection</code> as its supertrait. A standard-library function that
+accepts any of them says so in its signature:</p>
+<pre><code class="language-graphix fragment">let size = |c: CoreCollection&lt;string&gt;| Collection::len(c);
+size(["a", "b"]);
+size([&lt;"a"&gt;]);
+size({1 =&gt; "a"})
+</code></pre>
+<p>A collection a program defines is a <code>Collection</code> and not a
+<code>CoreCollection</code>, since the trait is sealed.</p>
 <h2 id="current-limits"><a class="header" href="#current-limits">Current limits</a></h2>
 <ul>
-<li>Traits take no type parameters and declare no associated types.</li>
+<li>Traits take no type parameters and declare no associated types. The
+one argument a constructor trait's name takes, in a parameter's type,
+is the element.</li>
 <li>A constructor trait decomposes its receiver on the outermost form
 only, and a union of collections has no implementation (dispatch
 over a union receiver is for plain traits).</li>
@@ -6944,6 +6991,18 @@ trait Collection {
 impl Collection for Array&lt;'_&gt;;
 impl&lt;'k: Ordered&gt; Collection for Map&lt;'k, '_&gt;;
 impl Collection for List&lt;'_&gt;;
+
+/// A collection the runtime itself provides: `Array`, `List` and `Map`
+/// (over its values). A function written in Rust that takes any of the
+/// three says so with a parameter of this type (`c:
+/// CoreCollection&lt;string&gt;`). The trait is sealed, so no other type
+/// implements it; every method a `Collection` has is called on one.
+#[sealed]
+trait CoreCollection: Collection {};
+
+impl CoreCollection for Array&lt;'_&gt;;
+impl&lt;'k: Ordered&gt; CoreCollection for Map&lt;'k, '_&gt;;
+impl CoreCollection for List&lt;'_&gt;;
 
 type Pos = {
     line: i32,

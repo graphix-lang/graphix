@@ -2714,10 +2714,19 @@ impl Lambda {
                 // the same way wherever a written type or bound resolves to a trait,
                 // both here and where a declared quantifier's bound is resolved. probe:
                 // design/review-2026-11-16/repro/lsp-trait-in-type-position.py (lsp-03)
-                t @ Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {
+                Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {
                     let tv = TVar::empty_named(name);
-                    trait_quantifiers.push((tv.clone(), t.clone()));
-                    Ok(Type::trait_param(env, tv, tr))
+                    let bound = Type::Ref(Arc::new(tr.unapplied()));
+                    trait_quantifiers.push((tv.clone(), bound));
+                    match (&Type::trait_param(env, tv, tr)?, typ) {
+                        // the element as written: the definition's own
+                        // variables are its
+                        (Type::App(c, _), Type::Ref(raw)) if !raw.params.is_empty() => {
+                            let elem = written(env, &raw.params[0])?;
+                            Ok(Type::App(c.clone(), Arc::new(elem)))
+                        }
+                        (t, _) => Ok(t.clone()),
+                    }
                 }
                 _ => written(env, typ),
             }

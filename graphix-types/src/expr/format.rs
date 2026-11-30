@@ -256,12 +256,11 @@ fn merge_sig_uses(sig: &Sig) -> Sig {
 
 fn merge_trait_uses(t: &TraitExpr) -> Arc<TraitExpr> {
     Arc::new(TraitExpr {
-        name: t.name.clone(),
         methods: Arc::from_iter(t.methods.iter().map(|m| TraitMethod {
             default: m.default.as_ref().map(merge_uses_within),
             ..m.clone()
         })),
-        below: t.below.clone(),
+        ..t.clone()
     })
 }
 

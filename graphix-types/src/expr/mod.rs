@@ -301,13 +301,20 @@ pub enum TypeDefBody {
     Abstract(Option<Type>),
 }
 
-/// `trait Name { val m: fn(self, ..) -> T; val n: fn(self) -> U = |s| ..; .. }`.
-/// A method's signature names the receiver as the type `self`; a method
-/// with a `default` body is overridable, one without is required.
+/// `trait Name: Super { val m: fn(self, ..) -> T; val n: fn(self) -> U = |s|
+/// ..; .. }`. A method's signature names the receiver as the type `self`;
+/// a method with a `default` body is overridable, one without is
+/// required.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Pack)]
 #[pack(unwrapped)]
 pub struct TraitExpr {
     pub name: Name,
+    /// `#[sealed]` above the declaration: only the trait's own package
+    /// implements it.
+    pub sealed: bool,
+    /// The traits after the name's `:`, with where each path was written:
+    /// a type that implements this trait implements each of them.
+    pub supers: Arc<[(ModPath, WrittenPath)]>,
     pub methods: Arc<[TraitMethod]>,
     pub below: Comments,
 }
@@ -2017,18 +2024,11 @@ impl Expr {
                 },
             })),
             Trait(t) => Trait(Arc::new(TraitExpr {
-                name: t.name.clone(),
                 methods: Arc::from_iter(t.methods.iter().map(|m| TraitMethod {
-                    comments: m.comments.clone(),
-                    eol: m.eol.clone(),
-                    doc: m.doc.clone(),
-                    attrs: m.attrs.clone(),
-                    name: m.name.clone(),
-                    typ: m.typ.clone(),
-                    self_index: m.self_index,
                     default: m.default.as_ref().map(|e| f(e)),
+                    ..m.clone()
                 })),
-                below: t.below.clone(),
+                ..(**t).clone()
             })),
             Impl(im) => Impl(Arc::new(ImplExpr {
                 head: im.head.clone(),

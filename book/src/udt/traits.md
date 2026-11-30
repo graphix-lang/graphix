@@ -251,6 +251,46 @@ A function whose signature was written before an implementation
 existed still accepts the new type: bounds are checked at each use,
 against the implementations known then.
 
+## Supertraits
+
+A trait can name others after its name. A type that implements it
+implements each of them too:
+
+```graphix,fragment
+trait Shape { val area: fn(self) -> f64 };
+trait Solid: Shape { val height: fn(self) -> f64 };
+
+let volume = |s: Solid| Shape::area(s) * Solid::height(s)
+```
+
+`volume` asks only for a `Solid`, and calls `Shape::area` on it: what
+is bounded by a trait can be used wherever one of its supertraits is
+asked for. A method is still called through the trait that declares it
+(`Shape::area`, never `Solid::area`). Several supertraits are joined
+with `+`, and each must be declared before the trait that names it.
+
+An implementation needs the supertraits' implementations for the same
+type. `impl Solid for Box` without an `impl Shape for Box` is refused,
+and the message names the impl to write. The two can be written in
+either order.
+
+A trait may have no methods at all. Such a marker says something about
+the types that implement it, and with a supertrait it stands for that
+trait's methods under a narrower name.
+
+## Sealed Traits
+
+`#[sealed]` above a trait leaves it to its own package to implement:
+
+```graphix,fragment
+#[sealed]
+trait Native: Shape {}
+```
+
+Any module of the package can write `impl Native for ..`. Another
+package cannot, whatever the type. The set of types that hold a sealed
+trait is then closed by its author, which a function can rely on.
+
 ## Traits in Interface Files
 
 ```graphix,sig
@@ -556,9 +596,34 @@ whose last parameter is filled (`impl Collection for Bag<i64>`) is
 refused. A trait spells its receiver one way throughout — `self<'a>`
 in every signature, or `self` in every signature.
 
+A parameter typed by a constructor trait can say what the elements
+are: `|c: Collection<string>|` takes any collection of strings, and
+`|c: Collection<'a>, x: 'a|` ties the element to another parameter.
+With no argument (`|c: Collection|`) the element is whatever the
+collection holds.
+
+### `CoreCollection`
+
+`Array`, `List` and `Map` are the collections the runtime provides, and
+`CoreCollection` is the sealed trait the three implement, with
+`Collection` as its supertrait. A standard-library function that
+accepts any of them says so in its signature:
+
+```graphix,fragment
+let size = |c: CoreCollection<string>| Collection::len(c);
+size(["a", "b"]);
+size([<"a">]);
+size({1 => "a"})
+```
+
+A collection a program defines is a `Collection` and not a
+`CoreCollection`, since the trait is sealed.
+
 ## Current limits
 
-- Traits take no type parameters and declare no associated types.
+- Traits take no type parameters and declare no associated types. The
+  one argument a constructor trait's name takes, in a parameter's type,
+  is the element.
 - A constructor trait decomposes its receiver on the outermost form
   only, and a union of collections has no implementation (dispatch
   over a union receiver is for plain traits).

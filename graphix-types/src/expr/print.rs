@@ -1093,9 +1093,25 @@ impl PrettyDisplay for TraitMethod {
     }
 }
 
+impl TraitExpr {
+    /// `trait Name: A + B`, what stands before the body.
+    fn head(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        write!(f, "trait {}", self.name)?;
+        for (i, (s, _)) in self.supers.iter().enumerate() {
+            let sep = if i == 0 { ":" } else { " +" };
+            write!(f, "{sep} {s}")?
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for TraitExpr {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "trait {} {{", self.name)?;
+        if self.sealed {
+            write!(f, "#[sealed] ")?
+        }
+        self.head(f)?;
+        write!(f, " {{")?;
         for (i, m) in self.methods.iter().enumerate() {
             write!(f, " {m}")?;
             if i < self.methods.len() - 1 {
@@ -1108,7 +1124,8 @@ impl fmt::Display for TraitExpr {
 
 impl PrettyDisplay for TraitExpr {
     fn decorated(&self) -> bool {
-        shows_comments(self.below.lines())
+        self.sealed
+            || shows_comments(self.below.lines())
             || self.methods.iter().any(|m| {
                 m.doc.0.is_some()
                     || !m.attrs.is_empty()
@@ -1119,7 +1136,14 @@ impl PrettyDisplay for TraitExpr {
     }
 
     fn fmt_pretty_inner(&self, buf: &mut PrettyBuf) -> fmt::Result {
-        writeln!(buf, "trait {} {{", self.name)?;
+        if self.sealed {
+            writeln!(buf, "#[sealed]")?
+        }
+        self.head(buf)?;
+        if self.methods.is_empty() && !shows_comments(self.below.lines()) {
+            return writeln!(buf, " {{}}");
+        }
+        writeln!(buf, " {{")?;
         buf.nested(|buf| {
             pretty_separated(
                 buf,

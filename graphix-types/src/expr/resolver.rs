@@ -612,11 +612,14 @@ impl Anchor {
 
 /// A declaration that reads no value of its module: a type (its body
 /// resolves lazily) or a trait with no default body. It goes ahead of the
-/// body, where every statement can name it.
+/// body, where every statement can name it. A trait with a supertrait
+/// stays in interface order, after the trait it names.
 fn needs_no_value(kind: &SigKind) -> bool {
     match kind {
         SigKind::TypeDef(_) => true,
-        SigKind::Trait(t) => t.methods.iter().all(|m| m.default.is_none()),
+        SigKind::Trait(t) => {
+            t.supers.is_empty() && t.methods.iter().all(|m| m.default.is_none())
+        }
         _ => false,
     }
 }

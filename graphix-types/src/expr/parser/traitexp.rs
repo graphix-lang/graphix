@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     expr::{
-        Attr, Comments, Doc, Eol, Expr, ExprKind, ImplExpr, ImplHead, Name,
-        StructurePattern, TraitExpr, TraitMethod,
+        Attr, Comments, Doc, Eol, Expr, ExprKind, ImplExpr, ImplHead, ModPath, Name,
+        StructurePattern, TraitExpr, TraitMethod, WrittenPath,
     },
     typ::{FnArgKind, TVar, Type},
 };
@@ -79,8 +79,45 @@ fn trait_method(i: &mut Input, sig: bool) -> R<TraitMethod> {
     })
 }
 
-/// A trait declaration; `sig` in an interface, where methods carry docs.
+/// `#[sealed]`, the one attribute a trait declaration takes.
+const SEALED: &str = "sealed";
+
+fn is_sealed(a: &Attr) -> bool {
+    &*a.name == SEALED && a.args.is_empty()
+}
+
+/// The trait `e` with the `#[sealed]` among the attributes written above
+/// it taken as its own: an expression's attributes are read before it is
+/// known to be a declaration, by whatever holds the expression.
+pub(super) fn sealed_above(mut e: Expr, attrs: &mut Vec<Attr>) -> Expr {
+    if let ExprKind::Trait(t) = &e.kind
+        && let Some(n) = attrs.iter().position(is_sealed)
+    {
+        attrs.remove(n);
+        e.kind = ExprKind::Trait(Arc::new(TraitExpr { sealed: true, ..(**t).clone() }));
+    }
+    e
+}
+
+/// A trait declaration; `sig` in an interface, where methods carry docs
+/// and the declaration reads the `#[sealed]` above it itself.
 pub(super) fn trait_decl(i: &mut Input, sig: bool) -> R<TraitExpr> {
+    let sealed = sig
+        && i.optional(|i| {
+            i.attempt(|i| {
+                let at = i.pos();
+                let a = attribute(i)?;
+                i.spaces();
+                match is_sealed(&a) {
+                    true => Ok(()),
+                    false => Err(i.refuse(
+                        at,
+                        "an interface item takes no attribute but #[sealed] above a trait",
+                    )),
+                }
+            })
+        })?
+        .is_some();
     i.attempt(|i| {
         i.word_space("trait")?;
         Ok(i.spaces())
@@ -88,6 +125,16 @@ pub(super) fn trait_decl(i: &mut Input, sig: bool) -> R<TraitExpr> {
     let at = i.pos();
     let name = Name::written(typname(i)?, at);
     i.spaces();
+    let mut supers: LPooled<Vec<(ModPath, WrittenPath)>> = LPooled::take();
+    if i.optional(|i| i.attempt(|i| i.token(':')))?.is_some() {
+        loop {
+            supers.push(typath(i)?);
+            i.spaces();
+            if i.optional(|i| i.attempt(|i| i.token('+')))?.is_none() {
+                break;
+            }
+        }
+    }
     i.token('{')?;
     i.spaces();
     let (mut methods, below) =
@@ -97,7 +144,13 @@ pub(super) fn trait_decl(i: &mut Input, sig: bool) -> R<TraitExpr> {
     if !distinct(methods.iter().map(|m| &m.name.name)) {
         return Err(i.refuse(end, "duplicate trait method"));
     }
-    Ok(TraitExpr { name, methods: Arc::from_iter(methods.drain(..)), below })
+    Ok(TraitExpr {
+        name,
+        sealed,
+        supers: Arc::from_iter(supers.drain(..)),
+        methods: Arc::from_iter(methods.drain(..)),
+        below,
+    })
 }
 
 /// `impl<'a: C, ..> Trait for Target`.

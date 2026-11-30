@@ -303,6 +303,18 @@ impl Collection for Array&lt;'_&gt;;
 impl&lt;'k: Ordered&gt; Collection for Map&lt;'k, '_&gt;;
 impl Collection for List&lt;'_&gt;;
 
+/// A collection the runtime itself provides: `Array`, `List` and `Map`
+/// (over its values). A function written in Rust that takes any of the
+/// three says so with a parameter of this type (`c:
+/// CoreCollection&lt;string&gt;`). The trait is sealed, so no other type
+/// implements it; every method a `Collection` has is called on one.
+#[sealed]
+trait CoreCollection: Collection {};
+
+impl CoreCollection for Array&lt;'_&gt;;
+impl&lt;'k: Ordered&gt; CoreCollection for Map&lt;'k, '_&gt;;
+impl CoreCollection for List&lt;'_&gt;;
+
 type Pos = {
     line: i32,
     column: i32

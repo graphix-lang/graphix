@@ -440,6 +440,8 @@ impl Mirror {
         let made = self.env.deftrait(
             &ModPath::root(),
             &ArcStr::from(format!("R{n}")),
+            &[],
+            false,
             sigs.into_iter(),
             None,
             Default::default(),

@@ -1040,6 +1040,8 @@ macro_rules! trait_decl {
     ($inner:expr, $doc:expr) => {
         (
             typart(),
+            any::<bool>(),
+            collection::vec(typath(), 0..3),
             collection::vec(
                 (
                     random_fname(),
@@ -1053,7 +1055,7 @@ macro_rules! trait_decl {
             ),
             trailers(),
         )
-            .prop_map(|(name, methods, trailers)| {
+            .prop_map(|(name, sealed, supers, methods, trailers)| {
                 let mut seen: ahash::AHashSet<ArcStr> = ahash::AHashSet::default();
                 let mut methods: Vec<TraitMethod> = methods
                     .into_iter()
@@ -1076,8 +1078,11 @@ macro_rules! trait_decl {
                     })
                     .collect();
                 let below = trailers.on_decls(&mut methods, |m| &mut m.eol);
+                let supers = supers.into_iter().map(|s| (s, WrittenPath::default()));
                 ExprKind::Trait(Arc::new(TraitExpr {
                     name: name.into(),
+                    sealed,
+                    supers: Arc::from_iter(supers),
                     methods: Arc::from_iter(methods),
                     below,
                 }))
@@ -1700,6 +1705,8 @@ fn undecorated_sigitem() -> impl Strategy<Value = SigItem> {
 // by reading; not run. (tests-expr-03)
 fn check_trait(t0: &TraitExpr, t1: &TraitExpr) -> bool {
     (t0.name == t1.name)
+        && (t0.sealed == t1.sealed)
+        && t0.supers.iter().map(|(s, _)| s).eq(t1.supers.iter().map(|(s, _)| s))
         && (t0.below.lines() == t1.below.lines())
         && (t0.methods.len() == t1.methods.len())
         && t0.methods.iter().zip(t1.methods.iter()).all(|(m0, m1)| {

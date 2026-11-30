@@ -76,4 +76,10 @@ impl Collection for List<'_> {
     let find = |l, f| 'list_find;
     let find_map = |l, f| 'list_find_map;
     let len = |l| 'core_list_len
-}
+};
+
+impl CoreCollection for Array<'_> {};
+
+impl<'k: Ordered> CoreCollection for Map<'k, '_> {};
+
+impl CoreCollection for List<'_> {}

@@ -106,6 +106,27 @@ core. The io
 traits `Read`/`Lines`/`Write`/`Close`/`Seek`/`Socket` describe streams
 whose TYPE is their kind (`sys::fs::File`, `sys::tcp::TcpStream`, …).
 
+`trait Sub: Base + Other { .. }` names supertraits: what is bounded by
+`Sub` is used where `Base` is asked for (call `Base::f(x)`, never
+`Sub::f`), and `impl Sub for T` needs `impl Base for T`, in either
+order. A supertrait is declared before the trait that names it. A trait
+may have no method; over a constructor trait it is one too. `#[sealed]`
+above `trait` leaves it to its own package to implement. A parameter
+typed by a constructor trait writes its element: `c:
+Collection<string>`, `c: Collection<'a>`. `CoreCollection` is core's
+sealed `Array`/`List`/`Map`, the type a stdlib function takes where it
+accepts any of the three; a collection a program defines is a
+`Collection` only.
+
+```graphix,cases
+ok trait Base { val f: fn(self) -> i64 }; trait Sub: Base {}; impl Base for i64 { let f = |s| s }; impl Sub for i64 {}; let g = |x: Sub| Base::f(x); g(1)
+no "Base is a supertrait of Sub" trait Base { val f: fn(self) -> i64 }; trait Sub: Base {}; impl Sub for i64 {}; 1
+no "is no trait in scope" trait Sub: Nope {}; 1
+ok let f = |c: CoreCollection<string>| Collection::len(c); (f(["a"]), f([<"a">]), f({1 => "a"}))
+no "string does not contain i64" let f = |c: Collection<string>| 1; f([1])
+no "CoreCollection is sealed" type Bag<'a> = Abstract<Array<'a>>; impl Collection for Bag<'_> { let fold = |b, init, f| array::fold(b.0, init, f); let filter_map = |b, f| Bag(array::filter_map(b.0, f)); let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0)) }; impl CoreCollection for Bag<'_> {}; 1
+```
+
 Dispatch is static on the self argument's type; a union self tests
 each member and calls its method, and fires as a call does (when the
 method fires, never for the receiver's fire alone). A call the dispatch cannot make is

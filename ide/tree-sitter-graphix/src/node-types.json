@@ -11016,6 +11016,16 @@
             "named": true
           }
         ]
+      },
+      "super": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "type_path",
+            "named": true
+          }
+        ]
       }
     },
     "children": {
@@ -12680,6 +12690,16 @@
         "types": [
           {
             "type": "type_identifier",
+            "named": true
+          }
+        ]
+      },
+      "super": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "type_path",
             "named": true
           }
         ]

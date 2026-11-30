@@ -1775,7 +1775,8 @@ type Leading = (LPooled<Vec<Comment>>, LPooled<Vec<Attr>>);
 /// Give `e` the decorations captured directly above it, ahead of any it
 /// captured for itself. What sits above a select arm's pattern, an impl
 /// method or a struct field name belongs to the expression that follows.
-fn decorate(mut e: Expr, (mut comments, mut attrs): Leading) -> Expr {
+fn decorate(e: Expr, (mut comments, mut attrs): Leading) -> Expr {
+    let mut e = traitexp::sealed_above(e, &mut attrs);
     if comments.is_empty() && attrs.is_empty() {
         return e;
     }

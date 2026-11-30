@@ -658,8 +658,16 @@ pub struct TraitDef {
     pub anchor: BindId,
     /// A constructor trait: every signature applies `self` (`self<'a>`),
     /// so an impl head names a constructor (`Array<'_>`) and a call
-    /// selects by the receiver's outermost form.
+    /// selects by the receiver's outermost form. A trait is one where a
+    /// supertrait is.
     pub hole: bool,
+    /// The traits written after its name's `:`: a type that implements
+    /// this trait implements each, so a variable this trait bounds is
+    /// used where one of them is asked for ([`Env::trait_extends`]).
+    pub supers: Arc<[TraitId]>,
+    /// `#[sealed]`: only the trait's own package implements it, for any
+    /// target, so what holds it is a closed set its author chose.
+    pub sealed: bool,
     pub doc: Option<ArcStr>,
     pub pos: SourcePosition,
     pub ori: Arc<Origin>,
@@ -829,6 +837,8 @@ impl TraitDef {
     pub(crate) fn same_definition(&self, other: &TraitDef) -> bool {
         self.id == other.id
             && self.pos == other.pos
+            && self.supers == other.supers
+            && self.sealed == other.sealed
             && self.dispatchers().eq(other.dispatchers())
     }
 }
@@ -2608,6 +2618,8 @@ impl Env {
         &mut self,
         scope: &ModPath,
         name: &ArcStr,
+        supers: &[TraitId],
+        sealed: bool,
         methods: impl Iterator<Item = TraitMethodSig>,
         doc: Option<ArcStr>,
         pos: SourcePosition,
@@ -2627,6 +2639,23 @@ impl Env {
         self.lexical.modules.insert_cow(path.clone());
         let mut defs: LPooled<Vec<TraitMethodDef>> = LPooled::take();
         let (mut applied, mut bare) = (false, false);
+        for sup in supers {
+            let Some(sup) = self.trait_def(*sup) else {
+                bail!("trait {name}: a supertrait of it is not declared")
+            };
+            match sup.hole {
+                true => applied = true,
+                // a trait with no method, and none above it, spells no receiver
+                false => bare |= !sup.methods.is_empty() || !sup.supers.is_empty(),
+            }
+        }
+        if applied && bare {
+            bail!(
+                "trait {name}: one of its supertraits takes `self` as a type \
+                 constructor (`self<'a>`) and another as a type; a trait's receiver \
+                 is one of the two"
+            )
+        }
         for TraitMethodSig { name: mname, pos: mpos, typ, self_index, requires } in
             methods
         {
@@ -2635,7 +2664,7 @@ impl Env {
                 bail!(
                     "trait {name}: `self` is a type constructor (`self<'a>`) in one \
                      signature and a type in another; a trait spells its receiver one \
-                     way throughout"
+                     way throughout, as its supertraits do"
                 )
             }
             let bind = self.bind_variable(
@@ -2675,6 +2704,8 @@ impl Env {
             methods: Arc::from_iter(defs.drain(..)),
             anchor,
             hole: applied,
+            supers: Arc::from_iter(supers.iter().copied()),
+            sealed,
             doc,
             pos,
             ori,
@@ -2688,6 +2719,17 @@ impl Env {
             self.trait_defs.insert(id, def.clone());
         }
         Ok(def)
+    }
+
+    /// Whether a type that implements `sub` implements `sup`: they are
+    /// one trait, or `sup` is a supertrait of `sub` at some depth. A
+    /// supertrait is declared before the trait that names it, so the walk
+    /// ends.
+    pub fn trait_extends(&self, sub: TraitId, sup: TraitId) -> bool {
+        sub == sup
+            || self
+                .trait_def(sub)
+                .is_some_and(|d| d.supers.iter().any(|s| self.trait_extends(*s, sup)))
     }
 
     /// Record the compiled default-method bindings of trait `id` on
@@ -3165,6 +3207,11 @@ impl Env {
             }
         }
         Ok(None)
+    }
+
+    /// Whether `t` implements `trait_id`, as a bound of that trait asks.
+    pub fn type_implements(&self, trait_id: TraitId, t: &Type) -> Result<bool> {
+        Type::trait_holds(trait_id, self, t)
     }
 
     /// The implementation of `trait_id` for `t`. An abstract head, written
@@ -4800,6 +4847,8 @@ mod test {
             .deftrait(
                 &pkg,
                 &arcstr::literal!("Own"),
+                &[],
+                false,
                 std::iter::empty(),
                 None,
                 pos,
@@ -4810,6 +4859,8 @@ mod test {
             .deftrait(
                 &ModPath::from(["other"]),
                 &arcstr::literal!("Out"),
+                &[],
+                false,
                 std::iter::empty(),
                 None,
                 pos,

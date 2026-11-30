@@ -217,8 +217,8 @@ module.exports = grammar({
     sig_trait_def: $ => $._trait_def,
     sig_impl_def: $ => $._impl_def,
 
-    // Traits (design/traits.md): `trait T { val m: fn(self, ..) -> R
-    // [= default]; .. }` and `impl[<'a: C>] T for Target [{ let m =
+    // Traits (design/traits.md): `trait T[: A + B] { val m: fn(self, ..)
+    // -> R [= default]; .. }` and `impl[<'a: C>] T for Target [{ let m =
     // ..; .. }]`. The same rules serve interface files, where an
     // `impl` carries no body.
     trait_def: $ => $._trait_def,
@@ -228,6 +228,7 @@ module.exports = grammar({
       repeat($.doc_comment),
       'trait',
       field('name', $.type_identifier),
+      optional(seq(':', field('super', $.type_path), repeat(seq('+', field('super', $.type_path))))),
       '{',
       optional(seq($.trait_method, repeat(seq(';', $.trait_method)), optional(';'))),
       '}',

@@ -1704,9 +1704,10 @@ impl Type {
             Self::Any => Ok(false),
             Self::TVar(tv) => match tv.binding() {
                 Some(b) => Self::trait_holds(tid, env, &b),
-                None if tv.is_rigid() => Ok(tv.cell_above().iter().any(
-                    |c| matches!(c, Self::Ref(r) if env.trait_of_ref(r) == Some(tid)),
-                )),
+                None if tv.is_rigid() => Ok(tv.cell_above().iter().any(|c| {
+                    let Self::Ref(r) = c else { return false };
+                    env.trait_of_ref(r).is_some_and(|o| env.trait_extends(o, tid))
+                })),
                 None => Ok(true),
             },
             Self::Set(ts) => {
@@ -1726,7 +1727,7 @@ impl Type {
                 Ok(true)
             }
             Self::Ref(tr) => match env.trait_of_ref(tr) {
-                Some(o) => Ok(o == tid),
+                Some(o) => Ok(env.trait_extends(o, tid)),
                 // A constructor trait's reference is matched by name,
                 // never expanded.
                 None if env.trait_def(tid).is_some_and(|d| d.hole) => {

@@ -7054,3 +7054,215 @@ run!(
        csize([\"a\", [1]]) }",
     is(Value::I64(1))
 );
+
+// Supertraits (`trait Sub: Base`): what implements the trait implements
+// each trait named after its `:`, so a variable the trait bounds, and a
+// parameter typed by it, is used where the supertrait is asked for.
+run!(
+    a_trait_stands_for_its_supertraits,
+    prints("[i64:4, i64:200]"),
+    "/test.gx" => r#"
+        trait Base { val f: fn(self) -> i64 };
+        trait Sub: Base { val g: fn(self) -> i64 };
+        type T = Abstract<i64>;
+        impl Sub for T { let g = |s| s.0 + 1 };
+        impl Base for T { let f = |s| s.0 };
+        let use_base = 'a: Base |x: 'a| Base::f(x);
+        let use_sub = 'a: Sub |x: 'a| Base::f(x) + Sub::g(x) + use_base(x);
+        let by_param = |x: Sub| Base::f(x) * 100;
+        let result = (use_sub(T(1)), by_param(T(2)))
+    "#
+);
+
+// An implementation stands on one of each supertrait for the same
+// target, wherever in the block that one is written.
+run!(
+    an_impl_needs_its_supertraits_implemented,
+    refused("Base is a supertrait of Sub, so the type implements it too; write `impl Base for T`"),
+    "/test.gx" => r#"
+        trait Base { val f: fn(self) -> i64 };
+        trait Sub: Base { val g: fn(self) -> i64 };
+        type T = Abstract<i64>;
+        impl Sub for T { let g = |s| s.0 + 1 };
+        let result = Sub::g(T(1))
+    "#
+);
+
+run!(
+    a_supertrait_is_a_trait_declared_before,
+    refused("Nope is no trait in scope; a supertrait is declared before the trait that names it"),
+    "/test.gx" => r#"
+        trait A: Nope { val f: fn(self) -> i64 };
+        let result = 1
+    "#
+);
+
+// A trait's receiver is a type or a type constructor, and its
+// supertraits spell it as it does.
+run!(
+    supertraits_spell_the_receiver_one_way,
+    refused("one of its supertraits takes `self` as a type constructor (`self<'a>`) and another as a type"),
+    "/test.gx" => r#"
+        trait P { val f: fn(self) -> i64 };
+        trait Q: P + Collection {};
+        let result = 1
+    "#
+);
+
+// A trait with no method of its own over a constructor trait is a
+// constructor trait: its target names a constructor, a parameter typed
+// by it takes an element, and every method of the supertrait is called
+// on what it bounds.
+run!(
+    a_marker_over_a_constructor_trait_is_one,
+    prints("[i64:3, i64:6, i64:5, i64:1, i64:1]"),
+    "/test.gx" => r#"
+        trait Mine: Collection {};
+        impl Mine for Array<'_> {};
+        impl Mine for List<'_> {};
+        impl<'k: Ordered> Mine for Map<'k, '_> {};
+        let total = 'c: Mine |c: 'c<i64>| Collection::fold(c, 0, |a, x| a + x);
+        let size = |c: Mine| Collection::len(c);
+        let result = (total([1, 2]), total([<1, 2, 3>]), total({"a" => 5}), size([1]), size({1 => 1}))
+    "#
+);
+
+// `CoreCollection` is the three collections the runtime provides, and a
+// parameter typed by it holds the element written for it.
+run!(
+    core_collection_is_array_list_and_map,
+    prints("[\"ab\", \"c\", \"x\"]"),
+    "/test.gx" => r#"
+        let cat = |c: CoreCollection<string>| Collection::fold(c, "", |acc, x| "[acc][x]");
+        let result = (cat(["a", "b"]), cat([<"c">]), cat({1 => "x"}))
+    "#
+);
+
+run!(
+    a_trait_typed_parameter_holds_its_written_element,
+    refused("type mismatch string does not contain i64"),
+    "/test.gx" => r#"
+        let f = |c: Collection<string>| 1;
+        let result = f([1, 2])
+    "#
+);
+
+run!(
+    a_constructor_trait_takes_one_element,
+    refused("Collection is a constructor trait: it takes one type argument, the element"),
+    "/test.gx" => r#"
+        let f = |c: Collection<string, i64>| 1;
+        let result = f(["a"])
+    "#
+);
+
+run!(
+    a_trait_over_a_type_takes_no_argument,
+    refused("Show takes no type argument: its `self` is a type, not a constructor"),
+    "/test.gx" => r#"
+        trait Show { val show: fn(self) -> string };
+        let f = |x: Show<i64>| 1;
+        let result = 1
+    "#
+);
+
+// A sealed trait is implemented by its own package alone, for a type of
+// any package: what holds it is a set its author closed.
+run!(
+    core_collection_is_sealed,
+    refused("CoreCollection is sealed, so only its own package (/core) implements it"),
+    "/test.gx" => r#"
+        type Bag<'a> = Abstract<Array<'a>>;
+        impl Collection for Bag<'_> {
+            let fold = |b, init, f| array::fold(b.0, init, f);
+            let filter_map = |b, f| Bag(array::filter_map(b.0, f));
+            let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
+        };
+        impl CoreCollection for Bag<'_> {};
+        let result = 1
+    "#
+);
+
+run!(
+    a_collection_a_program_defines_is_no_core_collection,
+    refused("type mismatch CoreCollection does not contain Bag"),
+    "/test.gx" => r#"
+        type Bag<'a> = Abstract<Array<'a>>;
+        impl Collection for Bag<'_> {
+            let fold = |b, init, f| array::fold(b.0, init, f);
+            let filter_map = |b, f| Bag(array::filter_map(b.0, f));
+            let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
+        };
+        let size = |c: CoreCollection<i64>| Collection::len(c);
+        let result = size(Bag([1]))
+    "#
+);
+
+// An interface declares a trait's supertraits and seals it, and its
+// signatures take a trait-typed parameter with its element.
+run!(
+    an_interface_declares_supertraits_and_seals,
+    prints("[i64:7, i64:2, i64:1, i64:2, \"z\"]"),
+    "/test.gx" => r#"
+mod m;
+let g = |x: m::B| m::A::f(x);
+let result = (g(m::mk(7)), m::count(["a", "b"]), m::count([<"a">]), m::first([1, 2], 0), m::first([<"z">], "d"))
+"#,
+    "/test/m.gxi" => r#"
+trait A { val f: fn(self) -> i64 };
+#[sealed]
+trait B: A {};
+type T;
+impl A for T;
+impl B for T;
+val mk: fn(x: i64) -> T;
+val count: fn(c: CoreCollection<string>) -> i64;
+val first: fn(c: CoreCollection<'a>, d: 'a) -> 'a
+"#,
+    "/test/m.gx" => r#"
+type T = Abstract<i64>;
+impl A for T { let f = |s| s.0 };
+impl B for T {};
+let mk = |x: i64| -> T T(x);
+let count = |c| Collection::len(c);
+let first = |c, d| Collection::fold(c, d, |acc, x| x)
+"#
+);
+
+// Sealing is by package, not by module: another module of the trait's
+// package implements it.
+run!(
+    a_sealed_trait_is_implemented_anywhere_in_its_package,
+    is(Value::I64(3)),
+    "/test.gx" => r#"
+mod m;
+type U = Abstract<i64>;
+impl m::A for U { let f = |s| s.0 };
+impl m::B for U {};
+let via = |x: m::B| m::A::f(x);
+let result = via(U(3))
+"#,
+    "/test/m.gxi" => r#"
+trait A { val f: fn(self) -> i64 };
+#[sealed]
+trait B: A {};
+"#,
+    "/test/m.gx" => r#"
+let unused = 1
+"#
+);
+
+run!(
+    an_interface_signature_holds_the_element_of_its_trait_parameter,
+    refused("type mismatch string does not contain i64"),
+    "/test.gx" => r#"
+mod m;
+let result = m::count([1, 2])
+"#,
+    "/test/m.gxi" => r#"
+val count: fn(c: CoreCollection<string>) -> i64
+"#,
+    "/test/m.gx" => r#"
+let count = |c| Collection::len(c)
+"#
+);

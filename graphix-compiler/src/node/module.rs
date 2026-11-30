@@ -477,9 +477,12 @@ fn bind_sig_item(
                     traits::method_decl(env, m, &tref, &scope.lexical, &t.name, si.pos)
                 })
                 .collect::<Result<LPooled<Vec<_>>>>()?;
+            let supers = traits::supertraits(env, &scope.lexical, t)?;
             decls.traits.push(env.deftrait(
                 &scope.lexical,
                 &t.name,
+                &supers,
+                t.sealed,
                 sigs.drain(..),
                 si.doc.0.clone(),
                 t.name.pos_or(si.pos),

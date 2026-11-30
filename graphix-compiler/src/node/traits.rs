@@ -564,6 +564,7 @@ impl<R: Rt> Trait<R> {
         t: &TraitExpr,
         top_id: ExprId,
     ) -> Result<Node<R>> {
+        let supers = supertraits(&ctx.env, &scope.lexical, t).at(&spec)?;
         if netidx_core::path::Path::parts(&*scope.lexical).any(crate::is_fn_block) {
             bailat!(
                 spec,
@@ -584,6 +585,8 @@ impl<R: Rt> Trait<R> {
             .deftrait(
                 &scope.lexical,
                 &t.name,
+                &supers,
+                t.sealed,
                 sigs.drain(..),
                 None,
                 t.name.pos_or(spec.pos),
@@ -856,6 +859,14 @@ pub(crate) fn check_target(
     // (x-dyn-modules-03)
     let here = env.package_root(scope);
     let trait_pkg = env.package_root(&trait_def.scope);
+    if trait_def.sealed && here != trait_pkg {
+        bail!(
+            "impl {} for {target}: {} is sealed, so only its own package \
+             ({trait_pkg}) implements it",
+            trait_def.name,
+            trait_def.name
+        )
+    }
     // a constructor trait's reference head is the named constructor,
     // never expanded: it belongs to the package defining the name
     // CR claude for claude: [bug/medium] This arm accepts any named head for a
@@ -993,6 +1004,30 @@ pub(crate) fn check_target(
         }
     }
     Ok(())
+}
+
+/// The traits `t` names after its `:`, resolved where it is declared: each
+/// is a trait already declared, named once.
+pub(crate) fn supertraits(
+    env: &Env,
+    scope: &ModPath,
+    t: &TraitExpr,
+) -> Result<LPooled<Vec<TraitId>>> {
+    let mut supers: LPooled<Vec<TraitId>> = LPooled::take();
+    for (name, _) in t.supers.iter() {
+        let Some(id) = env.lookup_trait(scope, name)? else {
+            bail!(
+                "trait {}: {name} is no trait in scope; a supertrait is declared \
+                 before the trait that names it",
+                t.name
+            )
+        };
+        if supers.contains(&id) {
+            bail!("trait {}: {name} is named twice among its supertraits", t.name)
+        }
+        supers.push(id)
+    }
+    Ok(supers)
 }
 
 /// The head of an impl, scoped: the target with its declared type
@@ -1293,6 +1328,29 @@ impl<R: Rt> Impl<R> {
                     && reads_binding(&b.value) == reads)))
     }
 
+    /// An implementation of a trait stands on one of each supertrait for
+    /// the same target: what holds the trait is used where a supertrait is
+    /// asked for. Judged once every implementation of the block is
+    /// registered, so the order they are written in decides nothing.
+    fn supertraits_implemented(&self, env: &Env) -> Result<()> {
+        for sup in self.trait_def.supers.iter() {
+            if !env.type_implements(*sup, &self.def.target)? {
+                let sup = env.trait_def(*sup).map(|d| d.name.clone());
+                bail!(
+                    "impl {} for {}: {} is a supertrait of {}, so the type implements \
+                     it too; write `impl {} for {}`",
+                    self.trait_def.name,
+                    self.def.target,
+                    sup.as_deref().unwrap_or("?"),
+                    self.trait_def.name,
+                    sup.as_deref().unwrap_or("?"),
+                    self.def.target
+                )
+            }
+        }
+        Ok(())
+    }
+
     /// `e` as [`taker_refusal`] says it where it arose at a method's value:
     /// the relation of what the method writes with the signature its `let`
     /// took.
@@ -1424,6 +1482,7 @@ impl<R: Rt> Update<R> for Impl<R> {
         // decides them
         let _gates: LPooled<Vec<_>> =
             self.def.params.iter().map(|tv| tv.open_rigid()).collect();
+        self.supertraits_implemented(&ctx.env).at(&self.spec)?;
         // a method that took the declared signature ([`signature_of`])
         // decides none of its variables
         let declared = {

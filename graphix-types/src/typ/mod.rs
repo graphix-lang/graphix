@@ -1412,6 +1412,15 @@ pub struct TypeRef {
     pub(in crate::typ) resolved: Arc<Mutex<Resolution>>,
 }
 
+impl TypeRef {
+    /// This reference with no parameters: a trait as a bound names no
+    /// element, which a parameter typed by it (`c: Collection<string>`)
+    /// writes beside it.
+    pub fn unapplied(&self) -> TypeRef {
+        TypeRef { params: Arc::from_iter([]), ..self.clone() }
+    }
+}
+
 /// A type reference as a path walk keys it: its definition and the
 /// parameters it is applied to, so `Id<i64>` and `Id<&i64>` are two.
 pub(crate) type RefKey = (usize, Arc<[Type]>);
@@ -3294,19 +3303,32 @@ impl Type {
     }
 
     /// The type of a parameter whose written type is the trait `tr`:
-    /// the fresh bounded quantifier `tv`, applied to a fresh element
-    /// when the trait is a constructor trait (`|c: Collection|` ≡
-    /// `'c: Collection, c: 'c<'e>`).
+    /// the fresh bounded quantifier `tv`, applied when the trait is a
+    /// constructor trait, to the element written for it (`c:
+    /// Collection<string>`, as written: the caller scopes it) or to a
+    /// fresh one (`|c: Collection|` ≡ `'c: Collection, c: 'c<'e>`).
     #[doc(hidden)]
-    pub fn trait_param(env: &Env, tv: TVar, tr: &TypeRef) -> Type {
+    pub fn trait_param(env: &Env, tv: TVar, tr: &TypeRef) -> Result<Type> {
         let hole = env
             .trait_of_ref(tr)
             .and_then(|tid| env.trait_def(tid))
             .is_some_and(|d| d.hole);
-        if hole {
-            Type::App(Arc::new(Type::TVar(tv)), Arc::new(Type::empty_tvar()))
-        } else {
-            Type::TVar(tv)
+        let applied =
+            |elem: Type| Type::App(Arc::new(Type::TVar(tv.clone())), Arc::new(elem));
+        match (hole, &tr.params[..]) {
+            (true, []) => Ok(applied(Type::empty_tvar())),
+            (true, [elem]) => Ok(applied(elem.clone())),
+            (true, _) => bail!(
+                "{} is a constructor trait: it takes one type argument, the element \
+                 (`{}<T>`)",
+                tr.name,
+                tr.name
+            ),
+            (false, []) => Ok(Type::TVar(tv)),
+            (false, _) => bail!(
+                "{} takes no type argument: its `self` is a type, not a constructor",
+                tr.name
+            ),
         }
     }
 
@@ -4185,9 +4207,12 @@ impl Type {
                                 None => format_compact!("#arg{i}").as_str().into(),
                             };
                             let tv = TVar::empty_generic(name.clone());
-                            tv.add_cell_constraint(a.typ.clone());
-                            // a fn type's element is a quantifier, copied per call
-                            let t = match &Type::trait_param(env, tv, tr) {
+                            tv.add_cell_constraint(Type::Ref(Arc::new(tr.unapplied())));
+                            let t = match &Type::trait_param(env, tv, tr)? {
+                                Type::App(c, elem) if !tr.params.is_empty() => {
+                                    Type::App(c.clone(), Arc::new(part(elem)?))
+                                }
+                                // a fn type's element is a quantifier, copied per call
                                 Type::App(c, _) => {
                                     let elem = Type::elem_name(&name);
                                     quantifiers.push(elem.clone());
