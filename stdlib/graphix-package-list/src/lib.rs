@@ -122,11 +122,11 @@ fn fc_reverse(args: &[Value]) -> Option<Value> {
 graphix_package_core::fast_builtin!(Reverse, ReverseEv, "list_reverse", fc_reverse);
 
 fn fc_take(args: &[Value]) -> Option<Value> {
-    let n = match &args[0] {
+    let n = match &args[1] {
         Value::I64(n) => (*n).max(0) as usize,
         _ => return None,
     };
-    let list = &args[1];
+    let list = &args[0];
     if !is_list(list) {
         return None;
     }
@@ -136,11 +136,11 @@ fn fc_take(args: &[Value]) -> Option<Value> {
 graphix_package_core::fast_builtin!(Take, TakeEv, "list_take", fc_take);
 
 fn fc_drop(args: &[Value]) -> Option<Value> {
-    let n = match &args[0] {
+    let n = match &args[1] {
         Value::I64(n) => (*n).max(0) as usize,
         _ => return None,
     };
-    let list = &args[1];
+    let list = &args[0];
     if !is_list(list) {
         return None;
     }

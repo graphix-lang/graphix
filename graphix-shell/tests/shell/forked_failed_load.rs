@@ -17,7 +17,7 @@ use common::graphix;
 fn a_failed_load_in_a_nested_branch_joins() {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = r#"let result = {
-    queuefn(#trigger: 0, |x: i64| -> i64 x);
+    queuefn(#clock: 0, |x: i64| -> i64 x);
     (mod foo dynamic {
         sig { use core; val n: i64 };
         source "let len = |s: string| -> i64 'str_len; let n = len(\"abc\")"

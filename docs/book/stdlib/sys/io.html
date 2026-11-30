@@ -166,7 +166,7 @@ it: a write to <code>Stdin</code> is a type error. Anything else that implements
 written in Graphix — works with the same code.</p>
 <pre><code class="language-graphix">use sys::io::{Read, Close};
 
-let f = sys::fs::open(`Read, "/etc/hostname")?;
+let f = sys::fs::open("/etc/hostname", `Read)?;
 let text = Read::read_all_str(f)?;
 Close::close(text ~ f)?
 </code></pre>
@@ -185,7 +185,7 @@ arrives in order behind the data, a reader's type says it can come, and
 a read of no bytes (<code>read(s, u64:0)</code>) is never mistaken for it.</p>
 <pre><code class="language-graphix">use sys::io::Lines;
 
-let f = sys::fs::open(`Read, "/etc/hosts")?;
+let f = sys::fs::open("/etc/hosts", `Read)?;
 let line = Lines::lines(f)?;
 let n = 0;
 n &lt;- select line { `Eof =&gt; never(), string as _ =&gt; line ~ n + 1 };
@@ -613,10 +613,10 @@ values to its end in batches. Reading a whole document from a stream is
 reading the stream:</p>
 <pre><code class="language-graphix fragment">use sys::io::{Read, Write};
 
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let config: Config = toml::read(Read::read_all(f)?)?;
 
-let out = sys::fs::open(`Create, out_path)?;
+let out = sys::fs::open(out_path, `Create)?;
 Write::write_exact(out, json::write_bytes(#pretty: true, config)?)?
 </code></pre>
 

@@ -12,7 +12,7 @@ written in Graphix — works with the same code.
 ```graphix
 use sys::io::{Read, Close};
 
-let f = sys::fs::open(`Read, "/etc/hostname")?;
+let f = sys::fs::open("/etc/hostname", `Read)?;
 let text = Read::read_all_str(f)?;
 Close::close(text ~ f)?
 ```
@@ -36,7 +36,7 @@ a read of no bytes (`read(s, u64:0)`) is never mistaken for it.
 ```graphix
 use sys::io::Lines;
 
-let f = sys::fs::open(`Read, "/etc/hosts")?;
+let f = sys::fs::open("/etc/hosts", `Read)?;
 let line = Lines::lines(f)?;
 let n = 0;
 n <- select line { `Eof => never(), string as _ => line ~ n + 1 };
@@ -176,9 +176,9 @@ reading the stream:
 ```graphix,fragment
 use sys::io::{Read, Write};
 
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let config: Config = toml::read(Read::read_all(f)?)?;
 
-let out = sys::fs::open(`Create, out_path)?;
+let out = sys::fs::open(out_path, `Create)?;
 Write::write_exact(out, json::write_bytes(#pretty: true, config)?)?
 ```

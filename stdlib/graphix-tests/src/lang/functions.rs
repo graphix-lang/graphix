@@ -5220,9 +5220,9 @@ const ORDERED_SIBLINGS_STAY_SERIAL: &str = r#"
     let fields: Array<i64> = [];
     let args: Array<i64> = [];
     let operands: Array<i64> = [];
-    let qf = queuefn(#trigger: clk, |x: i64| -> i64 { fields <- x ~ array::push(fields, x); x });
-    let qa = queuefn(#trigger: clk, |x: i64| -> i64 { args <- x ~ array::push(args, x); x });
-    let qo = queuefn(#trigger: clk, |x: i64| -> i64 { operands <- x ~ array::push(operands, x); x });
+    let qf = queuefn(#clock: clk, |x: i64| -> i64 { fields <- x ~ array::push(fields, x); x });
+    let qa = queuefn(#clock: clk, |x: i64| -> i64 { args <- x ~ array::push(args, x); x });
+    let qo = queuefn(#clock: clk, |x: i64| -> i64 { operands <- x ~ array::push(operands, x); x });
     let f = |a: i64, b: i64, c: i64, d: i64, e: i64, g: i64| -> i64 a + b + c + d + e + g;
     let t = (qf(1), qf(2), qf(3), qf(4), qf(5), qf(6));
     let s = f(qa(1), qa(2), qa(3), qa(4), qa(5), qa(6));
@@ -5242,7 +5242,7 @@ const ORDERED_SLOTS_STAY_SERIAL: &str = r#"
     let i = 0;
     let clock = sys::time::timer(duration:1.ms, true);
     i <- clock ~ i + 1;
-    let q = queuefn(#trigger: clock, |x: i64| -> i64 x);
+    let q = queuefn(#clock: clock, |x: i64| -> i64 x);
     let r = array::map(array::init(16, |j| j), |x| (q(x) ~ i, x));
     select i {
         n if n > 20 => array::find(array::init(15, |j| j), |j| r[j + 1]$.0 < r[j]$.0),
@@ -5265,7 +5265,7 @@ const ORDERED_SLOTS_AFTER_A_CALLBACK_CHANGE: &str = r#"
     n <- clk ~ n + 1;
     let got: Array<i64> = [];
     let pop = clk ~! select n { k if k >= 3 => true, _ => never() };
-    let q = queuefn(#trigger: pop, |x: i64| -> i64 { got <- x ~ array::push(got, x); x });
+    let q = queuefn(#clock: pop, |x: i64| -> i64 { got <- x ~ array::push(got, x); x });
     let g1 = |x: i64| -> i64 x;
     let g2 = |x: i64| -> i64 q(x);
     let f = select n { k if k < 3 => g1, _ => g2 };

@@ -302,7 +302,7 @@ val remove_dir: fn(?#all: bool, path: string) -&gt; Result&lt;null, `IOError(str
 val remove_file: fn(path: string) -&gt; Result&lt;null, `IOError(string)&gt;;
 
 /// Open a file with the specified mode.
-val open: fn(mode: Mode, path: string) -&gt; Result&lt;File, `IOError(string)&gt;;
+val open: fn(path: string, mode: Mode) -&gt; Result&lt;File, `IOError(string)&gt;;
 
 /// Get metadata for the open file.
 val fstat: fn(file: File) -&gt; Result&lt;Metadata, `IOError(string)&gt;;
@@ -314,7 +314,7 @@ val truncate: fn(file: File, len: u64) -&gt; Result&lt;null, `IOError(string)&gt
 traits, and seeks through <code>Seek</code>:</p>
 <pre><code class="language-graphix fragment">use sys::{fs::{Seek, open}, io::{Close, Read, Write}};
 
-let f = open(`Create, path)?;
+let f = open(path, `Create)?;
 let written = Write::write_exact(f, buffer::from_string("hello"))?;
 let rewound = Seek::seek(f, written ~ `Start(u64:0))?;
 let text = buffer::to_string(Read::read_all(rewound ~ f)?)?;

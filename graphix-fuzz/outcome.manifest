@@ -39,8 +39,8 @@ reject	N: type mismatch Array<'a: unbound within iN above iN> does not contain i
 trace	builtin-taint-gate-jul2026/00_once_tainted_not_counted.gx
 trace	byref-wake-view-sep2026/00_fused_arm.gx
 trace	byref-wake-view-sep2026/01_impure_arm.gx
-reject	N: missing required argument: expected N positional, received N	call-arity-jul2026/00_excess_pos_skips_nested_check.gx
-reject	N: too many positional arguments, expected N, received N	call-arity-jul2026/01_excess_pos_silently_dropped.gx
+reject	N: missing required argument: expected N positional, received N: the function is fn(?#f: T, baz: iN) -> U	call-arity-jul2026/00_excess_pos_skips_nested_check.gx
+reject	N: too many positional arguments, expected N, received N: the function is fn(?#foo: iN, ?#bar: iN) -> T	call-arity-jul2026/01_excess_pos_silently_dropped.gx
 trace	callable-route-aug2026/01_connectderef_twin.gx
 trace	callable-route-aug2026/02_dispatch_route_matrix.gx
 trace	callee-flags-jul2026/01_bottom_call_result_as_unused_arg.gx

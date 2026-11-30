@@ -3940,7 +3940,7 @@ processed.</p>
 <p>Every time clock updates queue allows a 'a through. If no 'a is
 queued, it still remembers to allow that many through when they
 arrive.</p>
-<p><code>queuefn(#trigger, f)</code> applies this idea to function invocations, preserving
+<p><code>queuefn(#clock, f)</code> applies this idea to function invocations, preserving
 which arguments fired together. It returns a wrapper with the same
 signature as <code>f</code> and one initial permit. Each later trigger fire releases
 one waiting invocation or saves a permit. Saved permits accumulate like a
@@ -6772,6 +6772,27 @@ module is always imported with an implicit use statement.</p>
 <li><code>args</code> command-line argument parsing with subcommands</li>
 <li><code>hbs</code> handlebars template rendering</li>
 </ul>
+<h2 id="conventions"><a class="header" href="#conventions">Conventions</a></h2>
+<p>The value a function operates on is its first positional argument:
+<code>array::map(a, f)</code>, <code>list::take(l, n)</code>, <code>sys::fs::open(path, mode)</code>.</p>
+<p>A required argument takes a label where its role differs from a
+neighbor's and its type does not, so that the check could not catch the
+two written in the wrong order. The label documents the call for whoever
+reads it and whoever writes it. Labels are written before positional
+arguments, so the value operated on comes last there:</p>
+<pre><code class="language-graphix">(
+    str::split(#pat: ",", "a,b"),
+    str::replace(#pat: "/", #rep: "-", "a/b"),
+    hold(#clock: sys::time::timer(duration:1.s, true), 42)
+)
+</code></pre>
+<p>A label written <code>?#</code> in a signature is an option with a default. An
+argument that only says when to run again is <code>trigger</code>, the last
+positional argument (<code>sys::time::now(trigger)</code>), or the option
+<code>#trigger</code>; one that paces a combinator is <code>#clock</code>. A call that leaves
+out or misnames an argument is refused with the function's signature.</p>
+<p>An error is a tag ending in <code>Error</code> over a description, and <code>?</code>, <code>$</code> and
+<code>select</code> handle it as any other value.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="core"><a class="header" href="#core">Core</a></h1>
 <p><code>print</code>, <code>println</code>, and <code>log</code> produce a <code>null</code> event after processing each
 message. This acknowledgement lets a <code>seq</code> step advance, including when
@@ -7077,12 +7098,12 @@ val queue: fn(#clock:Any, ?#flush:Any, ?#flush_before: [i64, null], v: 'a) -&gt;
 /// Each call site of queuefn creates a fresh queue. The wrapper has an
 /// counting semaphore initialized with one permit. An invocation spends
 /// a permit and runs immediately, or queues its arguments and emits nothing.
-/// Each #trigger update releases one queued invocation, or banks a permit
+/// Each #clock update releases one queued invocation, or banks a permit
 /// when no awake invocation is waiting. Unused permits accumulate: later
 /// calls can consume them between trigger updates, so this is not a rate
 /// limit. One call site still releases at most one invocation per runtime
 /// cycle to keep argument deliveries separate. A fire
-/// of #trigger in the cycle the queuefn is born releases nothing. A call
+/// of #clock in the cycle the queuefn is born releases nothing. A call
 /// site that sleeps keeps its queued calls: no release takes one while it
 /// sleeps, and at its wake the slots banked meanwhile release them.
 ///
@@ -7098,10 +7119,10 @@ val queue: fn(#clock:Any, ?#flush:Any, ?#flush_before: [i64, null], v: 'a) -&gt;
 /// current when those args were queued. If you need a fresh queue when f
 /// changes, build it explicitly using `queue` instead.
 ///
-/// Concurrent in-flight invocations are possible if #trigger fires before
+/// Concurrent in-flight invocations are possible if #clock fires before
 /// f finishes emitting a previous invocation's output — the wrapper
 /// emits whatever any in-flight invocation produces.
-val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #trigger:Any, f: 'a) -&gt; 'a;
+val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #clock:Any, f: 'a) -&gt; 'a;
 
 /// hold the most recent value of v interally until clock updates. If v updates
 /// more than once before clock updates, older values of v will be discarded,
@@ -7750,17 +7771,6 @@ Diagnostic strings inside errors retain their readable, unescaped brackets.</p>
     tr: Array&lt;(string, string)&gt;
 };
 
-// CR claude for eric: [structure/medium] Arguments follow two conventions. Here and in
-// `re` the operand is a required label and the subject comes last (18 of this module's
-// 31 functions); `array`, `list`, `map` and `opt` take the subject first and everything
-// positionally, so `str::contains(#part: x, s)` sits beside `opt::contains(v, x)`, and
-// the first five `str` calls I wrote were refused ("missing required argument pfx").
-// Inside one module `list::take(n, l)` sits beside `list::nth(l, n)`, and
-// `sys::fs::write_all(#path: p, d)` beside `read_all(p)`; the argument that means "do
-// it again" is `trigger`, `#clock`, `#trigger` or `#update`. Pick one rule (subject
-// first, a label only for an option with a default, one name for the trigger) and apply
-// it in one pass: `str` and `re` have about 60 call sites in the two repos. probe:
-// design/review-2026-11-16/repro/a-stdlib-name-census.sh (a-stdlib-07)
 /// return true if s starts with #pfx, otherwise return false
 val starts_with: fn(#pfx: string, s: string) -&gt; bool;
 
@@ -7808,10 +7818,10 @@ val concat: fn(@args: [string, Array&lt;string&gt;]) -&gt; string;
 
 /// escape every character of #esc.escape in s with #esc.escape_char, and translate the
 /// characters #esc.tr names; the escape char must appear in #esc.escape
-val escape: fn(?#esc:Escape, s: string) -&gt; Result&lt;string, `StringError(string)&gt;;
+val escape: fn(?#esc:Escape, s: string) -&gt; Result&lt;string, `StrError(string)&gt;;
 
 /// unescape every character in s escaped by #esc.escape_char, reversing #esc.tr
-val unescape: fn(?#esc:Escape, s: string) -&gt; Result&lt;string, `StringError(string)&gt;;
+val unescape: fn(?#esc:Escape, s: string) -&gt; Result&lt;string, `StrError(string)&gt;;
 
 /// split the string by the specified #pat and return an array of each part
 val split: fn(#pat: string, s: string) -&gt; Array&lt;string&gt;;
@@ -7821,21 +7831,21 @@ val rsplit: fn(#pat: string, s: string) -&gt; Array&lt;string&gt;;
 
 /// split the string by the specified #pat into at most #n parts (#n: 1 is the whole
 /// string) and return an array of each part
-val splitn: fn(#pat:string, #n:i64, s: string) -&gt; Result&lt;Array&lt;string&gt;, `StringSplitError(string)&gt;;
+val splitn: fn(#pat:string, #n:i64, s: string) -&gt; Result&lt;Array&lt;string&gt;, `StrError(string)&gt;;
 
 /// split the string from its end by the specified #pat into at most #n parts and return
 /// an array of each part, the last part first
-val rsplitn: fn(#pat:string, #n:i64, s: string) -&gt; Result&lt;Array&lt;string&gt;, `StringSplitError(string)&gt;;
+val rsplitn: fn(#pat:string, #n:i64, s: string) -&gt; Result&lt;Array&lt;string&gt;, `StrError(string)&gt;;
 
 /// give an escape character #esc, and a #sep character, split the string s into an array
 /// of parts delimited by it's non escaped separator characters. #esc and #sep are one
 /// character each, and must differ.
-val split_escaped: fn(#esc:string, #sep:string, s: string) -&gt; Result&lt;Array&lt;string&gt;, `SplitEscError(string)&gt;;
+val split_escaped: fn(#esc:string, #sep:string, s: string) -&gt; Result&lt;Array&lt;string&gt;, `StrError(string)&gt;;
 
 /// give an escape character #esc, and a #sep character, split the string s into an array
 /// of at most #n parts delimited by it's non escaped separator characters. #esc and #sep
 /// are one character each, and must differ.
-val splitn_escaped: fn(#n:i64, #esc:string, #sep:string, s: string) -&gt; Result&lt;Array&lt;string&gt;, `SplitNEscError(string)&gt;;
+val splitn_escaped: fn(#n:i64, #esc:string, #sep:string, s: string) -&gt; Result&lt;Array&lt;string&gt;, `StrError(string)&gt;;
 
 /// split the string once from the beginning by #pat and return a
 /// tuple of strings, or return null if #pat was not found in the string
@@ -7852,7 +7862,7 @@ val to_lower: fn(s: string) -&gt; string;
 val to_upper: fn(s: string) -&gt; string;
 
 /// C style sprintf, implements most C standard format args
-val sprintf: fn(fmt: string, @args: Any) -&gt; Result&lt;string, `FormatError(string)&gt;;
+val sprintf: fn(fmt: string, @args: Any) -&gt; Result&lt;string, `StrError(string)&gt;;
 
 /// return the length of the string in bytes
 val len: fn(s: string) -&gt; i64;
@@ -7865,7 +7875,7 @@ val char_len: fn(s: string) -&gt; i64;
 /// both #start and #len are unicode character indexes,
 /// not byte indexes. e.g. str::sub(#start:0, #len:2, "💖💖💖")
 /// will return "💖💖"
-val sub: fn(#start:i64, #len:i64, s: string) -&gt; Result&lt;string, `SubError(string)&gt;;
+val sub: fn(#start:i64, #len:i64, s: string) -&gt; Result&lt;string, `StrError(string)&gt;;
 
 // CR claude for eric: [structure/low] A value has two text forms and each reader takes
 // one. Interpolation, `println` and `sprintf("%s")` write a datetime as `2020-01-01
@@ -7989,7 +7999,7 @@ it: a write to <code>Stdin</code> is a type error. Anything else that implements
 written in Graphix — works with the same code.</p>
 <pre><code class="language-graphix">use sys::io::{Read, Close};
 
-let f = sys::fs::open(`Read, "/etc/hostname")?;
+let f = sys::fs::open("/etc/hostname", `Read)?;
 let text = Read::read_all_str(f)?;
 Close::close(text ~ f)?
 </code></pre>
@@ -8008,7 +8018,7 @@ arrives in order behind the data, a reader's type says it can come, and
 a read of no bytes (<code>read(s, u64:0)</code>) is never mistaken for it.</p>
 <pre><code class="language-graphix">use sys::io::Lines;
 
-let f = sys::fs::open(`Read, "/etc/hosts")?;
+let f = sys::fs::open("/etc/hosts", `Read)?;
 let line = Lines::lines(f)?;
 let n = 0;
 n &lt;- select line { `Eof =&gt; never(), string as _ =&gt; line ~ n + 1 };
@@ -8436,10 +8446,10 @@ values to its end in batches. Reading a whole document from a stream is
 reading the stream:</p>
 <pre><code class="language-graphix fragment">use sys::io::{Read, Write};
 
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let config: Config = toml::read(Read::read_all(f)?)?;
 
-let out = sys::fs::open(`Create, out_path)?;
+let out = sys::fs::open(out_path, `Create)?;
 Write::write_exact(out, json::write_bytes(#pretty: true, config)?)?
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="sysfs---filesystem-operations"><a class="header" href="#sysfs---filesystem-operations">sys::fs - Filesystem Operations</a></h1>
@@ -8589,7 +8599,7 @@ val remove_dir: fn(?#all: bool, path: string) -&gt; Result&lt;null, `IOError(str
 val remove_file: fn(path: string) -&gt; Result&lt;null, `IOError(string)&gt;;
 
 /// Open a file with the specified mode.
-val open: fn(mode: Mode, path: string) -&gt; Result&lt;File, `IOError(string)&gt;;
+val open: fn(path: string, mode: Mode) -&gt; Result&lt;File, `IOError(string)&gt;;
 
 /// Get metadata for the open file.
 val fstat: fn(file: File) -&gt; Result&lt;Metadata, `IOError(string)&gt;;
@@ -8601,7 +8611,7 @@ val truncate: fn(file: File, len: u64) -&gt; Result&lt;null, `IOError(string)&gt
 traits, and seeks through <code>Seek</code>:</p>
 <pre><code class="language-graphix fragment">use sys::{fs::{Seek, open}, io::{Close, Read, Write}};
 
-let f = open(`Create, path)?;
+let f = open(path, `Create)?;
 let written = Write::write_exact(f, buffer::from_string("hello"))?;
 let rewound = Seek::seek(f, written ~ `Start(u64:0))?;
 let text = buffer::to_string(Read::read_all(rewound ~ f)?)?;
@@ -9195,17 +9205,17 @@ val rpc: fn&lt;'spec: Data, 'result: Data, 'args: Concrete + Data&gt;(
     ?#strict:bool
 ) -&gt; Result&lt;_, `PublishRpcError(string)&gt; throws 'e;
 
-/// list paths under the specified path, in order, again at each `#update`
+/// list paths under the specified path, in order, again at each `#trigger`
 /// (every second by default, from the first time `path` fires); a listing
 /// equal to the last is not answered. Called in a select arm or a callback
 /// entered after the program starts, pass a path sampled on the event that
 /// enters it (`list(k ~ path)`): over a path that stands, the default
 /// refresh never starts.
-val list: fn(?#update:Any, path: string) -&gt; Result&lt;Array&lt;string&gt;, `ListError(string)&gt;;
+val list: fn(?#trigger: Any, path: string) -&gt; Result&lt;Array&lt;string&gt;, `ListError(string)&gt;;
 
 /// list the table under the specified path, its rows and columns in order,
-/// again at each `#update` as `list` does.
-val list_table: fn(?#update:Any, path: string) -&gt; Result&lt;Table, `ListError(string)&gt;;
+/// again at each `#trigger` as `list` does.
+val list_table: fn(?#trigger: Any, path: string) -&gt; Result&lt;Table, `ListError(string)&gt;;
 
 /// Publish the specifed value at the specified path. A write to it is cast
 /// to #on_write's argument type, and a value that does not cast answers the
@@ -9481,7 +9491,7 @@ cursor, a reader of your own. A handler's instance lives until its reply
 has been sent, so a reader it feeds is read to its end.</p>
 <pre><code class="language-graphix">let handler = |req: http::Request| select req.path {
     "/" =&gt; req ~ {body: "hello", headers: [], status: u16:200},
-    path =&gt; select sys::fs::open(`Read, "/srv/www[path]") {
+    path =&gt; select sys::fs::open("/srv/www[path]", `Read) {
         error as e =&gt; e ~ {body: "no such page", headers: [], status: u16:404},
         f =&gt; {body: f, headers: [], status: u16:200}
     }
@@ -9590,7 +9600,7 @@ use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the text is not JSON, a value does
 /// not read as the type asked, the stream failed, or the stream has ended.
-type ReadError = [`JsonErr(string), `InvalidCast(string), `IOError(string), `Eof];
+type ReadError = [`JsonError(string), `InvalidCast(string), `IOError(string), `Eof];
 
 /// Read one JSON value: the whole of a string or bytes, in the cycle the
 /// text arrives, or the next value of a stream that reads with a buffer
@@ -9651,7 +9661,7 @@ val read: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_s
 /// `IOError` that ends the reading, after the values before it. It is
 /// taken where the stream held the whole of it, and left where it did
 /// not, since nothing says where it ends.
-val read_many: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`JsonErr(string), `InvalidCast(string), `IOError(string)]&gt;;
+val read_many: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`JsonError(string), `InvalidCast(string), `IOError(string)]&gt;;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of
@@ -9664,16 +9674,16 @@ val read_many: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#
 /// written bare that writes null reads back from `[T, null]` as the outer
 /// null, under `Transparent` or in a `from_value`'s data. The value's
 /// type must be one `read` reads back (`JsonData`).
-val write_str: fn&lt;'a: Data + JsonData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;string, `JsonErr(string)&gt;;
+val write_str: fn&lt;'a: Data + JsonData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;string, `JsonError(string)&gt;;
 
 /// Serialize a value to JSON bytes, as `write_str` does.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, json::write_bytes(v)?)`.
-val write_bytes: fn&lt;'a: Data + JsonData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;bytes, `JsonErr(string)&gt;;
+val write_bytes: fn&lt;'a: Data + JsonData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;bytes, `JsonError(string)&gt;;
 
 /// What a write to a stream answers when it fails: the value is not
 /// JSON's to write, or the stream failed.
-type WriteError = [`JsonErr(string), `IOError(string)];
+type WriteError = [`JsonError(string), `IOError(string)];
 
 /// Write a value to a stream as JSON, followed by a newline, so values
 /// written one after another read back apart ([read], [read_many]): two
@@ -9696,7 +9706,7 @@ the header with <code>json::read</code> and the rest with <code>Read::read_exact
 end of the stream the answer is the error <code>`Eof</code>.</p>
 <pre><code class="language-graphix fragment">use sys::io::Write;
 
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let user: {name: string, age: i64} = json::read(f)?;
 
 let out = sys::tcp::connect(addr)?;
@@ -9712,7 +9722,7 @@ no cap): a reader waits for one value, never for a batch to fill, so a
 socket that sends a record now and then delivers each as it comes. The
 request that finds no value left answers <code>`Eof</code>.</p>
 <pre><code class="language-graphix fragment">type Rec = {id: i64, name: string};
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#batch: 1000, f);
 let said = select batch {
     error as e =&gt; "failed: [e]",
@@ -9764,7 +9774,7 @@ where the value ends.</p>
 one write. The newline is what keeps values written one after another
 apart: two numbers with nothing between them would read back as one. What
 they write is what <code>json::read</code> and <code>json::read_many</code> read.</p>
-<pre><code class="language-graphix fragment">let out = sys::fs::open(`Create, out_path)?;
+<pre><code class="language-graphix fragment">let out = sys::fs::open(out_path, `Create)?;
 let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#clock: clock, f);
 let recs = select batch { error as _ =&gt; never(), `Eof =&gt; never(), recs =&gt; recs };
 let written = json::write_many(out, recs)?;
@@ -9914,7 +9924,7 @@ Bytes write as an array of byte integers.</p>
 /// The target reads back what `write_str` writes of it (`TomlData`), as
 /// `json::read`'s does: every union in it tells its members apart by a
 /// tag, or is one member and null.
-val read: fn&lt;'b: Concrete + TomlData&gt;(?#strict: bool, input: [string, bytes]) -&gt; Result&lt;'b, [`TomlErr(string), `InvalidCast(string)]&gt;;
+val read: fn&lt;'b: Concrete + TomlData&gt;(?#strict: bool, input: [string, bytes]) -&gt; Result&lt;'b, [`TomlError(string), `InvalidCast(string)]&gt;;
 
 /// Serialize a value to a TOML string, as `json::write_str` does: a map
 /// is a table when its key type is `string` and an array of `[key,
@@ -9927,12 +9937,12 @@ val read: fn&lt;'b: Concrete + TomlData&gt;(?#strict: bool, input: [string, byte
 /// struct field that is null is left out, and reads back as null; a null
 /// anywhere else is refused when written. The value's type must be one
 /// `read` reads back (`TomlData`).
-val write_str: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;string, `TomlErr(string)&gt;;
+val write_str: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;string, `TomlError(string)&gt;;
 
 /// Serialize a value to TOML bytes, as `write_str` does.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, toml::write_bytes(v)?)`.
-val write_bytes: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;bytes, `TomlErr(string)&gt;;
+val write_bytes: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;bytes, `TomlError(string)&gt;;
 </code></pre>
 <h2 id="example"><a class="header" href="#example">Example</a></h2>
 <pre><code class="language-graphix">
@@ -9966,7 +9976,7 @@ use sys::io::{BufRead, Write};
 /// What a read answers when it fails: the bytes are no packed value, a
 /// value does not read as the type asked, the stream failed, or the
 /// stream has ended.
-type ReadError = [`PackErr(string), `InvalidCast(string), `IOError(string), `Eof];
+type ReadError = [`PackError(string), `InvalidCast(string), `IOError(string), `Eof];
 
 /// Decode one packed value: the whole of `bytes`, in the cycle they
 /// arrive, or the next value of a stream that reads with a buffer
@@ -9980,17 +9990,17 @@ val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?
 /// Read the packed values of a stream to its end, delivering them in
 /// batches paced by `clock`, `buf_size` bytes asked of the stream at
 /// once and one value at most `limit` bytes, as `json::read_many` does.
-val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackErr(string), `InvalidCast(string), `IOError(string)]&gt;;
+val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackError(string), `InvalidCast(string), `IOError(string)]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
-val write_bytes: fn&lt;'a: Data&gt;(value: 'a) -&gt; Result&lt;bytes, `PackErr(string)&gt;;
+val write_bytes: fn&lt;'a: Data&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
 
 /// What a write to a stream answers when it fails: the value does not
 /// pack, or the stream failed.
-type WriteError = [`PackErr(string), `IOError(string)];
+type WriteError = [`PackError(string), `IOError(string)];
 
 /// Write a packed value to a stream. Packed values frame themselves, so
 /// values written one after another read back apart ([read],
@@ -10010,7 +10020,7 @@ end in batches, paced by a clock where the consumer is slow, as
 <a href="stdlib/json.html#a-stream-of-records"><code>json::read_many</code></a> does, and both take its
 <code>#buf_size</code> and its <code>#limit</code> on one value's bytes.</p>
 <pre><code class="language-graphix fragment">type Rec = {id: i64, tag: string};
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let header: {version: i64} = pack::read(f)?;
 let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], pack::ReadError&gt; = pack::read_many(header ~ f)
 </code></pre>
@@ -10039,12 +10049,12 @@ a select over a cell needs an arm for each of its seven kinds and no more.</p>
 ///
 /// Both sheets and read open every BIFF xls sheet densely over its used
 /// cells. The cell limit is checked afterward: a small sparse xls file
-/// can exhaust memory and terminate the process instead of returning XlsErr.
+/// can exhaust memory and terminate the process instead of returning XlsError.
 /// Use trusted xls files or an external process memory limit.
 ///
 /// To read a workbook from a stream, read it first —
 /// `xls::sheets(Read::read_all(f)?)`.
-val sheets: fn(input: bytes) -&gt; Result&lt;Array&lt;string&gt;, `XlsErr(string)&gt;;
+val sheets: fn(input: bytes) -&gt; Result&lt;Array&lt;string&gt;, `XlsError(string)&gt;;
 
 /// A cell's value: an error cell reads as its error's name, an empty cell
 /// as null.
@@ -10053,7 +10063,7 @@ type Cell = [i64, f64, string, bool, datetime, duration, null];
 /// Read a sheet by name as a 2D array of rows from A1: rows[0][0] is A1,
 /// every row as wide as the last used column, an empty cell null.
 /// The xls opening-memory limitation described on sheets applies here too.
-val read: fn(input: bytes, sheet: string) -&gt; Result&lt;Array&lt;Array&lt;Cell&gt;&gt;, `XlsErr(string)&gt;;
+val read: fn(input: bytes, sheet: string) -&gt; Result&lt;Array&lt;Array&lt;Cell&gt;&gt;, `XlsError(string)&gt;;
 </code></pre>
 <h2 id="memory-when-opening-xls-files"><a class="header" href="#memory-when-opening-xls-files">Memory when opening xls files</a></h2>
 <p>Both <code>xls::sheets</code> and <code>xls::read</code> open every sheet of a BIFF <code>.xls</code>
@@ -10061,7 +10071,7 @@ workbook as a dense rectangle over its used cells. A small sparse file can
 therefore require much more memory than its file size. Graphix's cell limit
 is checked after this allocation and does not bound the cost of opening
 <code>.xls</code>. An allocation failure can terminate the process instead of returning
-<code>XlsErr</code>.</p>
+<code>XlsError</code>.</p>
 <p>Read only trusted <code>.xls</code> files in the Graphix process, or use a separate
 process with an enforced memory limit for untrusted files. Graphix has a
 preflight size check for <code>.ods</code>; that check does not cover <code>.xls</code>.</p>
@@ -10152,7 +10162,7 @@ A transaction's commit is on disk when it answers. Database files persist
 across program runs and Graphix builds; upgrading the executable does not
 rewrite stored records.</p>
 <p>Tree key and value types are tracked at both compile time and run time —
-if a tree is reopened with different types, <code>db::tree</code> returns a <code>DbErr</code>.</p>
+if a tree is reopened with different types, <code>db::tree</code> returns a <code>DbError</code>.</p>
 <p>A tree orders and matches its keys by their stored bytes. For a key type
 of one class (a primitive or a structural type) that is the language's own
 order; a key of an abstract type is stored as its <code>Cast</code> data, so a custom
@@ -10184,7 +10194,7 @@ type Db;
 ///
 /// The type parameters 'k and 'v are tracked at compile time, but
 /// also stored as metadata in the database. If a tree is reopened
-/// with different key or value types, `tree` returns a `DbErr` at
+/// with different key or value types, `tree` returns a `DbError` at
 /// run time.
 ///
 /// Keys are kept in the language's order (as `&lt;` orders them), which
@@ -10200,93 +10210,93 @@ mod subscription;
 
 /// Get the stored type metadata for a tree, or null if none.
 /// Pass null for the default tree.
-val get_type: fn(db: Db, name: [string, null]) -&gt; Result&lt;[(string, string), null], `DbErr(string)&gt;;
+val get_type: fn(db: Db, name: [string, null]) -&gt; Result&lt;[(string, string), null], `DbError(string)&gt;;
 
 /// Open or create an embedded database at the given path.
-val open: fn(path: string) -&gt; Result&lt;Db, `DbErr(string)&gt;;
+val open: fn(path: string) -&gt; Result&lt;Db, `DbError(string)&gt;;
 
 /// Flush all pending writes to disk.
-val flush: fn(db: Db) -&gt; Result&lt;null, `DbErr(string)&gt;;
+val flush: fn(db: Db) -&gt; Result&lt;null, `DbError(string)&gt;;
 
 /// Generate a monotonically increasing unique u64 ID.
-val generate_id: fn(db: Db) -&gt; Result&lt;u64, `DbErr(string)&gt;;
+val generate_id: fn(db: Db) -&gt; Result&lt;u64, `DbError(string)&gt;;
 
 /// List the names of all trees in the database.
-val tree_names: fn(db: Db) -&gt; Result&lt;Array&lt;string&gt;, `DbErr(string)&gt;;
+val tree_names: fn(db: Db) -&gt; Result&lt;Array&lt;string&gt;, `DbError(string)&gt;;
 
 /// Drop a named tree from the database. Its subscriptions end: each of
-/// their accessors yields one `DbErr` after the changes made before it.
-val drop_tree: fn(db: Db, name: string) -&gt; Result&lt;bool, `DbErr(string)&gt;;
+/// their accessors yields one `DbError` after the changes made before it.
+val drop_tree: fn(db: Db, name: string) -&gt; Result&lt;bool, `DbError(string)&gt;;
 
 /// Open or create a named tree with typed keys and values.
 /// Pass null for the default (unnamed) tree. The key and value
 /// types are recorded on first open; reopening the same tree with
-/// different types returns a `DbErr`.
-val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(db: Db, name: [string, null]) -&gt; Result&lt;Tree&lt;'k, 'v&gt;, `DbErr(string)&gt;;
+/// different types returns a `DbError`.
+val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(db: Db, name: [string, null]) -&gt; Result&lt;Tree&lt;'k, 'v&gt;, `DbError(string)&gt;;
 
 /// Get the value for a key, or null if not found.
-val get: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbErr(string)&gt;;
+val get: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
 
 /// Insert a key-value pair. Returns the previous value, or null.
-val insert: fn(t: Tree&lt;'k, 'v&gt;, key: 'k, value: 'v) -&gt; Result&lt;['v, null], `DbErr(string)&gt;;
+val insert: fn(t: Tree&lt;'k, 'v&gt;, key: 'k, value: 'v) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
 
 /// Remove a key. Returns the previous value, or null.
-val remove: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbErr(string)&gt;;
+val remove: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
 
 /// Check whether a key exists.
-val contains_key: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;bool, `DbErr(string)&gt;;
+val contains_key: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;bool, `DbError(string)&gt;;
 
 /// Batch get values for an array of keys. Returns values in input order, null for missing.
-val get_many: fn(t: Tree&lt;'k, 'v&gt;, keys: Array&lt;'k&gt;) -&gt; Result&lt;Array&lt;['v, null]&gt;, `DbErr(string)&gt;;
+val get_many: fn(t: Tree&lt;'k, 'v&gt;, keys: Array&lt;'k&gt;) -&gt; Result&lt;Array&lt;['v, null]&gt;, `DbError(string)&gt;;
 
 /// Get the first (minimum key) entry, or null if empty.
-val first: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+val first: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbError(string)&gt;;
 
 /// Get the last (maximum key) entry, or null if empty.
-val last: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+val last: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbError(string)&gt;;
 
 /// Atomically remove and return the minimum-key entry.
-val pop_min: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+val pop_min: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbError(string)&gt;;
 
 /// Atomically remove and return the maximum-key entry.
-val pop_max: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+val pop_max: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbError(string)&gt;;
 
 /// Get the entry with the greatest key strictly less than the given key.
-val get_lt: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+val get_lt: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;[('k, 'v), null], `DbError(string)&gt;;
 
 /// Get the entry with the smallest key strictly greater than the given key.
-val get_gt: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+val get_gt: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;[('k, 'v), null], `DbError(string)&gt;;
 
 /// Atomic compare-and-swap. Returns null on success,
 /// or `Mismatch(current_value) if the current value didn't match.
-val compare_and_swap: fn(t: Tree&lt;'k, 'v&gt;, key: 'k, old: ['v, null], new: ['v, null]) -&gt; Result&lt;[null, `Mismatch(['v, null])], `DbErr(string)&gt;;
+val compare_and_swap: fn(t: Tree&lt;'k, 'v&gt;, key: 'k, old: ['v, null], new: ['v, null]) -&gt; Result&lt;[null, `Mismatch(['v, null])], `DbError(string)&gt;;
 
 /// Atomically apply a batch of inserts and removes.
-val batch: fn(t: Tree&lt;'k, 'v&gt;, ops: Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbErr(string)&gt;;
+val batch: fn(t: Tree&lt;'k, 'v&gt;, ops: Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbError(string)&gt;;
 
 /// Number of entries in the tree (O(n) scan).
-val len: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;u64, `DbErr(string)&gt;;
+val len: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;u64, `DbError(string)&gt;;
 
 /// True if the tree has no entries.
-val is_empty: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;bool, `DbErr(string)&gt;;
+val is_empty: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;bool, `DbError(string)&gt;;
 
 /// Total size of the database on disk in bytes.
-val size_on_disk: fn(db: Db) -&gt; Result&lt;u64, `DbErr(string)&gt;;
+val size_on_disk: fn(db: Db) -&gt; Result&lt;u64, `DbError(string)&gt;;
 
 /// True if the database was recovered after a crash.
-val was_recovered: fn(db: Db) -&gt; Result&lt;bool, `DbErr(string)&gt;;
+val was_recovered: fn(db: Db) -&gt; Result&lt;bool, `DbError(string)&gt;;
 
 /// CRC32 checksum of all keys and values (O(n)).
-val checksum: fn(db: Db) -&gt; Result&lt;u32, `DbErr(string)&gt;;
+val checksum: fn(db: Db) -&gt; Result&lt;u32, `DbError(string)&gt;;
 
 /// Export all database contents to a file.
-val export: fn(db: Db, path: string) -&gt; Result&lt;null, `DbErr(string)&gt;;
+val export: fn(db: Db, path: string) -&gt; Result&lt;null, `DbError(string)&gt;;
 
 /// Import previously exported data from a file in one transaction.
 /// Every imported key must be absent, including stored tree-type metadata:
 /// opening a typed tree creates metadata even when that tree has no entries.
 /// Malformed input and key collisions are refused without writing entries.
-val import: fn(db: Db, path: string) -&gt; Result&lt;null, `DbErr(string)&gt;;
+val import: fn(db: Db, path: string) -&gt; Result&lt;null, `DbError(string)&gt;;
 </code></pre>
 <h2 id="dbcursor"><a class="header" href="#dbcursor">db::cursor</a></h2>
 <p>Cursors iterate over tree entries reactively, advancing on each trigger.</p>
@@ -10300,21 +10310,21 @@ type Cursor&lt;'k, 'v&gt;;
 /// in key order. Other keys match exactly. Use cursor::range for compound ranges.
 /// A null prefix disables filtering, including when the key type contains null.
 /// A prefix that cannot be written as data (one holding a handle) makes
-/// every read a `DbErr`.
+/// every read a `DbError`.
 val new: fn(?#prefix: ['k, null], t: Tree&lt;'k, 'v&gt;) -&gt; Cursor&lt;'k, 'v&gt;;
 
 /// Create a cursor over a key range. Both bounds are optional (null = unbounded).
 /// Use `Included(key) or `Excluded(key) to specify each bound. A bound that
-/// cannot be written as data makes every read a `DbErr`.
+/// cannot be written as data makes every read a `DbError`.
 val range: fn(?#start: [`Included('k), `Excluded('k), null], ?#end: [`Included('k), `Excluded('k), null], t: Tree&lt;'k, 'v&gt;) -&gt; Cursor&lt;'k, 'v&gt;;
 
 /// Read the next entry from the cursor. Advances on each trigger.
 /// Returns a (key, value) tuple, or `` `Eof `` at the cursor's end, as a
 /// stream's reader does.
-val read: fn(c: Cursor&lt;'k, 'v&gt;, trigger: Any) -&gt; Result&lt;[('k, 'v), `Eof], `DbErr(string)&gt;;
+val read: fn(c: Cursor&lt;'k, 'v&gt;, trigger: Any) -&gt; Result&lt;[('k, 'v), `Eof], `DbError(string)&gt;;
 
 /// Read up to N entries from the cursor. Returns a shorter array when exhausted.
-val read_many: fn(c: Cursor&lt;'k, 'v&gt;, n: i64) -&gt; Result&lt;Array&lt;('k, 'v)&gt;, `DbErr(string)&gt;;
+val read_many: fn(c: Cursor&lt;'k, 'v&gt;, n: i64) -&gt; Result&lt;Array&lt;('k, 'v)&gt;, `DbError(string)&gt;;
 </code></pre>
 <h2 id="dbtxn"><a class="header" href="#dbtxn">db::txn</a></h2>
 <p>Multi-tree ACID transactions, optimistic: an open transaction locks
@@ -10336,24 +10346,24 @@ type TxnTree&lt;'k, 'v&gt;;
 /// Begin a multi-tree transaction on a database. Reads see the trees
 /// as they stand and the transaction's own writes; writes are applied
 /// at commit. Nothing is locked while it is open.
-val begin: fn(db: Db) -&gt; Result&lt;Txn, `DbErr(string)&gt;;
+val begin: fn(db: Db) -&gt; Result&lt;Txn, `DbError(string)&gt;;
 
 /// Open a tree within the transaction. Pass null for the default tree. A tree
 /// that does not exist yet is created when the transaction commits, and not
 /// at all when it rolls back or fails.
-val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(txn: Txn, name: [string, null]) -&gt; Result&lt;TxnTree&lt;'k, 'v&gt;, `DbErr(string)&gt;;
+val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(txn: Txn, name: [string, null]) -&gt; Result&lt;TxnTree&lt;'k, 'v&gt;, `DbError(string)&gt;;
 
 /// Get a value within the transaction.
-val get: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbErr(string)&gt;;
+val get: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
 
 /// Insert a key-value pair within the transaction.
-val insert: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k, value: 'v) -&gt; Result&lt;['v, null], `DbErr(string)&gt;;
+val insert: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k, value: 'v) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
 
 /// Remove a key within the transaction.
-val remove: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbErr(string)&gt;;
+val remove: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
 
 /// Atomically apply a batch of inserts and removes within the transaction.
-val batch: fn(t: TxnTree&lt;'k, 'v&gt;, ops: Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbErr(string)&gt;;
+val batch: fn(t: TxnTree&lt;'k, 'v&gt;, ops: Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbError(string)&gt;;
 
 /// Commit the transaction. All writes become visible atomically, or
 /// none do: `Conflict when a key the transaction read has changed
@@ -10363,12 +10373,12 @@ val batch: fn(t: TxnTree&lt;'k, 'v&gt;, ops: Array&lt;[`Insert('k, 'v), `Remove(
 /// call db::flush to retry the flush).
 /// If you use any object created from this transaction after commit
 /// or rollback you will receive a runtime error
-val commit: fn(txn: Txn) -&gt; Result&lt;null, [`DbErr(string), `Conflict, `NotDurable(string)]&gt;;
+val commit: fn(txn: Txn) -&gt; Result&lt;null, [`DbError(string), `Conflict, `NotDurable(string)]&gt;;
 
 /// Abort the transaction. No changes are applied.
 /// If you use any object created from this transaction after commit
 /// or rollback you will receive a runtime error
-val rollback: fn(txn: Txn) -&gt; Result&lt;null, `DbErr(string)&gt;;
+val rollback: fn(txn: Txn) -&gt; Result&lt;null, `DbError(string)&gt;;
 </code></pre>
 <h2 id="dbsubscription"><a class="header" href="#dbsubscription">db::subscription</a></h2>
 <p>Reactive subscriptions fire when entries are inserted or removed.
@@ -10385,26 +10395,26 @@ type Subscription&lt;'k, 'v&gt;;
 /// A null prefix disables filtering, including when the key type contains null.
 /// Re-firing the same tree and prefix keeps the subscription. Changing either
 /// discards pending events and starts a new watch. Dropping the tree ends
-/// the subscription: each accessor yields one `DbErr`, and nothing after.
+/// the subscription: each accessor yields one `DbError`, and nothing after.
 /// A prefix that cannot be written as data (one holding a handle) is a
-/// subscription whose accessors yield one `DbErr`, and nothing after.
+/// subscription whose accessors yield one `DbError`, and nothing after.
 val new: fn(?#prefix: ['k, null], t: Tree&lt;'k, 'v&gt;) -&gt; Subscription&lt;'k, 'v&gt;;
 
 /// Fires with the changes each delivery carries, each key's in the order
 /// they were made, as the ops `db::batch` takes: a copy that applies each
 /// delivery front to back holds what the tree holds once the deliveries
 /// catch up. A commit or a batch may arrive across several deliveries.
-val on_change: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;, `DbErr(string)&gt;;
+val on_change: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;, `DbError(string)&gt;;
 
 /// Fires reactively when inserts occur on the subscription. It drops the
 /// removes, and with them the order of the two: a copy of the tree
 /// follows `on_change`.
-val on_insert: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;{key: 'k, value: 'v}&gt;, `DbErr(string)&gt;;
+val on_insert: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;{key: 'k, value: 'v}&gt;, `DbError(string)&gt;;
 
 /// Fires reactively when removes occur on the subscription. It drops the
 /// inserts, and with them the order of the two: a copy of the tree
 /// follows `on_change`.
-val on_remove: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;{key: 'k}&gt;, `DbErr(string)&gt;;
+val on_remove: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;{key: 'k}&gt;, `DbError(string)&gt;;
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="list-1"><a class="header" href="#list-1">list</a></h1>
 <p><code>List&lt;'a&gt;</code> is the built-in singly linked list type — see
@@ -10445,10 +10455,10 @@ val len: fn(l: List&lt;'a&gt;) -&gt; i64;
 val reverse: fn(l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
 
 /// Return the first n elements of the list. O(n).
-val take: fn(n: i64, l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
+val take: fn(l: List&lt;'a&gt;, n: i64) -&gt; List&lt;'a&gt;;
 
 /// Return the list without its first n elements. O(n).
-val drop: fn(n: i64, l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
+val drop: fn(l: List&lt;'a&gt;, n: i64) -&gt; List&lt;'a&gt;;
 
 /// Convert a list to an array. O(n).
 val to_array: fn(l: List&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
@@ -10630,7 +10640,7 @@ rendering.</p>
 /// data alone and a map whose keys are scalars that print apart is an
 /// object keyed by their text (`{{m.[1]}}` over `{1 =&gt; "one"}` is "one");
 /// any other map is an array of `[key, value]` pairs.
-val render: fn&lt;'a: Data, 'b: Data&gt;(?#strict: bool, ?#partials: 'a = null, template: string, data: 'b) -&gt; Result&lt;string, `HbsErr(string)&gt;;
+val render: fn&lt;'a: Data, 'b: Data&gt;(?#strict: bool, ?#partials: 'a = null, template: string, data: 'b) -&gt; Result&lt;string, `HbsError(string)&gt;;
 </code></pre>
 <h2 id="example-3"><a class="header" href="#example-3">Example</a></h2>
 <pre><code class="language-graphix">
@@ -20495,8 +20505,8 @@ program that type checked has a known type there.</p>
 <h4 id="builtins-that-wrap-a-function"><a class="header" href="#builtins-that-wrap-a-function">Builtins that wrap a function</a></h4>
 <p>A builtin that takes any function and reads its signature, such as
 <code>queuefn</code>, declares that parameter's type <code>Function</code>:</p>
-<pre><code class="language-graphix ignore">let queuefn = 'a: Function |#count: [&amp;mut i64, null] = null, #trigger: Any, f: 'a| -&gt; 'a 'core_queuefn;
-val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #trigger:Any, f: 'a) -&gt; 'a;
+<pre><code class="language-graphix ignore">let queuefn = 'a: Function |#count: [&amp;mut i64, null] = null, #clock: Any, f: 'a| -&gt; 'a 'core_queuefn;
+val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #clock:Any, f: 'a) -&gt; 'a;
 </code></pre>
 <p>The type checker refuses every program that passes something else
 there: a value that is not a function, a function with a variadic

@@ -18,7 +18,7 @@ let readdir = |
 let create_dir = |#all: bool = false, path: string| -> Result<null, `IOError(string)> 'sys_fs_create_dir;
 let remove_dir = |#all: bool = false, path: string| -> Result<null, `IOError(string)> 'sys_fs_remove_dir;
 let remove_file = |path: string| -> Result<null, `IOError(string)> 'sys_fs_remove_file;
-let open = |mode: Mode, path: string| -> Result<File, `IOError(string)> 'sys_fs_open;
+let open = |path: string, mode: Mode| -> Result<File, `IOError(string)> 'sys_fs_open;
 let fstat = |file: File| -> Result<Metadata, `IOError(string)> 'sys_fs_fstat;
 let truncate = |file: File, len: u64| -> Result<null, `IOError(string)> 'sys_fs_truncate;
 

@@ -21,7 +21,7 @@ struct Packed;
 
 impl ReadFormat for Packed {
     const NAME: &str = "pack_read";
-    const TAG: ArcStr = literal!("PackErr");
+    const TAG: ArcStr = literal!("PackError");
     type Args = Bytes;
 
     fn args(input: &Value, _exact: bool) -> Option<Bytes> {
@@ -58,7 +58,7 @@ impl ReadFormat for Packed {
 struct PackedFront;
 
 impl FrontFormat for PackedFront {
-    const TAG: ArcStr = literal!("PackErr");
+    const TAG: ArcStr = literal!("PackError");
     const INPUT: CastInput = CastInput::Marked;
 
     /// A length that runs past the data is `TooBig` to the decoder, which
@@ -105,13 +105,13 @@ type PackReadMany = ReadMany<PackStream>;
 fn fc_write_bytes(args: &[Value]) -> Option<Value> {
     let v = match to_marked_data(args.first()?) {
         Ok(v) => v,
-        Err(e) => return Some(errf!("PackErr", "{e}")),
+        Err(e) => return Some(errf!("PackError", "{e}")),
     };
     let len = v.encoded_len();
     let mut buf = Vec::with_capacity(len);
     Some(match v.encode(&mut buf) {
         Ok(()) => Value::Bytes(PBytes::new(Bytes::from(buf))),
-        Err(e) => errf!("PackErr", "{e}"),
+        Err(e) => errf!("PackError", "{e}"),
     })
 }
 
@@ -127,10 +127,10 @@ fn fc_write_many(args: &[Value]) -> Option<Value> {
     let Value::Array(values) = args.first()? else { return None };
     let mut buf: Vec<u8> = Vec::new();
     for v in values.iter() {
-        let packed = to_marked_data(v).map_err(|e| errf!("PackErr", "{e}"));
+        let packed = to_marked_data(v).map_err(|e| errf!("PackError", "{e}"));
         let packed = packed.and_then(|v| {
             buf.reserve(v.encoded_len());
-            v.encode(&mut buf).map_err(|e| errf!("PackErr", "{e}"))
+            v.encode(&mut buf).map_err(|e| errf!("PackError", "{e}"))
         });
         if let Err(e) = packed {
             return Some(e);

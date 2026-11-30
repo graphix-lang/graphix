@@ -2990,7 +2990,7 @@ run!(composite_let_over_value_select, r#"{
 // placeholder, which has no struct marker.
 run!(struct_pattern_over_placeholder, r#"{
     let v6 = {
-        let v1 = queuefn(#trigger: cast<i64>(i8:127)$, |v2: i64| -> i64 v2);
+        let v1 = queuefn(#clock: cast<i64>(i8:127)$, |v2: i64| -> i64 v2);
         let v3 = (v1(i64:1 * i64:-9223372036854775808), v1(i64:100 - i64:-9223372036854775808), v1(3));
         let v4: {n: Map<string, f64>, y: [i64, null]} = select v3 {
             (v4, i64:7 | i64:-100, i64:7 | i64:100) => { n: {"k1" => f64:2.5}, y: i64:-100 },

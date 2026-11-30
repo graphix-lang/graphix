@@ -7,7 +7,7 @@ run!(queuefn_banks_idle_permits, r#"{
     phase <- select phase { n if n < 6 => n + 1, _ => never() };
     let trigger = select phase { n if n < 6 => n, _ => never() };
     let depth = 0;
-    let q = queuefn(#trigger: trigger, #count: &mut depth, |x: i64| -> i64 x);
+    let q = queuefn(#clock: trigger, #count: &mut depth, |x: i64| -> i64 x);
     let call = 0;
     call <- select (phase, call) { (6, n) if n < 7 => n + 1, _ => never() };
     let r = q(select call { 0 => never(), n => n });

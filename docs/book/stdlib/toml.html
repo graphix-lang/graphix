@@ -189,7 +189,7 @@ Bytes write as an array of byte integers.</p>
 /// The target reads back what `write_str` writes of it (`TomlData`), as
 /// `json::read`'s does: every union in it tells its members apart by a
 /// tag, or is one member and null.
-val read: fn&lt;'b: Concrete + TomlData&gt;(?#strict: bool, input: [string, bytes]) -&gt; Result&lt;'b, [`TomlErr(string), `InvalidCast(string)]&gt;;
+val read: fn&lt;'b: Concrete + TomlData&gt;(?#strict: bool, input: [string, bytes]) -&gt; Result&lt;'b, [`TomlError(string), `InvalidCast(string)]&gt;;
 
 /// Serialize a value to a TOML string, as `json::write_str` does: a map
 /// is a table when its key type is `string` and an array of `[key,
@@ -202,12 +202,12 @@ val read: fn&lt;'b: Concrete + TomlData&gt;(?#strict: bool, input: [string, byte
 /// struct field that is null is left out, and reads back as null; a null
 /// anywhere else is refused when written. The value's type must be one
 /// `read` reads back (`TomlData`).
-val write_str: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;string, `TomlErr(string)&gt;;
+val write_str: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;string, `TomlError(string)&gt;;
 
 /// Serialize a value to TOML bytes, as `write_str` does.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, toml::write_bytes(v)?)`.
-val write_bytes: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;bytes, `TomlErr(string)&gt;;
+val write_bytes: fn&lt;'a: Data + TomlData&gt;(?#pretty: bool, value: 'a) -&gt; Result&lt;bytes, `TomlError(string)&gt;;
 </code></pre>
 <h2 id="example"><a class="header" href="#example">Example</a></h2>
 <pre><code class="language-graphix">

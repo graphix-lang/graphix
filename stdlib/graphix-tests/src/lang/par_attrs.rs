@@ -515,7 +515,7 @@ async fn parallel_refuses_ordered_siblings() {
         "array::map([1, 2, 3], |x| qf(x))",
     ] {
         let code = format!(
-            "{{ let qf = queuefn(#trigger: 1, |x: i64| -> i64 x); \
+            "{{ let qf = queuefn(#clock: 1, |x: i64| -> i64 x); \
              let g = |a: i64, b: i64| a + b; #[parallel] {e} }}"
         );
         let err = refusal(&code).await;
@@ -576,7 +576,7 @@ async fn bound_queuefn_calls_stay_ordered() -> Result<()> {
         let n = 0;
         n <- select n { x if x < 12 => x + 1, _ => never() };
         let args: Array<i64> = [];
-        let q = queuefn(#trigger: n, |x: i64| -> i64 { args <- x ~ array::push(args, x); x });
+        let q = queuefn(#clock: n, |x: i64| -> i64 { args <- x ~ array::push(args, x); x });
         let f = |#d: i64 = q(1000 + n), a: i64, b: i64| -> i64 a + b + d;
         let g = select n { x if x < 0 => f, _ => f };
         let s = g(q(n), 2);
@@ -779,7 +779,7 @@ async fn rebound_dynamic_calls_stay_ordered() -> Result<()> {
         let n = 0;
         n <- select n {{ k if k < 8 => k + 1, _ => never() }};
         let got: Array<i64> = [];
-        let q = queuefn(#trigger: n, |x: i64| -> i64 {{ got <- x ~ array::push(got, x); x }});
+        let q = queuefn(#clock: n, |x: i64| -> i64 {{ got <- x ~ array::push(got, x); x }});
         let g1 = {g1};
         let g2 = |x: i64| -> i64 q(x);
         let h = select n {{ k if k < 3 => g1, _ => g2 }};

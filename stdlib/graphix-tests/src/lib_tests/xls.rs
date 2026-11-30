@@ -164,7 +164,7 @@ run_with_tempdir! {
         path
     },
     expect: |v: ::netidx::subscriber::Value| -> ::anyhow::Result<()> {
-        assert!(v.to_string().contains("XlsErr") && v.to_string().contains("cells"), "{v}");
+        assert!(v.to_string().contains("XlsError") && v.to_string().contains("cells"), "{v}");
         Ok(())
     }
 }

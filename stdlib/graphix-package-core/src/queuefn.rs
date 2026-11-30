@@ -398,7 +398,7 @@ impl<R: Rt> WrapperApply<R> {
 }
 
 /// The `queuefn` builtin. Constructs a wrapper LambdaDef the first time `f`
-/// is known, emits it as the call site's value, and on `#trigger` updates
+/// is known, emits it as the call site's value, and on `#clock` updates
 /// pops queued invocations.
 #[derive(Debug)]
 pub(crate) struct QueueFn<R: Rt> {
@@ -454,7 +454,7 @@ impl<R: Rt> BuiltIn<R> for QueueFn<R> {
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
         if from.len() != 3 {
-            bail!("queuefn: expected three arguments (#count, #trigger, f)")
+            bail!("queuefn: expected three arguments (#count, #clock, f)")
         }
         let fid = BindId::new();
         ctx.record_ref(fid, top_id);
@@ -569,7 +569,7 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         // from[0] = #count (a ref, possibly null)
-        // from[1] = #trigger
+        // from[1] = #clock
         // from[2] = f
         if let Some(v) = seam_value(from[0].update(ctx)).map(|tv| tv.value_cloned()) {
             let new_ref =

@@ -22,9 +22,9 @@ let every_second = |update: Any, path: string| -> Any select update {
     null as _ => sys::time::timer(once(update ~ path) ~ 1, true),
     u => u
 };
-let list = |#update: Any = null, path: string| -> Result<Array<string>, `ListError(string)>
-    list_at(every_second(update, path), path);
-let list_table = |#update: Any = null, path: string| -> Result<Table, `ListError(string)>
-    list_table_at(every_second(update, path), path);
+let list = |#trigger: Any = null, path: string| -> Result<Array<string>, `ListError(string)>
+    list_at(every_second(trigger, path), path);
+let list_table = |#trigger: Any = null, path: string| -> Result<Table, `ListError(string)>
+    list_table_at(every_second(trigger, path), path);
 let publish = 'v: Data, 'a: Concrete + Data |#on_write: [fn(v: 'a) -> _ throws 'e, null] = null, #strict: bool = false, path: string, v: 'v|
     -> Result<_, `PublishError(string)> throws 'e 'sys_net_publish

@@ -2252,9 +2252,9 @@ run!(
         mod a;
         let ep = 0;
         ep <- select ep { n if n < 5 => n + 1, _ => never() };
-        let q1 = queuefn(#count: &mut a::d, #trigger: null, |x: i64| -> i64 x);
+        let q1 = queuefn(#count: &mut a::d, #clock: null, |x: i64| -> i64 x);
         let s = a::set(100);
-        let q2 = queuefn(#count: &mut a::d, #trigger: null, |x: i64| -> i64 x);
+        let q2 = queuefn(#count: &mut a::d, #clock: null, |x: i64| -> i64 x);
         let n = count(a::d);
         let result = select ep { 5 => "[a::d] [n]", _ => never() }
     "#,

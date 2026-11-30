@@ -22,7 +22,7 @@ run!(pack_refuses_trailing_bytes, r#"{
     ));
     select a { error as e => "[e]", v => "[v]" }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`PackErr("3 bytes follow the value")"#)
+    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`PackError("3 bytes follow the value")"#)
 }; FuseExpect::Jit);
 
 run!(pack_f64, r#"{let v: f64 = pack::read(pack::write_bytes(3.14)$)?; v}"#, |v: Result<&Value>| {
@@ -120,34 +120,38 @@ macro_rules! reader_error {
 reader_error!(
     json_garbage_as_i64,
     r#"let v: i64 = json::read("this is not json")?"#,
-    "JsonErr"
+    "JsonError"
 );
-reader_error!(json_garbage_as_struct, r#"let v: {x: i64} = json::read("{")?"#, "JsonErr");
-reader_error!(toml_garbage_as_i64, r#"let v: i64 = toml::read("= =")?"#, "TomlErr");
+reader_error!(
+    json_garbage_as_struct,
+    r#"let v: {x: i64} = json::read("{")?"#,
+    "JsonError"
+);
+reader_error!(toml_garbage_as_i64, r#"let v: i64 = toml::read("= =")?"#, "TomlError");
 reader_error!(
     toml_garbage_as_struct,
     r#"let v: {x: i64} = toml::read("= =")?"#,
-    "TomlErr"
+    "TomlError"
 );
 reader_error!(
     pack_garbage_as_i64,
     r#"let v: i64 = pack::read(buffer::from_array([u8:255, u8:255, u8:255]))?"#,
-    "PackErr"
+    "PackError"
 );
 reader_error!(
     pack_garbage_as_struct,
     r#"let v: {x: i64} = pack::read(buffer::from_array([u8:255, u8:255, u8:255]))?"#,
-    "PackErr"
+    "PackError"
 );
 
-// A duration whose nanoseconds carry past u64 seconds is a PackErr, the
+// A duration whose nanoseconds carry past u64 seconds is a PackError, the
 // read's declared error, and no panic.
 run!(pack_read_oversize_duration_nanos, r#"{
     let b = buffer::encode([`U8(u8:11), `U64(u64:18446744073709551615), `U32(u32:1000000000)]);
     let d: Result<duration, pack::ReadError> = pack::read(b);
     select d { error as e => "[e]", d => "[d]" }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`PackErr("InvalidFormat")"#)
+    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`PackError("InvalidFormat")"#)
 }; FuseExpect::Jit);
 
 // A writer writes abstract values nested at most 1024 deep as data and

@@ -257,9 +257,9 @@ thread_local! {
 }
 
 /// Run `f` over the escape table `esc` configures; an invalid
-/// configuration is the `StringError` value.
+/// configuration is the `StrError` value.
 fn with_escape(esc: &Value, f: impl FnOnce(&Escape) -> Value) -> Value {
-    static TAG: ArcStr = literal!("StringError");
+    static TAG: ArcStr = literal!("StrError");
     ESCAPES.with(|c| {
         c.borrow_mut()
             .with(esc, || build_escape(esc.clone()), f)
@@ -292,7 +292,7 @@ fn strings<'a>(it: impl Iterator<Item = &'a str>) -> Value {
 macro_rules! string_splitn {
     ($ev:ident, $name:ident, $builtin:literal, $fc:ident, $fn:ident) => {
         fn $fc(args: &[Value]) -> Option<Value> {
-            static TAG: ArcStr = literal!("StringSplitError");
+            static TAG: ArcStr = literal!("StrError");
             match args {
                 [Value::String(pat), Value::I64(n), Value::String(s)] if *n > 0 => {
                     Some(strings(s.$fn(*n as usize, &**pat)))
@@ -350,7 +350,7 @@ fn split_esc(
 }
 
 fn fc_split_escaped(args: &[Value]) -> Option<Value> {
-    static TAG: ArcStr = literal!("SplitEscError");
+    static TAG: ArcStr = literal!("StrError");
     match args {
         [esc, sep, s] => split_esc(&TAG, usize::MAX, esc, sep, s),
         _ => None,
@@ -365,7 +365,7 @@ graphix_package_core::fast_builtin!(
 );
 
 fn fc_splitn_escaped(args: &[Value]) -> Option<Value> {
-    static TAG: ArcStr = literal!("SplitNEscError");
+    static TAG: ArcStr = literal!("StrError");
     match args {
         [Value::I64(n), esc, sep, s] if *n > 0 => {
             split_esc(&TAG, *n as usize, esc, sep, s)
@@ -404,7 +404,7 @@ impl std::fmt::Write for Capped<'_> {
 }
 
 fn fc_sprintf(env: &Env, _ft: &FnType, args: &[Value]) -> Option<Value> {
-    static TAG: ArcStr = literal!("FormatError");
+    static TAG: ArcStr = literal!("StrError");
     let [Value::String(fmt), rest @ ..] = args else { return None };
     let composite = |v: &Value| {
         matches!(
@@ -470,7 +470,7 @@ fn fc_sub(args: &[Value]) -> Option<Value> {
         }
         [Value::I64(start), Value::I64(len), _] => {
             let (arg, n) = if *start < 0 { ("#start", start) } else { ("#len", len) };
-            Some(errf!(literal!("SubError"), "{arg} must be non negative, got {n}"))
+            Some(errf!(literal!("StrError"), "{arg} must be non negative, got {n}"))
         }
         _ => None,
     }

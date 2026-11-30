@@ -6831,11 +6831,11 @@ impl Solving {
                     .constrain(env, arg, &f.typ)
                     .map_err(|e| at(i, takes_nothing(&f.typ, e)))?,
                 (None, Some(v)) => self.constrain(env, arg, v).map_err(|e| at(i, e))?,
-                (None, None) => bail!("too many arguments"),
+                (None, None) => bail!("too many arguments: the function is {ft}"),
             }
         }
         if formals.next().is_some() {
-            bail!("missing argument")
+            bail!("missing argument: the function is {ft}")
         }
         let given = args.iter().enumerate();
         for (i, label, arg) in
@@ -6844,7 +6844,7 @@ impl Solving {
             let named = |f: &&FnArgType| labeled(f).is_some_and(|(n, _)| &n == label);
             match ft.args.iter().find(named) {
                 Some(f) => self.constrain(env, arg, &f.typ).map_err(|e| at(i, e))?,
-                None => bail!("no argument #{label}"),
+                None => bail!("no argument #{label}: the function is {ft}"),
             }
         }
         for a in ft.args.iter() {
@@ -6852,7 +6852,9 @@ impl Solving {
             match args.iter().any(|(l, _)| l.as_ref() == Some(&name)) {
                 true => (),
                 false if optional => self.omitted(env, &name, a)?,
-                false => bail!("missing required argument #{name}"),
+                false => {
+                    bail!("missing required argument #{name}: the function is {ft}")
+                }
             }
         }
         self.made_by_calls(ft);

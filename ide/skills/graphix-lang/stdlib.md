@@ -2,7 +2,22 @@
 
 Core and `opt` are in `SKILL.md`. Each package's `.gxi` is the full signature list.
 
-`queuefn(#trigger, f)` returns a wrapper with `f`'s signature and a
+Argument conventions, so a call is right the first time. The subject (the
+value operated on) is positional and FIRST: `array::map(a, f)`,
+`list::take(l, n)`, `map::get(m, k)`, `sys::fs::open(path, mode)`. A
+required argument is a LABEL where its role differs from a neighbor's and
+its type does not, so the check could not catch them swapped; labels come
+before positionals, so there the subject is LAST: `str::split(#pat: ",",
+s)`, `str::replace(#pat: a, #rep: b, s)`, `re::is_match(#pat: p, s)`,
+`sys::fs::write_all(#path: p, text)`, `hold(#clock: c, v)`, `take(#n: 3,
+e)`. `?#` labels are options with defaults. An argument that only says
+when to run again is `trigger`, positional and last (`sys::time::now(t)`),
+or the option `#trigger` (`sys::net::list(#trigger: t, path)`); one that
+paces a combinator is `#clock` (`hold`, `queue`, `queuefn`, `iterq`,
+`rand`). A call that misses or misnames an argument is refused with the
+function's signature. Error tags end in `Error`.
+
+`queuefn(#clock, f)` returns a wrapper with `f`'s signature and a
 counting semaphore starting at one permit. Later trigger fires release
 waiting invocations or bank permits; unused permits accumulate, so later
 calls can run without a new trigger. A wrapper site releases one call per

@@ -86,7 +86,7 @@ run!(toml_stream_tcp, r#"{
 }; FuseExpect::Jit);
 
 run!(toml_invalid, r#"{
-    let r: Result<i64, [`TomlErr(string), `InvalidCast(string)]> = toml::read("not valid toml \[\[\[");
+    let r: Result<i64, [`TomlError(string), `InvalidCast(string)]> = toml::read("not valid toml \[\[\[");
     is_err(r)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
@@ -170,7 +170,7 @@ run!(
     (toml::write_str(m), toml::write_str({v})$)
 }"#,
     prints(
-        r#"[error:["TomlErr", "a TOML document is a table, and a map whose key type is not string is written as the array of its [key, value] pairs: put it in a struct's field"], "v = [[1, \"a\"]]\n"]"#
+        r#"[error:["TomlError", "a TOML document is a table, and a map whose key type is not string is written as the array of its [key, value] pairs: put it in a struct's field"], "v = [[1, \"a\"]]\n"]"#
     )
 );
 
@@ -178,7 +178,7 @@ run!(
 run!(
     toml_document_map_read_by_its_key_type,
     r#"{
-    type E = [`TomlErr(string), `InvalidCast(string)];
+    type E = [`TomlError(string), `InvalidCast(string)];
     let r: Result<Map<i64, string>, E> = toml::read("1 = \"a\"");
     r$
 }"#,
@@ -194,7 +194,7 @@ run!(omitted_required_field_refused, r##"{
         json::read(r#"{"a": 1}"#);
     let n: Result<{a: i64, b: Array<[i64, null]>}, json::ReadError> =
         json::read(r#"{"a": 1}"#);
-    let t: Result<{a: i64, b: string}, [`TomlErr(string), `InvalidCast(string)]> =
+    let t: Result<{a: i64, b: string}, [`TomlError(string), `InvalidCast(string)]> =
         toml::read("a = 1");
     let o: Result<{a: i64, b: [string, null]}, json::ReadError> =
         json::read(r#"{"a": 1}"#);
@@ -216,7 +216,7 @@ async fn the_deepest_written_table_reads_back() -> Result<()> {
             "{{ let v: {typ} = {v}; \
              select toml::write_str(v) {{ \
                error as e => \"WRITE [e]\", \
-               s => {{ let r: Result<{typ}, [`TomlErr(string), `InvalidCast(string)]> = toml::read(s); \
+               s => {{ let r: Result<{typ}, [`TomlError(string), `InvalidCast(string)]> = toml::read(s); \
                  select r {{ error as e => \"READ [e]\", _ => \"ok\" }} }} \
              }} }}"
         )
@@ -282,7 +282,7 @@ run!(
 run!(
     composite_map_keys_use_pairs,
     r#"{
-    type E = [`TomlErr(string), `InvalidCast(string)];
+    type E = [`TomlError(string), `InvalidCast(string)];
     let round_trip = 'k: Ordered + Concrete |m: Map<'k, i64>| {
         let r: Result<{m: Map<'k, i64>}, E> = toml::read(toml::write_str({m})$);
         select r { error as _ => false, v => v.m == m }
@@ -299,7 +299,7 @@ run!(
 run!(
     toml_target_f32_beside_an_integer_refused,
     r#"{
-    let r: Result<{k: [f32, i64]}, [`TomlErr(string), `InvalidCast(string)]> =
+    let r: Result<{k: [f32, i64]}, [`TomlError(string), `InvalidCast(string)]> =
         toml::read(toml::write_str({k: f32:2.0})$);
     r
 }"#,
@@ -310,7 +310,7 @@ run!(
     toml_applied_recursive_typedef_reads_back,
     r#"{
     type R<'a> = [`Nil, `Cons('a, R<'a>)];
-    type E = [`TomlErr(string), `InvalidCast(string)];
+    type E = [`TomlError(string), `InvalidCast(string)];
     let v: R<i64> = `Cons(1, `Cons(2, `Nil));
     let r: Result<{k: R<i64>}, E> = toml::read(toml::write_str({k: v})$);
     (r$.k == v, r$.k)
@@ -358,7 +358,7 @@ run!(toml_forms_read_back, r#"{
         u: Array<[Ito, Port, `A, `B(i64)]>,
         k: Map<Ito, string>
     };
-    type E = [`TomlErr(string), `InvalidCast(string)];
+    type E = [`TomlError(string), `InvalidCast(string)];
     let d: Doc = {
         i: Ito(3),
         t: Transparent(Port(u16:81)),
@@ -381,7 +381,7 @@ run!(toml_null_outside_a_field_refused_when_written, r#"{
     let z = Z(0);
     (select toml::write_str({a}) { error as e => "[e]", s => s },
      select toml::write_str({z}) { error as e => "[e]", s => s })
-}"#, prints(r#"["error:`TomlErr(\"cannot represent null in TOML\")", "error:`TomlErr(\"cannot represent null in TOML\")"]"#); FuseExpect::Jit);
+}"#, prints(r#"["error:`TomlError(\"cannot represent null in TOML\")", "error:`TomlError(\"cannot represent null in TOML\")"]"#); FuseExpect::Jit);
 
 // Inside the data a from_value reads abstract values are bare in TOML as
 // in JSON: two abstract types or one beside a variant are refused there,
@@ -390,7 +390,7 @@ run!(
     toml_from_value_data_untagged_abstracts_refused,
     &crate::lib_tests::json::with_from_value_data(
         r#"
-type E = [`TomlErr(string), `InvalidCast(string)];
+type E = [`TomlError(string), `InvalidCast(string)];
 type Rep = {p: Array<[Port, Ito]>, s: Array<[S, `A]>};
 type Bx = Abstract<Rep>;
 impl Cast for Bx {
@@ -409,7 +409,7 @@ r
 );
 
 run!(toml_from_value_data_tags_read_back, &crate::lib_tests::json::with_from_value_data(r#"
-type E = [`TomlErr(string), `InvalidCast(string)];
+type E = [`TomlError(string), `InvalidCast(string)];
 type Rep = {t: Array<[`A, `B(i64)]>, p: [Port, null]};
 type Bx = Abstract<Rep>;
 impl Cast for Bx {
@@ -424,7 +424,7 @@ let rb: Result<{f: Bx}, E> = toml::read(toml::write_str(b)$);
 // reader: bare abstract values where from_value reads it, wrapped ones
 // where the representation is read.
 run!(toml_abstract_data_holding_abstracts_reads_back, &crate::lib_tests::json::with_nested_abstracts(r#"
-type E = [`TomlErr(string), `InvalidCast(string)];
+type E = [`TomlError(string), `InvalidCast(string)];
 let s = toml::write_str(d)$;
 let back: Result<Doc, E> = toml::read(s);
 (s, back$ == d)

@@ -181,7 +181,7 @@ no "cannot compare i64 with string" 1 == "b"
 ok 1 < 2.5
 no "add Discernible to the bound of 'a" let f = 'a: Any |x: 'a, y: 'a| x == y; f(1, 2)
 ok let f = |g: fn(x: 'a) -> i64, h: fn(x: 'a) -> i64| 0; f(|x: i64| 0, |x: null| 0)
-no "it has a defaulted label" queuefn(#trigger: never(), |#scale: i64 = 10, x: i64| -> i64 x * scale)(5)
+no "it has a defaulted label" queuefn(#clock: never(), |#scale: i64 = 10, x: i64| -> i64 x * scale)(5)
 no "u64 does not contain string" let f = { let tm = |x| x; let r = &mut tm; *r <- |x: u64| x + u64:1; tm }; f("s")
 ok let f = { let acc = []; |x| { acc <- array::push(acc, x); acc } }; (f(1), f("s"))
 no "a variadic function where one of 1 arguments is wanted" let f: fn(x: i64) -> i64 = all; f(1)

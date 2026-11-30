@@ -52,7 +52,7 @@ has been sent, so a reader it feeds is read to its end.
 ```graphix
 let handler = |req: http::Request| select req.path {
     "/" => req ~ {body: "hello", headers: [], status: u16:200},
-    path => select sys::fs::open(`Read, "/srv/www[path]") {
+    path => select sys::fs::open("/srv/www[path]", `Read) {
         error as e => e ~ {body: "no such page", headers: [], status: u16:404},
         f => {body: f, headers: [], status: u16:200}
     }

@@ -408,12 +408,12 @@ fn fc_render(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
                 Ok(j @ handlebars::JsonValue::Object(_)) => j,
                 Ok(_) => {
                     return Some(errf!(
-                        "HbsErr",
+                        "HbsError",
                         "the data must be a struct or a map, not {}",
                         NakedPrefix(data)
                     ));
                 }
-                Err(e) => return Some(errf!("HbsErr", "{e}")),
+                Err(e) => return Some(errf!("HbsError", "{e}")),
             };
             let partials_type = ft.args.get(1).map(|a| a.typ.clone());
             let key = (template.clone(), *strict, partials.clone(), partials_type);
@@ -445,10 +445,10 @@ fn fc_render(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
                         || build_registry(*strict, env, ft, partials, template),
                         |registry| match registry.render("main", &json_data) {
                             Ok(s) => Value::String(ArcStr::from(s.as_str())),
-                            Err(e) => errf!("HbsErr", "{e}"),
+                            Err(e) => errf!("HbsError", "{e}"),
                         },
                     )
-                    .unwrap_or_else(|e| errf!("HbsErr", "{e}"))
+                    .unwrap_or_else(|e| errf!("HbsError", "{e}"))
             }))
         }
         _ => None,

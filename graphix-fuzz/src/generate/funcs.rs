@@ -906,7 +906,7 @@ pub(super) fn gen_queuefn_siblings(ctx: &mut GenCtx, rng: &mut Rng) -> Vec<Strin
             "{t} <- select {t} {{ s if s < i64:{} => s + i64:1, _ => never() }}",
             credits - 1
         ),
-        format!("let {qf} = queuefn(#trigger: {t}, |{x}: i64| -> i64 {x} + {body})"),
+        format!("let {qf} = queuefn(#clock: {t}, |{x}: i64| -> i64 {x} + {body})"),
     ];
     let calls: Vec<(String, String)> = (0..n)
         .map(|_| (ctx.fresh(), format!("{qf}({})", exprs::gen_typed(ctx, rng, &I64, 1))))

@@ -7,7 +7,7 @@ across program runs and Graphix builds; upgrading the executable does not
 rewrite stored records.
 
 Tree key and value types are tracked at both compile time and run time —
-if a tree is reopened with different types, `db::tree` returns a `DbErr`.
+if a tree is reopened with different types, `db::tree` returns a `DbError`.
 
 A tree orders and matches its keys by their stored bytes. For a key type
 of one class (a primitive or a structural type) that is the language's own

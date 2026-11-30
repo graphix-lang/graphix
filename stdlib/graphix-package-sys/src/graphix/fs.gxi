@@ -142,7 +142,7 @@ val remove_dir: fn(?#all: bool, path: string) -> Result<null, `IOError(string)>;
 val remove_file: fn(path: string) -> Result<null, `IOError(string)>;
 
 /// Open a file with the specified mode.
-val open: fn(mode: Mode, path: string) -> Result<File, `IOError(string)>;
+val open: fn(path: string, mode: Mode) -> Result<File, `IOError(string)>;
 
 /// Get metadata for the open file.
 val fstat: fn(file: File) -> Result<Metadata, `IOError(string)>;

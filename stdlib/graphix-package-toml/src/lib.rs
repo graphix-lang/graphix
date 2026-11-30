@@ -205,7 +205,7 @@ struct Toml;
 
 impl ReadFormat for Toml {
     const NAME: &str = "toml_read";
-    const TAG: ArcStr = literal!("TomlErr");
+    const TAG: ArcStr = literal!("TomlError");
     type Args = ReadInput;
 
     fn args(input: &Value, _exact: bool) -> Option<ReadInput> {
@@ -240,14 +240,14 @@ fn encode(env: &Env, ft: &FnType, args: &[Value]) -> Option<Result<String, Value
     let toml_val = match value_to_toml(env, ft.args.get(1).map(|a| &a.typ), args.get(1)?)
     {
         Ok(t) => t,
-        Err(e) => return Some(Err(errf!("TomlErr", "{e}"))),
+        Err(e) => return Some(Err(errf!("TomlError", "{e}"))),
     };
     let res = if pretty {
         toml::to_string_pretty(&toml_val)
     } else {
         toml::to_string(&toml_val)
     };
-    Some(res.map_err(|e| errf!("TomlErr", "{e}")))
+    Some(res.map_err(|e| errf!("TomlError", "{e}")))
 }
 
 fn fc_write_str(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {

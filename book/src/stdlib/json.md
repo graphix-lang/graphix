@@ -20,7 +20,7 @@ end of the stream the answer is the error `` `Eof ``.
 ```graphix,fragment
 use sys::io::Write;
 
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let user: {name: string, age: i64} = json::read(f)?;
 
 let out = sys::tcp::connect(addr)?;
@@ -40,7 +40,7 @@ request that finds no value left answers `` `Eof ``.
 
 ```graphix,fragment
 type Rec = {id: i64, name: string};
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let batch: Result<[`Eof, Array<Rec>], json::ReadError> = json::read_many(#batch: 1000, f);
 let said = select batch {
     error as e => "failed: [e]",
@@ -102,7 +102,7 @@ apart: two numbers with nothing between them would read back as one. What
 they write is what `json::read` and `json::read_many` read.
 
 ```graphix,fragment
-let out = sys::fs::open(`Create, out_path)?;
+let out = sys::fs::open(out_path, `Create)?;
 let batch: Result<[`Eof, Array<Rec>], json::ReadError> = json::read_many(#clock: clock, f);
 let recs = select batch { error as _ => never(), `Eof => never(), recs => recs };
 let written = json::write_many(out, recs)?;

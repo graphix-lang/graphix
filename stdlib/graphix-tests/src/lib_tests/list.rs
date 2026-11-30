@@ -150,25 +150,25 @@ const LIST_REVERSE: &str = r#"
 run!(list_reverse, LIST_REVERSE, prints("[i64:3, i64:2, i64:1]"); FuseExpect::Jit);
 
 const LIST_TAKE: &str = r#"
-  list::to_array(list::take(2, list::from_array([1, 2, 3, 4, 5])))
+  list::to_array(list::take(list::from_array([1, 2, 3, 4, 5]), 2))
 "#;
 
 run!(list_take, LIST_TAKE, prints("[i64:1, i64:2]"); FuseExpect::Jit);
 
 const LIST_TAKE_MORE: &str = r#"
-  list::to_array(list::take(10, list::from_array([1, 2, 3])))
+  list::to_array(list::take(list::from_array([1, 2, 3]), 10))
 "#;
 
 run!(list_take_more, LIST_TAKE_MORE, prints("[i64:1, i64:2, i64:3]"); FuseExpect::Jit);
 
 const LIST_DROP: &str = r#"
-  list::to_array(list::drop(2, list::from_array([1, 2, 3, 4, 5])))
+  list::to_array(list::drop(list::from_array([1, 2, 3, 4, 5]), 2))
 "#;
 
 run!(list_drop, LIST_DROP, prints("[i64:3, i64:4, i64:5]"); FuseExpect::Jit);
 
 const LIST_DROP_MORE: &str = r#"
-  list::to_array(list::drop(10, list::from_array([1, 2, 3])))
+  list::to_array(list::drop(list::from_array([1, 2, 3]), 10))
 "#;
 
 run!(list_drop_more, LIST_DROP_MORE, |v: Result<&Value>| {

@@ -324,7 +324,7 @@ fn scan_db_events(
         let mut vals: LPooled<Vec<Value>> = LPooled::take();
         for event in &*events.0 {
             match event {
-                Err(e) => return Some(errf!("DbErr", "{e:#}")),
+                Err(e) => return Some(errf!("DbError", "{e:#}")),
                 Ok(event) => vals.extend(convert(event)),
             }
         }
@@ -445,7 +445,7 @@ macro_rules! db_event_accessor {
                     Some(v @ Value::Error(_)) => self.out.set(TagValue::fired(v)),
                     Some(v) => {
                         let v = match &self.data {
-                            Some(t) => read_back(ctx, t, &literal!("DbErr"), v),
+                            Some(t) => read_back(ctx, t, &literal!("DbError"), v),
                             None => v,
                         };
                         self.out.set(TagValue::fired(v))
@@ -533,13 +533,13 @@ mod test {
             ] {
                 let v = scan_db_events(Some(id), &event, convert)
                     .expect("decode error delivered");
-                let Value::Error(e) = v else { panic!("expected DbErr") };
+                let Value::Error(e) = v else { panic!("expected DbError") };
                 let Some((tag, [Value::String(msg)])) =
                     graphix_compiler::rep::variant(&e)
                 else {
                     panic!("expected tagged error text")
                 };
-                assert_eq!(tag, "DbErr");
+                assert_eq!(tag, "DbError");
                 assert!(msg.contains("undecodable"));
             }
         }

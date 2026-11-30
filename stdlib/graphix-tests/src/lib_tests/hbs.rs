@@ -225,9 +225,9 @@ run!(hbs_refusals_print_values, r#"{
     "[tuple]|[variant]|[partial]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == concat!(
-        "error:`HbsErr(\"the data must be a struct or a map, not (1, 2)\")",
-        "|error:`HbsErr(\"partials must be a struct, map, or null, got `A(1)\")",
-        "|error:`HbsErr(\"partial values must be strings, got (1, \\\"q\\\")\")"
+        "error:`HbsError(\"the data must be a struct or a map, not (1, 2)\")",
+        "|error:`HbsError(\"partials must be a struct, map, or null, got `A(1)\")",
+        "|error:`HbsError(\"partial values must be strings, got (1, \\\"q\\\")\")"
     ))
 }; FuseExpect::Jit);
 

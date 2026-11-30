@@ -17,20 +17,20 @@ let default_escape: Escape = {
     escape_char: "\\",
     tr: [("\n", "n"), ("\r", "r"), ("\t", "t"), ("\0", "0")]
 };
-let escape = |#esc: Escape = default_escape, s: string| -> Result<string, `StringError(string)> 'str_escape;
-let unescape = |#esc: Escape = default_escape, s: string| -> Result<string, `StringError(string)> 'str_unescape;
+let escape = |#esc: Escape = default_escape, s: string| -> Result<string, `StrError(string)> 'str_escape;
+let unescape = |#esc: Escape = default_escape, s: string| -> Result<string, `StrError(string)> 'str_unescape;
 let split = |#pat: string, s: string| -> Array<string> 'str_split;
 let rsplit = |#pat: string, s: string| -> Array<string> 'str_rsplit;
-let splitn = |#pat: string, #n: i64, s: string| -> Result<Array<string>, `StringSplitError(string)> 'str_splitn;
-let rsplitn = |#pat: string, #n: i64, s: string| -> Result<Array<string>, `StringSplitError(string)> 'str_rsplitn;
-let split_escaped = |#esc: string, #sep: string, s: string| -> Result<Array<string>, `SplitEscError(string)> 'str_split_escaped;
-let splitn_escaped = |#n: i64, #esc: string, #sep: string, s: string| -> Result<Array<string>, `SplitNEscError(string)> 'str_splitn_escaped;
+let splitn = |#pat: string, #n: i64, s: string| -> Result<Array<string>, `StrError(string)> 'str_splitn;
+let rsplitn = |#pat: string, #n: i64, s: string| -> Result<Array<string>, `StrError(string)> 'str_rsplitn;
+let split_escaped = |#esc: string, #sep: string, s: string| -> Result<Array<string>, `StrError(string)> 'str_split_escaped;
+let splitn_escaped = |#n: i64, #esc: string, #sep: string, s: string| -> Result<Array<string>, `StrError(string)> 'str_splitn_escaped;
 let split_once = |#pat: string, s: string| -> Option<(string, string)> 'str_split_once;
 let rsplit_once = |#pat: string, s: string| -> Option<(string, string)> 'str_rsplit_once;
 let to_lower = |s: string| -> string 'str_to_lower;
 let to_upper = |s: string| -> string 'str_to_upper;
-let sprintf = |fmt: string, @args: Any| -> Result<string, `FormatError(string)> 'str_sprintf;
+let sprintf = |fmt: string, @args: Any| -> Result<string, `StrError(string)> 'str_sprintf;
 let len = |s: string| -> i64 'str_len;
 let char_len = |s: string| -> i64 'str_char_len;
-let sub = |#start: i64, #len: i64, s: string| -> Result<string, `SubError(string)> 'str_sub;
+let sub = |#start: i64, #len: i64, s: string| -> Result<string, `StrError(string)> 'str_sub;
 let parse = 'b: Concrete |s: string| -> Result<'b, `ParseError(string)> 'str_parse

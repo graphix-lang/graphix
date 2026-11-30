@@ -162,7 +162,7 @@ Every time clock updates queue allows a 'a through. If no 'a is
 queued, it still remembers to allow that many through when they
 arrive.
 
-`queuefn(#trigger, f)` applies this idea to function invocations, preserving
+`queuefn(#clock, f)` applies this idea to function invocations, preserving
 which arguments fired together. It returns a wrapper with the same
 signature as `f` and one initial permit. Each later trigger fire releases
 one waiting invocation or saves a permit. Saved permits accumulate like a

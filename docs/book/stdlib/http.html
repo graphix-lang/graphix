@@ -322,7 +322,7 @@ cursor, a reader of your own. A handler's instance lives until its reply
 has been sent, so a reader it feeds is read to its end.</p>
 <pre><code class="language-graphix">let handler = |req: http::Request| select req.path {
     "/" =&gt; req ~ {body: "hello", headers: [], status: u16:200},
-    path =&gt; select sys::fs::open(`Read, "/srv/www[path]") {
+    path =&gt; select sys::fs::open("/srv/www[path]", `Read) {
         error as e =&gt; e ~ {body: "no such page", headers: [], status: u16:404},
         f =&gt; {body: f, headers: [], status: u16:200}
     }

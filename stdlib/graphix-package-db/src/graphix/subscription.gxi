@@ -9,23 +9,23 @@ type Subscription<'k, 'v>;
 /// A null prefix disables filtering, including when the key type contains null.
 /// Re-firing the same tree and prefix keeps the subscription. Changing either
 /// discards pending events and starts a new watch. Dropping the tree ends
-/// the subscription: each accessor yields one `DbErr`, and nothing after.
+/// the subscription: each accessor yields one `DbError`, and nothing after.
 /// A prefix that cannot be written as data (one holding a handle) is a
-/// subscription whose accessors yield one `DbErr`, and nothing after.
+/// subscription whose accessors yield one `DbError`, and nothing after.
 val new: fn(?#prefix: ['k, null], t: Tree<'k, 'v>) -> Subscription<'k, 'v>;
 
 /// Fires with the changes each delivery carries, each key's in the order
 /// they were made, as the ops `db::batch` takes: a copy that applies each
 /// delivery front to back holds what the tree holds once the deliveries
 /// catch up. A commit or a batch may arrive across several deliveries.
-val on_change: fn(sub: Subscription<'k, 'v>) -> Result<Array<[`Insert('k, 'v), `Remove('k)]>, `DbErr(string)>;
+val on_change: fn(sub: Subscription<'k, 'v>) -> Result<Array<[`Insert('k, 'v), `Remove('k)]>, `DbError(string)>;
 
 /// Fires reactively when inserts occur on the subscription. It drops the
 /// removes, and with them the order of the two: a copy of the tree
 /// follows `on_change`.
-val on_insert: fn(sub: Subscription<'k, 'v>) -> Result<Array<{key: 'k, value: 'v}>, `DbErr(string)>;
+val on_insert: fn(sub: Subscription<'k, 'v>) -> Result<Array<{key: 'k, value: 'v}>, `DbError(string)>;
 
 /// Fires reactively when removes occur on the subscription. It drops the
 /// inserts, and with them the order of the two: a copy of the tree
 /// follows `on_change`.
-val on_remove: fn(sub: Subscription<'k, 'v>) -> Result<Array<{key: 'k}>, `DbErr(string)>;
+val on_remove: fn(sub: Subscription<'k, 'v>) -> Result<Array<{key: 'k}>, `DbError(string)>;

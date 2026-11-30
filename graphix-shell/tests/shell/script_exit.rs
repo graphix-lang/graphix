@@ -108,7 +108,7 @@ fn an_abstract_value_reads_before_any_is_minted() {
         select r { error as e => \"refused: [e]\", b => \"accepted: [b.0]\" }\n";
     let dir = tempfile::tempdir().expect("tempdir");
     let ran = graphix(dir.path(), program, &[], &[]);
-    let refused = r#""refused: error:`PackErr(\"InvalidFormat\")""#;
+    let refused = r#""refused: error:`PackError(\"InvalidFormat\")""#;
     assert_eq!(ran.stdout.trim(), refused, "{}", ran.stderr);
 }
 

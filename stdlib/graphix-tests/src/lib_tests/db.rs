@@ -445,8 +445,8 @@ run_with_tempdir!(
     name: db_reserved_tree_name,
     code: r#"{{
         let db = db::open("{}")$;
-        let r1: Result<db::Tree<string, string>, `DbErr(string)> = db::tree(db, "$$__graphix_default__$$");
-        let r2: Result<db::Tree<string, string>, `DbErr(string)> = db::tree(db, r1 ~ "$$__graphix_meta__$$");
+        let r1: Result<db::Tree<string, string>, `DbError(string)> = db::tree(db, "$$__graphix_default__$$");
+        let r2: Result<db::Tree<string, string>, `DbError(string)> = db::tree(db, r1 ~ "$$__graphix_meta__$$");
         (is_err(r1), is_err(r2))
     }}"#,
     setup: |td| {
@@ -465,7 +465,7 @@ run_with_tempdir!(
         let db = db::open("{}")$;
         let t1: db::Tree<string, i64> = db::tree(db, "t")?;
         let ins = db::insert(t1, "x", 1)$;
-        let t2: [db::Tree<i64, string>, Error<`DbErr(string)>] = db::tree(db, ins ~ "t");
+        let t2: [db::Tree<i64, string>, Error<`DbError(string)>] = db::tree(db, ins ~ "t");
         (is_err(t1), is_err(t2))
     }}"#,
     setup: |td| {
@@ -484,7 +484,7 @@ run_with_tempdir!(
         let db = db::open("{}")$;
         let t1: db::Tree<string, i64> = db::tree(db, null)?;
         let ins = db::insert(t1, "x", 1)$;
-        let t2: [db::Tree<i64, string>, Error<`DbErr(string)>] = db::tree(ins ~ db, null);
+        let t2: [db::Tree<i64, string>, Error<`DbError(string)>] = db::tree(ins ~ db, null);
         (is_err(t1), is_err(t2))
     }}"#,
     setup: |td| {
@@ -819,7 +819,7 @@ run_with_tempdir!(
         let db = db::open("{}")$;
         let t: db::Tree<string, i64> = db::tree(db, null)$;
         let ins = db::insert(t, "k", 4096)$;
-        let r1: Result<db::Tree<string, string>, `DbErr(string)> = db::tree(db, ins ~ "__sled__default");
+        let r1: Result<db::Tree<string, string>, `DbError(string)> = db::tree(db, ins ~ "__sled__default");
         let r2 = db::drop_tree(db, ins ~ "$$__graphix_meta__$$");
         let names = db::tree_names(r2 ~ db)$;
         (is_err(r1), is_err(r2), names)
@@ -912,7 +912,7 @@ run_with_tempdir!(
     }
 );
 
-// A value that cannot be stored is a DbErr, not silence: a tree of `Array<Any>`
+// A value that cannot be stored is a DbError, not silence: a tree of `Array<Any>`
 // holding a handle backed by Rust (a tree of `db::Db` is refused by the
 // check, `lang::cast_trait::db_tree_of_a_handle_refused`).
 run_with_tempdir!(
@@ -929,7 +929,7 @@ run_with_tempdir!(
     }
 );
 
-// A prefix or bound that cannot be written as data is a DbErr where it is
+// A prefix or bound that cannot be written as data is a DbError where it is
 // read, as an unstorable key is: never a silent subscription or cursor.
 run_with_tempdir!(
     name: db_unwritable_prefix_is_an_error,
@@ -961,7 +961,7 @@ run_with_tempdir!(
         }};
         let refused = {{
             type Rec = {{x: string, label: string}};
-            let t: Result<db::Tree<string, Array<Rec>>, `DbErr(string)> = db::tree(db, wrote ~ "arr");
+            let t: Result<db::Tree<string, Array<Rec>>, `DbError(string)> = db::tree(db, wrote ~ "arr");
             is_err(t)
         }};
         (refused, db::get_type(db, wrote ~ "arr")$)
@@ -1349,7 +1349,7 @@ run_with_tempdir!(
         let raw: db::Tree<string, Array<i64>> = db::tree(db, "raw")$;
         let a = db::insert(t, "a", Sorted([1, 3]));
         let b = db::insert(raw, "b", [3, 1]);
-        let r: Result<db::Tree<string, Sorted>, `DbErr(string)> = db::tree(db, b ~ "raw");
+        let r: Result<db::Tree<string, Sorted>, `DbError(string)> = db::tree(db, b ~ "raw");
         ("[db::get(t, a ~ "a")]", is_err(r))
     }}"#,
     setup: |td| {
@@ -1426,7 +1426,7 @@ run_with_tempdir!(
 );
 
 // Dropping a tree ends its subscriptions: on_change delivers the insert
-// made before the drop, then one DbErr.
+// made before the drop, then one DbError.
 run_with_tempdir!(
     name: db_drop_tree_ends_subscriptions,
     code: r#"{{
@@ -1443,7 +1443,7 @@ run_with_tempdir!(
         td.path().join("test_drop_subscribed.db")
     },
     expect: |v: Value| -> Result<()> {
-        assert_eq!(v.to_string(), r#"error:["DbErr", "the tree was dropped"]"#);
+        assert_eq!(v.to_string(), r#"error:["DbError", "the tree was dropped"]"#);
         Ok(())
     }
 );

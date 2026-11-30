@@ -1,2 +1,2 @@
-let sheets = |input: bytes| -> Result<Array<string>, `XlsErr(string)> 'xls_sheets;
-let read = |input: bytes, sheet: string| -> Result<Array<Array<Cell>>, `XlsErr(string)> 'xls_read
+let sheets = |input: bytes| -> Result<Array<string>, `XlsError(string)> 'xls_sheets;
+let read = |input: bytes, sheet: string| -> Result<Array<Array<Cell>>, `XlsError(string)> 'xls_read

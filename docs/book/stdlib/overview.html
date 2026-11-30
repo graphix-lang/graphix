@@ -177,6 +177,27 @@ module is always imported with an implicit use statement.</p>
 <li><code>args</code> command-line argument parsing with subcommands</li>
 <li><code>hbs</code> handlebars template rendering</li>
 </ul>
+<h2 id="conventions"><a class="header" href="#conventions">Conventions</a></h2>
+<p>The value a function operates on is its first positional argument:
+<code>array::map(a, f)</code>, <code>list::take(l, n)</code>, <code>sys::fs::open(path, mode)</code>.</p>
+<p>A required argument takes a label where its role differs from a
+neighbor's and its type does not, so that the check could not catch the
+two written in the wrong order. The label documents the call for whoever
+reads it and whoever writes it. Labels are written before positional
+arguments, so the value operated on comes last there:</p>
+<pre><code class="language-graphix">(
+    str::split(#pat: ",", "a,b"),
+    str::replace(#pat: "/", #rep: "-", "a/b"),
+    hold(#clock: sys::time::timer(duration:1.s, true), 42)
+)
+</code></pre>
+<p>A label written <code>?#</code> in a signature is an option with a default. An
+argument that only says when to run again is <code>trigger</code>, the last
+positional argument (<code>sys::time::now(trigger)</code>), or the option
+<code>#trigger</code>; one that paces a combinator is <code>#clock</code>. A call that leaves
+out or misnames an argument is refused with the function's signature.</p>
+<p>An error is a tag ending in <code>Error</code> over a description, and <code>?</code>, <code>$</code> and
+<code>select</code> handle it as any other value.</p>
 
                     </main>
 

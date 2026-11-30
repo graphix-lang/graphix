@@ -20,4 +20,4 @@
 //
 // Fixed by seeding in both modes (the pass is a typecheck-time fact, not
 // a fusion one): `seed_typedef_refs()` moved above the fusion gate.
-list::drop(i64:0, `Cons(true, true))
+list::drop(`Cons(true, true), i64:0)

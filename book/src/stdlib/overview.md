@@ -20,3 +20,31 @@ module is always imported with an implicit use statement.
 - `list` immutable singly-linked lists with structural sharing
 - `args` command-line argument parsing with subcommands
 - `hbs` handlebars template rendering
+
+## Conventions
+
+The value a function operates on is its first positional argument:
+`array::map(a, f)`, `list::take(l, n)`, `sys::fs::open(path, mode)`.
+
+A required argument takes a label where its role differs from a
+neighbor's and its type does not, so that the check could not catch the
+two written in the wrong order. The label documents the call for whoever
+reads it and whoever writes it. Labels are written before positional
+arguments, so the value operated on comes last there:
+
+```graphix
+(
+    str::split(#pat: ",", "a,b"),
+    str::replace(#pat: "/", #rep: "-", "a/b"),
+    hold(#clock: sys::time::timer(duration:1.s, true), 42)
+)
+```
+
+A label written `?#` in a signature is an option with a default. An
+argument that only says when to run again is `trigger`, the last
+positional argument (`sys::time::now(trigger)`), or the option
+`#trigger`; one that paces a combinator is `#clock`. A call that leaves
+out or misnames an argument is refused with the function's signature.
+
+An error is a tag ending in `Error` over a description, and `?`, `$` and
+`select` handle it as any other value.

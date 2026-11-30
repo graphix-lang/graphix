@@ -405,8 +405,8 @@ program that type checked has a known type there.</p>
 <h4 id="builtins-that-wrap-a-function"><a class="header" href="#builtins-that-wrap-a-function">Builtins that wrap a function</a></h4>
 <p>A builtin that takes any function and reads its signature, such as
 <code>queuefn</code>, declares that parameter's type <code>Function</code>:</p>
-<pre><code class="language-graphix ignore">let queuefn = 'a: Function |#count: [&amp;mut i64, null] = null, #trigger: Any, f: 'a| -&gt; 'a 'core_queuefn;
-val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #trigger:Any, f: 'a) -&gt; 'a;
+<pre><code class="language-graphix ignore">let queuefn = 'a: Function |#count: [&amp;mut i64, null] = null, #clock: Any, f: 'a| -&gt; 'a 'core_queuefn;
+val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #clock:Any, f: 'a) -&gt; 'a;
 </code></pre>
 <p>The type checker refuses every program that passes something else
 there: a value that is not a function, a function with a variadic

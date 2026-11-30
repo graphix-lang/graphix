@@ -28,7 +28,7 @@ let sum = |@args: [Number, Array<[Number, Array<Number>]>]| -> Number 'core_sum;
 let uniq = 'a: Discernible |v: 'a| -> 'a 'core_uniq;
 let queue = |#clock: Any, #flush: Any = null, #flush_before: [i64, null] = null, v: 'a| -> 'a
     'core_queue;
-let queuefn = 'a: Function |#count: [&mut i64, null] = null, #trigger: Any, f: 'a| -> 'a 'core_queuefn;
+let queuefn = 'a: Function |#count: [&mut i64, null] = null, #clock: Any, f: 'a| -> 'a 'core_queuefn;
 let hold = |#clock: Any, v: 'a| -> 'a 'core_hold;
 let dbg = |#dest: [`Stdout, `Stderr, Log] = `Stderr, v: 'a| -> 'a 'core_dbg;
 let log = |#dest: Log = `Stdout, msg: 'a| -> null 'core_log;

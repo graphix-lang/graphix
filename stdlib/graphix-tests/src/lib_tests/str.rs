@@ -458,7 +458,7 @@ run!(
 );
 
 // A `%s` precision counts bytes and never cuts inside a char; a missing
-// or mistyped argument is a FormatError, never a panic.
+// or mistyped argument is a StrError, never a panic.
 run!(
     str_sprintf_precision_and_errors,
     r#"{
@@ -591,7 +591,7 @@ run!(
 }"#,
     |v: Result<&Value>| matches!(
         v,
-        Ok(Value::String(s)) if &**s == r#"(1, 2)|{x: 1}|`Foo|[<1, 2>] error:`FormatError("the result exceeds the 67108864 byte limit")"#
+        Ok(Value::String(s)) if &**s == r#"(1, 2)|{x: 1}|`Foo|[<1, 2>] error:`StrError("the result exceeds the 67108864 byte limit")"#
     );
     FuseExpect::Jit
 );
@@ -606,7 +606,7 @@ run!(
 }"#,
     |v: Result<&Value>| matches!(
         v,
-        Ok(Value::String(s)) if &**s == r##"error:`SubError("#start must be non negative, got -1") error:`StringSplitError("#n must be > 0, got 0")"##
+        Ok(Value::String(s)) if &**s == r##"error:`StrError("#start must be non negative, got -1") error:`StrError("#n must be > 0, got 0")"##
     );
     FuseExpect::Jit
 );

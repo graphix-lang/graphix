@@ -5,6 +5,19 @@ Pins: each package's tests; `book/src/stdlib/`.
 
 Notes on single packages that span more than one file.
 
+- Conventions. The subject of an operation is its first positional
+  argument. A required argument takes a label where its role differs
+  from a neighbor's and its type does not (two strings, two integers,
+  two values of any type), so that the check could not catch the two
+  swapped: the label documents the call for its reader and its writer.
+  The parser wants labels before positionals, so a labeled operand puts
+  the subject last (`str`, `re`, `write_all`, the reactive combinators).
+  `?#` is an option with a default. `trigger` (positional, last) or
+  `?#trigger` says when to run again; `#clock` paces a combinator. An
+  error tag ends in `Error` and carries text; `str`'s functions share
+  `StrError`. A common operator logs and bottoms on a bad argument, a
+  rare function answers a catchable error.
+
 - `xls`: calamine opens every BIFF xls sheet densely, including for
   `sheets`; `MAX_CELLS` is a post-open limit for xls, not an opening
   memory bound. The ods preflight does not cover xls. This accepted

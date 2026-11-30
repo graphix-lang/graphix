@@ -61,7 +61,7 @@ run!(pack_and_toml_round_trip_through_cast, &with_sorted(r#"
 let d: Doc = {name: "a", nums: Sorted([1, 2]), at: Pt({x: 1, y: null})};
 let pb: Result<Doc, pack::ReadError> =
     pack::read(pack::write_bytes(d)$);
-let tb: Result<Doc, [`TomlErr(string), `InvalidCast(string)]> =
+let tb: Result<Doc, [`TomlError(string), `InvalidCast(string)]> =
     toml::read(toml::write_str(d)$);
 "[pb] [tb]"
 "#), |v: Result<&Value>| {
@@ -90,7 +90,7 @@ run!(write_without_cast_refused, r#"{
 // A tree's value type is data: a handle backed by Rust crosses none, and
 // no program can give it a Cast implementation.
 run!(db_tree_of_a_handle_refused, r#"{
-    let t: Result<db::Tree<string, db::Db>, `DbErr(string)> = db::tree(db::open("/nonexistent")$, null);
+    let t: Result<db::Tree<string, db::Db>, `DbError(string)> = db::tree(db::open("/nonexistent")$, null);
     t
 }"#, refused("Db has no Cast implementation, so no read, cast or writer reaches it: it is a Rust type"); FuseExpect::None);
 

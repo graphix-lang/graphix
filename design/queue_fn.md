@@ -24,13 +24,13 @@ invocations are queued and released by an external trigger.
 ## API
 
 ```graphix
-val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #trigger: Any, f: 'a) -> 'a;
+val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #clock: Any, f: 'a) -> 'a;
 ```
 
 - `f: 'a` — the function to wrap; the `Function` bound refuses
   anything else at the call, a function with a variadic argument or a
   defaulted label included (wrap a lambda that calls it).
-- `#trigger: Any` — each update releases one queued invocation, or
+- `#clock: Any` — each update releases one queued invocation, or
   banks a pop.
 - `#count: [&mut i64, null]` — optional writable ref; when non-null the
   builtin writes the queue depth whenever it changes. Pure
@@ -44,7 +44,7 @@ val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #trigger: Any, f: 'a) -
 ```graphix
 let trig = sys::time::timer(duration:1.s, true);
 let depth = 0;
-let slow = queuefn(#trigger: trig, #count: &mut depth, real_slow_fn);
+let slow = queuefn(#clock: trig, #count: &mut depth, real_slow_fn);
 let result = slow(x, y);   // spends a permit, or waits for one
 ```
 
@@ -64,7 +64,7 @@ mutually exclusive.
 
 - **Wrapper invocation**: if `pop_count > 0`, decrement and invoke `f`;
   otherwise push the invocation and emit nothing this cycle.
-- **`#trigger` update**: dequeue the oldest invocation of a site awake
+- **`#clock` update**: dequeue the oldest invocation of a site awake
   and invoke `f` with it; with none, `pop_count += 1`. A fire born with
   the queuefn (its first cycle, or a seq step's next run) is no credit:
   only fires after it exists release calls.
@@ -82,7 +82,7 @@ mutually exclusive.
 - **`f` re-emits**: the queue and `pop_count` are NOT reset; later pops
   run queued args through the new `f`. A user who needs a fresh queue
   per generation builds it on `queue`.
-- **Concurrent in-flight invocations**: if `#trigger` fires before `f`
+- **Concurrent in-flight invocations**: if `#clock` fires before `f`
   has finished emitting for a previous invocation, the outputs
   interleave. The wrapper's value is "everything `f` emits from any
   in-flight invocation" — accepted semantics, the price of a manual

@@ -15,7 +15,7 @@ workbook as a dense rectangle over its used cells. A small sparse file can
 therefore require much more memory than its file size. Graphix's cell limit
 is checked after this allocation and does not bound the cost of opening
 `.xls`. An allocation failure can terminate the process instead of returning
-`XlsErr`.
+`XlsError`.
 
 Read only trusted `.xls` files in the Graphix process, or use a separate
 process with an enforced memory limit for untrusted files. Graphix has a

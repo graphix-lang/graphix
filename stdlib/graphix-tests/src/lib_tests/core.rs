@@ -291,7 +291,7 @@ run!(queue, QUEUE, |v: Result<&Value>| {
 
 const QUEUEFN_IMMEDIATE: &str = r#"
 {
-  let qf = queuefn(#trigger: never(), |x: i64| -> i64 x * 10);
+  let qf = queuefn(#clock: never(), |x: i64| -> i64 x * 10);
   qf(7)
 }
 "#;
@@ -307,28 +307,28 @@ run!(queuefn_immediate, QUEUEFN_IMMEDIATE, |v: Result<&Value>| {
 // defaulted label or a variadic argument is refused by the check.
 run!(
     queuefn_refuses_defaulted_label,
-    "queuefn(#trigger: never(), |#scale: i64 = 10, x: i64| -> i64 x * scale)(5)",
+    "queuefn(#clock: never(), |#scale: i64 = 10, x: i64| -> i64 x * scale)(5)",
     refused("fn(?#scale: i64, x: i64) -> i64 must be Function here: it has a defaulted label, and a function passed here is called with every argument and no other; wrap it in a lambda that calls it");
     FuseExpect::None
 );
 
 run!(
     queuefn_refuses_variadic,
-    "queuefn(#trigger: never(), max)(1, 5)",
+    "queuefn(#clock: never(), max)(1, 5)",
     refused("fn<'a: Ordered>(a: 'a, @args: 'a) -> 'a must be Function here: it has a variadic argument");
     FuseExpect::None
 );
 
 run!(
     queuefn_takes_a_lambda_that_calls_a_variadic,
-    "queuefn(#trigger: never(), |a: i64, b: i64| -> i64 max(a, b))(1, 5)",
+    "queuefn(#clock: never(), |a: i64, b: i64| -> i64 max(a, b))(1, 5)",
     is(Value::I64(5));
     FuseExpect::None
 );
 
 run!(
     queuefn_refuses_a_value_that_is_no_function,
-    "queuefn(#trigger: never(), 3)(1)",
+    "queuefn(#clock: never(), 3)(1)",
     refused("i64 must be Function here: it is no function");
     FuseExpect::None
 );
@@ -336,7 +336,7 @@ run!(
 const QUEUEFN_QUEUE_POP: &str = r#"
 {
   let feedback: Any = never();
-  let qf = queuefn(#trigger: feedback, |x: i64| -> i64 x * 10);
+  let qf = queuefn(#clock: feedback, |x: i64| -> i64 x * 10);
   let out = qf(array::iter([1, 2, 3, 4]));
   feedback <- out;
   array::group(out, |n, _| n == 4)
@@ -348,7 +348,7 @@ run!(queuefn_queue_pop, QUEUEFN_QUEUE_POP, prints("[i64:10, i64:20, i64:30, i64:
 const QUEUEFN_MULTI_ARG: &str = r#"
 {
   let feedback: Any = never();
-  let qf = queuefn(#trigger: feedback, |x: i64, y: i64| -> i64 x + y * 100);
+  let qf = queuefn(#clock: feedback, |x: i64, y: i64| -> i64 x + y * 100);
   let xs = array::iter([1, 3, 5]);
   let ys = array::iter([2, 4, 6]);
   let out = qf(xs, ys);
@@ -363,7 +363,7 @@ const QUEUEFN_CLOSURE_CAPTURE: &str = r#"
 {
   let multiplier = 100;
   let feedback: Any = never();
-  let qf = queuefn(#trigger: feedback, |x: i64| -> i64 x * multiplier);
+  let qf = queuefn(#clock: feedback, |x: i64| -> i64 x * multiplier);
   let out = qf(array::iter([1, 2, 3]));
   feedback <- out;
   array::group(out, |n, _| n == 3)
@@ -372,12 +372,12 @@ const QUEUEFN_CLOSURE_CAPTURE: &str = r#"
 
 run!(queuefn_closure_capture, QUEUEFN_CLOSURE_CAPTURE, prints("[i64:100, i64:200, i64:300]"); FuseExpect::None);
 
-// `#count` is written each time the queue grows; with `#trigger=never()`
+// `#count` is written each time the queue grows; with `#clock=never()`
 // nothing pops, so depth ramps up.
 const QUEUEFN_COUNT_REF: &str = r#"
 {
   let depth = -1;
-  let qf = queuefn(#count: &mut depth, #trigger: never(), |x: i64| -> i64 x * 10);
+  let qf = queuefn(#count: &mut depth, #clock: never(), |x: i64| -> i64 x * 10);
   // immediate (pop_count=1), no push
   qf(1);
   // push, depth -> 1
@@ -397,7 +397,7 @@ run!(queuefn_count_ref, QUEUEFN_COUNT_REF, prints("[i64:-1, i64:2]"); FuseExpect
 run!(queuefn_count_place, r#"
 {
   let s = { depth: -1, other: 0 };
-  let qf = queuefn(#count: &mut s.depth, #trigger: never(), |x: i64| -> i64 x * 10);
+  let qf = queuefn(#count: &mut s.depth, #clock: never(), |x: i64| -> i64 x * 10);
   qf(1);
   qf(2);
   qf(3);
@@ -412,7 +412,7 @@ run!(queuefn_count_place, r#"
 const QUEUEFN_HOF_CALLBACK: &str = r#"
 {
   let depth = 0;
-  let qf = queuefn(#count: &mut depth, #trigger: never(), |x: i64| -> i64 x * 10);
+  let qf = queuefn(#count: &mut depth, #clock: never(), |x: i64| -> i64 x * 10);
   let r = array::map([i64:7, i64:8], qf);
   filter(depth, |d| d == 1)
 }
@@ -425,7 +425,7 @@ run!(queuefn_hof_callback, QUEUEFN_HOF_CALLBACK, is(Value::I64(1)); FuseExpect::
 const QUEUEFN_FEEDBACK_DRAIN: &str = r#"
 {
   let feedback: Any = never();
-  let qf = queuefn(#trigger: feedback, |x: i64| -> i64 x + 1);
+  let qf = queuefn(#clock: feedback, |x: i64| -> i64 x + 1);
   let out = qf(array::iter([10, 20, 30, 40, 50]));
   feedback <- out;
   array::group(out, |n, _| n == 5)
@@ -452,7 +452,7 @@ const QUEUEFN_TRIGGER_BEFORE_FN: &str = r#"
   // elements; each finds the queue empty and banks pop_count, so the calls
   // dispatch at once.
   let trigs: Any = array::iter([null, null, null]);
-  let qf = queuefn(#trigger: trigs, |x: i64| -> i64 x * 10);
+  let qf = queuefn(#clock: trigs, |x: i64| -> i64 x * 10);
   let xs = array::iter([1, 2, 3]);
   array::group(qf(xs), |n, _| n == 3)
 }
@@ -469,7 +469,7 @@ const QUEUEFN_TRIGGER_ARG: &str = r#"
 {
   let feedback: Any = never();
   let qf = queuefn(
-    #trigger: feedback,
+    #clock: feedback,
     |#tick: Any, x: i64| -> i64 tick ~ x + 1000
   );
   let ticks: Any = array::iter([null, null, null]);
@@ -494,7 +494,7 @@ const QUEUEFN_NET_SUBSCRIBE: &str = r#"
   sys::net::publish("/local/q_async/c", 300);
   let feedback: Any = never();
   let qf = queuefn(
-    #trigger: feedback,
+    #clock: feedback,
     |path: string| -> i64 sys::net::subscribe(path)?
   );
   let p: string = array::iter([
@@ -526,7 +526,7 @@ const QUEUEFN_DELTA_PER_CYCLE: &str = r#"
 {
   let feedback: Any = never();
   let qf = queuefn(
-    #trigger: feedback,
+    #clock: feedback,
     |#tick: Any, x: i64| -> i64 tick ~ x + 1000
   );
   let ticks: Any = array::iter([null, null]);
@@ -826,7 +826,7 @@ run!(queuefn_release_beside_a_new_call, r#"{
     a <- select c { 0 => 1, 1 => 2, _ => never() };
     let b = 0;
     b <- select c { 0 => 1, 4 => 4, _ => never() };
-    let q = queuefn(#trigger: trig, |x: i64, y: i64| -> (i64, i64) (x, y));
+    let q = queuefn(#clock: trig, |x: i64, y: i64| -> (i64, i64) (x, y));
     let out = q(a, b);
     let log: Array<(i64, i64)> = [];
     log <- out ~ array::push(log, out);
@@ -841,7 +841,7 @@ run!(queuefn_bottom_argument, r#"{
     let c = 0;
     c <- select c { n if n < 3 => n + 1, _ => never() };
     let s: [i64, null] = select c { 2 => null, n => n };
-    let q = queuefn(#trigger: c, |x: i64, y: i64| -> i64 x * 100 + y);
+    let q = queuefn(#clock: c, |x: i64, y: i64| -> i64 x * 100 + y);
     let out = q(c, s$);
     let log: Array<i64> = [];
     log <- out ~ array::push(log, out);
@@ -857,7 +857,7 @@ run!(queuefn_sleeping_site_keeps_its_calls, r#"{
     let c = 0;
     c <- select c { n if n < 12 => n + 1, _ => never() };
     let trig: Any = select c { 4 => null, 5 => null, 6 => null, _ => never() };
-    let q = queuefn(#trigger: trig, |x: i64| -> i64 x);
+    let q = queuefn(#clock: trig, |x: i64| -> i64 x);
     let mode = uniq(select c { n if n < 3 => `A, n if n < 8 => `B, _ => `A });
     let xa = select c { 0 => 1, 1 => 2, 2 => 3, _ => never() };
     let xb = select c { 3 => 10, _ => never() };
@@ -874,7 +874,7 @@ run!(queuefn_birth_fire_is_no_credit, r#"{
     let clk = 0;
     clk <- select clk { k if k < 6 => (k ~ clk) + 1, _ => never() };
     let got: Array<i64> = [];
-    let q = queuefn(#trigger: clk, |x: i64| -> i64 { got <- x ~ array::push(got, x); x });
+    let q = queuefn(#clock: clk, |x: i64| -> i64 { got <- x ~ array::push(got, x); x });
     let a = q(1);
     let b = q(2);
     let c = q(3);
@@ -894,7 +894,7 @@ run!(queuefn_wake_releases_one_call_a_cycle, r#"{
     b <- select c { 1 => 200, 6 => 300, _ => never() };
     let mode = uniq(select c { n if n < 3 => `On, n if n < 7 => `Off, _ => `On });
     let calls: Array<(i64, i64)> = [];
-    let q = queuefn(#trigger: trig, |x: i64, y: i64| -> (i64, i64) {
+    let q = queuefn(#clock: trig, |x: i64, y: i64| -> (i64, i64) {
         calls <- (x, y) ~ array::push(calls, (x, y));
         (x, y)
     });
@@ -909,7 +909,7 @@ run!(queuefn_count_follows_a_moving_place, r#"{
     let arr = [-1, -1];
     let i = 0;
     i <- select c { 3 => 1, _ => never() };
-    let q = queuefn(#count: &mut arr[i], #trigger: never(), |x: i64| -> i64 x * 10);
+    let q = queuefn(#count: &mut arr[i], #clock: never(), |x: i64| -> i64 x * 10);
     let r = q(select c { 0 => 1, 1 => 2, 2 => 3, _ => never() });
     select c { 6 => arr, _ => never() }
 }"#, prints("[i64:2, i64:2]"); FuseExpect::Jit);
@@ -942,7 +942,7 @@ run!(queuefn_sleep_is_a_pause, r#"{
     let sel = select c { 3 => 1, _ => 0 };
     let qf = never();
     let r = select sel {
-        0 => qf <- queuefn(#trigger: never(), |x: i64| -> i64 x * 10),
+        0 => qf <- queuefn(#clock: never(), |x: i64| -> i64 x * 10),
         _ => null
     };
     let x = select c { 1 => 10, 2 => 20, 5 => 50, _ => never() };

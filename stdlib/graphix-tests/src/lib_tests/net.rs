@@ -184,7 +184,7 @@ const NET_LIST_POLLED: &str = r#"
   sys::net::publish("/local/poll/a", 1);
   sys::net::publish(sys::time::after_idle(duration:700.ms, "/local/poll/b"), 2);
   let tick = sys::time::timer(duration:100.ms, true);
-  let n = array::len(sys::net::list(#update: tick, "/local/poll")?);
+  let n = array::len(sys::net::list(#trigger: tick, "/local/poll")?);
   sys::time::after_idle(duration:2.s, null) ~ n
 }
 "#;
@@ -203,7 +203,7 @@ const NET_LIST_REPLACED: &str = r#"
     let dir = "/local/swap/[k]";
     let path = "[dir]/a";
     sys::net::publish(path, k);
-    let l = sys::net::list(#update: sys::time::timer(duration:100.ms, true), dir)$;
+    let l = sys::net::list(#trigger: sys::time::timer(duration:100.ms, true), dir)$;
     path <- select l { [p] if p == "[dir]/a" => l ~ "[dir]/b", _ => never() };
     select l { [p] => p == "[dir]/b", _ => false }
   });
@@ -977,7 +977,7 @@ async fn net_lists_reject_relative_paths() -> Result<()> {
             trigger <- sys::time::after_idle(duration:10.ms, 1);
             let message = never();
             catch(e) message <- select (e.0).error {{ `ListError(text) => text }};
-            sys::net::{operation}(#update: trigger, "relative/path")?;
+            sys::net::{operation}(#trigger: trigger, "relative/path")?;
             array::group(message, |n, _| n == 2)
         }}
         "#
@@ -1057,12 +1057,12 @@ async fn net_call_not_repeated_after_wake() -> Result<()> {
 
 #[tokio::test]
 async fn net_list_restarts_after_wake() -> Result<()> {
-    request_after_wake("sys::net::list(#update:trigger, path)?", 2).await
+    request_after_wake("sys::net::list(#trigger:trigger, path)?", 2).await
 }
 
 #[tokio::test]
 async fn net_list_table_restarts_after_wake() -> Result<()> {
-    request_after_wake("sys::net::list_table(#update:trigger, path)?", 2).await
+    request_after_wake("sys::net::list_table(#trigger:trigger, path)?", 2).await
 }
 
 // A wake re-attaches a write to its path but writes nothing until the

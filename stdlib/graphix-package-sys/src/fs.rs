@@ -21,8 +21,8 @@ impl EvalCachedAsync for FileOpenEv {
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let (mode, []) = rep::variant(cached.value(0)?)? else { return None };
-        Some((mode.clone(), cached.get::<ArcStr>(1)?))
+        let (mode, []) = rep::variant(cached.value(1)?)? else { return None };
+        Some((mode.clone(), cached.get::<ArcStr>(0)?))
     }
 
     fn eval((mode, path): Self::Args) -> impl Future<Output = Value> + Send {

@@ -582,10 +582,10 @@ async fn concrete_targets_are_known_where_they_settle() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn function_bounds_admit_only_functions() -> Result<()> {
     for src in [
-        r#"queuefn(#trigger: 0, 0)"#,
-        r#"queuefn(#trigger: 0, never())"#,
-        r#"{ let g = |h| queuefn(#trigger: 0, h); g(1) }"#,
-        r#"{ let k: [fn(x: i64) -> i64, null] = null; queuefn(#trigger: 0, k) }"#,
+        r#"queuefn(#clock: 0, 0)"#,
+        r#"queuefn(#clock: 0, never())"#,
+        r#"{ let g = |h| queuefn(#clock: 0, h); g(1) }"#,
+        r#"{ let k: [fn(x: i64) -> i64, null] = null; queuefn(#clock: 0, k) }"#,
     ] {
         let msg = match eval_modes(src, crate::TEST_REGISTER).await? {
             Err(msg) => msg,
@@ -598,8 +598,8 @@ async fn function_bounds_admit_only_functions() -> Result<()> {
         );
     }
     for src in [
-        r#"{ type F = fn(x: i64) -> i64; let k: F = |x| x + 1; queuefn(#trigger: 0, k)(41) }"#,
-        r#"{ let g = |h| queuefn(#trigger: 0, h); g(|x: i64| x + 1)(41) }"#,
+        r#"{ type F = fn(x: i64) -> i64; let k: F = |x| x + 1; queuefn(#clock: 0, k)(41) }"#,
+        r#"{ let g = |h| queuefn(#clock: 0, h); g(|x: i64| x + 1)(41) }"#,
     ] {
         let v =
             eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
@@ -614,7 +614,7 @@ async fn function_bounds_admit_only_functions() -> Result<()> {
 async fn function_bounded_builtin_passed_as_a_value() -> Result<()> {
     let src = r#"{
         let g = filter(queuefn, |x| true);
-        let inc = g(#trigger: null, |x: i64| x + 1);
+        let inc = g(#clock: null, |x: i64| x + 1);
         inc(41)
     }"#;
     let v = eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
@@ -1141,7 +1141,7 @@ run!(
 run!(
     toml_target_union_its_data_cannot_tell_apart_refused,
     r#"{
-  let r: Result<[u8, i64], [`InvalidCast(string), `TomlErr(string)]> = toml::read("1");
+  let r: Result<[u8, i64], [`InvalidCast(string), `TomlError(string)]> = toml::read("1");
   r
 }"#,
     refused("'b: TomlData refuses [u8, i64]")
@@ -13317,7 +13317,7 @@ run!(
 run!(typed_reads_exact_or_refused, r##"{
     let refused = |r: Any| select r { error as _ => true, _ => false };
     let b: Result<i64, json::ReadError> = json::read(r"[[7, 8], 9]");
-    let c: Result<{port: i64}, [`TomlErr(string), `InvalidCast(string)]> =
+    let c: Result<{port: i64}, [`TomlError(string), `InvalidCast(string)]> =
         toml::read(r"port = [8080, 1]");
     let d: Result<null, json::ReadError> = json::read("42");
     let e: Result<{x: [null, i64]}, json::ReadError> =

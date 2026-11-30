@@ -844,7 +844,9 @@ fn fill_omitted<R: Rt>(args: &mut ArgMap<R>, ftype: &FnType) -> Result<()> {
                         NOP.clone(),
                     ));
                 }
-                ArgEntry::Vacant(_) => bail!("missing required argument {name}"),
+                ArgEntry::Vacant(_) => {
+                    bail!("missing required argument {name}: the function is {ftype}")
+                }
             }
         }
     }
@@ -852,18 +854,22 @@ fn fill_omitted<R: Rt>(args: &mut ArgMap<R>, ftype: &FnType) -> Result<()> {
         if let ArgKey::Named(name) = key
             && !ftype.args.iter().any(|a| a.label() == Some(name))
         {
-            bail!("unknown labeled argument {name}")
+            bail!("unknown labeled argument {name}: the function is {ftype}")
         }
     }
     let required = ftype.args.iter().filter(|a| a.is_positional()).count();
     let provided = args.keys().filter(|k| matches!(k, ArgKey::Positional(_))).count();
     if provided < required {
         bail!(
-            "missing required argument: expected {required} positional, received {provided}"
+            "missing required argument: expected {required} positional, received \
+             {provided}: the function is {ftype}"
         )
     }
     if provided > required && ftype.vargs.is_none() {
-        bail!("too many positional arguments, expected {required}, received {provided}")
+        bail!(
+            "too many positional arguments, expected {required}, received {provided}: \
+             the function is {ftype}"
+        )
     }
     Ok(())
 }

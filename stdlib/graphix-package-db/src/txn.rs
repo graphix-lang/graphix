@@ -163,7 +163,7 @@ impl TxnState {
     /// created here, and dropped again when the commit does not apply and
     /// nothing claimed it meanwhile. An applied commit that wrote is made
     /// durable once `creating` is released: applied and visible either
-    /// way, a failed flush is its own outcome, never a DbErr a retry would
+    /// way, a failed flush is its own outcome, never a DbError a retry would
     /// apply again.
     fn commit(self) -> Result<Value> {
         let outcome = {
@@ -376,7 +376,7 @@ impl TreeOpener for FromTxn {
 pub(crate) type DbTxnTree = CachedArgsAsync<OpenTreeEv<FromTxn>>;
 
 /// A builtin applying one operation to a transaction's tree, built from
-/// the encoding of its arguments; a failed encoding is its DbErr.
+/// the encoding of its arguments; a failed encoding is its DbError.
 macro_rules! txn_op {
     ($ev:ident, $alias:ident, $name:literal, $enc:expr, $n:literal,
      |$t:ident, $a:pat_param| $body:expr) => {

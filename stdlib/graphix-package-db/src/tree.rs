@@ -270,14 +270,14 @@ pub(super) fn wrap_tree(db: Db, tree: sled::Tree, key_typ: Option<Typ>) -> Value
     TREE_WRAPPER.wrap(TreeValue { inner: tree_inner(db, tree, key_typ) })
 }
 
-/// Run `f` on a blocking thread; its error, or its panic, is a `DbErr`.
+/// Run `f` on a blocking thread; its error, or its panic, is a `DbError`.
 pub(crate) async fn blocking<F>(f: F) -> Value
 where
     F: FnOnce() -> Result<Value> + Send + 'static,
 {
     match tokio::task::spawn_blocking(f).await {
-        Err(e) => errf!("DbErr", "task panicked: {e}"),
-        Ok(Err(e)) => errf!("DbErr", "{e:#}"),
+        Err(e) => errf!("DbError", "task panicked: {e}"),
+        Ok(Err(e)) => errf!("DbError", "{e:#}"),
         Ok(Ok(v)) => v,
     }
 }
@@ -591,7 +591,7 @@ macro_rules! tree_op {
 }
 
 /// A builtin over a tree and the encoding of its second argument (a key
-/// unless `$enc` says otherwise); a failed encoding is the builtin's DbErr.
+/// unless `$enc` says otherwise); a failed encoding is the builtin's DbError.
 macro_rules! tree_arg_op {
     ($ev:ident, $alias:ident, $name:literal, $enc:expr, $n:literal,
      |$t:ident, $k:pat_param| $body:expr) => {
@@ -927,7 +927,7 @@ impl EvalCachedAsync for DbOpenEv {
     async fn eval(path: Self::Args) -> Value {
         match open_db(path).await {
             Ok(inner) => DB_WRAPPER.wrap(DbValue { inner }),
-            Err(e) => errf!("DbErr", "{e:#}"),
+            Err(e) => errf!("DbError", "{e:#}"),
         }
     }
 }
@@ -1137,11 +1137,11 @@ pub(crate) mod test {
     }
 
     fn assert_import_error(value: Value) {
-        let Value::Error(e) = value else { panic!("expected DbErr, got {value}") };
+        let Value::Error(e) = value else { panic!("expected DbError, got {value}") };
         let Some((tag, [Value::String(msg)])) = graphix_compiler::rep::variant(&e) else {
             panic!("expected tagged error text")
         };
-        assert_eq!(tag, "DbErr");
+        assert_eq!(tag, "DbError");
         assert!(!msg.contains("panicked"), "import panicked: {msg}");
     }
 

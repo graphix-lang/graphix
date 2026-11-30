@@ -9,7 +9,7 @@ const WRITE_SEEK_READ: &str = r#"{
 
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "test.txt");
-  let f = open(`Create, path)?;
+  let f = open(path, `Create)?;
   let written = Write::write(f, buffer::from_string("hello"))?;
   let pos = written ~ `Start(u64:0);
   let seeked = Seek::seek(f, pos)?;
@@ -27,7 +27,7 @@ const WRITE_EXACT_READ_EXACT: &str = r#"{
 
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "test2.txt");
-  let f = open(`Create, path)?;
+  let f = open(path, `Create)?;
   let written = Write::write_exact(f, buffer::from_string("hello world"));
   let pos = written? ~ `Start(u64:0);
   let seeked = Seek::seek(f, pos)?;
@@ -40,7 +40,7 @@ run!(test_write_exact_read_exact, WRITE_EXACT_READ_EXACT, |v: Result<&Value>| {
 
 const OPEN_NONEXISTENT: &str = r#"{
   use sys::fs::open;
-  open(`Read, "/this/does/not/exist/at/all.txt")
+  open("/this/does/not/exist/at/all.txt", `Read)
 }"#;
 
 run!(test_open_nonexistent, OPEN_NONEXISTENT, |v: Result<&Value>| {
@@ -54,7 +54,7 @@ const FSTAT_AFTER_WRITE: &str = r#"{
 
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "fstat.txt");
-  let f = open(`Create, path)?;
+  let f = open(path, `Create)?;
   let written = Write::write_exact(f, buffer::from_string("12345"));
   let flushed = Write::flush(written? ~ f);
   let md = fstat(flushed? ~ f)?;
@@ -71,7 +71,7 @@ const TRUNCATE_TEST: &str = r#"{
 
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "trunc.txt");
-  let f = open(`Create, path)?;
+  let f = open(path, `Create)?;
   let written = Write::write_exact(f, buffer::from_string("hello world"));
   let tlen = written? ~ u64:5;
   let truncated = truncate(f, tlen);
@@ -84,7 +84,7 @@ run!(test_truncate, TRUNCATE_TEST, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello")
 });
 
-// CreateNew on an existing file errors. `open(`CreateNew, written? ~ path)`
+// CreateNew on an existing file errors. `open(written? ~ path, `CreateNew)`
 // samples the argument so the CreateNew open runs after the write, not
 // concurrently with the Create open.
 const CREATE_NEW_EXISTING: &str = r#"{
@@ -93,9 +93,9 @@ const CREATE_NEW_EXISTING: &str = r#"{
 
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "existing.txt");
-  let f1 = open(`Create, path)?;
+  let f1 = open(path, `Create)?;
   let written = Write::write_exact(f1, buffer::from_string("first"));
-  open(`CreateNew, written? ~ path)
+  open(written? ~ path, `CreateNew)
 }"#;
 
 run!(test_create_new_existing, CREATE_NEW_EXISTING, |v: Result<&Value>| {
@@ -113,7 +113,7 @@ run!(
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let body = str::join(#sep: "\n", array::init(20000, |i| "line [i]"));
   let wrote = write_all(#path: path, body)?;
-  let f = open(`Read, wrote ~ path)?;
+  let f = open(wrote ~ path, `Read)?;
   let ls = select Lines::lines_batched(f)? { `Eof => never(), l => l };
   let n = 0;
   n <- ls ~ n + array::len(ls);
@@ -130,7 +130,7 @@ const OPEN_IS_NOT_ANSWERED_AFTER_A_SLEEP: &str = r#"{
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "new.txt");
   let is_on = true;
-  let f = select is_on { true => open(`CreateNew, path)?, false => never() };
+  let f = select is_on { true => open(path, `CreateNew)?, false => never() };
   is_on <- path ~ false;
   is_on <- is_on ~ select is_on { false => true, true => never() };
   let answered = false;
@@ -150,7 +150,7 @@ const LINES_RESTART_AFTER_SEEK: &str = r#"{
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let wrote = write_all(#path: path, "a\nb\n")?;
-  let f = open(`Read, wrote ~ path)?;
+  let f = open(wrote ~ path, `Read)?;
   let src = f;
   let batch = select batched {
     true => select Lines::lines_batched(src)? { `Eof => never(), l => l },
@@ -184,13 +184,13 @@ run!(
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let wrote = write_all(#path: path, "a\nb\n")?;
-  let f = open(`Read, wrote ~ path)?;
+  let f = open(wrote ~ path, `Read)?;
   let src = f;
   let line = select Lines::lines(src)? { `Eof => never(), l => l };
   let all = [];
   all <- line ~ array::push(all, line);
   let first = select all { ["a", "b"] => null, _ => never() };
-  let append = open(`Append, sys::time::after_idle(duration:20.ms, first) ~ path)?;
+  let append = open(sys::time::after_idle(duration:20.ms, first) ~ path, `Append)?;
   let wrote_more = Write::write_exact(append, buffer::from_string("c\n"))?;
   let flushed = Write::flush(wrote_more ~ append)?;
   src <- flushed ~ f;
@@ -206,7 +206,7 @@ run!(
   use sys::io::Lines;
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
-  let f = open(`Write, path)?;
+  let f = open(path, `Write)?;
   let src = f;
   let line = Lines::lines(src);
   let n = 0;
@@ -226,7 +226,7 @@ run!(
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let wrote = write_all(#path: path, "a\nb\n")?;
-  let f = open(`Read, wrote ~ path)?;
+  let f = open(wrote ~ path, `Read)?;
   let src = f;
   let line = select Lines::lines(src)? { `Eof => never(), l => l };
   let all = [];

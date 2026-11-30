@@ -6736,7 +6736,7 @@ mod tests {
             ("{ let f = |#a: i64, x: i64| -> i64 a + x; f(#a: 1, 3) }", "label-unknown#"),
             ("{ let f = |#a: i64, x: i64| -> i64 a + x; f(#a: 1, 3) }", "label-missing#"),
             (
-                "{ let qf = queuefn(#trigger: 0, |x: i64| -> i64 x); qf(7) }",
+                "{ let qf = queuefn(#clock: 0, |x: i64| -> i64 x); qf(7) }",
                 "function-bound#",
             ),
             (
@@ -6879,7 +6879,7 @@ mod tests {
             );
         }
         // family 8 refuses a literal and a function with a defaulted label
-        let qf = "{ let qf = queuefn(#trigger: 0, |x: i64| -> i64 x); qf(7) }";
+        let qf = "{ let qf = queuefn(#clock: 0, |x: i64| -> i64 x); qf(7) }";
         let rep = typemorph_subject(qf, per, TM_CAP).await.unwrap();
         let fb: Vec<_> =
             rep.rejects.iter().filter(|p| p.id.starts_with("function-bound#")).collect();
@@ -7053,7 +7053,7 @@ mod tests {
             // a seq gathers a call's arguments into one value, which a
             // `never()` among them makes none: nothing reaches the callee
             (
-                "{ let step = seq { 1; { let qf = queuefn(#trigger: never(), \
+                "{ let step = seq { 1; { let qf = queuefn(#clock: never(), \
                  |x: i64| -> i64 x); qf(7) } }; 0 }",
                 "function-bound#",
             ),
@@ -8431,7 +8431,7 @@ mod trace_probes {
         assert_eq!(oracle_tier(counted), OracleTier::Excluded);
         let ranged = "(range(i64:0, i64:4), sys::fs::read_all(\"/x\"))";
         assert_eq!(oracle_tier(ranged), OracleTier::Excluded);
-        let queued = "{ let qf = queuefn(#trigger: 1, |x: i64| x); qf(json::read(b)$) }";
+        let queued = "{ let qf = queuefn(#clock: 1, |x: i64| x); qf(json::read(b)$) }";
         assert_eq!(oracle_tier(queued), OracleTier::Excluded);
     }
 

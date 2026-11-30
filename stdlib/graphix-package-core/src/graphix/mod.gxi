@@ -297,12 +297,12 @@ val queue: fn(#clock:Any, ?#flush:Any, ?#flush_before: [i64, null], v: 'a) -> 'a
 /// Each call site of queuefn creates a fresh queue. The wrapper has an
 /// counting semaphore initialized with one permit. An invocation spends
 /// a permit and runs immediately, or queues its arguments and emits nothing.
-/// Each #trigger update releases one queued invocation, or banks a permit
+/// Each #clock update releases one queued invocation, or banks a permit
 /// when no awake invocation is waiting. Unused permits accumulate: later
 /// calls can consume them between trigger updates, so this is not a rate
 /// limit. One call site still releases at most one invocation per runtime
 /// cycle to keep argument deliveries separate. A fire
-/// of #trigger in the cycle the queuefn is born releases nothing. A call
+/// of #clock in the cycle the queuefn is born releases nothing. A call
 /// site that sleeps keeps its queued calls: no release takes one while it
 /// sleeps, and at its wake the slots banked meanwhile release them.
 ///
@@ -318,10 +318,10 @@ val queue: fn(#clock:Any, ?#flush:Any, ?#flush_before: [i64, null], v: 'a) -> 'a
 /// current when those args were queued. If you need a fresh queue when f
 /// changes, build it explicitly using `queue` instead.
 ///
-/// Concurrent in-flight invocations are possible if #trigger fires before
+/// Concurrent in-flight invocations are possible if #clock fires before
 /// f finishes emitting a previous invocation's output — the wrapper
 /// emits whatever any in-flight invocation produces.
-val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #trigger:Any, f: 'a) -> 'a;
+val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #clock:Any, f: 'a) -> 'a;
 
 /// hold the most recent value of v interally until clock updates. If v updates
 /// more than once before clock updates, older values of v will be discarded,

@@ -331,7 +331,7 @@ struct Json;
 
 impl ReadFormat for Json {
     const NAME: &str = "json_read";
-    const TAG: ArcStr = literal!("JsonErr");
+    const TAG: ArcStr = literal!("JsonError");
     type Args = (ReadInput, bool);
 
     fn args(input: &Value, exact: bool) -> Option<(ReadInput, bool)> {
@@ -404,7 +404,7 @@ fn front<const EXACT: bool>(
 struct JsonFront;
 
 impl FrontFormat for JsonFront {
-    const TAG: ArcStr = literal!("JsonErr");
+    const TAG: ArcStr = literal!("JsonError");
     const INPUT: CastInput = CastInput::Text { exact_floats: true };
 
     fn front(
@@ -453,7 +453,7 @@ fn encode(
     } else {
         serde_json::to_writer(&mut *buf, &json)
     };
-    Some(res.map(|()| buf).map_err(|e| errf!("JsonErr", "{e}")))
+    Some(res.map(|()| buf).map_err(|e| errf!("JsonError", "{e}")))
 }
 
 fn fc_write_str(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
@@ -506,7 +506,7 @@ fn fc_write_lines(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
             serde_json::to_writer(&mut *buf, &json)
         };
         if let Err(e) = res {
-            return Some(errf!("JsonErr", "{e}"));
+            return Some(errf!("JsonError", "{e}"));
         }
         buf.push(b'\n')
     }

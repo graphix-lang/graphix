@@ -252,7 +252,7 @@ run!(stream_writers_write_what_the_readers_read, r##"{
     let packed = sys::io::take(p2 ~ pout)?;
     let back: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(sys::io::cursor(packed));
     (text, refused, array::group(back, |n, _| n == 2))
-}"##, prints(r###"["{\"id\":1,\"name\":\"a\"}\n{\"id\":2,\"name\":\"b\"}\n{\"id\":3,\"name\":\"c\"}\n4\n5\n", error:["JsonErr", "two keys write as the same JSON data"], [[[["id", i64:9], ["name", "z"]], [["id", i64:10], ["name", "y"]], [["id", i64:11], ["name", "x"]]], "Eof"]]"###); FuseExpect::Jit);
+}"##, prints(r###"["{\"id\":1,\"name\":\"a\"}\n{\"id\":2,\"name\":\"b\"}\n{\"id\":3,\"name\":\"c\"}\n4\n5\n", error:["JsonError", "two keys write as the same JSON data"], [[[["id", i64:9], ["name", "z"]], [["id", i64:10], ["name", "y"]], [["id", i64:11], ["name", "x"]]], "Eof"]]"###); FuseExpect::Jit);
 
 // A typed read of text answers in the cycle its text arrives, as
 // `str::parse` does: each text is beside its own reading, never the one
@@ -285,7 +285,7 @@ run!(json_reads_the_fields_its_target_names, r##"{
 // TOML, pack and a sqlite row read the fields the target names too.
 run!(toml_and_pack_read_the_fields_their_target_names, r#"{
     type T = {a: i64};
-    type R = Result<T, [`TomlErr(string), `InvalidCast(string)]>;
+    type R = Result<T, [`TomlError(string), `InvalidCast(string)]>;
     type P = Result<T, pack::ReadError>;
     let t: T = toml::read("a = 1\nb = 2")?;
     let ts: R = toml::read(#strict: true, "a = 1\nb = 2");
@@ -389,7 +389,7 @@ run!(json_nested_struct_cast, r#"{
 const JSON_READ_NEVER_AN_ERROR: &str = r##"
 {
   type JE = json::ReadError;
-  let forged: Result<{port: i64}, JE> = json::read(r#"["JsonErr", "forged"]"#);
+  let forged: Result<{port: i64}, JE> = json::read(r#"["JsonError", "forged"]"#);
   let sel = select json::read(r#"{"x": 1, "y": 2}"#) {
     error as _ => "err",
     {x: f64, y: f64} as p => "ok [p.x]"
@@ -538,7 +538,7 @@ run!(writers_refuse_references, r#"{
     let h = select hbs::render("{{a}}", v) { error as e => "[e]", s => s };
     "[j]|[t]|[h]"
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`JsonErr("a reference is not data")|error:`TomlErr("a reference is not data")|error:`HbsErr("a reference is not data")"#)
+    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`JsonError("a reference is not data")|error:`TomlError("a reference is not data")|error:`HbsError("a reference is not data")"#)
 }; FuseExpect::Jit);
 
 run!(writers_refuse_functions, r#"{
@@ -548,7 +548,7 @@ run!(writers_refuse_functions, r#"{
     let h = select hbs::render("{{a}}", v) { error as e => "[e]", s => s };
     "[j]|[t]|[h]"
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`JsonErr("a function or a value of a type backed by Rust is not data")|error:`TomlErr("a function or a value of a type backed by Rust is not data")|error:`HbsErr("a function or a value of a type backed by Rust is not data")"#)
+    matches!(v, Ok(Value::String(s)) if &**s == r#"error:`JsonError("a function or a value of a type backed by Rust is not data")|error:`TomlError("a function or a value of a type backed by Rust is not data")|error:`HbsError("a function or a value of a type backed by Rust is not data")"#)
 }; FuseExpect::Jit);
 
 run!(json_composite_key_uses_pairs, r#"json::write_str({[1, 2] => 3})$"#, |v: Result<&Value>| {
@@ -682,7 +682,7 @@ run!(json_number_out_of_range, r#"{
     let r: Result<f64, json::ReadError> = json::read("1e400");
     select r { error as e => "[e]", v => "[v]" }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if s.starts_with("error:`JsonErr(\"number out of range"))
+    matches!(v, Ok(Value::String(s)) if s.starts_with("error:`JsonError(\"number out of range"))
 }; FuseExpect::Jit);
 
 /// Bytes are written as an array: one container more (x-rerun-3-03).

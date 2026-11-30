@@ -194,10 +194,10 @@ val len: fn(l: List&lt;'a&gt;) -&gt; i64;
 val reverse: fn(l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
 
 /// Return the first n elements of the list. O(n).
-val take: fn(n: i64, l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
+val take: fn(l: List&lt;'a&gt;, n: i64) -&gt; List&lt;'a&gt;;
 
 /// Return the list without its first n elements. O(n).
-val drop: fn(n: i64, l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
+val drop: fn(l: List&lt;'a&gt;, n: i64) -&gt; List&lt;'a&gt;;
 
 /// Convert a list to an array. O(n).
 val to_array: fn(l: List&lt;'a&gt;) -&gt; Array&lt;'a&gt;;

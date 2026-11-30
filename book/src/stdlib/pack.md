@@ -18,7 +18,7 @@ end in batches, paced by a clock where the consumer is slow, as
 
 ```graphix,fragment
 type Rec = {id: i64, tag: string};
-let f = sys::fs::open(`Read, path)?;
+let f = sys::fs::open(path, `Read)?;
 let header: {version: i64} = pack::read(f)?;
 let batch: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(header ~ f)
 ```
