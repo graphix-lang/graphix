@@ -36,8 +36,12 @@ use std::{
     any::Any,
     cell::{Cell, RefCell},
     mem::{ManuallyDrop, MaybeUninit},
+    ops::Bound,
     panic::AssertUnwindSafe,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 /// The Value ABI the helpers' two-`I64` signatures depend on: two
@@ -293,8 +297,7 @@ pub(crate) fn all_helpers() -> Vec<HelperSpec> {
     collection_helpers(&mut v);
     elem_helpers(&mut v);
     valarray_get_helpers(&mut v);
-    spine_get_helpers(&mut v);
-    map_entry_get_helpers(&mut v);
+    cursor_get_helpers(&mut v);
     struct_get_helpers(&mut v);
     #[cfg(debug_assertions)]
     debug_helpers(&mut v);
@@ -1272,83 +1275,211 @@ fn graphix_string_buf_push_value(buf: *mut StringBuf, typ: *const Type, tv: TagV
 
 }
 
-// The scaffold loops iterate a ValArray; List and Map sources flatten on
-// entry and rebuild on exit through the same `node::collection`
-// functions the interpreted MapQ/FoldQ use.
+// The scaffold loops read an Array by index and walk a List in place, as
+// a fold walks a Map; a Map's other loops flatten it to pairs on entry.
+// List and Map results rebuild on exit through the same
+// `node::collection` functions the interpreted MapQ/FoldQ use.
 
-/// What a loop that may fork reads a list or a map through: a pointer to
-/// each slot's part, `stride` a slot (a list's head; a map's key and
-/// value), so any chunk reaches any slot. Nothing is cloned: the pointers
-/// borrow from `held`, which the spine keeps alive.
-pub(crate) struct Spine {
-    refs: LPooled<Vec<*const Value>>,
-    stride: usize,
-    #[allow(dead_code)]
-    held: Value,
+/// How far apart a walked collection's split points stand. A cursor
+/// opened at a slot starts from the split point at or before it and
+/// steps the rest, so this bounds those steps and sizes the table of
+/// points. It has no say in how a loop's slots are chunked.
+const SPLIT: usize = 64;
+
+/// A list or a map a fused loop reads in place, a slot an element or an
+/// entry. The loop's chunks share it, read-only, and each opens a
+/// [`Cursor`] at its first slot. The split points borrow from `held`.
+pub(crate) struct Walked {
+    len: usize,
+    source: Source,
 }
 
-/// Part `idx` of the spine: slot `idx / stride`, part `idx % stride`.
-fn spine_part<'a>(spine: *const Spine, idx: usize) -> Option<&'a Value> {
-    unsafe { &*spine }.refs.get(idx).map(|p| unsafe { &**p })
+enum Source {
+    /// The cells at slots 0, `SPLIT`, 2 * `SPLIT`, ..
+    List { splits: LPooled<Vec<*const Value>>, held: Value },
+    /// The keys at slots `SPLIT`, 2 * `SPLIT`, .., found by the first
+    /// cursor opened past them: a loop run as one chunk never asks.
+    Map { splits: OnceLock<Vec<*const Value>>, held: netidx_value::Map },
 }
 
-/// A map's entries walked in place, in key order. `iter` and the entry
-/// it stands on borrow the map `held` owns, so they are declared, and
-/// dropped, first.
-pub(crate) struct MapWalk {
-    iter: Option<<&'static netidx_value::Map as IntoIterator>::IntoIter>,
-    entry: Option<(&'static Value, &'static Value)>,
-    held: Box<netidx_value::Map>,
+/// A map's entries from its first, in key order.
+type Entries = <&'static netidx_value::Map as IntoIterator>::IntoIter;
+
+/// A map's entries from some key on: the crate does not name the type.
+type EntriesFrom = Box<dyn Iterator<Item = (&'static Value, &'static Value)>>;
+
+/// A chunk's place in a [`Walked`] collection, which outlives it.
+pub(crate) struct Cursor {
+    next: Next,
+    /// The parts of the slot the cursor stands on: a list's head, or a
+    /// map's key and its value; null before the first step and past the
+    /// last slot.
+    parts: [*const Value; 2],
 }
 
-/// A part of the entry `walk` stands on: its key (0) or its value (1).
-fn entry_part<'a>(walk: *mut MapWalk, part: usize) -> Option<&'a Value> {
-    let (k, v) = unsafe { &*walk }.entry?;
-    match part {
-        0 => Some(k),
-        1 => Some(v),
-        _ => None,
+/// What a cursor's next step reads.
+enum Next {
+    Cell(*const Value),
+    Entries(Entries),
+    EntriesFrom(EntriesFrom),
+}
+
+impl Walked {
+    /// `value` to walk: a list's length and split cells are one walk of
+    /// it, from where the box holds it.
+    fn new(value: Value) -> Box<Self> {
+        let source = match value {
+            Value::Map(held) => {
+                let len = held.len();
+                return Box::new(Self {
+                    len,
+                    source: Source::Map { splits: OnceLock::new(), held },
+                });
+            }
+            held => Source::List { splits: LPooled::take(), held },
+        };
+        let mut walked = Box::new(Self { len: 0, source });
+        let Self { len, source } = &mut *walked;
+        if let Source::List { splits, held } = source {
+            let mut cell: *const Value = held;
+            while let Some((_, tail)) = list::split(unsafe { &*cell }) {
+                if *len % SPLIT == 0 {
+                    splits.push(cell)
+                }
+                *len += 1;
+                cell = tail;
+            }
+        }
+        walked
     }
+
+    /// A cursor whose first step stands on slot `lo`.
+    fn cursor(&self, lo: usize) -> Cursor {
+        let next = match &self.source {
+            Source::List { splits, held } => {
+                let from = (lo / SPLIT).min(splits.len().saturating_sub(1));
+                let mut cell = splits.get(from).copied().unwrap_or(held);
+                for _ in from * SPLIT..lo {
+                    match list::split(unsafe { &*cell }) {
+                        Some((_, tail)) => cell = tail,
+                        None => break,
+                    }
+                }
+                Next::Cell(cell)
+            }
+            Source::Map { splits, held } => {
+                // SAFETY: the map is boxed with `self`, which outlives
+                // every cursor into it.
+                let held: &'static netidx_value::Map = unsafe { &*(held as *const _) };
+                match lo / SPLIT {
+                    0 => {
+                        let mut entries = held.into_iter();
+                        (0..lo).take_while(|_| entries.next().is_some()).for_each(drop);
+                        Next::Entries(entries)
+                    }
+                    at => {
+                        let splits = splits.get_or_init(|| {
+                            let keys = held.into_iter().skip(SPLIT).step_by(SPLIT);
+                            keys.map(|(k, _)| k as *const Value).collect()
+                        });
+                        let mut entries: EntriesFrom = match splits.get(at - 1) {
+                            Some(key) => {
+                                let from = Bound::Included(unsafe { &**key });
+                                Box::new(held.range::<Value, _>((from, Bound::Unbounded)))
+                            }
+                            None => Box::new(std::iter::empty()),
+                        };
+                        let rest = at * SPLIT..lo;
+                        rest.take_while(|_| entries.next().is_some()).for_each(drop);
+                        Next::EntriesFrom(entries)
+                    }
+                }
+            }
+        };
+        Cursor { next, parts: NO_PARTS }
+    }
+}
+
+/// The parts of a cursor that stands on no slot.
+const NO_PARTS: [*const Value; 2] = [std::ptr::null(); 2];
+
+impl Cursor {
+    fn step(&mut self) {
+        let entry = |e: Option<(&'static Value, &'static Value)>| match e {
+            Some((k, v)) => [k as *const Value, v as *const Value],
+            None => NO_PARTS,
+        };
+        self.parts = match &mut self.next {
+            Next::Cell(cell) => match list::split(unsafe { &**cell }) {
+                Some((head, tail)) => {
+                    *cell = tail;
+                    [head, std::ptr::null()]
+                }
+                None => NO_PARTS,
+            },
+            Next::Entries(entries) => entry(entries.next()),
+            Next::EntriesFrom(entries) => entry(entries.next()),
+        }
+    }
+}
+
+/// A part of the slot `cursor` stands on: a list's head or a map's key
+/// (0), a map's value (1).
+fn cursor_part<'a>(cursor: *mut Cursor, part: usize) -> Option<&'a Value> {
+    unsafe { (*cursor).parts.get(part)?.as_ref() }
 }
 
 jit_helpers! { registry = collection_helpers;
 
-/// The spine of a List value's heads, consuming it; the caller owns the
-/// spine and drops it (`graphix_spine_drop`). A non-list (the tainted
-/// placeholder) has no slot.
-fn graphix_list_spine(tv: TagValue) -> *mut Spine {
-    let held = tv.value();
-    let mut refs: LPooled<Vec<*const Value>> = LPooled::take();
-    // a head lives in its cell's array, which does not move with `held`
-    refs.extend(list::heads(&held).map(|head| head as *const Value));
-    Box::into_raw(Box::new(Spine { refs, stride: 1, held }))
+/// A List or a Map value to walk in place, consuming it; the caller owns
+/// the [`Walked`] and drops it (`graphix_walk_drop`). Any other value
+/// (the tainted placeholder) has no slot.
+fn graphix_walk(tv: TagValue) -> *mut Walked {
+    Box::into_raw(Walked::new(tv.value()))
 }
 
-/// The number of slots a spine indexes.
-fn graphix_spine_len(spine: *mut Spine) -> usize {
-    let spine = unsafe { &*spine };
-    spine.refs.len() / spine.stride
+/// The number of slots of a walked collection.
+fn graphix_walk_len(walked: *mut Walked) -> usize {
+    unsafe { &*walked }.len
 }
 
-/// Drop a spine.
-fn graphix_spine_drop(spine: *mut Spine) {
-    assert!(!spine.is_null(), "graphix_spine_drop: null spine — JIT codegen bug");
-    drop(unsafe { Box::from_raw(spine) })
+/// Drop a walked collection, once no cursor reads it.
+fn graphix_walk_drop(walked: *mut Walked) {
+    assert!(!walked.is_null(), "graphix_walk_drop: null — JIT codegen bug");
+    drop(unsafe { Box::from_raw(walked) })
 }
 
-/// Part `idx` of a spine as owned ValArray bits.
-fn graphix_spine_get_array(spine: *mut Spine, idx: usize) -> u64 {
-    va_bits(slot_array(spine_part(spine, idx)).clone())
+/// A cursor into `walked` whose first step stands on slot `lo`; the
+/// caller owns it and drops it (`graphix_cursor_drop`).
+fn graphix_walk_cursor(walked: *mut Walked, lo: usize) -> *mut Cursor {
+    Box::into_raw(Box::new(unsafe { &*walked }.cursor(lo)))
 }
 
-/// As [`graphix_spine_get_array`], an owned `ArcStr`.
-fn graphix_spine_get_arcstr(spine: *mut Spine, idx: usize) -> u64 {
-    arcstr_bits(slot_arcstr(spine_part(spine, idx)))
+/// Step a cursor to its next slot.
+fn graphix_cursor_next(cursor: *mut Cursor) {
+    unsafe { &mut *cursor }.step()
 }
 
-/// As [`graphix_spine_get_array`], an owned `Value`.
-fn graphix_spine_get_value(spine: *mut Spine, idx: usize) -> TagValue {
-    TagValue::fired(spine_part(spine, idx).cloned().unwrap_or(Value::Null))
+/// Drop a cursor.
+fn graphix_cursor_drop(cursor: *mut Cursor) {
+    assert!(!cursor.is_null(), "graphix_cursor_drop: null — JIT codegen bug");
+    drop(unsafe { Box::from_raw(cursor) })
+}
+
+/// A part of the cursor's slot (a list's head or a map's key, 0; a map's
+/// value, 1) as owned ValArray bits.
+fn graphix_cursor_get_array(cursor: *mut Cursor, part: usize) -> u64 {
+    va_bits(slot_array(cursor_part(cursor, part)).clone())
+}
+
+/// As [`graphix_cursor_get_array`], an owned `ArcStr`.
+fn graphix_cursor_get_arcstr(cursor: *mut Cursor, part: usize) -> u64 {
+    arcstr_bits(slot_arcstr(cursor_part(cursor, part)))
+}
+
+/// As [`graphix_cursor_get_array`], an owned `Value`.
+fn graphix_cursor_get_value(cursor: *mut Cursor, part: usize) -> TagValue {
+    TagValue::fired(cursor_part(cursor, part).cloned().unwrap_or(Value::Null))
 }
 
 /// A List value's first cell as owned ValArray bits, consuming it: what a
@@ -1365,55 +1496,6 @@ fn graphix_list_cells(tv: TagValue) -> u64 {
 /// nil or no cell, which ends a walk.
 fn graphix_list_next(bits: u64) -> u64 {
     list::tail_cell(unsafe { va_ref(&bits) }).map_or(0, va_borrowed_bits)
-}
-
-/// Open a walk of a Map value's entries, consuming it; the caller owns
-/// the walk and drops it (`graphix_map_walk_drop`). A non-map (the
-/// tainted placeholder) is a walk of no entry.
-fn graphix_map_walk(tv: TagValue) -> *mut MapWalk {
-    let (held, walked) = match tv.value() {
-        Value::Map(m) => (Box::new(m), true),
-        _ => (Box::new(netidx_value::Map::new()), false),
-    };
-    // SAFETY: the map is boxed, so it does not move while the walk lives,
-    // and `iter` is dropped before `held`.
-    let map: &'static netidx_value::Map = unsafe { &*(&*held as *const _) };
-    let iter = walked.then(|| map.into_iter());
-    Box::into_raw(Box::new(MapWalk { iter, entry: None, held }))
-}
-
-/// The number of entries the walk has in all: its map's length.
-fn graphix_map_walk_len(walk: *mut MapWalk) -> usize {
-    let walk = unsafe { &*walk };
-    walk.iter.as_ref().map_or(0, |_| walk.held.len())
-}
-
-/// Step the walk to its next entry.
-fn graphix_map_walk_next(walk: *mut MapWalk) {
-    let walk = unsafe { &mut *walk };
-    walk.entry = walk.iter.as_mut().and_then(|it| it.next())
-}
-
-/// The key (`part` 0) or the value (1) of the walk's entry as owned
-/// ValArray bits.
-fn graphix_map_entry_get_array(walk: *mut MapWalk, part: usize) -> u64 {
-    va_bits(slot_array(entry_part(walk, part)).clone())
-}
-
-/// As [`graphix_map_entry_get_array`], an owned `ArcStr`.
-fn graphix_map_entry_get_arcstr(walk: *mut MapWalk, part: usize) -> u64 {
-    arcstr_bits(slot_arcstr(entry_part(walk, part)))
-}
-
-/// As [`graphix_map_entry_get_array`], an owned `Value`.
-fn graphix_map_entry_get_value(walk: *mut MapWalk, part: usize) -> TagValue {
-    TagValue::fired(entry_part(walk, part).cloned().unwrap_or(Value::Null))
-}
-
-/// Drop a walk [`graphix_map_walk`] opened.
-fn graphix_map_walk_drop(walk: *mut MapWalk) {
-    assert!(!walk.is_null(), "graphix_map_walk_drop: null walk — JIT codegen bug");
-    drop(unsafe { Box::from_raw(walk) })
 }
 
 /// Finalize a value buf into the List of its elements, consuming the buf.
@@ -1844,17 +1926,10 @@ macro_rules! prim_family {
             })*
         }
     };
-    (spine_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
+    (cursor_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
         jit_helpers! { registry = $registry;
-            $(fn $name(spine: *mut Spine, idx: usize) -> $t {
-                spine_part(spine, idx).map($read).unwrap_or_default()
-            })*
-        }
-    };
-    (map_entry_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
-        jit_helpers! { registry = $registry;
-            $(fn $name(walk: *mut MapWalk, part: usize) -> $t {
-                entry_part(walk, part).map($read).unwrap_or_default()
+            $(fn $name(cursor: *mut Cursor, part: usize) -> $t {
+                cursor_part(cursor, part).map($read).unwrap_or_default()
             })*
         }
     };
@@ -1911,32 +1986,18 @@ prim_family! { valarray_get valarray_get_helpers:
     graphix_valarray_get_bool, u8, read_slot_bool;
 }
 
-prim_family! { spine_get spine_get_helpers:
-    graphix_spine_get_i64, i64, read_slot_i64;
-    graphix_spine_get_u64, u64, read_slot_u64;
-    graphix_spine_get_i32, i32, read_slot_i32;
-    graphix_spine_get_u32, u32, read_slot_u32;
-    graphix_spine_get_i16, i16, read_slot_i16;
-    graphix_spine_get_u16, u16, read_slot_u16;
-    graphix_spine_get_i8, i8, read_slot_i8;
-    graphix_spine_get_u8, u8, read_slot_u8;
-    graphix_spine_get_f64, f64, read_slot_f64;
-    graphix_spine_get_f32, f32, read_slot_f32;
-    graphix_spine_get_bool, u8, read_slot_bool;
-}
-
-prim_family! { map_entry_get map_entry_get_helpers:
-    graphix_map_entry_get_i64, i64, read_slot_i64;
-    graphix_map_entry_get_u64, u64, read_slot_u64;
-    graphix_map_entry_get_i32, i32, read_slot_i32;
-    graphix_map_entry_get_u32, u32, read_slot_u32;
-    graphix_map_entry_get_i16, i16, read_slot_i16;
-    graphix_map_entry_get_u16, u16, read_slot_u16;
-    graphix_map_entry_get_i8, i8, read_slot_i8;
-    graphix_map_entry_get_u8, u8, read_slot_u8;
-    graphix_map_entry_get_f64, f64, read_slot_f64;
-    graphix_map_entry_get_f32, f32, read_slot_f32;
-    graphix_map_entry_get_bool, u8, read_slot_bool;
+prim_family! { cursor_get cursor_get_helpers:
+    graphix_cursor_get_i64, i64, read_slot_i64;
+    graphix_cursor_get_u64, u64, read_slot_u64;
+    graphix_cursor_get_i32, i32, read_slot_i32;
+    graphix_cursor_get_u32, u32, read_slot_u32;
+    graphix_cursor_get_i16, i16, read_slot_i16;
+    graphix_cursor_get_u16, u16, read_slot_u16;
+    graphix_cursor_get_i8, i8, read_slot_i8;
+    graphix_cursor_get_u8, u8, read_slot_u8;
+    graphix_cursor_get_f64, f64, read_slot_f64;
+    graphix_cursor_get_f32, f32, read_slot_f32;
+    graphix_cursor_get_bool, u8, read_slot_bool;
 }
 
 prim_family! { struct_get struct_get_helpers:

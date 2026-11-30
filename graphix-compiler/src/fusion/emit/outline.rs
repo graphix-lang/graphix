@@ -15,7 +15,8 @@ use super::{
     record::KernelConst,
     scaffold::LoopBody,
     scaffold::{
-        Accs, Iteration, LoopFrame, Parts, Sink, SinkKind, Slots, Sunk, open_sink,
+        Accs, Iteration, LoopFrame, Parts, Sink, SinkKind, Slots, Sunk, close_cursor,
+        open_cursor, open_sink,
     },
 };
 use crate::{
@@ -371,10 +372,13 @@ fn emit_range(
         tables,
         pending: Vec::new(),
     });
+    let cursor = open_cursor(cx, r.parts, r.src, r.lo)?;
     let frame = LoopFrame::blocks(cx, i_var, r.hi, r.entered);
-    let slots = Slots { src: r.src, parts: r.parts, src_disc: r.src_disc, sink, accs };
+    let slots =
+        Slots { src: r.src, parts: r.parts, cursor, src_disc: r.src_disc, sink, accs };
     iteration(cx, &frame, &slots)?;
     frame.end(cx);
+    close_cursor(cx, cursor)?;
     let closed =
         cx.ctx.closed_frame.borrow_mut().take().expect("the loop closed its frame");
     let store = |cx: &mut BodyCx, v, i| {

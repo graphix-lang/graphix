@@ -147,9 +147,9 @@ fn kept_element(t: &Type) -> Option<Type> {
 
 /// Emit a List/Map HOF source: marshal the collection Value owned and
 /// hand it to `helper`, which consumes it and answers what the loop reads
-/// its slots from (`parts`): a list's spine, its first cell to walk
-/// (`graphix_list_cells`), or a map flattened to pairs. The
-/// [`scaffold::ArraySrc`] owns it.
+/// its slots from (`parts`): the collection to walk (`graphix_walk`), a
+/// list's first cell (`graphix_list_cells`), or a map flattened to pairs.
+/// The [`scaffold::ArraySrc`] owns it.
 fn emit_walked_source<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
@@ -197,9 +197,7 @@ impl Flavor {
                     parts: Parts::Array,
                 })
             }
-            Self::List => {
-                emit_walked_source(cx, source, "graphix_list_spine", Parts::Spine)
-            }
+            Self::List => emit_walked_source(cx, source, "graphix_walk", Parts::Walked),
             Self::CMap => {
                 emit_walked_source(cx, source, "graphix_cmap_to_pairs", Parts::Array)
             }
@@ -242,10 +240,10 @@ fn predicate_is_bool<R: Rt>(body: &Node<R>) -> bool {
         == Some(PrimType::Bool)
 }
 
-/// Emit a fold over `source` built by `emit`. A map is walked in place,
-/// an entry a slot, and so is a list whose body keeps no per-slot state
-/// (`facts`), a cell a slot; any other source is the array every loop
-/// reads. The source's firing folds into the result.
+/// Emit a fold over `source` built by `emit`. A list or a map is walked
+/// in place: a list whose body keeps no per-slot state (`facts`) by its
+/// cells alone, with no count; any other through a cursor, its length
+/// known before the loop. The source's firing folds into the result.
 fn emit_fold<'a, 'f, 'c, R: Rt>(
     cx: &mut BodyCx<'a, 'f, 'c>,
     source: &Node<R>,
@@ -260,13 +258,13 @@ fn emit_fold<'a, 'f, 'c, R: Rt>(
         Flavor::List if facts.stateless() => scaffold::FoldSrc::Cells(
             emit_walked_source(cx, source, "graphix_list_cells", Parts::Array)?,
         ),
-        Flavor::CMap => {
-            let map = emit::emit_owned_value_operand_node(cx, source)?;
-            scaffold::FoldSrc::entries(cx, map)?
-        }
-        Flavor::Array | Flavor::List => {
-            scaffold::FoldSrc::Array(flavor.emit_source(cx, source)?)
-        }
+        Flavor::List | Flavor::CMap => scaffold::FoldSrc::Slots(emit_walked_source(
+            cx,
+            source,
+            "graphix_walk",
+            Parts::Walked,
+        )?),
+        Flavor::Array => scaffold::FoldSrc::Slots(flavor.emit_source(cx, source)?),
     };
     let disc = src.disc();
     let (result, flags) = emit(cx, src)?;

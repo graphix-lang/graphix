@@ -43,15 +43,16 @@ use super::{
     lower::StateSite,
     outline,
     scalar::{
-        map_entry_get_helper, prim_to_clif, scalar_to_payload_i64, spine_get_helper,
-        valarray_get_helper, widen_to_i64,
+        cursor_get_helper, prim_to_clif, scalar_to_payload_i64, valarray_get_helper,
+        widen_to_i64,
     },
 };
 
-/// What a HOF loop reads its slots from by index: an array, or the spine
-/// of a list (`graphix_list_spine`), which the loop owns. The scaffold
-/// drops an `Owned` array after the loop; an input bound as an env local
-/// is `Borrowed` or it double-drops on the normal path.
+/// What a HOF loop reads its slots from: an array, by index, or a list
+/// or a map walked in place (`graphix_walk`), which the loop owns and
+/// reads through a cursor ([`Parts::Walked`]). The scaffold drops an
+/// `Owned` array after the loop; an input bound as an env local is
+/// `Borrowed` or it double-drops on the normal path.
 pub struct ArraySrc {
     pub ptr: ClifValue,
     /// The source's full disc: its STALE bit is inherited by the bound
@@ -66,8 +67,8 @@ impl ArraySrc {
     /// there frees it; pair with [`Self::drop_held`].
     pub(super) fn hold(&self, cx: &mut BodyCx) {
         match self.parts {
-            Parts::Spine => open_buf(cx, BufKind::Spine, self.ptr),
-            Parts::Array | Parts::Entry => {
+            Parts::Walked => open_buf(cx, BufKind::Walked, self.ptr),
+            Parts::Array => {
                 if self.ownership == CompositeSource::Owned {
                     cx.hold(LocalKind::Composite, CompiledExpr::new(self.disc, self.ptr));
                 }
@@ -78,11 +79,11 @@ impl ArraySrc {
     /// Drop an owned source [`Self::hold`] held, and end the hold.
     pub(super) fn drop_held(&self, cx: &mut BodyCx) -> Result<()> {
         match self.parts {
-            Parts::Spine => {
+            Parts::Walked => {
                 close_buf(cx);
-                cx.call_helper("graphix_spine_drop", &[self.ptr])?;
+                cx.call_helper("graphix_walk_drop", &[self.ptr])?;
             }
-            Parts::Array | Parts::Entry => {
+            Parts::Array => {
                 self.drop(cx)?;
                 if self.ownership == CompositeSource::Owned {
                     cx.release();
@@ -103,36 +104,93 @@ impl ArraySrc {
     /// The source's slot count.
     fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
         let helper = match self.parts {
-            Parts::Spine => "graphix_spine_len",
-            Parts::Array | Parts::Entry => "graphix_valarray_len",
+            Parts::Walked => "graphix_walk_len",
+            Parts::Array => "graphix_valarray_len",
         };
         Ok(cx.call_helper(helper, &[self.ptr])?[0])
     }
 }
 
-/// A fold's source: an array read by index, or a collection the loop
-/// walks in place.
+/// Open the cursor a loop in the function being emitted reads a walked
+/// source through, its first step standing on slot `lo`; `None` for an
+/// array. Every exit drops it until [`close_cursor`] does.
+pub(super) fn open_cursor(
+    cx: &mut BodyCx,
+    parts: Parts,
+    src: ClifValue,
+    lo: ClifValue,
+) -> Result<Option<ClifValue>> {
+    match parts {
+        Parts::Array => Ok(None),
+        Parts::Walked => {
+            let cursor = cx.call_helper("graphix_walk_cursor", &[src, lo])?[0];
+            open_buf(cx, BufKind::Cursor, cursor);
+            Ok(Some(cursor))
+        }
+    }
+}
+
+/// Drop the cursor [`open_cursor`] opened, once its loop has ended.
+pub(super) fn close_cursor(cx: &mut BodyCx, cursor: Option<ClifValue>) -> Result<()> {
+    if let Some(cursor) = cursor {
+        close_buf(cx);
+        cx.call_helper("graphix_cursor_drop", &[cursor])?;
+    }
+    Ok(())
+}
+
+/// Bind what a slot's callback takes of its source: an array's element
+/// at index `i`, or, the cursor stepped to the slot, a list's head or a
+/// map's key and value. `named` leaves out a walked part the callback
+/// does not name, which only a loop that never moves its element into
+/// its result may ask.
+fn bind_slot(
+    cx: &mut BodyCx,
+    (parts, src, cursor): (Parts, ClifValue, Option<ClifValue>),
+    src_disc: ClifValue,
+    i: ClifValue,
+    elems: &[HofElem],
+    named: bool,
+) -> Result<SlotBound> {
+    let mut bound = SlotBound::default();
+    match (parts, cursor, elems) {
+        (Parts::Array, _, [elem]) => {
+            bound.0.push(bind_elem(cx, Parts::Array, src_disc, src, i, elem)?)
+        }
+        (Parts::Walked, Some(cursor), elems) => {
+            cx.call_helper("graphix_cursor_next", &[cursor])?;
+            for (part, elem) in elems.iter().enumerate() {
+                if named && elem.names_nothing() {
+                    continue;
+                }
+                let part = cx.b.ins().iconst(types::I64, part as i64);
+                bound.0.push(bind_elem(cx, Parts::Walked, src_disc, cursor, part, elem)?)
+            }
+        }
+        _ => {
+            return Err(anyhow!(
+                "a slot's callback takes its source's element, or a map's key and value"
+            ));
+        }
+    }
+    Ok(bound)
+}
+
+/// A fold's source: one a loop reads by slot ([`ArraySrc`]), or a list
+/// the fold alone walks with no count.
 pub enum FoldSrc {
-    Array(ArraySrc),
+    Slots(ArraySrc),
     /// A list, `ptr` its first cell: a cell a slot. It has no length
     /// until its loop ends.
     Cells(ArraySrc),
-    /// A map's entries through `walk` (a `graphix_map_walk`), an entry
-    /// a slot; `disc` is the map's.
-    Entries {
-        walk: ClifValue,
-        disc: ClifValue,
-    },
 }
 
 /// Where an open fold's slot finds its element.
 enum At {
-    /// At the slot's index in the array.
-    Index(ArraySrc),
+    /// In the source's slot, through its cursor where it is walked.
+    Slot { src: ArraySrc, cursor: Option<ClifValue> },
     /// The head of `cell`'s cell of `list`; `next` is the cell after it.
     Cell { list: ArraySrc, cell: Variable, next: ClifValue },
-    /// The entry `walk` stands on.
-    Entry { walk: ClifValue, disc: ClifValue },
 }
 
 /// A fold's open loop over its [`FoldSrc`].
@@ -142,45 +200,29 @@ struct FoldLoop {
 }
 
 impl FoldSrc {
-    /// Open a walk of the map value `map`, which it consumes; every exit
-    /// drops the walk until [`FoldLoop::close`] does.
-    pub(super) fn entries(cx: &mut BodyCx, map: CompiledExpr) -> Result<Self> {
-        let walk = cx.call_helper("graphix_map_walk", &[map.disc, map.payload])?[0];
-        open_buf(cx, BufKind::MapWalk, walk);
-        Ok(FoldSrc::Entries { walk, disc: map.disc })
+    fn src(&self) -> &ArraySrc {
+        match self {
+            FoldSrc::Slots(src) | FoldSrc::Cells(src) => src,
+        }
     }
 
     /// The source's disc, which its elements and the result inherit.
     pub(super) fn disc(&self) -> ClifValue {
-        match self {
-            FoldSrc::Array(src) | FoldSrc::Cells(src) => src.disc,
-            FoldSrc::Entries { disc, .. } => *disc,
-        }
+        self.src().disc
     }
 
-    /// Hold an owned source while its loop emits.
-    fn hold(&self, cx: &mut BodyCx) {
-        match self {
-            FoldSrc::Array(src) | FoldSrc::Cells(src) => src.hold(cx),
-            FoldSrc::Entries { .. } => (),
-        }
-    }
-
-    /// The slot count the source knows before its loop: an array's or a
-    /// map's length, and 0 for a list, whose [`FoldLoop::close`] counts.
+    /// The slot count the source knows before its loop, and 0 for a
+    /// list's cells, whose [`FoldLoop::close`] counts.
     fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
         match self {
-            FoldSrc::Array(src) => src.len(cx),
-            FoldSrc::Entries { walk, .. } => {
-                Ok(cx.call_helper("graphix_map_walk_len", &[*walk])?[0])
-            }
+            FoldSrc::Slots(src) => src.len(cx),
             FoldSrc::Cells(_) => Ok(cx.b.ins().iconst(types::I64, 0)),
         }
     }
 
     /// Open the loop over the source's slots; the builder ends in its
-    /// body. A list's body keeps no per-slot state (`sites` is empty),
-    /// so its tables are never sized.
+    /// body. A list walked by its cells keeps no per-slot state (`sites`
+    /// is empty), so its tables are never sized.
     fn open(
         self,
         cx: &mut BodyCx,
@@ -189,18 +231,15 @@ impl FoldSrc {
         entered: ClifValue,
     ) -> Result<FoldLoop> {
         let list = match self {
-            FoldSrc::Array(src) => {
+            FoldSrc::Slots(src) => {
+                let zero = cx.b.ins().iconst(types::I64, 0);
+                let cursor = open_cursor(cx, src.parts, src.ptr, zero)?;
                 let lp = open_loop(cx, len, src.disc, sites, entered)?;
-                return Ok(FoldLoop { lp, at: At::Index(src) });
-            }
-            FoldSrc::Entries { walk, disc } => {
-                let lp = open_loop(cx, len, disc, sites, entered)?;
-                cx.call_helper("graphix_map_walk_next", &[walk])?;
-                return Ok(FoldLoop { lp, at: At::Entry { walk, disc } });
+                return Ok(FoldLoop { lp, at: At::Slot { src, cursor } });
             }
             FoldSrc::Cells(list) => list,
         };
-        debug_assert!(sites.is_empty(), "a walked list's slots keep no state");
+        debug_assert!(sites.is_empty(), "a list walked by its cells keeps no slot state");
         let i_var = cx.b.declare_var(types::I64);
         let zero = cx.b.ins().iconst(types::I64, 0);
         cx.b.def_var(i_var, zero);
@@ -225,47 +264,30 @@ impl FoldSrc {
 }
 
 impl FoldLoop {
-    /// Bind what the callback takes of this slot: the array's element at
-    /// the slot's index, the head of the list's cell, or the key and the
-    /// value of the entry the walk stands on, read from the map.
+    /// Bind what the callback takes of this slot ([`bind_slot`]), or the
+    /// head of a list's cell.
     fn bind(
         &self,
         cx: &mut BodyCx,
         i: ClifValue,
         elems: &[HofElem],
-    ) -> Result<FoldBound> {
-        let mut bound = FoldBound::default();
+    ) -> Result<SlotBound> {
         match (&self.at, elems) {
-            (At::Index(src), [elem]) => {
-                bound.0.push(bind_elem(cx, src.parts, src.disc, src.ptr, i, elem)?)
+            (At::Slot { src, cursor }, elems) => {
+                bind_slot(cx, (src.parts, src.ptr, *cursor), src.disc, i, elems, true)
             }
             (At::Cell { list, cell, .. }, [elem]) => {
                 let cur = cx.b.use_var(*cell);
                 let head = cx.b.ins().iconst(types::I64, crate::node::list::HEAD as i64);
-                bound.0.push(bind_elem(cx, Parts::Array, list.disc, cur, head, elem)?)
+                let bound = bind_elem(cx, Parts::Array, list.disc, cur, head, elem)?;
+                Ok(SlotBound(smallvec::smallvec![bound]))
             }
-            (At::Entry { walk, disc }, [_, _]) => {
-                for (part, elem) in elems.iter().enumerate() {
-                    if elem.names_nothing() {
-                        continue;
-                    }
-                    let kind = elem_kind(elem)?;
-                    let part = cx.b.ins().iconst(types::I64, part as i64);
-                    let read = read_elem(cx, Parts::Entry, *walk, part, kind)?;
-                    bound.0.push(bind_read(cx, *disc, kind, read, elem)?)
-                }
-            }
-            _ => {
-                return Err(anyhow!(
-                    "a fold's callback takes its source's element, or a map's key and value"
-                ));
-            }
+            (At::Cell { .. }, _) => Err(anyhow!("a list's fold takes one element")),
         }
-        Ok(bound)
     }
 
-    /// End the loop and release the source; a walked source's count is
-    /// its length, which `flags` takes.
+    /// End the loop and release the source; a walked list's count is its
+    /// length, which `flags` takes.
     fn close(self, cx: &mut BodyCx, flags: &mut SlotFlags) -> Result<()> {
         let FoldLoop { lp, at } = self;
         let i_var = lp.i_var;
@@ -274,15 +296,13 @@ impl FoldLoop {
         }
         lp.close(cx)?;
         match at {
-            At::Index(src) => src.drop_held(cx),
+            At::Slot { src, cursor } => {
+                close_cursor(cx, cursor)?;
+                src.drop_held(cx)
+            }
             At::Cell { list, .. } => {
                 flags.len = cx.b.use_var(i_var);
                 list.drop_held(cx)
-            }
-            At::Entry { walk, .. } => {
-                close_buf(cx);
-                cx.call_helper("graphix_map_walk_drop", &[walk])?;
-                Ok(())
             }
         }
     }
@@ -345,12 +365,12 @@ impl Bound {
     }
 }
 
-/// What a fold's slot bound of its source: its element, or a map's key
-/// and value.
+/// What a slot bound of its source: its element, or a map's key and
+/// value, less any part the callback does not name.
 #[derive(Default)]
-struct FoldBound(SmallVec<[Bound; 2]>);
+struct SlotBound(SmallVec<[Bound; 2]>);
 
-impl FoldBound {
+impl SlotBound {
     /// Drop what the slot bound, once the body has consumed it.
     fn drop(&self, cx: &mut BodyCx) -> Result<()> {
         for bound in self.0.iter() {
@@ -386,13 +406,13 @@ fn carry_disc(
 }
 
 /// What a read's base is and what its index counts: a composite's array
-/// and its elements, a spine and its parts, or a map walk and its entry's
-/// key (0) and value (1).
+/// and its elements, or a cursor into a walked collection and the parts
+/// of the slot it stands on (a list's head or a map's key, 0; a map's
+/// value, 1).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Parts {
     Array,
-    Spine,
-    Entry,
+    Walked,
 }
 
 /// Read part `idx` of `base` as a local of `kind`: its clean disc and
@@ -409,14 +429,10 @@ fn read_elem(
         (Parts::Array, LocalKind::Composite) => "graphix_valarray_get_array",
         (Parts::Array, LocalKind::String) => "graphix_valarray_get_arcstr",
         (Parts::Array, LocalKind::Value) => "graphix_valarray_get_value",
-        (Parts::Spine, LocalKind::Scalar(p)) => spine_get_helper(p),
-        (Parts::Spine, LocalKind::Composite) => "graphix_spine_get_array",
-        (Parts::Spine, LocalKind::String) => "graphix_spine_get_arcstr",
-        (Parts::Spine, LocalKind::Value) => "graphix_spine_get_value",
-        (Parts::Entry, LocalKind::Scalar(p)) => map_entry_get_helper(p),
-        (Parts::Entry, LocalKind::Composite) => "graphix_map_entry_get_array",
-        (Parts::Entry, LocalKind::String) => "graphix_map_entry_get_arcstr",
-        (Parts::Entry, LocalKind::Value) => "graphix_map_entry_get_value",
+        (Parts::Walked, LocalKind::Scalar(p)) => cursor_get_helper(p),
+        (Parts::Walked, LocalKind::Composite) => "graphix_cursor_get_array",
+        (Parts::Walked, LocalKind::String) => "graphix_cursor_get_arcstr",
+        (Parts::Walked, LocalKind::Value) => "graphix_cursor_get_value",
     };
     let call = cx.call_helper(helper, &[base, idx])?;
     Ok(owned_words(cx.b, kind, &call))
@@ -899,12 +915,22 @@ pub(super) enum Sink {
 pub(super) struct Slots {
     pub(super) src: ClifValue,
     pub(super) parts: Parts,
+    /// The cursor this function's loop reads a walked source through.
+    pub(super) cursor: Option<ClifValue>,
     pub(super) src_disc: ClifValue,
     pub(super) sink: Sink,
     pub(super) accs: Accs,
 }
 
 impl Slots {
+    /// Bind this slot's one element ([`bind_slot`]).
+    fn bind(&self, cx: &mut BodyCx, i: ClifValue, elem: &HofElem) -> Result<Bound> {
+        let src = (self.parts, self.src, self.cursor);
+        let elems = std::slice::from_ref(elem);
+        let mut bound = bind_slot(cx, src, self.src_disc, i, elems, false)?;
+        bound.0.pop().ok_or_else(|| anyhow!("a loop's slot binds its element"))
+    }
+
     fn buf(&self) -> ClifValue {
         match self.sink {
             Sink::Buf(buf) => buf,
@@ -984,9 +1010,12 @@ fn emit_slots(
         return outline::emit_outlined(cx, lp, accs, iteration);
     }
     let sink = open_sink(cx, kind, len)?;
+    let zero = cx.b.ins().iconst(types::I64, 0);
+    let cursor = open_cursor(cx, parts, src, zero)?;
     let lp = open_loop(cx, len, src_disc, &facts.sites, entered)?;
-    iteration(cx, &lp, &Slots { src, parts, src_disc, sink, accs })?;
+    iteration(cx, &lp, &Slots { src, parts, cursor, src_disc, sink, accs })?;
     lp.close(cx)?;
+    close_cursor(cx, cursor)?;
     Ok(match sink {
         Sink::Buf(buf) => Sunk::Buf(finalize_valarray(cx, buf)?),
         Sink::Find { taken, mark, .. } => {
@@ -1175,11 +1204,7 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) = lp.run(
-                cx,
-                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
-                body,
-            )?;
+            let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elem), body)?;
             s.accs.fold(cx, value.disc);
             push_field(cx, buf, value, out_typ, out_src)?;
             bound.drop_leaves(cx)?;
@@ -1202,11 +1227,7 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::PassThrough, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, keep) = lp.run(
-                cx,
-                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
-                predicate,
-            )?;
+            let (bound, keep) = lp.run(cx, |cx, i| s.bind(cx, i, elem), predicate)?;
             s.accs.fold(cx, keep.disc);
             bound.drop_leaves(cx)?;
             cx.env.truncate(lp.mark);
@@ -1245,11 +1266,7 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) = lp.run(
-                cx,
-                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
-                body,
-            )?;
+            let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elem), body)?;
             cx.env.truncate(lp.mark);
             s.accs.fold(cx, value.disc);
             let disc = clean_disc(cx.b, value.disc);
@@ -1298,11 +1315,7 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) = lp.run(
-                cx,
-                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
-                body,
-            )?;
+            let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elem), body)?;
             s.accs.fold(cx, value.disc);
             bound.drop_leaves(cx)?;
             bound.drop_elem(cx)?;
@@ -1435,7 +1448,7 @@ where
     I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, CompositeSource)>,
     F: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, CompositeSource)>,
 {
-    src.hold(cx);
+    src.src().hold(cx);
     let len = src.len(cx)?;
     let kind = acc.local_kind();
     // The acc's TAINT and STALE are loop-carried in its own disc; STALE
@@ -1547,7 +1560,7 @@ where
     I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<CompiledExpr>,
     F: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<SmallVec<[CompiledExpr; 4]>>,
 {
-    src.hold(cx);
+    src.src().hold(cx);
     let len = src.len(cx)?;
     let vars: SmallVec<[Variable; 4]> =
         prims.iter().map(|p| cx.b.declare_var(prim_to_clif(*p))).collect();
@@ -1702,11 +1715,7 @@ where
          lp: &LoopFrame,
          s: &Slots,
          (found_var, result): (Variable, ValueVar)| {
-            let (bound, keep) = lp.run(
-                cx,
-                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
-                predicate,
-            )?;
+            let (bound, keep) = lp.run(cx, |cx, i| s.bind(cx, i, elem), predicate)?;
             s.accs.fold(cx, keep.disc);
             bound.drop_leaves(cx)?;
             cx.env.truncate(lp.mark);
@@ -1760,11 +1769,8 @@ where
          lp: &LoopFrame,
          s: &Slots,
          (found_var, result): (Variable, ValueVar)| {
-            let (bound, (disc, payload)) = lp.run(
-                cx,
-                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
-                body,
-            )?;
+            let (bound, (disc, payload)) =
+                lp.run(cx, |cx, i| s.bind(cx, i, elem), body)?;
             bound.drop_leaves(cx)?;
             bound.drop_elem(cx)?;
             cx.env.truncate(lp.mark);
