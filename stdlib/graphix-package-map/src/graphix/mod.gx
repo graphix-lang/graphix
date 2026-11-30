@@ -11,16 +11,9 @@ let contains_key = 'a: Ordered |m: Map<'a, 'b>, k: 'a| -> bool 'map_contains_key
 let keys = |m: Map<'a, 'b>| -> Array<'a> 'map_keys;
 let values = |m: Map<'a, 'b>| -> Array<'b> 'core_map_values;
 
-let map_pairs = 'c: Ordered |m: Map<'a, 'b>, f: fn(kv: ('a, 'b)) -> ('c, 'd) throws 'e| -> Map<'c, 'd> throws 'e 'map_map;
-let filter_pairs = |m: Map<'a, 'b>, f: fn(kv: ('a, 'b)) -> bool throws 'e| -> Map<'a, 'b> throws 'e 'map_filter;
-let filter_map_pairs = 'c: Ordered |m: Map<'a, 'b>, f: fn(kv: ('a, 'b)) -> [`Keep(('c, 'd)), null] throws 'e| -> Map<'c, 'd> throws 'e 'map_filter_map;
-
-let map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> ('c, 'd) throws 'e| -> Map<'c, 'd> throws 'e
-    map_pairs(m, |(k, v)| f(k, v));
-let filter_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Map<'a, 'b> throws 'e
-    filter_pairs(m, |(k, v)| f(k, v));
-let filter_map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> [`Keep(('c, 'd)), null] throws 'e| -> Map<'c, 'd> throws 'e
-    filter_map_pairs(m, |(k, v)| f(k, v));
+let map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> ('c, 'd) throws 'e| -> Map<'c, 'd> throws 'e 'map_map;
+let filter_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Map<'a, 'b> throws 'e 'map_filter;
+let filter_map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> [`Keep(('c, 'd)), null] throws 'e| -> Map<'c, 'd> throws 'e 'map_filter_map;
 let fold_kv = |m: Map<'a, 'b>, init: 'c, f: fn(acc: 'c, k: 'a, v: 'b) -> 'c throws 'e| -> 'c throws 'e 'map_fold;
 let find_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Option<('a, 'b)> throws 'e {
     let init: Option<('a, 'b)> = null;

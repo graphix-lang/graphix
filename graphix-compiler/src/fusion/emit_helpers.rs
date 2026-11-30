@@ -1275,9 +1275,8 @@ fn graphix_string_buf_push_value(buf: *mut StringBuf, typ: *const Type, tv: TagV
 
 }
 
-// The scaffold loops read an Array by index and walk a List in place, as
-// a fold walks a Map; a Map's other loops flatten it to pairs on entry.
-// List and Map results rebuild on exit through the same
+// The scaffold loops read an Array by index and walk a List or a Map in
+// place. List and Map results rebuild on exit through the same
 // `node::collection` functions the interpreted MapQ/FoldQ use.
 
 /// How far apart a walked collection's split points stand. A cursor
@@ -1460,6 +1459,14 @@ fn graphix_cursor_next(cursor: *mut Cursor) {
     unsafe { &mut *cursor }.step()
 }
 
+/// Push each part of the cursor's slot onto a value buf: what a filter
+/// keeps of a walked collection, a list's head or a map's key then value.
+fn graphix_cursor_keep(cursor: *mut Cursor, buf: *mut LPooled<Vec<Value>>) {
+    let parts = unsafe { (*cursor).parts };
+    let kept = parts.iter().filter_map(|part| unsafe { part.as_ref() });
+    unsafe { &mut *buf }.extend(kept.cloned())
+}
+
 /// Drop a cursor.
 fn graphix_cursor_drop(cursor: *mut Cursor) {
     assert!(!cursor.is_null(), "graphix_cursor_drop: null — JIT codegen bug");
@@ -1539,49 +1546,15 @@ fn graphix_valarray_into_list(bits: u64) -> TagValue {
     TagValue::fired(list::from_iter(arr.iter().cloned()))
 }
 
-/// Flatten a Map value into owned ValArray bits of `[k, v]` pairs in
-/// key order, consuming it; a non-map yields the empty array.
-// CR claude for claude: [perf/low] Every run of a fused Map loop allocates a fresh
-// tuple per entry, plus the flattened array, and the destructuring callback then takes
-// it apart and drops it. map::fold over 16000 entries with one changing costs 2544 us
-// per cycle, against 475 us for the same fold over an Array<(i64, i64)>. Fix: flatten
-// into one ValArray of alternating keys and values, let a callback whose parameter is a
-// two-leaf tuple pattern bind k and v from the two words, and build the pair only where
-// the callback uses it whole. probe:
-// design/review-2026-11-16/repro/x-perf-runtime-map-pair-flatten.sh (x-perf-runtime-05)
-// 2026-11-30 claude: Measured 11-30 (quick profile, pinned, 100,000 elements, best of
-// five), when Eric asked whether fused code really flattens: a fused map::fold is 150
-// ns an entry and the conversion to pairs alone is 166, so the flatten is all of it. A
-// List pays the same way through graphix_list_to_valarray: list::fold is 27.7 ns an
-// element, list::to_array alone 25.8, the bare walk of the cells (list::len) 5.7, and
-// an array fold 2.0. So a loop that walks the cells in place could run a list fold
-// about four times faster. A hand-written recursion over the list pattern is no
-// substitute: 63.8 ns an element, a helper call a step. Eric: 'We should fix that, it's
-// not that difficult to traverse a singly linked list.' The fix is a cursor source for
-// the loop scaffold (a cell pointer, a map iterator) beside the indexed ValArray one.
-// Programs: the session's scratchpad benchx3, the same shape as bench/collection.
-// 2026-11-30 claude: Two parts of this are done without touching the loop (2026-11-30,
-// quick profile, pinned, 100,000 elements, best of five; programs
-// ~/ptmp/bench-nov30/benchx4). list::to_array walked the list twice and cloned every
-// tail as its owning iterator advanced; it now borrows the heads, and a fused list fold
-// went from 27.3 to 15.4 ns an element (list::to_array alone 25.3 to 13.5). And a Map
-// is a collection of its values now, so its Collection::fold (and what derives from it:
-// find, contains, all, count, sum, min, max) folds the array of its values where it
-// folded pairs and threw the key away: 156 to 13.3 ns an entry. What stands: the keyed
-// forms (map::fold_kv, 152 ns an entry, a tuple allocated an entry as this CR says) and
-// map, filter and filter_map over a Map, which need the keys to rebuild it; and a list
-// loop still copies its heads into an array where it could walk the cells (one walk is
-// 5.7 ns an element). A single-pass copy into a pooled buffer measured the same as the
-// two borrowed walks, so the copy is not what is left to win: the cursor source is.
-fn graphix_cmap_to_pairs(tv: TagValue) -> u64 {
-    let v = tv.value();
-    let arr = match &v {
-        Value::Map(m) => ValArray::from_iter(
-            m.into_iter().map(|(k, v)| crate::node::collection::make_pair(k, v)),
-        ),
-        _ => EMPTY_ARR.clone(),
-    };
-    va_bits(arr)
+/// Consume finalized ValArray bits of a filter's kept keys and values,
+/// alternating, and build the `Value::Map` of them
+/// ([`crate::node::collection::entries_to_map`]).
+fn graphix_valarray_into_cmap_kept(bits: u64) -> TagValue {
+    let arr = unsafe { va_owned(bits) };
+    guard_panic(TagValue::phantom(), || {
+        let entries = arr.chunks_exact(2).map(|e| (e[0].clone(), e[1].clone()));
+        TagValue::fired(crate::node::collection::entries_to_map(&mut entries.collect()))
+    })
 }
 
 /// Consume finalized ValArray bits of `[k, v]` pairs and build the

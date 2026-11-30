@@ -19,9 +19,10 @@ use crate::{
         emit::{
             self, BodyCx, CompiledExpr,
             loops::{
-                CallbackParam, FoldParts, callback_param, emit_filter_kind,
-                emit_filter_map_kind, emit_find_kind, emit_find_map_kind,
-                emit_flat_map_kind, emit_fold_kind, emit_init_kind, emit_map_kind,
+                CallbackParam, Elements, FoldParts, callback_param, callback_params,
+                emit_filter_kind, emit_filter_map_kind, emit_find_kind,
+                emit_find_map_kind, emit_flat_map_kind, emit_fold_kind, emit_init_kind,
+                emit_map_kind,
             },
         },
         share::{self, SlotShare},
@@ -161,27 +162,25 @@ type ArgIds = SmallVec<[BindId; 2]>;
 
 trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
     fn len(&self) -> usize;
-    fn values(&self) -> impl Iterator<Item = Value>;
-    /// What each slot's call takes of the collection: its element, or,
-    /// `keyed`, a map's key and value.
-    fn slot_args(&self, _keyed: bool) -> impl Iterator<Item = Args> {
-        self.values().map(|v| smallvec![v])
-    }
+    /// What each slot's call takes of the collection: its element, or a
+    /// map's key and value.
+    fn slot_args(&self) -> impl Iterator<Item = Args>;
     /// The types of [`Self::slot_args`], from the intrinsic's signature.
-    fn slot_types(ft: &FnType, _keyed: bool) -> Result<ArgTypes> {
-        Ok(smallvec![Self::element_type(ft)?])
-    }
+    fn slot_types(ft: &FnType) -> Result<ArgTypes>;
     /// The collection a source value holds; `fired` = the value was
     /// just produced, so a refusal is news worth logging.
     fn select(value: Value, fired: bool) -> Option<Self>;
-    /// The element type the callback takes, from the intrinsic's
-    /// signature.
-    fn element_type(ft: &FnType) -> Result<Type>;
     /// The elements `keep` keeps, as this collection is under `flavor`.
     fn kept(&self, flavor: Flavor, keep: impl Iterator<Item = bool>) -> Option<Value> {
-        let kept = self.values().zip(keep).filter_map(|(v, k)| k.then_some(v));
+        let kept =
+            self.slot_args().zip(keep).filter_map(|(a, k)| k.then(|| element(a))?);
         flavor.build(&mut kept.collect(), false)
     }
+}
+
+/// The element a slot's call took of a collection of single elements.
+fn element(args: Args) -> Option<Value> {
+    args.into_iter().next()
 }
 
 /// The intrinsic's source argument type, dereferenced.
@@ -194,8 +193,8 @@ impl MapCollection for ValArray {
         self.as_ref().len()
     }
 
-    fn values(&self) -> impl Iterator<Item = Value> {
-        self.iter().cloned()
+    fn slot_args(&self) -> impl Iterator<Item = Args> {
+        self.iter().map(|v| smallvec![v.clone()])
     }
 
     fn select(value: Value, _: bool) -> Option<Self> {
@@ -205,9 +204,9 @@ impl MapCollection for ValArray {
         }
     }
 
-    fn element_type(ft: &FnType) -> Result<Type> {
+    fn slot_types(ft: &FnType) -> Result<ArgTypes> {
         match &source_type(ft) {
-            Some(Type::Array(t)) => Ok((**t).clone()),
+            Some(Type::Array(t)) => Ok(smallvec![(**t).clone()]),
             _ => bail!("expected Array, got {}", ft.args[0].typ),
         }
     }
@@ -224,14 +223,8 @@ pub(crate) fn kept(v: &Value) -> Option<&Value> {
     }
 }
 
-/// The Map-HOF pair encoding: each `(k, v)` entry crosses the callback
-/// as the tuple `(k, v)`. Every encoder and decoder, interpreted or JIT,
-/// goes through `make_pair` / [`split_pair`].
-pub(crate) fn make_pair(key: &Value, value: &Value) -> Value {
-    crate::rep::tuple([key.clone(), value.clone()])
-}
-
-/// See [`make_pair`].
+/// The entry a Map HOF's callback answers as the tuple `(k, v)`; both
+/// engines read one through here.
 pub(crate) fn split_pair(value: &Value) -> Option<(Value, Value)> {
     match crate::rep::tuple_elems(value)? {
         [k, v] => Some((k.clone(), v.clone())),
@@ -258,6 +251,13 @@ pub(crate) fn pairs_to_map<'a>(
     if check_keys && !kv.iter().all(|(k, _)| super::coretraits::ordered(k)) {
         return None;
     }
+    Some(entries_to_map(&mut kv))
+}
+
+/// The map of `kv`'s entries, which it drains; the last entry of a key
+/// wins. Both engines build a Map HOF's result here, under the
+/// core-trait hooks.
+pub(crate) fn entries_to_map(kv: &mut LPooled<Vec<(Value, Value)>>) -> Value {
     // insert_many keeps the first of equal keys, so it sees them last
     // first; an Ord that is no total order (a user impl) may panic its
     // sort, and the map is then built a pair at a time, wrong but whole
@@ -276,16 +276,24 @@ pub(crate) fn pairs_to_map<'a>(
     // runs Graphix hooks. probe:
     // design/review-2026-11-16/repro/x-panics-map-ord-sort.gx,
     // design/review-2026-11-16/repro/x-panics-map-ord-cast.gx (x-panics-01)
+    // 2026-11-30 claude: The kept site is closed: ValueMap::kept (the node-walk
+    // map::filter) and the fused filter's result now build through entries_to_map,
+    // which holds this catch, so --no-fusion survives a filter under an Ord that is no
+    // total order and prints 'filter 26' as the fused run does (a variant of
+    // x-panics-map-ord-sort.gx with map::filter and map::filter_kv in place of the
+    // union, both engines, exit 0). What stands: fc_map_union's insert_many (the probe
+    // as written still dies on it, both engines) and the two Map::from_iter in
+    // Type::cast_inner.
     let bulk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         CMap::from_iter(kv.iter().rev().cloned())
     }));
-    Some(Value::Map(bulk.unwrap_or_else(|_| {
+    Value::Map(bulk.unwrap_or_else(|_| {
         let mut m = CMap::new();
         for (k, v) in kv.drain(..) {
             m.insert_cow(k, v);
         }
         m
-    })))
+    }))
 }
 
 impl MapCollection for ValueMap {
@@ -293,43 +301,28 @@ impl MapCollection for ValueMap {
         CMap::len(self)
     }
 
-    fn values(&self) -> impl Iterator<Item = Value> {
-        self.into_iter().map(|(k, v)| make_pair(k, v))
+    fn slot_args(&self) -> impl Iterator<Item = Args> {
+        self.into_iter().map(|(k, v)| smallvec![k.clone(), v.clone()])
     }
 
-    fn slot_args(&self, keyed: bool) -> impl Iterator<Item = Args> {
-        self.into_iter().map(move |(k, v)| match keyed {
-            true => smallvec![k.clone(), v.clone()],
-            false => smallvec![make_pair(k, v)],
-        })
-    }
-
-    fn slot_types(ft: &FnType, keyed: bool) -> Result<ArgTypes> {
-        match (&source_type(ft), keyed) {
-            (Some(Type::Map(m)), true) => Ok(smallvec![m.key.clone(), m.value.clone()]),
-            (_, _) => Ok(smallvec![Self::element_type(ft)?]),
+    fn slot_types(ft: &FnType) -> Result<ArgTypes> {
+        match &source_type(ft) {
+            Some(Type::Map(m)) => Ok(smallvec![m.key.clone(), m.value.clone()]),
+            _ => bail!("expected Map, got {}", ft.args[0].typ),
         }
     }
 
-    /// The kept entries are the source's, already a map's: no pairs.
+    /// The kept entries are the source's.
     fn kept(&self, _: Flavor, keep: impl Iterator<Item = bool>) -> Option<Value> {
         let kept = self.into_iter().zip(keep).filter(|(_, k)| *k);
-        Some(Value::Map(CMap::from_iter(kept.map(|((k, v), _)| (k.clone(), v.clone())))))
+        let mut kept = kept.map(|((k, v), _)| (k.clone(), v.clone())).collect();
+        Some(entries_to_map(&mut kept))
     }
 
     fn select(value: Value, _: bool) -> Option<Self> {
         match value {
             Value::Map(m) => Some(m),
             _ => None,
-        }
-    }
-
-    fn element_type(ft: &FnType) -> Result<Type> {
-        match &source_type(ft) {
-            Some(Type::Map(m)) => {
-                Ok(Type::Tuple(Arc::from_iter([m.key.clone(), m.value.clone()])))
-            }
-            _ => bail!("expected Map, got {}", ft.args[0].typ),
         }
     }
 }
@@ -351,8 +344,8 @@ impl MapCollection for ListCollection {
         self.len
     }
 
-    fn values(&self) -> impl Iterator<Item = Value> {
-        list::Iter::new(self.value.clone())
+    fn slot_args(&self) -> impl Iterator<Item = Args> {
+        list::Iter::new(self.value.clone()).map(|v| smallvec![v])
     }
 
     fn select(value: Value, _: bool) -> Option<Self> {
@@ -360,9 +353,9 @@ impl MapCollection for ListCollection {
         Some(Self { value, len })
     }
 
-    fn element_type(ft: &FnType) -> Result<Type> {
+    fn slot_types(ft: &FnType) -> Result<ArgTypes> {
         match &source_type(ft) {
-            Some(Type::List(t)) => Ok((**t).clone()),
+            Some(Type::List(t)) => Ok(smallvec![(**t).clone()]),
             _ => bail!("expected List, got {}", ft.args[0].typ),
         }
     }
@@ -389,11 +382,8 @@ impl MapCollection for IndexRange {
         self.0
     }
 
-    fn values(&self) -> impl Iterator<Item = Value> {
-        fn value(i: usize) -> Value {
-            Value::I64(i as i64)
-        }
-        (0..self.0).map(value)
+    fn slot_args(&self) -> impl Iterator<Item = Args> {
+        (0..self.0).map(|i| smallvec![Value::I64(i as i64)])
     }
 
     fn select(value: Value, fired: bool) -> Option<Self> {
@@ -407,8 +397,8 @@ impl MapCollection for IndexRange {
         Some(Self(n.max(0) as usize))
     }
 
-    fn element_type(_: &FnType) -> Result<Type> {
-        Ok(Type::Primitive(Typ::I64.into()))
+    fn slot_types(_: &FnType) -> Result<ArgTypes> {
+        Ok(smallvec![Type::Primitive(Typ::I64.into())])
     }
 }
 
@@ -736,9 +726,9 @@ struct SlotKind<R: Rt, S> {
 /// Update a collection's source and, when it holds a collection, resize
 /// the slots to it (`make` builds a slot of the call kind the prototype
 /// settled on), build the fresh slots' instances where `build` says, and
-/// deliver each slot its element (`keyed`, a map's key and value): a
-/// fresh slot always, any slot when the elements moved. A bottom source
-/// forgets the length; the slots stay,
+/// deliver each slot its element, or a map's key and value: a fresh slot
+/// always, any slot when the elements moved. A bottom source forgets the
+/// length; the slots stay,
 /// paused when it turns bottom (`kind.call`'s sleep, as a deselected arm's)
 /// and resumed when it returns ([`SourceSeen::Paused`]).
 #[allow(clippy::too_many_arguments)]
@@ -750,7 +740,6 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
     seen: &mut SourceSeen,
     woke: bool,
     build: &mut ProbeSite,
-    keyed: bool,
     kind: SlotKind<R, S>,
     mut make: impl FnMut(&mut ExecCtx<'_, R>, CallKind) -> S,
 ) -> Sourced<C> {
@@ -796,7 +785,7 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
     let fresh = old_len.min(slots.len());
     build_fresh(ctx, &mut slots[fresh..], build, kind.call);
     let from = if moved { 0 } else { fresh };
-    for (slot, args) in slots[from..].iter().zip(source.slot_args(keyed).skip(from)) {
+    for (slot, args) in slots[from..].iter().zip(source.slot_args().skip(from)) {
         for (id, value) in (kind.elements)(slot).iter().zip(args) {
             ctx.deliver(*id, TagValue::tagged(value, tag), Notify::Walk);
         }
@@ -816,19 +805,41 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
 // design/review-2026-11-16/repro/x-rerun-5-nodewalk-slot-memory.sh (x-rerun-5-05)
 #[derive(Debug)]
 struct Slot<R: Rt> {
-    id: BindId,
+    /// The variables its call reads of the collection ([`Args`]).
+    ids: ArgIds,
     call: Node<R>,
     state: SlotState,
+}
+
+/// The arguments a slot's call takes of its collection, from the
+/// callback's `first`: each variable and the node that reads it.
+fn element_args<R: Rt>(
+    ctx: &mut CompileCtx<R>,
+    callback: &Callback,
+    first: usize,
+    element_types: &[Type],
+) -> (ArgIds, SmallVec<[Node<R>; 2]>) {
+    let names: &[&str] = match element_types.len() {
+        1 => &["collection_element"],
+        _ => &["collection_key", "collection_value"],
+    };
+    let (mut ids, mut args) = (ArgIds::new(), SmallVec::new());
+    for (i, (name, typ)) in names.iter().zip(element_types).enumerate() {
+        let (id, element) = callback.slot_arg(ctx, first + i, name, typ);
+        ids.push(id);
+        args.push(element);
+    }
+    (ids, args)
 }
 
 impl<R: Rt> Slot<R> {
     fn new(
         ctx: &mut CompileCtx<R>,
         callback: &Callback,
-        element_type: &Type,
+        element_types: &[Type],
         kind: CallKind,
     ) -> Self {
-        let (id, element) = callback.slot_arg(ctx, 0, "collection_element", element_type);
+        let (ids, args) = element_args(ctx, callback, 0, element_types);
         // CR claude for claude: [bug/low] A slot whose callback is a builtin
         // (`array::init(n, count)`) is never charged to the activation budget. Only a
         // lambda instance's construction calls stack::activation_born, and a builtin
@@ -841,8 +852,8 @@ impl<R: Rt> Slot<R> {
         // activations count. probe:
         // design/review-2026-11-16/repro/x-rerun-3-builtin-slots-uncharged.sh
         // (x-rerun-3-04)
-        let call = callback.call(ctx, smallvec![element], kind);
-        Self { id, call, state: SlotState::Bottom }
+        let call = callback.call(ctx, args, kind);
+        Self { ids, call, state: SlotState::Bottom }
     }
 
     /// The slot's value; `finish` runs only once every slot holds one.
@@ -852,8 +863,40 @@ impl<R: Rt> Slot<R> {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
         self.call.delete(ctx);
-        ctx.rt.store_release(&self.id);
+        for id in self.ids.iter() {
+            ctx.rt.store_release(id);
+        }
     }
+}
+
+/// The parameters a fused loop binds under a prototype's variables.
+fn bound_params(ids: &[BindId]) -> SmallVec<[CallbackParam<'static>; 2]> {
+    ids.iter().map(|id| CallbackParam::bound(literal!("__elem"), *id)).collect()
+}
+
+/// The types of what a slot's call takes of its collection and the
+/// prototype's variables for them, as an image holds them.
+fn encode_elements(
+    types: &[Type],
+    ids: &[BindId],
+    buf: &mut ImageBuf,
+) -> Result<(), PackError> {
+    (types.len() as u8).encode(buf)?;
+    for (t, id) in types.iter().zip(ids) {
+        t.encode(buf)?;
+        id.encode(buf)?;
+    }
+    Ok(())
+}
+
+/// See [`encode_elements`].
+fn decode_elements(buf: &mut &[u8]) -> Result<(ArgTypes, ArgIds), PackError> {
+    let (mut types, mut ids) = (ArgTypes::new(), ArgIds::new());
+    for _ in 0..u8::decode(buf)? {
+        types.push(Type::decode(buf)?);
+        ids.push(BindId::decode(buf)?);
+    }
+    Ok((types, ids))
 }
 
 #[derive(Debug)]
@@ -862,8 +905,9 @@ pub struct MapQBase<R: Rt> {
     pub(crate) prototype: Node<R>,
     op: MapOp,
     flavor: Flavor,
-    element_type: Type,
-    prototype_id: BindId,
+    /// What a slot's call takes of the collection ([`Args`]).
+    element_types: ArgTypes,
+    prototype_ids: ArgIds,
     spec: Arc<Expr>,
     typ: Type,
     check_keys: bool,
@@ -875,8 +919,8 @@ impl<R: Rt> MapQBase<R> {
         prototype: Node<R>,
         op: MapOp,
         flavor: Flavor,
-        element_type: Type,
-        prototype_id: BindId,
+        element_types: ArgTypes,
+        prototype_ids: ArgIds,
         spec: Arc<Expr>,
         typ: Type,
         check_keys: bool,
@@ -886,8 +930,8 @@ impl<R: Rt> MapQBase<R> {
             prototype,
             op,
             flavor,
-            element_type,
-            prototype_id,
+            element_types,
+            prototype_ids,
             spec,
             typ,
             check_keys,
@@ -933,9 +977,9 @@ impl<R: Rt> MapQBase<R> {
         if emit::node_is_bottom(source) || cx.recursion_kernel(call, name).is_none() {
             return Ok(None);
         }
-        let param = CallbackParam::bound(literal!("__elem"), self.prototype_id);
+        let params = bound_params(&self.prototype_ids);
         let prev = cx.swap_recursion_call(Some((call.spec().id, name)));
-        let r = self.emit_op(source, &self.prototype, &param, cx);
+        let r = self.emit_op(source, &self.prototype, &params, cx);
         cx.swap_recursion_call(prev);
         r
     }
@@ -950,30 +994,32 @@ impl<R: Rt> MapQBase<R> {
             return Ok(None);
         }
         let Some(callback) = callback(&self.prototype) else { return Ok(None) };
-        let Some(param) = callback_param(callback, 0, literal!("__elem"), spec)? else {
+        let Some(params) = callback_params(callback, 0, self.element_types.len(), spec)?
+        else {
             return Ok(None);
         };
-        self.emit_op(source, callback.body(), &param, cx)
+        self.emit_op(source, callback.body(), &params, cx)
     }
 
     /// The loop of this traversal over `source`, each slot running `body`
-    /// with its element bound as `param`.
+    /// with what it takes of the collection bound as `params`.
     fn emit_op(
         &self,
         source: &Node<R>,
         body: &Node<R>,
-        param: &CallbackParam,
+        params: &[CallbackParam],
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
-        let (et, flavor) = (&self.element_type, self.flavor);
+        let (et, flavor) = (&self.element_types[..], self.flavor);
+        let elements = Elements { params, types: et };
         match self.op {
-            MapOp::Init => emit_init_kind(cx, source, body, param, flavor),
-            MapOp::Map => emit_map_kind(cx, source, body, param, et, flavor),
-            MapOp::Filter => emit_filter_kind(cx, source, body, param, et, flavor),
-            MapOp::FilterMap => emit_filter_map_kind(cx, source, body, param, et, flavor),
-            MapOp::FlatMap => emit_flat_map_kind(cx, source, body, param, et, flavor),
-            MapOp::Find => emit_find_kind(cx, source, body, param, et, flavor),
-            MapOp::FindMap => emit_find_map_kind(cx, source, body, param, et, flavor),
+            MapOp::Init => emit_init_kind(cx, source, body, elements, flavor),
+            MapOp::Map => emit_map_kind(cx, source, body, elements, flavor),
+            MapOp::Filter => emit_filter_kind(cx, source, body, elements, flavor),
+            MapOp::FilterMap => emit_filter_map_kind(cx, source, body, elements, flavor),
+            MapOp::FlatMap => emit_flat_map_kind(cx, source, body, elements, flavor),
+            MapOp::Find => emit_find_kind(cx, source, body, elements, flavor),
+            MapOp::FindMap => emit_find_map_kind(cx, source, body, elements, flavor),
         }
     }
 
@@ -999,8 +1045,8 @@ impl<R: Rt> MapQBase<R> {
                 elems
             }
             MapOp::Find => {
-                let found = slots.iter().zip(source.values()).find(|(s, _)| taken(s));
-                return Some(found.map_or(Value::Null, |(_, v)| v));
+                let found = slots.iter().zip(source.slot_args()).find(|(s, _)| taken(s));
+                return Some(found.and_then(|(_, a)| element(a)).unwrap_or(Value::Null));
             }
             MapOp::FindMap => {
                 let found = slots.iter().map(Slot::value).find(not_null);
@@ -1053,18 +1099,19 @@ impl<R: Rt, C: MapCollection> MapQ<R, C> {
         if typ.args.len() != 2 || args.len() != 2 {
             bail!("collection map intrinsic requires two arguments")
         }
-        let (source_id, callback) = Callback::of_args(scope, top_id, typ, args, 1)?;
-        let element_type = C::element_type(typ)?;
+        let element_types = C::slot_types(typ)?;
+        let arity = element_types.len();
+        let (source_id, callback) = Callback::of_args(scope, top_id, typ, args, arity)?;
         let source = genn::reference(ctx, source_id, typ.args[0].typ.clone(), top_id);
         let prototype =
-            Slot::new(ctx, &callback, &element_type, CallKind::Prototype(prototype));
+            Slot::new(ctx, &callback, &element_types, CallKind::Prototype(prototype));
         let base = MapQBase::with(
             source,
             prototype.call,
             op,
             flavor,
-            element_type,
-            prototype.id,
+            element_types,
+            prototype.ids,
             spec,
             typ.rtype.clone(),
             true,
@@ -1080,13 +1127,15 @@ impl<R: Rt, C: MapCollection> MapQ<R, C> {
         let CollectionIntrinsic::Map(op, flavor) = intrinsic else {
             return Err(PackError::InvalidFormat);
         };
+        let (source, prototype) = (decode_node(ctx, buf)?, decode_node(ctx, buf)?);
+        let (element_types, prototype_ids) = decode_elements(buf)?;
         let base = MapQBase::with(
-            decode_node(ctx, buf)?,
-            decode_node(ctx, buf)?,
+            source,
+            prototype,
             op,
             flavor,
-            Type::decode(buf)?,
-            BindId::decode(buf)?,
+            element_types,
+            prototype_ids,
             Arc::new(Expr::decode(buf)?),
             Type::decode(buf)?,
             bool::decode(buf)?,
@@ -1343,15 +1392,16 @@ fn build_fresh<R: Rt, S: Send>(
 // (c-collection-01)
 fn skip_idle_slot<R: Rt>(ctx: &mut ExecCtx<'_, R>, slot: &mut Slot<R>) -> bool {
     let NodeView::CallSite(site) = slot.call.view() else { return false };
-    if site.slept.is_set() || site.args.len() != 1 {
+    if site.slept.is_set() || site.args.len() != slot.ids.len() {
         return false;
     }
-    let arg = site.args.values().next().expect("one argument");
-    if arg.stage.is_default()
-        || !arg.node.as_ref().is_some_and(
-            |node| matches!(node.view(), NodeView::Ref(r) if r.id == slot.id),
-        )
-    {
+    let passed = site.args.values().zip(slot.ids.iter()).all(|(arg, id)| {
+        !arg.stage.is_default()
+            && arg.node.as_ref().is_some_and(
+                |node| matches!(node.view(), NodeView::Ref(r) if r.id == *id),
+            )
+    });
+    if !passed {
         return false;
     }
     let Some(ApplyView::Lambda(callback)) = site.resolved_apply() else { return false };
@@ -1425,8 +1475,7 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         CollectionIntrinsic::Map(self.base.op, self.base.flavor).encode(buf)?;
         self.base.source.image_encode(buf)?;
         self.base.prototype.image_encode(buf)?;
-        self.base.element_type.encode(buf)?;
-        self.base.prototype_id.encode(buf)?;
+        encode_elements(&self.base.element_types, &self.base.prototype_ids, buf)?;
         self.base.spec.encode(buf)?;
         self.base.typ.encode(buf)?;
         self.base.check_keys.encode(buf)?;
@@ -1441,7 +1490,7 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         let woke = self.slept.take();
         let old_len = self.slots.len();
         let mut production = None;
-        let (callback, element_type) = (&self.callback, &self.base.element_type);
+        let (callback, element_types) = (&self.callback, &self.base.element_types);
         let Sourced { tag, source, resized, back, paused, moved } = take_source::<_, C, _>(
             ctx,
             &mut self.base.source,
@@ -1450,13 +1499,12 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
             &mut self.seen,
             woke,
             &mut self.fork.build,
-            false,
             SlotKind {
                 delete: Slot::delete,
                 call: |s| &mut s.call,
-                elements: |s| std::slice::from_ref(&s.id),
+                elements: |s| &s.ids,
             },
-            |ctx, kind| Slot::new(ctx, callback, element_type, kind),
+            |ctx, kind| Slot::new(ctx, callback, element_types, kind),
         );
         let Some(source) = source else {
             return self.resident.set_bottom_as(tag);
@@ -1556,7 +1604,9 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         let Self { base, slots, .. } = self;
         base.source.delete(ctx);
         base.prototype.delete(ctx);
-        ctx.rt.store_release(&base.prototype_id);
+        for id in base.prototype_ids.iter() {
+            ctx.rt.store_release(id);
+        }
         for slot in slots.iter_mut() {
             slot.delete(ctx);
         }
@@ -1584,10 +1634,10 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
     /// a run-time callback binds: what it reads is the collection's.
     fn refs(&self, refs: &mut Refs) {
         self.base.source.refs(refs);
-        refs.bound.insert(self.base.prototype_id);
+        refs.bound.extend(self.base.prototype_ids.iter().copied());
         self.base.prototype.refs(refs);
         for slot in self.slots.iter() {
-            refs.bound.insert(slot.id);
+            refs.bound.extend(slot.ids.iter().copied());
             slot.call.refs(refs);
         }
     }
@@ -1632,18 +1682,10 @@ impl<R: Rt> FoldSlot<R> {
         element_types: &[Type],
         kind: CallKind,
     ) -> Self {
-        let names: &[&str] = match element_types.len() {
-            1 => &["collection_element"],
-            _ => &["collection_key", "collection_value"],
-        };
         let (acc_id, acc) = callback.slot_arg(ctx, 0, "collection_acc", acc_type);
+        let (element_ids, elements) = element_args(ctx, callback, 1, element_types);
         let mut args: SmallVec<[Node<R>; 2]> = smallvec![acc];
-        let mut element_ids = ArgIds::new();
-        for (i, (name, typ)) in names.iter().zip(element_types).enumerate() {
-            let (id, element) = callback.slot_arg(ctx, 1 + i, name, typ);
-            element_ids.push(id);
-            args.push(element);
-        }
+        args.extend(elements);
         let call = callback.call(ctx, args, kind);
         Self { acc_id, element_ids, call, state: SlotState::Bottom }
     }
@@ -1742,22 +1784,11 @@ impl<R: Rt> FoldQBase<R> {
         }
         let Some(ftype) = call.resolved_ftype() else { return Ok(None) };
         let acc = CallbackParam::bound(literal!("__acc"), self.prototype_acc);
-        let elements: SmallVec<[CallbackParam; 2]> = self
-            .prototype_elements
-            .iter()
-            .map(|id| CallbackParam::bound(literal!("__elem"), *id))
-            .collect();
-        let fold =
-            FoldParts { init, body: &self.prototype, acc: &acc, elements: &elements };
+        let params = bound_params(&self.prototype_elements);
+        let elements = Elements { params: &params, types: &self.element_types };
+        let fold = FoldParts { init, body: &self.prototype, acc: &acc, elements };
         let prev = cx.swap_recursion_call(Some((call.spec().id, name)));
-        let r = emit_fold_kind(
-            cx,
-            source,
-            fold,
-            &ftype.rtype,
-            &self.element_types,
-            self.flavor,
-        );
+        let r = emit_fold_kind(cx, source, fold, &ftype.rtype, self.flavor);
         cx.swap_recursion_call(prev);
         r
     }
@@ -1776,23 +1807,13 @@ impl<R: Rt> FoldQBase<R> {
         let Some(acc) = callback_param(callback, 0, literal!("__acc"), spec)? else {
             return Ok(None);
         };
-        let mut elements: SmallVec<[CallbackParam; 2]> = SmallVec::new();
-        for i in 0..self.element_types.len() {
-            match callback_param(callback, 1 + i, literal!("__elem"), spec)? {
-                Some(element) => elements.push(element),
-                None => return Ok(None),
-            }
-        }
-        let fold =
-            FoldParts { init, body: callback.body(), acc: &acc, elements: &elements };
-        emit_fold_kind(
-            cx,
-            source,
-            fold,
-            &callback.typ().rtype,
-            &self.element_types,
-            self.flavor,
-        )
+        let Some(params) = callback_params(callback, 1, self.element_types.len(), spec)?
+        else {
+            return Ok(None);
+        };
+        let elements = Elements { params: &params, types: &self.element_types };
+        let fold = FoldParts { init, body: callback.body(), acc: &acc, elements };
+        emit_fold_kind(cx, source, fold, &callback.typ().rtype, self.flavor)
     }
 
     pub(crate) fn callback(&self) -> Option<&GXLambda<R>> {
@@ -1844,7 +1865,7 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
         if typ.args.len() != 3 || args.len() != 3 {
             bail!("collection fold intrinsic requires three arguments")
         }
-        let element_types = C::slot_types(typ, true)?;
+        let element_types = C::slot_types(typ)?;
         let arity = 1 + element_types.len();
         let (source_id, callback) = Callback::of_args(scope, top_id, typ, args, arity)?;
         let init_id = args[1]
@@ -1884,12 +1905,7 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
         };
         let (source, init, prototype) =
             (decode_node(ctx, buf)?, decode_node(ctx, buf)?, decode_node(ctx, buf)?);
-        let mut element_types = ArgTypes::new();
-        let mut prototype_elements = ArgIds::new();
-        for _ in 0..u8::decode(buf)? {
-            element_types.push(Type::decode(buf)?);
-            prototype_elements.push(BindId::decode(buf)?);
-        }
+        let (element_types, prototype_elements) = decode_elements(buf)?;
         let base = FoldQBase::with(
             source,
             init,
@@ -1930,11 +1946,7 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         self.base.source.image_encode(buf)?;
         self.base.init.image_encode(buf)?;
         self.base.prototype.image_encode(buf)?;
-        (self.base.element_types.len() as u8).encode(buf)?;
-        for (t, id) in self.base.element_types.iter().zip(&self.base.prototype_elements) {
-            t.encode(buf)?;
-            id.encode(buf)?;
-        }
+        encode_elements(&self.base.element_types, &self.base.prototype_elements, buf)?;
         self.base.prototype_acc.encode(buf)?;
         self.base.spec.encode(buf)?;
         self.base.typ.encode(buf)?;
@@ -1959,7 +1971,6 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
             &mut self.seen,
             woke,
             &mut self.build,
-            true,
             SlotKind {
                 delete: FoldSlot::delete,
                 call: |s| &mut s.call,

@@ -67,8 +67,12 @@ collection lambda Async through the ordinary fixpoint.
 flat_map, find and find_map, one `(MapOp, Flavor)` pair per intrinsic.
 It keeps one prototype CallSite (for typecheck, analysis and emission)
 plus one live CallSite and last production per ordinal; collection
-adapters supply iteration over Array, List, Map and integer index
-ranges, and the flavor builds the result. `FoldQ` keeps one CallSite
+adapters (`MapCollection`) supply iteration over Array, List, Map and
+integer index ranges, and the flavor builds the result. An adapter says
+what a slot's call takes of its collection (`slot_args`, `slot_types`):
+one element, or a map's key and value, two arguments. No callback takes
+a map's entry as a pair; one that rebuilds a map answers a pair
+(`split_pair`). `FoldQ` keeps one CallSite
 per ordinal plus the accumulator input and the slot's last production,
 which also travels the accumulator chain, a bottom included; source
 changes resize the chain without recreating its retained prefix; an
@@ -107,12 +111,28 @@ carry is one more firing source (it alone covers the empty-source
 chain); taint rides the carry only, so an acc-ignoring callback
 recovers.
 
-**List and Map lower to the SAME array loops** through a FLATTEN
-boundary: `graphix_list_to_valarray` / `graphix_cmap_to_pairs` consume
-the collection Value, the loop runs over the flattened ValArray (the
-`SlotFlags` rule over the flattened length IS the interpreted
-ordinal-slot rule, since MapQ/FoldQ are collection-generic), and
-`graphix_valarray_into_{list,cmap}` rebuild the result. The enabling
+**List and Map run the SAME loops, read in place.** An array is read by
+index; a list or a map is walked (`scaffold::Parts::Walked`), and
+nothing is copied out of it. `graphix_walk` consumes the collection
+Value and answers a `Walked` (`emit_helpers.rs`): its length (a list's
+from one walk of its cells, a map's known) and split points every
+`SPLIT` slots (a list's cells, recorded on that walk; a map's keys,
+found when a chunk first starts past one). Each loop in a function opens
+a `Cursor` at its first slot (`scaffold::open_cursor`): an inline loop at
+0, an outlined chunk at its `lo`, from the split point at or before it (a
+map's by `range`). A slot steps the cursor and reads its parts off it,
+each in the kind its type has: a list's head, a map's key and value,
+and a part the callback does not name is not read. The split spacing
+only positions a cursor: how a loop's slots are chunked is the cost
+model's (`fusion/par_loop.rs`), as for an array. A fold whose body keeps
+no per-slot state walks a list's cells with no count at all
+(`FoldSrc::Cells`). The `SlotFlags` rule over the length IS the
+interpreted ordinal-slot rule, since MapQ/FoldQ are collection-generic.
+`graphix_valarray_into_{list,cmap}` rebuild the result, a map's from the
+pairs its callback answered; a filter keeps the parts the cursor stands
+on (`graphix_cursor_keep`) and a map's are rebuilt from those keys and
+values (`graphix_valarray_into_cmap_kept`). Both engines build a map
+result in `node::collection::entries_to_map`. The enabling
 ABI rule: a recursive type freezes to an OPAQUE LEAF (`freeze_for_abi_d`
 returns the matched, cell-filled outer ref instead of refusing), so a
 List crosses kernel boundaries as a two-word Value. Fold accumulators

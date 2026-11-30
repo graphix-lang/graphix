@@ -18,7 +18,7 @@ use crate::{
     typ::{FnArgKind, Type},
 };
 use anyhow::Result;
-use arcstr::ArcStr;
+use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use cranelift_codegen::ir::{InstBuilder, Value as ClifValue, types};
 use smallvec::SmallVec;
@@ -53,6 +53,47 @@ impl CallbackParam<'_> {
             pattern: self.pattern,
         }
     }
+}
+
+/// What a loop's callback takes of its collection: one parameter for an
+/// element, two for a map's key and value, and their types.
+#[derive(Clone, Copy)]
+pub(crate) struct Elements<'a> {
+    pub(crate) params: &'a [CallbackParam<'a>],
+    pub(crate) types: &'a [Type],
+}
+
+/// Each element's frozen type and destructure leaves.
+type Bindable = SmallVec<[(Type, scaffold::Leaves); 2]>;
+
+impl<'a> Elements<'a> {
+    /// `None` where an element has no kernel shape.
+    fn bindable(&self) -> Option<Bindable> {
+        let each = self.types.iter().zip(self.params);
+        each.map(|(typ, param)| bindable_array_element(typ, &param.binds)).collect()
+    }
+
+    /// The loop's binds for the elements.
+    fn elems<'b>(
+        &'b self,
+        bindable: &'b Bindable,
+    ) -> SmallVec<[scaffold::HofElem<'b>; 2]> {
+        let each = self.params.iter().zip(bindable.iter());
+        each.map(|(param, (typ, leaves))| param.elem(typ, leaves)).collect()
+    }
+}
+
+/// The callback's `n` positional parameters from `first`
+/// ([`callback_param`]).
+pub(crate) fn callback_params<'c, R: Rt>(
+    callback: &'c GXLambda<R>,
+    first: usize,
+    n: usize,
+    spec: &Expr,
+) -> Result<Option<SmallVec<[CallbackParam<'c>; 2]>>> {
+    (first..first + n)
+        .map(|i| callback_param(callback, i, literal!("__elem"), spec))
+        .collect::<Result<Option<_>>>()
 }
 
 /// The callback's `index`-th positional parameter. A callback with
@@ -147,9 +188,9 @@ fn kept_element(t: &Type) -> Option<Type> {
 
 /// Emit a List/Map HOF source: marshal the collection Value owned and
 /// hand it to `helper`, which consumes it and answers what the loop reads
-/// its slots from (`parts`): the collection to walk (`graphix_walk`), a
-/// list's first cell (`graphix_list_cells`), or a map flattened to pairs.
-/// The [`scaffold::ArraySrc`] owns it.
+/// its slots from (`parts`): the collection to walk (`graphix_walk`), or
+/// a list's first cell (`graphix_list_cells`). The [`scaffold::ArraySrc`]
+/// owns it.
 fn emit_walked_source<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
@@ -197,15 +238,27 @@ impl Flavor {
                     parts: Parts::Array,
                 })
             }
-            Self::List => emit_walked_source(cx, source, "graphix_walk", Parts::Walked),
-            Self::CMap => {
-                emit_walked_source(cx, source, "graphix_cmap_to_pairs", Parts::Array)
+            Self::List | Self::CMap => {
+                emit_walked_source(cx, source, "graphix_walk", Parts::Walked)
             }
         }
     }
 
+    /// The exit boundary of a filter: the loop's finalized ValArray of
+    /// what it kept (a map's keys and values, alternating) as this
+    /// flavor's collection Value.
+    fn emit_kept(self, cx: &mut BodyCx, ptr: ClifValue) -> Result<CompiledExpr> {
+        match self {
+            Self::CMap => {
+                convert_collection_result(cx, ptr, "graphix_valarray_into_cmap_kept")
+            }
+            Self::Array | Self::List => self.emit_result(cx, ptr, &Type::Bottom),
+        }
+    }
+
     /// The exit boundary for collection-returning loops: the loop's
-    /// finalized ValArray as this flavor's collection Value.
+    /// finalized ValArray as this flavor's collection Value, a map's from
+    /// the pairs its callback answered.
     fn emit_result(
         self,
         cx: &mut BodyCx,
@@ -271,8 +324,8 @@ fn emit_fold<'a, 'f, 'c, R: Rt>(
     Ok(Some(flags.apply(cx, result, disc)))
 }
 
-/// Emit a loop over `source` built by `emit`, which gets the flattened
-/// source; the source's firing folds into the loop's result.
+/// Emit a loop over `source` built by `emit`, which gets what its slots
+/// read; the source's firing folds into the loop's result.
 fn emit_loop<'a, 'f, 'c, R: Rt>(
     cx: &mut BodyCx<'a, 'f, 'c>,
     source: &Node<R>,
@@ -292,9 +345,10 @@ pub(crate) fn emit_init_kind<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     body: &Node<R>,
-    param: &CallbackParam,
+    elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
+    let [param] = elements.params else { return Ok(None) };
     if !param.binds.is_empty() {
         return Ok(None);
     }
@@ -335,14 +389,10 @@ pub(crate) fn emit_map_kind<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     body: &Node<R>,
-    param: &CallbackParam,
-    element_type: &Type,
+    elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
-    let Some((element_type, leaves)) = bindable_array_element(element_type, &param.binds)
-    else {
-        return Ok(None);
-    };
+    let Some(bindable) = elements.bindable() else { return Ok(None) };
     let Some(output_type) = kernel_abi::freeze_for_abi_normalized(body.typ()) else {
         return Ok(None);
     };
@@ -355,7 +405,7 @@ pub(crate) fn emit_map_kind<R: Rt>(
         let (ptr, flags) = scaffold::emit_map_loop(
             cx,
             src,
-            &param.elem(&element_type, &leaves),
+            &elements.elems(&bindable),
             &output_type,
             output_source,
             &sites,
@@ -369,14 +419,10 @@ pub(crate) fn emit_filter_kind<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     body: &Node<R>,
-    param: &CallbackParam,
-    element_type: &Type,
+    elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
-    let Some((element_type, leaves)) = bindable_array_element(element_type, &param.binds)
-    else {
-        return Ok(None);
-    };
+    let Some(bindable) = elements.bindable() else { return Ok(None) };
     if !predicate_is_bool(body) {
         return Ok(None);
     }
@@ -385,11 +431,11 @@ pub(crate) fn emit_filter_kind<R: Rt>(
         let (ptr, flags) = scaffold::emit_filter_loop(
             cx,
             src,
-            &param.elem(&element_type, &leaves),
+            &elements.elems(&bindable),
             &sites,
             |cx| body.emit_clif(cx),
         )?;
-        Ok((flavor.emit_result(cx, ptr, &element_type)?, flags))
+        Ok((flavor.emit_kept(cx, ptr)?, flags))
     })
 }
 
@@ -397,8 +443,7 @@ pub(crate) fn emit_filter_map_kind<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     body: &Node<R>,
-    param: &CallbackParam,
-    element_type: &Type,
+    elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
     let Some(output_type) = kernel_abi::freeze_for_abi_normalized(body.typ()) else {
@@ -410,10 +455,7 @@ pub(crate) fn emit_filter_map_kind<R: Rt>(
     ) {
         return Ok(None);
     }
-    let Some((element_type, leaves)) = bindable_array_element(element_type, &param.binds)
-    else {
-        return Ok(None);
-    };
+    let Some(bindable) = elements.bindable() else { return Ok(None) };
     let kept = kept_element(&output_type).unwrap_or(Type::Bottom);
     emit_loop(cx, source, flavor, |cx, src| {
         let output_source = emit::node_composite_source(body);
@@ -421,7 +463,7 @@ pub(crate) fn emit_filter_map_kind<R: Rt>(
         let (ptr, flags) = scaffold::emit_filter_map_loop(
             cx,
             src,
-            &param.elem(&element_type, &leaves),
+            &elements.elems(&bindable),
             output_source,
             &sites,
             |cx| body.emit_clif(cx),
@@ -434,14 +476,12 @@ pub(crate) fn emit_flat_map_kind<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     body: &Node<R>,
-    param: &CallbackParam,
-    element_type: &Type,
+    elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
-    let Some((element_type, leaves)) = bindable_array_element(element_type, &param.binds)
-    else {
-        return Ok(None);
-    };
+    let Some(bindable) = elements.bindable() else { return Ok(None) };
+    let elems = elements.elems(&bindable);
+    let [elem] = &elems[..] else { return Ok(None) };
     // A List callback's return is an opaque Value; the extend helper walks
     // it. No Map flat_map intrinsic exists.
     let output_kind = kernel_abi::freeze_for_abi_normalized(body.typ())
@@ -455,13 +495,8 @@ pub(crate) fn emit_flat_map_kind<R: Rt>(
     emit_loop(cx, source, flavor, |cx, src| {
         let body_source = emit::node_composite_source(body);
         let sites = emit::loop_body(cx, body);
-        let (ptr, flags) = scaffold::emit_flat_map_loop(
-            cx,
-            src,
-            &param.elem(&element_type, &leaves),
-            extend,
-            &sites,
-            |cx| {
+        let (ptr, flags) =
+            scaffold::emit_flat_map_loop(cx, src, elem, extend, &sites, |cx| {
                 let value = body.emit_clif(cx)?;
                 match extend {
                     scaffold::FlatMapExtend::Array => {
@@ -482,8 +517,7 @@ pub(crate) fn emit_flat_map_kind<R: Rt>(
                         Ok(CompiledExpr::new(disc, payload))
                     }
                 }
-            },
-        )?;
+            })?;
         Ok((flavor.emit_result(cx, ptr, &Type::Bottom)?, flags))
     })
 }
@@ -492,26 +526,19 @@ pub(crate) fn emit_find_kind<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     body: &Node<R>,
-    param: &CallbackParam,
-    element_type: &Type,
+    elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
-    let Some((element_type, leaves)) = bindable_array_element(element_type, &param.binds)
-    else {
-        return Ok(None);
-    };
+    let Some(bindable) = elements.bindable() else { return Ok(None) };
+    let elems = elements.elems(&bindable);
+    let [elem] = &elems[..] else { return Ok(None) };
     if !predicate_is_bool(body) {
         return Ok(None);
     }
     emit_loop(cx, source, flavor, |cx, src| {
         let sites = emit::loop_body(cx, body);
-        let ((disc, payload), flags) = scaffold::emit_find_loop(
-            cx,
-            src,
-            &param.elem(&element_type, &leaves),
-            &sites,
-            |cx| body.emit_clif(cx),
-        )?;
+        let ((disc, payload), flags) =
+            scaffold::emit_find_loop(cx, src, elem, &sites, |cx| body.emit_clif(cx))?;
         Ok((CompiledExpr::new(disc, payload), flags))
     })
 }
@@ -520,14 +547,12 @@ pub(crate) fn emit_find_map_kind<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     body: &Node<R>,
-    param: &CallbackParam,
-    element_type: &Type,
+    elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
-    let Some((element_type, leaves)) = bindable_array_element(element_type, &param.binds)
-    else {
-        return Ok(None);
-    };
+    let Some(bindable) = elements.bindable() else { return Ok(None) };
+    let elems = elements.elems(&bindable);
+    let [elem] = &elems[..] else { return Ok(None) };
     let output_is_nullable = matches!(
         kernel_abi::freeze_for_abi_normalized(body.typ())
             .as_ref()
@@ -540,16 +565,11 @@ pub(crate) fn emit_find_map_kind<R: Rt>(
     emit_loop(cx, source, flavor, |cx, src| {
         let body_source = emit::node_composite_source(body);
         let sites = emit::loop_body(cx, body);
-        let ((disc, payload), flags) = scaffold::emit_find_map_loop(
-            cx,
-            src,
-            &param.elem(&element_type, &leaves),
-            &sites,
-            |cx| {
+        let ((disc, payload), flags) =
+            scaffold::emit_find_map_loop(cx, src, elem, &sites, |cx| {
                 let value = body.emit_clif(cx)?;
                 emit::ensure_owned_value_src(cx, body_source, value.disc, value.payload)
-            },
-        )?;
+            })?;
         Ok((CompiledExpr::new(disc, payload), flags))
     })
 }
@@ -559,9 +579,8 @@ pub(crate) struct FoldParts<'a, R: Rt> {
     pub(crate) init: &'a Node<R>,
     pub(crate) body: &'a Node<R>,
     pub(crate) acc: &'a CallbackParam<'a>,
-    /// What the callback takes after its accumulator: the element, or a
-    /// map's key and value.
-    pub(crate) elements: &'a [CallbackParam<'a>],
+    /// What the callback takes after its accumulator.
+    pub(crate) elements: Elements<'a>,
 }
 
 /// A fold's acc carried one register per field: a tuple of scalars
@@ -615,22 +634,11 @@ pub(crate) fn emit_fold_kind<R: Rt>(
     source: &Node<R>,
     fold: FoldParts<R>,
     acc_type: &Type,
-    element_types: &[Type],
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
     let FoldParts { init, body, acc, elements } = fold;
-    let mut bindable: SmallVec<[(Type, scaffold::Leaves); 2]> = SmallVec::new();
-    for (typ, element) in element_types.iter().zip(elements) {
-        match bindable_array_element(typ, &element.binds) {
-            Some(b) => bindable.push(b),
-            None => return Ok(None),
-        }
-    }
-    let elems: SmallVec<[scaffold::HofElem; 2]> = elements
-        .iter()
-        .zip(bindable.iter())
-        .map(|(element, (typ, leaves))| element.elem(typ, leaves))
-        .collect();
+    let Some(bindable) = elements.bindable() else { return Ok(None) };
+    let elems = elements.elems(&bindable);
     let Some(acc_type) = kernel_abi::freeze_for_abi_normalized(acc_type) else {
         return Ok(None);
     };

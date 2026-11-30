@@ -468,3 +468,101 @@ run!(
         "[[[i64:0, i64:1], [i64:1, i64:6], [i64:2, i64:7], [i64:3, i64:3], [i64:4, i64:29], [i64:5, i64:115], [i64:6, i64:116]], [[i64:0, i64:101], [i64:1, i64:103], [i64:4, i64:105], [i64:5, i64:118], [i64:6, i64:118]]]"
     )
 );
+
+// A fused map_kv, filter_kv and filter_map_kv walk the map's entries in
+// place, the key and the value two arguments: nothing builds a pair but
+// the callback that answers one.
+run!(
+    map_keyed_loops_walk_their_entries,
+    r#"{
+  let m = {"a" => 1, "b" => 2, "c" => 3};
+  let e: Map<string, i64> = {};
+  let kinds = {1 => (1.5, "s", [1, 2]), 2 => (2.5, "t", [3])};
+  (
+    (
+      #[native] map::map_kv(m, |k, v| (v, k)),
+      #[native] map::map_kv(m, |k, _| (k, 0)),
+      #[native] map::map_kv(m, |_, v| (v % 2, v)),
+      #[native] map::map_kv(e, |k, v| (k, v + 1))
+    ),
+    (
+      #[native] map::filter_kv(m, |k, v| k != "b" && v < 3),
+      #[native] map::filter_kv(m, |k, _| k > "a"),
+      #[native] map::filter_kv(m, |_, v| v % 2 == 1),
+      #[native] map::filter_kv(m, |_, _| true),
+      #[native] map::filter_kv(e, |_, v| v > 0)
+    ),
+    (
+      #[native] map::filter_map_kv(m, |k, v| select v { 2 => null, _ => `Keep((v, "[k][k]")) }),
+      #[native] map::filter_map_kv(m, |_, _| `Keep((0, 0))),
+      map::filter_kv(kinds, |_, v| array::len(v.2) > 1),
+      map::map_kv(kinds, |k, v| ("[v.1][k]", v.0))
+    ),
+    (
+      #[native] map::map(m, |v| v * 10),
+      #[native] map::filter(m, |v| v > 1),
+      #[native] map::filter_map(m, |v| select v { 1 => null, _ => `Keep("[v]") }),
+      array::map([1, 2], |j| map::filter_kv(m, |_, v| v > j))
+    )
+  )
+}"#,
+    prints(
+        r#"[[{i64:1 => "a", i64:2 => "b", i64:3 => "c"}, {"a" => i64:0, "b" => i64:0, "c" => i64:0}, {i64:0 => i64:2, i64:1 => i64:3}, {}], [{"a" => i64:1}, {"b" => i64:2, "c" => i64:3}, {"a" => i64:1, "c" => i64:3}, {"a" => i64:1, "b" => i64:2, "c" => i64:3}, {}], [{i64:1 => "aa", i64:3 => "cc"}, {i64:0 => i64:0}, {i64:1 => [f64:1.5, "s", [i64:1, i64:2]]}, {"s1" => f64:1.5, "t2" => f64:2.5}], [{"a" => i64:10, "b" => i64:20, "c" => i64:30}, {"b" => i64:2, "c" => i64:3}, {"b" => "2", "c" => "3"}, [{"b" => i64:2, "c" => i64:3}, {"c" => i64:3}]]]"#
+    )
+);
+
+// A map loop's slots may fork, each chunk reading from its first slot
+// on: over more entries than stand between two split points, a forced
+// fork starts a chunk at every slot, past each split point and at one.
+run!(
+    walked_loops_fork_past_their_split_points,
+    r#"{
+  let n = 200;
+  let m = cast<Map<i64, i64>>(array::init(n, |i| (i * 3, i)))$;
+  let l = list::init(n, |i| i);
+  let sum = |x: Map<i64, i64>| map::fold_kv(x, 0, |a, k, v| a + k * 7 + v);
+  let a = map::map_kv(m, |k, v| (k + 1, v * 2));
+  let b = map::filter_kv(m, |k, v| (k + v) % 3 != 1);
+  let c = map::filter_map_kv(m, |k, v| select v % 5 { 0 => null, _ => `Keep((v, k)) });
+  let d = list::map(l, |x| x * 3);
+  let e = list::filter(l, |x| x % 7 != 0);
+  (
+    (map::len(a), sum(a), map::len(b), sum(b), map::len(c), sum(c)),
+    (list::len(d), list::fold(d, 0, |a, x| a + x), list::len(e), list::fold(e, 0, |a, x| a * 3 % 1000003 + x)),
+    (map::get(b, 195), map::get(a, 193), map::get(c, 65), list::find(d, |x| x > 580))
+  )
+}"#,
+    prints(
+        r#"[[i64:200, i64:459100, i64:133, i64:290400, i64:160, i64:160000], [i64:200, i64:59700, i64:171, i64:909847], [i64:65, i64:128, null, i64:582]]"#
+    )
+);
+
+// A keyed loop follows its map: one that grows, shrinks or empties is
+// walked as it stands, and one that goes bottom leaves its loop bottom.
+run!(
+    map_keyed_loops_follow_their_map,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 6 => k + 1, _ => never() };
+  let none: Map<i64, i64> = {};
+  let grow = select n {
+    0 => {1 => 1},
+    1 => {1 => 1, 2 => 2},
+    2 => {1 => 1, 2 => 2},
+    3 => none,
+    4 => {5 => 5},
+    _ => {5 => 5, 6 => 6, 7 => 7}
+  };
+  let gated: Map<i64, i64> = select n { 2 => never(), 3 => never(), _ => grow };
+  let r = map::map_kv(grow, |k, v| (k, v + n));
+  let f = map::filter_kv(grow, |k, _| k % 2 == 1);
+  let rg = map::filter_kv(gated, |_, v| v > 1);
+  (
+    array::group((n, r, f), |k, _| k == 7),
+    array::group((n, rg), |k, _| k == 5)
+  )
+}"#,
+    prints(
+        r#"[[[i64:0, {i64:1 => i64:1}, {i64:1 => i64:1}], [i64:1, {i64:1 => i64:2, i64:2 => i64:3}, {i64:1 => i64:1}], [i64:2, {i64:1 => i64:3, i64:2 => i64:4}, {i64:1 => i64:1}], [i64:3, {}, {}], [i64:4, {i64:5 => i64:9}, {i64:5 => i64:5}], [i64:5, {i64:5 => i64:10, i64:6 => i64:11, i64:7 => i64:12}, {i64:5 => i64:5, i64:7 => i64:7}], [i64:6, {i64:5 => i64:11, i64:6 => i64:12, i64:7 => i64:13}, {i64:5 => i64:5, i64:7 => i64:7}]], [[i64:0, {}], [i64:1, {i64:2 => i64:2}], [i64:4, {i64:5 => i64:5}], [i64:5, {i64:5 => i64:5, i64:6 => i64:6, i64:7 => i64:7}], [i64:6, {i64:5 => i64:5, i64:6 => i64:6, i64:7 => i64:7}]]]"#
+    )
+);

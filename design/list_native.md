@@ -111,10 +111,12 @@ images preserve marked cells. Binary data validation walks these cells iterative
 - List patterns fuse over a `Value`-kind scrutinee (`graphix_list_match`
   + kind-safe `graphix_list_get_*`/`graphix_list_tail`; the rest bind
   rides the Value tail rebind), so the `[<>]`/`[<h, t..>]` ladder is a
-  native loop: `lfold_rec` beats the list intrinsic at 100k.
-- Tail loops carrying a List use the Value-pair rebind; the flatten
-  boundary (`graphix_list_to_valarray`/`graphix_valarray_into_list`)
-  and the ListMap/ListFold scaffolds carry no tag writes or tests.
+  native loop. The list intrinsics are faster still: they walk the cells
+  in place (`collection_intrinsics.md`), a helper call a cell where the
+  ladder makes several.
+- Tail loops carrying a List use the Value-pair rebind; a list loop's
+  result is rebuilt from its elements (`graphix_valarray_into_list`),
+  and the list scaffolds carry no tag writes or tests.
 - `@`-binds on list arms fuse (`emit_list_pattern_cond` binds `all` as
   a Value clone), and so does every head pattern (a literal, an
   or-pattern, a variant, a tuple or struct, `[<0, rest..>]`: each head is
