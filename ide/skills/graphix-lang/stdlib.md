@@ -99,14 +99,15 @@ in parallel; one over `call` runs in order.
 
 A tcp server is `sys::tcp::serve(#addr, #handler: |c: TcpStream| ..)`:
 an instance of the handler a connection, with state of its own, and
-there is no `listen` or `accept`. The handler's FIRST VALUE ends its
-connection (the server closes the stream), so its value is its last
-word: a handler whose value is every reply it writes serves one. Answer
-lines in a `seqq` and filter its value for what ends things, the
-client's `` `Eof `` among them (`` select said { `Eof => said, "bye" =>
-said, _ => never() } ``); `never()` as the value
-is a handler that lives until it closes its stream. `server_addr(s)` is
-the bound address (serve at port 0 for a free one).
+there is no `listen` or `accept`. The stream is the program's: the
+handler's values end nothing, and its instance lives until the stream is
+CLOSED (`Close::close(c)`), so a handler that never closes holds its
+connection until the server stops. Answer lines in a `seqq` and close in
+the reader's `` `Eof `` arm, which is the client leaving: `` seqq let
+line = Lines::lines(c)$ { select line { `Eof => Close::close(c)$, string
+as l => Write::write_exact(c, ..)$ } } ``. A handler may hand its stream
+on (`conns <- c`). `server_addr(s)` is the bound address (serve at port 0
+for a free one).
 
 A request handler (`http::serve`'s `#handler`, `sys::net::rpc`'s `#f`) is
 called once a request, each call an activation of its own, and the

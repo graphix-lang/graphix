@@ -36,15 +36,15 @@ val connect: fn(addr: string) -> Result<TcpStream, `TCPError(string)>;
 /// connected stream, and what the handler holds is that connection's
 /// alone.
 ///
-/// A connection is its handler's: the instance's first value ends it, and
-/// the server then deletes the instance and closes the stream. So a
-/// handler's value is its last word. One that answers a request and is
-/// done gives the write's result; one that serves until its peer leaves
-/// has no value until its reader answers `` `Eof ``, and one whose value
-/// is every reply it writes is cut off after the first. A handler that raises ends the same way,
-/// its error logged here. Closing the stream (`Close::close`) ends the
-/// instance too, so a handler that never has a value (`never()` as its
-/// last expression) lives until it closes its stream or the server stops.
+/// The stream is the program's, as one `connect` gives is: the handler
+/// reads and writes it, may hand it on, and closes it when it is done
+/// (`Close::close`). The handler's instance lives as long as its
+/// connection, whatever values it has, and ends when the stream is
+/// closed, by the handler or by whoever holds the stream. A line handler
+/// closes at its reader's `` `Eof ``, which is its client leaving. A
+/// handler that raises ends too, its error logged here and its stream
+/// closed. A connection nothing closes stays open, with its instance,
+/// until the server stops.
 ///
 /// At most `#max_connections` (768 unless said) are served at once; a
 /// connection past them waits to be accepted. A server whose arm sleeps

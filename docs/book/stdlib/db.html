@@ -319,8 +319,9 @@ val new: fn(?#prefix: ['k, null], t: Tree&lt;'k, 'v&gt;) -&gt; Cursor&lt;'k, 'v&
 val range: fn(?#start: [`Included('k), `Excluded('k), null], ?#end: [`Included('k), `Excluded('k), null], t: Tree&lt;'k, 'v&gt;) -&gt; Cursor&lt;'k, 'v&gt;;
 
 /// Read the next entry from the cursor. Advances on each trigger.
-/// Returns a (key, value) tuple, or null when exhausted.
-val read: fn(c: Cursor&lt;'k, 'v&gt;, trigger: Any) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+/// Returns a (key, value) tuple, or `` `Eof `` at the cursor's end, as a
+/// stream's reader does.
+val read: fn(c: Cursor&lt;'k, 'v&gt;, trigger: Any) -&gt; Result&lt;[('k, 'v), `Eof], `DbErr(string)&gt;;
 
 /// Read up to N entries from the cursor. Returns a shorter array when exhausted.
 val read_many: fn(c: Cursor&lt;'k, 'v&gt;, n: i64) -&gt; Result&lt;Array&lt;('k, 'v)&gt;, `DbErr(string)&gt;;

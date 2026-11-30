@@ -194,7 +194,7 @@ run!(pack_reads_refuse_a_value_over_the_limit, r##"{
 run!(json_read_many_does_not_wait_for_a_batch, r##"{
     use sys::io::Write;
     let server: sys::tcp::TcpStream = never();
-    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
     let written = Write::write_exact(client, buffer::from_string("42 "))?;
@@ -330,7 +330,7 @@ run!(json_stream_tcp, r#"{
     use sys::tcp::Socket;
     type Msg = {age: i64, name: string};
     let server: sys::tcp::TcpStream = never();
-    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
     let written = Write::write_exact(client, json::write_bytes({name: "alice", age: 30})?)?;
@@ -348,7 +348,7 @@ run!(json_stream_nested, r#"{
     type Inner = {label: string, value: i64};
     type Outer = {items: Array<Inner>, count: i64};
     let server: sys::tcp::TcpStream = never();
-    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
     let data: Outer = {items: [{label: "a", value: 1}, {label: "b", value: 2}], count: 2};

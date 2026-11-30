@@ -8937,15 +8937,15 @@ val connect: fn(addr: string) -&gt; Result&lt;TcpStream, `TCPError(string)&gt;;
 /// connected stream, and what the handler holds is that connection's
 /// alone.
 ///
-/// A connection is its handler's: the instance's first value ends it, and
-/// the server then deletes the instance and closes the stream. So a
-/// handler's value is its last word. One that answers a request and is
-/// done gives the write's result; one that serves until its peer leaves
-/// has no value until its reader answers `` `Eof ``, and one whose value
-/// is every reply it writes is cut off after the first. A handler that raises ends the same way,
-/// its error logged here. Closing the stream (`Close::close`) ends the
-/// instance too, so a handler that never has a value (`never()` as its
-/// last expression) lives until it closes its stream or the server stops.
+/// The stream is the program's, as one `connect` gives is: the handler
+/// reads and writes it, may hand it on, and closes it when it is done
+/// (`Close::close`). The handler's instance lives as long as its
+/// connection, whatever values it has, and ends when the stream is
+/// closed, by the handler or by whoever holds the stream. A line handler
+/// closes at its reader's `` `Eof ``, which is its client leaving. A
+/// handler that raises ends too, its error logged here and its stream
+/// closed. A connection nothing closes stays open, with its instance,
+/// until the server stops.
 ///
 /// At most `#max_connections` (768 unless said) are served at once; a
 /// connection past them waits to be accepted. A server whose arm sleeps
@@ -8964,33 +8964,31 @@ val server_addr: fn(server: Server) -&gt; string;
 <p><code>serve</code> gives each connection an instance of its handler, so what a
 handler holds is one connection's: here <code>n</code>, a count of that client's
 lines.</p>
-<pre><code class="language-graphix">use sys::io::{Lines, Write};
+<pre><code class="language-graphix">use sys::io::{Lines, Write, Close};
 use sys::tcp::TcpStream;
 
 let handler = |c: TcpStream| {
     let n = 0;
-    let said = seqq let line = Lines::lines(c)$ {
+    seqq let line = Lines::lines(c)$ {
         n &lt;- n + 1;
         select line {
-            `Eof =&gt; null,
+            `Eof =&gt; Close::close(c)$,
             string as l =&gt; Write::write_exact(c, buffer::from_string("[n] [l]\n"))$
-        };
-        line
-    };
-    select said { `Eof =&gt; said, "bye" =&gt; said, _ =&gt; never() }
+        }
+    }
 };
 let server = sys::tcp::serve(#addr: "127.0.0.1:7000", #handler: handler)?;
 println("serving at [sys::tcp::server_addr(server)]")
 </code></pre>
-<p>A connection is its handler's: the instance's first value ends it, and
-the server then closes the stream. So a handler's value is its last
-word. This one has none until a line says <code>bye</code> or its client stops
-sending, which its line reader says with <code>`Eof</code>; a handler whose
-value were every reply it wrote would be cut off after the first, and
-one that answers a single request gives the write's result. The <code>seqq</code>
-answers each line in turn, so the reply to <code>bye</code> is written before the
-handler has its value. A handler that closes its stream ends too, and one with no
-value at all (<code>never()</code>) lives until it does, or the server stops.</p>
+<p>The stream is the program's, as one <code>connect</code> gives is: the handler
+reads and writes it, may hand it to another part of the program, and
+closes it when it is done. Its instance lives as long as its connection,
+whatever values it has, and ends when the stream is closed. A client
+that leaves is the end of its stream, which the line reader says with
+<code>`Eof</code>: that arm is where a line handler closes. The <code>seqq</code> answers
+each line in turn, so the close comes after the replies before it. A
+connection nothing closes stays open, with its handler's instance, until
+the server stops.</p>
 <h2 id="a-client"><a class="header" href="#a-client">A client</a></h2>
 <p><code>TcpStream</code> implements the <code>sys::io</code> traits, so reading and writing a
 socket is the same code as reading and writing a file:</p>
@@ -10311,8 +10309,9 @@ val new: fn(?#prefix: ['k, null], t: Tree&lt;'k, 'v&gt;) -&gt; Cursor&lt;'k, 'v&
 val range: fn(?#start: [`Included('k), `Excluded('k), null], ?#end: [`Included('k), `Excluded('k), null], t: Tree&lt;'k, 'v&gt;) -&gt; Cursor&lt;'k, 'v&gt;;
 
 /// Read the next entry from the cursor. Advances on each trigger.
-/// Returns a (key, value) tuple, or null when exhausted.
-val read: fn(c: Cursor&lt;'k, 'v&gt;, trigger: Any) -&gt; Result&lt;[('k, 'v), null], `DbErr(string)&gt;;
+/// Returns a (key, value) tuple, or `` `Eof `` at the cursor's end, as a
+/// stream's reader does.
+val read: fn(c: Cursor&lt;'k, 'v&gt;, trigger: Any) -&gt; Result&lt;[('k, 'v), `Eof], `DbErr(string)&gt;;
 
 /// Read up to N entries from the cursor. Returns a shorter array when exhausted.
 val read_many: fn(c: Cursor&lt;'k, 'v&gt;, n: i64) -&gt; Result&lt;Array&lt;('k, 'v)&gt;, `DbErr(string)&gt;;

@@ -7,14 +7,14 @@ use netidx::subscriber::Value;
 
 // Every fixture serves at port `:0` and reads the assigned address via
 // `sys::tcp::server_addr`; the four modes run concurrently. A fixture
-// that wants both ends of one connection has its handler write the
-// stream it is given to `server` and stay (`never()`).
+// that wants both ends of one connection has its handler hand the
+// stream it is given on, to `server`.
 
 // A server hands its handler the stream of a connection made to it.
 const TCP_CONNECT_ACCEPT: &str = r#"
 {
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   (client, server) ~ true
@@ -56,7 +56,7 @@ const TCP_READ_ACROSS_SLEEP: &str = r#"
 {
   use sys::io::{Read, Write};
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   let w1 = Write::write_exact(server, buffer::from_string("hello"))?;
@@ -79,7 +79,7 @@ const TCP_WRITE_READ: &str = r#"
 {
   use sys::io::{Read, Write};
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Write::write(client, buffer::from_string("hello"))?;
@@ -96,7 +96,7 @@ const TCP_WRITE_EXACT: &str = r#"
 {
   use sys::io::{Read, Write};
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Write::write_exact(client, buffer::from_string("world"))?;
@@ -113,7 +113,7 @@ const TCP_READ_EXACT: &str = r#"
 {
   use sys::io::{Read, Write};
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Write::write(client, buffer::from_string("exact"))?;
@@ -130,7 +130,7 @@ const TCP_SHUTDOWN: &str = r#"
 {
   use sys::tcp::Socket;
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Socket::shutdown(server ~ client)?
@@ -146,7 +146,7 @@ const TCP_PEER_ADDR: &str = r#"
 {
   use sys::tcp::Socket;
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   (server ~ Socket::peer_addr(client)?) == addr
@@ -162,7 +162,7 @@ const TCP_LOCAL_ADDR: &str = r#"
 {
   use sys::tcp::Socket;
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Socket::local_addr(server)? == addr
@@ -178,7 +178,7 @@ const TCP_WRITE_RETURNS_LEN: &str = r#"
 {
   use sys::io::Write;
   let server: sys::tcp::TcpStream = never();
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Write::write(server ~ client, buffer::from_string("hello"))?
@@ -237,24 +237,24 @@ run!(tcp_connect_retry, TCP_CONNECT_RETRY, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 // Each connection runs an instance of the handler of its own: two clients
-// served at once count their own lines, each reply follows its line, and
-// a handler's first value, here the line that says goodbye or the end of
-// what its client sends, closes its connection, so each client reads its
-// replies to the end.
+// served at once count their own lines, and each reply follows its line.
+// The handler's values, one a reply, end nothing: its connection lives
+// until it closes the stream, here at a line that says goodbye or at the
+// end of what its client sends, so each client reads its replies to the
+// end.
 const TCP_SERVE_AN_INSTANCE_A_CONNECTION: &str = r#"
 {
-  use sys::io::{Read, Write, Lines};
+  use sys::io::{Read, Write, Lines, Close};
   let counting = |c: sys::tcp::TcpStream| {
     let n = 0;
-    let said = seqq let line = Lines::lines(c)$ {
+    seqq let line = Lines::lines(c)$ {
       n <- n + 1;
       select line {
-        `Eof => null,
+        `Eof => Close::close(c)$,
         string as l => Write::write_exact(c, buffer::from_string("[n] [l]\n"))$
       };
-      line
-    };
-    select said { `Eof => said, "bye" => said, _ => never() }
+      select line { "bye" => Close::close(c)$, _ => null }
+    }
   };
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: counting)?;
   let addr = sys::tcp::server_addr(srv);
@@ -271,21 +271,17 @@ run!(tcp_serve_an_instance_a_connection, TCP_SERVE_AN_INSTANCE_A_CONNECTION,
     prints(r#"["1 one\n2 two\n3 bye\n", "1 three\n2 four\n3 bye\n"]"#); FuseExpect::Jit);
 
 // A client that stops sending is the end of its stream: a line handler's
-// reader answers `Eof after the last line, which is the handler's last
-// word, and the client reads every reply and then the end of its own.
+// reader answers `Eof after the last line, where the handler closes, and
+// the client reads every reply and then the end of its own.
 const TCP_SERVE_ENDS_WHEN_ITS_CLIENT_LEAVES: &str = r#"
 {
-  use sys::io::{Read, Write, Lines};
+  use sys::io::{Read, Write, Lines, Close};
   use sys::tcp::Socket;
-  let echo = |c: sys::tcp::TcpStream| {
-    let said = seqq let line = Lines::lines(c)$ {
-      select line {
-        `Eof => null,
-        string as l => Write::write_exact(c, buffer::from_string("[l]\n"))$
-      };
-      line
-    };
-    select said { `Eof => said, _ => never() }
+  let echo = |c: sys::tcp::TcpStream| seqq let line = Lines::lines(c)$ {
+    select line {
+      `Eof => Close::close(c)$,
+      string as l => Write::write_exact(c, buffer::from_string("[l]\n"))$
+    }
   };
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: echo)?;
   let s = sys::tcp::connect(sys::tcp::server_addr(srv))?;
@@ -298,15 +294,16 @@ const TCP_SERVE_ENDS_WHEN_ITS_CLIENT_LEAVES: &str = r#"
 run!(tcp_serve_ends_when_its_client_leaves, TCP_SERVE_ENDS_WHEN_ITS_CLIENT_LEAVES,
     prints(r#""one\ntwo\n""#); FuseExpect::Jit);
 
-// A handler that raises ends its connection, its error logged, and the
-// server serves the next.
+// A handler that raises ends its connection, its error logged and its
+// stream closed, and the server serves the next.
 const TCP_SERVE_RAISING_HANDLER: &str = r#"
 {
-  use sys::io::{Read, Write};
+  use sys::io::{Read, Write, Close};
   let handler = |c: sys::tcp::TcpStream| {
     let asked = select Read::read(c, u64:16)$ { `Eof => "<eof>", b => buffer::to_string_lossy(b) };
     let checked: Result<string, `Refused> = select asked { "bad" => error(`Refused), s => s };
-    Write::write_exact(c, buffer::from_string("you said [checked?]"))$
+    let wrote = Write::write_exact(c, buffer::from_string("you said [checked?]"))$;
+    Close::close(wrote ~ c)$
   };
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: handler)$;
   let addr = sys::tcp::server_addr(srv);
@@ -334,8 +331,7 @@ const TCP_SERVE_CLOSED_STREAM_ENDS_ITS_INSTANCE: &str = r#"
     let t = sys::time::timer(c ~ duration:20.ms, true);
     ticks <- t ~ ticks + 1;
     let asked = Read::read(c, u64:16)$;
-    Close::close(asked ~ c)$;
-    never()
+    Close::close(asked ~ c)$
   };
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: handler)$;
   let s = sys::tcp::connect(sys::tcp::server_addr(srv))$;
@@ -348,16 +344,43 @@ const TCP_SERVE_CLOSED_STREAM_ENDS_ITS_INSTANCE: &str = r#"
 run!(tcp_serve_closed_stream_ends_its_instance, TCP_SERVE_CLOSED_STREAM_ENDS_ITS_INSTANCE,
     prints(r#""""#); FuseExpect::Jit);
 
+// A stream a handler hands on is the program's to close, and closing it
+// ends the handler's instance: its timer stops ticking, so the program
+// goes idle and answers. One left running ticks forever and the program
+// never answers.
+const TCP_SERVE_HANDED_ON_STREAM: &str = r#"
+{
+  use sys::io::{Read, Write, Close};
+  let ticks = 0;
+  let handed: sys::tcp::TcpStream = never();
+  let handler = |c: sys::tcp::TcpStream| {
+    let t = sys::time::timer(c ~ duration:20.ms, true);
+    ticks <- t ~ ticks + 1;
+    handed <- c
+  };
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+  let s = sys::tcp::connect(sys::tcp::server_addr(srv))$;
+  let wrote = Write::write_exact(handed, buffer::from_string("from outside the handler"))$;
+  let closed = Close::close(wrote ~ handed)$;
+  let got = Read::read_all_str(closed ~ s)$;
+  sys::time::after_idle(duration:300.ms, (got, ticks)).0
+}
+"#;
+
+run!(tcp_serve_handed_on_stream, TCP_SERVE_HANDED_ON_STREAM,
+    prints(r#""from outside the handler""#); FuseExpect::Jit);
+
 // With one connection allowed, a second client is accepted when the
-// first's handler is done: its reply comes after the first's.
+// first's is closed: its reply comes after the first's.
 const TCP_SERVE_MAX_CONNECTIONS: &str = r#"
 {
-  use sys::io::{Read, Write};
+  use sys::io::{Read, Write, Close};
   let order: Array<string> = [];
   let handler = |c: sys::tcp::TcpStream| {
     let asked = select Read::read(c, u64:16)$ { `Eof => "<eof>", b => buffer::to_string_lossy(b) };
     order <- asked ~ array::push(order, asked);
-    Write::write_exact(asked ~ c, buffer::from_string(asked))$
+    let wrote = Write::write_exact(asked ~ c, buffer::from_string(asked))$;
+    Close::close(wrote ~ c)$
   };
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #max_connections: 1, #handler: handler)$;
   let addr = sys::tcp::server_addr(srv);
@@ -378,7 +401,7 @@ run!(tcp_serve_max_connections, TCP_SERVE_MAX_CONNECTIONS,
 const TCP_CONNECT_IS_NOT_ANSWERED_AFTER_A_SLEEP: &str = r#"
 {
   let accepted = false;
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { accepted <- c ~ true; never() })?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| accepted <- c ~ true)?;
   let addr = sys::tcp::server_addr(srv);
   let is_on = true;
   is_on <- addr ~ false;

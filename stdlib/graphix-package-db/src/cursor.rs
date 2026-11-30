@@ -3,6 +3,7 @@ use crate::{
     tree::{Reaped, Tree, blocking, get_tree_inner},
 };
 use anyhow::{Result, bail};
+use arcstr::literal;
 use graphix_compiler::{ExecCtx, Rt, effects::Effect, rep};
 use graphix_package_core::{
     CachedArgs, CachedArgsAsync, CachedVals, EvalCached, EvalCachedAsync,
@@ -144,7 +145,8 @@ impl EvalCachedAsync for DbCursorReadEv {
     }
 
     fn eval(c: Self::Args) -> impl Future<Output = Value> + Send {
-        blocking(move || Ok(c.next()?.unwrap_or(Value::Null)))
+        let eof = || rep::make_variant(literal!("Eof"), std::iter::empty());
+        blocking(move || Ok(c.next()?.unwrap_or_else(eof)))
     }
 }
 

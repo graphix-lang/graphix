@@ -78,11 +78,13 @@ Notes on single packages that span more than one file.
   of the handler. A `Service` says what a connection does: http runs
   hyper over it and posts each request with where its response goes; tcp
   posts the connection itself, as a stream, and holds it (and its
-  `max_connections` permit) until the handler's instance ends (its first
-  value, a raise, the server's stop: the asker's drop), the program
-  closes the stream, or the server closes its connections, and then
-  closes it. There is no `listen` or `accept`: a set of connections is
-  not a collection a program keeps. Pins: `lib_tests::tcp::tcp_serve_*`,
+  `max_connections` permit) until the program closes the stream, the
+  handler's instance is gone (a raise, the server's stop: the asker's
+  drop), or the server closes its connections, and then closes it. The
+  stream is the program's: a handler's values are no answer, so its
+  instance is held past them (`Reply::reply_held`) and released when the
+  connection ends. There is no `listen` or `accept`: a set of
+  connections is not a collection a program keeps. Pins: `lib_tests::tcp::tcp_serve_*`,
   `lib_tests::http`.
 
 - `http` bodies: a body that arrives is a stream type of http's own

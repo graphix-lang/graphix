@@ -17,8 +17,9 @@ val new: fn(?#prefix: ['k, null], t: Tree<'k, 'v>) -> Cursor<'k, 'v>;
 val range: fn(?#start: [`Included('k), `Excluded('k), null], ?#end: [`Included('k), `Excluded('k), null], t: Tree<'k, 'v>) -> Cursor<'k, 'v>;
 
 /// Read the next entry from the cursor. Advances on each trigger.
-/// Returns a (key, value) tuple, or null when exhausted.
-val read: fn(c: Cursor<'k, 'v>, trigger: Any) -> Result<[('k, 'v), null], `DbErr(string)>;
+/// Returns a (key, value) tuple, or `` `Eof `` at the cursor's end, as a
+/// stream's reader does.
+val read: fn(c: Cursor<'k, 'v>, trigger: Any) -> Result<[('k, 'v), `Eof], `DbErr(string)>;
 
 /// Read up to N entries from the cursor. Returns a shorter array when exhausted.
 val read_many: fn(c: Cursor<'k, 'v>, n: i64) -> Result<Array<('k, 'v)>, `DbErr(string)>;

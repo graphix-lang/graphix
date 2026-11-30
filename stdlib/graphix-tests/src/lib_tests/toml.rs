@@ -74,7 +74,7 @@ run!(toml_stream_tcp, r#"{
     use sys::tcp::Socket;
     type Msg = {age: i64, name: string};
     let server: sys::tcp::TcpStream = never();
-    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| { server <- c; never() })?;
+    let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
     let written = Write::write_exact(client, toml::write_bytes({name: "alice", age: 30})?)?;

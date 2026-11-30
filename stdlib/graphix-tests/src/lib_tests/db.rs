@@ -169,7 +169,7 @@ run_with_tempdir!(
         td.path().join("test_cursor_prefix.db")
     },
     expect: |v: Value| -> Result<()> {
-        assert_eq!(v.to_string(), r#"[[["aaa", i64:1], ["aab", i64:2], null], ["string", "i64"]]"#);
+        assert_eq!(v.to_string(), r#"[[["aaa", i64:1], ["aab", i64:2], "Eof"], ["string", "i64"]]"#);
         Ok(())
     }
 );

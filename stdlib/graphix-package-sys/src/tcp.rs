@@ -6,7 +6,9 @@ use crate::{
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::errf;
-use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync, Reply};
+use graphix_package_core::{
+    CachedArgsAsync, CachedVals, EvalCachedAsync, Held, Release, Reply,
+};
 use netidx_value::Value;
 use std::sync::Arc;
 use tokio::{
@@ -107,14 +109,20 @@ graphix_package_core::impl_abstract_arc!(
     static SERVER_WRAPPER = "sys::tcp::Server"
 );
 
-/// A connection's hold on its handler's instance: dropped when the
-/// instance ends, by its first value, a raise or the server, which tells
-/// the connection to close.
+/// A connection's tie to its handler's instance, which lives as long as
+/// the connection: a handler's values are no answer, so the instance is
+/// held past them until the connection lets go. Dropped, the instance is
+/// gone (it raised, or the server stopped it) and the connection closes.
 #[derive(Debug)]
-pub(crate) struct Conn(oneshot::Sender<()>);
+pub(crate) struct Conn(oneshot::Sender<Release>);
 
 impl Reply for Conn {
     fn reply(self, _: Value) {}
+
+    fn reply_held(self, _: Value) -> Option<Held> {
+        let (held, release) = Held::new();
+        self.0.send(release).is_ok().then_some(held)
+    }
 
     fn raised(self, e: Value) {
         log::error!(
@@ -145,9 +153,9 @@ impl Service for Tcp {
         Ok((max_connections(Self::TAG, &args[0])?, ()))
     }
 
-    /// The connection is its handler's: it is posted as a stream, and
-    /// closed when the handler's instance ends, when the program closes
-    /// the stream, or with the server.
+    /// The connection is the program's: it is posted as a stream, and
+    /// it ends when the program closes the stream, when its handler's
+    /// instance is gone, or with the server. Its end ends the instance.
     async fn connection(
         stream: TcpStream,
         (): (),
@@ -156,17 +164,25 @@ impl Service for Tcp {
     ) {
         let conn = wrap_tcp(StreamKind::tcp(stream));
         let Some(stream) = stream_of(&conn) else { return };
-        let (held, mut ended) = oneshot::channel();
-        if !post.ask(conn, Conn(held)) {
+        let (tie, mut held) = oneshot::channel();
+        if !post.ask(conn, Conn(tie)) {
             return;
         }
-        tokio::select! {
-            _ = &mut ended => (),
-            () = stream.closed() => (),
-            _ = closing.wait_for(|closing| *closing) => (),
+        // the instance's hold, from its handler's first value on
+        let mut release = None;
+        loop {
+            tokio::select! {
+                hold = &mut held, if release.is_none() => match hold {
+                    Ok(hold) => release = Some(hold),
+                    Err(_) => break,
+                },
+                () = stream.closed() => break,
+                _ = closing.wait_for(|closing| *closing) => break,
+            }
         }
-        // closed before the wake, so the cycle it starts sees the connection gone
-        ended.close();
+        // let go before the wake, so the cycle it starts sees the connection gone
+        held.close();
+        drop(release);
         post.left();
         let _ = stream.close().await;
     }

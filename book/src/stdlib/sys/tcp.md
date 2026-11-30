@@ -11,34 +11,32 @@ handler holds is one connection's: here `n`, a count of that client's
 lines.
 
 ```graphix
-use sys::io::{Lines, Write};
+use sys::io::{Lines, Write, Close};
 use sys::tcp::TcpStream;
 
 let handler = |c: TcpStream| {
     let n = 0;
-    let said = seqq let line = Lines::lines(c)$ {
+    seqq let line = Lines::lines(c)$ {
         n <- n + 1;
         select line {
-            `Eof => null,
+            `Eof => Close::close(c)$,
             string as l => Write::write_exact(c, buffer::from_string("[n] [l]\n"))$
-        };
-        line
-    };
-    select said { `Eof => said, "bye" => said, _ => never() }
+        }
+    }
 };
 let server = sys::tcp::serve(#addr: "127.0.0.1:7000", #handler: handler)?;
 println("serving at [sys::tcp::server_addr(server)]")
 ```
 
-A connection is its handler's: the instance's first value ends it, and
-the server then closes the stream. So a handler's value is its last
-word. This one has none until a line says `bye` or its client stops
-sending, which its line reader says with `` `Eof ``; a handler whose
-value were every reply it wrote would be cut off after the first, and
-one that answers a single request gives the write's result. The `seqq`
-answers each line in turn, so the reply to `bye` is written before the
-handler has its value. A handler that closes its stream ends too, and one with no
-value at all (`never()`) lives until it does, or the server stops.
+The stream is the program's, as one `connect` gives is: the handler
+reads and writes it, may hand it to another part of the program, and
+closes it when it is done. Its instance lives as long as its connection,
+whatever values it has, and ends when the stream is closed. A client
+that leaves is the end of its stream, which the line reader says with
+`` `Eof ``: that arm is where a line handler closes. The `seqq` answers
+each line in turn, so the close comes after the replies before it. A
+connection nothing closes stays open, with its handler's instance, until
+the server stops.
 
 ## A client
 
