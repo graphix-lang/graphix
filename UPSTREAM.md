@@ -465,15 +465,17 @@ the state of a fix, and Graphix's side.
   640 ns an entry at 25,000, 100,000 and 400,000 entries, where the walk
   that feeds it (`map::fold_kv`) is 5.3 ns at each; `perf` puts 56% of the
   filter in the `memmove` under `update_many`.
-- **Upstream fix.** Take the chunks off an iterator over the sorted `Vec`:
-  `let mut elts = elts.into_iter(); loop { let chunk =
-  elts.by_ref().take(SIZE).collect::<Vec<_>>(); if chunk.is_empty() {
-  break t } t = t.update_chunk(chunk, f) }`. A copy of 2.1.5 with that
-  loop builds the same maps in 0.43, 2.0, 9.0 and 42 ms.
+- **Upstream fix.** Made in the crate's checkout as 2.1.6 (not yet
+  published): `update_many` takes the chunks off the sorted `Vec`'s
+  iterator. The same maps build in 0.43, 2.0, 9.0 and 42 ms, and Graphix
+  built against it runs `map::filter_kv` in 87, 97 and 99 ns an entry at
+  the three sizes (100,000 entries: `filter_kv` 22.9 to 9.8 ms, `map_kv`
+  53.9 to 23.5).
 - **Graphix's side.** Not worked around: slow, never wrong. Every bulk
   build of a map pays it: a Map HOF's result (`node::collection::
   pairs_to_map`, `entries_to_map`), a cast to a map (`Type::cast_inner`)
-  and `map::union`. Not reported: ours.
+  and `map::union`. Once 2.1.6 is published, bump the dependency here
+  and in netidx and delete this entry.
 
 ## netidx-value (ours): hashing or comparing two values takes a pooled worklist
 
