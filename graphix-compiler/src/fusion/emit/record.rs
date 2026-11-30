@@ -28,7 +28,7 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::Value;
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
-use std::sync::atomic::AtomicBool;
+use std::{fmt, sync::atomic::AtomicBool};
 use triomphe::Arc;
 
 /// The addresses the module resolves imported constant symbols to,
@@ -37,14 +37,23 @@ pub(crate) type SymbolTable = Arc<Mutex<AHashMap<CompactString, usize>>>;
 
 /// A type a kernel reads, with the definitions its names resolve to: a
 /// resolution cell holds its definition weakly, and the typedef nodes of
-/// a region fusion replaces are deleted with the region.
+/// a region fusion replaces are deleted with the region. A kernel
+/// outlives the instance it was built for (later instances share it), so
+/// the type is a copy no compile epoch owns.
 pub struct KernelType {
     pub typ: Type,
     _defs: Vec<std::sync::Arc<ResolvedRef>>,
 }
 
+impl fmt::Debug for KernelType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.typ)
+    }
+}
+
 impl KernelType {
-    pub fn new(typ: Type) -> Self {
+    pub fn new(typ: &Type) -> Self {
+        let typ = typ.detached();
         let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
@@ -458,7 +467,7 @@ impl Pack for KernelConst {
                 image::handler_len(&q.handler)
                     + q.own_top.encoded_len()
                     + q.spec.encoded_len()
-                    + q.raised.encoded_len()
+                    + q.raised.typ.encoded_len()
             }
             KernelConst::IoSite(s) => {
                 s.builtin.encoded_len() + s.arg.encoded_len() + s.typ().encoded_len()
@@ -493,7 +502,7 @@ impl Pack for KernelConst {
                 image::handler_encode(&q.handler, buf)?;
                 q.own_top.encode(buf)?;
                 q.spec.encode(buf)?;
-                q.raised.encode(buf)
+                q.raised.typ.encode(buf)
             }
             KernelConst::IoSite(s) => {
                 buf.put_u8(tag::IO_SITE);
@@ -527,12 +536,14 @@ impl Pack for KernelConst {
         Ok(match u8::decode(buf)? {
             tag::STR => KernelConst::Str(Box::new(ArcStr::decode(buf)?)),
             tag::VALUE => KernelConst::Value(Box::new(Value::decode(buf)?)),
-            tag::TYPE => KernelConst::Type(Box::new(KernelType::new(Type::decode(buf)?))),
+            tag::TYPE => {
+                KernelConst::Type(Box::new(KernelType::new(&Type::decode(buf)?)))
+            }
             tag::QOP_SITE => {
                 let handler = image::handler_decode(buf)?;
                 let own_top = ExprId::decode(buf)?;
                 let spec = Expr::decode(buf)?;
-                let raised = Type::decode(buf)?;
+                let raised = KernelType::new(&Type::decode(buf)?);
                 KernelConst::QopSite(Box::new(QopSite {
                     handler,
                     own_top,
@@ -545,7 +556,7 @@ impl Pack for KernelConst {
                 let builtin = ArcStr::decode(buf)?;
                 let arg = Expr::decode(buf)?;
                 let typ = Type::decode(buf)?;
-                KernelConst::IoSite(Box::new(crate::IoSite::new(builtin, arg, typ)))
+                KernelConst::IoSite(Box::new(crate::IoSite::new(builtin, arg, &typ)))
             }
             tag::FAST_FN => {
                 let name = ArcStr::decode(buf)?;

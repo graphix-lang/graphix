@@ -31,7 +31,7 @@ use crate::{
         nodes::{NodeTag, decode_node, put_tag},
         scope_decode, scope_encode,
     },
-    typ::{FnType, Type},
+    typ::{FnArgType, FnType, Type},
     wrap,
 };
 use anyhow::{Result, anyhow, bail};
@@ -444,7 +444,7 @@ impl Callback {
 
     /// The source's bind and the callback of an intrinsic whose formals
     /// are `args`: the source first, the callback last, taking `arity`
-    /// arguments.
+    /// arguments beside the labels it defaults, which its call fills.
     fn of_args(
         scope: &Scope,
         top_id: ExprId,
@@ -463,6 +463,13 @@ impl Callback {
             Some(Type::Fn(ft)) => ft.clone(),
             Some(t) => bail!("collection callback must be a function, got {t}"),
             None => bail!("a collection intrinsic takes a callback"),
+        };
+        let typ = match typ.args.iter().any(FnArgType::has_default) {
+            false => typ,
+            true => {
+                let passed = typ.args.iter().filter(|a| !a.has_default()).cloned();
+                Arc::new(FnType { args: Arc::from_iter(passed), ..(*typ).clone() })
+            }
         };
         if typ.args.len() != arity {
             let s = if arity == 1 { "" } else { "s" };

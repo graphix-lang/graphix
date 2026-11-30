@@ -852,7 +852,7 @@ pub(crate) fn emit_string_interpolate_node<R: Rt>(
             Some(_) => {
                 let cv = emit_owned_value_operand_node(cx, part)?;
                 part_discs.push(cv.disc);
-                let typ = cx.interned_type(&typ.resolve_tvars())?;
+                let typ = cx.interned_type(typ)?;
                 cx.call_helper(
                     "graphix_string_buf_push_value",
                     &[buf, typ, cv.disc, cv.payload],

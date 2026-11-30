@@ -1937,3 +1937,16 @@ run!(
        let h = |c: bool| str::len(error(`Boom)$$); let m = h(true); 7 }",
     is(Value::I64(7))
 );
+
+// What a generic function raises of its own parameter is part of its
+// scheme when it closes, though a select over that parameter is each
+// instance's to decide: a use made before the input's end, here through a
+// function parameter that throws `'e`, takes the payload with the rest.
+run!(
+    a_raise_of_a_generic_parameter_is_in_the_scheme_a_use_copies,
+    "{ let h = |f: fn(x: i64) -> i64 throws 'e, x: i64| f(x); \
+       let g = |x| -> i64 select x { 0 => error(x)?, x => x }; \
+       let n = 0; catch(e) n <- e ~ n + 1; \
+       let a = h(g, 5); h(g, 0); select n { 1 => (a, n), _ => never() } }",
+    prints("[i64:5, i64:1]")
+);

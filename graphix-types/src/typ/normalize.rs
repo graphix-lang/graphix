@@ -499,6 +499,14 @@ impl Type {
             .unwrap_or_else(|| self.clone())
     }
 
+    /// [`Self::resolve_tvars`] for a holder that outlives the epoch the
+    /// type was made in (a kernel's constant, which later instances
+    /// share): the cells of the copy are no epoch's.
+    pub fn detached(&self) -> Self {
+        let _outside = super::tvar::InArena::outside();
+        self.resolve_tvars()
+    }
+
     /// [`Self::resolve_tvars`], and the copy it made of the open cell of each
     /// of `cells`, which keeps the name of the cell given.
     pub(super) fn resolve_tvars_copying(

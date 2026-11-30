@@ -185,7 +185,7 @@ pub(crate) fn emit_builtin_call_node<R: Rt>(
         }
         SiteDispatch::Io { name, f, trigger, arg, typ } => {
             let fp = cx.const_ptr(KernelConst::FastFn { name: name.clone(), f: *f })?;
-            let site = crate::IoSite::new(name.clone(), arg.clone(), typ.clone());
+            let site = crate::IoSite::new(name.clone(), arg.clone(), typ);
             let site = cx.const_ptr(KernelConst::IoSite(Box::new(site)))?;
             let bit = cx.b.ins().iconst(types::I64, 1i64 << *trigger);
             cx.call_helper(

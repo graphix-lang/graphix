@@ -5357,14 +5357,16 @@ impl Solving {
                         "the type of the operand of ? or $ is not known here: annotate it"
                     );
                     return Err(placed(&made, unknown));
-                } else if free
+                } else if unfed((Pending::Strip, i), &ins)
                     && self.reaches_scheme(&operand)
                     && let Some(shape) = shaped(env, &operand)?
                 {
                     // the operand of a closed definition reaching its
                     // scheme's variables: what goes is decided by its
                     // shape, its parts stay what they are, and what is
-                    // raised meets them as they do
+                    // raised meets them as they do. It fixes nothing, so it
+                    // waits for no use that gives a part its value: one each
+                    // instance decides would hold it past the scheme's close
                     self.strips.swap_remove(i);
                     self.stripped(env, &shape, &out, &raised, min)
                         .map_err(|e| placed(&made, e))?;
@@ -5486,6 +5488,23 @@ impl Solving {
             };
             self.select_waiting(env, &mine, &|_, _| false)?;
         }
+        // CR claude for claude: [bug/low] A verdict depends on the order this loop fixes
+        // cells in, where a binding never holds a value and its uses decide its type.
+        // `{ let step = never(); step <- select step { s if s < -1 => s, _ => never() };
+        // let t = select step { 1 => { let tm = step; tm }, _ => false }; t }` is refused
+        // ("infinite type", at the first select), and with the arm written `1 => step`
+        // it is accepted: the block puts one cell between `step` and the select's
+        // result. A GRAPHIX_BOUNDS_DEBUG=cells trace shows the same order in both: the
+        // forced round fixes the result's cell first, to `bool`, with the undecided cell
+        // below it left open (`flowing` before `empty`); the cell between then takes
+        // `bool` as its holder's demand (`Solving::fixed`, the arm for no flows), and
+        // `step` is fixed last, to `i64`, by its comparison. With the cell between,
+        // `step` no longer fits what holds it; without it the trace shows no refusal,
+        // and the result stays `bool` though `step`, an `i64`, flows into it. Fix a cell
+        // after the open cells below it that their own uses decide, so the result is
+        // `[i64, bool]` either way, and pin both programs as accepted. Found by the
+        // nov30a soak's typemorph lane (block-wrap); which relation raises the refusal
+        // was not pinned down. (soak-nov30a-01)
         let mut fixed = false;
         for v in flowing.into_iter().chain(empty) {
             let mine = fixes(&v, min);

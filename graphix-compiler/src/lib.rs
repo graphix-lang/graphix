@@ -985,7 +985,7 @@ pub struct IoSite {
 }
 
 impl IoSite {
-    pub(crate) fn new(builtin: ArcStr, arg: Expr, typ: Type) -> Self {
+    pub(crate) fn new(builtin: ArcStr, arg: Expr, typ: &Type) -> Self {
         Self { builtin, arg, typ: fusion::emit::KernelType::new(typ) }
     }
 

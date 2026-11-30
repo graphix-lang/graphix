@@ -36,7 +36,11 @@ abstraction level.
 
 The public APIs are ordinary Graphix functions in the Array, List and
 Map interfaces, and the `Collection` trait's blessed impls in core
-(`recursive_activations.md` §6). Their implementation lambdas use
+(`recursive_activations.md` §6). A collection calls its callback with
+its own positional arguments alone: a callback that defaults labels of
+its own fills them at that call, whether the intrinsic's signature is
+written (`array::map`) or an impl's untyped method holds the callback's
+own type (`Callback::of_args`). Their implementation lambdas use
 reserved marker names (`'array_map`, `'list_fold`, `'map_filter_map`,
 ...). During lambda construction `CollectionIntrinsic::from_name`
 intercepts each marker (before the registered `BuiltIn` table —

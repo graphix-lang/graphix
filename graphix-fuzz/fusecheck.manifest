@@ -308,6 +308,9 @@
 1	nov12a-crash-nov2026/00_union_holder_stands_for_a_bind.gx
 3	nov12a-crash-nov2026/01_written_test_over_the_union.gx
 1	nov12a-image-handles-nov2026/00_map_keyed_by_handles.gx
+1	nov30a-nov2026/01_a_callback_defaults_its_own_labels.gx
+1	nov30a-nov2026/02_a_raise_of_a_generic_parameter.gx
+3	nov30a-nov2026/03_a_raise_from_a_kernel_an_earlier_start_built.gx
 0	oct30b-oct2026/01_builtin_binding_in_forked_slots.gx
 1	oct30b-oct2026/02_recursive_abstract_in_a_function_body.gx
 0	oct30b-oct2026/03_default_hidden_by_a_fn_type_types_the_instance.gx

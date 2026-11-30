@@ -1762,7 +1762,7 @@ fn emit_predicate_test<R: Rt>(
                 let SelectScrut::Value { disc, payload, .. } = scrut else {
                     unreachable!()
                 };
-                let typ = cx.interned_type(&pat.type_predicate.resolve_tvars())?;
+                let typ = cx.interned_type(&pat.type_predicate)?;
                 let call = cx.call_helper("graphix_value_is_a", &[typ, disc, payload])?;
                 Some(cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0))
             }
@@ -2538,7 +2538,7 @@ fn emit_member_cond(
                         .filter(|_| held())
                 });
                 let Some(member) = member else { return Ok(None) };
-                let typ = cx.interned_type(&pred_typ.resolve_tvars())?;
+                let typ = cx.interned_type(pred_typ)?;
                 let call = cx.call_helper("graphix_value_is_a", &[typ, disc, payload])?;
                 (cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0), member, true)
             }

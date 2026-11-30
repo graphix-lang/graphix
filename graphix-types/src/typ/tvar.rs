@@ -154,6 +154,12 @@ impl InArena {
     pub fn enter(arena: ArenaRef) -> Self {
         InArena(ARENA.with_borrow_mut(|a| a.replace(arena)))
     }
+
+    /// This thread makes its cells outside any epoch until the guard
+    /// drops: each is kept by what links to it.
+    pub fn outside() -> Self {
+        InArena(ARENA.with_borrow_mut(Option::take))
+    }
 }
 
 impl Drop for InArena {

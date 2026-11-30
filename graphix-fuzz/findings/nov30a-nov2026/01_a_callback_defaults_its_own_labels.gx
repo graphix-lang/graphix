@@ -1,0 +1,8 @@
+// A collection's callback that defaults labels of its own, reached through the
+// Collection trait: the impl's method takes its callback untyped, so its instance
+// held the callback's own type, three parameters, and the build refused it ("this
+// collection's callback takes 1 argument") after the check had passed it. The
+// collection calls its callback with the positional arguments alone
+// (node::collection::Callback::of_args). Found by the nov30a soak (ryouko).
+// Expected (both engines): [100, 101].
+{ use Collection::*; let f = |c, y| map(c, |#foo: i64 = 100, #bar: i64 = 1, baz| (foo - bar) + baz); f([1, 2], 2) }

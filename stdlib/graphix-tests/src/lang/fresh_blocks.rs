@@ -5,7 +5,7 @@
 
 use graphix_package_core::{
     run,
-    testing::{prints, refused},
+    testing::{FuseExpect, prints, refused},
 };
 
 /// A clock of eight steps and an event `k` at steps 2, 5 and 7.
@@ -209,4 +209,17 @@ run!(
     an_until_in_the_block_is_refused,
     "{ let k = 1; let x = 0; fresh k { until x > 0; x } }",
     refused("`until` is only legal in a seq block")
+);
+
+// A kernel a start built is the next start's too: a `?` in a collection's
+// callback raises from it after the start that built it is gone. The
+// build fuses nothing: every kernel here is a start's.
+run!(
+    a_later_start_raises_from_the_kernel_an_earlier_one_built,
+    "{ let ev = array::iter([0, -1, 2]); let hits = 0; \
+     fresh ev { array::fold([1, 2], ev, |a, _| { \
+     catch(e) hits <- e ~ hits + 1; #[native] (a %? a)? }) }; \
+     array::group(hits, |n, _| n == 4) }",
+    prints("[i64:0, i64:1, i64:2, i64:3]");
+    FuseExpect::None
 );

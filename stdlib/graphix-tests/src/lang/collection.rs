@@ -873,3 +873,22 @@ run!(
         )
     "#
 );
+
+// A callback that defaults labels of its own is called with the
+// collection's arguments alone, and fills the labels, whichever
+// implementation the receiver picks and wherever the receiver is decided.
+run!(
+    a_callback_fills_the_labels_it_defaults,
+    prints("[[i64:100, i64:101], [i64:100, i64:101], i64:23, {\"b\" => i64:5}]"),
+    "/test.gx" => r#"
+        use Collection::*;
+        let cb = |#foo: i64 = 100, #bar: i64 = 1, baz| (foo - bar) + baz;
+        let f = |c, y| map(c, |#foo: i64 = 100, #bar: i64 = 1, baz| (foo - bar) + baz);
+        let result = (
+            f([1, 2], 2),
+            map([<1, 2>], cb),
+            fold([1, 2], 0, |#k: i64 = 10, acc, x| acc + x + k),
+            filter({"a" => 1, "b" => 5}, |#lim: i64 = 2, v| v > lim)
+        )
+    "#
+);

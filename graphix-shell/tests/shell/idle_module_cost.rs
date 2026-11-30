@@ -114,6 +114,15 @@ fn walked(stmts: &str, interface: bool, cycles: usize) -> u64 {
 // statement and cycle, expressions without an interface 199.0', the same kind
 // and nearly the same excess as on 11-18. Alone it passed three runs of three
 // right after.
+// 2026-11-30 claude: Failed again in the gate of 11-30
+// (~/tmp/b2/xtest-nov30fix.txt), on a tree whose changes are the check's, a
+// kernel's constants and a collection's callback: 'expressions with an
+// interface: 217.2 instructions per walked statement and cycle, expressions
+// without an interface 199.6'. Alone it passed three runs right after. Three
+// failures now, each of this one kind and each about 16 over (215.0, 216.3,
+// 217.2): a second mode of the same size, which load noise from a waiting
+// thread would not give. Look for what differs between two runs of the same
+// program (a hash seed, the address space) before the load.
 #[test]
 #[cfg(target_os = "linux")]
 fn walked_module_lets_cost_what_expression_statements_do() {

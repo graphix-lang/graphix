@@ -131,7 +131,7 @@ impl<R: Rt> FusedKernel<R> {
         let state = vec![0u64; jit.state_words].into_boxed_slice();
         Node::new(Self {
             spec,
-            typ: KernelType::new(typ),
+            typ: KernelType::new(&typ),
             facts,
             feeders,
             fork: ForkSite::default(),
@@ -505,7 +505,7 @@ impl<R: Rt> Update<R> for FusedKernel<R> {
                     handler,
                     top,
                     &site.spec,
-                    &site.raised,
+                    &site.raised.typ,
                     &site.values,
                     (*e).clone(),
                 );

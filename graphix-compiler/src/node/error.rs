@@ -11,7 +11,7 @@ use crate::{
     format_with_flags,
     fusion::{
         self,
-        emit::{BodyCx, CompiledExpr, QopSink, emit_qop_node},
+        emit::{BodyCx, CompiledExpr, KernelType, QopSink, emit_qop_node},
         fuse,
     },
     image::{
@@ -989,7 +989,7 @@ pub struct QopSite {
     pub own_top: ExprId,
     pub spec: Arc<Expr>,
     /// What the site raises: the operand's type, or `NullError`'s.
-    pub raised: Type,
+    pub raised: KernelType,
     pub(crate) values: SiteValues,
 }
 
@@ -1357,7 +1357,7 @@ impl<R: Rt> Update<R> for Qop<R> {
                     handler: handler.clone(),
                     own_top: *top_id,
                     spec: self.spec.clone(),
-                    raised: self.raised.clone(),
+                    raised: KernelType::new(&self.raised),
                     values: SiteValues::default(),
                 })?;
                 match strip {

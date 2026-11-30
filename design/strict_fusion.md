@@ -311,6 +311,11 @@ engine-independent.
   runtime does, whatever its site's flags (the package root's have fusion
   off, a site a collection or a builtin builds has none): a runtime whose
   flags disable fusion disables its context's (`FusionCtx::disable`).
+  A kernel so shared outlives the instance it was built for, and a type's
+  cells go with the compile epoch that made them, so every type a kernel's
+  constants hold (a cast's, a `?` site's raise, an io site's trigger) is a
+  copy no epoch owns (`emit::KernelType`, `Type::detached`). Pin:
+  `lang::fresh_blocks::a_later_start_raises_from_the_kernel_an_earlier_one_built`.
 
 Coverage today: scalar arithmetic/comparison/logic/casts, producers and
 accessors, string interpolation of every part kind, `?`/`$`, a bare `null`

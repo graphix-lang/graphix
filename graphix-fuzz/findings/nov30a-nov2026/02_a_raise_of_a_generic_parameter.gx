@@ -1,0 +1,10 @@
+// A generic function that raises its own parameter, whose select over that
+// parameter each instance decides: the `?` was held until the input's end, so the
+// use that passed the function for `fn(x: i64) -> i64 throws 'e` copied a scheme
+// with nothing between the error's payload and the chain's, the instance's throws
+// stayed open (`Error<ErrChain<_>>`), and the build refused what the check passed
+// ("an instance at .. of a definition typed .."). A strip decided by its operand's
+// shape waits for no use that gives a part its value (bounds::Solving::fix_round).
+// Found by the nov30a soak (washu-chan).
+// Expected (both engines): 1.
+{ let h = |f: fn(x: i64) -> i64 throws 'e, x: i64| f(1); let g = |x| -> i64 select x { 0 => error(x)?, x => x }; h(g, 0) }
