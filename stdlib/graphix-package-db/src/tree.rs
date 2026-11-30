@@ -12,7 +12,9 @@ use graphix_compiler::{
     rep,
     typ::{FnType, Type},
 };
-use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync, ImageState};
+use graphix_package_core::{
+    CachedArgsAsync, CachedVals, EvalCachedAsync, ImageState, elements,
+};
 use netidx::{path::Path, publisher::Typ};
 use netidx_core::pack::{Pack, PackError};
 use netidx_derive::Pack;
@@ -632,16 +634,14 @@ pub(crate) fn key_arg(
 pub(crate) type Writes = LPooled<Vec<(sled::IVec, Option<sled::IVec>)>>;
 
 pub(crate) fn writes_arg(tree: impl KeyTyp, [batch]: [Value; 1]) -> Result<Writes> {
-    match batch {
-        Value::Array(a) => {
-            let mut writes: Writes = LPooled::take();
-            for_batch_ops(tree.key_typ(), &a, |k, v| {
-                writes.push((sled::IVec::from(k), v.map(sled::IVec::from)))
-            })?;
-            Ok(writes)
-        }
-        v => bail!("not a batch: {}", graphix_compiler::typ::Naked(&v)),
-    }
+    let Some(ops) = elements(&batch) else {
+        bail!("not a batch: {}", graphix_compiler::typ::Naked(&batch))
+    };
+    let mut writes: Writes = LPooled::take();
+    for_batch_ops(tree.key_typ(), ops, |k, v| {
+        writes.push((sled::IVec::from(k), v.map(sled::IVec::from)))
+    })?;
+    Ok(writes)
 }
 
 pub(crate) fn insert_arg(
@@ -666,12 +666,12 @@ fn many_keys_arg(
     tree: &Tree,
     [keys]: [Value; 1],
 ) -> Result<GPooled<Vec<GPooled<Vec<u8>>>>> {
-    let Value::Array(arr) = keys else { bail!("not an array of keys: {keys}") };
-    let mut keys = ENCODE_MANY_POOL.take();
-    for key in arr.iter() {
-        keys.push(encode_key(tree.key_typ, key)?);
+    let Some(each) = elements(&keys) else { bail!("not a collection of keys: {keys}") };
+    let mut encoded = ENCODE_MANY_POOL.take();
+    for key in each {
+        encoded.push(encode_key(tree.key_typ, key)?);
     }
-    Ok(keys)
+    Ok(encoded)
 }
 
 type Swap = (GPooled<Vec<u8>>, Option<GPooled<Vec<u8>>>, Option<GPooled<Vec<u8>>>);

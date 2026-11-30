@@ -1888,6 +1888,48 @@ impl FireOnce {
     }
 }
 
+/// The elements of a core collection, borrowed from it in order: an
+/// array's, a list's heads, a map's values. `None` where `v` is none of
+/// the three, which is what a `CoreCollection` parameter never holds.
+pub fn elements(v: &Value) -> Option<impl Iterator<Item = &Value>> {
+    let (array, cells, map) = match v {
+        Value::Map(m) => (None, None, Some(m)),
+        v if list::is_list(v) => (None, Some(v), None),
+        Value::Array(a) if rep::kind(v).is_none() => (Some(a), None, None),
+        _ => return None,
+    };
+    let values = map.into_iter().flat_map(|m| m.into_iter().map(|(_, v)| v));
+    Some(
+        array
+            .into_iter()
+            .flat_map(|a| a.iter())
+            .chain(cells.into_iter().flat_map(list::heads))
+            .chain(values),
+    )
+}
+
+/// A core collection's elements as an array: the array itself, a list's
+/// or a map's copied once.
+pub fn elements_array(v: &Value) -> Option<ValArray> {
+    match v {
+        Value::Array(a) if rep::kind(v).is_none() => Some(a.clone()),
+        v => {
+            let mut held: LPooled<Vec<Value>> = elements(v)?.cloned().collect();
+            Some(ValArray::from_iter_exact(held.drain(..)))
+        }
+    }
+}
+
+/// Each value of `args`, a core collection among them standing for its
+/// elements: what `@args: ['a, Array<'a>, List<'a>, Map<'k, 'a>]` holds.
+pub fn spread(args: &[Value]) -> impl Iterator<Item = &Value> {
+    args.iter().flat_map(|v| {
+        let many = elements(v);
+        let one = many.is_none().then_some(v);
+        many.into_iter().flatten().chain(one)
+    })
+}
+
 /// Typed argument read for a fast fn (clone + cast).
 pub fn fast_get<T: FromValue>(args: &[Value], i: usize) -> Option<T> {
     args.get(i).and_then(|v| v.clone().cast_to::<T>().ok())
@@ -3156,11 +3198,6 @@ impl<R: Rt> EvalCached<R> for AllEv {
 
 pub(crate) type All = CachedArgs<AllEv>;
 
-/// The arguments with every array spread into its elements.
-fn flat(args: &[Value]) -> impl Iterator<Item = Value> + '_ {
-    args.iter().flat_map(|v| v.clone().flatten())
-}
-
 /// The least (`keep` = Less) or greatest argument, each compared as a
 /// whole value, as `fn(a: 'a, @args: 'a) -> 'a` promises.
 fn extremum(args: &[Value], keep: std::cmp::Ordering) -> Option<Value> {
@@ -3182,11 +3219,11 @@ fn fc_max(args: &[Value]) -> Option<Value> {
 }
 
 fn fc_and(args: &[Value]) -> Option<Value> {
-    Some(Value::Bool(flat(args).all(|v| v == Value::Bool(true))))
+    Some(Value::Bool(args.iter().all(|v| *v == Value::Bool(true))))
 }
 
 fn fc_or(args: &[Value]) -> Option<Value> {
-    Some(Value::Bool(flat(args).any(|v| v == Value::Bool(true))))
+    Some(Value::Bool(args.iter().any(|v| *v == Value::Bool(true))))
 }
 
 crate::fast_builtin!(Min, MinEv, "core_min", fc_min; ordered(0..usize::MAX));
@@ -3973,8 +4010,8 @@ fn fc_mean(args: &[Value]) -> Option<Value> {
     static TAG: ArcStr = literal!("MeanError");
     let mut total = 0.;
     let mut samples = 0;
-    for v in flat(args) {
-        match v.cast_to::<f64>() {
+    for v in spread(args) {
+        match v.clone().cast_to::<f64>() {
             Err(e) => return Some(errf!(TAG, "{e:#}")),
             Ok(v) => {
                 total += v;

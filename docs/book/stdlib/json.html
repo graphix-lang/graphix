@@ -282,7 +282,7 @@ val write: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, value
 
 /// Write an array of values to a stream as JSON, a value a line, in one
 /// write: what [read_many] reads, written a batch at a time.
-val write_many: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, values: Array&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
+val write_many: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
 <p><code>json::read</code> reads the whole of a <code>string</code> or <code>bytes</code>, in the cycle the
 text arrives, or the next value of a stream (<a href="sys/io.html">sys::io</a>): a

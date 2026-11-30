@@ -208,7 +208,7 @@ val write: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, value: 'a) -&gt; Result&lt;null,
 
 /// Write an array of values to a stream, packed one after another, in one
 /// write.
-val write_many: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, values: Array&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
+val write_many: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
 <p><code>pack::read</code> reads the whole of <code>bytes</code>, in the cycle they arrive, or the
 next value of a stream (<a href="sys/io.html">sys::io</a>), one a call: packed values

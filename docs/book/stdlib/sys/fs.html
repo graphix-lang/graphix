@@ -438,12 +438,12 @@ val watch: fn(?#interest: Array&lt;Interest&gt;, watcher: Watcher, path: string)
 /// Accepts a single Watch, an Array of Watches, or a Map with Watch values.
 /// When given a collection, flattens to a single stream — fires when
 /// any watch in the collection fires.
-val path: fn(@args: [Watch, Array&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;string, `WatchError(string)&gt;;
+val path: fn(@args: [Watch, Array&lt;Watch&gt;, List&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;string, `WatchError(string)&gt;;
 
 /// The full watch event including all paths and the event type.
 /// Updates reactively when new events arrive.
 /// Same collection handling as path().
-val events: fn(@args: [Watch, Array&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;WatchEvent, `WatchError(string)&gt;;
+val events: fn(@args: [Watch, Array&lt;Watch&gt;, List&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;WatchEvent, `WatchError(string)&gt;;
 </code></pre>
 <h2 id="sysfstempdir"><a class="header" href="#sysfstempdir">sys::fs::tempdir</a></h2>
 <pre><code class="language-graphix">/// An opaque handle to a temporary directory. The directory is

@@ -92,9 +92,9 @@ val watch: fn(?#interest: Array<Interest>, watcher: Watcher, path: string)
 /// Accepts a single Watch, an Array of Watches, or a Map with Watch values.
 /// When given a collection, flattens to a single stream — fires when
 /// any watch in the collection fires.
-val path: fn(@args: [Watch, Array<Watch>, Map<'k, Watch>]) -> Result<string, `WatchError(string)>;
+val path: fn(@args: [Watch, Array<Watch>, List<Watch>, Map<'k, Watch>]) -> Result<string, `WatchError(string)>;
 
 /// The full watch event including all paths and the event type.
 /// Updates reactively when new events arrive.
 /// Same collection handling as path().
-val events: fn(@args: [Watch, Array<Watch>, Map<'k, Watch>]) -> Result<WatchEvent, `WatchError(string)>;
+val events: fn(@args: [Watch, Array<Watch>, List<Watch>, Map<'k, Watch>]) -> Result<WatchEvent, `WatchError(string)>;

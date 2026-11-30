@@ -26,7 +26,7 @@ val insert: fn(t: TxnTree<'k, 'v>, key: 'k, value: 'v) -> Result<['v, null], `Db
 val remove: fn(t: TxnTree<'k, 'v>, key: 'k) -> Result<['v, null], `DbError(string)>;
 
 /// Atomically apply a batch of inserts and removes within the transaction.
-val batch: fn(t: TxnTree<'k, 'v>, ops: Array<[`Insert('k, 'v), `Remove('k)]>) -> Result<null, `DbError(string)>;
+val batch: fn(t: TxnTree<'k, 'v>, ops: CoreCollection<[`Insert('k, 'v), `Remove('k)]>) -> Result<null, `DbError(string)>;
 
 /// Commit the transaction. All writes become visible atomically, or
 /// none do: `Conflict when a key the transaction read has changed

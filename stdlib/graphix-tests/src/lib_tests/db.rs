@@ -1667,3 +1667,24 @@ run_with_tempdir!(
         Ok(())
     }
 );
+
+// A batch's ops and `get_many`'s keys are any core collection.
+run_with_tempdir!(
+    name: db_batch_and_get_many_take_any_core_collection,
+    code: r#"{{
+        let db = db::open("{}")$;
+        let t: db::Tree<string, i64> = db::tree(db, null)?;
+        let a = db::batch(t, [<`Insert("a", 1), `Insert("b", 2)>])?;
+        let b = db::batch(t, a ~ {{1 => `Insert("c", 3), 2 => `Remove("a")}})?;
+        let listed = db::get_many(t, b ~ [<"a", "b", "c">])?;
+        let mapped = db::get_many(t, listed ~ {{"k" => "c"}})?;
+        (listed, mapped)
+    }}"#,
+    setup: |td| {
+        td.path().join("test_core_collection.db")
+    },
+    expect: |v: Value| -> Result<()> {
+        assert_eq!(v.to_string(), r#"[[null, i64:2, i64:3], [i64:3]]"#);
+        Ok(())
+    }
+);

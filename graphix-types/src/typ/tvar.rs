@@ -2213,6 +2213,18 @@ impl fmt::Display for TVar {
                         {
                             return write!(f, "{next}");
                         }
+                        // the cell of a trait-typed parameter has a name no
+                        // program writes: it reads as the trait it was written as
+                        if crate::is_lowered(&name)
+                            && typ.is_none()
+                            && below.is_empty()
+                            && !cons.is_empty()
+                        {
+                            for (n, c) in cons.iter().enumerate() {
+                                write!(f, "{}{c}", if n == 0 { "" } else { " + " })?
+                            }
+                            return Ok(());
+                        }
                         write!(f, "'{}: ", ShortName(&name))?
                     }
                 }
@@ -2701,6 +2713,17 @@ impl TVar {
     // declared cell. No pin covers a needed bound that names a variable. probe:
     // design/review-2026-11-16/repro/t-tvar-a-undeclared-bound-unwritable.sh
     // (t-tvar-a-05)
+
+    // CR claude for claude: [readability/low] For a trait-typed parameter the cell this
+    // names is one the lowering made, so the note tells the author to write a name no
+    // program can write: `let f = |s: Show| select [s] { [`J] => 1, _ => 2 }` is refused
+    // with "the body needs '#s within `J, which the signature does not declare: write
+    // '#s: Show + `J". Name the parameter (`s`) and say what to write for it: a
+    // declared variable with both bounds (`'a: Show + `J |s: 'a|`). Where the cell's
+    // name is lowered (`crate::is_lowered`) the first half of the refusal already reads
+    // as the trait (`TVar`'s `Display`). Pinned as it stands by
+    // lang::traits::binding_inside_a_trait_argument_told_by_the_trait.
+    // (t-tvar-lowered-name-01)
     pub(super) fn undeclared_bound(&self, env: &Env, needs: &[&Type]) -> CompactString {
         crate::format_with_flags(PrintFlag::DerefTVars | PrintFlag::ReplacePrims, || {
             let name = self.declared_name().unwrap_or_else(|| self.name.clone());

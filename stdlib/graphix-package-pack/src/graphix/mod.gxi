@@ -47,4 +47,4 @@ val write: fn<'a: Data, 'w: Write>(s: 'w, value: 'a) -> Result<null, WriteError>
 
 /// Write an array of values to a stream, packed one after another, in one
 /// write.
-val write_many: fn<'a: Data, 'w: Write>(s: 'w, values: Array<'a>) -> Result<null, WriteError>;
+val write_many: fn<'a: Data, 'w: Write>(s: 'w, values: CoreCollection<'a>) -> Result<null, WriteError>;

@@ -1367,3 +1367,20 @@ run!(
     prints(r#""[{\"Box\":[1,2]},\"A\"]""#);
     FuseExpect::None
 );
+
+// `write_many` takes any core collection: a list's values, a map's in
+// key order.
+run!(
+    write_many_takes_any_core_collection,
+    r##"{
+    let out = sys::io::cursor_mut("");
+    let w1 = json::write_many(out, [<1, 2>])?;
+    let w2 = json::write_many(w1 ~ out, w1 ~ {"b" => 4, "a" => 3})?;
+    let text = buffer::to_string(sys::io::take(w2 ~ out)?)?;
+    let pout = sys::io::cursor_mut("");
+    let p1 = pack::write_many(pout, [<"x", "y">])?;
+    let back: Result<[`Eof, Array<string>], pack::ReadError> = pack::read_many(sys::io::cursor(sys::io::take(p1 ~ pout)?));
+    (text, array::group(back, |n, _| n == 2))
+}"##,
+    prints(r###"["1\n2\n3\n4\n", [["x", "y"], "Eof"]]"###)
+);

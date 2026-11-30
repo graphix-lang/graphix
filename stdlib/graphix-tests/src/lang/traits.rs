@@ -165,7 +165,7 @@ run!(
 
 run!(
     binding_inside_a_trait_argument_told_by_the_trait,
-    refused("type mismatch `J does not contain '#s: unbound within Show"),
+    refused("type mismatch `J does not contain Show"),
     "/test.gx" => r#"
         trait Show { val show: fn(self) -> string };
         impl Show for i64 { let show = |x| "i" };
@@ -2984,7 +2984,7 @@ run!(
     g
 }"#,
     refused(
-        "type mismatch string does not contain fn(self: '#self: unbound within T, x: 'b: unbound within Number) -> 'b: unbound within Number"
+        "type mismatch string does not contain fn(self: T, x: 'b: unbound within Number) -> 'b: unbound within Number"
     )
 );
 
@@ -3053,7 +3053,7 @@ async fn trait_method_value_frames_quote_the_program() {
         (
             "{ trait T { val m: fn<'b: Number>(self, x: 'b) -> 'b }; \
              impl T for i64 { let m = |s, x| x }; let g: string = T::m; g }",
-            "string does not contain fn(self: '#self: unbound within T, x: 'b: unbound within Number)",
+            "string does not contain fn(self: T, x: 'b: unbound within Number)",
         ),
     ] {
         let e = refusal(src, crate::TEST_REGISTER).await.unwrap();

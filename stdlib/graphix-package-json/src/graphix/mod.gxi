@@ -121,4 +121,4 @@ val write: fn<'a: Data + JsonData, 'w: Write>(?#pretty: bool, s: 'w, value: 'a) 
 
 /// Write an array of values to a stream as JSON, a value a line, in one
 /// write: what [read_many] reads, written a batch at a time.
-val write_many: fn<'a: Data + JsonData, 'w: Write>(?#pretty: bool, s: 'w, values: Array<'a>) -> Result<null, WriteError>;
+val write_many: fn<'a: Data + JsonData, 'w: Write>(?#pretty: bool, s: 'w, values: CoreCollection<'a>) -> Result<null, WriteError>;

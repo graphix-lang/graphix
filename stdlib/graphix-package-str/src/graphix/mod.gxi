@@ -44,10 +44,10 @@ val basename: fn(path: string) -> Option<string>;
 val row_col: fn(path: string) -> Option<(string, string)>;
 
 /// return a single string with the arguments concatenated and separated by #sep
-val join: fn(#sep:string, @args: [string, Array<string>]) -> string;
+val join: fn(#sep:string, @args: [string, Array<string>, List<string>, Map<'k, string>]) -> string;
 
 /// concatenate the specified strings into a single string
-val concat: fn(@args: [string, Array<string>]) -> string;
+val concat: fn(@args: [string, Array<string>, List<string>, Map<'k, string>]) -> string;
 
 /// escape every character of #esc.escape in s with #esc.escape_char, and translate the
 /// characters #esc.tr names; the escape char must appear in #esc.escape

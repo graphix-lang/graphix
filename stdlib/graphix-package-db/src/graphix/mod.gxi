@@ -58,7 +58,7 @@ val remove: fn(t: Tree<'k, 'v>, key: 'k) -> Result<['v, null], `DbError(string)>
 val contains_key: fn(t: Tree<'k, 'v>, key: 'k) -> Result<bool, `DbError(string)>;
 
 /// Batch get values for an array of keys. Returns values in input order, null for missing.
-val get_many: fn(t: Tree<'k, 'v>, keys: Array<'k>) -> Result<Array<['v, null]>, `DbError(string)>;
+val get_many: fn(t: Tree<'k, 'v>, keys: CoreCollection<'k>) -> Result<Array<['v, null]>, `DbError(string)>;
 
 /// Get the first (minimum key) entry, or null if empty.
 val first: fn(t: Tree<'k, 'v>) -> Result<[('k, 'v), null], `DbError(string)>;
@@ -83,7 +83,7 @@ val get_gt: fn(t: Tree<'k, 'v>, key: 'k) -> Result<[('k, 'v), null], `DbError(st
 val compare_and_swap: fn(t: Tree<'k, 'v>, key: 'k, old: ['v, null], new: ['v, null]) -> Result<[null, `Mismatch(['v, null])], `DbError(string)>;
 
 /// Atomically apply a batch of inserts and removes.
-val batch: fn(t: Tree<'k, 'v>, ops: Array<[`Insert('k, 'v), `Remove('k)]>) -> Result<null, `DbError(string)>;
+val batch: fn(t: Tree<'k, 'v>, ops: CoreCollection<[`Insert('k, 'v), `Remove('k)]>) -> Result<null, `DbError(string)>;
 
 /// Number of entries in the tree (O(n) scan).
 val len: fn(t: Tree<'k, 'v>) -> Result<u64, `DbError(string)>;

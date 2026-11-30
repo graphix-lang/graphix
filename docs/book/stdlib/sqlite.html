@@ -172,7 +172,7 @@ val open: fn(path: string) -&gt; Result&lt;Connection, `SqliteError(string)&gt;;
 // go through the ? params, and SQL that holds a [ is written r"..." or
 // """...""".
 /// Execute a non-returning statement (INSERT/UPDATE/DELETE/DDL) with params. Returns rows affected.
-val exec: fn(conn: Connection, sql: string, params: Array&lt;SqlVal&gt;) -&gt; Result&lt;u64, `SqliteError(string)&gt;;
+val exec: fn(conn: Connection, sql: string, params: CoreCollection&lt;SqlVal&gt;) -&gt; Result&lt;u64, `SqliteError(string)&gt;;
 
 /// Execute multiple semicolon-separated statements (no params). Good for schema setup.
 val exec_batch: fn(conn: Connection, sql: string) -&gt; Result&lt;null, `SqliteError(string)&gt;;
@@ -181,7 +181,7 @@ val exec_batch: fn(conn: Connection, sql: string) -&gt; Result&lt;null, `SqliteE
 /// Annotate as Array&lt;{...}&gt; for typed structs, or Array&lt;Map&lt;string, SqlVal&gt;&gt; for raw maps.
 /// A struct reads the columns it names and drops the rest, or refuses one
 /// under `#strict: true`.
-val query: fn&lt;'a: Concrete&gt;(?#strict: bool, conn: Connection, sql: string, params: Array&lt;SqlVal&gt;) -&gt; Result&lt;Array&lt;'a&gt;, [`SqliteError(string), `InvalidCast(string)]&gt;;
+val query: fn&lt;'a: Concrete&gt;(?#strict: bool, conn: Connection, sql: string, params: CoreCollection&lt;SqlVal&gt;) -&gt; Result&lt;Array&lt;'a&gt;, [`SqliteError(string), `InvalidCast(string)]&gt;;
 
 /// Begin a transaction.
 val begin: fn(conn: Connection) -&gt; Result&lt;null, `SqliteError(string)&gt;;

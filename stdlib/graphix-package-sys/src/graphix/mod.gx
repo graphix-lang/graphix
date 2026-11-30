@@ -1,5 +1,5 @@
 let args = || -> Array<string> 'sys_args;
 let cwd = || -> [string, null] 'sys_cwd;
 let env = |name: string| -> [string, null] 'sys_env;
-let join_path = |path: string, @args: [string, Array<string>]| -> string 'sys_join_path;
+let join_path = |path: string, @args: [string, Array<string>, List<string>, Map<'k, string>]| -> string 'sys_join_path;
 let exit = |code: i64| -> 'a 'sys_exit;

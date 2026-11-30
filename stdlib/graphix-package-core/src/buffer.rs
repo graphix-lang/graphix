@@ -30,30 +30,13 @@ fn fc_bytes_from_string(args: &[Value]) -> Option<Value> {
 
 crate::fast_builtin!(pub(crate) BytesFromString, BytesFromStringEv, "core_bytes_from_string", fc_bytes_from_string);
 
-/// Each run of bytes in `args`, in order; `None` where an argument holds
-/// anything else.
+/// Each run of bytes in `args`, in order, a collection's in its own (a
+/// map keyed by arrival takes each chunk in O(log n), where appending to
+/// a buffer copies it); `None` where an argument holds anything else.
 fn each_piece<'a>(args: &'a [Value], f: &mut impl FnMut(&'a PBytes)) -> Option<()> {
-    for v in args {
+    for v in crate::spread(args) {
         match v {
             Value::Bytes(b) => f(b),
-            Value::Array(a) => {
-                for elem in a.iter() {
-                    match elem {
-                        Value::Bytes(b) => f(b),
-                        _ => return None,
-                    }
-                }
-            }
-            // chunks in key order: a map keyed by arrival takes each chunk
-            // in O(log n), where appending to a buffer copies it
-            Value::Map(m) => {
-                for (_, elem) in m.into_iter() {
-                    match elem {
-                        Value::Bytes(b) => f(b),
-                        _ => return None,
-                    }
-                }
-            }
             _ => return None,
         }
     }
@@ -160,9 +143,8 @@ fn encode_spec(buf: &mut BytesMut, v: &Value) -> Option<()> {
 }
 
 fn fc_encode(args: &[Value]) -> Option<Value> {
-    let Value::Array(arr) = &args[0] else { return None };
     let mut buf = BytesMut::new();
-    for v in arr.iter() {
+    for v in crate::elements(&args[0])? {
         encode_spec(&mut buf, v)?;
     }
     Some(Value::Bytes(PBytes::new(buf.freeze())))
@@ -352,9 +334,8 @@ fn decode<R: Rt>(
     commit: bool,
 ) -> Option<Value> {
     let buf = from.get::<Bytes>(0)?;
-    let Value::Array(spec) = from.value(1)? else { return None };
     let mut d = Decoder { buf: &buf, pos: 0, written: Default::default() };
-    for elem in spec.iter() {
+    for elem in crate::elements(from.value(1)?)? {
         let (tag, args) = rep::variant(elem)?;
         match d.element(ctx, tag, args) {
             Ok(Some(())) => (),

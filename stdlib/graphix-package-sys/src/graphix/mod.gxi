@@ -24,7 +24,7 @@ val cwd: fn() -> [string, null];
 val env: fn(name: string) -> [string, null];
 
 /// join parts to path using the OS specific path separator
-val join_path: fn(path: string, @args: [string, Array<string>]) -> string;
+val join_path: fn(path: string, @args: [string, Array<string>, List<string>, Map<'k, string>]) -> string;
 
 /// flush stdout/stderr and end the program with the given exit code; a
 /// code outside 0..=255 exits with 1. The cycle in which the call fires

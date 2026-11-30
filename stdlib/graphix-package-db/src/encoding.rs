@@ -427,12 +427,12 @@ fn read_payload(t: Typ, data: &mut &[u8], depth: usize) -> Result<Value> {
 
 /// Each op of a batch, in order, as its encoded key and the value it
 /// writes (`None` removes).
-pub(crate) fn for_batch_ops(
+pub(crate) fn for_batch_ops<'a>(
     key_typ: Option<Typ>,
-    arr: &ValArray,
+    ops: impl Iterator<Item = &'a Value>,
     mut f: impl FnMut(&[u8], Option<&[u8]>),
 ) -> Result<()> {
-    for op in arr.iter() {
+    for op in ops {
         match rep::read_variant(op).map(|(tag, p)| (tag.as_str(), p.elems())) {
             Some(("Insert", [k, v])) => {
                 f(encode_key(key_typ, k)?.as_slice(), Some(encode_value(v)?.as_slice()))

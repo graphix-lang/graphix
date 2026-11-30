@@ -8,7 +8,8 @@ use graphix_compiler::{
     node::coretraits, typ::FnType,
 };
 use graphix_package_core::{
-    CachedArgsAsync, CachedVals, CastTarget, EvalCachedAsync, ImageState, Reaped, unnamed,
+    CachedArgsAsync, CachedVals, CastTarget, EvalCachedAsync, ImageState, Reaped,
+    elements_array, unnamed,
 };
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{ValArray, Value};
@@ -144,7 +145,7 @@ impl EvalCachedAsync for SqliteExecEv {
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
         let conn = conn(cached)?;
         let sql = cached.get::<ArcStr>(1)?;
-        let params = cached.get::<ValArray>(2)?;
+        let params = elements_array(cached.value(2)?)?;
         Some((conn, sql, params))
     }
 
@@ -267,7 +268,7 @@ impl EvalCachedAsync for QueryEv {
         let strict = cached.get::<bool>(0)?;
         let conn = conn_at(cached, 1)?;
         let sql = cached.get::<ArcStr>(2)?;
-        let params = cached.get::<ValArray>(3)?;
+        let params = elements_array(cached.value(3)?)?;
         Some((strict, conn, sql, params))
     }
 

@@ -13,7 +13,7 @@ use graphix_compiler::{
     rep,
     typ::{FnType, TVal, Type},
 };
-use graphix_package_core::{ErrorText, FastMemo, cast_target};
+use graphix_package_core::{ErrorText, FastMemo, cast_target, spread};
 use netidx::{path::Path, subscriber::Value};
 use netidx_derive::FromValue;
 use netidx_value::{Typ, ValArray};
@@ -174,17 +174,12 @@ fn fc_row_col(args: &[Value]) -> Option<Value> {
 
 graphix_package_core::fast_builtin!(RowCol, RowColEv, "str_row_col", fc_row_col);
 
-/// `f` over each string of `parts`, an array's strings in order; `None`
-/// when a part is neither a string nor an array.
+/// `f` over each string of `parts`, a collection's strings in its order;
+/// `None` where a part holds anything else.
 fn each_part(parts: &[Value], mut f: impl FnMut(&str)) -> Option<()> {
-    for p in parts {
+    for p in spread(parts) {
         match p {
             Value::String(c) => f(c),
-            Value::Array(a) => a.iter().for_each(|v| {
-                if let Value::String(c) = v {
-                    f(c)
-                }
-            }),
             _ => return None,
         }
     }

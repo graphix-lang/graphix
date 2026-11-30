@@ -6,5 +6,5 @@ let write_bytes = 'a: Data |value: 'a| -> Result<bytes, `PackError(string)> 'pac
 let many = 'a: Data |values: Array<'a>| -> Result<bytes, `PackError(string)> 'pack_write_many;
 let write = 'a: Data, 'w: Write |s: 'w, value: 'a| -> Result<null, WriteError>
     sys::io::write_result(s, write_bytes(value));
-let write_many = 'a: Data, 'w: Write |s: 'w, values: Array<'a>| -> Result<null, WriteError>
-    sys::io::write_result(s, many(values))
+let write_many = 'a: Data, 'w: Write |s: 'w, values: CoreCollection<'a>| -> Result<null, WriteError>
+    sys::io::write_result(s, many(Collection::to_array(values)))

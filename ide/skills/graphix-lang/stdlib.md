@@ -48,6 +48,21 @@ code has no literal of its element's type: `math::zero()` and
 `math::one()` are the type their result is used as (`let z: f64 =
 math::zero()`, or a function's own `'a: Number + Singleton`).
 
+A builtin that only walks a collection takes any of the three the
+runtime provides, a map standing for its values in key order:
+`buffer::encode` and `decode`'s specs, `db::get_many`'s keys and
+`db::batch`'s ops, sqlite's `params`, `json::write_many` and
+`pack::write_many`; and `str::join`, `str::concat`, `sys::join_path`,
+`mean` and `buffer::concat` take one value or a collection of them. A
+struct's field (a widget's `items` or `rows`, http headers, a process's
+`args`) is an array: `C::to_array(c)` makes one of any collection.
+
+```graphix,cases
+ok str::join(#sep: ",", "a", [<"b", "c">], {1 => "d"})
+ok buffer::encode([<`U8(u8:1)>])
+no "CoreCollection<Encode> does not contain i64" buffer::encode(5)
+```
+
 `queuefn(#clock, f)` returns a wrapper with `f`'s signature and a
 counting semaphore starting at one permit. Later trigger fires release
 waiting invocations or bank permits; unused permits accumulate, so later

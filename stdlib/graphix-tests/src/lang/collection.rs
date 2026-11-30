@@ -1024,3 +1024,50 @@ run!(
         )
     "#
 );
+
+// A builtin that walks a collection takes any of the three the runtime
+// provides: an array's elements, a list's, a map's values in key order.
+run!(
+    builtins_take_any_core_collection,
+    prints(r#"["a,b,c,d,e,f,g", "xyz!", true, f64:2.5, "ab", true, true, [u8:1, u16:2, u64:0]]"#),
+    "/test.gx" => r#"
+        let spec = [`U8(u8:1), `U16(u16:2)];
+        let x: u8 = never();
+        let y: u16 = never();
+        let rest = buffer::decode(buffer::encode(spec), [<`U8(&mut x), `U16(&mut y)>])$;
+        let result = (
+            str::join(#sep: ",", "a", ["b", "c"], [<"d", "e">], {2 => "g", 1 => "f"}),
+            str::concat([<"x", "y">], "z", {"k" => "!"}),
+            sys::join_path("r", [<"a", "b">], {1 => "c"}) == sys::join_path("r", "a", "b", "c"),
+            mean([<1, 2>], 3, {"a" => 4.0})$,
+            buffer::to_string(buffer::concat(buffer::from_string("a"), [<buffer::from_string("b")>]))$,
+            buffer::encode(spec) == buffer::encode([<`U8(u8:1), `U16(u16:2)>]),
+            buffer::encode(spec) == buffer::encode({"x" => `U8(u8:1), "y" => `U16(u16:2)}),
+            (rest ~ x, rest ~ y, buffer::len(rest))
+        )
+    "#
+);
+
+// What it takes is a `CoreCollection`: a number is none, and neither is
+// a collection a program defines.
+run!(
+    a_core_collection_parameter_refuses_a_scalar,
+    refused("type mismatch CoreCollection<Encode> does not contain i64"),
+    "/test.gx" => r#"
+        let result = buffer::encode(5)
+    "#
+);
+
+run!(
+    a_core_collection_parameter_refuses_a_program_s_collection,
+    refused("type mismatch CoreCollection does not contain Bag<'_>"),
+    "/test.gx" => r#"
+        type Bag<'a> = Abstract<Array<'a>>;
+        impl Collection for Bag<'_> {
+            let fold = |b, init, f| array::fold(b.0, init, f);
+            let filter_map = |b, f| Bag(array::filter_map(b.0, f));
+            let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
+        };
+        let result = buffer::encode(Bag([`U8(u8:1)]))
+    "#
+);

@@ -163,3 +163,14 @@ run!(sqlite_exec_is_not_answered_after_a_sleep, r#"{
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(false)))
 }; FuseExpect::Jit);
+
+// Parameters are any core collection: a list's elements, a map's values
+// in key order.
+run!(sqlite_params_are_any_core_collection, r#"{
+    let db = sqlite::open(":memory:")$;
+    let setup = sqlite::exec_batch(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)")$;
+    let a = sqlite::exec(setup ~ db, "INSERT INTO t(id, val) VALUES(?, ?)", [<1, "one">])$;
+    let b = sqlite::exec(a ~ db, "INSERT INTO t(id, val) VALUES(?, ?)", {"x" => 2, "y" => "two"})$;
+    let rows: Array<{id: i64, val: string}> = sqlite::query(b ~ db, "SELECT id, val FROM t WHERE id > ? ORDER BY id", [<0>])$;
+    array::map(rows, |r| "[r.id]=[r.val]")
+}"#, prints(r#"["1=one", "2=two"]"#); FuseExpect::Jit);

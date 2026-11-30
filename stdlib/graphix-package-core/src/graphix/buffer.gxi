@@ -33,7 +33,7 @@ val from_string: fn(s: string) -> bytes;
 /// Concatenate bytes values: a buffer, an array of them, or a map of
 /// them in key order (chunks keyed by arrival, each added in O(log n)
 /// where appending to a buffer copies it).
-val concat: fn(@args: [bytes, Array<bytes>, Map<'k, bytes>]) -> bytes;
+val concat: fn(@args: [bytes, Array<bytes>, List<bytes>, Map<'k, bytes>]) -> bytes;
 
 /// Convert bytes to an Array<u8>.
 val to_array: fn(b: bytes) -> Array<u8>;
@@ -77,8 +77,8 @@ type Decode = [
 ];
 
 /// Encode values into bytes according to the spec.
-val encode: fn(spec: Array<Encode>) -> bytes;
+val encode: fn(spec: CoreCollection<Encode>) -> bytes;
 
 /// Decode bytes into refs according to the spec.
 /// Returns the remaining bytes after all fields are consumed.
-val decode: fn(buf: bytes, spec: Array<Decode>) -> Result<bytes, `DecodeError(string)>;
+val decode: fn(buf: bytes, spec: CoreCollection<Decode>) -> Result<bytes, `DecodeError(string)>;

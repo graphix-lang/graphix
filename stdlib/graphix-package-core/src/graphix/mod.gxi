@@ -261,7 +261,7 @@ val error: fn(e: 'a) -> Error<'a>;
 val max: fn<'a: Ordered>(a: 'a, @args: 'a) -> 'a;
 
 /// return the mean of the passed in arguments
-val mean: fn(v: [Number, Array<Number>], @args: [Number, Array<Number>]) -> Result<f64, `MeanError(string)>;
+val mean: fn(v: [Number, Array<Number>, List<Number>, Map<'k, Number>], @args: [Number, Array<Number>, List<Number>, Map<'k, Number>]) -> Result<f64, `MeanError(string)>;
 
 /// return the least of the arguments, each compared as a whole value:
 /// `min(xs)` of one array is that array. The least element of a

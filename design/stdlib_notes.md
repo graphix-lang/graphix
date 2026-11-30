@@ -41,6 +41,21 @@ Notes on single packages that span more than one file.
   defaults need and the packages bind the names (`core_list_cons`,
   `core_list_to_array`, `core_list_to_array_rev`, `core_map_values`, as
   the three `len`s). Bench: `bench/collection/`, `~/ptmp/bench-nov30/`.
+  A builtin that walks a collection takes any of the runtime's three. A
+  plain parameter is typed `CoreCollection<T>` (`buffer::encode` and
+  `decode`'s specs, `db::get_many`'s keys and `batch`'s ops, sqlite's
+  `params`, the json and pack `write_many`) and its Rust reads it through
+  `graphix_package_core::elements` (borrowed, in order: an array's
+  elements, a list's heads, a map's values) or `elements_array`. A
+  variadic over "one or a collection of them" spells the union, since a
+  trait cannot stand inside one (`@args: [string, Array<string>,
+  List<string>, Map<'k, string>]`: `str::join` and `concat`,
+  `sys::join_path`, `mean`, `buffer::concat`, the watch functions), and
+  reads through `spread`. What stays an array: a struct's field (every
+  widget's `items`, `rows` and `children`, http headers, a process's
+  `args`), since a field cannot be typed by a trait and a widget indexes
+  by position; a defaulted label; what needs an index (`rand::pick`,
+  `shuffle`); and what is named for it (`from_array`).
 
 - `xls`: calamine opens every BIFF xls sheet densely, including for
   `sheets`; `MAX_CELLS` is a post-open limit for xls, not an opening

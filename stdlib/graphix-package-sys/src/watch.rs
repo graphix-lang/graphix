@@ -470,11 +470,7 @@ fn extract_bind_ids(v: &Value, out: &mut Vec<BindId>) {
             out.push(wv.bind_id)
         }
     };
-    match v {
-        Value::Array(arr) => arr.iter().for_each(add),
-        Value::Map(m) => m.clone().into_iter().for_each(|(_, v)| add(&v)),
-        v => add(v),
-    }
+    graphix_package_core::spread(std::slice::from_ref(v)).for_each(add)
 }
 
 /// What a watch stream outputs per event.

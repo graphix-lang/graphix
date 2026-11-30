@@ -1414,7 +1414,7 @@ run!(
 
 run!(
     a_bound_holding_a_variable_a_method_meets_prints_once,
-    refused("type mismatch string does not contain fn(self: '#self: unbound within T, x: 'a: unbound within Array<'b: unbound within Number>) -> 'a: unbound within Array<'b: unbound within Number>"),
+    refused("type mismatch string does not contain fn(self: T, x: 'a: unbound within Array<'b: unbound within Number>) -> 'a: unbound within Array<'b: unbound within Number>"),
     "/test.gx" => r#"
         trait T { val m: fn<'a: Array<'b>, 'b: Number>(self, x: 'a) -> 'a };
         impl T for i64 { let m = |s, x| x };

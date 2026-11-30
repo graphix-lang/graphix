@@ -8,7 +8,7 @@ let watch = |
     watcher: Watcher,
     path: string
 | -> Result<Watch, `WatchError(string)> 'sys_watch_watch;
-let path = |@args: [Watch, Array<Watch>, Map<'k, Watch>]|
+let path = |@args: [Watch, Array<Watch>, List<Watch>, Map<'k, Watch>]|
     -> Result<string, `WatchError(string)> 'sys_watch_path;
-let events = |@args: [Watch, Array<Watch>, Map<'k, Watch>]|
+let events = |@args: [Watch, Array<Watch>, List<Watch>, Map<'k, Watch>]|
     -> Result<WatchEvent, `WatchError(string)> 'sys_watch_events;

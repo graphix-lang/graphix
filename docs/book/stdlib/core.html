@@ -424,7 +424,7 @@ val error: fn(e: 'a) -&gt; Error&lt;'a&gt;;
 val max: fn&lt;'a: Ordered&gt;(a: 'a, @args: 'a) -&gt; 'a;
 
 /// return the mean of the passed in arguments
-val mean: fn(v: [Number, Array&lt;Number&gt;], @args: [Number, Array&lt;Number&gt;]) -&gt; Result&lt;f64, `MeanError(string)&gt;;
+val mean: fn(v: [Number, Array&lt;Number&gt;, List&lt;Number&gt;, Map&lt;'k, Number&gt;], @args: [Number, Array&lt;Number&gt;, List&lt;Number&gt;, Map&lt;'k, Number&gt;]) -&gt; Result&lt;f64, `MeanError(string)&gt;;
 
 /// return the least of the arguments, each compared as a whole value:
 /// `min(xs)` of one array is that array. The least element of a
@@ -596,7 +596,7 @@ val from_string: fn(s: string) -&gt; bytes;
 /// Concatenate bytes values: a buffer, an array of them, or a map of
 /// them in key order (chunks keyed by arrival, each added in O(log n)
 /// where appending to a buffer copies it).
-val concat: fn(@args: [bytes, Array&lt;bytes&gt;, Map&lt;'k, bytes&gt;]) -&gt; bytes;
+val concat: fn(@args: [bytes, Array&lt;bytes&gt;, List&lt;bytes&gt;, Map&lt;'k, bytes&gt;]) -&gt; bytes;
 
 /// Convert bytes to an Array&lt;u8&gt;.
 val to_array: fn(b: bytes) -&gt; Array&lt;u8&gt;;
@@ -640,11 +640,11 @@ type Decode = [
 ];
 
 /// Encode values into bytes according to the spec.
-val encode: fn(spec: Array&lt;Encode&gt;) -&gt; bytes;
+val encode: fn(spec: CoreCollection&lt;Encode&gt;) -&gt; bytes;
 
 /// Decode bytes into refs according to the spec.
 /// Returns the remaining bytes after all fields are consumed.
-val decode: fn(buf: bytes, spec: Array&lt;Decode&gt;) -&gt; Result&lt;bytes, `DecodeError(string)&gt;;
+val decode: fn(buf: bytes, spec: CoreCollection&lt;Decode&gt;) -&gt; Result&lt;bytes, `DecodeError(string)&gt;;
 </code></pre>
 <h2 id="coremath"><a class="header" href="#coremath">core::math</a></h2>
 <p>The <code>math</code> submodule wraps Rust's <code>f64</code> math intrinsics (trigonometric,

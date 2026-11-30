@@ -210,10 +210,10 @@ val basename: fn(path: string) -&gt; Option&lt;string&gt;;
 val row_col: fn(path: string) -&gt; Option&lt;(string, string)&gt;;
 
 /// return a single string with the arguments concatenated and separated by #sep
-val join: fn(#sep:string, @args: [string, Array&lt;string&gt;]) -&gt; string;
+val join: fn(#sep:string, @args: [string, Array&lt;string&gt;, List&lt;string&gt;, Map&lt;'k, string&gt;]) -&gt; string;
 
 /// concatenate the specified strings into a single string
-val concat: fn(@args: [string, Array&lt;string&gt;]) -&gt; string;
+val concat: fn(@args: [string, Array&lt;string&gt;, List&lt;string&gt;, Map&lt;'k, string&gt;]) -&gt; string;
 
 /// escape every character of #esc.escape in s with #esc.escape_char, and translate the
 /// characters #esc.tr names; the escape char must appear in #esc.escape

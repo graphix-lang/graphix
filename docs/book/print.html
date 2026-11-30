@@ -7120,7 +7120,7 @@ val error: fn(e: 'a) -&gt; Error&lt;'a&gt;;
 val max: fn&lt;'a: Ordered&gt;(a: 'a, @args: 'a) -&gt; 'a;
 
 /// return the mean of the passed in arguments
-val mean: fn(v: [Number, Array&lt;Number&gt;], @args: [Number, Array&lt;Number&gt;]) -&gt; Result&lt;f64, `MeanError(string)&gt;;
+val mean: fn(v: [Number, Array&lt;Number&gt;, List&lt;Number&gt;, Map&lt;'k, Number&gt;], @args: [Number, Array&lt;Number&gt;, List&lt;Number&gt;, Map&lt;'k, Number&gt;]) -&gt; Result&lt;f64, `MeanError(string)&gt;;
 
 /// return the least of the arguments, each compared as a whole value:
 /// `min(xs)` of one array is that array. The least element of a
@@ -7292,7 +7292,7 @@ val from_string: fn(s: string) -&gt; bytes;
 /// Concatenate bytes values: a buffer, an array of them, or a map of
 /// them in key order (chunks keyed by arrival, each added in O(log n)
 /// where appending to a buffer copies it).
-val concat: fn(@args: [bytes, Array&lt;bytes&gt;, Map&lt;'k, bytes&gt;]) -&gt; bytes;
+val concat: fn(@args: [bytes, Array&lt;bytes&gt;, List&lt;bytes&gt;, Map&lt;'k, bytes&gt;]) -&gt; bytes;
 
 /// Convert bytes to an Array&lt;u8&gt;.
 val to_array: fn(b: bytes) -&gt; Array&lt;u8&gt;;
@@ -7336,11 +7336,11 @@ type Decode = [
 ];
 
 /// Encode values into bytes according to the spec.
-val encode: fn(spec: Array&lt;Encode&gt;) -&gt; bytes;
+val encode: fn(spec: CoreCollection&lt;Encode&gt;) -&gt; bytes;
 
 /// Decode bytes into refs according to the spec.
 /// Returns the remaining bytes after all fields are consumed.
-val decode: fn(buf: bytes, spec: Array&lt;Decode&gt;) -&gt; Result&lt;bytes, `DecodeError(string)&gt;;
+val decode: fn(buf: bytes, spec: CoreCollection&lt;Decode&gt;) -&gt; Result&lt;bytes, `DecodeError(string)&gt;;
 </code></pre>
 <h2 id="coremath"><a class="header" href="#coremath">core::math</a></h2>
 <p>The <code>math</code> submodule wraps Rust's <code>f64</code> math intrinsics (trigonometric,
@@ -8004,10 +8004,10 @@ val basename: fn(path: string) -&gt; Option&lt;string&gt;;
 val row_col: fn(path: string) -&gt; Option&lt;(string, string)&gt;;
 
 /// return a single string with the arguments concatenated and separated by #sep
-val join: fn(#sep:string, @args: [string, Array&lt;string&gt;]) -&gt; string;
+val join: fn(#sep:string, @args: [string, Array&lt;string&gt;, List&lt;string&gt;, Map&lt;'k, string&gt;]) -&gt; string;
 
 /// concatenate the specified strings into a single string
-val concat: fn(@args: [string, Array&lt;string&gt;]) -&gt; string;
+val concat: fn(@args: [string, Array&lt;string&gt;, List&lt;string&gt;, Map&lt;'k, string&gt;]) -&gt; string;
 
 /// escape every character of #esc.escape in s with #esc.escape_char, and translate the
 /// characters #esc.tr names; the escape char must appear in #esc.escape
@@ -8202,7 +8202,7 @@ val cwd: fn() -&gt; [string, null];
 val env: fn(name: string) -&gt; [string, null];
 
 /// join parts to path using the OS specific path separator
-val join_path: fn(path: string, @args: [string, Array&lt;string&gt;]) -&gt; string;
+val join_path: fn(path: string, @args: [string, Array&lt;string&gt;, List&lt;string&gt;, Map&lt;'k, string&gt;]) -&gt; string;
 
 /// flush stdout/stderr and end the program with the given exit code; a
 /// code outside 0..=255 exits with 1. The cycle in which the call fires
@@ -9004,12 +9004,12 @@ val watch: fn(?#interest: Array&lt;Interest&gt;, watcher: Watcher, path: string)
 /// Accepts a single Watch, an Array of Watches, or a Map with Watch values.
 /// When given a collection, flattens to a single stream — fires when
 /// any watch in the collection fires.
-val path: fn(@args: [Watch, Array&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;string, `WatchError(string)&gt;;
+val path: fn(@args: [Watch, Array&lt;Watch&gt;, List&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;string, `WatchError(string)&gt;;
 
 /// The full watch event including all paths and the event type.
 /// Updates reactively when new events arrive.
 /// Same collection handling as path().
-val events: fn(@args: [Watch, Array&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;WatchEvent, `WatchError(string)&gt;;
+val events: fn(@args: [Watch, Array&lt;Watch&gt;, List&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;WatchEvent, `WatchError(string)&gt;;
 </code></pre>
 <h2 id="sysfstempdir"><a class="header" href="#sysfstempdir">sys::fs::tempdir</a></h2>
 <pre><code class="language-graphix">/// An opaque handle to a temporary directory. The directory is
@@ -10010,7 +10010,7 @@ val write: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, value
 
 /// Write an array of values to a stream as JSON, a value a line, in one
 /// write: what [read_many] reads, written a batch at a time.
-val write_many: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, values: Array&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
+val write_many: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
 <p><code>json::read</code> reads the whole of a <code>string</code> or <code>bytes</code>, in the cycle the
 text arrives, or the next value of a stream (<a href="stdlib/sys/io.html">sys::io</a>): a
@@ -10326,7 +10326,7 @@ val write: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, value: 'a) -&gt; Result&lt;null,
 
 /// Write an array of values to a stream, packed one after another, in one
 /// write.
-val write_many: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, values: Array&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
+val write_many: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
 <p><code>pack::read</code> reads the whole of <code>bytes</code>, in the cycle they arrive, or the
 next value of a stream (<a href="stdlib/sys/io.html">sys::io</a>), one a call: packed values
@@ -10414,7 +10414,7 @@ val open: fn(path: string) -&gt; Result&lt;Connection, `SqliteError(string)&gt;;
 // go through the ? params, and SQL that holds a [ is written r"..." or
 // """...""".
 /// Execute a non-returning statement (INSERT/UPDATE/DELETE/DDL) with params. Returns rows affected.
-val exec: fn(conn: Connection, sql: string, params: Array&lt;SqlVal&gt;) -&gt; Result&lt;u64, `SqliteError(string)&gt;;
+val exec: fn(conn: Connection, sql: string, params: CoreCollection&lt;SqlVal&gt;) -&gt; Result&lt;u64, `SqliteError(string)&gt;;
 
 /// Execute multiple semicolon-separated statements (no params). Good for schema setup.
 val exec_batch: fn(conn: Connection, sql: string) -&gt; Result&lt;null, `SqliteError(string)&gt;;
@@ -10423,7 +10423,7 @@ val exec_batch: fn(conn: Connection, sql: string) -&gt; Result&lt;null, `SqliteE
 /// Annotate as Array&lt;{...}&gt; for typed structs, or Array&lt;Map&lt;string, SqlVal&gt;&gt; for raw maps.
 /// A struct reads the columns it names and drops the rest, or refuses one
 /// under `#strict: true`.
-val query: fn&lt;'a: Concrete&gt;(?#strict: bool, conn: Connection, sql: string, params: Array&lt;SqlVal&gt;) -&gt; Result&lt;Array&lt;'a&gt;, [`SqliteError(string), `InvalidCast(string)]&gt;;
+val query: fn&lt;'a: Concrete&gt;(?#strict: bool, conn: Connection, sql: string, params: CoreCollection&lt;SqlVal&gt;) -&gt; Result&lt;Array&lt;'a&gt;, [`SqliteError(string), `InvalidCast(string)]&gt;;
 
 /// Begin a transaction.
 val begin: fn(conn: Connection) -&gt; Result&lt;null, `SqliteError(string)&gt;;
@@ -10563,7 +10563,7 @@ val remove: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbEr
 val contains_key: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;bool, `DbError(string)&gt;;
 
 /// Batch get values for an array of keys. Returns values in input order, null for missing.
-val get_many: fn(t: Tree&lt;'k, 'v&gt;, keys: Array&lt;'k&gt;) -&gt; Result&lt;Array&lt;['v, null]&gt;, `DbError(string)&gt;;
+val get_many: fn(t: Tree&lt;'k, 'v&gt;, keys: CoreCollection&lt;'k&gt;) -&gt; Result&lt;Array&lt;['v, null]&gt;, `DbError(string)&gt;;
 
 /// Get the first (minimum key) entry, or null if empty.
 val first: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;[('k, 'v), null], `DbError(string)&gt;;
@@ -10588,7 +10588,7 @@ val get_gt: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;[('k, 'v), null],
 val compare_and_swap: fn(t: Tree&lt;'k, 'v&gt;, key: 'k, old: ['v, null], new: ['v, null]) -&gt; Result&lt;[null, `Mismatch(['v, null])], `DbError(string)&gt;;
 
 /// Atomically apply a batch of inserts and removes.
-val batch: fn(t: Tree&lt;'k, 'v&gt;, ops: Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbError(string)&gt;;
+val batch: fn(t: Tree&lt;'k, 'v&gt;, ops: CoreCollection&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbError(string)&gt;;
 
 /// Number of entries in the tree (O(n) scan).
 val len: fn(t: Tree&lt;'k, 'v&gt;) -&gt; Result&lt;u64, `DbError(string)&gt;;
@@ -10679,7 +10679,7 @@ val insert: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k, value: 'v) -&gt; Result&lt;['v
 val remove: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
 
 /// Atomically apply a batch of inserts and removes within the transaction.
-val batch: fn(t: TxnTree&lt;'k, 'v&gt;, ops: Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbError(string)&gt;;
+val batch: fn(t: TxnTree&lt;'k, 'v&gt;, ops: CoreCollection&lt;[`Insert('k, 'v), `Remove('k)]&gt;) -&gt; Result&lt;null, `DbError(string)&gt;;
 
 /// Commit the transaction. All writes become visible atomically, or
 /// none do: `Conflict when a key the transaction read has changed

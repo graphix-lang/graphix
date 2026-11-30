@@ -1154,17 +1154,9 @@ pub(crate) fn convert_path(path: &Path) -> ArcStr {
 
 fn fc_join_path(args: &[Value]) -> Option<Value> {
     let mut parts: LPooled<Vec<ArcStr>> = LPooled::take();
-    for part in args {
+    for part in graphix_package_core::spread(args) {
         match part {
             Value::String(s) => parts.push(s.clone()),
-            Value::Array(a) => {
-                for part in a.iter() {
-                    match part {
-                        Value::String(s) => parts.push(s.clone()),
-                        _ => return None,
-                    }
-                }
-            }
             _ => return None,
         }
     }
