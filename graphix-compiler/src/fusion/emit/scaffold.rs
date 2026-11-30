@@ -43,46 +43,70 @@ use super::{
     lower::StateSite,
     outline,
     scalar::{
-        map_entry_get_helper, prim_to_clif, scalar_to_payload_i64, valarray_get_helper,
-        widen_to_i64,
+        map_entry_get_helper, prim_to_clif, scalar_to_payload_i64, spine_get_helper,
+        valarray_get_helper, widen_to_i64,
     },
 };
 
-/// The input array for a HOF loop. The scaffold drops an `Owned` one
-/// after the loop; an input bound as an env local is `Borrowed` or it
-/// double-drops on the normal path.
+/// What a HOF loop reads its slots from by index: an array, or the spine
+/// of a list (`graphix_list_spine`), which the loop owns. The scaffold
+/// drops an `Owned` array after the loop; an input bound as an env local
+/// is `Borrowed` or it double-drops on the normal path.
 pub struct ArraySrc {
     pub ptr: ClifValue,
     /// The source's full disc: its STALE bit is inherited by the bound
     /// elements and its TAINT bit rides into the result.
     pub disc: ClifValue,
     pub ownership: CompositeSource,
+    pub parts: Parts,
 }
 
 impl ArraySrc {
     /// Hold an owned source while what reads it emits, so a pending exit
     /// there frees it; pair with [`Self::drop_held`].
     pub(super) fn hold(&self, cx: &mut BodyCx) {
-        if self.ownership == CompositeSource::Owned {
-            cx.hold(LocalKind::Composite, CompiledExpr::new(self.disc, self.ptr));
+        match self.parts {
+            Parts::Spine => open_buf(cx, BufKind::Spine, self.ptr),
+            Parts::Array | Parts::Entry => {
+                if self.ownership == CompositeSource::Owned {
+                    cx.hold(LocalKind::Composite, CompiledExpr::new(self.disc, self.ptr));
+                }
+            }
         }
     }
 
     /// Drop an owned source [`Self::hold`] held, and end the hold.
     pub(super) fn drop_held(&self, cx: &mut BodyCx) -> Result<()> {
-        self.drop(cx)?;
-        if self.ownership == CompositeSource::Owned {
-            cx.release();
+        match self.parts {
+            Parts::Spine => {
+                close_buf(cx);
+                cx.call_helper("graphix_spine_drop", &[self.ptr])?;
+            }
+            Parts::Array | Parts::Entry => {
+                self.drop(cx)?;
+                if self.ownership == CompositeSource::Owned {
+                    cx.release();
+                }
+            }
         }
         Ok(())
     }
 
-    /// Drop an owned source once its readers are done.
+    /// Drop an owned array once its readers are done.
     pub(super) fn drop(&self, cx: &mut BodyCx) -> Result<()> {
         if self.ownership == CompositeSource::Owned {
             cx.call_helper("graphix_valarray_drop", &[self.ptr])?;
         }
         Ok(())
+    }
+
+    /// The source's slot count.
+    fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
+        let helper = match self.parts {
+            Parts::Spine => "graphix_spine_len",
+            Parts::Array | Parts::Entry => "graphix_valarray_len",
+        };
+        Ok(cx.call_helper(helper, &[self.ptr])?[0])
     }
 }
 
@@ -146,7 +170,7 @@ impl FoldSrc {
     /// map's length, and 0 for a list, whose [`FoldLoop::close`] counts.
     fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
         match self {
-            FoldSrc::Array(src) => input_len(cx, src.ptr),
+            FoldSrc::Array(src) => src.len(cx),
             FoldSrc::Entries { walk, .. } => {
                 Ok(cx.call_helper("graphix_map_walk_len", &[*walk])?[0])
             }
@@ -213,12 +237,12 @@ impl FoldLoop {
         let mut bound = FoldBound::default();
         match (&self.at, elems) {
             (At::Index(src), [elem]) => {
-                bound.0.push(bind_elem(cx, src.disc, src.ptr, i, elem)?)
+                bound.0.push(bind_elem(cx, src.parts, src.disc, src.ptr, i, elem)?)
             }
             (At::Cell { list, cell, .. }, [elem]) => {
                 let cur = cx.b.use_var(*cell);
                 let head = cx.b.ins().iconst(types::I64, crate::node::list::HEAD as i64);
-                bound.0.push(bind_elem(cx, list.disc, cur, head, elem)?)
+                bound.0.push(bind_elem(cx, Parts::Array, list.disc, cur, head, elem)?)
             }
             (At::Entry { walk, disc }, [_, _]) => {
                 for (part, elem) in elems.iter().enumerate() {
@@ -362,10 +386,12 @@ fn carry_disc(
 }
 
 /// What a read's base is and what its index counts: a composite's array
-/// and its elements, or a map walk and its entry's key (0) and value (1).
-#[derive(Clone, Copy)]
-enum Parts {
+/// and its elements, a spine and its parts, or a map walk and its entry's
+/// key (0) and value (1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Parts {
     Array,
+    Spine,
     Entry,
 }
 
@@ -383,6 +409,10 @@ fn read_elem(
         (Parts::Array, LocalKind::Composite) => "graphix_valarray_get_array",
         (Parts::Array, LocalKind::String) => "graphix_valarray_get_arcstr",
         (Parts::Array, LocalKind::Value) => "graphix_valarray_get_value",
+        (Parts::Spine, LocalKind::Scalar(p)) => spine_get_helper(p),
+        (Parts::Spine, LocalKind::Composite) => "graphix_spine_get_array",
+        (Parts::Spine, LocalKind::String) => "graphix_spine_get_arcstr",
+        (Parts::Spine, LocalKind::Value) => "graphix_spine_get_value",
         (Parts::Entry, LocalKind::Scalar(p)) => map_entry_get_helper(p),
         (Parts::Entry, LocalKind::Composite) => "graphix_map_entry_get_array",
         (Parts::Entry, LocalKind::String) => "graphix_map_entry_get_arcstr",
@@ -419,13 +449,14 @@ fn bind_leaves(
 /// its destructure leaves.
 fn bind_elem(
     cx: &mut BodyCx,
+    parts: Parts,
     src_disc: ClifValue,
-    arr_ptr: ClifValue,
+    src: ClifValue,
     i_now: ClifValue,
     elem: &HofElem,
 ) -> Result<Bound> {
     let kind = elem_kind(elem)?;
-    let read = read_elem(cx, Parts::Array, arr_ptr, i_now, kind)?;
+    let read = read_elem(cx, parts, src, i_now, kind)?;
     bind_read(cx, src_disc, kind, read, elem)
 }
 
@@ -484,12 +515,6 @@ fn bind_pattern(
         }
     }
     Ok(())
-}
-
-/// `len = valarray_len(arr_ptr)`.
-fn input_len(cx: &mut BodyCx, arr_ptr: ClifValue) -> Result<ClifValue> {
-    let call = cx.call_helper("graphix_valarray_len", &[arr_ptr])?;
-    Ok(call[0])
 }
 
 /// An open scaffold loop over a range of slots: the counter, the
@@ -873,6 +898,7 @@ pub(super) enum Sink {
 /// emitted in: the source, the sink and the slot flags' accumulators.
 pub(super) struct Slots {
     pub(super) src: ClifValue,
+    pub(super) parts: Parts,
     pub(super) src_disc: ClifValue,
     pub(super) sink: Sink,
     pub(super) accs: Accs,
@@ -948,18 +974,18 @@ fn emit_slots(
     cx: &mut BodyCx,
     flags: &SlotFlags,
     kind: SinkKind,
-    (src, src_disc, len): (ClifValue, ClifValue, ClifValue),
+    (src, parts, src_disc, len): (ClifValue, Parts, ClifValue, ClifValue),
     facts: &LoopBody,
     iteration: impl Iteration,
 ) -> Result<Sunk> {
     let (accs, entered) = (flags.accs, flags.entered);
     if cx.env.loop_depth == 0 && !crate::dbgenv::graphix_no_outline() {
-        let lp = outline::Loop { kind, src, src_disc, len, entered, facts };
+        let lp = outline::Loop { kind, src, parts, src_disc, len, entered, facts };
         return outline::emit_outlined(cx, lp, accs, iteration);
     }
     let sink = open_sink(cx, kind, len)?;
     let lp = open_loop(cx, len, src_disc, &facts.sites, entered)?;
-    iteration(cx, &lp, &Slots { src, src_disc, sink, accs })?;
+    iteration(cx, &lp, &Slots { src, parts, src_disc, sink, accs })?;
     lp.close(cx)?;
     Ok(match sink {
         Sink::Buf(buf) => Sunk::Buf(finalize_valarray(cx, buf)?),
@@ -1025,9 +1051,10 @@ fn array_loop(
     iteration: impl Iteration,
 ) -> Result<(Sunk, SlotFlags)> {
     arr.hold(cx);
-    let len = input_len(cx, arr.ptr)?;
+    let len = arr.len(cx)?;
     let flags = SlotFlags::new(cx, len, kind);
-    let sunk = emit_slots(cx, &flags, sink, (arr.ptr, arr.disc, len), facts, iteration)?;
+    let src = (arr.ptr, arr.parts, arr.disc, len);
+    let sunk = emit_slots(cx, &flags, sink, src, facts, iteration)?;
     arr.drop_held(cx)?;
     Ok((sunk, flags))
 }
@@ -1102,7 +1129,8 @@ where
     let n_disc = cx.b.ins().select(oversize, forced_disc, n_disc);
     let n = cx.b.ins().select(oversize, zero, n);
     let flags = SlotFlags::new(cx, n, LoopKind::Slots);
-    let sunk = emit_slots(cx, &flags, SinkKind::Buf, (zero, n_disc, n), facts, {
+    let src = (zero, Parts::Array, n_disc, n);
+    let sunk = emit_slots(cx, &flags, SinkKind::Buf, src, facts, {
         |cx, lp, s| {
             let ((), value) = lp.run(
                 cx,
@@ -1147,8 +1175,11 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) =
-                lp.run(cx, |cx, i| bind_elem(cx, s.src_disc, s.src, i, elem), body)?;
+            let (bound, value) = lp.run(
+                cx,
+                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
+                body,
+            )?;
             s.accs.fold(cx, value.disc);
             push_field(cx, buf, value, out_typ, out_src)?;
             bound.drop_leaves(cx)?;
@@ -1171,8 +1202,11 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::PassThrough, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, keep) =
-                lp.run(cx, |cx, i| bind_elem(cx, s.src_disc, s.src, i, elem), predicate)?;
+            let (bound, keep) = lp.run(
+                cx,
+                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
+                predicate,
+            )?;
             s.accs.fold(cx, keep.disc);
             bound.drop_leaves(cx)?;
             cx.env.truncate(lp.mark);
@@ -1211,8 +1245,11 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) =
-                lp.run(cx, |cx, i| bind_elem(cx, s.src_disc, s.src, i, elem), body)?;
+            let (bound, value) = lp.run(
+                cx,
+                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
+                body,
+            )?;
             cx.env.truncate(lp.mark);
             s.accs.fold(cx, value.disc);
             let disc = clean_disc(cx.b, value.disc);
@@ -1261,8 +1298,11 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) =
-                lp.run(cx, |cx, i| bind_elem(cx, s.src_disc, s.src, i, elem), body)?;
+            let (bound, value) = lp.run(
+                cx,
+                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
+                body,
+            )?;
             s.accs.fold(cx, value.disc);
             bound.drop_leaves(cx)?;
             bound.drop_elem(cx)?;
@@ -1662,8 +1702,11 @@ where
          lp: &LoopFrame,
          s: &Slots,
          (found_var, result): (Variable, ValueVar)| {
-            let (bound, keep) =
-                lp.run(cx, |cx, i| bind_elem(cx, s.src_disc, s.src, i, elem), predicate)?;
+            let (bound, keep) = lp.run(
+                cx,
+                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
+                predicate,
+            )?;
             s.accs.fold(cx, keep.disc);
             bound.drop_leaves(cx)?;
             cx.env.truncate(lp.mark);
@@ -1717,8 +1760,11 @@ where
          lp: &LoopFrame,
          s: &Slots,
          (found_var, result): (Variable, ValueVar)| {
-            let (bound, (disc, payload)) =
-                lp.run(cx, |cx, i| bind_elem(cx, s.src_disc, s.src, i, elem), body)?;
+            let (bound, (disc, payload)) = lp.run(
+                cx,
+                |cx, i| bind_elem(cx, s.parts, s.src_disc, s.src, i, elem),
+                body,
+            )?;
             bound.drop_leaves(cx)?;
             bound.drop_elem(cx)?;
             cx.env.truncate(lp.mark);

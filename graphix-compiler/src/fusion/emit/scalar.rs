@@ -48,6 +48,7 @@ const VALUE_BUF_PUSH: [&str; 11] = prim_family!("graphix_value_buf_push_");
 const VALARRAY_GET: [&str; 11] = prim_family!("graphix_valarray_get_");
 const ABSTRACT_GET: [&str; 11] = prim_family!("graphix_abstract_get_");
 const MAP_ENTRY_GET: [&str; 11] = prim_family!("graphix_map_entry_get_");
+const SPINE_GET: [&str; 11] = prim_family!("graphix_spine_get_");
 const STRUCT_GET: [&str; 11] = prim_family!("graphix_struct_get_");
 const STRING_BUF_PUSH: [&str; 11] = prim_family!("graphix_string_buf_push_");
 const VARIANT_PAYLOAD: [&str; 11] = prim_family!("graphix_variant_payload_");
@@ -60,6 +61,11 @@ pub(super) fn value_buf_push_helper(p: PrimType) -> &'static str {
 /// The `graphix_valarray_get_<T>` helper for an element [`PrimType`].
 pub(super) fn valarray_get_helper(p: PrimType) -> &'static str {
     VALARRAY_GET[p as usize]
+}
+
+/// The `graphix_spine_get_<T>` helper for a spine part's [`PrimType`].
+pub(super) fn spine_get_helper(p: PrimType) -> &'static str {
+    SPINE_GET[p as usize]
 }
 
 /// The `graphix_map_entry_get_<T>` helper for a key's or a value's
@@ -473,6 +479,7 @@ mod tests {
                 VALUE_BUF_PUSH,
                 VALARRAY_GET,
                 MAP_ENTRY_GET,
+                SPINE_GET,
                 ABSTRACT_GET,
                 STRUCT_GET,
                 STRING_BUF_PUSH,

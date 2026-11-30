@@ -2,8 +2,10 @@
 //! each traversal's gate and its loop over the scaffold.
 
 use super::{
-    self as emit, BodyCx, CompiledExpr, CompositeSource, abi::LocalKind,
-    body::emit_into_slot, scaffold,
+    self as emit, BodyCx, CompiledExpr, CompositeSource,
+    abi::LocalKind,
+    body::emit_into_slot,
+    scaffold::{self, Parts},
 };
 use crate::{
     BindId, Node, NodeView, Rt,
@@ -144,17 +146,24 @@ fn kept_element(t: &Type) -> Option<Type> {
 }
 
 /// Emit a List/Map HOF source: marshal the collection Value owned and
-/// hand it to `helper`, which consumes it and answers the array the loop
-/// reads: the collection flattened, or a list's first cell to walk
-/// (`graphix_list_cells`). The [`scaffold::ArraySrc`] owns that array.
-fn emit_flattened_source<R: Rt>(
+/// hand it to `helper`, which consumes it and answers what the loop reads
+/// its slots from (`parts`): a list's spine, its first cell to walk
+/// (`graphix_list_cells`), or a map flattened to pairs. The
+/// [`scaffold::ArraySrc`] owns it.
+fn emit_walked_source<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
     helper: &'static str,
+    parts: Parts,
 ) -> Result<scaffold::ArraySrc> {
     let value = emit::emit_owned_value_operand_node(cx, source)?;
     let ptr = cx.call_helper(helper, &[value.disc, value.payload])?[0];
-    Ok(scaffold::ArraySrc { ptr, disc: value.disc, ownership: CompositeSource::Owned })
+    Ok(scaffold::ArraySrc {
+        ptr,
+        disc: value.disc,
+        ownership: CompositeSource::Owned,
+        parts,
+    })
 }
 
 /// The exit boundary for collection-returning loops: consume the
@@ -185,10 +194,15 @@ impl Flavor {
                     ptr: array.cv.payload,
                     disc: array.cv.disc,
                     ownership: array.source,
+                    parts: Parts::Array,
                 })
             }
-            Self::List => emit_flattened_source(cx, source, "graphix_list_to_valarray"),
-            Self::CMap => emit_flattened_source(cx, source, "graphix_cmap_to_pairs"),
+            Self::List => {
+                emit_walked_source(cx, source, "graphix_list_spine", Parts::Spine)
+            }
+            Self::CMap => {
+                emit_walked_source(cx, source, "graphix_cmap_to_pairs", Parts::Array)
+            }
         }
     }
 
@@ -244,7 +258,7 @@ fn emit_fold<'a, 'f, 'c, R: Rt>(
 ) -> Result<Option<CompiledExpr>> {
     let src = match flavor {
         Flavor::List if facts.stateless() => scaffold::FoldSrc::Cells(
-            emit_flattened_source(cx, source, "graphix_list_cells")?,
+            emit_walked_source(cx, source, "graphix_list_cells", Parts::Array)?,
         ),
         Flavor::CMap => {
             let map = emit::emit_owned_value_operand_node(cx, source)?;

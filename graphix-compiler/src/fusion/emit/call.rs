@@ -1047,6 +1047,8 @@ pub(super) enum BufKind {
     String,
     /// A `graphix_map_walk`.
     MapWalk,
+    /// A spine (`graphix_list_spine`).
+    Spine,
 }
 
 /// Register the fresh buf `buf` so an abort before its finalize drops
@@ -1092,6 +1094,7 @@ pub(super) fn emit_pending_abort(
             BufKind::Value => "graphix_value_buf_drop",
             BufKind::String => "graphix_string_buf_drop",
             BufKind::MapWalk => "graphix_map_walk_drop",
+            BufKind::Spine => "graphix_spine_drop",
         };
         let ptr = b.use_var(*var);
         ctx.call_helper(b, helper, &[ptr])?;

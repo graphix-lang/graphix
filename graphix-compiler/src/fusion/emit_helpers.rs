@@ -293,6 +293,7 @@ pub(crate) fn all_helpers() -> Vec<HelperSpec> {
     collection_helpers(&mut v);
     elem_helpers(&mut v);
     valarray_get_helpers(&mut v);
+    spine_get_helpers(&mut v);
     map_entry_get_helpers(&mut v);
     struct_get_helpers(&mut v);
     #[cfg(debug_assertions)]
@@ -1275,6 +1276,22 @@ fn graphix_string_buf_push_value(buf: *mut StringBuf, typ: *const Type, tv: TagV
 // entry and rebuild on exit through the same `node::collection`
 // functions the interpreted MapQ/FoldQ use.
 
+/// What a loop that may fork reads a list or a map through: a pointer to
+/// each slot's part, `stride` a slot (a list's head; a map's key and
+/// value), so any chunk reaches any slot. Nothing is cloned: the pointers
+/// borrow from `held`, which the spine keeps alive.
+pub(crate) struct Spine {
+    refs: LPooled<Vec<*const Value>>,
+    stride: usize,
+    #[allow(dead_code)]
+    held: Value,
+}
+
+/// Part `idx` of the spine: slot `idx / stride`, part `idx % stride`.
+fn spine_part<'a>(spine: *const Spine, idx: usize) -> Option<&'a Value> {
+    unsafe { &*spine }.refs.get(idx).map(|p| unsafe { &**p })
+}
+
 /// A map's entries walked in place, in key order. `iter` and the entry
 /// it stands on borrow the map `held` owns, so they are declared, and
 /// dropped, first.
@@ -1296,13 +1313,42 @@ fn entry_part<'a>(walk: *mut MapWalk, part: usize) -> Option<&'a Value> {
 
 jit_helpers! { registry = collection_helpers;
 
-/// Flatten a List value into owned ValArray bits, consuming it. A
-/// non-list (the tainted placeholder) yields the empty array; the
-/// source disc's taint rides the loop's SlotFlags.
-fn graphix_list_to_valarray(tv: TagValue) -> u64 {
-    let v = tv.value();
-    let arr = list::to_array(&v).unwrap_or_else(|| EMPTY_ARR.clone());
-    va_bits(arr)
+/// The spine of a List value's heads, consuming it; the caller owns the
+/// spine and drops it (`graphix_spine_drop`). A non-list (the tainted
+/// placeholder) has no slot.
+fn graphix_list_spine(tv: TagValue) -> *mut Spine {
+    let held = tv.value();
+    let mut refs: LPooled<Vec<*const Value>> = LPooled::take();
+    // a head lives in its cell's array, which does not move with `held`
+    refs.extend(list::heads(&held).map(|head| head as *const Value));
+    Box::into_raw(Box::new(Spine { refs, stride: 1, held }))
+}
+
+/// The number of slots a spine indexes.
+fn graphix_spine_len(spine: *mut Spine) -> usize {
+    let spine = unsafe { &*spine };
+    spine.refs.len() / spine.stride
+}
+
+/// Drop a spine.
+fn graphix_spine_drop(spine: *mut Spine) {
+    assert!(!spine.is_null(), "graphix_spine_drop: null spine — JIT codegen bug");
+    drop(unsafe { Box::from_raw(spine) })
+}
+
+/// Part `idx` of a spine as owned ValArray bits.
+fn graphix_spine_get_array(spine: *mut Spine, idx: usize) -> u64 {
+    va_bits(slot_array(spine_part(spine, idx)).clone())
+}
+
+/// As [`graphix_spine_get_array`], an owned `ArcStr`.
+fn graphix_spine_get_arcstr(spine: *mut Spine, idx: usize) -> u64 {
+    arcstr_bits(slot_arcstr(spine_part(spine, idx)))
+}
+
+/// As [`graphix_spine_get_array`], an owned `Value`.
+fn graphix_spine_get_value(spine: *mut Spine, idx: usize) -> TagValue {
+    TagValue::fired(spine_part(spine, idx).cloned().unwrap_or(Value::Null))
 }
 
 /// A List value's first cell as owned ValArray bits, consuming it: what a
@@ -1798,6 +1844,13 @@ macro_rules! prim_family {
             })*
         }
     };
+    (spine_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
+        jit_helpers! { registry = $registry;
+            $(fn $name(spine: *mut Spine, idx: usize) -> $t {
+                spine_part(spine, idx).map($read).unwrap_or_default()
+            })*
+        }
+    };
     (map_entry_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
         jit_helpers! { registry = $registry;
             $(fn $name(walk: *mut MapWalk, part: usize) -> $t {
@@ -1856,6 +1909,20 @@ prim_family! { valarray_get valarray_get_helpers:
     graphix_valarray_get_f64, f64, read_slot_f64;
     graphix_valarray_get_f32, f32, read_slot_f32;
     graphix_valarray_get_bool, u8, read_slot_bool;
+}
+
+prim_family! { spine_get spine_get_helpers:
+    graphix_spine_get_i64, i64, read_slot_i64;
+    graphix_spine_get_u64, u64, read_slot_u64;
+    graphix_spine_get_i32, i32, read_slot_i32;
+    graphix_spine_get_u32, u32, read_slot_u32;
+    graphix_spine_get_i16, i16, read_slot_i16;
+    graphix_spine_get_u16, u16, read_slot_u16;
+    graphix_spine_get_i8, i8, read_slot_i8;
+    graphix_spine_get_u8, u8, read_slot_u8;
+    graphix_spine_get_f64, f64, read_slot_f64;
+    graphix_spine_get_f32, f32, read_slot_f32;
+    graphix_spine_get_bool, u8, read_slot_bool;
 }
 
 prim_family! { map_entry_get map_entry_get_helpers:

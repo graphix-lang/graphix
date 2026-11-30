@@ -42,7 +42,7 @@ use super::{
         finalize_valarray, open_buf, open_value_buf, owned_drop_kind,
     },
     lower::{freeze_node_typ, resolve_node_typ},
-    scaffold::{self, ArraySrc},
+    scaffold::{self, ArraySrc, Parts},
     scalar::{
         ElementRead, abstract_read_helper, cast_u64_to_prim, compile_bin, compile_cast,
         compile_cmp, compile_const, compile_element_read, kind_disc, prim_to_clif,
@@ -1270,7 +1270,7 @@ fn emit_accessor_source_node<R: Rt>(
     }
     let ownership = node_composite_source(source);
     let cv = source.emit_clif(cx)?;
-    Ok(ArraySrc { ptr: cv.payload, ownership, disc: cv.disc })
+    Ok(ArraySrc { ptr: cv.payload, ownership, disc: cv.disc, parts: Parts::Array })
 }
 
 /// A shape-safe, owned, tainted bottom of `elem`'s ABI kind for a

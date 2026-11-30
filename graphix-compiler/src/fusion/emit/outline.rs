@@ -14,7 +14,9 @@ use super::{
     },
     record::KernelConst,
     scaffold::LoopBody,
-    scaffold::{Accs, Iteration, LoopFrame, Sink, SinkKind, Slots, Sunk, open_sink},
+    scaffold::{
+        Accs, Iteration, LoopFrame, Parts, Sink, SinkKind, Slots, Sunk, open_sink,
+    },
 };
 use crate::{
     cost::LoopSite,
@@ -42,6 +44,8 @@ use triomphe::Arc;
 pub(super) struct Loop<'s> {
     pub(super) kind: SinkKind,
     pub(super) src: ClifValue,
+    /// What `src` is ([`Parts`]): the chunk reads its slots the same way.
+    pub(super) parts: Parts,
     pub(super) src_disc: ClifValue,
     pub(super) len: ClifValue,
     /// The slots the loop instance entered before this run.
@@ -303,7 +307,7 @@ fn emit_chunk(
         frontend: p.frontend,
     };
     let mut ccx = BodyCx { b: &mut b, env: &mut env, ctx: &ctx };
-    let slots = Range { lo, hi, out, src, src_disc, len, entered };
+    let slots = Range { lo, hi, out, src, parts: lp.parts, src_disc, len, entered };
     let r = emit_range(&mut ccx, lp.kind, slots, tables, iteration);
     let LowerCtx { state, site, self_call_roots, pending_exit, .. } = ctx;
     give_back(&p.state, state);
@@ -328,6 +332,7 @@ struct Range {
     hi: ClifValue,
     out: ClifValue,
     src: ClifValue,
+    parts: Parts,
     src_disc: ClifValue,
     len: ClifValue,
     entered: ClifValue,
@@ -367,7 +372,8 @@ fn emit_range(
         pending: Vec::new(),
     });
     let frame = LoopFrame::blocks(cx, i_var, r.hi, r.entered);
-    iteration(cx, &frame, &Slots { src: r.src, src_disc: r.src_disc, sink, accs })?;
+    let slots = Slots { src: r.src, parts: r.parts, src_disc: r.src_disc, sink, accs };
+    iteration(cx, &frame, &slots)?;
     frame.end(cx);
     let closed =
         cx.ctx.closed_frame.borrow_mut().take().expect("the loop closed its frame");
