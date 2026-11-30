@@ -32,6 +32,9 @@ pub(crate) enum Fault {
     /// A constant a call takes beside an argument that fires is left as
     /// written, so a callee driven by that parameter runs once.
     BareArg,
+    /// A constant is fired where it is written, so it has no value in an
+    /// arm that was not running at the last event.
+    InPlace,
 }
 
 #[derive(Clone)]
@@ -250,6 +253,32 @@ impl Gen<'_> {
         }
     }
 
+    /// A select a live read of `y` wakes between two events (`y` moves
+    /// every fourth cycle, through every arm), whose arms write what a live
+    /// read of `v` drives over a constant: the constant stands there as a
+    /// read does, though no event found the arm running.
+    fn woken(&mut self, sc: &Scope, v: &str) -> S {
+        let live = |sc: &Scope, v: &str| {
+            sc.outer.iter().any(|o| o == v).then(|| Box::new(E::Live(v.to_string())))
+        };
+        let Some(wakes) = live(sc, "y") else { return self.write(sc) };
+        let scrutinee = E::Bin(wakes, "%", Box::new(E::Lit(3)));
+        let arms = self.arms(sc, |g, sc, _| {
+            let Some(read) = live(sc, v) else { return vec![g.write(sc)] };
+            let value = match g.rng.below(3) {
+                0 => E::Call2(Box::new(g.lit()), read),
+                1 => E::Call("h".to_string(), Box::new(g.lit())),
+                _ => {
+                    let t = g.fresh("t");
+                    let call = E::Call2(Box::new(E::Own(t.clone())), read);
+                    E::Blk(t, Box::new(g.lit()), Box::new(call))
+                }
+            };
+            vec![S::Write(g.rng.below(STATES), value)]
+        });
+        S::Sel(scrutinee, arms)
+    }
+
     /// A lambda's body: reads and arithmetic, which the event fires
     /// nothing in.
     fn lambda_body(&mut self, sc: &Scope, q: &str, depth: usize) -> E {
@@ -274,6 +303,10 @@ impl Gen<'_> {
 
     fn stmt(&mut self, sc: &mut Scope, depth: usize, out: &mut Vec<S>) {
         match self.rng.below(14) {
+            3 | 4 => {
+                let v = ["x", "y"][self.rng.below(2)];
+                out.push(self.woken(sc, v))
+            }
             5 | 6 => {
                 let n = self.binder(sc, "m");
                 out.push(S::Let(n.clone(), self.value(sc, 2)));
@@ -448,7 +481,8 @@ fn fires(e: &E) -> bool {
 }
 
 /// One block as its rule says it stands: a clock, a strict sample of
-/// every outer binding its text reads, and the body over those.
+/// every outer binding its text reads and of every constant the event
+/// fires, and the body over those.
 struct Hand<'a> {
     clock: String,
     id: usize,
@@ -469,11 +503,14 @@ impl Hand<'_> {
         self.sample(format!("{v}_at{}", self.id), v.to_string())
     }
 
-    fn fired(&self, e: &E, s: String) -> String {
-        match fires(e) || self.fault == Fault::NoRoot {
-            true => s,
-            false => format!("({} ~! {s})", self.clock),
+    fn fired(&mut self, e: &E, s: String) -> String {
+        if fires(e) || self.fault == Fault::NoRoot {
+            return s;
         }
+        if self.fault == Fault::InPlace {
+            return format!("({} ~! {s})", self.clock);
+        }
+        self.sample(format!("lit{}_at{}", self.samples.len(), self.id), s)
     }
 
     fn root(&mut self, e: &E) -> String {
@@ -512,7 +549,8 @@ impl Hand<'_> {
                 match lambda || bare {
                     true => format!("h2({sa}, {sb})"),
                     false => {
-                        format!("h2({}, {})", self.fired(a, sa), self.fired(b, sb))
+                        let (sa, sb) = (self.fired(a, sa), self.fired(b, sb));
+                        format!("h2({sa}, {sb})")
                     }
                 }
             }
@@ -676,12 +714,13 @@ mod test {
 
     /// The shapes the rule turns on are all drawn: a shadowed read, a
     /// lambda and a writer made in the block, a nested block, a constant
-    /// the event fires, a call of two arguments, and every clock form.
+    /// the event fires, a call of two arguments, an arm a live read wakes
+    /// over a constant, and every clock form.
     #[test]
     fn on_twin_shapes_are_drawn() {
         let mut rng = Rng::new(7);
         const N: usize = 400;
-        let mut seen = [0usize; 8];
+        let mut seen = [0usize; 9];
         for _ in 0..N {
             let p = gen_on_twin(&mut rng);
             let on = p.lines().find(|l| l.starts_with("  let va = ")).unwrap();
@@ -692,8 +731,9 @@ mod test {
                 on.contains("on let "),
                 on.contains("live("),
                 on.contains("*r"),
-                hand.contains("(ev1 ~! "),
+                hand.contains("let lit"),
                 on.contains("h2("),
+                on.contains("select (live("),
                 ["x", "y", "late", "c"]
                     .iter()
                     .any(|v| on.contains(&format!("let {v} ="))),

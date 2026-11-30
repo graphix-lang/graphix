@@ -55,7 +55,9 @@ held back.
 event's, a constant among them. So a function whose work follows one of
 its parameters does that work at every event, whichever arguments the
 block writes as literals: with `let bump = |label, by| total <- by ~
-total + by`, `on k { bump(name, 1) }` adds one at every key.
+total + by`, `on k { bump(name, 1) }` adds one at every key. Between two
+events a constant stands, exactly as a binding that held it would: it is
+one more latch, which the event fills.
 
 **A write lands after the event.** `<-` takes effect in the next cycle
 as always, so every read in the block sees the value from before the

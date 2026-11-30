@@ -23,17 +23,26 @@ the clock's pulse. `on x { y <- z }` is `y <- x ~! z`.
    too, as one sample of the block like a variable's: an arm that wakes
    between two events and a lambda the block writes read the value the
    last event took.
-2. **A constant acts once an event.** A connect's right side, a `let`'s
-   value, a select's scrutinee and a block's value that read no variable
-   are fired by the event, and so is every argument of a call that reads
-   none: each argument a call takes is the event's, so a callee driven
-   by one of its parameters runs at every event whichever argument its
-   caller wrote as a literal (`on c { bump(name, 1) }` as `on c {
-   bump("hits", 1) }`). A fired argument is a cell ahead of the block's
-   body (`let #onc = e ~! 1`), never a sample among the call's arguments,
-   so a pure call over it is native. A function an argument is stands as
-   written; it is fired only where the call has nothing else to be issued
-   by.
+2. **A constant acts once an event, and stands until the next.** A
+   connect's right side, a `let`'s value, a select's scrutinee and a
+   block's value that read no variable are fired by the event, and so is
+   every argument of a call that reads none: each argument a call takes
+   is the event's, so a callee driven by one of its parameters runs at
+   every event whichever argument its caller wrote as a literal (`on c {
+   bump(name, 1) }` as `on c { bump("hits", 1) }`). Each is a cell ahead
+   of the block's body (`let #onc = e ~! 1`), as a read's sample is, so a
+   constant is exactly a binding that holds it, read at the event: an arm
+   that wakes between two events finds it standing, whether or not an
+   event ever found that arm running (Eric, D79). It also keeps the
+   sample out of the text of a call that takes it: a sample among the
+   arguments would still feed a fused callee, but `#[native]` judges the
+   expression as written and would be refused for a sample the author
+   never wrote. What names a binding of the block (a call of a function
+   the block defines) cannot stand ahead of the definition and is a
+   sample where it is written; so is everything that reads a name in a
+   block with a declaration (`use`, a type, a module) below its top
+   level. A function an argument is stands as written; it is fired, in
+   place, only where the call has nothing else to be issued by.
 3. **What the block makes is left alone.** A `let` in the block, a
    pattern bind and the result of an async call the block starts derive
    from 1 and 2, or arrive later, off the clock.
@@ -157,7 +166,10 @@ over one copy of the state and as the hand-written `~!` form over
 another, and the program settles on `` `TwinDiverged `` where the two
 differ in what they write, what they answer or when. Its first run found
 that a read through a reference was sampled where it stood, so an arm
-that woke between two events and a lambda read it late or live. The
+that woke between two events and a lambda read it late or live; its
+first soak after a call's constant argument became a cell (nov30a) found
+that every other constant was still a sample in its arm, and had no
+value in one a live read woke (D79). The
 reactive generator also draws `on` blocks clocked to an injected input
 (`reactive::on_block`), and the mutator has `on` seeds.
 
@@ -174,14 +186,20 @@ on k { sel <- max(0, sel - 1); menu_sel <- 0; `Stop }
 {
     let #onk = k;
     let #ons_sel = #onk ~! sel;
-    sel <- max(0, #ons_sel - 1);
-    menu_sel <- #onk ~! 0;
-    #onk ~! `Stop
+    let #onc_0 = #onk ~! 0;
+    let #onc_1 = #onk ~! 0;
+    let #onc_2 = #onk ~! `Stop;
+    sel <- max(#onc_0, #ons_sel - 1);
+    menu_sel <- #onc_1;
+    #onc_2
 }
 ```
 
 One sample is made for each outer binding the block reads, shared by its
-reads; a name every read of which the block shadows takes none. A read
+reads; a name every read of which the block shadows takes none. Each
+constant the event fires is a cell of its own beside them
+(`Clock::fired`), so the body holds no sample but those rule 2 leaves in
+place. A read
 through a sampled reference is a second sample, `let #ond_r = #onk ~!
 *#ons_r`, shared the same way; a read through a reference the block
 makes is sampled where it stands. `graphix --expand` prints the lowered

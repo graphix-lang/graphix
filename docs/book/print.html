@@ -3007,7 +3007,9 @@ held back.</p>
 <code>`Stop</code> is answered at every key, and every argument of a call is the
 event's, a constant among them. So a function whose work follows one of
 its parameters does that work at every event, whichever arguments the
-block writes as literals: with <code>let bump = |label, by| total &lt;- by ~ total + by</code>, <code>on k { bump(name, 1) }</code> adds one at every key.</p>
+block writes as literals: with <code>let bump = |label, by| total &lt;- by ~ total + by</code>, <code>on k { bump(name, 1) }</code> adds one at every key. Between two
+events a constant stands, exactly as a binding that held it would: it is
+one more latch, which the event fills.</p>
 <p><strong>A write lands after the event.</strong> <code>&lt;-</code> takes effect in the next cycle
 as always, so every read in the block sees the value from before the
 event. That is what makes a counter work:</p>

@@ -2,8 +2,9 @@
 //! clocked to one event, with no machine. Every binding outside the block
 //! that its text reads is taken as it stands when the event fires (`k ~!
 //! v`), and what reads no variable is fired by the event, so a constant
-//! acts once an event. Values latch as they arrive and are released on the
-//! clock's pulse.
+//! acts once an event. Each is a cell ahead of the body: values latch as
+//! they arrive, are released on the clock's pulse, and stand until the
+//! next.
 
 use super::*;
 
@@ -18,22 +19,38 @@ pub(super) const SAMPLE: &str = "#ons";
 /// #ond<id>_<n>_<r> = #onk<id> ~! *#ons<id>_<n>_<r>`.
 pub(super) const TARGET: &str = "#ond";
 
-/// The prefix of a constant a call takes, fired by the event, `let
-/// #onc<id>_<n> = #onk<id> ~! c`.
+/// The prefix of a constant fired by the event, `let #onc<id>_<n> =
+/// #onk<id> ~! c`.
 const FIRED: &str = "#onc";
 
-/// A block's clock and the constants its calls take, each a cell of its
-/// own ahead of the body: a constant fired where it is written is a
-/// sample among a call's arguments, which no pure call fuses over.
+/// A block's clock and the constants the event fires, each a cell of its
+/// own ahead of the body, as a read's sample is: it stands between two
+/// events wherever it is read, in an arm that wakes between them too, and
+/// no sample stands in the text of a call that takes it, which a
+/// `#[native]` over the call would be refused for.
 struct Clock<'a> {
     name: &'a str,
     id: u64,
     fired: Vec<(ArcStr, Expr)>,
+    /// What a cell ahead of the body cannot name: every name a `let` or a
+    /// select arm of the block binds.
+    bound: &'a AHashSet<ArcStr>,
+    /// A declaration (`use`, a type, a module) stands below the block's
+    /// top level, where it is in force for nothing ahead of the body.
+    declares_below: bool,
 }
 
 impl Clock<'_> {
-    /// The cell of `constant` fired by the event.
+    /// `constant` fired by the event: its cell, or a sample where it is
+    /// written when it names what no cell ahead of the body reaches (a
+    /// function the block defines).
     fn fired(&mut self, constant: Expr) -> Expr {
+        let mut read: LPooled<AHashSet<ArcStr>> = LPooled::take();
+        names_read(&constant, &mut read);
+        let reached = !read.iter().any(|n| self.bound.contains(n));
+        if !(read.is_empty() || (reached && !self.declares_below)) {
+            return at(self.name, constant);
+        }
         let pos = constant.pos;
         let n = self.fired.len();
         let cell = ArcStr::from(format_compact!("{FIRED}{}_{n}", self.id).as_str());
@@ -100,10 +117,10 @@ fn standing(e: &Expr) -> bool {
 }
 
 /// `e` fired by `clock` where nothing in it fires.
-fn root(e: Expr, clock: &str) -> Expr {
+fn root(e: Expr, clock: &mut Clock) -> Expr {
     match fires(&e) || standing(&e) {
         true => e,
-        false => at(clock, e),
+        false => clock.fired(e),
     }
 }
 
@@ -124,14 +141,14 @@ fn through(e: &Expr, targets: &AHashMap<ArcStr, ArcStr>) -> Expr {
     })
 }
 
-/// `e` with what reads no variable fired by `clock`: each argument of a
-/// call that reads none, so every argument a call takes is the event's,
-/// whichever the callee is driven by, and the value of a connect, a
-/// `let`, a select's scrutinee and a block that nothing fires. A function
-/// an argument is stands, and is fired only where the call has nothing
-/// else to be issued by. A read through a reference the block made
-/// follows its target, so it is taken at the event. A lambda literal's
-/// body, a nested seq and what a `live` reads are their own.
+/// `e` with what reads no variable fired by `clock` ([`Clock::fired`]):
+/// each argument of a call that reads none, so every argument a call
+/// takes is the event's, whichever the callee is driven by, and the value
+/// of a connect, a `let`, a select's scrutinee and a block that nothing
+/// fires. A function an argument is stands, and is fired only where the
+/// call has nothing else to be issued by. A read through a reference the
+/// block made follows its target, so it is taken at the event. A lambda
+/// literal's body, a nested seq and what a `live` reads are their own.
 fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
         ExprKind::Lambda(_)
@@ -173,12 +190,13 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             renewed(e, ExprKind::Apply(call))
         }
         ExprKind::Bind(b) => {
-            let value = root(clocked(&b.value, clock), clock.name);
-            let bind = BindExpr { value, ..(**b).clone() };
+            let value = clocked(&b.value, clock);
+            let bind = BindExpr { value: root(value, clock), ..(**b).clone() };
             renewed(e, ExprKind::Bind(Arc::new(bind)))
         }
         ExprKind::Connect { name, at: written, value, deref } => {
-            let value = Arc::new(root(clocked(value, clock), clock.name));
+            let value = clocked(value, clock);
+            let value = Arc::new(root(value, clock));
             let kind = ExprKind::Connect {
                 name: name.clone(),
                 at: *written,
@@ -188,7 +206,8 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             renewed(e, kind)
         }
         ExprKind::Select(s) => {
-            let arg = Arc::new(root(clocked(&s.arg, clock), clock.name));
+            let arg = clocked(&s.arg, clock);
+            let arg = Arc::new(root(arg, clock));
             let arms = Arc::from_iter(s.arms.iter().map(|(p, body)| {
                 let mut p = p.clone();
                 p.guard = p.guard.as_ref().map(|g| clocked(g, clock));
@@ -218,10 +237,41 @@ fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
                 | ExprKind::TypeDef(_)
         );
         match i == last && value {
-            true => root(x, clock.name),
+            true => root(x, clock),
             false => x,
         }
     }))
+}
+
+/// Every name a `let` or a select arm of `body` binds, and whether a
+/// declaration stands below its top level.
+fn bound_in(body: &[Expr]) -> (LPooled<AHashSet<ArcStr>>, bool) {
+    let declares = |x: &Expr| {
+        matches!(
+            x.kind,
+            ExprKind::Use { .. } | ExprKind::TypeDef(_) | ExprKind::Module { .. }
+        )
+    };
+    let mut bound: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    let mut declares_below = false;
+    for stmt in body {
+        stmt.fold((), &mut |(), x| {
+            declares_below |= declares(x) && !std::ptr::eq(x, stmt);
+            let mut bind = |n: &ArcStr| {
+                bound.insert(n.clone());
+            };
+            match &x.kind {
+                ExprKind::Bind(b) => b.pattern.with_names(&mut bind),
+                ExprKind::Select(s) => {
+                    for (p, _) in s.arms.iter() {
+                        p.structure_predicate.with_names(&mut bind)
+                    }
+                }
+                _ => (),
+            }
+        })
+    }
+    (bound, declares_below)
 }
 
 /// Every name `e` reads as a variable or writes through, by its key.
@@ -285,7 +335,9 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     }
     let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings);
     let body: LPooled<Vec<Expr>> = body.iter().map(|x| through(x, &targets)).collect();
-    let mut fired = Clock { name: &clock, id, fired: Vec::new() };
+    let (bound, declares_below) = bound_in(seq.body);
+    let mut fired =
+        Clock { name: &clock, id, fired: Vec::new(), bound: &bound, declares_below };
     let body = clocked_stmts(&body, &mut fired);
     let body: LPooled<Vec<Expr>> = body.iter().map(strip_live).collect();
     // a name every read of which the block shadows takes no sample
@@ -357,15 +409,49 @@ mod test {
     }
 
     /// A connect, a `let`, a select's scrutinee and a block that read no
-    /// variable are fired by the event.
+    /// variable are fired by the event, each as a cell ahead of the body.
     #[test]
     fn what_reads_no_variable_is_fired_by_the_event() {
         let l = lowered("on k { x <- 0; let n = 5; select true { _ => y <- n }; `Stop }");
-        assert!(l.contains("x <- #onk ~! 0"), "{l}");
-        assert!(l.contains("let n = #onk ~! 5"), "{l}");
-        assert!(l.contains("select #onk ~! true"), "{l}");
-        assert!(l.contains("y <- n"), "{l}");
-        assert!(l.ends_with("#onk ~! `Stop }"), "{l}");
+        assert!(
+            l.starts_with(
+                "{ let #onk = k; let #onc_0 = #onk ~! 0; let #onc_1 = #onk ~! 5; \
+                 let #onc_2 = #onk ~! true; let #onc_3 = #onk ~! `Stop; x <- #onc_0; \
+                 let n = #onc_1; select #onc_2 { _ => y <- n }; #onc_3 }"
+            ),
+            "{l}"
+        );
+    }
+
+    /// A constant in an arm is a cell ahead of the body too, so it stands
+    /// in an arm that wakes between two events, as a read does.
+    #[test]
+    fn a_constant_in_an_arm_is_a_cell_ahead_of_the_body() {
+        let l = lowered(
+            "on k { select live(y) { 4 => { let s = 7; a <- f(s, 8) }, _ => a <- 9 } }",
+        );
+        assert!(l.contains("let #onc_0 = #onk ~! 7; let #onc_1 = #onk ~! 8;"), "{l}");
+        assert!(l.contains("let #onc_2 = #onk ~! 9;"), "{l}");
+        assert!(
+            l.ends_with("select y { 4 => { let s = #onc_0; a <- f(s, #onc_1) }, _ => a <- #onc_2 } }"),
+            "{l}"
+        );
+    }
+
+    /// What names a function the block defines cannot stand ahead of the
+    /// definition: it is fired where it is written. A function defined
+    /// outside is reached from there.
+    #[test]
+    fn what_names_a_binding_of_the_block_is_fired_where_it_is_written() {
+        let l = lowered("on k { let z = || 5; a <- f(z(), k); b <- z(); c <- g() }");
+        assert!(l.contains("let #onc_0 = #onk ~! g();"), "{l}");
+        assert!(l.contains("a <- f(#onk ~! z(), k)"), "{l}");
+        assert!(l.contains("b <- #onk ~! z()"), "{l}");
+        assert!(l.ends_with("c <- #onc_0 }"), "{l}");
+        // a declaration below the top level is in force for nothing ahead
+        let l = lowered("on k { select k { 1 => { use m; a <- g() }, _ => a <- 2 } }");
+        assert!(l.contains("a <- #onk ~! g()"), "{l}");
+        assert!(l.contains("a <- #onc_0"), "{l}");
     }
 
     /// A call none of whose arguments fires is issued by the event: each

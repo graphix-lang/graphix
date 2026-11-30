@@ -758,7 +758,9 @@ on let (x, y) = click { cursor <- (x, y) }
   and is never paid later (use `~` by hand where a late payment is
   wanted). `*r` is read at the event too.
 - A constant acts once an event: `menu_sel <- 0`, the answer `` `Stop ``,
-  a call whose arguments are all constants.
+  a call whose arguments are all constants. Between two events it stands,
+  as a read of a binding that held it does, in an arm a `live` read wakes
+  too.
 - A write lands next cycle, so a binding the block reads and writes is
   read as it stood before the event: `on k { n <- n + 1 }` counts.
 - It answers in the event's cycle and never waits or orders its

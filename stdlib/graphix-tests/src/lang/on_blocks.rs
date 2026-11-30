@@ -112,6 +112,35 @@ run!(
     prints("[[i64:41, i64:21], [i64:41, i64:21], [i64:41, i64:21]]")
 );
 
+// A constant the event fires stands until the next event, as a read does:
+// an arm a live read wakes between two events finds it there, written as
+// a call's argument, as a `let` of the arm or as a binding read. `y` moves
+// between the events at steps 2 and 5, and each write has landed by 5.
+run!(
+    a_constant_stands_between_events_as_a_read_does,
+    clocked!(
+        "let h2 = |p: i64, q: i64| p + count(q); let y = 0; \
+         y <- select step { 3 => 4, _ => never() }; \
+         let a = 0; let b = 0; let c = 0; let seven = 7; \
+         on k { select live(y) { 4 => a <- h2(7, live(y)), _ => never() } }; \
+         on k { select live(y) { 4 => { let s = 7; b <- h2(s, live(y)) }, _ => never() } }; \
+         on k { select live(y) { 4 => c <- h2(seven, live(y)), _ => never() } }; \
+         select step { n@ 5 => n ~ (a, b, c), _ => never() }"
+    ),
+    prints("[i64:8, i64:8, i64:8]")
+);
+
+// An argument that calls a function the block defines cannot stand ahead
+// of the definition: it is fired where it is written.
+run!(
+    an_argument_that_calls_a_function_of_the_block_is_fired_in_place,
+    clocked!(
+        "let h2 = |p: i64, q| p + count(q); let a = 0; \
+         on k { let z = || 5; a <- h2(z(), k) }; array::group(a, |i, _| i == 4)"
+    ),
+    prints("[i64:0, i64:6, i64:7, i64:8]")
+);
+
 // A call none of whose arguments fires is issued by the event.
 run!(
     a_call_over_constants_is_issued_at_each_event,
