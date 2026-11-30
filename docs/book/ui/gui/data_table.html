@@ -888,7 +888,7 @@ let tbl: Table = {
 let on_update = |#path: string, #value: Primitive| on let v = cast&lt;i64&gt;(value)$ {
     let (row, col) = str::row_col(path)$;
     let d = map::change(data, col, {}, |rows| map::insert(rows, row, v));
-    let sum = map::fold(d, 0, |sum, (col, rows)| select col {
+    let sum = map::fold_kv(d, 0, |sum, (col, rows)| select col {
         "sum" =&gt; sum,
         col =&gt; sum + map::get_or(rows, row, 0)
     });

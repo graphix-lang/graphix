@@ -337,6 +337,14 @@ trait Collection {
                 null as _ =&gt; x,
                 m =&gt; select x &gt; m { true =&gt; x, false =&gt; m }
             })
+        };
+    /// the elements as an array, in order: the array itself, a list's
+    /// or a map's values copied once
+    val to_array: fn(self&lt;'a&gt;) -&gt; Array&lt;'a&gt;
+        = |c| {
+            let cons = |x: 'a, l: List&lt;'a&gt;| -&gt; List&lt;'a&gt; 'core_list_cons;
+            let finish = |l: List&lt;'a&gt;| -&gt; Array&lt;'a&gt; 'core_list_to_array_rev;
+            finish(fold(c, [&lt;&gt;], |acc, x| cons(x, acc)))
         }
 };
 

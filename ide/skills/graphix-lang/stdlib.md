@@ -20,9 +20,18 @@ function's signature. Error tags end in `Error`.
 Every collection (`Array`, `List`, `Map` over its values, one a program
 implements `Collection` for) has `fold`, `map`, `filter`, `filter_map`,
 `flat_map`, `find`, `find_map`, `len`, `is_empty`, `contains(c, x)`,
-`all(c, f)`, `exists(c, f)`, `count(c, f)`, `sum`, `product`, and `min`
-and `max`, which answer null for none. Call them qualified, `use
-Collection as C; C::sum(xs)`: `use Collection::*` takes core's own
+`all(c, f)`, `exists(c, f)`, `count(c, f)`, `sum`, `product`, `min`
+and `max`, which answer null for none, and `to_array`. Each package has
+the same names for its own type (`array::contains(a, x)`,
+`list::sum(l)`), and `array` and `list` have `position(a, f)`, the index
+of the first element `f` accepts. A map is a collection of its VALUES:
+`map::map(m, |v| ..)`, `map::fold(m, init, |acc, v| ..)`, `map::filter`,
+`map::find` and the rest give the callback a value and keep the keys;
+the callback that takes the pair is the `_kv` form, `map::map_kv(m, |(k,
+v)| (k, v))`, `map::fold_kv`, `map::filter_kv`, `map::find_kv`. `map::keys`,
+`map::values`, `map::contains_key(m, k)`; `map::contains(m, x)` asks
+after a value. Call the trait's methods qualified, `use Collection as C;
+C::sum(xs)`: `use Collection::*` takes core's own
 `filter`, `count`, `all`, `min`, `max`, `sum` and `product` away for the
 rest of the block (`core::count(e)` still reaches them). Generic numeric
 code has no literal of its element's type: `math::zero()` and

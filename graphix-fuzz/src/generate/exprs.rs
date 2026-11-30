@@ -895,7 +895,7 @@ fn try_map_builtin(
             let (inner, params) =
                 fold_params(ctx, rng, t, &GenType::Tuple(vec![key, elem]));
             let body = gen_typed(&inner, rng, t, d);
-            Some(format!("map::fold({m}, {init}, |{params}| {body})"))
+            Some(format!("map::fold_kv({m}, {init}, |{params}| {body})"))
         }
         GenType::Map { key, val: e } => {
             let m = gen_pinned(ctx, rng, ty, d);
@@ -908,20 +908,20 @@ fn try_map_builtin(
                 }
                 1 => Some(format!("map::remove({m}, {k})")),
                 2 if **key == GenType::Str => {
-                    Some(format!("map::filter({m}, |kv| str::len(kv.0) > i64:1)"))
+                    Some(format!("map::filter_kv({m}, |kv| str::len(kv.0) > i64:1)"))
                 }
-                2 => Some(format!("map::filter({m}, |kv| kv.0 != {k})")),
+                2 => Some(format!("map::filter_kv({m}, |kv| kv.0 != {k})")),
                 3 => {
                     let mut inner = ctx.clone();
                     let binder = callback_binder(&mut inner, rng, &kv, &[]);
                     let body = gen_typed(&inner, rng, &kv, d);
-                    Some(format!("map::map({m}, |{binder}| {body})"))
+                    Some(format!("map::map_kv({m}, |{binder}| {body})"))
                 }
                 4 => {
                     let mut inner = ctx.clone();
                     let binder = callback_binder(&mut inner, rng, &kv, &[]);
                     let body = keep_body(&inner, rng, &kv, false, d);
-                    Some(format!("map::filter_map({m}, |{binder}| {body})"))
+                    Some(format!("map::filter_map_kv({m}, |{binder}| {body})"))
                 }
                 // both over the same small key pool, so their keys overlap
                 _ => {

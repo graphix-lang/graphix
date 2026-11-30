@@ -271,10 +271,10 @@ unseen handles differently (`{a => a, b => c}`) their numbers are still a
 run's, and a divergence that shows nothing else is the trace's: the exact
 form is a graph canonization. A program that reads
 handle order any other way differs between runs by the language's own
-rule: one that makes a handle and sorts, dedups, folds a map (`map::fold`,
+rule: one that makes a handle and sorts, dedups, folds a map (`map::fold_kv`,
 or any `Collection::` method, whose traversal of a map is in key order) or
 prints is `Excluded` (`oracle_tier`). A comparison of two handles, a cast
-of such a map, a string interpolating one and a `map::map` sending two of
+of such a map, a string interpolating one and a `map::map_kv` sending two of
 its keys to one have no marker as narrow, so the trace reports them: such
 a finding is the program's.
 

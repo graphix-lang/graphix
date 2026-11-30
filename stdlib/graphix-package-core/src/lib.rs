@@ -19,14 +19,14 @@ use graphix_compiler::{
     err, errf,
     expr::{Expr, ExprId},
     image::{self, ImageBuf},
-    node::{coretraits, genn},
+    node::{coretraits, genn, list},
     rep,
     typ::{AbstractId, CastInput, FnType, Naked, TVal, Type, Unnamed},
 };
 use graphix_rt::GXRt;
 use netidx::{path::Path, publisher::Typ, subscriber::Value};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
-use netidx_value::{FromValue, Num};
+use netidx_value::{FromValue, Num, ValArray};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -4428,7 +4428,7 @@ crate::fast_builtin!(
 );
 
 fn list_len(args: &[Value]) -> Option<Value> {
-    Some(Value::I64(graphix_compiler::node::list::len(&args[0])? as i64))
+    Some(Value::I64(list::len(&args[0])? as i64))
 }
 
 crate::fast_builtin!(
@@ -4463,12 +4463,65 @@ fn fc_map_union(args: &[Value]) -> Option<Value> {
 
 crate::fast_builtin!(MapUnion, MapUnionEv, "core_map_union", fc_map_union);
 
+/// `list::cons`, in core because the default `Collection::to_array` builds
+/// its array through a list; the list package binds the name.
+fn fc_list_cons(args: &[Value]) -> Option<Value> {
+    Some(list::cons(args[0].clone(), args[1].clone()))
+}
+
+crate::fast_builtin!(ListCons, ListConsEv, "core_list_cons", fc_list_cons);
+
+/// `list::to_array`, in core for `Collection::to_array` over `List`.
+fn fc_list_to_array(args: &[Value]) -> Option<Value> {
+    list::to_array(&args[0]).map(Value::Array)
+}
+
+crate::fast_builtin!(ListToArray, ListToArrayEv, "core_list_to_array", fc_list_to_array);
+
+/// `list::to_array_rev`: the list's elements as an array in REVERSE
+/// order, in one walk, the finish for a front-to-back accumulator that
+/// consed as it went. In core for the default `Collection::to_array`.
+fn fc_list_to_array_rev(args: &[Value]) -> Option<Value> {
+    let l = &args[0];
+    if !list::is_list(l) {
+        return None;
+    }
+    let mut buf: LPooled<Vec<Value>> = list::heads(l).cloned().collect();
+    Some(Value::Array(ValArray::from_iter_exact(buf.drain(..).rev())))
+}
+
+crate::fast_builtin!(
+    ListToArrayRev,
+    ListToArrayRevEv,
+    "core_list_to_array_rev",
+    fc_list_to_array_rev
+);
+
+/// A map's values in key order, `Collection::to_array` over `Map`; the map
+/// package binds the name as `map::values`.
+fn fc_map_values(args: &[Value]) -> Option<Value> {
+    match &args[0] {
+        Value::Map(m) => {
+            let mut values: LPooled<Vec<Value>> =
+                m.into_iter().map(|(_, v)| v.clone()).collect();
+            Some(Value::Array(ValArray::from_iter_exact(values.drain(..))))
+        }
+        _ => None,
+    }
+}
+
+crate::fast_builtin!(MapValues, MapValuesEv, "core_map_values", fc_map_values);
+
 graphix_derive::defpackage! {
     builtins => [
         ArrayLen,
         ListLen,
         MapLen,
         MapUnion,
+        ListCons,
+        ListToArray,
+        ListToArrayRev,
+        MapValues,
         IsErr,
         ToError,
         Once,

@@ -7,4 +7,4 @@
 // (fusion::emit::KernelType). Found by the nov30a soak (ryouko).
 // Expected (both engines): no abort; v5 has no value, the fold's raise is caught.
 // schedule-v1: cap=112 events=896; in0=i64:0; in0=i64:-1; in0=i64:2
-{ let v1 = in0 ~! ((-((in0 + in0)))); let v5 = select uniq(count(in0) % 2) { v6 if v6 == 0 => fresh v6 { count(in0) + (map::fold({1 => 7, 2 => -1}, (in0 - v1), |v3, v4| { catch(e) -9223372036854775808; (v3 %? v3)? })) }, _ => never() }; println("[v1]"); println("[v5]"); v5 }
+{ let v1 = in0 ~! ((-((in0 + in0)))); let v5 = select uniq(count(in0) % 2) { v6 if v6 == 0 => fresh v6 { count(in0) + (map::fold_kv({1 => 7, 2 => -1}, (in0 - v1), |v3, v4| { catch(e) -9223372036854775808; (v3 %? v3)? })) }, _ => never() }; println("[v1]"); println("[v5]"); v5 }

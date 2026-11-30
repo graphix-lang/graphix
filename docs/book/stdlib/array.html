@@ -326,6 +326,37 @@ val rotate: fn(?#n: i64, a: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
 
 /// Return a new array with the elements of a in reverse order.
 val reverse: fn(a: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
+
+/// whether a holds no element
+val is_empty: fn(a: Array&lt;'a&gt;) -&gt; bool;
+
+/// whether an element of a equals x
+val contains: fn&lt;'a: Discernible&gt;(a: Array&lt;'a&gt;, x: 'a) -&gt; bool;
+
+/// whether f accepts every element of a: true where there is none
+val all: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// whether f accepts some element of a
+val exists: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// the number of elements of a that f accepts
+val count: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e;
+
+/// the sum of the elements of a: zero where there is none
+val sum: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+
+/// the product of the elements of a: one where there is none
+val product: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+
+/// the least element of a: null where there is none
+val min: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the greatest element of a: null where there is none
+val max: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the index of the first element of a that f accepts: null where
+/// there is none
+val position: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Option&lt;i64&gt; throws 'e;
 </code></pre>
 
                     </main>

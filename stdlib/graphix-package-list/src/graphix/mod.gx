@@ -1,5 +1,5 @@
 let nil = |trig: Any| -> List<'a> 'list_nil;
-let cons = |x: 'a, l: List<'a>| -> List<'a> 'list_cons;
+let cons = |x: 'a, l: List<'a>| -> List<'a> 'core_list_cons;
 let singleton = |x: 'a| -> List<'a> 'list_singleton;
 let head = |l: List<'a>| -> ['a, null] 'list_head;
 let tail = |l: List<'a>| -> [List<'a>, null] 'list_tail;
@@ -10,8 +10,8 @@ let len = |l: List<'a>| -> i64 'core_list_len;
 let reverse = |l: List<'a>| -> List<'a> 'list_reverse;
 let take = |l: List<'a>, n: i64| -> List<'a> 'list_take;
 let drop = |l: List<'a>, n: i64| -> List<'a> 'list_drop;
-let to_array = |l: List<'a>| -> Array<'a> 'list_to_array;
-let to_array_rev = |l: List<'a>| -> Array<'a> 'list_to_array_rev;
+let to_array = |l: List<'a>| -> Array<'a> 'core_list_to_array;
+let to_array_rev = |l: List<'a>| -> Array<'a> 'core_list_to_array_rev;
 let from_array = |a: Array<'a>| -> List<'a> 'list_from_array;
 let concat = |l: List<'a>, @args: List<'a>| -> List<'a> 'list_concat;
 let flatten = |l: List<List<'a>>| -> List<'a> 'list_flatten;
@@ -30,4 +30,23 @@ let flat_map = |l: List<'a>, f: fn(x: 'a) -> List<'b> throws 'e| -> List<'b> thr
 let find = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> Option<'a> throws 'e 'list_find;
 let find_map = |l: List<'a>, f: fn(x: 'a) -> Option<'b> throws 'e| -> Option<'b> throws 'e 'list_find_map;
 let fold = |l: List<'a>, init: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e 'list_fold;
-
+let contains = 'a: Discernible |l: List<'a>, x: 'a| -> bool Collection::contains(l, x);
+let all = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e Collection::all(l, f);
+let exists = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e Collection::exists(l, f);
+let count = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> i64 throws 'e Collection::count(l, f);
+let sum = 'a: Number + Singleton |l: List<'a>| -> 'a Collection::sum(l);
+let product = 'a: Number + Singleton |l: List<'a>| -> 'a Collection::product(l);
+let min = 'a: Ordered |l: List<'a>| -> Option<'a> Collection::min(l);
+let max = 'a: Ordered |l: List<'a>| -> Option<'a> Collection::max(l);
+let position = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> Option<i64> throws 'e {
+    // while nothing is found, the count of elements passed, as -(count + 1)
+    let at = fold(l, -1, |at, x| select at >= 0 {
+        true => at,
+        false => select f(x) { true => -at - 1, false => at - 1 }
+    });
+    select at >= 0 { true => at, false => null }
+};
+let last = |l: List<'a>| -> Option<'a> {
+    let init: Option<'a> = null;
+    fold(l, init, |_, x| x)
+}

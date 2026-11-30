@@ -46,7 +46,7 @@ fn costly_builtins_keep_cached_arguments() -> Result<()> {
         "array_push_back",
         "array_push_front",
         "array_concat",
-        "list_to_array_rev",
+        "core_list_to_array_rev",
     ] {
         assert!(matches!(ctx.builtin_effect(name), Effect::Stateless(Some(_))), "{name}");
     }

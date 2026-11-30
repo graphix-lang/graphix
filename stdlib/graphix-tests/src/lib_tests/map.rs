@@ -94,7 +94,7 @@ run!(map_change_chained, MAP_CHANGE_CHAINED, is(Value::I64(3)); FuseExpect::Jit)
 const MAP_MAP: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3};
-  map::map(m, |(k, v)| (k, v * 2))
+  map::map_kv(m, |(k, v)| (k, v * 2))
 }
 "#;
 
@@ -110,7 +110,7 @@ run!(map_map, MAP_MAP, |v: Result<&Value>| match v {
 const MAP_FILTER: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3, "d" => 4};
-  map::filter(m, |(k, v)| v > 2)
+  map::filter_kv(m, |(k, v)| v > 2)
 }
 "#;
 
@@ -125,7 +125,7 @@ run!(map_filter, MAP_FILTER, |v: Result<&Value>| match v {
 const MAP_FILTER_MAP: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3, "d" => 4};
-  map::filter_map(m, |(k, v)| select v { v if v > 2 => `Keep((k, v * 10)), _ => null })
+  map::filter_map_kv(m, |(k, v)| select v { v if v > 2 => `Keep((k, v * 10)), _ => null })
 }
 "#;
 
@@ -140,7 +140,7 @@ run!(map_filter_map, MAP_FILTER_MAP, |v: Result<&Value>| match v {
 const MAP_FOLD: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3};
-  map::fold(m, 0, |acc, (k, v)| acc + v)
+  map::fold_kv(m, 0, |acc, (k, v)| acc + v)
 }
 "#;
 
@@ -200,7 +200,7 @@ run!(map_remove, MAP_REMOVE, is(Value::Bool(true)));
 const MAP_FOLD_NATIVE: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3};
-  #[native] map::fold(m, 0, |acc, (k, v)| acc + v)
+  #[native] map::fold_kv(m, 0, |acc, (k, v)| acc + v)
 }
 "#;
 run!(map_fold_native, MAP_FOLD_NATIVE, |v: Result<&Value>| {
@@ -210,7 +210,7 @@ run!(map_fold_native, MAP_FOLD_NATIVE, |v: Result<&Value>| {
 const MAP_MAP_NATIVE: &str = r#"
 {
   let m = {"a" => 1, "b" => 2};
-  #[native] map::map(m, |(k, v)| (k, v * 2))
+  #[native] map::map_kv(m, |(k, v)| (k, v * 2))
 }
 "#;
 run!(map_map_native, MAP_MAP_NATIVE, |v: Result<&Value>| match v {
@@ -221,13 +221,13 @@ run!(map_map_native, MAP_MAP_NATIVE, |v: Result<&Value>| match v {
     _ => false,
 });
 
-// When keys collide the last pair wins, in a literal as through map::map
-// and map::filter_map.
+// When keys collide the last pair wins, in a literal as through map::map_kv
+// and map::filter_map_kv.
 const MAP_MAP_KEY_COLLISION: &str = r#"
 {
   let m = {"a" => 1, "b" => 2};
-  let collided = map::map(m, |(k, v)| ("same", v));
-  let filtered = map::filter_map(m, |(k, v)| `Keep(("same", v)));
+  let collided = map::map_kv(m, |(k, v)| ("same", v));
+  let filtered = map::filter_map_kv(m, |(k, v)| `Keep(("same", v)));
   (
     map::len(collided),
     map::get(collided, "same")$,
@@ -342,3 +342,61 @@ run!(written_map_key_type_test, r#"{
     let v: Any = {"A" => 1};
     select v { Map<[string, `A], i64> as m => m{"A"}$, _ => 0 }
 }"#, is(Value::I64(1)); FuseExpect::Jit);
+
+// A map is a collection of its values: the traversals give their callback
+// a value and keep the keys, as `Collection`'s methods over a map do.
+run!(
+    map_traversals_see_values,
+    r#"{
+  let m = {"a" => 1, "b" => 2, "c" => 3};
+  (
+    map::map(m, |v| v * 10),
+    map::filter(m, |v| v > 1),
+    map::filter_map(m, |v| select v { 2 => null, v => `Keep(v + 1) }),
+    map::fold(m, 0, |a, v| a + v),
+    map::find(m, |v| v > 1),
+    map::find_map(m, |v| select v { 3 => "three", _ => null }),
+    map::flat_map(m, |v| {"k[v]" => v})
+  )
+}"#,
+    prints(
+        "[{\"a\" => i64:10, \"b\" => i64:20, \"c\" => i64:30}, {\"b\" => i64:2, \"c\" => i64:3}, {\"a\" => i64:2, \"c\" => i64:4}, i64:6, i64:2, \"three\", {\"k1\" => i64:1, \"k2\" => i64:2, \"k3\" => i64:3}]"
+    )
+);
+
+// Each traversal has a keyed form whose callback takes the pair.
+run!(
+    map_kv_traversals_see_pairs,
+    r#"{
+  let m = {"a" => 1, "b" => 2, "c" => 3};
+  (
+    map::map_kv(m, |(k, v)| ("[k]!", v)),
+    map::filter_kv(m, |(k, v)| k == "b"),
+    map::filter_map_kv(m, |(k, v)| select v { 1 => null, v => `Keep((v, k)) }),
+    map::fold_kv(m, "", |a, (k, v)| "[a][k][v]"),
+    map::find_kv(m, |(k, v)| v == 2),
+    map::find_map_kv(m, |(k, v)| select v { 3 => k, _ => null }),
+    map::flat_map_kv(m, |(k, v)| {v => k})
+  )
+}"#,
+    prints(
+        "[{\"a!\" => i64:1, \"b!\" => i64:2, \"c!\" => i64:3}, {\"b\" => i64:2}, {i64:2 => \"b\", i64:3 => \"c\"}, \"a1b2c3\", [\"b\", i64:2], \"c\", {i64:1 => \"a\", i64:2 => \"b\", i64:3 => \"c\"}]"
+    )
+);
+
+run!(
+    map_keys_values_and_the_collection_names,
+    r#"{
+  let m = {"a" => 1, "b" => 2, "c" => 3};
+  let e: Map<string, i64> = {};
+  (
+    (map::keys(m), map::values(m), map::contains_key(m, "b"), map::contains_key(m, "z")),
+    (map::is_empty(m), map::is_empty(e), map::contains(m, 3), map::all(m, |v| v > 0)),
+    (map::exists(m, |v| v > 2), map::count(m, |v| v > 1), map::sum(m), map::product(m)),
+    (map::min(m), map::max(m), map::sum(e), map::max(e))
+  )
+}"#,
+    prints(
+        "[[[\"a\", \"b\", \"c\"], [i64:1, i64:2, i64:3], true, false], [false, true, true, true], [true, i64:2, i64:6, i64:6], [i64:1, i64:3, i64:0, null]]"
+    )
+);

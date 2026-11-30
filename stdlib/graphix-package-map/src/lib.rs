@@ -61,6 +61,27 @@ fn fc_remove(args: &[Value]) -> Option<Value> {
 
 graphix_package_core::fast_builtin!(Remove, RemoveEv, "map_remove", fc_remove; ordered(1..2); check(key_compared));
 
+fn fc_contains_key(args: &[Value]) -> Option<Value> {
+    match (&args[0], &args[1]) {
+        (Value::Map(m), key) => Some(Value::Bool(m.get(key).is_some())),
+        _ => None,
+    }
+}
+
+graphix_package_core::fast_builtin!(ContainsKey, ContainsKeyEv, "map_contains_key", fc_contains_key; ordered(1..2); check(key_compared));
+
+fn fc_keys(args: &[Value]) -> Option<Value> {
+    match &args[0] {
+        Value::Map(m) => {
+            let keys = m.into_iter().map(|(k, _)| k.clone());
+            Some(Value::Array(graphix_compiler::valarray_of(m.len(), keys)))
+        }
+        _ => None,
+    }
+}
+
+graphix_package_core::fast_builtin!(Keys, KeysEv, "map_keys", fc_keys);
+
 /// A map's `(key, value)` pairs in key order. The cursor copies the pairs
 /// when the map arrives and walks them by position: finding the next key
 /// by a search would compare keys outside the core-trait hooks, in an
@@ -99,6 +120,8 @@ graphix_derive::defpackage! {
         GetOr,
         Insert,
         Remove,
+        ContainsKey,
+        Keys,
         Iter,
         IterQ,
     ],

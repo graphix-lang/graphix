@@ -5,31 +5,20 @@
 use graphix_compiler::{
     node::list::{
         Iter as ListIter, cons as make_cons, cons_all, from_iter as from_iter_back,
-        is_list, is_nil, nil as make_nil, split as get_cons, to_array,
+        is_list, is_nil, nil as make_nil, split as get_cons,
     },
     rep,
 };
 use graphix_package_core::sort_by_key;
 use netidx::subscriber::Value;
-use netidx_value::ValArray;
 use poolshark::local::LPooled;
 use std::fmt::Debug;
-
-fn list_to_array(list: &Value) -> Option<Value> {
-    to_array(list).map(Value::Array)
-}
 
 fn fc_nil(_args: &[Value]) -> Option<Value> {
     Some(make_nil())
 }
 
 graphix_package_core::fast_builtin!(Nil, NilEv, "list_nil", fc_nil);
-
-fn fc_cons(args: &[Value]) -> Option<Value> {
-    Some(make_cons(args[0].clone(), args[1].clone()))
-}
-
-graphix_package_core::fast_builtin!(Cons, ConsEv, "list_cons", fc_cons);
 
 fn fc_singleton(args: &[Value]) -> Option<Value> {
     Some(make_cons(args[0].clone(), make_nil()))
@@ -155,30 +144,6 @@ fn fc_drop(args: &[Value]) -> Option<Value> {
 }
 
 graphix_package_core::fast_builtin!(Drop_, DropEv, "list_drop", fc_drop);
-
-fn fc_to_array(args: &[Value]) -> Option<Value> {
-    list_to_array(&args[0])
-}
-
-graphix_package_core::fast_builtin!(ToArray, ToArrayEv, "list_to_array", fc_to_array);
-
-/// The list's elements as an array in REVERSE order, in one walk: the
-/// finish for a front-to-back accumulator that consed as it went.
-fn fc_to_array_rev(args: &[Value]) -> Option<Value> {
-    let list = &args[0];
-    if !is_list(list) {
-        return None;
-    }
-    let mut buf: LPooled<Vec<Value>> = ListIter::new(list.clone()).collect();
-    Some(Value::Array(ValArray::from_iter_exact(buf.drain(..).rev())))
-}
-
-graphix_package_core::fast_builtin!(
-    ToArrayRev,
-    ToArrayRevEv,
-    "list_to_array_rev",
-    fc_to_array_rev
-);
 
 fn fc_from_array(args: &[Value]) -> Option<Value> {
     match &args[0] {
@@ -315,7 +280,6 @@ type ListIterQ = graphix_package_core::IterQ<ListElems>;
 graphix_derive::defpackage! {
     builtins => [
         Concat,
-        Cons,
         Drop_ as Drop_,
         Enumerate_ as Enumerate_,
         Flatten,
@@ -331,8 +295,6 @@ graphix_derive::defpackage! {
         Sort,
         Tail,
         Take,
-        ToArray,
-        ToArrayRev,
         Uncons,
         Unzip,
         Zip,

@@ -158,7 +158,7 @@ let blank = cell(line(""));
 
 // The box-wide corpus count, read off any lane's republished line (every
 // lane carries the same value). "-" until the first lane reports.
-let box_corpus = |h: Box| map::fold(h.lanes, "-", |acc, (_, f)| f.corp);
+let box_corpus = |h: Box| map::fold_kv(h.lanes, "-", |acc, (_, f)| f.corp);
 
 let host_row = |h: Box| {
   let corpus = box_corpus(h);
@@ -202,7 +202,7 @@ let lane_row = |age: string, src: string, f: Lane| row(
 
 let rows = array::flat_map(array::map(hosts, |h| probe(h)), |h|
   array::push_front(
-    map::fold(h.lanes, [], |acc, (src, f)| array::push(acc, lane_row(h.age, src, f))),
+    map::fold_kv(h.lanes, [], |acc, (src, f)| array::push(acc, lane_row(h.age, src, f))),
     host_row(h)
   )
 );

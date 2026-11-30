@@ -419,7 +419,7 @@ trait Collection {
   retained by i and passed to i+1, never unique.
 - **Map is a functor over VALUES** under the last-parameter hole
   (`self<'a>` ≡ `Map<'k, 'a>`), so `Collection::map` on a Map maps
-  values and `Collection::fold` folds values; `map::map`/`map::fold`
+  values and `Collection::fold` folds values; `map::map_kv`/`map::fold_kv`
   are PAIR operations and stay as they are. Haskell draws the line in
   the same place (`Functor (Map k)`, `foldrWithKey` beside it).
 - **Naming**: `Map` is the builtin type, so the trait is `Collection`
@@ -488,7 +488,7 @@ needs resolution; impl selection is a typecheck1 codegen decision:
   'b)` as a form that normalizes when `'c` binds at each instance.
 - **Rust-backed abstracts with parameters** decompose like any
   reference; a newtype delegates (`type AltMap<'k, 'v> = Abstract<Map<'k,
-  'v>>`, `let map = |m, f| AltMap(map::map(m.0, |(k, v)| (k, f(v))))`).
+  'v>>`, `let map = |m, f| AltMap(map::map_kv(m.0, |(k, v)| (k, f(v))))`).
 
 ### Rejected: v2 trait parameters
 

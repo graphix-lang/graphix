@@ -7026,6 +7026,14 @@ trait Collection {
                 null as _ =&gt; x,
                 m =&gt; select x &gt; m { true =&gt; x, false =&gt; m }
             })
+        };
+    /// the elements as an array, in order: the array itself, a list's
+    /// or a map's values copied once
+    val to_array: fn(self&lt;'a&gt;) -&gt; Array&lt;'a&gt;
+        = |c| {
+            let cons = |x: 'a, l: List&lt;'a&gt;| -&gt; List&lt;'a&gt; 'core_list_cons;
+            let finish = |l: List&lt;'a&gt;| -&gt; Array&lt;'a&gt; 'core_list_to_array_rev;
+            finish(fold(c, [&lt;&gt;], |acc, x| cons(x, acc)))
         }
 };
 
@@ -7806,6 +7814,37 @@ val rotate: fn(?#n: i64, a: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
 
 /// Return a new array with the elements of a in reverse order.
 val reverse: fn(a: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
+
+/// whether a holds no element
+val is_empty: fn(a: Array&lt;'a&gt;) -&gt; bool;
+
+/// whether an element of a equals x
+val contains: fn&lt;'a: Discernible&gt;(a: Array&lt;'a&gt;, x: 'a) -&gt; bool;
+
+/// whether f accepts every element of a: true where there is none
+val all: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// whether f accepts some element of a
+val exists: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// the number of elements of a that f accepts
+val count: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e;
+
+/// the sum of the elements of a: zero where there is none
+val sum: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+
+/// the product of the elements of a: one where there is none
+val product: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+
+/// the least element of a: null where there is none
+val min: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the greatest element of a: null where there is none
+val max: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the index of the first element of a that f accepts: null where
+/// there is none
+val position: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Option&lt;i64&gt; throws 'e;
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="map-1"><a class="header" href="#map-1">Map</a></h1>
 <pre><code class="language-graphix">// CR claude for eric: [structure/medium] A collection callback's state belongs to its
@@ -7824,23 +7863,97 @@ val reverse: fn(a: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
 // `sys::tcp::serve(#addr, #handler)` gives each connection an instance of its handler,
 // so a set of connections is no longer a collection a program keeps. Not ruled: whether
 // a Map callback slot is keyed by its key, which this CR asks.
-/// return a new map where each element is the output of f applied to
-/// the corresponding key value pair in the current map; when f maps two pairs
+/// A map is a collection of its values, as `Collection` has it: `map`,
+/// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
+/// their callback a value and keep the keys. Each has a `_kv` form whose
+/// callback takes the `(key, value)` pair.
+
+/// f over every value, under the same keys
+val map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; 'v2 throws 'e) -&gt; Map&lt;'k, 'v2&gt; throws 'e;
+
+/// the entries whose value f accepts
+val filter: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; Map&lt;'k, 'v&gt; throws 'e;
+
+/// the entries f keeps, each under its key: a null output drops the entry
+/// and `Keep(v) keeps v
+val filter_map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; [`Keep('v2), null] throws 'e) -&gt; Map&lt;'k, 'v2&gt; throws 'e;
+
+/// f over the init and every value of m, in key order: f(f(init, v0), v1), ...
+val fold: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, init: 'acc, f: fn(acc: 'acc, v: 'v) -&gt; 'acc throws 'e) -&gt; 'acc throws 'e;
+
+/// the first value f accepts, in key order
+val find: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; Option&lt;'v&gt; throws 'e;
+
+/// the first value f maps a value to, in key order
+val find_map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; Option&lt;'b&gt; throws 'e) -&gt; Option&lt;'b&gt; throws 'e;
+
+/// the union of the maps f makes of each value; on a key two of them
+/// hold, the later one's value
+val flat_map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; Map&lt;'k, 'v2&gt; throws 'e) -&gt; Map&lt;'k, 'v2&gt; throws 'e;
+
+/// return a new map where each entry is the output of f applied to the
+/// corresponding key value pair in the current map; when f maps two pairs
 /// to one key, the later pair's value wins
-val map: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; ('k2, 'v2) throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
+val map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; ('k2, 'v2) throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
 
 /// return a new map containing only the key-value pairs where f applied to
 /// (key, value) returns true
-val filter: fn(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; bool throws 'e) -&gt; Map&lt;'k, 'v&gt; throws 'e;
+val filter_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; bool throws 'e) -&gt; Map&lt;'k, 'v&gt; throws 'e;
 
-/// filter_map returns a new map of the pairs f keeps: a null output
-/// drops its pair and `Keep(kv) keeps kv; when two kept pairs share a
-/// key, the later one's value wins
-val filter_map: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; [`Keep(('k2, 'v2)), null] throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
+/// a new map of the pairs f keeps: a null output drops its pair and
+/// `Keep(kv) keeps kv; when two kept pairs share a key, the later one's
+/// value wins
+val filter_map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; [`Keep(('k2, 'v2)), null] throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
 
 /// return the result of f applied to the init and every k, v pair of m in
 /// sequence. f(f(f(init, (k0, v0)), (k1, v1)), ...)
-val fold: fn(m: Map&lt;'k, 'v&gt;, init: 'acc, f: fn(acc: 'acc, kv: ('k, 'v)) -&gt; 'acc throws 'e) -&gt; 'acc throws 'e;
+val fold_kv: fn(m: Map&lt;'k, 'v&gt;, init: 'acc, f: fn(acc: 'acc, kv: ('k, 'v)) -&gt; 'acc throws 'e) -&gt; 'acc throws 'e;
+
+/// the first pair f accepts, in key order
+val find_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; bool throws 'e) -&gt; Option&lt;('k, 'v)&gt; throws 'e;
+
+/// the first value f maps a pair to, in key order
+val find_map_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; Option&lt;'b&gt; throws 'e) -&gt; Option&lt;'b&gt; throws 'e;
+
+/// the union of the maps f makes of each pair; on a key two of them hold,
+/// the later one's value
+val flat_map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; Map&lt;'k2, 'v2&gt; throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
+
+/// the keys of m, in order
+val keys: fn(m: Map&lt;'k, 'v&gt;) -&gt; Array&lt;'k&gt;;
+
+/// the values of m, in key order
+val values: fn(m: Map&lt;'k, 'v&gt;) -&gt; Array&lt;'v&gt;;
+
+/// whether m holds the key k
+val contains_key: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, k: 'k) -&gt; bool;
+
+/// whether m holds no entry
+val is_empty: fn(m: Map&lt;'k, 'v&gt;) -&gt; bool;
+
+/// whether a value of m equals x (a key is asked of `contains_key`)
+val contains: fn&lt;'k: Ordered, 'v: Discernible&gt;(m: Map&lt;'k, 'v&gt;, x: 'v) -&gt; bool;
+
+/// whether f accepts every value of m: true where there is none
+val all: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// whether f accepts some value of m
+val exists: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// the number of values of m that f accepts
+val count: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; i64 throws 'e;
+
+/// the sum of the values of m: zero where there is none
+val sum: fn&lt;'k: Ordered, 'v: Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
+
+/// the product of the values of m: one where there is none
+val product: fn&lt;'k: Ordered, 'v: Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
+
+/// the least value of m: null where there is none
+val min: fn&lt;'k: Ordered, 'v: Ordered&gt;(m: Map&lt;'k, 'v&gt;) -&gt; Option&lt;'v&gt;;
+
+/// the greatest value of m: null where there is none
+val max: fn&lt;'k: Ordered, 'v: Ordered&gt;(m: Map&lt;'k, 'v&gt;) -&gt; Option&lt;'v&gt;;
 
 /// The union of two maps; on a key present in both, `b`'s value.
 val union: fn&lt;'k: Ordered&gt;(a: Map&lt;'k, 'v&gt;, b: Map&lt;'k, 'v&gt;) -&gt; Map&lt;'k, 'v&gt;;
@@ -10682,6 +10795,36 @@ val iter: fn(l: List&lt;'a&gt;) -&gt; 'a;
 /// Produce an update for each element, gated by clock updates.
 val iterq: fn(#clock: Any, l: List&lt;'a&gt;) -&gt; 'a;
 
+/// whether an element of l equals x
+val contains: fn&lt;'a: Discernible&gt;(l: List&lt;'a&gt;, x: 'a) -&gt; bool;
+
+/// whether f accepts every element of l: true where there is none
+val all: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// whether f accepts some element of l
+val exists: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// the number of elements of l that f accepts
+val count: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e;
+
+/// the sum of the elements of l: zero where there is none
+val sum: fn&lt;'a: Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
+
+/// the product of the elements of l: one where there is none
+val product: fn&lt;'a: Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
+
+/// the least element of l: null where there is none
+val min: fn&lt;'a: Ordered&gt;(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the greatest element of l: null where there is none
+val max: fn&lt;'a: Ordered&gt;(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the index of the first element of l that f accepts: null where
+/// there is none
+val position: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Option&lt;i64&gt; throws 'e;
+
+/// the last element of l: null where there is none
+val last: fn(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="args"><a class="header" href="#args">args</a></h1>
 <p>The <code>args</code> module provides command-line argument parsing with support for
@@ -19092,7 +19235,7 @@ let tbl: Table = {
 let on_update = |#path: string, #value: Primitive| on let v = cast&lt;i64&gt;(value)$ {
     let (row, col) = str::row_col(path)$;
     let d = map::change(data, col, {}, |rows| map::insert(rows, row, v));
-    let sum = map::fold(d, 0, |sum, (col, rows)| select col {
+    let sum = map::fold_kv(d, 0, |sum, (col, rows)| select col {
         "sum" =&gt; sum,
         col =&gt; sum + map::get_or(rows, row, 0)
     });

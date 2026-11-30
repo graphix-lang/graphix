@@ -262,6 +262,36 @@ val iter: fn(l: List&lt;'a&gt;) -&gt; 'a;
 /// Produce an update for each element, gated by clock updates.
 val iterq: fn(#clock: Any, l: List&lt;'a&gt;) -&gt; 'a;
 
+/// whether an element of l equals x
+val contains: fn&lt;'a: Discernible&gt;(l: List&lt;'a&gt;, x: 'a) -&gt; bool;
+
+/// whether f accepts every element of l: true where there is none
+val all: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// whether f accepts some element of l
+val exists: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e;
+
+/// the number of elements of l that f accepts
+val count: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e;
+
+/// the sum of the elements of l: zero where there is none
+val sum: fn&lt;'a: Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
+
+/// the product of the elements of l: one where there is none
+val product: fn&lt;'a: Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
+
+/// the least element of l: null where there is none
+val min: fn&lt;'a: Ordered&gt;(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the greatest element of l: null where there is none
+val max: fn&lt;'a: Ordered&gt;(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// the index of the first element of l that f accepts: null where
+/// there is none
+val position: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Option&lt;i64&gt; throws 'e;
+
+/// the last element of l: null where there is none
+val last: fn(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
 </code></pre>
 
                     </main>

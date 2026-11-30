@@ -37,7 +37,7 @@ run!(
 
 // Map is a collection of its VALUES under the last-parameter hole
 // (`self<'a>` ≡ `Map<'k, 'a>`): `map` keeps the keys and maps the
-// values; `map::map` remains the pair operation.
+// values; `map::map_kv` remains the pair operation.
 run!(
     collection_map_values,
     is(Value::I64(301)),
@@ -333,7 +333,7 @@ run!(
     "/test.gx" => r#"
         let empty: Map<i64, i64> = {};
         let m = array::fold(array::init(200, |i| i), empty, |m, i| map::insert(m, i, i * 2));
-        let a = map::fold(m, 0, |acc, (_, v)| acc + v);
+        let a = map::fold_kv(m, 0, |acc, (_, v)| acc + v);
         let b = Collection::fold(m, 0, |acc, v| acc + v);
         let result = a == b && a == 39800
     "#
@@ -725,7 +725,7 @@ run!(
             cast<Any>(array::filter_map(a, |x| select x { null as _ => null, v => `Keep(v) }))$,
             cast<Any>(Collection::len(Collection::map(ln, |x| x)))$,
             cast<Any>(Collection::len(Collection::filter(ln, |x| true)))$,
-            cast<Any>(map::len(map::filter_map(m, |(k, v)| `Keep((k, v)))))$
+            cast<Any>(map::len(map::filter_map_kv(m, |(k, v)| `Keep((k, v)))))$
         ]
     "#;
     FuseExpect::Jit
@@ -749,7 +749,7 @@ run!(
             #[native] array::filter_map([1, 2, 3, 4], |x| select x { 3 => null, v => `Keep(v) }),
             #[native] Collection::map(Bag([1, 2, 3]), |x| x * 10).0,
             #[native] Collection::filter(Bag([1, 2, 3, 4]), |x| x > 2).0,
-            #[native] map::filter_map(m, |(k, v)| select v { 3 => null, v => `Keep((k, v)) }),
+            #[native] map::filter_map_kv(m, |(k, v)| select v { 3 => null, v => `Keep((k, v)) }),
             #[native] list::filter_map(l, |x| select x { 3 => null, v => `Keep(v) })
         )
     "#;
@@ -777,10 +777,10 @@ run!(
             #[native] array::filter_map(xs, |x| `Keep(x * 2)),
             #[native] array::filter_map(xs, |x| -> [K, null] select x { 2 => null, v => `Keep(v) }),
             #[native] list::filter_map(l, |x| select x { 1 => `Keep("[x]"), 2 => `Keep(null), _ => null }),
-            #[native] map::filter_map(m, |(k, v)| select k { "c" => null, _ => `Keep((k, v)) }),
+            #[native] map::filter_map_kv(m, |(k, v)| select k { "c" => null, _ => `Keep((k, v)) }),
             #[native] array::filter_map(xs, |x| null),
             #[native] list::filter_map(l, |x| null),
-            #[native] map::filter_map(m, |(k, v)| null)
+            #[native] map::filter_map_kv(m, |(k, v)| null)
         )
     "#;
     FuseExpect::Jit
@@ -845,7 +845,7 @@ run!(
             #[native] array::map(r, |v: T| select v { `Keep(n) => n * 10, `Other => -1 }),
             #[native] array::filter_map([1, 2], |x| `Keep(`Keep(x))),
             #[native] list::filter_map([<1>], |x| `Keep(`Keep(x))),
-            #[native] map::filter_map(m, |(k, v)| `Keep((k, `Keep(v)))),
+            #[native] map::filter_map_kv(m, |(k, v)| `Keep((k, `Keep(v)))),
             #[native] Collection::filter_map(m, |v| `Keep(`Keep(v)))
         )
     "#;
@@ -958,5 +958,49 @@ run!(
     "/test.gx" => r#"
         let z: string = math::zero();
         let result = z
+    "#
+);
+
+// Each collection's package has the collection's names for its own type,
+// and an array and a list the index of the first element a test accepts.
+run!(
+    the_packages_export_the_collection_names,
+    prints("[[false, true, true, true], [true, i64:2, i64:6, i64:6], [i64:1, null, i64:1, null], [true, false, true, i64:2], [f64:4., f64:3.75, f64:1.5, f64:2.5], [i64:1, f64:2.5, null]]"),
+    "/test.gx" => r#"
+        let a = [3, 1, 2];
+        let l = [<1.5, 2.5>];
+        let e: Array<i64> = [];
+        let result = (
+            (array::is_empty(a), array::is_empty(e), array::contains(a, 2), array::all(a, |x| x > 0)),
+            (array::exists(a, |x| x > 2), array::count(a, |x| x > 1), array::sum(a), array::product(a)),
+            (array::min(a), array::max(e), array::position(a, |x| x == 1), array::position(a, |x| x == 9)),
+            (list::contains(l, 2.5), list::all(l, |x| x > 2.0), list::exists(l, |x| x > 2.0), list::count(l, |x| x > 0.0)),
+            (list::sum(l), list::product(l), list::min(l), list::max(l)),
+            (list::position(l, |x| x == 2.5), list::last(l), list::last([<>]))
+        )
+    "#
+);
+
+// Any collection as an array: the array itself, a list's and a map's
+// values, and by default what a fold over the collection passes.
+run!(
+    to_array_of_any_collection,
+    prints("[[i64:1, i64:2], [i64:3, i64:4], [i64:1, i64:2], [i64:5, i64:6, i64:7], [i64:2, i64:1], [i64:0, i64:1]]"),
+    "/test.gx" => r#"
+        use Collection as C;
+        type Bag<'a> = Abstract<Array<'a>>;
+        impl Collection for Bag<'_> {
+            let fold = |b, init, f| array::fold(b.0, init, f);
+            let filter_map = |b, f| Bag(array::filter_map(b.0, f));
+            let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
+        };
+        let result = (
+            C::to_array([1, 2]),
+            C::to_array([<3, 4>]),
+            C::to_array({"b" => 2, "a" => 1}),
+            C::to_array(Bag([5, 6, 7])),
+            list::to_array_rev([<1, 2>]),
+            list::cons(0, [<1>])
+        )
     "#
 );

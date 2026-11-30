@@ -23,6 +23,25 @@ Notes on single packages that span more than one file.
   `timer` fails only on a bad repeat. A common operator logs and bottoms on a bad argument, a
   rare function answers a catchable error.
 
+- Collections (Eric, D66). `Collection`'s methods are the one vocabulary
+  of Array, List and Map: beside the traversals it has `is_empty`,
+  `contains`, `all`, `exists`, `count`, `sum`, `product`, `min`, `max` and
+  `to_array`, each a default written as a fold, which fused runs at a
+  hand-written loop's speed; an impl overrides with a builtin only where
+  one measured faster (`find`, `map`, `filter`, `len`, `to_array`: a
+  default that builds a tagged value an element is 5 to 16 times slower
+  than its intrinsic). Each package exports the same names for its own
+  type (`array::contains`, `list::sum`), and `array` and `list` add
+  `position`. A Map is a collection of its values in `map::` as in the
+  trait: `map`, `filter`, `filter_map`, `fold`, `find`, `find_map` and
+  `flat_map` give their callback a value and keep the keys, and each has
+  a `_kv` form whose callback takes the pair (the trait cannot give the
+  key: its one hole is the value's type); `keys`, `values` and
+  `contains_key` beside them. Core registers the builtins its impls and
+  defaults need and the packages bind the names (`core_list_cons`,
+  `core_list_to_array`, `core_list_to_array_rev`, `core_map_values`, as
+  the three `len`s). Bench: `bench/collection/`, `~/ptmp/bench-nov30/`.
+
 - `xls`: calamine opens every BIFF xls sheet densely, including for
   `sheets`; `MAX_CELLS` is a post-open limit for xls, not an opening
   memory bound. The ods preflight does not cover xls. This accepted
