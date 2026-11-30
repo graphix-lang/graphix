@@ -153,9 +153,24 @@ impl CollectionIntrinsic {
     }
 }
 
+/// What a slot's call takes of its collection: its element, or a map's
+/// key and value.
+type Args = SmallVec<[Value; 2]>;
+type ArgTypes = SmallVec<[Type; 2]>;
+type ArgIds = SmallVec<[BindId; 2]>;
+
 trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
     fn len(&self) -> usize;
     fn values(&self) -> impl Iterator<Item = Value>;
+    /// What each slot's call takes of the collection: its element, or,
+    /// `keyed`, a map's key and value.
+    fn slot_args(&self, _keyed: bool) -> impl Iterator<Item = Args> {
+        self.values().map(|v| smallvec![v])
+    }
+    /// The types of [`Self::slot_args`], from the intrinsic's signature.
+    fn slot_types(ft: &FnType, _keyed: bool) -> Result<ArgTypes> {
+        Ok(smallvec![Self::element_type(ft)?])
+    }
     /// The collection a source value holds; `fired` = the value was
     /// just produced, so a refusal is news worth logging.
     fn select(value: Value, fired: bool) -> Option<Self>;
@@ -280,6 +295,20 @@ impl MapCollection for ValueMap {
 
     fn values(&self) -> impl Iterator<Item = Value> {
         self.into_iter().map(|(k, v)| make_pair(k, v))
+    }
+
+    fn slot_args(&self, keyed: bool) -> impl Iterator<Item = Args> {
+        self.into_iter().map(move |(k, v)| match keyed {
+            true => smallvec![k.clone(), v.clone()],
+            false => smallvec![make_pair(k, v)],
+        })
+    }
+
+    fn slot_types(ft: &FnType, keyed: bool) -> Result<ArgTypes> {
+        match (&source_type(ft), keyed) {
+            (Some(Type::Map(m)), true) => Ok(smallvec![m.key.clone(), m.value.clone()]),
+            (_, _) => Ok(smallvec![Self::element_type(ft)?]),
+        }
     }
 
     /// The kept entries are the source's, already a map's: no pairs.
@@ -700,14 +729,16 @@ enum SourceSeen {
 struct SlotKind<R: Rt, S> {
     delete: fn(&mut S, &mut ExecCtx<'_, R>),
     call: fn(&mut S) -> &mut Node<R>,
-    element: fn(&S) -> BindId,
+    /// The variables its call reads of the collection ([`Args`]).
+    elements: fn(&S) -> &[BindId],
 }
 
 /// Update a collection's source and, when it holds a collection, resize
 /// the slots to it (`make` builds a slot of the call kind the prototype
 /// settled on), build the fresh slots' instances where `build` says, and
-/// deliver each slot its element: a fresh slot always, any slot when the
-/// elements moved. A bottom source forgets the length; the slots stay,
+/// deliver each slot its element (`keyed`, a map's key and value): a
+/// fresh slot always, any slot when the elements moved. A bottom source
+/// forgets the length; the slots stay,
 /// paused when it turns bottom (`kind.call`'s sleep, as a deselected arm's)
 /// and resumed when it returns ([`SourceSeen::Paused`]).
 #[allow(clippy::too_many_arguments)]
@@ -719,6 +750,7 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
     seen: &mut SourceSeen,
     woke: bool,
     build: &mut ProbeSite,
+    keyed: bool,
     kind: SlotKind<R, S>,
     mut make: impl FnMut(&mut ExecCtx<'_, R>, CallKind) -> S,
 ) -> Sourced<C> {
@@ -764,8 +796,10 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
     let fresh = old_len.min(slots.len());
     build_fresh(ctx, &mut slots[fresh..], build, kind.call);
     let from = if moved { 0 } else { fresh };
-    for (slot, value) in slots[from..].iter().zip(source.values().skip(from)) {
-        ctx.deliver((kind.element)(slot), TagValue::tagged(value, tag), Notify::Walk);
+    for (slot, args) in slots[from..].iter().zip(source.slot_args(keyed).skip(from)) {
+        for (id, value) in (kind.elements)(slot).iter().zip(args) {
+            ctx.deliver(*id, TagValue::tagged(value, tag), Notify::Walk);
+        }
     }
     Sourced { tag, source: Some(source), resized, back, paused, moved }
 }
@@ -1416,7 +1450,12 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
             &mut self.seen,
             woke,
             &mut self.fork.build,
-            SlotKind { delete: Slot::delete, call: |s| &mut s.call, element: |s| s.id },
+            false,
+            SlotKind {
+                delete: Slot::delete,
+                call: |s| &mut s.call,
+                elements: |s| std::slice::from_ref(&s.id),
+            },
             |ctx, kind| Slot::new(ctx, callback, element_type, kind),
         );
         let Some(source) = source else {
@@ -1580,7 +1619,7 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
 #[derive(Debug)]
 struct FoldSlot<R: Rt> {
     acc_id: BindId,
-    element_id: BindId,
+    element_ids: ArgIds,
     call: Node<R>,
     state: SlotState,
 }
@@ -1590,20 +1629,30 @@ impl<R: Rt> FoldSlot<R> {
         ctx: &mut CompileCtx<R>,
         callback: &Callback,
         acc_type: &Type,
-        element_type: &Type,
+        element_types: &[Type],
         kind: CallKind,
     ) -> Self {
+        let names: &[&str] = match element_types.len() {
+            1 => &["collection_element"],
+            _ => &["collection_key", "collection_value"],
+        };
         let (acc_id, acc) = callback.slot_arg(ctx, 0, "collection_acc", acc_type);
-        let (element_id, element) =
-            callback.slot_arg(ctx, 1, "collection_element", element_type);
-        let call = callback.call(ctx, smallvec![acc, element], kind);
-        Self { acc_id, element_id, call, state: SlotState::Bottom }
+        let mut args: SmallVec<[Node<R>; 2]> = smallvec![acc];
+        let mut element_ids = ArgIds::new();
+        for (i, (name, typ)) in names.iter().zip(element_types).enumerate() {
+            let (id, element) = callback.slot_arg(ctx, 1 + i, name, typ);
+            element_ids.push(id);
+            args.push(element);
+        }
+        let call = callback.call(ctx, args, kind);
+        Self { acc_id, element_ids, call, state: SlotState::Bottom }
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
         self.call.delete(ctx);
-        for id in [self.acc_id, self.element_id] {
-            ctx.rt.store_release(&id);
+        ctx.rt.store_release(&self.acc_id);
+        for id in self.element_ids.iter() {
+            ctx.rt.store_release(id);
         }
     }
 }
@@ -1614,8 +1663,10 @@ pub struct FoldQBase<R: Rt> {
     pub(crate) init: Node<R>,
     pub(crate) prototype: Node<R>,
     flavor: Flavor,
-    element_type: Type,
-    prototype_ids: [BindId; 2],
+    /// What a slot's call takes after its accumulator ([`Args`]).
+    element_types: ArgTypes,
+    prototype_acc: BindId,
+    prototype_elements: ArgIds,
     spec: Arc<Expr>,
     typ: Type,
 }
@@ -1626,12 +1677,23 @@ impl<R: Rt> FoldQBase<R> {
         init: Node<R>,
         prototype: Node<R>,
         flavor: Flavor,
-        element_type: Type,
-        prototype_ids: [BindId; 2],
+        element_types: ArgTypes,
+        prototype_acc: BindId,
+        prototype_elements: ArgIds,
         spec: Arc<Expr>,
         typ: Type,
     ) -> Self {
-        Self { source, init, prototype, flavor, element_type, prototype_ids, spec, typ }
+        Self {
+            source,
+            init,
+            prototype,
+            flavor,
+            element_types,
+            prototype_acc,
+            prototype_elements,
+            spec,
+            typ,
+        }
     }
 
     /// The source, the init and the prototype, in check order.
@@ -1679,18 +1741,21 @@ impl<R: Rt> FoldQBase<R> {
             return Ok(None);
         }
         let Some(ftype) = call.resolved_ftype() else { return Ok(None) };
-        let [acc, element] = self.prototype_ids;
-        let acc = CallbackParam::bound(literal!("__acc"), acc);
-        let element = CallbackParam::bound(literal!("__elem"), element);
+        let acc = CallbackParam::bound(literal!("__acc"), self.prototype_acc);
+        let elements: SmallVec<[CallbackParam; 2]> = self
+            .prototype_elements
+            .iter()
+            .map(|id| CallbackParam::bound(literal!("__elem"), *id))
+            .collect();
         let fold =
-            FoldParts { init, body: &self.prototype, acc: &acc, element: &element };
+            FoldParts { init, body: &self.prototype, acc: &acc, elements: &elements };
         let prev = cx.swap_recursion_call(Some((call.spec().id, name)));
         let r = emit_fold_kind(
             cx,
             source,
             fold,
             &ftype.rtype,
-            &self.element_type,
+            &self.element_types,
             self.flavor,
         );
         cx.swap_recursion_call(prev);
@@ -1711,17 +1776,21 @@ impl<R: Rt> FoldQBase<R> {
         let Some(acc) = callback_param(callback, 0, literal!("__acc"), spec)? else {
             return Ok(None);
         };
-        let Some(element) = callback_param(callback, 1, literal!("__elem"), spec)? else {
-            return Ok(None);
-        };
+        let mut elements: SmallVec<[CallbackParam; 2]> = SmallVec::new();
+        for i in 0..self.element_types.len() {
+            match callback_param(callback, 1 + i, literal!("__elem"), spec)? {
+                Some(element) => elements.push(element),
+                None => return Ok(None),
+            }
+        }
         let fold =
-            FoldParts { init, body: callback.body(), acc: &acc, element: &element };
+            FoldParts { init, body: callback.body(), acc: &acc, elements: &elements };
         emit_fold_kind(
             cx,
             source,
             fold,
             &callback.typ().rtype,
-            &self.element_type,
+            &self.element_types,
             self.flavor,
         )
     }
@@ -1775,19 +1844,20 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
         if typ.args.len() != 3 || args.len() != 3 {
             bail!("collection fold intrinsic requires three arguments")
         }
-        let (source_id, callback) = Callback::of_args(scope, top_id, typ, args, 2)?;
+        let element_types = C::slot_types(typ, true)?;
+        let arity = 1 + element_types.len();
+        let (source_id, callback) = Callback::of_args(scope, top_id, typ, args, arity)?;
         let init_id = args[1]
             .single_bind_id()
             .ok_or_else(|| anyhow!("collection init argument must be a name"))?;
         let acc_type = typ.args[1].typ.clone();
-        let element_type = C::element_type(typ)?;
         let source = genn::reference(ctx, source_id, typ.args[0].typ.clone(), top_id);
         let init = genn::reference(ctx, init_id, acc_type.clone(), top_id);
         let prototype = FoldSlot::new(
             ctx,
             &callback,
             &acc_type,
-            &element_type,
+            &element_types,
             CallKind::Prototype(prototype),
         );
         let base = FoldQBase::with(
@@ -1795,8 +1865,9 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
             init,
             prototype.call,
             flavor,
-            element_type,
-            [prototype.acc_id, prototype.element_id],
+            element_types,
+            prototype.acc_id,
+            prototype.element_ids,
             spec,
             typ.rtype.clone(),
         );
@@ -1811,13 +1882,22 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
         let CollectionIntrinsic::Fold(flavor) = intrinsic else {
             return Err(PackError::InvalidFormat);
         };
+        let (source, init, prototype) =
+            (decode_node(ctx, buf)?, decode_node(ctx, buf)?, decode_node(ctx, buf)?);
+        let mut element_types = ArgTypes::new();
+        let mut prototype_elements = ArgIds::new();
+        for _ in 0..u8::decode(buf)? {
+            element_types.push(Type::decode(buf)?);
+            prototype_elements.push(BindId::decode(buf)?);
+        }
         let base = FoldQBase::with(
-            decode_node(ctx, buf)?,
-            decode_node(ctx, buf)?,
-            decode_node(ctx, buf)?,
+            source,
+            init,
+            prototype,
             flavor,
-            Type::decode(buf)?,
-            [BindId::decode(buf)?, BindId::decode(buf)?],
+            element_types,
+            BindId::decode(buf)?,
+            prototype_elements,
             Arc::new(Expr::decode(buf)?),
             Type::decode(buf)?,
         );
@@ -1850,9 +1930,12 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         self.base.source.image_encode(buf)?;
         self.base.init.image_encode(buf)?;
         self.base.prototype.image_encode(buf)?;
-        self.base.element_type.encode(buf)?;
-        self.base.prototype_ids[0].encode(buf)?;
-        self.base.prototype_ids[1].encode(buf)?;
+        (self.base.element_types.len() as u8).encode(buf)?;
+        for (t, id) in self.base.element_types.iter().zip(&self.base.prototype_elements) {
+            t.encode(buf)?;
+            id.encode(buf)?;
+        }
+        self.base.prototype_acc.encode(buf)?;
         self.base.spec.encode(buf)?;
         self.base.typ.encode(buf)?;
         self.callback.image_encode(buf)?;
@@ -1867,7 +1950,7 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         let woke = self.slept.take();
         let old_len = self.slots.len();
         let (callback, acc, elt) =
-            (&self.callback, &self.acc_type, &self.base.element_type);
+            (&self.callback, &self.acc_type, &self.base.element_types);
         let Sourced { tag, source, resized, back, paused, moved } = take_source::<_, C, _>(
             ctx,
             &mut self.base.source,
@@ -1876,10 +1959,11 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
             &mut self.seen,
             woke,
             &mut self.build,
+            true,
             SlotKind {
                 delete: FoldSlot::delete,
                 call: |s| &mut s.call,
-                element: |s| s.element_id,
+                elements: |s| &s.element_ids,
             },
             |ctx, kind| FoldSlot::new(ctx, callback, acc, elt, kind),
         );
@@ -2016,8 +2100,9 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         base.source.delete(ctx);
         base.init.delete(ctx);
         base.prototype.delete(ctx);
-        for id in base.prototype_ids {
-            ctx.rt.store_release(&id);
+        ctx.rt.store_release(&base.prototype_acc);
+        for id in base.prototype_elements.iter() {
+            ctx.rt.store_release(id);
         }
         for slot in slots.iter_mut() {
             slot.delete(ctx);
@@ -2042,10 +2127,12 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
     fn refs(&self, refs: &mut Refs) {
         self.base.source.refs(refs);
         self.base.init.refs(refs);
-        refs.bound.extend(self.base.prototype_ids);
+        refs.bound.insert(self.base.prototype_acc);
+        refs.bound.extend(self.base.prototype_elements.iter().copied());
         self.base.prototype.refs(refs);
         for slot in self.slots.iter() {
-            refs.bound.extend([slot.acc_id, slot.element_id]);
+            refs.bound.insert(slot.acc_id);
+            refs.bound.extend(slot.element_ids.iter().copied());
             slot.call.refs(refs);
         }
     }

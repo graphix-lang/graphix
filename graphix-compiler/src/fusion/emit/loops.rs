@@ -547,7 +547,9 @@ pub(crate) struct FoldParts<'a, R: Rt> {
     pub(crate) init: &'a Node<R>,
     pub(crate) body: &'a Node<R>,
     pub(crate) acc: &'a CallbackParam<'a>,
-    pub(crate) element: &'a CallbackParam<'a>,
+    /// What the callback takes after its accumulator: the element, or a
+    /// map's key and value.
+    pub(crate) elements: &'a [CallbackParam<'a>],
 }
 
 /// A fold's acc carried one register per field: a tuple of scalars
@@ -601,15 +603,22 @@ pub(crate) fn emit_fold_kind<R: Rt>(
     source: &Node<R>,
     fold: FoldParts<R>,
     acc_type: &Type,
-    element_type: &Type,
+    element_types: &[Type],
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
-    let FoldParts { init, body, acc, element } = fold;
-    let Some((element_type, element_leaves)) =
-        bindable_array_element(element_type, &element.binds)
-    else {
-        return Ok(None);
-    };
+    let FoldParts { init, body, acc, elements } = fold;
+    let mut bindable: SmallVec<[(Type, scaffold::Leaves); 2]> = SmallVec::new();
+    for (typ, element) in element_types.iter().zip(elements) {
+        match bindable_array_element(typ, &element.binds) {
+            Some(b) => bindable.push(b),
+            None => return Ok(None),
+        }
+    }
+    let elems: SmallVec<[scaffold::HofElem; 2]> = elements
+        .iter()
+        .zip(bindable.iter())
+        .map(|(element, (typ, leaves))| element.elem(typ, leaves))
+        .collect();
     let Some(acc_type) = kernel_abi::freeze_for_abi_normalized(acc_type) else {
         return Ok(None);
     };
@@ -627,7 +636,7 @@ pub(crate) fn emit_fold_kind<R: Rt>(
                 &prims,
                 &acc.name,
                 &names,
-                &element.elem(&element_type, &element_leaves),
+                &elems,
                 &sites,
                 emit::node_composite_source(init),
                 |cx| init.emit_clif(cx),
@@ -690,7 +699,7 @@ pub(crate) fn emit_fold_kind<R: Rt>(
             acc_shape,
             &acc.name,
             acc.id,
-            &element.elem(&element_type, &element_leaves),
+            &elems,
             &sites,
             |cx| operand(cx, init),
             |cx| operand(cx, body),

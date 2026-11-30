@@ -1284,11 +1284,10 @@ pub(crate) struct MapWalk {
     held: Box<netidx_value::Map>,
 }
 
-/// The part of the entry `walk` stands on at `idx`, a pair's index: its
-/// key or its value.
-fn entry_part<'a>(walk: *mut MapWalk, idx: usize) -> Option<&'a Value> {
+/// A part of the entry `walk` stands on: its key (0) or its value (1).
+fn entry_part<'a>(walk: *mut MapWalk, part: usize) -> Option<&'a Value> {
     let (k, v) = unsafe { &*walk }.entry?;
-    match idx.checked_sub(rep::TUPLE_BASE)? {
+    match part {
         0 => Some(k),
         1 => Some(v),
         _ => None,
@@ -1349,29 +1348,20 @@ fn graphix_map_walk_next(walk: *mut MapWalk) {
     walk.entry = walk.iter.as_mut().and_then(|it| it.next())
 }
 
-/// The entry the walk stands on as the owned ValArray bits of its
-/// `(key, value)` pair; the empty array where it stands on none.
-fn graphix_map_entry_pair(walk: *mut MapWalk) -> u64 {
-    match unsafe { &*walk }.entry.map(|(k, v)| crate::node::collection::make_pair(k, v)) {
-        Some(Value::Array(pair)) => va_bits(pair),
-        _ => va_bits(EMPTY_ARR.clone()),
-    }
-}
-
-/// The key or the value of the walk's entry (`idx`, a pair's index) as
-/// owned ValArray bits.
-fn graphix_map_entry_get_array(walk: *mut MapWalk, idx: usize) -> u64 {
-    va_bits(slot_array(entry_part(walk, idx)).clone())
+/// The key (`part` 0) or the value (1) of the walk's entry as owned
+/// ValArray bits.
+fn graphix_map_entry_get_array(walk: *mut MapWalk, part: usize) -> u64 {
+    va_bits(slot_array(entry_part(walk, part)).clone())
 }
 
 /// As [`graphix_map_entry_get_array`], an owned `ArcStr`.
-fn graphix_map_entry_get_arcstr(walk: *mut MapWalk, idx: usize) -> u64 {
-    arcstr_bits(slot_arcstr(entry_part(walk, idx)))
+fn graphix_map_entry_get_arcstr(walk: *mut MapWalk, part: usize) -> u64 {
+    arcstr_bits(slot_arcstr(entry_part(walk, part)))
 }
 
 /// As [`graphix_map_entry_get_array`], an owned `Value`.
-fn graphix_map_entry_get_value(walk: *mut MapWalk, idx: usize) -> TagValue {
-    TagValue::fired(entry_part(walk, idx).cloned().unwrap_or(Value::Null))
+fn graphix_map_entry_get_value(walk: *mut MapWalk, part: usize) -> TagValue {
+    TagValue::fired(entry_part(walk, part).cloned().unwrap_or(Value::Null))
 }
 
 /// Drop a walk [`graphix_map_walk`] opened.
@@ -1810,8 +1800,8 @@ macro_rules! prim_family {
     };
     (map_entry_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
         jit_helpers! { registry = $registry;
-            $(fn $name(walk: *mut MapWalk, idx: usize) -> $t {
-                entry_part(walk, idx).map($read).unwrap_or_default()
+            $(fn $name(walk: *mut MapWalk, part: usize) -> $t {
+                entry_part(walk, part).map($read).unwrap_or_default()
             })*
         }
     };

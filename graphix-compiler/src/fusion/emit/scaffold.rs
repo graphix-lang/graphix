@@ -201,38 +201,43 @@ impl FoldSrc {
 }
 
 impl FoldLoop {
-    /// Bind this slot's element: the array's at the slot's index, the
-    /// head of the list's cell, or the entry the walk stands on. An
-    /// entry's pair is built only where the callback names it whole: the
-    /// key and the value alone are read from the map.
-    fn bind_elem(
+    /// Bind what the callback takes of this slot: the array's element at
+    /// the slot's index, the head of the list's cell, or the key and the
+    /// value of the entry the walk stands on, read from the map.
+    fn bind(
         &self,
         cx: &mut BodyCx,
         i: ClifValue,
-        elem: &HofElem,
+        elems: &[HofElem],
     ) -> Result<FoldBound> {
-        match &self.at {
-            At::Index(src) => Ok(bind_elem(cx, src.disc, src.ptr, i, elem)?.into()),
-            At::Cell { list, cell, .. } => {
+        let mut bound = FoldBound::default();
+        match (&self.at, elems) {
+            (At::Index(src), [elem]) => {
+                bound.0.push(bind_elem(cx, src.disc, src.ptr, i, elem)?)
+            }
+            (At::Cell { list, cell, .. }, [elem]) => {
                 let cur = cx.b.use_var(*cell);
                 let head = cx.b.ins().iconst(types::I64, crate::node::list::HEAD as i64);
-                Ok(bind_elem(cx, list.disc, cur, head, elem)?.into())
+                bound.0.push(bind_elem(cx, list.disc, cur, head, elem)?)
             }
-            At::Entry { walk, disc } => {
-                let kind = elem_kind(elem)?;
-                if kind != LocalKind::Composite {
-                    return Err(anyhow!("a map entry bound as other than a pair"));
+            (At::Entry { walk, disc }, [_, _]) => {
+                for (part, elem) in elems.iter().enumerate() {
+                    if elem.names_nothing() {
+                        continue;
+                    }
+                    let kind = elem_kind(elem)?;
+                    let part = cx.b.ins().iconst(types::I64, part as i64);
+                    let read = read_elem(cx, Parts::Entry, *walk, part, kind)?;
+                    bound.0.push(bind_read(cx, *disc, kind, read, elem)?)
                 }
-                if elem.id.is_none() && elem.pattern.is_none() {
-                    let leaves =
-                        bind_leaves(cx, (Parts::Entry, *walk), *disc, TAGS, elem.leaves)?;
-                    return Ok(FoldBound { elem: None, leaves });
-                }
-                let pair = cx.call_helper("graphix_map_entry_pair", &[*walk])?[0];
-                let d = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
-                Ok(bind_read(cx, *disc, kind, (d, pair), elem)?.into())
+            }
+            _ => {
+                return Err(anyhow!(
+                    "a fold's callback takes its source's element, or a map's key and value"
+                ));
             }
         }
+        Ok(bound)
     }
 
     /// End the loop and release the source; a walked source's count is
@@ -282,6 +287,14 @@ pub(crate) struct HofElem<'a> {
     pub pattern: Option<&'a StructPatternNode>,
 }
 
+impl HofElem<'_> {
+    /// Whether the callback gives the element no name at all (`_`), so
+    /// nothing reads it.
+    fn names_nothing(&self) -> bool {
+        self.id.is_none() && self.leaves.is_empty() && self.pattern.is_none()
+    }
+}
+
 /// The owned locals one iteration bound; each is an env local, so a
 /// mid-body pending exit drops it.
 type OwnedLocals = SmallVec<[(LocalKind, ValueVar); 4]>;
@@ -308,28 +321,19 @@ impl Bound {
     }
 }
 
-/// What a fold's slot bound: its destructure leaves, and its element
-/// unless the callback names only the key and the value of a map's
-/// entry, for which no pair is built.
-struct FoldBound {
-    elem: Option<(LocalKind, ValueVar)>,
-    leaves: OwnedLocals,
-}
-
-impl From<Bound> for FoldBound {
-    fn from(b: Bound) -> Self {
-        FoldBound { elem: Some(b.elem), leaves: b.leaves }
-    }
-}
+/// What a fold's slot bound of its source: its element, or a map's key
+/// and value.
+#[derive(Default)]
+struct FoldBound(SmallVec<[Bound; 2]>);
 
 impl FoldBound {
     /// Drop what the slot bound, once the body has consumed it.
     fn drop(&self, cx: &mut BodyCx) -> Result<()> {
-        drop_locals(cx, &self.leaves)?;
-        match self.elem {
-            Some((kind, vv)) => emit_drop_local(cx.b, cx.ctx, kind, vv),
-            None => Ok(()),
+        for bound in self.0.iter() {
+            bound.drop_leaves(cx)?;
+            bound.drop_elem(cx)?;
         }
+        Ok(())
     }
 }
 
@@ -357,8 +361,8 @@ fn carry_disc(
     cx.b.ins().bor(base, sb)
 }
 
-/// What a read's base is: a composite's array, or the map walk whose
-/// entry is read as the pair it stands for.
+/// What a read's base is and what its index counts: a composite's array
+/// and its elements, or a map walk and its entry's key (0) and value (1).
 #[derive(Clone, Copy)]
 enum Parts {
     Array,
@@ -388,13 +392,12 @@ fn read_elem(
     Ok(owned_words(cx.b, kind, &call))
 }
 
-/// Read and bind the `|(k, v)|` destructure leaves of `base` (a
-/// composite, or a map walk's entry), each under its pattern `BindId`.
-/// Each leaf disc carries `src_disc & mask`; the owned ones are returned
-/// for dropping.
+/// Read and bind the `|(k, v)|` destructure leaves of a composite
+/// `base_ptr`, each under its pattern `BindId`. Each leaf disc carries
+/// `src_disc & mask`; the owned ones are returned for dropping.
 fn bind_leaves(
     cx: &mut BodyCx,
-    (parts, base): (Parts, ClifValue),
+    base_ptr: ClifValue,
     src_disc: ClifValue,
     mask: i64,
     leaves: &[Leaf],
@@ -402,7 +405,7 @@ fn bind_leaves(
     let mut owned = OwnedLocals::new();
     for (id, idx, kind) in leaves {
         let idx_c = cx.b.ins().iconst(types::I64, *idx as i64);
-        let (d, p) = read_elem(cx, parts, base, idx_c, *kind)?;
+        let (d, p) = read_elem(cx, Parts::Array, base_ptr, idx_c, *kind)?;
         let d = carry_disc(cx, d, src_disc, mask);
         let vv = bind_local(cx, ArcStr::new(), d, p, *kind, Some(*id));
         if !matches!(kind, LocalKind::Scalar(_)) {
@@ -453,9 +456,7 @@ fn bind_read(
     let d = elem_disc(cx, d, src_disc);
     let vv = bind_local(cx, elem.name.clone(), d, p, kind, elem.id);
     let mut leaves = match kind {
-        LocalKind::Composite => {
-            bind_leaves(cx, (Parts::Array, p), src_disc, TAGS, elem.leaves)?
-        }
+        LocalKind::Composite => bind_leaves(cx, p, src_disc, TAGS, elem.leaves)?,
         _ => OwnedLocals::new(),
     };
     if let Some(pattern) = elem.pattern {
@@ -1385,7 +1386,7 @@ pub(crate) fn emit_fold_loop<'a, 'f, 'c, I, F>(
     acc: FoldAcc,
     acc_name: &ArcStr,
     acc_id: Option<BindId>,
-    elem: &HofElem,
+    elems: &[HofElem],
     facts: &LoopBody,
     init: I,
     body: F,
@@ -1418,13 +1419,12 @@ where
                 acc_vv.define_disc(cx.b, d);
             }
             cx.env.bind(acc_name.clone(), acc_vv, kind, acc_id);
-            let bound = fl.bind_elem(cx, i, elem)?;
+            let bound = fl.bind(cx, i, elems)?;
             let acc_leaves = match &acc {
                 FoldAcc::Composite { leaves, pattern, .. } => {
                     let CompiledExpr { disc: acc_disc, payload: acc_ptr } =
                         acc_vv.read(cx.b);
-                    let mut owned =
-                        bind_leaves(cx, (Parts::Array, acc_ptr), acc_disc, TAGS, leaves)?;
+                    let mut owned = bind_leaves(cx, acc_ptr, acc_disc, TAGS, leaves)?;
                     if let Some((pattern, typ)) = pattern {
                         bind_pattern(cx, pattern, typ, acc_disc, acc_ptr, &mut owned)?;
                     }
@@ -1497,7 +1497,7 @@ pub(crate) fn emit_fold_fields_loop<'a, 'f, 'c, I, F>(
     prims: &[PrimType],
     acc_name: &ArcStr,
     acc_names: &AccNames,
-    elem: &HofElem,
+    elems: &[HofElem],
     facts: &LoopBody,
     init_src: CompositeSource,
     init: I,
@@ -1567,7 +1567,7 @@ where
             if let AccNames::Whole(acc_id) = acc_names {
                 cx.env.unpack(*acc_id, ids);
             }
-            fl.bind_elem(cx, i, elem)
+            fl.bind(cx, i, elems)
         },
         fields,
     )?;
