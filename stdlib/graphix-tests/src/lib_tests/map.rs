@@ -94,7 +94,7 @@ run!(map_change_chained, MAP_CHANGE_CHAINED, is(Value::I64(3)); FuseExpect::Jit)
 const MAP_MAP: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3};
-  map::map_kv(m, |(k, v)| (k, v * 2))
+  map::map_kv(m, |k, v| (k, v * 2))
 }
 "#;
 
@@ -110,7 +110,7 @@ run!(map_map, MAP_MAP, |v: Result<&Value>| match v {
 const MAP_FILTER: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3, "d" => 4};
-  map::filter_kv(m, |(k, v)| v > 2)
+  map::filter_kv(m, |k, v| v > 2)
 }
 "#;
 
@@ -125,7 +125,7 @@ run!(map_filter, MAP_FILTER, |v: Result<&Value>| match v {
 const MAP_FILTER_MAP: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3, "d" => 4};
-  map::filter_map_kv(m, |(k, v)| select v { v if v > 2 => `Keep((k, v * 10)), _ => null })
+  map::filter_map_kv(m, |k, v| select v { v if v > 2 => `Keep((k, v * 10)), _ => null })
 }
 "#;
 
@@ -140,7 +140,7 @@ run!(map_filter_map, MAP_FILTER_MAP, |v: Result<&Value>| match v {
 const MAP_FOLD: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3};
-  map::fold_kv(m, 0, |acc, (k, v)| acc + v)
+  map::fold_kv(m, 0, |acc, k, v| acc + v)
 }
 "#;
 
@@ -200,7 +200,7 @@ run!(map_remove, MAP_REMOVE, is(Value::Bool(true)));
 const MAP_FOLD_NATIVE: &str = r#"
 {
   let m = {"a" => 1, "b" => 2, "c" => 3};
-  #[native] map::fold_kv(m, 0, |acc, (k, v)| acc + v)
+  #[native] map::fold_kv(m, 0, |acc, k, v| acc + v)
 }
 "#;
 run!(map_fold_native, MAP_FOLD_NATIVE, |v: Result<&Value>| {
@@ -210,7 +210,7 @@ run!(map_fold_native, MAP_FOLD_NATIVE, |v: Result<&Value>| {
 const MAP_MAP_NATIVE: &str = r#"
 {
   let m = {"a" => 1, "b" => 2};
-  #[native] map::map_kv(m, |(k, v)| (k, v * 2))
+  #[native] map::map_kv(m, |k, v| (k, v * 2))
 }
 "#;
 run!(map_map_native, MAP_MAP_NATIVE, |v: Result<&Value>| match v {
@@ -226,8 +226,8 @@ run!(map_map_native, MAP_MAP_NATIVE, |v: Result<&Value>| match v {
 const MAP_MAP_KEY_COLLISION: &str = r#"
 {
   let m = {"a" => 1, "b" => 2};
-  let collided = map::map_kv(m, |(k, v)| ("same", v));
-  let filtered = map::filter_map_kv(m, |(k, v)| `Keep(("same", v)));
+  let collided = map::map_kv(m, |k, v| ("same", v));
+  let filtered = map::filter_map_kv(m, |k, v| `Keep(("same", v)));
   (
     map::len(collided),
     map::get(collided, "same")$,
@@ -370,13 +370,13 @@ run!(
     r#"{
   let m = {"a" => 1, "b" => 2, "c" => 3};
   (
-    map::map_kv(m, |(k, v)| ("[k]!", v)),
-    map::filter_kv(m, |(k, v)| k == "b"),
-    map::filter_map_kv(m, |(k, v)| select v { 1 => null, v => `Keep((v, k)) }),
-    map::fold_kv(m, "", |a, (k, v)| "[a][k][v]"),
-    map::find_kv(m, |(k, v)| v == 2),
-    map::find_map_kv(m, |(k, v)| select v { 3 => k, _ => null }),
-    map::flat_map_kv(m, |(k, v)| {v => k})
+    map::map_kv(m, |k, v| ("[k]!", v)),
+    map::filter_kv(m, |k, v| k == "b"),
+    map::filter_map_kv(m, |k, v| select v { 1 => null, v => `Keep((v, k)) }),
+    map::fold_kv(m, "", |a, k, v| "[a][k][v]"),
+    map::find_kv(m, |k, v| v == 2),
+    map::find_map_kv(m, |k, v| select v { 3 => k, _ => null }),
+    map::flat_map_kv(m, |k, v| {v => k})
   )
 }"#,
     prints(
@@ -414,27 +414,27 @@ run!(
   let small = {u8:1 => "one", u8:2 => "two"};
   (
     (
-      #[native] map::fold_kv(m, 0, |a, (_, v)| a + v),
-      #[native] map::fold_kv(sm, 0, |a, (k, _)| a + k),
-      #[native] map::fold_kv(e, 7, |a, (_, v)| a + v),
-      map::fold_kv(m, 0, |a, _| a + 1)
+      #[native] map::fold_kv(m, 0, |a, _, v| a + v),
+      #[native] map::fold_kv(sm, 0, |a, k, _| a + k),
+      #[native] map::fold_kv(e, 7, |a, _, v| a + v),
+      map::fold_kv(m, 0, |a, _, _| a + 1)
     ),
     (
-      map::fold_kv(m, "", |a, (k, v)| "[a][k][v]"),
-      map::fold_kv(m, [], |a, kv| array::push(a, kv)),
-      map::fold_kv(m, (0, ""), |(n, s), (k, v)| (n + v, "[s][k]"))
+      map::fold_kv(m, "", |a, k, v| "[a][k][v]"),
+      map::fold_kv(m, [], |a, k, v| array::push(a, (k, v))),
+      map::fold_kv(m, (0, ""), |(n, s), k, v| (n + v, "[s][k]"))
     ),
     (
-      map::fold_kv(kinds, 0.0, |a, (_, v)| a + v.0),
-      map::fold_kv(kinds, "", |a, (k, v)| "[a][k]:[v.1]"),
-      map::fold_kv(kinds, 0, |a, (_, v)| a + array::fold(v.2, 0, |b, y| b + y)),
-      map::fold_kv(small, u8:0, |a, (k, _)| a + k)
+      map::fold_kv(kinds, 0.0, |a, _, v| a + v.0),
+      map::fold_kv(kinds, "", |a, k, v| "[a][k]:[v.1]"),
+      map::fold_kv(kinds, 0, |a, _, v| a + array::fold(v.2, 0, |b, y| b + y)),
+      map::fold_kv(small, u8:0, |a, k, _| a + k)
     ),
     (
-      map::find_kv(m, |(_, v)| v > 1),
-      map::find_map_kv(m, |(k, v)| select v { 3 => k, _ => null }),
-      map::flat_map_kv(m, |(k, v)| {v => k}),
-      array::map([1, 2], |j| map::fold_kv(m, j, |a, (_, v)| a + v))
+      map::find_kv(m, |_, v| v > 1),
+      map::find_map_kv(m, |k, v| select v { 3 => k, _ => null }),
+      map::flat_map_kv(m, |k, v| {v => k}),
+      array::map([1, 2], |j| map::fold_kv(m, j, |a, _, v| a + v))
     )
   )
 }"#,
@@ -460,8 +460,8 @@ run!(
     _ => {5 => 5, 6 => 6, 7 => 7}
   };
   let gated: Map<i64, i64> = select n { 2 => never(), 3 => never(), _ => grow };
-  let r = map::fold_kv(grow, n, |a, (k, v)| a + k * v);
-  let rg = map::fold_kv(gated, 100, |a, (k, _)| a + k);
+  let r = map::fold_kv(grow, n, |a, k, v| a + k * v);
+  let rg = map::fold_kv(gated, 100, |a, k, _| a + k);
   (array::group((n, r), |k, _| k == 7), array::group((n, rg), |k, _| k == 5))
 }"#,
     prints(

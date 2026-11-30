@@ -333,7 +333,7 @@ run!(
     "/test.gx" => r#"
         let empty: Map<i64, i64> = {};
         let m = array::fold(array::init(200, |i| i), empty, |m, i| map::insert(m, i, i * 2));
-        let a = map::fold_kv(m, 0, |acc, (_, v)| acc + v);
+        let a = map::fold_kv(m, 0, |acc, _, v| acc + v);
         let b = Collection::fold(m, 0, |acc, v| acc + v);
         let result = a == b && a == 39800
     "#
@@ -725,7 +725,7 @@ run!(
             cast<Any>(array::filter_map(a, |x| select x { null as _ => null, v => `Keep(v) }))$,
             cast<Any>(Collection::len(Collection::map(ln, |x| x)))$,
             cast<Any>(Collection::len(Collection::filter(ln, |x| true)))$,
-            cast<Any>(map::len(map::filter_map_kv(m, |(k, v)| `Keep((k, v)))))$
+            cast<Any>(map::len(map::filter_map_kv(m, |k, v| `Keep((k, v)))))$
         ]
     "#;
     FuseExpect::Jit
@@ -749,7 +749,7 @@ run!(
             #[native] array::filter_map([1, 2, 3, 4], |x| select x { 3 => null, v => `Keep(v) }),
             #[native] Collection::map(Bag([1, 2, 3]), |x| x * 10).0,
             #[native] Collection::filter(Bag([1, 2, 3, 4]), |x| x > 2).0,
-            #[native] map::filter_map_kv(m, |(k, v)| select v { 3 => null, v => `Keep((k, v)) }),
+            #[native] map::filter_map_kv(m, |k, v| select v { 3 => null, v => `Keep((k, v)) }),
             #[native] list::filter_map(l, |x| select x { 3 => null, v => `Keep(v) })
         )
     "#;
@@ -777,10 +777,10 @@ run!(
             #[native] array::filter_map(xs, |x| `Keep(x * 2)),
             #[native] array::filter_map(xs, |x| -> [K, null] select x { 2 => null, v => `Keep(v) }),
             #[native] list::filter_map(l, |x| select x { 1 => `Keep("[x]"), 2 => `Keep(null), _ => null }),
-            #[native] map::filter_map_kv(m, |(k, v)| select k { "c" => null, _ => `Keep((k, v)) }),
+            #[native] map::filter_map_kv(m, |k, v| select k { "c" => null, _ => `Keep((k, v)) }),
             #[native] array::filter_map(xs, |x| null),
             #[native] list::filter_map(l, |x| null),
-            #[native] map::filter_map_kv(m, |(k, v)| null)
+            #[native] map::filter_map_kv(m, |k, v| null)
         )
     "#;
     FuseExpect::Jit
@@ -845,7 +845,7 @@ run!(
             #[native] array::map(r, |v: T| select v { `Keep(n) => n * 10, `Other => -1 }),
             #[native] array::filter_map([1, 2], |x| `Keep(`Keep(x))),
             #[native] list::filter_map([<1>], |x| `Keep(`Keep(x))),
-            #[native] map::filter_map_kv(m, |(k, v)| `Keep((k, `Keep(v)))),
+            #[native] map::filter_map_kv(m, |k, v| `Keep((k, `Keep(v)))),
             #[native] Collection::filter_map(m, |v| `Keep(`Keep(v)))
         )
     "#;

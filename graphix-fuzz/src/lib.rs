@@ -6533,11 +6533,11 @@ mod tests {
         // handles order by identity, a run's: a sort of them, or a fold,
         // search or print of a map they key, differs between two runs of
         // one program
-        let hm = "let hm = map::map_kv(m, |(k, v)| (sys::io::stdout(null), v))";
+        let hm = "let hm = map::map_kv(m, |k, v| (sys::io::stdout(null), v))";
         for prog in [
             "array::map(array::sort(array::map(m, |v| (sys::io::stdout(null), v))), |(h, v)| v)"
                 .to_string(),
-            format!("{{ {hm}; map::fold_kv(hm, [], |acc, (k, v)| array::push(acc, v)) }}"),
+            format!("{{ {hm}; map::fold_kv(hm, [], |acc, k, v| array::push(acc, v)) }}"),
             format!("{{ {hm}; Collection::fold(hm, [], |acc, v| array::push(acc, v)) }}"),
             format!("{{ use Collection::*; {hm}; fold(hm, [], |acc, v| array::push(acc, v)) }}"),
             format!("{{ {hm}; Collection::find(hm, |v| v > 2) }}"),
@@ -6856,7 +6856,7 @@ mod tests {
         // what a connect decides: both are right sites
         for (prog, family) in [
             (
-                "{ let m = map::filter_map_kv({1 => 2}, |(_, _)| null); let v = m{1}$; v + 1 }",
+                "{ let m = map::filter_map_kv({1 => 2}, |_, _| null); let v = m{1}$; v + 1 }",
                 "retype#",
             ),
             (

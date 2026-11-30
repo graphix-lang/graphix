@@ -17,7 +17,7 @@
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
-/// callback takes the `(key, value)` pair. A map's pairs as an array, in
+/// callback takes the key and the value, two arguments. A map's pairs as an array, in
 /// key order, are `cast<Array<('k, 'v)>>(m)`, and the map of an array of
 /// pairs is `cast<Map<'k, 'v>>(pairs)`.
 
@@ -44,33 +44,31 @@ val find_map: fn<'k: Ordered>(m: Map<'k, 'v>, f: fn(v: 'v) -> Option<'b> throws 
 /// hold, the later one's value
 val flat_map: fn<'k: Ordered>(m: Map<'k, 'v>, f: fn(v: 'v) -> Map<'k, 'v2> throws 'e) -> Map<'k, 'v2> throws 'e;
 
-/// return a new map where each entry is the output of f applied to the
-/// corresponding key value pair in the current map; when f maps two pairs
-/// to one key, the later pair's value wins
-val map_kv: fn<'k2: Ordered>(m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> ('k2, 'v2) throws 'e) -> Map<'k2, 'v2> throws 'e;
+/// a new map of what f makes of each entry's key and value; when f
+/// answers one key for two entries, the later entry's value wins
+val map_kv: fn<'k2: Ordered>(m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> ('k2, 'v2) throws 'e) -> Map<'k2, 'v2> throws 'e;
 
-/// return a new map containing only the key-value pairs where f applied to
-/// (key, value) returns true
-val filter_kv: fn(m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> bool throws 'e) -> Map<'k, 'v> throws 'e;
+/// the entries whose key and value f accepts
+val filter_kv: fn(m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> bool throws 'e) -> Map<'k, 'v> throws 'e;
 
-/// a new map of the pairs f keeps: a null output drops its pair and
-/// `Keep(kv) keeps kv; when two kept pairs share a key, the later one's
-/// value wins
-val filter_map_kv: fn<'k2: Ordered>(m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> [`Keep(('k2, 'v2)), null] throws 'e) -> Map<'k2, 'v2> throws 'e;
+/// a new map of the pairs f keeps: a null output drops its entry and
+/// `Keep((k, v)) keeps that pair; when two kept pairs share a key, the
+/// later one's value wins
+val filter_map_kv: fn<'k2: Ordered>(m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> [`Keep(('k2, 'v2)), null] throws 'e) -> Map<'k2, 'v2> throws 'e;
 
-/// return the result of f applied to the init and every k, v pair of m in
-/// sequence. f(f(f(init, (k0, v0)), (k1, v1)), ...)
-val fold_kv: fn(m: Map<'k, 'v>, init: 'acc, f: fn(acc: 'acc, kv: ('k, 'v)) -> 'acc throws 'e) -> 'acc throws 'e;
+/// f over the init and every entry of m, in key order:
+/// f(f(init, k0, v0), k1, v1), ...
+val fold_kv: fn(m: Map<'k, 'v>, init: 'acc, f: fn(acc: 'acc, k: 'k, v: 'v) -> 'acc throws 'e) -> 'acc throws 'e;
 
-/// the first pair f accepts, in key order
-val find_kv: fn(m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> bool throws 'e) -> Option<('k, 'v)> throws 'e;
+/// the first entry f accepts, in key order, as a pair
+val find_kv: fn(m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> bool throws 'e) -> Option<('k, 'v)> throws 'e;
 
-/// the first value f maps a pair to, in key order
-val find_map_kv: fn(m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> Option<'b> throws 'e) -> Option<'b> throws 'e;
+/// the first value f maps an entry to, in key order
+val find_map_kv: fn(m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> Option<'b> throws 'e) -> Option<'b> throws 'e;
 
-/// the union of the maps f makes of each pair; on a key two of them hold,
-/// the later one's value
-val flat_map_kv: fn<'k2: Ordered>(m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> Map<'k2, 'v2> throws 'e) -> Map<'k2, 'v2> throws 'e;
+/// the union of the maps f makes of each entry; on a key two of them
+/// hold, the later one's value
+val flat_map_kv: fn<'k2: Ordered>(m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> Map<'k2, 'v2> throws 'e) -> Map<'k2, 'v2> throws 'e;
 
 /// the keys of m, in order
 val keys: fn(m: Map<'k, 'v>) -> Array<'k>;

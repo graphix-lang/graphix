@@ -233,6 +233,22 @@ fn callback_binder(
     n
 }
 
+/// The parameters of a keyed map callback, the key's and the value's, and
+/// their scope entries; `taken` as in [`callback_binder`].
+fn entry_binders(
+    inner: &mut GenCtx,
+    rng: &mut Rng,
+    key: &GenType,
+    val: &GenType,
+    taken: &[String],
+) -> String {
+    let k = callback_binder(inner, rng, key, taken);
+    let mut taken = taken.to_vec();
+    taken.push(k.clone());
+    let v = callback_binder(inner, rng, val, &taken);
+    format!("{k}, {v}")
+}
+
 /// The three pieces of a generated HOF call: the source collection, the
 /// callback's parameter and the callback's body.
 struct HofParts {
@@ -883,7 +899,7 @@ fn try_map_builtin(
             let m = gen_typed(ctx, rng, &mty, d);
             Some(format!("map::len({m})"))
         }
-        // a fold over the (key, value) pairs, now and then: every scalar
+        // a fold over a map's keys and values, now and then: every scalar
         // target reaches here
         t if t.is_scalar() && rng.below(8) == 0 => {
             let elem = types::scalar_type(rng);
@@ -892,10 +908,12 @@ fn try_map_builtin(
                 GenType::Map { key: Box::new(key.clone()), val: Box::new(elem.clone()) };
             let m = gen_typed(ctx, rng, &mty, d);
             let init = gen_typed(ctx, rng, t, d);
-            let (inner, params) =
-                fold_params(ctx, rng, t, &GenType::Tuple(vec![key, elem]));
+            let mut inner = ctx.clone();
+            let acc = inner.name_avoiding(rng, |_, _| false);
+            inner.push(acc.clone(), t.clone());
+            let entry = entry_binders(&mut inner, rng, &key, &elem, &[acc.clone()]);
             let body = gen_typed(&inner, rng, t, d);
-            Some(format!("map::fold_kv({m}, {init}, |{params}| {body})"))
+            Some(format!("map::fold_kv({m}, {init}, |{acc}, {entry}| {body})"))
         }
         GenType::Map { key, val: e } => {
             let m = gen_pinned(ctx, rng, ty, d);
@@ -908,18 +926,18 @@ fn try_map_builtin(
                 }
                 1 => Some(format!("map::remove({m}, {k})")),
                 2 if **key == GenType::Str => {
-                    Some(format!("map::filter_kv({m}, |kv| str::len(kv.0) > i64:1)"))
+                    Some(format!("map::filter_kv({m}, |key, _| str::len(key) > i64:1)"))
                 }
-                2 => Some(format!("map::filter_kv({m}, |kv| kv.0 != {k})")),
+                2 => Some(format!("map::filter_kv({m}, |key, _| key != {k})")),
                 3 => {
                     let mut inner = ctx.clone();
-                    let binder = callback_binder(&mut inner, rng, &kv, &[]);
+                    let binder = entry_binders(&mut inner, rng, key, e, &[]);
                     let body = gen_typed(&inner, rng, &kv, d);
                     Some(format!("map::map_kv({m}, |{binder}| {body})"))
                 }
                 4 => {
                     let mut inner = ctx.clone();
-                    let binder = callback_binder(&mut inner, rng, &kv, &[]);
+                    let binder = entry_binders(&mut inner, rng, key, e, &[]);
                     let body = keep_body(&inner, rng, &kv, false, d);
                     Some(format!("map::filter_map_kv({m}, |{binder}| {body})"))
                 }

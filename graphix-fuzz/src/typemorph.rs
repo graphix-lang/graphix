@@ -1490,7 +1490,7 @@ mod test {
     fn extract_skips_param_type_reads() {
         for body in [
             "{ let k = i64:0; array::map([k], |x| select x { i64 as n => n, _ => i64:0 }) }",
-            "{ let k = u8:1; map::filter_kv({\"k\" => k}, |kv| str::len(kv.0) > i64:1) }",
+            "{ let k = u8:1; array::filter([(\"k\", k)], |kv| str::len(kv.0) > i64:1) }",
             "{ let k = i64:1; array::map([{a: k}], |r| (r).a) }",
             "{ let k = u8:1; array::map([{n: k, y: k}], |r| { r with y: k }) }",
             "{ let k = u8:1; array::fold([true], k, |acc, x| select (acc %? acc) { error as _ => acc, u8 as n => n }) }",

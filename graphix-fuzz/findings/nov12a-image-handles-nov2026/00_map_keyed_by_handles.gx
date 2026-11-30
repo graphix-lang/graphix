@@ -7,4 +7,4 @@
 // The trace numbers such a map's entries in an order no run's identity
 // decides (trace.rs::Naming).
 // Expected trace (every run): {"&handle0" => 2, "&handle1" => 4, "&handle2" => 200}.
-{ let m = {"a" => 1, "b" => 2, "c" => 100}; map::map_kv(m, |(k, v)| (sys::io::stdout(null), v * 2)) }
+{ let m = {"a" => 1, "b" => 2, "c" => 100}; map::map_kv(m, |k, v| (sys::io::stdout(null), v * 2)) }

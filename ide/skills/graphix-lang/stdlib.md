@@ -27,8 +27,10 @@ the same names for its own type (`array::contains(a, x)`,
 of the first element `f` accepts. A map is a collection of its VALUES:
 `map::map(m, |v| ..)`, `map::fold(m, init, |acc, v| ..)`, `map::filter`,
 `map::find` and the rest give the callback a value and keep the keys;
-the callback that takes the pair is the `_kv` form, `map::map_kv(m, |(k,
-v)| (k, v))`, `map::fold_kv`, `map::filter_kv`, `map::find_kv`. `map::keys`,
+the `_kv` form gives it the key and the value, two arguments:
+`map::fold_kv(m, init, |acc, k, v| ..)`, `map::filter_kv(m, |k, v| ..)`,
+`map::find_kv`, and `map::map_kv(m, |k, v| (k, v))`, whose callback
+answers the pair the new map holds. `map::keys`,
 `map::values`, `map::contains_key(m, k)`; `map::contains(m, x)` asks
 after a value; `cast<Array<('k, 'v)>>(m)` is the pairs, and
 `cast<Map<'k, 'v>>(pairs)` the map of them. Call the trait's methods qualified, `use Collection as C;

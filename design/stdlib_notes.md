@@ -35,8 +35,10 @@ Notes on single packages that span more than one file.
   `position`. A Map is a collection of its values in `map::` as in the
   trait: `map`, `filter`, `filter_map`, `fold`, `find`, `find_map` and
   `flat_map` give their callback a value and keep the keys, and each has
-  a `_kv` form whose callback takes the pair (the trait cannot give the
-  key: its one hole is the value's type); `keys`, `values` and
+  a `_kv` form whose callback takes the key and the value, two arguments
+  (the trait cannot give the key: its one hole is the value's type; what
+  a callback answers where a map is rebuilt is still a pair); `keys`,
+  `values` and
   `contains_key` beside them. Core registers the builtins its impls and
   defaults need and the packages bind the names (`core_list_cons`,
   `core_list_to_array`, `core_list_to_array_rev`, `core_map_values`, as

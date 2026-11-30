@@ -1286,8 +1286,8 @@ async fn any_reference_ordering_is_refused(mode: Mode) -> Result<()> {
         "map::get_or(m, a, 2)",
         "map::remove(m, a)",
         "m{a}",
-        "map::map_kv({1 => 2}, |kv| (a, kv.1))",
-        "map::filter_map_kv({1 => 2}, |kv| `Keep((a, kv.1)))",
+        "map::map_kv({1 => 2}, |_, v| (a, v))",
+        "map::filter_map_kv({1 => 2}, |_, v| `Keep((a, v)))",
         "{let nested: Any = (1, [a]); array::sort([nested])}",
         "{type Box = Abstract<&i64>; let b: Any = Box(&x); array::sort([b])}",
         "{type Box<'t> = Abstract<'t>; impl Eq for Box<i64> {let eq = |a, b| true}; impl Ord for Box<i64> {let cmp = |a, b| `Equal}; let b: Any = Box(a); array::sort([b])}",
@@ -1424,7 +1424,7 @@ run!(
   let m = {1 => "1", 2 => "2"};
   let k = &mut m{"a"};
   *k <- "z";
-  map::fold_kv(m, 0, |acc, (k, v)| acc + k * 10)
+  map::fold_kv(m, 0, |acc, k, v| acc + k * 10)
 }"#,
     refused("i64 does not contain string");
     FuseExpect::None

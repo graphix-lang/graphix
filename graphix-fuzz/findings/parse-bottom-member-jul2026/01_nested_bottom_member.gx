@@ -11,4 +11,4 @@
 // (depth-capped); the program now compile-rejects in both modes
 // ("str::parse requires a concrete return type"), matching every
 // other unannotated-parse shape.
-{let m = {"a" => i64:1}; map::map_kv(m, |(k, v)| ({let m2 = {"b" => i64:2}; map::map_kv(m2, |(k2, v2)| (str::parse("42"), v2))}, v))}
+{let m = {"a" => i64:1}; map::map_kv(m, |k, v| ({let m2 = {"b" => i64:2}; map::map_kv(m2, |k2, v2| (str::parse("42"), v2))}, v))}

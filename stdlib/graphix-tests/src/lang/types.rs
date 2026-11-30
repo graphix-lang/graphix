@@ -480,7 +480,7 @@ run!(
 const PARSE_UNANNOTATED_IN_CALLBACK_ERR: &str = r#"
 {
   let m = {"a" => 1, "b" => 2};
-  map::map_kv(m, |(k, v)| (str::parse("42"), v * 2))
+  map::map_kv(m, |k, v| (str::parse("42"), v * 2))
 }
 "#;
 
@@ -544,7 +544,7 @@ async fn concrete_targets_are_known_where_they_settle() -> Result<()> {
         r#"{ let f = |x| { let y = str::parse("1"); x }; 0 }"#,
         r#"{ let p = |s| str::parse(s); p("1") }"#,
         r#"{ let p = 'b: Concrete |s: string| -> Result<'b, `ParseError(string)> str::parse(s); p("1") }"#,
-        r#"{ let m = {"a" => 1}; map::map_kv(m, |(k, v)| (json::read("1"), v)) }"#,
+        r#"{ let m = {"a" => 1}; map::map_kv(m, |k, v| (json::read("1"), v)) }"#,
     ] {
         let msg = match eval_modes(src, crate::TEST_REGISTER).await? {
             Err(msg) => msg,

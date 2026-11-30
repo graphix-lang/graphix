@@ -1834,9 +1834,9 @@ run!(
             }
         };
         let m = {T(0) => 0, T(1) => 1, T(2) => 2};
-        let filtered = map::filter_kv(m, |_| true);
-        let mapped = map::map_kv(m, |(k, v)| (k, v + 1));
-        let fm = map::filter_map_kv(m, |(k, v)| select v { 2 => `Keep((k, v)), _ => null });
+        let filtered = map::filter_kv(m, |_, _| true);
+        let mapped = map::map_kv(m, |k, v| (k, v + 1));
+        let fm = map::filter_map_kv(m, |k, v| select v { 2 => `Keep((k, v)), _ => null });
         let result = "[filtered]|[filtered{T(0)}$]|[mapped]|[fm]"
     "##
 );

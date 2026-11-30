@@ -7823,7 +7823,7 @@ val position: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Op
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
-/// callback takes the `(key, value)` pair. A map's pairs as an array, in
+/// callback takes the key and the value, two arguments. A map's pairs as an array, in
 /// key order, are `cast&lt;Array&lt;('k, 'v)&gt;&gt;(m)`, and the map of an array of
 /// pairs is `cast&lt;Map&lt;'k, 'v&gt;&gt;(pairs)`.
 
@@ -7850,33 +7850,31 @@ val find_map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; Opt
 /// hold, the later one's value
 val flat_map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; Map&lt;'k, 'v2&gt; throws 'e) -&gt; Map&lt;'k, 'v2&gt; throws 'e;
 
-/// return a new map where each entry is the output of f applied to the
-/// corresponding key value pair in the current map; when f maps two pairs
-/// to one key, the later pair's value wins
-val map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; ('k2, 'v2) throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
+/// a new map of what f makes of each entry's key and value; when f
+/// answers one key for two entries, the later entry's value wins
+val map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; ('k2, 'v2) throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
 
-/// return a new map containing only the key-value pairs where f applied to
-/// (key, value) returns true
-val filter_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; bool throws 'e) -&gt; Map&lt;'k, 'v&gt; throws 'e;
+/// the entries whose key and value f accepts
+val filter_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; bool throws 'e) -&gt; Map&lt;'k, 'v&gt; throws 'e;
 
-/// a new map of the pairs f keeps: a null output drops its pair and
-/// `Keep(kv) keeps kv; when two kept pairs share a key, the later one's
-/// value wins
-val filter_map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; [`Keep(('k2, 'v2)), null] throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
+/// a new map of the pairs f keeps: a null output drops its entry and
+/// `Keep((k, v)) keeps that pair; when two kept pairs share a key, the
+/// later one's value wins
+val filter_map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; [`Keep(('k2, 'v2)), null] throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
 
-/// return the result of f applied to the init and every k, v pair of m in
-/// sequence. f(f(f(init, (k0, v0)), (k1, v1)), ...)
-val fold_kv: fn(m: Map&lt;'k, 'v&gt;, init: 'acc, f: fn(acc: 'acc, kv: ('k, 'v)) -&gt; 'acc throws 'e) -&gt; 'acc throws 'e;
+/// f over the init and every entry of m, in key order:
+/// f(f(init, k0, v0), k1, v1), ...
+val fold_kv: fn(m: Map&lt;'k, 'v&gt;, init: 'acc, f: fn(acc: 'acc, k: 'k, v: 'v) -&gt; 'acc throws 'e) -&gt; 'acc throws 'e;
 
-/// the first pair f accepts, in key order
-val find_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; bool throws 'e) -&gt; Option&lt;('k, 'v)&gt; throws 'e;
+/// the first entry f accepts, in key order, as a pair
+val find_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; bool throws 'e) -&gt; Option&lt;('k, 'v)&gt; throws 'e;
 
-/// the first value f maps a pair to, in key order
-val find_map_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; Option&lt;'b&gt; throws 'e) -&gt; Option&lt;'b&gt; throws 'e;
+/// the first value f maps an entry to, in key order
+val find_map_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; Option&lt;'b&gt; throws 'e) -&gt; Option&lt;'b&gt; throws 'e;
 
-/// the union of the maps f makes of each pair; on a key two of them hold,
-/// the later one's value
-val flat_map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(kv: ('k, 'v)) -&gt; Map&lt;'k2, 'v2&gt; throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
+/// the union of the maps f makes of each entry; on a key two of them
+/// hold, the later one's value
+val flat_map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; Map&lt;'k2, 'v2&gt; throws 'e) -&gt; Map&lt;'k2, 'v2&gt; throws 'e;
 
 /// the keys of m, in order
 val keys: fn(m: Map&lt;'k, 'v&gt;) -&gt; Array&lt;'k&gt;;
@@ -19283,7 +19281,7 @@ let tbl: Table = {
 let on_update = |#path: string, #value: Primitive| on let v = cast&lt;i64&gt;(value)$ {
     let (row, col) = str::row_col(path)$;
     let d = map::change(data, col, {}, |rows| map::insert(rows, row, v));
-    let sum = map::fold_kv(d, 0, |sum, (col, rows)| select col {
+    let sum = map::fold_kv(d, 0, |sum, col, rows| select col {
         "sum" =&gt; sum,
         col =&gt; sum + map::get_or(rows, row, 0)
     });

@@ -131,7 +131,7 @@ run!(
     a_later_start_takes_the_kernels_of_the_first,
     clocked!(
         "let v = fresh k { let n = 0; \
-         on k { n <- n + map::fold_kv({\"a\" => 1, \"b\" => 2}, 0, |acc, (_, x)| acc + x) }; n }; \
+         on k { n <- n + map::fold_kv({\"a\" => 1, \"b\" => 2}, 0, |acc, _, x| acc + x) }; n }; \
          array::group(v, |i, _| i == 6)"
     ),
     prints("[i64:0, i64:3, i64:0, i64:3, i64:0, i64:3]")

@@ -488,7 +488,7 @@ needs resolution; impl selection is a typecheck1 codegen decision:
   'b)` as a form that normalizes when `'c` binds at each instance.
 - **Rust-backed abstracts with parameters** decompose like any
   reference; a newtype delegates (`type AltMap<'k, 'v> = Abstract<Map<'k,
-  'v>>`, `let map = |m, f| AltMap(map::map_kv(m.0, |(k, v)| (k, f(v))))`).
+  'v>>`, `let map = |m, f| AltMap(map::map_kv(m.0, |k, v| (k, f(v))))`).
 
 ### Rejected: v2 trait parameters
 
