@@ -4031,12 +4031,11 @@ dependencies = [
 
 [[package]]
 name = "immutable-chunkmap"
-version = "2.1.5"
+version = "2.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f5098ef24cf336da7cdf71d9e5aa8ba82aaef01b7413d754c11b6857c2434c6"
+checksum = "4b116ecb32859805fd280613a2c14e3210fb14b0ccda8bb0204e6707baec40f8"
 dependencies = [
  "arrayvec",
- "fxhash",
  "poolshark",
  "serde",
 ]

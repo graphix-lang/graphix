@@ -451,32 +451,6 @@ the state of a fix, and Graphix's side.
   annotation kept its written form there where every other module expands
   it): `node::later_typedef` walks the path with `.rev()`. Not reported.
 
-## immutable-chunkmap 2.1.5 (ours): a bulk build is quadratic in its input
-
-- **Bug.** `Tree::update_many` (`src/avl.rs`), which `insert_many`,
-  `from_iter` and `Map::update_many` go through, sorts its input into a
-  `Vec` and then takes it a chunk at a time with
-  `elts.drain(0..min(SIZE, elts.len()))`. Each drain moves the rest of the
-  `Vec` down, so n entries cost n²/(2·SIZE) entry moves.
-- **Repro.** A program timing `Map::<[u64; 2], [u64; 2], 32>::from_iter`
-  over ascending keys (a Graphix map's chunk size and entry size; release,
-  pinned, best of five): 25,000 entries 2.3 ms, 100,000 31 ms, 400,000
-  492 ms, 1,600,000 7.9 s. In Graphix `map::filter_kv` costs 115, 228 and
-  640 ns an entry at 25,000, 100,000 and 400,000 entries, where the walk
-  that feeds it (`map::fold_kv`) is 5.3 ns at each; `perf` puts 56% of the
-  filter in the `memmove` under `update_many`.
-- **Upstream fix.** Made in the crate's checkout as 2.1.6 (not yet
-  published): `update_many` takes the chunks off the sorted `Vec`'s
-  iterator. The same maps build in 0.43, 2.0, 9.0 and 42 ms, and Graphix
-  built against it runs `map::filter_kv` in 87, 97 and 99 ns an entry at
-  the three sizes (100,000 entries: `filter_kv` 22.9 to 9.8 ms, `map_kv`
-  53.9 to 23.5).
-- **Graphix's side.** Not worked around: slow, never wrong. Every bulk
-  build of a map pays it: a Map HOF's result (`node::collection::
-  pairs_to_map`, `entries_to_map`), a cast to a map (`Type::cast_inner`)
-  and `map::union`. Once 2.1.6 is published, bump the dependency here
-  and in netidx and delete this entry.
-
 ## netidx-value (ours): hashing or comparing two values takes a pooled worklist
 
 - **Bug.** `Hash`, `PartialEq` and `PartialOrd` for `Value`
