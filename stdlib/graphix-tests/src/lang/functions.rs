@@ -2216,7 +2216,7 @@ run!(rec_trait_param_on_the_lambda, r#"{
 // A `let` that shadows a builtin binding is not a builtin.
 const BUILTIN_BINDING_SHADOWED: &str = r#"
 {
-  let f = |@args: [Number, Array<[Number, Array<Number>]>]| -> Number 'core_sum;
+  let f = |@args: bool| -> bool 'core_and;
   let f = || -> i64 42;
   f()
 }
@@ -6333,9 +6333,9 @@ run!(
 
 // A builtin binding declares every argument's type, its variadic's too.
 run!(builtin_binding_needs_a_typed_variadic, r#"{
-  let s = |@args| -> i64 'core_sum;
-  s(1, 2)
-}"#, refused("builtin function core_sum requires all arguments to have type annotations"); FuseExpect::None);
+  let s = |@args| -> bool 'core_and;
+  s(true, false)
+}"#, refused("builtin function core_and requires all arguments to have type annotations"); FuseExpect::None);
 
 // A returned function's type is parenthesized where its function's
 // throws follows, an inferred one (a variable bound to it) included.

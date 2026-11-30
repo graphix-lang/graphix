@@ -236,10 +236,6 @@ val and: fn(@args: bool) -> bool;
 /// return the number of times x has updated
 val count: fn(x: Any) -> i64;
 
-/// return the first argument divided by all subsequent arguments; a
-/// failed division (by zero, an overflow) is logged and returns nothing
-val divide: fn(@args: [Number, Array<[Number, Array<Number>]>]) -> Number;
-
 // CR claude for eric: [readability/low] filter_err 'gives nothing' for a success by
 // going bottom (a select with a `never()` arm), while filter, which the skill pairs
 // with it as a gate, keeps its last pass standing. So `count(filter_err(r))`, and any
@@ -319,23 +315,6 @@ val shl: fn<'a: Int + Singleton>(a: 'a, b: 'a) -> 'a;
 /// amount b is taken modulo the bit width of the type, as in shl, so
 /// shr(u8:128, u8:9) is 64
 val shr: fn<'a: Int + Singleton>(a: 'a, b: 'a) -> 'a;
-
-/// return the product of all arguments
-val product: fn(@args: [Number, Array<[Number, Array<Number>]>]) -> Number;
-
-// CR claude for eric: [structure/medium] sum, product and divide return `Number`, a
-// union of every numeric type, which arithmetic and a typed let refuse: `sum(1, 2) + 1`
-// is 'cannot compute [Int, Real] + i64', and `let x: i64 = sum(1, 2)` is refused, so
-// the result is usable only through `cast`. They also accept mixed numeric arguments
-// (`sum(1, 2.0)` is 3.0), so the result type is chosen at run time. A generic
-// signature, `'a: Number + Singleton` over `@args: ['a, Array<['a, Array<'a>]>]`
-// returning `'a`, checks: a non-variadic stand-in types `s(1, [2]) + 1` and refuses
-// `s(1, 2.0)`. No .gx in the book, the stdlib or netidx calls them; only tests and
-// reading_types.md (which teaches this signature) do. Retype all three, or delete them
-// with the planned Iterator trait. probe:
-// design/review-2026-11-16/repro/gx-stdlib-sum-returns-number.sh (gx-stdlib-05)
-/// return the sum of all arguments
-val sum: fn(@args: [Number, Array<[Number, Array<Number>]>]) -> Number;
 
 /// when v updates return v if the new value is different from the previous value,
 /// otherwise return nothing.

@@ -155,7 +155,7 @@ run!(all_different, ALL_DIFFERENT, |v: Result<&Value>| {
 const SUM: &str = r#"
 {
   let tweeeeenywon = [1, 2, 3, 4, 5, 6];
-  #[native] sum(tweeeeenywon)
+  #[native] array::sum(tweeeeenywon)
 }
 "#;
 
@@ -163,23 +163,23 @@ run!(sum, SUM, is(Value::I64(21)); FuseExpect::Jit);
 
 const PRODUCT: &str = r#"
 {
-  let tweeeeenywon = [5, 2, 2, 1.05];
-  #[native] product(tweeeeenywon)
+  let tweeeeenywon = [5., 2., 2., 1.05];
+  #[native] array::product(tweeeeenywon)
 }
 "#;
 
-// `product` over a heterogeneous `Array<Number>` fuses: a union of the
-// number typedefs is the primitive set it names.
 run!(product, PRODUCT, is(Value::F64(21.0)); FuseExpect::Jit);
 
-const DIVIDE: &str = r#"
+const MEAN_MIXED: &str = r#"
 {
-  let tweeeeenywon = [84, 2, 2];
-  #[native] divide(tweeeeenywon)
+  let tweeeeenywon = [5, 2, 2, 1.5];
+  #[native] mean(tweeeeenywon)
 }
 "#;
 
-run!(divide, DIVIDE, is(Value::I64(21)); FuseExpect::Jit);
+// A builtin over a heterogeneous `Array<Number>` fuses: a union of the
+// number typedefs is the primitive set it names.
+run!(mean_mixed, MEAN_MIXED, is(Value::F64(2.625)); FuseExpect::Jit);
 
 // min/max compare each argument as a whole value under the total order.
 const MIN_VALUE_LEVEL: &str = r#"
@@ -235,7 +235,7 @@ run!(index, INDEX, is(Value::I64(3)); FuseExpect::Jit);
 const SLICE: &str = r#"
 {
   let a = [1, 2, 3, 4, 5, 6, 7, 8];
-  [sum(a[2..4]?), sum(a[6..]?), sum(a[..2]?)]
+  [array::sum(a[2..4]?), array::sum(a[6..]?), array::sum(a[..2]?)]
 }
 "#;
 

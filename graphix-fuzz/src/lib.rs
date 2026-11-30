@@ -1328,9 +1328,9 @@ pub fn oracle_tier(code: &str) -> OracleTier {
         // cycle, so anything async landing beside one samples whichever
         // element that cycle held.
         let fire_count_sensitive = [
-            "count(", "sum(", "product(", "mean(", "min(", "max(", "all(", "and(", "or(",
-            "any(", "queue(", "queuefn(", "take(", "skip(", "window(", "iterq", "iter(",
-            "range(", "group(", "hold(",
+            "count(", "mean(", "min(", "max(", "all(", "and(", "or(", "any(", "queue(",
+            "queuefn(", "take(", "skip(", "window(", "iterq", "iter(", "range(",
+            "group(", "hold(",
         ];
         if code.contains("<-") || fire_count_sensitive.iter().any(|m| mentions(code, m)) {
             return OracleTier::Excluded;

@@ -1011,7 +1011,7 @@ Interfaces, traits and how a `.gxi` splices into its body: `modules.md`.
 ## Standard library, briefly
 
 Core (always in scope): `print println dbg log cast<T>(x) error is_err
-filter filter_err count once uniq sum product min max mean and or all
+filter filter_err count once uniq min max mean and or all
 queue queuefn hold take skip throttle range`. `filter` and `filter_err` gate a
 stream; `is_err` tests (`false` on every non-error value); to branch on a
 Result, select on it. `never()` / `never<T>()` is SYNTAX: typed bottom,

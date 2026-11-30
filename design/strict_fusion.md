@@ -155,8 +155,8 @@ Fast calls cover core, array, map, list, str, sys::time and sys paths,
 except the cached data operations above. Other exclusions are opt's
 short-circuits and `filter_err`, which hold their last answer, the stateful family (`count`/`uniq`/`once`/`take`/`skip`/
 `hold`/`window`/`group`), the lambda-taking HOFs, effects, and the
-json/toml/pack readers (async by design). The pure aggregates (`sum`/
-`min`/`max`/`mean`/`product`/`and`/`or`) and the pure option builtins
+json/toml/pack readers (async by design). The pure aggregates (`min`/
+`max`/`mean`/`and`/`or`) and the pure option builtins
 have fast calls.
 
 ## The `?` delivery queue

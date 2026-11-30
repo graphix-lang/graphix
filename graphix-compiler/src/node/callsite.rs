@@ -73,7 +73,7 @@ use std::{
 use triomphe::Arc as TArc;
 
 /// Reject a direct call to a sync variadic builtin with no positional
-/// arguments (`str::concat()`, `sum()`): the node has no data inputs and
+/// arguments (`str::concat()`, `and()`): the node has no data inputs and
 /// can never fire. Only a `Ref` to a binding that names the builtin is
 /// checkable.
 fn reject_dead_variadic_call<R: Rt>(

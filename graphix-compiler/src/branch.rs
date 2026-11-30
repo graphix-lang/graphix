@@ -1607,6 +1607,11 @@ pub(crate) fn alone<R: Rt, T>(
 // no part of: emit_helpers::kernel_running answers true there and core's arith drops a
 // sum/product/divide failure the serial run logs. Clear both here with Restore::replace
 // (the chunk closure sets them again). Found by reading; not run. (x-unsafe-02)
+// 2026-11-30 claude: The consequence named here is gone: core's sum, product and divide
+// are deleted (Eric, D66, 2026-11-30) and emit_helpers::kernel_running with them, so
+// nothing reads the loan as a flag any more. What stands is the hazard itself: a
+// node-walk part still runs with the KERNEL_ENV and PAR_LOAN of a kernel it is no part
+// of.
 pub(crate) fn as_part<T>(
     control: &Control,
     tokio: Option<&tokio::runtime::Handle>,

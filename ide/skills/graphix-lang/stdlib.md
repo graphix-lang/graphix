@@ -32,7 +32,7 @@ v)| (k, v))`, `map::fold_kv`, `map::filter_kv`, `map::find_kv`. `map::keys`,
 `map::values`, `map::contains_key(m, k)`; `map::contains(m, x)` asks
 after a value. Call the trait's methods qualified, `use Collection as C;
 C::sum(xs)`: `use Collection::*` takes core's own
-`filter`, `count`, `all`, `min`, `max`, `sum` and `product` away for the
+`filter`, `count`, `all`, `min` and `max` away for the
 rest of the block (`core::count(e)` still reaches them). Generic numeric
 code has no literal of its element's type: `math::zero()` and
 `math::one()` are the type their result is used as (`let z: f64 =

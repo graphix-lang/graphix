@@ -399,10 +399,6 @@ val and: fn(@args: bool) -&gt; bool;
 /// return the number of times x has updated
 val count: fn(x: Any) -&gt; i64;
 
-/// return the first argument divided by all subsequent arguments; a
-/// failed division (by zero, an overflow) is logged and returns nothing
-val divide: fn(@args: [Number, Array&lt;[Number, Array&lt;Number&gt;]&gt;]) -&gt; Number;
-
 // CR claude for eric: [readability/low] filter_err 'gives nothing' for a success by
 // going bottom (a select with a `never()` arm), while filter, which the skill pairs
 // with it as a gate, keeps its last pass standing. So `count(filter_err(r))`, and any
@@ -482,23 +478,6 @@ val shl: fn&lt;'a: Int + Singleton&gt;(a: 'a, b: 'a) -&gt; 'a;
 /// amount b is taken modulo the bit width of the type, as in shl, so
 /// shr(u8:128, u8:9) is 64
 val shr: fn&lt;'a: Int + Singleton&gt;(a: 'a, b: 'a) -&gt; 'a;
-
-/// return the product of all arguments
-val product: fn(@args: [Number, Array&lt;[Number, Array&lt;Number&gt;]&gt;]) -&gt; Number;
-
-// CR claude for eric: [structure/medium] sum, product and divide return `Number`, a
-// union of every numeric type, which arithmetic and a typed let refuse: `sum(1, 2) + 1`
-// is 'cannot compute [Int, Real] + i64', and `let x: i64 = sum(1, 2)` is refused, so
-// the result is usable only through `cast`. They also accept mixed numeric arguments
-// (`sum(1, 2.0)` is 3.0), so the result type is chosen at run time. A generic
-// signature, `'a: Number + Singleton` over `@args: ['a, Array&lt;['a, Array&lt;'a&gt;]&gt;]`
-// returning `'a`, checks: a non-variadic stand-in types `s(1, [2]) + 1` and refuses
-// `s(1, 2.0)`. No .gx in the book, the stdlib or netidx calls them; only tests and
-// reading_types.md (which teaches this signature) do. Retype all three, or delete them
-// with the planned Iterator trait. probe:
-// design/review-2026-11-16/repro/gx-stdlib-sum-returns-number.sh (gx-stdlib-05)
-/// return the sum of all arguments
-val sum: fn(@args: [Number, Array&lt;[Number, Array&lt;Number&gt;]&gt;]) -&gt; Number;
 
 /// when v updates return v if the new value is different from the previous value,
 /// otherwise return nothing.
@@ -681,9 +660,10 @@ predicate, and angle-conversion routines) plus the standard
 mathematical constants. Argument and result conventions match
 <code>std::f64</code>: angles are in radians, NaN propagates through arithmetic,
 and <code>min</code>/<code>max</code> return the non-NaN operand when one input is NaN.</p>
-<p>For polymorphic n-ary <code>min</code> / <code>max</code> / <code>sum</code> / <code>product</code> over <code>Number</code>,
+<p>For <code>min</code> and <code>max</code> over any number of arguments of any ordered type,
 use the top-level functions in <code>core</code> instead — the bindings here are
-the binary <code>f64</code>-only forms.</p>
+the binary <code>f64</code>-only forms. The sum and product of a collection are
+<code>Collection</code>'s methods (<code>array::sum(a)</code>, <code>list::product(l)</code>).</p>
 <pre><code class="language-graphix">/// Sine. Argument in radians.
 val sin: fn(x: f64) -&gt; f64;
 

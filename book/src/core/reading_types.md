@@ -110,14 +110,14 @@ input_handler(#handle: &my_handler, &my_widget)
 The `@args` notation means a function accepts any number of arguments:
 
 ```graphix,sig
-val sum: fn(@args: i64) -> i64
+val and: fn(@args: bool) -> bool
 ```
 
-You can call this with any number of integers:
+You can call this with any number of booleans:
 
 ```graphix
-sum(1, 2, 3);
-sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+and(true, false);
+and(true, true, true, true, true)
 ```
 
 ### Variadic with Required Arguments
@@ -269,15 +269,15 @@ val find: fn(haystack: Array<string>, needle: string) -> Option<string>
 Types can nest arbitrarily:
 
 ```graphix,sig
-val sum: fn(@args: [Number, Array<[Number, Array<Number>]>]) -> Number
+val concat: fn(@args: [string, Array<string>]) -> string
 ```
 
-This accepts numbers, arrays of numbers, or even arrays of (numbers or arrays of numbers). The flexibility allows you to call:
+This is `str::concat`: each argument is a string or an array of strings. The flexibility allows you to call:
 
 ```graphix
-sum(1, 2, 3);
-sum([1, 2], [3, 4]);
-sum(1, [2, 3], 4)
+str::concat("a", "b", "c");
+str::concat(["a", "b"], ["c", "d"]);
+str::concat("a", ["b", "c"], "d")
 ```
 
 ### Function Constraints
@@ -285,13 +285,12 @@ sum(1, [2, 3], 4)
 Type variables in functions can have constraints:
 
 ```graphix,sig
-val sum: fn<'a: Number>(@args: 'a) -> 'a
+val max: fn<'a: Ordered>(a: 'a, @args: 'a) -> 'a
 ```
 
-This is subtly different from the `sum` examples earlier. This says,
-`sum` is a function that takes any number of arguments of the same
-type and returns the same type, and that type must be some kind of
-number.
+This is the `max` from earlier with its constraint written out. It
+says `max` takes one or more arguments of the same type and returns
+that type, and that the type must be one whose values can be ordered.
 
 ### Auto Parameters
 

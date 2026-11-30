@@ -1004,3 +1004,23 @@ run!(
         )
     "#
 );
+
+// Fused, a builtin called with no argument is a constant of its kernel,
+// of the type each instance uses it as.
+run!(
+    a_call_with_no_argument_is_a_constant_of_its_kernel,
+    prints("[f64:0., i64:6, f64:4., u8:5, i64:6, f64:4.]"),
+    "/test.gx" => r#"
+        let total = 'a: Number + Singleton |c: Array<'a>| -> 'a
+            #[native] array::fold(c, math::zero(), |acc, x| acc + x);
+        let z: f64 = #[native] math::zero();
+        let result = (
+            z,
+            total([1, 2, 3]),
+            total([1.5, 2.5]),
+            total([u8:2, u8:3]),
+            #[native] array::product([2, 3]),
+            #[native] list::sum([<1.5, 2.5>])
+        )
+    "#
+);

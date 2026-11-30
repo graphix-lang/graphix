@@ -2148,6 +2148,9 @@ thread_local! {
     // workers. A builtin in another crate can store any pointer in it with safe code (a
     // FastFn runs mid-kernel), and the next env-reading helper is then UB. Make all of
     // these pub(crate). Found by reading; not run. (f-helpers-05)
+    // 2026-11-30 claude: kernel_running is deleted with its only readers, core's sum,
+    // product and divide (Eric, D66, 2026-11-30): nothing outside this crate reads any
+    // of the items named here now.
     pub static KERNEL_ENV: Cell<*const crate::env::Env> =
         const { Cell::new(std::ptr::null()) };
 
@@ -2396,23 +2399,6 @@ unsafe fn kernel_env<'a>() -> &'a crate::env::Env {
         );
     }
     unsafe { &*env }
-}
-
-/// Whether a fused kernel is running on this thread: a fast fn's
-/// arithmetic diagnostics are the node-walk's alone, as an operator's are.
-// CR claude for claude: [bug/low] kernel_running() reads the KERNEL_ENV loan, which
-// stays set for everything that runs on this thread during the wrapper call, not only
-// for JIT code. A core-trait hook's site (coretraits::call_hook) runs node-walk code
-// inside the kernel, and so does a pool job the thread steals while a forked kernel
-// loop waits. A fast fn called from that node-walk code (sum, product, divide in
-// graphix-package-core) then skips its failure log, so the fused run of a program says
-// less than its --no-fusion run. Fix: clear the loan for node-walk code nested in a run
-// (a Restore of KERNEL_ENV to null around call_hook's site update and at the eval
-// pool's job entry), or set a flag of its own around the call in fast_dispatch, clear
-// it in call_hook, and read that flag here. probe:
-// design/review-2026-11-16/repro/f-helpers-kernel-running-hook.gx (f-helpers-01)
-pub fn kernel_running() -> bool {
-    !KERNEL_ENV.with(|c| c.get()).is_null()
 }
 
 /// Loan `env` (`KERNEL_ENV`) to the JIT'd code `f` runs; nested

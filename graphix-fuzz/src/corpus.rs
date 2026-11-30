@@ -81,7 +81,7 @@ pub const SEEDS: &[&str] = &[
     "// schedule-v1: cap=64 events=512; in0=i64:10; in0=i64:20\n{ let st = { n: i64:0, last: i64:0 }; st <- in0 ~ { st with n: st.n + i64:1, last: in0 }; st.n * i64:100 + st.last }",
     // cross-cycle builtins over an injected source
     "// schedule-v1: cap=64 events=512; in0=i64:4; in0=i64:4; in0=i64:9\ncount(in0)",
-    "// schedule-v1: cap=64 events=512; in0=i64:4; in0=i64:4; in0=i64:9\nsum(in0)",
+    "// schedule-v1: cap=64 events=512; in0=i64:4; in0=i64:4; in0=i64:9\nmax(in0, i64:5)",
     "// schedule-v1: cap=64 events=512; in0=i64:4; in0=i64:4; in0=i64:9\nuniq(in0)",
     // once / take / skip / filter over the injected stream
     "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\nonce(in0)",

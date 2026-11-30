@@ -35,10 +35,30 @@ use super::{
         CtxWord, KernelFns, LowerCtx, SiteLayout, StateWord, TruncAnchor, TruncLeaf,
         TruncRec,
     },
-    nodes::{call_result_needs_value_widening, emit_bottom_placeholder, read_local_as},
+    nodes::{
+        call_result_needs_value_widening, emit_bottom_placeholder, emit_const_node,
+        read_local_as,
+    },
     record::KernelConst,
     scalar::{cast_u64_to_prim, prim_to_clif},
 };
+
+/// A stateless call with no argument is a constant: its value is its
+/// fast fn's as the kernel is built, and it fires where a constant does.
+fn emit_constant_call(
+    cx: &mut BodyCx,
+    info: &BuiltinCallSiteInfo,
+) -> Result<CompiledExpr> {
+    let value = match &info.dispatch {
+        SiteDispatch::Fast { f, .. } => f(&[]),
+        SiteDispatch::Typed { f, typ, .. } => f(cx.ctx.type_env, typ, &[]),
+        SiteDispatch::Cast { .. } | SiteDispatch::Io { .. } => None,
+    };
+    match value {
+        Some(v) => emit_const_node(cx, &v, &info.return_type),
+        None => Err(anyhow!("emit_clif: a call with no argument and no value")),
+    }
+}
 
 /// Emit a fusable call ([`SiteDispatch`]): marshal `args` as (disc,
 /// payload) pairs into a stack buffer the trampoline views as
@@ -57,10 +77,8 @@ pub(crate) fn emit_builtin_call_node<R: Rt>(
     if ret_abi.is_none() {
         return Err(anyhow!("emit_clif: call with a non-fusable return"));
     }
-    // An argument-less call fires like a constant, which the fast
-    // fn's arg-derived tag cannot express.
     if args.is_empty() {
-        return Err(anyhow!("emit_clif: a fast fn called with no arguments"));
+        return emit_constant_call(cx, info);
     }
     if args.len() > 64 {
         return Err(anyhow!(

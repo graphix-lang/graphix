@@ -44,7 +44,10 @@ builtin handles the bit. A `Stateless` or `Io` builtin on `CachedArgs`
 that takes no argument is a constant: nothing fires it, so it evaluates
 where it is born (fired there, stale at a wake) and stands after, as a
 literal does (`math::zero`, `math::one`, which read the type their
-result is used as). An async call site (`CachedArgsAsync`) runs its
+result is used as). Fused, it is a constant of its kernel, its value the
+fast fn's as the kernel is built (`emit::call::emit_constant_call`): a
+builtin whose answer could differ from one run of an image to the next
+(a directory, the process's arguments) is never `Stateless`. An async call site (`CachedArgsAsync`) runs its
 invocations as its `EvalCachedAsync::CALLS` says: one at a time in
 order (`Fifo`, the default), the latest only, a new one aborting those in
 flight, though one that completed before the abort reached it still

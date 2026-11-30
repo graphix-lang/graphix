@@ -1,7 +1,6 @@
 let all = 'a: Discernible |a: 'a, @args: 'a| -> 'a 'core_all;
 let and = |@args: bool| -> bool 'core_and;
 let count = |x: Any| -> i64 'core_count;
-let divide = |@args: [Number, Array<[Number, Array<Number>]>]| -> Number 'core_divide;
 let filter_err = |e: Result<'a, 'b>| -> Error<'b> select e {
     error as e => e,
     _ => never()
@@ -23,8 +22,6 @@ let bit_xor = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_bit_xor;
 let bit_not = 'a: Int |a: 'a| -> 'a 'core_bit_not;
 let shl = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_shl;
 let shr = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_shr;
-let product = |@args: [Number, Array<[Number, Array<Number>]>]| -> Number 'core_product;
-let sum = |@args: [Number, Array<[Number, Array<Number>]>]| -> Number 'core_sum;
 let uniq = 'a: Discernible |v: 'a| -> 'a 'core_uniq;
 let queue = |#clock: Any, #flush: Any = null, #flush_before: [i64, null] = null, v: 'a| -> 'a
     'core_queue;

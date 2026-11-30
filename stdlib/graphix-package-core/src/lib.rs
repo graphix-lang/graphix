@@ -3161,41 +3161,6 @@ fn flat(args: &[Value]) -> impl Iterator<Item = Value> + '_ {
     args.iter().flat_map(|v| v.clone().flatten())
 }
 
-/// `op` over the flattened arguments, left to right. Integer steps wrap
-/// as `+` and `*` do; a step the value arithmetic refuses (a division by
-/// zero, a decimal or duration overflow) is logged as a failure and the
-/// result is nothing, as the `/` operator does, never an error the type
-/// does not admit.
-fn arith(name: &str, args: &[Value], op: fn(Value, Value) -> Value) -> Option<Value> {
-    let mut acc: Option<Value> = None;
-    for v in flat(args) {
-        let next = match acc {
-            None => v,
-            Some(l) => op(l, v),
-        };
-        if let Value::Error(e) = &next {
-            if !graphix_compiler::fusion::emit_helpers::kernel_running() {
-                log::error!(target: graphix_compiler::FAILURE_TARGET, "{name}: {e}");
-            }
-            return None;
-        }
-        acc = Some(next);
-    }
-    acc
-}
-
-fn fc_sum(args: &[Value]) -> Option<Value> {
-    arith("sum", args, |l, r| l + r)
-}
-
-fn fc_product(args: &[Value]) -> Option<Value> {
-    arith("product", args, |l, r| l * r)
-}
-
-fn fc_divide(args: &[Value]) -> Option<Value> {
-    arith("divide", args, |l, r| l / r)
-}
-
 /// The least (`keep` = Less) or greatest argument, each compared as a
 /// whole value, as `fn(a: 'a, @args: 'a) -> 'a` promises.
 fn extremum(args: &[Value], keep: std::cmp::Ordering) -> Option<Value> {
@@ -3224,9 +3189,6 @@ fn fc_or(args: &[Value]) -> Option<Value> {
     Some(Value::Bool(flat(args).any(|v| v == Value::Bool(true))))
 }
 
-crate::fast_builtin!(Sum, SumEv, "core_sum", fc_sum);
-crate::fast_builtin!(Product, ProductEv, "core_product", fc_product);
-crate::fast_builtin!(Divide, DivideEv, "core_divide", fc_divide);
 crate::fast_builtin!(Min, MinEv, "core_min", fc_min; ordered(0..usize::MAX));
 crate::fast_builtin!(Max, MaxEv, "core_max", fc_max; ordered(0..usize::MAX));
 crate::fast_builtin!(And, AndEv, "core_and", fc_and);
@@ -4528,9 +4490,6 @@ graphix_derive::defpackage! {
         Take,
         Skip,
         All,
-        Sum,
-        Product,
-        Divide,
         Min,
         Max,
         And,

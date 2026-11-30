@@ -1259,11 +1259,11 @@ widget(#height: 50, "text")
 </code></pre>
 <h2 id="variadic-arguments"><a class="header" href="#variadic-arguments">Variadic Arguments</a></h2>
 <p>The <code>@args</code> notation means a function accepts any number of arguments:</p>
-<pre><code class="language-graphix sig">val sum: fn(@args: i64) -&gt; i64
+<pre><code class="language-graphix sig">val and: fn(@args: bool) -&gt; bool
 </code></pre>
-<p>You can call this with any number of integers:</p>
-<pre><code class="language-graphix">sum(1, 2, 3);
-sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+<p>You can call this with any number of booleans:</p>
+<pre><code class="language-graphix">and(true, false);
+and(true, true, true, true, true)
 </code></pre>
 <h3 id="variadic-with-required-arguments"><a class="header" href="#variadic-with-required-arguments">Variadic with Required Arguments</a></h3>
 <p>Sometimes a function requires at least one argument:</p>
@@ -1351,21 +1351,20 @@ val find: fn(haystack: Array&lt;string&gt;, needle: string) -&gt; Option&lt;stri
 </code></pre>
 <h3 id="nested-sets"><a class="header" href="#nested-sets">Nested Sets</a></h3>
 <p>Types can nest arbitrarily:</p>
-<pre><code class="language-graphix sig">val sum: fn(@args: [Number, Array&lt;[Number, Array&lt;Number&gt;]&gt;]) -&gt; Number
+<pre><code class="language-graphix sig">val concat: fn(@args: [string, Array&lt;string&gt;]) -&gt; string
 </code></pre>
-<p>This accepts numbers, arrays of numbers, or even arrays of (numbers or arrays of numbers). The flexibility allows you to call:</p>
-<pre><code class="language-graphix">sum(1, 2, 3);
-sum([1, 2], [3, 4]);
-sum(1, [2, 3], 4)
+<p>This is <code>str::concat</code>: each argument is a string or an array of strings. The flexibility allows you to call:</p>
+<pre><code class="language-graphix">str::concat("a", "b", "c");
+str::concat(["a", "b"], ["c", "d"]);
+str::concat("a", ["b", "c"], "d")
 </code></pre>
 <h3 id="function-constraints"><a class="header" href="#function-constraints">Function Constraints</a></h3>
 <p>Type variables in functions can have constraints:</p>
-<pre><code class="language-graphix sig">val sum: fn&lt;'a: Number&gt;(@args: 'a) -&gt; 'a
+<pre><code class="language-graphix sig">val max: fn&lt;'a: Ordered&gt;(a: 'a, @args: 'a) -&gt; 'a
 </code></pre>
-<p>This is subtly different from the <code>sum</code> examples earlier. This says,
-<code>sum</code> is a function that takes any number of arguments of the same
-type and returns the same type, and that type must be some kind of
-number.</p>
+<p>This is the <code>max</code> from earlier with its constraint written out. It
+says <code>max</code> takes one or more arguments of the same type and returns
+that type, and that the type must be one whose values can be ordered.</p>
 <h3 id="auto-parameters"><a class="header" href="#auto-parameters">Auto Parameters</a></h3>
 <p>The compiler often infers type variables (and constrains them) by
 itself during the type inference process.</p>
@@ -7088,10 +7087,6 @@ val and: fn(@args: bool) -&gt; bool;
 /// return the number of times x has updated
 val count: fn(x: Any) -&gt; i64;
 
-/// return the first argument divided by all subsequent arguments; a
-/// failed division (by zero, an overflow) is logged and returns nothing
-val divide: fn(@args: [Number, Array&lt;[Number, Array&lt;Number&gt;]&gt;]) -&gt; Number;
-
 // CR claude for eric: [readability/low] filter_err 'gives nothing' for a success by
 // going bottom (a select with a `never()` arm), while filter, which the skill pairs
 // with it as a gate, keeps its last pass standing. So `count(filter_err(r))`, and any
@@ -7171,23 +7166,6 @@ val shl: fn&lt;'a: Int + Singleton&gt;(a: 'a, b: 'a) -&gt; 'a;
 /// amount b is taken modulo the bit width of the type, as in shl, so
 /// shr(u8:128, u8:9) is 64
 val shr: fn&lt;'a: Int + Singleton&gt;(a: 'a, b: 'a) -&gt; 'a;
-
-/// return the product of all arguments
-val product: fn(@args: [Number, Array&lt;[Number, Array&lt;Number&gt;]&gt;]) -&gt; Number;
-
-// CR claude for eric: [structure/medium] sum, product and divide return `Number`, a
-// union of every numeric type, which arithmetic and a typed let refuse: `sum(1, 2) + 1`
-// is 'cannot compute [Int, Real] + i64', and `let x: i64 = sum(1, 2)` is refused, so
-// the result is usable only through `cast`. They also accept mixed numeric arguments
-// (`sum(1, 2.0)` is 3.0), so the result type is chosen at run time. A generic
-// signature, `'a: Number + Singleton` over `@args: ['a, Array&lt;['a, Array&lt;'a&gt;]&gt;]`
-// returning `'a`, checks: a non-variadic stand-in types `s(1, [2]) + 1` and refuses
-// `s(1, 2.0)`. No .gx in the book, the stdlib or netidx calls them; only tests and
-// reading_types.md (which teaches this signature) do. Retype all three, or delete them
-// with the planned Iterator trait. probe:
-// design/review-2026-11-16/repro/gx-stdlib-sum-returns-number.sh (gx-stdlib-05)
-/// return the sum of all arguments
-val sum: fn(@args: [Number, Array&lt;[Number, Array&lt;Number&gt;]&gt;]) -&gt; Number;
 
 /// when v updates return v if the new value is different from the previous value,
 /// otherwise return nothing.
@@ -7370,9 +7348,10 @@ predicate, and angle-conversion routines) plus the standard
 mathematical constants. Argument and result conventions match
 <code>std::f64</code>: angles are in radians, NaN propagates through arithmetic,
 and <code>min</code>/<code>max</code> return the non-NaN operand when one input is NaN.</p>
-<p>For polymorphic n-ary <code>min</code> / <code>max</code> / <code>sum</code> / <code>product</code> over <code>Number</code>,
+<p>For <code>min</code> and <code>max</code> over any number of arguments of any ordered type,
 use the top-level functions in <code>core</code> instead — the bindings here are
-the binary <code>f64</code>-only forms.</p>
+the binary <code>f64</code>-only forms. The sum and product of a collection are
+<code>Collection</code>'s methods (<code>array::sum(a)</code>, <code>list::product(l)</code>).</p>
 <pre><code class="language-graphix">/// Sine. Argument in radians.
 val sin: fn(x: f64) -&gt; f64;
 
