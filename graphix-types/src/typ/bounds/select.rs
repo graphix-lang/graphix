@@ -1521,6 +1521,19 @@ impl Solving {
         })
     }
 
+    // CR claude for claude: [bug/medium] In a function that declares a type variable, a
+    // test of a Map does not admit a Map member whose value is that variable: `{ let h
+    // = |c: [Map<string, 'a>, Array<'a>]| -> i64 select c { Array<_> as a =>
+    // array::len(a), Map<string, _> as m => map::len(m) }; h([1]) }` is refused,
+    // "missing match cases: nothing matches Map<string, 'a>", and so it is with the
+    // test written `Map<_, _>` and with the key `Any`. The same select over [List<'a>,
+    // Array<'a>] with `List<_> as l` checks, and over a Map of a written element type
+    // (`[Map<Any, string>, Array<string>, List<string>]`) it checks and runs. The
+    // check itself says to write `_` for a declared variable in a test, so nothing the
+    // author can write covers the member. Found 11-30 while trying a union of the three
+    // core collections as a parameter type; which of this function and `admitted`
+    // drops the Map was not looked for. (select-map-tvar-01)
+
     /// A member of `whole` no value has (a product with a part nothing
     /// reaches) is routed down no arm, so what the arms' tests admit judges
     /// its shape, as the bound they put on a scrutinee nothing has decided

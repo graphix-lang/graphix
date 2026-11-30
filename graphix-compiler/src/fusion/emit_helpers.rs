@@ -1336,6 +1336,17 @@ fn graphix_valarray_into_list(bits: u64) -> TagValue {
 // two-leaf tuple pattern bind k and v from the two words, and build the pair only where
 // the callback uses it whole. probe:
 // design/review-2026-11-16/repro/x-perf-runtime-map-pair-flatten.sh (x-perf-runtime-05)
+// 2026-11-30 claude: Measured 11-30 (quick profile, pinned, 100,000 elements, best of
+// five), when Eric asked whether fused code really flattens: a fused map::fold is 150
+// ns an entry and the conversion to pairs alone is 166, so the flatten is all of it. A
+// List pays the same way through graphix_list_to_valarray: list::fold is 27.7 ns an
+// element, list::to_array alone 25.8, the bare walk of the cells (list::len) 5.7, and
+// an array fold 2.0. So a loop that walks the cells in place could run a list fold
+// about four times faster. A hand-written recursion over the list pattern is no
+// substitute: 63.8 ns an element, a helper call a step. Eric: 'We should fix that, it's
+// not that difficult to traverse a singly linked list.' The fix is a cursor source for
+// the loop scaffold (a cell pointer, a map iterator) beside the indexed ValArray one.
+// Programs: the session's scratchpad benchx3, the same shape as bench/collection.
 fn graphix_cmap_to_pairs(tv: TagValue) -> u64 {
     let v = tv.value();
     let arr = match &v {
