@@ -100,6 +100,18 @@ fn through(e: &Expr, targets: &AHashMap<ArcStr, ArcStr>) -> Expr {
     })
 }
 
+// CR claude for eric: [structure/medium] A constant argument of a call is fired by the
+// event only where no argument of the call fires. `on c { f(p, 1) }` lowers to
+// `f(#ons_p, 1)`, the constant bare, and `on c { f("lit", 1) }` to `f(c ~! "lit", c ~!
+// 1)`, so moving a literal into a `let` changes which arguments fire. A callee that
+// tells its arguments apart sees it: with `let seen = |tag: string, ev: i64| count(ev)`
+// three events give 4 for the literal form and 1 for the `let` form, and
+// `sys::net::write(p, 1)` in a handler wrote once (found in ~/proj/haunted-forest;
+// write's own half is (net-write-01)). design/on_blocks.md rule 2 is headed "A constant
+// acts once an event". Should every constant argument of a call in the block be fired
+// by the event, hoisted as the reads are so a pure call still fuses? D78 in
+// ~/ptmp/cr-discuss.md. (on-const-arg-01)
+
 /// `e` with what reads no variable fired by `clock`: the arguments of a
 /// call none of which fires, so the call is issued at the event, and the
 /// value of a connect, a `let`, a select's scrutinee and a block that
