@@ -31,7 +31,9 @@ writes when the stream or the value fires, as `Write::write_exact` does. A strea
 reader asks for `#buf_size` bytes at a time (4 MiB unless said, 64 MiB at
 most) and parses a value larger than that again at every read: give a
 stream of large values a larger `#buf_size`, and read one very large
-document whole, `json::read(Read::read_all(f)?)`. `str::parse` reads
+document whole, `json::read(Read::read_all(f)?)`. One value of a stream
+takes at most `#limit` bytes (16 MiB unless said): a larger one is an
+`IOError` that ends the reading, so pass `#limit` for a stream of them. `str::parse` reads
 what Graphix prints: a `string` target is the text itself; any other
 target reads the text as a Graphix literal (`(1, "a")`, `{x: 1}`,
 `` `B(3) ``, `[<1, 2>]`, `{"k" => 1}`) cast to it, else the bare text cast

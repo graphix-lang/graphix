@@ -39,8 +39,9 @@ type ReadError = [`JsonErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// error `` `Eof ``. A value that is JSON and does not read as the type
 /// asked is taken, so the next call is past it; text that is not JSON
 /// leaves the stream where it was, and every later read fails as it did.
-/// `buf_size` bytes are asked of the stream at once (4 MiB unless said):
-/// see [read_many].
+/// `buf_size` bytes are asked of the stream at once (4 MiB unless said)
+/// and one value takes at most `limit` bytes (16 MiB unless said): see
+/// [read_many].
 /// A struct of the target reads the fields it names, at every depth: a
 /// field of the data it does not name is dropped, or refused under
 /// `#strict: true`. A field the data omits reads as null where its type
@@ -56,7 +57,7 @@ type ReadError = [`JsonErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// `[Port, u8]` and `` [Transparent<Port>, `A] `` are refused. Inside the
 /// data an abstract type's `from_value` reads, abstract values are bare
 /// and carry no tag.
-val read: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, input: [string, bytes, 'r]) -> Result<'b, ReadError>;
+val read: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [string, bytes, 'r]) -> Result<'b, ReadError>;
 
 /// Read the values of a stream to its end, delivering them in batches: a
 /// file of records far larger than memory is one call.
@@ -80,7 +81,14 @@ val read: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u
 /// unless said): values larger than it are parsed again at each read, so
 /// a stream of them wants more. A stream being read holds a buffer of
 /// that size.
-val read_many: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`JsonErr(string), `InvalidCast(string), `IOError(string)]>;
+///
+/// `limit` is the most bytes one value takes (16 MiB unless said,
+/// `sys::io::default_limit`), so a stream that sends a value with no end
+/// holds no more memory than that and one read: a value over it is an
+/// `IOError` that ends the reading, after the values before it. It is
+/// taken where the stream held the whole of it, and left where it did
+/// not, since nothing says where it ends.
+val read_many: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`JsonErr(string), `InvalidCast(string), `IOError(string)]>;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of

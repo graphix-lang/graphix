@@ -84,6 +84,15 @@ once), and one very large document is read whole:
 that size, so a program that reads many streams of small values at once
 asks for less.
 
+One value takes at most `#limit` bytes, 16 MiB unless said
+(`sys::io::default_limit`), so a peer that sends a value with no end
+holds no more of the reader's memory than that and one read. A value
+over the limit is an `IOError` that says to raise `#limit`, delivered
+after the values before it, and it ends the reading. Where the stream
+held the whole of the value it is taken, and the stream delivered again
+reads on past it; where it did not, nothing is taken, since nothing says
+where the value ends.
+
 ## Writing to a stream
 
 `json::write(s, value)` writes a value to a stream as a line of JSON, and

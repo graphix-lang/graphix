@@ -60,52 +60,25 @@ enum Told {
     More,
 }
 
-// CR claude for eric: [risk/medium] A value that never ends is buffered without bound.
-// A fill that completes no value is carried in front of the next one, so a JSON string
-// with no closing quote, or a packed length larger than the stream, grows `carry` to
-// the end of the stream, and each fill copies all of it (`buffer::concat`): a peer on a
-// socket holds memory as long as it sends, and one corrupt length in a large file reads
-// the rest of the file into memory, quadratically. `Lines` bounds a line at 16 MiB.
-// Decide: a bound on one value's bytes (a label on `frames` and `batches`, with a
-// default the format readers pass through, an `IOError` past it), or accept it and say
-// so in the book. Found by reading; not run. (stream-read-01)
-// 2026-11-29 claude: Run, quick profile on cores 0-3. One JSON array read by
-// `json::read(f)` against `json::read(Read::read_all(f)$)`: 1.3 MB in 265 ms against 46
-// ms, 5.5 MB in 3.7 s against 0.18 s, 22.7 MB in 58 s against 0.73 s: a value larger
-// than a fill is parsed from its start at every 64 KiB fill. Small records do not meet
-// it: 1M records (55 MB) by `json::read_many` take 2.16 s at batch 10000, 2.35 s at
-// 1000, 4.19 s at 100 and 3.79 s at `All` (the recursion of `gather` is as deep as the
-// batch has fills), against 1.35 s to parse and cast the same records as one document;
-// `json::read` one value a call is 211 us a value. A call site of `json::read` or
-// `pack::read` costs about 1.2 ms to build against 0.2 ms for `toml::read` (200 sites:
-// 353 ms against 118 ms), text sites included. The book and the skill say to read one
-// large document whole. Options are D70 in ~/ptmp/cr-discuss.md.
-// 2026-11-29 claude: Eric ruled (2026-11-29) on the large value: `frames` asks its
-// stream for 4 MiB at once and takes `?#buf_size`, as every reader over it does. Built:
-// `BufRead::fill(s, n)`, a fill that shares the stream buffer in place of copying it, a
-// file read of up to 64 MiB at once. The same measurements now: one JSON value of 1.3,
-// 5.5 and 22.7 MB in 47 ms, 0.25 s and 1.7 s (0.76 s for the last under a 32 MiB
-// buffer, as fast as read whole); 1M records in 1.37 s at batch 1000, which is the
-// parse and cast alone, 1.29 s at 10000, 1.44 s at `All`, 3.15 s at 100. Not moved: 211
-// us for one value a call, 1.2 ms to build a call site. What this CR first asked stands
-// open: a value that never ends is buffered to the end of the stream, now copied once a
-// read of `buf_size` bytes.
-// 2026-11-29 claude: The call site: the 1.2 ms was paid by every instance, and a
-// collection callback is an instance an element (`array::map(texts, |s| json::read(s))`
-// over 1,000 strings took 1.17 s against 13 ms for `toml::read`). `json::read` and
-// `pack::read` now call the stream loop through a function delivered with the first
-// stream, so a site that reads only text builds none of it. Eric ruled two more bugs
-// (D71): a batch is what the stream holds, up to its size, waiting for one value at
-// most; and the values before one refused are delivered, its error next.
-// 2026-11-29 claude: Eric ruled (2026-11-29, D72) that IO goes through trait objects on
-// abstract values and that no parser is written in Graphix: `gather`, `frames` and
-// `batches` are deleted and this CR moved, unchanged, to the loop that replaces them,
-// `read_front` here. The readers are Rust: a task reads `#buf_size` bytes where the
-// stream holds none and posts what it holds, the node parses and casts on the runtime
-// thread and tells it what to take. Measured, quick profile: 1M records in 1.07 s at
-// batch 100 and 1.12 s at 1000, one value a call 9.6 us, a text call site as cheap as
-// `toml::read`. What this CR asks stands: nothing bounds one value, which is read into
-// the stream buffer until it ends, and parsed again at each read past `#buf_size`.
+/// The bytes one value may take where nothing says otherwise.
+const DEFAULT_LIMIT: usize = 16 << 20;
+
+fn over(limit: usize) -> Value {
+    errf!("IOError", "a value of more than {limit} bytes: raise #limit to read it")
+}
+
+/// How many of the values `found` come before the first that takes more
+/// than `limit` bytes, counted from the end of the value before it.
+fn within(found: &[(Value, usize)], limit: usize) -> usize {
+    let mut start = 0;
+    let fits = |(_, end): &&(Value, usize)| {
+        let fits = end - start <= limit;
+        start = *end;
+        fits
+    };
+    found.iter().take_while(fits).count()
+}
+
 /// Post what `stream` holds under `id`, after a read of up to `buf_size`
 /// bytes where it holds nothing, and do as told: take the bytes the
 /// values answered took, or read more and post again. The values are
@@ -165,13 +138,24 @@ struct Site {
     exact: bool,
     strict: bool,
     buf_size: usize,
+    /// The most bytes one value takes: the stream holds no more than
+    /// these and a read of `buf_size` before a value is refused.
+    limit: usize,
     tx: Option<mpsc::Sender<Posts>>,
 }
 
 impl Site {
     fn new(env: &graphix_compiler::env::Env, var: RtVar, target: CastTarget) -> Self {
         let exact = target.holds_exact_number(env);
-        Self { var, target, exact, strict: false, buf_size: 4 << 20, tx: None }
+        Self {
+            var,
+            target,
+            exact,
+            strict: false,
+            buf_size: 4 << 20,
+            limit: DEFAULT_LIMIT,
+            tx: None,
+        }
     }
 
     fn retarget(&mut self, env: &graphix_compiler::env::Env, target: CastTarget) {
@@ -195,13 +179,17 @@ impl Site {
         Ok(Self::new(&ctx.env, var, target))
     }
 
-    /// `#strict` and `#buf_size`, the first two arguments of every reader.
+    /// `#strict`, `#buf_size` and `#limit`, the first arguments of every
+    /// reader.
     fn labels<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) {
         if let (Some(Value::Bool(strict)), _) = seam_arg(ctx, &mut from[0]) {
             self.strict = strict
         }
         if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[1]) {
             self.buf_size = n.clamp(1, MAX_FILL) as usize
+        }
+        if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[2]) {
+            self.limit = usize::try_from(n).unwrap_or(usize::MAX)
         }
     }
 
@@ -223,7 +211,9 @@ impl Site {
     /// What this cycle's read answers: at most `max` of the values at
     /// the front of what it holds, cast, or why there are none; nothing
     /// yet where it holds no whole value and reads on. The read is told
-    /// what to take.
+    /// what to take. A value over the limit is refused: after the values
+    /// before it, and taken where it is whole, or as soon as the read
+    /// holds more than the limit of it, nothing taken.
     fn found<R: Rt, F: FrontFormat>(
         &self,
         ctx: &mut ExecCtx<'_, R>,
@@ -235,13 +225,27 @@ impl Site {
             Ok(held) => held,
             Err(e) => return Some(Err(e)),
         };
-        let (mut found, all) = match F::front(&data, max, at_end, self.exact) {
+        let (mut found, mut all) = match F::front(&data, max, at_end, self.exact) {
             Ok(found) => found,
             Err(e) => return Some(Err(e)),
         };
         if found.is_empty() && !at_end {
+            if data.len() > self.limit {
+                return Some(Err(over(self.limit)));
+            }
             let _ = told.send(Told::More);
             return None;
+        }
+        match within(&found, self.limit) {
+            fit if fit == found.len() => (),
+            0 => {
+                let _ = told.send(Told::Take(found[0].1));
+                return Some(Err(over(self.limit)));
+            }
+            fit => {
+                all = found[fit - 1].1;
+                found.truncate(fit)
+            }
         }
         let unnamed = unnamed(self.strict);
         let (read, used) = coretraits::with_display_hooks(ctx, |env| {
@@ -329,7 +333,7 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         self.site.labels(ctx, from);
-        if let (Some(input), true) = seam_arg(ctx, &mut from[2]) {
+        if let (Some(input), true) = seam_arg(ctx, &mut from[3]) {
             match stream_of(&input) {
                 Some(stream) => self.asked.push_back(stream),
                 None => {
@@ -486,17 +490,17 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         self.site.labels(ctx, from);
-        match seam_arg(ctx, &mut from[2]) {
+        match seam_arg(ctx, &mut from[3]) {
             (Some(Value::I64(n)), _) => {
                 self.batch = usize::try_from(n).unwrap_or(1).max(1)
             }
             (Some(_), _) => self.batch = usize::MAX,
             (None, _) => (),
         }
-        let (clock, clock_fired) = seam_arg(ctx, &mut from[3]);
+        let (clock, clock_fired) = seam_arg(ctx, &mut from[4]);
         let clock = clock.as_ref().and_then(rep::variant).map(|(tag, _)| tag.clone());
         self.free = clock.as_deref() == Some("Free");
-        if let (Some(stream), true) = seam_arg(ctx, &mut from[4])
+        if let (Some(stream), true) = seam_arg(ctx, &mut from[5])
             && self.run.is_none()
             && let Some(stream) = stream_of(&stream)
         {

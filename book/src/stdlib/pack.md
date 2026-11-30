@@ -14,7 +14,7 @@ written one after another need no separator, and the end of the stream
 is the error `` `Eof ``. `pack::read_many` reads a stream of them to its
 end in batches, paced by a clock where the consumer is slow, as
 [`json::read_many`](json.md#a-stream-of-records) does, and both take its
-`#buf_size`.
+`#buf_size` and its `#limit` on one value's bytes.
 
 ```graphix,fragment
 type Rec = {id: i64, tag: string};

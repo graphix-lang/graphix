@@ -7984,12 +7984,14 @@ written in Graphix — works with the same code.</p>
 <pre><code class="language-graphix">use sys::io::{Read, Close};
 
 let f = sys::fs::open(`Read, "/etc/hostname")?;
-let text = buffer::to_string(Read::read_all(f)?)?;
+let text = Read::read_all_str(f)?;
 Close::close(text ~ f)?
 </code></pre>
 <p><code>Read</code> is the one to implement if you are writing a stream of your own:
-<code>read</code> is the only required method, and <code>read_exact</code> and <code>read_all</code> are
-written in terms of it, so they come for free. The system streams
+<code>read</code> is the only required method, and <code>read_exact</code>, <code>read_all</code> (the
+stream's bytes to its end) and <code>read_all_str</code> (the same as text, an error
+where they are not UTF-8) are written in terms of it, so they come for
+free. The system streams
 override <code>read_exact</code> with a single call into the operating system,
 which reads under one lock instead of looping.</p>
 <p>A read whose call site is deleted while it runs is stopped. A
@@ -8109,6 +8111,20 @@ trait Read {
                         never()
                     }
                 }
+            }
+        }
+    };
+
+    /// Read the stream to its end and return everything it produced as
+    /// text, as `read_all` does bytes. Bytes that are not UTF-8 are an
+    /// error.
+    val read_all_str: fn(self) -&gt; Result&lt;string, `IOError(string)&gt; = |s| {
+        let all = read_all(s);
+        select all {
+            error as _ =&gt; filter_err(all),
+            bytes as b =&gt; select buffer::to_string(b) {
+                error as _ =&gt; error(`IOError("the stream is not valid UTF-8")),
+                string as t =&gt; t
             }
         }
     }
@@ -8273,6 +8289,10 @@ val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 /// says otherwise: 4 MiB.
 val default_buf_size: u64;
 
+/// The most bytes one value of a stream reader takes where nothing says
+/// otherwise: 16 MiB.
+val default_limit: u64;
+
 /// The most values a reader takes at once: a count, or no cap.
 type Batch = [i64, `All];
 
@@ -8371,7 +8391,9 @@ end in batches paced by a clock (<a href="stdlib/sys/../json.html#a-stream-of-re
 <code>#buf_size</code> bytes at a time, <code>sys::io::default_buf_size</code> (4 MiB) unless
 said. A value the buffer cut short is parsed again, from its start, with
 each read that follows, so the buffer wants to be larger than the values:
-one that fits is parsed at most twice.</p>
+one that fits is parsed at most twice. One value takes at most <code>#limit</code>
+bytes, <code>sys::io::default_limit</code> (16 MiB) unless said: a value over it is
+an <code>IOError</code>.</p>
 <p><code>sys::io::write_result(s, data)</code> writes bytes to a stream whole or answers
 the error they are, which is all a format's writer to a stream needs:
 <code>json::write</code> and <code>pack::write</code> are it over their encoders.</p>
@@ -9363,7 +9385,7 @@ type Item = {name: string, qty: i64};
 let client = http::default_client(null)$;
 // the whole of a body, as text
 let page = http::get(client, "http://localhost:8080/")$;
-let text = buffer::to_string(Read::read_all(page.body)$)$;
+let text = Read::read_all_str(page.body)$;
 // one JSON document
 let one = http::get(client, "http://localhost:8080/items/1")$;
 let item: Item = json::read(one.body)$;
@@ -9482,8 +9504,9 @@ type ReadError = [`JsonErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// error `` `Eof ``. A value that is JSON and does not read as the type
 /// asked is taken, so the next call is past it; text that is not JSON
 /// leaves the stream where it was, and every later read fails as it did.
-/// `buf_size` bytes are asked of the stream at once (4 MiB unless said):
-/// see [read_many].
+/// `buf_size` bytes are asked of the stream at once (4 MiB unless said)
+/// and one value takes at most `limit` bytes (16 MiB unless said): see
+/// [read_many].
 /// A struct of the target reads the fields it names, at every depth: a
 /// field of the data it does not name is dropped, or refused under
 /// `#strict: true`. A field the data omits reads as null where its type
@@ -9499,7 +9522,7 @@ type ReadError = [`JsonErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// `[Port, u8]` and `` [Transparent&lt;Port&gt;, `A] `` are refused. Inside the
 /// data an abstract type's `from_value` reads, abstract values are bare
 /// and carry no tag.
-val read: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, input: [string, bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
+val read: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [string, bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the values of a stream to its end, delivering them in batches: a
 /// file of records far larger than memory is one call.
@@ -9523,7 +9546,14 @@ val read: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_s
 /// unless said): values larger than it are parsed again at each read, so
 /// a stream of them wants more. A stream being read holds a buffer of
 /// that size.
-val read_many: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`JsonErr(string), `InvalidCast(string), `IOError(string)]&gt;;
+///
+/// `limit` is the most bytes one value takes (16 MiB unless said,
+/// `sys::io::default_limit`), so a stream that sends a value with no end
+/// holds no more memory than that and one read: a value over it is an
+/// `IOError` that ends the reading, after the values before it. It is
+/// taken where the stream held the whole of it, and left where it did
+/// not, since nothing says where it ends.
+val read_many: fn&lt;'b: Concrete + JsonData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`JsonErr(string), `InvalidCast(string), `IOError(string)]&gt;;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of
@@ -9622,6 +9652,14 @@ once), and one very large document is read whole:
 <code>json::read(Read::read_all(f)?)</code>. A stream being read holds a buffer of
 that size, so a program that reads many streams of small values at once
 asks for less.</p>
+<p>One value takes at most <code>#limit</code> bytes, 16 MiB unless said
+(<code>sys::io::default_limit</code>), so a peer that sends a value with no end
+holds no more of the reader's memory than that and one read. A value
+over the limit is an <code>IOError</code> that says to raise <code>#limit</code>, delivered
+after the values before it, and it ends the reading. Where the stream
+held the whole of the value it is taken, and the stream delivered again
+reads on past it; where it did not, nothing is taken, since nothing says
+where the value ends.</p>
 <h2 id="writing-to-a-stream"><a class="header" href="#writing-to-a-stream">Writing to a stream</a></h2>
 <p><code>json::write(s, value)</code> writes a value to a stream as a line of JSON, and
 <code>json::write_many(s, values)</code> writes an array of them, a line a value, in
@@ -9839,12 +9877,12 @@ type ReadError = [`PackErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
 /// `#strict: true`.
-val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
+val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the packed values of a stream to its end, delivering them in
 /// batches paced by `clock`, `buf_size` bytes asked of the stream at
-/// once, as `json::read_many` does.
-val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackErr(string), `InvalidCast(string), `IOError(string)]&gt;;
+/// once and one value at most `limit` bytes, as `json::read_many` does.
+val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackErr(string), `InvalidCast(string), `IOError(string)]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.
@@ -9872,7 +9910,7 @@ written one after another need no separator, and the end of the stream
 is the error <code>`Eof</code>. <code>pack::read_many</code> reads a stream of them to its
 end in batches, paced by a clock where the consumer is slow, as
 <a href="stdlib/json.html#a-stream-of-records"><code>json::read_many</code></a> does, and both take its
-<code>#buf_size</code>.</p>
+<code>#buf_size</code> and its <code>#limit</code> on one value's bytes.</p>
 <pre><code class="language-graphix fragment">type Rec = {id: i64, tag: string};
 let f = sys::fs::open(`Read, path)?;
 let header: {version: i64} = pack::read(f)?;

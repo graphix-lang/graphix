@@ -99,8 +99,9 @@ error: write `|req| req ~ reply`, and raise a constant error as
 selects on it, fires with it.
 
 An http body that arrives (`resp.body`, a handler's `req.body`) is a
-stream, `http::Body`, never text: `Read::read_all(resp.body)` is the
-whole of it as bytes (`buffer::to_string(..)` for text), and
+stream, `http::Body`, never text: `Read::read_all_str(resp.body)` is the
+whole of it as text (`Read::read_all` as bytes; both are methods of
+every `Read`), and
 `json::read(resp.body)`, `json::read_many`, `Lines::lines` read it as it
 comes. `request` answers with the head, before the body. A body that goes
 out (a reply's `body`, `request`'s `#body`) is `bytes`, a `string`, or

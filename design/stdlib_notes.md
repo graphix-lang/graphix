@@ -50,7 +50,11 @@ Notes on single packages that span more than one file.
   `` `Next `` and a free clock ask batches, an empty batch is `` `Eof ``
   and ends it, as an error, a `` `Stop `` and a sleep do. A value larger
   than a read is parsed again from its start at each read, the cost
-  `#buf_size` is there to avoid. Pins: `lib_tests::json`
+  `#buf_size` is there to avoid. One value takes at most `#limit` bytes
+  (`Site::found`): a whole one over it is refused and taken as a value
+  the cast refuses is, and one the stream holds more than the limit of
+  with no end in sight is refused with nothing taken, so a reader's
+  memory is the limit and one read. Pins: `lib_tests::json`
   (`json_read_many_*`, `json_reads_a_stream_one_value_a_call`,
   `stream_reads_carry_a_value_across_its_buffers`, `pack_reads_a_stream`),
   `lib_tests::sys` (`a_stream_of_ones_own_reads_under_a_buffer`).

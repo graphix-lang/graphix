@@ -167,12 +167,14 @@ written in Graphix — works with the same code.</p>
 <pre><code class="language-graphix">use sys::io::{Read, Close};
 
 let f = sys::fs::open(`Read, "/etc/hostname")?;
-let text = buffer::to_string(Read::read_all(f)?)?;
+let text = Read::read_all_str(f)?;
 Close::close(text ~ f)?
 </code></pre>
 <p><code>Read</code> is the one to implement if you are writing a stream of your own:
-<code>read</code> is the only required method, and <code>read_exact</code> and <code>read_all</code> are
-written in terms of it, so they come for free. The system streams
+<code>read</code> is the only required method, and <code>read_exact</code>, <code>read_all</code> (the
+stream's bytes to its end) and <code>read_all_str</code> (the same as text, an error
+where they are not UTF-8) are written in terms of it, so they come for
+free. The system streams
 override <code>read_exact</code> with a single call into the operating system,
 which reads under one lock instead of looping.</p>
 <p>A read whose call site is deleted while it runs is stopped. A
@@ -292,6 +294,20 @@ trait Read {
                         never()
                     }
                 }
+            }
+        }
+    };
+
+    /// Read the stream to its end and return everything it produced as
+    /// text, as `read_all` does bytes. Bytes that are not UTF-8 are an
+    /// error.
+    val read_all_str: fn(self) -&gt; Result&lt;string, `IOError(string)&gt; = |s| {
+        let all = read_all(s);
+        select all {
+            error as _ =&gt; filter_err(all),
+            bytes as b =&gt; select buffer::to_string(b) {
+                error as _ =&gt; error(`IOError("the stream is not valid UTF-8")),
+                string as t =&gt; t
             }
         }
     }
@@ -456,6 +472,10 @@ val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 /// says otherwise: 4 MiB.
 val default_buf_size: u64;
 
+/// The most bytes one value of a stream reader takes where nothing says
+/// otherwise: 16 MiB.
+val default_limit: u64;
+
 /// The most values a reader takes at once: a count, or no cap.
 type Batch = [i64, `All];
 
@@ -554,7 +574,9 @@ end in batches paced by a clock (<a href="../json.html#a-stream-of-records">json
 <code>#buf_size</code> bytes at a time, <code>sys::io::default_buf_size</code> (4 MiB) unless
 said. A value the buffer cut short is parsed again, from its start, with
 each read that follows, so the buffer wants to be larger than the values:
-one that fits is parsed at most twice.</p>
+one that fits is parsed at most twice. One value takes at most <code>#limit</code>
+bytes, <code>sys::io::default_limit</code> (16 MiB) unless said: a value over it is
+an <code>IOError</code>.</p>
 <p><code>sys::io::write_result(s, data)</code> writes bytes to a stream whole or answers
 the error they are, which is all a format's writer to a stream needs:
 <code>json::write</code> and <code>pack::write</code> are it over their encoders.</p>

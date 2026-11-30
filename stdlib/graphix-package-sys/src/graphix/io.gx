@@ -75,6 +75,7 @@ impl Write for Stderr {
 impl Close for Stderr { let close = |s| 'sys_io_close };
 
 let default_buf_size = u64:4194304;
+let default_limit = u64:16777216;
 
 impl Read for Buffered {
     let read = |s, n| 'sys_io_read;

@@ -615,6 +615,23 @@ run!(http_a_streamed_reply_lets_its_instance_go, r#"{
     matches!(v, Ok(Value::String(s)) if &**s == "a streamed reply")
 }; FuseExpect::None);
 
+// A body's text is `Read::read_all_str` of it, in a handler and in a
+// client.
+run!(http_read_all_str_is_a_bodys_text, r#"{
+    use sys::io::Read;
+    let handler = |req: http::Request| {
+        let sent = Read::read_all_str(req.body)$;
+        sent ~ {body: "you sent [sent]", headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let r = http::request(#method: `POST, #body: "text", client, "http://[addr]/")$;
+    Read::read_all_str(r.body)$
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s)) if &**s == "you sent text")
+}; FuseExpect::Jit);
+
 // A handler whose replies are readers of two types, one of them written
 // in Graphix, sends each as it is: the body's type is a union, and the
 // read that feeds it is dispatched over it.

@@ -13,13 +13,15 @@ written in Graphix — works with the same code.
 use sys::io::{Read, Close};
 
 let f = sys::fs::open(`Read, "/etc/hostname")?;
-let text = buffer::to_string(Read::read_all(f)?)?;
+let text = Read::read_all_str(f)?;
 Close::close(text ~ f)?
 ```
 
 `Read` is the one to implement if you are writing a stream of your own:
-`read` is the only required method, and `read_exact` and `read_all` are
-written in terms of it, so they come for free. The system streams
+`read` is the only required method, and `read_exact`, `read_all` (the
+stream's bytes to its end) and `read_all_str` (the same as text, an error
+where they are not UTF-8) are written in terms of it, so they come for
+free. The system streams
 override `read_exact` with a single call into the operating system,
 which reads under one lock instead of looping.
 
@@ -125,7 +127,9 @@ end in batches paced by a clock ([json](../json.md#a-stream-of-records)),
 `#buf_size` bytes at a time, `sys::io::default_buf_size` (4 MiB) unless
 said. A value the buffer cut short is parsed again, from its start, with
 each read that follows, so the buffer wants to be larger than the values:
-one that fits is parsed at most twice.
+one that fits is parsed at most twice. One value takes at most `#limit`
+bytes, `sys::io::default_limit` (16 MiB) unless said: a value over it is
+an `IOError`.
 
 `sys::io::write_result(s, data)` writes bytes to a stream whole or answers
 the error they are, which is all a format's writer to a stream needs:

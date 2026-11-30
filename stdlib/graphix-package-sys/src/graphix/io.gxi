@@ -98,6 +98,20 @@ trait Read {
                 }
             }
         }
+    };
+
+    /// Read the stream to its end and return everything it produced as
+    /// text, as `read_all` does bytes. Bytes that are not UTF-8 are an
+    /// error.
+    val read_all_str: fn(self) -> Result<string, `IOError(string)> = |s| {
+        let all = read_all(s);
+        select all {
+            error as _ => filter_err(all),
+            bytes as b => select buffer::to_string(b) {
+                error as _ => error(`IOError("the stream is not valid UTF-8")),
+                string as t => t
+            }
+        }
     }
 };
 
@@ -259,6 +273,10 @@ val take: fn(c: CursorMut) -> Result<bytes, `IOError(string)>;
 /// The bytes a stream reader asks of its stream at once where nothing
 /// says otherwise: 4 MiB.
 val default_buf_size: u64;
+
+/// The most bytes one value of a stream reader takes where nothing says
+/// otherwise: 16 MiB.
+val default_limit: u64;
 
 /// The most values a reader takes at once: a count, or no cap.
 type Batch = [i64, `All];

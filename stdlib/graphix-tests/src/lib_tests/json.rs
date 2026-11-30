@@ -144,6 +144,50 @@ run!(json_read_many_ends_at_an_error, r##"{
     array::group(r, |_, v| select v { `Eof => true, _ => false })
 }"##, prints(r#"[[i64:1, i64:2], error:["InvalidCast", "can't cast \"x\" to i64: no primitive conversion"], [i64:4], [i64:5], "Eof"]"#); FuseExpect::None);
 
+// One value takes at most `#limit` bytes. A value over it that the stream
+// holds whole is refused and taken: `read` answers the error, and
+// `read_many` the values before it, then the error, and the stream
+// delivered again reads on past it.
+run!(stream_reads_refuse_a_value_over_the_limit, r##"{
+    let one: Result<Array<i64>, json::ReadError> =
+        json::read(#limit: u64:8, sys::io::cursor(r#"[1, 2, 3, 4, 5, 6, 7, 8]"#));
+    let c = sys::io::cursor(r#"[1] [2] [3, 4, 5, 6, 7, 8, 9] [10] [11]"#);
+    let s = c;
+    let r: Result<[`Eof, Array<Array<i64>>], json::ReadError> =
+        json::read_many(#limit: u64:8, s);
+    let failed = never();
+    failed <- select r { error as e => e ~ null, _ => never() };
+    s <- failed ~ c;
+    let fits: Result<Array<i64>, json::ReadError> =
+        json::read(#limit: u64:24, sys::io::cursor(r#"[1, 2, 3, 4, 5, 6, 7, 8]"#));
+    (one, fits, array::group(r, |_, v| select v { `Eof => true, _ => false }))
+}"##, prints(r#"[error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], [i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8], [[[i64:1], [i64:2]], error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], [[i64:10], [i64:11]], "Eof"]]"#); FuseExpect::None);
+
+// A value with no end is refused as soon as the stream holds more than
+// `#limit` bytes of it, where a reader with no limit would hold all the
+// stream sends. Nothing is taken, since nothing says where it ends: the
+// bytes read are the stream's still.
+run!(stream_reads_stop_at_a_value_with_no_end, r##"{
+    use sys::io::Read;
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let b = sys::io::buffered(Slow(sys::io::cursor(r#""a string that never ends, three bytes a read"#)));
+    let r: Result<string, json::ReadError> = json::read(#limit: u64:8, b);
+    let held = Read::read(r ~ b, u64:4)$;
+    (r, buffer::to_string(held)$)
+}"##, prints(r#"[error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], "\"a s"]"#); FuseExpect::Jit);
+
+// A packed value over the limit is refused as a JSON one is.
+run!(pack_reads_refuse_a_value_over_the_limit, r##"{
+    let c = sys::io::cursor(pack::write_bytes("a string of more than eight bytes")$);
+    let over: Result<string, pack::ReadError> = pack::read(#limit: u64:8, c);
+    let fits: Result<string, pack::ReadError> =
+        pack::read(sys::io::cursor(pack::write_bytes("a string of more than eight bytes")$));
+    (over, fits)
+}"##, prints(r#"[error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], "a string of more than eight bytes"]"#); FuseExpect::Jit);
+
 // A batch is what the stream holds, up to its size: a reader waits for
 // one value at most, never for a batch to fill. Here the writer stays
 // open, and the value it wrote arrives all the same.

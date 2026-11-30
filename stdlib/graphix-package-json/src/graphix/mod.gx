@@ -1,7 +1,7 @@
 use sys::io::{Batch, Clock};
 
-let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, input: [string, bytes, 'r]| -> Result<'b, ReadError> 'json_read;
-let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, #batch: Batch = 1024, #clock: Clock = `Free, s: 'r| -> Result<[`Eof, Array<'b>], [`JsonErr(string), `InvalidCast(string), `IOError(string)]> 'json_read_many;
+let read = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, #limit: u64 = sys::io::default_limit, input: [string, bytes, 'r]| -> Result<'b, ReadError> 'json_read;
+let read_many = 'b: Concrete, 'r: BufRead |#strict: bool = false, #buf_size: u64 = sys::io::default_buf_size, #limit: u64 = sys::io::default_limit, #batch: Batch = 1024, #clock: Clock = `Free, s: 'r| -> Result<[`Eof, Array<'b>], [`JsonErr(string), `InvalidCast(string), `IOError(string)]> 'json_read_many;
 let write_str = 'a: Data |#pretty: bool = false, value: 'a| -> Result<string, `JsonErr(string)> 'json_write_str;
 let write_bytes = 'a: Data |#pretty: bool = false, value: 'a| -> Result<bytes, `JsonErr(string)> 'json_write_bytes;
 let lines = 'a: Data |#pretty: bool, values: Array<'a>| -> Result<bytes, `JsonErr(string)> 'json_write_lines;

@@ -224,6 +224,21 @@ run!(a_stream_of_ones_own_reads_under_a_buffer, r##"{
     (one, buffer::to_string(ahead)$, buffer::to_string(two)$, array::group(rest, |n, _| n == 6))
 }"##, prints(r#"[i64:10, "20 ", "20", [[i64:30], [i64:40], [i64:50], [i64:60], [i64:70], "Eof"]]"#); FuseExpect::Jit);
 
+// `read_all_str` is a stream's text to its end: of a runtime stream, of a
+// reader written in Graphix, which takes it from the trait, and an error
+// where the bytes are not UTF-8.
+run!(read_all_str_is_a_streams_text, r#"{
+    use sys::io::Read;
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let a = Read::read_all_str(sys::io::cursor("of a cursor"));
+    let b = Read::read_all_str(Slow(sys::io::cursor("of a reader of its own")));
+    let c = Read::read_all_str(sys::io::cursor(bytes:/+4=));
+    (a, b, c)
+}"#, prints(r#"["of a cursor", "of a reader of its own", error:["IOError", "the stream is not valid UTF-8"]]"#); FuseExpect::Jit);
+
 // A reader whose type is a union of a runtime stream and a stream written
 // in Graphix is buffered as either is: the read that feeds the buffer is
 // dispatched over the union, and each chunk is fed once.

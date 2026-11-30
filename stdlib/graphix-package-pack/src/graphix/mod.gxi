@@ -22,12 +22,12 @@ type ReadError = [`PackErr(string), `InvalidCast(string), `IOError(string), `Eof
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
 /// `#strict: true`.
-val read: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, input: [bytes, 'r]) -> Result<'b, ReadError>;
+val read: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -> Result<'b, ReadError>;
 
 /// Read the packed values of a stream to its end, delivering them in
 /// batches paced by `clock`, `buf_size` bytes asked of the stream at
-/// once, as `json::read_many` does.
-val read_many: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`PackErr(string), `InvalidCast(string), `IOError(string)]>;
+/// once and one value at most `limit` bytes, as `json::read_many` does.
+val read_many: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`PackErr(string), `InvalidCast(string), `IOError(string)]>;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.

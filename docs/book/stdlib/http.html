@@ -300,7 +300,7 @@ type Item = {name: string, qty: i64};
 let client = http::default_client(null)$;
 // the whole of a body, as text
 let page = http::get(client, "http://localhost:8080/")$;
-let text = buffer::to_string(Read::read_all(page.body)$)$;
+let text = Read::read_all_str(page.body)$;
 // one JSON document
 let one = http::get(client, "http://localhost:8080/items/1")$;
 let item: Item = json::read(one.body)$;
