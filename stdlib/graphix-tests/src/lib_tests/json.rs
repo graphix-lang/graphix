@@ -161,7 +161,7 @@ run!(stream_reads_refuse_a_value_over_the_limit, r##"{
     let fits: Result<Array<i64>, json::ReadError> =
         json::read(#limit: u64:24, sys::io::cursor(r#"[1, 2, 3, 4, 5, 6, 7, 8]"#));
     (one, fits, array::group(r, |_, v| select v { `Eof => true, _ => false }))
-}"##, prints(r#"[error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], [i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8], [[[i64:1], [i64:2]], error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], [[i64:10], [i64:11]], "Eof"]]"#); FuseExpect::None);
+}"##, prints(r#"[error:["IOError", "InvalidInput", "a value of more than 8 bytes: raise #limit to read it"], [i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8], [[[i64:1], [i64:2]], error:["IOError", "InvalidInput", "a value of more than 8 bytes: raise #limit to read it"], [[i64:10], [i64:11]], "Eof"]]"#); FuseExpect::None);
 
 // A value with no end is refused as soon as the stream holds more than
 // `#limit` bytes of it, where a reader with no limit would hold all the
@@ -177,7 +177,7 @@ run!(stream_reads_stop_at_a_value_with_no_end, r##"{
     let r: Result<string, json::ReadError> = json::read(#limit: u64:8, b);
     let held = select Read::read(r ~ b, u64:4)$ { `Eof => "<eof>", b => buffer::to_string(b)$ };
     (r, held)
-}"##, prints(r#"[error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], "\"a s"]"#); FuseExpect::Jit);
+}"##, prints(r#"[error:["IOError", "InvalidInput", "a value of more than 8 bytes: raise #limit to read it"], "\"a s"]"#); FuseExpect::Jit);
 
 // A packed value over the limit is refused as a JSON one is.
 run!(pack_reads_refuse_a_value_over_the_limit, r##"{
@@ -186,7 +186,7 @@ run!(pack_reads_refuse_a_value_over_the_limit, r##"{
     let fits: Result<string, pack::ReadError> =
         pack::read(sys::io::cursor(pack::write_bytes("a string of more than eight bytes")$));
     (over, fits)
-}"##, prints(r#"[error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], "a string of more than eight bytes"]"#); FuseExpect::Jit);
+}"##, prints(r#"[error:["IOError", "InvalidInput", "a value of more than 8 bytes: raise #limit to read it"], "a string of more than eight bytes"]"#); FuseExpect::Jit);
 
 // A batch is what the stream holds, up to its size: a reader waits for
 // one value at most, never for a batch to fill. Here the writer stays

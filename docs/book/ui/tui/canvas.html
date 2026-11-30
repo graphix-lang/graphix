@@ -295,7 +295,7 @@ canvas(
 <h3 id="animated-graphics"><a class="header" href="#animated-graphics">Animated Graphics</a></h3>
 <pre><code class="language-graphix">use tui::canvas::canvas;
 
-let x = cast&lt;f64&gt;(count(sys::time::timer(0.1, true)))$ * 0.1 % 10.;
+let x = cast&lt;f64&gt;(count(sys::time::timer(duration:100.ms, true)))$ * 0.1 % 10.;
 
 let moving_circle = `Circle({color: `Red, x, y: 5.0, radius: 1.0});
 

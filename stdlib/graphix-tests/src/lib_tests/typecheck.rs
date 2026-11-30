@@ -72,7 +72,7 @@ run!(
 run!(
     late_bind_mixed_deser,
     r#"{
-    let apply = |f: fn(x: bytes) -> Result<i64, [`JsonError(string), `PackError(string), `InvalidCast(string), `IOError(string), `Eof]>, data| f(data);
+    let apply = |f: fn(x: bytes) -> Result<i64, [`JsonError(string), `PackError(string), `InvalidCast(string), sys::io::IOError, `Eof]>, data| f(data);
     let a: i64 = apply(json::read, json::write_bytes(42)$)?;
     let b: i64 = apply(pack::read, pack::write_bytes(42)$)?;
     a + b

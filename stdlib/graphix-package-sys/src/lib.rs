@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use compact_str::CompactString;
 use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
-    errf, expr::ExprId, image::ImageBuf, rep, typ::FnType,
+    expr::ExprId, image::ImageBuf, rep, typ::FnType,
 };
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, EvalCachedAsync, ProgramArgs, seam_tick,
@@ -596,16 +596,16 @@ impl Halves {
         }
     }
 
-    /// `op` on the read half under [`Self::until_closed`]: the error tagged
-    /// `tag` is `stream unavailable` once the half is closed, else `{what}
-    /// failed: ..`.
+    /// `op` on the read half under [`Self::until_closed`]: the error
+    /// `fail` tells is `stream unavailable` once the half is closed, else
+    /// `{what} failed: ..` with the kind of what failed.
     pub(crate) async fn on_reader<T>(
         &self,
-        tag: &'static str,
+        fail: Fail,
         what: &str,
         op: impl AsyncFnOnce(&mut BufferedRead<ReadHalf<StreamKind>>) -> IoResult<T>,
     ) -> Result<T, Value> {
-        self.on_half(self.reader().await, tag, what, op).await
+        self.on_half(self.reader().await, fail, what, op).await
     }
 
     /// [`Self::on_reader`] over the write half.
@@ -622,24 +622,25 @@ impl Halves {
     // (x-async-io-04)
     pub(crate) async fn on_writer<T>(
         &self,
-        tag: &'static str,
+        fail: Fail,
         what: &str,
         op: impl AsyncFnOnce(&mut WriteHalf<StreamKind>) -> IoResult<T>,
     ) -> Result<T, Value> {
-        self.on_half(self.w.lock().await, tag, what, op).await
+        self.on_half(self.w.lock().await, fail, what, op).await
     }
 
     async fn on_half<H, T>(
         &self,
         mut guard: MutexGuard<'_, Option<H>>,
-        tag: &'static str,
+        fail: Fail,
         what: &str,
         op: impl AsyncFnOnce(&mut H) -> IoResult<T>,
     ) -> Result<T, Value> {
         let Some(h) = guard.as_mut() else {
-            return Err(errf!(tag, "stream unavailable"));
+            return Err(fail(IoKind::Closed, format_args!("stream unavailable")));
         };
-        self.until_closed(op(h)).await.map_err(|e| errf!(tag, "{what} failed: {e}"))
+        let told = |e| fail(IoKind::of(&e), format_args!("{what} failed: {e}"));
+        self.until_closed(op(h)).await.map_err(told)
     }
 
     /// The read half, once every earlier read has settled, with the bytes
@@ -759,6 +760,86 @@ impl Halves {
         res
     }
 }
+
+/// What kind of failure an `IOError` is, for a program to test; the text
+/// beside it is for a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    TimedOut,
+    Closed,
+    InvalidInput,
+    Other,
+}
+
+impl IoKind {
+    /// The kind of an operating system error.
+    pub fn of(e: &std::io::Error) -> Self {
+        match e.kind() {
+            ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::PermissionDenied => Self::PermissionDenied,
+            ErrorKind::AlreadyExists => Self::AlreadyExists,
+            ErrorKind::TimedOut => Self::TimedOut,
+            ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof => Self::Closed,
+            ErrorKind::InvalidInput
+            | ErrorKind::InvalidData
+            | ErrorKind::NotADirectory
+            | ErrorKind::IsADirectory => Self::InvalidInput,
+            _ => Self::Other,
+        }
+    }
+
+    /// The kind of the operating system error `e` is over, if it is over
+    /// one.
+    pub fn of_chain(e: &anyhow::Error) -> Self {
+        let os = e.chain().find_map(|e| e.downcast_ref::<std::io::Error>());
+        os.map_or(Self::Other, Self::of)
+    }
+
+    fn tag(self) -> arcstr::ArcStr {
+        use arcstr::literal;
+        match self {
+            Self::NotFound => literal!("NotFound"),
+            Self::PermissionDenied => literal!("PermissionDenied"),
+            Self::AlreadyExists => literal!("AlreadyExists"),
+            Self::TimedOut => literal!("TimedOut"),
+            Self::Closed => literal!("Closed"),
+            Self::InvalidInput => literal!("InvalidInput"),
+            Self::Other => literal!("Other"),
+        }
+    }
+}
+
+/// An `IOError` of `kind` over `text`.
+pub fn io_error(kind: IoKind, text: std::fmt::Arguments<'_>) -> Value {
+    use graphix_compiler::rep::make_variant;
+    let kind = make_variant(kind.tag(), std::iter::empty());
+    let text = Value::String(compact_str::format_compact!("{text}").as_str().into());
+    Value::Error(make_variant(arcstr::literal!("IOError"), [kind, text]).into())
+}
+
+/// The `IOError` of `what` failing with the operating system's `e`, whose
+/// kind it takes.
+pub fn io_failed(what: std::fmt::Arguments<'_>, e: &std::io::Error) -> Value {
+    io_error(IoKind::of(e), format_args!("{what}: {e}"))
+}
+
+/// [`io_error`] of a kind named bare, over a formatted text.
+#[macro_export]
+macro_rules! ioerr {
+    ($kind:ident, $($text:tt)*) => {
+        $crate::io_error($crate::IoKind::$kind, format_args!($($text)*))
+    };
+}
+
+/// How a failure on a stream's half is told: its kind and its text.
+pub(crate) type Fail = fn(IoKind, std::fmt::Arguments<'_>) -> Value;
 
 /// What a reader answers at the end of its stream.
 pub(crate) fn eof() -> Value {
@@ -1036,8 +1117,11 @@ impl EvalCachedAsync for GxTempDirEv {
             })
             .await;
             match td {
-                Err(e) => errf!("IOError", "failed to spawn create temp dir {e:?}"),
-                Ok(Err(e)) => errf!("IOError", "failed to create temp dir {e:?}"),
+                Err(e) => ioerr!(Other, "failed to spawn create temp dir {e:?}"),
+                Ok(Err(e)) => io_error(
+                    IoKind::of(&e),
+                    format_args!("failed to create temp dir {e:?}"),
+                ),
                 Ok(Ok(td)) => {
                     use std::fmt::Write;
                     let mut buf = CompactString::new("");

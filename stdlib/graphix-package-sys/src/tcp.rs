@@ -72,7 +72,11 @@ impl EvalCachedAsync for TcpShutdownEv {
         async move {
             use tokio::io::AsyncWriteExt;
             stream
-                .on_writer("TCPError", "shutdown", async |s| s.shutdown().await)
+                .on_writer(
+                    |_, text| errf!("TCPError", "{text}"),
+                    "shutdown",
+                    async |s| s.shutdown().await,
+                )
                 .await
                 .map_or_else(|e| e, |()| Value::Null)
         }

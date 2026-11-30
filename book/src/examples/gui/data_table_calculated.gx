@@ -13,7 +13,7 @@ mod icon;
 // total into the sum entry.
 
 let rv = {
-    let clock = time::timer(5, true);
+    let clock = time::timer(duration:5.s, true);
     || any(1, rand::rand(#start:0, #end:10, #clock))
 };
 

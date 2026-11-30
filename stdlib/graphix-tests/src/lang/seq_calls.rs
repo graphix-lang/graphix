@@ -321,7 +321,7 @@ async fn a_callee_reads_its_world_fresh_each_run(mode: Mode) -> Result<()> {
                 100 => || sys::fs::read_all(path),
                 _ => || sys::fs::read_all(path)
             };
-            let apply = |f: fn(p: string) -> Result<string, `IOError(string)>| f(path);
+            let apply = |f: fn(p: string) -> Result<string, sys::io::IOError>| f(path);
             let r = seq t {
                 let n = runs + 1;
                 runs <- n;

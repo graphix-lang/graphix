@@ -205,7 +205,7 @@ line_gauge(
 <h3 id="color-coded-status"><a class="header" href="#color-coded-status">Color-coded Status</a></h3>
 <pre><code class="language-graphix">use tui::{line, style, block::block, line_gauge::line_gauge};
 
-let percentage = min(100, count(sys::time::timer(0.5, true)));
+let percentage = min(100, count(sys::time::timer(duration:500.ms, true)));
 let power = cast&lt;f64&gt;(percentage)$ / 100.0;
 
 let color = select power {

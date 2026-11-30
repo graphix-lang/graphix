@@ -27,7 +27,7 @@ use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the text is not JSON, a value does
 /// not read as the type asked, the stream failed, or the stream has ended.
-type ReadError = [`JsonError(string), `InvalidCast(string), `IOError(string), `Eof];
+type ReadError = [`JsonError(string), `InvalidCast(string), sys::io::IOError, `Eof];
 
 /// Read one JSON value: the whole of a string or bytes, in the cycle the
 /// text arrives, or the next value of a stream that reads with a buffer
@@ -88,7 +88,7 @@ val read: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u
 /// `IOError` that ends the reading, after the values before it. It is
 /// taken where the stream held the whole of it, and left where it did
 /// not, since nothing says where it ends.
-val read_many: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`JsonError(string), `InvalidCast(string), `IOError(string)]>;
+val read_many: fn<'b: Concrete + JsonData, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`JsonError(string), `InvalidCast(string), sys::io::IOError]>;
 
 /// Serialize a value to a JSON string, as its type says: a struct is an
 /// object, a map an object when its key type is `string` and an array of
@@ -110,7 +110,7 @@ val write_bytes: fn<'a: Data + JsonData>(?#pretty: bool, value: 'a) -> Result<by
 
 /// What a write to a stream answers when it fails: the value is not
 /// JSON's to write, or the stream failed.
-type WriteError = [`JsonError(string), `IOError(string)];
+type WriteError = [`JsonError(string), sys::io::IOError];
 
 /// Write a value to a stream as JSON, followed by a newline, so values
 /// written one after another read back apart ([read], [read_many]): two

@@ -95,27 +95,17 @@ impl<R: Rt> Apply<R> for AfterIdle {
             val_up = tv.is_fired();
             self.last_v = Some(tv.value_cloned());
         }
-        if let Some(secs) = &self.timeout_v
+        if let Some(Value::Duration(dur)) = &self.timeout_v
             && (timeout_up || val_up || resume)
         {
-            match secs.clone().cast_to::<Duration>() {
-                Ok(dur) => {
-                    if let Some(old) = self.id.take() {
-                        ctx.release_var(old, self.eid);
-                    }
-                    let id = BindId::new();
-                    self.id = Some(id);
-                    ctx.ref_var(id, self.eid);
-                    ctx.rt.set_timer(id, dur);
-                    return self.out.ride();
-                }
-                Err(e) => {
-                    log::error!(
-                        target: graphix_compiler::FAILURE_TARGET,
-                        "after_idle: invalid timeout {secs}: {e:#}"
-                    );
-                }
+            if let Some(old) = self.id.take() {
+                ctx.release_var(old, self.eid);
             }
+            let id = BindId::new();
+            self.id = Some(id);
+            ctx.ref_var(id, self.eid);
+            ctx.rt.set_timer(id, **dur);
+            return self.out.ride();
         }
         let res = self.id.and_then(|id| {
             if ctx.event.variables.contains_key(&id) {
@@ -260,20 +250,20 @@ impl<R: Rt> Apply<R> for Timer {
         let (timeout, timeout_fired) = seam_arg(ctx, &mut from[0]);
         let (repeat, repeat_fired) = seam_arg(ctx, &mut from[1]);
         if (timeout_fired || repeat_fired)
-            && let (Some(timeout), Some(repeat)) = (timeout, repeat)
+            && let (Some(Value::Duration(dur)), Some(repeat)) = (timeout, repeat)
         {
-            match (timeout.cast_to::<Duration>(), fires(&repeat)) {
-                (Ok(dur), Some(left)) => {
-                    self.timeout = Some(dur);
+            match fires(&repeat) {
+                Some(left) => {
+                    self.timeout = Some(*dur);
                     self.left = left;
                     self.arm(ctx);
                 }
-                _ => {
+                None => {
                     self.stop(ctx);
                     self.timeout = None;
                     return self.out.set(TagValue::fired(err!(
                         literal!("TimerError"),
-                        "timer(per, rep): expected duration, bool or number >= 0"
+                        "timer: repeat must be a bool or a number that is not negative"
                     )));
                 }
             }

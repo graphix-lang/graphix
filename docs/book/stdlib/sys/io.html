@@ -199,6 +199,27 @@ where the stream ends first, and <code>`Eof</code> after that. <code>read_all</c
 readers say it the same way: <code>json::read_many</code> answers <code>`Eof</code> after
 its last batch, and <code>json::read</code> of one value answers it as its error,
 since a value read can be of any type.</p>
+<h2 id="errors"><a class="header" href="#errors">Errors</a></h2>
+<p>An io operation that fails answers <code>sys::io::IOError</code>, a tag over what
+kind of failure it was and a description:</p>
+<pre><code class="language-graphix sig">type IOErrorKind = [`NotFound, `PermissionDenied, `AlreadyExists, `TimedOut, `Closed, `InvalidInput, `Other];
+type IOError = `IOError(IOErrorKind, string);
+</code></pre>
+<p>The kind is for the program and the text for a person. "Read it, or
+start empty if it is not there" tests the kind, never the operating
+system's words:</p>
+<pre><code class="language-graphix">let notes = select sys::fs::read_all("/var/lib/app/notes.txt") {
+    error as e =&gt; select e.0 {
+        `IOError(`NotFound, _) =&gt; "",
+        `IOError(_, why) =&gt; why
+    },
+    text =&gt; text
+};
+println(notes)
+</code></pre>
+<p><code>`Closed</code> is a stream that is closed or whose peer is gone, and
+<code>`InvalidInput</code> an argument the operation cannot take, bytes that
+are not what it reads among them.</p>
 <p>A read whose call site is deleted while it runs is stopped. A
 <code>read_exact</code> or <code>read_all</code> stopped this way discards the bytes it has
 already taken, and the stream continues after them. On a
@@ -237,6 +258,25 @@ type Cursor;
 /// the end grows it, and [take] takes what it holds.
 type CursorMut;
 
+/// What kind of failure an [IOError] is, for a program to test: the text
+/// beside it is for a person. `` `Closed `` is a stream that is closed, or
+/// whose peer is gone; `` `InvalidInput `` an argument the operation
+/// cannot take, bytes that are not what it reads among them.
+type IOErrorKind = [
+    `NotFound,
+    `PermissionDenied,
+    `AlreadyExists,
+    `TimedOut,
+    `Closed,
+    `InvalidInput,
+    `Other
+];
+
+/// The error of an io operation: its kind, and what happened, in words.
+/// "Create the file if it is not there" tests the kind:
+/// `` select e.0 { `IOError(`NotFound, _) =&gt; .., _ =&gt; .. } ``.
+type IOError = `IOError(IOErrorKind, string);
+
 /// A source of bytes.
 ///
 /// The end of a stream is an event of its own: every reader answers
@@ -252,12 +292,12 @@ trait Read {
     /// Read up to n bytes from the stream. May return fewer bytes than
     /// requested if fewer are available, and `` `Eof `` at the end of
     /// the stream.
-    val read: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], `IOError(string)&gt;;
+    val read: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], IOError&gt;;
 
     /// Read exactly n bytes from the stream. Returns fewer bytes only
     /// if the stream ends before n bytes have been read, and `` `Eof ``
     /// where it had ended already.
-    val read_exact: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], `IOError(string)&gt; = |s, n| {
+    val read_exact: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], IOError&gt; = |s, n| {
         // a new request, a new stream or a new n, starts over
         let want: u64 = (s, n) ~ n;
         // the chunks keyed by arrival, joined once at the end: appending
@@ -310,7 +350,7 @@ trait Read {
     /// one value. Reads re-arm themselves until the stream ends, so a
     /// stream that never ends (a socket the peer holds open) never
     /// produces.
-    val read_all: fn(self) -&gt; Result&lt;bytes, `IOError(string)&gt; = |s| {
+    val read_all: fn(self) -&gt; Result&lt;bytes, IOError&gt; = |s| {
         let want: u64 = u64:65536;
         // keyed by arrival and joined once: see `read_exact`
         let chunks: Map&lt;u64, bytes&gt; = s ~ {};
@@ -332,12 +372,12 @@ trait Read {
     /// Read the stream to its end and return everything it produced as
     /// text, as `read_all` does bytes. Bytes that are not UTF-8 are an
     /// error.
-    val read_all_str: fn(self) -&gt; Result&lt;string, `IOError(string)&gt; = |s| {
+    val read_all_str: fn(self) -&gt; Result&lt;string, IOError&gt; = |s| {
         let all = read_all(s);
         select all {
             error as _ =&gt; filter_err(all),
             bytes as b =&gt; select buffer::to_string(b) {
-                error as _ =&gt; error(`IOError("the stream is not valid UTF-8")),
+                error as _ =&gt; error(`IOError(`InvalidInput, "the stream is not valid UTF-8")),
                 string as t =&gt; t
             }
         }
@@ -369,7 +409,7 @@ trait Lines {
     /// carrying several lines produces several events, and a chunk
     /// that ends mid-line holds the remainder until the rest arrives,
     /// so a line is never split across two events.
-    val lines: fn(self) -&gt; Result&lt;[string, `Eof], `IOError(string)&gt;;
+    val lines: fn(self) -&gt; Result&lt;[string, `Eof], IOError&gt;;
 
     /// As [Lines::lines], but each event carries every line the read
     /// made available, instead of one line per event.
@@ -377,7 +417,7 @@ trait Lines {
     /// This is the cheaper form and the one to reach for when the
     /// consumer works in batches anyway — a busy stream delivers one
     /// event per read rather than one per line. Framing is identical.
-    val lines_batched: fn(self) -&gt; Result&lt;[Array&lt;string&gt;, `Eof], `IOError(string)&gt;;
+    val lines_batched: fn(self) -&gt; Result&lt;[Array&lt;string&gt;, `Eof], IOError&gt;;
 };
 
 /// A source of bytes that holds what it has read until it is consumed.
@@ -403,10 +443,10 @@ trait BufRead {
     /// bytes stay the stream's until [BufRead::consume] or a read takes
     /// them, and are shared with it: showing them copies nothing. A system
     /// stream reads 64 MiB at once at most.
-    val fill: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], `IOError(string)&gt;;
+    val fill: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], IOError&gt;;
 
     /// Take the first n of the bytes [BufRead::fill] showed.
-    val consume: fn(self, n: u64) -&gt; Result&lt;null, `IOError(string)&gt;;
+    val consume: fn(self, n: u64) -&gt; Result&lt;null, IOError&gt;;
 };
 
 /// A sink for bytes.
@@ -416,10 +456,10 @@ trait BufRead {
 trait Write {
     /// Write bytes to the stream. Returns the number of bytes written,
     /// which may be less than the full length of data.
-    val write: fn(self, data: bytes) -&gt; Result&lt;u64, `IOError(string)&gt;;
+    val write: fn(self, data: bytes) -&gt; Result&lt;u64, IOError&gt;;
 
     /// Write all the bytes, looping until complete.
-    val write_exact: fn(self, data: bytes) -&gt; Result&lt;null, `IOError(string)&gt; = |s, data| {
+    val write_exact: fn(self, data: bytes) -&gt; Result&lt;null, IOError&gt; = |s, data| {
         let rest: bytes = (s, data) ~ data;
         let written = write(s, rest);
         select written {
@@ -428,7 +468,7 @@ trait Write {
                 select n &gt;= buffer::len(rest) {
                     true =&gt; null,
                     false =&gt; select n {
-                        u64:0 =&gt; error(`IOError("write returned 0 bytes")),
+                        u64:0 =&gt; error(`IOError(`Other, "write returned 0 bytes")),
                         _ =&gt; { rest &lt;- rest[n..]$; never() }
                     }
                 }
@@ -437,7 +477,7 @@ trait Write {
     };
 
     /// Flush any buffered writes.
-    val flush: fn(self) -&gt; Result&lt;null, `IOError(string)&gt;;
+    val flush: fn(self) -&gt; Result&lt;null, IOError&gt;;
 };
 
 /// A handle that holds an operating system resource until it is
@@ -451,7 +491,7 @@ trait Close {
     /// 5 s is given up, the stream released and the close an error.
     /// Closing an already-closed stream is a no-op; subsequent operations
     /// on a closed stream return an error.
-    val close: fn(self) -&gt; Result&lt;null, `IOError(string)&gt;;
+    val close: fn(self) -&gt; Result&lt;null, IOError&gt;;
 };
 
 impl Read for Stdin;
@@ -490,7 +530,7 @@ val cursor: fn(data: [string, bytes]) -&gt; Cursor;
 val cursor_mut: fn(data: [string, bytes]) -&gt; CursorMut;
 
 /// Take everything `c` holds, leaving it empty at its start.
-val take: fn(c: CursorMut) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+val take: fn(c: CursorMut) -&gt; Result&lt;bytes, IOError&gt;;
 
 /// The bytes a stream reader asks of its stream at once where nothing
 /// says otherwise: 4 MiB.
@@ -533,7 +573,7 @@ val buffered: fn&lt;'r: Read&gt;(r: 'r) -&gt; Buffered;
 
 /// Write `data` to `s` whole, as [Write::write_exact] does, or answer the
 /// error `data` is: what a format's writer to a stream is made of.
-val write_result: fn&lt;'w: Write, 'e: Any&gt;(s: 'w, data: Result&lt;bytes, 'e&gt;) -&gt; Result&lt;null, ['e, `IOError(string)]&gt;;
+val write_result: fn&lt;'w: Write, 'e: Any&gt;(s: 'w, data: Result&lt;bytes, 'e&gt;) -&gt; Result&lt;null, ['e, IOError]&gt;;
 </code></pre>
 <h2 id="which-stream-implements-what"><a class="header" href="#which-stream-implements-what">Which stream implements what</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>type</th><th>Read, Lines, BufRead</th><th>Write</th><th>Close</th><th>other</th></tr></thead><tbody>

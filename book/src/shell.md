@@ -226,7 +226,7 @@ mode and will render the output expression as a tui. For example,
 
 ```graphix
 〉let count = 0
-〉count <- sys::time::timer(1, true) ~ count + 1
+〉count <- sys::time::timer(duration:1.s, true) ~ count + 1
 〉tui::text::text(&"count is [count]")
 ```
 

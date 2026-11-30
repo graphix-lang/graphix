@@ -158,7 +158,7 @@
                         <h1 id="sysfs---filesystem-operations"><a class="header" href="#sysfs---filesystem-operations">sys::fs - Filesystem Operations</a></h1>
 <p>The <code>sys::fs</code> module provides functions for reading, writing, and watching files and directories.</p>
 <h2 id="interface"><a class="header" href="#interface">Interface</a></h2>
-<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close, Cursor, CursorMut};
+<pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close, Cursor, CursorMut, IOError};
 
 type FileType = [
     `Dir,
@@ -206,7 +206,7 @@ type File;
 /// A handle with a position in a finite resource.
 trait Seek {
     /// Seek to a position. Returns the new position.
-    val seek: fn(self, pos: SeekFrom) -&gt; Result&lt;u64, `IOError(string)&gt;;
+    val seek: fn(self, pos: SeekFrom) -&gt; Result&lt;u64, IOError&gt;;
 };
 
 impl Read for File;
@@ -221,27 +221,18 @@ impl Seek for CursorMut;
 mod watch;
 mod tempdir;
 
-// CR claude for eric: [structure/medium] Every stdlib error is a tag over one string:
-// 37 tags, six spelled `Err` (`DbErr`, `JsonErr`, ..) and the rest `Error`, seven of
-// them in `str`. A program can catch an `IOError` and cannot tell a missing file from a
-// denied one except by matching the operating system's text, so "create the file if it
-// is not there" needs an `is_file` call first. What a bad argument gets is not
-// predictable inside one module either: `sys::time::timer` answers a `TimerError`,
-// `after_idle` logs and answers nothing, `sub_dur` saturates. Give the io errors a kind
-// a select can test, settle one suffix, and make `after_idle` answer as `timer` does.
-// probe: design/review-2026-11-16/repro/a-stdlib-error-conventions.gx (a-stdlib-08)
 /// Read the specified file into memory as a utf8 string and return it, or an
 /// error if,
 /// - path is not a file
 /// - path is not valid utf8
 /// - an OS specific error occurs while trying to read path
-val read_all: fn(path: string) -&gt; Result&lt;string, `IOError(string)&gt;;
+val read_all: fn(path: string) -&gt; Result&lt;string, IOError&gt;;
 
 /// Read the specified file into memory as a bytes and return it, or an
 /// error if,
 /// - path is not a file
 /// - an OS specific error occurs while trying to read path
-val read_all_bin: fn(path: string) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+val read_all_bin: fn(path: string) -&gt; Result&lt;bytes, IOError&gt;;
 
 /// Map the file at `path` into memory, read only, and return its contents
 /// as bytes that are the mapping itself: no byte is read until something
@@ -256,25 +247,25 @@ val read_all_bin: fn(path: string) -&gt; Result&lt;bytes, `IOError(string)&gt;;
 /// file that something may with [read_all_bin].
 ///
 /// An error if path is not a regular file, or the OS refuses the mapping.
-val mmap: fn(path: string) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+val mmap: fn(path: string) -&gt; Result&lt;bytes, IOError&gt;;
 
 /// Write data to path. If path does not exist it will be created. If path exists it
 /// will be truncated and it's contents will be replaced with data.
-val write_all: fn(#path: string, data: string) -&gt; Result&lt;null, `IOError(string)&gt;;
+val write_all: fn(#path: string, data: string) -&gt; Result&lt;null, IOError&gt;;
 
 /// Write data to path. If path does not exist it will be created. If path exists it
 /// will be truncated and it's contents will be replaced with data.
-val write_all_bin: fn(#path: string, data: bytes) -&gt; Result&lt;null, `IOError(string)&gt;;
+val write_all_bin: fn(#path: string, data: bytes) -&gt; Result&lt;null, IOError&gt;;
 
 /// if path is a file then return path
 /// otherwise return an IOError.
-val is_file: fn(path: string) -&gt; Result&lt;string, `IOError(string)&gt;;
+val is_file: fn(path: string) -&gt; Result&lt;string, IOError&gt;;
 
 /// if path is a directory then return path, otherwise return an IOError.
-val is_dir: fn(path: string) -&gt; Result&lt;string, `IOError(string)&gt;;
+val is_dir: fn(path: string) -&gt; Result&lt;string, IOError&gt;;
 
 /// Return the metadata for a filesystem object, or an error.
-val metadata: fn(?#follow_symlinks: bool, path: string) -&gt; Result&lt;Metadata, `IOError(string)&gt;;
+val metadata: fn(?#follow_symlinks: bool, path: string) -&gt; Result&lt;Metadata, IOError&gt;;
 
 /// readdir reads a directory and returns an array of directory entries.
 /// It fails when the directory itself cannot be read; an entry below it
@@ -288,27 +279,27 @@ val readdir: fn(
     ?#follow_root_symlink: bool,
     ?#same_filesystem: bool,
     path: string
-) -&gt; Result&lt;Array&lt;DirEntry&gt;, `IOError(string)&gt;;
+) -&gt; Result&lt;Array&lt;DirEntry&gt;, IOError&gt;;
 
 /// create a directory. If all is true (default false) create all intermediate
 /// directories as well.
-val create_dir: fn(?#all: bool, path: string) -&gt; Result&lt;null, `IOError(string)&gt;;
+val create_dir: fn(?#all: bool, path: string) -&gt; Result&lt;null, IOError&gt;;
 
 /// remove a directory. If all is true (default false) then recursively remove
 /// the contents as well.
-val remove_dir: fn(?#all: bool, path: string) -&gt; Result&lt;null, `IOError(string)&gt;;
+val remove_dir: fn(?#all: bool, path: string) -&gt; Result&lt;null, IOError&gt;;
 
 /// remove a file
-val remove_file: fn(path: string) -&gt; Result&lt;null, `IOError(string)&gt;;
+val remove_file: fn(path: string) -&gt; Result&lt;null, IOError&gt;;
 
 /// Open a file with the specified mode.
-val open: fn(path: string, mode: Mode) -&gt; Result&lt;File, `IOError(string)&gt;;
+val open: fn(path: string, mode: Mode) -&gt; Result&lt;File, IOError&gt;;
 
 /// Get metadata for the open file.
-val fstat: fn(file: File) -&gt; Result&lt;Metadata, `IOError(string)&gt;;
+val fstat: fn(file: File) -&gt; Result&lt;Metadata, IOError&gt;;
 
 /// Truncate or extend the file to the specified length.
-val truncate: fn(file: File, len: u64) -&gt; Result&lt;null, `IOError(string)&gt;;
+val truncate: fn(file: File, len: u64) -&gt; Result&lt;null, IOError&gt;;
 </code></pre>
 <p>An open <code>File</code> reads, writes and closes through the <a href="io.html">sys::io</a>
 traits, and seeks through <code>Seek</code>:</p>
@@ -460,7 +451,7 @@ val create: fn(
     ?#in:[null, string],
     ?#name:[null, `Prefix(string), `Suffix(string)],
     trigger: Any
-) -&gt; Result&lt;T, `IOError(string)&gt;;
+) -&gt; Result&lt;T, sys::io::IOError&gt;;
 </code></pre>
 
                     </main>

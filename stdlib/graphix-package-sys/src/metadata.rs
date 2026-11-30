@@ -1,3 +1,4 @@
+use crate::{io_failed, ioerr};
 use std::{
     fs::FileType,
     time::{SystemTime, UNIX_EPOCH},
@@ -5,7 +6,7 @@ use std::{
 
 use arcstr::{ArcStr, literal};
 use chrono::{DateTime, TimeDelta, Utc};
-use graphix_compiler::{errf, rep};
+use graphix_compiler::rep;
 use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_derive::IntoValue;
 use netidx_value::Value;
@@ -25,9 +26,9 @@ impl EvalCachedAsync for IsFileEv {
     fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             match tokio::fs::metadata(&*path).await {
-                Err(e) => errf!("IOError", "can't stat {path}: {e}"),
+                Err(e) => io_failed(format_args!("can't stat {path}"), &e),
                 Ok(m) if m.is_file() => Value::String(path),
-                Ok(_) => errf!("IOError", "{path}: not a file"),
+                Ok(_) => ioerr!(InvalidInput, "{path}: not a file"),
             }
         }
     }
@@ -50,9 +51,9 @@ impl EvalCachedAsync for IsDirEv {
     fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             match tokio::fs::metadata(&*path).await {
-                Err(e) => errf!("IOError", "can't stat {path}: {e}"),
+                Err(e) => io_failed(format_args!("can't stat {path}"), &e),
                 Ok(m) if m.is_dir() => Value::String(path),
-                Ok(_) => errf!("IOError", "{path}: not a directory"),
+                Ok(_) => ioerr!(InvalidInput, "{path}: not a directory"),
             }
         }
     }
@@ -166,7 +167,7 @@ impl EvalCachedAsync for MetadataEv {
                 tokio::fs::symlink_metadata(&*path).await
             };
             match md {
-                Err(e) => errf!("IOError", "could not stat {path}: {e}"),
+                Err(e) => io_failed(format_args!("could not stat {path}"), &e),
                 Ok(m) => convert_metadata(m),
             }
         }
@@ -187,10 +188,11 @@ pub(crate) mod test {
         let Value::Error(error) = value else {
             panic!("expected IOError, got {value:?}")
         };
-        let Some((tag, [Value::String(message)])) = rep::variant(error) else {
-            panic!("expected tagged error text")
+        let Some((tag, [kind, Value::String(message)])) = rep::variant(error) else {
+            panic!("expected a tagged error's kind and text")
         };
         assert_eq!(tag, "IOError");
+        assert!(rep::variant(kind).is_some(), "the kind is a variant: {kind:?}");
         assert!(message.contains(path), "path missing: {message}");
         assert!(!message.contains("Os {"), "debug error: {message}");
         assert!(!message.contains("Caused by:"), "debug context: {message}");

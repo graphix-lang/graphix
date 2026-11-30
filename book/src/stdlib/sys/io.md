@@ -53,6 +53,35 @@ readers say it the same way: `json::read_many` answers `` `Eof `` after
 its last batch, and `json::read` of one value answers it as its error,
 since a value read can be of any type.
 
+## Errors
+
+An io operation that fails answers `sys::io::IOError`, a tag over what
+kind of failure it was and a description:
+
+```graphix,sig
+type IOErrorKind = [`NotFound, `PermissionDenied, `AlreadyExists, `TimedOut, `Closed, `InvalidInput, `Other];
+type IOError = `IOError(IOErrorKind, string);
+```
+
+The kind is for the program and the text for a person. "Read it, or
+start empty if it is not there" tests the kind, never the operating
+system's words:
+
+```graphix
+let notes = select sys::fs::read_all("/var/lib/app/notes.txt") {
+    error as e => select e.0 {
+        `IOError(`NotFound, _) => "",
+        `IOError(_, why) => why
+    },
+    text => text
+};
+println(notes)
+```
+
+`` `Closed `` is a stream that is closed or whose peer is gone, and
+`` `InvalidInput `` an argument the operation cannot take, bytes that
+are not what it reads among them.
+
 A read whose call site is deleted while it runs is stopped. A
 `read_exact` or `read_all` stopped this way discards the bytes it has
 already taken, and the stream continues after them. On a

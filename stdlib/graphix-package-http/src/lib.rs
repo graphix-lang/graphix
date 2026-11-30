@@ -125,7 +125,9 @@ fn capped(
     max: u64,
     declared: Option<u64>,
 ) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
-    let over = move || Error::other(format!("body over #max_body ({max} bytes)"));
+    let over = move || {
+        Error::new(ErrorKind::InvalidData, format!("body over #max_body ({max} bytes)"))
+    };
     let left = declared.is_none_or(|n| n <= max).then_some(max);
     futures::stream::try_unfold(
         (Box::pin(arriving), left),

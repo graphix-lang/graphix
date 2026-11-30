@@ -1,7 +1,7 @@
 use super::{convert_path, metadata::convert_filetype};
+use crate::{IoKind, io_error, io_failed, ioerr};
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
-use graphix_compiler::errf;
 use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_derive::IntoValue;
 use netidx_value::{ValArray, Value};
@@ -89,12 +89,15 @@ impl EvalCachedAsync for ReadDirEv {
         async move {
             let args = match args {
                 Ok(args) => args,
-                Err(s) => return errf!("IOError", "{s}"),
+                Err(s) => return ioerr!(InvalidInput, "{s}"),
             };
             let path = args.path.clone();
             match tokio::task::spawn_blocking(|| blocking_walkdir(args)).await {
-                Err(e) => errf!("IOError", "could not read directory {path}: {e}"),
-                Ok(Err(e)) => errf!("IOError", "could not read directory {path}: {e:#}"),
+                Err(e) => ioerr!(Other, "could not read directory {path}: {e}"),
+                Ok(Err(e)) => io_error(
+                    IoKind::of_chain(&e),
+                    format_args!("could not read directory {path}: {e:#}"),
+                ),
                 Ok(Ok(mut ents)) => {
                     #[derive(IntoValue)]
                     #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -142,7 +145,9 @@ impl EvalCachedAsync for CreateDirOp {
             };
             match result {
                 Ok(()) => Value::Null,
-                Err(e) => errf!("IOError", "could not create directory {path}: {e}"),
+                Err(e) => {
+                    io_failed(format_args!("could not create directory {path}"), &e)
+                }
             }
         }
     }
@@ -171,7 +176,9 @@ impl EvalCachedAsync for RemoveDirOp {
             };
             match result {
                 Ok(()) => Value::Null,
-                Err(e) => errf!("IOError", "could not remove directory {path}: {e}"),
+                Err(e) => {
+                    io_failed(format_args!("could not remove directory {path}"), &e)
+                }
             }
         }
     }

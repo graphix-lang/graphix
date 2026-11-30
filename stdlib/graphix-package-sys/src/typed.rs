@@ -2,6 +2,7 @@
 //! stream's buffer by a task, and cast on the runtime's thread.
 
 use crate::{Halves, eof, io::MAX_FILL, stream_of};
+use crate::{io_failed, ioerr};
 use anyhow::Result;
 use bytes::Bytes;
 use futures::{SinkExt, channel::mpsc};
@@ -9,7 +10,6 @@ use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
     Rt, Scope, TagValue,
     effects::Effect,
-    errf,
     expr::ExprId,
     image::{self, ImageBuf},
     node::coretraits,
@@ -63,7 +63,7 @@ enum Told {
 const DEFAULT_LIMIT: usize = 16 << 20;
 
 fn over(limit: usize) -> Value {
-    errf!("IOError", "a value of more than {limit} bytes: raise #limit to read it")
+    ioerr!(InvalidInput, "a value of more than {limit} bytes: raise #limit to read it")
 }
 
 /// How many of the values `found` come before the first that takes more
@@ -93,7 +93,7 @@ async fn read_front(
     let mut at_end = false;
     loop {
         let held = match guard.as_mut() {
-            None => Err(errf!("IOError", "stream unavailable")),
+            None => Err(ioerr!(Closed, "stream unavailable")),
             Some(s) => {
                 let read = match more {
                     false => Ok(()),
@@ -104,7 +104,7 @@ async fn read_front(
                 };
                 match read {
                     Ok(()) => Ok((s.show(), at_end)),
-                    Err(e) => Err(errf!("IOError", "read failed: {e}")),
+                    Err(e) => Err(io_failed(format_args!("read failed"), &e)),
                 }
             }
         };

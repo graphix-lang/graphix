@@ -18,4 +18,4 @@ val create: fn(
     ?#in:[null, string],
     ?#name:[null, `Prefix(string), `Suffix(string)],
     trigger: Any
-) -> Result<T, `IOError(string)>;
+) -> Result<T, sys::io::IOError>;

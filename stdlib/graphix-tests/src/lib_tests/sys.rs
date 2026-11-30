@@ -101,14 +101,14 @@ const WRITE_EXACT_ZERO: &str = r#"
     type Sink = Abstract<null>;
     impl Write for Sink {
         let write = |s, data| {
-            let result: Result<u64, `IOError(string)> = select count((s, data)) {
+            let result: Result<u64, sys::io::IOError> = select count((s, data)) {
                 1 => u64:0,
-                _ => error(`IOError("write retried after returning zero"))
+                _ => error(`IOError(`Other, "write retried after returning zero"))
             };
             result
         };
         let flush = |s| {
-            let result: Result<null, `IOError(string)> = s ~ null;
+            let result: Result<null, sys::io::IOError> = s ~ null;
             result
         }
     };
@@ -117,7 +117,7 @@ const WRITE_EXACT_ZERO: &str = r#"
     let full = Write::write_exact(sink, buffer::from_string("hello"));
     let result = never();
     catch(e) select (e.0).error {
-        `IOError(message) => result <- empty ~ (message == "write returned 0 bytes")
+        `IOError(_, message) => result <- empty ~ (message == "write returned 0 bytes")
     };
     full?;
     result
@@ -128,18 +128,43 @@ run!(write_exact_zero, WRITE_EXACT_ZERO, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
 
-const AFTER_IDLE_INVALID_TIMEOUT: &str = r#"
-{
-    let timeout = 0.05;
-    timeout <- once(timeout) ~ -1.0;
-    let result = sys::time::after_idle(timeout, 7);
-    result ~ (result == 7 && timeout == -1.0)
-}
-"#;
+// An IOError says what kind of failure it is, for a select to test: a
+// missing file, a file that is there already, a stream that is closed.
+// "Read it, or start empty if it is not there" tests the kind, never the
+// operating system's words.
+run!(io_errors_say_their_kind, r#"{
+    use sys::io::{Read, Close, IOError};
+    let kind = |e: IOError| select e { `IOError(k, _) => k };
+    let temp = sys::fs::tempdir::create(null)$;
+    let path = sys::join_path(sys::fs::tempdir::path(temp), "notes.txt");
+    let first = select sys::fs::read_all(path) {
+        error as e => select e.0 { `IOError(`NotFound, _) => "", _ => "failed" },
+        s => s
+    };
+    let wrote = sys::fs::write_all(#path: first ~ path, "kept")$;
+    let again = sys::fs::open(wrote ~ path, `CreateNew);
+    let there = select again { error as e => kind(e.0), _ => `Other };
+    let c = sys::io::cursor("x");
+    let closed = Close::close(c)$;
+    let late = select Read::read(closed ~ c, u64:1) { error as e => kind(e.0), _ => `Other };
+    (first, there, late)
+}"#, prints(r#"["", "AlreadyExists", "Closed"]"#); FuseExpect::Jit);
 
-run!(after_idle_invalid_timeout, AFTER_IDLE_INVALID_TIMEOUT, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::None);
+// A timer's timeout is a duration, which is never invalid, so no timer
+// can be handed a bad one: a number is refused by the check, and becomes a
+// duration through a cast, where a negative one is the cast's error.
+run!(a_timer_takes_a_duration, r#"{
+    let made: Result<duration, `InvalidCast(string)> = cast<duration>(0.05);
+    let bad: Result<duration, `InvalidCast(string)> = cast<duration>(-1.0);
+    let result = sys::time::after_idle(made$, 7);
+    result ~ (result, is_err(bad))
+}"#, prints("[i64:7, true]"); FuseExpect::Jit);
+
+run!(after_idle_refuses_a_number, r#"sys::time::after_idle(0.05, 7)"#,
+    refused("duration does not contain f64"); FuseExpect::None);
+
+run!(timer_refuses_a_number, r#"sys::time::timer(1, true)"#,
+    refused("duration does not contain i64"); FuseExpect::None);
 
 // CR claude for claude: [test-gap/low] handle_accessors_are_sync and
 // born_builtins_and_parse_are_sync carry `; build_only`, the `run!` form for a refusal
@@ -204,7 +229,7 @@ run!(a_cursor_reads_fills_and_seeks, r#"{
     let end = BufRead::fill(all ~ c, u64:4)$;
     let s = |b: [bytes, `Eof]| select b { `Eof => "<eof>", b => buffer::to_string(b)$ };
     (s(a), s(f), s(g), over, at, s(all), s(end))
-}"#, prints(r#"["hel", "lo\nw", "w", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n", "<eof>"]"#); FuseExpect::Jit);
+}"#, prints(r#"["hel", "lo\nw", "w", error:["IOError", "InvalidInput", "consume of more than the stream holds"], u64:0, "hello\nworld\n", "<eof>"]"#); FuseExpect::Jit);
 
 // A stream written in Graphix that only reads, here three bytes a read,
 // takes a buffer from `buffered`. The wrapper fills from it, consumes,
@@ -261,7 +286,7 @@ run!(read_all_str_is_a_streams_text, r#"{
     let b = Read::read_all_str(Slow(sys::io::cursor("of a reader of its own")));
     let c = Read::read_all_str(sys::io::cursor(bytes:/+4=));
     (a, b, c)
-}"#, prints(r#"["of a cursor", "of a reader of its own", error:["IOError", "the stream is not valid UTF-8"]]"#); FuseExpect::Jit);
+}"#, prints(r#"["of a cursor", "of a reader of its own", error:["IOError", "InvalidInput", "the stream is not valid UTF-8"]]"#); FuseExpect::Jit);
 
 // A reader whose type is a union of a runtime stream and a stream written
 // in Graphix is buffered as either is: the read that feeds the buffer is

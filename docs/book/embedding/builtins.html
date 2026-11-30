@@ -183,7 +183,7 @@ holds a <code>Stale</code> value from before, or has no value at all
 (<code>FreshBottom</code>, <code>StaleBottom</code>). <code>once</code> passes its argument's first
 <code>Fired</code> through and is <code>Stale</code> from then on. Consider the example
 program,</p>
-<pre><code class="language-graphix">let clock = sys::time::timer(1, true);
+<pre><code class="language-graphix">let clock = sys::time::timer(duration:1.s, true);
 println(once(clock))
 </code></pre>
 <p>We expect this example to print the datetime exactly one time. The
@@ -196,7 +196,7 @@ When the timer fires, the approximate sequence of events is,</p>
 <ul>
 <li><code>let clock = ..</code>: the toplevel <code>Bind</code> updates its right side
 <ul>
-<li><code>sys::time::timer(1, true)</code> finds its event and returns <code>Fired(DateTime(..))</code></li>
+<li><code>sys::time::timer(duration:1.s, true)</code> finds its event and returns <code>Fired(DateTime(..))</code></li>
 <li>the bind delivers <code>clock</code>'s new value to the event, and the
 runtime schedules what reads <code>clock</code></li>
 </ul>

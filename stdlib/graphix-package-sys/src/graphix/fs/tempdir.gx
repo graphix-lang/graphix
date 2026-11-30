@@ -3,4 +3,4 @@ let create = |
     #in: [null, string] = null,
     #name: [null, `Prefix(string), `Suffix(string)] = null,
     trigger: Any
-| -> Result<T, `IOError(string)> 'sys_tempdir;
+| -> Result<T, sys::io::IOError> 'sys_tempdir;

@@ -1,6 +1,7 @@
+use crate::{io_failed, ioerr};
 use arcstr::ArcStr;
 use bytes::Bytes;
-use graphix_compiler::{errf, rep};
+use graphix_compiler::rep;
 use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_value::Value;
 use std::{
@@ -47,14 +48,14 @@ impl EvalCachedAsync for FileOpenEv {
                 "CreateNew" => {
                     opts.read(true).write(true).create_new(true);
                 }
-                other => return errf!("IOError", "unknown mode: {other}"),
+                other => return ioerr!(InvalidInput, "unknown mode: {other}"),
             };
             match opts.open(&*path).await {
                 Ok(mut file) => {
                     file.set_max_buf_size(crate::io::MAX_FILL as usize);
                     wrap_file(StreamKind::duplex(file))
                 }
-                Err(e) => errf!("IOError", "could not open {path}: {e}"),
+                Err(e) => io_failed(format_args!("could not open {path}"), &e),
             }
         }
     }
@@ -82,12 +83,12 @@ impl EvalCachedAsync for FileSeekEv {
         async move {
             stream.stop_lines();
             let Some(mut kind) = stream.take().await else {
-                return errf!("IOError", "stream unavailable");
+                return ioerr!(Closed, "stream unavailable");
             };
             let pos = match pos {
                 SeekFrom::Current(n) => match n.checked_sub(kind.buffered_len() as i64) {
                     Some(n) => SeekFrom::Current(n),
-                    None => return errf!("IOError", "seek offset is out of range"),
+                    None => return ioerr!(InvalidInput, "seek offset is out of range"),
                 },
                 pos => pos,
             };
@@ -97,13 +98,16 @@ impl EvalCachedAsync for FileSeekEv {
                 None => match kind.downcast_mut::<crate::memory::Memory>() {
                     Some(m) => m.seek(pos),
                     None => {
-                        return errf!("IOError", "this stream has no position to seek");
+                        return ioerr!(
+                            InvalidInput,
+                            "this stream has no position to seek"
+                        );
                     }
                 },
             };
             match at {
                 Ok(n) => Value::U64(n),
-                Err(e) => errf!("IOError", "seek failed: {e}"),
+                Err(e) => io_failed(format_args!("seek failed"), &e),
             }
         }
     }
@@ -138,14 +142,14 @@ impl EvalCachedAsync for FileFstatEv {
     fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             let Some(kind) = stream.take().await else {
-                return errf!("IOError", "stream unavailable");
+                return ioerr!(Closed, "stream unavailable");
             };
             match kind.downcast_ref::<tokio::fs::File>() {
                 Some(f) => match f.metadata().await {
                     Ok(m) => convert_metadata(m),
-                    Err(e) => errf!("IOError", "fstat failed: {e}"),
+                    Err(e) => io_failed(format_args!("fstat failed"), &e),
                 },
-                None => errf!("IOError", "fstat is only supported on file streams"),
+                None => ioerr!(InvalidInput, "fstat is only supported on file streams"),
             }
         }
     }
@@ -169,14 +173,16 @@ impl EvalCachedAsync for FileTruncateEv {
     fn eval((stream, len): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             let Some(kind) = stream.take().await else {
-                return errf!("IOError", "stream unavailable");
+                return ioerr!(Closed, "stream unavailable");
             };
             match kind.downcast_ref::<tokio::fs::File>() {
                 Some(f) => match f.set_len(len).await {
                     Ok(()) => Value::Null,
-                    Err(e) => errf!("IOError", "truncate failed: {e}"),
+                    Err(e) => io_failed(format_args!("truncate failed"), &e),
                 },
-                None => errf!("IOError", "truncate is only supported on file streams"),
+                None => {
+                    ioerr!(InvalidInput, "truncate is only supported on file streams")
+                }
             }
         }
     }
@@ -200,7 +206,7 @@ impl EvalCachedAsync for ReadAllOp {
         async move {
             match tokio::fs::read_to_string(&*path).await {
                 Ok(s) => Value::from(s),
-                Err(e) => errf!("IOError", "could not read {path}: {e}"),
+                Err(e) => io_failed(format_args!("could not read {path}"), &e),
             }
         }
     }
@@ -224,7 +230,7 @@ impl EvalCachedAsync for ReadAllBinOp {
         async move {
             match tokio::fs::read(&*path).await {
                 Ok(s) => Value::from(Bytes::from(s)),
-                Err(e) => errf!("IOError", "could not read {path}: {e}"),
+                Err(e) => io_failed(format_args!("could not read {path}"), &e),
             }
         }
     }
@@ -269,8 +275,8 @@ impl EvalCachedAsync for MmapOp {
             let opened = path.clone();
             match tokio::task::spawn_blocking(move || map_file(&opened)).await {
                 Ok(Ok(bytes)) => Value::from(bytes),
-                Ok(Err(e)) => errf!("IOError", "could not map {path}: {e}"),
-                Err(e) => errf!("IOError", "could not map {path}: {e}"),
+                Ok(Err(e)) => io_failed(format_args!("could not map {path}"), &e),
+                Err(e) => ioerr!(Other, "could not map {path}: {e}"),
             }
         }
     }
@@ -319,7 +325,7 @@ impl EvalCachedAsync for WriteAllOp {
         async move {
             match tokio::fs::write(&*path, &*value).await {
                 Ok(()) => Value::Null,
-                Err(e) => errf!("IOError", "could not write {path}: {e}"),
+                Err(e) => io_failed(format_args!("could not write {path}"), &e),
             }
         }
     }
@@ -343,7 +349,7 @@ impl EvalCachedAsync for WriteAllBinOp {
         async move {
             match tokio::fs::write(&*path, &*value).await {
                 Ok(()) => Value::Null,
-                Err(e) => errf!("IOError", "could not write {path}: {e}"),
+                Err(e) => io_failed(format_args!("could not write {path}"), &e),
             }
         }
     }
@@ -367,7 +373,7 @@ impl EvalCachedAsync for RemoveFileOp {
         async move {
             match tokio::fs::remove_file(&*path).await {
                 Ok(()) => Value::Null,
-                Err(e) => errf!("IOError", "could not remove file {path}: {e}"),
+                Err(e) => io_failed(format_args!("could not remove file {path}"), &e),
             }
         }
     }

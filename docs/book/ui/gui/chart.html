@@ -614,7 +614,7 @@ charts).</li>
 mod icon;
 
 let rate = 0.;
-let clock = sys::time::timer(1. - rate, true);
+let clock = sys::time::timer(cast&lt;duration&gt;(1. - rate)$, true);
 let x = cast&lt;f64&gt;(count(clock))$;
 
 let series = |start, end| {

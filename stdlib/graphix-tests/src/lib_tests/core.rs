@@ -83,7 +83,7 @@ run!(skip_zero, SKIP_ZERO, prints("[i64:1, i64:2, i64:3]"); FuseExpect::Jit);
 
 const SKIP_ALL: &str = r#"
 {
-  let timeout = sys::time::timer(1, false) ~ 0;
+  let timeout = sys::time::timer(duration:1.s, false) ~ 0;
   any(skip(#n: 5, array::iter([1, 2, 3])), timeout)
 }
 "#;
@@ -101,7 +101,7 @@ run!(take, TAKE, is(Value::I64(3)); FuseExpect::None);
 
 const TAKE_ZERO: &str = r#"
 {
-  let timeout = sys::time::timer(1, false) ~ 0;
+  let timeout = sys::time::timer(duration:1.s, false) ~ 0;
   any(take(#n: 0, array::iter([1, 2, 3])), timeout)
 }
 "#;
@@ -710,7 +710,7 @@ run!(hold_no_trigger, HOLD_NO_TRIGGER, is(Value::I64(0)); FuseExpect::None);
 
 const HOLD_MULTIPLE_VALUES: &str = r#"
 {
-  let clock = sys::time::timer(0.5, false) ~ 1;
+  let clock = sys::time::timer(duration:500.ms, false) ~ 1;
   let values = [100, 200, 300];
   // Only the last value should be held when clock fires
   hold(#clock, array::iter(values))

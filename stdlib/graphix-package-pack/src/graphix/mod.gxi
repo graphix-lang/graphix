@@ -13,7 +13,7 @@ use sys::io::{BufRead, Write};
 /// What a read answers when it fails: the bytes are no packed value, a
 /// value does not read as the type asked, the stream failed, or the
 /// stream has ended.
-type ReadError = [`PackError(string), `InvalidCast(string), `IOError(string), `Eof];
+type ReadError = [`PackError(string), `InvalidCast(string), sys::io::IOError, `Eof];
 
 /// Decode one packed value: the whole of `bytes`, in the cycle they
 /// arrive, or the next value of a stream that reads with a buffer
@@ -27,7 +27,7 @@ val read: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit
 /// Read the packed values of a stream to its end, delivering them in
 /// batches paced by `clock`, `buf_size` bytes asked of the stream at
 /// once and one value at most `limit` bytes, as `json::read_many` does.
-val read_many: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`PackError(string), `InvalidCast(string), `IOError(string)]>;
+val read_many: fn<'b: Concrete, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -> Result<[`Eof, Array<'b>], [`PackError(string), `InvalidCast(string), sys::io::IOError]>;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant and list kinds. Abstract values write through their Cast impl.
@@ -37,7 +37,7 @@ val write_bytes: fn<'a: Data>(value: 'a) -> Result<bytes, `PackError(string)>;
 
 /// What a write to a stream answers when it fails: the value does not
 /// pack, or the stream failed.
-type WriteError = [`PackError(string), `IOError(string)];
+type WriteError = [`PackError(string), sys::io::IOError];
 
 /// Write a packed value to a stream. Packed values frame themselves, so
 /// values written one after another read back apart ([read],

@@ -33,7 +33,7 @@ holds a `Stale` value from before, or has no value at all
 program,
 
 ```graphix
-let clock = sys::time::timer(1, true);
+let clock = sys::time::timer(duration:1.s, true);
 println(once(clock))
 ```
 
@@ -46,7 +46,7 @@ the toplevel node (`let clock = ...`) depends on the timer's event.
 When the timer fires, the approximate sequence of events is,
 
 - `let clock = ..`: the toplevel `Bind` updates its right side
-    - `sys::time::timer(1, true)` finds its event and returns `Fired(DateTime(..))`
+    - `sys::time::timer(duration:1.s, true)` finds its event and returns `Fired(DateTime(..))`
     - the bind delivers `clock`'s new value to the event, and the
       runtime schedules what reads `clock`
 - `println(once(clock))`: the toplevel `CallSite` updates its argument

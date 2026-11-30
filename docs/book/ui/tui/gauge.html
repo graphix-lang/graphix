@@ -199,7 +199,7 @@ gauge(
 <h3 id="progress-with-color-thresholds"><a class="header" href="#progress-with-color-thresholds">Progress with Color Thresholds</a></h3>
 <pre><code class="language-graphix">use tui::{line, span, style, block::block, gauge::gauge};
 
-let percentage = min(100, count(sys::time::timer(0.5, true)));
+let percentage = min(100, count(sys::time::timer(duration:500.ms, true)));
 let power = cast&lt;f64&gt;(percentage)$ / 100.0;
 
 let color = select power {

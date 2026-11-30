@@ -2331,6 +2331,29 @@ run!(
     "#
 );
 
+// A trait's signature may name a type of the module that declares it,
+// and an impl in another module whose method writes no types takes the
+// signature's: the name means what it meant where the trait was declared,
+// though the impl's module cannot see it.
+run!(
+    trait_signature_names_a_type_of_its_module,
+    prints(r#"["Size", i64:3, "m"]"#),
+    "/test.gx" => r#"
+        mod m;
+        type Meters = Abstract<i64>;
+        impl m::Sized for Meters { let size = |x| `Size(x.0, "m") };
+        let result = m::Sized::size(Meters(3))
+    "#,
+    "/test/m.gxi" => r#"
+        type Size = `Size(i64, string);
+        trait Sized { val size: fn(self) -> Size };
+        val none: Size
+    "#,
+    "/test/m.gx" => r#"
+        let none = `Size(0, "")
+    "#
+);
+
 // A loaded source is `typecheck1`'d like a file: a module-level call
 // with a labeled default gets its default materialized.
 const DYNAMIC_MODULE_TC1: &str = r#"

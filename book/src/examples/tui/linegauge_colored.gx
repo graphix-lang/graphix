@@ -1,6 +1,6 @@
 use tui::{line, style, block::block, line_gauge::line_gauge};
 
-let percentage = min(100, count(sys::time::timer(0.5, true)));
+let percentage = min(100, count(sys::time::timer(duration:500.ms, true)));
 let power = cast<f64>(percentage)$ / 100.0;
 
 let color = select power {

@@ -1,3 +1,4 @@
+use crate::{io_error, io_failed, ioerr};
 use anyhow::Result;
 use bytes::{BufMut, Bytes};
 use compact_str::format_compact;
@@ -5,7 +6,6 @@ use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
     effects::Effect,
-    errf,
     expr::ExprId,
     image::{self, ImageBuf},
     typ::FnType,
@@ -66,7 +66,7 @@ impl EvalCachedAsync for IoReadEv {
     fn eval((stream, n, ticket): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             stream
-                .on_reader("IOError", "read", async |s| {
+                .on_reader(io_error, "read", async |s| {
                     ticket.enter();
                     read_chunk(s, n).await
                 })
@@ -208,7 +208,7 @@ fn line_reader(
                 let mut out = LBATCH.take();
                 let done = match read {
                     Err(e) => {
-                        out.push((id, errf!("IOError", "read failed: {e}")));
+                        out.push((id, io_failed(format_args!("read failed"), &e)));
                         true
                     }
                     Ok(n) => {
@@ -239,8 +239,8 @@ fn line_reader(
                         if held.len() > MAX_LINE {
                             out.push((
                                 id,
-                                errf!(
-                                    "IOError",
+                                ioerr!(
+                                    InvalidInput,
                                     "a line is longer than {MAX_LINE} bytes"
                                 ),
                             ));
@@ -451,7 +451,7 @@ impl EvalCachedAsync for IoReadExactEv {
             // the buffer grows as bytes arrive, not to n
             let mut buf = Vec::new();
             stream
-                .on_reader("IOError", "read_exact", async |s| {
+                .on_reader(io_error, "read_exact", async |s| {
                     ticket.enter();
                     s.take(n).read_to_end(&mut buf).await
                 })
@@ -486,7 +486,7 @@ impl EvalCachedAsync for IoReadAllEv {
         async move {
             let mut buf = Vec::new();
             stream
-                .on_reader("IOError", "read_all", async |s| {
+                .on_reader(io_error, "read_all", async |s| {
                     ticket.enter();
                     s.read_to_end(&mut buf).await
                 })
@@ -514,7 +514,7 @@ impl EvalCachedAsync for IoWriteEv {
     fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             stream
-                .on_writer("IOError", "write", async |s| s.write(&data).await)
+                .on_writer(io_error, "write", async |s| s.write(&data).await)
                 .await
                 .map_or_else(|e| e, |n| Value::U64(n as u64))
         }
@@ -539,7 +539,7 @@ impl EvalCachedAsync for IoWriteExactEv {
     fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             stream
-                .on_writer("IOError", "write_exact", async |s| s.write_all(&data).await)
+                .on_writer(io_error, "write_exact", async |s| s.write_all(&data).await)
                 .await
                 .map_or_else(|e| e, |()| Value::Null)
         }
@@ -563,7 +563,7 @@ impl EvalCachedAsync for IoFlushEv {
     fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             stream
-                .on_writer("IOError", "flush", async |s| s.flush().await)
+                .on_writer(io_error, "flush", async |s| s.flush().await)
                 .await
                 .map_or_else(|e| e, |()| Value::Null)
         }
@@ -605,7 +605,7 @@ impl EvalCachedAsync for IoCloseEv {
         async move {
             match stream.close().await {
                 Ok(()) => Value::Null,
-                Err(e) => errf!("IOError", "close failed: {e}"),
+                Err(e) => io_failed(format_args!("close failed"), &e),
             }
         }
     }
@@ -636,7 +636,7 @@ impl EvalCachedAsync for IoFillEv {
     fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             stream
-                .on_reader("IOError", "read", async |s| {
+                .on_reader(io_error, "read", async |s| {
                     if s.held() == 0 {
                         s.read_more(n.clamp(1, MAX_FILL) as usize).await?;
                     }
@@ -666,14 +666,16 @@ impl EvalCachedAsync for IoConsumeEv {
     fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             let consumed = stream
-                .on_reader("IOError", "consume", async |s| {
+                .on_reader(io_error, "consume", async |s| {
                     Ok(usize::try_from(n).is_ok_and(|n| s.consume(n)))
                 })
                 .await;
             match consumed {
                 Err(e) => e,
                 Ok(true) => Value::Null,
-                Ok(false) => errf!("IOError", "consume of more than the stream holds"),
+                Ok(false) => {
+                    ioerr!(InvalidInput, "consume of more than the stream holds")
+                }
             }
         }
     }
@@ -846,11 +848,11 @@ impl EvalCachedAsync for IoTakeEv {
         async move {
             stream.stop_lines();
             let Some(mut kind) = stream.take().await else {
-                return errf!("IOError", "stream unavailable");
+                return ioerr!(Closed, "stream unavailable");
             };
             match kind.downcast_mut::<Memory>() {
                 Some(m) => Value::Bytes(PBytes::new(m.take_all())),
-                None => errf!("IOError", "only a memory cursor's contents are taken"),
+                None => ioerr!(InvalidInput, "only a memory cursor's contents are taken"),
             }
         }
     }

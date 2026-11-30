@@ -62,6 +62,9 @@ pub(crate) fn method_sig(
 ) -> Result<FnType> {
     let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     let parsed = Type::Fn(Arc::new(parsed.scope_refs_named(scope, &mut known)));
+    // an impl in another module takes these types as its lambda's
+    // annotations, where the names they were written by may mean nothing
+    parsed.seed_refs(env);
     let ft = match &parsed.rewrite_declared_args(env)? {
         Type::Fn(ft) => (**ft).clone(),
         _ => unreachable!("a rewritten function type is a function type"),

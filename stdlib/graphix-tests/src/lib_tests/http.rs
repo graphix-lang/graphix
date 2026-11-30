@@ -638,7 +638,7 @@ run!(http_client_max_body, r#"{
         Read::read_all_str(chunked.body),
         negative
     )
-}"#, prints(r#"[u16:200, error:["IOError", "read_all failed: body over #max_body (4 bytes)"], "hello", error:["IOError", "read_all failed: body over #max_body (4 bytes)"], error:["HTTPError", "max_body must be at least 0, got -1"]]"#); FuseExpect::Jit);
+}"#, prints(r#"[u16:200, error:["IOError", "InvalidInput", "read_all failed: body over #max_body (4 bytes)"], "hello", error:["IOError", "InvalidInput", "read_all failed: body over #max_body (4 bytes)"], error:["HTTPError", "max_body must be at least 0, got -1"]]"#); FuseExpect::Jit);
 
 // `get` and the rest helpers pass `#max_body` to the request they make.
 run!(http_get_and_rest_take_max_body, r#"{

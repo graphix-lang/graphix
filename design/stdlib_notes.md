@@ -15,7 +15,12 @@ Notes on single packages that span more than one file.
   `?#` is an option with a default. `trigger` (positional, last) or
   `?#trigger` says when to run again; `#clock` paces a combinator. An
   error tag ends in `Error` and carries text; `str`'s functions share
-  `StrError`. A common operator logs and bottoms on a bad argument, a
+  `StrError`. An io failure carries its kind before its text
+  (`sys::io::IOError`, built by `io_error`, `io_failed` and `ioerr!` in
+  the sys package: `IoKind::of` maps the operating system's kind), so a
+  program tests the kind and never the words. A timer's timeout is a
+  `duration`, which is never invalid, so `after_idle` cannot fail and
+  `timer` fails only on a bad repeat. A common operator logs and bottoms on a bad argument, a
   rare function answers a catchable error.
 
 - `xls`: calamine opens every BIFF xls sheet densely, including for

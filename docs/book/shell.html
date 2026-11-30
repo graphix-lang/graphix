@@ -337,7 +337,7 @@ Found by reading; not run. (book-core-04) -->
 printing the expression to stdout the Graphix shell will switch to TUI
 mode and will render the output expression as a tui. For example,</p>
 <pre><code class="language-graphix">〉let count = 0
-〉count &lt;- sys::time::timer(1, true) ~ count + 1
+〉count &lt;- sys::time::timer(duration:1.s, true) ~ count + 1
 〉tui::text::text(&amp;"count is [count]")
 </code></pre>
 <p>won't print the expression returned by <code>tui::text::text(&amp;"count is [count]")</code> to stdout, it will build a tui,</p>

@@ -2,7 +2,7 @@ use gui::{window, chart, column::column, row::row, slider::slider, text::text};
 mod icon;
 
 let rate = 0.;
-let clock = sys::time::timer(1. - rate, true);
+let clock = sys::time::timer(cast<duration>(1. - rate)$, true);
 let x = cast<f64>(count(clock))$;
 
 let series = |start, end| {

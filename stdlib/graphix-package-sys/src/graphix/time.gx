@@ -1,5 +1,5 @@
-let after_idle = |timeout: [duration, Number], v: 'a| -> 'a 'sys_time_after_idle;
-let timer = |timeout: [duration, Number], repeat: [bool, Number]|
+let after_idle = |timeout: duration, v: 'a| -> 'a 'sys_time_after_idle;
+let timer = |timeout: duration, repeat: [bool, Number]|
     -> Result<datetime, `TimerError(string)> 'sys_time_timer;
 let now = |trigger: Any| -> datetime 'sys_time_now;
 let add = |t: datetime, d: duration| -> datetime 'sys_time_add;

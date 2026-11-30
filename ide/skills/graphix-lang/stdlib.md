@@ -41,7 +41,9 @@ join len parse ..`), `re`, `rand`, `db` (an embedded key-value store:
 handlebars templates), `args` (command-line parsing: `positional`,
 `option`, `flag`, `command`, `parse`), `xls` (`sheets`, `read`).
 
-`sys::time`: `timer(timeout: [duration, Number], repeat)` (a finite
+`sys::time`: `timer(timeout: duration, repeat)` (the timeout is a
+`duration`, never a bare number: `duration:500.ms`, or
+`cast<duration>(secs)$` for a computed one; a finite
 repeat count ends it; an arm's sleep pauses it), `after_idle(timeout, v)`,
 `now(trigger)`, and the pure arithmetic `add`, `sub`, `add_dur`,
 `sub_dur`, `diff`, `scale`. `sys::net`: `subscribe(path)`,
@@ -88,6 +90,13 @@ ok let r: Result<i64, json::ReadError> = json::read(sys::io::cursor("1")); r
 ```
 
 ## Line reader retries
+
+An io failure is `sys::io::IOError`, `` `IOError(kind, text) ``, never a
+bare string: the kind is `` [`NotFound, `PermissionDenied,
+`AlreadyExists, `TimedOut, `Closed, `InvalidInput, `Other] ``, tested as
+`` select e.0 { `IOError(`NotFound, _) => .., `IOError(_, why) => .. } ``
+(`e` from `error as e`). Write the type by its name
+(`Result<string, sys::io::IOError>`).
 
 Every reader answers `` `Eof `` at the end of its stream, in its own
 value: `Read::read`, `read_exact` and `BufRead::fill` are `[bytes, `Eof]`
