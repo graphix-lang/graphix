@@ -182,14 +182,21 @@ call is a compile error: annotate the argument.
 
 ### Dispatch over a union
 
-When the self type is a union of implementors, the call becomes the
-`select` you would otherwise write, one arm per member:
+When the self type is a union of implementors, the call picks the
+member's method by the value it is given, as the `select` you would
+otherwise write does, one arm per member:
 
 ```graphix,fragment
 let v: [i64, Counter] = select flag { true => 1, false => Counter(2) };
-// ≡ select v { i64 as x => show(x), Counter as x => show(x) }
+// picks as: select v { i64 as x => show(x), Counter as x => show(x) }
 show(v)
 ```
+
+It is still a call, and fires as one: when the method it picks does. A
+receiver that fires at the call is the method's argument and nothing
+more, so `read(go ~ sock, n)` over `[TcpStream, TlsStream]` answers once
+for each read, as it does over one of them. (The `select` written by
+hand fires when `v` does, with what its arm holds.)
 
 Every member needs an implementation. Two spellings of one type are one
 member. Where one member holds another (`Array<i64>` beside

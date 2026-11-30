@@ -104,6 +104,11 @@ pub enum CFlag {
     /// the arms nested in it, knowing what each entry fires. A lambda's
     /// body compiles without it.
     InArm,
+    /// The select a trait call over a union receiver lowers to. It is a
+    /// call: it emits what the method it takes emits, and the receiver's
+    /// delivery is that method's argument's, no event of the select's
+    /// own. Its arms compile without it.
+    Dispatch,
 }
 
 /// Sets a thread-local `Cell` for a scope and puts the previous value

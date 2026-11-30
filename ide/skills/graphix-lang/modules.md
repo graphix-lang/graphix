@@ -106,8 +106,9 @@ core. The io
 traits `Read`/`Lines`/`Write`/`Close`/`Seek`/`Socket` describe streams
 whose TYPE is their kind (`sys::fs::File`, `sys::tcp::TcpStream`, …).
 
-Dispatch is static on the self argument's type; a union self compiles
-to a select that tests each member. A call the dispatch cannot make is
+Dispatch is static on the self argument's type; a union self tests
+each member and calls its method, and fires as a call does (when the
+method fires, never for the receiver's fire alone). A call the dispatch cannot make is
 refused as `T does not contain X`, the trait and the self argument's
 type: the message names no cause and no remedy. The causes are three. A
 type, or a member of the union, has no impl. The self is a union and a

@@ -32,7 +32,7 @@ use super::{
     body::{
         BodyCx, TailRebind, emit_into_slot, emit_kernel_return, emit_return_from_node,
         emit_tail_rebind_jump, ensure_owned_composite_src, ensure_owned_value_src,
-        fold_consumed, node_composite_source,
+        fold_consumed, node_composite_source, scrutinee_delivery,
     },
     call::{CompositeSource, emit_drop_local, emit_owned_drop, owned_drop_kind},
     nodes::{
@@ -254,8 +254,9 @@ fn emit_select_node_tail<R: Rt>(
     // A fired scrutinee is one of this select's own fires; on the tail
     // spine the accumulator is the only channel that carries it to the
     // return. band keeps a fired bit cleared across iterations.
+    let delivered = scrutinee_delivery(cx.b, sel.is_dispatch(), scrut_disc);
     let cur = cx.b.use_var(cx.ctx.tail.tail_scrut_stale_acc);
-    let n = fold_consumed(cx.b, cur, scrut_disc);
+    let n = fold_consumed(cx.b, cur, delivered);
     cx.b.def_var(cx.ctx.tail.tail_scrut_stale_acc, n);
     emit_select_arms(
         cx,

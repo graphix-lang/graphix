@@ -35,6 +35,7 @@ use super::{
     body::{
         BodyCx, CONSUMED_NONE, apply_consumed, consumed_tag, emit_into_slot,
         ensure_owned_composite_src, fold_consumed, fold_stale, node_composite_source,
+        scrutinee_delivery,
     },
     call::{CompositeSource, emit_drop_local},
     flow::emit_scope_drops,
@@ -284,6 +285,7 @@ pub(crate) fn emit_select_node<R: Rt>(
     let scrut_disc = scrut.disc();
     // A select fires iff a consumed input fires: the scrutinee's or a
     // consulted guard's STALE bit folds into every arm result.
+    let delivered = scrutinee_delivery(cx.b, sel.is_dispatch(), scrut_disc);
     emit_select_arms(
         cx,
         sel,
@@ -297,7 +299,7 @@ pub(crate) fn emit_select_node<R: Rt>(
                 drops_from,
                 merge_shape,
                 merge,
-                scrut_disc,
+                delivered,
                 guards_stale,
             )
         },

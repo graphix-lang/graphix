@@ -615,6 +615,30 @@ run!(http_a_streamed_reply_lets_its_instance_go, r#"{
     matches!(v, Ok(Value::String(s)) if &**s == "a streamed reply")
 }; FuseExpect::None);
 
+// A handler whose replies are readers of two types, one of them written
+// in Graphix, sends each as it is: the body's type is a union, and the
+// read that feeds it is dispatched over it.
+run!(http_a_reply_of_two_reader_types, r#"{
+    use sys::io::Read;
+    let text = |b: http::Body| buffer::to_string_lossy(Read::read_all(b)$);
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let handler = |req: http::Request| select req.path {
+        "/cursor" => req ~ {body: sys::io::cursor("from a cursor"), headers: [], status: u16:200},
+        _ => req ~ {body: Slow(sys::io::cursor("from a reader of its own")), headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let a = http::request(client, "http://[addr]/cursor")$;
+    let b = http::request(client, "http://[addr]/own")$;
+    (text(a.body), text(b.body))
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(v) if v.to_string() == r#"["from a cursor", "from a reader of its own"]"#)
+}; FuseExpect::None);
+
 // A request's body that reads is sent as it is read, a stream of the
 // runtime's and a reader written in Graphix alike.
 run!(http_a_request_streams_its_body, r#"{

@@ -224,6 +224,19 @@ run!(a_stream_of_ones_own_reads_under_a_buffer, r##"{
     (one, buffer::to_string(ahead)$, buffer::to_string(two)$, array::group(rest, |n, _| n == 6))
 }"##, prints(r#"[i64:10, "20 ", "20", [[i64:30], [i64:40], [i64:50], [i64:60], [i64:70], "Eof"]]"#); FuseExpect::Jit);
 
+// A reader whose type is a union of a runtime stream and a stream written
+// in Graphix is buffered as either is: the read that feeds the buffer is
+// dispatched over the union, and each chunk is fed once.
+run!(a_union_of_readers_reads_under_a_buffer, r#"{
+    use sys::io::Read;
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let r: [sys::io::Cursor, Slow] = Slow(sys::io::cursor("three bytes at a time"));
+    buffer::to_string(Read::read_all(sys::io::buffered(r))$)$
+}"#, prints(r#""three bytes at a time""#); FuseExpect::Jit);
+
 // A writable cursor is a file in memory: a write at its position
 // overwrites and grows it, a read reads what was written, and `take`
 // empties it.

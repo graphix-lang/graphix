@@ -215,6 +215,19 @@ impl EmissionPlanes {
         planes
     }
 
+    /// A dispatch's planes ([`CFlag::Dispatch`]): the receiver's delivery
+    /// `arg_prod` fires nothing of its own, and a quiet result it reaches
+    /// may be another member's method's, so it moved.
+    fn call(arg_prod: Tag) -> Self {
+        EmissionPlanes {
+            guard_fire: false,
+            sound: false,
+            anyfire: false,
+            consulted_bottom: false,
+            moved: arg_prod.triggers() || arg_prod.moved(),
+        }
+    }
+
     /// The taken arm's production `(t, v)` as the select's: a value
     /// fires when the arm or a sound consumed input fired; a bottom arm
     /// sets the select bottom, fresh on the same condition; a quiet one
@@ -266,6 +279,11 @@ fn evaluate_arm<R: Rt>(
 }
 
 impl<R: Rt> Select<R> {
+    /// Whether this is a trait call's dispatch ([`CFlag::Dispatch`]).
+    pub(crate) fn is_dispatch(&self) -> bool {
+        self.flags.contains(CFlag::Dispatch)
+    }
+
     fn new(
         arg: Held<R>,
         arms: Vec<(PatternNode<R>, Node<R>)>,
@@ -309,6 +327,9 @@ impl<R: Rt> Select<R> {
         if bool::decode(buf)? {
             flags |= CFlag::SeqStep
         }
+        if bool::decode(buf)? {
+            flags |= CFlag::Dispatch
+        }
         Ok(Self::new(arg, arms, typ, spec, flags))
     }
 
@@ -321,8 +342,8 @@ impl<R: Rt> Select<R> {
         arg: &Expr,
         arms: &[(Pattern, Expr)],
     ) -> Result<Node<R>> {
-        let own = flags & CFlag::RunEvent;
-        let flags = flags & !CFlag::RunEvent;
+        let own = flags & (CFlag::RunEvent | CFlag::Dispatch);
+        let flags = flags & !own;
         let arg = Held::new(compile(ctx, flags, arg.clone(), scope, top_id)?);
         let inputs = scrutinee_inputs(&ctx.env, &arg.node);
         // every instance holds its arms: exactly as many as written
@@ -875,7 +896,8 @@ impl<R: Rt> Update<R> for Select<R> {
         self.typ.encode(buf)?;
         self.spec.encode(buf)?;
         self.flags.contains(CFlag::RunEvent).encode(buf)?;
-        self.flags.contains(CFlag::SeqStep).encode(buf)
+        self.flags.contains(CFlag::SeqStep).encode(buf)?;
+        self.flags.contains(CFlag::Dispatch).encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
@@ -1072,7 +1094,10 @@ impl<R: Rt> Update<R> for Select<R> {
                 out
             }
         };
-        let planes = EmissionPlanes::new(&guard_tags, arg_prod, consulted_guard_mask);
+        let planes = match flags.contains(CFlag::Dispatch) {
+            true => EmissionPlanes::call(arg_prod),
+            false => EmissionPlanes::new(&guard_tags, arg_prod, consulted_guard_mask),
+        };
         // A selection stays undecidable while a consulted guard stands
         // bottom: no arm is evaluated.
         let chain = match chain {

@@ -303,12 +303,18 @@ what makes a trait call as cheap as any other static call (and lets it
 fuse into the JIT). If the self type is not known at the call, the
 call is a compile error: annotate the argument.</p>
 <h3 id="dispatch-over-a-union"><a class="header" href="#dispatch-over-a-union">Dispatch over a union</a></h3>
-<p>When the self type is a union of implementors, the call becomes the
-<code>select</code> you would otherwise write, one arm per member:</p>
+<p>When the self type is a union of implementors, the call picks the
+member's method by the value it is given, as the <code>select</code> you would
+otherwise write does, one arm per member:</p>
 <pre><code class="language-graphix fragment">let v: [i64, Counter] = select flag { true =&gt; 1, false =&gt; Counter(2) };
-// ≡ select v { i64 as x =&gt; show(x), Counter as x =&gt; show(x) }
+// picks as: select v { i64 as x =&gt; show(x), Counter as x =&gt; show(x) }
 show(v)
 </code></pre>
+<p>It is still a call, and fires as one: when the method it picks does. A
+receiver that fires at the call is the method's argument and nothing
+more, so <code>read(go ~ sock, n)</code> over <code>[TcpStream, TlsStream]</code> answers once
+for each read, as it does over one of them. (The <code>select</code> written by
+hand fires when <code>v</code> does, with what its arm holds.)</p>
 <p>Every member needs an implementation. Two spellings of one type are one
 member. Where one member holds another (<code>Array&lt;i64&gt;</code> beside
 <code>Array&lt;[i64, string]&gt;</code>) the narrower is tested first. The call narrows

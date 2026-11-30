@@ -1144,6 +1144,26 @@ pub(super) fn fold_stale(
     b.ins().bor(cleaned, folded)
 }
 
+/// A scrutinee's `disc` as its select's arms consume its delivery. A
+/// dispatch is a call ([`crate::CFlag::Dispatch`]): its receiver's fire
+/// is its method's argument's and fires nothing of its own, and a quiet
+/// result the delivery reaches may be another member's, so it moved.
+pub(super) fn scrutinee_delivery(
+    b: &mut FunctionBuilder,
+    dispatch: bool,
+    disc: ClifValue,
+) -> ClifValue {
+    const _: () = assert!(MOVED == STALE >> 1);
+    if !dispatch {
+        return disc;
+    }
+    let quiet = b.ins().band_imm_u(disc, STALE);
+    let fired = b.ins().bxor_imm_u(quiet, STALE);
+    let moved = b.ins().ushr_imm_u(fired, 1);
+    let d = b.ins().bor_imm_u(disc, STALE);
+    b.ins().bor(d, moved)
+}
+
 /// An accumulator of the consumed inputs whose TAINT control flow
 /// decides (a select's consulted guards, a tail loop's scrutinees),
 /// before any is folded: STALE while none fired, and MOVED while none

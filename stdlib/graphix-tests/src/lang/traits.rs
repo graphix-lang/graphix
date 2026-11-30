@@ -3436,6 +3436,74 @@ run!(
         let result = #[native] Show::show(one)
     "#);
 
+// A dispatch is a call: a receiver that fires at each call is its
+// method's argument, and the call answers once, when the method does. A
+// method that answers a cycle later gives each read its own bytes, never
+// the read before's again.
+run!(
+    union_dispatch_answers_once_a_call,
+    prints("[\"ab\", \"cd\", \"ef\"]"),
+    "/test.gx" => r#"
+        use sys::io::Read;
+        type Slow = Abstract<sys::io::Cursor>;
+        impl Read for Slow { let read = |s, n| Read::read(s.0, n) };
+        let two: [sys::io::Cursor, Slow] = Slow(sys::io::cursor("abcdefgh"));
+        let n = 0;
+        let y = buffer::to_string(Read::read(n ~ two, n ~ u64:2)$)$;
+        let got: Array<string> = [];
+        got <- y ~ array::push(got, y);
+        n <- y ~ n + 1;
+        let result = select array::len(got) { 3 => got, _ => never() }
+    "#; FuseExpect::Jit);
+
+// A method that does not derive its answer from its receiver fires
+// nothing when the receiver does, over a union as over one type: each
+// fires once, as its program starts. The union's answer follows the
+// receiver's member quietly.
+run!(
+    union_dispatch_fires_as_a_call_does,
+    prints("[i64:1, i64:1, \"text\", \"int\"]"),
+    "/test.gx" => r#"
+        trait Named { val name: fn(self) -> string };
+        impl Named for i64 { let name = |s| "int" };
+        impl Named for string { let name = |s| "text" };
+        let x: [i64, string] = 1;
+        let i: i64 = 1;
+        let step = 0;
+        let of_union = #[native] Named::name(x);
+        let of_one = Named::name(i);
+        let union_fires = 0;
+        union_fires <- of_union ~ union_fires + 1;
+        let one_fires = 0;
+        one_fires <- of_one ~ one_fires + 1;
+        x <- select step { 1 => step ~ 2, 2 => step ~ "s", _ => never() };
+        i <- select step { 1 => step ~ 2, 2 => step ~ 3, _ => never() };
+        step <- select step { k if k < 5 => k + 1, _ => never() };
+        let result = select step {
+            5 => step ~ (union_fires, one_fires, of_union, of_one),
+            _ => never()
+        }
+    "#; FuseExpect::Jit);
+
+// A method that derives its answer from its receiver fires once for each
+// fire of the receiver, a value written again included.
+run!(
+    union_dispatch_fires_once_a_receiver_fire,
+    prints("[\"i1\", \"i2\", \"sq\", \"sq\"]"),
+    "/test.gx" => r#"
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |a| "i[a]" };
+        impl Show for string { let show = |b| "s[b]" };
+        let x: [i64, string] = 1;
+        let step = 0;
+        let shown = #[native] Show::show(x);
+        let seen: Array<string> = [];
+        seen <- shown ~ array::push(seen, shown);
+        x <- select step { 1 => step ~ 2, 2 => step ~ "q", 3 => step ~ "q", _ => never() };
+        step <- select step { k if k < 6 => k + 1, _ => never() };
+        let result = select step { 6 => step ~ seen, _ => never() }
+    "#; FuseExpect::Jit);
+
 // A value minted where the check left a parameter undecided carries its
 // type frozen (the cell settles to its bound's witness, else ⊥), so the
 // type's core trait impls apply to it: Eq, Ord as a map key, Display.

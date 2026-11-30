@@ -110,16 +110,29 @@ variable.
 A self type that is a UNION of implementors is a different, decidable
 case. `let s = select use_tls { true => tls::connect(..)?, false =>
 tcp::connect(..)? }` types as `[TlsStream, TcpStream]`, and
-`read(s, n)` desugars to the select the programmer would otherwise
+`read(s, n)` lowers to the select the programmer would otherwise
 write, with a static call in each arm:
 
 ```graphix
 select s { TlsStream as t => TlsStream::read(t, n), TcpStream as t => TcpStream::read(t, n) }
 ```
 
-Everything follows from that being the desugaring: semantics need no
-new ruling (the generated select is a sleep boundary the user did not
-write, but the hand-written select does exactly the same); primitive
+It is a call, and however it is lowered it behaves as one
+(`CFlag::Dispatch`, which the select node and the fused select both
+read): it emits what the method it takes emits. The receiver's delivery
+is that method's argument's, so a receiver that fires at the call
+(`read(go ~ s, n)`) fires nothing of the dispatch's own, where a select
+written by hand fires with what its arm holds, an async method's answer
+before. A quiet result a receiver's fire or move reaches is MOVED, since
+it may be another member's method's: taking another member's method is
+an activation, not an event. A receiver with no value names no method,
+so the call is bottom, as the select is. The select is a sleep boundary
+the user did not write: the methods of the members the receiver is not
+sleep. Pins: `lang::traits::union_dispatch_{answers_once_a_call,
+fires_as_a_call_does, fires_once_a_receiver_fire}`,
+`lib_tests::sys::a_union_of_readers_reads_under_a_buffer`.
+
+Primitive
 and structural members (`Display` on `[i64, string]`) cost nothing
 because select has those predicates; abstract members discriminate by
 the runtime tag — Rust-backed and Graphix-minted alike carry a

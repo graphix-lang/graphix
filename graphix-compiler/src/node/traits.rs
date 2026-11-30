@@ -1778,25 +1778,6 @@ impl<R: Rt> CallSite<R> {
         self.lowering(ctx, node).map(Some)
     }
 
-    // CR claude for eric: [bug/high] A method called on a union receiver fires at the
-    // call with the method's LAST answer, where the same call on one type fires only
-    // when the method answers. The lowering below is a select over the receiver, and a
-    // select fires when its scrutinee does, with what its arm holds: for a method that
-    // answers in a later cycle (every IO method) that is the answer before. With `let
-    // two: [sys::io::Cursor, Slow] = Slow(sys::io::cursor("abcdefgh"))` (Slow an
-    // `Abstract<sys::io::Cursor>` whose `read` reads its cursor), three calls of
-    // `Read::read(go ~ two, go ~ u64:2)` answer ab, ab, cd, cd, ef; over `one: Slow`
-    // they answer ab, cd, ef. A method returning a level it does not derive from its
-    // receiver differs the same way (the select fires it, the call does not). Only a
-    // receiver that fires at the call shows it: `Read::read(sock, n)` over a standing
-    // `sock` does not. It reaches `sys::io::buffered`: a reader whose type is a union
-    // holding a reader written in Graphix is fed chunks twice (an http reply whose arms
-    // return readers of two types, one of them Graphix's). Proposed: a dispatch is a
-    // call, so its select emits its arm's own tag and nothing for the receiver's fire (a
-    // flag on the select that both engines read; an arm newly taken that does not fire
-    // is MOVED). Needs a ruling: it changes when a union-dispatched call fires.
-    // (traits-dispatch-01)
-
     /// Dispatch over a union self type: the call becomes
     ///
     /// ```text
@@ -1806,7 +1787,8 @@ impl<R: Rt> CallSite<R> {
     ///
     /// The implementation bindings are named by id (`#bind::N`). An arm
     /// whose member shares a constructor with another calls over `let #t:
-    /// M = #t`.
+    /// M = #t`. The select is compiled as a dispatch ([`CFlag::Dispatch`]):
+    /// it is a call, and emits what the method it takes emits.
     fn lower_trait_union(
         &mut self,
         ctx: &mut CompileCtx<R>,
@@ -1891,7 +1873,7 @@ impl<R: Rt> CallSite<R> {
         let scope = self.scope.clone();
         let node = lower_over_operands(
             ctx,
-            self.flags,
+            self.flags | CFlag::Dispatch,
             &scope,
             &spec,
             self.top_id,
