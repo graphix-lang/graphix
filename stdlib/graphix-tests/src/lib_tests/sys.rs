@@ -473,7 +473,7 @@ run!(
   let t = datetime:"2024-02-29T13:05:09.5Z";
   let p = time::parts(t);
   (
-    (time::format(#fmt: "%Y-%m-%d %H:%M:%S", t)$, time::format(#fmt: "%A %e %B", t)$, is_err(time::format(#fmt: "%Q", t))),
+    (time::format(t, "%Y-%m-%d %H:%M:%S")$, time::format(t, "%A %e %B")$, is_err(time::format(t, "%Q"))),
     (time::parse(#fmt: "%Y-%m-%d %H:%M:%S", "2024-02-29 13:05:09")$, time::parse(#fmt: "%Y-%m-%d", "2024-02-29")$),
     (time::parse(#fmt: "%Y-%m-%d %H:%M %z", "2024-02-29 13:05 +0200")$, is_err(time::parse(#fmt: "%Y-%m-%d", "nope")), is_err(time::parse(#fmt: "%H:%M", "13:05"))),
     (p.year, p.month, p.day, p.hour, p.minute, p.second, p.nanosecond, p.weekday),

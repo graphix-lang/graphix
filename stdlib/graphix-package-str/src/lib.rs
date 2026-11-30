@@ -488,7 +488,7 @@ fn too_large(name: &str) -> Option<Value> {
 }
 
 fn fc_repeat(args: &[Value]) -> Option<Value> {
-    let [Value::I64(n), Value::String(s)] = args else { return None };
+    let [Value::String(s), Value::I64(n)] = args else { return None };
     match ArcStr::try_repeat(s, usize::try_from(*n).unwrap_or(0)) {
         Some(s) => Some(Value::String(s)),
         None => too_large("str::repeat"),
@@ -501,7 +501,7 @@ graphix_package_core::fast_builtin!(Repeat, RepeatEv, "str_repeat", fc_repeat);
 /// (`start`) or after it; `s` itself where it is that long already or
 /// `fill` is empty.
 fn pad(name: &str, args: &[Value], start: bool) -> Option<Value> {
-    let [Value::I64(width), Value::String(fill), Value::String(s)] = args else {
+    let [Value::String(fill), Value::String(s), Value::I64(width)] = args else {
         return None;
     };
     let missing = usize::try_from(*width).unwrap_or(0).saturating_sub(s.chars().count());

@@ -439,9 +439,9 @@ time_fn!(TimeScaleEv, TimeScale, fc_time_scale, "sys_time_scale", |d, by| {
 /// Variant tag for the catchable errors `format` and `parse` return.
 static TIME_ERR_TAG: ArcStr = literal!("TimeError");
 
-time_fn!(TimeFormatEv, TimeFormat, fc_time_format, "sys_time_format", |fmt, t| {
-    let fmt: ArcStr = fmt;
+time_fn!(TimeFormatEv, TimeFormat, fc_time_format, "sys_time_format", |t, fmt| {
     let t: DateTime<Utc> = t;
+    let fmt: ArcStr = fmt;
     let mut out: LPooled<String> = LPooled::take();
     // an invalid format fails the write, and would panic `to_string`
     match write!(out, "{}", t.format(&fmt)) {

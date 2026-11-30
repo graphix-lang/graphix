@@ -5081,20 +5081,28 @@ program's own <code>Tree&lt;'_&gt;</code>) selects the implementation. Core's
         = |c, f| filter_map(c, |x| `Keep(f(x)))
 };
 </code></pre>
-<p><code>fold</code>, <code>filter_map</code> and <code>flat_map</code> are required; <code>map</code>, <code>filter</code>,
-<code>find</code>, <code>find_map</code> and <code>len</code> derive from them, and an implementation
-overrides any it can do better. Core implements it for <code>Array</code>,
-<code>Map</code> (a map is a collection of its <em>values</em>: <code>map(m, f)</code> keeps the
-keys) and <code>List</code>, all three through their intrinsics — so <code>use Collection::*</code> makes <code>map(c, f)</code> mean the same
-thing whatever <code>c</code> is:</p>
-<pre><code class="language-graphix">use Collection::*;
+<p><code>fold</code>, <code>filter_map</code> and <code>flat_map</code> are required. The rest derive from
+them — <code>map</code>, <code>filter</code>, <code>find</code>, <code>find_map</code>, <code>len</code>, <code>is_empty</code>,
+<code>contains</code>, <code>all</code>, <code>exists</code>, <code>count</code>, <code>sum</code>, <code>product</code>, <code>min</code>, <code>max</code> and
+<code>to_array</code> — and an implementation overrides any it can do better. Core
+implements it for <code>Array</code>, <code>Map</code> (a map is a collection of its <em>values</em>:
+<code>map(m, f)</code> keeps the keys) and <code>List</code>, all three through their
+intrinsics. Call the methods through an alias, and <code>C::map(c, f)</code> means
+the same thing whatever <code>c</code> is:</p>
+<pre><code class="language-graphix">use Collection as C;
 // [2, 4, 6]
-map([1, 2, 3], |x| x * 2);
+C::map([1, 2, 3], |x| x * 2);
 // 6
-fold(list::from_array([1, 2, 3]), 0, |a, x| a + x);
+C::fold(list::from_array([1, 2, 3]), 0, |a, x| a + x);
 // 1
-len(filter({"a" =&gt; 1, "b" =&gt; 20}, |v| v &gt; 5))
+C::len(C::filter({"a" =&gt; 1, "b" =&gt; 20}, |v| v &gt; 5));
+// 21
+C::sum({"a" =&gt; 1, "b" =&gt; 20})
 </code></pre>
+<p><code>use Collection::*</code> brings the methods in bare, and with them takes
+core's own <code>filter</code>, <code>count</code>, <code>all</code>, <code>min</code> and <code>max</code> away for the rest
+of the block: those are functions of a value over time, not of a
+collection. The alias keeps both.</p>
 <p>An implementation's head names the constructor with the hole <code>'_</code> as
 its last parameter:</p>
 <pre><code class="language-graphix">type Bag&lt;'a&gt; = Abstract&lt;Array&lt;'a&gt;&gt;;
@@ -5103,9 +5111,9 @@ impl Collection for Bag&lt;'_&gt; {
     let filter_map = |b, f| Bag(array::filter_map(b.0, f));
     let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
 };
-use Collection::*;
+use Collection as C;
 // 2, through the defaults
-len(filter(Bag([1, 2, 3, 4]), |x| x &gt; 2))
+C::len(C::filter(Bag([1, 2, 3, 4]), |x| x &gt; 2))
 </code></pre>
 <p><code>'_</code> is legal only there. A program's own linear or tree structure
 implements the three methods as recursions — an activation per
@@ -5114,7 +5122,7 @@ rest.</p>
 <p>A parameter typed by a constructor trait is a constructor variable
 applied to a fresh element, and each call site resolves it for its
 own receiver:</p>
-<pre><code class="language-graphix fragment">let total = |c: Collection| fold(c, 0, |a, x| a + x);
+<pre><code class="language-graphix fragment">let total = |c: Collection| C::fold(c, 0, |a, x| a + x);
 // 10
 total([1, 2]) + total(list::from_array([3, 4]))
 </code></pre>
@@ -5122,7 +5130,7 @@ total([1, 2]) + total(list::from_array([3, 4]))
 result is not the same shape (<code>total</code> returns a scalar). To <em>preserve</em>
 the container — return the same kind of collection with a new element
 — name the constructor and apply it:</p>
-<pre><code class="language-graphix fragment">let sqr = 'c: Collection, 'a: Number + Singleton |c: 'c&lt;'a&gt;| -&gt; 'c&lt;'a&gt; map(c, |n| n * n);
+<pre><code class="language-graphix fragment">let sqr = 'c: Collection, 'a: Number + Singleton |c: 'c&lt;'a&gt;| -&gt; 'c&lt;'a&gt; C::map(c, |n| n * n);
 // Array&lt;i64&gt; [1, 4, 9]
 sqr([1, 2, 3]);
 // Map&lt;string, i64&gt;
@@ -5151,7 +5159,7 @@ collection holds.</p>
 <code>CoreCollection</code> is the sealed trait the three implement, with
 <code>Collection</code> as its supertrait. A standard-library function that
 accepts any of them says so in its signature:</p>
-<pre><code class="language-graphix fragment">let size = |c: CoreCollection&lt;string&gt;| Collection::len(c);
+<pre><code class="language-graphix fragment">let size = |c: CoreCollection&lt;string&gt;| C::len(c);
 size(["a", "b"]);
 size([&lt;"a"&gt;]);
 size({1 =&gt; "a"})
@@ -5304,11 +5312,11 @@ impl Collection for L&lt;'_&gt; {
     let flat_map = |l, f| flat_map_l(l, f)
 };
 
-use Collection::*;
+use Collection as C;
 let l: L&lt;i64&gt; = `C(1, `C(2, `C(3, `N)));
-let doubled = map(l, |x| x * 2);
-let s = #[native] fold(doubled, 0, |a, x| a + x);
-let n = len(filter(l, |x| x &gt; 1));
+let doubled = C::map(l, |x| x * 2);
+let s = #[native] C::fold(doubled, 0, |a, x| a + x);
+let n = C::len(C::filter(l, |x| x &gt; 1));
 println("sum=[s] kept=[n]");
 sys::exit(s ~ 0)
 </code></pre>
@@ -6934,17 +6942,6 @@ impl&lt;'a&gt; Cast for Transparent&lt;'a&gt;;
 /// the numeric functions; `Collection`'s sum and product read its zero and one
 mod math;
 
-// CR claude for eric: [structure/low] A traversal has three spellings (`array::map(a,
-// f)`, `Collection::map(a, f)`, and bare `map(a, f)` after `use Collection::*`), and
-// they do not agree. Over a Map the trait's callback sees a value where `map::map`,
-// `filter` and `fold` see a `(key, value)` pair, and the trait gives a Map `find`,
-// `find_map` and `flat_map` that the `map` package lacks. The glob the book teaches
-// also takes core's `filter(v, pred)` away: after it, `filter(5, |v| v &gt; 3)` is refused
-// as not a Collection. Make the package functions the trait's impls (one meaning per
-// name, pairs through a `map::entries`), and rename core's stream gate or the trait
-// method so the glob shadows nothing. probe:
-// design/review-2026-11-16/repro/a-stdlib-collection-glob-shadows-filter.gx
-// (a-stdlib-13)
 /// A collection: a type constructor whose values can be traversed and
 /// rebuilt — `Array`, `List`, `Map` (over its values), and any type a
 /// program implements it for. `self&lt;'a&gt;` is the constructor applied to
@@ -7117,13 +7114,17 @@ val is_err: fn(e: Any) -&gt; bool;
 /// construct an error carrying e
 val error: fn(e: 'a) -&gt; Error&lt;'a&gt;;
 
-/// return the maximum value of any argument
+/// return the greatest of the arguments, each compared as a whole
+/// value: `max(xs)` of one array is that array. The greatest element of
+/// a collection is `Collection`'s `max` (`array::max(xs)`).
 val max: fn&lt;'a: Ordered&gt;(a: 'a, @args: 'a) -&gt; 'a;
 
 /// return the mean of the passed in arguments
 val mean: fn(v: [Number, Array&lt;Number&gt;], @args: [Number, Array&lt;Number&gt;]) -&gt; Result&lt;f64, `MeanError(string)&gt;;
 
-/// return the minimum value of any argument
+/// return the least of the arguments, each compared as a whole value:
+/// `min(xs)` of one array is that array. The least element of a
+/// collection is `Collection`'s `min` (`array::min(xs)`).
 val min: fn&lt;'a: Ordered&gt;(a: 'a, @args:'a) -&gt; 'a;
 
 /// return v only once, subsuquent updates to v will be ignored
@@ -7676,23 +7677,19 @@ val len: fn(a: Array&lt;'a&gt;) -&gt; i64;
 /// N is the size of the final array.
 val concat: fn(x: Array&lt;'a&gt;, @args: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
 
-// CR claude for claude: [perf/medium] An array built in a fold with `push` copies itself
-// at every step: `array::fold(xs, [], |acc, x| array::push(acc, x * 2))` over 64,000
-// elements takes 22 s in the debug build, 1.4 s at 16,000 and 0.18 s at 4,000. The
-// linear way is in another package under a name nobody guesses,
-// `list::to_array_rev(array::fold(xs, [&lt;&gt;], |acc, x| list::cons(x * 2, acc)))`, which
-// takes 0.1 s at every size. Say so here and in the skill's idioms, or give arrays an
-// append that reuses a uniquely held buffer so the obvious program is the fast one.
-// probe: design/review-2026-11-16/repro/a-stdlib-push-quadratic.gx (a-stdlib-10)
-// 2026-11-30 claude: Eric ruled (2026-11-30, D66): document it at push and in the skill,
-// and try growing a uniquely held array in place ('I suspect it won't work because of
-// the shape of arrays (it's a ThinArc), but it's worth a try').
-/// return an array with the args added to the end. O(N)
-/// where N is the size of the final array
+/// return an array with the args added to the end. O(N) where N is the
+/// size of the final array: an array is copied when it grows, so one
+/// built a push at a time, `array::fold(xs, [], |acc, x| array::push(acc,
+/// x))`, costs O(N^2), seconds at tens of thousands of elements. Build
+/// with `map`, `filter_map`, `flat_map` or `init` where one fits. Where
+/// none does, cons onto a list and convert once, which is O(N):
+/// `list::to_array_rev(array::fold(xs, [&lt;&gt;], |acc, x| list::cons(x, acc)))`
 val push: fn(a: Array&lt;'a&gt;, @args: 'a) -&gt; Array&lt;'a&gt;;
 
-/// return an array with the args added to the front. O(N)
-/// where N is the size of the final array
+/// return an array with the args added to the front. O(N) where N is the
+/// size of the final array, and O(N^2) for an array built a push at a
+/// time, as `push` is: `list::to_array` of a list built by `list::cons`
+/// is the O(N) way.
 val push_front: fn(a: Array&lt;'a&gt;, @args: 'a) -&gt; Array&lt;'a&gt;;
 
 /// return an array no larger than #n with the args
@@ -7734,30 +7731,6 @@ type Direction = [
 // `array_reverse`, `array_sort_by_compares_keys_alone_and_is_stable`,
 // `array_sort_by_follows_its_key`, `array_sort_by_key_is_ordered`, and the skill
 // stdlib.md cases.
-// CR claude for claude: [structure/medium] The packages miss what a first program reaches
-// for: of 128 names I guessed, 3 exist. `array` has no `reverse`, `contains`,
-// `is_empty` or sort by a key (`list` has the first three; sorting rows by a column is
-// map to pairs, sort, map back), `map` has no `keys`, `values` or conversion to and
-// from pairs (`cast&lt;Array&lt;(k, v)&gt;&gt;(m)` works and nothing says so), `math` takes f64
-// only (`math::abs(-1)` is refused), and there is no environment variable, no datetime
-// formatting or parts and no `re::replace`. Core's `sum`, `product` and `divide` return
-// `Number`, which no operator takes (`sum([1, 2, 3]) + 1` is refused), and `max(xs)`
-// over one array returns the array. Add the missing functions with one signature shape
-// across `array`, `list` and `map`, and delete or retype the three `Number` functions.
-// probe: design/review-2026-11-16/repro/a-stdlib-name-census.sh (a-stdlib-09)
-// 2026-11-27 claude: Partly built (2026-11-27, Eric: "we don't have array::reverse,
-// really?"): `array::reverse` and `array::sort_by` exist now (a-language-10). The rest
-// stands and is Eric's to rule on: `array::contains`/`is_empty`,
-// `map::keys`/`values`/pairs, `math` over integers, environment variables, datetime
-// formatting and parts, `re::replace`, and the three `Number` functions.
-// 2026-11-30 claude: Eric ruled (2026-11-30, D66): the collection names are Collection's
-// default methods (is_empty, contains, all, exists, count, sum, product, min, max,
-// to_array), each package exporting them for its own type, with the intrinsics kept where
-// they measured faster; core gains a builtin zero for the generic sum, and its sum,
-// product and divide go; map's traversals see values, with a _kv form of each and the
-// three it lacked; and the whole list of plain additions is built (str, math over one
-// numeric type, sys::env and cwd, fs copy, rename and append, time format, parse, parts
-// and unix, re::replace, list::last and dedup).
 /// return a new copy of a sorted ascending (by default). If numeric is true then
 /// values will be cast to numbers before comparison, resulting in a numeric sort
 /// even if the values are strings.
@@ -7850,7 +7823,9 @@ val position: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Op
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
-/// callback takes the `(key, value)` pair.
+/// callback takes the `(key, value)` pair. A map's pairs as an array, in
+/// key order, are `cast&lt;Array&lt;('k, 'v)&gt;&gt;(m)`, and the map of an array of
+/// pairs is `cast&lt;Map&lt;'k, 'v&gt;&gt;(pairs)`.
 
 /// f over every value, under the same keys
 val map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; 'v2 throws 'e) -&gt; Map&lt;'k, 'v2&gt; throws 'e;
@@ -8092,19 +8067,19 @@ val char_len: fn(s: string) -&gt; i64;
 /// whether s holds no character
 val is_empty: fn(s: string) -&gt; bool;
 
-/// s repeated #n times: the empty string where #n is not positive.
-/// e.g. str::repeat(#n: 3, "ab") is "ababab"
-val repeat: fn(#n: i64, s: string) -&gt; string;
+/// s repeated n times: the empty string where n is not positive.
+/// e.g. str::repeat("ab", 3) is "ababab"
+val repeat: fn(s: string, n: i64) -&gt; string;
 
-/// s made #width characters long by #fill (a space by default) repeated
+/// s made width characters long by #fill (a space by default) repeated
 /// before it: s itself where it is that long already or #fill is empty.
-/// #width counts unicode characters, as char_len does.
-/// e.g. str::pad_start(#width: 5, #fill: "0", "42") is "00042"
-val pad_start: fn(#width: i64, ?#fill: string, s: string) -&gt; string;
+/// width counts unicode characters, as char_len does.
+/// e.g. str::pad_start(#fill: "0", "42", 5) is "00042"
+val pad_start: fn(?#fill: string, s: string, width: i64) -&gt; string;
 
 /// as pad_start, with #fill repeated after s.
-/// e.g. str::pad_end(#width: 5, "ab") is "ab   "
-val pad_end: fn(#width: i64, ?#fill: string, s: string) -&gt; string;
+/// e.g. str::pad_end("ab", 5) is "ab   "
+val pad_end: fn(?#fill: string, s: string, width: i64) -&gt; string;
 
 /// the index of the first #pat in s, null where there is none. The index
 /// counts unicode characters, as sub's #start does.
@@ -9584,10 +9559,10 @@ type Parts = {
     weekday: Weekday
 };
 
-/// t written as the strftime format #fmt says, in UTC:
-/// time::format(#fmt: "%Y-%m-%d %H:%M:%S", t) is "2024-02-29 13:05:09".
-/// An error where #fmt is not a format.
-val format: fn(#fmt: string, t: datetime) -&gt; Result&lt;string, `TimeError(string)&gt;;
+/// t written as the strftime format fmt says, in UTC:
+/// time::format(t, "%Y-%m-%d %H:%M:%S") is "2024-02-29 13:05:09".
+/// An error where fmt is not a format.
+val format: fn(t: datetime, fmt: string) -&gt; Result&lt;string, `TimeError(string)&gt;;
 
 /// the datetime s names, read as the strftime format #fmt says. A format
 /// with no zone (%z) reads s as UTC, and one with no time of day as

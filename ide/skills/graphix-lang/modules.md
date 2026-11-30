@@ -21,8 +21,9 @@ group names a widget module (`self`) or its function, not both:
 `overlay::{self, overlay}` is refused (both are `overlay`), so import
 what you would have qualified, `overlay::{Layer, layer, overlay}`. Two
 explicit imports of one name are an error where a glob silently lost to
-the explicit one. `use Collection::*` (a trait's methods) is the one
-glob the book teaches.
+the explicit one. A trait's methods are called through an alias, `use
+Collection as C; C::map(xs, f)`: `use Collection::*` also takes core's
+own `filter`, `count`, `all`, `min` and `max` away for the block.
 
 A `use` is in force throughout its statement list, above it as below,
 as in Rust: `type Op = {mode: Mode}`, `let m: Mode = ..` or a cast above

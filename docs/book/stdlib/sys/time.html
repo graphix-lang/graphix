@@ -210,10 +210,10 @@ type Parts = {
     weekday: Weekday
 };
 
-/// t written as the strftime format #fmt says, in UTC:
-/// time::format(#fmt: "%Y-%m-%d %H:%M:%S", t) is "2024-02-29 13:05:09".
-/// An error where #fmt is not a format.
-val format: fn(#fmt: string, t: datetime) -&gt; Result&lt;string, `TimeError(string)&gt;;
+/// t written as the strftime format fmt says, in UTC:
+/// time::format(t, "%Y-%m-%d %H:%M:%S") is "2024-02-29 13:05:09".
+/// An error where fmt is not a format.
+val format: fn(t: datetime, fmt: string) -&gt; Result&lt;string, `TimeError(string)&gt;;
 
 /// the datetime s names, read as the strftime format #fmt says. A format
 /// with no zone (%z) reads s as UTC, and one with no time of day as

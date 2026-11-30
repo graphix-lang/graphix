@@ -668,10 +668,10 @@ run!(
     str_is_empty_repeat_and_pad,
     r#"(
   (str::is_empty(""), str::is_empty("a")),
-  (str::repeat(#n: 3, "ab"), str::repeat(#n: 0, "ab"), str::repeat(#n: -2, "ab")),
-  (str::pad_start(#width: 5, #fill: "0", "42"), str::pad_end(#width: 5, "ab")),
-  (str::pad_start(#width: 1, "abc"), str::pad_start(#width: 6, #fill: "xy", "a")),
-  (str::pad_end(#width: 4, #fill: "", "a"), str::pad_start(#width: 4, #fill: "é", "💖"))
+  (str::repeat("ab", 3), str::repeat("ab", 0), str::repeat("ab", -2)),
+  (str::pad_start(#fill: "0", "42", 5), str::pad_end("ab", 5)),
+  (str::pad_start("abc", 1), str::pad_start(#fill: "xy", "a", 6)),
+  (str::pad_end(#fill: "", "a", 4), str::pad_start(#fill: "é", "💖", 4))
 )"#,
     prints(
         r#"[[true, false], ["ababab", "", ""], ["00042", "ab   "], ["abc", "xyxyxa"], ["a", "ééé💖"]]"#

@@ -1111,6 +1111,12 @@ design/review-2026-11-16/repro/lang-skill-reserved-word-null.sh (lang-skill-07) 
   problem: `select b { true => x, false => 1 }` is `['a, i64]`, and `[]`
   against `[1]` is `Array<i64>`.
 - Labeled arguments are never positional, even without a default.
+- An array is copied when it grows: `array::fold(xs, [], |acc, x|
+  array::push(acc, x))` is O(N^2), seconds at tens of thousands of
+  elements, and nothing warns. `array::map`, `filter_map`, `flat_map`
+  and `init` build in one pass; where none fits, cons onto a list and
+  convert once: `list::to_array_rev(array::fold(xs, [<>], |acc, x|
+  list::cons(x, acc)))`.
 - A `type` and a `use` are in force throughout their block, module or
   script, above their statement as below it, as in Rust; only `let` is
   ordered. So a block's `type` is never an outer type of the name above

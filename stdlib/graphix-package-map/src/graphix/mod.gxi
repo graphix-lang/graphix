@@ -17,7 +17,9 @@
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
-/// callback takes the `(key, value)` pair.
+/// callback takes the `(key, value)` pair. A map's pairs as an array, in
+/// key order, are `cast<Array<('k, 'v)>>(m)`, and the map of an array of
+/// pairs is `cast<Map<'k, 'v>>(pairs)`.
 
 /// f over every value, under the same keys
 val map: fn<'k: Ordered>(m: Map<'k, 'v>, f: fn(v: 'v) -> 'v2 throws 'e) -> Map<'k, 'v2> throws 'e;

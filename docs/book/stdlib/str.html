@@ -273,19 +273,19 @@ val char_len: fn(s: string) -&gt; i64;
 /// whether s holds no character
 val is_empty: fn(s: string) -&gt; bool;
 
-/// s repeated #n times: the empty string where #n is not positive.
-/// e.g. str::repeat(#n: 3, "ab") is "ababab"
-val repeat: fn(#n: i64, s: string) -&gt; string;
+/// s repeated n times: the empty string where n is not positive.
+/// e.g. str::repeat("ab", 3) is "ababab"
+val repeat: fn(s: string, n: i64) -&gt; string;
 
-/// s made #width characters long by #fill (a space by default) repeated
+/// s made width characters long by #fill (a space by default) repeated
 /// before it: s itself where it is that long already or #fill is empty.
-/// #width counts unicode characters, as char_len does.
-/// e.g. str::pad_start(#width: 5, #fill: "0", "42") is "00042"
-val pad_start: fn(#width: i64, ?#fill: string, s: string) -&gt; string;
+/// width counts unicode characters, as char_len does.
+/// e.g. str::pad_start(#fill: "0", "42", 5) is "00042"
+val pad_start: fn(?#fill: string, s: string, width: i64) -&gt; string;
 
 /// as pad_start, with #fill repeated after s.
-/// e.g. str::pad_end(#width: 5, "ab") is "ab   "
-val pad_end: fn(#width: i64, ?#fill: string, s: string) -&gt; string;
+/// e.g. str::pad_end("ab", 5) is "ab   "
+val pad_end: fn(?#fill: string, s: string, width: i64) -&gt; string;
 
 /// the index of the first #pat in s, null where there is none. The index
 /// counts unicode characters, as sub's #start does.

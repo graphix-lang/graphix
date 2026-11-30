@@ -570,20 +570,28 @@ program's own <code>Tree&lt;'_&gt;</code>) selects the implementation. Core's
         = |c, f| filter_map(c, |x| `Keep(f(x)))
 };
 </code></pre>
-<p><code>fold</code>, <code>filter_map</code> and <code>flat_map</code> are required; <code>map</code>, <code>filter</code>,
-<code>find</code>, <code>find_map</code> and <code>len</code> derive from them, and an implementation
-overrides any it can do better. Core implements it for <code>Array</code>,
-<code>Map</code> (a map is a collection of its <em>values</em>: <code>map(m, f)</code> keeps the
-keys) and <code>List</code>, all three through their intrinsics — so <code>use Collection::*</code> makes <code>map(c, f)</code> mean the same
-thing whatever <code>c</code> is:</p>
-<pre><code class="language-graphix">use Collection::*;
+<p><code>fold</code>, <code>filter_map</code> and <code>flat_map</code> are required. The rest derive from
+them — <code>map</code>, <code>filter</code>, <code>find</code>, <code>find_map</code>, <code>len</code>, <code>is_empty</code>,
+<code>contains</code>, <code>all</code>, <code>exists</code>, <code>count</code>, <code>sum</code>, <code>product</code>, <code>min</code>, <code>max</code> and
+<code>to_array</code> — and an implementation overrides any it can do better. Core
+implements it for <code>Array</code>, <code>Map</code> (a map is a collection of its <em>values</em>:
+<code>map(m, f)</code> keeps the keys) and <code>List</code>, all three through their
+intrinsics. Call the methods through an alias, and <code>C::map(c, f)</code> means
+the same thing whatever <code>c</code> is:</p>
+<pre><code class="language-graphix">use Collection as C;
 // [2, 4, 6]
-map([1, 2, 3], |x| x * 2);
+C::map([1, 2, 3], |x| x * 2);
 // 6
-fold(list::from_array([1, 2, 3]), 0, |a, x| a + x);
+C::fold(list::from_array([1, 2, 3]), 0, |a, x| a + x);
 // 1
-len(filter({"a" =&gt; 1, "b" =&gt; 20}, |v| v &gt; 5))
+C::len(C::filter({"a" =&gt; 1, "b" =&gt; 20}, |v| v &gt; 5));
+// 21
+C::sum({"a" =&gt; 1, "b" =&gt; 20})
 </code></pre>
+<p><code>use Collection::*</code> brings the methods in bare, and with them takes
+core's own <code>filter</code>, <code>count</code>, <code>all</code>, <code>min</code> and <code>max</code> away for the rest
+of the block: those are functions of a value over time, not of a
+collection. The alias keeps both.</p>
 <p>An implementation's head names the constructor with the hole <code>'_</code> as
 its last parameter:</p>
 <pre><code class="language-graphix">type Bag&lt;'a&gt; = Abstract&lt;Array&lt;'a&gt;&gt;;
@@ -592,9 +600,9 @@ impl Collection for Bag&lt;'_&gt; {
     let filter_map = |b, f| Bag(array::filter_map(b.0, f));
     let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
 };
-use Collection::*;
+use Collection as C;
 // 2, through the defaults
-len(filter(Bag([1, 2, 3, 4]), |x| x &gt; 2))
+C::len(C::filter(Bag([1, 2, 3, 4]), |x| x &gt; 2))
 </code></pre>
 <p><code>'_</code> is legal only there. A program's own linear or tree structure
 implements the three methods as recursions — an activation per
@@ -603,7 +611,7 @@ rest.</p>
 <p>A parameter typed by a constructor trait is a constructor variable
 applied to a fresh element, and each call site resolves it for its
 own receiver:</p>
-<pre><code class="language-graphix fragment">let total = |c: Collection| fold(c, 0, |a, x| a + x);
+<pre><code class="language-graphix fragment">let total = |c: Collection| C::fold(c, 0, |a, x| a + x);
 // 10
 total([1, 2]) + total(list::from_array([3, 4]))
 </code></pre>
@@ -611,7 +619,7 @@ total([1, 2]) + total(list::from_array([3, 4]))
 result is not the same shape (<code>total</code> returns a scalar). To <em>preserve</em>
 the container — return the same kind of collection with a new element
 — name the constructor and apply it:</p>
-<pre><code class="language-graphix fragment">let sqr = 'c: Collection, 'a: Number + Singleton |c: 'c&lt;'a&gt;| -&gt; 'c&lt;'a&gt; map(c, |n| n * n);
+<pre><code class="language-graphix fragment">let sqr = 'c: Collection, 'a: Number + Singleton |c: 'c&lt;'a&gt;| -&gt; 'c&lt;'a&gt; C::map(c, |n| n * n);
 // Array&lt;i64&gt; [1, 4, 9]
 sqr([1, 2, 3]);
 // Map&lt;string, i64&gt;
@@ -640,7 +648,7 @@ collection holds.</p>
 <code>CoreCollection</code> is the sealed trait the three implement, with
 <code>Collection</code> as its supertrait. A standard-library function that
 accepts any of them says so in its signature:</p>
-<pre><code class="language-graphix fragment">let size = |c: CoreCollection&lt;string&gt;| Collection::len(c);
+<pre><code class="language-graphix fragment">let size = |c: CoreCollection&lt;string&gt;| C::len(c);
 size(["a", "b"]);
 size([&lt;"a"&gt;]);
 size({1 =&gt; "a"})

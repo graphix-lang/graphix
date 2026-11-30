@@ -50,10 +50,10 @@ impl Collection for L<'_> {
     let flat_map = |l, f| flat_map_l(l, f)
 };
 
-use Collection::*;
+use Collection as C;
 let l: L<i64> = `C(1, `C(2, `C(3, `N)));
-let doubled = map(l, |x| x * 2);
-let s = #[native] fold(doubled, 0, |a, x| a + x);
-let n = len(filter(l, |x| x > 1));
+let doubled = C::map(l, |x| x * 2);
+let s = #[native] C::fold(doubled, 0, |a, x| a + x);
+let n = C::len(C::filter(l, |x| x > 1));
 println("sum=[s] kept=[n]");
 sys::exit(s ~ 0)

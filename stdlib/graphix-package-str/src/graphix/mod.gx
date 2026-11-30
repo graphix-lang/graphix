@@ -34,8 +34,8 @@ let len = |s: string| -> i64 'str_len;
 let char_len = |s: string| -> i64 'str_char_len;
 let sub = |#start: i64, #len: i64, s: string| -> Result<string, `StrError(string)> 'str_sub;
 let is_empty = |s: string| -> bool len(s) == 0;
-let repeat = |#n: i64, s: string| -> string 'str_repeat;
-let pad_start = |#width: i64, #fill: string = " ", s: string| -> string 'str_pad_start;
-let pad_end = |#width: i64, #fill: string = " ", s: string| -> string 'str_pad_end;
+let repeat = |s: string, n: i64| -> string 'str_repeat;
+let pad_start = |#fill: string = " ", s: string, width: i64| -> string 'str_pad_start;
+let pad_end = |#fill: string = " ", s: string, width: i64| -> string 'str_pad_end;
 let find = |#pat: string, s: string| -> Option<i64> 'str_find;
 let parse = 'b: Concrete |s: string| -> Result<'b, `ParseError(string)> 'str_parse

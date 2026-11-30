@@ -521,22 +521,31 @@ trait Collection {
 };
 ```
 
-`fold`, `filter_map` and `flat_map` are required; `map`, `filter`,
-`find`, `find_map` and `len` derive from them, and an implementation
-overrides any it can do better. Core implements it for `Array`,
-`Map` (a map is a collection of its *values*: `map(m, f)` keeps the
-keys) and `List`, all three through their intrinsics — so `use Collection::*` makes `map(c, f)` mean the same
-thing whatever `c` is:
+`fold`, `filter_map` and `flat_map` are required. The rest derive from
+them — `map`, `filter`, `find`, `find_map`, `len`, `is_empty`,
+`contains`, `all`, `exists`, `count`, `sum`, `product`, `min`, `max` and
+`to_array` — and an implementation overrides any it can do better. Core
+implements it for `Array`, `Map` (a map is a collection of its *values*:
+`map(m, f)` keeps the keys) and `List`, all three through their
+intrinsics. Call the methods through an alias, and `C::map(c, f)` means
+the same thing whatever `c` is:
 
 ```graphix
-use Collection::*;
+use Collection as C;
 // [2, 4, 6]
-map([1, 2, 3], |x| x * 2);
+C::map([1, 2, 3], |x| x * 2);
 // 6
-fold(list::from_array([1, 2, 3]), 0, |a, x| a + x);
+C::fold(list::from_array([1, 2, 3]), 0, |a, x| a + x);
 // 1
-len(filter({"a" => 1, "b" => 20}, |v| v > 5))
+C::len(C::filter({"a" => 1, "b" => 20}, |v| v > 5));
+// 21
+C::sum({"a" => 1, "b" => 20})
 ```
+
+`use Collection::*` brings the methods in bare, and with them takes
+core's own `filter`, `count`, `all`, `min` and `max` away for the rest
+of the block: those are functions of a value over time, not of a
+collection. The alias keeps both.
 
 An implementation's head names the constructor with the hole `'_` as
 its last parameter:
@@ -548,9 +557,9 @@ impl Collection for Bag<'_> {
     let filter_map = |b, f| Bag(array::filter_map(b.0, f));
     let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
 };
-use Collection::*;
+use Collection as C;
 // 2, through the defaults
-len(filter(Bag([1, 2, 3, 4]), |x| x > 2))
+C::len(C::filter(Bag([1, 2, 3, 4]), |x| x > 2))
 ```
 
 `'_` is legal only there. A program's own linear or tree structure
@@ -563,7 +572,7 @@ applied to a fresh element, and each call site resolves it for its
 own receiver:
 
 ```graphix,fragment
-let total = |c: Collection| fold(c, 0, |a, x| a + x);
+let total = |c: Collection| C::fold(c, 0, |a, x| a + x);
 // 10
 total([1, 2]) + total(list::from_array([3, 4]))
 ```
@@ -574,7 +583,7 @@ the container — return the same kind of collection with a new element
 — name the constructor and apply it:
 
 ```graphix,fragment
-let sqr = 'c: Collection, 'a: Number + Singleton |c: 'c<'a>| -> 'c<'a> map(c, |n| n * n);
+let sqr = 'c: Collection, 'a: Number + Singleton |c: 'c<'a>| -> 'c<'a> C::map(c, |n| n * n);
 // Array<i64> [1, 4, 9]
 sqr([1, 2, 3]);
 // Map<string, i64>
@@ -610,7 +619,7 @@ collection holds.
 accepts any of them says so in its signature:
 
 ```graphix,fragment
-let size = |c: CoreCollection<string>| Collection::len(c);
+let size = |c: CoreCollection<string>| C::len(c);
 size(["a", "b"]);
 size([<"a">]);
 size({1 => "a"})

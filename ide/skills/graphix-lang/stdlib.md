@@ -30,17 +30,18 @@ of the first element `f` accepts. A map is a collection of its VALUES:
 the callback that takes the pair is the `_kv` form, `map::map_kv(m, |(k,
 v)| (k, v))`, `map::fold_kv`, `map::filter_kv`, `map::find_kv`. `map::keys`,
 `map::values`, `map::contains_key(m, k)`; `map::contains(m, x)` asks
-after a value. Call the trait's methods qualified, `use Collection as C;
+after a value; `cast<Array<('k, 'v)>>(m)` is the pairs, and
+`cast<Map<'k, 'v>>(pairs)` the map of them. Call the trait's methods qualified, `use Collection as C;
 C::sum(xs)`: `use Collection::*` takes core's own
 `filter`, `count`, `all`, `min` and `max` away for the
 rest of the block (`core::count(e)` still reaches them). `math::abs`, `signum`,
 `min`, `max`, `clamp` and `pow` take any one numeric type (`math::pow(2,
-10)`); the rest of `math` is `f64`. `str::is_empty`, `repeat(#n, s)`,
-`pad_start(#width, ?#fill, s)`, `pad_end`, and `find(#pat, s)`, which
+10)`); the rest of `math` is `f64`. `str::is_empty`, `repeat(s, n)`,
+`pad_start(?#fill, s, width)`, `pad_end`, and `find(#pat, s)`, which
 answers a character index as `sub` takes; `re::replace(#pat, #rep, s)`;
 `sys::env(name)` and `sys::cwd()`, null for none; `sys::fs::copy(#to,
 path)`, `rename(#to, path)`, `append(#path, data)`;
-`sys::time::format(#fmt, t)` and `parse(#fmt, s)` (strftime, UTC),
+`sys::time::format(t, fmt)` and `parse(#fmt, s)` (strftime, UTC),
 `parts(t)` (a struct of `year` .. `nanosecond` and `weekday`) and
 `unix(t)`. Generic numeric
 code has no literal of its element's type: `math::zero()` and
