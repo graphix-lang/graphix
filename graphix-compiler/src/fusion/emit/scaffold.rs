@@ -87,10 +87,11 @@ impl ArraySrc {
 }
 
 /// A fold's source: an array read by index, or a collection the loop
-/// walks in place, which has no length until the loop ends.
+/// walks in place.
 pub enum FoldSrc {
     Array(ArraySrc),
-    /// A list, `ptr` its first cell: a cell a slot.
+    /// A list, `ptr` its first cell: a cell a slot. It has no length
+    /// until its loop ends.
     Cells(ArraySrc),
     /// A map's entries through `walk` (a `graphix_map_walk`), an entry
     /// a slot; `disc` is the map's.
@@ -141,20 +142,21 @@ impl FoldSrc {
         }
     }
 
-    /// The slot count the source knows before its loop: an array's
-    /// length, and 0 for a walked one, whose [`FoldLoop::close`] counts.
+    /// The slot count the source knows before its loop: an array's or a
+    /// map's length, and 0 for a list, whose [`FoldLoop::close`] counts.
     fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
         match self {
             FoldSrc::Array(src) => input_len(cx, src.ptr),
-            FoldSrc::Cells(_) | FoldSrc::Entries { .. } => {
-                Ok(cx.b.ins().iconst(types::I64, 0))
+            FoldSrc::Entries { walk, .. } => {
+                Ok(cx.call_helper("graphix_map_walk_len", &[*walk])?[0])
             }
+            FoldSrc::Cells(_) => Ok(cx.b.ins().iconst(types::I64, 0)),
         }
     }
 
     /// Open the loop over the source's slots; the builder ends in its
-    /// body. A walked source's body keeps no per-slot state (`sites` is
-    /// empty), so its tables are never sized.
+    /// body. A list's body keeps no per-slot state (`sites` is empty),
+    /// so its tables are never sized.
     fn open(
         self,
         cx: &mut BodyCx,
@@ -162,51 +164,39 @@ impl FoldSrc {
         sites: &[StateSite],
         entered: ClifValue,
     ) -> Result<FoldLoop> {
-        let src = match self {
+        let list = match self {
             FoldSrc::Array(src) => {
                 let lp = open_loop(cx, len, src.disc, sites, entered)?;
                 return Ok(FoldLoop { lp, at: At::Index(src) });
             }
-            walked => walked,
+            FoldSrc::Entries { walk, disc } => {
+                let lp = open_loop(cx, len, disc, sites, entered)?;
+                cx.call_helper("graphix_map_walk_next", &[walk])?;
+                return Ok(FoldLoop { lp, at: At::Entry { walk, disc } });
+            }
+            FoldSrc::Cells(list) => list,
         };
-        debug_assert!(sites.is_empty(), "a walked source's slots keep no state");
+        debug_assert!(sites.is_empty(), "a walked list's slots keep no state");
         let i_var = cx.b.declare_var(types::I64);
         let zero = cx.b.ins().iconst(types::I64, 0);
         cx.b.def_var(i_var, zero);
-        cx.open_slot_tables(sites, len, src.disc(), i_var)?;
-        let cell = match &src {
-            FoldSrc::Cells(list) => {
-                let cell = cx.b.declare_var(types::I64);
-                cx.b.def_var(cell, list.ptr);
-                Some(cell)
-            }
-            FoldSrc::Array(_) | FoldSrc::Entries { .. } => None,
-        };
+        cx.open_slot_tables(sites, len, list.disc, i_var)?;
+        let cell = cx.b.declare_var(types::I64);
+        cx.b.def_var(cell, list.ptr);
         let header = cx.b.create_block();
         let body = cx.b.create_block();
         let exit = cx.b.create_block();
         cx.b.ins().jump(header, &[]);
         cx.b.switch_to_block(header);
-        // the step answers what the slot reads, or 0 past the last one
-        let (step, at) = match src {
-            FoldSrc::Cells(list) => {
-                let cell = cell.expect("a list's cursor");
-                let cur = cx.b.use_var(cell);
-                let next = cx.call_helper("graphix_list_next", &[cur])?[0];
-                (next, At::Cell { list, cell, next })
-            }
-            FoldSrc::Entries { walk, disc } => {
-                let more = cx.call_helper("graphix_map_walk_next", &[walk])?[0];
-                (more, At::Entry { walk, disc })
-            }
-            FoldSrc::Array(_) => unreachable!("an array's loop is indexed"),
-        };
-        cx.b.ins().brif(step, body, &[], exit, &[]);
+        let cur = cx.b.use_var(cell);
+        // the cell after this slot's, or 0 past the last
+        let next = cx.call_helper("graphix_list_next", &[cur])?[0];
+        cx.b.ins().brif(next, body, &[], exit, &[]);
         cx.b.switch_to_block(body);
         let i = cx.b.use_var(i_var);
         let mark = cx.env.mark();
         let lp = LoopFrame { i_var, i, header, body, exit, mark, entered };
-        Ok(FoldLoop { lp, at })
+        Ok(FoldLoop { lp, at: At::Cell { list, cell, next } })
     }
 }
 
@@ -261,7 +251,6 @@ impl FoldLoop {
                 list.drop_held(cx)
             }
             At::Entry { walk, .. } => {
-                flags.len = cx.b.use_var(i_var);
                 close_buf(cx);
                 cx.call_helper("graphix_map_walk_drop", &[walk])?;
                 Ok(())

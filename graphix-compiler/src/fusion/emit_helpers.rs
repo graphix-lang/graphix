@@ -1281,7 +1281,6 @@ fn graphix_string_buf_push_value(buf: *mut StringBuf, typ: *const Type, tv: TagV
 pub(crate) struct MapWalk {
     iter: Option<<&'static netidx_value::Map as IntoIterator>::IntoIter>,
     entry: Option<(&'static Value, &'static Value)>,
-    #[allow(dead_code)]
     held: Box<netidx_value::Map>,
 }
 
@@ -1338,11 +1337,16 @@ fn graphix_map_walk(tv: TagValue) -> *mut MapWalk {
     Box::into_raw(Box::new(MapWalk { iter, entry: None, held }))
 }
 
-/// Step the walk to its next entry: 1, or 0 past the last.
-fn graphix_map_walk_next(walk: *mut MapWalk) -> u64 {
+/// The number of entries the walk has in all: its map's length.
+fn graphix_map_walk_len(walk: *mut MapWalk) -> usize {
+    let walk = unsafe { &*walk };
+    walk.iter.as_ref().map_or(0, |_| walk.held.len())
+}
+
+/// Step the walk to its next entry.
+fn graphix_map_walk_next(walk: *mut MapWalk) {
     let walk = unsafe { &mut *walk };
-    walk.entry = walk.iter.as_mut().and_then(|it| it.next());
-    walk.entry.is_some() as u64
+    walk.entry = walk.iter.as_mut().and_then(|it| it.next())
 }
 
 /// The entry the walk stands on as the owned ValArray bits of its

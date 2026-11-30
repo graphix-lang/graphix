@@ -39,7 +39,7 @@ let list_to_array = |l: List<'a>| -> Array<'a> 'core_list_to_array;
 let map_pairs = |m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> ('k2, 'v2) throws 'e| -> Map<'k2, 'v2> throws 'e 'map_map;
 let filter_map_pairs = |m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> [`Keep(('k2, 'v2)), null] throws 'e| -> Map<'k2, 'v2> throws 'e 'map_filter_map;
 let filter_pairs = |m: Map<'k, 'v>, f: fn(kv: ('k, 'v)) -> bool throws 'e| -> Map<'k, 'v> throws 'e 'map_filter;
-let fold_array = |a: Array<'a>, init: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e 'array_fold;
+let fold_pairs = |m: Map<'k, 'v>, init: 'b, f: fn(acc: 'b, kv: ('k, 'v)) -> 'b throws 'e| -> 'b throws 'e 'map_fold;
 
 impl<'a> Cast for Transparent<'a> {};
 
@@ -56,12 +56,12 @@ impl Collection for Array<'_> {
 };
 
 impl<'k: Ordered> Collection for Map<'k, '_> {
-    let fold = |m, init, f| fold_array(map_values(m), init, f);
+    let fold = |m, init, f| fold_pairs(m, init, |acc, (_, v)| f(acc, v));
     let filter_map = |m, f| filter_map_pairs(m, |(k, v)| select f(v) {
         null as _ => null,
         `Keep(r) => `Keep((k, r))
     });
-    let flat_map = |m, f| fold_array(map_values(m), {}, |acc, v| map_union(acc, f(v)));
+    let flat_map = |m, f| fold_pairs(m, {}, |acc, (_, v)| map_union(acc, f(v)));
     let map = |m, f| map_pairs(m, |(k, v)| (k, f(v)));
     let filter = |m, f| filter_pairs(m, |(_, v)| f(v));
     let len = |m| 'core_map_len;

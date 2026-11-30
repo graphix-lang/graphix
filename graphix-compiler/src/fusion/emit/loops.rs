@@ -228,10 +228,10 @@ fn predicate_is_bool<R: Rt>(body: &Node<R>) -> bool {
         == Some(PrimType::Bool)
 }
 
-/// Emit a fold over `source` built by `emit`. A list or a map whose body
-/// keeps no per-slot state (`facts`) is walked in place, a cell or an
-/// entry a slot; any other source is the array every loop reads. The
-/// source's firing folds into the result.
+/// Emit a fold over `source` built by `emit`. A map is walked in place,
+/// an entry a slot, and so is a list whose body keeps no per-slot state
+/// (`facts`), a cell a slot; any other source is the array every loop
+/// reads. The source's firing folds into the result.
 fn emit_fold<'a, 'f, 'c, R: Rt>(
     cx: &mut BodyCx<'a, 'f, 'c>,
     source: &Node<R>,
@@ -246,11 +246,11 @@ fn emit_fold<'a, 'f, 'c, R: Rt>(
         Flavor::List if facts.stateless() => scaffold::FoldSrc::Cells(
             emit_flattened_source(cx, source, "graphix_list_cells")?,
         ),
-        Flavor::CMap if facts.stateless() => {
+        Flavor::CMap => {
             let map = emit::emit_owned_value_operand_node(cx, source)?;
             scaffold::FoldSrc::entries(cx, map)?
         }
-        Flavor::Array | Flavor::List | Flavor::CMap => {
+        Flavor::Array | Flavor::List => {
             scaffold::FoldSrc::Array(flavor.emit_source(cx, source)?)
         }
     };
