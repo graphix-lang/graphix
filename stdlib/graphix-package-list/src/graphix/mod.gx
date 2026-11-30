@@ -49,4 +49,5 @@ let position = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> Option<i64> thro
 let last = |l: List<'a>| -> Option<'a> {
     let init: Option<'a> = null;
     fold(l, init, |_, x| x)
-}
+};
+let dedup = 'a: Ordered |l: List<'a>| -> List<'a> 'list_dedup

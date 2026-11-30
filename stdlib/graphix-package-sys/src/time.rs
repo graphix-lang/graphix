@@ -1,20 +1,26 @@
 use anyhow::Result;
-use arcstr::literal;
+use arcstr::{ArcStr, literal};
 
-use chrono::Utc;
+use chrono::{
+    DateTime, Datelike, NaiveTime, Timelike, Utc,
+    format::{Parsed, StrftimeItems, parse},
+};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
     effects::Effect,
-    err,
+    err, errf,
     expr::ExprId,
     image::{self, ImageBuf},
     node::WakeBit,
+    rep,
     typ::FnType,
 };
 use graphix_package_core::{seam_arg, seam_tick, seam_value};
 use netidx::subscriber::Value;
 use netidx_core::pack::{Pack, PackError};
-use std::time::Duration;
+use netidx_derive::IntoValue;
+use poolshark::local::LPooled;
+use std::{fmt::Write, time::Duration};
 
 /// Emit the latest value after the inputs have been idle for the timeout.
 #[derive(Debug)]
@@ -374,7 +380,7 @@ macro_rules! time_fn {
 }
 
 /// Variant tag for the catchable errors the duration functions return.
-static DURATION_ERR_TAG: arcstr::ArcStr = literal!("DurationError");
+static DURATION_ERR_TAG: ArcStr = literal!("DurationError");
 
 // datetime ± duration saturates at the datetime range limits; duration −
 // duration saturates at zero; duration + duration and scaling return
@@ -429,3 +435,77 @@ time_fn!(TimeScaleEv, TimeScale, fc_time_scale, "sys_time_scale", |d, by| {
         ),
     }
 });
+
+/// Variant tag for the catchable errors `format` and `parse` return.
+static TIME_ERR_TAG: ArcStr = literal!("TimeError");
+
+time_fn!(TimeFormatEv, TimeFormat, fc_time_format, "sys_time_format", |fmt, t| {
+    let fmt: ArcStr = fmt;
+    let t: DateTime<Utc> = t;
+    let mut out: LPooled<String> = LPooled::take();
+    // an invalid format fails the write, and would panic `to_string`
+    match write!(out, "{}", t.format(&fmt)) {
+        Ok(()) => Value::String(out.as_str().into()),
+        Err(_) => errf!(TIME_ERR_TAG, "{fmt:?} is not a format"),
+    }
+});
+
+time_fn!(TimeParseEv, TimeParse, fc_time_parse, "sys_time_parse", |fmt, s| {
+    let fmt: ArcStr = fmt;
+    let s: ArcStr = s;
+    let mut parsed = Parsed::new();
+    let read = parse(&mut parsed, &s, StrftimeItems::new(&fmt)).and_then(|()| {
+        parsed
+            .to_datetime()
+            .map(|t| t.with_timezone(&Utc))
+            .or_else(|_| parsed.to_naive_datetime_with_offset(0).map(|t| t.and_utc()))
+            .or_else(|_| {
+                parsed.to_naive_date().map(|d| d.and_time(NaiveTime::MIN).and_utc())
+            })
+    });
+    match read {
+        Ok(t) => Value::from(t),
+        Err(e) => errf!(TIME_ERR_TAG, "could not read {s:?} as {fmt:?}: {e}"),
+    }
+});
+
+fn fc_time_parts(args: &[Value]) -> Option<Value> {
+    static DAYS: [ArcStr; 7] = [
+        literal!("Mon"),
+        literal!("Tue"),
+        literal!("Wed"),
+        literal!("Thu"),
+        literal!("Fri"),
+        literal!("Sat"),
+        literal!("Sun"),
+    ];
+    #[derive(IntoValue)]
+    #[value(shape = "graphix_compiler::rep::GraphixShape")]
+    struct Parts {
+        day: i64,
+        hour: i64,
+        minute: i64,
+        month: i64,
+        nanosecond: i64,
+        second: i64,
+        weekday: Value,
+        year: i64,
+    }
+    let t: DateTime<Utc> = args[0].clone().cast_to().ok()?;
+    let weekday = DAYS[t.weekday().num_days_from_monday() as usize].clone();
+    Some(
+        Parts {
+            day: t.day() as i64,
+            hour: t.hour() as i64,
+            minute: t.minute() as i64,
+            month: t.month() as i64,
+            nanosecond: t.nanosecond() as i64,
+            second: t.second() as i64,
+            weekday: rep::make_variant(weekday, []),
+            year: t.year() as i64,
+        }
+        .into(),
+    )
+}
+
+graphix_package_core::fast_builtin!(pub(crate) TimeParts, TimePartsEv, "sys_time_parts", fc_time_parts);

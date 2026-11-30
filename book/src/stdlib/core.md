@@ -30,10 +30,11 @@ mathematical constants. Argument and result conventions match
 `std::f64`: angles are in radians, NaN propagates through arithmetic,
 and `min`/`max` return the non-NaN operand when one input is NaN.
 
-For `min` and `max` over any number of arguments of any ordered type,
-use the top-level functions in `core` instead — the bindings here are
-the binary `f64`-only forms. The sum and product of a collection are
-`Collection`'s methods (`array::sum(a)`, `list::product(l)`).
+`abs`, `signum`, `min`, `max`, `clamp` and `pow` take any one numeric
+type (`math::abs(-3)`, `math::pow(2, 10)`); the rest are `f64` only. For
+`min` and `max` over any number of arguments of any ordered type, use
+the top-level functions in `core`. The sum and product of a collection
+are `Collection`'s methods (`array::sum(a)`, `list::product(l)`).
 
 ```graphix
 {{#include ../../../stdlib/graphix-package-core/src/graphix/math.gxi}}

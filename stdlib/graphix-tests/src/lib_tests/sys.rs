@@ -458,3 +458,29 @@ async fn exit_is_the_programs_last_cycle() -> Result<()> {
     }
     Ok(())
 }
+
+run!(
+    env_and_cwd,
+    r#"(opt::is_some(sys::env("PATH")), sys::env("GRAPHIX_TESTS_NO_SUCH_VARIABLE"), opt::is_some(sys::cwd()))"#,
+    prints("[true, null, true]");
+    FuseExpect::None
+);
+
+run!(
+    time_format_parse_parts_unix,
+    r#"{
+  use sys::time;
+  let t = datetime:"2024-02-29T13:05:09.5Z";
+  let p = time::parts(t);
+  (
+    (time::format(#fmt: "%Y-%m-%d %H:%M:%S", t)$, time::format(#fmt: "%A %e %B", t)$, is_err(time::format(#fmt: "%Q", t))),
+    (time::parse(#fmt: "%Y-%m-%d %H:%M:%S", "2024-02-29 13:05:09")$, time::parse(#fmt: "%Y-%m-%d", "2024-02-29")$),
+    (time::parse(#fmt: "%Y-%m-%d %H:%M %z", "2024-02-29 13:05 +0200")$, is_err(time::parse(#fmt: "%Y-%m-%d", "nope")), is_err(time::parse(#fmt: "%H:%M", "13:05"))),
+    (p.year, p.month, p.day, p.hour, p.minute, p.second, p.nanosecond, p.weekday),
+    (time::unix(t), time::unix(datetime:"1969-12-31T23:59:59Z"))
+  )
+}"#,
+    prints(
+        r#"[["2024-02-29 13:05:09", "Thursday 29 February", true], [datetime:"2024-02-29 13:05:09 UTC", datetime:"2024-02-29 00:00:00 UTC"], [datetime:"2024-02-29 11:05:00 UTC", true, true], [i64:2024, i64:2, i64:29, i64:13, i64:5, i64:9, i64:500000000, "Thu"], [i64:1709211909, i64:-1]]"#
+    )
+);

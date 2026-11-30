@@ -660,10 +660,11 @@ predicate, and angle-conversion routines) plus the standard
 mathematical constants. Argument and result conventions match
 <code>std::f64</code>: angles are in radians, NaN propagates through arithmetic,
 and <code>min</code>/<code>max</code> return the non-NaN operand when one input is NaN.</p>
-<p>For <code>min</code> and <code>max</code> over any number of arguments of any ordered type,
-use the top-level functions in <code>core</code> instead — the bindings here are
-the binary <code>f64</code>-only forms. The sum and product of a collection are
-<code>Collection</code>'s methods (<code>array::sum(a)</code>, <code>list::product(l)</code>).</p>
+<p><code>abs</code>, <code>signum</code>, <code>min</code>, <code>max</code>, <code>clamp</code> and <code>pow</code> take any one numeric
+type (<code>math::abs(-3)</code>, <code>math::pow(2, 10)</code>); the rest are <code>f64</code> only. For
+<code>min</code> and <code>max</code> over any number of arguments of any ordered type, use
+the top-level functions in <code>core</code>. The sum and product of a collection
+are <code>Collection</code>'s methods (<code>array::sum(a)</code>, <code>list::product(l)</code>).</p>
 <pre><code class="language-graphix">/// Sine. Argument in radians.
 val sin: fn(x: f64) -&gt; f64;
 
@@ -728,8 +729,10 @@ val log10: fn(x: f64) -&gt; f64;
 /// Logarithm with arbitrary base: `log(x, base) = ln(x) / ln(base)`.
 val log: fn(x: f64, base: f64) -&gt; f64;
 
-/// `x^y`.
-val pow: fn(x: f64, y: f64) -&gt; f64;
+/// `x^y`, over one numeric type. An integer's power wraps as `*` does,
+/// and an integer to a negative power is logged and gives nothing, as an
+/// integer division by zero does: `math::pow(2, 10)` is 1024.
+val pow: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a;
 
 /// Square root.
 val sqrt: fn(x: f64) -&gt; f64;
@@ -755,31 +758,33 @@ val trunc: fn(x: f64) -&gt; f64;
 /// Fractional part: `x - trunc(x)`.
 val fract: fn(x: f64) -&gt; f64;
 
-/// Absolute value.
-val abs: fn(x: f64) -&gt; f64;
+/// Absolute value, over one numeric type. The least value of a signed
+/// integer type has none in the type and is returned as it is.
+val abs: fn&lt;'a: Number + Singleton&gt;(x: 'a) -&gt; 'a;
 
-/// Sign: 1.0 when `x` is positive or `0.0`, -1.0 when it is negative or
-/// `-0.0`. NaN if `x` is NaN.
-val signum: fn(x: f64) -&gt; f64;
+/// Sign, as the type `x` is: -1, 0 or 1 for an integer or a decimal. A
+/// float has a signed zero: 1.0 when `x` is positive or `0.0`, -1.0 when
+/// it is negative or `-0.0`, NaN if `x` is NaN.
+val signum: fn&lt;'a: Number + Singleton&gt;(x: 'a) -&gt; 'a;
 
 /// `x` with the sign of `y`.
 val copysign: fn(x: f64, y: f64) -&gt; f64;
 
-/// Smaller of two f64 values, returning the non-NaN operand if one is NaN.
-/// Core `min` takes any number of `'a: Ordered` values and follows the
-/// language's total order, where NaN is below every number: `min(math::nan,
-/// 1.0)` is NaN where `math::min` gives 1.
-val min: fn(x: f64, y: f64) -&gt; f64;
+/// Smaller of two numbers of one type; of two floats, the non-NaN operand
+/// if one is NaN. Core `min` takes any number of `'a: Ordered` values and
+/// follows the language's total order, where NaN is below every number:
+/// `min(math::nan, 1.0)` is NaN where `math::min` gives 1.
+val min: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a;
 
-/// Larger of two f64 values, returning the non-NaN operand if one is NaN.
-/// Core `max` takes any number of `'a: Ordered` values and follows the
-/// language's total order, where NaN is below every number.
-val max: fn(x: f64, y: f64) -&gt; f64;
+/// Larger of two numbers of one type; of two floats, the non-NaN operand
+/// if one is NaN. Core `max` takes any number of `'a: Ordered` values and
+/// follows the language's total order, where NaN is below every number.
+val max: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a;
 
-/// Clamp `x` to the closed interval `[lo, hi]`. Returns a catchable
-/// `` `ClampError `` when the range is invalid (`lo &gt; hi`, or a NaN bound)
-/// — handle it with `?`/`$`/`select`.
-val clamp: fn(x: f64, lo: f64, hi: f64) -&gt; [f64, Error&lt;`ClampError(string)&gt;];
+/// Clamp `x` to the closed interval `[lo, hi]`, over one numeric type.
+/// Returns a catchable `` `ClampError `` when the range is invalid
+/// (`lo &gt; hi`, or a NaN bound) — handle it with `?`/`$`/`select`.
+val clamp: fn&lt;'a: Number + Singleton&gt;(x: 'a, lo: 'a, hi: 'a) -&gt; ['a, Error&lt;`ClampError(string)&gt;];
 
 /// True if `x` is NaN.
 val is_nan: fn(x: f64) -&gt; bool;

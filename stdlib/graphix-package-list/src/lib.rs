@@ -2,10 +2,11 @@
     html_logo_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg",
     html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
 )]
+use ahash::AHashSet;
 use graphix_compiler::{
     node::list::{
         Iter as ListIter, cons as make_cons, cons_all, from_iter as from_iter_back,
-        is_list, is_nil, nil as make_nil, split as get_cons,
+        heads, is_list, is_nil, nil as make_nil, split as get_cons,
     },
     rep,
 };
@@ -200,6 +201,23 @@ fn fc_sort(args: &[Value]) -> Option<Value> {
 
 graphix_package_core::fast_builtin!(Sort, SortEv, "list_sort", fc_sort; cached; ordered(2..3));
 
+fn fc_dedup(args: &[Value]) -> Option<Value> {
+    let [list] = args else { return None };
+    if !is_list(list) {
+        return None;
+    }
+    let mut seen: LPooled<AHashSet<Value>> = LPooled::take();
+    let mut kept: LPooled<Vec<Value>> = LPooled::take();
+    for v in heads(list) {
+        if seen.insert(v.clone()) {
+            kept.push(v.clone())
+        }
+    }
+    Some(cons_all(&mut kept, make_nil()))
+}
+
+graphix_package_core::fast_builtin!(Dedup, DedupEv, "list_dedup", fc_dedup; cached; ordered(0..1));
+
 fn fc_enumerate(args: &[Value]) -> Option<Value> {
     let list = &args[0];
     if !is_list(list) {
@@ -293,6 +311,7 @@ graphix_derive::defpackage! {
         Reverse,
         Singleton,
         Sort,
+        Dedup,
         Tail,
         Take,
         Uncons,

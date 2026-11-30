@@ -91,6 +91,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 rust_decimal = { version = "1", features = [
+    "maths",
     "serde-with-float",
     "serde-with-str",
     "serde-with-arbitrary-precision",

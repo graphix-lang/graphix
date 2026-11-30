@@ -34,4 +34,38 @@ val diff: fn(later: datetime, earlier: datetime) -> duration;
 
 /// Scale a duration by a float factor (divide by scaling with 1/x).
 /// A negative, NaN, or overflowing result is a catchable error.
-val scale: fn(d: duration, by: f64) -> Result<duration, `DurationError(string)>
+val scale: fn(d: duration, by: f64) -> Result<duration, `DurationError(string)>;
+
+/// A day of the week.
+type Weekday = [`Mon, `Tue, `Wed, `Thu, `Fri, `Sat, `Sun];
+
+/// The calendar fields of a datetime, in UTC. `month` and `day` count
+/// from 1.
+type Parts = {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanosecond: i64,
+    weekday: Weekday
+};
+
+/// t written as the strftime format #fmt says, in UTC:
+/// time::format(#fmt: "%Y-%m-%d %H:%M:%S", t) is "2024-02-29 13:05:09".
+/// An error where #fmt is not a format.
+val format: fn(#fmt: string, t: datetime) -> Result<string, `TimeError(string)>;
+
+/// the datetime s names, read as the strftime format #fmt says. A format
+/// with no zone (%z) reads s as UTC, and one with no time of day as
+/// midnight. An error where s does not match #fmt.
+val parse: fn(#fmt: string, s: string) -> Result<datetime, `TimeError(string)>;
+
+/// the calendar fields of t, in UTC
+val parts: fn(t: datetime) -> Parts;
+
+/// whole seconds from the unix epoch to t, negative before it.
+/// `cast<f64>(t)` keeps the fraction of a second, and `cast<datetime>(n)`
+/// is the datetime n seconds from the epoch.
+val unix: fn(t: datetime) -> i64

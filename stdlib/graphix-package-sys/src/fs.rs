@@ -8,7 +8,7 @@ use std::{
     io::{Error, ErrorKind, SeekFrom},
     sync::Arc,
 };
-use tokio::io::AsyncSeekExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::{Halves, StreamKind, get_stream, metadata::convert_metadata, wrap_file};
 
@@ -381,6 +381,92 @@ impl EvalCachedAsync for RemoveFileOp {
 
 pub(crate) type RemoveFile = CachedArgsAsync<RemoveFileOp>;
 
+/// A builtin `(#to, path)` that makes the path `to` out of `path`: `$run`
+/// does it and `$verb` names it in the error. The work is on a blocking
+/// thread, which dropping the call does not stop.
+macro_rules! path_to_path {
+    ($op:ident, $ty:ident, $name:literal, $run:path, $verb:literal) => {
+        #[derive(Debug, Default)]
+        pub(crate) struct $op;
+
+        impl EvalCachedAsync for $op {
+            type Args = (ArcStr, ArcStr);
+
+            const NAME: &str = $name;
+            const CANCEL_SAFE: bool = false;
+
+            fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+                Some((cached.get::<ArcStr>(0)?, cached.get::<ArcStr>(1)?))
+            }
+
+            fn eval((to, path): Self::Args) -> impl Future<Output = Value> + Send {
+                async move {
+                    match $run(&*path, &*to).await {
+                        Ok(_) => Value::Null,
+                        Err(e) => io_failed(
+                            format_args!(
+                                concat!("could not ", $verb, " {} to {}"),
+                                path, to
+                            ),
+                            &e,
+                        ),
+                    }
+                }
+            }
+        }
+
+        pub(crate) type $ty = CachedArgsAsync<$op>;
+    };
+}
+
+path_to_path!(CopyOp, CopyFile, "sys_fs_copy", tokio::fs::copy, "copy");
+path_to_path!(RenameOp, Rename, "sys_fs_rename", tokio::fs::rename, "rename");
+
+/// `data` written at the end of the file at `path`, made if it is not
+/// there.
+async fn append(path: &str, data: &[u8]) -> std::io::Result<()> {
+    let mut file =
+        tokio::fs::OpenOptions::new().append(true).create(true).open(path).await?;
+    file.write_all(data).await?;
+    file.flush().await
+}
+
+/// A builtin `(#path, data)` that appends `data`, a `$data` whose bytes
+/// are `$bytes` of it. Not cancel-safe, as [`path_to_path`] is not.
+macro_rules! append_op {
+    ($op:ident, $ty:ident, $name:literal, $data:ty, |$v:ident| $bytes:expr) => {
+        #[derive(Debug, Default)]
+        pub(crate) struct $op;
+
+        impl EvalCachedAsync for $op {
+            type Args = (ArcStr, $data);
+
+            const NAME: &str = $name;
+            const CANCEL_SAFE: bool = false;
+
+            fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+                Some((cached.get::<ArcStr>(0)?, cached.get::<$data>(1)?))
+            }
+
+            fn eval((path, $v): Self::Args) -> impl Future<Output = Value> + Send {
+                async move {
+                    match append(&path, $bytes).await {
+                        Ok(()) => Value::Null,
+                        Err(e) => {
+                            io_failed(format_args!("could not append to {path}"), &e)
+                        }
+                    }
+                }
+            }
+        }
+
+        pub(crate) type $ty = CachedArgsAsync<$op>;
+    };
+}
+
+append_op!(AppendOp, Append, "sys_fs_append", ArcStr, |data| data.as_bytes());
+append_op!(AppendBinOp, AppendBin, "sys_fs_append_bin", Bytes, |data| &data);
+
 graphix_package_core::unit_image_state!(
     FileOpenEv,
     FileSeekEv,
@@ -391,7 +477,11 @@ graphix_package_core::unit_image_state!(
     MmapOp,
     WriteAllOp,
     WriteAllBinOp,
-    RemoveFileOp
+    RemoveFileOp,
+    CopyOp,
+    RenameOp,
+    AppendOp,
+    AppendBinOp
 );
 
 #[cfg(test)]

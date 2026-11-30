@@ -18,6 +18,10 @@ let readdir = |
 let create_dir = |#all: bool = false, path: string| -> Result<null, IOError> 'sys_fs_create_dir;
 let remove_dir = |#all: bool = false, path: string| -> Result<null, IOError> 'sys_fs_remove_dir;
 let remove_file = |path: string| -> Result<null, IOError> 'sys_fs_remove_file;
+let copy = |#to: string, path: string| -> Result<null, IOError> 'sys_fs_copy;
+let rename = |#to: string, path: string| -> Result<null, IOError> 'sys_fs_rename;
+let append = |#path: string, data: string| -> Result<null, IOError> 'sys_fs_append;
+let append_bin = |#path: string, data: bytes| -> Result<null, IOError> 'sys_fs_append_bin;
 let open = |path: string, mode: Mode| -> Result<File, IOError> 'sys_fs_open;
 let fstat = |file: File| -> Result<Metadata, IOError> 'sys_fs_fstat;
 let truncate = |file: File, len: u64| -> Result<null, IOError> 'sys_fs_truncate;

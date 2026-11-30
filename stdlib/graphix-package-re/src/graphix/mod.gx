@@ -2,4 +2,5 @@ let is_match = |#pat: string, s: string| -> Result<bool, `ReError(string)> 're_i
 let find = |#pat: string, s: string| -> Result<Array<string>, `ReError(string)> 're_find;
 let captures = |#pat: string, s: string| -> Result<Array<Array<Option<string>>>, `ReError(string)> 're_captures;
 let split = |#pat: string, s: string| -> Result<Array<string>, `ReError(string)> 're_split;
-let splitn = |#pat: string, #limit: i64, s: string| -> Result<Array<string>, `ReError(string)> 're_splitn
+let splitn = |#pat: string, #limit: i64, s: string| -> Result<Array<string>, `ReError(string)> 're_splitn;
+let replace = |#pat: string, #rep: string, s: string| -> Result<string, `ReError(string)> 're_replace

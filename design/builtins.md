@@ -47,7 +47,9 @@ literal does (`math::zero`, `math::one`, which read the type their
 result is used as). Fused, it is a constant of its kernel, its value the
 fast fn's as the kernel is built (`emit::call::emit_constant_call`): a
 builtin whose answer could differ from one run of an image to the next
-(a directory, the process's arguments) is never `Stateless`. An async call site (`CachedArgsAsync`) runs its
+(a directory, the process's arguments) is never `Stateless` with a fast
+call (`sys::env` is `; cached`: stateless within a run, and no kernel
+calls it). An async call site (`CachedArgsAsync`) runs its
 invocations as its `EvalCachedAsync::CALLS` says: one at a time in
 order (`Fifo`, the default), the latest only, a new one aborting those in
 flight, though one that completed before the abort reached it still

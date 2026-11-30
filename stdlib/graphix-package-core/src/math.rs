@@ -1,8 +1,9 @@
 use arcstr::ArcStr;
-use graphix_compiler::{env::Env, errf, typ::FnType};
-use netidx_value::Value;
-
-use crate::fast_get;
+use graphix_compiler::{FAILURE_TARGET, env::Env, errf, typ::FnType};
+use netidx_value::{Num, Value};
+use rust_decimal::{MathematicalOps, prelude::Signed};
+use std::cmp::Ordering;
+use triomphe::Arc;
 
 /// Variant tag for the catchable error `math::clamp` returns on an
 /// invalid range (`Error<`ClampError(string)>`).
@@ -66,7 +67,6 @@ unary_f64!(MathLog2Ev, MathLog2, "core_math_log2", log2);
 unary_f64!(MathLog10Ev, MathLog10, "core_math_log10", log10);
 binary_f64!(MathLogEv, MathLog, "core_math_log", log);
 
-binary_f64!(MathPowEv, MathPow, "core_math_pow", powf);
 unary_f64!(MathSqrtEv, MathSqrt, "core_math_sqrt", sqrt);
 unary_f64!(MathCbrtEv, MathCbrt, "core_math_cbrt", cbrt);
 binary_f64!(MathHypotEv, MathHypot, "core_math_hypot", hypot);
@@ -76,27 +76,139 @@ unary_f64!(MathCeilEv, MathCeil, "core_math_ceil", ceil);
 unary_f64!(MathRoundEv, MathRound, "core_math_round", round);
 unary_f64!(MathTruncEv, MathTrunc, "core_math_trunc", trunc);
 unary_f64!(MathFractEv, MathFract, "core_math_fract", fract);
-unary_f64!(MathAbsEv, MathAbs, "core_math_abs", abs);
-unary_f64!(MathSignumEv, MathSignum, "core_math_signum", signum);
 binary_f64!(MathCopysignEv, MathCopysign, "core_math_copysign", copysign);
 
 // IEEE-754 NaN semantics: the non-NaN operand is returned.
-binary_f64!(MathMinEv, MathMin, "core_math_min", min);
-binary_f64!(MathMaxEv, MathMax, "core_math_max", max);
+/// `$v` where it is an integer, its payload `$x` in `$s` (signed) or
+/// `$u` (unsigned), rebuilt as the variant it came in; `$other` where it
+/// is none.
+macro_rules! by_int {
+    ($v:expr, |$x:ident| signed $s:expr, unsigned $u:expr, _ => $other:expr) => {
+        by_int!(@ $v, $x, [I8 I16 I32 Z32 I64 Z64] $s, [U8 U16 U32 V32 U64 V64] $u, $other)
+    };
+    (@ $v:expr, $x:ident, [$($sv:ident)+] $s:expr, [$($uv:ident)+] $u:expr, $other:expr) => {
+        match $v {
+            $(Value::$sv($x) => Value::$sv($s),)+
+            $(Value::$uv($x) => Value::$uv($u),)+
+            _ => $other,
+        }
+    };
+}
+
+fn fc_abs(args: &[Value]) -> Option<Value> {
+    let [v] = args else { return None };
+    Some(by_int!(v, |x| signed x.wrapping_abs(), unsigned *x, _ => match v {
+        Value::F32(x) => Value::F32(x.abs()),
+        Value::F64(x) => Value::F64(x.abs()),
+        Value::Decimal(x) => Value::Decimal(Arc::new(x.abs())),
+        _ => return None,
+    }))
+}
+
+fn fc_signum(args: &[Value]) -> Option<Value> {
+    let [v] = args else { return None };
+    Some(by_int!(v, |x| signed x.signum(), unsigned (*x).min(1), _ => match v {
+        Value::F32(x) => Value::F32(x.signum()),
+        Value::F64(x) => Value::F64(x.signum()),
+        Value::Decimal(x) => Value::Decimal(Arc::new(x.signum())),
+        _ => return None,
+    }))
+}
+
+crate::fast_builtin!(pub(crate) MathAbs, MathAbsEv, "core_math_abs", fc_abs);
+crate::fast_builtin!(pub(crate) MathSignum, MathSignumEv, "core_math_signum", fc_signum);
+
+/// `base` to the `exp`, wrapping as `*` does. The product is taken in 64
+/// bits, whose low bits are any narrower width's own wrapped product.
+fn wrapping_pow(mut base: u64, mut exp: u64) -> u64 {
+    let mut acc: u64 = 1;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc.wrapping_mul(base)
+        }
+        base = base.wrapping_mul(base);
+        exp >>= 1;
+    }
+    acc
+}
+
+fn fc_pow(args: &[Value]) -> Option<Value> {
+    let [x, y] = args else { return None };
+    let failed = |why: &str| {
+        log::error!(target: FAILURE_TARGET, "math::pow: {why}");
+        None
+    };
+    Some(match (x, y) {
+        (Value::F32(x), Value::F32(y)) => Value::F32(x.powf(*y)),
+        (Value::F64(x), Value::F64(y)) => Value::F64(x.powf(*y)),
+        (Value::Decimal(x), Value::Decimal(y)) => match x.checked_powd(**y) {
+            Some(d) => Value::Decimal(Arc::new(d)),
+            None => return failed("a decimal out of range"),
+        },
+        (x, y) => {
+            let Num::Int(exp) = Num::of(y)? else { return None };
+            let Ok(exp) = u64::try_from(exp) else {
+                return failed("an integer to a negative power");
+            };
+            by_int!(
+                x,
+                |b| signed wrapping_pow(*b as u64, exp) as _,
+                unsigned wrapping_pow(*b as u64, exp) as _,
+                _ => return None
+            )
+        }
+    })
+}
+
+crate::fast_builtin!(pub(crate) MathPow, MathPowEv, "core_math_pow", fc_pow);
+
+/// The lesser (`keep` = Less) or greater of two numbers of one type; of
+/// two floats, the one that is no NaN where one is.
+fn extremum(args: &[Value], keep: Ordering) -> Option<Value> {
+    Some(match (args, keep) {
+        ([Value::F32(x), Value::F32(y)], Ordering::Less) => Value::F32(x.min(*y)),
+        ([Value::F32(x), Value::F32(y)], _) => Value::F32(x.max(*y)),
+        ([Value::F64(x), Value::F64(y)], Ordering::Less) => Value::F64(x.min(*y)),
+        ([Value::F64(x), Value::F64(y)], _) => Value::F64(x.max(*y)),
+        ([x, y], keep) if y.partial_cmp(x) == Some(keep) => y.clone(),
+        ([x, _], _) => x.clone(),
+        _ => return None,
+    })
+}
+
+fn fc_min(args: &[Value]) -> Option<Value> {
+    extremum(args, Ordering::Less)
+}
+
+fn fc_max(args: &[Value]) -> Option<Value> {
+    extremum(args, Ordering::Greater)
+}
+
+crate::fast_builtin!(pub(crate) MathMin, MathMinEv, "core_math_min", fc_min);
+crate::fast_builtin!(pub(crate) MathMax, MathMaxEv, "core_math_max", fc_max);
 
 fn fc_clamp(args: &[Value]) -> Option<Value> {
-    let x = fast_get::<f64>(args, 0)?;
-    let lo = fast_get::<f64>(args, 1)?;
-    let hi = fast_get::<f64>(args, 2)?;
-    // `f64::clamp` panics on `lo > hi` or a NaN bound; `!(lo <= hi)`
-    // catches both.
-    if !(lo <= hi) {
+    let [x, lo, hi] = args else { return None };
+    // a float's `lo <= hi` is false for a NaN bound too, and `clamp`
+    // panics on either
+    let valid = match (lo, hi) {
+        (Value::F32(lo), Value::F32(hi)) => lo <= hi,
+        (Value::F64(lo), Value::F64(hi)) => lo <= hi,
+        (lo, hi) => lo <= hi,
+    };
+    if !valid {
         return Some(errf!(
             CLAMP_ERR_TAG,
             "math::clamp: invalid range lo={lo}, hi={hi} (lo > hi or NaN)"
         ));
     }
-    Some(Value::F64(x.clamp(lo, hi)))
+    Some(match (x, lo, hi) {
+        (Value::F32(x), Value::F32(lo), Value::F32(hi)) => Value::F32(x.clamp(*lo, *hi)),
+        (Value::F64(x), Value::F64(lo), Value::F64(hi)) => Value::F64(x.clamp(*lo, *hi)),
+        _ if x < lo => lo.clone(),
+        _ if x > hi => hi.clone(),
+        _ => x.clone(),
+    })
 }
 
 crate::fast_builtin!(pub(crate) MathClamp, MathClampEv, "core_math_clamp", fc_clamp);

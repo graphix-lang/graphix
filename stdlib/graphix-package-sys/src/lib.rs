@@ -1184,6 +1184,21 @@ graphix_package_core::fast_builtin!(pub(crate) JoinPath, JoinPathEv, "sys_join_p
 
 graphix_package_core::unit_image_state!(GxTempDirEv);
 
+dirs_mod::born_builtin!(Cwd, "sys_cwd", |_ctx| match std::env::current_dir() {
+    Ok(dir) => Value::String(convert_path(&dir)),
+    Err(_) => Value::Null,
+});
+
+fn fc_env(args: &[Value]) -> Option<Value> {
+    let [Value::String(name)] = args else { return None };
+    Some(match std::env::var(&**name) {
+        Ok(v) => Value::String(v.into()),
+        Err(_) => Value::Null,
+    })
+}
+
+graphix_package_core::fast_builtin!(pub(crate) EnvVar, EnvVarEv, "sys_env", fc_env; cached);
+
 dirs_mod::born_builtin!(Args, "sys_args", |ctx| {
     let pargs = ctx.libstate.get_or_default::<ProgramArgs>();
     Value::Array(pargs.0.iter().map(|s| Value::String(s.clone())).collect())
@@ -1274,6 +1289,8 @@ graphix_derive::defpackage! {
     registered => || registered(),
     builtins => [
         Args,
+        Cwd,
+        EnvVar,
         Exit,
         GxTempDir,
         TempDirPath,
@@ -1291,6 +1308,10 @@ graphix_derive::defpackage! {
         fs::WriteAll,
         fs::WriteAllBin,
         fs::RemoveFile,
+        fs::CopyFile,
+        fs::Rename,
+        fs::Append,
+        fs::AppendBin,
         fs::FileOpen,
         fs::FileSeek,
         fs::FileFstat,
@@ -1349,6 +1370,9 @@ graphix_derive::defpackage! {
         time::TimeSubDur,
         time::TimeDiff,
         time::TimeScale,
+        time::TimeFormat,
+        time::TimeParse,
+        time::TimeParts,
         dirs_mod::HomeDir,
         dirs_mod::CacheDir,
         dirs_mod::ConfigDir,

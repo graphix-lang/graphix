@@ -7348,10 +7348,11 @@ predicate, and angle-conversion routines) plus the standard
 mathematical constants. Argument and result conventions match
 <code>std::f64</code>: angles are in radians, NaN propagates through arithmetic,
 and <code>min</code>/<code>max</code> return the non-NaN operand when one input is NaN.</p>
-<p>For <code>min</code> and <code>max</code> over any number of arguments of any ordered type,
-use the top-level functions in <code>core</code> instead — the bindings here are
-the binary <code>f64</code>-only forms. The sum and product of a collection are
-<code>Collection</code>'s methods (<code>array::sum(a)</code>, <code>list::product(l)</code>).</p>
+<p><code>abs</code>, <code>signum</code>, <code>min</code>, <code>max</code>, <code>clamp</code> and <code>pow</code> take any one numeric
+type (<code>math::abs(-3)</code>, <code>math::pow(2, 10)</code>); the rest are <code>f64</code> only. For
+<code>min</code> and <code>max</code> over any number of arguments of any ordered type, use
+the top-level functions in <code>core</code>. The sum and product of a collection
+are <code>Collection</code>'s methods (<code>array::sum(a)</code>, <code>list::product(l)</code>).</p>
 <pre><code class="language-graphix">/// Sine. Argument in radians.
 val sin: fn(x: f64) -&gt; f64;
 
@@ -7416,8 +7417,10 @@ val log10: fn(x: f64) -&gt; f64;
 /// Logarithm with arbitrary base: `log(x, base) = ln(x) / ln(base)`.
 val log: fn(x: f64, base: f64) -&gt; f64;
 
-/// `x^y`.
-val pow: fn(x: f64, y: f64) -&gt; f64;
+/// `x^y`, over one numeric type. An integer's power wraps as `*` does,
+/// and an integer to a negative power is logged and gives nothing, as an
+/// integer division by zero does: `math::pow(2, 10)` is 1024.
+val pow: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a;
 
 /// Square root.
 val sqrt: fn(x: f64) -&gt; f64;
@@ -7443,31 +7446,33 @@ val trunc: fn(x: f64) -&gt; f64;
 /// Fractional part: `x - trunc(x)`.
 val fract: fn(x: f64) -&gt; f64;
 
-/// Absolute value.
-val abs: fn(x: f64) -&gt; f64;
+/// Absolute value, over one numeric type. The least value of a signed
+/// integer type has none in the type and is returned as it is.
+val abs: fn&lt;'a: Number + Singleton&gt;(x: 'a) -&gt; 'a;
 
-/// Sign: 1.0 when `x` is positive or `0.0`, -1.0 when it is negative or
-/// `-0.0`. NaN if `x` is NaN.
-val signum: fn(x: f64) -&gt; f64;
+/// Sign, as the type `x` is: -1, 0 or 1 for an integer or a decimal. A
+/// float has a signed zero: 1.0 when `x` is positive or `0.0`, -1.0 when
+/// it is negative or `-0.0`, NaN if `x` is NaN.
+val signum: fn&lt;'a: Number + Singleton&gt;(x: 'a) -&gt; 'a;
 
 /// `x` with the sign of `y`.
 val copysign: fn(x: f64, y: f64) -&gt; f64;
 
-/// Smaller of two f64 values, returning the non-NaN operand if one is NaN.
-/// Core `min` takes any number of `'a: Ordered` values and follows the
-/// language's total order, where NaN is below every number: `min(math::nan,
-/// 1.0)` is NaN where `math::min` gives 1.
-val min: fn(x: f64, y: f64) -&gt; f64;
+/// Smaller of two numbers of one type; of two floats, the non-NaN operand
+/// if one is NaN. Core `min` takes any number of `'a: Ordered` values and
+/// follows the language's total order, where NaN is below every number:
+/// `min(math::nan, 1.0)` is NaN where `math::min` gives 1.
+val min: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a;
 
-/// Larger of two f64 values, returning the non-NaN operand if one is NaN.
-/// Core `max` takes any number of `'a: Ordered` values and follows the
-/// language's total order, where NaN is below every number.
-val max: fn(x: f64, y: f64) -&gt; f64;
+/// Larger of two numbers of one type; of two floats, the non-NaN operand
+/// if one is NaN. Core `max` takes any number of `'a: Ordered` values and
+/// follows the language's total order, where NaN is below every number.
+val max: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a;
 
-/// Clamp `x` to the closed interval `[lo, hi]`. Returns a catchable
-/// `` `ClampError `` when the range is invalid (`lo &gt; hi`, or a NaN bound)
-/// — handle it with `?`/`$`/`select`.
-val clamp: fn(x: f64, lo: f64, hi: f64) -&gt; [f64, Error&lt;`ClampError(string)&gt;];
+/// Clamp `x` to the closed interval `[lo, hi]`, over one numeric type.
+/// Returns a catchable `` `ClampError `` when the range is invalid
+/// (`lo &gt; hi`, or a NaN bound) — handle it with `?`/`$`/`select`.
+val clamp: fn&lt;'a: Number + Singleton&gt;(x: 'a, lo: 'a, hi: 'a) -&gt; ['a, Error&lt;`ClampError(string)&gt;];
 
 /// True if `x` is NaN.
 val is_nan: fn(x: f64) -&gt; bool;
@@ -8084,6 +8089,28 @@ val len: fn(s: string) -&gt; i64;
 /// str::char_len("💖é") is 2 where str::len is 6
 val char_len: fn(s: string) -&gt; i64;
 
+/// whether s holds no character
+val is_empty: fn(s: string) -&gt; bool;
+
+/// s repeated #n times: the empty string where #n is not positive.
+/// e.g. str::repeat(#n: 3, "ab") is "ababab"
+val repeat: fn(#n: i64, s: string) -&gt; string;
+
+/// s made #width characters long by #fill (a space by default) repeated
+/// before it: s itself where it is that long already or #fill is empty.
+/// #width counts unicode characters, as char_len does.
+/// e.g. str::pad_start(#width: 5, #fill: "0", "42") is "00042"
+val pad_start: fn(#width: i64, ?#fill: string, s: string) -&gt; string;
+
+/// as pad_start, with #fill repeated after s.
+/// e.g. str::pad_end(#width: 5, "ab") is "ab   "
+val pad_end: fn(#width: i64, ?#fill: string, s: string) -&gt; string;
+
+/// the index of the first #pat in s, null where there is none. The index
+/// counts unicode characters, as sub's #start does.
+/// e.g. str::find(#pat: "é", "💖é") is 1
+val find: fn(#pat: string, s: string) -&gt; Option&lt;i64&gt;;
+
 /// extract a substring of s starting at #start with lenth #len.
 /// both #start and #len are unicode character indexes,
 /// not byte indexes. e.g. str::sub(#start:0, #len:2, "💖💖💖")
@@ -8130,6 +8157,12 @@ val split: fn(#pat: string, s: string) -&gt; Result&lt;Array&lt;string&gt;, `ReE
 /// split the string by #pat into at most #limit parts, the last holding the rest.
 /// return an error if #pat is invalid or #limit is not positive
 val splitn: fn(#pat: string, #limit: i64, s: string) -&gt; Result&lt;Array&lt;string&gt;, `ReError(string)&gt;;
+
+/// s with every match of #pat replaced by #rep, where $1 and ${name} stand
+/// for a capture group of the match: re::replace(#pat: r"(\w+)@(\w+)",
+/// #rep: "$2 at $1", "a@b c@d") is "b at a d at c". A literal dollar is $$.
+/// return an error if #pat is invalid.
+val replace: fn(#pat: string, #rep: string, s: string) -&gt; Result&lt;string, `ReError(string)&gt;;
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="rand"><a class="header" href="#rand">Rand</a></h1>
 <pre><code class="language-graphix">/// generate a random number between #start and #end (exclusive)
@@ -8184,6 +8217,14 @@ mod dirs;
 /// file, or a standalone binary's own path. A program an embedder runs
 /// from source gets the arguments the embedder passes.
 val args: fn() -&gt; Array&lt;string&gt;;
+
+/// the directory the program was started in, null where the system does
+/// not say (it was removed)
+val cwd: fn() -&gt; [string, null];
+
+/// the value of the environment variable name, null where it is not set
+/// or is not text
+val env: fn(name: string) -&gt; [string, null];
 
 /// join parts to path using the OS specific path separator
 val join_path: fn(path: string, @args: [string, Array&lt;string&gt;]) -&gt; string;
@@ -8841,6 +8882,21 @@ val remove_dir: fn(?#all: bool, path: string) -&gt; Result&lt;null, IOError&gt;;
 
 /// remove a file
 val remove_file: fn(path: string) -&gt; Result&lt;null, IOError&gt;;
+
+/// copy the file at path to #to, replacing what #to holds if it exists
+val copy: fn(#to: string, path: string) -&gt; Result&lt;null, IOError&gt;;
+
+/// rename the file or directory at path to #to, replacing a file #to
+/// names. An error where #to is on another filesystem.
+val rename: fn(#to: string, path: string) -&gt; Result&lt;null, IOError&gt;;
+
+/// Write data at the end of the file at #path. If #path does not exist
+/// it is created.
+val append: fn(#path: string, data: string) -&gt; Result&lt;null, IOError&gt;;
+
+/// Write data at the end of the file at #path. If #path does not exist
+/// it is created.
+val append_bin: fn(#path: string, data: bytes) -&gt; Result&lt;null, IOError&gt;;
 
 /// Open a file with the specified mode.
 val open: fn(path: string, mode: Mode) -&gt; Result&lt;File, IOError&gt;;
@@ -9510,7 +9566,41 @@ val diff: fn(later: datetime, earlier: datetime) -&gt; duration;
 
 /// Scale a duration by a float factor (divide by scaling with 1/x).
 /// A negative, NaN, or overflowing result is a catchable error.
-val scale: fn(d: duration, by: f64) -&gt; Result&lt;duration, `DurationError(string)&gt;
+val scale: fn(d: duration, by: f64) -&gt; Result&lt;duration, `DurationError(string)&gt;;
+
+/// A day of the week.
+type Weekday = [`Mon, `Tue, `Wed, `Thu, `Fri, `Sat, `Sun];
+
+/// The calendar fields of a datetime, in UTC. `month` and `day` count
+/// from 1.
+type Parts = {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanosecond: i64,
+    weekday: Weekday
+};
+
+/// t written as the strftime format #fmt says, in UTC:
+/// time::format(#fmt: "%Y-%m-%d %H:%M:%S", t) is "2024-02-29 13:05:09".
+/// An error where #fmt is not a format.
+val format: fn(#fmt: string, t: datetime) -&gt; Result&lt;string, `TimeError(string)&gt;;
+
+/// the datetime s names, read as the strftime format #fmt says. A format
+/// with no zone (%z) reads s as UTC, and one with no time of day as
+/// midnight. An error where s does not match #fmt.
+val parse: fn(#fmt: string, s: string) -&gt; Result&lt;datetime, `TimeError(string)&gt;;
+
+/// the calendar fields of t, in UTC
+val parts: fn(t: datetime) -&gt; Parts;
+
+/// whole seconds from the unix epoch to t, negative before it.
+/// `cast&lt;f64&gt;(t)` keeps the fraction of a second, and `cast&lt;datetime&gt;(n)`
+/// is the datetime n seconds from the epoch.
+val unix: fn(t: datetime) -&gt; i64
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="sysdirs"><a class="header" href="#sysdirs">sys::dirs</a></h1>
 <p>The <code>sys::dirs</code> module provides platform-aware paths to standard
@@ -10804,6 +10894,10 @@ val position: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Opt
 
 /// the last element of l: null where there is none
 val last: fn(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// l with duplicate elements removed, each kept where it first occurs.
+/// O(N) expected.
+val dedup: fn&lt;'a: Ordered&gt;(l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="args"><a class="header" href="#args">args</a></h1>
 <p>The <code>args</code> module provides command-line argument parsing with support for

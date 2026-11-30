@@ -1,5 +1,8 @@
 use anyhow::Result;
-use graphix_package_core::{run, testing::FuseExpect};
+use graphix_package_core::{
+    run,
+    testing::{FuseExpect, prints, refused},
+};
 use netidx::subscriber::Value;
 
 const SIN_ZERO: &str = "math::sin(f64:0.0)";
@@ -94,3 +97,46 @@ run!(math_clamp, CLAMP, |v: Result<&Value>| { matches!(v, Ok(Value::Bool(true)))
 const DEG_RAD: &str =
     "math::abs(math::to_degrees(math::to_radians(f64:45.0)) - f64:45.0) < f64:1e-12";
 run!(math_deg_rad, DEG_RAD, |v: Result<&Value>| { matches!(v, Ok(Value::Bool(true))) });
+
+// abs, signum, pow, min, max and clamp take any one numeric type and
+// answer in it; an integer wraps as its operators do.
+run!(
+    math_over_one_numeric_type,
+    r#"{
+  let lo: i8 = i8:-128;
+  (
+    (math::abs(-3), math::abs(u8:3), math::abs(f32:-1.5), math::abs(decimal:-2.5), math::abs(lo)),
+    (math::signum(-7), math::signum(0), math::signum(u16:9), math::signum(-0.0), math::signum(decimal:-2.5)),
+    (math::pow(2, 10), math::pow(u8:2, u8:9), math::pow(-3, 3), math::pow(decimal:1.5, decimal:2.0), math::pow(i8:2, i8:7)),
+    (math::min(3, -4), math::max(u8:3, u8:9), math::min(math::nan, 1.0), math::max(decimal:1.5, decimal:2.5)),
+    (math::clamp(15, 0, 10)$, math::clamp(u8:1, u8:3, u8:5)$, is_err(math::clamp(1, 5, 0)), is_err(math::clamp(1.0, math::nan, 2.0)))
+  )
+}"#,
+    prints(
+        "[[i64:3, u8:3, f32:1.5, decimal:2.5, i8:-128], [i64:-1, i64:0, u16:1, f64:-1., decimal:-1.], [i64:1024, u8:0, i64:-27, decimal:2.25, i8:-128], [i64:-4, u8:9, f64:1., decimal:2.5], [i64:10, u8:3, true, true]]"
+    )
+);
+
+run!(
+    math_refuses_two_numeric_types,
+    "math::max(1, 2.5)",
+    refused("cannot compute with [i64, f64]: both operands must be one numeric type")
+);
+
+// An integer has no negative power: nothing, as a division by zero.
+run!(
+    math_pow_integer_to_a_negative_power_is_bottom,
+    "any(math::pow(2, -1), 99)",
+    prints("i64:99");
+    FuseExpect::None
+);
+
+// A function over them is generic in its number, as one over `+` is.
+run!(
+    math_functions_keep_a_caller_generic,
+    r#"{
+  let f = |x| math::abs(x) + math::max(x, x);
+  (f(-2), f(-2.5), f(u8:3))
+}"#,
+    prints("[i64:0, f64:0., u8:6]")
+);

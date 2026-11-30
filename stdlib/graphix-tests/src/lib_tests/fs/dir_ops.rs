@@ -224,3 +224,47 @@ run_with_tempdir! {
         assert!(test_dir.exists());
     }
 }
+
+run_with_tempdir! {
+    name: test_append_copy_rename_sequence,
+    code: r#"{{
+        let dir = "{}";
+        let a = sys::join_path(dir, "a.txt");
+        let b = sys::join_path(dir, "b.txt");
+        let c = sys::join_path(dir, "c.txt");
+        seq {{
+            sys::fs::append(#path: a, "one\n")$;
+            sys::fs::append(#path: a, "two\n")$;
+            sys::fs::append_bin(#path: a, buffer::from_string("three\n"))$;
+            sys::fs::copy(#to: b, a)$;
+            sys::fs::rename(#to: c, b)
+        }}
+    }}"#,
+    setup: |temp_dir| {
+        temp_dir.path().to_path_buf()
+    },
+    verify: |temp_dir| {
+        let read = |name: &str| std::fs::read_to_string(temp_dir.path().join(name));
+        assert_eq!(read("a.txt")?, "one\ntwo\nthree\n");
+        assert_eq!(read("c.txt")?, "one\ntwo\nthree\n");
+        assert!(!temp_dir.path().join("b.txt").exists());
+    }
+}
+
+run_with_tempdir! {
+    name: test_copy_missing_source,
+    code: r#"sys::fs::copy(#to: "{}", "/nonexistent/graphix/source.txt")"#,
+    setup: |temp_dir| {
+        temp_dir.path().join("out.txt")
+    },
+    expect_error
+}
+
+run_with_tempdir! {
+    name: test_rename_missing_source,
+    code: r#"{{ let from = "{}"; sys::fs::rename(#to: "[from].moved", from) }}"#,
+    setup: |temp_dir| {
+        temp_dir.path().join("missing.txt")
+    },
+    expect_error
+}

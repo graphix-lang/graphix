@@ -663,3 +663,12 @@ async fn list_fold_resize_converges(mode: Mode) -> Result<()> {
 }
 
 modes!(list_fold_resize_converges);
+
+run!(
+    list_dedup_keeps_first_occurrences,
+    r#"{
+  let e: List<i64> = [<>];
+  (list::dedup([<3, 1, 3, 2, 1>]), list::dedup([<"a", "a">]), list::len(list::dedup(e)))
+}"#,
+    prints(r#"[[i64:3, i64:1, i64:2], ["a"], i64:0]"#)
+);

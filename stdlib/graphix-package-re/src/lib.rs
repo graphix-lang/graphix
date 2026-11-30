@@ -8,7 +8,7 @@ use graphix_package_core::FastMemo;
 use netidx::subscriber::Value;
 use netidx_value::ValArray;
 use regex::Regex;
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 
 static TAG: ArcStr = literal!("ReError");
 
@@ -85,6 +85,17 @@ fn fc_splitn(args: &[Value]) -> Option<Value> {
     }
 }
 
+fn fc_replace(args: &[Value]) -> Option<Value> {
+    let [Value::String(pat), Value::String(rep), Value::String(s)] = args else {
+        return None;
+    };
+    Some(with_regex(pat, |re| match re.replace_all(s, &**rep) {
+        Cow::Borrowed(_) => Value::String(s.clone()),
+        Cow::Owned(r) => Value::String(r.into()),
+    }))
+}
+
+graphix_package_core::fast_builtin!(Replace, ReplaceEv, "re_replace", fc_replace; cached);
 graphix_package_core::fast_builtin!(IsMatch, IsMatchEv, "re_is_match", fc_is_match; cached);
 graphix_package_core::fast_builtin!(Find, FindEv, "re_find", fc_find; cached);
 graphix_package_core::fast_builtin!(Captures, CapturesEv, "re_captures", fc_captures; cached);
@@ -98,6 +109,7 @@ graphix_derive::defpackage! {
     builtins => [
         IsMatch,
         Find,
+        Replace,
         Captures,
         Split,
         SplitN,

@@ -15,6 +15,14 @@ mod dirs;
 /// from source gets the arguments the embedder passes.
 val args: fn() -> Array<string>;
 
+/// the directory the program was started in, null where the system does
+/// not say (it was removed)
+val cwd: fn() -> [string, null];
+
+/// the value of the environment variable name, null where it is not set
+/// or is not text
+val env: fn(name: string) -> [string, null];
+
 /// join parts to path using the OS specific path separator
 val join_path: fn(path: string, @args: [string, Array<string>]) -> string;
 

@@ -18,3 +18,9 @@ val split: fn(#pat: string, s: string) -> Result<Array<string>, `ReError(string)
 /// split the string by #pat into at most #limit parts, the last holding the rest.
 /// return an error if #pat is invalid or #limit is not positive
 val splitn: fn(#pat: string, #limit: i64, s: string) -> Result<Array<string>, `ReError(string)>;
+
+/// s with every match of #pat replaced by #rep, where $1 and ${name} stand
+/// for a capture group of the match: re::replace(#pat: r"(\w+)@(\w+)",
+/// #rep: "$2 at $1", "a@b c@d") is "b at a d at c". A literal dollar is $$.
+/// return an error if #pat is invalid.
+val replace: fn(#pat: string, #rep: string, s: string) -> Result<string, `ReError(string)>;

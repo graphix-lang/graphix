@@ -26,7 +26,7 @@ let log10 = |x: f64| -> f64 'core_math_log10;
 let log = |x: f64, base: f64| -> f64 'core_math_log;
 
 // Power / root
-let pow = |x: f64, y: f64| -> f64 'core_math_pow;
+let pow = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a 'core_math_pow;
 let sqrt = |x: f64| -> f64 'core_math_sqrt;
 let cbrt = |x: f64| -> f64 'core_math_cbrt;
 let hypot = |x: f64, y: f64| -> f64 'core_math_hypot;
@@ -37,14 +37,14 @@ let ceil = |x: f64| -> f64 'core_math_ceil;
 let round = |x: f64| -> f64 'core_math_round;
 let trunc = |x: f64| -> f64 'core_math_trunc;
 let fract = |x: f64| -> f64 'core_math_fract;
-let abs = |x: f64| -> f64 'core_math_abs;
-let signum = |x: f64| -> f64 'core_math_signum;
+let abs = 'a: Number + Singleton |x: 'a| -> 'a 'core_math_abs;
+let signum = 'a: Number + Singleton |x: 'a| -> 'a 'core_math_signum;
 let copysign = |x: f64, y: f64| -> f64 'core_math_copysign;
 
 // Comparison / clamp
-let min = |x: f64, y: f64| -> f64 'core_math_min;
-let max = |x: f64, y: f64| -> f64 'core_math_max;
-let clamp = |x: f64, lo: f64, hi: f64| -> [f64, Error<`ClampError(string)>] 'core_math_clamp;
+let min = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a 'core_math_min;
+let max = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a 'core_math_max;
+let clamp = 'a: Number + Singleton |x: 'a, lo: 'a, hi: 'a| -> ['a, Error<`ClampError(string)>] 'core_math_clamp;
 
 // Predicates
 let is_nan = |x: f64| -> bool 'core_math_is_nan;

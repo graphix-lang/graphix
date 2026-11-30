@@ -33,7 +33,16 @@ v)| (k, v))`, `map::fold_kv`, `map::filter_kv`, `map::find_kv`. `map::keys`,
 after a value. Call the trait's methods qualified, `use Collection as C;
 C::sum(xs)`: `use Collection::*` takes core's own
 `filter`, `count`, `all`, `min` and `max` away for the
-rest of the block (`core::count(e)` still reaches them). Generic numeric
+rest of the block (`core::count(e)` still reaches them). `math::abs`, `signum`,
+`min`, `max`, `clamp` and `pow` take any one numeric type (`math::pow(2,
+10)`); the rest of `math` is `f64`. `str::is_empty`, `repeat(#n, s)`,
+`pad_start(#width, ?#fill, s)`, `pad_end`, and `find(#pat, s)`, which
+answers a character index as `sub` takes; `re::replace(#pat, #rep, s)`;
+`sys::env(name)` and `sys::cwd()`, null for none; `sys::fs::copy(#to,
+path)`, `rename(#to, path)`, `append(#path, data)`;
+`sys::time::format(#fmt, t)` and `parse(#fmt, s)` (strftime, UTC),
+`parts(t)` (a struct of `year` .. `nanosecond` and `weekday`) and
+`unix(t)`. Generic numeric
 code has no literal of its element's type: `math::zero()` and
 `math::one()` are the type their result is used as (`let z: f64 =
 math::zero()`, or a function's own `'a: Number + Singleton`).

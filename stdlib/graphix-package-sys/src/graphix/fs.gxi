@@ -132,6 +132,21 @@ val remove_dir: fn(?#all: bool, path: string) -> Result<null, IOError>;
 /// remove a file
 val remove_file: fn(path: string) -> Result<null, IOError>;
 
+/// copy the file at path to #to, replacing what #to holds if it exists
+val copy: fn(#to: string, path: string) -> Result<null, IOError>;
+
+/// rename the file or directory at path to #to, replacing a file #to
+/// names. An error where #to is on another filesystem.
+val rename: fn(#to: string, path: string) -> Result<null, IOError>;
+
+/// Write data at the end of the file at #path. If #path does not exist
+/// it is created.
+val append: fn(#path: string, data: string) -> Result<null, IOError>;
+
+/// Write data at the end of the file at #path. If #path does not exist
+/// it is created.
+val append_bin: fn(#path: string, data: bytes) -> Result<null, IOError>;
+
 /// Open a file with the specified mode.
 val open: fn(path: string, mode: Mode) -> Result<File, IOError>;
 

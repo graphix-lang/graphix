@@ -127,3 +127,7 @@ val position: fn(l: List<'a>, f: fn(x: 'a) -> bool throws 'e) -> Option<i64> thr
 
 /// the last element of l: null where there is none
 val last: fn(l: List<'a>) -> Option<'a>;
+
+/// l with duplicate elements removed, each kept where it first occurs.
+/// O(N) expected.
+val dedup: fn<'a: Ordered>(l: List<'a>) -> List<'a>;

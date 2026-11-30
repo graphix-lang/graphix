@@ -663,3 +663,40 @@ run!(parse_printed_primitive_composites, r#"{
      round([1e20, -1e20, 1e100]),
      !is_err(nan), inf == 7]
 }"#, prints("[true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]"); FuseExpect::Jit);
+
+run!(
+    str_is_empty_repeat_and_pad,
+    r#"(
+  (str::is_empty(""), str::is_empty("a")),
+  (str::repeat(#n: 3, "ab"), str::repeat(#n: 0, "ab"), str::repeat(#n: -2, "ab")),
+  (str::pad_start(#width: 5, #fill: "0", "42"), str::pad_end(#width: 5, "ab")),
+  (str::pad_start(#width: 1, "abc"), str::pad_start(#width: 6, #fill: "xy", "a")),
+  (str::pad_end(#width: 4, #fill: "", "a"), str::pad_start(#width: 4, #fill: "é", "💖"))
+)"#,
+    prints(
+        r#"[[true, false], ["ababab", "", ""], ["00042", "ab   "], ["abc", "xyxyxa"], ["a", "ééé💖"]]"#
+    )
+);
+
+// An index of `find` counts characters, as `sub`'s `#start` does.
+run!(
+    str_find_counts_characters,
+    r#"{
+  let s = "💖é and é";
+  let at = str::find(#pat: "é", s);
+  (at, str::sub(#start: at$, #len: 1, s)$, str::find(#pat: "z", s), str::find(#pat: "", s))
+}"#,
+    prints(r#"[i64:1, "é", null, i64:0]"#)
+);
+
+run!(
+    re_replace_all_matches,
+    r#"(
+  re::replace(#pat: r"(\w+)@(\w+)", #rep: "$2 at $1", "a@b c@d")$,
+  re::replace(#pat: "x", #rep: "y", "abc")$,
+  re::replace(#pat: r"\d", #rep: "$$", "a1b2")$,
+  is_err(re::replace(#pat: "(", #rep: "y", "abc"))
+)"#,
+    prints(r#"["b at a d at c", "abc", "a$b$", true]"#);
+    FuseExpect::None
+);

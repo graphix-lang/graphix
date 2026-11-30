@@ -292,6 +292,10 @@ val position: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Opt
 
 /// the last element of l: null where there is none
 val last: fn(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
+
+/// l with duplicate elements removed, each kept where it first occurs.
+/// O(N) expected.
+val dedup: fn&lt;'a: Ordered&gt;(l: List&lt;'a&gt;) -&gt; List&lt;'a&gt;;
 </code></pre>
 
                     </main>

@@ -104,6 +104,28 @@ val len: fn(s: string) -> i64;
 /// str::char_len("💖é") is 2 where str::len is 6
 val char_len: fn(s: string) -> i64;
 
+/// whether s holds no character
+val is_empty: fn(s: string) -> bool;
+
+/// s repeated #n times: the empty string where #n is not positive.
+/// e.g. str::repeat(#n: 3, "ab") is "ababab"
+val repeat: fn(#n: i64, s: string) -> string;
+
+/// s made #width characters long by #fill (a space by default) repeated
+/// before it: s itself where it is that long already or #fill is empty.
+/// #width counts unicode characters, as char_len does.
+/// e.g. str::pad_start(#width: 5, #fill: "0", "42") is "00042"
+val pad_start: fn(#width: i64, ?#fill: string, s: string) -> string;
+
+/// as pad_start, with #fill repeated after s.
+/// e.g. str::pad_end(#width: 5, "ab") is "ab   "
+val pad_end: fn(#width: i64, ?#fill: string, s: string) -> string;
+
+/// the index of the first #pat in s, null where there is none. The index
+/// counts unicode characters, as sub's #start does.
+/// e.g. str::find(#pat: "é", "💖é") is 1
+val find: fn(#pat: string, s: string) -> Option<i64>;
+
 /// extract a substring of s starting at #start with lenth #len.
 /// both #start and #len are unicode character indexes,
 /// not byte indexes. e.g. str::sub(#start:0, #len:2, "💖💖💖")

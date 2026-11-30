@@ -478,6 +478,71 @@ fn fc_sub(args: &[Value]) -> Option<Value> {
 
 graphix_package_core::fast_builtin!(Sub, SubEv, "str_sub", fc_sub);
 
+/// Nothing, logged: `name`'s result is larger than can be allocated.
+fn too_large(name: &str) -> Option<Value> {
+    log::error!(
+        target: graphix_compiler::FAILURE_TARGET,
+        "{name}: the result is too large to allocate"
+    );
+    None
+}
+
+fn fc_repeat(args: &[Value]) -> Option<Value> {
+    let [Value::I64(n), Value::String(s)] = args else { return None };
+    match ArcStr::try_repeat(s, usize::try_from(*n).unwrap_or(0)) {
+        Some(s) => Some(Value::String(s)),
+        None => too_large("str::repeat"),
+    }
+}
+
+graphix_package_core::fast_builtin!(Repeat, RepeatEv, "str_repeat", fc_repeat);
+
+/// `s` made `width` characters long by `fill`, repeated before it
+/// (`start`) or after it; `s` itself where it is that long already or
+/// `fill` is empty.
+fn pad(name: &str, args: &[Value], start: bool) -> Option<Value> {
+    let [Value::I64(width), Value::String(fill), Value::String(s)] = args else {
+        return None;
+    };
+    let missing = usize::try_from(*width).unwrap_or(0).saturating_sub(s.chars().count());
+    if missing == 0 || fill.is_empty() {
+        return Some(Value::String(s.clone()));
+    }
+    let chars = fill.chars().count();
+    let rest: usize = fill.chars().take(missing % chars).map(char::len_utf8).sum();
+    let bytes = (missing / chars)
+        .checked_mul(fill.len())
+        .and_then(|n| n.checked_add(rest + s.len()));
+    let mut out: LPooled<String> = LPooled::take();
+    if bytes.is_none_or(|n| out.try_reserve(n).is_err()) {
+        return too_large(name);
+    }
+    if !start {
+        out.push_str(s)
+    }
+    out.extend(fill.chars().cycle().take(missing));
+    if start {
+        out.push_str(s)
+    }
+    Some(Value::String(ArcStr::from(out.as_str())))
+}
+
+fn fc_pad_start(args: &[Value]) -> Option<Value> {
+    pad("str::pad_start", args, true)
+}
+
+fn fc_pad_end(args: &[Value]) -> Option<Value> {
+    pad("str::pad_end", args, false)
+}
+
+graphix_package_core::fast_builtin!(PadStart, PadStartEv, "str_pad_start", fc_pad_start);
+graphix_package_core::fast_builtin!(PadEnd, PadEndEv, "str_pad_end", fc_pad_end);
+
+str_pat_fn!(Find, FindEv, "str_find", fc_find, |pat, s| match s.find(&**pat) {
+    None => Value::Null,
+    Some(at) => Value::I64(s[..at].chars().count() as i64),
+});
+
 fn fc_parse(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
     static TAG: ArcStr = literal!("ParseError");
     let [Value::String(s)] = args else { return None };
@@ -561,6 +626,10 @@ graphix_derive::defpackage! {
         Len,
         CharLen,
         Sub,
+        Repeat,
+        PadStart,
+        PadEnd,
+        Find,
         Parse,
     ],
 }
