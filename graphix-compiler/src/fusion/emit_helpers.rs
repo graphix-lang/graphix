@@ -1347,6 +1347,19 @@ fn graphix_valarray_into_list(bits: u64) -> TagValue {
 // not that difficult to traverse a singly linked list.' The fix is a cursor source for
 // the loop scaffold (a cell pointer, a map iterator) beside the indexed ValArray one.
 // Programs: the session's scratchpad benchx3, the same shape as bench/collection.
+// 2026-11-30 claude: Two parts of this are done without touching the loop (2026-11-30,
+// quick profile, pinned, 100,000 elements, best of five; programs
+// ~/ptmp/bench-nov30/benchx4). list::to_array walked the list twice and cloned every
+// tail as its owning iterator advanced; it now borrows the heads, and a fused list fold
+// went from 27.3 to 15.4 ns an element (list::to_array alone 25.3 to 13.5). And a Map
+// is a collection of its values now, so its Collection::fold (and what derives from it:
+// find, contains, all, count, sum, min, max) folds the array of its values where it
+// folded pairs and threw the key away: 156 to 13.3 ns an entry. What stands: the keyed
+// forms (map::fold_kv, 152 ns an entry, a tuple allocated an entry as this CR says) and
+// map, filter and filter_map over a Map, which need the keys to rebuild it; and a list
+// loop still copies its heads into an array where it could walk the cells (one walk is
+// 5.7 ns an element). A single-pass copy into a pooled buffer measured the same as the
+// two borrowed walks, so the copy is not what is left to win: the cursor source is.
 fn graphix_cmap_to_pairs(tv: TagValue) -> u64 {
     let v = tv.value();
     let arr = match &v {

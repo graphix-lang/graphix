@@ -116,5 +116,5 @@ impl Iterator for Iter {
 }
 
 pub fn to_array(value: &Value) -> Option<ValArray> {
-    Some(crate::valarray_of(len(value)?, Iter::new(value.clone())))
+    Some(crate::valarray_of(len(value)?, heads(value).cloned()))
 }
