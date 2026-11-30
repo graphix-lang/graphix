@@ -6,20 +6,15 @@ use arcstr::ArcStr;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use compact_str::CompactString;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
-    effects::Effect,
-    errf,
-    expr::ExprId,
-    image::ImageBuf,
-    rep,
-    typ::{FnType, abstract_uuid},
+    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
+    errf, expr::ExprId, image::ImageBuf, rep, typ::FnType,
 };
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, EvalCachedAsync, ProgramArgs, seam_tick,
 };
 use graphix_rt::GXRt;
 use netidx_core::pack::{Pack, PackError};
-use netidx_value::{Abstract, Value, abstract_type::AbstractWrapper};
+use netidx_value::Value;
 use poolshark::{global::GPooled, local::LPooled};
 use std::{
     any::Any,
@@ -402,6 +397,53 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for WriteOnly<W> {
     }
 }
 
+/// A stream's bytes, `size` at most at once, to its end: what a package
+/// hands to a library that takes a stream of chunks.
+pub fn chunks(
+    stream: Arc<Halves>,
+    size: usize,
+) -> impl futures::Stream<Item = IoResult<Bytes>> + Send + 'static {
+    futures::stream::try_unfold(stream, move |stream| async move {
+        let chunk = stream.read_chunk(size).await?;
+        Ok((!chunk.is_empty()).then(|| (chunk, stream)))
+    })
+}
+
+/// A stream of chunks read as bytes: what a package makes a stream of
+/// where a library gives it chunks ([`StreamKind::reader`]).
+pub struct Chunks<S> {
+    chunks: S,
+    held: Bytes,
+}
+
+impl<S> Chunks<S> {
+    pub fn new(chunks: S) -> Self {
+        Self { chunks, held: Bytes::new() }
+    }
+}
+
+impl<S: futures::Stream<Item = IoResult<Bytes>> + Unpin> AsyncRead for Chunks<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        let this = self.get_mut();
+        loop {
+            if !this.held.is_empty() {
+                let n = buf.remaining().min(this.held.len());
+                buf.put_slice(&this.held.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            match std::task::ready!(Pin::new(&mut this.chunks).poll_next(cx)) {
+                Some(Ok(chunk)) => this.held = chunk,
+                Some(Err(e)) => return Poll::Ready(Err(e)),
+                None => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
 /// An abstract value that is a stream. Every stream type registers it
 /// ([`netidx_value::abstract_type::AbstractWrapper::register_trait`]), so a
 /// builtin of any package reads the handle of a stream of any other.
@@ -645,6 +687,20 @@ impl Halves {
         self.shared.as_ref()?.downcast_ref()
     }
 
+    /// Read up to `n` bytes, what was read ahead first: none at the end
+    /// of the stream.
+    pub async fn read_chunk(&self, n: usize) -> IoResult<Bytes> {
+        use tokio::io::AsyncReadExt;
+        let mut guard = self.reader().await;
+        let Some(s) = guard.as_mut() else { return Err(ErrorKind::BrokenPipe.into()) };
+        self.until_closed(async {
+            let mut chunk = BytesMut::with_capacity(n);
+            s.read_buf(&mut (&mut chunk).limit(n)).await?;
+            Ok(chunk.freeze())
+        })
+        .await
+    }
+
     pub(crate) fn lines_stopped(&self) -> tokio_watch::Receiver<()> {
         self.stop_lines.get_or_init(|| tokio_watch::channel(()).0).subscribe()
     }
@@ -737,7 +793,13 @@ pub struct Stream<K: StreamMark> {
 
 impl<K: StreamMark> Stream<K> {
     pub fn new(kind: StreamKind) -> Self {
-        Stream { inner: Arc::new(Halves::new(kind)), mark: PhantomData }
+        Self::of(Arc::new(Halves::new(kind)))
+    }
+
+    /// A value of this type over a stream already made: the same stream
+    /// under another type.
+    pub fn of(inner: Arc<Halves>) -> Self {
+        Stream { inner, mark: PhantomData }
     }
 }
 
@@ -793,29 +855,41 @@ impl<K: StreamMark> Pack for Stream<K> {
     }
 }
 
+/// A stream type: its mark, its wrapper, registered with the stream trait
+/// so that every stream builtin takes a value of it, and the function
+/// that makes such a value of an IO object. A package mints its own with
+/// this, and names the type in its interface (`type Body;`) with the
+/// impls of the io traits it has.
+#[macro_export]
+macro_rules! stream_type {
+    ($vis:vis $mark:ident => $path:literal, $wrapper:ident, $wrap:ident) => {
+        #[derive(Debug)]
+        $vis struct $mark;
+
+        impl $crate::StreamMark for $mark {
+            const PATH: &'static str = $path;
+        }
+
+        $vis static $wrapper: ::std::sync::LazyLock<
+            ::netidx_value::abstract_type::AbstractWrapper<$crate::Stream<$mark>>,
+        > = ::std::sync::LazyLock::new(|| {
+            let wrapper = ::netidx_value::Abstract::register::<$crate::Stream<$mark>>(
+                ::graphix_compiler::typ::abstract_uuid($path),
+            )
+            .expect(concat!("failed to register ", $path));
+            wrapper.register_trait::<$crate::DynStream>(|s| s);
+            wrapper
+        });
+
+        $vis fn $wrap(kind: $crate::StreamKind) -> ::netidx_value::Value {
+            $wrapper.wrap($crate::Stream::<$mark>::new(kind))
+        }
+    };
+}
+
 macro_rules! stream_kinds {
     ($($mark:ident => $path:literal, $wrapper:ident, $wrap:ident;)*) => {
-        $(
-            #[derive(Debug)]
-            pub struct $mark;
-
-            impl StreamMark for $mark {
-                const PATH: &'static str = $path;
-            }
-
-            pub(crate) static $wrapper: LazyLock<AbstractWrapper<Stream<$mark>>> =
-                LazyLock::new(|| {
-                    let wrapper =
-                        Abstract::register::<Stream<$mark>>(abstract_uuid($path))
-                            .expect(concat!("failed to register ", $path));
-                    wrapper.register_trait::<DynStream>(|s| s);
-                    wrapper
-                });
-
-            pub(crate) fn $wrap(kind: StreamKind) -> Value {
-                $wrapper.wrap(Stream::<$mark>::new(kind))
-            }
-        )*
+        $( stream_type!(pub $mark => $path, $wrapper, $wrap); )*
 
         /// Register every stream type, so that the check finds the stream
         /// trait on each before any value of one is made.

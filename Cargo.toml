@@ -81,7 +81,7 @@ rand = "0.10"
 ratatui = { version = "0.30.2", features = ["widget-calendar", "unstable-rendered-line-info"] }
 reedline = "0.47"
 regex = "1"
-reqwest = "0.13"
+reqwest = { version = "0.13", features = ["stream"] }
 resvg = "0.47"
 rusqlite = { version = "0.39", features = ["bundled"] }
 rustls = "0.23"

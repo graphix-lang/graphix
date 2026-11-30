@@ -12,6 +12,7 @@ use graphix_compiler::{
 };
 use netidx::subscriber::Value;
 use netidx_core::pack::{Pack, PackError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use triomphe::Arc;
 
 /// Where a request's answer goes.
@@ -39,6 +40,62 @@ pub trait Reply: Send + 'static {
     fn data(&self) -> Option<ArcStr> {
         None
     }
+
+    /// Answer `v`, and keep the request's instance running until the
+    /// [`Held`] this returns is released: for an answer the instance goes
+    /// on feeding once it is given, a body read as it is sent. The
+    /// releaser wakes the builtin. The default answers and keeps nothing.
+    fn reply_held(self, v: Value) -> Option<Held>
+    where
+        Self: Sized,
+    {
+        self.reply(v);
+        None
+    }
+}
+
+/// An answered request's hold on its instance, until its [`Release`] is
+/// dropped.
+#[derive(Debug)]
+pub struct Held(std::sync::Arc<AtomicBool>);
+
+/// Dropped when what the instance was kept for is over.
+#[derive(Debug)]
+pub struct Release(std::sync::Arc<AtomicBool>);
+
+impl Held {
+    pub fn new() -> (Held, Release) {
+        let over = std::sync::Arc::new(AtomicBool::new(false));
+        (Held(over.clone()), Release(over))
+    }
+
+    fn released(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release)
+    }
+}
+
+/// Who a running instance answers: an asker still waiting, or none, the
+/// answer given and the instance held.
+#[derive(Debug)]
+enum Asker<Q> {
+    Waiting(Q),
+    Answered(Held),
+}
+
+impl<Q: Reply> Asker<Q> {
+    /// The asker left, or the answer's hold is over: the instance goes.
+    fn over(&self) -> bool {
+        match self {
+            Asker::Waiting(q) => q.abandoned(),
+            Asker::Answered(held) => held.released(),
+        }
+    }
 }
 
 impl Reply for tokio::sync::oneshot::Sender<Value> {
@@ -59,7 +116,7 @@ impl Reply for tokio::sync::oneshot::Sender<Value> {
 pub struct Inbox<T> {
     /// None once closed.
     queue: parking_lot::Mutex<Option<Vec<T>>>,
-    woken: std::sync::atomic::AtomicBool,
+    woken: AtomicBool,
 }
 
 impl<T> Default for Inbox<T> {
@@ -75,7 +132,6 @@ impl<T> Inbox<T> {
     /// Post `t`: true when the builtin must be woken. A closed inbox drops
     /// `t`.
     pub fn post(&self, t: T) -> bool {
-        use std::sync::atomic::Ordering;
         match &mut *self.queue.lock() {
             Some(queue) => queue.push(t),
             None => return false,
@@ -83,17 +139,16 @@ impl<T> Inbox<T> {
         !self.woken.swap(true, Ordering::AcqRel)
     }
 
-    /// An asker stopped waiting: true when the builtin must be woken to
-    /// drop its request. A closed inbox has dropped its requests.
+    /// An asker stopped waiting, or let go of a reply it held: true when
+    /// the builtin must be woken to drop its request. A closed inbox has
+    /// dropped its requests.
     pub fn wake(&self) -> bool {
-        use std::sync::atomic::Ordering;
         let queue = self.queue.lock();
         queue.is_some() && !self.woken.swap(true, Ordering::AcqRel)
     }
 
     /// Every request posted; the next post wakes the builtin again.
     pub fn take(&self, out: &mut impl Extend<T>) {
-        use std::sync::atomic::Ordering;
         self.woken.store(false, Ordering::Release);
         if let Some(queue) = &mut *self.queue.lock() {
             out.extend(queue.drain(..))
@@ -123,7 +178,7 @@ pub struct Handler<R: Rt, Q> {
     top_id: ExprId,
     /// Requests not yet given an instance.
     pending: Vec<(Value, Q)>,
-    running: Vec<(Request<R>, Q)>,
+    running: Vec<(Request<R>, Asker<Q>)>,
     /// Whether the running instances may run apart, once decided (a new
     /// function decides again), and when forking them pays.
     fork: SlotSite,
@@ -186,7 +241,7 @@ impl<R: Rt> Request<R> {
     }
 }
 
-fn call_of<R: Rt, Q>(running: &mut (Request<R>, Q)) -> &mut Node<R> {
+fn call_of<R: Rt, Q>(running: &mut (Request<R>, Asker<Q>)) -> &mut Node<R> {
     running.0.call.call_mut()
 }
 
@@ -241,7 +296,9 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
 
     /// The requests taken and not yet answered.
     pub fn in_flight(&self) -> usize {
-        self.pending.len() + self.running.len()
+        let waiting =
+            |(_, asker): &&(Request<R>, Asker<Q>)| matches!(asker, Asker::Waiting(_));
+        self.pending.len() + self.running.iter().filter(waiting).count()
     }
 
     /// Start an instance of the function for each new request, then
@@ -271,7 +328,7 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
                     self.top_id,
                 );
                 ctx.deliver(r.x(), TagValue::fired(req), Notify::Walk);
-                self.running.push((r, q));
+                self.running.push((r, Asker::Waiting(q)));
             }
         }
         let answers = branch::fork_instances(
@@ -282,30 +339,47 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
             call_of,
             |ctx, (r, _)| r.update(ctx),
         );
+        // an instance answered and held goes on running, its fires
+        // unread, until its hold is released
         for (i, answer) in answers.into_iter().enumerate().rev() {
-            let Some(answer) = answer else { continue };
-            let (mut r, q) = self.running.swap_remove(i);
-            r.delete(ctx);
-            match answer {
-                Answer::Raised(e) => q.raised(e),
-                Answer::Fired(v) => {
+            let answer = match &self.running[i].1 {
+                Asker::Answered(held) if held.released() => None,
+                Asker::Answered(_) => continue,
+                Asker::Waiting(_) => match answer {
+                    Some(answer) => Some(answer),
+                    None => continue,
+                },
+            };
+            let (mut r, asker) = self.running.swap_remove(i);
+            let held = match (asker, answer) {
+                (Asker::Waiting(q), Some(Answer::Raised(e))) => {
+                    q.raised(e);
+                    None
+                }
+                (Asker::Waiting(q), Some(Answer::Fired(v))) => {
                     let v = match q.data() {
                         None => v,
                         Some(tag) => crate::write_data(ctx, &v)
                             .unwrap_or_else(|e| errf!(tag, "{e:#}")),
                     };
-                    q.reply(v)
+                    q.reply_held(v)
                 }
+                (Asker::Waiting(_), None) | (Asker::Answered(_), _) => None,
+            };
+            match held {
+                Some(held) => self.running.push((r, Asker::Answered(held))),
+                None => r.delete(ctx),
             }
         }
     }
 
-    /// Drop the requests whose askers stopped waiting, in a cycle the
-    /// builtin's wake starts: an asker's leaving changes nothing a walk
-    /// sees until it wakes the builtin.
+    /// Drop the requests whose askers stopped waiting and the instances
+    /// whose answers' holds are over, in a cycle the builtin's wake
+    /// starts: neither changes anything a walk sees until it wakes the
+    /// builtin.
     pub fn drop_abandoned(&mut self, ctx: &mut ExecCtx<'_, R>) {
         self.pending.retain(|(_, q)| !q.abandoned());
-        self.running.retain_mut(|(r, q)| match q.abandoned() {
+        self.running.retain_mut(|(r, asker)| match asker.over() {
             true => {
                 r.delete(ctx);
                 false

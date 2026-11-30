@@ -9217,36 +9217,44 @@ return <code>null</code> on other platforms.</p>
 <h2 id="interface-1"><a class="header" href="#interface-1">Interface</a></h2>
 <pre><code class="language-graphix">type Method = [`GET, `POST, `PUT, `DELETE, `PATCH, `HEAD, `OPTIONS];
 
+/// A body that arrives, a response's to its client or a request's to its
+/// server: a stream, read as it comes. `Read::read_all(body)` is the
+/// whole of it, and whatever takes a stream takes it: `json::read`,
+/// `json::read_many`, a line reader.
+type Body;
+
+impl sys::io::Read for Body;
+impl sys::io::Lines for Body;
+impl sys::io::BufRead for Body;
+impl sys::io::Close for Body;
+
+/// A response: its head, answered as soon as it arrives, and its body, a
+/// stream of what follows.
 type Response = {
-    body: string,
+    body: Body,
     headers: Array&lt;(string, string)&gt;,
     status: u16,
     url: string
 };
 
-type BinResponse = {
-    body: bytes,
-    headers: Array&lt;(string, string)&gt;,
-    status: u16,
-    url: string
-};
-
-/// What a `serve` handler answers a request with. The server writes the
-/// body's own content-length: one in `headers` is dropped.
-type Reply = {
-    body: string,
+/// What a `serve` handler answers a request with. The body is text or
+/// bytes, sent whole under their length (one in `headers` is dropped), or
+/// anything that reads, sent as it is read: a file, a cursor, a reader of
+/// your own.
+type Reply&lt;'r: sys::io::Read&gt; = {
+    body: [bytes, string, 'r],
     headers: Array&lt;(string, string)&gt;,
     status: u16
 };
 
-/// A request to a server: `raw` is the body as sent, held once; a handler
-/// that wants it as text decodes it, `buffer::to_string(req.raw)`.
+/// A request to a server, handed to its handler when its head has
+/// arrived: `body` is a stream of what follows.
 type Request = {
+    body: Body,
     headers: Array&lt;(string, string)&gt;,
     method: string,
     path: string,
-    query: [string, null],
-    raw: bytes
+    query: [string, null]
 };
 
 type Client;
@@ -9270,37 +9278,24 @@ val client: fn(
 /// connect timeout, the platform's trusted CAs.
 val default_client: fn(trigger: Any) -&gt; Result&lt;Client, `HTTPError(string)&gt;;
 
-/// Make an HTTP request and return a text response, a body that is not
-/// UTF-8 decoded lossily. A response body over `#max_body` bytes (256 MiB
-/// by default) is an `HTTPError`, refused by its Content-Length before it
-/// is read where it declares one. A call site's requests run at once and
-/// answer in the order they complete.
-val request: fn(
+/// Make an HTTP request. The answer is the response's head, as soon as it
+/// arrives; its body is a stream ([Body]), so a reply of any size is read
+/// in the memory its reader chooses. A request's body is text or bytes,
+/// sent whole, or anything that reads, sent as it is read. `#timeout`
+/// bounds the request whole, the reading of the response's body with it.
+/// A call site's requests run at once and answer in the order they
+/// complete.
+val request: fn&lt;'r: sys::io::Read&gt;(
     ?#method: Method,
     ?#headers: Array&lt;(string, string)&gt;,
-    ?#body: [string, null],
+    ?#body: [bytes, string, 'r, null],
     ?#timeout: [duration, null],
-    ?#max_body: i64,
     client: Client,
     url: string
 ) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
 
-/// Make an HTTP request and return a binary response; as `request`.
-val request_bin: fn(
-    ?#method: Method,
-    ?#headers: Array&lt;(string, string)&gt;,
-    ?#body: [bytes, null],
-    ?#timeout: [duration, null],
-    ?#max_body: i64,
-    client: Client,
-    url: string
-) -&gt; Result&lt;BinResponse, `HTTPError(string)&gt;;
-
-/// Convenience: GET request with text response.
+/// Convenience: a GET request.
 val get: fn(client: Client, url: string) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
-
-/// Convenience: GET request with binary response.
-val get_bin: fn(client: Client, url: string) -&gt; Result&lt;BinResponse, `HTTPError(string)&gt;;
 
 /// Return the bound address of a running server.
 val server_addr: fn(server: Server) -&gt; string;
@@ -9321,11 +9316,15 @@ val server_addr: fn(server: Server) -&gt; string;
 /// logged here: a handler that wants the client to see details answers its
 /// own 500. A request its instance never answers is held, with its
 /// connection and its share of `#max_connections`, until the client gives
-/// up. A body over `#max_body` bytes (16 MiB by default) is answered 413
-/// without reaching the handler. A connection has `#header_timeout` (30 s)
-/// to send a request's headers, idle between requests included, and
-/// `#body_timeout` (60 s) for its body.
-val serve: fn(
+/// up. The handler is given a request when its head has arrived, and reads
+/// its body as a stream. A body that declares more than `#max_body` bytes
+/// (16 MiB by default) is answered 413 without reaching the handler, and a
+/// read past that many is an error. A connection has `#header_timeout`
+/// (30 s) to send a request's headers, idle between requests included,
+/// and `#body_timeout` (60 s) for each part of its body. A reply whose
+/// body reads (a file, a reader of the handler's own) is sent as it is
+/// read, and the handler's instance lives until it has been sent.
+val serve: fn&lt;'r: sys::io::Read&gt;(
     #addr: string,
     ?#cert: [bytes, null],
     ?#key: [bytes, null],
@@ -9333,7 +9332,7 @@ val serve: fn(
     ?#max_body: i64,
     ?#header_timeout: duration,
     ?#body_timeout: duration,
-    #handler: fn(req: Request) -&gt; Reply throws 'e
+    #handler: fn(req: Request) -&gt; Reply&lt;'r&gt; throws 'e
 ) -&gt; Result&lt;Server, `HTTPError(string)&gt; throws 'e;
 
 mod rest;
@@ -9346,6 +9345,45 @@ derive from the request never fires, and the client waits until it gives
 up. Write <code>|req| req ~ reply</code>, and raise a constant error as
 <code>error(req ~ `Bad)?</code>. A reply that reads a field of the request, or
 selects on it, fires with it.</p>
+<h2 id="bodies"><a class="header" href="#bodies">Bodies</a></h2>
+<p>A body that arrives, a response's to its client or a request's to its
+server, is a stream (<code>http::Body</code>): it is <code>sys::io::Read</code>, <code>Lines</code>,
+<code>BufRead</code> and <code>Close</code>, so whatever reads a stream reads it. <code>request</code>
+answers with a response's head as soon as it has arrived, and a handler
+is called when a request's has. The body is read after that, as it
+comes, so one of any size costs the memory its reader chooses.</p>
+<pre><code class="language-graphix">use sys::io::Read;
+type Item = {name: string, qty: i64};
+let client = http::default_client(null)$;
+// the whole of a body, as text
+let page = http::get(client, "http://localhost:8080/")$;
+let text = buffer::to_string(Read::read_all(page.body)$)$;
+// one JSON document
+let one = http::get(client, "http://localhost:8080/items/1")$;
+let item: Item = json::read(one.body)$;
+// a body of any size, a batch of records at a time
+let many = http::get(client, "http://localhost:8080/items.jsonl")$;
+let batch: [`Eof, Array&lt;Item&gt;] = json::read_many(many.body)$;
+println("[text] [item] [batch]")
+</code></pre>
+<p>A body that goes out, a handler's reply or a request's <code>#body</code>, is text
+or bytes, sent whole under their length, or anything that is
+<code>sys::io::Read</code>, sent as it is read with no length declared: a file, a
+cursor, a reader of your own. A handler's instance lives until its reply
+has been sent, so a reader it feeds is read to its end.</p>
+<pre><code class="language-graphix">let handler = |req: http::Request| select req.path {
+    "/" =&gt; req ~ {body: "hello", headers: [], status: u16:200},
+    path =&gt; select sys::fs::open(`Read, "/srv/www[path]") {
+        error as e =&gt; e ~ {body: "no such page", headers: [], status: u16:404},
+        f =&gt; {body: f, headers: [], status: u16:200}
+    }
+};
+http::serve(#addr: "127.0.0.1:8080", #handler: handler)
+</code></pre>
+<p>A server bounds what it reads of a request: a body that declares more
+than <code>#max_body</code> bytes is answered 413 before the handler is called, a
+read past that many is the reader's error, and each part of a body has
+<code>#body_timeout</code> to arrive.</p>
 <h2 id="httprest"><a class="header" href="#httprest">http::rest</a></h2>
 <p>Convenience functions for JSON REST APIs with optional bearer token authentication.</p>
 <pre><code class="language-graphix">use super::{Client, Method, Response, request};

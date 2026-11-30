@@ -6,6 +6,7 @@ use graphix_package_core::{
 use netidx::subscriber::Value;
 
 run!(http_round_trip, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         body: "hello [req.method]",
         headers: [],
@@ -18,12 +19,13 @@ run!(http_round_trip, r#"{
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
     let resp = http::request(client, "http://[addr]/")$;
-    resp.body
+    text(resp.body)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello GET")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 run!(https_round_trip, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let handler = |req: http::Request| {{
@@ -41,14 +43,15 @@ run!(https_round_trip, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
     let client = http::client(#ca_cert: ca, server)$;
     let resp = http::request(client, "https://[addr]/")$;
-    resp.body
+    text(resp.body)
 }}"#) }, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello GET")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A client that connects and never speaks holds only its own handshake:
 // a request beside it answers at once, well inside the handshake timeout.
 run!(https_beside_a_silent_client, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let handler = |req: http::Request| {{
@@ -67,10 +70,10 @@ run!(https_beside_a_silent_client, { let cd = crate::lib_tests::cert_dir(); form
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
     let client = http::client(#ca_cert: ca, server)$;
     let resp = http::request(client, silent ~ "https://[addr]/")$;
-    resp.body
+    text(resp.body)
 }}"#) }, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello GET")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A #ca_cert holding no certificate is refused, never a client that
 // trusts nothing (x-security-07).
@@ -138,6 +141,7 @@ run!(http_invalid_header_is_500, r#"{
 // design/review-2026-11-16/repro/tests-lib-b-b-http-sleep-timer-races.sh
 // (tests-lib-b-b-02)
 run!(http_request_held_at_the_sleep_is_500, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let up = true;
     up <- sys::time::timer(duration:300.ms, false) ~ false;
     let handler = |req: http::Request| {
@@ -151,13 +155,14 @@ run!(http_request_held_at_the_sleep_is_500, r#"{
     };
     let client = http::default_client(null)$;
     let r = http::request(#timeout: duration:5.s, client, "http://[addr]/");
-    select r { error as e => "[e]", r => "[r.status] [r.body]" }
+    select r { error as e => "[e]", r => "[r.status] [text(r.body)]" }
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "500 Internal Server Error")
 }; FuseExpect::Jit);
 
 // A handler's content-length is replaced by the body's own.
 run!(http_handler_content_length_is_the_bodys, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         body: "hello [req.path]",
         headers: [("Content-Length", "1"), ("x-kept", "yes")],
@@ -171,7 +176,7 @@ run!(http_handler_content_length_is_the_bodys, r#"{
         error as e => "[e]",
         r => {
             let named = |n| array::map(array::filter(r.headers, |(k, _)| k == n), |(_, v)| v);
-            "[r.body] [named("content-length")] [named("x-kept")]"
+            "[text(r.body)] [named("content-length")] [named("x-kept")]"
         }
     }
 }"#, |v: Result<&Value>| {
@@ -181,8 +186,9 @@ run!(http_handler_content_length_is_the_bodys, r#"{
 // A request whose handler raises is answered 500 and does not hold up
 // the next.
 run!(http_raising_handler_then_good, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
-        let text: Result<string, `Empty> = select buffer::to_string_lossy(req.raw) {
+        let text: Result<string, `Empty> = select text(req.body) {
             "" => error(`Empty),
             s => s
         };
@@ -193,17 +199,18 @@ run!(http_raising_handler_then_good, r#"{
     let client = http::default_client(server)$;
     let r1 = http::request(client, "http://[addr]/")$;
     let r2 = http::request(#method: `POST, #body: "bob", r1 ~ client, "http://[addr]/")$;
-    "[r1.status] [r2.status] [r2.body]"
+    "[r1.status] [r2.status] [text(r2.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "500 200 hi bob")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A handler with no value for a request leaves it unanswered; once its
 // client gives up, its connection is let go and the next request is
 // served on the one connection the server allows.
 run!(http_abandoned_request_then_good, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
-        let text = select buffer::to_string_lossy(req.raw) { "" => never(), s => s };
+        let text = select text(req.body) { "" => never(), s => s };
         { body: "hi [text]", headers: [], status: u16:200 }
     };
     let server = http::serve(#addr: "127.0.0.1:0", #max_connections: 1, #handler: handler)$;
@@ -217,7 +224,7 @@ run!(http_abandoned_request_then_good, r#"{
         r1 ~ client,
         "http://[addr]/"
     );
-    select r2 { error as e => "[e]", r => "[r.status] [r.body]" }
+    select r2 { error as e => "[e]", r => "[r.status] [text(r.body)]" }
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "200 hi bob")
 }; FuseExpect::Jit);
@@ -226,22 +233,24 @@ run!(http_abandoned_request_then_good, r#"{
 // starts, so a later cycle that walks the server (the audit walks every
 // boundary) finds nothing to drop.
 run!(http_abandoned_request_dropped_when_its_client_leaves, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let silent = never<null>();
     let handler = |req: http::Request| silent ~ {body: "x", headers: [], status: u16:200};
     let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
     let r = http::request(#timeout: duration:200.ms, client, "http://[addr]/");
-    let out = select r { error as _ => "error", r => r.body };
+    let out = select r { error as _ => "error", r => text(r.body) };
     sys::time::after_idle(duration:300.ms, out)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "error")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // The instance of a request whose client gave up is deleted: its timer
 // stops ticking, so the program goes idle and answers. One left running
 // ticks forever and the program never answers.
 run!(http_abandoned_request_instance_stops, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let ticks = 0;
     let silent = never<null>();
     let handler = |req: http::Request| {
@@ -253,15 +262,16 @@ run!(http_abandoned_request_instance_stops, r#"{
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
     let r = http::request(#timeout: duration:200.ms, client, "http://[addr]/");
-    let out = select r { error as _ => "error", r => r.body };
+    let out = select r { error as _ => "error", r => text(r.body) };
     sys::time::after_idle(duration:300.ms, (out, ticks)).0
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "error")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A request whose instance raises is answered 500, and a concurrent one
 // whose instance answers gets its own page.
 run!(http_raises_answer_their_own_requests, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         let late = sys::time::after_idle(duration:300.ms, req.path);
         let p = select req.path { "/a" => late, p => p };
@@ -273,13 +283,14 @@ run!(http_raises_answer_their_own_requests, r#"{
     let client = http::default_client(server)$;
     let a = http::request(client, "http://[addr]/a")$;
     let b = http::request(sys::time::after_idle(duration:100.ms, client), "http://[addr]/b")$;
-    "[a.status] [b.status] [b.body]"
+    "[a.status] [b.status] [text(b.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "500 200 /b")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // Concurrent requests each get their own instance's answer.
 run!(http_concurrent_requests_pair, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         let page = sys::time::after_idle(duration:50.ms, "page [req.path]");
         { body: page, headers: [], status: u16:200 }
@@ -290,14 +301,15 @@ run!(http_concurrent_requests_pair, r#"{
     let a = http::request(client, "http://[addr]/a")$;
     let b = http::request(client, "http://[addr]/b")$;
     let c = http::request(client, "http://[addr]/c")$;
-    "[a.body] [b.body] [c.body]"
+    "[text(a.body)] [text(b.body)] [text(c.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "page /a page /b page /c")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A fire the request did not cause (a shared counter's write) answers
 // nothing: each sequential request gets its own page.
 run!(http_sequential_requests_pair, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let hits = 0;
     let handler = |req: http::Request| {
         hits <- req ~ hits + 1;
@@ -310,13 +322,14 @@ run!(http_sequential_requests_pair, r#"{
     let a = http::request(client, "http://[addr]/a")$;
     let b = http::request(a ~ client, "http://[addr]/b")$;
     let c = http::request(b ~ client, "http://[addr]/c")$;
-    "[a.body] [b.body] [c.body]"
+    "[text(a.body)] [text(b.body)] [text(c.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "page /a page /b page /c")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A reply that waits on an async value is sent when the value arrives.
 run!(http_async_handler_answers, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         let page = sys::time::after_idle(duration:50.ms, "p [req.path]");
         { body: "[req.method] [page]", headers: [], status: u16:200 }
@@ -325,14 +338,15 @@ run!(http_async_handler_answers, r#"{
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
     let r = http::request(client, "http://[addr]/a")$;
-    "[r.status] [r.body]"
+    "[r.status] [text(r.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "200 GET p /a")
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A restart on the same address keeps the socket: the port is the same and
 // the restarted server answers.
 run!(http_restart_same_address, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         body: "ok [req.path]",
         headers: [],
@@ -346,7 +360,7 @@ run!(http_restart_same_address, r#"{
     mc <- r1 ~ 20;
     let addr2 = skip(#n: 1, addr);
     let r2 = http::request(client, "http://[addr2]/b")$;
-    "[once(addr) == addr2] [r2.body]"
+    "[once(addr) == addr2] [text(r2.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "true ok /b")
 }; FuseExpect::None);
@@ -367,29 +381,30 @@ run!(http_max_body, r#"{
     matches!(v, Ok(Value::U16(413)))
 }; FuseExpect::Jit);
 
-// A body that is not UTF-8 arrives as raw bytes.
+// Bytes that are not UTF-8 go out and come back as they are, both ways.
 run!(http_raw_body, r#"{
+    use sys::io::Read;
     let handler = |req: http::Request| {
-        body: "[req.raw == bytes:/+4=]",
-        headers: [],
-        status: u16:200
+        let sent = Read::read_all(req.body)$;
+        sent ~ {body: buffer::concat([sent, sent]), headers: [], status: u16:200}
     };
     let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
-    let r = http::request_bin(#method: `POST, #body: bytes:/+4=, client, "http://[addr]/")$;
-    r.body
+    let back = http::request(#method: `POST, #body: bytes:/+4=, client, "http://[addr]/")$;
+    Read::read_all(back.body)$ == bytes:/+7/7g==
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bytes(b)) if &***b == b"true")
-}; FuseExpect::Jit);
+    matches!(v, Ok(Value::Bool(true)))
+}; FuseExpect::None);
 
 // rest::post sends JSON headers, the bearer and the body.
 run!(http_rest_post, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         let has = |name: string, value: string|
             array::len(array::filter(req.headers, |h: (string, string)| (h.0 == name) && (h.1 == value))) == 1;
         {
-            body: "[req.method] [has("content-type", "application/json")] [has("authorization", "Bearer t")] [buffer::to_string_lossy(req.raw)]",
+            body: "[req.method] [has("content-type", "application/json")] [has("authorization", "Bearer t")] [text(req.body)]",
             headers: [],
             status: u16:200
         }
@@ -398,7 +413,7 @@ run!(http_rest_post, r#"{
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
     let r = http::rest::post(#bearer: "t", #body: "x", client, "http://[addr]/")$;
-    r.body
+    text(r.body)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "POST true true x")
 }; FuseExpect::Jit);
@@ -435,6 +450,7 @@ async fn http_serve_forgets_its_server_asleep() -> Result<()> {
     // design/review-2026-11-16/repro/tests-lib-b-b-http-sleep-timer-races.sh
     // (tests-lib-b-b-01)
     const CODE: &str = r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let n = 0;
     n <- sys::time::timer(duration:300.ms, false) ~ 1;
     n <- sys::time::timer(duration:600.ms, false) ~ 2;
@@ -449,7 +465,7 @@ async fn http_serve_forgets_its_server_asleep() -> Result<()> {
         "asleep" => "-",
         a => {
             let resp = http::request(#timeout: duration:200.ms, client, "http://[a]/");
-            select resp { error as _ => "error", rs => rs.body }
+            select resp { error as _ => "error", rs => text(rs.body) }
         }
     }
 }"#;
@@ -467,6 +483,7 @@ async fn http_serve_forgets_its_server_asleep() -> Result<()> {
 #[tokio::test]
 async fn http_silent_socket_releases_its_permit() -> Result<()> {
     const CODE: &str = r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| req ~ {body: "served", headers: [], status: u16:200};
     let server = http::serve(
         #addr: "127.0.0.1:0",
@@ -479,7 +496,7 @@ async fn http_silent_socket_releases_its_permit() -> Result<()> {
     let client = http::default_client(null)$;
     let later = sys::time::timer(duration:2.s, false);
     let resp = http::request(#timeout: duration:10.s, client, (later ~ silent) ~ "http://[addr]/");
-    select resp { error as e => "[e]", r => r.body }
+    select resp { error as e => "[e]", r => text(r.body) }
 }"#;
     // the modes wait out the timeout together
     let run = |mode| {
@@ -497,6 +514,7 @@ async fn http_silent_socket_releases_its_permit() -> Result<()> {
 // A header the caller gives replaces rest's default of that name, whatever
 // its case, rather than going out beside it.
 run!(http_rest_caller_header_replaces_default, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let srv = http::serve(#addr: "127.0.0.1:0", #handler: |req: http::Request| {
         body: str::join(#sep: "|", array::map(array::filter(req.headers, |(k, _)| (k == "content-type") || (k == "accept")), |(k, v)| "[k]=[v]")),
         headers: [],
@@ -505,7 +523,7 @@ run!(http_rest_caller_header_replaces_default, r#"{
     let addr = http::server_addr(srv);
     let client = http::default_client(addr)$;
     let r = http::rest::post(#headers: [("Content-Type", "application/merge-patch+json")], #body: "{}", client, "http://[addr]/x");
-    (r$).body
+    text((r$).body)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "accept=application/json|content-type=application/merge-patch+json")
 }; FuseExpect::Jit);
@@ -525,6 +543,7 @@ run!(http_error_names_its_cause, r#"{
 // A raising handler's 500 says nothing of the error: no payload, no source
 // position, no program text.
 run!(http_500_body_is_generic, r#"{
+    let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
     let handler = |req: http::Request| {
         let e: Result<string, `Internal(string)> = error(`Internal(req.path));
         { body: e?, headers: [], status: u16:200 }
@@ -533,23 +552,126 @@ run!(http_500_body_is_generic, r#"{
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
     let a = http::request(client, "http://[addr]/raise")$;
-    (a.status, a.body)
+    (a.status, text(a.body))
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == r#"[u16:500, "Internal Server Error"]"#)
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
-// A response body over the client's #max_body is an error, whether the
-// server declares its length or not.
-run!(http_client_max_body, r#"{
-    let handler = |req: http::Request| req ~ { body: "hello", headers: [], status: u16:200 };
+// A reply's body that reads is sent as it is read, with no length
+// declared, and the client reads it as a stream: here a line at a time.
+run!(http_a_reply_streams_a_reader, r#"{
+    let handler = |req: http::Request|
+        req ~ {body: sys::io::cursor("one\ntwo\nthree\n"), headers: [], status: u16:200};
     let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
     let addr = http::server_addr(server);
     let client = http::default_client(server)$;
-    let small = http::request(#max_body: 4, client, "http://[addr]/");
-    let fits = http::request(#max_body: 5, client, "http://[addr]/")$;
-    (fits.body, select small { error as e => "[e]", _ => "read" })
+    let r = http::request(client, "http://[addr]/")$;
+    let framing = array::filter(r.headers, |(k, _)| k == "transfer-encoding" || k == "content-length");
+    let line = sys::io::Lines::lines(r.body)$;
+    let lines: Array<string> = [];
+    lines <- line ~ array::push(lines, line);
+    select array::len(lines) { 3 => "[framing] [lines]", _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Array(a)) if a.len() == 2
-        && a[0] == Value::String("hello".into())
-        && matches!(&a[1], Value::String(s) if s.contains("body over 4 bytes")))
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"[("transfer-encoding", "chunked")] ["one", "two", "three"]"#)
+}; FuseExpect::Jit);
+
+// A reader written in Graphix is a reply's body: the handler's instance
+// feeds it, three bytes a read, until the whole of it has been sent.
+run!(http_a_reply_streams_a_reader_of_its_own, r#"{
+    use sys::io::Read;
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let handler = |req: http::Request|
+        req ~ {body: Slow(sys::io::cursor("read three bytes at a time")), headers: [], status: u16:200};
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let r = http::request(client, "http://[addr]/")$;
+    buffer::to_string_lossy(Read::read_all(r.body)$)
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s)) if &**s == "read three bytes at a time")
+}; FuseExpect::None);
+
+// A handler's instance is deleted once its streamed reply has been sent:
+// its timer stops ticking, so the program goes idle and answers. One left
+// running ticks forever and the program never answers.
+run!(http_a_streamed_reply_lets_its_instance_go, r#"{
+    let ticks = 0;
+    let handler = |req: http::Request| {
+        let t = sys::time::timer(req ~ duration:20.ms, true);
+        ticks <- t ~ ticks + 1;
+        req ~ {body: sys::io::cursor("a streamed reply"), headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let r = http::request(client, "http://[addr]/")$;
+    let out = buffer::to_string_lossy(sys::io::Read::read_all(r.body)$);
+    sys::time::after_idle(duration:300.ms, (out, ticks)).0
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s)) if &**s == "a streamed reply")
+}; FuseExpect::None);
+
+// A request's body that reads is sent as it is read, a stream of the
+// runtime's and a reader written in Graphix alike.
+run!(http_a_request_streams_its_body, r#"{
+    use sys::io::Read;
+    let text = |b: http::Body| buffer::to_string_lossy(Read::read_all(b)$);
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let handler = |req: http::Request| {
+        let sent = text(req.body);
+        let framing = array::filter(req.headers, |(k, _)| k == "transfer-encoding" || k == "content-length");
+        sent ~ {body: "[array::len(framing)] [sent]", headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let a = http::request(#method: `POST, #body: sys::io::cursor("a cursor"), client, "http://[addr]/")$;
+    let b = http::request(#method: `POST, #body: Slow(sys::io::cursor("a reader of its own")), client, "http://[addr]/")$;
+    (text(a.body), text(b.body))
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(v) if v.to_string() == r#"["1 a cursor", "1 a reader of its own"]"#)
+}; FuseExpect::Jit);
+
+// The typed readers take a body as they take any stream: one value from
+// a request's, and a response's values in batches to its end.
+run!(http_json_reads_a_body, r##"{
+    type Item = {name: string, qty: i64};
+    let handler = |req: http::Request| {
+        let item: Item = json::read(req.body)$;
+        let line = |i: i64| json::write_str({item with qty: item.qty + i})$;
+        item ~ {body: str::join(#sep: "\n", array::init(3, line)), headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let r = http::rest::post(#body: r#"{"name": "bolt", "qty": 4}"#, client, "http://[addr]/")$;
+    let batch: [`Eof, Array<Item>] = json::read_many(r.body)$;
+    select batch { `Eof => never(), items => array::map(items, |i: Item| i.qty) }
+}"##, |v: Result<&Value>| {
+    matches!(v, Ok(v) if v.to_string() == "[i64:4, i64:5, i64:6]")
+}; FuseExpect::Jit);
+
+// A request body that declares no length reaches the handler, and a read
+// of it past #max_body is the handler's error to answer.
+run!(http_a_stream_past_max_body_is_a_read_error, r#"{
+    use sys::io::Read;
+    let handler = |req: http::Request| select Read::read_all(req.body) {
+        error as e => e ~ {body: "refused", headers: [], status: u16:413},
+        bytes as b => b ~ {body: "read", headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #max_body: 4, #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let fits = http::request(#method: `POST, #body: sys::io::cursor("four"), client, "http://[addr]/")$;
+    let over = http::request(#method: `POST, #body: sys::io::cursor("hello"), client, "http://[addr]/")$;
+    (fits.status, over.status)
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(v) if v.to_string() == "[u16:200, u16:413]")
 }; FuseExpect::Jit);

@@ -5,8 +5,9 @@
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use bytes::Bytes;
-use compact_str::format_compact;
+use compact_str::{CompactString, format_compact};
 use futures::channel::mpsc;
+use futures::{StreamExt, TryStreamExt};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
     Rt, Scope, TagValue,
@@ -20,19 +21,20 @@ use graphix_compiler::{
 };
 use graphix_package_core::{
     CachedArgs, CachedArgsAsync, CachedVals, Calls, EvalCached, EvalCachedAsync, Handler,
-    ImageState, Inbox, RtVar, seam_arg,
+    Held, Inbox, Release, Reply, RtVar, seam_arg,
 };
+use graphix_package_sys::{Chunks, Halves, StreamKind, chunks, stream_of};
 use graphix_rt::GXRt;
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::StatusCode;
+use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{StatusCode, body::Frame};
 use netidx_core::pack::PackError;
 use netidx_derive::{FromValue, IntoValue};
-use netidx_value::{FromValue, ValArray, Value};
+use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::{global::GPooled, local::LPooled};
 use std::{
     fmt,
-    marker::PhantomData,
+    io::{Error, ErrorKind},
     pin::Pin,
     sync::{Arc, LazyLock},
     task::{Context, Poll},
@@ -127,10 +129,42 @@ fn headers_to_value<'a>(
     })))
 }
 
+graphix_package_sys::stream_type!(pub(crate) BodyMark => "http::Body", BODY_WRAPPER, wrap_body);
+
+/// How many bytes of a body that is a stream go out at once.
+const CHUNK: usize = 64 << 10;
+
+/// A body that arrives, read as a stream of the chunks it comes in.
+fn incoming(
+    arriving: impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+) -> Value {
+    wrap_body(StreamKind::reader(Chunks::new(Box::pin(arriving))))
+}
+
+/// A body that goes out: none, bytes sent whole under their length, or a
+/// stream sent as it is read.
+#[derive(Debug)]
+enum Outgoing {
+    Empty,
+    Whole(Bytes),
+    Stream(Arc<Halves>),
+}
+
+impl Outgoing {
+    fn of(v: &Value) -> Option<Self> {
+        Some(match v {
+            Value::Null => Outgoing::Empty,
+            Value::String(s) => Outgoing::Whole(Bytes::from_owner(s.clone())),
+            Value::Bytes(b) => Outgoing::Whole((**b).clone()),
+            v => Outgoing::Stream(stream_of(v)?),
+        })
+    }
+}
+
 #[derive(IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
-struct Response<B> {
-    body: B,
+struct Response {
+    body: Value,
     headers: Value,
     status: u16,
     url: ArcStr,
@@ -251,104 +285,23 @@ graphix_package_core::unit_image_state!(
     HttpServerAddrEv
 );
 
-/// What a request sends and reads back: text or bytes.
-pub(crate) trait BodyKind: FromValue + fmt::Debug + Send + Sync + 'static {
-    const NAME: &str;
-    type Read: Into<Value> + Send;
-
-    fn body(self) -> reqwest::Body;
-
-    /// The body read, as this kind reads it.
-    fn of(body: Bytes) -> Self::Read;
-}
-
-impl BodyKind for ArcStr {
-    const NAME: &str = "http_request";
-    type Read = ArcStr;
-
-    fn body(self) -> reqwest::Body {
-        Bytes::from_owner(self).into()
-    }
-
-    fn of(body: Bytes) -> ArcStr {
-        ArcStr::from(&*String::from_utf8_lossy(&body))
-    }
-}
-
-impl BodyKind for Bytes {
-    const NAME: &str = "http_request_bin";
-    type Read = Bytes;
-
-    fn body(self) -> reqwest::Body {
-        self.into()
-    }
-
-    fn of(body: Bytes) -> Bytes {
-        body
-    }
-}
-
-/// A response's body, refused past `max` bytes: by its Content-Length
-/// before reading, else as it arrives.
-async fn read_body(
-    mut resp: reqwest::Response,
-    max: u64,
-) -> std::result::Result<Bytes, Value> {
-    let over = || http_err(format_args!("body over {max} bytes"));
-    if resp.content_length().is_some_and(|n| n > max) {
-        return Err(over());
-    }
-    let mut body = bytes::BytesMut::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| http_err(format_args!("failed to read body: {}", chain(e))))?
-    {
-        if (body.len() + chunk.len()) as u64 > max {
-            return Err(over());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body.freeze())
-}
-
 #[derive(Debug)]
-pub(crate) struct RequestArgs<B> {
+pub(crate) struct RequestArgs {
     method: ArcStr,
     headers: Value,
-    body: Option<B>,
+    body: Outgoing,
     timeout: Option<Duration>,
-    max_body: i64,
     client: Arc<reqwest::Client>,
     url: ArcStr,
 }
 
-#[derive(Debug)]
-pub(crate) struct HttpRequestEv<B>(PhantomData<B>);
+#[derive(Debug, Default)]
+pub(crate) struct HttpRequestEv;
 
-impl<B> Default for HttpRequestEv<B> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+impl EvalCachedAsync for HttpRequestEv {
+    type Args = RequestArgs;
 
-impl<B: BodyKind> ImageState for HttpRequestEv<B> {
-    fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
-        Ok(())
-    }
-
-    fn image_decode<R: Rt>(
-        _ctx: &mut ExecCtx<'_, R>,
-        _buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
-        Ok(Self::default())
-    }
-}
-
-impl<B: BodyKind> EvalCachedAsync for HttpRequestEv<B> {
-    type Args = RequestArgs<B>;
-
-    const NAME: &str = B::NAME;
+    const NAME: &str = "http_request";
     const CALLS: Calls = Calls::Concurrent;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
@@ -358,32 +311,31 @@ impl<B: BodyKind> EvalCachedAsync for HttpRequestEv<B> {
                 _ => return None,
             },
             headers: cached.value(1)?.clone(),
-            body: cached.get::<Option<B>>(2)?,
+            body: Outgoing::of(cached.value(2)?)?,
             timeout: cached.get::<Option<Duration>>(3)?,
-            max_body: cached.get::<i64>(4)?,
-            client: cached.abstract_arg::<ClientValue>(5)?.inner.clone(),
-            url: cached.get::<ArcStr>(6)?,
+            client: cached.abstract_arg::<ClientValue>(4)?.inner.clone(),
+            url: cached.get::<ArcStr>(5)?,
         })
     }
 
+    /// The answer is the response's head, as soon as it arrives, and its
+    /// body as a stream of what follows.
     fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             let send = async {
-                let max_body = u64::try_from(args.max_body).map_err(|_| {
-                    http_err(format_args!(
-                        "max_body must be at least 0, got {}",
-                        args.max_body
-                    ))
-                })?;
                 let mut req =
                     args.client.request(parse_method(&args.method)?, &*args.url);
                 let headers = value_to_header_map(&args.headers)?;
                 if !headers.is_empty() {
                     req = req.headers(headers);
                 }
-                if let Some(body) = args.body {
-                    req = req.body(body.body());
-                }
+                req = match args.body {
+                    Outgoing::Empty => req,
+                    Outgoing::Whole(body) => req.body(body),
+                    Outgoing::Stream(body) => {
+                        req.body(reqwest::Body::wrap_stream(chunks(body, CHUNK)))
+                    }
+                };
                 if let Some(timeout) = args.timeout {
                     req = req.timeout(timeout);
                 }
@@ -393,19 +345,49 @@ impl<B: BodyKind> EvalCachedAsync for HttpRequestEv<B> {
                 let status = resp.status().as_u16();
                 let url = ArcStr::from(resp.url().as_str());
                 let headers = headers_to_value(resp.headers().iter());
-                let body = B::of(read_body(resp, max_body).await?);
-                Ok(Response { body: body.into(), headers, status, url }.into())
+                let body = incoming(resp.bytes_stream().map_err(Error::other));
+                Ok(Response { body, headers, status, url }.into())
             };
             send.await.unwrap_or_else(|e: Value| e)
         }
     }
 }
 
-pub(crate) type HttpRequest = CachedArgsAsync<HttpRequestEv<ArcStr>>;
-pub(crate) type HttpRequestBin = CachedArgsAsync<HttpRequestEv<Bytes>>;
+graphix_package_core::unit_image_state!(HttpRequestEv);
+
+pub(crate) type HttpRequest = CachedArgsAsync<HttpRequestEv>;
+
+/// Where a request's answer goes. A reply whose body is a stream keeps
+/// the handler's instance, which may be feeding it, until it is sent.
+#[derive(Debug)]
+struct Asker(oneshot::Sender<(Value, Option<Release>)>);
+
+impl Reply for Asker {
+    fn reply(self, v: Value) {
+        let _ = self.0.send((v, None));
+    }
+
+    fn abandoned(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    fn reply_held(self, v: Value) -> Option<Held> {
+        match ReplyFields::of(&v) {
+            Ok(ReplyFields { body: Outgoing::Stream(_), .. }) => {
+                let (held, release) = Held::new();
+                let _ = self.0.send((v, Some(release)));
+                Some(held)
+            }
+            Ok(_) | Err(_) => {
+                self.reply(v);
+                None
+            }
+        }
+    }
+}
 
 /// A request and where its answer goes.
-type Asked = (Value, oneshot::Sender<Value>);
+type Asked = (Value, Asker);
 
 /// Requests are waiting in the server's inbox, or an asker stopped
 /// waiting.
@@ -438,7 +420,7 @@ impl Post {
 /// Where a request's answer arrives. Dropped before it does (the client
 /// went away), it wakes the server, which drops the request.
 struct Awaiting {
-    rx: oneshot::Receiver<Value>,
+    rx: oneshot::Receiver<(Value, Option<Release>)>,
     post: Post,
 }
 
@@ -454,16 +436,66 @@ impl Drop for Awaiting {
     }
 }
 
-fn text_response(
-    status: StatusCode,
-    msg: impl fmt::Display,
-) -> hyper::Response<Full<Bytes>> {
-    let mut response = hyper::Response::new(Full::new(Bytes::from(msg.to_string())));
+/// What a response's body is to hyper.
+type ResBody = UnsyncBoxBody<Bytes, Error>;
+
+fn whole(body: Bytes) -> ResBody {
+    Full::new(body).map_err(|never| match never {}).boxed_unsync()
+}
+
+fn text_response(status: StatusCode, msg: impl fmt::Display) -> hyper::Response<ResBody> {
+    let mut response = hyper::Response::new(whole(Bytes::from(msg.to_string())));
     *response.status_mut() = status;
     response
 }
 
-fn build_hyper_response(v: &Value) -> hyper::Response<Full<Bytes>> {
+/// A handler's reply, read from its value.
+struct ReplyFields {
+    body: Outgoing,
+    headers: ValArray,
+    status: u16,
+}
+
+impl ReplyFields {
+    fn of(v: &Value) -> std::result::Result<Self, CompactString> {
+        #[derive(FromValue)]
+        #[value(shape = "graphix_compiler::rep::GraphixShape")]
+        struct Fields {
+            body: Value,
+            headers: ValArray,
+            status: u16,
+        }
+        let Fields { body, headers, status } =
+            v.clone().cast_to::<Fields>().map_err(|e| format_compact!("{e}"))?;
+        match Outgoing::of(&body) {
+            Some(body) => Ok(Self { body, headers, status }),
+            None => Err(CompactString::const_new("its body is no text, bytes or stream")),
+        }
+    }
+}
+
+/// Dropped once a body that is a stream has been sent, or its connection
+/// is gone: the handler's instance is released, and the server woken to
+/// drop it.
+struct Sent {
+    release: Option<Release>,
+    post: Post,
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if self.post.inbox.wake() {
+            self.post.wake();
+        }
+    }
+}
+
+fn build_hyper_response(
+    v: &Value,
+    release: Option<Release>,
+    post: &Post,
+) -> hyper::Response<ResBody> {
     if let Value::Error(_) = v {
         log::error!(
             target: graphix_compiler::FAILURE_TARGET,
@@ -472,14 +504,7 @@ fn build_hyper_response(v: &Value) -> hyper::Response<Full<Bytes>> {
         );
         return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     }
-    #[derive(FromValue)]
-    #[value(shape = "graphix_compiler::rep::GraphixShape")]
-    struct Fields {
-        body: ArcStr,
-        headers: ValArray,
-        status: u16,
-    }
-    let Fields { body, headers, status } = match v.clone().cast_to::<Fields>() {
+    let ReplyFields { body, headers, status } = match ReplyFields::of(v) {
         Ok(f) => f,
         Err(e) => {
             let msg = format_args!("invalid response: {e}");
@@ -506,7 +531,19 @@ fn build_hyper_response(v: &Value) -> hyper::Response<Full<Bytes>> {
             response = response.header(&**k, &**v);
         }
     }
-    match response.body(Full::new(Bytes::from_owner(body))) {
+    let body = match body {
+        Outgoing::Empty => whole(Bytes::new()),
+        Outgoing::Whole(body) => whole(body),
+        Outgoing::Stream(body) => {
+            let sent = Sent { release, post: post.clone() };
+            let frames = chunks(body, CHUNK).map_ok(Frame::data).map(move |frame| {
+                let _ = &sent;
+                frame
+            });
+            StreamBody::new(frames).boxed_unsync()
+        }
+    };
+    match response.body(body) {
         Ok(response) => response,
         Err(e) => {
             let msg = format_args!("invalid response: {e}");
@@ -515,15 +552,16 @@ fn build_hyper_response(v: &Value) -> hyper::Response<Full<Bytes>> {
     }
 }
 
-/// Read a request whole, at most `max_body` bytes of body, and hand it to
-/// the server's node; a body over the limit is 413 and one that did not
-/// arrive whole is 400, neither dispatched.
+/// Hand a request to the server's node as soon as its head is read, its
+/// body a stream of at most `max_body` bytes, each part of it given
+/// `body_timeout` to arrive. A body that declares itself over the limit
+/// is 413, not dispatched.
 async fn handle_http_request(
     req: hyper::Request<hyper::body::Incoming>,
     post: Post,
     max_body: usize,
     body_timeout: Duration,
-) -> hyper::Response<Full<Bytes>> {
+) -> hyper::Response<ResBody> {
     let (parts, body) = req.into_parts();
     let declared = parts
         .headers
@@ -532,44 +570,53 @@ async fn handle_http_request(
     if declared.is_some_and(|n| n > max_body as u64) {
         return text_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large");
     }
-    let body = tokio::time::timeout(body_timeout, Limited::new(body, max_body).collect());
-    let raw = match body.await {
-        Err(_) => return text_response(StatusCode::REQUEST_TIMEOUT, "Request Timeout"),
-        Ok(Ok(b)) => b.to_bytes(),
-        Ok(Err(e)) if e.is::<LengthLimitError>() => {
-            return text_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large");
-        }
-        Ok(Err(e)) => return text_response(StatusCode::BAD_REQUEST, e),
-    };
+    let arriving = futures::stream::unfold(
+        Some(Limited::new(body, max_body)),
+        move |body| async move {
+            let mut body = body?;
+            loop {
+                let failed = |e: Error| Some((Err(e), None));
+                return match tokio::time::timeout(body_timeout, body.frame()).await {
+                    Err(_) => failed(Error::new(ErrorKind::TimedOut, "body timed out")),
+                    Ok(None) => None,
+                    Ok(Some(Err(e))) => failed(Error::other(e)),
+                    Ok(Some(Ok(frame))) => match frame.into_data() {
+                        Ok(data) => Some((Ok(data), Some(body))),
+                        Err(_) => continue,
+                    },
+                };
+            }
+        },
+    );
     #[derive(IntoValue)]
     #[value(shape = "graphix_compiler::rep::GraphixShape")]
     struct Fields {
+        body: Value,
         headers: Value,
         method: ArcStr,
         path: ArcStr,
         query: Option<ArcStr>,
-        raw: Bytes,
     }
     let request = Fields {
+        body: incoming(arriving),
         headers: headers_to_value(parts.headers.iter()),
         method: ArcStr::from(parts.method.as_str()),
         path: ArcStr::from(parts.uri.path()),
         query: parts.uri.query().map(ArcStr::from),
-        raw,
     }
     .into();
     ask(post, request).await
 }
 
 /// Post a request to the server and wait for its answer.
-async fn ask(mut post: Post, request: Value) -> hyper::Response<Full<Bytes>> {
+async fn ask(mut post: Post, request: Value) -> hyper::Response<ResBody> {
     let (reply_tx, rx) = oneshot::channel();
-    if post.inbox.post((request, reply_tx)) && !post.wake() {
+    if post.inbox.post((request, Asker(reply_tx))) && !post.wake() {
         return text_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
     }
     let mut awaiting = Awaiting { rx, post };
     match (&mut awaiting.rx).await {
-        Ok(resp_value) => build_hyper_response(&resp_value),
+        Ok((reply, release)) => build_hyper_response(&reply, release, &awaiting.post),
         Err(_) => {
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
         }
@@ -859,7 +906,7 @@ impl Drop for Listening {
 #[derive(Debug)]
 pub(crate) struct HttpServe<R: Rt> {
     var: RtVar,
-    handler: Handler<R, oneshot::Sender<Value>>,
+    handler: Handler<R, Asker>,
     /// Requests posted under `id`, taken at each wake.
     inbox: Arc<Inbox<Asked>>,
     listening: Option<Listening>,
@@ -899,7 +946,7 @@ impl<R: Rt> BuiltIn<R> for HttpServe<R> {
 }
 
 impl<R: Rt> HttpServe<R> {
-    fn with(var: RtVar, handler: Handler<R, oneshot::Sender<Value>>) -> Self {
+    fn with(var: RtVar, handler: Handler<R, Asker>) -> Self {
         Self {
             var,
             handler,
@@ -1080,12 +1127,14 @@ impl<R: Rt> Apply<R> for HttpServe<R> {
 }
 
 graphix_derive::defpackage! {
+    registered => || {
+        LazyLock::force(&BODY_WRAPPER);
+    },
     builtins => [
         HttpClient,
         HttpDefaultClient,
         HttpServerAddr,
         HttpRequest,
-        HttpRequestBin,
         HttpServe as HttpServe<GXRt<X>>,
     ],
 }
@@ -1111,7 +1160,7 @@ mod test {
         inbox.take(&mut asked);
         let [(_, reply)] = &asked[..] else { panic!("one request, not {}", asked.len()) };
         drop(asking);
-        assert!(reply.is_closed());
+        assert!(reply.abandoned());
         let left = woken.try_recv().expect("the leaving's wake");
         assert_eq!(left[0].0, id);
     }

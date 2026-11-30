@@ -639,7 +639,7 @@ pub mod handler;
 pub mod memo;
 pub mod testing;
 
-pub use handler::{Handler, Inbox, Reply};
+pub use handler::{Handler, Held, Inbox, Release, Reply};
 pub use memo::FastMemo;
 
 /// How a writer serializes a value: an object's entries or a sequence's

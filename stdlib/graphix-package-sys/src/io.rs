@@ -684,11 +684,17 @@ impl<R: Rt> EvalCached<R> for IoFedEv {
     const NAME: &str = "sys_io_fed";
     const EFFECT: Effect = Effect::Sync;
 
-    /// A new fed stream for each reader delivered.
+    /// A stream for each reader delivered: the reader's own where it is a
+    /// stream of the runtime's already, which nothing need feed, else a
+    /// new fed one.
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        cached.value(0)?;
-        let (fed, feed) = crate::fed::fed();
-        Some(wrap_buffered(StreamKind::reader(fed).sharing(feed)))
+        Some(match stream_of(cached.value(0)?) {
+            Some(stream) => crate::BUFFERED_WRAPPER.wrap(crate::Stream::of(stream)),
+            None => {
+                let (fed, feed) = crate::fed::fed();
+                wrap_buffered(StreamKind::reader(fed).sharing(feed))
+            }
+        })
     }
 }
 

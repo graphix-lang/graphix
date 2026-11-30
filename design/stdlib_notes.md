@@ -55,6 +55,22 @@ Notes on single packages that span more than one file.
   `stream_reads_carry_a_value_across_its_buffers`, `pack_reads_a_stream`),
   `lib_tests::sys` (`a_stream_of_ones_own_reads_under_a_buffer`).
 
+- `http` bodies: a body that arrives is a stream type of http's own
+  (`http::Body`, made by sys's `stream_type!`, so every stream reader
+  finds its handle) over the chunks hyper or reqwest delivers (`Chunks`);
+  a request is handed to its handler when its head is read, and a
+  response answers with its head. A body that goes out is whole bytes or
+  a stream handle (`Outgoing`), read in chunks (`chunks`): the Graphix
+  wrappers of `request` and `serve` pass a `'r: Read` through
+  `sys::io::buffered`, which is the reader itself where it is a runtime
+  stream and a stream the call feeds where it is written in Graphix, so
+  the builtins never see a Graphix reader. A reply whose body is a stream
+  holds its handler's instance, which may be feeding it
+  (`Reply::reply_held`, core's `Handler`), until the body has been sent
+  or its connection is gone (`Sent`). Pins: `lib_tests::http`
+  (`http_a_reply_streams_*`, `http_a_request_streams_its_body`,
+  `http_json_reads_a_body`, `http_a_stream_past_max_body_is_a_read_error`).
+
 - `tui`: a display holds no descriptor: what is written to stdout or
   stderr while it runs goes where the stream points, over the display on
   a terminal. It reads the terminal's events on a thread of its own whose

@@ -5,11 +5,6 @@ Pins: `stdlib/graphix-tests/src/lib_tests/`.
 
 How a builtin is written and classified, and what an async call site does with its invocations.
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph names the members of each call
-mode and gives Concurrent as the tls handshakes alone. HttpRequestEv (http::request,
-request_bin, get, get_bin) is Calls::Concurrent too, as the http interface documents.
-Add the http requests to the Concurrent list. Found by reading; not run. (x-async-io-09)
--->
 **Builtins** implement `BuiltIn<R>` (`NAME`, `init()`, `EFFECT`) and
 register with `ExecCtx::register_builtin::<T>()`; the Graphix signature
 lives in the package's `.gx` with every argument and the return type
@@ -50,7 +45,7 @@ invocations as its `EvalCachedAsync::CALLS` says: one at a time in
 order (`Fifo`, the default), the latest only, a new one aborting those in
 flight, though one that completed before the abort reached it still
 answers, a cycle later if need be (`Latest`: `accept`, `wait`), or each at once, answered in
-completion order (`Concurrent`: the tls handshakes); `delete` and `sleep`
+completion order (`Concurrent`: the tls handshakes and `http::request`); `delete` and `sleep`
 abort every call in flight, except that a sleep lets the calls of an eval
 not `CANCEL_SAFE` (a stream read or write, a cursor read, a handshake, a
 file open or seek, a db or sqlite op, a spawn, a tcp connect or listen:
