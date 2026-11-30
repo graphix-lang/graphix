@@ -640,6 +640,29 @@ run!(http_client_max_body, r#"{
     )
 }"#, prints(r#"[u16:200, error:["IOError", "read_all failed: body over #max_body (4 bytes)"], "hello", error:["IOError", "read_all failed: body over #max_body (4 bytes)"], error:["HTTPError", "max_body must be at least 0, got -1"]]"#); FuseExpect::Jit);
 
+// `get` and the rest helpers pass `#max_body` to the request they make.
+run!(http_get_and_rest_take_max_body, r#"{
+    use sys::io::Read;
+    let handler = |req: http::Request| req ~ {body: "hello", headers: [], status: u16:200};
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let url = "http://[addr]/";
+    let over = |r: http::Response| select Read::read_all_str(r.body) {
+        error as _ => "over",
+        string as s => s
+    };
+    (
+        over(http::get(#max_body: 4, client, url)$),
+        over(http::get(client, url)$),
+        over(http::rest::get(#max_body: 4, client, url)$),
+        over(http::rest::post(#max_body: 4, #body: "x", client, url)$),
+        over(http::rest::put(#max_body: 4, #body: "x", client, url)$),
+        over(http::rest::delete(#max_body: 4, client, url)$),
+        over(http::rest::patch(#max_body: 5, #body: "x", client, url)$)
+    )
+}"#, prints(r#"["over", "hello", "over", "over", "over", "over", "hello"]"#); FuseExpect::Jit);
+
 // A body's text is `Read::read_all_str` of it, in a handler and in a
 // client.
 run!(http_read_all_str_is_a_bodys_text, r#"{

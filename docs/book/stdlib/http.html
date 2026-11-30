@@ -242,8 +242,9 @@ val request: fn&lt;'r: sys::io::Read&gt;(
     url: string
 ) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
 
-/// Convenience: a GET request.
-val get: fn(client: Client, url: string) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
+/// Convenience: a GET request, its response's body bounded by
+/// `#max_body` as [request]'s is.
+val get: fn(?#max_body: [i64, null], client: Client, url: string) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
 
 /// Return the bound address of a running server.
 val server_addr: fn(server: Server) -&gt; string;
@@ -341,13 +342,19 @@ bodies whole says how much it will hold:</p>
 let text = Read::read_all_str(page.body)$;
 </code></pre>
 <h2 id="httprest"><a class="header" href="#httprest">http::rest</a></h2>
-<p>Convenience functions for JSON REST APIs with optional bearer token authentication.</p>
+<p>Convenience functions for JSON REST APIs with optional bearer token
+authentication. Each takes <code>#max_body</code>, the bound on the response's body
+that <code>request</code> takes, and <code>http::get</code> does too.</p>
 <pre><code class="language-graphix">use super::{Client, Method, Response, request};
+
+// Each takes `#max_body`, the bound on the response's body that
+// `request` takes: none unless said.
 
 /// GET with JSON Accept header and optional bearer auth.
 val get: fn(
     ?#bearer: [string, null],
     ?#headers: Array&lt;(string, string)&gt;,
+    ?#max_body: [i64, null],
     client: Client,
     url: string
 ) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
@@ -356,6 +363,7 @@ val get: fn(
 val post: fn(
     ?#bearer: [string, null],
     ?#headers: Array&lt;(string, string)&gt;,
+    ?#max_body: [i64, null],
     #body: string,
     client: Client,
     url: string
@@ -365,6 +373,7 @@ val post: fn(
 val put: fn(
     ?#bearer: [string, null],
     ?#headers: Array&lt;(string, string)&gt;,
+    ?#max_body: [i64, null],
     #body: string,
     client: Client,
     url: string,
@@ -374,6 +383,7 @@ val put: fn(
 val delete: fn(
     ?#bearer: [string, null],
     ?#headers: Array&lt;(string, string)&gt;,
+    ?#max_body: [i64, null],
     client: Client,
     url: string
 ) -&gt; Result&lt;Response, `HTTPError(string)&gt;;
@@ -382,6 +392,7 @@ val delete: fn(
 val patch: fn(
     ?#bearer: [string, null],
     ?#headers: Array&lt;(string, string)&gt;,
+    ?#max_body: [i64, null],
     #body: string,
     client: Client,
     url: string,

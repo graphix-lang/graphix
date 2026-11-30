@@ -1,4 +1,4 @@
-let send = |method: Method, bearer: [string, null], headers: Array<(string, string)>, body: [string, null], client: Client, url: string| {
+let send = |method: Method, bearer: [string, null], headers: Array<(string, string)>, max_body: [i64, null], body: [string, null], client: Client, url: string| {
     let json = select body {
         string as _ => [("content-type", "application/json"), ("accept", "application/json")],
         null as _ => [("accept", "application/json")]
@@ -14,22 +14,23 @@ let send = |method: Method, bearer: [string, null], headers: Array<(string, stri
         #method: method,
         #headers: array::concat(defaults, headers),
         #body: body,
+        #max_body: max_body,
         client,
         url
     )
 };
 
-let get = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], client, url|
-    send(`GET, bearer, headers, null, client, url);
+let get = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, client, url|
+    send(`GET, bearer, headers, max_body, null, client, url);
 
-let post = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #body: string, client, url|
-    send(`POST, bearer, headers, body, client, url);
+let post = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: string, client, url|
+    send(`POST, bearer, headers, max_body, body, client, url);
 
-let put = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #body: string, client, url|
-    send(`PUT, bearer, headers, body, client, url);
+let put = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: string, client, url|
+    send(`PUT, bearer, headers, max_body, body, client, url);
 
-let delete = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], client, url|
-    send(`DELETE, bearer, headers, null, client, url);
+let delete = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, client, url|
+    send(`DELETE, bearer, headers, max_body, null, client, url);
 
-let patch = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #body: string, client, url|
-    send(`PATCH, bearer, headers, body, client, url)
+let patch = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: string, client, url|
+    send(`PATCH, bearer, headers, max_body, body, client, url)

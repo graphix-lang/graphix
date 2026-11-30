@@ -35,7 +35,7 @@ let request = 'r: sys::io::Read |#method: Method = `GET, #headers: Array<(string
     };
     send(#method, #headers, #body: sent, #timeout, #max_body, client, url)
 };
-let get = |client: Client, url: string| -> Result<Response, `HTTPError(string)> request(client, url);
+let get = |#max_body: [i64, null] = null, client: Client, url: string| -> Result<Response, `HTTPError(string)> request(#max_body, client, url);
 let serve_sent = |#addr: string, #cert: [bytes, null], #key: [bytes, null], #max_connections: i64, #max_body: i64, #header_timeout: duration, #body_timeout: duration, #handler: fn(req: Request) -> Reply<sys::io::Buffered> throws 'e| -> Result<Server, `HTTPError(string)> throws 'e 'http_serve;
 let serve = 'r: sys::io::Read |#addr: string, #cert: [bytes, null] = null, #key: [bytes, null] = null, #max_connections: i64 = 768, #max_body: i64 = 16777216, #header_timeout: duration = duration:30.s, #body_timeout: duration = duration:60.s, #handler: fn(req: Request) -> Reply<'r> throws 'e| -> Result<Server, `HTTPError(string)> throws 'e {
     let sending = |req: Request| -> Reply<sys::io::Buffered> throws 'e {

@@ -82,8 +82,9 @@ val request: fn<'r: sys::io::Read>(
     url: string
 ) -> Result<Response, `HTTPError(string)>;
 
-/// Convenience: a GET request.
-val get: fn(client: Client, url: string) -> Result<Response, `HTTPError(string)>;
+/// Convenience: a GET request, its response's body bounded by
+/// `#max_body` as [request]'s is.
+val get: fn(?#max_body: [i64, null], client: Client, url: string) -> Result<Response, `HTTPError(string)>;
 
 /// Return the bound address of a running server.
 val server_addr: fn(server: Server) -> string;

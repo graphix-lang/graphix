@@ -78,7 +78,9 @@ let text = Read::read_all_str(page.body)$;
 
 ## http::rest
 
-Convenience functions for JSON REST APIs with optional bearer token authentication.
+Convenience functions for JSON REST APIs with optional bearer token
+authentication. Each takes `#max_body`, the bound on the response's body
+that `request` takes, and `http::get` does too.
 
 ```graphix
 {{#include ../../../stdlib/graphix-package-http/src/graphix/rest.gxi}}

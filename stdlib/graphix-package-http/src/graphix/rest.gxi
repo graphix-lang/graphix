@@ -1,9 +1,13 @@
 use super::{Client, Method, Response, request};
 
+// Each takes `#max_body`, the bound on the response's body that
+// `request` takes: none unless said.
+
 /// GET with JSON Accept header and optional bearer auth.
 val get: fn(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
+    ?#max_body: [i64, null],
     client: Client,
     url: string
 ) -> Result<Response, `HTTPError(string)>;
@@ -12,6 +16,7 @@ val get: fn(
 val post: fn(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
+    ?#max_body: [i64, null],
     #body: string,
     client: Client,
     url: string
@@ -21,6 +26,7 @@ val post: fn(
 val put: fn(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
+    ?#max_body: [i64, null],
     #body: string,
     client: Client,
     url: string,
@@ -30,6 +36,7 @@ val put: fn(
 val delete: fn(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
+    ?#max_body: [i64, null],
     client: Client,
     url: string
 ) -> Result<Response, `HTTPError(string)>;
@@ -38,6 +45,7 @@ val delete: fn(
 val patch: fn(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
+    ?#max_body: [i64, null],
     #body: string,
     client: Client,
     url: string,
