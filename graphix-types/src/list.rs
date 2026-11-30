@@ -60,7 +60,7 @@ pub fn zip_prefix<'a, T>(
 }
 
 pub fn is_list(v: &Value) -> bool {
-    is_nil(v) || split(v).is_some()
+    matches!(rep::marked(v, Kind::List), Some([] | [_, _]))
 }
 
 /// The length of a well-formed list; `None` when the spine is not
@@ -69,12 +69,14 @@ pub fn len(v: &Value) -> Option<usize> {
     let mut n = 0;
     let mut cur = v;
     loop {
-        if is_nil(cur) {
-            return Some(n);
+        match rep::marked(cur, Kind::List)? {
+            [] => return Some(n),
+            [_, tail] => {
+                n += 1;
+                cur = tail
+            }
+            _ => return None,
         }
-        let (_, tail) = split(cur)?;
-        n += 1;
-        cur = tail;
     }
 }
 

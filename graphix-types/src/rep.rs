@@ -189,17 +189,26 @@ pub fn kind(v: &Value) -> Option<Kind> {
 /// The parts of `v` after its marker, if it is marked `k`.
 pub(crate) fn marked(v: &Value, k: Kind) -> Option<&[Value]> {
     match v {
-        Value::Array(a) if kind(v) == Some(k) => Some(&a[1..]),
+        Value::Array(a) => match &a[..] {
+            [m, parts @ ..] if marker_kind(m) == Some(k) => Some(parts),
+            _ => None,
+        },
         _ => None,
     }
 }
 
+/// The value of kind `k` holding the `n` values of `parts`.
+fn build_n(k: Kind, n: usize, parts: impl Iterator<Item = Value>) -> Value {
+    Value::Array(crate::valarray_of(n + 1, std::iter::once(marker(k)).chain(parts)))
+}
+
 /// The value of kind `k` holding `parts`.
-pub(crate) fn build(k: Kind, parts: impl IntoIterator<Item = Value>) -> Value {
-    let mut a: LPooled<Vec<Value>> = LPooled::take();
-    a.push(marker(k));
-    a.extend(parts);
-    Value::Array(ValArray::from_iter_exact(a.drain(..)))
+pub(crate) fn build(
+    k: Kind,
+    parts: impl IntoIterator<Item = Value, IntoIter: ExactSizeIterator>,
+) -> Value {
+    let parts = parts.into_iter();
+    build_n(k, parts.len(), parts)
 }
 
 /// Where a tuple's first element sits in its array.
@@ -379,7 +388,12 @@ pub fn make_variant(
     tag: ArcStr,
     payload: impl IntoIterator<Item = Value, IntoIter: ExactSizeIterator>,
 ) -> Value {
-    build(Kind::Variant, std::iter::once(Value::String(tag)).chain(payload))
+    let payload = payload.into_iter();
+    build_n(
+        Kind::Variant,
+        payload.len() + 1,
+        std::iter::once(Value::String(tag)).chain(payload),
+    )
 }
 
 /// A variant's tag and payload, empty for a bare variant.
