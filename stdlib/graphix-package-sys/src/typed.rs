@@ -1,9 +1,8 @@
 //! Typed reads of a stream: a format's values taken off the front of a
 //! stream's buffer by a task, and cast on the runtime's thread.
 
-use crate::{Halves, io::MAX_FILL, stream_of};
+use crate::{Halves, eof, io::MAX_FILL, stream_of};
 use anyhow::Result;
-use arcstr::literal;
 use bytes::Bytes;
 use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
@@ -254,10 +253,6 @@ impl Site {
         let _ = told.send(Told::Take(used));
         Some(read)
     }
-}
-
-fn eof() -> Value {
-    rep::make_variant(literal!("Eof"), std::iter::empty())
 }
 
 /// `read`: text is read whole in the cycle it arrives; a stream gives its

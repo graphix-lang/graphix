@@ -8000,14 +8000,37 @@ where they are not UTF-8) are written in terms of it, so they come for
 free. The system streams
 override <code>read_exact</code> with a single call into the operating system,
 which reads under one lock instead of looping.</p>
+<h2 id="the-end-of-a-stream"><a class="header" href="#the-end-of-a-stream">The end of a stream</a></h2>
+<p>Every reader answers <code>`Eof</code> at the end of its stream, as its own
+value, after the last of what the stream held: <code>read</code>, <code>read_exact</code> and
+<code>fill</code> in place of bytes, a line reader after its last line. So the end
+arrives in order behind the data, a reader's type says it can come, and
+a read of no bytes (<code>read(s, u64:0)</code>) is never mistaken for it.</p>
+<pre><code class="language-graphix">use sys::io::Lines;
+
+let f = sys::fs::open(`Read, "/etc/hosts")?;
+let line = Lines::lines(f)?;
+let n = 0;
+n &lt;- select line { `Eof =&gt; never(), string as _ =&gt; line ~ n + 1 };
+select line { e@ `Eof =&gt; println(e ~ "[n] lines"), string as _ =&gt; never() }
+</code></pre>
+<p>The arm that acts at the end samples the event that selects it
+(<code>e ~ ..</code>): entering an arm fires nothing by itself.</p>
+<p><code>read_exact</code> answers the bytes it was asked for, the shorter rest once
+where the stream ends first, and <code>`Eof</code> after that. <code>read_all</code> and
+<code>read_all_str</code> read to the end, so the end is their answer. The typed
+readers say it the same way: <code>json::read_many</code> answers <code>`Eof</code> after
+its last batch, and <code>json::read</code> of one value answers it as its error,
+since a value read can be of any type.</p>
 <p>A read whose call site is deleted while it runs is stopped. A
 <code>read_exact</code> or <code>read_all</code> stopped this way discards the bytes it has
 already taken, and the stream continues after them. On a
 file, a program that must resume where it was seeks back to a position
 it saved before the read. (A read whose arm sleeps is different: it
 finishes, and its bytes go back to the stream.)</p>
-<p><code>Lines::lines</code> and <code>Lines::lines_batched</code> read until EOF or a read error.
-After they stop, delivering the same handle again starts a reader from
+<p><code>Lines::lines</code> and <code>Lines::lines_batched</code> read until the end of the
+stream, where their last event is <code>`Eof</code>, or a read error. After they
+stop, delivering the same handle again starts a reader from
 its current position. To read a file again from the beginning, first
 call <code>sys::fs::Seek::seek</code> with <code>`Start(u64:0)</code>, then deliver the
 handle when the seek answers. Re-delivery never rewinds automatically;
@@ -8039,6 +8062,10 @@ type CursorMut;
 
 /// A source of bytes.
 ///
+/// The end of a stream is an event of its own: every reader answers
+/// `` `Eof `` there, after the last of its bytes, so the end follows what
+/// came before it in order and is never mistaken for a read of nothing.
+///
 /// `read` is the only method an implementation must supply — the
 /// others are written in terms of it, so a stream written in Graphix
 /// (a decoder, a framer, a mock for a test) gets them for free. The
@@ -8046,13 +8073,14 @@ type CursorMut;
 /// operating system, which reads under one lock instead of looping.
 trait Read {
     /// Read up to n bytes from the stream. May return fewer bytes than
-    /// requested if fewer are available, and no bytes at the end of
+    /// requested if fewer are available, and `` `Eof `` at the end of
     /// the stream.
-    val read: fn(self, n: u64) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+    val read: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], `IOError(string)&gt;;
 
     /// Read exactly n bytes from the stream. Returns fewer bytes only
-    /// if the stream ends before n bytes have been read.
-    val read_exact: fn(self, n: u64) -&gt; Result&lt;bytes, `IOError(string)&gt; = |s, n| {
+    /// if the stream ends before n bytes have been read, and `` `Eof ``
+    /// where it had ended already.
+    val read_exact: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], `IOError(string)&gt; = |s, n| {
         // a new request, a new stream or a new n, starts over
         let want: u64 = (s, n) ~ n;
         // the chunks keyed by arrival, joined once at the end: appending
@@ -8078,9 +8106,16 @@ trait Read {
         // (gx-stdlib-01)
         select chunk {
             error as _ =&gt; filter_err(chunk),
+            // the stream ended: what was read before its end, if anything
+            e@ `Eof =&gt; on e {
+                select got == u64:0 {
+                    true =&gt; `Eof,
+                    false =&gt; buffer::concat(chunks)
+                }
+            },
             // done is decided when a chunk arrives, never when got moves
             bytes as b =&gt; on b {
-                select buffer::len(b) == u64:0 || got + buffer::len(b) &gt;= n {
+                select got + buffer::len(b) &gt;= n {
                     true =&gt; buffer::concat(chunks, b),
                     false =&gt; {
                         *slot &lt;- b;
@@ -8107,16 +8142,12 @@ trait Read {
         let chunk = read(s, want);
         select chunk {
             error as _ =&gt; filter_err(chunk),
+            e@ `Eof =&gt; on e { buffer::concat(chunks) },
             bytes as b =&gt; on b {
-                select buffer::len(b) == u64:0 {
-                    true =&gt; buffer::concat(chunks),
-                    false =&gt; {
-                        *slot &lt;- b;
-                        count &lt;- count + u64:1;
-                        want &lt;- u64:65536;
-                        never()
-                    }
-                }
+                *slot &lt;- b;
+                count &lt;- count + u64:1;
+                want &lt;- u64:65536;
+                never()
             }
         }
     };
@@ -8136,14 +8167,6 @@ trait Read {
     }
 };
 
-// CR claude for eric: [structure/medium] `lines` and `lines_batched` give no event at
-// the end of the stream, so a consumer cannot tell a finished file or a closed socket
-// from a quiet one: "sum the lines, then write the report" and "drop the connection the
-// peer closed" have nothing to wait for but an idle timer. `Read::read` says it with
-// empty bytes and `db::cursor::read` with null. Give the line readers the same:
-// `Result&lt;[string, null], ..&gt;` with one null at the end, or an `ended(self)` method
-// that fires once there. probe: design/review-2026-11-16/repro/a-stdlib-lines-no-eof.gx
-// (a-stdlib-04)
 /// A source of bytes that frames itself into lines.
 ///
 /// Framing is at the BYTE level, which is why this is a capability of
@@ -8156,7 +8179,8 @@ trait Read {
 /// is still a line. A line longer than 16 MiB is an error.
 ///
 /// Reads re-arm themselves, so either method is the whole "follow a
-/// stream" idiom in one call. Both stop at EOF or a read error. A
+/// stream" idiom in one call. Both end at the end of the stream, with
+/// `` `Eof `` as their last event, or at a read error. A
 /// re-delivered handle restarts a finished reader, or one stopped by a
 /// seek or TLS upgrade, from the current stream position. It does not
 /// rewind: seek explicitly to read a file again. Re-delivery while the
@@ -8168,7 +8192,7 @@ trait Lines {
     /// carrying several lines produces several events, and a chunk
     /// that ends mid-line holds the remainder until the rest arrives,
     /// so a line is never split across two events.
-    val lines: fn(self) -&gt; Result&lt;string, `IOError(string)&gt;;
+    val lines: fn(self) -&gt; Result&lt;[string, `Eof], `IOError(string)&gt;;
 
     /// As [Lines::lines], but each event carries every line the read
     /// made available, instead of one line per event.
@@ -8176,7 +8200,7 @@ trait Lines {
     /// This is the cheaper form and the one to reach for when the
     /// consumer works in batches anyway — a busy stream delivers one
     /// event per read rather than one per line. Framing is identical.
-    val lines_batched: fn(self) -&gt; Result&lt;Array&lt;string&gt;, `IOError(string)&gt;;
+    val lines_batched: fn(self) -&gt; Result&lt;[Array&lt;string&gt;, `Eof], `IOError(string)&gt;;
 };
 
 /// A source of bytes that holds what it has read until it is consumed.
@@ -8198,11 +8222,11 @@ trait Lines {
 /// one through [buffered].
 trait BufRead {
     /// The bytes read and not yet consumed, after one read of up to `n`
-    /// bytes where there are none: no bytes at the end of the stream. The
+    /// bytes where there are none: `` `Eof `` at the end of the stream. The
     /// bytes stay the stream's until [BufRead::consume] or a read takes
     /// them, and are shared with it: showing them copies nothing. A system
     /// stream reads 64 MiB at once at most.
-    val fill: fn(self, n: u64) -&gt; Result&lt;bytes, `IOError(string)&gt;;
+    val fill: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], `IOError(string)&gt;;
 
     /// Take the first n of the bytes [BufRead::fill] showed.
     val consume: fn(self, n: u64) -&gt; Result&lt;null, `IOError(string)&gt;;
@@ -8373,8 +8397,8 @@ let body = sys::io::take(wrote ~ out)?;
 <p>A reader that frames its input with a parser finds a frame's end by
 reading, and what it read past that end belongs to the next reader.
 <code>BufRead::fill(s, n)</code> shows the bytes a stream holds without taking them,
-reading once, up to <code>n</code> bytes, when it holds none (no bytes at the end of
-the stream), and <code>BufRead::consume</code> takes as many as the frame used. What
+reading once, up to <code>n</code> bytes, when it holds none (<code>`Eof</code> at the end
+of the stream), and <code>BufRead::consume</code> takes as many as the frame used. What
 a fill shows is shared with the stream, never copied. Every stream that
 reads implements it.</p>
 <p><code>BufRead</code> is a stream the runtime provides: the system streams, the
@@ -8866,7 +8890,10 @@ multiple concurrent waiters are fine.</p>
   );
   let child = sys::process::spawn(options)?;
   let stdout = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let out = buffer::to_string(sys::io::Read::read(stdout, u64:1024)?)?;
+  let out = select sys::io::Read::read(stdout, u64:1024)? {
+    `Eof =&gt; "",
+    b =&gt; buffer::to_string(b)?
+  };
   let status = sys::process::wait(child.proc)?;
   status.success ~ out
 }
@@ -8914,8 +8941,8 @@ val connect: fn(addr: string) -&gt; Result&lt;TcpStream, `TCPError(string)&gt;;
 /// the server then deletes the instance and closes the stream. So a
 /// handler's value is its last word. One that answers a request and is
 /// done gives the write's result; one that serves until its peer leaves
-/// has no value until then, and one whose value is every reply it writes
-/// is cut off after the first. A handler that raises ends the same way,
+/// has no value until its reader answers `` `Eof ``, and one whose value
+/// is every reply it writes is cut off after the first. A handler that raises ends the same way,
 /// its error logged here. Closing the stream (`Close::close`) ends the
 /// instance too, so a handler that never has a value (`never()` as its
 /// last expression) lives until it closes its stream or the server stops.
@@ -8944,21 +8971,25 @@ let handler = |c: TcpStream| {
     let n = 0;
     let said = seqq let line = Lines::lines(c)$ {
         n &lt;- n + 1;
-        Write::write_exact(c, buffer::from_string("[n] [line]\n"))$;
+        select line {
+            `Eof =&gt; null,
+            string as l =&gt; Write::write_exact(c, buffer::from_string("[n] [l]\n"))$
+        };
         line
     };
-    select said { "bye" =&gt; said, _ =&gt; never() }
+    select said { `Eof =&gt; said, "bye" =&gt; said, _ =&gt; never() }
 };
 let server = sys::tcp::serve(#addr: "127.0.0.1:7000", #handler: handler)?;
 println("serving at [sys::tcp::server_addr(server)]")
 </code></pre>
 <p>A connection is its handler's: the instance's first value ends it, and
 the server then closes the stream. So a handler's value is its last
-word. This one has none until a line says <code>bye</code>; a handler whose value
-were every reply it wrote would be cut off after the first, and one that
-answers a single request gives the write's result. The <code>seqq</code> answers
-each line in turn, so the reply to <code>bye</code> is written before the handler
-has its value. A handler that closes its stream ends too, and one with no
+word. This one has none until a line says <code>bye</code> or its client stops
+sending, which its line reader says with <code>`Eof</code>; a handler whose
+value were every reply it wrote would be cut off after the first, and
+one that answers a single request gives the write's result. The <code>seqq</code>
+answers each line in turn, so the reply to <code>bye</code> is written before the
+handler has its value. A handler that closes its stream ends too, and one with no
 value at all (<code>never()</code>) lives until it does, or the server stops.</p>
 <h2 id="a-client"><a class="header" href="#a-client">A client</a></h2>
 <p><code>TcpStream</code> implements the <code>sys::io</code> traits, so reading and writing a

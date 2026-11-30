@@ -175,8 +175,8 @@ run!(stream_reads_stop_at_a_value_with_no_end, r##"{
     };
     let b = sys::io::buffered(Slow(sys::io::cursor(r#""a string that never ends, three bytes a read"#)));
     let r: Result<string, json::ReadError> = json::read(#limit: u64:8, b);
-    let held = Read::read(r ~ b, u64:4)$;
-    (r, buffer::to_string(held)$)
+    let held = select Read::read(r ~ b, u64:4)$ { `Eof => "<eof>", b => buffer::to_string(b)$ };
+    (r, held)
 }"##, prints(r#"[error:["IOError", "a value of more than 8 bytes: raise #limit to read it"], "\"a s"]"#); FuseExpect::Jit);
 
 // A packed value over the limit is refused as a JSON one is.

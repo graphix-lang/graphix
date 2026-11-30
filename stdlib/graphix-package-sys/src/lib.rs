@@ -14,7 +14,7 @@ use graphix_package_core::{
 };
 use graphix_rt::GXRt;
 use netidx_core::pack::{Pack, PackError};
-use netidx_value::Value;
+use netidx_value::{PBytes, Value};
 use poolshark::{global::GPooled, local::LPooled};
 use std::{
     any::Any,
@@ -757,6 +757,20 @@ impl Halves {
         };
         r.take();
         res
+    }
+}
+
+/// What a reader answers at the end of its stream.
+pub(crate) fn eof() -> Value {
+    graphix_compiler::rep::make_variant(arcstr::literal!("Eof"), std::iter::empty())
+}
+
+/// What a read of `asked` bytes answers with `bytes`: none is the end of
+/// the stream, unless none were asked for.
+pub(crate) fn read_bytes(bytes: Bytes, asked: u64) -> Value {
+    match bytes.is_empty() && asked > 0 {
+        true => eof(),
+        false => Value::Bytes(PBytes::new(bytes)),
     }
 }
 

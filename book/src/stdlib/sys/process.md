@@ -49,7 +49,10 @@ Example:
   );
   let child = sys::process::spawn(options)?;
   let stdout = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let out = buffer::to_string(sys::io::Read::read(stdout, u64:1024)?)?;
+  let out = select sys::io::Read::read(stdout, u64:1024)? {
+    `Eof => "",
+    b => buffer::to_string(b)?
+  };
   let status = sys::process::wait(child.proc)?;
   status.success ~ out
 }

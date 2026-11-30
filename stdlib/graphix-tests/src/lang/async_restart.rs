@@ -283,7 +283,7 @@ async fn line_reader_rewake(mode: Mode) -> Result<()> {
         let active = true;
         active <- select tick { 1 => false, 2 => true, _ => never() };
         select active {
-            true => Lines::lines(stream)?,
+            true => select Lines::lines(stream)? { `Eof => never(), l => l },
             false => never()
         }
     }"#;

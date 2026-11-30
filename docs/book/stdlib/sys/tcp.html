@@ -198,8 +198,8 @@ val connect: fn(addr: string) -&gt; Result&lt;TcpStream, `TCPError(string)&gt;;
 /// the server then deletes the instance and closes the stream. So a
 /// handler's value is its last word. One that answers a request and is
 /// done gives the write's result; one that serves until its peer leaves
-/// has no value until then, and one whose value is every reply it writes
-/// is cut off after the first. A handler that raises ends the same way,
+/// has no value until its reader answers `` `Eof ``, and one whose value
+/// is every reply it writes is cut off after the first. A handler that raises ends the same way,
 /// its error logged here. Closing the stream (`Close::close`) ends the
 /// instance too, so a handler that never has a value (`never()` as its
 /// last expression) lives until it closes its stream or the server stops.
@@ -228,21 +228,25 @@ let handler = |c: TcpStream| {
     let n = 0;
     let said = seqq let line = Lines::lines(c)$ {
         n &lt;- n + 1;
-        Write::write_exact(c, buffer::from_string("[n] [line]\n"))$;
+        select line {
+            `Eof =&gt; null,
+            string as l =&gt; Write::write_exact(c, buffer::from_string("[n] [l]\n"))$
+        };
         line
     };
-    select said { "bye" =&gt; said, _ =&gt; never() }
+    select said { `Eof =&gt; said, "bye" =&gt; said, _ =&gt; never() }
 };
 let server = sys::tcp::serve(#addr: "127.0.0.1:7000", #handler: handler)?;
 println("serving at [sys::tcp::server_addr(server)]")
 </code></pre>
 <p>A connection is its handler's: the instance's first value ends it, and
 the server then closes the stream. So a handler's value is its last
-word. This one has none until a line says <code>bye</code>; a handler whose value
-were every reply it wrote would be cut off after the first, and one that
-answers a single request gives the write's result. The <code>seqq</code> answers
-each line in turn, so the reply to <code>bye</code> is written before the handler
-has its value. A handler that closes its stream ends too, and one with no
+word. This one has none until a line says <code>bye</code> or its client stops
+sending, which its line reader says with <code>`Eof</code>; a handler whose
+value were every reply it wrote would be cut off after the first, and
+one that answers a single request gives the write's result. The <code>seqq</code>
+answers each line in turn, so the reply to <code>bye</code> is written before the
+handler has its value. A handler that closes its stream ends too, and one with no
 value at all (<code>never()</code>) lives until it does, or the server stops.</p>
 <h2 id="a-client"><a class="header" href="#a-client">A client</a></h2>
 <p><code>TcpStream</code> implements the <code>sys::io</code> traits, so reading and writing a

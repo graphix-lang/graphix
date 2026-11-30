@@ -19,10 +19,11 @@ use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 
-/// What the graph feeds: bytes, none of them at the end of what it reads,
-/// or why its read failed.
+/// What the graph feeds: bytes, the end of what it reads, or why its read
+/// failed.
 pub(crate) enum Chunk {
     Bytes(Bytes),
+    End,
     Failed(CompactString),
 }
 
@@ -76,7 +77,7 @@ impl Feed {
 }
 
 /// The reading end: it holds the chunk being read, and asks once for
-/// each time it finds none.
+/// each time it finds none, a chunk of no bytes included.
 pub(crate) struct Fed {
     held: Bytes,
     chunks: UnboundedReceiver<Chunk>,
@@ -119,9 +120,9 @@ impl AsyncRead for Fed {
             match this.chunks.poll_recv(cx) {
                 Poll::Ready(Some(Chunk::Bytes(chunk))) => {
                     this.asked = false;
-                    this.ended = chunk.is_empty();
                     this.held = chunk
                 }
+                Poll::Ready(Some(Chunk::End)) => this.ended = true,
                 Poll::Ready(Some(Chunk::Failed(why))) => {
                     this.asked = false;
                     return Poll::Ready(Err(Error::other(why.as_str().to_owned())));
@@ -146,8 +147,8 @@ mod test {
     use tokio::io::AsyncReadExt;
 
     // A read that finds nothing asks once, for what it wants, and reads
-    // what it is fed; an empty chunk ends the stream for good, and a
-    // failure is the read's error. A read that asked before anything
+    // what it is fed; the end ends the stream for good, and a failure is
+    // the read's error. A read that asked before anything
     // listened is heard when something does.
     #[tokio::test]
     async fn a_fed_stream_asks_and_reads_what_it_is_fed() {
@@ -170,7 +171,7 @@ mod test {
         assert_eq!(fed.read(&mut rest).await.unwrap(), 2);
         feed.feed(Chunk::Failed("broken".into()));
         assert_eq!(fed.read(&mut rest).await.unwrap_err().to_string(), "broken");
-        feed.feed(Chunk::Bytes(Bytes::new()));
+        feed.feed(Chunk::End);
         assert_eq!(fed.read(&mut rest).await.unwrap(), 0);
         assert_eq!(fed.read(&mut rest).await.unwrap(), 0);
     }

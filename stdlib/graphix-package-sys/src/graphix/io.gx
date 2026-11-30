@@ -97,7 +97,7 @@ impl Close for Buffered { let close = |s| 'sys_io_close };
 
 let fed = |r: Any| -> Buffered 'sys_io_fed;
 let starved = |b: Buffered| -> u64 'sys_io_starved;
-let feed = |b: Buffered, chunk: Result<bytes, `IOError(string)>| -> null 'sys_io_feed;
+let feed = |b: Buffered, chunk: Result<[bytes, `Eof], `IOError(string)>| -> null 'sys_io_feed;
 
 let write_result = 'w: Write, 'e: Any |s: 'w, data: Result<bytes, 'e>| -> Result<null, ['e, `IOError(string)]> {
     let failed = select data { error as e => e, _ => never() };

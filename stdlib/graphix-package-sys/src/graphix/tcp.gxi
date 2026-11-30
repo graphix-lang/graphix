@@ -40,8 +40,8 @@ val connect: fn(addr: string) -> Result<TcpStream, `TCPError(string)>;
 /// the server then deletes the instance and closes the stream. So a
 /// handler's value is its last word. One that answers a request and is
 /// done gives the write's result; one that serves until its peer leaves
-/// has no value until then, and one whose value is every reply it writes
-/// is cut off after the first. A handler that raises ends the same way,
+/// has no value until its reader answers `` `Eof ``, and one whose value
+/// is every reply it writes is cut off after the first. A handler that raises ends the same way,
 /// its error logged here. Closing the stream (`Close::close`) ends the
 /// instance too, so a handler that never has a value (`never()` as its
 /// last expression) lives until it closes its stream or the server stops.

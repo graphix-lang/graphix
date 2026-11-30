@@ -188,8 +188,8 @@ run!(stdio_constructors_are_sync, r#"{
 // A cursor reads bytes in memory as a stream. A fill shows what is unread
 // and takes nothing: it reads as many bytes as it is asked where the
 // stream holds none, and reads none where it holds some. A consume takes
-// what was shown, and a seek moves the one position every read starts
-// from.
+// what was shown, a seek moves the one position every read starts from,
+// and a fill at the end of the stream answers its end.
 run!(a_cursor_reads_fills_and_seeks, r#"{
     use sys::io::{Read, BufRead};
     use sys::fs::Seek;
@@ -201,9 +201,10 @@ run!(a_cursor_reads_fills_and_seeks, r#"{
     let over = BufRead::consume(g ~ c, u64:99);
     let at = Seek::seek(over ~ c, `Start(u64:0))$;
     let all = Read::read_all(at ~ c)$;
-    let s = |b: bytes| buffer::to_string(b)$;
-    (s(a), s(f), s(g), over, at, s(all))
-}"#, prints(r#"["hel", "lo\nw", "w", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n"]"#); FuseExpect::Jit);
+    let end = BufRead::fill(all ~ c, u64:4)$;
+    let s = |b: [bytes, `Eof]| select b { `Eof => "<eof>", b => buffer::to_string(b)$ };
+    (s(a), s(f), s(g), over, at, s(all), s(end))
+}"#, prints(r#"["hel", "lo\nw", "w", error:["IOError", "consume of more than the stream holds"], u64:0, "hello\nworld\n", "<eof>"]"#); FuseExpect::Jit);
 
 // A stream written in Graphix that only reads, here three bytes a read,
 // takes a buffer from `buffered`. The wrapper fills from it, consumes,
@@ -221,8 +222,31 @@ run!(a_stream_of_ones_own_reads_under_a_buffer, r##"{
     let ahead = BufRead::fill(gap ~ b, u64:100)$;
     let two = Read::read(ahead ~ b, u64:2)$;
     let rest: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, two ~ b);
-    (one, buffer::to_string(ahead)$, buffer::to_string(two)$, array::group(rest, |n, _| n == 6))
+    let s = |b: [bytes, `Eof]| select b { `Eof => "<eof>", b => buffer::to_string(b)$ };
+    (one, s(ahead), s(two), array::group(rest, |n, _| n == 6))
 }"##, prints(r#"[i64:10, "20 ", "20", [[i64:30], [i64:40], [i64:50], [i64:60], [i64:70], "Eof"]]"#); FuseExpect::Jit);
+
+// Every reader answers `Eof at the end of its stream, after the last of
+// what it holds: a line reader after its last line, one the stream ends
+// without a newline included, a batched one after its last batch, a read
+// after its last bytes. A read of no bytes is no end, and `read_exact`
+// answers the short rest of a stream before its end.
+run!(readers_answer_the_end_of_their_stream, r#"{
+    use sys::io::{Read, Lines};
+    let s = |b: [bytes, `Eof]| select b { `Eof => "<eof>", b => buffer::to_string(b)$ };
+    let lines = array::group(Lines::lines(sys::io::cursor("one\ntwo\nthree"))$, |_, l| l == `Eof);
+    let batches = array::group(Lines::lines_batched(sys::io::cursor("a\nb\n"))$, |_, l| l == `Eof);
+    let c = sys::io::cursor("abcd");
+    let r0 = Read::read(c, u64:0)$;
+    let r1 = Read::read(r0 ~ c, u64:3)$;
+    let r2 = Read::read(r1 ~ c, u64:3)$;
+    let r3 = Read::read(r2 ~ c, u64:3)$;
+    let d = sys::io::cursor("abcde");
+    let x1 = Read::read_exact(d, u64:3)$;
+    let x2 = Read::read_exact(x1 ~ d, u64:3)$;
+    let x3 = Read::read_exact(x2 ~ d, u64:3)$;
+    (lines, batches, [s(r0), s(r1), s(r2), s(r3)], [s(x1), s(x2), s(x3)])
+}"#, prints(r#"[["one", "two", "three", "Eof"], [["a", "b"], "Eof"], ["", "abc", "d", "<eof>"], ["abc", "de", "<eof>"]]"#); FuseExpect::Jit);
 
 // `read_all_str` is a stream's text to its end: of a runtime stream, of a
 // reader written in Graphix, which takes it from the trait, and an error

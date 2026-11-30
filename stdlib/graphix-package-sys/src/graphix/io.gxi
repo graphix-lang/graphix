@@ -18,6 +18,10 @@ type CursorMut;
 
 /// A source of bytes.
 ///
+/// The end of a stream is an event of its own: every reader answers
+/// `` `Eof `` there, after the last of its bytes, so the end follows what
+/// came before it in order and is never mistaken for a read of nothing.
+///
 /// `read` is the only method an implementation must supply — the
 /// others are written in terms of it, so a stream written in Graphix
 /// (a decoder, a framer, a mock for a test) gets them for free. The
@@ -25,13 +29,14 @@ type CursorMut;
 /// operating system, which reads under one lock instead of looping.
 trait Read {
     /// Read up to n bytes from the stream. May return fewer bytes than
-    /// requested if fewer are available, and no bytes at the end of
+    /// requested if fewer are available, and `` `Eof `` at the end of
     /// the stream.
-    val read: fn(self, n: u64) -> Result<bytes, `IOError(string)>;
+    val read: fn(self, n: u64) -> Result<[bytes, `Eof], `IOError(string)>;
 
     /// Read exactly n bytes from the stream. Returns fewer bytes only
-    /// if the stream ends before n bytes have been read.
-    val read_exact: fn(self, n: u64) -> Result<bytes, `IOError(string)> = |s, n| {
+    /// if the stream ends before n bytes have been read, and `` `Eof ``
+    /// where it had ended already.
+    val read_exact: fn(self, n: u64) -> Result<[bytes, `Eof], `IOError(string)> = |s, n| {
         // a new request, a new stream or a new n, starts over
         let want: u64 = (s, n) ~ n;
         // the chunks keyed by arrival, joined once at the end: appending
@@ -57,9 +62,16 @@ trait Read {
         // (gx-stdlib-01)
         select chunk {
             error as _ => filter_err(chunk),
+            // the stream ended: what was read before its end, if anything
+            e@ `Eof => on e {
+                select got == u64:0 {
+                    true => `Eof,
+                    false => buffer::concat(chunks)
+                }
+            },
             // done is decided when a chunk arrives, never when got moves
             bytes as b => on b {
-                select buffer::len(b) == u64:0 || got + buffer::len(b) >= n {
+                select got + buffer::len(b) >= n {
                     true => buffer::concat(chunks, b),
                     false => {
                         *slot <- b;
@@ -86,16 +98,12 @@ trait Read {
         let chunk = read(s, want);
         select chunk {
             error as _ => filter_err(chunk),
+            e@ `Eof => on e { buffer::concat(chunks) },
             bytes as b => on b {
-                select buffer::len(b) == u64:0 {
-                    true => buffer::concat(chunks),
-                    false => {
-                        *slot <- b;
-                        count <- count + u64:1;
-                        want <- u64:65536;
-                        never()
-                    }
-                }
+                *slot <- b;
+                count <- count + u64:1;
+                want <- u64:65536;
+                never()
             }
         }
     };
@@ -115,14 +123,6 @@ trait Read {
     }
 };
 
-// CR claude for eric: [structure/medium] `lines` and `lines_batched` give no event at
-// the end of the stream, so a consumer cannot tell a finished file or a closed socket
-// from a quiet one: "sum the lines, then write the report" and "drop the connection the
-// peer closed" have nothing to wait for but an idle timer. `Read::read` says it with
-// empty bytes and `db::cursor::read` with null. Give the line readers the same:
-// `Result<[string, null], ..>` with one null at the end, or an `ended(self)` method
-// that fires once there. probe: design/review-2026-11-16/repro/a-stdlib-lines-no-eof.gx
-// (a-stdlib-04)
 /// A source of bytes that frames itself into lines.
 ///
 /// Framing is at the BYTE level, which is why this is a capability of
@@ -135,7 +135,8 @@ trait Read {
 /// is still a line. A line longer than 16 MiB is an error.
 ///
 /// Reads re-arm themselves, so either method is the whole "follow a
-/// stream" idiom in one call. Both stop at EOF or a read error. A
+/// stream" idiom in one call. Both end at the end of the stream, with
+/// `` `Eof `` as their last event, or at a read error. A
 /// re-delivered handle restarts a finished reader, or one stopped by a
 /// seek or TLS upgrade, from the current stream position. It does not
 /// rewind: seek explicitly to read a file again. Re-delivery while the
@@ -147,7 +148,7 @@ trait Lines {
     /// carrying several lines produces several events, and a chunk
     /// that ends mid-line holds the remainder until the rest arrives,
     /// so a line is never split across two events.
-    val lines: fn(self) -> Result<string, `IOError(string)>;
+    val lines: fn(self) -> Result<[string, `Eof], `IOError(string)>;
 
     /// As [Lines::lines], but each event carries every line the read
     /// made available, instead of one line per event.
@@ -155,7 +156,7 @@ trait Lines {
     /// This is the cheaper form and the one to reach for when the
     /// consumer works in batches anyway — a busy stream delivers one
     /// event per read rather than one per line. Framing is identical.
-    val lines_batched: fn(self) -> Result<Array<string>, `IOError(string)>;
+    val lines_batched: fn(self) -> Result<[Array<string>, `Eof], `IOError(string)>;
 };
 
 /// A source of bytes that holds what it has read until it is consumed.
@@ -177,11 +178,11 @@ trait Lines {
 /// one through [buffered].
 trait BufRead {
     /// The bytes read and not yet consumed, after one read of up to `n`
-    /// bytes where there are none: no bytes at the end of the stream. The
+    /// bytes where there are none: `` `Eof `` at the end of the stream. The
     /// bytes stay the stream's until [BufRead::consume] or a read takes
     /// them, and are shared with it: showing them copies nothing. A system
     /// stream reads 64 MiB at once at most.
-    val fill: fn(self, n: u64) -> Result<bytes, `IOError(string)>;
+    val fill: fn(self, n: u64) -> Result<[bytes, `Eof], `IOError(string)>;
 
     /// Take the first n of the bytes [BufRead::fill] showed.
     val consume: fn(self, n: u64) -> Result<null, `IOError(string)>;

@@ -28,12 +28,12 @@ use tokio::{
 };
 
 use crate::{
-    Halves, ReadTicket, StreamKind,
+    Halves, ReadTicket, StreamKind, eof,
     fed::{Chunk, Feed},
     get_stream,
     memory::Memory,
-    stream_of, wrap_buffered, wrap_cursor, wrap_cursor_mut, wrap_stderr, wrap_stdin,
-    wrap_stdout,
+    read_bytes, stream_of, wrap_buffered, wrap_cursor, wrap_cursor_mut, wrap_stderr,
+    wrap_stdin, wrap_stdout,
 };
 
 #[derive(Debug, Default)]
@@ -71,7 +71,7 @@ impl EvalCachedAsync for IoReadEv {
                     read_chunk(s, n).await
                 })
                 .await
-                .map_or_else(|e| e, |bytes| Value::Bytes(PBytes::new(bytes)))
+                .map_or_else(|e| e, |bytes| read_bytes(bytes, n))
         }
     }
 }
@@ -265,6 +265,9 @@ fn line_reader(
                                     )),
                                 ));
                             }
+                            if n == 0 {
+                                out.push((id, eof()));
+                            }
                             n == 0
                         }
                     }
@@ -453,7 +456,7 @@ impl EvalCachedAsync for IoReadExactEv {
                     s.take(n).read_to_end(&mut buf).await
                 })
                 .await
-                .map_or_else(|e| e, |_| Value::Bytes(PBytes::new(Bytes::from(buf))))
+                .map_or_else(|e| e, |_| read_bytes(Bytes::from(buf), n))
         }
     }
 }
@@ -627,8 +630,9 @@ impl EvalCachedAsync for IoFillEv {
     }
 
     /// What the stream holds unread, after one read of up to `n` bytes
-    /// when it holds nothing. The bytes stay the stream's, shared with the
-    /// answer: a `consume`, or any read, takes them.
+    /// when it holds nothing, and its end where that read finds none. The
+    /// bytes stay the stream's, shared with the answer: a `consume`, or
+    /// any read, takes them.
     fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
         async move {
             stream
@@ -639,7 +643,7 @@ impl EvalCachedAsync for IoFillEv {
                     Ok(s.show())
                 })
                 .await
-                .map_or_else(|e| e, |bytes| Value::Bytes(PBytes::new(bytes)))
+                .map_or_else(|e| e, |bytes| read_bytes(bytes, 1))
         }
     }
 }
@@ -707,14 +711,13 @@ impl<R: Rt> EvalCached<R> for IoFeedEv {
     const NAME: &str = "sys_io_feed";
     const EFFECT: Effect = Effect::Sync;
 
-    /// Feed a stream what its reader read: bytes, none at its end, or
-    /// its error.
+    /// Feed a stream what its reader read: bytes, its end, or its error.
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
         let stream = get_stream(cached, 0)?;
         let chunk = match cached.value(1)? {
             Value::Bytes(b) => Chunk::Bytes((**b).clone()),
             Value::Error(e) => Chunk::Failed(format_compact!("{}", ErrorText(e))),
-            _ => return None,
+            _ => Chunk::End,
         };
         stream.shared::<Feed>()?.feed(chunk);
         Some(Value::Null)

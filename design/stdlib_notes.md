@@ -27,6 +27,18 @@ Notes on single packages that span more than one file.
   `sys::io::buffered`, a stream whose reads ask the graph for bytes
   (`fed.rs`: a read that finds nothing says how many it wants, the call
   that made the stream reads its reader and feeds what comes).
+- The end of a stream is `` `Eof `` in its reader's own value, never
+  empty bytes and never a separate event, so it is ordered behind the
+  data: `read`, `read_exact` and `fill` answer `[bytes, `Eof]`
+  (`read_bytes`: no bytes is the end unless none were asked for), a line
+  reader pushes it after its last line, `read_many` answers it after its
+  last batch. A typed read of one value answers it as its error, since
+  its value can be of any type, a variant `` `Eof `` included. A stream
+  the graph feeds ends at its reader's `` `Eof `` (`fed::Chunk::End`); a
+  chunk of no bytes asks again. Pins:
+  `lib_tests::sys::readers_answer_the_end_of_their_stream`,
+  `lib_tests::tcp::tcp_serve_ends_when_its_client_leaves`,
+  `lang::traits::graphix_defined_read*`.
 - `sys::io` readers: a reading stream reads through one buffer of its
   own (`BufferedRead`), so `BufRead::fill`/`consume` and every other read
   of it take bytes in one order. A fill reads up to the size it is asked

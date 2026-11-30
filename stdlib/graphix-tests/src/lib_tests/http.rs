@@ -567,7 +567,7 @@ run!(http_a_reply_streams_a_reader, r#"{
     let client = http::default_client(server)$;
     let r = http::request(client, "http://[addr]/")$;
     let framing = array::filter(r.headers, |(k, _)| k == "transfer-encoding" || k == "content-length");
-    let line = sys::io::Lines::lines(r.body)$;
+    let line = select sys::io::Lines::lines(r.body)$ { `Eof => never(), l => l };
     let lines: Array<string> = [];
     lines <- line ~ array::push(lines, line);
     select array::len(lines) { 3 => "[framing] [lines]", _ => never() }

@@ -19,7 +19,7 @@ run!(tls_round_trip, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
     let server = sys::tls::accept(#cert: cert, #key: key, server_tcp)?;
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", client_tcp)?;
     Write::write_exact(client ~ server, buffer::from_string("hello tls"))?;
-    buffer::to_string(Read::read(server ~ client, u64:1024)?)?
+    select Read::read(server ~ client, u64:1024)? {{ `Eof => "<eof>", b => buffer::to_string(b)? }}
 }}"#) }, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello tls")
 }; FuseExpect::Jit);
@@ -167,9 +167,9 @@ run!(tls_upgrade_after_lines, r#"{
     let address = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(address)?;
     let greeted = Write::write_exact(server, buffer::from_string("STARTTLS\n"))?;
-    let line = Lines::lines(client)?;
+    let line = select Lines::lines(client)? { `Eof => never(), l => l };
     let upgrade = sys::tls::connect(#ca_cert:null, "localhost", line ~ client);
     let hello = Read::read(greeted ~ server, u64:4096)?;
     Close::close(hello ~ server)?;
-    upgrade ~ (is_err(upgrade) && buffer::len(hello) > u64:0)
+    upgrade ~ (is_err(upgrade) && select hello { `Eof => false, b => buffer::len(b) > u64:0 })
 }"#, is(Value::Bool(true)); FuseExpect::Jit);

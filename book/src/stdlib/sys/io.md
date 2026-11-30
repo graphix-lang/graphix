@@ -25,6 +25,34 @@ free. The system streams
 override `read_exact` with a single call into the operating system,
 which reads under one lock instead of looping.
 
+## The end of a stream
+
+Every reader answers `` `Eof `` at the end of its stream, as its own
+value, after the last of what the stream held: `read`, `read_exact` and
+`fill` in place of bytes, a line reader after its last line. So the end
+arrives in order behind the data, a reader's type says it can come, and
+a read of no bytes (`read(s, u64:0)`) is never mistaken for it.
+
+```graphix
+use sys::io::Lines;
+
+let f = sys::fs::open(`Read, "/etc/hosts")?;
+let line = Lines::lines(f)?;
+let n = 0;
+n <- select line { `Eof => never(), string as _ => line ~ n + 1 };
+select line { e@ `Eof => println(e ~ "[n] lines"), string as _ => never() }
+```
+
+The arm that acts at the end samples the event that selects it
+(`e ~ ..`): entering an arm fires nothing by itself.
+
+`read_exact` answers the bytes it was asked for, the shorter rest once
+where the stream ends first, and `` `Eof `` after that. `read_all` and
+`read_all_str` read to the end, so the end is their answer. The typed
+readers say it the same way: `json::read_many` answers `` `Eof `` after
+its last batch, and `json::read` of one value answers it as its error,
+since a value read can be of any type.
+
 A read whose call site is deleted while it runs is stopped. A
 `read_exact` or `read_all` stopped this way discards the bytes it has
 already taken, and the stream continues after them. On a
@@ -32,8 +60,9 @@ file, a program that must resume where it was seeks back to a position
 it saved before the read. (A read whose arm sleeps is different: it
 finishes, and its bytes go back to the stream.)
 
-`Lines::lines` and `Lines::lines_batched` read until EOF or a read error.
-After they stop, delivering the same handle again starts a reader from
+`Lines::lines` and `Lines::lines_batched` read until the end of the
+stream, where their last event is `` `Eof ``, or a read error. After they
+stop, delivering the same handle again starts a reader from
 its current position. To read a file again from the beginning, first
 call `sys::fs::Seek::seek` with `` `Start(u64:0) ``, then deliver the
 handle when the seek answers. Re-delivery never rewinds automatically;
@@ -98,8 +127,8 @@ let body = sys::io::take(wrote ~ out)?;
 A reader that frames its input with a parser finds a frame's end by
 reading, and what it read past that end belongs to the next reader.
 `BufRead::fill(s, n)` shows the bytes a stream holds without taking them,
-reading once, up to `n` bytes, when it holds none (no bytes at the end of
-the stream), and `BufRead::consume` takes as many as the frame used. What
+reading once, up to `n` bytes, when it holds none (`` `Eof `` at the end
+of the stream), and `BufRead::consume` takes as many as the frame used. What
 a fill shows is shared with the stream, never copied. Every stream that
 reads implements it.
 

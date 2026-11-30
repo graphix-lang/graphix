@@ -14,7 +14,7 @@ const WRITE_SEEK_READ: &str = r#"{
   let pos = written ~ `Start(u64:0);
   let seeked = Seek::seek(f, pos)?;
   let n = seeked ~ written;
-  buffer::to_string(Read::read(f, n)?)
+  select Read::read(f, n)? { `Eof => "<eof>", b => buffer::to_string(b) }
 }"#;
 
 run!(test_write_seek_read, WRITE_SEEK_READ, |v: Result<&Value>| {
@@ -31,7 +31,7 @@ const WRITE_EXACT_READ_EXACT: &str = r#"{
   let written = Write::write_exact(f, buffer::from_string("hello world"));
   let pos = written? ~ `Start(u64:0);
   let seeked = Seek::seek(f, pos)?;
-  buffer::to_string(Read::read_exact(seeked ~ f, u64:1024)?)
+  select Read::read_exact(seeked ~ f, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b) }
 }"#;
 
 run!(test_write_exact_read_exact, WRITE_EXACT_READ_EXACT, |v: Result<&Value>| {
@@ -77,7 +77,7 @@ const TRUNCATE_TEST: &str = r#"{
   let truncated = truncate(f, tlen);
   let pos = truncated? ~ `Start(u64:0);
   let seeked = Seek::seek(f, pos)?;
-  buffer::to_string(Read::read_exact(seeked ~ f, u64:1024)?)
+  select Read::read_exact(seeked ~ f, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b) }
 }"#;
 
 run!(test_truncate, TRUNCATE_TEST, |v: Result<&Value>| {
@@ -114,7 +114,7 @@ run!(
   let body = str::join(#sep: "\n", array::init(20000, |i| "line [i]"));
   let wrote = write_all(#path: path, body)?;
   let f = open(`Read, wrote ~ path)?;
-  let ls = Lines::lines_batched(f)?;
+  let ls = select Lines::lines_batched(f)? { `Eof => never(), l => l };
   let n = 0;
   n <- ls ~ n + array::len(ls);
   let st = fstat(ls ~ f)?;
@@ -153,8 +153,8 @@ const LINES_RESTART_AFTER_SEEK: &str = r#"{
   let f = open(`Read, wrote ~ path)?;
   let src = f;
   let batch = select batched {
-    true => Lines::lines_batched(src)?,
-    false => [Lines::lines(src)?]
+    true => select Lines::lines_batched(src)? { `Eof => never(), l => l },
+    false => [select Lines::lines(src)? { `Eof => never(), l => l }]
   };
   let all = [];
   all <- batch ~ array::concat(all, batch);
@@ -186,7 +186,7 @@ run!(
   let wrote = write_all(#path: path, "a\nb\n")?;
   let f = open(`Read, wrote ~ path)?;
   let src = f;
-  let line = Lines::lines(src)?;
+  let line = select Lines::lines(src)? { `Eof => never(), l => l };
   let all = [];
   all <- line ~ array::push(all, line);
   let first = select all { ["a", "b"] => null, _ => never() };
@@ -228,7 +228,7 @@ run!(
   let wrote = write_all(#path: path, "a\nb\n")?;
   let f = open(`Read, wrote ~ path)?;
   let src = f;
-  let line = Lines::lines(src)?;
+  let line = select Lines::lines(src)? { `Eof => never(), l => l };
   let all = [];
   all <- line ~ array::push(all, line);
   let first = select all { ["a", "b"] => f, _ => never() };

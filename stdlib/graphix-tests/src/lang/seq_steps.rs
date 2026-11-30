@@ -274,7 +274,7 @@ run!(
     false => never()
   }) {
     let s = select n == 1 { true => a, false => b };
-    buffer::to_string_lossy(Read::read(s, u64:100)$)
+    select Read::read(s, u64:100)$ { `Eof => "<eof>", b => buffer::to_string_lossy(b) }
   }
 }"#,
     |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "BBBB");

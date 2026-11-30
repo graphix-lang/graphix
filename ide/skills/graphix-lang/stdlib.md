@@ -74,7 +74,14 @@ ok let r: Result<i64, json::ReadError> = json::read(sys::io::cursor("1")); r
 
 ## Line reader retries
 
-`sys::io::Lines::lines` and `lines_batched` stop at EOF or an error.
+Every reader answers `` `Eof `` at the end of its stream, in its own
+value: `Read::read`, `read_exact` and `BufRead::fill` are `[bytes, `Eof]`
+(never empty bytes), `Lines::lines` is `[string, `Eof]` and
+`lines_batched` `[Array<string>, `Eof]`, so a reader's consumer selects:
+`` select line { `Eof => .., string as l => .. } ``. `read_all` and
+`read_all_str` answer at the end; `json::read` of one value answers
+`` `Eof `` as its error. `sys::io::Lines::lines` and `lines_batched` end
+at `` `Eof `` or an error.
 Re-delivering the same handle afterward, or after a seek/TLS upgrade,
 starts reading at its current position. Seek explicitly before rereading
 a file from the beginning; re-delivery does not rewind. A delivery while
@@ -95,8 +102,9 @@ an instance of the handler a connection, with state of its own, and
 there is no `listen` or `accept`. The handler's FIRST VALUE ends its
 connection (the server closes the stream), so its value is its last
 word: a handler whose value is every reply it writes serves one. Answer
-lines in a `seqq` and filter its value for the line that ends things
-(`select said { "bye" => said, _ => never() }`); `never()` as the value
+lines in a `seqq` and filter its value for what ends things, the
+client's `` `Eof `` among them (`` select said { `Eof => said, "bye" =>
+said, _ => never() } ``); `never()` as the value
 is a handler that lives until it closes its stream. `server_addr(s)` is
 the bound address (serve at port 0 for a free one).
 

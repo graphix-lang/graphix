@@ -18,10 +18,13 @@ let handler = |c: TcpStream| {
     let n = 0;
     let said = seqq let line = Lines::lines(c)$ {
         n <- n + 1;
-        Write::write_exact(c, buffer::from_string("[n] [line]\n"))$;
+        select line {
+            `Eof => null,
+            string as l => Write::write_exact(c, buffer::from_string("[n] [l]\n"))$
+        };
         line
     };
-    select said { "bye" => said, _ => never() }
+    select said { `Eof => said, "bye" => said, _ => never() }
 };
 let server = sys::tcp::serve(#addr: "127.0.0.1:7000", #handler: handler)?;
 println("serving at [sys::tcp::server_addr(server)]")
@@ -29,11 +32,12 @@ println("serving at [sys::tcp::server_addr(server)]")
 
 A connection is its handler's: the instance's first value ends it, and
 the server then closes the stream. So a handler's value is its last
-word. This one has none until a line says `bye`; a handler whose value
-were every reply it wrote would be cut off after the first, and one that
-answers a single request gives the write's result. The `seqq` answers
-each line in turn, so the reply to `bye` is written before the handler
-has its value. A handler that closes its stream ends too, and one with no
+word. This one has none until a line says `bye` or its client stops
+sending, which its line reader says with `` `Eof ``; a handler whose
+value were every reply it wrote would be cut off after the first, and
+one that answers a single request gives the write's result. The `seqq`
+answers each line in turn, so the reply to `bye` is written before the
+handler has its value. A handler that closes its stream ends too, and one with no
 value at all (`never()`) lives until it does, or the server stops.
 
 ## A client

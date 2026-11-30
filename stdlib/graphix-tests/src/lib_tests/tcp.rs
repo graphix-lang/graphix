@@ -66,7 +66,7 @@ const TCP_READ_ACROSS_SLEEP: &str = r#"
   let w2 = Write::write_exact(later, buffer::from_string("0123456789"))?;
   is_on <- w2 ~ true;
   let got = select is_on { true => Read::read_exact(is_on ~ client, u64:10)?, false => never() };
-  buffer::to_string(got)?
+  select got { `Eof => "<eof>", b => buffer::to_string(b)? }
 }
 "#;
 
@@ -83,7 +83,7 @@ const TCP_WRITE_READ: &str = r#"
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Write::write(client, buffer::from_string("hello"))?;
-  buffer::to_string(Read::read(server, u64:1024)?)?
+  select Read::read(server, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b)? }
 }
 "#;
 
@@ -100,7 +100,7 @@ const TCP_WRITE_EXACT: &str = r#"
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Write::write_exact(client, buffer::from_string("world"))?;
-  buffer::to_string(Read::read(server, u64:1024)?)?
+  select Read::read(server, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b)? }
 }
 "#;
 
@@ -117,7 +117,7 @@ const TCP_READ_EXACT: &str = r#"
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   Write::write(client, buffer::from_string("exact"))?;
-  buffer::to_string(Read::read_exact(server, u64:5)?)?
+  select Read::read_exact(server, u64:5)? { `Eof => "<eof>", b => buffer::to_string(b)? }
 }
 "#;
 
@@ -238,8 +238,9 @@ run!(tcp_connect_retry, TCP_CONNECT_RETRY, |v: Result<&Value>| {
 
 // Each connection runs an instance of the handler of its own: two clients
 // served at once count their own lines, each reply follows its line, and
-// a handler's first value, here the line that says goodbye, closes its
-// connection, so each client reads its replies to the end.
+// a handler's first value, here the line that says goodbye or the end of
+// what its client sends, closes its connection, so each client reads its
+// replies to the end.
 const TCP_SERVE_AN_INSTANCE_A_CONNECTION: &str = r#"
 {
   use sys::io::{Read, Write, Lines};
@@ -247,10 +248,13 @@ const TCP_SERVE_AN_INSTANCE_A_CONNECTION: &str = r#"
     let n = 0;
     let said = seqq let line = Lines::lines(c)$ {
       n <- n + 1;
-      Write::write_exact(c, buffer::from_string("[n] [line]\n"))$;
+      select line {
+        `Eof => null,
+        string as l => Write::write_exact(c, buffer::from_string("[n] [l]\n"))$
+      };
       line
     };
-    select said { "bye" => said, _ => never() }
+    select said { `Eof => said, "bye" => said, _ => never() }
   };
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: counting)?;
   let addr = sys::tcp::server_addr(srv);
@@ -266,13 +270,41 @@ const TCP_SERVE_AN_INSTANCE_A_CONNECTION: &str = r#"
 run!(tcp_serve_an_instance_a_connection, TCP_SERVE_AN_INSTANCE_A_CONNECTION,
     prints(r#"["1 one\n2 two\n3 bye\n", "1 three\n2 four\n3 bye\n"]"#); FuseExpect::Jit);
 
+// A client that stops sending is the end of its stream: a line handler's
+// reader answers `Eof after the last line, which is the handler's last
+// word, and the client reads every reply and then the end of its own.
+const TCP_SERVE_ENDS_WHEN_ITS_CLIENT_LEAVES: &str = r#"
+{
+  use sys::io::{Read, Write, Lines};
+  use sys::tcp::Socket;
+  let echo = |c: sys::tcp::TcpStream| {
+    let said = seqq let line = Lines::lines(c)$ {
+      select line {
+        `Eof => null,
+        string as l => Write::write_exact(c, buffer::from_string("[l]\n"))$
+      };
+      line
+    };
+    select said { `Eof => said, _ => never() }
+  };
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: echo)?;
+  let s = sys::tcp::connect(sys::tcp::server_addr(srv))?;
+  let sent = Write::write_exact(s, buffer::from_string("one\ntwo\n"))?;
+  let done = Socket::shutdown(sent ~ s)?;
+  Read::read_all_str(done ~ s)?
+}
+"#;
+
+run!(tcp_serve_ends_when_its_client_leaves, TCP_SERVE_ENDS_WHEN_ITS_CLIENT_LEAVES,
+    prints(r#""one\ntwo\n""#); FuseExpect::Jit);
+
 // A handler that raises ends its connection, its error logged, and the
 // server serves the next.
 const TCP_SERVE_RAISING_HANDLER: &str = r#"
 {
   use sys::io::{Read, Write};
   let handler = |c: sys::tcp::TcpStream| {
-    let asked = buffer::to_string_lossy(Read::read(c, u64:16)$);
+    let asked = select Read::read(c, u64:16)$ { `Eof => "<eof>", b => buffer::to_string_lossy(b) };
     let checked: Result<string, `Refused> = select asked { "bad" => error(`Refused), s => s };
     Write::write_exact(c, buffer::from_string("you said [checked?]"))$
   };
@@ -323,7 +355,7 @@ const TCP_SERVE_MAX_CONNECTIONS: &str = r#"
   use sys::io::{Read, Write};
   let order: Array<string> = [];
   let handler = |c: sys::tcp::TcpStream| {
-    let asked = buffer::to_string_lossy(Read::read(c, u64:16)$);
+    let asked = select Read::read(c, u64:16)$ { `Eof => "<eof>", b => buffer::to_string_lossy(b) };
     order <- asked ~ array::push(order, asked);
     Write::write_exact(asked ~ c, buffer::from_string(asked))$
   };

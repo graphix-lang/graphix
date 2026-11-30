@@ -2006,7 +2006,7 @@ run!(
                     false => n
                 };
                 *cell <- take ~ b[take..]$;
-                take ~ b[..take]$
+                select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
         let src = buffer::from_string("hello world");
@@ -2033,12 +2033,12 @@ run!(
                     false => u64:1
                 };
                 *cell <- take ~ b[take..]$;
-                take ~ b[..take]$
+                select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
         let src = buffer::from_string("hello world");
         let m = Mem(&mut src);
-        let result = buffer::to_string(Read::read_exact(m, u64:5)?)?
+        let result = select Read::read_exact(m, u64:5)? { `Eof => "<eof>", b => buffer::to_string(b)? }
     "#
 );
 
@@ -2059,21 +2059,22 @@ run!(
                     false => u64:1
                 };
                 *cell <- take ~ b[take..]$;
-                take ~ b[..take]$
+                select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
         let a = buffer::from_string("abcdefghijklmnopqrstuvwxyz");
         let b = buffer::from_string("pqrstuvwxyz");
-        let first = buffer::to_string(Read::read_exact(Mem(&mut a), u64:15)?)?;
+        let first = select Read::read_exact(Mem(&mut a), u64:15)? { `Eof => "<eof>", b => buffer::to_string(b)? };
         let rest = buffer::to_string(Read::read_all(Mem(&mut b))?)?;
         let result = [first, rest]
     "#
 );
 
-// Each read_exact on one stream takes its bytes where the last left off.
+// Each read_exact on one stream takes its bytes where the last left off,
+// and the one after the stream's last byte answers its end.
 run!(
     graphix_defined_read_exact_twice,
-    prints(r#"["hello", " world"]"#),
+    prints(r#"["hello", " world", "<eof>"]"#),
     "/test.gx" => r#"
         use sys::io::Read;
         type Mem = Abstract<&mut bytes>;
@@ -2087,15 +2088,17 @@ run!(
                     false => u64:1
                 };
                 *cell <- take ~ b[take..]$;
-                take ~ b[..take]$
+                select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
         let src = buffer::from_string("hello world");
         let m = Mem(&mut src);
+        let text = |b: [bytes, `Eof]| select b { `Eof => "<eof>", b => buffer::to_string(b)$ };
         let result = seq {
             let a = Read::read_exact(m, u64:5)$;
             let b = Read::read_exact(m, u64:6)$;
-            (buffer::to_string(a)$, buffer::to_string(b)$)
+            let end = Read::read_exact(m, u64:6)$;
+            (text(a), text(b), text(end))
         }
     "#
 );
@@ -3449,7 +3452,7 @@ run!(
         impl Read for Slow { let read = |s, n| Read::read(s.0, n) };
         let two: [sys::io::Cursor, Slow] = Slow(sys::io::cursor("abcdefgh"));
         let n = 0;
-        let y = buffer::to_string(Read::read(n ~ two, n ~ u64:2)$)$;
+        let y = select Read::read(n ~ two, n ~ u64:2)$ { `Eof => "<eof>", b => buffer::to_string(b)$ };
         let got: Array<string> = [];
         got <- y ~ array::push(got, y);
         n <- y ~ n + 1;

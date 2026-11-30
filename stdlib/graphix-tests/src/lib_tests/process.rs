@@ -18,7 +18,7 @@ const PROCESS_STDOUT_PIPE: &str = r#"
   );
   let child = sys::process::spawn(options)?;
   let stdout = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let out = buffer::to_string(Read::read(stdout, u64:1024)?)?;
+  let out = select Read::read(stdout, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b)? };
   out
 }
 "#;
@@ -36,7 +36,7 @@ const PROCESS_STDOUT_PIPE: &str = r#"
   );
   let child = sys::process::spawn(options)?;
   let stdout = opt::ok_or(child.stdout, `Null("stdout"))?;
-  buffer::to_string(Read::read(stdout, u64:1024)?)?
+  select Read::read(stdout, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b)? }
 }
 "#;
 
@@ -60,7 +60,7 @@ const PROCESS_STDIN_PIPE: &str = r#"
   let wrote = Write::write_exact(stdin, buffer::from_string("ping"))?;
   let flushed = Write::flush(wrote ~ stdin)?;
   let stdout = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let out = buffer::to_string(Read::read(flushed ~ stdout, u64:4)?)?;
+  let out = select Read::read(flushed ~ stdout, u64:4)? { `Eof => "<eof>", b => buffer::to_string(b)? };
   sys::process::kill(out ~ child.proc);
   out
 }
@@ -187,7 +187,7 @@ const PROCESS_STDIN_EOF: &str = r#"
   let wrote = Write::write_exact(stdin, buffer::from_string("eof-test"))?;
   let closed = Close::close(wrote ~ stdin)?;
   let stdout = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let out = buffer::to_string(Read::read(closed ~ stdout, u64:1024)?)?;
+  let out = select Read::read(closed ~ stdout, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b)? };
   let status = sys::process::wait(out ~ child.proc)?;
   status.success && out == "eof-test"
 }
@@ -212,7 +212,7 @@ const PROCESS_ENV: &str = r#"
   );
   let child = sys::process::spawn(options)?;
   let stdout = opt::ok_or(child.stdout, `Null("stdout"))?;
-  buffer::to_string(Read::read(stdout, u64:1024)?)?
+  select Read::read(stdout, u64:1024)? { `Eof => "<eof>", b => buffer::to_string(b)? }
 }
 "#;
 
@@ -235,7 +235,7 @@ const PROCESS_GRACEFUL_KILL: &str = r#"
   let child = sys::process::spawn(options)?;
   let status = sys::process::wait(child.proc)?;
   let out = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let ready = Lines::lines(out)?;
+  let ready = select Lines::lines(out)? { `Eof => never(), l => l };
   sys::process::kill(#grace: duration:5.s, ready ~ child.proc);
   status.success
 }
@@ -274,7 +274,7 @@ const IO_LINES: &str = r#"
     "/bin/sh"
   ))?;
   let out = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let line = Lines::lines(out)?;
+  let line = select Lines::lines(out)? { `Eof => never(), l => l };
   let seen = [];
   seen <- array::push(line ~ seen, line);
   // Produce once, after the stream ended: a line delivered at EOF
@@ -314,7 +314,7 @@ const IO_LINES_BATCHED: &str = r#"
     "/bin/sh"
   ))?;
   let out = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let batch = Lines::lines_batched(out)?;
+  let batch = select Lines::lines_batched(out)? { `Eof => never(), l => l };
   let seen = [];
   // Assert the CONTRACT (every line, in order, never split across
   // events), not the read boundaries: a pipe may split one write across
@@ -349,7 +349,7 @@ run!(io_lines_batched_keeps_lines_across_a_sleep, r#"
   let is_on = true;
   is_on <- sys::time::timer(duration:150.ms, false) ~ false;
   is_on <- sys::time::timer(duration:550.ms, false) ~ true;
-  let batch = select is_on { true => Lines::lines_batched(out)?, false => never() };
+  let batch = select is_on { true => select Lines::lines_batched(out)? { `Eof => never(), l => l }, false => never() };
   let seen = [];
   seen <- array::concat(batch ~ seen, batch);
   select array::len(seen) {
