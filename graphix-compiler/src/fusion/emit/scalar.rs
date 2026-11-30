@@ -47,6 +47,7 @@ macro_rules! prim_family {
 const VALUE_BUF_PUSH: [&str; 11] = prim_family!("graphix_value_buf_push_");
 const VALARRAY_GET: [&str; 11] = prim_family!("graphix_valarray_get_");
 const ABSTRACT_GET: [&str; 11] = prim_family!("graphix_abstract_get_");
+const MAP_ENTRY_GET: [&str; 11] = prim_family!("graphix_map_entry_get_");
 const STRUCT_GET: [&str; 11] = prim_family!("graphix_struct_get_");
 const STRING_BUF_PUSH: [&str; 11] = prim_family!("graphix_string_buf_push_");
 const VARIANT_PAYLOAD: [&str; 11] = prim_family!("graphix_variant_payload_");
@@ -59,6 +60,12 @@ pub(super) fn value_buf_push_helper(p: PrimType) -> &'static str {
 /// The `graphix_valarray_get_<T>` helper for an element [`PrimType`].
 pub(super) fn valarray_get_helper(p: PrimType) -> &'static str {
     VALARRAY_GET[p as usize]
+}
+
+/// The `graphix_map_entry_get_<T>` helper for a key's or a value's
+/// [`PrimType`].
+pub(super) fn map_entry_get_helper(p: PrimType) -> &'static str {
+    MAP_ENTRY_GET[p as usize]
 }
 
 /// The helper that reads a Graphix-minted abstract value's payload
@@ -465,6 +472,7 @@ mod tests {
             for family in [
                 VALUE_BUF_PUSH,
                 VALARRAY_GET,
+                MAP_ENTRY_GET,
                 ABSTRACT_GET,
                 STRUCT_GET,
                 STRING_BUF_PUSH,

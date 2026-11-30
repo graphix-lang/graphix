@@ -36,10 +36,16 @@ use super::{
         BodyCx, emit_interrupt_check_every, ensure_owned_composite_src,
         ensure_owned_value_src,
     },
-    call::{CompositeSource, emit_drop_local, finalize_valarray, open_value_buf},
+    call::{
+        BufKind, CompositeSource, close_buf, emit_drop_local, finalize_valarray,
+        open_buf, open_value_buf,
+    },
     lower::StateSite,
     outline,
-    scalar::{prim_to_clif, scalar_to_payload_i64, valarray_get_helper, widen_to_i64},
+    scalar::{
+        map_entry_get_helper, prim_to_clif, scalar_to_payload_i64, valarray_get_helper,
+        widen_to_i64,
+    },
 };
 
 /// The input array for a HOF loop. The scaffold drops an `Owned` one
@@ -80,40 +86,74 @@ impl ArraySrc {
     }
 }
 
-/// A fold's source: an array read by index, or a list whose cells the
-/// loop walks in place, `ptr` its first cell. A walked source has no
-/// length until its loop ends.
+/// A fold's source: an array read by index, or a collection the loop
+/// walks in place, which has no length until the loop ends.
 pub enum FoldSrc {
     Array(ArraySrc),
+    /// A list, `ptr` its first cell: a cell a slot.
     Cells(ArraySrc),
+    /// A map's entries through `walk` (a `graphix_map_walk`), an entry
+    /// a slot; `disc` is the map's.
+    Entries {
+        walk: ClifValue,
+        disc: ClifValue,
+    },
+}
+
+/// Where an open fold's slot finds its element.
+enum At {
+    /// At the slot's index in the array.
+    Index(ArraySrc),
+    /// The head of `cell`'s cell of `list`; `next` is the cell after it.
+    Cell { list: ArraySrc, cell: Variable, next: ClifValue },
+    /// The entry `walk` stands on.
+    Entry { walk: ClifValue, disc: ClifValue },
 }
 
 /// A fold's open loop over its [`FoldSrc`].
 struct FoldLoop {
     lp: LoopFrame,
-    src: ArraySrc,
-    /// A walked list's cursor and the cell after this slot's.
-    cells: Option<(Variable, ClifValue)>,
+    at: At,
 }
 
 impl FoldSrc {
-    fn held(&self) -> &ArraySrc {
+    /// Open a walk of the map value `map`, which it consumes; every exit
+    /// drops the walk until [`FoldLoop::close`] does.
+    pub(super) fn entries(cx: &mut BodyCx, map: CompiledExpr) -> Result<Self> {
+        let walk = cx.call_helper("graphix_map_walk", &[map.disc, map.payload])?[0];
+        open_buf(cx, BufKind::MapWalk, walk);
+        Ok(FoldSrc::Entries { walk, disc: map.disc })
+    }
+
+    /// The source's disc, which its elements and the result inherit.
+    pub(super) fn disc(&self) -> ClifValue {
         match self {
-            FoldSrc::Array(src) | FoldSrc::Cells(src) => src,
+            FoldSrc::Array(src) | FoldSrc::Cells(src) => src.disc,
+            FoldSrc::Entries { disc, .. } => *disc,
+        }
+    }
+
+    /// Hold an owned source while its loop emits.
+    fn hold(&self, cx: &mut BodyCx) {
+        match self {
+            FoldSrc::Array(src) | FoldSrc::Cells(src) => src.hold(cx),
+            FoldSrc::Entries { .. } => (),
         }
     }
 
     /// The slot count the source knows before its loop: an array's
-    /// length, and 0 for a walked list, whose [`FoldLoop::close`] counts.
+    /// length, and 0 for a walked one, whose [`FoldLoop::close`] counts.
     fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
         match self {
             FoldSrc::Array(src) => input_len(cx, src.ptr),
-            FoldSrc::Cells(_) => Ok(cx.b.ins().iconst(types::I64, 0)),
+            FoldSrc::Cells(_) | FoldSrc::Entries { .. } => {
+                Ok(cx.b.ins().iconst(types::I64, 0))
+            }
         }
     }
 
     /// Open the loop over the source's slots; the builder ends in its
-    /// body. A walked list's body keeps no per-slot state (`sites` is
+    /// body. A walked source's body keeps no per-slot state (`sites` is
     /// empty), so its tables are never sized.
     fn open(
         self,
@@ -122,64 +162,111 @@ impl FoldSrc {
         sites: &[StateSite],
         entered: ClifValue,
     ) -> Result<FoldLoop> {
-        match self {
+        let src = match self {
             FoldSrc::Array(src) => {
                 let lp = open_loop(cx, len, src.disc, sites, entered)?;
-                Ok(FoldLoop { lp, src, cells: None })
+                return Ok(FoldLoop { lp, at: At::Index(src) });
             }
-            FoldSrc::Cells(src) => {
-                debug_assert!(sites.is_empty(), "a walked list's slots keep no state");
-                let i_var = cx.b.declare_var(types::I64);
-                let zero = cx.b.ins().iconst(types::I64, 0);
-                cx.b.def_var(i_var, zero);
-                cx.open_slot_tables(sites, len, src.disc, i_var)?;
+            walked => walked,
+        };
+        debug_assert!(sites.is_empty(), "a walked source's slots keep no state");
+        let i_var = cx.b.declare_var(types::I64);
+        let zero = cx.b.ins().iconst(types::I64, 0);
+        cx.b.def_var(i_var, zero);
+        cx.open_slot_tables(sites, len, src.disc(), i_var)?;
+        let cell = match &src {
+            FoldSrc::Cells(list) => {
                 let cell = cx.b.declare_var(types::I64);
-                cx.b.def_var(cell, src.ptr);
-                let header = cx.b.create_block();
-                let body = cx.b.create_block();
-                let exit = cx.b.create_block();
-                cx.b.ins().jump(header, &[]);
-                cx.b.switch_to_block(header);
+                cx.b.def_var(cell, list.ptr);
+                Some(cell)
+            }
+            FoldSrc::Array(_) | FoldSrc::Entries { .. } => None,
+        };
+        let header = cx.b.create_block();
+        let body = cx.b.create_block();
+        let exit = cx.b.create_block();
+        cx.b.ins().jump(header, &[]);
+        cx.b.switch_to_block(header);
+        // the step answers what the slot reads, or 0 past the last one
+        let (step, at) = match src {
+            FoldSrc::Cells(list) => {
+                let cell = cell.expect("a list's cursor");
                 let cur = cx.b.use_var(cell);
                 let next = cx.call_helper("graphix_list_next", &[cur])?[0];
-                cx.b.ins().brif(next, body, &[], exit, &[]);
-                cx.b.switch_to_block(body);
-                let i = cx.b.use_var(i_var);
-                let mark = cx.env.mark();
-                let lp = LoopFrame { i_var, i, header, body, exit, mark, entered };
-                Ok(FoldLoop { lp, src, cells: Some((cell, next)) })
+                (next, At::Cell { list, cell, next })
             }
-        }
+            FoldSrc::Entries { walk, disc } => {
+                let more = cx.call_helper("graphix_map_walk_next", &[walk])?[0];
+                (more, At::Entry { walk, disc })
+            }
+            FoldSrc::Array(_) => unreachable!("an array's loop is indexed"),
+        };
+        cx.b.ins().brif(step, body, &[], exit, &[]);
+        cx.b.switch_to_block(body);
+        let i = cx.b.use_var(i_var);
+        let mark = cx.env.mark();
+        let lp = LoopFrame { i_var, i, header, body, exit, mark, entered };
+        Ok(FoldLoop { lp, at })
     }
 }
 
 impl FoldLoop {
-    /// Bind this slot's element: the array's at the slot's index, or the
-    /// head of the list's cell.
-    fn bind_elem(&self, cx: &mut BodyCx, i: ClifValue, elem: &HofElem) -> Result<Bound> {
-        match self.cells {
-            None => bind_elem(cx, self.src.disc, self.src.ptr, i, elem),
-            Some((cell, _)) => {
-                let cur = cx.b.use_var(cell);
+    /// Bind this slot's element: the array's at the slot's index, the
+    /// head of the list's cell, or the entry the walk stands on. An
+    /// entry's pair is built only where the callback names it whole: the
+    /// key and the value alone are read from the map.
+    fn bind_elem(
+        &self,
+        cx: &mut BodyCx,
+        i: ClifValue,
+        elem: &HofElem,
+    ) -> Result<FoldBound> {
+        match &self.at {
+            At::Index(src) => Ok(bind_elem(cx, src.disc, src.ptr, i, elem)?.into()),
+            At::Cell { list, cell, .. } => {
+                let cur = cx.b.use_var(*cell);
                 let head = cx.b.ins().iconst(types::I64, crate::node::list::HEAD as i64);
-                bind_elem(cx, self.src.disc, cur, head, elem)
+                Ok(bind_elem(cx, list.disc, cur, head, elem)?.into())
+            }
+            At::Entry { walk, disc } => {
+                let kind = elem_kind(elem)?;
+                if kind != LocalKind::Composite {
+                    return Err(anyhow!("a map entry bound as other than a pair"));
+                }
+                if elem.id.is_none() && elem.pattern.is_none() {
+                    let leaves =
+                        bind_leaves(cx, (Parts::Entry, *walk), *disc, TAGS, elem.leaves)?;
+                    return Ok(FoldBound { elem: None, leaves });
+                }
+                let pair = cx.call_helper("graphix_map_entry_pair", &[*walk])?[0];
+                let d = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
+                Ok(bind_read(cx, *disc, kind, (d, pair), elem)?.into())
             }
         }
     }
 
-    /// End the loop and release the source; a walked list's count is its
-    /// length, which `flags` takes.
+    /// End the loop and release the source; a walked source's count is
+    /// its length, which `flags` takes.
     fn close(self, cx: &mut BodyCx, flags: &mut SlotFlags) -> Result<()> {
-        let FoldLoop { lp, src, cells } = self;
+        let FoldLoop { lp, at } = self;
         let i_var = lp.i_var;
-        if let Some((cell, next)) = cells {
-            cx.b.def_var(cell, next);
+        if let At::Cell { cell, next, .. } = &at {
+            cx.b.def_var(*cell, *next);
         }
         lp.close(cx)?;
-        if cells.is_some() {
-            flags.len = cx.b.use_var(i_var);
+        match at {
+            At::Index(src) => src.drop_held(cx),
+            At::Cell { list, .. } => {
+                flags.len = cx.b.use_var(i_var);
+                list.drop_held(cx)
+            }
+            At::Entry { walk, .. } => {
+                flags.len = cx.b.use_var(i_var);
+                close_buf(cx);
+                cx.call_helper("graphix_map_walk_drop", &[walk])?;
+                Ok(())
+            }
         }
-        src.drop_held(cx)
     }
 }
 
@@ -232,6 +319,31 @@ impl Bound {
     }
 }
 
+/// What a fold's slot bound: its destructure leaves, and its element
+/// unless the callback names only the key and the value of a map's
+/// entry, for which no pair is built.
+struct FoldBound {
+    elem: Option<(LocalKind, ValueVar)>,
+    leaves: OwnedLocals,
+}
+
+impl From<Bound> for FoldBound {
+    fn from(b: Bound) -> Self {
+        FoldBound { elem: Some(b.elem), leaves: b.leaves }
+    }
+}
+
+impl FoldBound {
+    /// Drop what the slot bound, once the body has consumed it.
+    fn drop(&self, cx: &mut BodyCx) -> Result<()> {
+        drop_locals(cx, &self.leaves)?;
+        match self.elem {
+            Some((kind, vv)) => emit_drop_local(cx.b, cx.ctx, kind, vv),
+            None => Ok(()),
+        }
+    }
+}
+
 fn drop_locals(cx: &mut BodyCx, locals: &[(LocalKind, ValueVar)]) -> Result<()> {
     for (kind, vv) in locals {
         emit_drop_local(cx.b, cx.ctx, *kind, *vv)?;
@@ -256,30 +368,44 @@ fn carry_disc(
     cx.b.ins().bor(base, sb)
 }
 
-/// Read element `idx` of the composite `arr_ptr` as a local of `kind`:
-/// its clean disc and owned payload.
+/// What a read's base is: a composite's array, or the map walk whose
+/// entry is read as the pair it stands for.
+#[derive(Clone, Copy)]
+enum Parts {
+    Array,
+    Entry,
+}
+
+/// Read part `idx` of `base` as a local of `kind`: its clean disc and
+/// owned payload.
 fn read_elem(
     cx: &mut BodyCx,
-    arr_ptr: ClifValue,
+    parts: Parts,
+    base: ClifValue,
     idx: ClifValue,
     kind: LocalKind,
 ) -> Result<(ClifValue, ClifValue)> {
-    let helper = match kind {
-        LocalKind::Scalar(p) => valarray_get_helper(p),
-        LocalKind::Composite => "graphix_valarray_get_array",
-        LocalKind::String => "graphix_valarray_get_arcstr",
-        LocalKind::Value => "graphix_valarray_get_value",
+    let helper = match (parts, kind) {
+        (Parts::Array, LocalKind::Scalar(p)) => valarray_get_helper(p),
+        (Parts::Array, LocalKind::Composite) => "graphix_valarray_get_array",
+        (Parts::Array, LocalKind::String) => "graphix_valarray_get_arcstr",
+        (Parts::Array, LocalKind::Value) => "graphix_valarray_get_value",
+        (Parts::Entry, LocalKind::Scalar(p)) => map_entry_get_helper(p),
+        (Parts::Entry, LocalKind::Composite) => "graphix_map_entry_get_array",
+        (Parts::Entry, LocalKind::String) => "graphix_map_entry_get_arcstr",
+        (Parts::Entry, LocalKind::Value) => "graphix_map_entry_get_value",
     };
-    let call = cx.call_helper(helper, &[arr_ptr, idx])?;
+    let call = cx.call_helper(helper, &[base, idx])?;
     Ok(owned_words(cx.b, kind, &call))
 }
 
-/// Read and bind the `|(k, v)|` destructure leaves of a composite
-/// `base_ptr`, each under its pattern `BindId`. Each leaf disc carries
-/// `src_disc & mask`; the owned ones are returned for dropping.
+/// Read and bind the `|(k, v)|` destructure leaves of `base` (a
+/// composite, or a map walk's entry), each under its pattern `BindId`.
+/// Each leaf disc carries `src_disc & mask`; the owned ones are returned
+/// for dropping.
 fn bind_leaves(
     cx: &mut BodyCx,
-    base_ptr: ClifValue,
+    (parts, base): (Parts, ClifValue),
     src_disc: ClifValue,
     mask: i64,
     leaves: &[Leaf],
@@ -287,7 +413,7 @@ fn bind_leaves(
     let mut owned = OwnedLocals::new();
     for (id, idx, kind) in leaves {
         let idx_c = cx.b.ins().iconst(types::I64, *idx as i64);
-        let (d, p) = read_elem(cx, base_ptr, idx_c, *kind)?;
+        let (d, p) = read_elem(cx, parts, base, idx_c, *kind)?;
         let d = carry_disc(cx, d, src_disc, mask);
         let vv = bind_local(cx, ArcStr::new(), d, p, *kind, Some(*id));
         if !matches!(kind, LocalKind::Scalar(_)) {
@@ -306,6 +432,13 @@ fn bind_elem(
     i_now: ClifValue,
     elem: &HofElem,
 ) -> Result<Bound> {
+    let kind = elem_kind(elem)?;
+    let read = read_elem(cx, Parts::Array, arr_ptr, i_now, kind)?;
+    bind_read(cx, src_disc, kind, read, elem)
+}
+
+/// The local kind a loop binds `elem` as.
+fn elem_kind(elem: &HofElem) -> Result<LocalKind> {
     let kind =
         kernel_abi::abi_kind(elem.typ).and_then(LocalKind::of).ok_or_else(|| {
             anyhow!("HOF element shape not supported by the JIT loop scaffolds")
@@ -316,11 +449,24 @@ fn bind_elem(
             "destructure leaves on a non-composite HOF element — caller bug"
         ));
     }
-    let (d, p) = read_elem(cx, arr_ptr, i_now, kind)?;
+    Ok(kind)
+}
+
+/// Bind the element read as `(d, p)`, a `kind` local this slot owns,
+/// under `elem`, plus its destructure leaves.
+fn bind_read(
+    cx: &mut BodyCx,
+    src_disc: ClifValue,
+    kind: LocalKind,
+    (d, p): (ClifValue, ClifValue),
+    elem: &HofElem,
+) -> Result<Bound> {
     let d = elem_disc(cx, d, src_disc);
     let vv = bind_local(cx, elem.name.clone(), d, p, kind, elem.id);
     let mut leaves = match kind {
-        LocalKind::Composite => bind_leaves(cx, p, src_disc, TAGS, elem.leaves)?,
+        LocalKind::Composite => {
+            bind_leaves(cx, (Parts::Array, p), src_disc, TAGS, elem.leaves)?
+        }
         _ => OwnedLocals::new(),
     };
     if let Some(pattern) = elem.pattern {
@@ -1259,7 +1405,7 @@ where
     I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, CompositeSource)>,
     F: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, CompositeSource)>,
 {
-    src.held().hold(cx);
+    src.hold(cx);
     let len = src.len(cx)?;
     let kind = acc.local_kind();
     // The acc's TAINT and STALE are loop-carried in its own disc; STALE
@@ -1288,7 +1434,8 @@ where
                 FoldAcc::Composite { leaves, pattern, .. } => {
                     let CompiledExpr { disc: acc_disc, payload: acc_ptr } =
                         acc_vv.read(cx.b);
-                    let mut owned = bind_leaves(cx, acc_ptr, acc_disc, TAGS, leaves)?;
+                    let mut owned =
+                        bind_leaves(cx, (Parts::Array, acc_ptr), acc_disc, TAGS, leaves)?;
                     if let Some((pattern, typ)) = pattern {
                         bind_pattern(cx, pattern, typ, acc_disc, acc_ptr, &mut owned)?;
                     }
@@ -1305,8 +1452,7 @@ where
     let (new_pay, new_disc) = acc.owned(cx, new_acc, new_src)?;
     emit_drop_local(cx.b, cx.ctx, kind, acc_vv)?;
     drop_locals(cx, &acc_leaves)?;
-    bound.drop_leaves(cx)?;
-    bound.drop_elem(cx)?;
+    bound.drop(cx)?;
     cx.env.truncate(fl.lp.mark);
     // Each body evaluation's STALE folds into the firing flags (a
     // mid-chain body that consumed a fired acc fires the fold even if
@@ -1372,7 +1518,7 @@ where
     I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<CompiledExpr>,
     F: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<SmallVec<[CompiledExpr; 4]>>,
 {
-    src.held().hold(cx);
+    src.hold(cx);
     let len = src.len(cx)?;
     let vars: SmallVec<[Variable; 4]> =
         prims.iter().map(|p| cx.b.declare_var(prim_to_clif(*p))).collect();
@@ -1436,8 +1582,7 @@ where
         },
         fields,
     )?;
-    bound.drop_leaves(cx)?;
-    bound.drop_elem(cx)?;
+    bound.drop(cx)?;
     cx.env.truncate(fl.lp.mark);
     let discs: SmallVec<[ClifValue; 4]> = new_fields.iter().map(|f| f.disc).collect();
     let zero = cx.b.ins().iconst(types::I64, 0);

@@ -400,3 +400,71 @@ run!(
         "[[[\"a\", \"b\", \"c\"], [i64:1, i64:2, i64:3], true, false], [false, true, true, true], [true, i64:2, i64:6, i64:6], [i64:1, i64:3, i64:0, null]]"
     )
 );
+
+// A fused keyed fold walks the map's entries in place: the key and the
+// value are read from the map, and a pair is built only for a callback
+// that names it whole.
+run!(
+    map_keyed_fold_walks_its_entries,
+    r#"{
+  let m = {"a" => 1, "b" => 2, "c" => 3};
+  let e: Map<string, i64> = {};
+  let sm = {1 => "x", 2 => "y"};
+  let kinds = {"k1" => (1.5, "s", [1, 2]), "k2" => (2.5, "t", [3])};
+  let small = {u8:1 => "one", u8:2 => "two"};
+  (
+    (
+      #[native] map::fold_kv(m, 0, |a, (_, v)| a + v),
+      #[native] map::fold_kv(sm, 0, |a, (k, _)| a + k),
+      #[native] map::fold_kv(e, 7, |a, (_, v)| a + v),
+      map::fold_kv(m, 0, |a, _| a + 1)
+    ),
+    (
+      map::fold_kv(m, "", |a, (k, v)| "[a][k][v]"),
+      map::fold_kv(m, [], |a, kv| array::push(a, kv)),
+      map::fold_kv(m, (0, ""), |(n, s), (k, v)| (n + v, "[s][k]"))
+    ),
+    (
+      map::fold_kv(kinds, 0.0, |a, (_, v)| a + v.0),
+      map::fold_kv(kinds, "", |a, (k, v)| "[a][k]:[v.1]"),
+      map::fold_kv(kinds, 0, |a, (_, v)| a + array::fold(v.2, 0, |b, y| b + y)),
+      map::fold_kv(small, u8:0, |a, (k, _)| a + k)
+    ),
+    (
+      map::find_kv(m, |(_, v)| v > 1),
+      map::find_map_kv(m, |(k, v)| select v { 3 => k, _ => null }),
+      map::flat_map_kv(m, |(k, v)| {v => k}),
+      array::map([1, 2], |j| map::fold_kv(m, j, |a, (_, v)| a + v))
+    )
+  )
+}"#,
+    prints(
+        r#"[[i64:6, i64:3, i64:7, i64:3], ["a1b2c3", [["a", i64:1], ["b", i64:2], ["c", i64:3]], [i64:6, "abc"]], [f64:4., "k1:sk2:t", i64:6, u8:3], [["b", i64:2], "c", {i64:1 => "a", i64:2 => "b", i64:3 => "c"}, [i64:7, i64:8]]]"#
+    )
+);
+
+// The walk counts its slots: a map that grows, shrinks or empties is
+// folded as it stands, and one that goes bottom leaves its fold bottom.
+run!(
+    map_keyed_fold_follows_its_map,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 6 => k + 1, _ => never() };
+  let none: Map<i64, i64> = {};
+  let grow = select n {
+    0 => {1 => 1},
+    1 => {1 => 1, 2 => 2},
+    2 => {1 => 1, 2 => 2},
+    3 => none,
+    4 => {5 => 5},
+    _ => {5 => 5, 6 => 6, 7 => 7}
+  };
+  let gated: Map<i64, i64> = select n { 2 => never(), 3 => never(), _ => grow };
+  let r = map::fold_kv(grow, n, |a, (k, v)| a + k * v);
+  let rg = map::fold_kv(gated, 100, |a, (k, _)| a + k);
+  (array::group((n, r), |k, _| k == 7), array::group((n, rg), |k, _| k == 5))
+}"#,
+    prints(
+        "[[[i64:0, i64:1], [i64:1, i64:6], [i64:2, i64:7], [i64:3, i64:3], [i64:4, i64:29], [i64:5, i64:115], [i64:6, i64:116]], [[i64:0, i64:101], [i64:1, i64:103], [i64:4, i64:105], [i64:5, i64:118], [i64:6, i64:118]]]"
+    )
+);

@@ -293,6 +293,7 @@ pub(crate) fn all_helpers() -> Vec<HelperSpec> {
     collection_helpers(&mut v);
     elem_helpers(&mut v);
     valarray_get_helpers(&mut v);
+    map_entry_get_helpers(&mut v);
     struct_get_helpers(&mut v);
     #[cfg(debug_assertions)]
     debug_helpers(&mut v);
@@ -1274,6 +1275,27 @@ fn graphix_string_buf_push_value(buf: *mut StringBuf, typ: *const Type, tv: TagV
 // entry and rebuild on exit through the same `node::collection`
 // functions the interpreted MapQ/FoldQ use.
 
+/// A map's entries walked in place, in key order. `iter` and the entry
+/// it stands on borrow the map `held` owns, so they are declared, and
+/// dropped, first.
+pub(crate) struct MapWalk {
+    iter: Option<<&'static netidx_value::Map as IntoIterator>::IntoIter>,
+    entry: Option<(&'static Value, &'static Value)>,
+    #[allow(dead_code)]
+    held: Box<netidx_value::Map>,
+}
+
+/// The part of the entry `walk` stands on at `idx`, a pair's index: its
+/// key or its value.
+fn entry_part<'a>(walk: *mut MapWalk, idx: usize) -> Option<&'a Value> {
+    let (k, v) = unsafe { &*walk }.entry?;
+    match idx.checked_sub(rep::TUPLE_BASE)? {
+        0 => Some(k),
+        1 => Some(v),
+        _ => None,
+    }
+}
+
 jit_helpers! { registry = collection_helpers;
 
 /// Flatten a List value into owned ValArray bits, consuming it. A
@@ -1299,6 +1321,59 @@ fn graphix_list_cells(tv: TagValue) -> u64 {
 /// nil or no cell, which ends a walk.
 fn graphix_list_next(bits: u64) -> u64 {
     list::tail_cell(unsafe { va_ref(&bits) }).map_or(0, va_borrowed_bits)
+}
+
+/// Open a walk of a Map value's entries, consuming it; the caller owns
+/// the walk and drops it (`graphix_map_walk_drop`). A non-map (the
+/// tainted placeholder) is a walk of no entry.
+fn graphix_map_walk(tv: TagValue) -> *mut MapWalk {
+    let (held, walked) = match tv.value() {
+        Value::Map(m) => (Box::new(m), true),
+        _ => (Box::new(netidx_value::Map::new()), false),
+    };
+    // SAFETY: the map is boxed, so it does not move while the walk lives,
+    // and `iter` is dropped before `held`.
+    let map: &'static netidx_value::Map = unsafe { &*(&*held as *const _) };
+    let iter = walked.then(|| map.into_iter());
+    Box::into_raw(Box::new(MapWalk { iter, entry: None, held }))
+}
+
+/// Step the walk to its next entry: 1, or 0 past the last.
+fn graphix_map_walk_next(walk: *mut MapWalk) -> u64 {
+    let walk = unsafe { &mut *walk };
+    walk.entry = walk.iter.as_mut().and_then(|it| it.next());
+    walk.entry.is_some() as u64
+}
+
+/// The entry the walk stands on as the owned ValArray bits of its
+/// `(key, value)` pair; the empty array where it stands on none.
+fn graphix_map_entry_pair(walk: *mut MapWalk) -> u64 {
+    match unsafe { &*walk }.entry.map(|(k, v)| crate::node::collection::make_pair(k, v)) {
+        Some(Value::Array(pair)) => va_bits(pair),
+        _ => va_bits(EMPTY_ARR.clone()),
+    }
+}
+
+/// The key or the value of the walk's entry (`idx`, a pair's index) as
+/// owned ValArray bits.
+fn graphix_map_entry_get_array(walk: *mut MapWalk, idx: usize) -> u64 {
+    va_bits(slot_array(entry_part(walk, idx)).clone())
+}
+
+/// As [`graphix_map_entry_get_array`], an owned `ArcStr`.
+fn graphix_map_entry_get_arcstr(walk: *mut MapWalk, idx: usize) -> u64 {
+    arcstr_bits(slot_arcstr(entry_part(walk, idx)))
+}
+
+/// As [`graphix_map_entry_get_array`], an owned `Value`.
+fn graphix_map_entry_get_value(walk: *mut MapWalk, idx: usize) -> TagValue {
+    TagValue::fired(entry_part(walk, idx).cloned().unwrap_or(Value::Null))
+}
+
+/// Drop a walk [`graphix_map_walk`] opened.
+fn graphix_map_walk_drop(walk: *mut MapWalk) {
+    assert!(!walk.is_null(), "graphix_map_walk_drop: null walk — JIT codegen bug");
+    drop(unsafe { Box::from_raw(walk) })
 }
 
 /// Finalize a value buf into the List of its elements, consuming the buf.
@@ -1729,6 +1804,13 @@ macro_rules! prim_family {
             })*
         }
     };
+    (map_entry_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
+        jit_helpers! { registry = $registry;
+            $(fn $name(walk: *mut MapWalk, idx: usize) -> $t {
+                entry_part(walk, idx).map($read).unwrap_or_default()
+            })*
+        }
+    };
     (struct_get $registry:ident: $($name:ident, $t:ty, $read:ident;)*) => {
         jit_helpers! { registry = $registry;
             $(fn $name(bits: u64, sorted_idx: usize) -> $t {
@@ -1780,6 +1862,20 @@ prim_family! { valarray_get valarray_get_helpers:
     graphix_valarray_get_f64, f64, read_slot_f64;
     graphix_valarray_get_f32, f32, read_slot_f32;
     graphix_valarray_get_bool, u8, read_slot_bool;
+}
+
+prim_family! { map_entry_get map_entry_get_helpers:
+    graphix_map_entry_get_i64, i64, read_slot_i64;
+    graphix_map_entry_get_u64, u64, read_slot_u64;
+    graphix_map_entry_get_i32, i32, read_slot_i32;
+    graphix_map_entry_get_u32, u32, read_slot_u32;
+    graphix_map_entry_get_i16, i16, read_slot_i16;
+    graphix_map_entry_get_u16, u16, read_slot_u16;
+    graphix_map_entry_get_i8, i8, read_slot_i8;
+    graphix_map_entry_get_u8, u8, read_slot_u8;
+    graphix_map_entry_get_f64, f64, read_slot_f64;
+    graphix_map_entry_get_f32, f32, read_slot_f32;
+    graphix_map_entry_get_bool, u8, read_slot_bool;
 }
 
 prim_family! { struct_get struct_get_helpers:
