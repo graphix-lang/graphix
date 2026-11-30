@@ -1,5 +1,5 @@
 use arcstr::ArcStr;
-use graphix_compiler::errf;
+use graphix_compiler::{env::Env, errf, typ::FnType};
 use netidx_value::Value;
 
 use crate::fast_get;
@@ -107,3 +107,24 @@ unary_f64_pred!(MathIsInfiniteEv, MathIsInfinite, "core_math_is_infinite", is_in
 
 unary_f64!(MathToDegreesEv, MathToDegrees, "core_math_to_degrees", to_degrees);
 unary_f64!(MathToRadiansEv, MathToRadians, "core_math_to_radians", to_radians);
+
+/// `n` as the one numeric type the call's result is: generic code has no
+/// literal of its element's type.
+fn of_result(env: &Env, typ: &FnType, n: i64) -> Option<Value> {
+    let target = typ.rtype.with_deref(|t| t.cloned())?;
+    match target.cast_value(env, Value::I64(n)) {
+        Value::Error(_) => None,
+        v => Some(v),
+    }
+}
+
+fn fc_zero(env: &Env, typ: &FnType, _: &[Value]) -> Option<Value> {
+    of_result(env, typ, 0)
+}
+
+fn fc_one(env: &Env, typ: &FnType, _: &[Value]) -> Option<Value> {
+    of_result(env, typ, 1)
+}
+
+crate::typed_fast_builtin!(pub(crate) MathZero, MathZeroEv, "core_math_zero", fc_zero);
+crate::typed_fast_builtin!(pub(crate) MathOne, MathOneEv, "core_math_one", fc_one);

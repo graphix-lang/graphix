@@ -55,6 +55,10 @@ let is_infinite = |x: f64| -> bool 'core_math_is_infinite;
 let to_degrees = |x: f64| -> f64 'core_math_to_degrees;
 let to_radians = |x: f64| -> f64 'core_math_to_radians;
 
+// Generic constants
+let zero = 'a: Concrete + Number || -> 'a 'core_math_zero;
+let one = 'a: Concrete + Number || -> 'a 'core_math_one;
+
 // Constants
 let pi: f64 = f64:3.141592653589793;
 let e: f64 = f64:2.718281828459045;

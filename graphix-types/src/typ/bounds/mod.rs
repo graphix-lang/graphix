@@ -6266,12 +6266,27 @@ impl Solving {
                     true => Type::Bottom,
                     false => t,
                 };
+                // a declared variable's own bounds hold what else is asked
+                // of the cell: nothing is asked of it but the variable
+                let as_declared = match &variables[..] {
+                    [w] if w.is_rigid() && !matches!(t, Type::Bottom) => {
+                        let mut holds = false;
+                        for c in w.cell_above().iter() {
+                            holds = holds || c.implies(env, &t)?
+                        }
+                        holds
+                    }
+                    _ => false,
+                };
                 match takes(&t, v) {
                     true => Type::Bottom,
                     // demanded as one variable of a definition and as
                     // nothing else, it is that variable: each instance
                     // gives it its type
-                    false if matches!(t, Type::Bottom) && variables.len() == 1 => {
+                    false
+                        if variables.len() == 1
+                            && (matches!(t, Type::Bottom) || as_declared) =>
+                    {
                         let w = variables.swap_remove(0);
                         // what is asked of the cell is asked of the
                         // variable: a definition's own declares each

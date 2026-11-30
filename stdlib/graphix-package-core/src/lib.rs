@@ -2154,6 +2154,10 @@ impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
         self.woke_pending = true;
         self.cached.evaluated = Evaluated(false);
     }
+
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+        self.cached.evaluated = Evaluated(false);
+    }
 }
 
 // CR claude for eric: [risk/medium] A builtin is tied to its Graphix signature by hand
@@ -2255,9 +2259,23 @@ impl<T> CachedArgs<T> {
     where
         T: EvalCached<R>,
     {
-        let prod = cached.update_full(ctx, from);
         // whether the arguments alone decide the value
         let of_args = matches!(T::EFFECT, Effect::Stateless(_) | Effect::Io(_));
+        // with no argument that value is a constant: it fires where it is
+        // born and stands after, as a literal does
+        if from.is_empty() && of_args {
+            if cached.evaluated.0 {
+                return last_result.ride();
+            }
+            cached.evaluated = Evaluated(true);
+            let born = ctx.event.born();
+            return match ev.eval(ctx, cached) {
+                Some(v) if born => last_result.set(TagValue::fired(v)),
+                Some(v) => last_result.set(TagValue::stale(v)),
+                None => last_result.ride(),
+            };
+        }
+        let prod = cached.update_full(ctx, from);
         match prod {
             None => last_result.ride(),
             // a bottom arg bottoms the invocation without calling eval
@@ -4528,6 +4546,8 @@ graphix_derive::defpackage! {
         math::MathMin,
         math::MathMax,
         math::MathClamp,
+        math::MathZero,
+        math::MathOne,
         math::MathIsNan,
         math::MathIsFinite,
         math::MathIsInfinite,

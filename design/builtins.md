@@ -40,7 +40,11 @@ otherwise costs the loop. A `Stateless` builtin that is its own `Apply`
 computes from its arguments at every update, stale ones too, and tags
 the result fired or stale; its call site marks a quiet result moved when
 an argument moved (`design/bind_driven_bodies.md`, the moved mark), so no
-builtin handles the bit. An async call site (`CachedArgsAsync`) runs its
+builtin handles the bit. A `Stateless` or `Io` builtin on `CachedArgs`
+that takes no argument is a constant: nothing fires it, so it evaluates
+where it is born (fired there, stale at a wake) and stands after, as a
+literal does (`math::zero`, `math::one`, which read the type their
+result is used as). An async call site (`CachedArgsAsync`) runs its
 invocations as its `EvalCachedAsync::CALLS` says: one at a time in
 order (`Fifo`, the default), the latest only, a new one aborting those in
 flight, though one that completed before the abort reached it still

@@ -892,3 +892,71 @@ run!(
         )
     "#
 );
+
+// The methods every collection has by default, each a fold: over an
+// array, a list, a map (its values), none, and a collection a program
+// defines with the three required methods alone.
+run!(
+    collection_defaults_are_folds_over_any_collection,
+    prints("[[false, true, true, false], [true, true, i64:2], [i64:6, f64:4., i64:0, i64:24], [i64:1, f64:2.5, null], [u8:7, u8:10, u8:5, true, false]]"),
+    "/test.gx" => r#"
+        use Collection as C;
+        type Bag<'a> = Abstract<Array<'a>>;
+        impl Collection for Bag<'_> {
+            let fold = |b, init, f| array::fold(b.0, init, f);
+            let filter_map = |b, f| Bag(array::filter_map(b.0, f));
+            let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0))
+        };
+        let a = [3, 1, 2];
+        let l = [<1.5, 2.5>];
+        let m = {"x" => 4, "y" => 6};
+        let e: Array<i64> = [];
+        let b = Bag([u8:2, u8:5]);
+        let result = (
+            (C::is_empty(a), C::is_empty(e), C::contains(a, 2), C::contains(l, 9.0)),
+            (C::all(a, |x| x > 0), C::exists(m, |v| v > 5), C::count(a, |x| x > 1)),
+            (C::sum(a), C::sum(l), C::sum(e), C::product(m)),
+            (C::min(a), C::max(l), C::min(e)),
+            (C::sum(b), C::product(b), C::max(b), C::contains(b, u8:5), C::is_empty(b))
+        )
+    "#
+);
+
+// Generic code has no literal of its element's type: `math::zero` and
+// `math::one` are the type their result is used as, a declared variable
+// of the function around them included, and are constants (one fire).
+run!(
+    zero_and_one_are_the_type_they_are_used_as,
+    prints("[f64:0., u8:1, i64:1, i64:6, f64:4., f64:0., f64:1., u8:6]"),
+    "/test.gx" => r#"
+        let sum = 'a: Number + Singleton |c: Array<'a>| -> 'a
+            array::fold(c, math::zero(), |acc, x| acc + x);
+        let prod = 'a: Number + Singleton |c: Array<'a>| -> 'a
+            array::fold(c, math::one(), |acc, x| acc * x);
+        let z: f64 = math::zero();
+        let o: u8 = math::one();
+        let e: Array<f64> = [];
+        let result = (z, o, count(z), sum([1, 2, 3]), sum([1.5, 2.5]), sum(e), prod(e), prod([u8:2, u8:3]))
+    "#
+);
+
+// What the function's body does with the variable is still declared on
+// it: the sum needs one numeric type.
+run!(
+    a_generic_sum_declares_what_its_body_needs,
+    refused("the body needs 'a within Singleton, which the signature does not declare"),
+    "/test.gx" => r#"
+        let sum = 'a: Number + Concrete |c: Array<'a>| -> 'a
+            array::fold(c, math::zero(), |acc, x| acc + x);
+        let result = sum([1, 2])
+    "#
+);
+
+run!(
+    zero_is_a_number,
+    refused("the type 'a must be known here"),
+    "/test.gx" => r#"
+        let z: string = math::zero();
+        let result = z
+    "#
+);

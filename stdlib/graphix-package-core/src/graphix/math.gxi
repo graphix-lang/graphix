@@ -130,6 +130,13 @@ val to_degrees: fn(x: f64) -> f64;
 /// Convert degrees to radians.
 val to_radians: fn(x: f64) -> f64;
 
+/// Zero, as the one numeric type its result is: what generic code writes
+/// where it has no literal of its element's type (`let n: f64 = zero()`).
+val zero: fn<'a: Concrete + Number>() -> 'a;
+
+/// One, as the one numeric type its result is.
+val one: fn<'a: Concrete + Number>() -> 'a;
+
 /// π ≈ 3.14159265358979…
 val pi: f64;
 

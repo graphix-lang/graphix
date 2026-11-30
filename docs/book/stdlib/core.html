@@ -243,6 +243,9 @@ trait Cast {
 type Transparent&lt;'a&gt; = Abstract&lt;'a&gt;;
 impl&lt;'a&gt; Cast for Transparent&lt;'a&gt;;
 
+/// the numeric functions; `Collection`'s sum and product read its zero and one
+mod math;
+
 // CR claude for eric: [structure/low] A traversal has three spellings (`array::map(a,
 // f)`, `Collection::map(a, f)`, and bare `map(a, f)` after `use Collection::*`), and
 // they do not agree. Over a Map the trait's callback sees a value where `map::map`,
@@ -296,7 +299,45 @@ trait Collection {
             fold(c, init, |acc, x| select acc { null as _ =&gt; f(x), found =&gt; found })
         };
     /// the number of elements
-    val len: fn(self&lt;'a&gt;) -&gt; i64 = |c| fold(c, 0, |n, _| n + 1)
+    val len: fn(self&lt;'a&gt;) -&gt; i64 = |c| fold(c, 0, |n, _| n + 1);
+    /// whether there is no element
+    val is_empty: fn(self&lt;'a&gt;) -&gt; bool = |c| len(c) == 0;
+    /// whether an element equals `x`
+    val contains: fn&lt;'a: Discernible&gt;(self&lt;'a&gt;, x: 'a) -&gt; bool
+        = |c, x| fold(c, false, |found, y| found || y == x);
+    /// whether `f` accepts every element: true where there is none
+    val all: fn(self&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e
+        = |c, f| fold(c, true, |ok, x| ok &amp;&amp; f(x));
+    /// whether `f` accepts some element
+    val exists: fn(self&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e
+        = |c, f| fold(c, false, |found, x| found || f(x));
+    /// the number of elements `f` accepts
+    val count: fn(self&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e
+        = |c, f| fold(c, 0, |n, x| select f(x) { true =&gt; n + 1, false =&gt; n });
+    /// the sum of the elements: zero where there is none
+    val sum: fn&lt;'a: Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
+        = |c| fold(c, math::zero(), |acc, x| acc + x);
+    /// the product of the elements: one where there is none
+    val product: fn&lt;'a: Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
+        = |c| fold(c, math::one(), |acc, x| acc * x);
+    /// the least element: null where there is none
+    val min: fn&lt;'a: Ordered&gt;(self&lt;'a&gt;) -&gt; Option&lt;'a&gt;
+        = |c| {
+            let init: Option&lt;'a&gt; = null;
+            fold(c, init, |least, x| select least {
+                null as _ =&gt; x,
+                m =&gt; select x &lt; m { true =&gt; x, false =&gt; m }
+            })
+        };
+    /// the greatest element: null where there is none
+    val max: fn&lt;'a: Ordered&gt;(self&lt;'a&gt;) -&gt; Option&lt;'a&gt;
+        = |c| {
+            let init: Option&lt;'a&gt; = null;
+            fold(c, init, |most, x| select most {
+                null as _ =&gt; x,
+                m =&gt; select x &gt; m { true =&gt; x, false =&gt; m }
+            })
+        }
 };
 
 impl Collection for Array&lt;'_&gt;;
@@ -533,7 +574,6 @@ val throttle: fn(?#rate:duration, v: 'a) -&gt; 'a;
 
 
 mod buffer;
-mod math;
 mod opt;
 </code></pre>
 <h2 id="corebuffer"><a class="header" href="#corebuffer">core::buffer</a></h2>
@@ -767,6 +807,13 @@ val to_degrees: fn(x: f64) -&gt; f64;
 
 /// Convert degrees to radians.
 val to_radians: fn(x: f64) -&gt; f64;
+
+/// Zero, as the one numeric type its result is: what generic code writes
+/// where it has no literal of its element's type (`let n: f64 = zero()`).
+val zero: fn&lt;'a: Concrete + Number&gt;() -&gt; 'a;
+
+/// One, as the one numeric type its result is.
+val one: fn&lt;'a: Concrete + Number&gt;() -&gt; 'a;
 
 /// π ≈ 3.14159265358979…
 val pi: f64;

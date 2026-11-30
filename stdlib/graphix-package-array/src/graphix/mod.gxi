@@ -46,7 +46,7 @@ val len: fn(a: Array<'a>) -> i64;
 /// N is the size of the final array.
 val concat: fn(x: Array<'a>, @args: Array<'a>) -> Array<'a>;
 
-// CR claude for eric: [perf/medium] An array built in a fold with `push` copies itself
+// CR claude for claude: [perf/medium] An array built in a fold with `push` copies itself
 // at every step: `array::fold(xs, [], |acc, x| array::push(acc, x * 2))` over 64,000
 // elements takes 22 s in the debug build, 1.4 s at 16,000 and 0.18 s at 4,000. The
 // linear way is in another package under a name nobody guesses,
@@ -54,6 +54,9 @@ val concat: fn(x: Array<'a>, @args: Array<'a>) -> Array<'a>;
 // takes 0.1 s at every size. Say so here and in the skill's idioms, or give arrays an
 // append that reuses a uniquely held buffer so the obvious program is the fast one.
 // probe: design/review-2026-11-16/repro/a-stdlib-push-quadratic.gx (a-stdlib-10)
+// 2026-11-30 claude: Eric ruled (2026-11-30, D66): document it at push and in the skill,
+// and try growing a uniquely held array in place ('I suspect it won't work because of
+// the shape of arrays (it's a ThinArc), but it's worth a try').
 /// return an array with the args added to the end. O(N)
 /// where N is the size of the final array
 val push: fn(a: Array<'a>, @args: 'a) -> Array<'a>;
@@ -101,7 +104,7 @@ type Direction = [
 // `array_reverse`, `array_sort_by_compares_keys_alone_and_is_stable`,
 // `array_sort_by_follows_its_key`, `array_sort_by_key_is_ordered`, and the skill
 // stdlib.md cases.
-// CR claude for eric: [structure/medium] The packages miss what a first program reaches
+// CR claude for claude: [structure/medium] The packages miss what a first program reaches
 // for: of 128 names I guessed, 3 exist. `array` has no `reverse`, `contains`,
 // `is_empty` or sort by a key (`list` has the first three; sorting rows by a column is
 // map to pairs, sort, map back), `map` has no `keys`, `values` or conversion to and
@@ -117,6 +120,14 @@ type Direction = [
 // stands and is Eric's to rule on: `array::contains`/`is_empty`,
 // `map::keys`/`values`/pairs, `math` over integers, environment variables, datetime
 // formatting and parts, `re::replace`, and the three `Number` functions.
+// 2026-11-30 claude: Eric ruled (2026-11-30, D66): the collection names are Collection's
+// default methods (is_empty, contains, all, exists, count, sum, product, min, max,
+// to_array), each package exporting them for its own type, with the intrinsics kept where
+// they measured faster; core gains a builtin zero for the generic sum, and its sum,
+// product and divide go; map's traversals see values, with a _kv form of each and the
+// three it lacked; and the whole list of plain additions is built (str, math over one
+// numeric type, sys::env and cwd, fs copy, rename and append, time format, parse, parts
+// and unix, re::replace, list::last and dedup).
 /// return a new copy of a sorted ascending (by default). If numeric is true then
 /// values will be cast to numbers before comparison, resulting in a numeric sort
 /// even if the values are strings.

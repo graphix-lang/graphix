@@ -6932,6 +6932,9 @@ trait Cast {
 type Transparent&lt;'a&gt; = Abstract&lt;'a&gt;;
 impl&lt;'a&gt; Cast for Transparent&lt;'a&gt;;
 
+/// the numeric functions; `Collection`'s sum and product read its zero and one
+mod math;
+
 // CR claude for eric: [structure/low] A traversal has three spellings (`array::map(a,
 // f)`, `Collection::map(a, f)`, and bare `map(a, f)` after `use Collection::*`), and
 // they do not agree. Over a Map the trait's callback sees a value where `map::map`,
@@ -6985,7 +6988,45 @@ trait Collection {
             fold(c, init, |acc, x| select acc { null as _ =&gt; f(x), found =&gt; found })
         };
     /// the number of elements
-    val len: fn(self&lt;'a&gt;) -&gt; i64 = |c| fold(c, 0, |n, _| n + 1)
+    val len: fn(self&lt;'a&gt;) -&gt; i64 = |c| fold(c, 0, |n, _| n + 1);
+    /// whether there is no element
+    val is_empty: fn(self&lt;'a&gt;) -&gt; bool = |c| len(c) == 0;
+    /// whether an element equals `x`
+    val contains: fn&lt;'a: Discernible&gt;(self&lt;'a&gt;, x: 'a) -&gt; bool
+        = |c, x| fold(c, false, |found, y| found || y == x);
+    /// whether `f` accepts every element: true where there is none
+    val all: fn(self&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e
+        = |c, f| fold(c, true, |ok, x| ok &amp;&amp; f(x));
+    /// whether `f` accepts some element
+    val exists: fn(self&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool throws 'e
+        = |c, f| fold(c, false, |found, x| found || f(x));
+    /// the number of elements `f` accepts
+    val count: fn(self&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e
+        = |c, f| fold(c, 0, |n, x| select f(x) { true =&gt; n + 1, false =&gt; n });
+    /// the sum of the elements: zero where there is none
+    val sum: fn&lt;'a: Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
+        = |c| fold(c, math::zero(), |acc, x| acc + x);
+    /// the product of the elements: one where there is none
+    val product: fn&lt;'a: Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
+        = |c| fold(c, math::one(), |acc, x| acc * x);
+    /// the least element: null where there is none
+    val min: fn&lt;'a: Ordered&gt;(self&lt;'a&gt;) -&gt; Option&lt;'a&gt;
+        = |c| {
+            let init: Option&lt;'a&gt; = null;
+            fold(c, init, |least, x| select least {
+                null as _ =&gt; x,
+                m =&gt; select x &lt; m { true =&gt; x, false =&gt; m }
+            })
+        };
+    /// the greatest element: null where there is none
+    val max: fn&lt;'a: Ordered&gt;(self&lt;'a&gt;) -&gt; Option&lt;'a&gt;
+        = |c| {
+            let init: Option&lt;'a&gt; = null;
+            fold(c, init, |most, x| select most {
+                null as _ =&gt; x,
+                m =&gt; select x &gt; m { true =&gt; x, false =&gt; m }
+            })
+        }
 };
 
 impl Collection for Array&lt;'_&gt;;
@@ -7222,7 +7263,6 @@ val throttle: fn(?#rate:duration, v: 'a) -&gt; 'a;
 
 
 mod buffer;
-mod math;
 mod opt;
 </code></pre>
 <h2 id="corebuffer"><a class="header" href="#corebuffer">core::buffer</a></h2>
@@ -7457,6 +7497,13 @@ val to_degrees: fn(x: f64) -&gt; f64;
 /// Convert degrees to radians.
 val to_radians: fn(x: f64) -&gt; f64;
 
+/// Zero, as the one numeric type its result is: what generic code writes
+/// where it has no literal of its element's type (`let n: f64 = zero()`).
+val zero: fn&lt;'a: Concrete + Number&gt;() -&gt; 'a;
+
+/// One, as the one numeric type its result is.
+val one: fn&lt;'a: Concrete + Number&gt;() -&gt; 'a;
+
 /// π ≈ 3.14159265358979…
 val pi: f64;
 
@@ -7637,7 +7684,7 @@ val len: fn(a: Array&lt;'a&gt;) -&gt; i64;
 /// N is the size of the final array.
 val concat: fn(x: Array&lt;'a&gt;, @args: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;;
 
-// CR claude for eric: [perf/medium] An array built in a fold with `push` copies itself
+// CR claude for claude: [perf/medium] An array built in a fold with `push` copies itself
 // at every step: `array::fold(xs, [], |acc, x| array::push(acc, x * 2))` over 64,000
 // elements takes 22 s in the debug build, 1.4 s at 16,000 and 0.18 s at 4,000. The
 // linear way is in another package under a name nobody guesses,
@@ -7645,6 +7692,9 @@ val concat: fn(x: Array&lt;'a&gt;, @args: Array&lt;'a&gt;) -&gt; Array&lt;'a&gt;
 // takes 0.1 s at every size. Say so here and in the skill's idioms, or give arrays an
 // append that reuses a uniquely held buffer so the obvious program is the fast one.
 // probe: design/review-2026-11-16/repro/a-stdlib-push-quadratic.gx (a-stdlib-10)
+// 2026-11-30 claude: Eric ruled (2026-11-30, D66): document it at push and in the skill,
+// and try growing a uniquely held array in place ('I suspect it won't work because of
+// the shape of arrays (it's a ThinArc), but it's worth a try').
 /// return an array with the args added to the end. O(N)
 /// where N is the size of the final array
 val push: fn(a: Array&lt;'a&gt;, @args: 'a) -&gt; Array&lt;'a&gt;;
@@ -7692,7 +7742,7 @@ type Direction = [
 // `array_reverse`, `array_sort_by_compares_keys_alone_and_is_stable`,
 // `array_sort_by_follows_its_key`, `array_sort_by_key_is_ordered`, and the skill
 // stdlib.md cases.
-// CR claude for eric: [structure/medium] The packages miss what a first program reaches
+// CR claude for claude: [structure/medium] The packages miss what a first program reaches
 // for: of 128 names I guessed, 3 exist. `array` has no `reverse`, `contains`,
 // `is_empty` or sort by a key (`list` has the first three; sorting rows by a column is
 // map to pairs, sort, map back), `map` has no `keys`, `values` or conversion to and
@@ -7708,6 +7758,14 @@ type Direction = [
 // stands and is Eric's to rule on: `array::contains`/`is_empty`,
 // `map::keys`/`values`/pairs, `math` over integers, environment variables, datetime
 // formatting and parts, `re::replace`, and the three `Number` functions.
+// 2026-11-30 claude: Eric ruled (2026-11-30, D66): the collection names are Collection's
+// default methods (is_empty, contains, all, exists, count, sum, product, min, max,
+// to_array), each package exporting them for its own type, with the intrinsics kept where
+// they measured faster; core gains a builtin zero for the generic sum, and its sum,
+// product and divide go; map's traversals see values, with a _kv form of each and the
+// three it lacked; and the whole list of plain additions is built (str, math over one
+// numeric type, sys::env and cwd, fs copy, rename and append, time format, parse, parts
+// and unix, re::replace, list::last and dedup).
 /// return a new copy of a sorted ascending (by default). If numeric is true then
 /// values will be cast to numbers before comparison, resulting in a numeric sort
 /// even if the values are strings.

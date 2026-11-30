@@ -17,6 +17,18 @@ paces a combinator is `#clock` (`hold`, `queue`, `queuefn`, `iterq`,
 `rand`). A call that misses or misnames an argument is refused with the
 function's signature. Error tags end in `Error`.
 
+Every collection (`Array`, `List`, `Map` over its values, one a program
+implements `Collection` for) has `fold`, `map`, `filter`, `filter_map`,
+`flat_map`, `find`, `find_map`, `len`, `is_empty`, `contains(c, x)`,
+`all(c, f)`, `exists(c, f)`, `count(c, f)`, `sum`, `product`, and `min`
+and `max`, which answer null for none. Call them qualified, `use
+Collection as C; C::sum(xs)`: `use Collection::*` takes core's own
+`filter`, `count`, `all`, `min`, `max`, `sum` and `product` away for the
+rest of the block (`core::count(e)` still reaches them). Generic numeric
+code has no literal of its element's type: `math::zero()` and
+`math::one()` are the type their result is used as (`let z: f64 =
+math::zero()`, or a function's own `'a: Number + Singleton`).
+
 `queuefn(#clock, f)` returns a wrapper with `f`'s signature and a
 counting semaphore starting at one permit. Later trigger fires release
 waiting invocations or bank permits; unused permits accumulate, so later
