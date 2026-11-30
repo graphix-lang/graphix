@@ -19,6 +19,20 @@ pub fn cons(head: Value, tail: Value) -> Value {
     rep::build(Kind::List, [head, tail])
 }
 
+/// Where a cell's head sits in its array.
+pub const HEAD: usize = 1;
+
+/// The cell after the cons cell `cell`, as the array it is; `None` where
+/// `cell` is nil or no cell.
+pub fn tail_cell(cell: &ValArray) -> Option<&ValArray> {
+    match &cell[..] {
+        [m, _, Value::Array(tail)] if rep::marker_kind(m) == Some(Kind::List) => {
+            Some(tail)
+        }
+        _ => None,
+    }
+}
+
 pub fn split(v: &Value) -> Option<(&Value, &Value)> {
     match rep::marked(v, Kind::List)? {
         [head, tail] => Some((head, tail)),

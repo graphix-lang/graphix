@@ -1285,6 +1285,22 @@ fn graphix_list_to_valarray(tv: TagValue) -> u64 {
     va_bits(arr)
 }
 
+/// A List value's first cell as owned ValArray bits, consuming it: what a
+/// loop walks in place. A non-list (the tainted placeholder) yields the
+/// empty array, which is no cell.
+fn graphix_list_cells(tv: TagValue) -> u64 {
+    match tv.value() {
+        Value::Array(cell) => va_bits(cell),
+        _ => va_bits(EMPTY_ARR.clone()),
+    }
+}
+
+/// The cell after the cell `bits`, borrowed from it; 0 where `bits` is
+/// nil or no cell, which ends a walk.
+fn graphix_list_next(bits: u64) -> u64 {
+    list::tail_cell(unsafe { va_ref(&bits) }).map_or(0, va_borrowed_bits)
+}
+
 /// Finalize a value buf into the List of its elements, consuming the buf.
 fn graphix_list_finalize(buf: *mut LPooled<Vec<Value>>) -> TagValue {
     let list = list::from_iter(unsafe { (*buf).drain(..) });

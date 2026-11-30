@@ -80,6 +80,109 @@ impl ArraySrc {
     }
 }
 
+/// A fold's source: an array read by index, or a list whose cells the
+/// loop walks in place, `ptr` its first cell. A walked source has no
+/// length until its loop ends.
+pub enum FoldSrc {
+    Array(ArraySrc),
+    Cells(ArraySrc),
+}
+
+/// A fold's open loop over its [`FoldSrc`].
+struct FoldLoop {
+    lp: LoopFrame,
+    src: ArraySrc,
+    /// A walked list's cursor and the cell after this slot's.
+    cells: Option<(Variable, ClifValue)>,
+}
+
+impl FoldSrc {
+    fn held(&self) -> &ArraySrc {
+        match self {
+            FoldSrc::Array(src) | FoldSrc::Cells(src) => src,
+        }
+    }
+
+    /// The slot count the source knows before its loop: an array's
+    /// length, and 0 for a walked list, whose [`FoldLoop::close`] counts.
+    fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
+        match self {
+            FoldSrc::Array(src) => input_len(cx, src.ptr),
+            FoldSrc::Cells(_) => Ok(cx.b.ins().iconst(types::I64, 0)),
+        }
+    }
+
+    /// Open the loop over the source's slots; the builder ends in its
+    /// body. A walked list's body keeps no per-slot state (`sites` is
+    /// empty), so its tables are never sized.
+    fn open(
+        self,
+        cx: &mut BodyCx,
+        len: ClifValue,
+        sites: &[StateSite],
+        entered: ClifValue,
+    ) -> Result<FoldLoop> {
+        match self {
+            FoldSrc::Array(src) => {
+                let lp = open_loop(cx, len, src.disc, sites, entered)?;
+                Ok(FoldLoop { lp, src, cells: None })
+            }
+            FoldSrc::Cells(src) => {
+                debug_assert!(sites.is_empty(), "a walked list's slots keep no state");
+                let i_var = cx.b.declare_var(types::I64);
+                let zero = cx.b.ins().iconst(types::I64, 0);
+                cx.b.def_var(i_var, zero);
+                cx.open_slot_tables(sites, len, src.disc, i_var)?;
+                let cell = cx.b.declare_var(types::I64);
+                cx.b.def_var(cell, src.ptr);
+                let header = cx.b.create_block();
+                let body = cx.b.create_block();
+                let exit = cx.b.create_block();
+                cx.b.ins().jump(header, &[]);
+                cx.b.switch_to_block(header);
+                let cur = cx.b.use_var(cell);
+                let next = cx.call_helper("graphix_list_next", &[cur])?[0];
+                cx.b.ins().brif(next, body, &[], exit, &[]);
+                cx.b.switch_to_block(body);
+                let i = cx.b.use_var(i_var);
+                let mark = cx.env.mark();
+                let lp = LoopFrame { i_var, i, header, body, exit, mark, entered };
+                Ok(FoldLoop { lp, src, cells: Some((cell, next)) })
+            }
+        }
+    }
+}
+
+impl FoldLoop {
+    /// Bind this slot's element: the array's at the slot's index, or the
+    /// head of the list's cell.
+    fn bind_elem(&self, cx: &mut BodyCx, i: ClifValue, elem: &HofElem) -> Result<Bound> {
+        match self.cells {
+            None => bind_elem(cx, self.src.disc, self.src.ptr, i, elem),
+            Some((cell, _)) => {
+                let cur = cx.b.use_var(cell);
+                let head = cx.b.ins().iconst(types::I64, crate::node::list::HEAD as i64);
+                bind_elem(cx, self.src.disc, cur, head, elem)
+            }
+        }
+    }
+
+    /// End the loop and release the source; a walked list's count is its
+    /// length, which `flags` takes.
+    fn close(self, cx: &mut BodyCx, flags: &mut SlotFlags) -> Result<()> {
+        let FoldLoop { lp, src, cells } = self;
+        let i_var = lp.i_var;
+        if let Some((cell, next)) = cells {
+            cx.b.def_var(cell, next);
+        }
+        lp.close(cx)?;
+        if cells.is_some() {
+            flags.len = cx.b.use_var(i_var);
+        }
+        src.drop_held(cx)
+    }
+}
+
 /// One `|(k, v)|` destructure leaf: its pattern `BindId`, tuple
 /// position and local kind (see [`elem_leaves`]).
 pub(crate) type Leaf = (BindId, usize, LocalKind);
@@ -1143,7 +1246,7 @@ impl FoldAcc<'_> {
 /// with where it comes from, which decides whether owning it clones.
 pub(crate) fn emit_fold_loop<'a, 'f, 'c, I, F>(
     cx: &mut BodyCx<'a, 'f, 'c>,
-    arr: ArraySrc,
+    src: FoldSrc,
     acc: FoldAcc,
     acc_name: &ArcStr,
     acc_id: Option<BindId>,
@@ -1156,31 +1259,31 @@ where
     I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, CompositeSource)>,
     F: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, CompositeSource)>,
 {
-    arr.hold(cx);
-    let len = input_len(cx, arr.ptr)?;
+    src.held().hold(cx);
+    let len = src.len(cx)?;
     let kind = acc.local_kind();
     // The acc's TAINT and STALE are loop-carried in its own disc; STALE
     // must ride or an acc-consuming body reads FIRED on every run.
     let acc_vv = ValueVar::owned(cx.b, kind);
-    let flags = SlotFlags::new(cx, len, LoopKind::Fold);
+    let mut flags = SlotFlags::new(cx, len, LoopKind::Fold);
     let (init_cv, init_src) = init(cx)?;
     // A pointer-shaped acc is loop-owned from the start: a borrowed init
     // clones here.
     let (init_pay, init_disc) = acc.owned(cx, init_cv, init_src)?;
     let d0 = acc.carry_disc(cx, init_disc);
     acc_vv.define(cx.b, d0, init_pay);
-    let lp = open_loop(cx, len, arr.disc, &facts.sites, flags.entered)?;
+    let fl = src.open(cx, len, &facts.sites, flags.entered)?;
     // The acc binds before the interrupt poll so the poll's abort cleanup
     // drops an owned acc. Acc leaves carry the acc's loop-carried
     // TAINT|STALE; unlike an element, the acc can be tainted.
-    let ((bound, acc_leaves), (new_acc, new_src)) = lp.run(
+    let ((bound, acc_leaves), (new_acc, new_src)) = fl.lp.run(
         cx,
         |cx, i| {
             if let Some(d) = deliver_acc_to_new_slot(cx, acc_vv.disc) {
                 acc_vv.define_disc(cx.b, d);
             }
             cx.env.bind(acc_name.clone(), acc_vv, kind, acc_id);
-            let bound = bind_elem(cx, arr.disc, arr.ptr, i, elem)?;
+            let bound = fl.bind_elem(cx, i, elem)?;
             let acc_leaves = match &acc {
                 FoldAcc::Composite { leaves, pattern, .. } => {
                     let CompiledExpr { disc: acc_disc, payload: acc_ptr } =
@@ -1204,15 +1307,14 @@ where
     drop_locals(cx, &acc_leaves)?;
     bound.drop_leaves(cx)?;
     bound.drop_elem(cx)?;
-    cx.env.truncate(lp.mark);
+    cx.env.truncate(fl.lp.mark);
     // Each body evaluation's STALE folds into the firing flags (a
     // mid-chain body that consumed a fired acc fires the fold even if
     // the final carry is stale); TAINT travels only the acc carry.
     flags.accs.fold_stale(cx, new_disc);
     let d = acc.carry_disc(cx, new_disc);
     acc_vv.define(cx.b, d, new_pay);
-    lp.close(cx)?;
-    arr.drop_held(cx)?;
+    fl.close(cx, &mut flags)?;
     Ok((acc_vv.read(cx.b), flags))
 }
 
@@ -1256,7 +1358,7 @@ pub(crate) enum AccNames {
 /// fields, and the tuple is built once, after the loop.
 pub(crate) fn emit_fold_fields_loop<'a, 'f, 'c, I, F>(
     cx: &mut BodyCx<'a, 'f, 'c>,
-    arr: ArraySrc,
+    src: FoldSrc,
     prims: &[PrimType],
     acc_name: &ArcStr,
     acc_names: &AccNames,
@@ -1270,13 +1372,13 @@ where
     I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<CompiledExpr>,
     F: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<SmallVec<[CompiledExpr; 4]>>,
 {
-    arr.hold(cx);
-    let len = input_len(cx, arr.ptr)?;
+    src.held().hold(cx);
+    let len = src.len(cx)?;
     let vars: SmallVec<[Variable; 4]> =
         prims.iter().map(|p| cx.b.declare_var(prim_to_clif(*p))).collect();
     // the acc's TAINT and STALE, which every field's disc carries
     let carry = cx.b.declare_var(types::I64);
-    let flags = SlotFlags::new(cx, len, LoopKind::Fold);
+    let mut flags = SlotFlags::new(cx, len, LoopKind::Fold);
     let init_cv = init(cx)?;
     let read = |cx: &mut BodyCx, k: usize, p: PrimType| {
         let typ = Type::Primitive(p.to_typ().into());
@@ -1301,8 +1403,8 @@ where
     }
     let c0 = cx.b.ins().band_imm_u(init_cv.disc, TAGS);
     cx.b.def_var(carry, c0);
-    let lp = open_loop(cx, len, arr.disc, &facts.sites, flags.entered)?;
-    let (bound, new_fields) = lp.run(
+    let fl = src.open(cx, len, &facts.sites, flags.entered)?;
+    let (bound, new_fields) = fl.lp.run(
         cx,
         |cx, i| {
             if let Some(d) = deliver_acc_to_new_slot(cx, carry) {
@@ -1330,13 +1432,13 @@ where
             if let AccNames::Whole(acc_id) = acc_names {
                 cx.env.unpack(*acc_id, ids);
             }
-            bind_elem(cx, arr.disc, arr.ptr, i, elem)
+            fl.bind_elem(cx, i, elem)
         },
         fields,
     )?;
     bound.drop_leaves(cx)?;
     bound.drop_elem(cx)?;
-    cx.env.truncate(lp.mark);
+    cx.env.truncate(fl.lp.mark);
     let discs: SmallVec<[ClifValue; 4]> = new_fields.iter().map(|f| f.disc).collect();
     let zero = cx.b.ins().iconst(types::I64, 0);
     let new_disc = super::abi::propagate_flags(cx.b, zero, &discs);
@@ -1349,8 +1451,7 @@ where
     for (f, v) in new_fields.iter().zip(vars.iter()) {
         cx.b.def_var(*v, f.payload);
     }
-    lp.close(cx)?;
-    arr.drop_held(cx)?;
+    fl.close(cx, &mut flags)?;
     let cap = cx.b.ins().iconst(types::I64, prims.len() as i64 + 1);
     let buf = open_value_buf(cx, cap)?;
     super::nodes::push_marker(cx, buf, crate::rep::Kind::Tuple)?;
@@ -1519,6 +1620,14 @@ where
 pub(crate) struct LoopBody {
     pub(super) sites: LPooled<Vec<StateSite>>,
     pub(super) reads: LPooled<IntSet<BindId>>,
+}
+
+impl LoopBody {
+    /// Whether no site of the body keeps state a slot at a time: its
+    /// loop sizes no table.
+    pub(super) fn stateless(&self) -> bool {
+        self.sites.is_empty()
+    }
 }
 
 pub(crate) fn loop_body<R: Rt>(cx: &BodyCx, node: &Node<R>) -> LoopBody {

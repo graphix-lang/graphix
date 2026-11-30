@@ -144,8 +144,9 @@ fn kept_element(t: &Type) -> Option<Type> {
 }
 
 /// Emit a List/Map HOF source: marshal the collection Value owned and
-/// flatten it to a fresh ValArray through `helper`, which consumes it:
-/// the [`scaffold::ArraySrc`] that owns the flattened array.
+/// hand it to `helper`, which consumes it and answers the array the loop
+/// reads: the collection flattened, or a list's first cell to walk
+/// (`graphix_list_cells`). The [`scaffold::ArraySrc`] owns that array.
 fn emit_flattened_source<R: Rt>(
     cx: &mut BodyCx,
     source: &Node<R>,
@@ -225,6 +226,34 @@ fn predicate_is_bool<R: Rt>(body: &Node<R>) -> bool {
         .as_ref()
         .and_then(|typ| kernel_abi::scalar_prim(typ))
         == Some(PrimType::Bool)
+}
+
+/// Emit a fold over `source` built by `emit`. A list whose body keeps no
+/// per-slot state (`facts`) is walked in place, a cell a slot; any other
+/// source is the array every loop reads. The source's firing folds into
+/// the result.
+fn emit_fold<'a, 'f, 'c, R: Rt>(
+    cx: &mut BodyCx<'a, 'f, 'c>,
+    source: &Node<R>,
+    flavor: Flavor,
+    facts: &scaffold::LoopBody,
+    emit: impl FnOnce(
+        &mut BodyCx<'a, 'f, 'c>,
+        scaffold::FoldSrc,
+    ) -> Result<(CompiledExpr, scaffold::SlotFlags)>,
+) -> Result<Option<CompiledExpr>> {
+    let (disc, src) = match flavor {
+        Flavor::List if facts.stateless() => {
+            let src = emit_flattened_source(cx, source, "graphix_list_cells")?;
+            (src.disc, scaffold::FoldSrc::Cells(src))
+        }
+        Flavor::Array | Flavor::List | Flavor::CMap => {
+            let src = flavor.emit_source(cx, source)?;
+            (src.disc, scaffold::FoldSrc::Array(src))
+        }
+    };
+    let (result, flags) = emit(cx, src)?;
+    Ok(Some(flags.apply(cx, result, disc)))
 }
 
 /// Emit a loop over `source` built by `emit`, which gets the flattened
@@ -586,9 +615,9 @@ pub(crate) fn emit_fold_kind<R: Rt>(
     if emit::node_is_bottom(body) {
         return Ok(None);
     }
+    let sites = emit::loop_body(cx, body);
     if let Some((names, prims)) = unpackable_acc(cx, &acc_type, acc, body) {
-        return emit_loop(cx, source, flavor, |cx, src| {
-            let sites = emit::loop_body(cx, body);
+        return emit_fold(cx, source, flavor, &sites, |cx, src| {
             scaffold::emit_fold_fields_loop(
                 cx,
                 src,
@@ -651,8 +680,7 @@ pub(crate) fn emit_fold_kind<R: Rt>(
             Ok((n.emit_clif(cx)?, CompositeSource::Owned))
         }
     };
-    emit_loop(cx, source, flavor, |cx, src| {
-        let sites = emit::loop_body(cx, body);
+    emit_fold(cx, source, flavor, &sites, |cx, src| {
         scaffold::emit_fold_loop(
             cx,
             src,

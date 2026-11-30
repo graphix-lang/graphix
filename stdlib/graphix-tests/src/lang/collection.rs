@@ -1071,3 +1071,66 @@ run!(
         let result = buffer::encode(Bag([`U8(u8:1)]))
     "#
 );
+
+// A fused fold over a list walks its cells in place, a cell a slot,
+// whatever the element and the accumulator are.
+run!(
+    a_list_fold_walks_its_cells,
+    prints(r#"[[i64:10, i64:5, i64:44, f64:4.], ["abc", [i64:9, i64:12], i64:11, i64:3], ["xy", ["a", "b", "c"], i64:2, "c"], [[i64:11, i64:22, i64:33], i64:6, i64:6]]"#),
+    "/test.gx" => r#"
+        let e: List<i64> = [<>];
+        let strs = [<"a", "b", "c">];
+        let pairs = [<(1, 2), (3, 4), (5, 6)>];
+        let opts: List<[i64, null]> = [<1, null, 7, null, 3>];
+        let recs = [<{n: 1, s: "x"}, {n: 2, s: "y"}>];
+        let init: [i64, null] = null;
+        let result = (
+            (
+                #[native] list::fold([<1, 2, 3, 4>], 0, |a, x| a + x),
+                #[native] list::fold(e, 5, |a, x| a + x),
+                #[native] list::fold(pairs, 0, |a, (x, y)| a + x * y),
+                #[native] list::sum([<1.5, 2.5>])
+            ),
+            (
+                list::fold(strs, "", |a, x| "[a][x]"),
+                list::fold(pairs, (0, 0), |(s, p), (x, y)| (s + x, p + y)),
+                list::fold(opts, 0, |a, x| select x { null as _ => a, v => a + v }),
+                list::fold(opts, init, |m, x| select x { null as _ => m, v => v })
+            ),
+            (
+                list::fold(recs, "", |a, r| "[a][r.s]"),
+                list::fold(strs, [], |a, x| array::push(a, x)),
+                list::count([<1, 2, 3>], |x| x > 1),
+                list::last(strs)
+            ),
+            (
+                array::map([1, 2, 3], |k| list::fold([<k, k * 10>], 0, |a, x| a + x)),
+                list::fold([<[1, 2], [3], []>], 0, |a, xs| a + array::fold(xs, 0, |b, y| b + y)),
+                list::fold([<[<1, 2>], [<3>]>], 0, |a, l| a + list::fold(l, 0, |b, y| b + y))
+            )
+        )
+    "#
+);
+
+// The walk counts its slots: a list that grows, shrinks or empties is
+// folded as it stands, and one that goes bottom leaves its fold bottom.
+run!(
+    a_walked_list_fold_follows_its_list,
+    prints("[[[i64:0, i64:6, i64:6, i64:0], [i64:1, i64:6, i64:7, i64:6], [i64:2, i64:15, i64:17, i64:12], [i64:3, i64:0, i64:3, i64:18], [i64:4, i64:3, i64:7, i64:24], [i64:5, i64:3, i64:8, i64:30], [i64:6, i64:10, i64:16, i64:36], [i64:7, i64:10, i64:17, i64:42], [i64:8, i64:1, i64:9, i64:48], [i64:9, i64:1, i64:10, i64:54]], [[i64:0, i64:106], [i64:1, i64:106], [i64:2, i64:115], [i64:3, i64:100], [i64:6, i64:110], [i64:7, i64:110], [i64:8, i64:101], [i64:9, i64:101]]]"),
+    "/test.gx" => r#"
+        let n = 0;
+        n <- select n { k if k < 9 => k + 1, _ => never() };
+        let size = select n { 0 => 3, 1 => 3, 2 => 5, 3 => 0, 4 => 2, 5 => 2, 6 => 4, 7 => 4, _ => 1 };
+        let l = list::init(size, |i| i + 1);
+        let same = [<1, 2, 3>];
+        let gated: List<i64> = select n { 4 => never(), 5 => never(), _ => l };
+        let r = list::fold(l, 0, |a, x| a + x);
+        let rn = list::fold(l, n, |a, x| a + x);
+        let cap = list::fold(same, 0, |a, x| a + x * n);
+        let rg = list::fold(gated, 100, |a, x| a + x);
+        let result = (
+            array::group((n, r, rn, cap), |k, _| k == 10),
+            array::group((n, rg), |k, _| k == 8)
+        )
+    "#
+);
