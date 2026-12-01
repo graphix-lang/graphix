@@ -20278,6 +20278,14 @@ so that binding writes a lambda for it and still leaves the types to the
 <p>A binding the interface does not declare (a helper private to the
 module) has no <code>val</code> to take its types from, and annotates every
 argument and its result itself: <code>let helper = |x: i64| -&gt; i64 'mylib_helper;</code>.</p>
+<p>A method of a trait implementation may be a builtin too, and takes the
+method's types from the trait:</p>
+<pre><code class="language-graphix fragment">impl Shape for Circle { let area = |s| 'mylib_circle_area };
+</code></pre>
+<p>A builtin's Rust side is compiled against the types its package's
+bindings give it, and every binding of it is held to them: one that
+gives it another type for a parameter or for its result is refused,
+naming both, when the binding is compiled.</p>
 <h2 id="writing-built-in-functions"><a class="header" href="#writing-built-in-functions">Writing Built-in Functions</a></h2>
 <p>A builtin is Rust code a Graphix name is bound to. Most are one of two
 kinds, and for both you write an ordinary Rust function and put

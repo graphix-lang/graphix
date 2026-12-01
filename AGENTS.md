@@ -460,7 +460,8 @@ generates (`#[builtin]` on a `fn` or an `async fn`, `sig::..::index` by
 hand), never by a literal index. The signature is trusted, so a `'name`
 is admitted only
 in a package's own source or under `CFlag::BindBuiltins` (`run!` sets it;
-a test with a config of its own sets it too). `EFFECT` is the one
+a test with a config of its own sets it too), and a binding of a
+`#[builtin]` under other kinds than its package built it for is refused. `EFFECT` is the one
 classification (`effects.rs`):
 `Async`, `Sync`, `Stateless(Option<FastCall>)` or `Io(Option<IoCall>)`. A
 wrong `Stateless` is a semantics bug. Bottom never reaches builtin authors.

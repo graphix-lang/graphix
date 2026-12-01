@@ -129,6 +129,18 @@ module) has no `val` to take its types from, and annotates every
 argument and its result itself: `let helper = |x: i64| -> i64
 'mylib_helper;`.
 
+A method of a trait implementation may be a builtin too, and takes the
+method's types from the trait:
+
+```graphix,fragment
+impl Shape for Circle { let area = |s| 'mylib_circle_area };
+```
+
+A builtin's Rust side is compiled against the types its package's
+bindings give it, and every binding of it is held to them: one that
+gives it another type for a parameter or for its result is refused,
+naming both, when the binding is compiled.
+
 ## Writing Built-in Functions
 
 A builtin is Rust code a Graphix name is bound to. Most are one of two

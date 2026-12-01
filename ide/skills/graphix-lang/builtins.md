@@ -155,8 +155,14 @@ async fn mylib_open(path: ArcStr, mode: Mode) -> Value { .. }
   `shape`). Run every variant through a test.
 - A scalar is never converted: `n: i64` reads an `i64` and nothing else.
 - A builtin bound as a trait impl's method (`impl Read for File { let
-  read = |s, n| 'mylib_read }`) gets no types from the trait: every
-  parameter is "anything else", so `n: u64` there is read by `FromValue`.
+  read = |s, n| 'mylib_read }`) takes the method's types from the trait,
+  `self` being the impl's target, where its package declares exactly one
+  trait of that name. A trait of another package gives it none: every
+  parameter is then "anything else", unless the method's lambda writes
+  the types (`|s, n: u64| 'mylib_read`).
+- Bound more than once, a builtin's parameter has the type every
+  binding writes for it; where two differ (`Len` for `string` and for
+  `Array<'a>`) it is "anything else".
 
 ## A type of the package's own: handles
 
@@ -215,6 +221,15 @@ At check time: "`'mylib_f` alone takes its signature from a declaration"
 means the module's `.gxi` has no `val` for the bound name, and "alone
 cannot say what #x defaults to" means the `val` has `?#x`: write `|#x =
 .., ..| 'mylib_f`.
+
+"`'mylib_f` was built to read x as u64 and is bound here with x of i64"
+(or "to answer", or "with 2 parameters"): this binding gives the builtin
+other types than the ones its Rust side was compiled against, so it
+would misread its arguments. Every binding of a `#[builtin]` is held to
+them, in its own package, in another's and in a test. Bind it under the
+types its package declares; where it is a method of a trait the build
+took for another of the same name, write the types on the method's
+lambda.
 
 ## Options of `#[builtin]`
 

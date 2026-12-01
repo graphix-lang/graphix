@@ -33,8 +33,30 @@ variadic's end) and `kind` (the kind of each parameter's type, and
 `Ret`, the result's: `graphix_types::arg`). Two bindings of one builtin
 name the same parameters in the same order, or the build refuses.
 A binding in a trait impl (`impl Seek for File { let seek = |s, pos|
-'sys_fs_seek }`) is read as written, unannotated, so its parameters and
-result are all kind `Any`: the build does not give it its trait's types.
+'sys_fs_seek }`) takes its method's types as the compiler gives them to
+it (`declared::method_sig_at`, `self` the impl's target, then
+`annotate_lambda`), and a trait's default body its method's own. A build
+has no scope to resolve the trait's name in, so it takes the one trait
+of that name its package declares (`sig::Traits`) and gives no types
+where there is none or more than one. A position's kind is the one every
+binding writes for it: `Any` where two differ or one writes a type of
+any kind, the other's where a binding writes none (`sig::agreed`).
+
+**What a build read is what every binding has.** `sig::<name>::BUILT`
+records the kinds (`arg::Built`), `#[builtin]` hands it to the builtin
+(`BuiltIn::BUILT`, through `EvalCached::BUILT`), and where a binding of
+the builtin compiles (`node/lambda.rs`) `Built::admits` refuses one
+whose parameter its reader does not read, whose result its answer is
+not, or with another count of parameters: a trait impl whose trait was
+not the one the build took, another package's binding under a signature
+of its own, a test's. A reader built for `Any` reads every kind and one
+for `[K, null]` a `K`; an answer built as `Any`, a `Value`, is taken on
+the binding's word, and so is a hand-written `BuiltIn`, which records
+nothing. The check reads the lambda as written, as the build did, so
+both see one kind for a named type (`Any`). Pins:
+`lang::interfaces::a_builtin_is_bound_*`,
+`a_builtin_bound_as_a_method_is_held_to_its_built_kinds`, and
+`graphix-ast-pack`'s `sig::test`.
 Nothing is resolved at run time or at an instance's `init`, which the
 node-walk runs once a collection slot. `#[builtin]` (graphix-derive)
 makes a builtin of a function named as it is. On a `fn`: a `Stateless`
