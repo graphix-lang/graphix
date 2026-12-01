@@ -104,7 +104,9 @@ defpackage! {
   arm holding it sleeps; one that must not stop half way says
   `#[builtin(cancel_safe = false)]` and finishes, unanswered.
   `calls = Calls::Latest` or `Calls::Concurrent` changes how calls
-  queue (the default runs them one at a time in order).
+  queue (the default runs them one at a time in order). A store's
+  `data_args(p, ..)` and `data_result` send those arguments and read
+  the answer as data (abstract values through their `Cast` impls).
 
 ## Parameter and result types
 
@@ -118,6 +120,7 @@ defpackage! {
 | `Array<T>` | `&[Value]`, `&ValArray` | `ValArray` |
 | `Map<K, V>` | `&netidx_value::Map` | `Map` |
 | `[T, null]` | `Option<..>` of T's | `Option<..>` of T's |
+| the package's `type Conn;` | `&ConnValue` | `ConnValue` (below) |
 | anything else | `&Value` | `Value` (a clone) |
 | `@args: T` | `args: &[Value]` | not supported |
 
@@ -151,6 +154,52 @@ async fn mylib_open(path: ArcStr, mode: Mode) -> Value { .. }
   disagree (a variant the enum lacks, a field misnamed, the missing
   `shape`). Run every variant through a test.
 - A scalar is never converted: `n: i64` reads an `i64` and nothing else.
+- A builtin bound as a trait impl's method (`impl Read for File { let
+  read = |s, n| 'mylib_read }`) gets no types from the trait: every
+  parameter is "anything else", so `n: u64` there is read by `FromValue`.
+
+## A type of the package's own: handles
+
+`type Conn;` in the `.gxi`, with no definition, is an abstract type
+whose values are Rust's. The Rust is a `Clone` struct holding an `Arc`,
+declared with the type's FULL Graphix path:
+
+```rust
+#[derive(Debug, Clone)]
+struct ConnValue { inner: Arc<Client> }
+
+graphix_package_core::impl_abstract_arc!(ConnValue, static CONN = "mylib::Conn");
+
+#[builtin]
+async fn mylib_connect(addr: ArcStr) -> Value {
+    match Client::connect(&addr).await {
+        Ok(c) => ConnValue { inner: Arc::new(c) }.into(),
+        Err(e) => errf!(literal!("ConnError"), "{addr}: {e}"),
+    }
+}
+
+#[builtin(cancel_safe = false)]
+async fn mylib_send(conn: ConnValue, data: PBytes) -> Value { .. }
+
+#[builtin]
+fn mylib_peer(conn: &ConnValue) -> ArcStr { conn.inner.peer().into() }
+```
+
+- **The path is `package::module::Type`**, as Graphix names the type
+  from outside. Nothing checks it: misspelled, the values match no type
+  test (`Conn as c`) and no trait impl, silently.
+- `&ConnValue` in a pure `fn` (in place), `ConnValue` in an `async fn`
+  (a clone of the `Arc`), `Option<ConnValue>` for `[Conn, null]`,
+  `.into()` for a `Value`. In a hand-written `EvalCached`:
+  `cached.get::<ConnValue>(a::conn)?`.
+- **A value of another type PANICS**, naming the builtin and parameter:
+  the parameter's Graphix type is not the one the struct is declared as.
+- A handle equals only itself (the address of `inner`; `@identity
+  T.field` names another field).
+- A parameter that needs something else of its argument is a type of
+  your own implementing `netidx_value::FromValue`; the conversion runs
+  when the call is made, on the runtime's thread. A stream of any type
+  (`'s: sys::io::Read`) is `graphix_package_sys::AnyStream`.
 
 ## What rustc says when the two sides disagree
 

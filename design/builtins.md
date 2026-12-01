@@ -32,6 +32,9 @@ through the same `declare_builtins`, and `defpackage!` includes it as
 variadic's end) and `kind` (the kind of each parameter's type, and
 `Ret`, the result's: `graphix_types::arg`). Two bindings of one builtin
 name the same parameters in the same order, or the build refuses.
+A binding in a trait impl (`impl Seek for File { let seek = |s, pos|
+'sys_fs_seek }`) is read as written, unannotated, so its parameters and
+result are all kind `Any`: the build does not give it its trait's types.
 Nothing is resolved at run time or at an instance's `init`, which the
 node-walk runs once a collection slot. `#[builtin]` (graphix-derive)
 makes a builtin of a function named as it is. On a `fn`: a `Stateless`
@@ -61,6 +64,23 @@ that fails panics, naming the builtin, the parameter and the value: the
 Graphix type was checked, so the Rust type disagrees with it. A panic in
 a fast call leaves a fused kernel through `guard_panic` and is resumed,
 as the node-walk's call unwinds.
+
+The Rust type behind an abstract Graphix type (`type Conn;`, registered
+by `abstract_wrapper!` or `impl_abstract_arc!` under the type's path) is
+a parameter type and a result: the macro gives `&T` an `Arg<kind::Any>`
+that reads the handle in place (`arg::held`), `T` a `FromValue` that
+clones it, so `Option<T>` and a derived struct holding one read too, and
+`Value` a `From<T>` that wraps it. An abstract type's kind is `Any`,
+which every value has, so the handle's reader is `Arg::PARTIAL`: it
+reads some values of its kind by a test no build checks against the
+Graphix type, and `ReadExact` panics where it reads none, as a cast
+does. A parameter that takes something else of its argument (the stream
+behind a value of any stream type, `sys::AnyStream`) is a type with a
+`FromValue` of its own, run in `prepare_args` as the call is made.
+`#[builtin]` on an `async fn` sets every const of `EvalCachedAsync`
+(`cancel_safe`, `calls`, `data_args`, `data_result`); what is left to
+write by hand is a builtin with state, an `init` or `typecheck1` its
+types direct, a `map_value`, or a `reclaim`.
 
 **The signature is trusted** (fused code reads a builtin's
 result as the type written for it), so a `'name` body is admitted only in

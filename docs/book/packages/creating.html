@@ -413,7 +413,7 @@ async fn mylib_size(path: ArcStr) -&gt; Value {
 <span class="boring">}</span></code></pre></pre>
 <p>The same checks hold. Parameters are owned, since the task keeps them:
 <code>ArcStr</code>, the scalars, <code>ValArray</code>, <code>Map</code>, <code>PBytes</code>, <code>Option&lt;..&gt;</code> of
-those, and <code>Value</code> (a clone) for anything else. Two options:</p>
+those, and <code>Value</code> (a clone) for anything else. Its options:</p>
 <ul>
 <li><code>cancel_safe = false</code>: when the arm holding the call sleeps, a call
 in flight is normally dropped; one that must not stop half way (a
@@ -421,7 +421,80 @@ write, a handshake) finishes instead, unanswered.</li>
 <li><code>calls = path</code>: how calls made while one is in flight run:
 <code>Calls::Fifo</code> (the default, one at a time in order), <code>Calls::Latest</code>
 (a new call aborts the one in flight) or <code>Calls::Concurrent</code>.</li>
+<li><code>data_args(p, ..)</code> and <code>data_result</code>, for a store: the named
+arguments leave as data and the answer is read back as the call's
+result type, each abstract value through its <code>Cast</code> implementation
+(the <code>db</code> package's keys and values).</li>
 </ul>
+<h3 id="a-type-of-your-own-handles"><a class="header" href="#a-type-of-your-own-handles">A Type of Your Own: Handles</a></h3>
+<p>A package that hands out something to hold on to (a connection, an
+open file, a running server) declares an abstract type in its
+interface, with no definition. Graphix code can pass a value of it
+around and cannot look inside:</p>
+<pre><code class="language-graphix sig">/// A connection to a server.
+type Conn;
+
+val connect: fn(addr: string) -&gt; Result&lt;Conn, `ConnError(string)&gt;;
+val send: fn(conn: Conn, data: bytes) -&gt; Result&lt;null, `ConnError(string)&gt;;
+val peer: fn(conn: Conn) -&gt; string;
+</code></pre>
+<p>On the Rust side the type is a struct that holds an <code>Arc</code>, declared a
+handle by <code>impl_abstract_arc!</code> with the type's full Graphix path:</p>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use graphix_package_core::impl_abstract_arc;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+struct ConnValue {
+    inner: Arc&lt;Client&gt;,
+}
+
+impl_abstract_arc!(ConnValue, static CONN = "mylib::Conn");
+<span class="boring">}</span></code></pre></pre>
+<p>The struct is then a parameter type and a result of its package's
+builtins. An <code>async fn</code> takes it by value (a clone of the <code>Arc</code>), a
+pure <code>fn</code> by reference, and <code>.into()</code> makes a value of one:</p>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>#[builtin]
+async fn mylib_connect(addr: ArcStr) -&gt; Value {
+    match Client::connect(&amp;addr).await {
+        Ok(client) =&gt; ConnValue { inner: Arc::new(client) }.into(),
+        Err(e) =&gt; errf!(literal!("ConnError"), "{addr}: {e}"),
+    }
+}
+
+#[builtin(cancel_safe = false)]
+async fn mylib_send(conn: ConnValue, data: PBytes) -&gt; Value {
+    match conn.inner.send(&amp;data).await {
+        Ok(()) =&gt; Value::Null,
+        Err(e) =&gt; errf!(literal!("ConnError"), "{e}"),
+    }
+}
+
+#[builtin]
+fn mylib_peer(conn: &amp;ConnValue) -&gt; ArcStr {
+    conn.inner.peer().into()
+}
+<span class="boring">}</span></code></pre></pre>
+<ul>
+<li>The path is the type's own: <code>package::module::Type</code>, as Graphix code
+names it from outside. It is what a type test (<code>Conn as c</code>) compares,
+so a misspelled path makes values that match no test.</li>
+<li>A handle is equal only to itself: <code>impl_abstract_arc!</code> compares, orders
+and hashes it by the address of its <code>inner</code> (<code>@identity T.field</code> names
+another field).</li>
+<li><code>[Conn, null]</code> is read as <code>Option&lt;ConnValue&gt;</code>.</li>
+<li>A value of another type reaching a handle parameter panics, naming the
+builtin and the parameter: the parameter's Graphix type is then not
+the one the struct is declared as.</li>
+</ul>
+<p>A parameter that needs something else of its argument is a type of
+your own implementing <code>netidx_value::FromValue</code>. The conversion runs
+when the call is made, on the runtime's thread, so it may take from the
+value what the task should hold (<code>graphix_package_sys::AnyStream</code> reads
+the stream behind a value of any stream type).</p>
 <h3 id="keeping-state-evalcached"><a class="header" href="#keeping-state-evalcached">Keeping State: <code>EvalCached</code></a></h3>
 <p>A builtin that keeps something from one call to the next (a tally, a
 memo, a connection) is a struct implementing
