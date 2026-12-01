@@ -652,11 +652,48 @@ pub(super) fn gen_dynamic_module(
     let dname = format!("d{idx}");
     let mut inner = ctx.clone();
     inner.truncate(0);
+    inner.codecs = false;
+    let mut extra_imports = String::new();
+    // optional outer i64 binding granted via `use super::`
+    let outer_grant = if chance(rng, 0.35) {
+        let mut seen = Vec::new();
+        let mut found = None;
+        for (n, e) in ctx.vars.iter().rev() {
+            if n.contains("::") || seen.contains(n) {
+                continue;
+            }
+            seen.push(n.clone());
+            if matches!(e, super::Entry::Val(t) if *t == I64) {
+                found = Some(n.clone());
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+    if let Some(ref g) = outer_grant {
+        extra_imports.push_str(&format!("use super::{g}; "));
+        inner.push_foreign(g.clone(), I64);
+    }
+    let single_name_grant = chance(rng, 0.25);
     let mut src = String::new();
+    let use_private_abstract = !single_name_grant && chance(rng, 0.3);
+    if use_private_abstract {
+        src.push_str(
+            "type PrivC = Abstract<i64>;\n\
+             impl Eq for PrivC { let eq = |a, b| a.0 == b.0 };\n\
+             impl Display for PrivC { let fmt = |c| \"C<[c.0]>\" };\n",
+        );
+    }
     // optional hidden binding, used through capture, never in the sig
     if chance(rng, 0.4) {
         let h = inner.fresh();
-        let v = exprs::gen_typed(&inner, rng, &I64, 1);
+        let v = if single_name_grant {
+            format!("len([i64:1, i64:{}])", 2 + rng.below(5))
+        } else {
+            exprs::gen_typed(&inner, rng, &I64, 1)
+        };
         src.push_str(&format!("let {h} = {v};\n"));
         inner.push(h, I64);
     }
@@ -666,14 +703,38 @@ pub(super) fn gen_dynamic_module(
     for i in 0..nfns {
         let fname = format!("g{i}");
         let arity = 1 + rng.below(2);
-        let params: Vec<GenType> = (0..arity).map(|_| types::scalar_type(rng)).collect();
-        let ret = types::scalar_type(rng);
+        let params: Vec<GenType> = if single_name_grant {
+            vec![I64; arity]
+        } else {
+            (0..arity).map(|_| types::scalar_type(rng)).collect()
+        };
+        let ret = if single_name_grant || (use_private_abstract && i == 0) {
+            I64
+        } else {
+            types::scalar_type(rng)
+        };
         let names: Vec<String> = (0..arity).map(|_| inner.fresh()).collect();
         let m = inner.mark();
         for (n, t) in names.iter().zip(params.iter()) {
             inner.push(n.clone(), t.clone());
         }
-        let body = exprs::gen_typed(&inner, rng, &ret, 2);
+        let body = if single_name_grant {
+            let p0 = &names[0];
+            if let Some(ref g) = outer_grant {
+                format!("len([{p0}, {g}]) + {p0}")
+            } else {
+                format!("len([{p0}, i64:1]) + {p0}")
+            }
+        } else if use_private_abstract && i == 0 {
+            let p0 = &names[0];
+            let base = if params[0] == I64 { p0.as_str() } else { "i64:3" };
+            format!(
+                "select PrivC({base}) == PrivC({base} + i64:1) {{ \
+                 true => i64:0, false => str::len(\"[PrivC({base})]\") }}"
+            )
+        } else {
+            exprs::gen_typed(&inner, rng, &ret, 2)
+        };
         inner.truncate(m);
         let sigp: Vec<String> = names
             .iter()
@@ -689,18 +750,31 @@ pub(super) fn gen_dynamic_module(
         sig.push_str(&format!("val {fname}: {}; ", fty.render()));
         public.push((fname, fty));
     }
-    // negative variant: the sig demands a val the source never defines
-    let sig_mismatch = chance(rng, 0.12);
+    // negative variants: syntax error, missing val, or core-only grant
+    let syntax_err = chance(rng, 0.08);
+    let sig_mismatch = !syntax_err && chance(rng, 0.12);
     if sig_mismatch {
         sig.push_str("val absent: fn(x: i64) -> i64; ");
     }
-    // a sig that imports core alone turns package reaches into
-    // deterministic error-arm outcomes, so both are healthy to emit
-    let imports = if chance(rng, 0.25) { "use core;" } else { super::BODY_PACKAGES };
-    let src = super::raw_string(src.trim_end().trim_end_matches(';'));
+    let core_only = !single_name_grant && !use_private_abstract && chance(rng, 0.2);
+    let base_imports = if single_name_grant {
+        "use core; use array::len;"
+    } else if core_only {
+        "use core;"
+    } else {
+        super::BODY_PACKAGES
+    };
+    let imports = format!("{base_imports} {extra_imports}");
+    let body_src = if syntax_err {
+        "let g0 = |x: i64| (x +".to_string()
+    } else {
+        src.trim_end().trim_end_matches(';').to_string()
+    };
+    let src = super::raw_string(&body_src);
     let status = ctx.fresh();
     let sig = sig.trim_end().trim_end_matches(';');
-    let mut stmts = vec![super::dynamic_module(&status, &dname, imports, sig, &src)];
+    let mut stmts =
+        vec![super::dynamic_module(&status, &dname, imports.trim(), sig, &src)];
     // consume one public fn through the status gate
     let (fname, fty) = &public[rng.below(public.len())];
     let GenType::Fn { params, ret, .. } = fty else { unreachable!() };
@@ -711,6 +785,13 @@ pub(super) fn gen_dynamic_module(
     let call = format!("{dname}::{fname}({})", args.join(", "));
     stmts.push(super::dynamic_module_use(&v, &status, &fallback, &call));
     ctx.push(v, (**ret).clone());
+    if !syntax_err && !sig_mismatch && !core_only {
+        for (fname, fty) in public {
+            let alias = ctx.fresh();
+            stmts.push(format!("let {alias} = {dname}::{fname}"));
+            ctx.push_foreign(alias, fty);
+        }
+    }
     stmts
 }
 

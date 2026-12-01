@@ -112,11 +112,12 @@ pub const STEP_KINDS: [StepKind; 12] = [
 /// default profile. A slice of the lane is metamorphic twin programs.
 pub fn gen_reactive_program(rng: &mut Rng) -> String {
     match rng.below(100) {
-        0..15 => super::twin::gen_twin_program(rng),
-        15..25 => gen_callable_ceremony(rng),
-        25..32 => super::twin::gen_queue_twin(rng),
-        32..40 => super::on_twin::gen_on_twin(rng),
-        40..47 => super::await_twin::gen_await_twin(rng),
+        0..13 => super::twin::gen_twin_program(rng),
+        13..22 => gen_callable_ceremony(rng),
+        22..29 => super::twin::gen_queue_twin(rng),
+        29..36 => super::on_twin::gen_on_twin(rng),
+        36..43 => super::await_twin::gen_await_twin(rng),
+        43..55 => super::dyn_twin::gen_dyn_twin(rng),
         _ => gen_reactive_stats(&GenCfg::default(), rng).0,
     }
 }
@@ -239,7 +240,7 @@ pub fn gen_reactive_stats(cfg: &GenCfg, rng: &mut Rng) -> (String, ReactiveStats
             }
             continue;
         }
-        match rng.below(18) {
+        match rng.below(20) {
             0 | 1 => counter(&mut ctx, rng, &mut stmts, &mut stats),
             2..=4 => accumulator(
                 &mut ctx,
@@ -267,8 +268,10 @@ pub fn gen_reactive_stats(cfg: &GenCfg, rng: &mut Rng) -> (String, ReactiveStats
                 &mut stats,
                 &mut fires_per_injection,
             ),
-            13 => dyn_reload(&mut ctx, rng, &inputs, &mut stmts, &mut stats, &mut ndyn),
-            14 => escaped_arm(&mut ctx, rng, &inputs, &mut stmts, &mut stats),
+            13..=15 => {
+                dyn_reload(&mut ctx, rng, &inputs, &mut stmts, &mut stats, &mut ndyn)
+            }
+            16 => escaped_arm(&mut ctx, rng, &inputs, &mut stmts, &mut stats),
             _ => ceremony(
                 &mut ctx,
                 rng,
@@ -978,27 +981,14 @@ fn burst_clock(k: &str, input: &str, n: i64) -> [String; 2] {
     ]
 }
 
-/// A hot-reloading dynamic module: the source is selected from an array
-/// of raw-string variants by an injected index, so each epoch can swap
-/// the implementation. `srcs[in % n]$` is total for any injected i64.
-/// Not pushed into `fires_per_injection`: two injections can select the same source,
-/// and an unchanged source need not re-fire downstream.
-// CR claude for claude: [test-gap/medium] Neither dynamic-module template reaches what
-// the 11-15 sandbox and retire work changed. These reload sources and
-// gen_dynamic_module's bodies define only `let` functions over scalars, and their sigs
-// grant whole packages. No generated load declares a type of its own, implements a
-// trait, is granted an outer binding (`use super::x`) or a single name (`use
-// array::len;`), and no function saved out of the module is called after a later
-// reload. So retiring a load's types, impls and names, and a saved function running its
-// own body after a reload, are exercised only by hand pins, and a crash, debug assert,
-// leak or cold/warm divergence there reaches no soak. Add a source variant that
-// declares `type C = Abstract<i64>` with an `impl Display for C` used inside `f`, a sig
-// granting an outer i64 binding through `use super::`, and a function saved out of the
-// module before a reload and called after it. Give gen_dynamic_module a single-name
-// grant variant. gen_dynamic_module's doc also lists a syntax-error outcome it never
-// draws. Found by reading; a hand-written template of this shape runs and agrees in
-// every mode: design/review-2026-11-16/repro/fuzz-gen-b-dynreload-retire-sketch.gx
-// (fuzz-gen-b-02)
+/// Dynamic-module lifecycle templates driven by an injected `i64`:
+/// hot reloads (with saved-function retirement, constant-arg walk-pruning
+/// calls before/after/in-map, failed-reload rollback, private abstract
+/// types changing representation + core impls, `sig`-declared trait and
+/// abstract-type impls, load-private undeclared impls via host helpers,
+/// and host-factory closures), dynamic modules in growing/shrinking
+/// `array::map` slots (concurrent live instances + deletion without
+/// replacement), and nested dynamic modules.
 fn dyn_reload(
     ctx: &mut GenCtx,
     rng: &mut Rng,
@@ -1011,43 +1001,219 @@ fn dyn_reload(
         return;
     };
     stats.dyn_reload = true;
-    let dname = format!("dr{ndyn}");
+    let id = *ndyn;
     *ndyn += 1;
-    let n_srcs = 2 + rng.below(2);
+    match rng.below(10) {
+        0..=5 => dyn_reload_module(ctx, rng, iname, stmts, id),
+        6..=7 => dyn_slot_delete(ctx, rng, iname, stmts, id),
+        _ => dyn_nested_reload(ctx, rng, iname, stmts, id),
+    }
+}
+
+/// Fold a possibly-bottom `i64` stream `expr` into a non-bottom `i64`
+/// accumulator pushed into `ctx`, recording every fire for exact trace
+/// comparison.
+fn fold_opt_i64(ctx: &mut GenCtx, stmts: &mut Vec<String>, expr: &str) {
+    let v = ctx.fresh();
+    let acc = ctx.fresh();
+    stmts.push(format!("let {v} = {expr}"));
+    stmts.push(format!("let {acc} = i64:0"));
+    stmts.push(format!("{acc} <- {v} ~ ({acc} * i64:31 + {v})"));
+    ctx.push(acc, I64);
+}
+
+/// Hot-reloading top-level dynamic module exercising whole-load retirement,
+/// walk-pruned constant-arg teardown, rollback, private/sig abstract types,
+/// sig-declared vs load-private impls, and host-factory closures.
+fn dyn_reload_module(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    iname: &str,
+    stmts: &mut Vec<String>,
+    id: usize,
+) {
+    let dname = format!("dr{id}");
+    let ep = ctx.fresh();
+    stmts.push(format!("let {ep} = count({iname})"));
+    let lim = ctx.fresh();
+    let lim_val = 2 + rng.below(9) as i64;
+    stmts.push(format!("let {lim} = i64:{lim_val}"));
+
+    let with_traits = chance(rng, 0.65);
+    let with_shared_abs = with_traits && chance(rng, 0.6);
+    let with_fail = chance(rng, 0.45);
+    let with_before_call = chance(rng, 0.7);
+
+    let tr = format!("Tr{id}");
+    let ph = format!("Ph{id}");
+    let inner_tr = ctx.fresh();
+    let app_tr = ctx.fresh();
+    let mk_tr = ctx.fresh();
+    let call_ph = ctx.fresh();
+    if with_traits {
+        stmts.push(format!("trait {tr} {{ val m: fn(self) -> i64 }}"));
+        stmts.push(format!("let {inner_tr} = |x: {tr}| {tr}::m(x)"));
+        stmts.push(format!("let {app_tr} = |x: {tr}| {inner_tr}(x) + i64:5"));
+        stmts.push(format!("let {mk_tr} = |x: {tr}| |u: i64| {tr}::m(x) + u"));
+        stmts.push(format!("trait {ph} {{ val h: fn(self) -> i64 }}"));
+        stmts.push(format!("let {call_ph} = |x: {ph}| {ph}::h(x)"));
+    }
+
+    let saved = ctx.fresh();
+    stmts.push(format!("let {saved}: fn(x: i64) -> i64 = never()"));
+    if with_before_call {
+        let c = 3 + rng.below(7) as i64;
+        fold_opt_i64(ctx, stmts, &format!("{saved}(i64:{c})"));
+    }
+
     let mut inner = ctx.clone();
     inner.truncate(0);
-    let srcs: Vec<String> = (0..n_srcs)
-        .map(|_| {
-            let p = inner.fresh();
-            let m = inner.mark();
-            inner.push(p.clone(), I64);
-            let body = exprs::gen_typed(&inner, rng, &I64, 1);
-            inner.truncate(m);
-            if chance(rng, 0.5) {
-                // internal block-level computation, so a reload swap
-                // tears down a loaded body with live statements
-                let k = 1 + rng.below(5) as i64;
-                super::raw_string(&format!(
-                    "let f = |{p}: i64| -> i64 {body}; \
-                     let q = f(i64:{k}) * i64:5; \
-                     let z = array::len([q, q + i64:1, f(i64:{k} + i64:2)]); \
-                     let w = q + z"
-                ))
-            } else {
-                super::raw_string(&format!("let f = |{p}: i64| -> i64 {body}"))
-            }
-        })
-        .collect();
+    inner.codecs = false;
+    inner.push_foreign(lim.clone(), I64);
+
+    let gen_scalar_body = |inner: &mut GenCtx, rng: &mut Rng| {
+        let p = inner.fresh();
+        let m = inner.mark();
+        inner.push(p.clone(), I64);
+        let b = exprs::gen_typed(inner, rng, &I64, 1);
+        inner.truncate(m);
+        (p, b)
+    };
+
+    let shared_decl_sig = if with_shared_abs {
+        "type Shared; impl Eq for Shared; impl Display for Shared; val mk_s: fn(x: i64) -> Shared; "
+    } else {
+        ""
+    };
+    let shared_body = |tag: &str, eq_expr: &str| -> String {
+        if with_shared_abs {
+            format!(
+                "type Shared = Abstract<i64>; \
+                 impl Eq for Shared {{ let eq = |a, b| {eq_expr} }}; \
+                 impl Display for Shared {{ let fmt = |c| \"{tag}:[c.0]\" }}; \
+                 let mk_s = |x: i64| Shared(x); "
+            )
+        } else {
+            String::new()
+        }
+    };
+
+    let mut srcs: Vec<String> = Vec::new();
+    // Source 0: private Abstract<i64> + Eq/Display/Ord + optional sig impl + private impl + host-factory closure
+    {
+        let (p, body) = gen_scalar_body(&mut inner, rng);
+        let trait_part = if with_traits {
+            format!(
+                "impl {tr} for i64 {{ let m = |c: i64| c + {lim} }}; \
+                 type PrivP = Abstract<i64>; \
+                 impl {ph} for PrivP {{ let h = |z: PrivP| z.0 * i64:2 + {lim} }}; \
+                 let mkc = {mk_tr}(i64:1); "
+            )
+        } else {
+            String::new()
+        };
+        let extra = if with_traits {
+            format!("+ {call_ph}(PrivP({p})) + mkc({p})")
+        } else {
+            String::new()
+        };
+        let s = format!(
+            "{sb}{trait_part}\
+             type PrivC = Abstract<i64>; \
+             impl Eq for PrivC {{ let eq = |a, b| a.0 == b.0 }}; \
+             impl Display for PrivC {{ let fmt = |c| \"A<[c.0]>\" }}; \
+             impl Ord for PrivC {{ let cmp = |a, b| select a.0 < b.0 {{ \
+                 true => `Greater, \
+                 false => select a.0 == b.0 {{ true => `Equal, false => `Less }} \
+             }} }}; \
+             let f = |{p}: i64| -> i64 str::len(\"[PrivC({p} + {lim})]\") \
+                 + array::len(array::sort([PrivC({p}), PrivC({p} + i64:1)])) \
+                 {extra} + ({body})",
+            sb = shared_body("v1", "true"),
+        );
+        srcs.push(super::raw_string(&s));
+    }
+    // Source 1: same private abstract name `PrivC` with a DIFFERENT representation (string) + live statements
+    {
+        let (p, body) = gen_scalar_body(&mut inner, rng);
+        let trait_part = if with_traits {
+            format!("impl {tr} for i64 {{ let m = |c: i64| c * i64:3 + {lim} }}; ")
+        } else {
+            String::new()
+        };
+        let k = 1 + rng.below(5) as i64;
+        let s = format!(
+            "{sb}{trait_part}\
+             type PrivC = Abstract<string>; \
+             impl Eq for PrivC {{ let eq = |a, b| false }}; \
+             impl Display for PrivC {{ let fmt = |c| \"B<[c.0]>\" }}; \
+             let f = |{p}: i64| -> i64 select PrivC(\"q\") == PrivC(\"q\") {{ \
+                 true => i64:0, \
+                 false => {{ let pv = \"x\"; str::len(\"[PrivC(pv)]\") + ({body}) }} \
+             }}; \
+             let q = f(i64:{k}) * i64:5; \
+             let z = array::len([q, q + i64:1, f(i64:{k} + i64:2)]); \
+             let w = q + z",
+            sb = shared_body("v2", "a.0 == b.0"),
+        );
+        srcs.push(super::raw_string(&s));
+    }
+    // Source 2: host-factory closure or outside generic returned directly as `val f`
+    {
+        let trait_part = if with_traits {
+            format!(
+                "impl {tr} for i64 {{ let m = |c: i64| c + {lim} * i64:4 }}; \
+                 let f = {mk_tr}(i64:2)"
+            )
+        } else {
+            let (p, body) = gen_scalar_body(&mut inner, rng);
+            format!("let f = |{p}: i64| -> i64 ({body}) + {lim}")
+        };
+        let s = format!("{}{trait_part}", shared_body("v3", "a.0 != b.0"));
+        srcs.push(super::raw_string(&s));
+    }
+    // Optional Source 3: failed reload (tests put_back / Rollback keeping live load & saved fn running)
+    if with_fail {
+        let bad = match rng.below(3) {
+            0 => "let f = |x: i64| (x +",
+            1 => "let f = |x: i64| nope_missing(x)",
+            _ => "let other = i64:1",
+        };
+        srcs.push(super::raw_string(bad));
+    }
+
+    let n_srcs = srcs.len();
     let srcs_name = ctx.fresh();
     stmts.push(format!("let {srcs_name} = [{}]", srcs.join(", ")));
+
+    let mut imports = format!("{} use super::{lim};", super::BODY_PACKAGES);
+    if with_traits {
+        imports.push_str(&format!(
+            " use super::{{{tr}, {app_tr}, {mk_tr}, {ph}, {call_ph}}};"
+        ));
+    }
+    let trait_sig =
+        if with_traits { format!("impl {tr} for i64; ") } else { String::new() };
+    let sig = format!("{trait_sig}{shared_decl_sig}val f: fn(x: i64) -> i64");
     let status = ctx.fresh();
     stmts.push(super::dynamic_module(
         &status,
         &dname,
-        super::BODY_PACKAGES,
-        "val f: fn(x: i64) -> i64",
-        &format!("{srcs_name}[{iname} % i64:{n_srcs}]$"),
+        &imports,
+        &sig,
+        &format!("{srcs_name}[({ep} - i64:1) % i64:{n_srcs}]$"),
     ));
+
+    // Save `d::f` only on some epochs so later reloads retire `saved` and
+    // leave it retired across subsequent epochs before rebinding.
+    stmts.push(format!(
+        "{saved} <- select ({ep} % i64:3) {{ \
+         i64:1 => {ep} ~ {dname}::f, \
+         _ => never() \
+         }}"
+    ));
+
+    // Call through the module (follows reloads)
     let arg = exprs::gen_typed(ctx, rng, &I64, 1);
     let v = ctx.fresh();
     stmts.push(super::dynamic_module_use(
@@ -1057,6 +1223,176 @@ fn dyn_reload(
         &format!("{dname}::f({arg})"),
     ));
     ctx.push(v, I64);
+
+    // Standing constant-arg call AFTER module, live-arg call, constant-array map,
+    // and late-spawned slot calling `saved` after retirement.
+    fold_opt_i64(ctx, stmts, &format!("{saved}(i64:9)"));
+    fold_opt_i64(ctx, stmts, &format!("{saved}({iname})"));
+    let map_w = ctx.fresh();
+    stmts.push(format!("let {map_w} = array::map([i64:1, i64:2], |e| {saved}(e))"));
+    fold_opt_i64(ctx, stmts, &format!("array::fold({map_w}, i64:0, |a, e| a + e)"));
+
+    let late_xs = ctx.fresh();
+    stmts.push(format!("let {late_xs}: Array<i64> = never()"));
+    stmts.push(format!(
+        "{late_xs} <- select ({ep} % i64:2) {{ i64:0 => [i64:3], _ => [] }}"
+    ));
+    let late_w = ctx.fresh();
+    stmts.push(format!("let {late_w} = array::map({late_xs}, |e| {saved}(e + {iname}))"));
+    fold_opt_i64(ctx, stmts, &format!("array::fold({late_w}, i64:0, |a, e| a + e)"));
+
+    if with_traits {
+        // Constant-arg call through a host wrapper to a `sig`-declared impl
+        fold_opt_i64(ctx, stmts, &format!("{app_tr}(i64:5)"));
+    }
+    if with_shared_abs {
+        // Hold load 1's `Shared` value across reloads and compare/display it
+        // with the current load's `sig`-declared `Eq` and `Display` impls.
+        let held_s = ctx.fresh();
+        stmts.push(format!("let {held_s}: {dname}::Shared = never()"));
+        stmts.push(format!(
+            "{held_s} <- select {ep} {{ i64:1 => {ep} ~ {dname}::mk_s(i64:1), _ => never() }}"
+        ));
+        fold_opt_i64(
+            ctx,
+            stmts,
+            &format!(
+                "select {held_s} == {dname}::mk_s(i64:2) {{ \
+                 true => str::len(\"[{held_s}]\") + i64:100, \
+                 false => str::len(\"[{held_s}]\") \
+                 }}"
+            ),
+        );
+    }
+}
+
+/// Dynamic module inside a function mapped over a growing/shrinking
+/// `array::map`: exercises concurrent live instances sharing `scope.lexical`
+/// (with distinct imports) and full dynamic module deletion without replacement.
+fn dyn_slot_delete(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    iname: &str,
+    stmts: &mut Vec<String>,
+    id: usize,
+) {
+    let ep = ctx.fresh();
+    stmts.push(format!("let {ep} = count({iname})"));
+    let xs = ctx.fresh();
+    stmts.push(format!("let {xs}: Array<i64> = [i64:0]"));
+    stmts.push(format!(
+        "{xs} <- select ({ep} % i64:4) {{ \
+         i64:1 => [i64:0, i64:1], \
+         i64:2 => [i64:1], \
+         i64:3 => [], \
+         _ => [i64:0] \
+         }}"
+    ));
+    let mk = ctx.fresh();
+    let dname = format!("ds{id}");
+    let c0 = 2 + rng.below(5) as i64;
+    let c1 = 3 + rng.below(5) as i64;
+    stmts.push(format!(
+        "let {mk} = |i: i64| {{ \
+         let oi = once(i); \
+         let st = mod {dname} dynamic {{ \
+           sig {{ use core; use str; use array; val f: fn(x: i64) -> i64 }}; \
+           source select oi {{ \
+             k@ i64:0 => k ~ r#\"use str::len; \
+               type C = Abstract<i64>; \
+               let f = |x: i64| len(\"abc\") + C(x).0 * i64:{c0}\"#, \
+             k => k ~ r#\"use array::len; \
+               let f = |x: i64| len([i64:1, i64:2]) + x * i64:{c1}\"# \
+           }} \
+         }}; \
+         {dname}::f \
+         }}"
+    ));
+    let slots = ctx.fresh();
+    stmts.push(format!("let {slots} = array::map({xs}, |i| {mk}(i))"));
+    let saved = ctx.fresh();
+    stmts.push(format!("let {saved}: fn(x: i64) -> i64 = never()"));
+    stmts.push(format!(
+        "{saved} <- select ({ep} % i64:4) {{ \
+         i64:1 => {ep} ~ select {slots} {{ [f0, ..] => f0, [] => never() }}, \
+         _ => never() \
+         }}"
+    ));
+    fold_opt_i64(ctx, stmts, &format!("{saved}(i64:5)"));
+    fold_opt_i64(ctx, stmts, &format!("{saved}({iname})"));
+    let n_slots = ctx.fresh();
+    stmts.push(format!("let {n_slots} = array::len({slots})"));
+    ctx.push(n_slots, I64);
+}
+
+/// Outer dynamic module declaring a nested dynamic module: exercises inner
+/// reloads while the outer load lives, outer reloads retiring both loads,
+/// and outer rollback leaving both loads running.
+fn dyn_nested_reload(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    iname: &str,
+    stmts: &mut Vec<String>,
+    id: usize,
+) {
+    let ep = ctx.fresh();
+    stmts.push(format!("let {ep} = count({iname})"));
+    let dname = format!("dn{id}");
+    let k0 = 2 + rng.below(5) as i64;
+    let k1 = 10 + rng.below(9) as i64;
+    let outer0 = format!(
+        "let isrcs = [\
+           r\"type C = Abstract<i64>; impl Eq for C {{ let eq = |a, b| a.0 == b.0 }}; \
+              let g = |x: i64| select C(x) == C(x) {{ true => x + i64:{k0}, false => i64:0 }}\", \
+           r\"let g = |x: i64| x * i64:{k1}\"\
+         ]; \
+         let r = mod inner dynamic {{ \
+           sig {{ use core; val g: fn(x: i64) -> i64 }}; \
+           source isrcs[{ep} % i64:2]$ \
+         }}; \
+         let f = |x: i64| inner::g(x) + i64:1; \
+         let inner_fn = inner::g"
+    );
+    let outer1 = format!(
+        "let f = |x: i64| x + i64:{}; let inner_fn = |x: i64| x * i64:2",
+        k0 + k1
+    );
+    let outer2 = "let f = |x: i64| nope_outer(x)";
+    let osrcs = ctx.fresh();
+    stmts.push(format!(
+        "let {osrcs} = [{}, {}, {}]",
+        super::raw_string(&outer0),
+        super::raw_string(&outer1),
+        super::raw_string(outer2),
+    ));
+    let status = ctx.fresh();
+    stmts.push(super::dynamic_module(
+        &status,
+        &dname,
+        &format!("use core; use super::{ep};"),
+        "val f: fn(x: i64) -> i64; val inner_fn: fn(x: i64) -> i64",
+        &format!(
+            "select ({ep} % i64:4) {{ \
+             i64:1 => {ep} ~ {osrcs}[i64:0]$, \
+             i64:3 => {ep} ~ {osrcs}[i64:2]$, \
+             i64:0 => {ep} ~ {osrcs}[i64:1]$, \
+             _ => never() \
+             }}"
+        ),
+    ));
+    let saved_out = ctx.fresh();
+    let saved_in = ctx.fresh();
+    stmts.push(format!("let {saved_out}: fn(x: i64) -> i64 = never()"));
+    stmts.push(format!("let {saved_in}: fn(x: i64) -> i64 = never()"));
+    stmts.push(format!(
+        "{saved_out} <- select ({ep} % i64:4) {{ i64:1 => {ep} ~ {dname}::f, _ => never() }}"
+    ));
+    stmts.push(format!(
+        "{saved_in} <- select ({ep} % i64:4) {{ i64:1 => {ep} ~ {dname}::inner_fn, _ => never() }}"
+    ));
+    fold_opt_i64(ctx, stmts, &format!("{dname}::f({iname})"));
+    fold_opt_i64(ctx, stmts, &format!("{saved_out}(i64:4)"));
+    fold_opt_i64(ctx, stmts, &format!("{saved_in}(i64:4)"));
 }
 
 /// A ceremony step's `i64` expression, a quarter of the time over a live

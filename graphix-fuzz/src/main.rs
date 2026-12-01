@@ -220,7 +220,13 @@ fn feature_report(progs: &[String], ok: &[bool], reactive: bool) {
         ("files", Box::new(sub("file-v1"))),
     ];
     if reactive {
-        features.push(("reactive", Box::new(sub("schedule-v1"))));
+        features.extend([
+            ("reactive", Box::new(sub("schedule-v1")) as Box<dyn Fn(&str) -> bool>),
+            ("dyn-reload", Box::new(sub("mod dr"))),
+            ("dyn-slot-del", Box::new(sub("mod ds"))),
+            ("dyn-nested", Box::new(sub("mod inner dynamic"))),
+            ("dyn-twin", Box::new(sub("probe_refused"))),
+        ]);
     } else {
         features.extend([
             ("re", Box::new(sub("re::")) as Box<dyn Fn(&str) -> bool>),
@@ -1409,5 +1415,38 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
          let len = select x % i64:2 { i64:0 => i64:50, _ => i64:0 };\n\
          let g = |v: i64| v * i64:2 + i64:1;\n\
          array::len(array::map(array::init(len, |i| i), |y| g(y ~ y)))\n",
+    ),
+    (
+        // hot-reloading dynamic module with private abstract types, core impls,
+        // sig-declared impl, saved function retired each reload, and deleted slots
+        "dyn-reload-retire",
+        "let clk = sys::time::timer(duration:0.005s, true);\n\
+         let x = i64:0;\n\
+         x <- clk ~ (x + i64:1);\n\
+         trait Sh { val sh: fn(self) -> i64 };\n\
+         let app = |v: Sh| Sh::sh(v);\n\
+         let srcs = [\n\
+           r#\"type C = Abstract<i64>; impl Eq for C { let eq = |a, b| a.0 == b.0 }; \
+              impl Display for C { let fmt = |c| \"A:[c.0]\" }; \
+              impl Sh for i64 { let sh = |n: i64| n + i64:1 }; \
+              let f = |n: i64| select C(n) == C(n) { true => str::len(\"[C(n)]\"), false => i64:0 }\"#,\n\
+           r#\"type C = Abstract<string>; impl Eq for C { let eq = |a, b| false }; \
+              impl Sh for i64 { let sh = |n: i64| n * i64:2 }; \
+              let f = |n: i64| select C(\"a\") == C(\"a\") { true => i64:0, false => n + i64:1 }\"#\n\
+         ];\n\
+         let st = mod d dynamic {\n\
+           sig { use core; use str; use super::Sh; impl Sh for i64; val f: fn(n: i64) -> i64 };\n\
+           source srcs[x % i64:2]$\n\
+         };\n\
+         let saved: fn(n: i64) -> i64 = never();\n\
+         saved <- d::f;\n\
+         let w = saved(i64:5);\n\
+         let xs = select x % i64:2 { i64:0 => [i64:0], _ => [] };\n\
+         let slots = array::map(xs, |i| {\n\
+           let oi = once(i);\n\
+           let s = mod sd dynamic { sig { use core; val g: fn(n: i64) -> i64 }; source oi ~ \"let g = |n: i64| n + i64:1\" };\n\
+           sd::g\n\
+         });\n\
+         d::f(x) + app(i64:3) + array::len(slots)\n",
     ),
 ];

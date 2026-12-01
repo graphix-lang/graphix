@@ -10,6 +10,7 @@
 //! `<-` templates, never both.
 
 pub mod await_twin;
+pub mod dyn_twin;
 mod exprs;
 mod funcs;
 mod modules;
@@ -26,26 +27,8 @@ use crate::mutate::Rng;
 
 /// What a generated dynamic module's sig imports: every package a
 /// generated body can reach.
-// CR claude for claude: [bug/low] The doc says this grants every package a generated
-// body can reach, but gen_typed writes `sys::time::{add_dur, scale, sub_dur, add, sub}`
-// for duration and datetime values. A positive dynamic module whose body draws one
-// fails to load with "no module `time` in `sys`", and the program takes the fallback
-// arm meant for the negative variants. Add `use sys::time;` here (it grants exactly
-// those paths). Keep the codec round trips out of dynamic bodies rather than granting
-// json, toml and pack: oracle_tier blanks string literals, so a reader inside a
-// raw-string source would sit in an Exact-tier program. Clear `inner.codecs` in
-// gen_dynamic_module. probe:
-// design/review-2026-11-16/repro/fuzz-gen-b-body-packages-sys-time.gx (fuzz-gen-b-04)
-// CR claude for claude: [bug/low] This list does not cover what a generated body can
-// reach. gen_dynamic_module generates the body from ctx.clone(), which inherits
-// ctx.codecs (json/pack/toml round trips), and a duration or datetime subexpression
-// draws sys::time::*. Such a body fails to load (`pack::read not defined`) and the use
-// takes its fallback arm, the path the 25% `use core;` sigs exist for. In `gen 6000 1`,
-// 10 of 1351 full-import bodies are affected. Clear codecs on the body's ctx and add
-// `use sys;` here. probe:
-// design/review-2026-11-16/repro/fuzz-gen-a-dynmod-body-unimported-package.gx
-// (fuzz-gen-a-03)
-const BODY_PACKAGES: &str = "use core; use array; use str; use map; use list; use re;";
+const BODY_PACKAGES: &str =
+    "use core; use array; use str; use map; use list; use re; use sys::time;";
 
 /// Feature probabilities and limits for one generation profile. All
 /// randomness flows through the seeded [`Rng`], so a given (cfg, seed)
