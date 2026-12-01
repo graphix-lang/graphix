@@ -432,7 +432,15 @@ point: <code>cast&lt;string&gt;(3.0)</code> is <code>"3.0"</code>), converts bet
 a datetime (Unix seconds) or a duration (seconds), turns a bool into a
 number (1 or 0), or reads an array of numbers as bytes; anything else,
 such as <code>cast&lt;bool&gt;(1)</code>, <code>cast&lt;string&gt;([1, 2])</code> or <code>cast&lt;Array&lt;i64&gt;&gt;(5)</code>,
-is an <code>InvalidCast</code> error.
+is an <code>InvalidCast</code> error.</p>
+<p>A datetime and a duration have two text forms, on purpose. String
+interpolation, <code>println</code> and <code>sprintf</code> write the one a person reads:
+<code>2020-01-01 00:00:00 UTC</code> and <code>90.s</code>. <code>cast&lt;string&gt;</code> writes the one
+another program reads: <code>2020-01-01T00:00:00+00:00</code> (RFC 3339) and <code>90.0</code>
+(seconds). A cast from a string reads both, as <code>str::parse</code> does, so
+either text comes back as the value it was. Interpolation prints any
+value; <code>cast&lt;string&gt;</code> converts scalars only, so bytes, null and
+composites are an <code>InvalidCast</code> there.
 Reading data whose type
 the program cannot see, a netidx subscription or a json document, is
 type-directed instead: <code>sys::net::subscribe</code> returns the type you annotate

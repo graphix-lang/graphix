@@ -36,47 +36,6 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # A 62GB box holds 80, but the compiler and runtime fork on their own and fill
 # its cores with far fewer: aieka does 55 runs/s at 32 and 44 at 80.
 
-# XCR claude for claude: [test-gap/low] ryouko's timeout scale of 1 reports load as
-# divergences. Soak nov14b recorded three there
-# (fuzz/pending-triage/nov14b/ryouko/divergence_00000{1,2,3}.gx: a 100000-element
-# array::sort at every timer tick, and array::init(100000, |i| never() + t)), each
-# a "Timeout(Deadline)" of the JIT or the forked run against a node-walk trace,
-# at a load average of 86 with 32 workers. Run alone they agree (graphix-fuzz
-# check says UNSURE or AGREE), and the fused run is the faster one: 30 ticks of
-# the sort take 3.1 s fused and 8.0 s under --no-fusion (base-r25: 2.7 s, 8.3 s;
-# probes ~/ptmp/cr29/scratch/r25/soak/{b,c}.gx). Either ryouko's scale goes to 2,
-# or a deadline on one side that a rerun alone does not repeat is not recorded.
-# (ryouko-deadline-under-load-01)
-# 2026-11-15 claude: Eric (11-15): reduce ryouko's workers rather than raise its
-# scale. Done: 32 -> 16, one a physical core (16 cores, 32 threads; 32 workers ran
-# at a load average of 86 since each worker's children fork on their own).
-# Baseline to compare at the next soak: nov14b at 32 workers did about 109 runs/s
-# on ryouko (5.06M runs in 12.9 h: generate 757504, reactive 642432, fuzz 2306048,
-# typemorph about 1.35M). This CR stays until a soak at 16 shows no deadline
-# finding; if one does, the scale goes to 2 as well.
-# 2026-11-15 claude: Eric (11-15): katana 32 -> 8 and washu-chan 48 -> 16 as well,
-# one worker a logical CPU on each (katana has 8, washu-chan 16); measure the next
-# soak and adjust from there. Baselines from nov14b: washu-chan about 53 runs/s at
-# 48 workers (1.9M runs in 10.4 h), katana about 28 runs/s at 32 (status at 12 h:
-# reactive 148800, fuzz 588416, typemorph 244608, generate not read).
-# 2026-11-15 claude: Correction to the baselines in the note above, read from the
-# campaign logs: katana 26 runs/s at 32 workers (1192320 runs in 12.7 h: fuzz
-# 605056, generate 183040, reactive 153024, typemorph 251200); washu-chan 47
-# runs/s at 48 workers (1761280 runs in 10.4 h: fuzz 951040, generate 260672,
-# reactive 205056, typemorph 344512).
-# 2026-11-16 claude: Soak nov15b recorded one more at 16 workers
-# (fuzz/pending-triage/nov15b/ryouko/divergence_000000.gx), and it and nov14b's
-# three are one fuzzer bug, not load alone: each program holds 100000 collection
-# slots, over the children's 50000-activation budget, so alone every run of them
-# ends Timeout(ActivationBudget) (graphix-fuzz run). Under load the tested run met
-# the deadline before its budget, and Oracle::settle's budget-beside-deadline step
-# then gave only the node-walk four times the activations and the slow budget, and
-# recorded its trace against the unconfirmed deadline. settle now runs the tested
-# side again with the same room and compares what both made (pin:
-# tests::a_deadline_beside_a_node_walk_budget_gets_the_same_room, which records a
-# divergence without the fix). No scale or worker change is needed for this;
-# delete this XCR when a soak on ryouko at the workers Eric set (24) records no
-# such finding.
 HOSTS=(
     "katana:12:4:darwin"
     "washu-chan:24:1:linux"

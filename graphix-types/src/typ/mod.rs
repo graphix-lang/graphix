@@ -3813,7 +3813,7 @@ impl Type {
                 JUDGING.with_borrow_mut(|j| j.pop());
             }
         }
-        // XCR claude for claude: [bug/high] Whether a raised payload is an error chain is
+        // CR claude for claude: [bug/high] Whether a raised payload is an error chain is
         // decided here while its variables are open, and the answer changes once an
         // instance decides them. A bare variable is no chain, so in `|x: 'a| { catch(e)
         // r <- e ~ e.0.error; error(x)?; r }` the binder is `ErrChain<'a>` and
@@ -3848,6 +3848,18 @@ impl Type {
         // raise_of_a_chain_shaped_struct_over_variables_is_refused,
         // generic_reraise_keeps_the_chain, generic_reraise_reads_the_first_error,
         // generic_reraise_error_is_not_a_chain.
+        // 2026-12-01 claude: A second look (2026-12-01): both probes are refused and the
+        // six pins are real, but the hole is still reachable where an INSTANCE decides
+        // whether a payload is a chain, which neither Solving::chain_read (a payload that
+        // is itself a declared variable) nor bounds::strip (a struct raised directly)
+        // sees. Two programs pass --check: a declared variable inside a union of chains
+        // ('|x: ['a, ErrChain<`Foo>]|' raising error(x)? under a catch that reads
+        // e.0.error: both engines log 'no arm matches .. a coverage hole in the check'),
+        // and a chain-shaped struct over variables raised through a generic helper
+        // ('must(error(x))' with 'let must = |r: Result<i64, 'e>| -> i64 r?': the JIT
+        // prints the ArithError where --no-fusion logs the coverage hole, the original
+        // divergence). Programs: /home/eric/ptmp/d69/xcr-review-12-01/chain/v11.gx and
+        // v10.gx.
         if let Type::TVar(tv) = self {
             return match tv.binding() {
                 Some(t) => t.chain_error_type(env),

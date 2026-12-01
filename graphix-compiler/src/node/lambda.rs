@@ -2150,30 +2150,6 @@ impl<R: Rt> GXLambda<R> {
                 if checked && a.constraint.is_some() {
                     StructPatternNode::named_before(ctx, &atyp.typ)?
                 }
-                // XCR claude for claude: [bug/medium] `covers` answers false for any union,
-                // so a formal's tuple or struct pattern over a union of same-shape members
-                // is refused as refutable. `array::map([(1, `A), (2, `B(1))], |(i, v)| i)`
-                // is refused "refutable patterns are not allowed in lambda arguments (i,
-                // v)", and so is `|{a, b}|` over a union of structs. Yet `let (i, v) = p`
-                // over the same value checks, because the let judges each member (bind.rs
-                // `fits_every_member`, `retype_by_member`). Fix: judge the formal the way
-                // the let does, and pin this message, which no test names today. probe:
-                // design/review-2026-11-16/repro/x-kind-markers-formal-union-of-tuples.sh
-                // Also reported as (x-rerun-3-01). (x-kind-markers-03)
-                // 2026-11-19 claude: On bounds-spike an instance's formal taken apart
-                // compiles by its own shape and takes its names' types from its
-                // definition's check (DefTable::formals), realigned against the decided
-                // signature at typecheck1, as a let and a select arm do; this covers
-                // refusal stays only for a definition built outside a check. The probe's
-                // three programs check, build (--expand) and run ([1, 2]). Pins:
-                // lang::tuples_structs::formal_tuple_pattern_over_a_union_of_tuples and
-                // formal_struct_pattern_over_a_union_of_structs; with instances sent down
-                // this path again both fail with this message.
-                // 2026-11-19 claude: Every definition is now checked in a session (a
-                // literal an instance compiles with no row is checked alone,
-                // Lambda::check_alone), so a formal taken apart always takes this path and
-                // the covers refusal is deleted with the typed compile of such formals;
-                // moved here unchanged.
                 let pattern = StructPatternNode::compile_shape(
                     ctx,
                     &a.pattern,
@@ -2781,48 +2757,6 @@ impl Lambda {
             ctx.env.warn(flags, &spec, pos, end, msg)?;
         }
         if let Some(builtin) = builtin {
-            // CR claude for eric: [bug/high] Only a dynamic module's body is refused a
-            // `'name` builtin body, so any script binds any registered builtin under a
-            // signature of its own, and nothing compares that signature with what the
-            // builtin returns. Fused code reads the result as the declared type: `|x:
-            // string| -> i64 'str_trim` yields a heap address where the node-walk logs
-            // and bottoms, and `|s: string| -> string 'str_len` aborts the process in
-            // graphix_shape_mismatch. A package author's wrong return type fails the
-            // same way. Refuse a builtin body outside the package that registered the
-            // name (tests opt in), check a scalar fast call's returned kind in the
-            // kernel as the Value path does and bottom with a logged failure, and have
-            // `run!` audit every builtin value against its site's resolved return type.
-            // probe: design/review-2026-11-16/repro/a-stdlib-builtin-sig-trusted.gx
-            // (a-stdlib-01)
-            // 2026-11-27 claude: Eric ruled (2026-11-28): "I agree with refusing the
-            // label outside the package. I'm not so sure about dynamic argument and
-            // return type checking."
-            // 2026-11-27 claude: The refusal is built: a `'name` body is admitted only
-            // in the source of a registered package (`Env::package_source`: a module a
-            // package serves), under `CFlag::BindBuiltins` (harnesses and embedders
-            // that bind what they registered; `testing::Mode::flags` and three runtime
-            // tests set it), or in the editor. Any package's source may bind any
-            // builtin, since `array` binds `core_array_len`. The probe is refused by
-            // the check and by a run: "builtin function str_trim can be bound only in
-            // the source of a package". Pin: graphix-shell
-            // tests/shell/builtin_binding.rs. Not built, and Eric's to decide: the
-            // kernel's check of a scalar fast call's returned kind, and the audit of
-            // builtin values in `run!`. What is left of the hole is a package author's
-            // own wrong signature.
-            // 2026-12-01 claude: The static half of the check this asks for is built
-            // (2026-12-01, under Eric's 'definitely fix the trait gap'): a builtin made
-            // by #[builtin] records the kinds its package's build read for it
-            // (crate::sig::<name>::BUILT, BuiltIn::BUILT), and a binding under kinds
-            // its Rust side does not read or answer is refused where the binding
-            // compiles (arg::Built::admits): '|s: string| -> string 'str_len' is now
-            // refused, as is a wrong parameter kind, a wrong count, and a trait impl's
-            // method whose trait gives another kind. Pins:
-            // lang::interfaces::a_builtin_is_bound_*,
-            // a_builtin_bound_as_a_method_is_held_to_its_built_kinds. Not covered: a
-            // hand-written BuiltIn (BUILT is None), a result built as a Value (kind
-            // Any, taken on the binding's word), and anything finer than a kind (a
-            // struct's fields, an array's elements). The dynamic checks are as Eric
-            // left them.
             if flags.contains(CFlag::NoBuiltins) {
                 bail!("defining builtins is not allowed in this context")
             }
@@ -2837,31 +2771,6 @@ impl Lambda {
                      package: a program calls it by the name its package gives it"
                 )
             }
-            // XCR claude for eric: [structure/medium] A builtin's signature is written
-            // twice by rule: the binding lambda must annotate every argument and the
-            // return here (`let trim = |s: string| -> string 'str_trim`), and the
-            // package's `.gxi` declares the same type again (`val trim: fn(s: string)
-            // -> string`). The stdlib holds about 420 such pairs and netidx-admin 74,
-            // and the scaffold `graphix package create` writes starts a new package
-            // with two. Where the module's interface declares the val, let the binding
-            // take its type from it (`let trim = 'str_trim`), keeping the annotated
-            // lambda for a builtin with labeled defaults, which an interface cannot
-            // state. Found by reading; not run. (a-packages-05)
-            // 2026-11-30 claude: Built 2026-11-30 under Eric's ruling on a-stdlib-11
-            // (cr-discuss D81, 'I agree with both'): a module-level binding the
-            // interface declares takes its signature from the val. 'name alone
-            // (ExprKind::Builtin) becomes the val's lambda, and a builtin lambda short
-            // of an annotation (the form that keeps a label's default) takes its
-            // missing types, its variadic's and its header from it
-            // (graphix_types::expr::declared::declare_builtins, called by
-            // Module::compile_inner and by the build's sig generator). 340 stdlib
-            // bindings are bare now; the scaffold and netidx-admin's 74 are still to
-            // convert. A regression fails
-            // lang::interfaces::a_bare_builtin_takes_its_interface_signature,
-            // a_bare_builtin_keeps_its_declared_bound,
-            // a_builtin_lambda_takes_its_missing_types_from_the_interface,
-            // a_bare_builtin_cannot_default_a_label,
-            // a_bare_builtin_needs_a_declaration and the parser's bare_builtin.
             if argspec.iter().any(|a| a.constraint.is_none())
                 || matches!(l.vargs, Some(None))
             {

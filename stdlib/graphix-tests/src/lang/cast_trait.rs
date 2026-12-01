@@ -42,6 +42,21 @@ let p: Any = {x: 5};
     matches!(v, Ok(Value::String(s)) if &**s == r#"Sorted([1, 2, 3]) error:`InvalidCast("can't cast [3, 1] to Sorted: not sorted") Pt({x: 5, y: null}) Pt({x: 3, y: 4})"#)
 }; FuseExpect::Jit);
 
+// What `from_value` says of a value it refuses is what a union holding
+// its type says too: the deepest refusal, never "no member admits it".
+run!(
+    a_union_repeats_what_from_value_refused,
+    &with_sorted(
+        r#"
+let bad: Any = [3, 1];
+"[cast<[Sorted, null]>(bad)]"
+"#
+    ),
+    |v: Result<&Value>| {
+        matches!(v, Ok(Value::String(s)) if &**s == r#"error:`InvalidCast("can't cast [3, 1] to Sorted: not sorted")"#)
+    }
+);
+
 // json writes `to_value`'s data, and the representation at its own type
 // (a struct is an object), inside an object its type's name keys; a read
 // makes the values back, and refuses what `from_value` refuses.

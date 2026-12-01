@@ -649,7 +649,7 @@ fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
         });
         anyhow!("val {name} is declared {declared} but implemented {typ}: {e:#}{settled}")
     };
-    // XCR claude for claude: [bug/critical] This comparison runs outside the module's
+    // CR claude for claude: [bug/critical] This comparison runs outside the module's
     // own env (Module::check_body calls check_sig after it leaves with_restored_mut),
     // so a lambda parameter whose whole annotation is a type name is compared with the
     // declared type by name: a body-private type named like one the interface sees (the
@@ -670,8 +670,18 @@ fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
     // refused, case 2 (dynamic body's own C) refused at the load, case 3 (private alias
     // D = i64) accepted. No fixture pins the three cases yet: pin them before this is
     // cleared.
+    // 2026-12-01 claude: A second look (2026-12-01) found this not fixed: probe case 1
+    // reproduces as first observed. With m.gxi 'val g: fn(x: Number) -> string;' and
+    // m.gx 'type Number = string; let g = |x: Number| x', --check exits 0 and the run
+    // dumps core; GRAPHIX_DBG_BIND shows 'CONTAINS Number >= Number -> Ok(true)', so
+    // the body's Number and core's are still compared by name. A dynamic module has the
+    // same hole (sig 'val g: fn(x: Number) -> string', source 'type Number = string;
+    // let g = |x: Number| x': the load succeeds and a call panics in fusion/kernel.rs,
+    // 'runtime I64(48) does not match the compiled String slot'). Case 2 is refused at
+    // the load ('C is already defined in this scope') and case 3 is accepted. No pin
+    // covers case 1 or 2.
 
-    // XCR claude for claude: [bug/medium] Only a lambda implementation that is not
+    // CR claude for claude: [bug/medium] Only a lambda implementation that is not
     // generalized reaches this arm, which means a written let (`let h = |x| x; h <-
     // |x| x`), and its second remedy cannot be followed. A let annotated `fn<'a:
     // Any>(..)` is refused as a quantified function type outside a definition's
@@ -687,6 +697,17 @@ fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
     // by its bounds.manifest line, the check's own message. Left: the fixture's
     // written text and the 'quantified annotation on the let' way out in
     // design/module_system.md, for the manifest fold (step 4 of the plan).
+    // 2026-12-01 claude: A second look (2026-12-01): the code and the fixture are
+    // done (check_val is bounds::fits and its own message;
+    // rank2_val_over_a_written_let_names_the_annotation pins that message with no
+    // remedy, though its name is stale now). What this CR's last note left is not:
+    // design/module_system.md still describes the old check in the present tense,
+    // about fifty lines from 'Type::sig_matches pairs each open implementation cell'
+    // on (SigMatch::paired, module::Holder::of, module.rs::hold_paired, 'a
+    // quantified annotation on the let' as a way out), and again in its summary
+    // list; design/must_reject.md and design/env_independent_typerefs.md name
+    // hold_paired and sig_matches too. None of those exist. Left: rewrite those
+    // passages as the check is built, and rename the fixture.
 
     // a binding the check typed is its declaration where one instance of
     // it fits the declaration, its variables constants
@@ -1842,7 +1863,7 @@ impl<R: Rt> Module<R> {
             Ok(())
         })?;
         match body {
-            // XCR claude for claude: [bug/medium] A val implemented by a lambda whose
+            // CR claude for claude: [bug/medium] A val implemented by a lambda whose
             // parameter is annotated with a type the module's body declares (`type V =
             // i64; let f = |x: V| x` under `val f: fn(x: i64) -> i64`) is refused,
             // `undefined type V in foo`: a static module at the check, a dynamic one at
@@ -1873,6 +1894,14 @@ impl<R: Rt> Module<R> {
             // (write_through_a_deep_nest_of_typedef_applications_ends then refused with
             // other words). A body-private name with a variable argument, inside a val's
             // implementation, is still this CR's case.
+            // 2026-12-01 claude: A second look (2026-12-01): the probe passes and the
+            // three pins are real, but the original symptom still shows for a GENERIC
+            // alias private to the body. foo.gxi 'val f: fn(x: Array<'a>) -> i64;' with
+            // foo.gx 'type V<'a> = Array<'a>; let f = |x: V<'a>| 0' is refused: 'val f is
+            // declared fn(x: Array<'a>) -> i64 but implemented fn(x: V<'a: unbound>) ->
+            // i64: undefined type V in foo'; the same for 'let f: fn(x: V<'a>) -> i64 =
+            // |x| 0' and for a dynamic module. '|x: Array<'a>| 0' checks, and so does the
+            // alias where the body returns x. No pin covers it.
             Body::Static => check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes),
             Body::Dynamic { sig_env, .. } => ctx.with_restored_mut(sig_env, |ctx| {
                 check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes)

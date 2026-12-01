@@ -561,24 +561,6 @@ impl<X: GXExt> GX<X> {
         }
     }
 
-    // XCR claude for claude: [test-gap/medium] design/debugger.md says a debugger that
-    // changes what a program computes is a bug, and nothing but one hand-written
-    // program holds it to that (a_watched_program_computes_the_same in
-    // stdlib/graphix-tests/tests/shared/debugger.rs). Add a fuzzer lane: run each
-    // generated program alone and with a session attached that watches every binding
-    // the program wrote, and compare the two traces per cycle, as Pair::Prune compares
-    // a pruned walk with an unpruned one. Found by reading; not run. (debugger-02)
-    // 2026-11-27 claude: Built: Pair::Watched(mode) in graphix-fuzz (watched.rs) runs
-    // each program alone and with a session that watches every binding its author
-    // wrote, in both engines, and holds the traces equal; a session that dies is a
-    // divergence too. Shown to fail by a mutation (a watch that writes its value
-    // again: DIVERGENCE on 'let x = 1; let y = x + 1; y'). Its first corpus run found
-    // the debugger reading a deleted instance's type (fixed: gx::debug::Named). What
-    // catches a regression: graphix-fuzz's
-    // a_watched_run_agrees_with_the_run_alone, the corpus pin
-    // clone-wake-root-jul2026/01 under regress, and
-    // a_deleted_instances_binding_is_survived in
-    // stdlib/graphix-tests/tests/shared/debugger.rs. Not soaked: the fleet is down.
     /// Tell each session what the cycle that just ran produced for it,
     /// take its expressions' values out of the embedder's `batch`, and
     /// hold the program where a break or the last step owed says so.

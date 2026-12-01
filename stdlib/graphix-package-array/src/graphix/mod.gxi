@@ -88,18 +88,6 @@ type Direction = [
     `Descending
 ];
 
-// XCR claude for claude: [structure/low] `sort` takes no key and this package has no
-// `reverse` (list has one), so a table sorted by a column is map to `(key, row)` pairs,
-// sort, map back, once per column, and the row type must itself be `Ordered` because
-// the pairs are what is sorted. Add `sort_by(a, f)` with a key callback (stable,
-// comparing keys alone) and `reverse`: both are what a table or a list view reaches for
-// first. probe: design/review-2026-11-16/repro/a-language-table-sort.gx (a-language-10)
-// 2026-11-27 claude: Built: `array::reverse` and `array::sort_by(#dir, #numeric, a,
-// f)`, stable, comparing the keys alone (the rows need no order), over the one sort
-// `sort` runs (`graphix_package_core::sort_by_key`). Regression: lib_tests::array
-// `array_reverse`, `array_sort_by_compares_keys_alone_and_is_stable`,
-// `array_sort_by_follows_its_key`, `array_sort_by_key_is_ordered`, and the skill
-// stdlib.md cases.
 /// return a new copy of a sorted ascending (by default). If numeric is true then
 /// values will be cast to numbers before comparison, resulting in a numeric sort
 /// even if the values are strings.

@@ -91,3 +91,26 @@ fn a_read_of_a_declared_variables_bound_narrows_nothing() {
     assert_eq!(ran.stdout.lines().last(), Some("5"), "{}", ran.stdout);
     assert!(!ran.stderr.contains("ELAB-AUDIT"), "{}", ran.stderr);
 }
+
+/// A builtin called through a function value builds as its direct call
+/// does: its unread quantifier settles at the call's run, never by a
+/// refusal the check did not make.
+#[test]
+fn a_builtin_called_through_a_function_value_builds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for binds in [
+        "let f = sys::net::publish;",
+        "let f = (sys::net::publish, 1).0;",
+        "let mk = || sys::net::publish;\n  let f = mk();",
+    ] {
+        let program = format!("seq {{\n  {binds}\n  f(\"/local/x\", 10)\n}}\n");
+        let ran = graphix(
+            dir.path(),
+            &program,
+            &["--no-cache", "--expand"],
+            &[("GRAPHIX_ELAB_AUDIT", "1")],
+        );
+        assert!(ran.status.success(), "{binds}: {}", ran.stderr);
+        assert!(!ran.stderr.contains("ELAB-AUDIT"), "{binds}: {}", ran.stderr);
+    }
+}

@@ -571,28 +571,6 @@ conversion between bytes and strings/arrays, concatenation, and a
 flexible binary encode/decode system with control over endianness and
 variable-length encoding.</p>
 <pre><code class="language-graphix">use super::Result;
-// XCR claude for claude: [structure/medium] Eric (11-29): "we should add read only
-// memory mapping of files to Buf". Nothing maps a file today: `sys::fs::read_all`
-// copies it into memory. Add a read-only mapping that answers `bytes` backed by the
-// mapping (`bytes::Bytes::from_owner` over a `memmap2::Mmap`, so slices of it share
-// it), in `sys::fs` beside the other file calls or here if core may open a file.
-// To settle when it is built: a file truncated under a mapping faults the process
-// (SIGBUS), which a doc line or a private copy-on-write mapping has to answer for, and
-// a mapped `bytes` passed to a kernel is read like any other. (buffer-mmap-01)
-// 2026-11-29 claude: Built as `sys::fs::mmap(path) -&gt; Result&lt;bytes, `IOError(string)&gt;`
-// (core opens no file): a read-only `memmap2::Mmap` behind `Bytes::from_owner`, so
-// every slice shares it and the mapping ends with the last of them; an empty file is
-// no bytes, and only a regular file maps. The truncation fault is answered by the doc
-// alone (fs.gxi, the book, the skill): a private mapping does not prevent it, since
-// pages past a new end fault whatever the mapping kind. Regressions fail
-// lib_tests::fs::read::test_mmap_* (five) and
-// fs::test::a_part_of_mapped_bytes_keeps_the_mapping.
-// 2026-11-29 claude: Eric ruled (2026-11-29) on the truncation fault: "There's nothing
-// we can do about that, and I don't see it as a reason not to support mmap, it's true
-// in rust as well." The doc stands as the answer. He also weighed a writable mapping
-// and would not add one: it could not be a `bytes`, a handle to it is a file that
-// cannot grow, and what is left (shared memory, concurrent writers) wants Rust written
-// to the problem.
 /// Convert bytes to a UTF-8 string.
 val to_string: fn(b: bytes) -&gt; Result&lt;string, `EncodingError(string)&gt;;
 

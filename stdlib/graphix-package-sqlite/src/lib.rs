@@ -168,18 +168,6 @@ impl ImageState for QueryEv {
     }
 }
 
-// XCR claude for claude: [risk/low] sqlite::query runs through TypedRead, which takes
-// EvalCachedAsync's default CANCEL_SAFE = true, unlike exec, exec_batch, begin, commit,
-// rollback and close. Its blocking work cannot be stopped, so at a sleep the query
-// keeps running while the site forgets it, and after the wake the site's next call does
-// not wait for it: a query that writes (INSERT .. RETURNING) can be overtaken by the
-// next one. async_sleep_outputs.md lists every sqlite op as not cancel-safe. Fix: give
-// ReadFormat a CANCEL_SAFE const (default true) that TypedRead forwards, and set it
-// false for Query. Found by reading; not run. (http-sqlite-db1-06)
-// 2026-11-29 claude: 11-29: sqlite::query no longer rides TypedRead: its own reader
-// (QueryEv) sets CANCEL_SAFE = false, as the other sqlite calls do. No test pins it:
-// the overtaking the CR describes was found by reading and is not reproduced, so a
-// revert to true would pass the suite.
 impl EvalCachedAsync for QueryEv {
     const NAME: &str = crate::sig::sqlite_query::NAME;
     const CANCEL_SAFE: bool = false;
@@ -311,6 +299,20 @@ async fn sqlite_close(conn: ConnectionValue) -> Value {
         None => closed(),
     })
     .await
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    // A query's work is on a blocking thread no drop stops, so its site
+    // counts it until it ends, as it does the other sqlite calls.
+    #[test]
+    fn a_query_finishes_across_a_sleep() {
+        assert!(!<QueryEv as EvalCachedAsync>::CANCEL_SAFE);
+        assert!(!<__sqlite_exec_ev as EvalCachedAsync>::CANCEL_SAFE);
+        assert!(!<__sqlite_close_ev as EvalCachedAsync>::CANCEL_SAFE);
+    }
 }
 
 graphix_derive::defpackage! {

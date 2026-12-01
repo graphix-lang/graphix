@@ -3,7 +3,7 @@ use crate::{
     abstract_value::{self, CastHook},
     env::Env,
     errf,
-    expr::union_members,
+    expr::{parser::parse_literal_value, union_members},
     format_with_flags, list, rep,
     stack::ensure_sufficient,
     typ::{
@@ -1781,26 +1781,6 @@ impl Type {
                 Err(e) => deepest(&mut refused, e),
             }
         }
-        // XCR claude for claude: [bug/medium] A union that reads no member answers this
-        // and drops what its members said: `tier` returns a refusal and every caller
-        // but the tagged one discards it. So `cast<[Sorted, null]>` and a json read of
-        // an optional `Sorted` field lose the reason its `from_value` gave ("not
-        // sorted"), which design/abstract_cast.md says the cast's error repeats, and a
-        // bad field deep inside an optional struct is reported as the whole value
-        // against the whole union. Give `CastFail` the depth it was raised at and
-        // report the deepest refusal tried (the first on a tie), this text only when no
-        // member was tried. `CastFail`'s doc says a union keeps its last failure; it
-        // keeps none. probe:
-        // design/review-2026-11-16/repro/t-cast-union-drops-refusal.gx (t-cast-02)
-        // a member's refusal says more than this only where it was raised
-        // inside the value, or by the member's own `Cast` implementation
-        // 2026-11-29 claude: Built 11-29 with D68's error paths: a union keeps the
-        // refusal raised deepest in the value (CastFail::depth: the steps of its path,
-        // and one more where a Cast implementation gave the reason) and reports it in
-        // place of 'no member admits it'. The probe prints 'not sorted' on all three
-        // lines, the json one under its path 's:'. A regression fails
-        // typ::cast::tests::a_refusal_names_the_path_of_what_it_refused and
-        // lang::cast_trait::json_round_trip_through_cast.
         match refused {
             Some(e) if e.depth() > 0 => Err(e),
             _ => Err(self.cast_fail("no member admits it", v)),
@@ -3928,12 +3908,27 @@ fn overflowed(v: &Value, parsed: Option<&Value>, c: &Value) -> bool {
 }
 
 /// The scalar the text `s` parses as: a number, a bool, a datetime or a
-/// duration; `None` for anything else.
+/// duration, the last two as a literal writes one or as interpolation
+/// prints it ([`printed_time`]); `None` for anything else.
 fn parsed_scalar(s: &str) -> Option<Value> {
     literal(s)
         .ok()
         .filter(|p| text_scalars().contains(Typ::get(p)))
         .or_else(|| long_integer(s))
+        .or_else(|| printed_time(s))
+}
+
+/// The datetime or the duration `s` is as interpolation prints one
+/// (`2020-01-01 00:00:00 UTC`, `90.s`), which `str::parse` reads too. A
+/// cast writes another text for each (RFC 3339, seconds) and reads both.
+fn printed_time(s: &str) -> Option<Value> {
+    let (first, last) = (*s.as_bytes().first()?, *s.as_bytes().last()?);
+    let starts = first.is_ascii_digit() || matches!(first, b'-' | b'+');
+    if !starts || !last.is_ascii_alphabetic() {
+        return None;
+    }
+    parse_literal_value(s)
+        .filter(|v| matches!(v, Value::DateTime(_) | Value::Duration(_)))
 }
 
 /// Integer text too long for every integer type: the decimal it names
@@ -4619,6 +4614,31 @@ pub(crate) mod tests {
         for unnamed in [Unnamed::Dropped, Unnamed::Refused] {
             let missing = read(&env, &t, object(&named[..1]), unnamed).unwrap_err();
             assert!(missing.ends_with("the field qty is missing"), "{missing}");
+        }
+    }
+
+    // A datetime and a duration are read from the text a cast writes and
+    // from the one interpolation prints; a text that is neither is refused,
+    // and a string member of a union keeps the text.
+    #[test]
+    fn a_time_is_read_from_both_its_text_forms() {
+        let cast = |t: &str, s: &str| {
+            let (env, t) = typed(&[], t);
+            t.cast_value(&env, Value::String(arcstr::ArcStr::from(s)))
+        };
+        let at = cast("datetime", "2020-01-01T00:00:00+00:00");
+        assert!(matches!(at, Value::DateTime(_)), "{at}");
+        assert_eq!(cast("datetime", "2020-01-01 00:00:00 UTC"), at);
+        assert_eq!(cast("[datetime, null]", "2020-01-01 00:00:00 UTC"), at);
+        let long = cast("duration", "90.0");
+        assert!(matches!(long, Value::Duration(_)), "{long}");
+        assert_eq!(cast("duration", "90.s"), long);
+        assert_eq!(cast("[i64, duration]", "90.s"), long);
+        assert_eq!(cast("[string, duration]", "90.s"), Value::String(literal!("90.s")));
+        for (t, s) in
+            [("datetime", "2020-01-01 UTC"), ("duration", "90.x"), ("duration", "s")]
+        {
+            assert!(matches!(cast(t, s), Value::Error(_)), "{t} read {s}");
         }
     }
 

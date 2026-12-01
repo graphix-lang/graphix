@@ -989,7 +989,15 @@ point: <code>cast&lt;string&gt;(3.0)</code> is <code>"3.0"</code>), converts bet
 a datetime (Unix seconds) or a duration (seconds), turns a bool into a
 number (1 or 0), or reads an array of numbers as bytes; anything else,
 such as <code>cast&lt;bool&gt;(1)</code>, <code>cast&lt;string&gt;([1, 2])</code> or <code>cast&lt;Array&lt;i64&gt;&gt;(5)</code>,
-is an <code>InvalidCast</code> error.
+is an <code>InvalidCast</code> error.</p>
+<p>A datetime and a duration have two text forms, on purpose. String
+interpolation, <code>println</code> and <code>sprintf</code> write the one a person reads:
+<code>2020-01-01 00:00:00 UTC</code> and <code>90.s</code>. <code>cast&lt;string&gt;</code> writes the one
+another program reads: <code>2020-01-01T00:00:00+00:00</code> (RFC 3339) and <code>90.0</code>
+(seconds). A cast from a string reads both, as <code>str::parse</code> does, so
+either text comes back as the value it was. Interpolation prints any
+value; <code>cast&lt;string&gt;</code> converts scalars only, so bytes, null and
+composites are an <code>InvalidCast</code> there.
 Reading data whose type
 the program cannot see, a netidx subscription or a json document, is
 type-directed instead: <code>sys::net::subscribe</code> returns the type you annotate
@@ -7267,28 +7275,6 @@ conversion between bytes and strings/arrays, concatenation, and a
 flexible binary encode/decode system with control over endianness and
 variable-length encoding.</p>
 <pre><code class="language-graphix">use super::Result;
-// XCR claude for claude: [structure/medium] Eric (11-29): "we should add read only
-// memory mapping of files to Buf". Nothing maps a file today: `sys::fs::read_all`
-// copies it into memory. Add a read-only mapping that answers `bytes` backed by the
-// mapping (`bytes::Bytes::from_owner` over a `memmap2::Mmap`, so slices of it share
-// it), in `sys::fs` beside the other file calls or here if core may open a file.
-// To settle when it is built: a file truncated under a mapping faults the process
-// (SIGBUS), which a doc line or a private copy-on-write mapping has to answer for, and
-// a mapped `bytes` passed to a kernel is read like any other. (buffer-mmap-01)
-// 2026-11-29 claude: Built as `sys::fs::mmap(path) -&gt; Result&lt;bytes, `IOError(string)&gt;`
-// (core opens no file): a read-only `memmap2::Mmap` behind `Bytes::from_owner`, so
-// every slice shares it and the mapping ends with the last of them; an empty file is
-// no bytes, and only a regular file maps. The truncation fault is answered by the doc
-// alone (fs.gxi, the book, the skill): a private mapping does not prevent it, since
-// pages past a new end fault whatever the mapping kind. Regressions fail
-// lib_tests::fs::read::test_mmap_* (five) and
-// fs::test::a_part_of_mapped_bytes_keeps_the_mapping.
-// 2026-11-29 claude: Eric ruled (2026-11-29) on the truncation fault: "There's nothing
-// we can do about that, and I don't see it as a reason not to support mmap, it's true
-// in rust as well." The doc stands as the answer. He also weighed a writable mapping
-// and would not add one: it could not be a `bytes`, a handle to it is a file that
-// cannot grow, and what is left (shared memory, concurrent writers) wants Rust written
-// to the problem.
 /// Convert bytes to a UTF-8 string.
 val to_string: fn(b: bytes) -&gt; Result&lt;string, `EncodingError(string)&gt;;
 
@@ -7728,18 +7714,6 @@ type Direction = [
     `Descending
 ];
 
-// XCR claude for claude: [structure/low] `sort` takes no key and this package has no
-// `reverse` (list has one), so a table sorted by a column is map to `(key, row)` pairs,
-// sort, map back, once per column, and the row type must itself be `Ordered` because
-// the pairs are what is sorted. Add `sort_by(a, f)` with a key callback (stable,
-// comparing keys alone) and `reverse`: both are what a table or a list view reaches for
-// first. probe: design/review-2026-11-16/repro/a-language-table-sort.gx (a-language-10)
-// 2026-11-27 claude: Built: `array::reverse` and `array::sort_by(#dir, #numeric, a,
-// f)`, stable, comparing the keys alone (the rows need no order), over the one sort
-// `sort` runs (`graphix_package_core::sort_by_key`). Regression: lib_tests::array
-// `array_reverse`, `array_sort_by_compares_keys_alone_and_is_stable`,
-// `array_sort_by_follows_its_key`, `array_sort_by_key_is_ordered`, and the skill
-// stdlib.md cases.
 /// return a new copy of a sorted ascending (by default). If numeric is true then
 /// values will be cast to numbers before comparison, resulting in a numeric sort
 /// even if the values are strings.
@@ -7813,52 +7787,7 @@ val max: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
 val position: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Option&lt;i64&gt; throws 'e;
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="map-1"><a class="header" href="#map-1">Map</a></h1>
-<pre><code class="language-graphix">// XCR claude for claude: [structure/medium] A collection callback's state belongs to its
-// slot's position, in a Map as in an Array: when key "a" leaves `{a, b, c}`, b's
-// callback takes over a's count and c's takes b's. A set of live things (connections,
-// rows that each hold an editor or a subscription) therefore cannot drop a member
-// without handing every later member another's state, and the tcp server I wrote can
-// only grow its connection array. Key a Map's slots by key and give the Array and List
-// HOFs a `#key` function, or say in each HOF's doc that state is per position and a
-// removal reassigns it. It needs a ruling: it changes which callback instance survives
-// a removal. probe: design/review-2026-11-16/repro/a-stdlib-slot-identity-positional.gx
-// (a-stdlib-03)
-// 2026-11-29 claude: Eric (2026-11-29), on the review item this belongs to: "there is
-// no good reason for the graphix api for tcp listener to mirror the system call api, we
-// should change it to an handler base api as all the other servers have". Built:
-// `sys::tcp::serve(#addr, #handler)` gives each connection an instance of its handler,
-// so a set of connections is no longer a collection a program keeps. Not ruled: whether
-// a Map callback slot is keyed by its key, which this CR asks.
-// 2026-11-30 claude: Still so on 2026-12-01, after the map loops became intrinsics over
-// (k, v) in both engines: the probe prints the observed lines above ({"b" =&gt; 4, "c" =&gt;
-// 3} at tick 4). Its callback is spelled map::map_kv(conns, |id, _| ..) now, since a
-// map callback no longer takes a pair.
-// 2026-11-30 claude: Eric ruled (2026-12-01): 'Yes, stdlib-03 is indeed a problem, and
-// I now even understand it. I agree that keeping slot state indexed by key is the
-// correct solution.' A Map's callback slot keeps its state with its key; the Array and
-// List `#key` is not part of the ruling.
-// 2026-11-30 claude: Eric ruled on Array and List (2026-12-01): 'index is the key, if
-// you remove something from the middle, it shifts, and that's just the nature of the
-// beast IMHO'. No `#key`: their slots stay positions. Built so far (2026-12-01): the
-// node-walk keeps a Map's slot with its key (MapCollection::kept_slots, take_source's
-// keyed path) for every map loop and fold; this probe prints {"b" =&gt; 3, "c" =&gt; 2} at
-// tick 4 in both engines; pins lib_tests::map::a_map_slot_keeps_its_state_with_its_key
-// and an_array_slot_keeps_its_state_with_its_position. Not done: a fused map loop keeps
-// a row a slot for each nested loop in its body, and a fused fold tells a new slot, by
-// position, so the engines disagree on when a result fires after a key is replaced
-// (values agree). Eric: no de-fusing for it; the fused rows are to follow the key.
-// 2026-11-30 claude: The fused half is built (2026-12-01), with no fusion refused: a
-// fused loop over a map gives each slot a row that follows its key
-// (BodyCx::claim_keyed, graphix_walk_keyed; design/kernel_instance_state.md), a map's
-// fold reads which keys are new and whether a kept key moved, and both engines fire
-// alike on design's keyfuse shapes. A regression fails
-// lib_tests::map::a_map_slot_keeps_its_state_with_its_key (node-walk slots by key),
-// an_array_slot_keeps_its_state_with_its_position (arrays stay positional),
-// a_fused_map_loop_fires_as_its_keys_change,
-// nested_fused_map_loops_fire_as_their_keys_change and
-// a_fused_map_loop_keeps_its_rows_while_its_map_stands (each in interp, jit, par and
-// jit_par, the fused loops under #[native]).
-/// A map is a collection of its values, as `Collection` has it: `map`,
+<pre><code class="language-graphix">/// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
 /// callback takes the key and the value, two arguments. A map's pairs as an array, in
@@ -8137,15 +8066,6 @@ val find: fn(#pat: string, s: string) -&gt; Option&lt;i64&gt;;
 /// will return "💖💖"
 val sub: fn(#start:i64, #len:i64, s: string) -&gt; Result&lt;string, `StrError(string)&gt;;
 
-// CR claude for eric: [structure/low] A value has two text forms and each reader takes
-// one. Interpolation, `println` and `sprintf("%s")` write a datetime as `2020-01-01
-// 00:00:00 UTC` and a duration as `90.s`; `cast&lt;string&gt;` writes
-// `2020-01-01T00:00:00+00:00` and `90.0`. `parse` reads both, `cast&lt;datetime&gt;` and
-// `cast&lt;duration&gt;` refuse the printed form, and `cast&lt;string&gt;` refuses bytes,
-// composites and null, which interpolation prints. Make `cast&lt;string&gt;` of a scalar the
-// text interpolation writes and have `cast` from a string read what `parse` reads, so
-// there is one text form and not two. probe:
-// design/review-2026-11-16/repro/a-stdlib-text-forms.gx (a-stdlib-12)
 /// parse `s` as a value of the annotated type, reading what Graphix
 /// prints for one. A string is the text itself. Any other type reads the
 /// text as a literal (a number, string, bool, null, datetime, duration or
@@ -9932,32 +9852,7 @@ val patch: fn(
 <p>The <code>json</code> module provides JSON serialization and deserialization.
 <code>json::read</code> uses type-directed deserialization — the target type is
 inferred from the type annotation at the call site.</p>
-<pre><code class="language-graphix">// XCR claude for claude: [structure/high] A struct target refuses an object holding a
-// field it does not name (the struct arm of `Type::cast_int`: "struct size mismatch"),
-// so a program cannot read the three fields it wants out of a document that has more,
-// as most API replies `http::rest` fetches do. `toml::read` of a config with one extra
-// key and `sqlite::query` over `select *` are refused the same way. The same read
-// coerces scalars (`"qty": "5"` reads as 5), and its error names neither a missing
-// field nor the path of a bad one: it prints the whole document. For the typed readers,
-// read the fields the target names and drop the rest, with a `#strict` label for the
-// closed reading, and put the field path in the error; `cast` can stay exact. The
-// book's json chapter says none of this. probe:
-// design/review-2026-11-16/repro/a-stdlib-json-extra-field.gx (a-stdlib-02)
-// 2026-11-29 claude: Eric ruled (11-29, D68): the typed readers take the fields the
-// target names and drop the rest, with an optional #strict: bool, default false, for
-// the closed reading ('adding a #strict bool optional arg default false was my thought
-// exactly'); cast stays exact; scalars stay coerced ('yes keep coercion'). The error
-// naming the path is mine to build with it.
-// 2026-11-29 claude: Built 11-29 as ruled: the typed readers (json, toml, pack,
-// sqlite::query) drop a field the target does not name and take ?#strict: bool for the
-// closed reading (typ::cast's Unnamed, read by the struct arm); a refusal names the
-// field and the path (CastFail's path); cast stays exact; the json chapter and data.md
-// say it. A regression fails lib_tests::json::json_reads_the_fields_its_target_names,
-// toml_and_pack_read_the_fields_their_target_names,
-// sqlite::sqlite_query_reads_the_columns_its_target_names and
-// typ::cast::tests::a_struct_reads_the_fields_it_names. The probe now prints what it
-// expected.
-use sys::io::{BufRead, Write};
+<pre><code class="language-graphix">use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the text is not JSON, a value does
 /// not read as the type asked, the stream failed, or the stream has ended.
@@ -14933,18 +14828,6 @@ let clicks = 0;
 )]
 </code></pre>
 <p><img src="ui/gui/./media/hello.png" alt="Hello GUI" /></p>
-<!-- XCR claude for claude: [doc-drift/low] The walk-through never says why hello.gx
-writes `|c| clicks <- c ~ clicks + 1`. A handler that reads state must sample it on its
-argument; written `|c| clicks <- clicks + 1`, the body does not depend on the click and
-re-fires itself every cycle from the moment the widget is built. This is the
-graphix-lang skill's first rule that bites, and only button.md mentions it. Add it to
-this list. probe: design/review-2026-11-16/repro/book-ui-a-unsampled-handler-loop.sh
-(TUI analogue: the unsampled handler floods redraws, the sampled one is idle)
-(book-ui-a-03) -->
-<!-- 2026-11-27 claude: The walk-through's list now explains the handler, which
-hello.gx writes as `|c| on c { clicks <- clicks + 1 }` since on blocks were built
-(4513fea67), and what the unclocked form does; button.md says the same. Nothing but a
-reader catches a regression here: the example itself is built by examples_compile. -->
 <p>A few things to notice:</p>
 <ul>
 <li><code>use gui::{window, ..}</code> imports <code>window</code> from the top-level GUI module, which also holds the shared types like <code>Length</code>, <code>Padding</code>, and <code>Theme</code> (write <code>gui::Length</code>, or import them by name too).</li>

@@ -1251,7 +1251,7 @@ fn native_residue<'a, 'n, R: Rt>(
 /// The log target of a running program's failures: an error nothing
 /// handles, a hot operator's failure, a definition assertion a run-time
 /// bind breaks. An embedder shows or routes them through its logger.
-// XCR claude for eric: [structure/medium] Which failures an author hears of depends on
+// CR claude for claude: [structure/medium] Which failures an author hears of depends on
 // the engine and on two flags. In a default run of the probe a division by zero inside
 // a function, a `$` that drops an index error and a seq stalled on that `$` print
 // nothing; `--no-fusion` reports the division alone, and the dropped errors reach only
@@ -1269,6 +1269,18 @@ fn native_residue<'a, 'n, R: Rt>(
 // either engine. A regression fails graphix-shell/tests/shell/swallowed_error_logs.rs
 // (a_failed_division_is_reported_by_both_engines,
 // reports_reach_stderr_without_a_log_directory).
+// 2026-12-01 claude: A second look (2026-12-01): the probe's three failures are
+// reported once by both engines and both pins are real, but the engines still differ
+// for a numeric type with no register form. A failed division or remainder over v32,
+// v64, z32, z64 or decimal goes through emit_value_arith_node to graphix_value_div /
+// graphix_value_rem, and value_arith (fusion/emit_helpers.rs) turns the failure into a
+// fresh bottom with no report, where the node-walk reports it (node/op.rs). 'v64:7 /
+// zv', 'decimal:7.0 / zd' and 'z64:7 % zz' print nothing fused (under #[native] too)
+// and one line each with --no-fusion: /home/eric/ptmp/d69/xcr-review-12-01/vdiv.gx. The
+// division pin covers i64 and u32 only, and design/debugging.md says more than is true
+// ('Both engines report an integer division's failure in the same words'). Left: report
+// from value_arith with the site, as report_int_div has it, and pin a varint and a
+// decimal.
 pub const FAILURE_TARGET: &str = "graphix::failure";
 
 /// The log target of an error a `$` dropped: a warning that names the

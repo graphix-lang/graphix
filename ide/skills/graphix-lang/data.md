@@ -69,6 +69,13 @@ under distinct tags: `[i64, string]`, `[Port, u8]` and `` [string, `A] ``
 are refused (`JsonData`/`TomlData`); tag the members, `` [`N(i64),
 `S(string)] ``.
 
+A datetime and a duration have TWO text forms: interpolation, `println`
+and `sprintf` write `2020-01-01 00:00:00 UTC` and `90.s`; `cast<string>`
+writes `2020-01-01T00:00:00+00:00` and `90.0` (seconds), the form to hand
+another program. `cast` from a string and `str::parse` read both.
+`cast<string>` converts scalars only (bytes, null and composites are
+`InvalidCast`); interpolation prints anything.
+
 A whole float prints with its point (`3.0`) in interpolation, `println` and
 `cast<string>`, so the text reads back as a float (`cast<[i64, f64]>("3.0")`
 is 3.0); a scale-zero decimal prints plainly without a trailing point,

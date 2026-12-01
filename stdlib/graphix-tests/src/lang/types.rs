@@ -1207,6 +1207,30 @@ run!(
     )
 );
 
+// A datetime and a duration have two text forms on purpose: interpolation
+// prints one for a reader, a cast writes one for another program, and a
+// cast from a string reads both, as `str::parse` does.
+run!(
+    a_time_casts_back_from_either_text_form,
+    r#"{
+  let d = datetime:"2020-01-01T00:00:00Z";
+  let u = duration:90.s;
+  (
+    "[d]",
+    cast<string>(d)$,
+    "[u]",
+    cast<string>(u)$,
+    cast<datetime>("[d]")$ == d,
+    cast<datetime>(cast<string>(d)$)$ == d,
+    cast<duration>("[u]")$ == u,
+    cast<duration>(cast<string>(u)$)$ == u
+  )
+}"#,
+    prints(
+        r#"["2020-01-01 00:00:00 UTC", "2020-01-01T00:00:00+00:00", "90.s", "90.0", true, true, true, true]"#
+    )
+);
+
 // A decimal prints plainly, as a float does, and reads back exactly.
 run!(
     cast_prints_a_decimal_plainly,
@@ -17984,6 +18008,19 @@ run!(
 }"#,
     prints("i64:1");
     FuseExpect::Jit
+);
+// The same through a wrapper nothing annotates: its instance's cells take
+// the bound as the caller decides them.
+run!(
+    lower_bound_reaches_the_bounds_own_cells_through_an_inferred_wrapper,
+    r#"{
+  let f0 = 'a0: ['a1, bool], 'a1: ['a2, duration] |x0: 'a0, x2: 'a2| x2;
+  let f = |a, b| f0(a, b);
+  let w0: [null, string] = null;
+  let g = |u| f(w0, u);
+  (g("s"), g(1))
+}"#,
+    prints(r#"["s", i64:1]"#)
 );
 run!(
     lower_bound_reaches_the_bounds_own_cells_decided_by_a_caller_in_a_block_widens_them,

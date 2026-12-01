@@ -328,23 +328,6 @@ macro_rules! compare_op {
     };
 }
 
-// XCR claude for eric: [structure/medium] `x == null` over `x: [i64, null]` and a
-// variant union compared with one of its tags are refused ("both operands must be one
-// type") though the right operand is a member of the left one's type, so the commonest
-// comparison in ordinary code needs `opt::is_none` or a select, and the message names
-// neither. The arithmetic refusal over a nullable or a Result advises "cast one side
-// explicitly" where the fix is `x$ + 1`. Decide whether `==` and `!=` admit an operand
-// whose type the other's holds (both are values of the wider type), and either way name
-// `$`, `opt::is_none` or a select in both messages when one operand's type is the
-// other's plus null or an error. probe:
-// design/review-2026-11-16/repro/a-language-check-refusals.sh (cases 6 to 8)
-// (a-language-09)
-// 2026-11-27 claude: Both halves are built. The check by bounds admits a comparison
-// where one operand's type holds the other's (`x == null`, `x == 3` over `[i64, null]`,
-// a variant union against one of its tags; CLAUDE.md, Operators), so no `opt::is_none`
-// or select is needed there. The arithmetic refusal now names the fix
-// (x-diagnostics-02): `x + 1` over a nullable or a Result says `$` takes the null or
-// the error off an operand. Regression: the skill SKILL.md cases.
 compare_op!(Eq, ==, false);
 compare_op!(Ne, !=, false);
 compare_op!(Lt, <, true);
@@ -792,28 +775,6 @@ pub(crate) fn arith_rule(
     out: &Type,
 ) -> Result<()> {
     let checked = op.is_checked();
-    // XCR claude for claude: [readability/medium] "(cast one side explicitly)"
-    // never works as written: cast returns a Result, so `cast<i64>(x) + 1` over
-    // a nullable x and `cast<f64>(x) + y` for i64 + f64 are refused again with
-    // the same advice. The common case, a nullable or a Result operand (`x + 1`
-    // over `[i64, null]`, `a[1] + 1`), needs `x$`, which the message never
-    // names, and `s + 1` over a string misses the interpolation hint that
-    // string + string gets. Choose the advice from the operands: `x$`/`x?` on
-    // an operand Strip::of would take, `cast<T>(x)$` for two numeric
-    // primitives, interpolation for a string, nothing otherwise. probe:
-    // design/review-2026-11-16/repro/x-diagnostics-arith-cast-advice.sh
-    // (x-diagnostics-02)
-    // 2026-11-18 claude: On bounds-spike the old operand rule and its '(cast
-    // one side explicitly)' text are deleted with the old check; the refusal is
-    // now 'cannot compute with +: arithmetic is fn<'a: Number + Singleton>...'
-    // over the solver's leaf, which gives no advice at all. The fix proposed
-    // (advice chosen from the operands) applies to that message.
-    // 2026-11-27 claude: Built as proposed (`arith_advice`): `$` where an
-    // operand holds a null or an error beside its number, a cast where the
-    // operands are two numeric types, interpolation where one is a string,
-    // nothing otherwise. Regression: the skill SKILL.md cases ("`$` takes the
-    // null or the error off an operand", "cast one operand to the other's
-    // type", "to join strings, interpolate").
     let told = |e| {
         let told = format_compact!(
             "cannot compute with {}: arithmetic is fn<'a: Number + Singleton>(x: \

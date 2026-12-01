@@ -83,58 +83,6 @@ a LEVEL, and a level lives at module scope driven by a variable the
 steps write (§6). A seq block is an ordered issuer of effects that
 waits between them, not primarily a value producer.
 
-<!-- XCR claude for claude: [structure/medium] Between a reactive body, where every write
-and effect is sampled by hand (about 252 `~` in the admin port's 4,378 lines, on 139 of
-its 326 connects), and a seq, whose value arrives the cycle after its trigger and so
-cannot answer a key handler's `Stop, there is no form that clocks a block of effects to
-one event in that event's cycle. The lowering of a seq block statement already samples
-each connect and call on the step's entry; the same lowering over one event, with no
-machine (`on e { a <- x; f(y); v }`), is not the sync subset: nothing runs in sequence
-inside the cycle. It would replace the first, second and fifth bite rules of the skill
-with one construct. Short of that, teach `|c| seq c { .. }` as the handler form where no
-answer is needed: no TUI or GUI example uses seq. probe:
-design/review-2026-11-16/repro/a-language-seq-cycle-late.gx (a-language-04) -->
-<!-- 2026-11-27 claude: Eric ruled (2026-11-27, going through the language design
-review): build `on`. His read: `on x { y <- z }` lowers to `y <- x ~ z`. His answers:
-(1) what is sampled follows the seq rule, every outer read in the block's text; (2) a
-read of a binding the block also writes sees the old value; (3) where a read has no
-value at the event the action does not happen, it is not paid later (`~!`); (4) the
-event's value can be bound, as `seq let` does. He asked to see real code before the
-details are fixed: the lowering, the admin port's handlers rewritten and what they
-showed are D58 in ~/ptmp/cr-discuss.md. -->
-<!-- 2026-11-27 claude: Eric ruled (2026-11-27, D58): each outer binding the block reads
-is sampled alone on the event (`k ~! v`, one sample a binding), since one snapshot of
-every read with no waiting cancels the whole block while any one read has no value; and
-a connect's right side, a call or the block's result that reads no variable is sampled
-on the event too, so a constant acts once an event. What the block makes itself (a
-`let`, a pattern bind, an async result) is left alone. My picks, not ruled on: a lambda
-written inside the block reads live, `live(e)` reads live, `on` is a keyword. One
-consequence to document: a stateful call in the block sees only the values at the events
-(`on k { count(x) }` counts the events, where `k ~ count(x)` counts every `x`). Real
-code and the runs: D58 in ~/ptmp/cr-discuss.md, ~/ptmp/on-block. -->
-<!-- 2026-11-27 claude: Eric's wording for it (2026-11-27), to use in the book and the
-skill: "we're allowing everything to latch asynchronously and releasing the values on
-the clock pulse". It holds in the details: a binding is a latch and not a queue (a value
-that came and went between two pulses is not seen); an empty latch releases nothing; a
-write made on the pulse lands after it, so every read on the pulse sees the value from
-before it; state inside the block is in the clock's domain (a count there counts
-pulses); and what the block starts asynchronously completes off the clock. -->
-<!-- 2026-11-27 claude: Built: 4513fea67 (design/on_blocks.md; pins lang::on_blocks,
-expr::seq::on's unit tests, parser on_parses, graphix-fuzz/findings/on-block-nov2026).
-Two things I told Eric before building were wrong and the build corrects them: a lambda
-written in the block reads the event's values, as one written in a seq step reads its
-snapshot (I had said it reads live, and that seq did the same); and `on` was not free as
-a word, the admin port had four variables named `on`, renamed. Found while building: a
-read through a reference follows its target, so `*r` is sampled on the event too, or `on
-k { *r <- *r + 1 }` feeds itself; a call with no argument has nothing for the event to
-fire and is documented as not issued; `catch` and a dynamic module are refused in the
-block. -->
-<!-- 2026-11-27 claude: Addressed: on blocks are built and applied across the stdlib's
-Graphix, the book's examples and the admin port. What catches a regression:
-lang::on_blocks (17 tests in four modes), the unit tests of expr::seq::on, parser
-on_parses, the corpus pins graphix-fuzz/findings/on-block-nov2026, the tui package's
-examples_test and the admin port's tests, which now run handlers written with on. The
-warning (a-language-02) and the loop log (a-language-07) are their own CRs. -->
 ## 3. Not the sync subset
 
 An earlier design (`sync { let mut ..; for v in a { .. } }`, removed
@@ -210,23 +158,6 @@ integer-sequence builtin `seq(i, j)` is `range(i, j)`.
 lists are not built; a `select` inside a seq is an ordinary expression
 step.
 
-<!-- XCR claude for eric: [structure/medium] A seq has no step that waits for the next
-event of a stream, which is what request-then-reply over a socket needs. In the probe
-`let r2 = live(answers)` after a write completes at once on the previous reply, so three
-requests give the first reply, the first again, then the second; `once(live(answers))`
-does the same, `live(skip(#n: 1, answers))` stalls, and only `live(once(answers))` or
-`live(answers ~ answers)` wait, a spelling no doc shows. Give it a name (`next(e)` as a
-step, lowered to the form that works), or document `live(once(e))` in the seq chapter
-and the skill's seq.md with a `cases` pin. probe:
-design/review-2026-11-16/repro/a-language-seq-await-next-event.gx (a-language-05) -->
-<!-- 2026-11-27 claude: Built: `await(e)` is a seq step that completes on the first fire
-of `e` since its run was started that no earlier step of the run read (Eric's ruling of
-2026-11-27, D62: the name, and the horizon at the run's start if it was small to build,
-which it was). It lowers to `live(core::once(e))`, marked; the machine drops the awaited
-inputs' older pending fires when a run starts, and a step that awaits is never entered
-in its predecessor's cycle. The check warns of a step that is a bare `live(v)`. The
-probe with `await(answers)` gives ["= 3", "= 30", "ERR"]. A regression fails
-stdlib/graphix-tests/src/lang/seq_await.rs. -->
 ## 5. Semantics
 
 **Run.** A run starts when the trigger fires while no run is in

@@ -391,42 +391,6 @@ impl<R: Rt> Select<R> {
 // after the first cycle? A constant source has every slot born then, so warning there
 // would be noise. probe:
 // design/review-2026-11-16/repro/x-rerun-4-slot-constant-no-warning.gx (x-rerun-4-04)
-// XCR claude for claude: [structure/high] The check warns of a constant action in an arm
-// but not of the commonest handler mistake: a lambda that writes or performs Io and
-// never reads a named parameter, so nothing in it is driven by the call. In the probe
-// `let save = |c| select valid { .. }` shows its error text in the first cycle and
-// writes the file as soon as the form is valid, with no press at all. Warn where a
-// lambda whose `LambdaDef` facts say it writes or performs reads none of its named
-// parameters, and let `|_|` silence it; census both repos first. probe:
-// design/review-2026-11-16/repro/a-language-handler-ignores-event.gx (a-language-02)
-// 2026-11-27 claude: Eric ruled (2026-11-27, going through the language design
-// review): build the warning. A lambda that writes or performs and reads none of its
-// named parameters is warned of, `|_|` silences it, and both repos are censused for
-// false positives first.
-// 2026-11-27 claude: Built for writes: a function whose own text writes a binding and
-// names none of its parameters is warned of at the lambda's compile
-// (warn_undriven_writes; `|_|` silences it; pin lang::select::undriven_write_warning).
-// The probe's `save` handler is caught, since it writes `status`. Census, run with the
-// warning made an error: nothing in the stdlib, the book's examples and fences, the
-// skill or the admin port triggers it; two test fixtures that ignore a parameter on
-// purpose do (lang::errors::a_catch_asleep_with_raises_in_flight_lets_its_step_pass,
-// graphix-fuzz tests::queue_twins_hold_and_settle). Not built, so this stays a CR: the
-// 'performs Io' half, a handler that only calls an effect and ignores its parameter
-// (`|c| println("x")`), which needs the definition's facts and cannot be read off its
-// text.
-// 2026-11-27 claude: The effect half is built (`warn_undriven_effect`, at the
-// definition's check, where its body's calls are resolved): a function that names none
-// of its parameters and makes a call that acts (an async or Io builtin given an
-// argument, or a function that prints, raises or writes a binding it does not own) is
-// warned of; `|_|` silences it. Census, the whole gate with the warning made an error:
-// nothing in the stdlib, the book's examples and fences, the skill, the TUI examples or
-// the admin port (47 of 47); seven test fixtures that ignore a parameter on purpose
-// (lib_tests::typecheck::hof_init_json_read and hof_list_init_json_read and
-// lib_tests::tcp::tcp_accept_busy_trigger, an `init` callback that ignores its index;
-// three of lang::seq_calls, a function a seq step calls with a unit;
-// lang::types::written_body_annotation_variable_is_monomorphic). Not seen: an effect
-// inside a callback the function hands on (`|c| array::map(xs, |x| println(x))`).
-// Regression: lang::select::undriven_effect_warning beside undriven_write_warning.
 fn warn_constant_action<R: Rt>(
     ctx: &CompileCtx<R>,
     flags: BitFlags<CFlag>,

@@ -4355,28 +4355,6 @@ impl Solving {
         }
     }
 
-    // XCR claude for claude: [bug/high] This returns before passing any lower bound
-    // when the site's callee DECLARES no quantifier, but a function whose bounds
-    // were inferred (`let f = |a, b| f0(a, b)` over a declared `f0`) holds its
-    // bounded cells under no declared name. A definition that calls it closes with
-    // its signature's cell above nothing, so the check accepts what the build
-    // refuses: `let g = |u| f(w0, u); g("s")` passes `--check` and the build says
-    // "an instance at fn(u: string) -> string of a definition typed fn(u: [null,
-    // string]) -> [null, string]", and `g(1)` is accepted by the check where `f0`
-    // called directly is refused. Test the reached cells instead (return when none
-    // is open with a conjunct), and pin the
-    // `lower_bound_reaches_the_bounds_own_cells_*` programs through an inferred
-    // wrapper. probe:
-    // design/review-2026-11-16/repro/t-settle-lower-into-kept-inferred-callee.gx
-    // (graphix-fuzz check prints DIVERGENCE) (t-settle-02)
-    // 2026-11-19 claude: On bounds-spike lower_into_kept is deleted with the old
-    // check: a definition's close is the solver's generalize, where this moved.
-    // The probe: --check and --no-cache --expand both exit 0 for g("s"), so check
-    // and build agree. With g(1) the check accepts: 'a2 takes [null, string, i64],
-    // sound under the rule that a cell's type is the union of what flows in (Eric
-    // 11-17, R1 dropped). No pin yet: pin both programs as accepted before this is
-    // cleared.
-
     /// Close the definition of a generic binding of type `t`, checked one
     /// level deeper than `depth`: what `t` reaches stays, as the scheme's
     /// variables; every other cell the check has met since `mark` is

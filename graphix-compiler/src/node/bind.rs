@@ -918,7 +918,7 @@ impl<R: Rt> Bind<R> {
         if b.typ.is_some() {
             crate::defer_written_names(ctx, &self.typ, &self.spec)?;
         }
-        // XCR claude for claude: [bug/low] `written` is true when any name of the
+        // CR claude for claude: [bug/low] `written` is true when any name of the
         // pattern is written, and the whole value is then held to one instance:
         // `let (f, n) = (|x| x, 1); n <- 2; (f(1), f("s"))` is refused at `f("s")`
         // ("i64 does not contain string", naming neither the write nor a fix)
@@ -937,6 +937,20 @@ impl<R: Rt> Bind<R> {
         // parts, check_by_bounds). Pin:
         // lang::quantified::a_literal_s_name_beside_a_written_one_is_generic ([i64:1,
         // "s"]).
+        // 2026-12-01 claude: A second look (2026-12-01) found the note above false on
+        // the tree: a written name still holds every name of its pattern to one
+        // instance. bind.rs's parts_defined is false when any name of the pattern is
+        // written, so the whole let is Held::Value, and check_value's 'written' is
+        // any-name too. 'let (f, n) = (|x| x + x, 1); (f(1), f(1.5))' checks; with 'n <-
+        // 2;' added it is refused ('cannot compute with [i64, f64]: both operands must
+        // be one numeric type'), and so is 'let (f, g) = (|x| x, |y| y + y); f <- |x:
+        // i64| x + 1; (f(1), g(1), g(1.5))'. The probe's three programs print ok only
+        // because one instance of '|x| x' widens to [i64, string], which is also why the
+        // pin a_literal_s_name_beside_a_written_one_is_generic cannot fail: it uses the
+        // identity. Neither remedy this CR offers was applied: written leaves are not
+        // held alone, generics.md says nothing of a written sibling, and the refusal
+        // names neither the write nor a fix. A pin that tells the two apart: '|x| x + x'
+        // at (f(1), f(1.5)) beside a written sibling.
 
         // a write compiled after this let makes it one value after all
         let written = written(ctx, &self.pattern);

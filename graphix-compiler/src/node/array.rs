@@ -602,26 +602,6 @@ impl<R: Rt> ArrayRef<R> {
             return Ok(());
         }
         let source_typ = self.source.typ();
-        // XCR claude for eric: [bug/low] An index over a source typed as a union of
-        // two array types is refused here with "Array<i64> does not contain
-        // [Array<i64>, Array<string>]": the element variable takes the first member
-        // and the second fails, so the message states a requirement nobody wrote
-        // and names nothing to annotate. ArraySlice refuses the same source, and
-        // array::len and array::map refuse it with the same shape of message. A
-        // tuple union's `.0` reads the union of its members and a slice pattern
-        // over this same value checks, so the value can be taken apart but not
-        // indexed or measured. Either relate each array member separately and union
-        // the element types into etyp, or refuse in words that say to select on the
-        // value or give it one array type. probe:
-        // design/review-2026-11-16/repro/x-engine-collections-index-union-of-arrays.gx
-        // (x-engine-collections-03)
-        // 2026-11-19 claude: On bounds-spike the old relation here (the element
-        // variable taking the first member) is deleted with the old check; the
-        // solver's Use::Element reads the element each member holds, the first option
-        // above. The probe's four forms (xs[0], xs[0..1], array::len(xs),
-        // array::map(xs, |x| 1)) check and build (--expand exit 0). Pin:
-        // lang::arrays::index_union_of_arrays (an index and a len over [Array<string>,
-        // Array<i64>], prints [i64:2, i64:2]).
 
         // whatever the source turns out to be gives the element: an array's,
         // or a byte

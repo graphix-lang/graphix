@@ -1,28 +1,3 @@
-// XCR claude for claude: [structure/high] A struct target refuses an object holding a
-// field it does not name (the struct arm of `Type::cast_int`: "struct size mismatch"),
-// so a program cannot read the three fields it wants out of a document that has more,
-// as most API replies `http::rest` fetches do. `toml::read` of a config with one extra
-// key and `sqlite::query` over `select *` are refused the same way. The same read
-// coerces scalars (`"qty": "5"` reads as 5), and its error names neither a missing
-// field nor the path of a bad one: it prints the whole document. For the typed readers,
-// read the fields the target names and drop the rest, with a `#strict` label for the
-// closed reading, and put the field path in the error; `cast` can stay exact. The
-// book's json chapter says none of this. probe:
-// design/review-2026-11-16/repro/a-stdlib-json-extra-field.gx (a-stdlib-02)
-// 2026-11-29 claude: Eric ruled (11-29, D68): the typed readers take the fields the
-// target names and drop the rest, with an optional #strict: bool, default false, for
-// the closed reading ('adding a #strict bool optional arg default false was my thought
-// exactly'); cast stays exact; scalars stay coerced ('yes keep coercion'). The error
-// naming the path is mine to build with it.
-// 2026-11-29 claude: Built 11-29 as ruled: the typed readers (json, toml, pack,
-// sqlite::query) drop a field the target does not name and take ?#strict: bool for the
-// closed reading (typ::cast's Unnamed, read by the struct arm); a refusal names the
-// field and the path (CastFail's path); cast stays exact; the json chapter and data.md
-// say it. A regression fails lib_tests::json::json_reads_the_fields_its_target_names,
-// toml_and_pack_read_the_fields_their_target_names,
-// sqlite::sqlite_query_reads_the_columns_its_target_names and
-// typ::cast::tests::a_struct_reads_the_fields_it_names. The probe now prints what it
-// expected.
 use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the text is not JSON, a value does

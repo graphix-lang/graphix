@@ -984,6 +984,17 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == r#"["1 s", "s 1", "1 s"]"#)
 );
 
+// Below the top too: a constructor nested in a let's pattern stands over
+// a union of several members, as it does in a select arm.
+run!(
+    let_destructures_a_union_under_a_tuple,
+    r#"{
+  let f = |v: ([(i64, i64), (string, string)], bool)| { let ((a, b), c) = v; "[a][b][c]" };
+  (f(((1, 2), true)), f((("s", "t"), false)))
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == r#"["12true", "stfalse"]"#)
+);
+
 run!(let_over_a_union_refuses_a_member_it_misses, r#"{
   let f = |v: [(i64, string), (string, i64, bool)]| { let (x, y) = v; x };
   f((1, "s"))

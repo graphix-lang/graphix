@@ -417,26 +417,6 @@ impl<F> ImageState for TypedRead<F> {
     }
 }
 
-// XCR claude for claude: [structure/medium] `json::read`, `toml::read` and `pack::read`
-// ride the async reader built for `sqlite::query`, though their `parse` awaits nothing:
-// a read answers a cycle after its text, where `str::parse` and every writer answer at
-// once. A program that shows a reply beside its parsed body prints each new reply with
-// the previous body, a read in a select arm is a call the arm's sleep aborts, and the
-// book's json, toml and pack chapters do not say the read is async. Make the three text
-// readers `typed_fast_builtin!` builtins as `str::parse` is, keeping `TypedRead` for
-// sqlite, or offer both and say which is which. probe:
-// design/review-2026-11-16/repro/a-stdlib-json-read-async.gx (a-stdlib-06)
-// 2026-11-29 claude: Eric ruled (11-29, D68): 'I'm ok with making it syncronous if the
-// data is available, for example it's passed a string, but I don't want to lose the
-// proper queuing behavior if it's passed a channel'. The three text readers take a
-// string or bytes only (a stream is read first, since b763dbc5c), so the data is always
-// at hand: they become synchronous, and sqlite::query keeps the async reader.
-// 2026-11-29 claude: Built 11-29: core's TypedRead is an EvalCached (Stateless, cached,
-// as the json writers are), so json::read, toml::read and pack::read answer in the
-// cycle their text arrives; sqlite::query has an async reader of its own (sqlite's
-// QueryEv). The probe prints each text beside its own parse. A regression fails
-// lib_tests::json::text_reads_answer_in_the_cycle_of_their_text. Reading a stream (D69:
-// a BufRead input, read_many) is built over this and is asynchronous.
 impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
     const NAME: &str = F::NAME;
     const EFFECT: Effect = Effect::Stateless(None);

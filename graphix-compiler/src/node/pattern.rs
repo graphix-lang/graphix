@@ -926,21 +926,6 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
     })
 }
 
-// XCR claude for claude: [bug/low] Only the value's top-level members are fitted one
-// by one; a union under a constructor falls to plain containment, which binds the
-// pattern's cells to its first member and fails on the next. So `let ((a, b), c) =
-// v` over `([(i64, i64), (string, string)], bool)` is refused, "matches only part
-// of", though the pattern matches every value; `let (p, c) = v; let (a, b) = p` and
-// a select arm `((a, b), c)` check. Judge the fit by `Type::narrow_pattern`, as a
-// select arm does, for one member as for several; `StructPatternNode::covers` has
-// to go member by member with it. probe:
-// design/review-2026-11-16/repro/c-pattern-written-union-destructure-refutable.sh
-// (programs 8, 9 and 11) (c-pattern-06)
-// 2026-11-18 claude: On bounds-spike the old let fit (fits_every_member, misfit) is
-// deleted with the old check; a let's pattern is a one-arm select (destructure).
-// The probe's eleven programs all check now, 8 included. No pin yet: pin programs
-// 8, 9 and 11 before this is cleared.
-
 // CR claude for claude: [readability/low] The refusal prints `ptyp`, the checker's
 // predicate for the pattern, whose cells nothing bound when the fit failed: `let (a, b)
 // = x` over `[(i64, i64), null]` says "('_8190: unbound, '_8191: unbound) matches only
