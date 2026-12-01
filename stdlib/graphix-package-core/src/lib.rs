@@ -17,6 +17,7 @@ use futures::{
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CompileCtx, ExecCtx, FastFn, IoSite, Node, Refs, Rt, Scope,
     Tag, TagValue, TagView, TypedFastFn, WriteTarget,
+    arg::Built,
     effects::{Effect, IoCall},
     env::Env,
     err, errf,
@@ -1519,7 +1520,7 @@ macro_rules! fast_builtin {
             Some(::graphix_compiler::FastCall::Plain($fc)),
             $crate::CachedArgs<$ev>);
     };
-    (@impl $(#[$meta:meta])* $vis:vis $alias:ident, $ev:ident, $name:literal, $fc:path, $fast:expr, $wrapped:ty $(, $check:path)?) => {
+    (@impl $(#[$meta:meta])* $vis:vis $alias:ident, $ev:ident, $name:literal, $fc:path, $fast:expr, $wrapped:ty $(, $check:path)? $(; $built:expr)?) => {
         $(#[$meta])*
         #[allow(non_camel_case_types)]
         #[derive(Debug, Default)]
@@ -1532,6 +1533,7 @@ macro_rules! fast_builtin {
             const EFFECT: ::graphix_compiler::effects::Effect =
                 ::graphix_compiler::effects::Effect::Stateless($fast);
             const NAME: &str = $name;
+            $(const BUILT: Option<::graphix_compiler::arg::Built> = Some($built);)?
 
             fn eval(
                 &mut self,
@@ -1593,6 +1595,7 @@ impl<R: Rt, T: EvalCached<R>, const START: usize, const END: usize> EvalCached<R
     const EFFECT: Effect = T::EFFECT;
     const ORDER_ARG: Option<usize> = Some(START);
     const ORDERED: bool = T::ORDERED;
+    const BUILT: Option<Built> = T::BUILT;
 
     fn init(
         ctx: &mut CompileCtx<R>,
@@ -1657,7 +1660,7 @@ macro_rules! typed_fast_builtin {
         $crate::typed_fast_builtin!(@impl $(#[$meta])* $vis $alias, $ev, $name, $fc,
             Some(::graphix_compiler::FastCall::Typed($fc)));
     };
-    (@impl $(#[$meta:meta])* $vis:vis $alias:ident, $ev:ident, $name:literal, $fc:path, $fast:expr) => {
+    (@impl $(#[$meta:meta])* $vis:vis $alias:ident, $ev:ident, $name:literal, $fc:path, $fast:expr $(; $built:expr)?) => {
         $(#[$meta])*
         #[allow(non_camel_case_types)]
         #[derive(Debug, Default)]
@@ -1687,6 +1690,7 @@ macro_rules! typed_fast_builtin {
             const EFFECT: ::graphix_compiler::effects::Effect =
                 ::graphix_compiler::effects::Effect::Stateless($fast);
             const NAME: &str = $name;
+            $(const BUILT: Option<::graphix_compiler::arg::Built> = Some($built);)?
 
             fn init(
                 _ctx: &mut ::graphix_compiler::CompileCtx<R>,
@@ -2116,6 +2120,8 @@ pub trait EvalCached<R: Rt>:
     /// See `graphix_compiler::BuiltIn::ORDERED`.
     const ORDERED: bool = false;
     const ORDER_ARG: Option<usize> = None;
+    /// See `graphix_compiler::BuiltIn::BUILT`.
+    const BUILT: Option<Built> = None;
 
     fn init(
         _ctx: &mut CompileCtx<R>,
@@ -2181,6 +2187,7 @@ impl<R: Rt, T: EvalCached<R>> BuiltIn<R> for CachedArgs<T> {
     const NAME: &str = T::NAME;
     const ORDERED: bool = T::ORDERED;
     const ORDER_ARG: Option<usize> = T::ORDER_ARG;
+    const BUILT: Option<Built> = T::BUILT;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -2281,6 +2288,9 @@ impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
 // against (QueueFn::update's QueueFnErr under -> 'a is as this CR says).
 pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static {
     const NAME: &str;
+
+    /// See `graphix_compiler::BuiltIn::BUILT`.
+    const BUILT: Option<Built> = None;
 
     const CALLS: Calls = Calls::Fifo;
 
@@ -2738,6 +2748,7 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
 
 impl<R: Rt, T: EvalCachedAsync> BuiltIn<R> for CachedArgsAsync<T> {
     const NAME: &str = T::NAME;
+    const BUILT: Option<Built> = T::BUILT;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,

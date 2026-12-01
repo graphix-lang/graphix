@@ -117,6 +117,9 @@ pub fn emit() -> Result<()> {
 
     let blob = serialize::pack_index(&entries)?;
     fs::write(&blob_path, &blob).with_context(|| format!("writing {blob_path:?}"))?;
+    let mut traits = sig::Traits::default();
+    interfaces.values().for_each(|sig| traits.add_interface(sig));
+    bodies.iter().for_each(|(_, exprs)| traits.add(exprs));
     let mut sigs = sig::Sigs::default();
     for (rel, exprs) in &bodies {
         let file = rel.to_string_lossy();
@@ -126,10 +129,10 @@ pub fn emit() -> Result<()> {
                 .with_context(|| format!("the builtins {file} binds"))?,
             None => None,
         };
-        sigs.add(&file, declared.as_deref().map_or(&exprs[..], |d| &d[..]))?
+        sigs.add(&file, declared.as_deref().map_or(&exprs[..], |d| &d[..]), &traits)?
     }
     for (rel, sig) in &interfaces {
-        sigs.add_interface(&format!("{}.gxi", rel.display()), sig)?
+        sigs.add_interface(&format!("{}.gxi", rel.display()), sig, &traits)?
     }
     fs::write(&sig_path, sigs.write())
         .with_context(|| format!("writing {sig_path:?}"))?;

@@ -5,9 +5,10 @@ use super::{
     Arg, ArgKind, At, BindExpr, BindSig, Expr, ExprKind, LambdaBody, LambdaExpr, Name,
     Sig, SigKind, StructurePattern, WrittenAt,
 };
-use crate::typ::{FnArgKind, FnType, Type};
+use crate::typ::{FnArgKind, FnType, TVar, Type};
+use ahash::AHashMap;
 use anyhow::{Result, anyhow};
-use arcstr::ArcStr;
+use arcstr::{ArcStr, literal};
 use poolshark::local::LPooled;
 use triomphe::Arc;
 
@@ -66,6 +67,36 @@ pub fn annotate_lambda(value: &Expr, sig: &FnType) -> Expr {
         body: l.body.clone(),
     }));
     e
+}
+
+/// The method signature, a fresh copy, instantiated at an
+/// implementation target: `self := target`, in its positions and in its
+/// variables' bounds alike, and a variable named like one the target
+/// holds renamed apart, so the two never read as one. Every variable of
+/// a declared signature is its own, so the substitution runs under all of
+/// them as quantifiers ([`Type::replace_tvars`]).
+pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
+    let mut ours: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    sig.collect_tvars_through_bounds(&mut ours);
+    let mut names: LPooled<Vec<ArcStr>> =
+        ours.keys().filter(|n| n.as_str() != "self").cloned().collect();
+    names.sort_unstable();
+    let own =
+        FnType { quantifiers: Arc::from_iter(names.iter().cloned()), ..sig.clone() };
+    let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+    known.insert(literal!("self"), target.clone());
+    let at = Type::Fn(Arc::new(own)).replace_tvars(&known);
+    let Type::Fn(at) = &at else {
+        unreachable!("a substituted function type is a function type")
+    };
+    let renamed = |q: &ArcStr| match names.iter().position(|n| n == q) {
+        Some(i) => at.quantifiers[i].clone(),
+        None => q.clone(),
+    };
+    FnType {
+        quantifiers: sig.quantifiers.iter().map(renamed).collect(),
+        ..(**at).clone()
+    }
 }
 
 /// `'name` alone as the lambda `sig` spells without its types: its

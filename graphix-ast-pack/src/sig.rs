@@ -7,14 +7,20 @@
 use anyhow::{Result, bail};
 use compact_str::{CompactString, format_compact};
 use graphix_types::{
-    arg::kind_path,
-    expr::{Expr, ExprKind, LambdaBody, LambdaExpr, Sig, SigKind},
+    arg::Kind,
+    expr::{
+        BindExpr, Expr, ExprKind, ImplExpr, LambdaBody, LambdaExpr, Sig, SigKind,
+        TraitExpr,
+        declared::{annotate_lambda, method_sig_at},
+    },
     typ::Type,
 };
+use netidx_core::path::Path;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt::{self, Write},
 };
+use triomphe::Arc;
 
 /// Where a generated module finds the kinds.
 const ARG: &str = "::graphix_package::__private::graphix_compiler::arg";
@@ -38,37 +44,43 @@ pub fn ident(name: &str) -> CompactString {
     }
 }
 
-fn kind(typ: Option<&Type>) -> CompactString {
-    let kinds = format_compact!("{ARG}::kind");
-    match typ {
-        Some(t) => kind_path(&kinds, t),
-        None => format_compact!("{kinds}::Any"),
+/// The kind a binding writes for a position, none where it writes no
+/// type there.
+fn kind(typ: Option<&Type>) -> Option<Kind> {
+    typ.map(Kind::of)
+}
+
+/// The kind two bindings of a builtin give one position: the one that
+/// writes a type decides where the other writes none, and where they
+/// write different kinds no one kind reads both.
+fn agreed(a: Option<Kind>, b: Option<Kind>) -> Option<Kind> {
+    match (a, b) {
+        (None, k) | (k, None) => k,
+        (Some(a), Some(b)) if a == b => Some(a),
+        (Some(_), Some(_)) => Some(Kind::Any),
     }
 }
 
-/// The more exact of two kinds written for one parameter: the one that
-/// is not `Any`, or `Any` where they name different kinds.
-fn agreed(a: &CompactString, b: &CompactString) -> CompactString {
-    let any = kind(None);
-    match (a == &any, b == &any) {
-        (true, _) => b.clone(),
-        (_, true) => a.clone(),
-        (false, false) if a == b => a.clone(),
-        (false, false) => any,
-    }
+/// A kind no binding writes is any.
+fn path(k: Option<Kind>) -> CompactString {
+    k.unwrap_or(Kind::Any).path(&format_compact!("{ARG}::kind"))
+}
+
+fn kind_expr(k: Option<Kind>) -> CompactString {
+    k.unwrap_or(Kind::Any).expr(&format_compact!("{ARG}::Kind"))
 }
 
 struct Param {
     name: CompactString,
-    kind: CompactString,
+    kind: Option<Kind>,
 }
 
 /// A builtin as one binding of it declares it.
 struct Builtin {
     params: Vec<Param>,
     /// The kind of each variadic argument, where it takes them.
-    vargs: Option<CompactString>,
-    ret: CompactString,
+    vargs: Option<Option<Kind>>,
+    ret: Option<Kind>,
     /// Where it is bound, for a message.
     at: CompactString,
     /// The binding as written, for the module's doc.
@@ -109,12 +121,12 @@ impl Builtin {
             )
         }
         for (p, o) in self.params.iter_mut().zip(&other.params) {
-            p.kind = agreed(&p.kind, &o.kind)
+            p.kind = agreed(p.kind, o.kind)
         }
         if let (Some(v), Some(o)) = (&mut self.vargs, &other.vargs) {
-            *v = agreed(v, o)
+            *v = agreed(*v, *o)
         }
-        self.ret = agreed(&self.ret, &other.ret);
+        self.ret = agreed(self.ret, other.ret);
         Ok(())
     }
 
@@ -184,8 +196,8 @@ impl Builtin {
             }
             writeln!(out, "        }}")?
         }
-        let all = self.params.iter().map(|p| (p.name.as_str(), &p.kind));
-        let all = all.chain(self.vargs.iter().map(|k| ("args", k)));
+        let all = self.params.iter().map(|p| (p.name.as_str(), p.kind));
+        let all = all.chain(self.vargs.iter().map(|k| ("args", *k)));
         writeln!(out, "        pub mod index {{")?;
         for (i, (f, _)) in all.clone().enumerate() {
             writeln!(out, "            pub const {f}: usize = {i};")?
@@ -202,11 +214,72 @@ impl Builtin {
         writeln!(out, "        }}")?;
         writeln!(out, "        pub mod kind {{")?;
         for (f, k) in all {
-            writeln!(out, "            pub type {f} = {k};")?
+            writeln!(out, "            pub type {f} = {};", path(k))?
         }
         writeln!(out, "        }}")?;
-        writeln!(out, "        pub type Ret = {};", self.ret)?;
+        writeln!(out, "        pub type Ret = {};", path(self.ret))?;
+        let params = self.params.iter().map(|p| kind_expr(p.kind)).collect::<Vec<_>>();
+        writeln!(out, "        pub const BUILT: {ARG}::Built = {ARG}::Built {{")?;
+        writeln!(out, "            params: &[{}],", params.join(", "))?;
+        match self.vargs {
+            None => writeln!(out, "            vargs: None,")?,
+            Some(k) => writeln!(out, "            vargs: Some({}),", kind_expr(k))?,
+        }
+        writeln!(out, "            ret: {},", kind_expr(self.ret))?;
+        writeln!(out, "        }};")?;
         writeln!(out, "    }}")
+    }
+}
+
+/// The traits a package declares, by name. A build has no scope to
+/// resolve a trait's name in, so an implementation is read as one of
+/// the trait of that name here, where there is exactly one: the compiler
+/// refuses the binding where that was another trait's
+/// (`graphix_types::arg::Built::admits`).
+#[derive(Default)]
+pub struct Traits<'a>(BTreeMap<&'a str, Vec<&'a TraitExpr>>);
+
+impl<'a> Traits<'a> {
+    /// Take the traits the interface `sig` declares.
+    pub fn add_interface(&mut self, sig: &'a Sig) {
+        for si in sig.iter() {
+            if let SigKind::Trait(t) = &si.kind {
+                self.0.entry(t.name.name.as_str()).or_default().push(t)
+            }
+        }
+    }
+
+    /// Take the traits the module `exprs` declares, at any depth.
+    pub fn add(&mut self, exprs: &'a [Expr]) {
+        for e in exprs {
+            if let ExprKind::Trait(t) = &e.kind {
+                self.0.entry(t.name.name.as_str()).or_default().push(t)
+            }
+            e.for_each_child(&mut |c| self.add(std::slice::from_ref(c)))
+        }
+    }
+
+    /// The methods of `im` with each lambda's missing types those its
+    /// trait declares for the method, at the implementation's target.
+    fn declared(&self, im: &ImplExpr) -> Option<Vec<Expr>> {
+        let name = Path::basename(&im.head.trait_name.0)?;
+        let [t] = self.0.get(name)?.as_slice() else { return None };
+        let methods = im.methods.iter().map(|m| {
+            let ExprKind::Bind(b) = &m.kind else { return m.clone() };
+            let decl = b
+                .pattern
+                .single_bind()
+                .and_then(|n| t.methods.iter().find(|d| d.name.name == *n));
+            let Some(decl) = decl else { return m.clone() };
+            let sig = method_sig_at(&decl.typ, &im.head.target);
+            let mut m = m.clone();
+            m.kind = ExprKind::Bind(Arc::new(BindExpr {
+                value: annotate_lambda(&b.value, &sig),
+                ..(**b).clone()
+            }));
+            m
+        });
+        Some(methods.collect())
     }
 }
 
@@ -216,35 +289,57 @@ pub struct Sigs(BTreeMap<CompactString, Builtin>);
 
 impl Sigs {
     /// Take the builtins the interface in `file` binds: a trait's default
-    /// bodies are its expressions.
-    pub fn add_interface(&mut self, file: &str, sig: &Sig) -> Result<()> {
+    /// bodies are its expressions, each with its method's types.
+    pub fn add_interface(
+        &mut self,
+        file: &str,
+        sig: &Sig,
+        traits: &Traits,
+    ) -> Result<()> {
         sig.iter().try_for_each(|si| match &si.kind {
-            SigKind::Trait(t) => t
-                .methods
-                .iter()
-                .filter_map(|m| m.default.as_ref())
-                .try_for_each(|body| self.add(file, std::slice::from_ref(body))),
+            SigKind::Trait(t) => t.methods.iter().try_for_each(|m| match &m.default {
+                Some(body) => self.add(file, &[annotate_lambda(body, &m.typ)], traits),
+                None => Ok(()),
+            }),
             _ => Ok(()),
         })
     }
 
     /// Take the builtins the module in `file` binds.
-    pub fn add(&mut self, file: &str, exprs: &[Expr]) -> Result<()> {
+    pub fn add(&mut self, file: &str, exprs: &[Expr], traits: &Traits) -> Result<()> {
         exprs.iter().try_for_each(|e| {
-            e.fold(Ok(()), &mut |acc: Result<()>, e| {
-                acc?;
-                let ExprKind::Lambda(l) = &e.kind else { return Ok(()) };
-                let LambdaBody::Builtin(name) = &l.body else { return Ok(()) };
-                let b = Builtin::of(file, e, l);
-                match self.0.entry(CompactString::from(name.as_str())) {
-                    Entry::Vacant(v) => {
-                        v.insert(b);
-                        Ok(())
-                    }
-                    Entry::Occupied(mut o) => o.get_mut().merge(name, b),
+            match &e.kind {
+                ExprKind::Impl(im) => {
+                    return match traits.declared(im) {
+                        Some(methods) => self.add(file, &methods, traits),
+                        None => self.add(file, &im.methods, traits),
+                    };
                 }
-            })
+                ExprKind::Lambda(l) => {
+                    if let LambdaBody::Builtin(name) = &l.body {
+                        return self.bind(name, Builtin::of(file, e, l));
+                    }
+                }
+                _ => (),
+            }
+            let mut res = Ok(());
+            e.for_each_child(&mut |c| {
+                if res.is_ok() {
+                    res = self.add(file, std::slice::from_ref(c), traits)
+                }
+            });
+            res
         })
+    }
+
+    fn bind(&mut self, name: &str, b: Builtin) -> Result<()> {
+        match self.0.entry(CompactString::from(name)) {
+            Entry::Vacant(v) => {
+                v.insert(b);
+                Ok(())
+            }
+            Entry::Occupied(mut o) => o.get_mut().merge(name, b),
+        }
     }
 
     /// The module, as Rust source.
@@ -274,13 +369,21 @@ mod test {
     use arcstr::ArcStr;
     use graphix_types::expr::{Origin, Source, parser};
 
+    fn origin(file: &str, src: &str) -> Origin {
+        Origin::new(None, Source::Vfs(ArcStr::from(file)), ArcStr::from(src))
+    }
+
     fn sigs(modules: &[&str]) -> Result<String> {
-        let mut sigs = Sigs::default();
-        for (i, src) in modules.iter().enumerate() {
+        let parse = |(i, src): (usize, &&str)| {
             let file = format!("m{i}.gx");
-            let ori =
-                Origin::new(None, Source::Vfs(ArcStr::from(&*file)), ArcStr::from(*src));
-            sigs.add(&file, &parser::parse(ori)?)?
+            Ok((parser::parse(origin(&file, src))?, file))
+        };
+        let parsed = modules.iter().enumerate().map(parse).collect::<Result<Vec<_>>>()?;
+        let mut traits = Traits::default();
+        parsed.iter().for_each(|(exprs, _)| traits.add(exprs));
+        let mut sigs = Sigs::default();
+        for (exprs, file) in &parsed {
+            sigs.add(file, exprs, &traits)?
         }
         Ok(sigs.write())
     }
@@ -362,6 +465,97 @@ mod test {
         assert!(
             format!("{e:#}")
                 .contains("bound with different parameters at m0.gx:1 and at m1.gx:1")
+        );
+        Ok(())
+    }
+
+    const KIND: &str = "::graphix_package::__private::graphix_compiler::arg::kind";
+
+    // A type one binding writes decides where another writes none; where
+    // one writes a type of any kind, no one kind reads both.
+    #[test]
+    fn a_written_any_is_any_for_every_binding() -> Result<()> {
+        let out = sigs(&[
+            "let f = |a: Any, b: i64| -> bool 'p_f;",
+            "let g = |a: i64, b: string| -> bool 'p_f;",
+        ])?;
+        has(
+            &out,
+            &[
+                &format!("pub type a = {KIND}::Any;"),
+                &format!("pub type b = {KIND}::Any;"),
+                "arg::Kind::Any, ::graphix_package::__private::graphix_compiler::arg::Kind::Any],",
+                "ret: ::graphix_package::__private::graphix_compiler::arg::Kind::One(\"Bool\"),",
+            ],
+        );
+        Ok(())
+    }
+
+    const SEEK: &str = "trait Seek { val seek: fn(self, pos: u64) -> [u64, null]; };";
+
+    // An implementation's method takes its trait's types, `self` its
+    // target.
+    #[test]
+    fn an_impl_method_takes_its_traits_types() -> Result<()> {
+        let one =
+            format!("{SEEK} impl Seek for string {{ let seek = |s, pos| 'p_seek }};");
+        let out = sigs(&[&one])?;
+        has(
+            &out,
+            &[
+                &format!("pub type s = {KIND}::String;"),
+                &format!("pub type pos = {KIND}::U64;"),
+                &format!("pub type Ret = {KIND}::Nullable<{KIND}::U64>;"),
+            ],
+        );
+        let two = format!("{one} impl Seek for i64 {{ let seek = |s, pos| 'p_seek }};");
+        let out = sigs(&[&two])?;
+        has(
+            &out,
+            &[
+                &format!("pub type s = {KIND}::Any;"),
+                &format!("pub type pos = {KIND}::U64;"),
+            ],
+        );
+        Ok(())
+    }
+
+    // A trait the package does not declare, or declares twice, gives its
+    // implementations no types: the binding's own are all there is.
+    #[test]
+    fn an_impl_of_a_trait_not_known_keeps_what_it_writes() -> Result<()> {
+        let bound = "impl Seek for string { let seek = |s, pos: i64| 'p_seek };";
+        let unknown = sigs(&[bound])?;
+        let twice = sigs(&[SEEK, &format!("{SEEK} {bound}")])?;
+        for out in [unknown, twice] {
+            has(
+                &out,
+                &[
+                    &format!("pub type s = {KIND}::Any;"),
+                    &format!("pub type pos = {KIND}::I64;"),
+                ],
+            )
+        }
+        Ok(())
+    }
+
+    // A default body is its method's.
+    #[test]
+    fn a_default_body_takes_its_methods_types() -> Result<()> {
+        let src =
+            "trait Seek { val seek: fn(self, pos: u64) -> u64 = |s, pos| 'p_seek; };";
+        let sig = parser::parse_sig(origin("m.gxi", src))?;
+        let mut traits = Traits::default();
+        traits.add_interface(&sig);
+        let mut sigs = Sigs::default();
+        sigs.add_interface("m.gxi", &sig, &traits)?;
+        has(
+            &sigs.write(),
+            &[
+                &format!("pub type s = {KIND}::Any;"),
+                &format!("pub type pos = {KIND}::U64;"),
+                &format!("pub type Ret = {KIND}::U64;"),
+            ],
         );
         Ok(())
     }

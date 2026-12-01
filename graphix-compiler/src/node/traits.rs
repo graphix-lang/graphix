@@ -24,7 +24,8 @@ use crate::{
     expr::{
         ApplyExpr, At, Attr, BindExpr, Decorations, ErrorSite, Expr, ExprId, ExprKind,
         ImplExpr, ImplHead, ModPath, Name, Origin, Pattern, SelectExpr, StructurePattern,
-        Told, TraitExpr, TraitMethod, WrittenAt, declared::annotate_lambda,
+        Told, TraitExpr, TraitMethod, WrittenAt,
+        declared::{annotate_lambda, method_sig_at},
     },
     ide::ModuleRefSite,
     image::{
@@ -215,36 +216,6 @@ pub(crate) fn method_decl(
 /// `requires` as the attributes that assert it of a body.
 fn required_attrs(requires: &[ArcStr]) -> impl Iterator<Item = Attr> + '_ {
     requires.iter().map(|name| Attr { name: name.clone(), args: Arc::from_iter([]) })
-}
-
-/// The method signature, a fresh copy, instantiated at an
-/// implementation target: `self := target`, in its positions and in its
-/// variables' bounds alike, and a variable named like one the target
-/// holds renamed apart, so the two never read as one. Every variable of
-/// a declared signature is its own, so the substitution runs under all of
-/// them as quantifiers ([`Type::replace_tvars`]).
-pub(crate) fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
-    let mut ours: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    sig.collect_tvars_through_bounds(&mut ours);
-    let mut names: LPooled<Vec<ArcStr>> =
-        ours.keys().filter(|n| n.as_str() != "self").cloned().collect();
-    names.sort_unstable();
-    let own =
-        FnType { quantifiers: Arc::from_iter(names.iter().cloned()), ..sig.clone() };
-    let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-    known.insert(literal!("self"), target.clone());
-    let at = Type::Fn(Arc::new(own)).replace_tvars(&known);
-    let Type::Fn(at) = &at else {
-        unreachable!("a substituted function type is a function type")
-    };
-    let renamed = |q: &ArcStr| match names.iter().position(|n| n == q) {
-        Some(i) => at.quantifiers[i].clone(),
-        None => q.clone(),
-    };
-    FnType {
-        quantifiers: sig.quantifiers.iter().map(renamed).collect(),
-        ..(**at).clone()
-    }
 }
 
 /// An impl is a global fact: one a function body declares, in a module

@@ -1014,6 +1014,11 @@ pub trait BuiltIn<R: Rt> {
     const ORDERED: bool = false;
     /// Argument whose ordering needs a value walk when its type can hold references.
     const ORDER_ARG: Option<usize> = None;
+    /// The kinds its Rust side was built to read and to answer, where
+    /// its package's build recorded them (`crate::sig::<name>::BUILT`): a
+    /// binding of it under kinds they do not read is refused
+    /// ([`arg::Built::admits`]).
+    const BUILT: Option<arg::Built> = None;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -1540,6 +1545,7 @@ struct BuiltinEntry<R: Rt> {
     effect: Effect,
     ordered: bool,
     order_arg: Option<usize>,
+    built: Option<arg::Built>,
 }
 
 macro_rules! env_restore_methods {
@@ -2191,6 +2197,7 @@ impl<R: Rt> CompileCtx<R> {
                     effect: T::EFFECT,
                     ordered: T::ORDERED,
                     order_arg: T::ORDER_ARG,
+                    built: T::BUILT,
                 });
             }
             Entry::Occupied(_) => bail!("builtin {} is already registered", T::NAME),

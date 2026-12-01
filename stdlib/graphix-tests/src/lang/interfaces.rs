@@ -4370,3 +4370,40 @@ run!(
     "{ let trim = 'str_trim; trim(\" a \") }",
     refused("'str_trim alone takes its signature from a declaration")
 );
+
+// A binding gives a builtin the kinds its package built it for: one that
+// would hand its Rust side a value it does not read, or read its answer
+// as another type, is refused.
+run!(
+    a_builtin_is_bound_with_what_it_was_built_to_read,
+    "{ let f = |s: i64| -> i64 'str_len; f(1) }",
+    refused("'str_len was built to read s as string and is bound here with s of i64")
+);
+
+run!(
+    a_builtin_is_bound_returning_what_it_was_built_to_answer,
+    "{ let f = |s: string| -> string 'str_len; f(\"ab\") }",
+    refused("'str_len was built to answer i64 and is bound here returning string")
+);
+
+run!(
+    a_builtin_is_bound_with_the_parameters_it_was_built_with,
+    "{ let f = |s: string, t: string| -> i64 'str_len; f(\"a\", \"b\") }",
+    refused("'str_len was built with 1 parameter and is bound here with 2 parameters")
+);
+
+// The trait an impl names decides its method's types, so a builtin bound
+// as a method of a trait that gives it another kind is refused too.
+run!(
+    a_builtin_bound_as_a_method_is_held_to_its_built_kinds,
+    "{ trait Len { val len: fn(self) -> i64 }; impl Len for i64 { let len = |s| 'str_len }; Len::len(1) }",
+    refused("'str_len was built to read s as string and is bound here with s of i64")
+);
+
+// A binding under kinds the builtin reads and answers is taken: a wider
+// result is a value of it.
+run!(
+    a_builtin_bound_under_kinds_it_reads_runs,
+    "{ let f = |s: string| -> [i64, null] 'str_len; f(\"ab\") }",
+    |r| matches!(r, Ok(Value::I64(2)))
+);

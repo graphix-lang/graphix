@@ -11,7 +11,8 @@ use crate::{
         At, BindSig, Doc, ErrorSite, Expr, ExprId, ExprKind, ModPath, ModuleKind, Name,
         Origin, ParserContext, Sig, SigItem, SigKind, Source, Told, TypeDefBody,
         TypeDefExpr, UseItem, WrittenAt, add_interface_modules,
-        declared::declare_builtins, parser,
+        declared::{declare_builtins, method_sig_at},
+        parser,
     },
     format_with_flags,
     ide::{ModuleRefSite, SigImplLink},
@@ -505,7 +506,7 @@ fn bind_sig_item(
             let bscope = scope.append_block("impl", item as u64);
             let mut methods: Map<CompactString, BindId> = Map::new();
             for d in trait_def.methods.iter() {
-                let typ = Type::Fn(Arc::new(traits::method_sig_at(&d.typ, &target)));
+                let typ = Type::Fn(Arc::new(method_sig_at(&d.typ, &target)));
                 let bind = env.bind_variable(
                     &bscope.lexical,
                     &d.name,

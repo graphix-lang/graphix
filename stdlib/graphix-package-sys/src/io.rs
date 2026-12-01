@@ -512,14 +512,14 @@ impl EvalCachedAsync for IoReadAllEv {
 pub(crate) type IoReadAll = CachedArgsAsync<IoReadAllEv>;
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_write(s: AnyStream, data: Bytes) -> Value {
+pub(crate) async fn sys_io_write(s: AnyStream, data: PBytes) -> Value {
     s.on_writer(io_error, "write", async |w| w.write(&data).await)
         .await
         .map_or_else(|e| e, |n| Value::U64(n as u64))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_write_exact(s: AnyStream, data: Bytes) -> Value {
+pub(crate) async fn sys_io_write_exact(s: AnyStream, data: PBytes) -> Value {
     s.on_writer(io_error, "write_exact", async |w| w.write_all(&data).await)
         .await
         .map_or_else(|e| e, |()| Value::Null)
@@ -1061,14 +1061,15 @@ mod test {
     #[tokio::test]
     async fn close_cancels_write() {
         let data = Bytes::from_static(b"more");
-        close_pending_write(|stream| sys_io_write(AnyStream(stream), data)).await;
+        close_pending_write(|stream| sys_io_write(AnyStream(stream), data.into())).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn close_cancels_write_exact() {
         let data = Bytes::from_static(b"more");
-        close_pending_write(|stream| sys_io_write_exact(AnyStream(stream), data)).await;
+        close_pending_write(|stream| sys_io_write_exact(AnyStream(stream), data.into()))
+            .await;
     }
 
     #[cfg(unix)]

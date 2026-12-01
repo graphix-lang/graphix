@@ -2809,6 +2809,20 @@ impl Lambda {
             // kernel's check of a scalar fast call's returned kind, and the audit of
             // builtin values in `run!`. What is left of the hole is a package author's
             // own wrong signature.
+            // 2026-12-01 claude: The static half of the check this asks for is built
+            // (2026-12-01, under Eric's 'definitely fix the trait gap'): a builtin made
+            // by #[builtin] records the kinds its package's build read for it
+            // (crate::sig::<name>::BUILT, BuiltIn::BUILT), and a binding under kinds
+            // its Rust side does not read or answer is refused where the binding
+            // compiles (arg::Built::admits): '|s: string| -> string 'str_len' is now
+            // refused, as is a wrong parameter kind, a wrong count, and a trait impl's
+            // method whose trait gives another kind. Pins:
+            // lang::interfaces::a_builtin_is_bound_*,
+            // a_builtin_bound_as_a_method_is_held_to_its_built_kinds. Not covered: a
+            // hand-written BuiltIn (BUILT is None), a result built as a Value (kind
+            // Any, taken on the binding's word), and anything finer than a kind (a
+            // struct's fields, an array's elements). The dynamic checks are as Eric
+            // left them.
             if flags.contains(CFlag::NoBuiltins) {
                 bail!("defining builtins is not allowed in this context")
             }
@@ -2863,6 +2877,10 @@ impl Lambda {
                      write it, or declare the binding's name in its module's interface \
                      (`val f: fn(..) -> ..`), which gives it"
                 )
+            }
+            let entry = ctx.registry.builtins.get(builtin.as_str());
+            if let Some(built) = entry.and_then(|b| b.built.as_ref()) {
+                built.admits(builtin, l)?
             }
         }
         let typ = {

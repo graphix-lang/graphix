@@ -844,6 +844,7 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
                 type Args = (#(#tys,)*);
 
                 const NAME: &str = #lit;
+                const BUILT: ::core::option::Option<#arg::Built> = Some(#sig::BUILT);
                 #(const CANCEL_SAFE: bool = #cancel_safe;)*
                 #(const CALLS: #core::Calls = #calls;)*
                 #(const DATA_ARGS: &[usize] = #data_args;)*
@@ -917,7 +918,7 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
 
             #core::fast_builtin!(
                 @impl #[doc(hidden)] #vis #name, #ev, #lit, #fast, #fastcall, #wrapped
-                #(, #check)*
+                #(, #check)*; #sig::BUILT
             );
         },
         true => quote! {
@@ -933,7 +934,7 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
             }
 
             #core::typed_fast_builtin!(
-                @impl #[doc(hidden)] #vis #name, #ev, #lit, #fast, #fastcall
+                @impl #[doc(hidden)] #vis #name, #ev, #lit, #fast, #fastcall; #sig::BUILT
             );
         },
     })

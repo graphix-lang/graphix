@@ -9,7 +9,8 @@
 //! ([`Read`], [`Casts`]), and the Rust type behind an abstract Graphix
 //! type reads its values ([`held`]).
 
-use crate::typ::Type;
+use crate::{expr::LambdaExpr, typ::Type};
+use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use chrono::{DateTime, Utc};
 use compact_str::{CompactString, format_compact};
@@ -19,6 +20,7 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, type_name},
     cell::Cell,
+    fmt,
     marker::PhantomData,
     time::Duration,
 };
@@ -477,15 +479,144 @@ fn members(typ: &Type, null: &mut bool, out: &mut SmallVec<[Option<&'static str>
     }
 }
 
-/// The [`kind`] of a type as written, as a path under `kinds`: what a
-/// generated `sig` module names it by.
-pub fn kind_path(kinds: &str, typ: &Type) -> CompactString {
-    let (mut null, mut out) = (false, SmallVec::new());
-    members(typ, &mut null, &mut out);
-    match (&out[..], null) {
-        ([Some(k)], false) => format_compact!("{kinds}::{k}"),
-        ([Some(k)], true) => format_compact!("{kinds}::Nullable<{kinds}::{k}>"),
-        _ => format_compact!("{kinds}::Any"),
+/// The [`kind`] of a type, as a value: what a package's build records of
+/// each builtin ([`Built`]) and the compiler reads of a binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Any,
+    /// The one `Value` variant the type's values have, by its name.
+    One(&'static str),
+    /// `[T, null]`, `T` of that one variant.
+    Nullable(&'static str),
+}
+
+impl Kind {
+    /// The kind of a type as written.
+    pub fn of(typ: &Type) -> Self {
+        let (mut null, mut out) = (false, SmallVec::new());
+        members(typ, &mut null, &mut out);
+        match (&out[..], null) {
+            ([Some(k)], false) => Kind::One(k),
+            ([Some(k)], true) => Kind::Nullable(k),
+            _ => Kind::Any,
+        }
+    }
+
+    /// The kind as a type under the module `kinds`: what a generated
+    /// `sig` module names a parameter's by.
+    pub fn path(self, kinds: &str) -> CompactString {
+        match self {
+            Kind::Any => format_compact!("{kinds}::Any"),
+            Kind::One(k) => format_compact!("{kinds}::{k}"),
+            Kind::Nullable(k) => format_compact!("{kinds}::Nullable<{kinds}::{k}>"),
+        }
+    }
+
+    /// The kind as an expression, where `Kind` is in scope as `kind`.
+    pub fn expr(self, kind: &str) -> CompactString {
+        match self {
+            Kind::Any => format_compact!("{kind}::Any"),
+            Kind::One(k) => format_compact!("{kind}::One(\"{k}\")"),
+            Kind::Nullable(k) => format_compact!("{kind}::Nullable(\"{k}\")"),
+        }
+    }
+
+    /// Whether a reader built for this kind reads every value of a
+    /// parameter bound with the kind `bound`.
+    fn reads(self, bound: Kind) -> bool {
+        match (self, bound) {
+            (Kind::Any, _) => true,
+            (Kind::One(k), Kind::One(b)) => k == b,
+            (Kind::Nullable(k), Kind::One(b) | Kind::Nullable(b)) => k == b,
+            (Kind::One(_), _) | (Kind::Nullable(_), Kind::Any) => false,
+        }
+    }
+
+    /// Whether an answer built as this kind is a value of a result bound
+    /// with the kind `bound`. One built as `Any` is a `Value` no build
+    /// knows the kind of: the binding's word is taken for it.
+    fn answers(self, bound: Kind) -> bool {
+        match (self, bound) {
+            (Kind::Any, _) | (_, Kind::Any) => true,
+            (Kind::One(k), Kind::One(b) | Kind::Nullable(b)) => k == b,
+            (Kind::Nullable(k), Kind::Nullable(b)) => k == b,
+            (Kind::Nullable(_), Kind::One(_)) => false,
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Kind::Any => write!(f, "any type"),
+            Kind::One(k) => write!(f, "{}", k.to_ascii_lowercase()),
+            Kind::Nullable(k) => write!(f, "[{}, null]", k.to_ascii_lowercase()),
+        }
+    }
+}
+
+/// The kinds a builtin's Rust side was built to read and to answer: its
+/// parameters' in order, its variadic arguments', its result's. A
+/// binding of the builtin under kinds these do not read is refused
+/// ([`Built::admits`]), so what the package's build took for the
+/// builtin's signature is what every binding of it has.
+#[derive(Debug, Clone, Copy)]
+pub struct Built {
+    pub params: &'static [Kind],
+    pub vargs: Option<Kind>,
+    pub ret: Kind,
+}
+
+impl Built {
+    /// Refuse the binding `l` of the builtin `name` where its Rust side
+    /// would not read an argument the binding takes, or answers what the
+    /// binding does not return.
+    pub fn admits(&self, name: &str, l: &LambdaExpr) -> Result<()> {
+        let bound = |t: Option<&Type>| t.map_or(Kind::Any, Kind::of);
+        let takes = |n: usize, variadic: bool| {
+            let s = if n == 1 { "" } else { "s" };
+            let more = if variadic { " and more" } else { "" };
+            format_compact!("{n} parameter{s}{more}")
+        };
+        if l.args.len() != self.params.len() || l.vargs.is_some() != self.vargs.is_some()
+        {
+            bail!(
+                "'{name} was built with {} and is bound here with {}: bind it with the \
+                 parameters its package declares",
+                takes(self.params.len(), self.vargs.is_some()),
+                takes(l.args.len(), l.vargs.is_some())
+            )
+        }
+        const WHY: &str = "its package's build read another declaration than this \
+                           binding has (write the types on the binding)";
+        for (i, (a, built)) in l.args.iter().zip(self.params).enumerate() {
+            let b = bound(a.constraint.as_ref());
+            if !built.reads(b) {
+                let p = match a.pattern.single_bind() {
+                    Some(p) => format_compact!("{p}"),
+                    None => format_compact!("its argument {i}"),
+                };
+                bail!(
+                    "'{name} was built to read {p} as {built} and is bound here with {p} of {b}: {WHY}"
+                )
+            }
+        }
+        if let (Some(built), Some(v)) = (self.vargs, &l.vargs) {
+            let b = bound(v.as_ref());
+            if !built.reads(b) {
+                bail!(
+                    "'{name} was built to read its variadic arguments as {built} and is bound here with them of {b}: {WHY}"
+                )
+            }
+        }
+        let b = bound(l.rtype.as_ref());
+        if !self.ret.answers(b) {
+            bail!(
+                "'{name} was built to answer {} and is bound here returning {b}: {WHY}",
+                self.ret
+            )
+        }
+        Ok(())
     }
 }
 
