@@ -1,9 +1,14 @@
 /// a pure graphix value
 val var: i64;
 
-/// a graphix function implemented in rust
-val example: fn(arg: Any) -> bool;
+/// s repeated n times, sep between the copies
+val repeat: fn(?#sep: string, s: string, n: i64) -> string;
 
-/// a graphix function implemented in rust using the
-/// simplified API
-val example_cached: fn(@args: bool) -> bool;
+/// true if any argument is true
+val any_true: fn(@args: bool) -> bool;
+
+/// v, after wait
+val later: fn(#wait: duration, v: 'a) -> 'a;
+
+/// true if arg is an error: a builtin written against the full API
+val example: fn(arg: Any) -> bool;

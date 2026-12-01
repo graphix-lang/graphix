@@ -165,11 +165,12 @@ functions and Graphix modules into a crate that can be installed with <code>grap
 same tools available to third-party developers.</p>
 <p>See <a href="../packages/overview.html">Packages</a> for details.</p>
 <h2 id="writing-built-in-functions-in-rust"><a class="header" href="#writing-built-in-functions-in-rust">Writing Built-in Functions in Rust</a></h2>
-<p>A pure function of its arguments is a plain Rust function over their values,
-which <code>graphix_package_core::fast_builtin!</code> turns into a builtin that runs in
-the interpreter and in native code alike; see <a href="../packages/creating.html#the-simple-path-fast_builtin">The Simple
-Path</a> for an example
-(<code>mylib_min</code>) and how to register and bind it.</p>
+<p>A pure function of its arguments is a plain Rust function with <code>#[builtin]</code>
+on it, whose parameters are the Graphix parameters by name; it runs in the
+interpreter and in native code alike. An <code>async fn</code> makes a builtin that
+answers later. See <a href="../packages/creating.html#writing-built-in-functions">Writing Built-in
+Functions</a> for examples
+and how to declare, bind and register one.</p>
 <p>See <a href="./builtins.html">Writing Built in Functions</a> for the full API details.</p>
 <h2 id="custom-embedded-applications"><a class="header" href="#custom-embedded-applications">Custom Embedded Applications</a></h2>
 <p>For most standalone binaries, the simplest approach is <code>graphix package build-standalone</code> — see <a href="../packages/standalone.html">Standalone Binaries</a>.</p>

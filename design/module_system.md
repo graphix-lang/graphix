@@ -632,6 +632,16 @@ a_function_escaping_a_dropped_block_dispatches_to_its_impl`,
 `.._bound_inferred_through_a_callee_..` (the same `binds_its_calls`)
 and `reference::test::a_holder_pins_what_it_holds_until_it_goes`.
 
+### A builtin's `val` is its signature
+
+A module-level binding of a builtin takes the signature its interface
+declares for the name, before the module compiles
+(`expr::declared::declare_builtins`, called by `Module::compile_inner`
+for a static body): `let trim = 'str_trim` becomes the lambda the val
+spells, and a builtin's lambda short of an annotation takes what it
+lacks from it (`design/builtins.md`). It is the one binding whose type
+is given by its val, not compared with it afterwards.
+
 ### A `val`'s type variables
 
 A `val` is a scheme its uses copy: every val whose type holds a variable

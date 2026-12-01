@@ -1,3 +1,5 @@
 let var = 42;
-let example = |arg: Any| -> bool '{{ident}}_example;
-let example_cached = |@args: bool| -> bool '{{ident}}_example_cached;
+let repeat = |#sep = "", s, n| '{{ident}}_repeat;
+let any_true = '{{ident}}_any_true;
+let later = '{{ident}}_later;
+let example = '{{ident}}_example;

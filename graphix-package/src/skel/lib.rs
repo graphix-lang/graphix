@@ -1,22 +1,62 @@
 use anyhow::Result;
+use arcstr::ArcStr;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, FastCall, Node, Rt, Scope, TagValue,
-    TagView, expr::ExprId, image::ImageBuf, typ::FnType,
+    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Rt, Scope, TagValue, TagView,
+    expr::ExprId, image::ImageBuf, typ::FnType,
 };
-use graphix_derive::defpackage;
-use graphix_package_core::{CachedArgs, CachedVals, EvalCached, fast_eval, unit_image_state};
+use graphix_derive::{builtin, defpackage};
 use netidx_core::pack::PackError;
 use netidx_value::Value;
-use std::boxed::Box;
+use std::time::Duration;
 
+// A builtin's signature is written once, in src/graphix/mod.gxi, and
+// src/graphix/mod.gx binds it by name. The Rust side is an ordinary
+// function named as the builtin is, whose parameters are the Graphix
+// parameters BY NAME, in any order. The build reads the signature, so a
+// parameter it lacks, one left out, or a Rust type that does not read its
+// Graphix type is a compile error here.
+
+// A pure function of its arguments. It may run whenever something near its
+// call fires, in the interpreter or in native code: it must depend on
+// nothing but its arguments.
+#[builtin]
+fn {{ident}}_repeat(sep: &str, s: &str, n: i64) -> ArcStr {
+    let mut out = String::new();
+    for i in 0..n.max(0) {
+        if i > 0 {
+            out.push_str(sep)
+        }
+        out.push_str(s)
+    }
+    out.into()
+}
+
+// The variadic arguments (`@args`) are the parameter `args`.
+#[builtin]
+fn {{ident}}_any_true(args: &[Value]) -> bool {
+    args.iter().any(|v| matches!(v, Value::Bool(true)))
+}
+
+// A builtin that waits is an async function: it runs as a task, and its
+// result is the call's value on the cycle it completes. Its arguments are
+// owned, since the task keeps them.
+#[builtin]
+async fn {{ident}}_later(wait: Duration, v: Value) -> Value {
+    tokio::time::sleep(wait).await;
+    v
+}
+
+// Full control: a builtin that drives its argument nodes itself implements
+// `BuiltIn` and `Apply`. It reads its arguments by name too, through the
+// module the build generates for it.
 #[derive(Debug, Default)]
-struct ExampleBuiltin {
+struct Example {
     // The result slot `update` lends to the caller.
     out: TagValue,
 }
 
-impl<R: Rt> BuiltIn<R> for ExampleBuiltin {
-    const NAME: &str = "{{ident}}_example";
+impl<R: Rt> BuiltIn<R> for Example {
+    const NAME: &str = crate::sig::{{ident}}_example::NAME;
     // What a builtin's output depends on (graphix_compiler::effects):
     // - `Stateless(fast)`: its arguments alone, in the cycle they arrive; a
     //   `FastCall` lets the JIT call it inside a fused kernel;
@@ -35,7 +75,7 @@ impl<R: Rt> BuiltIn<R> for ExampleBuiltin {
         _from: &'c [Node<R>],
         _top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        Ok(Box::new(ExampleBuiltin::default()))
+        Ok(Box::new(Example::default()))
     }
 
     // Restore what `image_encode` wrote; `from` is the argument list as
@@ -45,11 +85,11 @@ impl<R: Rt> BuiltIn<R> for ExampleBuiltin {
         _from: &[Node<R>],
         _buf: &mut &[u8],
     ) -> Result<Box<dyn Apply<R>>, PackError> {
-        Ok(Box::new(ExampleBuiltin::default()))
+        Ok(Box::new(Example::default()))
     }
 }
 
-impl<R: Rt> Apply<R> for ExampleBuiltin {
+impl<R: Rt> Apply<R> for Example {
     // The image is written before any cycle runs: encode exactly the state
     // `init` built (bind ids, generated nodes, configuration).
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -61,6 +101,8 @@ impl<R: Rt> Apply<R> for ExampleBuiltin {
         ctx: &mut ExecCtx<'_, R>,
         from: &mut [Node<R>],
     ) -> &TagValue {
+        let crate::sig::{{ident}}_example::Args { arg } =
+            crate::sig::{{ident}}_example::args_mut(from);
         // Every awake arg produces every cycle; match the view exhaustively.
         // A stateless builtin computes from a stale arg too, unfired: the
         // result it holds may be none (an arm's first entry) or from before
@@ -68,7 +110,7 @@ impl<R: Rt> Apply<R> for ExampleBuiltin {
         let is_err = |tv: &TagValue| {
             tv.with_value(|v| Value::Bool(matches!(v, Value::Error(_))))
         };
-        match from[0].update(ctx).view() {
+        match arg.update(ctx).view() {
             TagView::Fired(tv) => self.out.set(TagValue::fired(is_err(tv))),
             TagView::Stale(tv) => self.out.set(TagValue::stale(is_err(tv))),
             // A bottom input sets the result bottom: it never rides the
@@ -81,33 +123,25 @@ impl<R: Rt> Apply<R> for ExampleBuiltin {
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
 }
 
-// The one implementation the interpreter (through `fast_eval`) and the
-// JIT (through the `FastCall`) share: it sees only present arguments.
-fn example_any(args: &[Value]) -> Option<Value> {
-    Some(Value::Bool(args.iter().any(|v| matches!(v, Value::Bool(true)))))
-}
-
-#[derive(Debug, Default)]
-struct ExampleCachedEv;
-
-impl<R: Rt> EvalCached<R> for ExampleCachedEv {
-    const NAME: &str = "{{ident}}_example_cached";
-    const EFFECT: Effect = Effect::Stateless(Some(FastCall::Plain(example_any)));
-
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
-        fast_eval(ctx, example_any, from)
-    }
-}
-
-// A payload with no state; one whose fields are all `Pack` derives
-// `netidx_derive::Pack` and uses `pack_image_state!` instead.
-unit_image_state!(ExampleCachedEv);
-
-type ExampleCached = CachedArgs<ExampleCachedEv>;
-
+// List each builtin: a `#[builtin]` function by its name, a hand-written
+// one by its type.
 defpackage! {
     builtins => [
-        ExampleBuiltin,
-        ExampleCached,
+        {{ident}}_repeat,
+        {{ident}}_any_true,
+        {{ident}}_later,
+        Example,
     ]
+}
+
+// Each `run!` is four tests: the interpreter, native code, and each again
+// with every fork point forked. The predicate pins the value exactly.
+#[cfg(test)]
+mod test {
+    use graphix_package_core::run;
+    use netidx_value::Value;
+
+    run!(repeats, r#"{{ident}}::repeat(#sep: "-", "ab", 3)"#, |r| {
+        matches!(r, Ok(Value::String(s)) if &**s == "ab-ab-ab")
+    });
 }

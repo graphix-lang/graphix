@@ -2234,6 +2234,15 @@ impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
 // it under that assumption.' Both: resolving each argument's index by name from the
 // FnType at init, with nothing added to a call's cost, and a builtin binding taking its
 // types from its .gxi val.
+// 2026-12-01 claude: Built 2026-11-30 and 2026-12-01, the first two of the three ties
+// (main 3ebfb838a through aa891236f; netidx-admin a9b18a15). Arguments: a package's
+// build writes crate::sig from its .gx and .gxi (graphix_ast_pack::sig), and every
+// builtin of the stdlib and of netidx-admin reads through it, by #[builtin] on a fn or
+// an async fn (names, arity and types checked by rustc) or by sig::..::index; resolution
+// is at build time, so a call and an instance's init cost what they did (str::replace
+// fused 76.3 -> 76.1 ns). Signatures: a binding takes its val's (a-packages-05, XCR).
+// NOT done, so this stays a CR: error tags are still strings no signature is checked
+// against (QueueFn::update's QueueFnErr under -> 'a is as this CR says).
 pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static {
     const NAME: &str;
 

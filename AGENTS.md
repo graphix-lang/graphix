@@ -248,7 +248,7 @@ Rust workspace:
   its own, driven through `GXHandle`; embedder extensions via `GXExt`;
   the debugger's service (`debug`).
 - **graphix-package**: package manager (loading, vendoring, standalone
-  builds). **graphix-derive**: proc macros (`defpackage!`).
+  builds). **graphix-derive**: proc macros (`defpackage!`, `#[builtin]`).
 - **graphix-shell**: REPL and CLI; the binary is `graphix`.
 - **graphix-lsp**: the language server's protocol loop and queries; the
   shell's `lsp_backend.rs` is the backend (`graphix lsp`).
@@ -451,9 +451,14 @@ an inferred type finite. Format type variables with
 `design/abstract_cast.md`, `typ/cast.rs`.
 
 **Builtins** (`design/builtins.md`) implement `BuiltIn<R>` (`NAME`,
-`init()`, `EFFECT`) and register with `ExecCtx::register_builtin::<T>()`;
-the signature lives in the package's `.gx` with every argument and the
-return type annotated, and is trusted, so a `'name` body is admitted only
+`init()`, `EFFECT`) and register with `ExecCtx::register_builtin::<T>()`.
+The signature is written once, as the `val` in the package's `.gxi`: the
+`.gx` binds the builtin by name alone (`let trim = 'str_trim`; a lambda
+only for a label's default, unannotated), and the Rust reads its
+arguments by name through the `crate::sig` module the package's build
+generates (`#[builtin]` on a `fn` or an `async fn`, `sig::..::index` by
+hand), never by a literal index. The signature is trusted, so a `'name`
+is admitted only
 in a package's own source or under `CFlag::BindBuiltins` (`run!` sets it;
 a test with a config of its own sets it too). `EFFECT` is the one
 classification (`effects.rs`):

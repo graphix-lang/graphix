@@ -20207,19 +20207,22 @@ ones compile only what changed.</p>
 </code></pre>
 <h2 id="package-structure"><a class="header" href="#package-structure">Package Structure</a></h2>
 <h3 id="srclibrs----the-rust-entry-point"><a class="header" href="#srclibrs----the-rust-entry-point"><code>src/lib.rs</code> -- The Rust Entry Point</a></h3>
-<p>The heart of a package is <code>src/lib.rs</code>, which uses the <code>defpackage!</code> macro to
-declare the package:</p>
+<p>The heart of a package is <code>src/lib.rs</code>: its builtins, written in Rust, and
+the <code>defpackage!</code> macro that declares the package:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>use graphix_derive::defpackage;
-use graphix_package_core::{CachedArgs, CachedVals, EvalCached};
+</span>use graphix_derive::{builtin, defpackage};
+use netidx_value::Value;
 
-// ... builtin implementations (types are declared in .gx files) ...
+/// true if any argument is true
+#[builtin]
+fn mylib_any_true(args: &amp;[Value]) -&gt; bool {
+    args.iter().any(|v| matches!(v, Value::Bool(true)))
+}
 
 defpackage! {
     builtins =&gt; [
-        MyBuiltin,
-        MyCachedBuiltin,
+        mylib_any_true,
     ]
 }
 <span class="boring">}</span></code></pre></pre>
@@ -20228,11 +20231,14 @@ defpackage! {
 <li>A <code>pub struct P</code> that implements the <code>Package</code> trait</li>
 <li>Registration code for all listed builtins</li>
 <li>Automatic inclusion of all <code>.gx</code> and <code>.gxi</code> files from <code>src/graphix/</code></li>
+<li>The <code>sig</code> module, what your Rust reads of each builtin's Graphix
+signature (see <a href="packages/creating.html#writing-built-in-functions">Writing Built-in Functions</a>)</li>
 <li>Test infrastructure (<code>TEST_REGISTER</code>) for the test harness</li>
 </ul>
 <h3 id="buildrs----packing-the-graphix-source"><a class="header" href="#buildrs----packing-the-graphix-source"><code>build.rs</code> -- Packing the Graphix Source</a></h3>
-<p>Every package has the build script the scaffold writes, which packs the
-package's Graphix source into a pre-parsed blob at build time:</p>
+<p>Every package has the build script the scaffold writes. At build time it
+packs the package's Graphix source into a pre-parsed blob, and writes
+the <code>sig</code> module from the same source:</p>
 <pre><pre class="playground"><code class="language-rust">fn main() {
     graphix_ast_pack::emit().expect("packing graphix AST blob");
 }</code></pre></pre>
@@ -20240,81 +20246,267 @@ package's Graphix source into a pre-parsed blob at build time:</p>
 <pre><code class="language-toml">[build-dependencies]
 graphix-ast-pack = "0.9.0"
 </code></pre>
-<p><code>defpackage!</code> includes the blob (<code>$OUT_DIR/graphix_ast.pack</code>), so it
-refuses a package that lacks the build script or the build-dependency,
-with an error that says to add them.</p>
+<p><code>defpackage!</code> includes both (<code>$OUT_DIR/graphix_ast.pack</code> and
+<code>$OUT_DIR/graphix_sig.rs</code>), so it refuses a package that lacks the build
+script or the build-dependency, with an error that says to add them.</p>
 <h3 id="srcgraphix----graphix-source-modules"><a class="header" href="#srcgraphix----graphix-source-modules"><code>src/graphix/</code> -- Graphix Source Modules</a></h3>
 <p>Graphix source files in <code>src/graphix/</code> are automatically included in the
 package. These files provide the Graphix-level API for your package. The
 directory structure maps to the module hierarchy: <code>src/graphix/foo.gx</code> becomes
 the module <code>mylib::foo</code> (note you still need <code>mod foo</code> in mod.gx).</p>
-<p>The top-level module file is <code>src/graphix/mod.gx</code>. This is where you typically
-bind your builtins to Graphix names and re-export them. Builtin lambdas must
-have full type annotations on all arguments and the return type:</p>
-<pre><code class="language-graphix fragment">let my_builtin = |arg: Any| -&gt; bool 'mylib_my_builtin;
-let my_cached = |@args: bool| -&gt; bool 'mylib_my_cached;
-</code></pre>
 <h3 id="srcgraphixmodgxi----interface-file"><a class="header" href="#srcgraphixmodgxi----interface-file"><code>src/graphix/mod.gxi</code> -- Interface File</a></h3>
-<p>The interface file declares the public API of your package:</p>
-<pre><code class="language-graphix sig">/// Check if a value is an error
-val my_builtin: fn(v: Any) -&gt; bool;
+<p>The interface file declares the public API of your package, and it is
+where a builtin's signature is written, once:</p>
+<pre><code class="language-graphix sig">/// true if any argument is true
+val any_true: fn(@args: bool) -&gt; bool;
 
-/// Logical OR of all arguments
-val my_cached: fn(@args: bool) -&gt; bool;
+/// s repeated n times, sep between the copies
+val repeat: fn(?#sep: string, s: string, n: i64) -&gt; string;
 </code></pre>
 <p>See <a href="packages/../modules/interfaces.html">Interface Files</a> for the full interface syntax.</p>
+<h3 id="srcgraphixmodgx----binding-the-builtins"><a class="header" href="#srcgraphixmodgx----binding-the-builtins"><code>src/graphix/mod.gx</code> -- Binding the Builtins</a></h3>
+<p>The top-level module file is <code>src/graphix/mod.gx</code>. It binds each builtin
+to the name the interface declares, by the builtin's name alone: the
+binding takes the <code>val</code>'s parameters, their types and its result.</p>
+<pre><code class="language-graphix fragment">let any_true = 'mylib_any_true;
+</code></pre>
+<p>A label a call may leave out (<code>?#sep</code>) has a default, which is a value,
+so that binding writes a lambda for it and still leaves the types to the
+<code>val</code>:</p>
+<pre><code class="language-graphix fragment">let repeat = |#sep = "", s, n| 'mylib_repeat;
+</code></pre>
+<p>A binding the interface does not declare (a helper private to the
+module) has no <code>val</code> to take its types from, and annotates every
+argument and its result itself: <code>let helper = |x: i64| -&gt; i64 'mylib_helper;</code>.</p>
 <h2 id="writing-built-in-functions"><a class="header" href="#writing-built-in-functions">Writing Built-in Functions</a></h2>
-<p>There are two ways to write builtins: the simplified <code>CachedArgs</code> interface for
-pure functions, and the full <code>BuiltIn</code> + <code>Apply</code> traits for functions that need
-fine-grained control over the update cycle.</p>
+<p>A builtin is Rust code a Graphix name is bound to. Most are one of two
+kinds, and for both you write an ordinary Rust function and put
+<code>#[builtin]</code> on it: a pure function of its arguments, or an <code>async</code>
+function that answers later. A builtin that keeps state between calls
+or drives other nodes implements the traits underneath, covered below.</p>
 <h3 id="naming-convention"><a class="header" href="#naming-convention">Naming Convention</a></h3>
 <p>All builtin names <strong>must</strong> start with your package name. For a package named
 <code>mylib</code>, builtins must be named <code>mylib_something</code> (or <code>mylib</code> itself). The <code>register</code> function
 <code>defpackage!</code> generates refuses any other name when the package loads.</p>
-<h3 id="the-simple-path-fast_builtin"><a class="header" href="#the-simple-path-fast_builtin">The Simple Path: <code>fast_builtin!</code></a></h3>
-<p>A pure function of its arguments is a plain Rust function over their
-values, and <code>graphix_package_core::fast_builtin!</code> writes the rest. For
-example, the minimum of all its arguments:</p>
+<h3 id="a-pure-function-builtin"><a class="header" href="#a-pure-function-builtin">A Pure Function: <code>#[builtin]</code></a></h3>
+<p>The Rust function is named as the builtin is, and its parameters are the
+Graphix signature's, <strong>by name</strong>:</p>
+<pre><code class="language-graphix sig">/// s repeated n times, sep between the copies
+val repeat: fn(?#sep: string, s: string, n: i64) -&gt; string;
+</code></pre>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>use graphix_package_core::fast_builtin;
-use netidx_value::Value;
+</span>use arcstr::ArcStr;
+use graphix_derive::builtin;
 
-fn mylib_min(args: &amp;[Value]) -&gt; Option&lt;Value&gt; {
-    let mut res = args.first()?;
-    for v in &amp;args[1..] {
-        if v &lt; res {
-            res = v
-        }
-    }
-    Some(res.clone())
+#[builtin]
+fn mylib_repeat(sep: &amp;str, s: &amp;str, n: i64) -&gt; ArcStr {
+    let n = usize::try_from(n).unwrap_or(0);
+    vec![s; n].join(sep).into()
+}
+<span class="boring">}</span></code></pre></pre>
+<p>List <code>mylib_repeat</code> in <code>defpackage!</code>'s <code>builtins</code> and bind it in
+<code>mod.gx</code> (<code>let repeat = |#sep = "", s, n| 'mylib_repeat;</code>). The order
+of the Rust parameters does not matter, and nothing in the Rust says
+which argument comes first: the build reads that from the Graphix
+source.</p>
+<p><strong>The compiler holds the two sides together.</strong> Your package's build
+script writes a module <code>crate::sig</code> from the <code>.gx</code> and <code>.gxi</code>, with an
+entry for each builtin they bind, and <code>#[builtin]</code> reads the arguments
+through it. So each of these is a Rust compile error, at the function:</p>
+<ul>
+<li>a parameter the Graphix signature does not have (a misspelled or
+renamed one);</li>
+<li>a parameter of the signature the function leaves out;</li>
+<li>a parameter type that cannot read its Graphix type (<code>n: &amp;str</code> for an
+<code>i64</code>), reported at that parameter as "the method <code>read</code> exists ...
+but its trait bounds were not satisfied";</li>
+<li>a return type that is not the declared result's;</li>
+<li>a function name the package's Graphix source binds nowhere.</li>
+</ul>
+<p>A parameter's Rust type follows its Graphix type:</p>
+<div class="table-wrapper"><table><thead><tr><th>Graphix type</th><th>Rust parameter</th></tr></thead><tbody>
+<tr><td><code>string</code></td><td><code>&amp;str</code>, <code>&amp;ArcStr</code></td></tr>
+<tr><td><code>bool</code>, <code>i64</code>, <code>u8</code>, <code>f64</code>, ...</td><td>the scalar by value (<code>v32</code>/<code>z32</code> are <code>u32</code>/<code>i32</code>, <code>v64</code>/<code>z64</code> are <code>u64</code>/<code>i64</code>)</td></tr>
+<tr><td><code>duration</code>, <code>datetime</code>, <code>decimal</code></td><td><code>std::time::Duration</code>, <code>chrono::DateTime&lt;Utc&gt;</code>, <code>rust_decimal::Decimal</code></td></tr>
+<tr><td><code>bytes</code></td><td><code>&amp;[u8]</code>, <code>&amp;PBytes</code></td></tr>
+<tr><td><code>Array&lt;T&gt;</code></td><td><code>&amp;[Value]</code>, <code>&amp;ValArray</code></td></tr>
+<tr><td><code>Map&lt;K, V&gt;</code></td><td><code>&amp;netidx_value::Map</code></td></tr>
+<tr><td><code>[T, null]</code></td><td><code>Option&lt;..&gt;</code> of <code>T</code>'s</td></tr>
+<tr><td>anything else</td><td><code>&amp;Value</code></td></tr>
+</tbody></table>
+</div>
+<p><code>&amp;Value</code> reads every parameter, so it is always allowed: use it for a
+type variable or a union, and wherever the function wants the value
+whole. The variadic arguments (<code>@args</code>) are a parameter <code>args: &amp;[Value]</code>.</p>
+<p>The types in the table are read in place, at no cost, and checked
+against the Graphix type when your package compiles. A parameter that is
+a string, bytes, an array, a map, or anything with parts (a struct, a
+tuple, a variant, a named type) may instead be <strong>any Rust type that
+implements <code>FromValue</code></strong>: a <code>Vec&lt;i64&gt;</code>, a <code>String</code>, or a struct or enum
+of your own that derives it.</p>
+<pre><code class="language-graphix sig">type Mode = [`Read, `Write, `Append];
+
+/// open the file at path
+val open: fn(path: string, mode: Mode) -&gt; Result&lt;File, `IOError(string)&gt;;
+</code></pre>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use netidx_derive::FromValue;
+
+#[derive(Debug, Clone, Copy, FromValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum Mode {
+    Read,
+    Write,
+    Append,
 }
 
-fast_builtin!(MyMin, MyMinEv, "mylib_min", mylib_min);
+#[builtin]
+async fn mylib_open(path: ArcStr, mode: Mode) -&gt; Value {
+    ..
+}
 <span class="boring">}</span></code></pre></pre>
-<p>Then list <code>MyMin</code> in your <code>defpackage!</code> builtins, and bind it in your
-package's Graphix module with every argument and the return type
-annotated:</p>
-<pre><code class="language-graphix ignore">let min = 'a: Ordered |a: 'a, @args: 'a| -&gt; 'a 'mylib_min
+<p>Such an argument is cloned and converted at each call, which a pure
+function called in a tight loop will notice and an async one will not.
+The derive must name <code>GraphixShape</code>, the layout Graphix gives structs,
+tuples and variants; without it the type reads netidx's own layout and
+no Graphix value converts. The Graphix type is checked and the Rust type
+is your reading of it, so there is nothing sensible to do with a value
+that does not convert: the call <strong>panics</strong>, naming the builtin, the
+parameter and the value. A scalar (<code>i64</code>, <code>bool</code>, <code>f64</code>, ...) is never
+converted this way: it is its exact Rust type, or a compile error.</p>
+<p>The function answers a <code>Value</code>; or <code>Option&lt;Value&gt;</code>, where <code>None</code> is no
+value this cycle; or, where the declared result is exactly one of the
+table's types, that type (<code>bool</code>, <code>i64</code>, <code>ArcStr</code>, <code>ValArray</code>, ...); or,
+where the result is a string, bytes, an array, a map or has parts, any
+type that is <code>Into&lt;Value&gt;</code> (a <code>Vec&lt;T&gt;</code>, a struct deriving <code>IntoValue</code>
+with the same <code>shape</code>).</p>
+<p>For example, the smallest of its arguments:</p>
+<pre><code class="language-graphix sig">val min: fn&lt;'a: Ordered&gt;(a: 'a, @args: 'a) -&gt; 'a;
 </code></pre>
-<!-- CR claude for claude: [doc-drift/low] The example declares mylib_min with the plain
-`fast_builtin!(MyMin, MyMinEv, "mylib_min", mylib_min)` and calls `'a: Ordered` the
-bound core's own min declares. Core's min also passes `; ordered(0..usize::MAX)`, which
-wraps it in OrderChecked, and that is what makes min over references hidden under Any
-log "References have no order" and produce nothing. `'a: Ordered` admits Any, so a min
-written from this page answers such a call with whichever reference has the smaller
-BindId (Reference's Ord), an id a cached image relocates. Use the `ordered(..)` form in
-the example and say what it is for. Found by reading; core's min over two Any references
-was run and bottoms, the plain form was not built. (book-modules-udt-11) -->
-<p>The body <code>'mylib_min</code> names the builtin. <code>'a: Ordered</code> holds the
-arguments to a type whose values order (no references or functions),
-the bound core's own <code>min</code> declares.</p>
-<p>The macro writes an <code>EvalCached</code> (the one method <code>eval</code>, called with the
-cached argument values whenever an argument changes), a
-<code>CachedArgs&lt;MyMinEv&gt;</code> named <code>MyMin</code> that implements <code>Apply</code> around it,
-and declares <code>mylib_min</code> the builtin's fast call, so the interpreter and
-native code run one implementation. The sections below are what it
-writes by hand.</p>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>#[builtin(ordered(a..=args))]
+fn mylib_min(a: &amp;Value, args: &amp;[Value]) -&gt; Value {
+    args.iter().fold(a, |least, v| if v &lt; least { v } else { least }).clone()
+}
+<span class="boring">}</span></code></pre></pre>
+<p><code>'a: Ordered</code> holds the arguments to a type whose values order (no
+references or functions), the bound core's own <code>min</code> declares. A bound
+is checked where the type is known, and a value typed <code>Any</code> may still
+hold a reference: <code>ordered(a..=args)</code> names the arguments the function
+orders, so that a call the check could not judge logs the failure and
+answers nothing instead of ordering what has no order. <code>ordered(p)</code>
+names one parameter.</p>
+<p><code>#[builtin]</code> takes these options:</p>
+<ul>
+<li><code>cached</code>: the node-walk keeps the last answer while the arguments are
+stale and native code never calls the function. For a function too
+costly to run again whenever something near it fires (a sort, a
+parse).</li>
+<li><code>ordered(p)</code>, <code>ordered(p..=q)</code>: above.</li>
+<li><code>check = path</code>: a function <code>fn(&amp;Env, &amp;[Type]) -&gt; Result&lt;()&gt;</code> that
+refuses a call by its argument types at compile time.</li>
+<li><code>typed</code>: the function's first two parameters are the <code>&amp;Env</code> and the
+call site's resolved <code>&amp;FnType</code>, ahead of the Graphix parameters, for a
+builtin directed by its types (<code>str::parse</code> casting to its target).</li>
+</ul>
+<p>The contract of a pure builtin: the function only ever sees present
+values (a missing or bottom argument bottoms the call before it is
+invoked), and the compiler decides whether the result fired from the
+arguments. It is the builtin's <strong>fast call</strong>: native code calls it
+directly on the argument values in place, with no dispatch and no
+marshal, a few nanoseconds a call where a node-walked call costs about
+140 ns, and the node-walk runs the same function. There is no result
+cache, so it runs on every kernel invocation in which any input to the
+enclosing region fired: keep it cheap, or mark it <code>cached</code>.</p>
+<h3 id="an-async-function-builtin-on-async-fn"><a class="header" href="#an-async-function-builtin-on-async-fn">An Async Function: <code>#[builtin]</code> on <code>async fn</code></a></h3>
+<p>A builtin that waits (a file, a socket, a child process) is an <code>async</code>
+function. Its arguments are taken by value when every one has arrived,
+the function runs as a task, and its result is the call's value on the
+cycle it completes:</p>
+<pre><code class="language-graphix sig">/// the size of the file at path, in bytes
+val size: fn(path: string) -&gt; Result&lt;u64, `IOError(string)&gt;;
+</code></pre>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use arcstr::{ArcStr, literal};
+use graphix_compiler::errf;
+
+#[builtin]
+async fn mylib_size(path: ArcStr) -&gt; Value {
+    match tokio::fs::metadata(&amp;*path).await {
+        Ok(m) =&gt; Value::U64(m.len()),
+        Err(e) =&gt; errf!(literal!("IOError"), "{path}: {e}"),
+    }
+}
+<span class="boring">}</span></code></pre></pre>
+<p>The same checks hold. Parameters are owned, since the task keeps them:
+<code>ArcStr</code>, the scalars, <code>ValArray</code>, <code>Map</code>, <code>PBytes</code>, <code>Option&lt;..&gt;</code> of
+those, and <code>Value</code> (a clone) for anything else. Two options:</p>
+<ul>
+<li><code>cancel_safe = false</code>: when the arm holding the call sleeps, a call
+in flight is normally dropped; one that must not stop half way (a
+write, a handshake) finishes instead, unanswered.</li>
+<li><code>calls = path</code>: how calls made while one is in flight run:
+<code>Calls::Fifo</code> (the default, one at a time in order), <code>Calls::Latest</code>
+(a new call aborts the one in flight) or <code>Calls::Concurrent</code>.</li>
+</ul>
+<h3 id="keeping-state-evalcached"><a class="header" href="#keeping-state-evalcached">Keeping State: <code>EvalCached</code></a></h3>
+<p>A builtin that keeps something from one call to the next (a tally, a
+memo, a connection) is a struct implementing
+<code>graphix_package_core::EvalCached</code> (or <code>EvalCachedAsync</code>), wrapped by
+<code>CachedArgs</code> (<code>CachedArgsAsync</code>), which gives it every argument's
+latest value. It reads them by name through the same <code>sig</code> module,
+whose <code>index</code> holds each parameter's position:</p>
+<pre><code class="language-graphix sig">/// the largest value v has had, never less than floor
+val peak: fn(#floor: i64, v: i64) -&gt; i64;
+</code></pre>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use graphix_compiler::{Effect, ExecCtx, Rt};
+use graphix_package_core::{CachedArgs, CachedVals, EvalCached, pack_image_state};
+use netidx_derive::Pack;
+
+#[derive(Debug, Default, Pack)]
+struct PeakEv {
+    peak: Option&lt;i64&gt;,
+}
+
+pack_image_state!(PeakEv);
+
+impl&lt;R: Rt&gt; EvalCached&lt;R&gt; for PeakEv {
+    const NAME: &amp;str = crate::sig::mylib_peak::NAME;
+    const EFFECT: Effect = Effect::Sync;
+
+    fn eval(&amp;mut self, _: &amp;mut ExecCtx&lt;'_, R&gt;, from: &amp;CachedVals) -&gt; Option&lt;Value&gt; {
+        use crate::sig::mylib_peak::index as a;
+        let (floor, v) = (from.get::&lt;i64&gt;(a::floor)?, from.get::&lt;i64&gt;(a::v)?);
+        let peak = self.peak.map_or(v, |p| p.max(v)).max(floor);
+        self.peak = Some(peak);
+        Some(Value::I64(peak))
+    }
+}
+
+type Peak = CachedArgs&lt;PeakEv&gt;;
+<span class="boring">}</span></code></pre></pre>
+<p><code>a::floor</code> and <code>a::v</code> are the positions of the parameters <code>floor</code> and
+<code>v</code>, read from the Graphix source at build time: a name the signature
+lacks does not compile, and reordering the parameters in the interface
+moves the constants with them. <code>crate::sig::mylib_peak</code> also holds
+<code>NAME</code>, an <code>Args</code> struct with a field a parameter (<code>args(&amp;slice)</code>,
+<code>args_mut(&amp;mut slice)</code>, for destructuring a raw argument slice), and
+the <code>kind</code> of each parameter's type. <code>Peak</code> is what <code>defpackage!</code> lists.
+A builtin's state is part of a saved session image, so the struct
+implements <code>ImageState</code>: <code>pack_image_state!</code> where its fields are
+<code>Pack</code>, <code>unit_image_state!</code> where it has none. <code>#[derive(Pack)]</code> is
+<code>netidx-derive</code>'s, and its expansion names <code>netidx-core</code> and <code>bytes</code>:
+add the three to your <code>Cargo.toml</code>.</p>
+<h3 id="effect"><a class="header" href="#effect"><code>EFFECT</code></a></h3>
+<p><code>#[builtin]</code> sets it for you: <code>Stateless</code> with the fast call for a pure
+function, <code>Async</code> for an async one. A builtin written by hand declares
+it.</p>
 <p><code>EFFECT</code> is the builtin's whole classification, three questions
 answered in one place:</p>
 <ul>
@@ -20348,61 +20540,6 @@ function entered after the program starts, where the arguments stand and
 nothing has fired: a <code>Stateless</code> builtin, and an <code>Io</code> builtin's result,
 compute from the values that stand; a <code>Sync</code> or <code>Async</code> builtin, and an
 <code>Io</code> builtin's effect, wait for an argument to fire.</p>
-<h4 id="fast-calls"><a class="header" href="#fast-calls">Fast calls</a></h4>
-<p>A builtin fuses into a native kernel only through a <strong>fast call</strong>: a
-plain function the kernel calls directly on its argument values in
-place, with no dispatch machinery and no marshal at all — a few
-nanoseconds per call, where a node-walked call costs about 140 ns.
-Without one the builtin stays correct and runs on the interpreter at
-every site.</p>
-<!-- CR claude for claude: [doc-drift/low] This snippet does not compile as shown.
-EvalCached requires ImageState (`EvalCached<R>: Debug + Default + Send + Sync +
-ImageState`), and MyLenEv is never declared. A reader needs `#[derive(Debug, Default)]
-struct MyLenEv;`, `unit_image_state!(MyLenEv);` (as the scaffold's lib.rs has) and `type
-MyLen = CachedArgs<MyLenEv>;` to list in defpackage!. Add them, with the imports (Rt,
-ExecCtx, CachedVals, EvalCached). Separately, Generic Builtins below says builtins are
-parameterized over "the runtime types `R` and `E`". The `E` parameter is gone, and a
-builtin is generic over `R` alone (`Group as Group<GXRt<X>>`). Found by reading; not
-run. (book-modules-udt-12) -->
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
-</span><span class="boring">fn main() {
-</span>use graphix_compiler::{Effect, FastCall};
-use graphix_package_core::fast_eval;
-
-impl&lt;R: Rt&gt; EvalCached&lt;R&gt; for MyLenEv {
-    const NAME: &amp;str = "mylib_len";
-    const EFFECT: Effect = Effect::Stateless(Some(FastCall::Plain(my_len)));
-
-    fn eval(&amp;mut self, ctx: &amp;mut ExecCtx&lt;'_, R&gt;, from: &amp;CachedVals) -&gt; Option&lt;Value&gt; {
-        fast_eval(ctx, my_len, from)
-    }
-}
-
-fn my_len(args: &amp;[Value]) -&gt; Option&lt;Value&gt; {
-    match args {
-        [Value::Array(a)] =&gt; Some(Value::I64(a.len() as i64)),
-        _ =&gt; None,
-    }
-}
-<span class="boring">}</span></code></pre></pre>
-<p>The contract: the function only ever sees present values (a missing or
-bottom argument bottoms the call before it is invoked), <code>None</code> means
-"no value this cycle", and the compiler decides whether the result
-fired from the arguments. Use it for cheap pure functions — there is no
-result cache, so the function runs on every kernel invocation in which
-any input to the enclosing region fired. Having <code>eval</code> delegate to the
-same function through <code>fast_eval</code> keeps the interpreter and the JIT on
-one implementation. A builtin whose result is directed by its call
-site's return type (<code>str::parse</code> casting to its target) declares
-<code>FastCall::Typed</code> instead: the same contract, plus the resolved type
-and the environment it resolves in.</p>
-<p>A <code>CachedArgs</code> builtin never sees a missing argument: an invocation
-with one undelivered or bottom is bottom before <code>eval</code> runs. So every
-pure one can take a fast function, and the standard library's do,
-through <code>graphix_package_core::fast_builtin!</code>, which writes the whole
-shell from a name and the function. A builtin that must answer before
-all its arguments arrive is a raw <code>Apply</code> (below), not an
-<code>EvalCached</code>, and has no fast function.</p>
 <h3 id="the-full-control-path-builtin--apply"><a class="header" href="#the-full-control-path-builtin--apply">The Full-Control Path: <code>BuiltIn</code> + <code>Apply</code></a></h3>
 <p>For builtins that need to interact with the execution context, manage internal
 state across cycles, or work with higher-order functions, implement the
@@ -20412,11 +20549,7 @@ state across cycles, or work with higher-order functions, implement the
 through a minimal one, <code>once</code>, which passes through exactly one update;
 in a package its name starts with the package's (<code>mylib_once</code>).</p>
 <h3 id="generic-builtins"><a class="header" href="#generic-builtins">Generic Builtins</a></h3>
-<!-- CR claude for claude: [doc-drift/low] There is no `E`: a builtin is generic over
-the runtime `R: Rt` alone, and the example below this sentence names it at `GXRt<X>`.
-Write "parameterized over the runtime type `R`". Found by reading; not run.
-(a-packages-11) -->
-<p>If your builtin's type is parameterized over the runtime types <code>R</code> and <code>E</code>, use
+<p>If your builtin's type is parameterized over the runtime type <code>R</code>, use
 the <code>as</code> syntax in the builtins list:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
@@ -20555,10 +20688,15 @@ register functions for all package dependencies. Use the test macros from
 </span>#[cfg(test)]
 mod test {
     use graphix_package_core::{run, testing::FuseExpect};
+    use netidx_value::Value;
 
-    // true is no error
-    run!(my_test, "mylib::my_builtin(true)", |r| {
-        matches!(r, Ok(netidx_value::Value::Bool(false)))
+    run!(repeats, r#"mylib::repeat(#sep: "-", "ab", 3)"#, |r| {
+        matches!(r, Ok(Value::String(s)) if &amp;**s == "ab-ab-ab")
+    });
+
+    // an async builtin's call does not fuse
+    run!(sizes, r#"mylib::size("/no/such/file")"#, |r| {
+        matches!(r, Ok(Value::Error(_)))
     }; FuseExpect::None);
 }
 <span class="boring">}</span></code></pre></pre>
@@ -20626,11 +20764,12 @@ functions and Graphix modules into a crate that can be installed with <code>grap
 same tools available to third-party developers.</p>
 <p>See <a href="embedding/../packages/overview.html">Packages</a> for details.</p>
 <h2 id="writing-built-in-functions-in-rust"><a class="header" href="#writing-built-in-functions-in-rust">Writing Built-in Functions in Rust</a></h2>
-<p>A pure function of its arguments is a plain Rust function over their values,
-which <code>graphix_package_core::fast_builtin!</code> turns into a builtin that runs in
-the interpreter and in native code alike; see <a href="embedding/../packages/creating.html#the-simple-path-fast_builtin">The Simple
-Path</a> for an example
-(<code>mylib_min</code>) and how to register and bind it.</p>
+<p>A pure function of its arguments is a plain Rust function with <code>#[builtin]</code>
+on it, whose parameters are the Graphix parameters by name; it runs in the
+interpreter and in native code alike. An <code>async fn</code> makes a builtin that
+answers later. See <a href="embedding/../packages/creating.html#writing-built-in-functions">Writing Built-in
+Functions</a> for examples
+and how to declare, bind and register one.</p>
 <p>See <a href="embedding/./builtins.html">Writing Built in Functions</a> for the full API details.</p>
 <h2 id="custom-embedded-applications"><a class="header" href="#custom-embedded-applications">Custom Embedded Applications</a></h2>
 <p>For most standalone binaries, the simplest approach is <code>graphix package build-standalone</code> — see <a href="embedding/../packages/standalone.html">Standalone Binaries</a>.</p>
@@ -20726,7 +20865,7 @@ struct Once {
 }
 
 impl&lt;R: Rt&gt; BuiltIn&lt;R&gt; for Once {
-    const NAME: &amp;str = "core_once";
+    const NAME: &amp;str = crate::sig::core_once::NAME;
     // it keeps state across invocations
     const EFFECT: Effect = Effect::Sync;
 
@@ -20761,7 +20900,8 @@ impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
         ctx: &amp;mut ExecCtx&lt;'_, R&gt;,
         from: &amp;mut [Node&lt;R&gt;],
     ) -&gt; &amp;TagValue {
-        let x = from[0].update(ctx);
+        let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
+        let x = v.update(ctx);
         if let Some(bottom) = bottom_of([x.tag()]) {
             return bottom;
         }
@@ -20785,11 +20925,19 @@ impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
 }
 <span class="boring">}</span></code></pre></pre>
 <p>The <code>BuiltIn</code> trait is for construction. It declares the built-in's
-name. The function's type is declared in the <code>.gx</code> file where the
-builtin is bound — all arguments and the return type must be
-annotated. For example, <code>once</code> would be bound as:</p>
-<pre><code class="language-graphix fragment">let once = |v: 'a| -&gt; 'a 'core_once
+name, and <code>update</code> reads the argument nodes by name: <code>crate::sig</code> is the
+module the package's build generates from its Graphix source, with an
+entry for each built-in holding its <code>NAME</code>, an <code>Args</code> struct with a
+field a parameter (<code>args_mut(from)</code> destructures the node slice) and
+each parameter's <code>index</code> (<code>from[a::v]</code> after <code>use crate::sig::core_once::index as a;</code>). No built-in writes a literal
+argument index. The function's type is declared once, in the interface of the
+module that binds it, and the binding names the built-in:</p>
+<pre><code class="language-graphix sig">val once: fn(v: 'a) -&gt; 'a;
 </code></pre>
+<pre><code class="language-graphix fragment">let once = 'core_once
+</code></pre>
+<p>A binding no interface declares writes the type on its lambda instead,
+every argument and the return annotated: <code>let once = |v: 'a| -&gt; 'a 'core_once</code>.</p>
 <p>A builtin is bound only in the source of a package: the signature
 written for it is trusted, so a program that binds one in its own text
 is refused, and calls it by the name its package gives it. An embedder
@@ -20867,7 +21015,7 @@ the function a binding the builtin already holds, and
 then on the builtin drives it:</p>
 <ul>
 <li><code>feed_fn(ctx, tv)</code> hands it the function, every time the function
-argument (<code>from[1]</code>) produces: functions are late bound, so the
+argument (<code>from[a::f]</code>) produces: functions are late bound, so the
 function a call reaches may change, and the call site follows it;</li>
 <li><code>feed_arg(ctx, i, tv)</code> delivers argument <code>i</code> for this cycle;</li>
 <li><code>update(ctx)</code> updates the call and returns its production, which

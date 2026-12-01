@@ -26,6 +26,7 @@ costs more: when in doubt, read it.
 | write a `.gxi`, a module or a trait | `modules.md` |
 | read or write JSON, TOML, pack or unmarked netidx data (Rust `IntoValue`/`FromValue`), cast, parse, or print a number | `data.md` |
 | write a TUI or GUI | `ui.md` |
+| write a builtin in Rust, or a package of them | `builtins.md` |
 | call a package beyond core, `sys::net`'s rpc, or a line reader | `stdlib.md`, and the package's `.gxi` |
 
 A ```` ```graphix,cases ```` fence holds one program a line, as `--check`

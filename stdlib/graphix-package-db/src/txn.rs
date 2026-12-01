@@ -412,7 +412,7 @@ txn_op!(
     db_txn_insert,
     insert_arg,
     [key, value],
-    |t, (k, v)| { t.put(&k, Some(IVec::from(v.as_slice()))) }
+    |t, (k, v)| t.put(&k, Some(IVec::from(v.as_slice())))
 );
 txn_op!(DbTxnBatchEv, DbTxnBatch, db_txn_batch, writes_arg, [ops], |t, mut writes| {
     t.write.extend(writes.drain(..));

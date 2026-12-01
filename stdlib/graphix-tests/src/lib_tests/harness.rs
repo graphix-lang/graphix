@@ -19,7 +19,7 @@ fn settled_without_a_value(r: Result<()>) {
 
 #[test]
 fn run_fixture_fails_when_the_runtime_settles_without_a_value() {
-    let f = RunFixture {
+    let f = || RunFixture {
         name: module_path!(),
         files: vec![("/test.gx", result_text(NO_VALUE))],
         pred: predicate(|v| v.is_ok()),
@@ -32,7 +32,7 @@ fn run_fixture_fails_when_the_runtime_settles_without_a_value() {
 
 #[test]
 fn run_fixture_passes_when_its_predicate_expects_the_settle() {
-    let f = RunFixture {
+    let f = || RunFixture {
         name: module_path!(),
         files: vec![("/test.gx", result_text(NO_VALUE))],
         pred: predicate(settles()),

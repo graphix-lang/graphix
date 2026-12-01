@@ -6,9 +6,63 @@ Pins: `stdlib/graphix-tests/src/lib_tests/`.
 How a builtin is written and classified, and what an async call site does with its invocations.
 
 **Builtins** implement `BuiltIn<R>` (`NAME`, `init()`, `EFFECT`) and
-register with `ExecCtx::register_builtin::<T>()`; the Graphix signature
-lives in the package's `.gx` with every argument and the return type
-annotated. **That signature is trusted** (fused code reads a builtin's
+register with `ExecCtx::register_builtin::<T>()`. A builtin's Graphix
+signature is written once, as the `val` its module's interface declares
+for the name it is bound to. The binding names the builtin alone (`let
+trim = 'str_trim`, `ExprKind::Builtin`), and
+`expr::declared::declare_builtins` gives it the signature before its
+module compiles (`Module::compile_inner`, static bodies): `'name` alone
+becomes the lambda the val spells, and a lambda written for a label's
+default, which is a value no interface states (`|#fill = " ", s, width|
+'str_pad_start`), takes its missing annotations, its variadic's type and
+its type variable header from the val, as an impl method takes its
+trait's (`annotate_lambda`). A bare builtin whose val has a defaulted
+label, and one no val declares, are refused, each naming what to write;
+a binding with no val (a helper private to its module, a test's own
+binding) annotates every argument and the return itself. Pins:
+`lang::interfaces::a_bare_builtin_*`.
+
+**The Rust side reads its arguments by name, tied when the package
+builds.** `graphix_ast_pack::emit`, every package's build script, writes
+`OUT_DIR/graphix_sig.rs` beside the packed AST, from the same parse and
+through the same `declare_builtins`, and `defpackage!` includes it as
+`crate::sig`: a module for each builtin the package binds, holding
+`NAME`, `Args` (a field a parameter; `args`, `args_mut`), `index` and
+`end` (a parameter's position and one past it, `usize::MAX` for the
+variadic's end) and `kind` (the kind of each parameter's type, and
+`Ret`, the result's: `graphix_types::arg`). Two bindings of one builtin
+name the same parameters in the same order, or the build refuses.
+Nothing is resolved at run time or at an instance's `init`, which the
+node-walk runs once a collection slot. `#[builtin]` (graphix-derive)
+makes a builtin of a function named as it is. On a `fn`: a `Stateless`
+one whose fast call destructures `Args` and reads each parameter through
+`Arg<K>` (`Slot` for the variadic) and answers through `Ret<K>`
+(`cached`, `ordered`, `check` and `typed` are `fast_builtin!`'s and
+`typed_fast_builtin!`'s forms). On an `async fn`: an `EvalCachedAsync`
+whose `Args` is the tuple of its owned parameters (`cancel_safe`,
+`calls`), answering through `Answer<K>`. A parameter the signature
+lacks, one left out, a Rust type that does not read its kind, a result
+type that does not answer the declared one and a name the package binds
+nowhere do not compile. A builtin written by hand reads `index`.
+
+A parameter's Rust type reads its kind in place where `Arg<K>` says it
+does, free and checked at compile time: the default for a pure builtin.
+Where the kind has parts or is a collection (`arg::Casts`: `Any`,
+`String`, `Bytes`, `Array`, `Map`, `Nullable` of those) any other type
+is read by `FromValue`, a clone and a conversion a call, and such a
+result is answered by `Into<Value>`: a derived struct or enum, a
+`Vec<T>`. A scalar kind does not cast, since `from_value` would turn one
+number into another silently. One set of impls cannot say "the exact
+reader, else `FromValue`" (the two would overlap), so the expansion
+calls `(&arg::Read::new(v)).read(..)` and `(&arg::Wrote::new(r)).ret()`
+with the exact trait implemented for the value and the casting one for
+its reference: method lookup takes the first that applies. A conversion
+that fails panics, naming the builtin, the parameter and the value: the
+Graphix type was checked, so the Rust type disagrees with it. A panic in
+a fast call leaves a fused kernel through `guard_panic` and is resumed,
+as the node-walk's call unwinds.
+
+**The signature is trusted** (fused code reads a builtin's
 result as the type written for it), so a `'name` body is admitted only in
 the source of a registered package (`Env::package_source`: a module a
 package serves, never a file, a netidx path or program text), under

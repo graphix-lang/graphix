@@ -32,19 +32,22 @@ graphix-package-mylib/
 
 ### `src/lib.rs` -- The Rust Entry Point
 
-The heart of a package is `src/lib.rs`, which uses the `defpackage!` macro to
-declare the package:
+The heart of a package is `src/lib.rs`: its builtins, written in Rust, and
+the `defpackage!` macro that declares the package:
 
 ```rust
-use graphix_derive::defpackage;
-use graphix_package_core::{CachedArgs, CachedVals, EvalCached};
+use graphix_derive::{builtin, defpackage};
+use netidx_value::Value;
 
-// ... builtin implementations (types are declared in .gx files) ...
+/// true if any argument is true
+#[builtin]
+fn mylib_any_true(args: &[Value]) -> bool {
+    args.iter().any(|v| matches!(v, Value::Bool(true)))
+}
 
 defpackage! {
     builtins => [
-        MyBuiltin,
-        MyCachedBuiltin,
+        mylib_any_true,
     ]
 }
 ```
@@ -54,12 +57,15 @@ The `defpackage!` macro generates:
 - A `pub struct P` that implements the `Package` trait
 - Registration code for all listed builtins
 - Automatic inclusion of all `.gx` and `.gxi` files from `src/graphix/`
+- The `sig` module, what your Rust reads of each builtin's Graphix
+  signature (see [Writing Built-in Functions](#writing-built-in-functions))
 - Test infrastructure (`TEST_REGISTER`) for the test harness
 
 ### `build.rs` -- Packing the Graphix Source
 
-Every package has the build script the scaffold writes, which packs the
-package's Graphix source into a pre-parsed blob at build time:
+Every package has the build script the scaffold writes. At build time it
+packs the package's Graphix source into a pre-parsed blob, and writes
+the `sig` module from the same source:
 
 ```rust
 fn main() {
@@ -74,9 +80,9 @@ with `graphix-ast-pack` as its build-dependency in `Cargo.toml`:
 graphix-ast-pack = "0.9.0"
 ```
 
-`defpackage!` includes the blob (`$OUT_DIR/graphix_ast.pack`), so it
-refuses a package that lacks the build script or the build-dependency,
-with an error that says to add them.
+`defpackage!` includes both (`$OUT_DIR/graphix_ast.pack` and
+`$OUT_DIR/graphix_sig.rs`), so it refuses a package that lacks the build
+script or the build-dependency, with an error that says to add them.
 
 ### `src/graphix/` -- Graphix Source Modules
 
@@ -85,34 +91,51 @@ package. These files provide the Graphix-level API for your package. The
 directory structure maps to the module hierarchy: `src/graphix/foo.gx` becomes
 the module `mylib::foo` (note you still need `mod foo` in mod.gx).
 
-The top-level module file is `src/graphix/mod.gx`. This is where you typically
-bind your builtins to Graphix names and re-export them. Builtin lambdas must
-have full type annotations on all arguments and the return type:
-
-```graphix,fragment
-let my_builtin = |arg: Any| -> bool 'mylib_my_builtin;
-let my_cached = |@args: bool| -> bool 'mylib_my_cached;
-```
-
 ### `src/graphix/mod.gxi` -- Interface File
 
-The interface file declares the public API of your package:
+The interface file declares the public API of your package, and it is
+where a builtin's signature is written, once:
 
 ```graphix,sig
-/// Check if a value is an error
-val my_builtin: fn(v: Any) -> bool;
+/// true if any argument is true
+val any_true: fn(@args: bool) -> bool;
 
-/// Logical OR of all arguments
-val my_cached: fn(@args: bool) -> bool;
+/// s repeated n times, sep between the copies
+val repeat: fn(?#sep: string, s: string, n: i64) -> string;
 ```
 
 See [Interface Files](../modules/interfaces.md) for the full interface syntax.
 
+### `src/graphix/mod.gx` -- Binding the Builtins
+
+The top-level module file is `src/graphix/mod.gx`. It binds each builtin
+to the name the interface declares, by the builtin's name alone: the
+binding takes the `val`'s parameters, their types and its result.
+
+```graphix,fragment
+let any_true = 'mylib_any_true;
+```
+
+A label a call may leave out (`?#sep`) has a default, which is a value,
+so that binding writes a lambda for it and still leaves the types to the
+`val`:
+
+```graphix,fragment
+let repeat = |#sep = "", s, n| 'mylib_repeat;
+```
+
+A binding the interface does not declare (a helper private to the
+module) has no `val` to take its types from, and annotates every
+argument and its result itself: `let helper = |x: i64| -> i64
+'mylib_helper;`.
+
 ## Writing Built-in Functions
 
-There are two ways to write builtins: the simplified `CachedArgs` interface for
-pure functions, and the full `BuiltIn` + `Apply` traits for functions that need
-fine-grained control over the update cycle.
+A builtin is Rust code a Graphix name is bound to. Most are one of two
+kinds, and for both you write an ordinary Rust function and put
+`#[builtin]` on it: a pure function of its arguments, or an `async`
+function that answers later. A builtin that keeps state between calls
+or drives other nodes implements the traits underneath, covered below.
 
 ### Naming Convention
 
@@ -120,56 +143,253 @@ All builtin names **must** start with your package name. For a package named
 `mylib`, builtins must be named `mylib_something` (or `mylib` itself). The `register` function
 `defpackage!` generates refuses any other name when the package loads.
 
-### The Simple Path: `fast_builtin!`
+### A Pure Function: `#[builtin]`
 
-A pure function of its arguments is a plain Rust function over their
-values, and `graphix_package_core::fast_builtin!` writes the rest. For
-example, the minimum of all its arguments:
+The Rust function is named as the builtin is, and its parameters are the
+Graphix signature's, **by name**:
+
+```graphix,sig
+/// s repeated n times, sep between the copies
+val repeat: fn(?#sep: string, s: string, n: i64) -> string;
+```
 
 ```rust
-use graphix_package_core::fast_builtin;
-use netidx_value::Value;
+use arcstr::ArcStr;
+use graphix_derive::builtin;
 
-fn mylib_min(args: &[Value]) -> Option<Value> {
-    let mut res = args.first()?;
-    for v in &args[1..] {
-        if v < res {
-            res = v
-        }
-    }
-    Some(res.clone())
+#[builtin]
+fn mylib_repeat(sep: &str, s: &str, n: i64) -> ArcStr {
+    let n = usize::try_from(n).unwrap_or(0);
+    vec![s; n].join(sep).into()
+}
+```
+
+List `mylib_repeat` in `defpackage!`'s `builtins` and bind it in
+`mod.gx` (`let repeat = |#sep = "", s, n| 'mylib_repeat;`). The order
+of the Rust parameters does not matter, and nothing in the Rust says
+which argument comes first: the build reads that from the Graphix
+source.
+
+**The compiler holds the two sides together.** Your package's build
+script writes a module `crate::sig` from the `.gx` and `.gxi`, with an
+entry for each builtin they bind, and `#[builtin]` reads the arguments
+through it. So each of these is a Rust compile error, at the function:
+
+- a parameter the Graphix signature does not have (a misspelled or
+  renamed one);
+- a parameter of the signature the function leaves out;
+- a parameter type that cannot read its Graphix type (`n: &str` for an
+  `i64`), reported at that parameter as "the method `read` exists ...
+  but its trait bounds were not satisfied";
+- a return type that is not the declared result's;
+- a function name the package's Graphix source binds nowhere.
+
+A parameter's Rust type follows its Graphix type:
+
+| Graphix type | Rust parameter |
+|---|---|
+| `string` | `&str`, `&ArcStr` |
+| `bool`, `i64`, `u8`, `f64`, ... | the scalar by value (`v32`/`z32` are `u32`/`i32`, `v64`/`z64` are `u64`/`i64`) |
+| `duration`, `datetime`, `decimal` | `std::time::Duration`, `chrono::DateTime<Utc>`, `rust_decimal::Decimal` |
+| `bytes` | `&[u8]`, `&PBytes` |
+| `Array<T>` | `&[Value]`, `&ValArray` |
+| `Map<K, V>` | `&netidx_value::Map` |
+| `[T, null]` | `Option<..>` of `T`'s |
+| anything else | `&Value` |
+
+`&Value` reads every parameter, so it is always allowed: use it for a
+type variable or a union, and wherever the function wants the value
+whole. The variadic arguments (`@args`) are a parameter `args:
+&[Value]`.
+
+The types in the table are read in place, at no cost, and checked
+against the Graphix type when your package compiles. A parameter that is
+a string, bytes, an array, a map, or anything with parts (a struct, a
+tuple, a variant, a named type) may instead be **any Rust type that
+implements `FromValue`**: a `Vec<i64>`, a `String`, or a struct or enum
+of your own that derives it.
+
+```graphix,sig
+type Mode = [`Read, `Write, `Append];
+
+/// open the file at path
+val open: fn(path: string, mode: Mode) -> Result<File, `IOError(string)>;
+```
+
+```rust
+use netidx_derive::FromValue;
+
+#[derive(Debug, Clone, Copy, FromValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum Mode {
+    Read,
+    Write,
+    Append,
 }
 
-fast_builtin!(MyMin, MyMinEv, "mylib_min", mylib_min);
+#[builtin]
+async fn mylib_open(path: ArcStr, mode: Mode) -> Value {
+    ..
+}
 ```
 
-Then list `MyMin` in your `defpackage!` builtins, and bind it in your
-package's Graphix module with every argument and the return type
-annotated:
+Such an argument is cloned and converted at each call, which a pure
+function called in a tight loop will notice and an async one will not.
+The derive must name `GraphixShape`, the layout Graphix gives structs,
+tuples and variants; without it the type reads netidx's own layout and
+no Graphix value converts. The Graphix type is checked and the Rust type
+is your reading of it, so there is nothing sensible to do with a value
+that does not convert: the call **panics**, naming the builtin, the
+parameter and the value. A scalar (`i64`, `bool`, `f64`, ...) is never
+converted this way: it is its exact Rust type, or a compile error.
 
-```graphix,ignore
-let min = 'a: Ordered |a: 'a, @args: 'a| -> 'a 'mylib_min
+The function answers a `Value`; or `Option<Value>`, where `None` is no
+value this cycle; or, where the declared result is exactly one of the
+table's types, that type (`bool`, `i64`, `ArcStr`, `ValArray`, ...); or,
+where the result is a string, bytes, an array, a map or has parts, any
+type that is `Into<Value>` (a `Vec<T>`, a struct deriving `IntoValue`
+with the same `shape`).
+
+For example, the smallest of its arguments:
+
+```graphix,sig
+val min: fn<'a: Ordered>(a: 'a, @args: 'a) -> 'a;
 ```
 
-<!-- CR claude for claude: [doc-drift/low] The example declares mylib_min with the plain
-`fast_builtin!(MyMin, MyMinEv, "mylib_min", mylib_min)` and calls `'a: Ordered` the
-bound core's own min declares. Core's min also passes `; ordered(0..usize::MAX)`, which
-wraps it in OrderChecked, and that is what makes min over references hidden under Any
-log "References have no order" and produce nothing. `'a: Ordered` admits Any, so a min
-written from this page answers such a call with whichever reference has the smaller
-BindId (Reference's Ord), an id a cached image relocates. Use the `ordered(..)` form in
-the example and say what it is for. Found by reading; core's min over two Any references
-was run and bottoms, the plain form was not built. (book-modules-udt-11) -->
-The body `'mylib_min` names the builtin. `'a: Ordered` holds the
-arguments to a type whose values order (no references or functions),
-the bound core's own `min` declares.
+```rust
+#[builtin(ordered(a..=args))]
+fn mylib_min(a: &Value, args: &[Value]) -> Value {
+    args.iter().fold(a, |least, v| if v < least { v } else { least }).clone()
+}
+```
 
-The macro writes an `EvalCached` (the one method `eval`, called with the
-cached argument values whenever an argument changes), a
-`CachedArgs<MyMinEv>` named `MyMin` that implements `Apply` around it,
-and declares `mylib_min` the builtin's fast call, so the interpreter and
-native code run one implementation. The sections below are what it
-writes by hand.
+`'a: Ordered` holds the arguments to a type whose values order (no
+references or functions), the bound core's own `min` declares. A bound
+is checked where the type is known, and a value typed `Any` may still
+hold a reference: `ordered(a..=args)` names the arguments the function
+orders, so that a call the check could not judge logs the failure and
+answers nothing instead of ordering what has no order. `ordered(p)`
+names one parameter.
+
+`#[builtin]` takes these options:
+
+- `cached`: the node-walk keeps the last answer while the arguments are
+  stale and native code never calls the function. For a function too
+  costly to run again whenever something near it fires (a sort, a
+  parse).
+- `ordered(p)`, `ordered(p..=q)`: above.
+- `check = path`: a function `fn(&Env, &[Type]) -> Result<()>` that
+  refuses a call by its argument types at compile time.
+- `typed`: the function's first two parameters are the `&Env` and the
+  call site's resolved `&FnType`, ahead of the Graphix parameters, for a
+  builtin directed by its types (`str::parse` casting to its target).
+
+The contract of a pure builtin: the function only ever sees present
+values (a missing or bottom argument bottoms the call before it is
+invoked), and the compiler decides whether the result fired from the
+arguments. It is the builtin's **fast call**: native code calls it
+directly on the argument values in place, with no dispatch and no
+marshal, a few nanoseconds a call where a node-walked call costs about
+140 ns, and the node-walk runs the same function. There is no result
+cache, so it runs on every kernel invocation in which any input to the
+enclosing region fired: keep it cheap, or mark it `cached`.
+
+### An Async Function: `#[builtin]` on `async fn`
+
+A builtin that waits (a file, a socket, a child process) is an `async`
+function. Its arguments are taken by value when every one has arrived,
+the function runs as a task, and its result is the call's value on the
+cycle it completes:
+
+```graphix,sig
+/// the size of the file at path, in bytes
+val size: fn(path: string) -> Result<u64, `IOError(string)>;
+```
+
+```rust
+use arcstr::{ArcStr, literal};
+use graphix_compiler::errf;
+
+#[builtin]
+async fn mylib_size(path: ArcStr) -> Value {
+    match tokio::fs::metadata(&*path).await {
+        Ok(m) => Value::U64(m.len()),
+        Err(e) => errf!(literal!("IOError"), "{path}: {e}"),
+    }
+}
+```
+
+The same checks hold. Parameters are owned, since the task keeps them:
+`ArcStr`, the scalars, `ValArray`, `Map`, `PBytes`, `Option<..>` of
+those, and `Value` (a clone) for anything else. Two options:
+
+- `cancel_safe = false`: when the arm holding the call sleeps, a call
+  in flight is normally dropped; one that must not stop half way (a
+  write, a handshake) finishes instead, unanswered.
+- `calls = path`: how calls made while one is in flight run:
+  `Calls::Fifo` (the default, one at a time in order), `Calls::Latest`
+  (a new call aborts the one in flight) or `Calls::Concurrent`.
+
+### Keeping State: `EvalCached`
+
+A builtin that keeps something from one call to the next (a tally, a
+memo, a connection) is a struct implementing
+`graphix_package_core::EvalCached` (or `EvalCachedAsync`), wrapped by
+`CachedArgs` (`CachedArgsAsync`), which gives it every argument's
+latest value. It reads them by name through the same `sig` module,
+whose `index` holds each parameter's position:
+
+```graphix,sig
+/// the largest value v has had, never less than floor
+val peak: fn(#floor: i64, v: i64) -> i64;
+```
+
+```rust
+use graphix_compiler::{Effect, ExecCtx, Rt};
+use graphix_package_core::{CachedArgs, CachedVals, EvalCached, pack_image_state};
+use netidx_derive::Pack;
+
+#[derive(Debug, Default, Pack)]
+struct PeakEv {
+    peak: Option<i64>,
+}
+
+pack_image_state!(PeakEv);
+
+impl<R: Rt> EvalCached<R> for PeakEv {
+    const NAME: &str = crate::sig::mylib_peak::NAME;
+    const EFFECT: Effect = Effect::Sync;
+
+    fn eval(&mut self, _: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+        use crate::sig::mylib_peak::index as a;
+        let (floor, v) = (from.get::<i64>(a::floor)?, from.get::<i64>(a::v)?);
+        let peak = self.peak.map_or(v, |p| p.max(v)).max(floor);
+        self.peak = Some(peak);
+        Some(Value::I64(peak))
+    }
+}
+
+type Peak = CachedArgs<PeakEv>;
+```
+
+`a::floor` and `a::v` are the positions of the parameters `floor` and
+`v`, read from the Graphix source at build time: a name the signature
+lacks does not compile, and reordering the parameters in the interface
+moves the constants with them. `crate::sig::mylib_peak` also holds
+`NAME`, an `Args` struct with a field a parameter (`args(&slice)`,
+`args_mut(&mut slice)`, for destructuring a raw argument slice), and
+the `kind` of each parameter's type. `Peak` is what `defpackage!` lists.
+A builtin's state is part of a saved session image, so the struct
+implements `ImageState`: `pack_image_state!` where its fields are
+`Pack`, `unit_image_state!` where it has none. `#[derive(Pack)]` is
+`netidx-derive`'s, and its expansion names `netidx-core` and `bytes`:
+add the three to your `Cargo.toml`.
+
+### `EFFECT`
+
+`#[builtin]` sets it for you: `Stateless` with the fast call for a pure
+function, `Async` for an async one. A builtin written by hand declares
+it.
 
 `EFFECT` is the builtin's whole classification, three questions
 answered in one place:
@@ -206,64 +426,6 @@ nothing has fired: a `Stateless` builtin, and an `Io` builtin's result,
 compute from the values that stand; a `Sync` or `Async` builtin, and an
 `Io` builtin's effect, wait for an argument to fire.
 
-#### Fast calls
-
-A builtin fuses into a native kernel only through a **fast call**: a
-plain function the kernel calls directly on its argument values in
-place, with no dispatch machinery and no marshal at all — a few
-nanoseconds per call, where a node-walked call costs about 140 ns.
-Without one the builtin stays correct and runs on the interpreter at
-every site.
-
-<!-- CR claude for claude: [doc-drift/low] This snippet does not compile as shown.
-EvalCached requires ImageState (`EvalCached<R>: Debug + Default + Send + Sync +
-ImageState`), and MyLenEv is never declared. A reader needs `#[derive(Debug, Default)]
-struct MyLenEv;`, `unit_image_state!(MyLenEv);` (as the scaffold's lib.rs has) and `type
-MyLen = CachedArgs<MyLenEv>;` to list in defpackage!. Add them, with the imports (Rt,
-ExecCtx, CachedVals, EvalCached). Separately, Generic Builtins below says builtins are
-parameterized over "the runtime types `R` and `E`". The `E` parameter is gone, and a
-builtin is generic over `R` alone (`Group as Group<GXRt<X>>`). Found by reading; not
-run. (book-modules-udt-12) -->
-```rust
-use graphix_compiler::{Effect, FastCall};
-use graphix_package_core::fast_eval;
-
-impl<R: Rt> EvalCached<R> for MyLenEv {
-    const NAME: &str = "mylib_len";
-    const EFFECT: Effect = Effect::Stateless(Some(FastCall::Plain(my_len)));
-
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
-        fast_eval(ctx, my_len, from)
-    }
-}
-
-fn my_len(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::Array(a)] => Some(Value::I64(a.len() as i64)),
-        _ => None,
-    }
-}
-```
-
-The contract: the function only ever sees present values (a missing or
-bottom argument bottoms the call before it is invoked), `None` means
-"no value this cycle", and the compiler decides whether the result
-fired from the arguments. Use it for cheap pure functions — there is no
-result cache, so the function runs on every kernel invocation in which
-any input to the enclosing region fired. Having `eval` delegate to the
-same function through `fast_eval` keeps the interpreter and the JIT on
-one implementation. A builtin whose result is directed by its call
-site's return type (`str::parse` casting to its target) declares
-`FastCall::Typed` instead: the same contract, plus the resolved type
-and the environment it resolves in.
-
-A `CachedArgs` builtin never sees a missing argument: an invocation
-with one undelivered or bottom is bottom before `eval` runs. So every
-pure one can take a fast function, and the standard library's do,
-through `graphix_package_core::fast_builtin!`, which writes the whole
-shell from a name and the function. A builtin that must answer before
-all its arguments arrive is a raw `Apply` (below), not an
-`EvalCached`, and has no fast function.
 
 ### The Full-Control Path: `BuiltIn` + `Apply`
 
@@ -278,11 +440,7 @@ in a package its name starts with the package's (`mylib_once`).
 
 ### Generic Builtins
 
-<!-- CR claude for claude: [doc-drift/low] There is no `E`: a builtin is generic over
-the runtime `R: Rt` alone, and the example below this sentence names it at `GXRt<X>`.
-Write "parameterized over the runtime type `R`". Found by reading; not run.
-(a-packages-11) -->
-If your builtin's type is parameterized over the runtime types `R` and `E`, use
+If your builtin's type is parameterized over the runtime type `R`, use
 the `as` syntax in the builtins list:
 
 ```rust
@@ -436,10 +594,15 @@ register functions for all package dependencies. Use the test macros from
 #[cfg(test)]
 mod test {
     use graphix_package_core::{run, testing::FuseExpect};
+    use netidx_value::Value;
 
-    // true is no error
-    run!(my_test, "mylib::my_builtin(true)", |r| {
-        matches!(r, Ok(netidx_value::Value::Bool(false)))
+    run!(repeats, r#"mylib::repeat(#sep: "-", "ab", 3)"#, |r| {
+        matches!(r, Ok(Value::String(s)) if &**s == "ab-ab-ab")
+    });
+
+    // an async builtin's call does not fuse
+    run!(sizes, r#"mylib::size("/no/such/file")"#, |r| {
+        matches!(r, Ok(Value::Error(_)))
     }; FuseExpect::None);
 }
 ```

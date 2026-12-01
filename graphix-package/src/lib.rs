@@ -261,7 +261,7 @@ struct Skel {
 
 static SKEL: Skel = Skel {
     cargo_toml: include_str!("skel/Cargo.toml.hbs"),
-    // CR claude for claude: [doc-drift/low] The skeleton's lib.rs teaches the two hard
+    // XCR claude for claude: [doc-drift/low] The skeleton's lib.rs teaches the two hard
     // builtin paths and not the easy one. Its first example is a raw `BuiltIn` +
     // `Apply` of about 70 lines for an is-error test, its second a hand-written
     // `EvalCached` with `unit_image_state!` and a type alias, which is what one
@@ -270,6 +270,13 @@ static SKEL: Skel = Skel {
     // though `defpackage!` generates `TEST_REGISTER`. Lead with a `fast_builtin!` over
     // a plain function, keep one raw `Apply` below it as the full-control path, and add
     // a test module with one `run!`. Found by reading; not run. (a-packages-10)
+    // 2026-12-01 claude: The skeleton leads with three #[builtin] functions (a pure
+    // one, a variadic one, an async one), keeps one raw BuiltIn + Apply below them as
+    // the full-control path, reading its argument by name, and ends with a test module
+    // holding one run! (2026-12-01). A regression fails graphix-package's slow tests
+    // created_package_compiles, build_standalone_produces_working_binary and
+    // install_from_source_replaces_the_exe, which scaffold a package from it and build
+    // it.
     lib_rs: include_str!("skel/lib.rs"),
     build_rs: include_str!("skel/build.rs"),
     mod_gx: include_str!("skel/mod.gx"),

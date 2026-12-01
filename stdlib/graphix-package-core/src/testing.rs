@@ -4,7 +4,7 @@ use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use graphix_compiler::{
-    BindId, CFlag, ParMode, PruneMode,
+    BindId, CFlag, ParMode, PruneMode, WORKER_STACK,
     env::Env,
     expr::{ExprId, Load, Origin, ResolverRef, Source, VfsEntry, VfsResolver},
     rep,
@@ -373,13 +373,30 @@ pub fn predicate(
     Box::new(f)
 }
 
-/// Run `f` in `mode` on a runtime of its own; the node-walk also holds
-/// the check to the build when `check`.
-pub fn run_fixture(f: RunFixture, mode: Mode, check: bool) -> Result<()> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(fixture_test(&f, mode, check))
+/// Run the fixture `f` makes in `mode` on a runtime of its own; the
+/// node-walk also holds the check to the build when `check`. It runs on
+/// a thread with a runtime thread's stack: a test thread's is an eighth
+/// of that, which a package built unoptimized overflows.
+pub fn run_fixture(
+    f: impl FnOnce() -> RunFixture + Send + 'static,
+    mode: Mode,
+    check: bool,
+) -> Result<()> {
+    let run = move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(fixture_test(&f(), mode, check))
+    };
+    let thread = std::thread::Builder::new().stack_size(WORKER_STACK);
+    let thread = match std::thread::current().name() {
+        Some(name) => thread.name(name.to_string()),
+        None => thread,
+    };
+    match thread.spawn(run)?.join() {
+        Ok(ran) => ran,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 async fn fixture_test(f: &RunFixture, mode: Mode, check: bool) -> Result<()> {
@@ -1330,23 +1347,23 @@ macro_rules! run {
             #[$interp]
             #[test]
             fn interp() -> ::anyhow::Result<()> {
-                $crate::testing::run_fixture(fixture(), $crate::testing::Mode::Interp, $check)
+                $crate::testing::run_fixture(fixture, $crate::testing::Mode::Interp, $check)
             }
 
             #[$interp]
             #[test]
             fn par() -> ::anyhow::Result<()> {
-                $crate::testing::run_fixture(fixture(), $crate::testing::Mode::Par, false)
+                $crate::testing::run_fixture(fixture, $crate::testing::Mode::Par, false)
             }
 
             #[test]
             fn jit() -> ::anyhow::Result<()> {
-                $crate::testing::run_fixture(fixture(), $crate::testing::Mode::Jit, false)
+                $crate::testing::run_fixture(fixture, $crate::testing::Mode::Jit, false)
             }
 
             #[test]
             fn jit_par() -> ::anyhow::Result<()> {
-                $crate::testing::run_fixture(fixture(), $crate::testing::Mode::JitPar, false)
+                $crate::testing::run_fixture(fixture, $crate::testing::Mode::JitPar, false)
             }
         }
     };

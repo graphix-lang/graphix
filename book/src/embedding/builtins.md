@@ -77,7 +77,7 @@ struct Once {
 }
 
 impl<R: Rt> BuiltIn<R> for Once {
-    const NAME: &str = "core_once";
+    const NAME: &str = crate::sig::core_once::NAME;
     // it keeps state across invocations
     const EFFECT: Effect = Effect::Sync;
 
@@ -112,7 +112,8 @@ impl<R: Rt> Apply<R> for Once {
         ctx: &mut ExecCtx<'_, R>,
         from: &mut [Node<R>],
     ) -> &TagValue {
-        let x = from[0].update(ctx);
+        let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
+        let x = v.update(ctx);
         if let Some(bottom) = bottom_of([x.tag()]) {
             return bottom;
         }
@@ -137,13 +138,26 @@ impl<R: Rt> Apply<R> for Once {
 ```
 
 The `BuiltIn` trait is for construction. It declares the built-in's
-name. The function's type is declared in the `.gx` file where the
-builtin is bound — all arguments and the return type must be
-annotated. For example, `once` would be bound as:
+name, and `update` reads the argument nodes by name: `crate::sig` is the
+module the package's build generates from its Graphix source, with an
+entry for each built-in holding its `NAME`, an `Args` struct with a
+field a parameter (`args_mut(from)` destructures the node slice) and
+each parameter's `index` (`from[a::v]` after `use
+crate::sig::core_once::index as a;`). No built-in writes a literal
+argument index. The function's type is declared once, in the interface of the
+module that binds it, and the binding names the built-in:
+
+```graphix,sig
+val once: fn(v: 'a) -> 'a;
+```
 
 ```graphix,fragment
-let once = |v: 'a| -> 'a 'core_once
+let once = 'core_once
 ```
+
+A binding no interface declares writes the type on its lambda instead,
+every argument and the return annotated: `let once = |v: 'a| -> 'a
+'core_once`.
 
 A builtin is bound only in the source of a package: the signature
 written for it is trusted, so a program that binds one in its own text
@@ -238,7 +252,7 @@ the function a binding the builtin already holds, and
 then on the builtin drives it:
 
 - `feed_fn(ctx, tv)` hands it the function, every time the function
-  argument (`from[1]`) produces: functions are late bound, so the
+  argument (`from[a::f]`) produces: functions are late bound, so the
   function a call reaches may change, and the call site follows it;
 - `feed_arg(ctx, i, tv)` delivers argument `i` for this cycle;
 - `update(ctx)` updates the call and returns its production, which

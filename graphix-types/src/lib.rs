@@ -137,29 +137,40 @@ impl<T: Copy + 'static> Drop for Restore<T> {
     }
 }
 
+/// What [`err`] and [`errf`] name: a crate that calls them need not
+/// depend on these itself.
+#[doc(hidden)]
+pub mod __m {
+    pub use {arcstr, compact_str, netidx_value};
+}
+
 #[macro_export]
 macro_rules! err {
     ($tag:expr, $err:literal) => {{
-        let tag = ::arcstr::ArcStr::from($tag.clone());
-        let msg = ::netidx_value::Value::from(::arcstr::literal!($err));
-        ::netidx_value::Value::Error($crate::rep::make_variant(tag, [msg]).into())
+        let tag = $crate::__m::arcstr::ArcStr::from($tag.clone());
+        let msg =
+            $crate::__m::netidx_value::Value::from($crate::__m::arcstr::literal!($err));
+        $crate::__m::netidx_value::Value::Error(
+            $crate::rep::make_variant(tag, [msg]).into(),
+        )
     }};
 }
 
 #[macro_export]
 macro_rules! errf {
     ($tag:expr, $fmt:expr, $($args:expr),*) => {{
-        let msg: ::arcstr::ArcStr =
-            ::compact_str::format_compact!($fmt, $($args),*).as_str().into();
-        let tag = ::arcstr::ArcStr::from($tag.clone());
-        let e = $crate::rep::make_variant(tag, [::netidx_value::Value::from(msg)]);
-        ::netidx_value::Value::Error(e.into())
+        let msg: $crate::__m::arcstr::ArcStr =
+            $crate::__m::compact_str::format_compact!($fmt, $($args),*).as_str().into();
+        let tag = $crate::__m::arcstr::ArcStr::from($tag.clone());
+        let e = $crate::rep::make_variant(tag, [$crate::__m::netidx_value::Value::from(msg)]);
+        $crate::__m::netidx_value::Value::Error(e.into())
     }};
     ($tag:expr, $fmt:expr) => {{
-        let msg: ::arcstr::ArcStr = ::compact_str::format_compact!($fmt).as_str().into();
-        let tag = ::arcstr::ArcStr::from($tag.clone());
-        let e = $crate::rep::make_variant(tag, [::netidx_value::Value::from(msg)]);
-        ::netidx_value::Value::Error(e.into())
+        let msg: $crate::__m::arcstr::ArcStr =
+            $crate::__m::compact_str::format_compact!($fmt).as_str().into();
+        let tag = $crate::__m::arcstr::ArcStr::from($tag.clone());
+        let e = $crate::rep::make_variant(tag, [$crate::__m::netidx_value::Value::from(msg)]);
+        $crate::__m::netidx_value::Value::Error(e.into())
     }};
 }
 

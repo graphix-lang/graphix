@@ -231,7 +231,7 @@ struct Once {
 }
 
 impl&lt;R: Rt&gt; BuiltIn&lt;R&gt; for Once {
-    const NAME: &amp;str = "core_once";
+    const NAME: &amp;str = crate::sig::core_once::NAME;
     // it keeps state across invocations
     const EFFECT: Effect = Effect::Sync;
 
@@ -266,7 +266,8 @@ impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
         ctx: &amp;mut ExecCtx&lt;'_, R&gt;,
         from: &amp;mut [Node&lt;R&gt;],
     ) -&gt; &amp;TagValue {
-        let x = from[0].update(ctx);
+        let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
+        let x = v.update(ctx);
         if let Some(bottom) = bottom_of([x.tag()]) {
             return bottom;
         }
@@ -290,11 +291,19 @@ impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
 }
 <span class="boring">}</span></code></pre></pre>
 <p>The <code>BuiltIn</code> trait is for construction. It declares the built-in's
-name. The function's type is declared in the <code>.gx</code> file where the
-builtin is bound — all arguments and the return type must be
-annotated. For example, <code>once</code> would be bound as:</p>
-<pre><code class="language-graphix fragment">let once = |v: 'a| -&gt; 'a 'core_once
+name, and <code>update</code> reads the argument nodes by name: <code>crate::sig</code> is the
+module the package's build generates from its Graphix source, with an
+entry for each built-in holding its <code>NAME</code>, an <code>Args</code> struct with a
+field a parameter (<code>args_mut(from)</code> destructures the node slice) and
+each parameter's <code>index</code> (<code>from[a::v]</code> after <code>use crate::sig::core_once::index as a;</code>). No built-in writes a literal
+argument index. The function's type is declared once, in the interface of the
+module that binds it, and the binding names the built-in:</p>
+<pre><code class="language-graphix sig">val once: fn(v: 'a) -&gt; 'a;
 </code></pre>
+<pre><code class="language-graphix fragment">let once = 'core_once
+</code></pre>
+<p>A binding no interface declares writes the type on its lambda instead,
+every argument and the return annotated: <code>let once = |v: 'a| -&gt; 'a 'core_once</code>.</p>
 <p>A builtin is bound only in the source of a package: the signature
 written for it is trusted, so a program that binds one in its own text
 is refused, and calls it by the name its package gives it. An embedder
@@ -372,7 +381,7 @@ the function a binding the builtin already holds, and
 then on the builtin drives it:</p>
 <ul>
 <li><code>feed_fn(ctx, tv)</code> hands it the function, every time the function
-argument (<code>from[1]</code>) produces: functions are late bound, so the
+argument (<code>from[a::f]</code>) produces: functions are late bound, so the
 function a call reaches may change, and the call site follows it;</li>
 <li><code>feed_arg(ctx, i, tv)</code> delivers argument <code>i</code> for this cycle;</li>
 <li><code>update(ctx)</code> updates the call and returns its production, which

@@ -15,11 +15,12 @@ See [Packages](../packages/overview.md) for details.
 
 ## Writing Built-in Functions in Rust
 
-A pure function of its arguments is a plain Rust function over their values,
-which `graphix_package_core::fast_builtin!` turns into a builtin that runs in
-the interpreter and in native code alike; see [The Simple
-Path](../packages/creating.md#the-simple-path-fast_builtin) for an example
-(`mylib_min`) and how to register and bind it.
+A pure function of its arguments is a plain Rust function with `#[builtin]`
+on it, whose parameters are the Graphix parameters by name; it runs in the
+interpreter and in native code alike. An `async fn` makes a builtin that
+answers later. See [Writing Built-in
+Functions](../packages/creating.md#writing-built-in-functions) for examples
+and how to declare, bind and register one.
 
 See [Writing Built in Functions](./builtins.md) for the full API details.
 
