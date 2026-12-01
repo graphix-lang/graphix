@@ -4489,3 +4489,69 @@ async fn interface_module_private_let_written_asleep_stands(mode: Mode) -> Resul
 }
 
 modes!(interface_module_private_let_written_asleep_stands);
+
+// `use super::sys` inside a block imports the local binding named `sys`
+// and never grants the `sys` package; intentional `use sys;` / `use sys as s;`
+// still grants the package.
+run!(
+    super_import_of_package_named_local_never_grants_package,
+    r#"{
+        let sys = 42;
+        let s_val = mod m1 dynamic {
+            sig { use super::sys as handle; val v: i64 };
+            source "let v = handle"
+        };
+        let s_pkg = mod m2 dynamic {
+            sig { use super::sys as handle; val v: Result<string, `IOError(string)> };
+            source "let v = sys::fs::read_all(\"/nonexistent\")"
+        };
+        let s_alias = mod m3 dynamic {
+            sig { use super::sys as handle; val v: Result<string, `IOError(string)> };
+            source "let v = handle::fs::read_all(\"/nonexistent\")"
+        };
+        let s_grant = mod m4 dynamic {
+            sig { use str; val n: i64 };
+            source "let n = str::len(\"abc\")"
+        };
+        let s_grant_as = mod m5 dynamic {
+            sig { use str as s; val n: i64 };
+            source "let n = s::len(\"abcd\")"
+        };
+        let val_ok = select s_val { error as _ => false, null as _ => m1::v == 42 };
+        let pkg_refused = select s_pkg { error as _ => true, null as _ => false };
+        let alias_refused = select s_alias { error as _ => true, null as _ => false };
+        let grant_ok = select s_grant { error as _ => false, null as _ => m4::n == 3 };
+        let grant_as_ok = select s_grant_as { error as _ => false, null as _ => m5::n == 4 };
+        val_ok && pkg_refused && alias_refused && grant_ok && grant_as_ok
+    }"#,
+    is(Value::Bool(true))
+);
+
+// Without a binding named `sys` above, `use super::sys` in a dynamic sig
+// is refused at check time (never resolves to the `sys` package).
+run!(
+    super_import_of_package_without_binding_is_refused,
+    r#"{
+        let st = mod m dynamic {
+            sig { use super::sys; val v: i64 };
+            source "let v = 1"
+        };
+        st
+    }"#,
+    refused("the sig imports `sys`, which nothing above this module declares");
+    FuseExpect::None
+);
+
+// `use super::sys::fs` never reaches the `sys` package through `super::`.
+run!(
+    super_import_of_package_submodule_is_refused,
+    r#"{
+        let st = mod m dynamic {
+            sig { use super::sys::fs; val v: i64 };
+            source "let v = 1"
+        };
+        st
+    }"#,
+    refused("no module `super::sys` in scope");
+    FuseExpect::None
+);

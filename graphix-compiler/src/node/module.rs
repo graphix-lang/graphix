@@ -183,6 +183,21 @@ pub(crate) fn settle_list_imports<R: Rt>(ctx: &mut CompileCtx<R>, mark: usize) {
     }
 }
 
+/// If `item` is a bare, unrenamed package import (`use sys;`), its
+/// package name. The prelude already binds every package name at `/`, so
+/// `resolve_use_item` installs no entry for one and `compile_dynamic`
+/// passes it to `Env::imported_view` as a package grant.
+fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a str> {
+    if item.rename.is_some() {
+        return None;
+    }
+    let mut parts = Path::parts(&*item.path.0);
+    match (parts.next(), parts.next()) {
+        (Some(pkg), None) if env.package_roots.contains(pkg) => Some(pkg),
+        _ => None,
+    }
+}
+
 /// Resolve one item of a `use` against the namespace table
 /// ([`crate::env::Env::names`]): its module prefix, then a glob source
 /// or an explicit [`ImportEntry`].
@@ -236,19 +251,7 @@ fn resolve_use_item(
         used: Default::default(),
     };
     // the prelude already provides every package name as a path root
-    // CR claude for claude: [bug/medium] This drops every import whose target scope is
-    // the root and whose name is a package, so `use super::db` (or `use package::db`)
-    // in a module declared at the top level is lost where the top level declares a
-    // binding `db`: the body gets `db not defined`, while `use super::db as d`, `use
-    // super::*` and `super::db` all work. A dynamic module's sig `use super::str` at
-    // the top level is accepted as a grant and grants nothing. Only a one-segment item
-    // (`use db;`) is the prelude's: test that the item has no prefix, as `later_use`
-    // and `compile_dynamic`'s package filter do, through one predicate the three share.
-    // Fix it with the CR on `Env::imported_view`, or the entry this installs grants the
-    // package to a dynamic body. probe:
-    // design/review-2026-11-16/repro/t-env-use-super-package-named-binding.sh
-    // (t-env-02)
-    if &**entry.scope == "/" && entry.name == key && env.package_roots.contains(key) {
+    if &**entry.scope == "/" && bare_package_use(env, item).is_some() {
         return Ok(UseInstall::Nothing);
     }
     if env.ide.is_lsp() {
@@ -1581,6 +1584,7 @@ impl<R: Rt> Module<R> {
                 e.used.store(true, Ordering::Relaxed)
             }
         }
+        let installed = ctx.env.names.get(&scope.lexical);
         let packages = sig
             .items
             .iter()
@@ -1590,13 +1594,9 @@ impl<R: Rt> Module<R> {
             })
             .flatten()
             .filter_map(|u| {
-                let mut parts = Path::parts(&*u.path.0);
-                match (parts.next(), parts.next(), &u.rename) {
-                    (Some(pkg), None, None) if ctx.env.package_roots.contains(pkg) => {
-                        Some(ModPath::from([pkg]))
-                    }
-                    _ => None,
-                }
+                let pkg = bare_package_use(&ctx.env, u)?;
+                (!installed.is_some_and(|sn| sn.imports.contains_key(pkg)))
+                    .then(|| ModPath::from([pkg]))
             });
         let mut env = outside.imported_view(
             &scope.lexical,

@@ -268,3 +268,58 @@ fn a_function_body_s_write_makes_its_let_one_instance() {
         );
     }
 }
+
+/// `use super::db` and `use package::db` at a script's root import a
+/// top-level binding named `db` (never the `db` package), and refuse
+/// when no such binding exists.
+#[test]
+fn a_super_or_package_use_of_a_package_named_binding_imports_the_binding() {
+    let main = format!("let db = 42;\nmod a;\n{EXIT}println(a::k)\n");
+    for (case, a) in [
+        ("super", "use super::db;\nlet k = db + 1\n"),
+        ("package", "use package::db;\nlet k = db + 1\n"),
+    ] {
+        accepted(case, &main, &[("a.gx", a)], "43");
+    }
+    let no_bind = format!("mod a;\n{EXIT}println(a::k)\n");
+    refused(
+        "super missing binding",
+        &no_bind,
+        &[("a.gx", "use super::db;\nlet k = 1\n")],
+        "use: no `db`",
+    );
+    refused(
+        "super path into package",
+        &no_bind,
+        &[("a.gx", "let k = super::sys::fs::read_all(\"x\")\n")],
+        "no module `sys` in `/`",
+    );
+    let dyn_top = format!(
+        "let str = 42;\n\
+         let s_val = mod m1 dynamic {{\n\
+             sig {{ use super::str; val v: i64 }};\n\
+             source \"let v = str\"\n\
+         }};\n\
+         let s_pkg = mod m2 dynamic {{\n\
+             sig {{ use super::str; val v: i64 }};\n\
+             source \"let v = str::len(\\\"abc\\\")\"\n\
+         }};\n\
+         let ok = select s_val {{ error as _ => false, null as _ => m1::v == 42 }};\n\
+         let bad = select s_pkg {{ error as _ => true, null as _ => false }};\n\
+         {EXIT}println(ok && bad)\n"
+    );
+    accepted("dynamic top-level super::str", &dyn_top, &[], "true");
+    let dyn_missing = format!(
+        "let st = mod m dynamic {{\n\
+             sig {{ use super::sys; val v: i64 }};\n\
+             source \"let v = 1\"\n\
+         }};\n\
+         {EXIT}println(st)\n"
+    );
+    refused(
+        "dynamic top-level super::sys without binding",
+        &dyn_missing,
+        &[],
+        "the sig imports `sys`, which nothing above this module declares",
+    );
+}

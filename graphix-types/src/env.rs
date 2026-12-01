@@ -1917,25 +1917,11 @@ impl Env {
             for (_, e) in table.imports.iter() {
                 let mut keep = |l: &str| {
                     names.entry(level(l)).or_default().insert(e.name.clone());
-                    under.insert(ModPath(level(l).0.append(e.name.as_str())));
+                    if !(e.keyword_anchored && self.is_package_at(l, e.name.as_str())) {
+                        under.insert(ModPath(level(l).0.append(e.name.as_str())));
+                    }
                 };
                 match e.keyword_anchored {
-                    // CR claude for eric: [bug/high] A keyword-anchored import keeps
-                    // `level/name` whole at every level of its chain, the root
-                    // included, where `name` may be a package. In a block, `let sys =
-                    // 42; mod m dynamic { sig { use super::sys as handle; .. } }` gives
-                    // the body the whole `sys` package and it reads a file through
-                    // `sys::fs::read_all`; a binding or parameter named `db`, `http`,
-                    // `args` or `json` does the same, and so does `use super::sys` with
-                    // no such binding. A glob never brings a package (`declared_in`)
-                    // and the same sig at the top level grants nothing
-                    // (`resolve_use_item` drops it). Ruling needed: may a `super`
-                    // import grant a package? If not, leave a package out of `under` at
-                    // the root level and have `import_target_declared` not count it.
-                    // The `an_imported_view_*` tests import with `keyword_anchored:
-                    // false` only. probe:
-                    // design/review-2026-11-16/repro/t-env-sandbox-super-import-grants-package.gx
-                    // (t-env-01)
                     true => chain_levels(&e.scope).for_each(&mut keep),
                     false => keep(&e.scope),
                 }
@@ -1959,7 +1945,7 @@ impl Env {
             };
             scope_is_under(ks, ls)
                 && !crate::is_block_component(child)
-                && !(ls == "/" && self.package_roots.contains(child))
+                && !self.is_package_at(ls, child)
                 && !scope_is_under(ks, scope)
         };
         let whole = |k: &ModPath| {
@@ -2084,10 +2070,10 @@ impl Env {
         n: &str,
         depth: usize,
         settle: bool,
-        f: &mut impl FnMut(&str, &str) -> Option<T>,
+        f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
     ) -> Result<Option<T>> {
         let inside = scope_is_under(origin, mod_root(level));
-        self.lookup_in(origin, level, inside, n, depth, settle, f)
+        self.lookup_in(origin, level, inside, n, depth, settle, true, f)
     }
 
     /// [`Self::lookup_at`], with whether `origin` is inside the level's
@@ -2100,9 +2086,10 @@ impl Env {
         n: &str,
         depth: usize,
         settle: bool,
-        f: &mut impl FnMut(&str, &str) -> Option<T>,
+        pkg_ok: bool,
+        f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
     ) -> Result<Option<T>> {
-        if let Some(t) = f(level, n) {
+        if let Some(t) = f(level, n, pkg_ok) {
             return Ok(Some(t));
         }
         if !inside {
@@ -2159,7 +2146,7 @@ impl Env {
                     later_module = Some(m);
                     continue;
                 }
-                if let Some((at, t)) = g.find(n, f) {
+                if let Some((at, t)) = g.find(n, &mut |lvl, name| f(lvl, name, false)) {
                     match &found {
                         None => found = Some((at, t)),
                         Some((first, _)) if *first == at => (),
@@ -2226,15 +2213,23 @@ impl Env {
         n: &str,
         depth: usize,
         settle: bool,
-        f: &mut impl FnMut(&str, &str) -> Option<T>,
+        f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
     ) -> Result<Option<T>> {
         let inside = scope_is_under(origin, mod_root(from));
         for level in chain_levels(from) {
-            if let Some(t) = self.lookup_in(origin, level, inside, n, depth, settle, f)? {
+            if let Some(t) =
+                self.lookup_in(origin, level, inside, n, depth, settle, false, f)?
+            {
                 return Ok(Some(t));
             }
         }
         Ok(None)
+    }
+
+    /// Whether `n` at `lvl` names a registered package root (from the
+    /// package prelude, never a submodule declared at `/`).
+    fn is_package_at(&self, lvl: &str, n: &str) -> bool {
+        lvl == "/" && self.package_roots.contains(n)
     }
 
     /// The module `lvl/n`, if there is one.
@@ -2258,7 +2253,11 @@ impl Env {
         seg: &str,
         settle: bool,
     ) -> Result<Option<ModPath>> {
-        let mut f = |lvl: &str, n: &str| self.module_at(lvl, n);
+        let mut f = |lvl: &str, n: &str, pkg_ok: bool| {
+            (pkg_ok || !self.is_package_at(lvl, n))
+                .then(|| self.module_at(lvl, n))
+                .flatten()
+        };
         if let Some(p) = self.chain_lookup(scope, scope, seg, 0, settle, &mut f)? {
             return Ok(Some(p));
         }
@@ -2279,7 +2278,9 @@ impl Env {
         seg: &str,
         settle: bool,
     ) -> Result<Option<ModPath>> {
-        self.lookup_at(origin, cur, seg, 0, settle, &mut |lvl, n| self.module_at(lvl, n))
+        self.lookup_at(origin, cur, seg, 0, settle, &mut |lvl, n, _| {
+            self.module_at(lvl, n)
+        })
     }
 
     /// Resolve `name`, written at `scope`: `f` is consulted with
@@ -2310,6 +2311,11 @@ impl Env {
         let parts: LPooled<Vec<&str>> = Path::parts(&**name).collect();
         let Some((&base, _)) = parts.split_last() else { return Ok(None) };
         let n_super = parts.iter().take_while(|s| **s == "super").count();
+        let mut f = |lvl: &str, n: &str, pkg_ok: bool| {
+            (ns != NameNs::Module || pkg_ok || !self.is_package_at(lvl, n))
+                .then(|| f(lvl, n))
+                .flatten()
+        };
         // A bare `self` in value position is the receiver binding;
         // only `self::x` is the path keyword.
         if parts.len() == 1 && base == "self" && ns == NameNs::Value {
@@ -2338,11 +2344,11 @@ impl Env {
                     return Ok(Some(t));
                 }
                 if ns == NameNs::Module && self.package_roots.contains(base) {
-                    if let Some(t) = f("/", base) {
+                    if let Some(t) = f("/", base, true) {
                         return Ok(Some(t));
                     }
                 }
-                return Ok(f("/core", base));
+                return Ok(f("/core", base, false));
             }
             None => match self.resolve_module_seg(scope, parts[0], settle)? {
                 Some(m) => {
@@ -2363,7 +2369,11 @@ impl Env {
             interior[0],
             0,
             settle,
-            &mut |lvl, n| self.module_at(lvl, n),
+            &mut |lvl, n, pkg_ok| {
+                (pkg_ok || !self.is_package_at(lvl, n))
+                    .then(|| self.module_at(lvl, n))
+                    .flatten()
+            },
         )? {
             Some(m) => m,
             None => bail!("no module `{}` in `{anchor}`", interior[0]),
@@ -3378,7 +3388,10 @@ impl Env {
                     Visit::Import(name, e)
                         if name.starts_with(part)
                             && Self::import_target(e, |lvl| {
-                                self.module_at(lvl, &e.name)
+                                (!(e.keyword_anchored
+                                    && self.is_package_at(lvl, &e.name)))
+                                .then(|| self.module_at(lvl, &e.name))
+                                .flatten()
                             })
                             .is_some() =>
                     {
@@ -3710,7 +3723,8 @@ impl Env {
     pub fn import_target_exists(&self, e: &ImportEntry) -> bool {
         let check = |lvl: &str| {
             self.declares(lvl, &e.name)
-                || self.module_at(lvl, &e.name).is_some()
+                || (!(e.keyword_anchored && self.is_package_at(lvl, &e.name))
+                    && self.module_at(lvl, &e.name).is_some())
                 || (is_block_scope(lvl)
                     && matches!(
                         self.block_types.find(lvl, &e.name),
@@ -4836,6 +4850,62 @@ mod test {
         let t = env.imported_view(&m, env.names.get(&m), []);
         assert!(t.lexical.binds.get(&root).unwrap().get("top").is_some());
         assert!(t.lexical.binds.get(&net).is_none());
+    }
+
+    /// A keyword-anchored import (`use super::sys`) keeps a binding named
+    /// `sys` at its chain levels and never grants the root package `sys`.
+    #[test]
+    fn an_imported_view_keyword_anchored_import_never_grants_a_package() {
+        let mut env = Env::default();
+        let (sys, net) = (ModPath::from(["sys"]), ModPath::from(["sys", "net"]));
+        let blk = ModPath::from(["#do0"]);
+        let m = ModPath::from(["#do0", "m"]);
+        let root = ModPath::root();
+        for p in [&sys, &net, &m] {
+            env.lexical.modules.insert_cow(p.clone());
+        }
+        env.package_roots.insert(ArcStr::from("sys"));
+        at(&mut env, &net, "publish");
+        let entry = ImportEntry {
+            scope: blk.clone(),
+            name: "sys".into(),
+            keyword_anchored: true,
+            pos: SourcePosition::default(),
+            ori: Arc::new(Origin::default()),
+            name_at: SourcePosition::default(),
+            used: Default::default(),
+        };
+        // With no binding named `sys` above, `use super::sys` targets nothing.
+        assert!(!env.import_target_exists(&entry));
+        assert!(!env.import_target_declared(&entry));
+        // With a local binding `let sys = ..`, it targets the binding alone.
+        at(&mut env, &blk, "sys");
+        assert!(env.import_target_exists(&entry));
+        env.import(&m, "handle", entry, false).unwrap();
+        let t = env.imported_view(&m, env.names.get(&m), []);
+        assert!(t.lexical.binds.get(&blk).unwrap().get("sys").is_some());
+        assert!(!t.lexical.modules.contains(&sys));
+        assert!(!t.lexical.modules.contains(&net));
+        assert!(t.lexical.binds.get(&net).is_none());
+        // A top-level binding named `sys` works the same way and grants no package.
+        let m_root = ModPath::from(["m_root"]);
+        let root_entry = ImportEntry {
+            scope: root.clone(),
+            name: "sys".into(),
+            keyword_anchored: true,
+            pos: SourcePosition::default(),
+            ori: Arc::new(Origin::default()),
+            name_at: SourcePosition::default(),
+            used: Default::default(),
+        };
+        assert!(!env.import_target_exists(&root_entry));
+        at(&mut env, &root, "sys");
+        assert!(env.import_target_exists(&root_entry));
+        env.import(&m_root, "sys", root_entry, false).unwrap();
+        let t = env.imported_view(&m_root, env.names.get(&m_root), []);
+        assert!(t.lexical.binds.get(&root).unwrap().get("sys").is_some());
+        assert!(!t.lexical.modules.contains(&sys));
+        assert!(!t.lexical.modules.contains(&net));
     }
 
     /// Everything bound under a package goes, including a shadowed
