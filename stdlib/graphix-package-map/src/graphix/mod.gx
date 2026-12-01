@@ -15,19 +15,9 @@ let map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> ('c, 'd) throws
 let filter_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Map<'a, 'b> throws 'e 'map_filter;
 let filter_map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> [`Keep(('c, 'd)), null] throws 'e| -> Map<'c, 'd> throws 'e 'map_filter_map;
 let fold_kv = |m: Map<'a, 'b>, init: 'c, f: fn(acc: 'c, k: 'a, v: 'b) -> 'c throws 'e| -> 'c throws 'e 'map_fold;
-let find_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Option<('a, 'b)> throws 'e {
-    let init: Option<('a, 'b)> = null;
-    fold_kv(m, init, |acc, k, v| select acc {
-        null as _ => select f(k, v) { true => (k, v), false => null },
-        found => found
-    })
-};
-let find_map_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> Option<'c> throws 'e| -> Option<'c> throws 'e {
-    let init: Option<'c> = null;
-    fold_kv(m, init, |acc, k, v| select acc { null as _ => f(k, v), found => found })
-};
-let flat_map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> Map<'c, 'd> throws 'e| -> Map<'c, 'd> throws 'e
-    fold_kv(m, {}, |acc, k, v| union(acc, f(k, v)));
+let find_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Option<('a, 'b)> throws 'e 'map_find;
+let find_map_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> Option<'c> throws 'e| -> Option<'c> throws 'e 'map_find_map;
+let flat_map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> Map<'c, 'd> throws 'e| -> Map<'c, 'd> throws 'e 'map_flat_map;
 
 let map = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> 'c throws 'e| -> Map<'a, 'c> throws 'e Collection::map(m, f);
 let filter = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> bool throws 'e| -> Map<'a, 'b> throws 'e Collection::filter(m, f);

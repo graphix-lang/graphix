@@ -1,0 +1,5 @@
+// pins: 01's path, the per-slot callback kernel returning a composite
+// through its value-shape return (emit_return_from_node). A callback
+// with a labeled parameter has no fused loop, so each slot runs the
+// callback's own kernel, where 01 fuses whole into its find_map's loop.
+{let a = [i64:1, i64:2]; array::find_map(a, |#pad: i64 = 0, x: i64| a)}

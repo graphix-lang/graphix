@@ -124,10 +124,7 @@ impl CollectionIntrinsic {
             _ => return None,
         };
         match (op, flavor) {
-            (
-                MapOp::Init | MapOp::FlatMap | MapOp::Find | MapOp::FindMap,
-                Flavor::CMap,
-            ) => None,
+            (MapOp::Init, Flavor::CMap) => None,
             (op, flavor) => Some(Self::Map(op, flavor)),
         }
     }
@@ -176,6 +173,11 @@ trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
             self.slot_args().zip(keep).filter_map(|(a, k)| k.then(|| element(a))?);
         flavor.build(&mut kept.collect(), false)
     }
+    /// What a find answers of the slot it takes: its element, or a map's
+    /// entry as a pair.
+    fn found(args: Args) -> Option<Value> {
+        element(args)
+    }
 }
 
 /// The element a slot's call took of a collection of single elements.
@@ -223,8 +225,14 @@ pub(crate) fn kept(v: &Value) -> Option<&Value> {
     }
 }
 
-/// The entry a Map HOF's callback answers as the tuple `(k, v)`; both
-/// engines read one through here.
+/// A map's entry as the tuple `(k, v)`: what a callback that rebuilds a
+/// map answers and what a map's find answers. Both engines make one here
+/// and read one through [`split_pair`].
+pub(crate) fn make_pair(key: &Value, value: &Value) -> Value {
+    crate::rep::tuple([key.clone(), value.clone()])
+}
+
+/// See [`make_pair`].
 pub(crate) fn split_pair(value: &Value) -> Option<(Value, Value)> {
     match crate::rep::tuple_elems(value)? {
         [k, v] => Some((k.clone(), v.clone())),
@@ -317,6 +325,13 @@ impl MapCollection for ValueMap {
         let kept = self.into_iter().zip(keep).filter(|(_, k)| *k);
         let mut kept = kept.map(|((k, v), _)| (k.clone(), v.clone())).collect();
         Some(entries_to_map(&mut kept))
+    }
+
+    fn found(args: Args) -> Option<Value> {
+        match &args[..] {
+            [k, v] => Some(make_pair(k, v)),
+            _ => None,
+        }
     }
 
     fn select(value: Value, _: bool) -> Option<Self> {
@@ -1037,6 +1052,15 @@ impl<R: Rt> MapQBase<R> {
             MapOp::FilterMap => {
                 slots.iter().filter_map(|s| kept(s.value())).cloned().collect()
             }
+            MapOp::FlatMap if self.flavor == Flavor::CMap => {
+                let maps = slots.iter().filter_map(|s| match s.value() {
+                    Value::Map(m) => Some(m),
+                    _ => None,
+                });
+                let entries = maps.flat_map(|m| m.into_iter());
+                let mut kv = entries.map(|(k, v)| (k.clone(), v.clone())).collect();
+                return Some(entries_to_map(&mut kv));
+            }
             MapOp::FlatMap => {
                 let mut elems = LPooled::take();
                 for s in slots {
@@ -1046,7 +1070,7 @@ impl<R: Rt> MapQBase<R> {
             }
             MapOp::Find => {
                 let found = slots.iter().zip(source.slot_args()).find(|(s, _)| taken(s));
-                return Some(found.and_then(|(_, a)| element(a)).unwrap_or(Value::Null));
+                return Some(found.and_then(|(_, a)| C::found(a)).unwrap_or(Value::Null));
             }
             MapOp::FindMap => {
                 let found = slots.iter().map(Slot::value).find(not_null);

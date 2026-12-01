@@ -462,7 +462,7 @@ impl<R: Rt> Apply<R> for WatchApply {
 // LPooled<AHashSet<BindId>> (or poolshark IntSet) and push only on first insert, which
 // keeps argument order. Found by reading; not run. (sys-io-09)
 fn extract_bind_ids(v: &Value, out: &mut Vec<BindId>) {
-    let mut add = |v: &Value| {
+    let add = |v: &Value| {
         if let Value::Abstract(a) = v
             && let Some(wv) = a.downcast_ref::<WatchValue>()
             && !out.contains(&wv.bind_id)

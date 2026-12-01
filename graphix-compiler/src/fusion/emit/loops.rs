@@ -244,13 +244,15 @@ impl Flavor {
         }
     }
 
-    /// The exit boundary of a filter: the loop's finalized ValArray of
-    /// what it kept (a map's keys and values, alternating) as this
+    /// The exit boundary of a loop that gathers the collection's own
+    /// elements, a filter's kept ones or a flat_map's results': its
+    /// finalized ValArray of them (a map's as keys and values,
+    /// alternating, a later entry of a key replacing an earlier) as this
     /// flavor's collection Value.
-    fn emit_kept(self, cx: &mut BodyCx, ptr: ClifValue) -> Result<CompiledExpr> {
+    fn emit_elements(self, cx: &mut BodyCx, ptr: ClifValue) -> Result<CompiledExpr> {
         match self {
             Self::CMap => {
-                convert_collection_result(cx, ptr, "graphix_valarray_into_cmap_kept")
+                convert_collection_result(cx, ptr, "graphix_valarray_into_cmap_entries")
             }
             Self::Array | Self::List => self.emit_result(cx, ptr, &Type::Bottom),
         }
@@ -435,7 +437,7 @@ pub(crate) fn emit_filter_kind<R: Rt>(
             &sites,
             |cx| body.emit_clif(cx),
         )?;
-        Ok((flavor.emit_kept(cx, ptr)?, flags))
+        Ok((flavor.emit_elements(cx, ptr)?, flags))
     })
 }
 
@@ -481,22 +483,22 @@ pub(crate) fn emit_flat_map_kind<R: Rt>(
 ) -> Result<Option<CompiledExpr>> {
     let Some(bindable) = elements.bindable() else { return Ok(None) };
     let elems = elements.elems(&bindable);
-    let [elem] = &elems[..] else { return Ok(None) };
-    // A List callback's return is an opaque Value; the extend helper walks
-    // it. No Map flat_map intrinsic exists.
+    // A List or Map callback's return is an opaque Value, which the
+    // extend helper walks.
     let output_kind = kernel_abi::freeze_for_abi_normalized(body.typ())
         .as_ref()
         .and_then(|typ| kernel_abi::abi_kind(typ));
     let extend = match (flavor, output_kind) {
         (Flavor::Array, Some(AbiKind::Array)) => scaffold::FlatMapExtend::Array,
         (Flavor::List, Some(AbiKind::Value)) => scaffold::FlatMapExtend::List,
+        (Flavor::CMap, Some(AbiKind::Value)) => scaffold::FlatMapExtend::Map,
         _ => return Ok(None),
     };
     emit_loop(cx, source, flavor, |cx, src| {
         let body_source = emit::node_composite_source(body);
         let sites = emit::loop_body(cx, body);
         let (ptr, flags) =
-            scaffold::emit_flat_map_loop(cx, src, elem, extend, &sites, |cx| {
+            scaffold::emit_flat_map_loop(cx, src, &elems, extend, &sites, |cx| {
                 let value = body.emit_clif(cx)?;
                 match extend {
                     scaffold::FlatMapExtend::Array => {
@@ -507,7 +509,7 @@ pub(crate) fn emit_flat_map_kind<R: Rt>(
                         )?;
                         Ok(CompiledExpr::new(value.disc, payload))
                     }
-                    scaffold::FlatMapExtend::List => {
+                    scaffold::FlatMapExtend::List | scaffold::FlatMapExtend::Map => {
                         let (disc, payload) = emit::ensure_owned_value_src(
                             cx,
                             body_source,
@@ -518,7 +520,7 @@ pub(crate) fn emit_flat_map_kind<R: Rt>(
                     }
                 }
             })?;
-        Ok((flavor.emit_result(cx, ptr, &Type::Bottom)?, flags))
+        Ok((flavor.emit_elements(cx, ptr)?, flags))
     })
 }
 
@@ -531,14 +533,13 @@ pub(crate) fn emit_find_kind<R: Rt>(
 ) -> Result<Option<CompiledExpr>> {
     let Some(bindable) = elements.bindable() else { return Ok(None) };
     let elems = elements.elems(&bindable);
-    let [elem] = &elems[..] else { return Ok(None) };
     if !predicate_is_bool(body) {
         return Ok(None);
     }
     emit_loop(cx, source, flavor, |cx, src| {
         let sites = emit::loop_body(cx, body);
         let ((disc, payload), flags) =
-            scaffold::emit_find_loop(cx, src, elem, &sites, |cx| body.emit_clif(cx))?;
+            scaffold::emit_find_loop(cx, src, &elems, &sites, |cx| body.emit_clif(cx))?;
         Ok((CompiledExpr::new(disc, payload), flags))
     })
 }
@@ -552,23 +553,18 @@ pub(crate) fn emit_find_map_kind<R: Rt>(
 ) -> Result<Option<CompiledExpr>> {
     let Some(bindable) = elements.bindable() else { return Ok(None) };
     let elems = elements.elems(&bindable);
-    let [elem] = &elems[..] else { return Ok(None) };
-    let output_is_nullable = matches!(
-        kernel_abi::freeze_for_abi_normalized(body.typ())
-            .as_ref()
-            .and_then(|typ| kernel_abi::abi_kind(typ)),
-        Some(AbiKind::Nullable)
-    );
-    if !output_is_nullable {
-        return Ok(None);
+    // The callback answers a value or null; one that can answer only
+    // one of them is a narrower member, which the operand emit widens.
+    match cx.node_kind(body.typ()) {
+        Some(AbiKind::Unit) | None => return Ok(None),
+        Some(_) => (),
     }
     emit_loop(cx, source, flavor, |cx, src| {
-        let body_source = emit::node_composite_source(body);
         let sites = emit::loop_body(cx, body);
         let ((disc, payload), flags) =
-            scaffold::emit_find_map_loop(cx, src, elem, &sites, |cx| {
-                let value = body.emit_clif(cx)?;
-                emit::ensure_owned_value_src(cx, body_source, value.disc, value.payload)
+            scaffold::emit_find_map_loop(cx, src, &elems, &sites, |cx| {
+                let value = emit::emit_owned_value_operand_node(cx, body)?;
+                Ok((value.disc, value.payload))
             })?;
         Ok((CompiledExpr::new(disc, payload), flags))
     })

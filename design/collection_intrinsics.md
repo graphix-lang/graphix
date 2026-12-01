@@ -78,8 +78,13 @@ which also travels the accumulator chain, a bottom included; source
 changes resize the chain without recreating its retained prefix; an
 empty fold returns the current initializer.
 `find`/`find_map` scan every slot (a bottom predicate after the match
-bottoms the find). A callback with labeled parameters interprets; a
-callback with only labeled parameters is a type error.
+bottoms the find), on a map as on an array or a list: the callback is
+asked of every element, and the first in order that it accepts is the
+answer. A map has every traversal but init, each over its entries: its
+find answers the entry as a pair (`MapCollection::found`, `make_pair`)
+and its flat_map the union of the maps its slots answer, a later slot's
+entry replacing an earlier one's. A callback with labeled parameters
+interprets; a callback with only labeled parameters is a type error.
 
 ## Fusion
 
@@ -130,8 +135,13 @@ no per-slot state walks a list's cells with no count at all
 interpreted ordinal-slot rule, since MapQ/FoldQ are collection-generic.
 `graphix_valarray_into_{list,cmap}` rebuild the result, a map's from the
 pairs its callback answered; a filter keeps the parts the cursor stands
-on (`graphix_cursor_keep`) and a map's are rebuilt from those keys and
-values (`graphix_valarray_into_cmap_kept`). Both engines build a map
+on (`graphix_cursor_keep`), a map's flat_map gathers the entries of each
+slot's map (`graphix_value_buf_extend_from_map`), and a map is rebuilt
+from those keys and values (`graphix_valarray_into_cmap_entries`). A
+find over a walked collection takes its slot off the cursor
+(`graphix_cursor_taken`), a map's entry as the pair the node-walk
+answers. The fused find_map takes a callback of any value type: one that
+never answers null takes the first slot. Both engines build a map
 result in `node::collection::entries_to_map`. The enabling
 ABI rule: a recursive type freezes to an OPAQUE LEAF (`freeze_for_abi_d`
 returns the matched, cell-filled outer ref instead of refusing), so a

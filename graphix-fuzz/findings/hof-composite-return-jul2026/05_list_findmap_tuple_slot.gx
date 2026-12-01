@@ -1,0 +1,4 @@
+// pins: 03's path, a list find_map whose tuple-returning callback runs
+// as a per-slot kernel. The labeled parameter keeps it out of the fused
+// loop, where 03 fuses whole.
+{type T = (string, i64); let l: List<T> = list::from_array([("foo", i64:1), ("bar", i64:2), ("baz", i64:3)]); list::find_map(l, |#pad: i64 = 0, (k, v): T| (i64:1, i64:2))}

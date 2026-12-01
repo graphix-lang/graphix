@@ -207,7 +207,9 @@
 2	guard-sleeps-unadmitted-nov2026/00_runaway_guard_no_value_reaches.gx
 1	hof-composite-return-jul2026/01_findmap_captured_array.gx
 1	hof-composite-return-jul2026/02_filtermap_fresh_array.gx
-2	hof-composite-return-jul2026/03_list_findmap_tuple.gx
+1	hof-composite-return-jul2026/03_list_findmap_tuple.gx
+1	hof-composite-return-jul2026/04_findmap_captured_array_slot.gx
+2	hof-composite-return-jul2026/05_list_findmap_tuple_slot.gx
 2	hof-connect-jun2026/01_fold_into_connect.gx
 2	hof-connect-jun2026/02_hof_captured_feeder.gx
 1	hof-empty-input-jul2026/01_find_empty_array.gx

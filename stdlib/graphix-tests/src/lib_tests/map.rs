@@ -566,3 +566,130 @@ run!(
         r#"[[[i64:0, {i64:1 => i64:1}, {i64:1 => i64:1}], [i64:1, {i64:1 => i64:2, i64:2 => i64:3}, {i64:1 => i64:1}], [i64:2, {i64:1 => i64:3, i64:2 => i64:4}, {i64:1 => i64:1}], [i64:3, {}, {}], [i64:4, {i64:5 => i64:9}, {i64:5 => i64:5}], [i64:5, {i64:5 => i64:10, i64:6 => i64:11, i64:7 => i64:12}, {i64:5 => i64:5, i64:7 => i64:7}], [i64:6, {i64:5 => i64:11, i64:6 => i64:12, i64:7 => i64:13}, {i64:5 => i64:5, i64:7 => i64:7}]], [[i64:0, {}], [i64:1, {i64:2 => i64:2}], [i64:4, {i64:5 => i64:5}], [i64:5, {i64:5 => i64:5, i64:6 => i64:6, i64:7 => i64:7}], [i64:6, {i64:5 => i64:5, i64:6 => i64:6, i64:7 => i64:7}]]]"#
     )
 );
+
+// A map's find, find_map and flat_map are loops over its entries, the
+// key and the value two arguments, as its map and filter are; the value
+// forms keep the keys out of the callback.
+run!(
+    map_finds_and_flat_maps_walk_their_entries,
+    r#"{
+  let m = {"a" => 1, "b" => 2, "c" => 3};
+  let e: Map<string, i64> = {};
+  let kinds = {1 => (1.5, "s", [1, 2]), 2 => (2.5, "t", [3])};
+  (
+    (
+      #[native] map::find_kv(m, |k, v| k > "a" && v > 1),
+      #[native] map::find_kv(m, |_, v| v == 3),
+      #[native] map::find_kv(m, |k, _| k == "z"),
+      #[native] map::find_kv(m, |_, _| true),
+      #[native] map::find_kv(e, |_, v| v > 0)
+    ),
+    (
+      #[native] map::find_map_kv(m, |k, v| select v { 2 => "[k][k]", _ => null }),
+      #[native] map::find_map_kv(m, |_, v| select v { 9 => v, _ => null }),
+      #[native] map::find_map_kv(e, |k, _| k)
+    ),
+    (
+      #[native] map::flat_map_kv(m, |k, v| {v => k, v + 10 => "[k]!"}),
+      #[native] map::flat_map_kv(m, |_, v| {v % 2 => v}),
+      #[native] map::flat_map_kv(m, |_, _| e),
+      #[native] map::flat_map_kv(e, |k, v| {k => v})
+    ),
+    (
+      #[native] map::find(m, |v| v > 1),
+      #[native] map::find_map(m, |v| select v { 3 => "three", _ => null }),
+      #[native] map::flat_map(m, |v| {"k[v]" => v}),
+      map::find_kv(kinds, |_, v| v.1 == "t"),
+      array::map([1, 2], |j| map::find_kv(m, |_, v| v > j))
+    )
+  )
+}"#,
+    prints(
+        r#"[[["b", i64:2], ["c", i64:3], null, ["a", i64:1], null], ["bb", null, null], [{i64:1 => "a", i64:2 => "b", i64:3 => "c", i64:11 => "a!", i64:12 => "b!", i64:13 => "c!"}, {i64:0 => i64:2, i64:1 => i64:3}, {}, {}], [i64:2, "three", {"k1" => i64:1, "k2" => i64:2, "k3" => i64:3}, [i64:2, [f64:2.5, "t", [i64:3]]], [["b", i64:2], ["c", i64:3]]]]"#
+    )
+);
+
+// A find's and a flat_map's slots may fork: over more entries than
+// stand between two split points, the first entry in key order is the
+// one found whichever chunk reaches one first, and a later entry's map
+// replaces an earlier one's keys.
+run!(
+    map_finds_fork_past_their_split_points,
+    r#"{
+  let n = 200;
+  let m = cast<Map<i64, i64>>(array::init(n, |i| (i * 3, i)))$;
+  let l = list::init(n, |i| i);
+  let sum = |x: Map<i64, i64>| map::fold_kv(x, 0, |a, k, v| a + k * 7 + v);
+  let f = map::flat_map_kv(m, |k, v| {v % 10 => v, k + 1000 => k});
+  (
+    (
+      map::find_kv(m, |_, v| v == 70 || v == 150),
+      map::find_kv(m, |k, _| k == 597),
+      map::find_kv(m, |_, v| v > 500),
+      map::find_map_kv(m, |k, v| select v % 90 { 89 => k, _ => null })
+    ),
+    (map::len(f), sum(f), map::get(f, 7), map::get(f, 1597)),
+    (list::find(l, |x| x == 70 || x == 150), list::find_map(l, |x| select x % 90 { 89 => x * 2, _ => null }))
+  )
+}"#,
+    prints(
+        r#"[[[i64:210, i64:70], [i64:597, i64:199], null, i64:267], [i64:210, i64:1879860, i64:197, i64:597], [i64:70, i64:178]]"#
+    )
+);
+
+// A find follows its map: one that grows, shrinks or empties is walked
+// as it stands, and one that goes bottom leaves its find bottom.
+run!(
+    map_finds_follow_their_map,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 6 => k + 1, _ => never() };
+  let none: Map<i64, i64> = {};
+  let grow = select n {
+    0 => {1 => 1},
+    1 => {1 => 1, 2 => 2},
+    2 => {1 => 1, 2 => 2},
+    3 => none,
+    4 => {5 => 5},
+    _ => {5 => 5, 6 => 6, 7 => 7}
+  };
+  let gated: Map<i64, i64> = select n { 2 => never(), 3 => never(), _ => grow };
+  let r = map::find_kv(grow, |k, v| k + v > n);
+  let f = map::flat_map_kv(grow, |k, v| {k % 2 => v + n});
+  let rg = map::find_map_kv(gated, |k, v| select v > 1 { true => k, false => null });
+  (
+    array::group((n, r, f), |k, _| k == 7),
+    array::group((n, rg), |k, _| k == 5)
+  )
+}"#,
+    prints(
+        r#"[[[i64:0, [i64:1, i64:1], {i64:1 => i64:1}], [i64:1, [i64:1, i64:1], {i64:0 => i64:3, i64:1 => i64:2}], [i64:2, [i64:2, i64:2], {i64:0 => i64:4, i64:1 => i64:3}], [i64:3, null, {}], [i64:4, [i64:5, i64:5], {i64:1 => i64:9}], [i64:5, [i64:5, i64:5], {i64:0 => i64:11, i64:1 => i64:12}], [i64:6, [i64:5, i64:5], {i64:0 => i64:12, i64:1 => i64:13}]], [[i64:0, null], [i64:1, i64:2], [i64:4, i64:5], [i64:5, i64:5], [i64:6, i64:5]]]"#
+    )
+);
+
+// A find asks every slot of any collection, a map's as an array's and a
+// list's: while one slot's answer is bottom, past the match too, the
+// find is bottom.
+run!(
+    a_find_is_bottom_while_a_slot_is_in_every_collection,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 2 => k + 1, _ => never() };
+  let ask = |x: i64| -> bool select (n, x) { (1, 3) => never(), (_, k) => k == 1 };
+  let a = array::find([1, 2, 3], |x| ask(x));
+  let l = list::find([<1, 2, 3>], |x| ask(x));
+  let m = map::find_kv({1 => 1, 2 => 2, 3 => 3}, |_, v| ask(v));
+  let v = map::find({1 => 1, 2 => 2, 3 => 3}, |v| ask(v));
+  let fm = map::find_map_kv({1 => 1, 2 => 2, 3 => 3}, |k, v| select ask(v) { true => k, false => null });
+  (
+    array::group((n, a), |k, _| k == 2),
+    array::group((n, l), |k, _| k == 2),
+    array::group((n, m), |k, _| k == 2),
+    array::group((n, v), |k, _| k == 2),
+    array::group((n, fm), |k, _| k == 2)
+  )
+}"#,
+    prints(
+        r#"[[[i64:0, i64:1], [i64:2, i64:1]], [[i64:0, i64:1], [i64:2, i64:1]], [[i64:0, [i64:1, i64:1]], [i64:2, [i64:1, i64:1]]], [[i64:0, i64:1], [i64:2, i64:1]], [[i64:0, i64:1], [i64:2, i64:1]]]"#
+    )
+);

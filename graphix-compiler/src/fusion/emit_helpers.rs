@@ -504,6 +504,19 @@ fn graphix_valarray_drop(bits: u64) {
     drop(unsafe { va_owned(bits) })
 }
 
+/// Extend `buf` with a map value's entries, key then value, consuming
+/// it: what a map's `flat_map` gathers of a result. Another value adds
+/// nothing.
+fn graphix_value_buf_extend_from_map(
+    buf: *mut LPooled<Vec<Value>>,
+    tv: TagValue,
+) {
+    if let Value::Map(m) = tv.value() {
+        let entries = m.into_iter().flat_map(|(k, v)| [k.clone(), v.clone()]);
+        unsafe { &mut *buf }.extend(entries)
+    }
+}
+
 /// Extend `buf` with a list value's elements, consuming it, as the
 /// node-walk's `flat_map` does (`Flavor::extend`).
 fn graphix_value_buf_extend_from_list(
@@ -1467,6 +1480,18 @@ fn graphix_cursor_keep(cursor: *mut Cursor, buf: *mut LPooled<Vec<Value>>) {
     unsafe { &mut *buf }.extend(kept.cloned())
 }
 
+/// The slot the cursor stands on as an owned Value, what a find takes
+/// of a walked collection: a list's head, or a map's entry as the pair
+/// the node-walk answers ([`crate::node::collection::make_pair`]).
+fn graphix_cursor_taken(cursor: *mut Cursor) -> TagValue {
+    let taken = match (cursor_part(cursor, 0), cursor_part(cursor, 1)) {
+        (Some(k), Some(v)) => crate::node::collection::make_pair(k, v),
+        (Some(head), None) => head.clone(),
+        (None, _) => Value::Null,
+    };
+    TagValue::fired(taken)
+}
+
 /// Drop a cursor.
 fn graphix_cursor_drop(cursor: *mut Cursor) {
     assert!(!cursor.is_null(), "graphix_cursor_drop: null — JIT codegen bug");
@@ -1546,10 +1571,11 @@ fn graphix_valarray_into_list(bits: u64) -> TagValue {
     TagValue::fired(list::from_iter(arr.iter().cloned()))
 }
 
-/// Consume finalized ValArray bits of a filter's kept keys and values,
-/// alternating, and build the `Value::Map` of them
+/// Consume finalized ValArray bits of keys and values, alternating (a
+/// filter's kept entries, a flat_map's results'), and build the
+/// `Value::Map` of them, a later entry of a key replacing an earlier
 /// ([`crate::node::collection::entries_to_map`]).
-fn graphix_valarray_into_cmap_kept(bits: u64) -> TagValue {
+fn graphix_valarray_into_cmap_entries(bits: u64) -> TagValue {
     let arr = unsafe { va_owned(bits) };
     guard_panic(TagValue::phantom(), || {
         let entries = arr.chunks_exact(2).map(|e| (e[0].clone(), e[1].clone()));

@@ -192,10 +192,12 @@ val filter_map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; [
 /// f over the init and every value of m, in key order: f(f(init, v0), v1), ...
 val fold: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, init: 'acc, f: fn(acc: 'acc, v: 'v) -&gt; 'acc throws 'e) -&gt; 'acc throws 'e;
 
-/// the first value f accepts, in key order
+/// f applied to every value of m: the first it accepts, in key order,
+/// or null
 val find: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; Option&lt;'v&gt; throws 'e;
 
-/// the first value f maps a value to, in key order
+/// f applied to every value of m: its first answer that is not null, in
+/// key order, or null
 val find_map: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; Option&lt;'b&gt; throws 'e) -&gt; Option&lt;'b&gt; throws 'e;
 
 /// the union of the maps f makes of each value; on a key two of them
@@ -218,10 +220,12 @@ val filter_map_kv: fn&lt;'k2: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 
 /// f(f(init, k0, v0), k1, v1), ...
 val fold_kv: fn(m: Map&lt;'k, 'v&gt;, init: 'acc, f: fn(acc: 'acc, k: 'k, v: 'v) -&gt; 'acc throws 'e) -&gt; 'acc throws 'e;
 
-/// the first entry f accepts, in key order, as a pair
+/// f applied to every entry of m: the first it accepts, in key order, as
+/// a pair, or null
 val find_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; bool throws 'e) -&gt; Option&lt;('k, 'v)&gt; throws 'e;
 
-/// the first value f maps an entry to, in key order
+/// f applied to every entry of m: its first answer that is not null, in
+/// key order, or null
 val find_map_kv: fn(m: Map&lt;'k, 'v&gt;, f: fn(k: 'k, v: 'v) -&gt; Option&lt;'b&gt; throws 'e) -&gt; Option&lt;'b&gt; throws 'e;
 
 /// the union of the maps f makes of each entry; on a key two of them

@@ -208,6 +208,8 @@ trace	guard-sleeps-unadmitted-nov2026/00_runaway_guard_no_value_reaches.gx
 trace	hof-composite-return-jul2026/01_findmap_captured_array.gx
 trace	hof-composite-return-jul2026/02_filtermap_fresh_array.gx
 trace	hof-composite-return-jul2026/03_list_findmap_tuple.gx
+trace	hof-composite-return-jul2026/04_findmap_captured_array_slot.gx
+trace	hof-composite-return-jul2026/05_list_findmap_tuple_slot.gx
 trace	hof-connect-jun2026/01_fold_into_connect.gx
 trace	hof-connect-jun2026/02_hof_captured_feeder.gx
 trace	hof-empty-input-jul2026/01_find_empty_array.gx

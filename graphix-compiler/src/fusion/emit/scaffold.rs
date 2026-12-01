@@ -141,16 +141,15 @@ pub(super) fn close_cursor(cx: &mut BodyCx, cursor: Option<ClifValue>) -> Result
 
 /// Bind what a slot's callback takes of its source: an array's element
 /// at index `i`, or, the cursor stepped to the slot, a list's head or a
-/// map's key and value. `named` leaves out a walked part the callback
-/// does not name, which only a loop that never moves its element into
-/// its result may ask.
+/// map's key and value. A walked part the callback does not name is not
+/// read: a loop that keeps or takes a walked slot reads it off the
+/// cursor.
 fn bind_slot(
     cx: &mut BodyCx,
     (parts, src, cursor): (Parts, ClifValue, Option<ClifValue>),
     src_disc: ClifValue,
     i: ClifValue,
     elems: &[HofElem],
-    named: bool,
 ) -> Result<SlotBound> {
     let mut bound = SlotBound::default();
     match (parts, cursor, elems) {
@@ -160,7 +159,7 @@ fn bind_slot(
         (Parts::Walked, Some(cursor), elems) => {
             cx.call_helper("graphix_cursor_next", &[cursor])?;
             for (part, elem) in elems.iter().enumerate() {
-                if named && elem.names_nothing() {
+                if elem.names_nothing() {
                     continue;
                 }
                 let part = cx.b.ins().iconst(types::I64, part as i64);
@@ -274,7 +273,7 @@ impl FoldLoop {
     ) -> Result<SlotBound> {
         match (&self.at, elems) {
             (At::Slot { src, cursor }, elems) => {
-                bind_slot(cx, (src.parts, src.ptr, *cursor), src.disc, i, elems, true)
+                bind_slot(cx, (src.parts, src.ptr, *cursor), src.disc, i, elems)
             }
             (At::Cell { list, cell, .. }, [elem]) => {
                 let cur = cx.b.use_var(*cell);
@@ -930,24 +929,15 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    /// Bind this slot's one element ([`bind_slot`]), named or not: the
-    /// loop moves it into its result.
-    fn bind(&self, cx: &mut BodyCx, i: ClifValue, elem: &HofElem) -> Result<Bound> {
-        let src = (self.parts, self.src, self.cursor);
-        let elems = std::slice::from_ref(elem);
-        let mut bound = bind_slot(cx, src, self.src_disc, i, elems, false)?;
-        bound.0.pop().ok_or_else(|| anyhow!("a loop's slot binds its element"))
-    }
-
-    /// Bind what the callback names of this slot ([`bind_slot`]).
-    fn bind_named(
+    /// Bind what the callback takes of this slot ([`bind_slot`]).
+    fn bind(
         &self,
         cx: &mut BodyCx,
         i: ClifValue,
         elems: &[HofElem],
     ) -> Result<SlotBound> {
         let src = (self.parts, self.src, self.cursor);
-        bind_slot(cx, src, self.src_disc, i, elems, true)
+        bind_slot(cx, src, self.src_disc, i, elems)
     }
 
     fn buf(&self) -> ClifValue {
@@ -1223,7 +1213,7 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) = lp.run(cx, |cx, i| s.bind_named(cx, i, elems), body)?;
+            let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elems), body)?;
             s.accs.fold(cx, value.disc);
             push_field(cx, buf, value, out_typ, out_src)?;
             bound.drop(cx)?;
@@ -1248,8 +1238,7 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::PassThrough, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, keep) =
-                lp.run(cx, |cx, i| s.bind_named(cx, i, elems), predicate)?;
+            let (bound, keep) = lp.run(cx, |cx, i| s.bind(cx, i, elems), predicate)?;
             s.accs.fold(cx, keep.disc);
             bound.drop_leaves(cx)?;
             cx.env.truncate(lp.mark);
@@ -1299,7 +1288,7 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) = lp.run(cx, |cx, i| s.bind_named(cx, i, elems), body)?;
+            let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elems), body)?;
             cx.env.truncate(lp.mark);
             s.accs.fold(cx, value.disc);
             let disc = clean_disc(cx.b, value.disc);
@@ -1327,17 +1316,19 @@ where
 
 /// How a flat_map body result splices into the output buf: an array
 /// result extends via its owned ValArray ptr; a list result walks the
-/// cons chain (a non-list value pushes as a single element).
+/// cons chain (a non-list value pushes as a single element); a map
+/// result adds its entries, key then value.
 #[derive(Clone, Copy)]
 pub enum FlatMapExtend {
     Array,
     List,
+    Map,
 }
 
 pub(crate) fn emit_flat_map_loop<F>(
     cx: &mut BodyCx,
     arr: ArraySrc,
-    elem: &HofElem,
+    elems: &[HofElem],
     extend_kind: FlatMapExtend,
     facts: &LoopBody,
     body: F,
@@ -1347,10 +1338,9 @@ where
 {
     array_buf_loop(cx, arr, LoopKind::Slots, facts, {
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
-            let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elem), body)?;
+            let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elems), body)?;
             s.accs.fold(cx, value.disc);
-            bound.drop_leaves(cx)?;
-            bound.drop_elem(cx)?;
+            bound.drop(cx)?;
             cx.env.truncate(lp.mark);
             match extend_kind {
                 FlatMapExtend::Array => cx.call_helper(
@@ -1359,6 +1349,10 @@ where
                 )?,
                 FlatMapExtend::List => cx.call_helper(
                     "graphix_value_buf_extend_from_list",
+                    &[buf, value.disc, value.payload],
+                )?,
+                FlatMapExtend::Map => cx.call_helper(
+                    "graphix_value_buf_extend_from_map",
                     &[buf, value.disc, value.payload],
                 )?,
             };
@@ -1732,10 +1726,13 @@ fn branch_take(cx: &mut BodyCx, cond: ClifValue, found: Variable) -> (Block, Blo
     (discard, advance)
 }
 
+/// The find loop: the result is the first slot `predicate` takes, an
+/// array's element moved from its bind, a walked collection's read off
+/// the cursor (a list's head, a map's entry as a pair).
 pub(crate) fn emit_find_loop<F>(
     cx: &mut BodyCx,
     arr: ArraySrc,
-    elem: &HofElem,
+    elems: &[HofElem],
     facts: &LoopBody,
     predicate: F,
 ) -> Result<((ClifValue, ClifValue), SlotFlags)>
@@ -1747,29 +1744,39 @@ where
          lp: &LoopFrame,
          s: &Slots,
          (found_var, result): (Variable, ValueVar)| {
-            let (bound, keep) = lp.run(cx, |cx, i| s.bind(cx, i, elem), predicate)?;
+            let (bound, keep) = lp.run(cx, |cx, i| s.bind(cx, i, elems), predicate)?;
             s.accs.fold(cx, keep.disc);
             bound.drop_leaves(cx)?;
             cx.env.truncate(lp.mark);
+            if s.cursor.is_some() {
+                bound.drop_elems(cx)?;
+            }
             let (discard, advance) = branch_take(cx, keep.payload, found_var);
-            // The taken element moves into the result, in its Value encoding.
-            let (disc, payload) = match bound.elem {
-                (LocalKind::Scalar(p), vv) => {
-                    let value = cx.b.use_var(vv.payload);
-                    let disc = cx.b.ins().iconst(types::I64, prim_to_value_disc(p));
-                    (disc, scalar_to_payload_i64(cx.b, p, value))
+            // the taken slot, in its Value encoding
+            let (disc, payload) = match (s.cursor, &bound.0[..]) {
+                (Some(cursor), _) => {
+                    let taken = cx.call_helper("graphix_cursor_taken", &[cursor])?;
+                    (clean_disc(cx.b, taken[0]), taken[1])
                 }
-                (LocalKind::Composite, vv) => (
-                    cx.b.ins().iconst(types::I64, value_disc::ARRAY),
-                    cx.b.use_var(vv.payload),
-                ),
-                (LocalKind::String, vv) => (
-                    cx.b.ins().iconst(types::I64, value_disc::STRING),
-                    cx.b.use_var(vv.payload),
-                ),
-                (LocalKind::Value, vv) => {
-                    (cx.b.use_var(vv.disc), cx.b.use_var(vv.payload))
-                }
+                (None, [bound]) => match bound.elem {
+                    (LocalKind::Scalar(p), vv) => {
+                        let value = cx.b.use_var(vv.payload);
+                        let disc = cx.b.ins().iconst(types::I64, prim_to_value_disc(p));
+                        (disc, scalar_to_payload_i64(cx.b, p, value))
+                    }
+                    (LocalKind::Composite, vv) => (
+                        cx.b.ins().iconst(types::I64, value_disc::ARRAY),
+                        cx.b.use_var(vv.payload),
+                    ),
+                    (LocalKind::String, vv) => (
+                        cx.b.ins().iconst(types::I64, value_disc::STRING),
+                        cx.b.use_var(vv.payload),
+                    ),
+                    (LocalKind::Value, vv) => {
+                        (cx.b.use_var(vv.disc), cx.b.use_var(vv.payload))
+                    }
+                },
+                (None, _) => return Err(anyhow!("an array's find takes its element")),
             };
             result.define(cx.b, disc, payload);
             let one = cx.b.ins().iconst(types::I8, 1);
@@ -1777,7 +1784,9 @@ where
             cx.b.ins().jump(advance, &[]);
             cx.b.switch_to_block(discard);
             cx.b.seal_block(discard);
-            bound.drop_elem(cx)?;
+            if s.cursor.is_none() {
+                bound.drop_elems(cx)?;
+            }
             cx.b.ins().jump(advance, &[]);
             cx.b.switch_to_block(advance);
             cx.b.seal_block(advance);
@@ -1789,7 +1798,7 @@ where
 pub(crate) fn emit_find_map_loop<F>(
     cx: &mut BodyCx,
     arr: ArraySrc,
-    elem: &HofElem,
+    elems: &[HofElem],
     facts: &LoopBody,
     body: F,
 ) -> Result<((ClifValue, ClifValue), SlotFlags)>
@@ -1802,9 +1811,8 @@ where
          s: &Slots,
          (found_var, result): (Variable, ValueVar)| {
             let (bound, (disc, payload)) =
-                lp.run(cx, |cx, i| s.bind(cx, i, elem), body)?;
-            bound.drop_leaves(cx)?;
-            bound.drop_elem(cx)?;
+                lp.run(cx, |cx, i| s.bind(cx, i, elems), body)?;
+            bound.drop(cx)?;
             cx.env.truncate(lp.mark);
             s.accs.fold(cx, disc);
             let clean = clean_disc(cx.b, disc);

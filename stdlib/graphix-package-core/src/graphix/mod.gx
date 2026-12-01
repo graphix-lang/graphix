@@ -33,13 +33,15 @@ let print = |#dest: Log = `Stdout, msg: 'a| -> null 'core_print;
 let println = |#dest: Log = `Stdout, msg: 'a| -> null 'core_println;
 let throttle = |#rate: duration = duration:0.5s, v: 'a| -> 'a 'core_throttle;
 
-let map_union = |a: Map<'k, 'v>, b: Map<'k, 'v>| -> Map<'k, 'v> 'core_map_union;
 let map_values = |m: Map<'k, 'v>| -> Array<'v> 'core_map_values;
 let list_to_array = |l: List<'a>| -> Array<'a> 'core_list_to_array;
 let map_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> ('k2, 'v2) throws 'e| -> Map<'k2, 'v2> throws 'e 'map_map;
 let filter_map_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> [`Keep(('k2, 'v2)), null] throws 'e| -> Map<'k2, 'v2> throws 'e 'map_filter_map;
 let filter_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> bool throws 'e| -> Map<'k, 'v> throws 'e 'map_filter;
 let fold_entries = |m: Map<'k, 'v>, init: 'b, f: fn(acc: 'b, k: 'k, v: 'v) -> 'b throws 'e| -> 'b throws 'e 'map_fold;
+let find_entry = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> bool throws 'e| -> Option<('k, 'v)> throws 'e 'map_find;
+let find_map_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> Option<'b> throws 'e| -> Option<'b> throws 'e 'map_find_map;
+let flat_map_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> Map<'k2, 'v2> throws 'e| -> Map<'k2, 'v2> throws 'e 'map_flat_map;
 
 impl<'a> Cast for Transparent<'a> {};
 
@@ -61,9 +63,14 @@ impl<'k: Ordered> Collection for Map<'k, '_> {
         null as _ => null,
         `Keep(r) => `Keep((k, r))
     });
-    let flat_map = |m, f| fold_entries(m, {}, |acc, _, v| map_union(acc, f(v)));
+    let flat_map = |m, f| flat_map_entries(m, |_, v| f(v));
     let map = |m, f| map_entries(m, |k, v| (k, f(v)));
     let filter = |m, f| filter_entries(m, |_, v| f(v));
+    let find = |m, f| select find_entry(m, |_, v| f(v)) {
+        null as _ => null,
+        (_, v) => v
+    };
+    let find_map = |m, f| find_map_entries(m, |_, v| f(v));
     let len = |m| 'core_map_len;
     let to_array = |m| map_values(m)
 };
