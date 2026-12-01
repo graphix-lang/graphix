@@ -8,6 +8,7 @@ use std::{env, path::PathBuf};
 use syn::{
     Ident, Pat, Result, Token, parse_macro_input,
     punctuated::{Pair, Punctuated},
+    spanned::Spanned,
     token::{self, Comma},
 };
 
@@ -769,9 +770,16 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
     };
     let arg = quote! { ::graphix_compiler::arg };
     let core = quote! { ::graphix_package_core };
+    let said = |n: &Ident| n.to_string().trim_start_matches("r#").to_string();
+    // each read is spanned at its parameter's type, and the answer at the
+    // return type: a type that fits neither way is reported there
     let reads = params.iter().map(|(n, t)| {
-        quote! { let #n = #arg::Slot::<#sig::kind::#n, #t>::read(#n)?; }
+        let said = said(n);
+        quote::quote_spanned! { t.span() =>
+            let #n = (&#arg::Read::<_, #sig::kind::#n, #t>::new(#n)).read(#lit, #said)?;
+        }
     });
+    let answered = quote::quote_spanned! { ret.span() => #arg::Wrote::<#sig::Ret, #ret> };
     if f.sig.asyncness.is_some() {
         if opts.cached || opts.typed || opts.ordered.is_some() || opts.check.is_some() {
             return Err(syn::Error::new_spanned(
@@ -780,6 +788,15 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
             ));
         }
         let tys = params.iter().map(|(_, t)| t).collect::<Vec<_>>();
+        let taken = params.iter().map(|(n, t)| {
+            let said = said(n);
+            quote::quote_spanned! { t.span() =>
+                let #n = (&#arg::Read::<_, #sig::kind::#n, #t>::new(
+                    cached.value(#sig::index::#n)?,
+                ))
+                .read(#lit, #said)?;
+            }
+        });
         // every parameter of the signature, by name: one it lacks or one
         // left out does not build
         let held =
@@ -806,12 +823,10 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
                     &mut self,
                     cached: &#core::CachedVals,
                 ) -> ::core::option::Option<Self::Args> {
+                    #[allow(unused_imports)]
+                    use #arg::{ReadCast as _, ReadExact as _};
                     #held
-                    #(
-                        let #names = <#tys as #arg::Arg<#sig::kind::#names>>::arg(
-                            cached.value(#sig::index::#names)?,
-                        )?;
-                    )*
+                    #(#taken)*
                     Some((#(#names,)*))
                 }
 
@@ -820,9 +835,9 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
                 ) -> impl ::core::future::Future<Output = ::netidx_value::Value>
                 + ::core::marker::Send {
                     async move {
-                        <#ret as #arg::Answer<#sig::Ret>>::answer(
-                            #name(#(#names),*).await,
-                        )
+                        #[allow(unused_imports)]
+                        use #arg::{AnswerCast as _, AnswerExact as _};
+                        (&#answered::new(#name(#(#names),*).await)).answer()
                     }
                 }
             }
@@ -853,9 +868,11 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
     };
     let check = opts.check.iter();
     let body = quote! {
+        #[allow(unused_imports)]
+        use #arg::{ReadCast as _, ReadExact as _, RetCast as _, RetExact as _};
         #take
         #(#reads)*
-        <#ret as #arg::Ret<#sig::Ret>>::ret(#name(#ahead #(#names),*))
+        (&#answered::new(#name(#ahead #(#names),*))).ret()
     };
     let value = quote! { ::netidx_value::Value };
     Ok(match opts.typed {
@@ -896,7 +913,11 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
 /// in any order. A parameter the signature lacks, one left out, a Rust
 /// type that does not read its Graphix type's kind
 /// (`graphix_compiler::arg`) and a name the package binds nowhere are
-/// compile errors. The variadic arguments are a parameter `args:
+/// compile errors. A parameter that is a string, bytes, an array, a map
+/// or anything with parts may also be any `FromValue` type, and such a
+/// result any `Into<Value>` one (a derived struct or enum, a `Vec<T>`):
+/// it is cloned and converted, and one that does not convert panics,
+/// since the two sides then disagree. The variadic arguments are a parameter `args:
 /// &[Value]`. The builtin's type is named as the function is: list it in
 /// `defpackage!`'s `builtins`.
 ///

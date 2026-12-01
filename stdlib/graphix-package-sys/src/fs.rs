@@ -4,6 +4,7 @@ use bytes::Bytes;
 use graphix_compiler::rep;
 use graphix_derive::builtin;
 use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
+use netidx_derive::FromValue;
 use netidx_value::Value;
 use std::{
     io::{Error, ErrorKind, SeekFrom},
@@ -13,32 +14,27 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::{Halves, StreamKind, get_stream, metadata::convert_metadata, wrap_file};
 
+#[derive(Debug, Clone, Copy, FromValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum Mode {
+    Read,
+    Write,
+    Append,
+    ReadWrite,
+    Create,
+    CreateNew,
+}
+
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_open(path: ArcStr, mode: Value) -> Value {
+pub(crate) async fn sys_fs_open(path: ArcStr, mode: Mode) -> Value {
     let mut opts = tokio::fs::OpenOptions::new();
-    match rep::variant(&mode) {
-        Some((mode, [])) => match &**mode {
-            "Read" => {
-                opts.read(true);
-            }
-            "Write" => {
-                opts.write(true).create(true).truncate(true);
-            }
-            "Append" => {
-                opts.append(true).create(true);
-            }
-            "ReadWrite" => {
-                opts.read(true).write(true);
-            }
-            "Create" => {
-                opts.read(true).write(true).create(true).truncate(true);
-            }
-            "CreateNew" => {
-                opts.read(true).write(true).create_new(true);
-            }
-            other => return ioerr!(InvalidInput, "unknown mode: {other}"),
-        },
-        _ => return ioerr!(InvalidInput, "unknown mode: {mode}"),
+    match mode {
+        Mode::Read => opts.read(true),
+        Mode::Write => opts.write(true).create(true).truncate(true),
+        Mode::Append => opts.append(true).create(true),
+        Mode::ReadWrite => opts.read(true).write(true),
+        Mode::Create => opts.read(true).write(true).create(true).truncate(true),
+        Mode::CreateNew => opts.read(true).write(true).create_new(true),
     };
     match opts.open(&*path).await {
         Ok(mut file) => {

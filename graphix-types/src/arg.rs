@@ -3,17 +3,19 @@
 //! A package's build writes a `sig` module from its `.gx` and `.gxi`
 //! (`graphix_ast_pack`), a submodule a builtin: its parameters by name,
 //! and the [`kind`] of each one's type and of its result's. [`Arg`] and
-//! [`Ret`] say which Rust types read and answer a kind, so a Rust
-//! function that disagrees with its Graphix signature does not build.
+//! [`Ret`] say which Rust types read and answer a kind in place, so a
+//! Rust function that disagrees with its Graphix signature does not
+//! build; a type of the author's own reads what has parts by `FromValue`
+//! ([`Read`], [`Casts`]).
 
 use crate::typ::Type;
 use arcstr::ArcStr;
 use chrono::{DateTime, Utc};
 use compact_str::{CompactString, format_compact};
-use netidx_value::{Map, PBytes, Typ, ValArray, Value};
+use netidx_value::{FromValue, Map, PBytes, Typ, ValArray, Value};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
-use std::time::Duration;
+use std::{cell::Cell, marker::PhantomData, time::Duration};
 
 /// The kinds of Graphix types: the one `Value` variant a type's values
 /// have, [`Nullable`](kind::Nullable) of one, or [`Any`](kind::Any).
@@ -259,22 +261,127 @@ impl<'a> Arg<'a, kind::Array> for &'a [Value] {
     }
 }
 
-/// What a builtin's generated `Args` holds for a parameter, read as the
-/// Rust type `T` its function takes: one argument, by [`Arg`], or the
-/// variadic arguments, as they stand.
-pub trait Slot<'a, K, T> {
-    fn read(self) -> Option<T>;
-}
+/// The kinds a Rust type of the author's own may read by `FromValue` and
+/// answer by `Into<Value>`: what has parts, or is none of the build's
+/// own. A scalar is read as itself alone: a cast would turn one number
+/// into another without a word.
+pub trait Casts {}
 
-impl<'a, K, T: Arg<'a, K>> Slot<'a, K, T> for &'a Value {
-    fn read(self) -> Option<T> {
-        T::arg(self)
+impl Casts for kind::Any {}
+impl Casts for kind::String {}
+impl Casts for kind::Bytes {}
+impl Casts for kind::Array {}
+impl Casts for kind::Map {}
+impl<K: Casts> Casts for kind::Nullable<K> {}
+
+/// What a builtin's generated `Args` holds for a parameter (`&Value`, or
+/// the variadic's `&[Value]`), to be read as the Rust type `T` its
+/// function takes. `#[builtin]` calls `(&Read::new(..)).read(..)`, which
+/// is [`ReadExact`]'s where `T` reads the kind `K` in place and
+/// [`ReadCast`]'s otherwise: the reference decides, a type that is both
+/// being read in place.
+pub struct Read<S, K, T>(S, PhantomData<fn() -> (K, T)>);
+
+impl<S, K, T> Read<S, K, T> {
+    pub fn new(from: S) -> Self {
+        Self(from, PhantomData)
     }
 }
 
-impl<'a, K> Slot<'a, K, &'a [Value]> for &'a [Value] {
-    fn read(self) -> Option<&'a [Value]> {
-        Some(self)
+/// An argument read in place ([`Arg`]): `None` where it is not of the
+/// kind.
+pub trait ReadExact<T> {
+    fn read(&self, builtin: &str, param: &str) -> Option<T>;
+}
+
+impl<'a, K, T: Arg<'a, K>> ReadExact<T> for Read<&'a Value, K, T> {
+    fn read(&self, _: &str, _: &str) -> Option<T> {
+        T::arg(self.0)
+    }
+}
+
+impl<'a, K> ReadExact<&'a [Value]> for Read<&'a [Value], K, &'a [Value]> {
+    fn read(&self, _: &str, _: &str) -> Option<&'a [Value]> {
+        Some(self.0)
+    }
+}
+
+/// An argument cloned and converted by `FromValue`, for a kind that
+/// [`Casts`]. The Graphix type is checked and the Rust type is the
+/// author's reading of it, so one that does not convert is a builtin
+/// that disagrees with its own signature: it panics, naming both.
+pub trait ReadCast<T> {
+    fn read(&self, builtin: &str, param: &str) -> Option<T>;
+}
+
+impl<'a, K: Casts, T: FromValue> ReadCast<T> for &Read<&'a Value, K, T> {
+    fn read(&self, builtin: &str, param: &str) -> Option<T> {
+        match T::from_value(self.0.clone()) {
+            Ok(t) => Some(t),
+            Err(e) => cast_failed(builtin, param, self.0, &e),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cast_failed(builtin: &str, param: &str, v: &Value, e: &anyhow::Error) -> ! {
+    panic!(
+        "builtin {builtin}: its argument {param} is {v}, which the Rust type its \
+         function takes for {param} does not read ({e:#}): that type and the Graphix \
+         type declared for {param} disagree"
+    )
+}
+
+/// What a builtin's function answered, of the Rust type `T`, for a
+/// result of kind `K`: [`RetExact`]'s or [`AnswerExact`]'s where `T`
+/// answers the kind, else by `Into<Value>` where the kind [`Casts`], the
+/// reference deciding as for [`Read`].
+pub struct Wrote<K, T>(Cell<Option<T>>, PhantomData<fn() -> K>);
+
+impl<K, T> Wrote<K, T> {
+    pub fn new(answer: T) -> Self {
+        Self(Cell::new(Some(answer)), PhantomData)
+    }
+}
+
+pub trait RetExact {
+    fn ret(&self) -> Option<Value>;
+}
+
+impl<K, T: Ret<K>> RetExact for Wrote<K, T> {
+    fn ret(&self) -> Option<Value> {
+        self.0.take()?.ret()
+    }
+}
+
+pub trait RetCast {
+    fn ret(&self) -> Option<Value>;
+}
+
+impl<K: Casts, T: Into<Value>> RetCast for &Wrote<K, T> {
+    fn ret(&self) -> Option<Value> {
+        self.0.take().map(Into::into)
+    }
+}
+
+pub trait AnswerExact {
+    fn answer(&self) -> Value;
+}
+
+impl<K, T: Answer<K>> AnswerExact for Wrote<K, T> {
+    fn answer(&self) -> Value {
+        self.0.take().map_or(Value::Null, Answer::answer)
+    }
+}
+
+pub trait AnswerCast {
+    fn answer(&self) -> Value;
+}
+
+impl<K: Casts, T: Into<Value>> AnswerCast for &Wrote<K, T> {
+    fn answer(&self) -> Value {
+        self.0.take().map_or(Value::Null, Into::into)
     }
 }
 
@@ -340,5 +447,65 @@ pub fn kind_path(kinds: &str, typ: &Type) -> CompactString {
         ([Some(k)], false) => format_compact!("{kinds}::{k}"),
         ([Some(k)], true) => format_compact!("{kinds}::Nullable<{kinds}::{k}>"),
         _ => format_compact!("{kinds}::Any"),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use netidx_value::ValArray;
+
+    fn s(s: &str) -> Value {
+        Value::String(ArcStr::from(s))
+    }
+
+    // What reads a kind in place is read in place, a wrong variant
+    // answering nothing; a scalar is never cast.
+    #[test]
+    fn exact_reads_stand() {
+        let v = s("a");
+        let r: Option<&str> = (&Read::<_, kind::String, &str>::new(&v)).read("b", "p");
+        assert_eq!(r, Some("a"));
+        let n = Value::I64(3);
+        let r: Option<&str> = (&Read::<_, kind::String, &str>::new(&n)).read("b", "p");
+        assert_eq!(r, None);
+        let r: Option<i64> = (&Read::<_, kind::I64, i64>::new(&n)).read("b", "p");
+        assert_eq!(r, Some(3));
+        let rest = [n.clone(), v.clone()];
+        let r: Option<&[Value]> =
+            (&Read::<_, kind::Any, &[Value]>::new(&rest[..])).read("b", "args");
+        assert_eq!(r.map(|r| r.len()), Some(2));
+    }
+
+    // What has parts is read by `FromValue` where no reader in place
+    // takes the Rust type, and answered by `Into<Value>`.
+    #[test]
+    fn casts_read_what_has_parts() {
+        let a = Value::Array(ValArray::from_iter_exact(
+            [Value::I64(1), Value::I64(2)].into_iter(),
+        ));
+        let r: Option<Vec<i64>> =
+            (&Read::<_, kind::Array, Vec<i64>>::new(&a)).read("b", "xs");
+        assert_eq!(r, Some(vec![1, 2]));
+        let v = s("a");
+        let r: Option<String> =
+            (&Read::<_, kind::String, String>::new(&v)).read("b", "p");
+        assert_eq!(r.as_deref(), Some("a"));
+        let null = Value::Null;
+        let r: Option<Option<String>> =
+            (&Read::<_, kind::Any, Option<String>>::new(&null)).read("b", "p");
+        assert_eq!(r, Some(None));
+        assert_eq!((&Wrote::<kind::Array, _>::new(vec![1i64, 2])).ret(), Some(a.clone()));
+        assert_eq!((&Wrote::<kind::I64, _>::new(3i64)).ret(), Some(Value::I64(3)));
+        assert_eq!((&Wrote::<kind::Any, Option<Value>>::new(None)).ret(), None);
+        assert_eq!((&Wrote::<kind::Array, _>::new(vec![1i64, 2])).answer(), a);
+    }
+
+    #[test]
+    #[should_panic(expected = "builtin b: its argument xs is \"a\"")]
+    fn a_cast_that_fails_panics() {
+        let v = s("a");
+        let _: Option<Vec<i64>> =
+            (&Read::<_, kind::Array, Vec<i64>>::new(&v)).read("b", "xs");
     }
 }
