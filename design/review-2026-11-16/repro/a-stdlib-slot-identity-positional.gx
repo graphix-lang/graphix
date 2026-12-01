@@ -23,6 +23,6 @@ let conns = select n {
   3 => {"a" => 0, "b" => 0, "c" => 0},
   _ => {"b" => 0, "c" => 0}
 };
-let view = map::map(conns, |(id, v)| (id, count(tick ~ id)));
+let view = map::map_kv(conns, |id, _| (id, count(tick ~ id)));
 println(view);
 sys::exit(sys::time::after_idle(duration:500.ms, tick) ~ 0)

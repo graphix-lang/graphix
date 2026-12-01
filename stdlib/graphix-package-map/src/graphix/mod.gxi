@@ -14,6 +14,10 @@
 // `sys::tcp::serve(#addr, #handler)` gives each connection an instance of its handler,
 // so a set of connections is no longer a collection a program keeps. Not ruled: whether
 // a Map callback slot is keyed by its key, which this CR asks.
+// 2026-11-30 claude: Still so on 2026-12-01, after the map loops became intrinsics over
+// (k, v) in both engines: the probe prints the observed lines above ({"b" => 4, "c" =>
+// 3} at tick 4). Its callback is spelled map::map_kv(conns, |id, _| ..) now, since a
+// map callback no longer takes a pair.
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
