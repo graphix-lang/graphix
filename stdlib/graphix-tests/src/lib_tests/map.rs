@@ -739,3 +739,94 @@ run!(
         r#"[[[["a", i64:1]], [["a", i64:1]]], [[["a", i64:2], ["b", i64:1]], [["a", i64:2], ["b", i64:1]]], [[["a", i64:3], ["b", i64:2], ["c", i64:1]], [["a", i64:3], ["b", i64:2], ["c", i64:1]]], [[["b", i64:4], ["c", i64:3]], [["b", i64:4], ["c", i64:3]]]]"#
     )
 );
+
+// A fused map loop keeps what it holds a slot (a nested loop's length,
+// which decides when that loop fires) with the slot's key, as the
+// node-walk keeps a callback's instance: a key that replaces another is
+// a new slot, and one that stays is not. `r` and `f` touch the value
+// only through a nested loop whose body is a constant, so nothing but
+// that state can make them fire; `g` reads the key.
+run!(
+    a_fused_map_loop_fires_as_its_keys_change,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 5 => k + 1, _ => never() };
+  let m = select n {
+    0 => {"a" => [1], "b" => [2]},
+    1 => {"b" => [2], "c" => [3]},
+    2 => {"b" => [2], "c" => [3]},
+    3 => {"c" => [3], "d" => [4, 5]},
+    4 => {"d" => [4, 5], "e" => [6]},
+    _ => {"d" => [4, 5]}
+  };
+  let r = #[native] map::map_kv(m, |_, v| (1, array::len(array::map(v, |_| 0))));
+  let f = #[native] map::fold_kv(m, 0, |acc, _, v| acc + array::len(array::map(v, |_| 0)));
+  let g = #[native] map::map_kv(m, |k, v| (k, array::len(array::filter_map(v, |_| `Keep(0)))));
+  let t = #[native] map::fold(m, 0, |acc, v| acc + array::len(array::map(v, |_| 0)));
+  array::group((n, count(r), count(f), count(g), count(t), r, f, t), |k, _| k == 6)
+}"#,
+    prints(
+        r#"[[i64:0, i64:1, i64:1, i64:1, i64:1, {i64:1 => i64:1}, i64:2, i64:2], [i64:1, i64:2, i64:2, i64:2, i64:2, {i64:1 => i64:1}, i64:2, i64:2], [i64:2, i64:2, i64:2, i64:3, i64:2, {i64:1 => i64:1}, i64:2, i64:2], [i64:3, i64:3, i64:3, i64:4, i64:3, {i64:1 => i64:2}, i64:3, i64:3], [i64:4, i64:4, i64:4, i64:5, i64:4, {i64:1 => i64:1}, i64:3, i64:3], [i64:5, i64:5, i64:5, i64:6, i64:5, {i64:1 => i64:2}, i64:2, i64:2]]"#
+    )
+);
+
+// The same for a keyed loop in another loop's slot, whose key rows are
+// then that slot's, and for one inside another keyed loop: over maps
+// whose keys come and go in the middle, every result fires when the
+// node-walk's does.
+run!(
+    nested_fused_map_loops_fire_as_their_keys_change,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 11 => k + 1, _ => never() };
+  let pick = |seed: i64, width: i64| -> Map<i64, Array<i64>> cast<Map<i64, Array<i64>>>(
+    array::filter_map(array::init(width, |i| i), |i| select (i * 7 + seed * 5 + i * seed) % 4 {
+      0 => null,
+      _ => `Keep((i, array::init(i % 3 + 1, |j| j + i)))
+    })
+  )$;
+  let m = pick(n / 2, 9);
+  let m2 = pick(n / 5 + 3, 6);
+  let quiet = |v: Array<i64>| -> i64 array::len(array::map(v, |_| 0));
+  let in_array = array::map([m, m2], |mm| map::fold_kv(mm, 0, |acc, _, v| acc + quiet(v)));
+  let in_map = map::fold_kv(m, 0, |acc, _, _| acc + map::fold_kv(m2, 0, |a, _, w| a + quiet(w)));
+  let found = map::find_kv(m, |_, v| quiet(v) > 5);
+  let flat = map::flat_map_kv(m, |_, v| {quiet(v) => 1});
+  let deep = map::map_kv(m, |_, v| (3, array::len(array::map(v, |x| map::fold_kv(m2, x * 0, |a, _, w| a + quiet(w))))));
+  array::group(
+    (n, count(in_array), count(in_map), count(found), count(flat), count(deep), in_array, in_map, map::keys(m)),
+    |k, _| k == 12
+  )
+}"#,
+    prints(
+        r#"[[i64:0, i64:1, i64:1, i64:1, i64:1, i64:1, [i64:12, i64:12], i64:72, [i64:1, i64:2, i64:3, i64:5, i64:6, i64:7]], [i64:1, i64:1, i64:1, i64:2, i64:1, i64:2, [i64:12, i64:12], i64:72, [i64:1, i64:2, i64:3, i64:5, i64:6, i64:7]], [i64:2, i64:2, i64:2, i64:3, i64:2, i64:3, [i64:18, i64:12], i64:108, [i64:0, i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8]], [i64:3, i64:2, i64:2, i64:4, i64:2, i64:4, [i64:18, i64:12], i64:108, [i64:0, i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8]], [i64:4, i64:3, i64:3, i64:5, i64:3, i64:5, [i64:14, i64:12], i64:84, [i64:0, i64:1, i64:3, i64:4, i64:5, i64:7, i64:8]], [i64:5, i64:4, i64:4, i64:6, i64:3, i64:6, [i64:14, i64:9], i64:63, [i64:0, i64:1, i64:3, i64:4, i64:5, i64:7, i64:8]], [i64:6, i64:5, i64:5, i64:7, i64:4, i64:7, [i64:18, i64:9], i64:81, [i64:0, i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8]], [i64:7, i64:5, i64:5, i64:8, i64:4, i64:8, [i64:18, i64:9], i64:81, [i64:0, i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8]], [i64:8, i64:6, i64:6, i64:9, i64:5, i64:9, [i64:12, i64:9], i64:54, [i64:1, i64:2, i64:3, i64:5, i64:6, i64:7]], [i64:9, i64:6, i64:6, i64:10, i64:5, i64:10, [i64:12, i64:9], i64:54, [i64:1, i64:2, i64:3, i64:5, i64:6, i64:7]], [i64:10, i64:7, i64:7, i64:11, i64:6, i64:11, [i64:18, i64:12], i64:108, [i64:0, i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8]], [i64:11, i64:7, i64:7, i64:12, i64:6, i64:12, [i64:18, i64:12], i64:108, [i64:0, i64:1, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8]]]"#
+    )
+);
+
+// A fused map loop meets its map again (another input fired), the same
+// keys under other values, a bottom, and other keys after it: its slots'
+// rows stand through each, as the node-walk's instances do. `h` reads
+// nothing of an entry, so it fires only for a key that is new.
+run!(
+    a_fused_map_loop_keeps_its_rows_while_its_map_stands,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 9 => k + 1, _ => never() };
+  let m = select n {
+    0 => {"a" => [1], "c" => [3]},
+    4 => {"b" => [2, 2], "c" => [3]},
+    6 => never(),
+    8 => {"c" => [3], "d" => [4]},
+    _ => {"b" => [2], "c" => [3]}
+  };
+  let quiet = |v: Array<i64>| -> i64 array::len(array::map(v, |_| 0));
+  let f = #[native] map::fold_kv(m, n, |acc, _, v| acc + quiet(v));
+  let r = #[native] map::map_kv(m, |k, v| (k, n + quiet(v)));
+  let g = #[native] map::fold_kv(m, 0, |acc, _, v| acc + quiet(v));
+  let h = #[native] map::fold_kv(m, 0, |acc, _, _| acc + 1);
+  array::group((n, count(f), count(r), count(g), count(h), f, r, g, h), |k, _| k == 9)
+}"#,
+    prints(
+        r#"[[i64:0, i64:1, i64:1, i64:1, i64:1, i64:2, {"a" => i64:1, "c" => i64:1}, i64:2, i64:2], [i64:1, i64:2, i64:2, i64:2, i64:2, i64:3, {"b" => i64:2, "c" => i64:2}, i64:2, i64:2], [i64:2, i64:3, i64:3, i64:2, i64:2, i64:4, {"b" => i64:3, "c" => i64:3}, i64:2, i64:2], [i64:3, i64:4, i64:4, i64:2, i64:2, i64:5, {"b" => i64:4, "c" => i64:4}, i64:2, i64:2], [i64:4, i64:5, i64:5, i64:3, i64:2, i64:7, {"b" => i64:6, "c" => i64:5}, i64:3, i64:2], [i64:5, i64:6, i64:6, i64:4, i64:2, i64:7, {"b" => i64:6, "c" => i64:6}, i64:2, i64:2], [i64:7, i64:7, i64:7, i64:5, i64:3, i64:9, {"b" => i64:8, "c" => i64:8}, i64:2, i64:2], [i64:8, i64:8, i64:8, i64:6, i64:4, i64:10, {"c" => i64:9, "d" => i64:9}, i64:2, i64:2], [i64:9, i64:9, i64:9, i64:7, i64:5, i64:11, {"b" => i64:10, "c" => i64:10}, i64:2, i64:2]]"#
+    )
+);

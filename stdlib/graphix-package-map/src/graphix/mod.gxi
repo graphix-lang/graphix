@@ -1,4 +1,4 @@
-// CR claude for claude: [structure/medium] A collection callback's state belongs to its
+// XCR claude for claude: [structure/medium] A collection callback's state belongs to its
 // slot's position, in a Map as in an Array: when key "a" leaves `{a, b, c}`, b's
 // callback takes over a's count and c's takes b's. A set of live things (connections,
 // rows that each hold an editor or a subscription) therefore cannot drop a member
@@ -32,12 +32,28 @@
 // a row a slot for each nested loop in its body, and a fused fold tells a new slot, by
 // position, so the engines disagree on when a result fires after a key is replaced
 // (values agree). Eric: no de-fusing for it; the fused rows are to follow the key.
+// 2026-11-30 claude: The fused half is built (2026-12-01), with no fusion refused: a
+// fused loop over a map gives each slot a row that follows its key
+// (BodyCx::claim_keyed, graphix_walk_keyed; design/kernel_instance_state.md), a map's
+// fold reads which keys are new and whether a kept key moved, and both engines fire
+// alike on design's keyfuse shapes. A regression fails
+// lib_tests::map::a_map_slot_keeps_its_state_with_its_key (node-walk slots by key),
+// an_array_slot_keeps_its_state_with_its_position (arrays stay positional),
+// a_fused_map_loop_fires_as_its_keys_change,
+// nested_fused_map_loops_fire_as_their_keys_change and
+// a_fused_map_loop_keeps_its_rows_while_its_map_stands (each in interp, jit, par and
+// jit_par, the fused loops under #[native]).
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
 /// callback takes the key and the value, two arguments. A map's pairs as an array, in
 /// key order, are `cast<Array<('k, 'v)>>(m)`, and the map of an array of
 /// pairs is `cast<Map<'k, 'v>>(pairs)`.
+///
+/// What a callback holds from one cycle to the next (a `count`, a binding
+/// it writes, a timer, a subscription) stays with its entry's key while
+/// the key is in the map, whatever other keys come and go; a key that
+/// comes back starts anew.
 
 /// f over every value, under the same keys
 val map: fn<'k: Ordered>(m: Map<'k, 'v>, f: fn(v: 'v) -> 'v2 throws 'e) -> Map<'k, 'v2> throws 'e;

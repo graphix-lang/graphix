@@ -94,6 +94,15 @@ mod math;
 /// `use Collection::*` makes the methods callable bare, and `map(c, f)`
 /// then does the same thing whatever `c` is. A parameter typed
 /// `Collection` accepts any collection: `|c: Collection| fold(c, ..)`.
+///
+/// What a callback holds from one cycle to the next (a `count`, a
+/// binding it writes, a timer, a subscription) belongs to its slot. A
+/// slot of an Array or a List is a position: when an element leaves the
+/// middle, each later element goes on with what the one before it held.
+/// A slot of a Map is its key: what it holds stays with the key while
+/// the key is in the map, whatever other keys come and go, and a key
+/// that comes back starts anew. Keep a set of things that each hold
+/// something in a Map.
 trait Collection {
     /// fold the elements, front to back
     val fold: fn(self<'a>, init: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e) -> 'b throws 'e;

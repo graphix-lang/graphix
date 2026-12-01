@@ -9,14 +9,14 @@ use super::{
     call::{BufKind, close_buf, open_buf},
     jit::{ChunkFn, chunk_signature},
     lower::{
-        Channel, ClosedFrame, CtxWord, HelperRefs, KernelFns, LowerCtx, SlotTable,
+        Channel, ClosedFrame, CtxWord, HelperRefs, KernelFns, Keyed, LowerCtx, SlotTable,
         SlotTableFrame, StateChannel, TailCtx, TruncRec,
     },
     record::KernelConst,
     scaffold::LoopBody,
     scaffold::{
-        Accs, Iteration, LoopFrame, Parts, Sink, SinkKind, Slots, Sunk, close_cursor,
-        open_cursor, open_sink,
+        Accs, Iteration, LoopFrame, Parts, Rows, Sink, SinkKind, Slots, Sunk,
+        close_cursor, open_cursor, open_sink,
     },
 };
 use crate::{
@@ -52,12 +52,15 @@ pub(super) struct Loop<'s> {
     /// The slots the loop instance entered before this run.
     pub(super) entered: ClifValue,
     pub(super) facts: &'s LoopBody,
+    /// The loop's rows, where its slots follow their keys.
+    pub(super) keyed: Option<Keyed>,
 }
 
 /// The frame a chunk reads: the context word, the state and site
-/// pointers, the source, its disc, the slot count and the slots entered
-/// before, then the loop's slot-table bases, then a `(disc, payload)`
-/// pair per local in scope that the iteration reads ([`handed`]).
+/// pointers, the source, its disc, the rows its tables hold (its slot
+/// count, unless it is keyed) and the slots entered before, then the
+/// loop's slot-table bases, then a `(disc, payload)` pair per local in
+/// scope that the iteration reads ([`handed`]).
 const CTX: usize = 0;
 const STATE: usize = 1;
 const SITE: usize = 2;
@@ -80,27 +83,32 @@ pub(super) fn emit_outlined(
     iteration: impl Iteration,
 ) -> Result<Sunk> {
     // The loop's slot tables are made here, where every chunk finds them.
-    let tables = cx.claim_slot_tables(&lp.facts.sites, lp.len, lp.src_disc)?;
+    // a keyed loop's tables hold a row a key, and its chunks find them so
+    let (rows, k_word) = match lp.keyed {
+        Some(k) => (k.cap, Some(k.k_word)),
+        None => (lp.len, None),
+    };
+    let (tables, own) =
+        cx.claim_slot_tables(&lp.facts.sites, rows, lp.src_disc, k_word)?;
     let site = cx.const_ptr(KernelConst::LoopSite(Arc::new(LoopSite::default())))?;
     let locals: SmallVec<[Local; 8]> = handed(cx.env, lp.facts).cloned().collect();
-    let (id, pending) = emit_chunk(cx, &lp, &tables, &locals, iteration)?;
+    let (id, mut pending) = emit_chunk(cx, &lp, &tables, &locals, iteration)?;
+    pending.extend(own);
     // The chain levels at the loop's own depth are sized before any
     // chunk runs, so a chunk's ensure of one only reads it.
-    *cx.ctx.closed_frame.borrow_mut() =
-        Some(ClosedFrame { depth: 1, len: lp.len, src_disc: lp.src_disc, pending });
+    *cx.ctx.closed_frame.borrow_mut() = Some(ClosedFrame {
+        depth: 1,
+        len: rows,
+        src_disc: lp.src_disc,
+        pending,
+        keyed: k_word,
+    });
     cx.emit_slot_truncates()?;
     let (fbase, obase) = stack_record(cx, HEADER + tables.len() + 2 * locals.len());
     let ctx_word =
         CtxWord { born: cx.ctx.born_flag, wake: cx.ctx.wake_flag }.encode(cx.b);
-    let header = [
-        ctx_word,
-        cx.state_ptr(),
-        cx.site_ptr(),
-        lp.src,
-        lp.src_disc,
-        lp.len,
-        lp.entered,
-    ];
+    let header =
+        [ctx_word, cx.state_ptr(), cx.site_ptr(), lp.src, lp.src_disc, rows, lp.entered];
     let bases = tables.iter().map(|t| t.base);
     for (i, v) in header.into_iter().chain(bases).enumerate() {
         cx.b.ins().store(MemFlagsData::trusted(), v, fbase, word(i));
@@ -308,7 +316,17 @@ fn emit_chunk(
         frontend: p.frontend,
     };
     let mut ccx = BodyCx { b: &mut b, env: &mut env, ctx: &ctx };
-    let slots = Range { lo, hi, out, src, parts: lp.parts, src_disc, len, entered };
+    let slots = Range {
+        lo,
+        hi,
+        out,
+        src,
+        parts: lp.parts,
+        src_disc,
+        len,
+        entered,
+        keyed: lp.keyed.is_some(),
+    };
     let r = emit_range(&mut ccx, lp.kind, slots, tables, iteration);
     let LowerCtx { state, site, self_call_roots, pending_exit, .. } = ctx;
     give_back(&p.state, state);
@@ -335,8 +353,10 @@ struct Range {
     src: ClifValue,
     parts: Parts,
     src_disc: ClifValue,
+    /// The rows the loop's tables hold.
     len: ClifValue,
     entered: ClifValue,
+    keyed: bool,
 }
 
 /// The chunk's loop over its range and its out record; the frame's
@@ -364,16 +384,21 @@ fn emit_range(
             open_sink(cx, kind, cap)?
         }
     };
+    let rows = match r.keyed {
+        true => Some(Rows::of(cx, r.src)?),
+        false => None,
+    };
     cx.ctx.slot_tables.borrow_mut().push(SlotTableFrame {
         depth: 1,
-        idx_var: i_var,
+        idx_var: rows.map_or(i_var, |rows| rows.row),
         len: r.len,
         src_disc: r.src_disc,
         tables,
         pending: Vec::new(),
+        keyed: None,
     });
     let cursor = open_cursor(cx, r.parts, r.src, r.lo)?;
-    let frame = LoopFrame::blocks(cx, i_var, r.hi, r.entered);
+    let frame = LoopFrame::blocks(cx, i_var, r.hi, r.entered, rows);
     let slots =
         Slots { src: r.src, parts: r.parts, cursor, src_disc: r.src_disc, sink, accs };
     iteration(cx, &frame, &slots)?;

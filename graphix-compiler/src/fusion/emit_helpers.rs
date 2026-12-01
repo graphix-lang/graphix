@@ -17,7 +17,9 @@
 
 use crate::{
     FastFn, Tag,
-    fusion::kernel_abi::{ActivationLayout, SiteLeaf},
+    fusion::kernel_abi::{
+        ActivationLayout, KEY_FREE, KEY_LIVE, KEY_SPENT, KEY_STRIDE, SiteLeaf,
+    },
     node::{
         array::{array_index, array_slice, value_index},
         collection::{self, Flavor},
@@ -1304,6 +1306,57 @@ const SPLIT: usize = 64;
 pub(crate) struct Walked {
     len: usize,
     source: Source,
+    /// In a keyed loop, the row each slot's key holds in the loop's
+    /// per-slot tables, with [`ROW_NEW`] where the key was not held the
+    /// run before ([`graphix_walk_keyed`]).
+    rows: LPooled<Vec<u64>>,
+    /// A key the collection kept stands at another slot than it did.
+    reseated: bool,
+}
+
+/// A slot's row is new: no state of an earlier run is in it.
+pub(crate) const ROW_NEW: u64 = 1 << 63;
+
+/// The table a chain word owns, made at its first use.
+///
+/// SAFETY: `word` is a chain word of the running kernel's state.
+unsafe fn owned_table<'a>(word: *mut u64) -> &'a mut Vec<u64> {
+    let word = unsafe { &mut *word };
+    if *word == 0 {
+        *word = Box::into_raw(Box::new(Vec::<u64>::new())) as u64;
+    }
+    unsafe { &mut *(*word as *mut Vec<u64>) }
+}
+
+/// Read the key a live key row holds.
+///
+/// SAFETY: `row` is a key row whose flag is [`KEY_LIVE`].
+unsafe fn with_key<T>(row: &[u64], f: impl FnOnce(&Value) -> T) -> T {
+    ManuallyDrop::new(unsafe { TagValue::from_raw(row[1], row[2]) }).with_value(f)
+}
+
+/// A live key row holding `key`.
+fn key_row(key: &Value) -> [u64; 3] {
+    let key = ManuallyDrop::new(key.clone());
+    let [disc, payload] = crate::tval::value_words(&key);
+    [KEY_LIVE, disc, payload]
+}
+
+fn map_len(v: &Value) -> usize {
+    match v {
+        Value::Map(m) => m.len(),
+        _ => 0,
+    }
+}
+
+/// The key of row `row` leaves: the row keeps what the loop's other
+/// tables hold for it until the loop's exit resets them.
+fn spend_key(keys: &mut [u64], row: usize) {
+    let at = row * KEY_STRIDE as usize;
+    if let [KEY_LIVE, disc, payload] = keys[at..][..3] {
+        drop(unsafe { TagValue::from_raw(disc, payload) }.value())
+    }
+    keys[at..][..3].copy_from_slice(&[KEY_SPENT, 0, 0])
 }
 
 enum Source {
@@ -1346,12 +1399,15 @@ impl Walked {
                 return Box::new(Self {
                     len,
                     source: Source::Map { splits: OnceLock::new(), held },
+                    rows: LPooled::take(),
+                    reseated: false,
                 });
             }
             held => Source::List { splits: LPooled::take(), held },
         };
-        let mut walked = Box::new(Self { len: 0, source });
-        let Self { len, source } = &mut *walked;
+        let mut walked =
+            Box::new(Self { len: 0, source, rows: LPooled::take(), reseated: false });
+        let Self { len, source, .. } = &mut *walked;
         if let Source::List { splits, held } = source {
             let mut cell: *const Value = held;
             while let Some((_, tail)) = list::split(unsafe { &*cell }) {
@@ -1453,6 +1509,182 @@ fn graphix_walk(tv: TagValue) -> *mut Walked {
 /// The number of slots of a walked collection.
 fn graphix_walk_len(walked: *mut Walked) -> usize {
     unsafe { &*walked }.len
+}
+
+/// Give each slot of a walked map its row in a keyed loop's per-slot
+/// tables, the row its key held the run before or a free one, and answer
+/// how many rows the tables need. `s_word`, `k_word` and `o_word` are the
+/// chain words owning the map of the run before, the loop's key rows and
+/// the rows its slots held, in order. The last two are made by the first
+/// run to meet another map than the one before it: until then a slot's
+/// row is its rank. A key that left spends its row. A bottom source
+/// (`source_present == 0`) keeps all three as they are: its slots pause.
+/// Key order is a core trait's under the kernel's loaned hooks.
+fn graphix_walk_keyed(
+    walked: *mut Walked,
+    s_word: *mut u64,
+    k_word: *mut u64,
+    o_word: *mut u64,
+    source_present: u64,
+) -> u64 {
+    let stride = KEY_STRIDE as usize;
+    let walked = unsafe { &mut *walked };
+    let (seen, keys, order) =
+        unsafe { (owned_table(s_word), owned_table(k_word), owned_table(o_word)) };
+    walked.rows.clear();
+    walked.reseated = false;
+    let rows = |seen: &[u64], keys: &[u64]| match (keys.len(), seen) {
+        (0, []) => 0,
+        (0, seen) => unsafe { with_key(seen, |m| map_len(m) as u64) },
+        (n, _) => (n / stride) as u64,
+    };
+    let held = match &walked.source {
+        Source::Map { held, .. } if source_present != 0 => held,
+        Source::Map { .. } | Source::List { .. } => return rows(seen, keys),
+    };
+    let now = key_row(&Value::Map(held.clone()));
+    match seen[..] {
+        [] => {
+            seen.extend_from_slice(&now);
+            walked.rows.extend((0..held.len() as u64).map(|row| row | ROW_NEW));
+            return held.len() as u64;
+        }
+        // the same words are the same map
+        [_, disc, payload] if [disc, payload] == now[1..] => {
+            drop(unsafe { TagValue::from_raw(disc, payload) }.value());
+            match keys.is_empty() {
+                true => walked.rows.extend(0..held.len() as u64),
+                false => walked.rows.extend_from_slice(order),
+            }
+            return rows(seen, keys);
+        }
+        _ => {}
+    }
+    if keys.is_empty() {
+        unsafe {
+            with_key(seen, |prev| {
+                if let Value::Map(prev) = prev {
+                    keys.reserve(stride * prev.len());
+                    prev.into_iter().for_each(|(k, _)| keys.extend_from_slice(&key_row(k)));
+                    order.extend(0..prev.len() as u64)
+                }
+            })
+        }
+    }
+    drop(unsafe { TagValue::from_raw(seen[1], seen[2]) }.value());
+    seen.copy_from_slice(&now);
+    // the same words are the same value; other words may be an equal one
+    let stands = |keys: &[u64], row: u64, k: &Value| {
+        let held = &keys[row as usize * stride..][..3];
+        let [disc, payload] = crate::tval::value_words(k);
+        (held[1] == disc && held[2] == payload)
+            || unsafe { with_key(held, |held| held == k) }
+    };
+    walked.reseated =
+        held.into_iter().zip(order.iter()).any(|((k, _), row)| !stands(keys, *row, k));
+    if !walked.reseated && order.len() == held.len() {
+        walked.rows.extend_from_slice(order);
+        return (keys.len() / stride) as u64;
+    }
+    let mut olds = order.iter().map(|row| *row as usize).peekable();
+    let mut free = 0;
+    for (k, _) in held.into_iter() {
+        let mut kept = None;
+        while let Some(row) = olds.peek().copied() {
+            match unsafe { with_key(&keys[row * stride..], |held| held.cmp(k)) } {
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Equal => {
+                    olds.next();
+                    kept = Some(row);
+                    break;
+                }
+                std::cmp::Ordering::Less => {
+                    olds.next();
+                    spend_key(keys, row)
+                }
+            }
+        }
+        let row = match kept {
+            Some(row) => row as u64,
+            None => {
+                while free * stride < keys.len() && keys[free * stride] != KEY_FREE {
+                    free += 1
+                }
+                if free * stride == keys.len() {
+                    keys.resize(keys.len() + stride, KEY_FREE)
+                }
+                keys[free * stride..][..3].copy_from_slice(&key_row(k));
+                free as u64 | ROW_NEW
+            }
+        };
+        walked.rows.push(row)
+    }
+    for row in olds {
+        spend_key(keys, row)
+    }
+    while keys.len() >= stride && keys[keys.len() - stride] == KEY_FREE {
+        keys.truncate(keys.len() - stride)
+    }
+    order.clear();
+    order.extend(walked.rows.iter().map(|row| row & !ROW_NEW));
+    (keys.len() / stride) as u64
+}
+
+/// The rows [`graphix_walk_keyed`] gave the slots, one a slot.
+fn graphix_walk_rows(walked: *mut Walked) -> *const u64 {
+    unsafe { &*walked }.rows.as_ptr()
+}
+
+/// Whether a kept key stands at another slot than it did
+/// ([`graphix_walk_keyed`]): 1 or 0.
+fn graphix_walk_reseated(walked: *mut Walked) -> u64 {
+    unsafe { &*walked }.reseated as u64
+}
+
+/// Clear what one of a keyed loop's tables holds for the rows whose keys
+/// left ([`KEY_SPENT`] in the key rows `k_word` owns): the table `word`
+/// owns, of chains `own_levels` deep or of `stride`-word rows that are
+/// `leaf`'s blocks where it is given.
+fn graphix_slot_rows_reset(
+    word: *mut u64,
+    own_levels: u64,
+    leaf: *const SiteLeaf,
+    stride: u64,
+    k_word: *mut u64,
+) {
+    let (table, keys) =
+        unsafe { (*word as *mut Vec<u64>, *k_word as *const Vec<u64>) };
+    let (Some(table), Some(keys)) = (unsafe { table.as_mut() }, unsafe { keys.as_ref() })
+    else {
+        return;
+    };
+    let (leaf, stride) = (unsafe { leaf.as_ref() }, stride as usize);
+    let spent = keys.chunks_exact(KEY_STRIDE as usize).enumerate();
+    for (row, _) in spent.filter(|(_, key)| key[0] == KEY_SPENT) {
+        if own_levels > 0 {
+            if let Some(chain) = table.get_mut(row) {
+                unsafe { free_slot_chain(*chain, own_levels - 1, leaf) };
+                *chain = 0
+            }
+        } else if let Some(block) = table.get_mut(row * stride..(row + 1) * stride) {
+            if let Some(leaf) = leaf {
+                unsafe { free_blocks(block, leaf) }
+            }
+            block.fill(0)
+        }
+    }
+}
+
+/// Free the rows whose keys left, once every table of the loop has
+/// cleared them ([`graphix_slot_rows_reset`]).
+fn graphix_keyed_commit(k_word: *mut u64) {
+    if let Some(keys) = unsafe { (*k_word as *mut Vec<u64>).as_mut() } {
+        for key in keys.chunks_exact_mut(KEY_STRIDE as usize) {
+            if key[0] == KEY_SPENT {
+                key[0] = KEY_FREE
+            }
+        }
+    }
 }
 
 /// Drop a walked collection, once no cursor reads it.
@@ -1867,6 +2099,11 @@ pub unsafe fn reclaim_slot_chain(
 /// SAFETY: `words` are blocks laid out by `leaf`, which own what it names.
 unsafe fn free_blocks(words: &[u64], leaf: &SiteLeaf) {
     for block in words.chunks_exact(leaf.stride as usize) {
+        if let Some(at) = leaf.key
+            && let [KEY_LIVE, disc, payload] = block[at as usize..][..3]
+        {
+            drop(unsafe { TagValue::from_raw(disc, payload) }.value())
+        }
         for a in leaf.anchors.iter() {
             unsafe {
                 free_slot_chain(

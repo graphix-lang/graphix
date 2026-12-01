@@ -1124,6 +1124,14 @@ design/review-2026-11-16/repro/lang-skill-reserved-word-null.sh (lang-skill-07) 
   problem: `select b { true => x, false => 1 }` is `['a, i64]`, and `[]`
   against `[1]` is `Array<i64>`.
 - Labeled arguments are never positional, even without a default.
+- What a collection callback holds from one cycle to the next (a
+  `count`, a binding it writes, a timer, a subscription) belongs to its
+  slot. An array's or a list's slot is a position: remove an element
+  from the middle and each later element goes on with what the one
+  before it held, and nothing warns. A map's slot is its key: what it
+  holds stays with the key while the key is in the map, and a key that
+  comes back starts anew. Keep a set of things that each hold something
+  in a `Map`, and traverse it with `map::map_kv` and its kin.
 - An array is copied when it grows: `array::fold(xs, [], |acc, x|
   array::push(acc, x))` is O(N^2), seconds at tens of thousands of
   elements, and nothing warns. `array::map`, `filter_map`, `flat_map`

@@ -238,9 +238,8 @@ impl Flavor {
                     parts: Parts::Array,
                 })
             }
-            Self::List | Self::CMap => {
-                emit_walked_source(cx, source, "graphix_walk", Parts::Walked)
-            }
+            Self::List => emit_walked_source(cx, source, "graphix_walk", Parts::Walked),
+            Self::CMap => emit_walked_source(cx, source, "graphix_walk", Parts::Keyed),
         }
     }
 
@@ -313,11 +312,17 @@ fn emit_fold<'a, 'f, 'c, R: Rt>(
         Flavor::List if facts.stateless() => scaffold::FoldSrc::Cells(
             emit_walked_source(cx, source, "graphix_list_cells", Parts::Array)?,
         ),
-        Flavor::List | Flavor::CMap => scaffold::FoldSrc::Slots(emit_walked_source(
+        Flavor::List => scaffold::FoldSrc::Slots(emit_walked_source(
             cx,
             source,
             "graphix_walk",
             Parts::Walked,
+        )?),
+        Flavor::CMap => scaffold::FoldSrc::Slots(emit_walked_source(
+            cx,
+            source,
+            "graphix_walk",
+            Parts::Keyed,
         )?),
         Flavor::Array => scaffold::FoldSrc::Slots(flavor.emit_source(cx, source)?),
     };

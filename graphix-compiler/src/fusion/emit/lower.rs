@@ -441,8 +441,25 @@ pub(crate) struct SlotTableFrame {
     /// logical resize in a nested chain.
     pub(super) src_disc: ClifValue,
     pub(super) tables: Vec<SlotTable>,
-    /// In-loop chain claims made in this frame's body ([`TruncRec`]).
+    /// In-loop chain claims made in this frame's body ([`TruncRec`]),
+    /// and a keyed loop's own tables.
     pub(super) pending: Vec<TruncRec>,
+    /// A keyed loop ([`Keyed`]): the chain word owning its key rows.
+    /// `idx_var` is then the slot's row and `len` the rows its tables hold.
+    pub(super) keyed: Option<ClifValue>,
+}
+
+/// A loop whose slots follow the keys of the map it walks: each indexes
+/// the loop's per-slot tables by the row its key holds, where a slot of
+/// another loop indexes them by its ordinal.
+#[derive(Clone, Copy)]
+pub(crate) struct Keyed {
+    /// The walked map, which holds the row of each slot.
+    pub(super) walked: ClifValue,
+    /// The chain word owning the loop's key rows.
+    pub(super) k_word: ClifValue,
+    /// The rows the loop's tables hold.
+    pub(super) cap: ClifValue,
 }
 
 /// Which state channel a body claims its words from.
@@ -518,6 +535,7 @@ pub(crate) struct ClosedFrame {
     pub(super) len: ClifValue,
     pub(super) src_disc: ClifValue,
     pub(super) pending: Vec<TruncRec>,
+    pub(super) keyed: Option<ClifValue>,
 }
 
 pub(crate) struct LowerCtx<'a> {

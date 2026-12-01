@@ -86,6 +86,19 @@ and its flat_map the union of the maps its slots answer, a later slot's
 entry replacing an earlier one's. A callback with labeled parameters
 interprets; a callback with only labeled parameters is a type error.
 
+**A slot is a position in an array or a list, and a key in a map.** What
+a slot holds (its CallSite, so everything its callback keeps, and its
+last production) stays with it. An array or a list that changes keeps
+its prefix: an element that leaves the middle hands each later element
+the slot before it. A map that changes keeps each key's slot
+(`MapCollection::kept_slots`, the old slot of each key in the new
+order, or none where the keys stand as they were): `take_source`
+rebuilds the slots in key order in one pass, a kept key with what it
+held, a new key born, a key that left deleted, and a key that comes back
+starts anew. A fold's slots are a chain, so where a map's keys moved a
+kept slot may follow another than it did: every accumulator is delivered
+again that cycle, `MOVED`, which recomputes and fires nothing.
+
 ## Fusion
 
 Collection Nodes participate in the normal distributed JIT contract:
@@ -132,7 +145,12 @@ only positions a cursor: how a loop's slots are chunked is the cost
 model's (`fusion/par_loop.rs`), as for an array. A fold whose body keeps
 no per-slot state walks a list's cells with no count at all
 (`FoldSrc::Cells`). The `SlotFlags` rule over the length IS the
-interpreted ordinal-slot rule, since MapQ/FoldQ are collection-generic.
+interpreted ordinal-slot rule, since MapQ/FoldQ are collection-generic,
+for an array and a list. A map's source is `Parts::Keyed`: a loop over
+it that keeps anything a slot (`BodyCx::keeps_slot_state`), and every
+fold over it, gives each slot a row that follows its key, and a slot is
+new where its key is (`design/kernel_instance_state.md`, a map's slots).
+No map loop is refused fusion for it.
 `graphix_valarray_into_{list,cmap}` rebuild the result, a map's from the
 pairs its callback answered; a filter keeps the parts the cursor stands
 on (`graphix_cursor_keep`), a map's flat_map gathers the entries of each

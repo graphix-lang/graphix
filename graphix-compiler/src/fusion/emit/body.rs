@@ -457,6 +457,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
                     stride: 1,
                     anchors: triomphe::Arc::from_iter(std::iter::empty()),
                     self_blocks: triomphe::Arc::from_iter(std::iter::empty()),
+                    key: None,
                 })
             })
             .clone()
@@ -478,8 +479,9 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
         len: ClifValue,
         src_disc: ClifValue,
         idx_var: Variable,
+        keyed: Option<ClifValue>,
     ) -> Result<()> {
-        let tables = self.claim_slot_tables(sites, len, src_disc)?;
+        let (tables, pending) = self.claim_slot_tables(sites, len, src_disc, keyed)?;
         let depth = self.env.loop_depth + 1;
         self.ctx.slot_tables.borrow_mut().push(SlotTableFrame {
             depth,
@@ -487,22 +489,90 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
             len,
             src_disc,
             tables,
-            pending: Vec::new(),
+            pending,
+            keyed,
         });
         Ok(())
+    }
+
+    /// Claim a keyed loop's key rows and the order its slots held them
+    /// in, as chains of the enclosing slots, and give each slot of
+    /// `walked` its row ([`Keyed`]). Emit in the loop's preheader.
+    pub(crate) fn claim_keyed(
+        &mut self,
+        walked: ClifValue,
+        src_disc: ClifValue,
+    ) -> Result<super::lower::Keyed> {
+        let enclosing: SmallVec<[(ClifValue, ClifValue, Variable); 4]> = {
+            let frames = self.ctx.slot_tables.borrow();
+            frames.iter().map(|f| (f.len, f.src_disc, f.idx_var)).collect()
+        };
+        let n_dirs = enclosing.len();
+        let leaf = triomphe::Arc::new(kernel_abi::SiteLeaf::keys());
+        let (s_anchor, s_word) = self.claim_anchor(n_dirs as u32, Some(leaf.clone()));
+        let (k_anchor, k_word) = self.claim_anchor(n_dirs as u32, Some(leaf.clone()));
+        let (o_anchor, o_word) = self.claim_anchor(n_dirs as u32, None);
+        let leaf_ptr = self.const_ptr(KernelConst::SiteLeaf(leaf.clone()))?;
+        let no_leaf = self.b.ins().iconst(types::I64, 0);
+        let s_word = self.emit_dir_walk(s_word.0, &enclosing, n_dirs, leaf_ptr)?;
+        let k_word = self.emit_dir_walk(k_word.0, &enclosing, n_dirs, leaf_ptr)?;
+        let o_word = self.emit_dir_walk(o_word.0, &enclosing, n_dirs, no_leaf)?;
+        if let Some(f) = self.ctx.slot_tables.borrow_mut().last_mut() {
+            let n_dirs = n_dirs as u32;
+            f.pending.extend([s_anchor, k_anchor].map(|anchor| TruncRec {
+                anchor,
+                n_dirs,
+                leaf: TruncLeaf::Blocks(leaf.clone()),
+            }));
+            f.pending.push(TruncRec {
+                anchor: o_anchor,
+                n_dirs,
+                leaf: TruncLeaf::Table { stride: 1 },
+            });
+        }
+        let valid = emit_untainted_i64(self.b, src_disc);
+        let cap = self.call_helper(
+            "graphix_walk_keyed",
+            &[walked, s_word, k_word, o_word, valid],
+        )?[0];
+        Ok(super::lower::Keyed { walked, k_word, cap })
+    }
+
+    /// The layout of the block another kernel takes from the call site
+    /// `id`; none for a call of this kernel, whose blocks are a tree a
+    /// slot ([`kernel_abi::SlotRoots`]).
+    fn callee_blocks(&self, id: ExprId) -> Option<&'c SiteLayout> {
+        let info = self.lambda_site(id)?;
+        match std::ptr::eq(&*info.kernel, self.ctx.kernel) {
+            true => None,
+            false => self.callee_site_layout(kernel_abi::kernel_key(&info.kernel)),
+        }
+    }
+
+    /// Whether a loop whose body holds `sites` keeps anything a slot at
+    /// a time: a nested loop's word, or the block of a call that takes
+    /// one.
+    pub(crate) fn keeps_slot_state(&self, sites: &[StateSite]) -> bool {
+        sites.iter().any(|site| match *site {
+            StateSite::Loop(_) => true,
+            StateSite::Call(id) => self.callee_blocks(id).is_none_or(|l| l.words > 0),
+        })
     }
 
     /// The claims of [`Self::open_slot_tables`] for a loop at the next
     /// depth: its sites' tables. Their truncate records go to the
     /// enclosing loop's frame: the preheader sizes the tables each run,
     /// and an enclosing level's zero-length epoch, which skips it, is
-    /// truncated at that level's exit.
+    /// truncated at that level's exit. A `keyed` loop's are answered for
+    /// its own frame, whose exit clears the rows of the keys that left
+    /// and hands them on.
     pub(crate) fn claim_slot_tables(
         &mut self,
         sites: &[StateSite],
         len: ClifValue,
         src_disc: ClifValue,
-    ) -> Result<Vec<SlotTable>> {
+        keyed: Option<ClifValue>,
+    ) -> Result<(Vec<SlotTable>, Vec<TruncRec>)> {
         debug_assert!(
             self.ctx.closed_frame.borrow().is_none(),
             "a closed frame's slot truncates were never emitted"
@@ -534,13 +604,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
                     tables.push(SlotTable { site: *site, base });
                 }
                 StateSite::Call(id) => {
-                    let layout = self.lambda_site(id).and_then(|info| {
-                        let callee = !std::ptr::eq(&*info.kernel, self.ctx.kernel);
-                        callee.then(|| {
-                            self.callee_site_layout(kernel_abi::kernel_key(&info.kernel))
-                        })?
-                    });
-                    if let Some(layout) = layout.filter(|l| l.words > 0) {
+                    if let Some(layout) = self.callee_blocks(id).filter(|l| l.words > 0) {
                         let (base, rec) = super::call::callee_table(
                             self,
                             layout,
@@ -553,10 +617,13 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
                 }
             }
         }
+        if keyed.is_some() {
+            return Ok((tables, pending));
+        }
         if let Some(f) = self.ctx.slot_tables.borrow_mut().last_mut() {
             f.pending.extend(pending);
         }
-        Ok(tables)
+        Ok((tables, Vec::new()))
     }
 
     /// Walk one directory level per entry of `dirs` (an enclosing
@@ -629,6 +696,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
             len: f.len,
             src_disc: f.src_disc,
             pending: f.pending,
+            keyed: f.keyed,
         });
     }
 
@@ -639,12 +707,15 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     /// with this frame's len, truncating on a shrink; the records then
     /// propagate to the enclosing frame.
     pub(crate) fn emit_slot_truncates(&mut self) -> Result<()> {
-        let Some(ClosedFrame { depth, len, src_disc, pending: recs }) =
+        let Some(ClosedFrame { depth, len, src_disc, pending: recs, keyed }) =
             self.ctx.closed_frame.borrow_mut().take()
         else {
             bail!("emit_clif: a scaffold loop exit without a closed slot-table frame");
         };
         if recs.is_empty() {
+            if let Some(k_word) = keyed {
+                self.call_helper("graphix_keyed_commit", &[k_word])?;
+            }
             return Ok(());
         }
         let k = depth as usize;
@@ -682,6 +753,20 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
                 // ordinals, then ensure level k: a directory when
                 // k <= n_dirs, the leaf when k == n_dirs + 1.
                 let word = cx.emit_dir_walk(word0, &dirs, n_dirs, leaf_ptr)?;
+                if let Some(k_word) = keyed {
+                    // the rows of the keys that left, at this loop's level
+                    let (own, stride) = match (&r.leaf, k <= n_dirs) {
+                        (_, true) => ((n_dirs - (k - 1)) as i64, 1),
+                        (TruncLeaf::Table { stride }, false) => (0, *stride as i64),
+                        (TruncLeaf::Blocks(leaf), false) => (0, leaf.stride as i64),
+                    };
+                    let own = cx.b.ins().iconst(types::I64, own);
+                    let stride = cx.b.ins().iconst(types::I64, stride);
+                    cx.call_helper(
+                        "graphix_slot_rows_reset",
+                        &[word, own, leaf_ptr, stride, k_word],
+                    )?;
+                }
                 if k <= n_dirs {
                     let own = cx.b.ins().iconst(types::I64, (n_dirs - (k - 1)) as i64);
                     cx.call_helper(
@@ -707,6 +792,9 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
                     }
                 }
             }
+        }
+        if let Some(k_word) = keyed {
+            self.call_helper("graphix_keyed_commit", &[k_word])?;
         }
         if k > 1 {
             let mut frames = self.ctx.slot_tables.borrow_mut();

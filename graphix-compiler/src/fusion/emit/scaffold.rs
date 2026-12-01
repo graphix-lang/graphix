@@ -9,6 +9,7 @@ use crate::{
     ApplyView, BindId, Node, NodeView, Refs, Rt,
     fusion::{
         self,
+        emit_helpers::ROW_NEW,
         kernel_abi::{self, AbiKind, PrimType},
     },
     node::pattern::StructPatternNode,
@@ -40,7 +41,7 @@ use super::{
         BufKind, CompositeSource, close_buf, emit_drop_local, finalize_valarray,
         open_buf, open_value_buf,
     },
-    lower::StateSite,
+    lower::{Keyed, StateSite},
     outline,
     scalar::{
         cursor_get_helper, prim_to_clif, scalar_to_payload_i64, valarray_get_helper,
@@ -67,7 +68,7 @@ impl ArraySrc {
     /// there frees it; pair with [`Self::drop_held`].
     pub(super) fn hold(&self, cx: &mut BodyCx) {
         match self.parts {
-            Parts::Walked => open_buf(cx, BufKind::Walked, self.ptr),
+            Parts::Walked | Parts::Keyed => open_buf(cx, BufKind::Walked, self.ptr),
             Parts::Array => {
                 if self.ownership == CompositeSource::Owned {
                     cx.hold(LocalKind::Composite, CompiledExpr::new(self.disc, self.ptr));
@@ -79,7 +80,7 @@ impl ArraySrc {
     /// Drop an owned source [`Self::hold`] held, and end the hold.
     pub(super) fn drop_held(&self, cx: &mut BodyCx) -> Result<()> {
         match self.parts {
-            Parts::Walked => {
+            Parts::Walked | Parts::Keyed => {
                 close_buf(cx);
                 cx.call_helper("graphix_walk_drop", &[self.ptr])?;
             }
@@ -104,7 +105,7 @@ impl ArraySrc {
     /// The source's slot count.
     fn len(&self, cx: &mut BodyCx) -> Result<ClifValue> {
         let helper = match self.parts {
-            Parts::Walked => "graphix_walk_len",
+            Parts::Walked | Parts::Keyed => "graphix_walk_len",
             Parts::Array => "graphix_valarray_len",
         };
         Ok(cx.call_helper(helper, &[self.ptr])?[0])
@@ -122,7 +123,7 @@ pub(super) fn open_cursor(
 ) -> Result<Option<ClifValue>> {
     match parts {
         Parts::Array => Ok(None),
-        Parts::Walked => {
+        Parts::Walked | Parts::Keyed => {
             let cursor = cx.call_helper("graphix_walk_cursor", &[src, lo])?[0];
             open_buf(cx, BufKind::Cursor, cursor);
             Ok(Some(cursor))
@@ -156,7 +157,7 @@ fn bind_slot(
         (Parts::Array, _, [elem]) => {
             bound.0.push(bind_elem(cx, Parts::Array, src_disc, src, i, elem)?)
         }
-        (Parts::Walked, Some(cursor), elems) => {
+        (Parts::Walked | Parts::Keyed, Some(cursor), elems) => {
             cx.call_helper("graphix_cursor_next", &[cursor])?;
             for (part, elem) in elems.iter().enumerate() {
                 if elem.names_nothing() {
@@ -196,6 +197,9 @@ enum At {
 struct FoldLoop {
     lp: LoopFrame,
     at: At,
+    /// In a keyed loop, whether a kept key stands at another slot than
+    /// it did, 1 or 0: the accumulator each kept slot reads moved.
+    reseated: Option<ClifValue>,
 }
 
 impl FoldSrc {
@@ -233,8 +237,20 @@ impl FoldSrc {
             FoldSrc::Slots(src) => {
                 let zero = cx.b.ins().iconst(types::I64, 0);
                 let cursor = open_cursor(cx, src.parts, src.ptr, zero)?;
-                let lp = open_loop(cx, len, src.disc, sites, entered)?;
-                return Ok(FoldLoop { lp, at: At::Slot { src, cursor } });
+                // a map's fold tells a new slot and a moved accumulator
+                // by its keys, whatever its body keeps
+                let keyed = match src.parts {
+                    Parts::Keyed => Some(cx.claim_keyed(src.ptr, src.disc)?),
+                    Parts::Array | Parts::Walked => None,
+                };
+                let reseated = match keyed {
+                    Some(k) => {
+                        Some(cx.call_helper("graphix_walk_reseated", &[k.walked])?[0])
+                    }
+                    None => None,
+                };
+                let lp = open_loop(cx, len, src.disc, sites, entered, keyed)?;
+                return Ok(FoldLoop { lp, at: At::Slot { src, cursor }, reseated });
             }
             FoldSrc::Cells(list) => list,
         };
@@ -242,7 +258,7 @@ impl FoldSrc {
         let i_var = cx.b.declare_var(types::I64);
         let zero = cx.b.ins().iconst(types::I64, 0);
         cx.b.def_var(i_var, zero);
-        cx.open_slot_tables(sites, len, list.disc, i_var)?;
+        cx.open_slot_tables(sites, len, list.disc, i_var, None)?;
         let cell = cx.b.declare_var(types::I64);
         cx.b.def_var(cell, list.ptr);
         let header = cx.b.create_block();
@@ -257,8 +273,8 @@ impl FoldSrc {
         cx.b.switch_to_block(body);
         let i = cx.b.use_var(i_var);
         let mark = cx.env.mark();
-        let lp = LoopFrame { i_var, i, header, body, exit, mark, entered };
-        Ok(FoldLoop { lp, at: At::Cell { list, cell, next } })
+        let lp = LoopFrame { i_var, i, header, body, exit, mark, entered, rows: None };
+        Ok(FoldLoop { lp, at: At::Cell { list, cell, next }, reseated: None })
     }
 }
 
@@ -288,7 +304,7 @@ impl FoldLoop {
     /// End the loop and release the source; a walked list's count is its
     /// length, which `flags` takes.
     fn close(self, cx: &mut BodyCx, flags: &mut SlotFlags) -> Result<()> {
-        let FoldLoop { lp, at } = self;
+        let FoldLoop { lp, at, .. } = self;
         let i_var = lp.i_var;
         if let At::Cell { cell, next, .. } = &at {
             cx.b.def_var(*cell, *next);
@@ -414,11 +430,44 @@ fn carry_disc(
 /// What a read's base is and what its index counts: a composite's array
 /// and its elements, or a cursor into a walked collection and the parts
 /// of the slot it stands on (a list's head or a map's key, 0; a map's
-/// value, 1).
+/// value, 1). A `Keyed` source is a walked map: where its loop keeps
+/// state a slot, a slot's state follows its key ([`Keyed`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Parts {
     Array,
     Walked,
+    Keyed,
+}
+
+/// Where each slot of a keyed loop finds its row, in the function being
+/// emitted ([`Keyed`]).
+#[derive(Clone, Copy)]
+pub(super) struct Rows {
+    /// A word a slot: its row, with `ROW_NEW` where its key is new.
+    ptr: ClifValue,
+    /// The iteration's row.
+    pub(super) row: Variable,
+}
+
+impl Rows {
+    pub(super) fn of(cx: &mut BodyCx, walked: ClifValue) -> Result<Self> {
+        let ptr = cx.call_helper("graphix_walk_rows", &[walked])?[0];
+        let row = cx.b.declare_var(types::I64);
+        let zero = cx.b.ins().iconst(types::I64, 0);
+        cx.b.def_var(row, zero);
+        Ok(Self { ptr, row })
+    }
+
+    /// Set the iteration's row for slot `i` and answer whether its key
+    /// is new, 1 or 0.
+    fn enter(self, cx: &mut BodyCx, i: ClifValue) -> ClifValue {
+        let at = cx.b.ins().ishl_imm_u(i, 3);
+        let at = cx.b.ins().iadd(self.ptr, at);
+        let packed = cx.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
+        let row = cx.b.ins().band_imm_u(packed, (!ROW_NEW) as i64);
+        cx.b.def_var(self.row, row);
+        cx.b.ins().ushr_imm_u(packed, 63)
+    }
 }
 
 /// Read part `idx` of `base` as a local of `kind`: its clean disc and
@@ -435,10 +484,12 @@ fn read_elem(
         (Parts::Array, LocalKind::Composite) => "graphix_valarray_get_array",
         (Parts::Array, LocalKind::String) => "graphix_valarray_get_arcstr",
         (Parts::Array, LocalKind::Value) => "graphix_valarray_get_value",
-        (Parts::Walked, LocalKind::Scalar(p)) => cursor_get_helper(p),
-        (Parts::Walked, LocalKind::Composite) => "graphix_cursor_get_array",
-        (Parts::Walked, LocalKind::String) => "graphix_cursor_get_arcstr",
-        (Parts::Walked, LocalKind::Value) => "graphix_cursor_get_value",
+        (Parts::Walked | Parts::Keyed, LocalKind::Scalar(p)) => cursor_get_helper(p),
+        (Parts::Walked | Parts::Keyed, LocalKind::Composite) => {
+            "graphix_cursor_get_array"
+        }
+        (Parts::Walked | Parts::Keyed, LocalKind::String) => "graphix_cursor_get_arcstr",
+        (Parts::Walked | Parts::Keyed, LocalKind::Value) => "graphix_cursor_get_value",
     };
     let call = cx.call_helper(helper, &[base, idx])?;
     Ok(owned_words(cx.b, kind, &call))
@@ -555,6 +606,8 @@ pub(super) struct LoopFrame {
     /// The slots the loop instance entered before this run
     /// ([`SlotFlags`]): a slot at or past it is new.
     entered: ClifValue,
+    /// A keyed loop's rows: a slot is new when its key is.
+    rows: Option<Rows>,
 }
 
 /// Open a loop over `len` slots of a source with disc `src_disc`, of an
@@ -566,13 +619,24 @@ fn open_loop(
     src_disc: ClifValue,
     state_sites: &[StateSite],
     entered: ClifValue,
+    keyed: Option<Keyed>,
 ) -> Result<LoopFrame> {
     let i_var = cx.b.declare_var(types::I64);
     let zero = cx.b.ins().iconst(types::I64, 0);
     cx.b.def_var(i_var, zero);
-    cx.open_slot_tables(state_sites, len, src_disc, i_var)?;
+    let rows = match keyed {
+        None => {
+            cx.open_slot_tables(state_sites, len, src_disc, i_var, None)?;
+            None
+        }
+        Some(k) => {
+            let rows = Rows::of(cx, k.walked)?;
+            cx.open_slot_tables(state_sites, k.cap, src_disc, rows.row, Some(k.k_word))?;
+            Some(rows)
+        }
+    };
     let run = slots_run(cx, len, src_disc);
-    Ok(LoopFrame::blocks(cx, i_var, run, entered))
+    Ok(LoopFrame::blocks(cx, i_var, run, entered, rows))
 }
 
 /// The slots a loop runs: none under a bottom source, whose slots pause
@@ -595,6 +659,7 @@ impl LoopFrame {
         i_var: Variable,
         hi: ClifValue,
         entered: ClifValue,
+        rows: Option<Rows>,
     ) -> Self {
         let header = cx.b.create_block();
         let body = cx.b.create_block();
@@ -606,7 +671,7 @@ impl LoopFrame {
         cx.b.ins().brif(cond, body, &[], exit, &[]);
         cx.b.switch_to_block(body);
         let i = cx.b.use_var(i_var);
-        LoopFrame { i_var, i, header, body, exit, mark: cx.env.mark(), entered }
+        LoopFrame { i_var, i, header, body, exit, mark: cx.env.mark(), entered, rows }
     }
 }
 
@@ -623,9 +688,17 @@ impl LoopFrame {
     ) -> Result<(B, T)> {
         cx.enter_loop();
         let outer = cx.env.slot;
-        let new =
-            cx.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, self.i, self.entered);
-        let new = cx.b.ins().uextend(types::I64, new);
+        let new = match self.rows {
+            Some(rows) => rows.enter(cx, self.i),
+            None => {
+                let new = cx.b.ins().icmp(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    self.i,
+                    self.entered,
+                );
+                cx.b.ins().uextend(types::I64, new)
+            }
+        };
         let init = cx.born_flag();
         let standing = {
             let born = cx.b.ins().icmp_imm_s(IntCC::NotEqual, init, 0);
@@ -1014,14 +1087,20 @@ fn emit_slots(
     iteration: impl Iteration,
 ) -> Result<Sunk> {
     let (accs, entered) = (flags.accs, flags.entered);
+    let keyed = match parts {
+        Parts::Keyed if cx.keeps_slot_state(&facts.sites) => {
+            Some(cx.claim_keyed(src, src_disc)?)
+        }
+        Parts::Array | Parts::Walked | Parts::Keyed => None,
+    };
     if cx.env.loop_depth == 0 && !crate::dbgenv::graphix_no_outline() {
-        let lp = outline::Loop { kind, src, parts, src_disc, len, entered, facts };
+        let lp = outline::Loop { kind, src, parts, src_disc, len, entered, facts, keyed };
         return outline::emit_outlined(cx, lp, accs, iteration);
     }
     let sink = open_sink(cx, kind, len)?;
     let zero = cx.b.ins().iconst(types::I64, 0);
     let cursor = open_cursor(cx, parts, src, zero)?;
-    let lp = open_loop(cx, len, src_disc, &facts.sites, entered)?;
+    let lp = open_loop(cx, len, src_disc, &facts.sites, entered, keyed)?;
     iteration(cx, &lp, &Slots { src, parts, cursor, src_disc, sink, accs })?;
     lp.close(cx)?;
     close_cursor(cx, cursor)?;
@@ -1494,7 +1573,7 @@ where
     let ((bound, acc_leaves), (new_acc, new_src)) = fl.lp.run(
         cx,
         |cx, i| {
-            if let Some(d) = deliver_acc_to_new_slot(cx, acc_vv.disc) {
+            if let Some(d) = deliver_acc_to_new_slot(cx, acc_vv.disc, fl.reseated) {
                 acc_vv.define_disc(cx.b, d);
             }
             cx.env.bind(acc_name.clone(), acc_vv, kind, acc_id);
@@ -1550,12 +1629,29 @@ where
 // exception into bind_driven_bodies.md. probe:
 // design/review-2026-11-16/repro/f-scaffold-body-fold-new-slot-acc-fires.gx
 // (f-scaffold-body-01)
-fn deliver_acc_to_new_slot(cx: &mut BodyCx, disc: Variable) -> Option<ClifValue> {
+fn deliver_acc_to_new_slot(
+    cx: &mut BodyCx,
+    disc: Variable,
+    reseated: Option<ClifValue>,
+) -> Option<ClifValue> {
     let s = cx.env.slot?;
     let d = cx.b.use_var(disc);
     let fired = cx.b.ins().band_imm_u(d, !STALE);
     let new = cx.b.ins().icmp_imm_s(IntCC::NotEqual, s.new, 0);
-    Some(cx.b.ins().select(new, fired, d))
+    // a kept slot of a keyed loop may follow another slot than it did:
+    // the accumulator it reads moved, whatever fed it
+    let kept = match reseated {
+        None => d,
+        Some(reseated) => {
+            let quiet = cx.b.ins().band_imm_u(d, STALE | TAINT);
+            let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, quiet, STALE);
+            let reseated = cx.b.ins().icmp_imm_s(IntCC::NotEqual, reseated, 0);
+            let moves = cx.b.ins().band(quiet, reseated);
+            let moved = cx.b.ins().bor_imm_u(d, MOVED);
+            cx.b.ins().select(moves, moved, d)
+        }
+    };
+    Some(cx.b.ins().select(new, fired, kept))
 }
 
 /// How a fold's callback names an acc it carries field by field.
@@ -1621,7 +1717,7 @@ where
     let (bound, new_fields) = fl.lp.run(
         cx,
         |cx, i| {
-            if let Some(d) = deliver_acc_to_new_slot(cx, carry) {
+            if let Some(d) = deliver_acc_to_new_slot(cx, carry, fl.reseated) {
                 cx.b.def_var(carry, d);
             }
             let mut ids: SmallVec<[BindId; 4]> = SmallVec::new();

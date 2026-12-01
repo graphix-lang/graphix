@@ -1201,15 +1201,39 @@ impl SiteAnchor {
 
 /// A chain leaf whose entries are per-slot call-site blocks: `stride`
 /// words per slot, `anchors` naming the in-block words owning further
-/// chains and `self_blocks` those rooting activation trees.
+/// chains and `self_blocks` those rooting activation trees. A block
+/// with a `key` holds, from that word on, a flag and a `Value`'s two
+/// words, which it owns while the flag is [`KEY_LIVE`].
 #[derive(Debug, Clone)]
 pub struct SiteLeaf {
     pub stride: u32,
     pub anchors: Arc<[SiteAnchor]>,
     pub self_blocks: Arc<[SelfBlock]>,
+    pub key: Option<u32>,
 }
 
+/// A key row no key stands in: free for a new key.
+pub const KEY_FREE: u64 = 0;
+/// A key row that holds its key.
+pub const KEY_LIVE: u64 = 1;
+/// A key row whose key left in a run that has not yet reset the row's
+/// state in the loop's other tables: no key may take it before then.
+pub const KEY_SPENT: u64 = 2;
+/// The words of a key row: its flag and its key.
+pub const KEY_STRIDE: u32 = 3;
+
 impl SiteLeaf {
+    /// The leaf of a keyed loop's key table: a row per key the loop's
+    /// collection holds or held, addressed by the row the key was given.
+    pub fn keys() -> Self {
+        SiteLeaf {
+            stride: KEY_STRIDE,
+            anchors: Arc::from_iter(std::iter::empty()),
+            self_blocks: Arc::from_iter(std::iter::empty()),
+            key: Some(0),
+        }
+    }
+
     /// The leaf of a [`SlotRoots`] chain: one word per slot rooting an
     /// activation of `layout`.
     pub fn child_roots(layout: &Arc<ActivationLayout>) -> Self {
@@ -1218,6 +1242,7 @@ impl SiteLeaf {
             stride: 1,
             anchors: Arc::from_iter(std::iter::empty()),
             self_blocks: Arc::from_iter([root]),
+            key: None,
         }
     }
 }
@@ -1827,7 +1852,8 @@ pub(crate) fn site_leaf_encode(
         |buf| {
             l.stride.encode(buf)?;
             crate::image::slice_encode(&l.anchors, buf)?;
-            crate::image::slice_encode(&l.self_blocks, buf)
+            crate::image::slice_encode(&l.self_blocks, buf)?;
+            l.key.encode(buf)
         },
     )
 }
@@ -1839,10 +1865,12 @@ pub(crate) fn site_leaf_decode(buf: &mut impl Buf) -> Result<Arc<SiteLeaf>, Pack
             let stride = u32::decode(buf)?;
             let anchors: Vec<SiteAnchor> = PackTrait::decode(buf)?;
             let self_blocks: Vec<SelfBlock> = PackTrait::decode(buf)?;
+            let key = Option::<u32>::decode(buf)?;
             Ok(Arc::new(SiteLeaf {
                 stride,
                 anchors: anchors.into(),
                 self_blocks: self_blocks.into(),
+                key,
             }))
         },
         |b| site_leaf_decode(b),

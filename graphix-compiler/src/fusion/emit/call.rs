@@ -580,6 +580,7 @@ pub(super) fn callee_table(
             stride: layout.words,
             anchors: layout.anchors.clone(),
             self_blocks: layout.self_blocks.clone(),
+            key: None,
         }))
     };
     let claim = cx.claim_anchor(dirs.len() as u32, leaf_rt.clone());

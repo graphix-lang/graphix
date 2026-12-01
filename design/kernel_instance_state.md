@@ -120,7 +120,63 @@ at exactly the frame's depth; `close_slot_tables` pops after body
 emission. The claimed anchors are recorded on
 `WrappedKernel::slot_table_words` so `FusedKernel::drop` frees them;
 `sleep` never touches them (a slot chain is per-position semantic
-state and survives pause).
+state, per-key in a map's loop, and survives pause).
+
+### A map's slots: a row a key
+
+A slot of a loop over a map is its key, in both engines
+(`design/collection_intrinsics.md`), so what a fused loop keeps for a
+slot must follow the key when other keys come and go. The loop's tables
+are therefore indexed by ROW, not by position, and a key keeps its row
+while it is in the map. `BodyCx::claim_keyed` claims three more words in
+the loop's preheader, each reached through the enclosing loops as a
+slot chain is:
+
+- the map of the run before, held as a Value;
+- the key rows (`SiteLeaf::keys`): a flag (`KEY_FREE`, `KEY_LIVE`,
+  `KEY_SPENT`) and the key's two words a row;
+- the rows the slots held, in key order.
+
+`graphix_walk_keyed` gives each slot of this run its row
+(`Walked::rows`, a word a slot, `ROW_NEW` set where the key was not held
+the run before) and answers how many rows the tables need:
+
+- A first run holds the map and gives slot `i` row `i`, new.
+- The same map (the same words) keeps every row: no key is read.
+- Another map is compared with the key rows pairwise, by words first.
+  Where every key stands, the rows stand. Otherwise the two are merged
+  in key order: a kept key keeps its row, a key that left spends its
+  row, a new key takes a free row or a new one, and trailing free rows
+  are dropped.
+
+The key rows and the order are made by the first run to meet another
+map, from the map it held: a loop that only ever sees one map copies no
+key. A bottom source changes nothing: its slots pause.
+
+The loop's frame carries the slot's row as its ordinal
+(`SlotTableFrame::idx_var`, set each iteration by `scaffold::Rows`) and
+the row count as its length, so everything below it (nested chains,
+callee blocks, slot roots, a nested keyed loop's own three words) follows
+the key with no code of its own. A slot is new where its row is
+(`SlotView::new`), not where its position is past `entered`. A spent row
+keeps what the tables hold for it until the loop's exit, where
+`emit_slot_truncates` clears each table's spent rows
+(`graphix_slot_rows_reset`: a directory row frees its chain, a leaf row
+its blocks) and then frees the rows (`graphix_keyed_commit`); an
+outlined loop does both in the parent before its chunks run, and a chunk
+reads the rows the parent made (`graphix_walk_rows`).
+
+A map's fold is keyed whatever its body keeps: its accumulator is
+delivered fired to a new slot, and where a kept key stands at another
+slot than it did (`graphix_walk_reseated`) every kept slot's stale
+accumulator is `MOVED`, as the node-walk delivers it. Any other loop
+over a map is keyed only where its body keeps something a slot
+(`BodyCx::keeps_slot_state`: a nested loop, a call whose callee takes a
+block, a self-call). Arrays and lists stay positional.
+
+What it costs a fold over 100,000 entries, an entry: under 1 ns on a
+first run and over the same map (the row word), and one more walk of the
+keys, about 2.7 ns, over another map.
 
 ### Call site: wire slot 2
 
