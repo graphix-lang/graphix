@@ -317,7 +317,7 @@ const DYNAMIC_MODULE1: &str = r#"
 }
 "#;
 
-run!(dynamic_module1, DYNAMIC_MODULE1, load_refused("val add is declared fn(x: i64) -> i64 but implemented fn(x: f64) -> f64"); FuseExpect::Jit);
+run!(dynamic_module1, DYNAMIC_MODULE1, load_refused("val add is declared fn(x: i64) -> i64"); FuseExpect::Jit);
 
 const DYNAMIC_MODULE2: &str = r#"
 {
@@ -1372,7 +1372,7 @@ run!(
 
 run!(
     interface_omits_inferred_bounds,
-    refused("the implementation requires 'a: Singleton, which the signature does not declare"),
+    refused("the body needs 'a within Singleton, which the signature does not declare: add Singleton to the bound of 'a"),
     "/test.gx" => r#"
         mod m;
         let result = m::f([1])
@@ -2130,7 +2130,7 @@ run!(
         let ep = 0;
         ep <- select ep { n if n < 4 => n + 1, _ => never() };
         let src = "let f = |x: i64| -> i64 x; f <- |x: i64| -> i64 x + 1; let n = 0";
-        src <- select ep { 2 => "let f = |x| x; let g = |u| f(u ~ \"s\"); let n = 1", _ => never() };
+        src <- select ep { 2 => "let f = |x: 'a| -> 'a x; let g = |u| f(u ~ \"s\"); let n = 1", _ => never() };
         let s = mod d dynamic {
             sig { val f: fn(x: i64) -> i64; val n: i64 };
             source src

@@ -389,7 +389,7 @@ run!(
         val f: fn(x: i64) -> i64 throws Error<ErrChain<`A>>
     "#,
     "/test/inner.gx" => r#"
-        let f = |x: i64| -> i64 select x { 0 => error(`Zero)?, n => n }
+        let (f, _) = (|x: i64| -> i64 select x { 0 => error(`Zero)?, n => n }, 0)
     "#
 ; FuseExpect::None);
 
@@ -491,7 +491,7 @@ run!(
 
 run!(
     interface_omits_singleton,
-    |v: Result<&Value>| v.is_err_and(|e| format!("{e:#}").contains("'a: Singleton")),
+    refused("the body needs 'a within Singleton, which the signature does not declare: write 'a: Number + Singleton"),
     "/test.gx" => r#"
         mod inner;
         let result = inner::add(2, 2)
@@ -506,7 +506,7 @@ run!(
 
 run!(
     interface_omits_number,
-    refused_renumbered("val double is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within Singleton & '_0: … & [u8, i8, u16, i16, u32, v32, i32, z32, u64, v64, i64, z64, f32, f64, decimal] & '_2: unbound within '_3: unbound) -> '_3: unbound: the implementation requires 'a: Singleton, which the signature does not declare"),
+    refused("the body needs 'a within Number + Singleton, which the signature does not declare: write 'a: Number + Singleton"),
     "/test.gx" => r#"
         mod inner;
         let result = inner::double(2)
@@ -1421,7 +1421,7 @@ run!(
 // ... but not when the cells map to two variables.
 run!(
     union_of_open_cells_does_not_implement_one_of_two,
-    refused_renumbered("val pick is declared fn(b: bool, x: 'a, y: 'b) -> 'a but implemented fn(b: '_0: unbound within bool, x: '_1: unbound within '_2: unbound within '_3: unbound, y: '_4: unbound within '_2: unbound within '_3: unbound) -> '_3: unbound: type mismatch 'a: unbound does not contain 'b: unbound"),
+    refused("type mismatch 'a: unbound does not contain 'b: unbound"),
     "/test.gx" => "mod m; let result = m::pick(true, 1, 2)",
     "/test/m.gxi" => "val pick: fn(b: bool, x: 'a, y: 'b) -> 'a;",
     "/test/m.gx" => "let pick = |b, x, y| select b { true => x, false => y }"
@@ -1438,7 +1438,7 @@ run!(
 
 run!(
     union_of_open_cells_does_not_implement_one_of_two_types,
-    refused_renumbered("val pick is declared fn(b: bool, x: i64, y: string) -> i64 but implemented fn(b: bool, x: '_0: unbound within '_1: unbound within '_2: unbound, y: '_3: unbound within '_1: unbound within '_2: unbound) -> '_2: unbound: type mismatch i64 does not contain string"),
+    refused("type mismatch i64 does not contain string"),
     "/test.gx" => "mod m; let result = m::pick(false, 1, \"s\")",
     "/test/m.gxi" => "val pick: fn(b: bool, x: i64, y: string) -> i64;",
     "/test/m.gx" => "let pick = |b: bool, x, y| select b { true => x, false => y }"
@@ -1523,7 +1523,7 @@ run!(
     refused("but implemented fn(x: f64) -> f64"),
     "/test.gx" => "mod m; let result = m::add(1)",
     "/test/m.gxi" => "val add: fn(x: i64) -> i64;",
-    "/test/m.gx" => "let add = |x| x + 1."
+    "/test/m.gx" => "let (add, _) = (|x| x + 1., 0)"
 ; FuseExpect::None);
 
 // A signature and its implementation each name their own variables: a
@@ -2605,7 +2605,7 @@ run!(
 // it of the variables inside: Array<'a> is discernible only if 'a is.
 run!(
     a_compound_signature_type_needs_its_variables_bounds,
-    refused("the implementation requires 'a: Discernible"),
+    refused("the body needs 'a within Discernible, which the signature does not declare: add Discernible to the bound of 'a"),
     "/test.gx" => "mod m; let result = m::eq([1], [1])",
     "/test/m.gxi" => "val eq: fn(x: Array<'a>, y: Array<'a>) -> bool;",
     "/test/m.gx" => "let eq = |x, y| x == y"
@@ -2994,7 +2994,7 @@ run!(
 // does.
 run!(
     generic_val_over_a_written_let_refused,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: 'a: unbound) -> 'a: unbound, fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let f = |x| x; f <- |x| x"
@@ -3010,7 +3010,7 @@ run!(
 
 run!(
     generic_val_whose_argument_a_written_let_holds_refused,
-    refused_renumbered("val set is declared fn(g: fn(x: 'a) -> 'a) -> null but implemented fn(g: '_0: unbound within fn(x: '_1: unbound within '_2: unbound) -> '_2: unbound) -> null: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = m::set(|x: i64| -> i64 x + 100)",
     "/test/m.gxi" => "val set: fn(g: fn(x: 'a) -> 'a) -> null",
     "/test/m.gx" => "let f = |x| x; let set = |g| { f <- g; null }"
@@ -3018,7 +3018,7 @@ run!(
 
 run!(
     rank2_val_over_an_outer_binding_refused,
-    refused_renumbered("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented fn<'a: Any>(x: 'a: unbound within Any) -> 'a: unbound within Any: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::h(1), m::h(\"s\"))",
     "/test/m.gxi" => "val h: fn<'a: Any>(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let h = |x| { y <- x; x }"
@@ -3040,19 +3040,15 @@ run!(
 
 run!(
     aliased_function_val_over_an_outer_binding_refused,
-    refused_renumbered("val f is declared F<'a> but implemented fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared F<'a> but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
 );
 
-// The refusal names the way out: the outer binding's type where the
-// implementation is generic in its own cells, the val at one type where a
-// written let's lambda writes the outer binding, else a quantified
-// annotation on the let.
 run!(
     val_over_an_outer_binding_names_its_type,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
@@ -3090,7 +3086,7 @@ run!(
 
 run!(
     val_names_the_holder_written_first_of_one_lambda_s_captures,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_1_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: …) -> 'a: unbound within 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
@@ -3110,7 +3106,7 @@ run!(
 // with both annotated it runs.
 run!(
     val_names_the_lambda_holder_written_first,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound & '_5: unbound within '_6: unbound & '_7: unbound within '_8: unbound & '_9: unbound) -> '_9: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let st = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
@@ -3118,7 +3114,7 @@ run!(
 
 run!(
     val_names_the_second_lambda_holder_once_the_first_is_annotated,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound & '_5: unbound) -> '_5: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let st: {f: fn(x: Any) -> Any} = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
@@ -3135,7 +3131,7 @@ run!(
 
 run!(
     val_names_a_written_lambda_it_calls,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound) -> ['_2: unbound, '_4: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| k(x)"
@@ -3143,7 +3139,7 @@ run!(
 
 run!(
     val_names_a_written_lambda_it_hands_its_argument,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound & '_5: unbound) -> '_5: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| { k(x); x }"
@@ -3171,7 +3167,7 @@ run!(
 // calls in turn.
 run!(
     val_names_a_written_lambda_behind_a_generic_one,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound within '_3: unbound & '_4: unbound within '_5: unbound) -> ['_3: unbound, '_5: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let g = |x| k(x); let f = |x| g(x)"
@@ -3181,7 +3177,7 @@ run!(
 // annotation's to widen while every read of the binding shares its type.
 run!(
     val_names_a_written_lambda_not_what_it_captures,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound) -> ['_2: unbound, '_4: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let d: Any = never(); let k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
@@ -3189,7 +3185,7 @@ run!(
 
 run!(
     val_names_a_written_lambda_over_an_open_capture,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound & '_4: unbound within '_5: unbound) -> ['_3: unbound, '_5: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let d = never(); let k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
@@ -3197,7 +3193,7 @@ run!(
 
 run!(
     val_names_a_written_struct_of_lambdas_not_what_they_capture,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound & '_4: unbound within '_5: unbound) -> ['_3: unbound, '_5: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let d = never(); let st = {h: |x| { d <- x; x }}; st <- {h: |x| x}; let f = |x| st.h(x)"
@@ -3207,7 +3203,7 @@ run!(
 // type is the way out.
 run!(
     val_written_implementation_names_the_written_lambda_it_calls,
-    refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| k(x); f <- |x| k(x)"
@@ -3218,7 +3214,7 @@ run!(
 // reader, named as written as a written lambda is.
 run!(
     val_names_a_lambda_a_reference_writes,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound) -> ['_2: unbound, '_4: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; let r = &mut k; *r <- |x| x; let f = |x| k(x)"
@@ -3226,7 +3222,7 @@ run!(
 
 run!(
     val_names_a_written_read_of_a_function,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound) -> ['_2: unbound, '_4: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let s0 = {g: |x| x}; let j = s0.g; j <- |x| x; let f = |x| j(x)"
@@ -3243,7 +3239,7 @@ run!(
 
 run!(
     val_names_a_written_call_result,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound) -> ['_2: unbound, '_4: unbound]: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let k = mk(); k <- |x| x; let f = |x| k(x)"
@@ -3273,7 +3269,7 @@ run!(
 // holds the cell in data.
 run!(
     val_names_the_capture_whose_type_is_the_cell_past_a_nearer_holder,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound within '_3: unbound within 'a: unbound & '_4: unbound within '_5: unbound within '_6: unbound) -> '_6: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
@@ -3344,7 +3340,7 @@ run!(
 
 run!(
     val_names_what_a_captured_generic_read_writes,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound & '_3: unbound within '_4: unbound within '_5: unbound) -> '_5: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let s0 = {g: |x| { y <- x; x }}; let j = s0.g; let f = |x| j(x)"
@@ -3376,7 +3372,7 @@ run!(
 
 run!(
     val_capturing_a_struct_holding_a_call_result_names_a_lambda,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let f = |x| s0.h(x)"
@@ -3392,7 +3388,7 @@ run!(
 
 run!(
     val_capturing_a_generic_read_of_a_call_result_names_a_lambda,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let j = s0.h; let f = |x| j(x)"
@@ -3408,7 +3404,7 @@ run!(
 
 run!(
     val_capturing_a_call_result_names_a_lambda,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let k = mk(); let f = |x| k(x)"
@@ -3426,7 +3422,7 @@ run!(
 // call's result.
 run!(
     val_names_the_struct_holding_the_call_result_past_one_calling_into_it,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound within '_2: unbound within '_3: unbound) -> '_3: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let b1 = {h: mk()}; let b0 = {g: |x| b1.h(x)}; let f = |x| b0.g(x)"
@@ -3442,7 +3438,7 @@ run!(
 
 run!(
     written_val_capturing_a_struct_holding_a_call_result_names_one_type,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound within '_2: unbound within '_3: unbound within '_4: unbound & '_5: unbound within '_6: unbound) -> '_4: unbound, fn(x: '_7: unbound within '_1: unbound within '_2: unbound within '_3: unbound within '_4: unbound & '_5: unbound within '_6: unbound) -> '_6: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let f = |x| s0.h(x); f <- |x| s0.h(x)"
@@ -3452,7 +3448,7 @@ run!(
 // holder in data, and its annotation lifts the refusal.
 run!(
     val_struct_holding_the_cell_beside_lambdas_names_its_type,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let s0 = {g: |x| x, r: &mut y}; let f = |x| { let r = s0.r; *r <- x; x }"
@@ -3484,7 +3480,7 @@ run!(
 
 run!(
     written_val_over_an_outer_binding_names_one_type,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound, fn(x: '_3: unbound within '_1: unbound & '_4: unbound) -> '_4: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: 'a: unbound within 'a1: unbound within '_0: unbound) -> 'a: unbound within 'a1: unbound within '_0: unbound, fn(x: '_1: unbound within '_0: unbound & '_2: unbound) -> '_2: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }; f <- |x| { y <- x; x }"
@@ -3530,8 +3526,8 @@ run!(
 );
 
 run!(
-    rank2_val_over_a_written_let_names_the_annotation,
-    refused_renumbered("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    rank2_val_over_a_written_let_refused,
+    refused_renumbered("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented [fn(x: 'a: unbound within Any) -> 'a: unbound within Any, fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::h(1), m::h(\"s\"))",
     "/test/m.gxi" => "val h: fn<'a: Any>(x: 'a) -> 'a",
     "/test/m.gx" => "let h = |x| x; h <- |x| x"
@@ -3590,7 +3586,7 @@ run!(
 // Two vals over one open cell decide it once.
 run!(
     two_vals_over_one_open_cell_at_two_types_refused,
-    refused("val b is declared B<string> but implemented B<i64>"),
+    refused("type mismatch B<string> does not contain B<i64>"),
     "/test.gx" => "mod m; let result = (m::a, m::b)",
     "/test/m.gxi" => "type B<'x>; val a: B<i64>; val b: B<string>",
     "/test/m.gx" => "type B<'x> = Abstract<i64>; let a = B(1); let b = a"
@@ -3599,7 +3595,7 @@ run!(
 // A parameter its payload bounds from below takes only a type holding it.
 run!(
     val_below_its_open_parameter_bound_refused,
-    refused("val w is declared W<string> but implemented W<i64>"),
+    refused_renumbered("type mismatch W<string> does not contain W<'_0>"),
     "/test.gx" => "mod m; let result = m::w",
     "/test/m.gxi" => "type W<'x>; val w: W<string>",
     "/test/m.gx" => "type W<'x> = Abstract<'x>; let w = W(1)"
@@ -4058,4 +4054,243 @@ run!(
     a_result_builtin_accepts_a_union_error_binding,
     "{ let f = |a: duration, b: duration| -> [duration, Error<`DurationError(string)>] 'sys_time_add_dur; f(duration:1.s, duration:2.s) }",
     |r| matches!(r, Ok(Value::Duration(d)) if **d == std::time::Duration::from_secs(3))
+);
+
+// An interface val annotates its implementing `let` before compilation:
+// union parameters, `Result` + `throws`, labeled defaults, trait bounds
+// and trait-as-param sugar, non-function unions, hidden abstract types,
+// function aliases, `let rec`, and block-tail lambdas all work without
+// restating types in the implementation.
+run!(
+    val_annotates_lambda_with_union_param_and_drop_error,
+    is(Value::I64(42)),
+    "/test.gx" => "mod m; let result = m::f(42)",
+    "/test/m.gxi" => "val f: fn(x: [i64, null]) -> i64;",
+    "/test/m.gx" => "let f = |x| x$";
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_val_annotates_lambda_with_union_param_and_drop_error,
+    r#"{
+        let st = mod m dynamic {
+            sig { val f: fn(x: [i64, null]) -> i64 };
+            source "let f = |x| x$"
+        };
+        select st { error as e => never(dbg(e)), null as _ => m::f(42) }
+    }"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);
+
+run!(
+    val_annotates_lambda_with_result_and_throws,
+    is(Value::I64(7)),
+    "/test.gx" => "mod m; let result = { catch(e) { let _ = e; 0 }; m::f(7) }",
+    "/test/m.gxi" => "val f: fn(r: Result<i64, `E>) -> i64 throws Error<ErrChain<`E>>;",
+    "/test/m.gx" => "let f = |r| r?";
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_val_annotates_lambda_with_result_and_throws,
+    r#"{
+        let st = mod m dynamic {
+            sig { use core; val f: fn(r: Result<i64, `E>) -> i64 throws Error<ErrChain<`E>> };
+            source "let f = |r| r?"
+        };
+        catch(e) { let _ = e; 0 };
+        select st { error as e => never(dbg(e)), null as _ => m::f(7) }
+    }"#,
+    is(Value::I64(7));
+    FuseExpect::Jit
+);
+
+run!(
+    val_annotates_lambda_with_labeled_default,
+    prints("[i64:10, i64:15]"),
+    "/test.gx" => "mod m; let result = (m::f(10), m::f(#d: 5, 10))",
+    "/test/m.gxi" => "val f: fn(?#d: [i64, null], x: i64) -> i64;",
+    "/test/m.gx" => "let f = |#d = null, x| (select d { i64 as n => n, null as _ => 0 }) + x";
+    FuseExpect::Jit
+);
+
+run!(
+    val_annotates_polymorphic_and_trait_sugar_lambda,
+    prints(r#"["v=1", "v=2", i64:6]"#),
+    "/test.gx" => "mod m; let result = (m::f(1), m::g(2), m::h([1, 2, 3]))",
+    "/test/m.gxi" => r#"
+        trait Sh { val show: fn(self) -> string };
+        impl Sh for i64;
+        val f: fn<'a: Sh>(x: 'a) -> string;
+        val g: fn(x: Sh) -> string;
+        val h: fn(c: Collection<i64>) -> i64;
+    "#,
+    "/test/m.gx" => r#"
+        impl Sh for i64 { let show = |x| "v=[x]" };
+        let f = |x| Sh::show(x);
+        let g = |x| Sh::show(x);
+        let h = |c| Collection::fold(c, 0, |a, b| a + b)
+    "#
+);
+
+run!(
+    val_preserves_partial_polymorphic_lambda_with_other_var_name,
+    prints(r#"[i64:1, "hi", i64:5]"#),
+    "/test.gx" => "mod m; let result = (m::id(1), m::id(\"hi\"), m::keep(5, 9))",
+    "/test/m.gxi" => r#"
+        val id: fn(x: 'a) -> 'a;
+        val keep: fn(x: 'a, y: [i64, null]) -> 'a;
+    "#,
+    "/test/m.gx" => r#"
+        let id = |x: 'b| x;
+        let keep = |x: 'b, y| { let _ = y$; x }
+    "#
+);
+
+run!(
+    val_gives_declared_return_type_inside_module,
+    is(Value::I64(2)),
+    "/test.gx" => "mod m; let result = m::g(1)",
+    "/test/m.gxi" => "val f: fn(x: i64) -> [i64, null];\nval g: fn(x: i64) -> i64;",
+    "/test/m.gx" => "let f = |x| x + 1;\nlet g = |x| f(x)$";
+    FuseExpect::Jit
+);
+
+run!(
+    val_preserves_explicit_narrower_return_annotation,
+    is(Value::I64(3)),
+    "/test.gx" => "mod m; let result = m::g(1)",
+    "/test/m.gxi" => "val f: fn(x: i64) -> [i64, null];\nval g: fn(x: i64) -> i64;",
+    "/test/m.gx" => "let f = |x| -> i64 x + 1;\nlet g = |x| f(x) + 1";
+    FuseExpect::Jit
+);
+
+run!(
+    val_annotates_let_rec_and_block_tail_lambda,
+    prints("[i64:6, i64:15]"),
+    "/test.gx" => "mod m; let result = (m::sum(3), m::addk(5))",
+    "/test/m.gxi" => "val sum: fn(n: [i64, null]) -> i64;\nval addk: fn(x: [i64, null]) -> i64;",
+    "/test/m.gx" => r#"
+        let rec sum = |n| { let v = n$; select v { 0 => 0, v => v + sum(v - 1) } };
+        let addk = { let k = 10; |x| x$ + k }
+    "#
+);
+
+run!(
+    val_annotates_non_function_let_for_drop_and_select,
+    prints("[i64:3, i64:3]"),
+    "/test.gx" => "mod m; let result = (m::y, m::z)",
+    "/test/m.gxi" => "val x: [i64, null];\nval y: i64;\nval z: i64;",
+    "/test/m.gx" => r#"
+        let x = 3;
+        let y = x$;
+        let z = select x { i64 as n => n, null as _ => 0 }
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_val_annotates_non_function_let_for_drop_and_select,
+    r#"{
+        let st = mod m dynamic {
+            sig { val x: [i64, null]; val y: i64; val z: i64 };
+            source "let x = 3; let y = x$; let z = select x { i64 as n => n, null as _ => 0 }"
+        };
+        select st { error as e => never(dbg(e)), null as _ => (m::y, m::z) }
+    }"#,
+    prints("[i64:3, i64:3]")
+);
+
+run!(
+    val_annotates_non_function_let_refuses_wider_write,
+    refused("x is i64 and cannot hold string"),
+    "/test.gx" => "mod m; let result = m::x",
+    "/test/m.gxi" => "val x: i64;",
+    "/test/m.gx" => "let x = 3;\nx <- \"hi\"";
+    FuseExpect::None
+);
+
+run!(
+    val_annotates_only_last_shadowing_let,
+    prints(r#""1""#),
+    "/test.gx" => "mod m; let result = m::x",
+    "/test/m.gxi" => "val x: string;",
+    "/test/m.gx" => "let x = 1;\nlet x = \"[x]\"";
+    FuseExpect::Jit
+);
+
+run!(
+    val_over_destructuring_let_checks_after,
+    is(Value::I64(1)),
+    "/test.gx" => "mod m; let result = m::x",
+    "/test/m.gxi" => "val x: i64;",
+    "/test/m.gx" => "let (x, y) = (1, 2)";
+    FuseExpect::Jit
+);
+
+run!(
+    val_annotates_hidden_abstract_type_lambda,
+    is(Value::I64(9)),
+    "/test.gx" => "mod m; let result = m::un(m::mk(9))",
+    "/test/m.gxi" => "type T;\nval mk: fn(x: i64) -> T;\nval un: fn(t: T) -> i64;",
+    "/test/m.gx" => "type T = Abstract<i64>;\nlet mk = |x| T(x);\nlet un = |t| t.0";
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_val_annotates_hidden_abstract_type_lambda,
+    r#"{
+        let st = mod m dynamic {
+            sig { type T; val mk: fn(x: i64) -> T; val un: fn(t: T) -> i64 };
+            source "type T = Abstract<i64>; let mk = |x| T(x); let un = |t| t.0"
+        };
+        select st { error as e => never(dbg(e)), null as _ => m::un(m::mk(9)) }
+    }"#,
+    is(Value::I64(9));
+    FuseExpect::None
+);
+
+run!(
+    val_annotates_through_function_type_alias,
+    is(Value::I64(11)),
+    "/test.gx" => "mod m; let result = m::f(11)",
+    "/test/m.gxi" => "type Handler = fn(x: [i64, null]) -> i64;\nval f: Handler;",
+    "/test/m.gx" => "let f = |x| x$";
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_val_annotates_through_function_type_alias,
+    r#"{
+        let st = mod m dynamic {
+            sig { type Handler = fn(x: [i64, null]) -> i64; val f: Handler };
+            source "let f = |x| x$"
+        };
+        select st { error as e => never(dbg(e)), null as _ => m::f(11) }
+    }"#,
+    is(Value::I64(11));
+    FuseExpect::None
+);
+
+run!(
+    val_polymorphic_non_lambda_alias_preserved,
+    prints(r#"[i64:1, "hi"]"#),
+    "/test.gx" => "mod m; let result = (m::id(1), m::id(\"hi\"))",
+    "/test/m.gxi" => "val id: fn(x: 'a) -> 'a;",
+    "/test/m.gx" => "let helper = |x| x;\nlet id = helper";
+    FuseExpect::Jit
+);
+
+run!(
+    val_direct_annotation_tells_declared_val_on_mismatch,
+    |v: Result<&Value>| v.is_err_and(|e| {
+        let s = format!("{e:#}");
+        s.contains("val add is declared fn(x: i64) -> i64")
+            && s.contains("type mismatch i64 does not contain f64")
+    }),
+    "/test.gx" => "mod m; let result = m::add(1)",
+    "/test/m.gxi" => "val add: fn(x: i64) -> i64;",
+    "/test/m.gx" => "let add = |x| x + 1.";
+    FuseExpect::None
 );

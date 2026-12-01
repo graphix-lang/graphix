@@ -319,10 +319,14 @@ the entire Graphix runtime inside an OS-level sandbox such as a separate
 process with resource limits, a container, or a micro-VM.</p>
 <h2 id="signature-checking"><a class="header" href="#signature-checking">Signature Checking</a></h2>
 <p>Obviously the loaded module must match the type signature defined in the dynamic
-mod statement. However, the signature checking only cares that every item
-mentioned in the signature is present in the dynamic module and that the types
-match. If extra items are present in the dynamic module they will simply be
-ignored, and will be inaccessible to the loading program.</p>
+mod statement. As with static <code>.gxi</code> files, each <code>val</code> in <code>sig</code> annotates its
+implementing top-level <code>let</code> in the loaded source when that binding leaves its
+type unwritten, so the loaded source does not need to repeat parameter types,
+return types, or monomorphic value types already stated in <code>sig</code>. Signature
+checking only cares that every item mentioned in the signature is present in the
+dynamic module and that the types match. If extra items are present in the
+dynamic module they will simply be ignored, and will be inaccessible to the
+loading program.</p>
 <p>A load is checked after the program that loads it, so the program's types are
 decided by then: what the program left undecided is <code>_</code>, and a load that would
 decide it otherwise is refused, naming the binding to annotate, and leaves the

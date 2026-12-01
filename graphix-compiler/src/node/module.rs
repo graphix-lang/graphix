@@ -11,7 +11,7 @@ use crate::{
         At, BindSig, Doc, ErrorSite, Expr, ExprId, ExprKind, ModPath, ModuleKind, Name,
         Origin, ParserContext, Sig, SigItem, SigKind, Source, Told, TypeDefBody,
         TypeDefExpr, UseItem, WrittenAt, add_interface_modules,
-        declared::{declare_builtins, method_sig_at},
+        declared::{declare_vals, method_sig_at},
         parser,
     },
     format_with_flags,
@@ -581,7 +581,8 @@ impl Proxy {
 
 /// An impl head as the type of a function over it, quantified by the
 /// head's variables, so a declaration and its implementation compare by
-/// [`FnType::sig_matches`]: shape, variables and bounds.
+/// [`Type::same_up_to_renaming`] and [`crate::typ::bounds::fits`]: shape,
+/// variables and bounds.
 fn head_sig(im: &ImplDef) -> FnType {
     impl_sig(&im.target, &im.params)
 }
@@ -598,27 +599,8 @@ fn impl_sig(target: &Type, params: &[TVar]) -> FnType {
     }
 }
 
-/// Refuse an implementation of `val name` whose type `typ` is not the
-/// declared `declared` ([`hold_paired`]); `generalized` says its binding is
-/// generic in the cells its own definitions own, and `holder` what holds a
-/// cell of it ([`Holder::of`]).
-// CR claude for eric: [structure/medium] A val's declared type is compared with its
-// implementation's inferred type after the fact (`Type::sig_matches`, `hold_paired`,
-// `FnType::sig_bounds`) instead of being given to the implementing `let` as its
-// annotation, so the author writes the type twice: `val x: [i64, null]` over `let x =
-// 3` is refused until the let says `: [i64, null]`, and `val f: fn(n: i64) -> [i64,
-// null]` over `|n| n + 1` until the lambda says `-> [i64, null]`, though `n: i64` was
-// taken from the val. In netidx-admin about 20 of the 35 vals implemented in Graphix
-// restate a type (a regex count). The comparison is also a second subsumption judgment
-// beside `contains`, with 220 lines of rules in design/module_system.md and an
-// incompleteness it documents. Give the implementing `let` the val's type as its
-// annotation, its variables rigid as a declared signature's are, and keep `sig_matches`
-// for what no annotation can say. probe:
-// design/review-2026-11-16/repro/a-packages-val-is-not-an-annotation.sh (a-packages-04)
-// 2026-11-30 claude: A builtin binding now takes its val's type whole (2026-11-30,
-// a-packages-05: graphix_types::expr::declared::declare_builtins rewrites the binding
-// before it compiles). A binding with a Graphix body is as this CR says: still compared
-// after the fact.
+/// Refuse an implementation of `val name` whose type `typ` does not fit
+/// the declared `declared` (`bounds::fits`).
 fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
     // CR claude for claude: [readability/low] Two references of one name
     // over two definitions print alike in this note: `val f is declared
@@ -643,34 +625,6 @@ fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
         });
         anyhow!("val {name} is declared {declared} but implemented {typ}: {e:#}{settled}")
     };
-
-    // CR claude for claude: [bug/medium] Only a lambda implementation that is not
-    // generalized reaches this arm, which means a written let (`let h = |x| x; h <-
-    // |x| x`), and its second remedy cannot be followed. A let annotated `fn<'a:
-    // Any>(..)` is refused as a quantified function type outside a definition's
-    // signature. `'a: Any |x: 'a| ..` on the lambda gets this same advice again,
-    // because a written binding is never generalized. Only "declare the val at one
-    // type" makes the module check. Drop the second remedy here, the text
-    // `rank2_val_over_a_written_let_names_the_annotation` pins for it, and the
-    // "quantified annotation on the let" way out in design/module_system.md. probe:
-    // design/review-2026-11-16/repro/tests-interfaces-image-quantified-let-remedy.sh
-    // (tests-interfaces-image-01)
-    // 2026-11-18 claude: On bounds-spike the arm and its remedy text are deleted
-    // with the old check; rank2_val_over_a_written_let_names_the_annotation passes
-    // by its bounds.manifest line, the check's own message. Left: the fixture's
-    // written text and the 'quantified annotation on the let' way out in
-    // design/module_system.md, for the manifest fold (step 4 of the plan).
-    // 2026-12-01 claude: A second look (2026-12-01): the code and the fixture are
-    // done (check_val is bounds::fits and its own message;
-    // rank2_val_over_a_written_let_names_the_annotation pins that message with no
-    // remedy, though its name is stale now). What this CR's last note left is not:
-    // design/module_system.md still describes the old check in the present tense,
-    // about fifty lines from 'Type::sig_matches pairs each open implementation cell'
-    // on (SigMatch::paired, module::Holder::of, module.rs::hold_paired, 'a
-    // quantified annotation on the let' as a way out), and again in its summary
-    // list; design/must_reject.md and design/env_independent_typerefs.md name
-    // hold_paired and sig_matches too. None of those exist. Left: rewrite those
-    // passages as the check is built, and rename the fixture.
 
     // a binding the check typed is its declaration where one instance of
     // it fits the declaration, its variables constants
@@ -1363,6 +1317,14 @@ impl<R: Rt> Body<R> {
     }
 }
 
+/// Check-time metadata recorded by `declare_vals` on a module's body and
+/// consumed when `Module::check_body` runs (or discarded on `typecheck1`).
+#[derive(Debug)]
+struct DeclaredCheck {
+    returns: LPooled<Vec<ExprId>>,
+    vals: LPooled<Vec<(ExprId, ArcStr, Type)>>,
+}
+
 #[derive(Debug)]
 pub struct Module<R: Rt> {
     spec: Arc<Expr>,
@@ -1401,6 +1363,9 @@ pub struct Module<R: Rt> {
     /// The lets of the block around the module, which it marks when it
     /// notes a re-raise.
     pub(crate) around: Option<node::Lets>,
+    /// Val-supplied annotations collected during `compile_inner` and
+    /// scoped onto `CompileCtx` for `check_body` alone.
+    declared: Option<Box<DeclaredCheck>>,
 }
 
 /// A module's compiled body, set aside while its replacement compiles:
@@ -1471,6 +1436,7 @@ impl<R: Rt> Module<R> {
             reraised: false,
             lets,
             around: None,
+            declared: None,
         }
     }
 
@@ -1794,17 +1760,38 @@ impl<R: Rt> Module<R> {
     /// Compile the body. A static body is checked with its module
     /// statement (`typecheck0`), a loaded one here.
     fn compile_inner(&mut self, ctx: &mut CompileCtx<R>, exprs: &[Expr]) -> Result<()> {
-        let declared = match self.body {
-            Body::Static => declare_builtins(&self.sig, exprs, |ft| {
-                traits::scoped_sig(
-                    &ctx.env,
-                    ft,
-                    &self.scope.lexical,
-                    &mut LPooled::take(),
-                )
-            })?,
-            Body::Dynamic { .. } => None,
-        };
+        let allow_builtins = matches!(self.body, Body::Static);
+        let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
+        let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
+        let declared = declare_vals(
+            &self.sig,
+            exprs,
+            allow_builtins,
+            |t| matches!(t, Type::Ref(tr) if ctx.env.trait_of_ref(tr).is_some()),
+            |name, parsed| {
+                let t =
+                    match self.sig_binds.get(name).and_then(|id| ctx.env.by_id.get(id)) {
+                        Some(b) => b
+                            .typ
+                            .scope_refs_named(&self.scope.lexical, &mut LPooled::take()),
+                        None => parsed
+                            .scope_refs_named(&self.scope.lexical, &mut LPooled::take())
+                            .rewrite_declared_args(&ctx.env)?,
+                    };
+                if allow_builtins {
+                    t.seed_refs(&ctx.env);
+                }
+                Ok(t)
+            },
+            |bind_id, name, typ, ret_id| {
+                vals.push((bind_id, name.clone(), typ.clone()));
+                if let Some(id) = ret_id {
+                    filled.push(id);
+                }
+            },
+        )?;
+        self.declared = (!filled.is_empty() || !vals.is_empty())
+            .then(|| Box::new(DeclaredCheck { returns: filled, vals }));
         let exprs = declared.as_deref().map_or(exprs, |d| &d[..]);
         let flags = match self.body {
             Body::Static => self.flags,
@@ -1832,7 +1819,14 @@ impl<R: Rt> Module<R> {
                 true,
             )
         });
-        (self.nodes, self.catches) = compiled?;
+        let (nodes, catches) = match compiled {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.declared = None;
+                return Err(e);
+            }
+        };
+        (self.nodes, self.catches) = (nodes, catches);
         self.lets = node::Lets::wire(&mut self.nodes);
         self.runs = Runs::default();
         if let Some(check) = check {
@@ -1852,10 +1846,29 @@ impl<R: Rt> Module<R> {
     fn check_body(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
         let _profile = profile::phase(Phase::ModuleCheck);
         let Self {
-            env, nodes, catches, body, top_id, proxy, scope, sig, sig_binds, ..
+            env,
+            nodes,
+            catches,
+            body,
+            top_id,
+            proxy,
+            scope,
+            sig,
+            sig_binds,
+            declared,
+            ..
         } = self;
+        if matches!(body, Body::Static) {
+            check_val_variables(&ctx.env, sig, sig_binds)?;
+        }
         join_implemented_vals(ctx, sig_binds, nodes);
-        ctx.with_restored_mut(env, |ctx| -> Result<()> {
+        let saved_returns = mem::take(&mut ctx.declared_returns);
+        let saved_vals = mem::take(&mut ctx.declared_vals);
+        if let Some(mut d) = declared.take() {
+            ctx.declared_returns.extend(d.returns.drain(..));
+            ctx.declared_vals.extend(d.vals.drain(..).map(|(id, n, t)| (id, (n, t))));
+        }
+        let checked = ctx.with_restored_mut(env, |ctx| -> Result<()> {
             super::typecheck0_statements(ctx, nodes, catches, false)?;
             // the interface is checked outside the body's env, where a
             // type the body declares has no name: fill each closed one
@@ -1864,7 +1877,10 @@ impl<R: Rt> Module<R> {
                 .iter()
                 .for_each(|n| n.typ().seed_closed_names_seen(&ctx.env, &mut seen));
             Ok(())
-        })?;
+        });
+        ctx.declared_returns = saved_returns;
+        ctx.declared_vals = saved_vals;
+        checked?;
         match body {
             // CR claude for claude: [bug/medium] A val implemented by a lambda whose
             // parameter is annotated with a type the module's body declares (`type V =
@@ -2382,6 +2398,7 @@ impl<R: Rt> Update<R> for Module<R> {
     }
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+        self.declared = None;
         if let Body::Dynamic { source, .. } = &mut self.body {
             wrap!(source, source.typecheck1(ctx))?;
         }

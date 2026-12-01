@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use graphix_types::expr::{
-    Expr, Origin, Sig, Source, declared::declare_builtins, parser, serialize,
+    Expr, Origin, Sig, Source, declared::declare_vals, parser, serialize,
 };
 use std::{
     collections::BTreeMap,
@@ -125,8 +125,15 @@ pub fn emit() -> Result<()> {
         let file = rel.to_string_lossy();
         // a builtin its interface declares is read as the compiler reads it
         let declared = match interfaces.get(&rel.with_extension("")) {
-            Some(sig) => declare_builtins(sig, exprs, |ft| Ok(ft.clone()))
-                .with_context(|| format!("the builtins {file} binds"))?,
+            Some(sig) => declare_vals(
+                sig,
+                exprs,
+                true,
+                |_| false,
+                |_, t| Ok(t.clone()),
+                |_, _, _, _| (),
+            )
+            .with_context(|| format!("the builtins {file} binds"))?,
             None => None,
         };
         sigs.add(&file, declared.as_deref().map_or(&exprs[..], |d| &d[..]), &traits)?

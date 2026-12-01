@@ -326,7 +326,7 @@ one definition through `TypeRef::same_definition`: two filled cells by
 their definition's identity (`ResolvedRef::def_key`), two empty cells
 by written scope and name, a filled and an empty one never;
 disagreement falls through to the expansion arms. It gates the fast
-paths of `contains` (identical params), `could_match` and `sig_matches`
+paths of `contains` (identical params) and `could_match`
 (each under equal scope and name: one name over two definitions, a
 reload's, is compared by what each means), `union` and
 `union_identical` (`setops.rs`: refs to one definition merge or compare

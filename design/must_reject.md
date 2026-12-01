@@ -395,7 +395,7 @@ by a rule that reads the written type alone (`Type::
 variable_outside_functions`), the shallow kind left to its pins
 (`lang::interfaces::val_variable_*`). The rule that holds an
 implementation cell no use copies under a val's variable
-(`module.rs::hold_paired`, trait methods included) needs a generated val
+(`typ::bounds::fits` via `module.rs::check_val`, trait methods included) needs a generated val
 with a variable, which the generator does not write; its pins are
 `lang::interfaces::*_over_an_outer_binding_refused`,
 `lang::traits::*method_over_an_outer_binding_refused`,

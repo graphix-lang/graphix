@@ -189,7 +189,16 @@ declarations need.</p>
 val greeting: string;
 val config: Array&lt;i64&gt;;
 </code></pre>
-<p>The implementation must provide bindings with matching names and types.</p>
+<p>The implementation must provide bindings with matching names and types.
+A <code>val</code> declaration also acts as the type annotation on its implementing
+top-level <code>let</code> in the <code>.gx</code> file — you do not need to repeat parameter
+types, return types, <code>throws</code>, constraints, or monomorphic value types in
+the implementation. For example, <code>val x: [i64, null]</code> over <code>let x = 3</code>
+types <code>x</code> directly at <code>[i64, null]</code>, and <code>val f: fn(x: [i64, null]) -&gt; i64</code>
+over <code>let f = |x| x$</code> gives <code>x</code> the type <code>[i64, null]</code> inside the body.
+If you write an explicit annotation on the <code>let</code> or lambda in the <code>.gx</code>
+file, your written annotation is kept and checked against the <code>val</code> at the
+interface boundary.</p>
 <h3 id="type-definitions-type"><a class="header" href="#type-definitions-type">Type Definitions (type)</a></h3>
 <p>Export type definitions that users of the module can reference:</p>
 <pre><code class="language-graphix">type Color = [`Red, `Green, `Blue];
@@ -288,7 +297,11 @@ implementation declares those: a submodule the interface lists after
 </li>
 <li>
 <p><strong>Value declarations (<code>val</code>)</strong> specify what bindings must exist in the
-implementation with matching types.</p>
+implementation and annotate their implementing top-level <code>let</code> bindings
+when those bindings leave their types unwritten (so types are written
+once in the interface rather than repeated in the <code>.gx</code>). Any explicit
+annotation written in the <code>.gx</code> is preserved and checked against the
+<code>val</code>.</p>
 </li>
 <li>
 <p><strong>Extra items allowed</strong>: The implementation may contain additional items not

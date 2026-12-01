@@ -539,15 +539,46 @@ a_function_escaping_a_dropped_block_dispatches_to_its_impl`,
 `.._bound_inferred_through_a_callee_..` (the same `binds_its_calls`)
 and `reference::test::a_holder_pins_what_it_holds_until_it_goes`.
 
-### A builtin's `val` is its signature
+### A `val` annotates its implementation
 
-A module-level binding of a builtin takes the signature its interface
-declares for the name, before the module compiles
-(`expr::declared::declare_builtins`, called by `Module::compile_inner`
-for a static body): `let trim = 'str_trim` becomes the lambda the val
-spells, and a builtin's lambda short of an annotation takes what it
-lacks from it (`design/builtins.md`). It is the one binding whose type
-is given by its val, not compared with it afterwards.
+Before a module or standalone `.gx`+`.gxi` script compiles,
+`expr::declared::declare_vals` applies each `val` in the interface to its
+implementing top-level `let` (called by `Module::compile_inner` for both
+static and dynamic bodies, `compile_script` for scripts, and
+`graphix_ast_pack::emit` for package build-time signature extraction). It
+tracks the last top-level binding of each name (so shadowed `let`s are left
+alone), skips destructuring patterns, and leaves any `let` that already
+carries a written type annotation untouched:
+
+- **Builtins** (static bodies and `graphix_ast_pack::emit`): `let trim =
+  'str_trim` becomes the lambda the `val` spells, and a builtin's lambda
+  short of an annotation takes what it lacks from it (`design/builtins.md`).
+- **Graphix lambdas** (including `let rec` and lambdas in parenthesized or
+  block-tail position): when the `val`'s type (expanding function type
+  aliases) is a function type whose parameter shape matches the lambda (same
+  positional count, no variadic in the `val`, every `val` label present, no
+  extra required label; extra defaulted labels are allowed), an unannotated
+  lambda takes the `val`'s parameter types, return type, `throws`, and
+  constraints, leaving the `let`'s own type annotation `None` so `Bind`
+  generalizes it. A partially annotated lambda keeps every written
+  annotation and its own constraints, filling only missing positions whose
+  declared type contains no type variable or trait name. When `declare_vals`
+  fills a lambda's return type, its `ExprId` is recorded in
+  `CompileCtx::declared_returns` so `Lambda::typecheck0` omits the
+  `"drop -> 'a"` hint for a return annotation the author did not write.
+- **Non-lambda bindings** (and lambdas whose `val` is a non-function type,
+  such as `[fn(..), null]`): when the binding is not `let rec` and the
+  `val`'s type is monomorphic (no type variables, holes, quantified function
+  types, or trait-as-parameter types), the `val`'s type becomes the `let`'s
+  annotation, so `val x: [i64, null]` over `let x = 3` types `x` directly at
+  `[i64, null]` without restating the type in the `.gx`.
+
+Every binding that `declare_vals` annotates is recorded in
+`CompileCtx::declared_vals` (cleaned up after each dynamic load so reloads
+leak nothing). If `Bind::typecheck0` refuses that binding, it wraps the leaf
+error with `Told::over(..., "val {name} is declared {typ}")` so CLI and LSP
+diagnostics show which interface declaration supplied the type while keeping
+the underline at the mismatching expression.
 
 ### A `val`'s type variables
 
@@ -558,175 +589,51 @@ variables standing inside function types. A variable outside every
 function type (`val v: Array<'a>`) no use copies, so a
 write at one type and a read at another would share one cell: the
 module's check refuses such a val, "declare the val at one type"
-(`module.rs::check_val_variables` over the val's binding, a variable
-counted whatever a use has bound it to, so a sibling's check decides
-nothing here; `Type::variable_outside_functions`: a typedef as its
-expansion, an abstract type's parameters and an unresolved name's
-arguments outside, a typedef met inside itself over grown parameters
-counting its arguments outside). A dynamic module's `sig` is held to it
-at the program's check, a script's interface at `check_script_sig`.
+(`module.rs::check_val_variables` over the val's binding, run before the
+static body's statements check, a variable counted whatever a use has bound
+it to, so a sibling's check decides nothing here;
+`Type::variable_outside_functions`: a typedef as its expansion, an abstract
+type's parameters and an unresolved name's arguments outside, a typedef met
+inside itself over grown parameters counting its arguments outside). A
+dynamic module's `sig` is held to it at the program's check, a script's
+interface at `check_script_sig`.
 
-`Type::sig_matches` pairs each open implementation cell with the
-declaration's type at its place (`SigMatch::paired`). A cell no use of
-the implementation copies (a written `let`'s, an outer binding's) is one
-type: paired with a type holding a variable a use picks it is refused,
-naming the way out (the outer binding's type, the val at one type, a
-quantified annotation on the `let`, or, for an implementation that is no
-lambda, a lambda, or a literal of lambdas for a val that is no function;
-the binding named is one the lambdas the implementation holds reach
-through the lambdas they capture: one whose own type is the cell, else
-one that holds it in data (a typedef by its expansion), else one that
-holds a function and that something writes, else one that holds it only in functions no lambda of
-which captures what holds it, else one that holds it in lambdas it holds
-as data; of several alike the nearest, then the one the program writes
-first, so its annotation lifts the refusal, `module::Holder::of`). A
-binding that holds the cell only in such functions holds one instance (a
-call's result: `let k = mk()`, `{h: mk()}`, a generic read of either),
-whose annotation lifts nothing where the implementation returns the
-cell; it is named with the way out that always works, a lambda in that
-function's place (`h: |x| x`), never its type. Pins: `lang::interfaces::
-val_capturing_a_struct_holding_a_call_result_names_a_lambda` and its
-siblings, `lang::traits::
-method_over_a_struct_holding_a_call_result_names_a_lambda`, and through a
-typedef `graphix-shell/tests/shell/typedef_holder_remedy.rs`. A written binding
-that holds a function (`let k = |x| x; k <- |x| x`, a written read `let
-j = s.g; j <- ..`, a written call's result) is no scheme: every read
-shares its type, so it is named as written and its lambdas are not
-followed, since what they capture lifts nothing while it shares. Its
-annotation lifts the refusal only where the implementation hands it the
-cell's values and takes none back (`{ k(x); x }` over `k: fn(x: Any) ->
-Any`, not `k(x)`). The
-lambdas a binding holds are its own, those its data's function types
-carry, and those behind a generic binding's read of a function (`let f =
-s.g`); a binding whose value is any other function (a call's result,
-`let g = mk()`) is one instance whatever its lambdas capture, so it is
-not followed. An implementation that is no lambda and
-whose lambdas capture nothing holding the cell (a call's result in a
-struct update, `{base with h: mk()}`) is told the lambda or the literal
-of lambdas, never a binding to annotate; paired with
-a type holding none, a
-concrete type or a whole quantified function type, the declaration
-decides it (`module.rs::hold_paired`), so `val e: B<i64>` over `let e =
-B(1)` builds `e` at `B<i64>`. A trait method's body, an impl's and a
-default, is held the same way (`traits.rs::implements`). A method that
-is a lambda has the cells its definition owns copied by each call, but
-an impl's `let` is annotated with the method's signature, which claims
-them at the top level; so its cell is one type only where a binding it
-captures reaches it. A method whose value is no lambda has its cells
-judged by level, as a val's implementation's are. One whose value reads
-a binding (a name, or a field or tuple of one) takes no annotation from
-the declaration (`traits::signature_of`): its `let` is typed as any
-`let` of that read, so a read of a generalized binding (`let put = s.g`,
-a default `= s.g`) forwards the scheme (`bind::Held::Scheme`), which each
-call copies, and the declaration must be the binding's type and no
-wider, as a val's must (`let m = f` over `f: fn(s: i64) -> i64` under
-`fn(self) -> [i64, null]` is refused; `|s| f(s)`, or the annotation
-written on the `let`, takes the declared type). Any other (`(f, 1).0`, a
-select, a call's result, a read under a written annotation) is
-annotated, so the declaration may be wider than it, and keeps its
-value's types, which no call copies.
+### Checking implementations against `val` and trait declarations
 
-The implementation's bounds are judged once the pairing is done
-(`FnType::sig_bounds`). A conjunct a signature bound matches pairs the
-variables inside it, as a position does; one of another shape pairs
-nothing, and neither does a union of the bound's length whose members
-pair with the bound's in no order (the implementation's bound may be the
-wider: ``'q: [`A(Number), 'p]`` under ``'b: [`A(i64), 'a]``). Each
-conjunct is then read in
-the signature's terms, a paired cell as the signature's type at its
-place and any other open cell as a copy whose conjuncts are read so,
-with every signature variable rigid, one only its bounds name too, since
-each is the caller's to pick: it must follow from a bound of the
-signature variable its cell stands for (`Type::implies`), or hold the
-signature's type at its place. An open cell that meets a signature
-variable takes on nothing of it (`ContainsFlags::Sealed`): it stands for
-the variable only where its own conjuncts admit it, so ``val f: fn<'a:
-[i64, string], 'b: ['a, `X]>(x: 'b) -> 'b`` over ``'p: [i64, f64], 'q:
-['p, `X, `Y]`` is refused and over ``'p: [i64, string]`` holds. A
-predicate conjunct (`Singleton`, `NoError`, `OneNumber`, ..) admits the
-variable only where one of the variable's bounds implies it, as for a
-paired cell: ``'p: Singleton`` stands for ``'a: [i64, string] +
-Singleton``, never for ``'a: [i64, string]`` (pins: `lang::interfaces`,
-`an_unpaired_variable_*`, `a_variable_inside_a_positions_bound_*`,
-`a_paired_variable_*`). Where the cell stands for a union the signature
-writes around a variable, the variable is still any type its bounds
-admit: ``'q: OneNumber`` holds ``x: ['a, `X]`` under ``'a: Number +
-OneNumber``, never under ``'a: Number``, and ``'q: NoError`` holds it
-only where a bound of `'a` implies `NoError`; the refusal names the bound
-to declare where declaring it is enough, so not beside a number or an
-error (`design/tvar_constraints.md`, the two predicates' sections;
-pins: `a_one_number_bound_*`, `a_no_error_bound_*`,
-`a_one_number_variable_*`, `a_variable_bounded_by_*`,
-`a_singleton_variable_*`).
+After the body checks, `module.rs::check_val` checks every exported `val`
+against its implementing binding's type through `typ::bounds::fits(env, typ,
+declared, outer, false)` (`design/tvar_constraints.md`): one instance of the
+implementation's scheme must fit `declared` with every variable of
+`declared` (including variables named only in its bounds) held rigid as a
+constant. This checks bindings `declare_vals` did not rewrite (explicitly
+annotated `let`s, destructuring bindings, non-lambda polymorphic values such
+as `val c: {f: fn(x: 'a) -> 'a}`, or call results) and confirms that
+bindings `declare_vals` did annotate still satisfy the declaration (for
+example, a binding that is also written with `<-` or captures an outer
+undecided cell).
 
-A variable only bounds name has no place of its own at an instance, which
-decides it where a bound naming it is held, by what stands there, or as
-what its own bounds settle it to (`FnType::held_at`,
-`TVar::settle_bounds_first`). The judgment decides it the same way: judged
-apart in each bound, it stood for two types that no one instance holds
-(``'p: [i64, string] + Singleton, 'q: (Number, 'p), 'r: (Number, 'p)``
-under ``'b: (i64, 'a), 'd: (i64, 'c)``, each of `'a` and `'c` a
-`Singleton`). Each bound, read in the signature's terms, is walked beside
-the part of the signature its holder stands for (`fntyp::Meetings`), which
-gives every place the variable is named at and whether an instance holds
-exactly that type there. A position's type is exact. What a holder
-variable's bound holds is not, since a caller's pick of the holder may be
-narrower, and neither is what a union's bare member takes of the other
-side's members, which it takes as one type. A place the walk cannot follow
-(a function argument built another way, a name it does not expand) counts
-as two.
-
-- Named at one place, the variable is what stands there.
-- Named at more, it is that type where every place is exact and holds the
-  same type.
-- Otherwise it is the witness of its own bounds (`TVar::bounds_witness`:
-  the bound every other bound of it contains), read into every bound that
-  names it, each of which must then hold what its holder stands for: ``'p:
-  [i64, string]`` above is `[i64, string]`, and ``'p: Any`` is `Any`.
-- With no witness (no bound, a predicate alone, a union under `Singleton`
-  or `OneNumber`) the implementation is refused, "is one type wherever a
-  bound names it", naming two of the places: the variable is to be named
-  at a parameter, as the signature does, or given a bound that is one
-  type.
-
-A bound of the signature's own shape pairs its variable and is no place of
-its own, so an implementation that restates the signature holds. The
-pairing is a place, one under each holder variable whose bound paired it,
-where a bound of another shape names the variable too, or where two
-holders paired it and a position of the signature reaches the paired
-variable through no bound of theirs: a caller's pick elsewhere then
-decides that variable, and the holders' picks may differ beneath it. A
-variable its own bound does not admit where it is named stands nowhere,
-and stays a copy each bound judges apart, which refuses the bound.
-
-An instance that takes one variable as its witness takes every variable
-only bounds name that has a witness as its own: `FnType::held_at` settles
-them together, once holding each at its place has failed. So beside a
-variable that is its witness, each other one with a witness is judged
-twice, at its place and as its witness, and every bound naming it must
-hold both ways. A bound that names it in a function's argument holds it at
-its place and not as the wider witness (``'k: [i64, string], 's: fn(x: 'k,
-y: i64) -> i64`` under ``'e: [i64, string], 'g: fn(x: 'e, y: Number) ->
-i64``, beside the `'p` above), and is refused, "an instance that takes 'p
-as its own bound takes 'k as its own too": one of the two is to be named
-at a parameter, or `'k` given no bound that is one type. A method's cells
-carry its trait's bounds, so there the second variable may be the trait's
-own, which the impl cannot unbound: the impl gives each of the trait's
-variables a variable of its own. An instance could hold such an
-implementation, `'k` at its place and `'p` as its witness
-(`inst-settle-all-01`).
-
-The order a call decides its variables in is not modelled, so some
-implementations every instance of which is held are refused: a variable
-with no witness at two places of one signature variable that the first of
-them decides (`design/tvar_constraints.md`, "refusal does not model which
-place of a signature variable a call decides first"). Pins: `lang::interfaces`
-`an_unpaired_variable_*_is_one_type` with their twins
-(`*_is_its_own_bound`, `*_holds`), `a_variable_paired_by_*`,
-`an_unpaired_variable_in_an_argument_must_be_admitted`,
-`*_beside_one_at_two_places_*`;
-`lang::traits::method_variable_in_two_bounds_*`,
-`method_variables_each_in_one_bound_*`.
+- An implementation cell no use copies (a written `let`'s, an outer
+  binding's, a call result's) cannot stand where `declared` has a rigid
+  variable: `bounds::fits` refuses it (naming an outer binding to annotate
+  when one holds the cell, or reporting that a declared type variable meets
+  a value from outside its definition). Pins:
+  `lang::interfaces::*_over_an_outer_binding_refused`,
+  `lang::interfaces::rank2_val_over_a_written_let_refused`,
+  `graphix-shell/tests/shell/typedef_holder_remedy.rs`.
+- Every bound the implementation needs on a declared variable (including
+  predicate bounds such as `Singleton`, `Discernible`, `OneNumber`, and
+  `NoError`) must be declared on the `val`; an implementation's own explicit
+  variables and bounds are checked by the same solver against `declared`'s
+  rigid variables.
+- A trait method's body (an impl's or a default) is held to its declaration
+  by the same judgment (`traits.rs::fits_declared`, calling `bounds::fits`
+  with `shared = true`). A method lambda takes missing annotations from the
+  trait signature via `expr::declared::annotate_lambda`; a non-lambda method
+  expression that does not read a binding (`traits::signature_of`) takes the
+  method's signature as its `let` annotation, while a binding read (`let put
+  = s.g`, or a default `= s.g`) takes no annotation so a generic binding's
+  scheme (`bind::Held::Scheme`) forwards through and is checked by
+  `fits_declared`.
 
 Direct writes (`<-`) and `&mut` are restricted to bindings declared in
 the same module (`node::check_same_module_write`): `Connect::compile`
@@ -1002,13 +909,19 @@ netidx-aware embedder (`ShellBuilder::setup_context`,
   included: a call copies it. A `val`'s type variable stands only
   inside function types (a typedef as its expansion; an abstract
   type's parameter is outside), else it is refused: declare the val at
-  one type (`Type::variable_outside_functions`). An implementation cell
-  no use copies (a written `let`'s, an outer binding's, a call's
-  result's) may not stand where the val, or a trait method's
-  declaration, has a variable a use picks; else the declaration decides
-  it, as an annotation on the `let` would (`module::hold_paired`; a
-  method that is a lambda is judged by the bindings it captures, any
-  other method and a val's implementation by level). A val whose type
+  one type (`Type::variable_outside_functions`). Before a module or
+  `.gx`+`.gxi` script compiles, `expr::declared::declare_vals` applies each
+  `val` as the annotation on its implementing top-level `let` (builtins,
+  matching Graphix lambdas, and monomorphic non-lambda bindings;
+  `CompileCtx::declared_returns` omits the `"drop -> 'a"` hint on
+  val-supplied return types and `CompileCtx::declared_vals` attaches a
+  `Told::over` note on refusal). After the body checks,
+  `module.rs::check_val` (and `traits.rs::fits_declared` for trait methods)
+  confirms through `typ::bounds::fits` that one instance of the
+  implementation fits the declaration with the declaration's variables held
+  rigid, so an implementation cell no use copies (a written `let`'s, an
+  outer binding's, a call result's) may not stand where the declaration has
+  a variable a use picks. A val whose type
   holds a variable, its own quantifiers and a typedef's arguments
   included, is generic (`Env::poly_binds`): each read copies it, a
   typedef's arguments as its function types (`Type::scheme_read`).

@@ -13,7 +13,7 @@ use crate::{
     dbgenv,
     env::{self, Env},
     explain::Explain,
-    expr::{self, At, BinOp, Expr, ExprId, ExprKind, ModPath, PlaceAccess},
+    expr::{self, At, BinOp, Expr, ExprId, ExprKind, ModPath, PlaceAccess, Told},
     fusion::{
         descend,
         emit::{BodyCx, CompiledExpr, emit_ref_node},
@@ -1299,7 +1299,12 @@ impl<R: Rt> Update<R> for Bind<R> {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
-        self.check_by_bounds(ctx)
+        match (self.check_by_bounds(ctx), ctx.declared_vals.get(&self.spec.id)) {
+            (Err(e), Some((name, typ))) => {
+                Err(Told::over(e, &format_compact!("val {name} is declared {typ}")))
+            }
+            (res, _) => res,
+        }
     }
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {

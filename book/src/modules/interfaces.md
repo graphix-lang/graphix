@@ -42,6 +42,15 @@ val config: Array<i64>;
 ```
 
 The implementation must provide bindings with matching names and types.
+A `val` declaration also acts as the type annotation on its implementing
+top-level `let` in the `.gx` file — you do not need to repeat parameter
+types, return types, `throws`, constraints, or monomorphic value types in
+the implementation. For example, `val x: [i64, null]` over `let x = 3`
+types `x` directly at `[i64, null]`, and `val f: fn(x: [i64, null]) -> i64`
+over `let f = |x| x$` gives `x` the type `[i64, null]` inside the body.
+If you write an explicit annotation on the `let` or lambda in the `.gx`
+file, your written annotation is kept and checked against the `val` at the
+interface boundary.
 
 ### Type Definitions (type)
 
@@ -175,7 +184,11 @@ When a module has an interface file:
    `val y` can read `super::y`.
 
 2. **Value declarations (`val`)** specify what bindings must exist in the
-   implementation with matching types.
+   implementation and annotate their implementing top-level `let` bindings
+   when those bindings leave their types unwritten (so types are written
+   once in the interface rather than repeated in the `.gx`). Any explicit
+   annotation written in the `.gx` is preserved and checked against the
+   `val`.
 
 3. **Extra items allowed**: The implementation may contain additional items not
    in the interface; these are simply not accessible to users of the module.

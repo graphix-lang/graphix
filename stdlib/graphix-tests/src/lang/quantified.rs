@@ -1352,7 +1352,7 @@ run!(
     refused_renumbered("val g is declared fn(y: Array<i64>, x: string) -> string but implemented fn<'a1: Number>(y: '_0: unbound within Array<'a: unbound>, x: 'a1: unbound within Number) -> 'a1: unbound within Number: type mismatch Number does not contain string"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val g: fn(y: Array<i64>, x: string) -> string;",
-    "/test/m.gx" => "let g = 'a: Number |y, x: 'a| -> 'a { let z = array::len(y); x }"
+    "/test/m.gx" => "let (g, _) = ('a: Number |y, x: 'a| -> 'a { let z = array::len(y); x }, 0)"
 );
 
 run!(
@@ -1360,7 +1360,7 @@ run!(
     refused_renumbered("val g is declared fn(y: Array<i64>, x: string) -> string but implemented fn<'a1: Number>(y: '_0: unbound within Array<'a: unbound>, x: 'a1: unbound within Number) -> Array<'a1: unbound within Number>: type mismatch Number does not contain string"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val g: fn(y: Array<i64>, x: string) -> string;",
-    "/test/m.gx" => "let g = 'a: Number |y, x: 'a| { let z = array::len(y); [x] }"
+    "/test/m.gx" => "let (g, _) = ('a: Number |y, x: 'a| { let z = array::len(y); [x] }, 0)"
 );
 
 run!(
@@ -1368,7 +1368,7 @@ run!(
     refused("but implemented fn<'a: Number>(x: 'a: unbound within Number) -> Array<'a: unbound within Number>:"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val g: fn(x: string) -> string;",
-    "/test/m.gx" => "let g = 'a: Number |x: 'a| { let z = 1; [x] }"
+    "/test/m.gx" => "let (g, _) = ('a: Number |x: 'a| { let z = 1; [x] }, 0)"
 );
 
 run!(
@@ -1376,7 +1376,7 @@ run!(
     refused("but implemented fn<'a: Number>(x: 'a: unbound within Number) -> fn<'a1: Number>(y: 'a1: unbound within Number) -> Array<['a: unbound within Number, 'a1: unbound within Number]>:"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val g: fn(x: string) -> string;",
-    "/test/m.gx" => "let g = 'a: Number |x: 'a| 'a: Number |y: 'a| [x, y]"
+    "/test/m.gx" => "let (g, _) = ('a: Number |x: 'a| 'a: Number |y: 'a| [x, y], 0)"
 );
 
 // One instance of a function type prints no `fn<..>` header in a message:
@@ -1549,7 +1549,7 @@ run!(
     refused("but implemented (fn<'a: Number>(x: 'a: unbound within Number) -> 'a: unbound within Number, fn<'a: Number>(y: 'a: unbound within Number) -> 'a: unbound within Number):"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let p = ('a: Number |x: 'a| -> 'a x, 'a: Number |y: 'a| -> 'a y)"
+    "/test/m.gx" => "let (p, _) = (('a: Number |x: 'a| -> 'a x, 'a: Number |y: 'a| -> 'a y), 0)"
 );
 
 // A header's variable takes no name the printed type shows another cell
@@ -1560,7 +1560,7 @@ run!(
     refused("but implemented (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn<'a1: Number>(x: 'a1: unbound within Number) -> ('a1: unbound within Number, fn(x: 'a: unbound within Number) -> 'a: unbound within Number)):"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let p = (h, 'a: Number |x: 'a| (x, h))"
+    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let (p, _) = ((h, 'a: Number |x: 'a| (x, h)), 0)"
 );
 
 // A header keeps the name it declares where an instance's variable would
@@ -1570,7 +1570,7 @@ run!(
     refused("fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number, fn<'a1: Number>(x: 'a1: unbound within Number) -> ('a1: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number)):"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let p = (h, k, 'a1: Number |x: 'a1| (x, k))"
+    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let (p, _) = ((h, k, 'a1: Number |x: 'a1| (x, k)), 0)"
 );
 
 // A name a header listed stays the header's once its signature ends: a
@@ -1580,7 +1580,7 @@ run!(
     refused("val p is declared i64 but implemented (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn<'a1: Number>(x: 'a1: unbound within Number) -> 'a1: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number): type mismatch i64 does not contain (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number)"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let p = (h, 'a: Number |x: 'a| -> 'a x, mk(1))"
+    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let (p, _) = ((h, 'a: Number |x: 'a| -> 'a x, mk(1)), 0)"
 );
 
 run!(
@@ -1661,7 +1661,7 @@ run!(
     refused("but implemented fn(z: i64) -> fn<'a: Number>(x: 'a: unbound within Number) -> 'a: unbound within Number:"),
     "/test.gx" => "mod m; let result = 0",
     "/test/m.gxi" => "val mk: fn(z: i64) -> i64;",
-    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x"
+    "/test/m.gx" => "let (mk, _) = (|z: i64| 'a: Number |x: 'a| -> 'a x, 0)"
 );
 
 // A refused write names the generic binding by its scheme, header and all.

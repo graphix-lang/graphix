@@ -41,9 +41,8 @@ async fn typedef_holding_a_call_result_names_a_lambda() -> Result<()> {
     refused(
         "type H<'b> = {h: fn(x: 'b) -> 'b};\nlet mk = || |x| x;\n\
          let s0: H<'b> = {h: mk()};\nlet f = |x| s0.h(x)\n",
-        "the implementation writes it to a binding outside its let, which has one type \
-         all uses share: give that binding a type that holds every 'a, or declare the \
-         signature at one type",
+        "a declared type variable meets a value from outside the definition that \
+         declares it ('a)",
     )
     .await?;
     accepted(

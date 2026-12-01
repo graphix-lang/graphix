@@ -183,10 +183,14 @@ process with resource limits, a container, or a micro-VM.
 ## Signature Checking
 
 Obviously the loaded module must match the type signature defined in the dynamic
-mod statement. However, the signature checking only cares that every item
-mentioned in the signature is present in the dynamic module and that the types
-match. If extra items are present in the dynamic module they will simply be
-ignored, and will be inaccessible to the loading program.
+mod statement. As with static `.gxi` files, each `val` in `sig` annotates its
+implementing top-level `let` in the loaded source when that binding leaves its
+type unwritten, so the loaded source does not need to repeat parameter types,
+return types, or monomorphic value types already stated in `sig`. Signature
+checking only cares that every item mentioned in the signature is present in the
+dynamic module and that the types match. If extra items are present in the
+dynamic module they will simply be ignored, and will be inaccessible to the
+loading program.
 
 A load is checked after the program that loads it, so the program's types are
 decided by then: what the program left undecided is `_`, and a load that would

@@ -1636,6 +1636,13 @@ pub struct CompileCtx<R: Rt> {
     /// scope and the names its type definitions declare
     /// ([`node::later_typedef`]).
     pub(crate) block_typedefs: Vec<(ModPath, SmallVec<[ArcStr; 4]>)>,
+    /// Lambdas whose return annotation was filled from an interface `val`
+    /// rather than written on the lambda itself, scoped to the current
+    /// module/script check.
+    pub(crate) declared_returns: AHashSet<ExprId>,
+    /// Bind statements whose annotations came from an interface `val`,
+    /// scoped to the current module/script check for `Told` context on refusal.
+    pub(crate) declared_vals: AHashMap<ExprId, (ArcStr, Type)>,
     /// Builtin metadata for `let foo = |...| 'builtin_name` bindings, and
     /// a `let` naming one, by binding: a sig's `val` takes its impl's
     /// entry where the module proxies it ([`node::module`]).
@@ -1838,6 +1845,8 @@ impl<R: Rt> CompileCtx<R> {
             static_callees: self.static_callees.clone(),
             written: self.written.fork(),
             block_typedefs: self.block_typedefs.clone(),
+            declared_returns: AHashSet::new(),
+            declared_vals: AHashMap::new(),
             builtin_bindings: self.builtin_bindings.fork(),
             rec_defs: self.rec_defs.clone(),
             holder_reads: None,
@@ -1888,6 +1897,8 @@ impl<R: Rt> CompileCtx<R> {
             static_callees: _,
             written: _,
             block_typedefs: _,
+            declared_returns: _,
+            declared_vals: _,
             builtin_bindings,
             rec_defs: _,
             holder_reads: _,
@@ -2251,6 +2262,8 @@ impl<R: Rt> ExecState<R> {
                 static_callees: Arc::new(StaticCallees::default()),
                 written: node::BlockWrites::default(),
                 block_typedefs: Vec::new(),
+                declared_returns: AHashSet::new(),
+                declared_vals: AHashMap::new(),
                 builtin_bindings: TrackedMap::default(),
                 rec_defs: nohash::IntSet::default(),
                 holder_reads: None,
@@ -3661,6 +3674,27 @@ pub fn compile_stmt<R: Rt>(
     })
 }
 
+/// Whether a type in a script's un-bound interface might name a trait
+/// (either already in `env`, declared in `sig`, or imported by `sig`'s
+/// `use`s which compile after `declare_vals`).
+fn script_may_be_trait(env: &Env, sig: &expr::Sig, t: &Type) -> bool {
+    let Type::Ref(tr) = t else { return false };
+    if env.trait_of_ref(tr).is_some() {
+        return true;
+    }
+    let defined_type = sig.items.iter().any(|si| {
+        matches!(&si.kind, expr::SigKind::TypeDef(td) if td.name.as_str() == &**tr.name)
+    });
+    if defined_type {
+        return false;
+    }
+    sig.items.iter().any(|si| match &si.kind {
+        expr::SigKind::Trait(td) => td.name.as_str() == &**tr.name,
+        expr::SigKind::Use { .. } => true,
+        _ => false,
+    })
+}
+
 /// Compile a script's statements `exprs` as the one block it runs as,
 /// with its names at `scope` itself: every statement is built before any
 /// is checked, so a `let` takes its type from the writers below it.
@@ -3682,6 +3716,39 @@ pub fn compile_script<R: Rt>(
         (None, _) => Ok(()),
     };
     compile_top(ctx, flags, spec, &verify, |ctx, spec, top_id| {
+        let declared = match sig {
+            Some(sig) => {
+                let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
+                let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
+                let res = expr::declared::declare_vals(
+                    sig,
+                    exprs,
+                    !flags.contains(CFlag::NoBuiltins),
+                    |t| script_may_be_trait(&ctx.env, sig, t),
+                    |_, parsed| {
+                        Ok(parsed.scope_refs_named(&scope.lexical, &mut LPooled::take()))
+                    },
+                    |bind_id, name, typ, ret_id| {
+                        vals.push((bind_id, name.clone(), typ.clone()));
+                        if let Some(id) = ret_id {
+                            filled.push(id);
+                        }
+                    },
+                )?;
+                for id in filled.drain(..) {
+                    ctx.declared_returns.insert(id);
+                }
+                for (id, name, typ) in vals.drain(..) {
+                    ctx.declared_vals.insert(id, (name, typ));
+                }
+                res
+            }
+            None => None,
+        };
+        let exprs = match declared {
+            Some(mut v) => Arc::from_iter(v.drain(..)),
+            None => exprs.clone(),
+        };
         let n = node::Block::compile(
             ctx,
             flags,
@@ -3690,7 +3757,7 @@ pub fn compile_script<R: Rt>(
             top_id,
             false,
             None,
-            exprs,
+            &exprs,
         )?;
         Ok((n, scope.clone()))
     })
@@ -4076,6 +4143,8 @@ impl Saved {
             static_callees: _,
             written: _,
             block_typedefs: _,
+            declared_returns: _,
+            declared_vals: _,
             builtin_bindings,
             rec_defs: _,
             holder_reads: _,
@@ -4160,6 +4229,8 @@ fn compile_top<R: Rt>(
         Ok(n) => n,
         Err(e) => {
             let e = input.refused(ctx, e);
+            ctx.declared_returns.clear();
+            ctx.declared_vals.clear();
             ctx.drop_deferred();
             saved.restore(ctx);
             return Err(e);
@@ -4174,6 +4245,8 @@ fn compile_top<R: Rt>(
         let e = input.refused(ctx, e);
         return Err(abandon_stmt(ctx, node, saved, e));
     }
+    ctx.declared_returns.clear();
+    ctx.declared_vals.clear();
     ctx.apply_deferred();
     if fusion_on(flags)
         && !flags.contains(CFlag::CheckOnly)
@@ -4446,6 +4519,8 @@ fn abandon_stmt<R: Rt>(
     saved: Saved,
     e: anyhow::Error,
 ) -> anyhow::Error {
+    ctx.declared_returns.clear();
+    ctx.declared_vals.clear();
     node.delete(ctx);
     ctx.drop_deferred();
     saved.restore(ctx);

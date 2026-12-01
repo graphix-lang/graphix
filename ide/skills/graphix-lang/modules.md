@@ -288,12 +288,25 @@ Callback parameters retain caller-dependent effects, as in ordinary definitions.
 
 ## A `val`
 
-A `val` in a `.gxi` holds an implementation one instance of which fits
+A `val` in a `.gxi` (or a dynamic module's `sig`) annotates its
+implementing top-level `let` before the body compiles: an unannotated
+lambda takes its parameter types, return type, `throws`, and constraints
+from the `val`, a monomorphic non-lambda `let` takes the `val`'s type as
+its annotation, and a builtin binding takes its signature from the `val`.
+So you write the type once in the interface — `val x: [i64, null]` over
+`let x = 3` types `x` as `[i64, null]` inside the module too (allowing
+`x$` and `select x`), and `val f: fn(x: [i64, null]) -> i64` over `let f
+= |x| x$` needs no annotation on `f`. Any explicit annotation written on
+the `let` or lambda is preserved (a partially annotated lambda fills only
+missing non-polymorphic positions) and checked against the `val` after the
+body checks.
+
+A `val` holds an implementation one instance of which fits
 it, the val's variables standing for any type their bounds admit. So
 the val may declare more than the implementation gives: `val x: [i64,
 null]` over `let x = 3`, a function val returning more (`-> [i64, null]`
-over `|x: i64| x + 1`), taking less (`x: i64` over `|x: [i64, null]|
-..`), throwing more, or standing at one type over a generic
+over `|x: i64| -> i64 x + 1`), taking less (`x: i64` over `|x: [i64,
+null]| ..`), throwing more, or standing at one type over a generic
 implementation. Every module sees the declared type, so the others take
 the null off with `a::x$`. A trait's declaration holds a method by the
 same fit: the cases here are methods, which one line holds.
@@ -352,6 +365,7 @@ reads only; pass a `&mut` or a setter to grant writes. `let g = m::c; g
 
 ```graphix,cases
 ok let st = mod m dynamic { sig { val x: [i64, null] }; source "let x = 3" }; m::x$ + 1
+ok let st = mod m dynamic { sig { val x: [i64, null]; val y: i64; val f: fn(x: [i64, null]) -> i64 }; source "let x = 3; let y = x$; let f = |x| x$" }; (m::y, m::f(4))
 no "declare the val at one type" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> string, last: ['a, null]} }; source "let c = 1" }; st
 ok let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; (m::c.f(1), m::c.f("s"))
 no "belongs to module m, not this module" let st = mod m dynamic { sig { val f: fn(x: 'a) -> 'a }; source "let f = |x| x" }; m::f <- |x| x; st

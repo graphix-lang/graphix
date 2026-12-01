@@ -10,7 +10,7 @@ register with `ExecCtx::register_builtin::<T>()`. A builtin's Graphix
 signature is written once, as the `val` its module's interface declares
 for the name it is bound to. The binding names the builtin alone (`let
 trim = 'str_trim`, `ExprKind::Builtin`), and
-`expr::declared::declare_builtins` gives it the signature before its
+`expr::declared::declare_vals` gives it the signature before its
 module compiles (`Module::compile_inner`, static bodies): `'name` alone
 becomes the lambda the val spells, and a lambda written for a label's
 default, which is a value no interface states (`|#fill = " ", s, width|
@@ -25,7 +25,7 @@ binding) annotates every argument and the return itself. Pins:
 **The Rust side reads its arguments by name, tied when the package
 builds.** `graphix_ast_pack::emit`, every package's build script, writes
 `OUT_DIR/graphix_sig.rs` beside the packed AST, from the same parse and
-through the same `declare_builtins`, and `defpackage!` includes it as
+through the same `declare_vals`, and `defpackage!` includes it as
 `crate::sig`: a module for each builtin the package binds, holding
 `NAME`, `Args` (a field a parameter; `args`, `args_mut`), `index` and
 `end` (a parameter's position and one past it, `usize::MAX` for the

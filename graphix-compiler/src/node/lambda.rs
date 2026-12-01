@@ -1793,12 +1793,15 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
                     // design/review-2026-11-16/repro/x-recursion-rec-return-mismatch.gx
                     // (x-recursion-04)
                     let contain = rtype.check_contains(&ctx.env, &body).map_err(|e| {
-                        let method = ctx
+                        let declared_return = ctx
                             .lambda_defs
                             .get(&self.id)
                             .and_then(|d| d.downcast_ref::<LambdaDef<R>>())
-                            .is_some_and(|d| method_value(&d.scope));
-                        match method {
+                            .is_some_and(|d| {
+                                method_value(&d.scope)
+                                    || ctx.declared_returns.contains(&d.source)
+                            });
+                        match declared_return {
                             true => e,
                             false => picked_return(&ctx.env, rtype, &body, e),
                         }
