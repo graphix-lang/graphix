@@ -2202,7 +2202,7 @@ impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
     }
 }
 
-// CR claude for eric: [risk/medium] A builtin is tied to its Graphix signature by hand
+// CR claude for claude: [risk/medium] A builtin is tied to its Graphix signature by hand
 // in three ways nothing checks. Arguments are read by literal index (about 150 reads in
 // the stdlib and 70 in netidx-admin, whose `SessionCeremony::update` does index
 // arithmetic against the order of labels in its `.gx`), and a `prepare_args` that reads
@@ -2212,6 +2212,11 @@ impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
 // Resolve each argument's index by name from the `FnType` `init` is given, and let a
 // builtin binding take its types from its `.gxi` val as an impl method takes its
 // trait's. Found by reading; not run. (a-stdlib-11)
+// 2026-11-30 claude: Eric ruled (2026-12-01): 'as for a-stdlib-11, I agree with both,
+// I'm reading the first item as having no impact on runtime performance and approving
+// it under that assumption.' Both: resolving each argument's index by name from the
+// FnType at init, with nothing added to a call's cost, and a builtin binding taking its
+// types from its .gxi val.
 pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static {
     const NAME: &str;
 

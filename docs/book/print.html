@@ -7804,7 +7804,7 @@ val max: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
 val position: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Option&lt;i64&gt; throws 'e;
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="map-1"><a class="header" href="#map-1">Map</a></h1>
-<pre><code class="language-graphix">// CR claude for eric: [structure/medium] A collection callback's state belongs to its
+<pre><code class="language-graphix">// CR claude for claude: [structure/medium] A collection callback's state belongs to its
 // slot's position, in a Map as in an Array: when key "a" leaves `{a, b, c}`, b's
 // callback takes over a's count and c's takes b's. A set of live things (connections,
 // rows that each hold an editor or a subscription) therefore cannot drop a member
@@ -7824,6 +7824,10 @@ val position: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; Op
 // (k, v) in both engines: the probe prints the observed lines above ({"b" =&gt; 4, "c" =&gt;
 // 3} at tick 4). Its callback is spelled map::map_kv(conns, |id, _| ..) now, since a
 // map callback no longer takes a pair.
+// 2026-11-30 claude: Eric ruled (2026-12-01): 'Yes, stdlib-03 is indeed a problem, and
+// I now even understand it. I agree that keeping slot state indexed by key is the
+// correct solution.' A Map's callback slot keeps its state with its key; the Array and
+// List `#key` is not part of the ruling.
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose
