@@ -12,6 +12,7 @@ use graphix_compiler::{
     rep,
     typ::{FnType, Type},
 };
+use graphix_derive::builtin;
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, EvalCachedAsync, ImageState, elements,
 };
@@ -542,17 +543,16 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
 }
 
 macro_rules! blocking_op {
-    ($ev:ident, $alias:ident, $name:literal, $args:ty,
+    ($ev:ident, $alias:ident, $sig:ident, $args:ty, [$($data:ident),*],
      |$cached:ident| $prepare:expr, |$arg:pat_param| $body:expr) => {
         #[derive(Debug, Default)]
         pub(crate) struct $ev;
 
         impl EvalCachedAsync for $ev {
             type Args = $args;
-            const NAME: &str = $name;
+            const NAME: &str = crate::sig::$sig::NAME;
             const CANCEL_SAFE: bool = false;
-            // every argument past the handle is a key or a value
-            const DATA_ARGS: &[usize] = &[1, 2, 3, 4];
+            const DATA_ARGS: &[usize] = &[$(crate::sig::$sig::index::$data),*];
             const DATA_RESULT: bool = true;
 
             fn prepare_args(&mut self, $cached: &CachedVals) -> Option<Self::Args> {
@@ -573,51 +573,68 @@ pub(crate) use blocking_op;
 
 /// A builtin over a db, its work on a blocking thread.
 macro_rules! db_op {
-    ($ev:ident, $alias:ident, $name:literal, |$db:ident| $body:expr) => {
-        blocking_op!($ev, $alias, $name, Db, |cached| get_db(cached, 0), |$db| $body);
+    ($ev:ident, $alias:ident, $sig:ident, |$db:ident| $body:expr) => {
+        blocking_op!(
+            $ev,
+            $alias,
+            $sig,
+            Db,
+            [],
+            |cached| get_db(cached, crate::sig::$sig::index::db),
+            |$db| $body
+        );
     };
 }
 
 /// A builtin over a tree, its work on a blocking thread.
 macro_rules! tree_op {
-    ($ev:ident, $alias:ident, $name:literal, |$t:ident| $body:expr) => {
+    ($ev:ident, $alias:ident, $sig:ident, |$t:ident| $body:expr) => {
         blocking_op!(
             $ev,
             $alias,
-            $name,
+            $sig,
             Tree,
-            |cached| get_tree_inner(cached, 0),
+            [],
+            |cached| get_tree_inner(cached, crate::sig::$sig::index::t),
             |$t| $body
         );
     };
 }
 
-/// A builtin over a tree and the encoding of its second argument (a key
+/// A builtin over a tree and the encoding of its arguments `$p` (a key
 /// unless `$enc` says otherwise); a failed encoding is the builtin's DbError.
 macro_rules! tree_arg_op {
-    ($ev:ident, $alias:ident, $name:literal, $enc:expr, $n:literal,
+    ($ev:ident, $alias:ident, $sig:ident, $enc:expr, [$($p:ident),+],
      |$t:ident, $k:pat_param| $body:expr) => {
         blocking_op!(
             $ev,
             $alias,
-            $name,
-            (Tree, [Value; $n]),
-            |cached| Some((get_tree_inner(cached, 0)?, raw_args(cached)?)),
+            $sig,
+            (Tree, [Value; [$(crate::sig::$sig::index::$p),+].len()]),
+            [$($p),+],
+            |cached| Some((
+                get_tree_inner(cached, crate::sig::$sig::index::t)?,
+                raw_args(cached, [$(crate::sig::$sig::index::$p),+])?,
+            )),
             |($t, args)| {
                 let $k = $enc(&$t, args)?;
                 $body
             }
         );
     };
-    ($ev:ident, $alias:ident, $name:literal, |$t:ident, $k:pat_param| $body:expr) => {
-        tree_arg_op!($ev, $alias, $name, key_arg, 1, |$t, $k| $body);
+    ($ev:ident, $alias:ident, $sig:ident, |$t:ident, $k:pat_param| $body:expr) => {
+        tree_arg_op!($ev, $alias, $sig, key_arg, [key], |$t, $k| $body);
     };
 }
 
-pub(crate) fn raw_args<const N: usize>(cached: &CachedVals) -> Option<[Value; N]> {
+/// The arguments at `idx`, in order.
+pub(crate) fn raw_args<const N: usize>(
+    cached: &CachedVals,
+    idx: [usize; N],
+) -> Option<[Value; N]> {
     let mut args = [const { Value::Null }; N];
-    for (i, arg) in args.iter_mut().enumerate() {
-        *arg = cached.value(i + 1)?.clone();
+    for (arg, i) in args.iter_mut().zip(idx) {
+        *arg = cached.value(i)?.clone();
     }
     Some(args)
 }
@@ -684,21 +701,21 @@ fn swap_arg(tree: &Tree, [key, old, new]: [Value; 3]) -> Result<Swap> {
     Ok((encode_key(tree.key_typ, &key)?, opt(&old)?, opt(&new)?))
 }
 
-db_op!(DbFlushEv, DbFlush, "db_flush", |db| {
+db_op!(DbFlushEv, DbFlush, db_flush, |db| {
     db.flush()?;
     Ok(Value::Null)
 });
-db_op!(DbGenerateIdEv, DbGenerateId, "db_generate_id", |db| Ok(Value::U64(
+db_op!(DbGenerateIdEv, DbGenerateId, db_generate_id, |db| Ok(Value::U64(
     db.generate_id()?
 )));
-db_op!(DbSizeOnDiskEv, DbSizeOnDisk, "db_size_on_disk", |db| Ok(Value::U64(
+db_op!(DbSizeOnDiskEv, DbSizeOnDisk, db_size_on_disk, |db| Ok(Value::U64(
     db.size_on_disk()?
 )));
-db_op!(DbWasRecoveredEv, DbWasRecovered, "db_was_recovered", |db| Ok(Value::Bool(
+db_op!(DbWasRecoveredEv, DbWasRecovered, db_was_recovered, |db| Ok(Value::Bool(
     db.was_recovered()
 )));
-db_op!(DbChecksumEv, DbChecksum, "db_checksum", |db| Ok(Value::U32(db.checksum()?)));
-db_op!(DbTreeNamesEv, DbTreeNames, "db_tree_names", |db| {
+db_op!(DbChecksumEv, DbChecksum, db_checksum, |db| Ok(Value::U32(db.checksum()?)));
+db_op!(DbTreeNamesEv, DbTreeNames, db_tree_names, |db| {
     let mut names: LPooled<Vec<Value>> = LPooled::take();
     for n in db.tree_names() {
         if !RESERVED.contains(&&*n)
@@ -710,33 +727,28 @@ db_op!(DbTreeNamesEv, DbTreeNames, "db_tree_names", |db| {
     Ok(Value::Array(ValArray::from_iter_exact(names.drain(..))))
 });
 
-tree_op!(DbFirstEv, DbFirst, "db_first", |t| entry(&t, t.tree.first()?));
-tree_op!(DbLastEv, DbLast, "db_last", |t| entry(&t, t.tree.last()?));
-tree_op!(DbPopMinEv, DbPopMin, "db_pop_min", |t| entry(&t, t.pop(false)?));
-tree_op!(DbPopMaxEv, DbPopMax, "db_pop_max", |t| entry(&t, t.pop(true)?));
-tree_op!(DbLenEv, DbLen, "db_len", |t| Ok(Value::U64(t.tree.len() as u64)));
-tree_op!(DbIsEmptyEv, DbIsEmpty, "db_is_empty", |t| Ok(Value::Bool(t.tree.is_empty())));
+tree_op!(DbFirstEv, DbFirst, db_first, |t| entry(&t, t.tree.first()?));
+tree_op!(DbLastEv, DbLast, db_last, |t| entry(&t, t.tree.last()?));
+tree_op!(DbPopMinEv, DbPopMin, db_pop_min, |t| entry(&t, t.pop(false)?));
+tree_op!(DbPopMaxEv, DbPopMax, db_pop_max, |t| entry(&t, t.pop(true)?));
+tree_op!(DbLenEv, DbLen, db_len, |t| Ok(Value::U64(t.tree.len() as u64)));
+tree_op!(DbIsEmptyEv, DbIsEmpty, db_is_empty, |t| Ok(Value::Bool(t.tree.is_empty())));
 
-tree_arg_op!(DbGetEv, DbGet, "db_get", |t, k| value_or_null(t.tree.get(&*k)?));
-tree_arg_op!(DbRemoveEv, DbRemove, "db_remove", |t, k| value_or_null(t.remove(&k)?));
-tree_arg_op!(DbContainsKeyEv, DbContainsKey, "db_contains_key", |t, k| Ok(Value::Bool(
+tree_arg_op!(DbGetEv, DbGet, db_get, |t, k| value_or_null(t.tree.get(&*k)?));
+tree_arg_op!(DbRemoveEv, DbRemove, db_remove, |t, k| value_or_null(t.remove(&k)?));
+tree_arg_op!(DbContainsKeyEv, DbContainsKey, db_contains_key, |t, k| Ok(Value::Bool(
     t.tree.contains_key(&*k)?
 )));
-tree_arg_op!(DbGetLtEv, DbGetLt, "db_get_lt", |t, k| entry(&t, t.tree.get_lt(&*k)?));
-tree_arg_op!(DbGetGtEv, DbGetGt, "db_get_gt", |t, k| entry(&t, t.tree.get_gt(&*k)?));
-tree_arg_op!(
-    DbInsertEv,
-    DbInsert,
-    "db_insert",
-    insert_arg,
-    2,
-    |t, (k, v)| value_or_null(t.insert(&k, &v)?)
-);
-tree_arg_op!(DbBatchEv, DbBatch, "db_batch", writes_arg, 1, |t, writes| {
+tree_arg_op!(DbGetLtEv, DbGetLt, db_get_lt, |t, k| entry(&t, t.tree.get_lt(&*k)?));
+tree_arg_op!(DbGetGtEv, DbGetGt, db_get_gt, |t, k| entry(&t, t.tree.get_gt(&*k)?));
+tree_arg_op!(DbInsertEv, DbInsert, db_insert, insert_arg, [key, value], |t, (k, v)| {
+    value_or_null(t.insert(&k, &v)?)
+});
+tree_arg_op!(DbBatchEv, DbBatch, db_batch, writes_arg, [ops], |t, writes| {
     t.apply_batch(&writes)?;
     Ok(Value::Null)
 });
-tree_arg_op!(DbGetManyEv, DbGetMany, "db_get_many", many_keys_arg, 1, |t, keys| {
+tree_arg_op!(DbGetManyEv, DbGetMany, db_get_many, many_keys_arg, [keys], |t, keys| {
     let mut vals: LPooled<Vec<Value>> = LPooled::take();
     for k in keys.iter() {
         vals.push(value_or_null(t.tree.get(&**k)?)?);
@@ -746,9 +758,9 @@ tree_arg_op!(DbGetManyEv, DbGetMany, "db_get_many", many_keys_arg, 1, |t, keys| 
 tree_arg_op!(
     DbCompareAndSwapEv,
     DbCompareAndSwap,
-    "db_compare_and_swap",
+    db_compare_and_swap,
     swap_arg,
-    3,
+    [key, old, new],
     |t, (k, old, new)| {
         let old = old.as_ref().map(|v| v.as_slice());
         let new = new.as_ref().map(|v| v.as_slice());
@@ -763,19 +775,23 @@ tree_arg_op!(
 
 /// A builtin over a db and a name or path.
 macro_rules! db_name_op {
-    ($ev:ident, $alias:ident, $name:literal, |$db:ident, $n:ident: $nt:ty| $body:expr) => {
+    ($ev:ident, $alias:ident, $sig:ident, |$db:ident, $n:ident: $nt:ty| $body:expr) => {
         blocking_op!(
             $ev,
             $alias,
-            $name,
+            $sig,
             (Db, $nt),
-            |cached| Some((get_db(cached, 0)?, cached.get::<$nt>(1)?)),
+            [$n],
+            |cached| Some((
+                get_db(cached, crate::sig::$sig::index::db)?,
+                cached.get::<$nt>(crate::sig::$sig::index::$n)?,
+            )),
             |($db, $n)| $body
         );
     };
 }
 
-db_name_op!(DbGetTypeEv, DbGetType, "db_get_type", |db, name: Option<ArcStr>| {
+db_name_op!(DbGetTypeEv, DbGetType, db_get_type, |db, name: Option<ArcStr>| {
     let key = meta_key(name.as_ref())?;
     match db.open_tree(META_TREE)?.get(key.as_bytes())? {
         None => Ok(Value::Null),
@@ -786,7 +802,7 @@ db_name_op!(DbGetTypeEv, DbGetType, "db_get_type", |db, name: Option<ArcStr>| {
     }
 });
 
-db_name_op!(DbDropTreeEv, DbDropTree, "db_drop_tree", |db, name: ArcStr| {
+db_name_op!(DbDropTreeEv, DbDropTree, db_drop_tree, |db, name: ArcStr| {
     meta_key(Some(&name))?;
     let _creating = db.creating.lock();
     let existed = db.drop_tree(name.as_bytes())?;
@@ -807,7 +823,7 @@ struct ExportData {
     trees: Vec<ExportTree>,
 }
 
-db_name_op!(DbExportEv, DbExport, "db_export", |db, path: ArcStr| {
+db_name_op!(DbExportEv, DbExport, db_export, |db, path: ArcStr| {
     use std::io::Write;
     let data = ExportData {
         trees: db
@@ -905,40 +921,27 @@ fn import_data(db: &Database, data: ExportData) -> Result<()> {
     }
 }
 
-db_name_op!(DbImportEv, DbImport, "db_import", |db, path: ArcStr| {
+db_name_op!(DbImportEv, DbImport, db_import, |db, path: ArcStr| {
     let buf = std::fs::read(&*path)?;
     let data = ExportData::decode(&mut buf.as_slice())?;
     import_data(&db, data)?;
     Ok(Value::Null)
 });
 
-#[derive(Debug, Default)]
-pub(crate) struct DbOpenEv;
-
-impl EvalCachedAsync for DbOpenEv {
-    type Args = ArcStr;
-
-    const NAME: &str = "db_open";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<ArcStr>(0)
-    }
-
-    async fn eval(path: Self::Args) -> Value {
-        match open_db(path).await {
-            Ok(inner) => DB_WRAPPER.wrap(DbValue { inner }),
-            Err(e) => errf!("DbError", "{e:#}"),
-        }
+#[builtin]
+pub(crate) async fn db_open(path: ArcStr) -> Value {
+    match open_db(path).await {
+        Ok(inner) => DB_WRAPPER.wrap(DbValue { inner }),
+        Err(e) => errf!("DbError", "{e:#}"),
     }
 }
-
-graphix_package_core::unit_image_state!(DbOpenEv);
-pub(crate) type DbOpen = CachedArgsAsync<DbOpenEv>;
 
 /// How a tree opener reaches its tree: `db::tree` from a database,
 /// `db::txn::tree` from a transaction.
 pub(crate) trait TreeOpener: fmt::Debug + Send + Sync + 'static {
     const NAME: &str;
+    /// Where the opener takes the tree's name, among its arguments.
+    const TREE_NAME: usize;
     type Handle: fmt::Debug + Send + Sync + 'static;
 
     fn handle(cached: &CachedVals) -> Option<Self::Handle>;
@@ -1010,7 +1013,7 @@ impl<O: TreeOpener> EvalCachedAsync for OpenTreeEv<O> {
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
         let h = O::handle(cached)?;
-        let name = cached.get::<Option<ArcStr>>(1)?;
+        let name = cached.get::<Option<ArcStr>>(O::TREE_NAME)?;
         Some((h, name, self.types.clone()))
     }
 
@@ -1023,11 +1026,12 @@ impl<O: TreeOpener> EvalCachedAsync for OpenTreeEv<O> {
 pub(crate) struct FromDb;
 
 impl TreeOpener for FromDb {
-    const NAME: &str = "db_tree";
+    const NAME: &str = crate::sig::db_tree::NAME;
+    const TREE_NAME: usize = crate::sig::db_tree::index::name;
     type Handle = Db;
 
     fn handle(cached: &CachedVals) -> Option<Db> {
-        get_db(cached, 0)
+        get_db(cached, crate::sig::db_tree::index::db)
     }
 
     fn open(
@@ -1085,9 +1089,9 @@ pub(crate) mod test {
     tree_arg_op!(
         EncodingProbeEv,
         EncodingProbe,
-        "db_encoding_probe",
+        db_get,
         probe_key_arg,
-        1,
+        [key],
         |tree, key| value_or_null(tree.tree.get(&*key)?)
     );
 

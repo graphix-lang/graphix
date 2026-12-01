@@ -65,23 +65,27 @@ fn wrap_cursor(iter: Result<Option<sled::Iter>>, tree: Tree) -> Value {
     })
 }
 
-fn get_cursor(cached: &CachedVals) -> Option<Cursor> {
-    cached.abstract_arg::<CursorValue>(0).map(|c| c.inner.clone())
+fn get_cursor(cached: &CachedVals, idx: usize) -> Option<Cursor> {
+    cached.abstract_arg::<CursorValue>(idx).map(|c| c.inner.clone())
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct DbCursorNewEv;
 
 impl<R: Rt> EvalCached<R> for DbCursorNewEv {
-    const NAME: &str = "db_cursor_new";
+    const NAME: &str = crate::sig::db_cursor_new::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
-        let tree = get_tree_inner(from, 1)?;
-        let iter = write_marked_data(ctx, from.value(0)?).map(|prefix| match prefix {
-            Value::Null => Some(tree.tree.iter()),
-            v => encode_prefix(tree.key_typ, &v).ok().map(|p| tree.tree.scan_prefix(&*p)),
-        });
+        use crate::sig::db_cursor_new::index as a;
+        let tree = get_tree_inner(from, a::t)?;
+        let iter =
+            write_marked_data(ctx, from.value(a::prefix)?).map(|prefix| match prefix {
+                Value::Null => Some(tree.tree.iter()),
+                v => encode_prefix(tree.key_typ, &v)
+                    .ok()
+                    .map(|p| tree.tree.scan_prefix(&*p)),
+            });
         Some(wrap_cursor(iter, tree))
     }
 }
@@ -108,13 +112,14 @@ fn parse_bound(key_typ: Option<Typ>, v: &Value) -> Option<Option<Bound<Vec<u8>>>
 pub(crate) struct DbCursorRangeEv;
 
 impl<R: Rt> EvalCached<R> for DbCursorRangeEv {
-    const NAME: &str = "db_cursor_range";
+    const NAME: &str = crate::sig::db_cursor_range::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
-        let tree = get_tree_inner(from, 2)?;
-        let lo = write_marked_data(ctx, from.value(0)?);
-        let hi = write_marked_data(ctx, from.value(1)?);
+        use crate::sig::db_cursor_range::index as a;
+        let tree = get_tree_inner(from, a::t)?;
+        let lo = write_marked_data(ctx, from.value(a::start)?);
+        let hi = write_marked_data(ctx, from.value(a::end)?);
         let iter = match (lo, hi) {
             (Err(e), _) | (_, Err(e)) => Err(e),
             (Ok(lo), Ok(hi)) => {
@@ -135,13 +140,14 @@ pub(crate) struct DbCursorReadEv;
 impl EvalCachedAsync for DbCursorReadEv {
     type Args = Cursor;
 
-    const NAME: &str = "db_cursor_read";
+    const NAME: &str = crate::sig::db_cursor_read::NAME;
     const CANCEL_SAFE: bool = false;
     const DATA_RESULT: bool = true;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.value(1)?;
-        get_cursor(cached)
+        use crate::sig::db_cursor_read::index as a;
+        cached.value(a::trigger)?;
+        get_cursor(cached, a::c)
     }
 
     fn eval(c: Self::Args) -> impl Future<Output = Value> + Send {
@@ -158,12 +164,13 @@ pub(crate) struct DbCursorReadManyEv;
 impl EvalCachedAsync for DbCursorReadManyEv {
     type Args = (Cursor, i64);
 
-    const NAME: &str = "db_cursor_read_many";
+    const NAME: &str = crate::sig::db_cursor_read_many::NAME;
     const CANCEL_SAFE: bool = false;
     const DATA_RESULT: bool = true;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((get_cursor(cached)?, cached.get::<i64>(1)?))
+        use crate::sig::db_cursor_read_many::index as a;
+        Some((get_cursor(cached, a::c)?, cached.get::<i64>(a::n)?))
     }
 
     fn eval((c, n): Self::Args) -> impl Future<Output = Value> + Send {

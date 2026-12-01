@@ -7,7 +7,7 @@ use bytes::Bytes;
 use calamine::{Data, Reader, Sheets, open_workbook_auto_from_rs};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use graphix_compiler::errf;
-use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
+use graphix_derive::builtin;
 use netidx_value::{ValArray, Value};
 use poolshark::local::LPooled;
 use quick_xml::events::{BytesStart, Event};
@@ -429,31 +429,12 @@ fn grid(mut cells: Cells) -> Value {
     Value::Array(ValArray::from_iter_exact(out.drain(..)))
 }
 
-#[derive(Debug, Default)]
-struct XlsSheetsEv;
-
-impl EvalCachedAsync for XlsSheetsEv {
-    type Args = Bytes;
-
-    const NAME: &str = "xls_sheets";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<Bytes>(0)
-    }
-
-    fn eval(input: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            task::spawn_blocking(move || parse_sheets(Cursor::new(input)))
-                .await
-                .unwrap_or_else(|e| errf!("XlsError", "{e}"))
-        }
-    }
+#[builtin]
+async fn xls_sheets(input: Bytes) -> Value {
+    task::spawn_blocking(move || parse_sheets(Cursor::new(input)))
+        .await
+        .unwrap_or_else(|e| errf!("XlsError", "{e}"))
 }
-
-type XlsSheets = CachedArgsAsync<XlsSheetsEv>;
-
-#[derive(Debug, Default)]
-struct XlsReadEv;
 
 // CR claude for claude: [bug/medium] This eval and XlsSheetsEv run their parse on
 // spawn_blocking but keep CANCEL_SAFE at its default, true, though the trait lists work
@@ -463,33 +444,18 @@ struct XlsReadEv;
 // ~290 MB for one). Fix: const CANCEL_SAFE: bool = false on both, so the next call
 // waits for the old parse (waits_on_old). probe:
 // design/review-2026-11-16/repro/small-pkgs-xls-blocking-cancel.sh (small-pkgs-05)
-impl EvalCachedAsync for XlsReadEv {
-    type Args = (Bytes, ArcStr);
-
-    const NAME: &str = "xls_read";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((cached.get::<Bytes>(0)?, cached.get::<ArcStr>(1)?))
-    }
-
-    fn eval((input, sheet): Self::Args) -> impl Future<Output = Value> + Send {
-        // a parse holds its thread for its whole length: not a runtime worker's
-        async move {
-            task::spawn_blocking(move || parse_sheet(Cursor::new(input), &sheet))
-                .await
-                .unwrap_or_else(|e| errf!("XlsError", "{e}"))
-        }
-    }
+#[builtin]
+async fn xls_read(input: Bytes, sheet: ArcStr) -> Value {
+    // a parse holds its thread for its whole length: not a runtime worker's
+    task::spawn_blocking(move || parse_sheet(Cursor::new(input), &sheet))
+        .await
+        .unwrap_or_else(|e| errf!("XlsError", "{e}"))
 }
-
-type XlsRead = CachedArgsAsync<XlsReadEv>;
-
-graphix_package_core::unit_image_state!(XlsSheetsEv, XlsReadEv);
 
 graphix_derive::defpackage! {
     builtins => [
-        XlsSheets,
-        XlsRead,
+        xls_sheets,
+        xls_read,
     ],
 }
 

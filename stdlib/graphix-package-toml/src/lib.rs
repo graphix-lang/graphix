@@ -12,6 +12,7 @@ use graphix_compiler::{
     errf,
     typ::{FnType, Type, Unnamed, toml_root_refusal},
 };
+use graphix_derive::builtin;
 use graphix_package_core::{
     CachedArgs, CastTarget, Form, Keys, ReadFormat, ReadInput, Shape, TypedRead,
     f32_as_written, shape,
@@ -235,57 +236,44 @@ impl ReadFormat for Toml {
 
 type TomlRead = CachedArgs<TypedRead<Toml>>;
 
-/// `[pretty, value]` as TOML, `value` written as its type at the call
-/// site says, or the error to answer with.
-fn encode(env: &Env, ft: &FnType, args: &[Value]) -> Option<Result<String, Value>> {
-    let pretty = graphix_package_core::fast_get::<bool>(args, 0)?;
-    let toml_val = match value_to_toml(env, ft.args.get(1).map(|a| &a.typ), args.get(1)?)
-    {
+/// `value` as TOML, written as its type `typ` at the call site says, or
+/// the error to answer with.
+fn encode(
+    env: &Env,
+    typ: Option<&Type>,
+    pretty: bool,
+    value: &Value,
+) -> Result<String, Value> {
+    let toml_val = match value_to_toml(env, typ, value) {
         Ok(t) => t,
-        Err(e) => return Some(Err(errf!("TomlError", "{e}"))),
+        Err(e) => return Err(errf!("TomlError", "{e}")),
     };
     let res = if pretty {
         toml::to_string_pretty(&toml_val)
     } else {
         toml::to_string(&toml_val)
     };
-    Some(res.map_err(|e| errf!("TomlError", "{e}")))
+    res.map_err(|e| errf!("TomlError", "{e}"))
 }
 
-fn fc_write_str(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
-    Some(
-        encode(env, ft, args)?
-            .map_or_else(|e| e, |s| Value::String(ArcStr::from(s.as_str()))),
-    )
+#[builtin(cached, typed)]
+fn toml_write_str(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+    use crate::sig::toml_write_str::index as a;
+    encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)
+        .map_or_else(|e| e, |s| Value::String(ArcStr::from(s.as_str())))
 }
 
-graphix_package_core::typed_fast_builtin!(
-    TomlWriteStr,
-    TomlWriteStrEv,
-    "toml_write_str",
-    fc_write_str; cached
-);
-
-fn fc_write_bytes(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
-    Some(
-        encode(env, ft, args)?.map_or_else(
-            |e| e,
-            |s| Value::Bytes(PBytes::new(Bytes::from(s.into_bytes()))),
-        ),
-    )
+#[builtin(cached, typed)]
+fn toml_write_bytes(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+    use crate::sig::toml_write_bytes::index as a;
+    encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)
+        .map_or_else(|e| e, |s| Value::Bytes(PBytes::new(Bytes::from(s.into_bytes()))))
 }
-
-graphix_package_core::typed_fast_builtin!(
-    TomlWriteBytes,
-    TomlWriteBytesEv,
-    "toml_write_bytes",
-    fc_write_bytes; cached
-);
 
 graphix_derive::defpackage! {
     builtins => [
         TomlRead,
-        TomlWriteStr,
-        TomlWriteBytes,
+        toml_write_str,
+        toml_write_bytes,
     ],
 }

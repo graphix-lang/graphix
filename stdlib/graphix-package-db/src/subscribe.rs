@@ -184,7 +184,7 @@ impl DbSubscribe {
 
 impl<R: Rt> BuiltIn<R> for DbSubscribe {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "db_subscription_new";
+    const NAME: &str = crate::sig::db_subscription_new::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -218,9 +218,10 @@ impl DbSubscribe {
     /// current bind id; a prefix no key can have watches nothing, and one
     /// that cannot be written as data is the error.
     fn watch<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) -> Result<()> {
+        use crate::sig::db_subscription_new::index as a;
         self.stop();
-        let Some(tree) = get_tree_inner(&self.args, 1) else { return Ok(()) };
-        let prefix = match self.args.value(0).map(|v| write_marked_data(ctx, v)) {
+        let Some(tree) = get_tree_inner(&self.args, a::t) else { return Ok(()) };
+        let prefix = match self.args.value(a::prefix).map(|v| write_marked_data(ctx, v)) {
             None => return Ok(()),
             Some(Err(e)) => return Err(e),
             Some(Ok(Value::Null)) => Ok(GPooled::orphan(vec![])),
@@ -253,7 +254,9 @@ impl<R: Rt> Apply<R> for DbSubscribe {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let previous = [self.args.value(0).cloned(), self.args.value(1).cloned()];
+        use crate::sig::db_subscription_new::index as a;
+        let prefix = self.args.value(a::prefix).cloned();
+        let t = self.args.value(a::t).cloned();
         match self.args.update(ctx, from) {
             Invocation::Bottom { fresh } => {
                 self.stop();
@@ -262,7 +265,8 @@ impl<R: Rt> Apply<R> for DbSubscribe {
             Invocation::Fired => {
                 self.slept = WakeBit::default();
                 if self.abort.is_some()
-                    && self.args.values().eq(previous.iter().map(Option::as_ref))
+                    && self.args.value(a::prefix) == prefix.as_ref()
+                    && self.args.value(a::t) == t.as_ref()
                 {
                     return self.out.retag(Tag::FIRED);
                 }
@@ -336,7 +340,7 @@ fn scan_db_events(
 }
 
 macro_rules! db_event_accessor {
-    ($name:ident, $builtin_name:expr, $convert:expr) => {
+    ($name:ident, $sig:ident, $convert:expr) => {
         #[derive(Debug)]
         pub(crate) struct $name {
             top_id: ExprId,
@@ -355,7 +359,7 @@ macro_rules! db_event_accessor {
 
         impl<R: Rt> BuiltIn<R> for $name {
             const EFFECT: Effect = Effect::Async;
-            const NAME: &str = $builtin_name;
+            const NAME: &str = crate::sig::$sig::NAME;
 
             fn init<'a, 'b, 'c, 'd>(
                 ctx: &'a mut CompileCtx<R>,
@@ -435,7 +439,8 @@ macro_rules! db_event_accessor {
                         if let Some(bid) = self.bind_id.take() {
                             ctx.release_var(bid, self.top_id);
                         }
-                        self.bind_id = self.cached.value(0).and_then(extract_sub_bind_id);
+                        let sub = self.cached.value(crate::sig::$sig::index::sub);
+                        self.bind_id = sub.and_then(extract_sub_bind_id);
                         if let Some(bid) = self.bind_id {
                             ctx.ref_var(bid, self.top_id);
                         }
@@ -470,7 +475,7 @@ macro_rules! db_event_accessor {
     };
 }
 
-db_event_accessor!(DbOnChange, "db_subscription_on_change", |se| Some(match se {
+db_event_accessor!(DbOnChange, db_subscription_on_change, |se| Some(match se {
     DbEvent::Insert { key, value } => {
         rep::make_variant(literal!("Insert"), [key.clone(), value.clone()])
     }
@@ -479,7 +484,7 @@ db_event_accessor!(DbOnChange, "db_subscription_on_change", |se| Some(match se {
     }
 }));
 
-db_event_accessor!(DbOnInsert, "db_subscription_on_insert", |se| match se {
+db_event_accessor!(DbOnInsert, db_subscription_on_insert, |se| match se {
     DbEvent::Insert { key, value } => {
         #[derive(IntoValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -492,7 +497,7 @@ db_event_accessor!(DbOnInsert, "db_subscription_on_insert", |se| match se {
     DbEvent::Remove { .. } => None,
 });
 
-db_event_accessor!(DbOnRemove, "db_subscription_on_remove", |se| match se {
+db_event_accessor!(DbOnRemove, db_subscription_on_remove, |se| match se {
     DbEvent::Remove { key } => {
         #[derive(IntoValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]

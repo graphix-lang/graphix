@@ -87,7 +87,7 @@ impl Rand {
 
 impl<R: Rt> BuiltIn<R> for Rand {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "rand";
+    const NAME: &str = crate::sig::rand::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -137,7 +137,9 @@ impl<R: Rt> Apply<R> for Rand {
             Invocation::Bottom { fresh } => return self.out.set_bottom(fresh),
             Invocation::Quiet => None,
             Invocation::Fired => {
-                match (self.args.value(0), self.args.value(1), self.args.value(2)) {
+                use crate::sig::rand::index as a;
+                let args = &self.args;
+                match (args.value(a::start), args.value(a::end), args.value(a::clock)) {
                     (Some(start), Some(end), Some(_)) => gen_cases!(
                         start, end; F32, F64; I8, I16, I32, I64, Z32, Z64, U8, U16, U32,
                         U64, V32, V64
@@ -170,7 +172,7 @@ impl Pick {
 
 impl<R: Rt> BuiltIn<R> for Pick {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "rand_pick";
+    const NAME: &str = crate::sig::rand_pick::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -199,7 +201,7 @@ impl<R: Rt> Apply<R> for Pick {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         // a bottom input is a bottom output
-        let tv = from[0].update(ctx);
+        let tv = from[crate::sig::rand_pick::index::a].update(ctx);
         if tv.tag().is_bottom() {
             return self.out.set_bottom(tv.tag().triggers());
         }
@@ -231,7 +233,7 @@ impl Shuffle {
 
 impl<R: Rt> BuiltIn<R> for Shuffle {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "rand_shuffle";
+    const NAME: &str = crate::sig::rand_shuffle::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -260,7 +262,7 @@ impl<R: Rt> Apply<R> for Shuffle {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         // a bottom input is a bottom output
-        let tv = from[0].update(ctx);
+        let tv = from[crate::sig::rand_shuffle::index::a].update(ctx);
         if tv.tag().is_bottom() {
             return self.out.set_bottom(tv.tag().triggers());
         }

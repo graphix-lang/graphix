@@ -231,7 +231,7 @@ impl Parse {
 
 impl<R: Rt> BuiltIn<R> for Parse {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "args_parse";
+    const NAME: &str = crate::sig::args_parse::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -269,7 +269,9 @@ impl<R: Rt> Apply<R> for Parse {
         // from[0]'s tag is bottom. probe:
         // design/review-2026-11-16/repro/small-pkgs-args-bottom-rides.gx
         // (small-pkgs-03)
-        let Some(tv) = graphix_package_core::seam_tick(from[0].update(ctx)) else {
+        let Some(tv) = graphix_package_core::seam_tick(
+            from[crate::sig::args_parse::index::cmd].update(ctx),
+        ) else {
             return self.out.ride();
         };
         let spec = tv.value_cloned();

@@ -7,6 +7,7 @@ use graphix_compiler::{
     CompileCtx, ExecCtx, Node, Rt, Scope, errf, expr::ExprId, image::ImageBuf,
     node::coretraits, typ::FnType,
 };
+use graphix_derive::builtin;
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, CastTarget, EvalCachedAsync, ImageState, Reaped,
     elements_array, unnamed,
@@ -31,12 +32,7 @@ graphix_package_core::impl_abstract_arc!(
     static CONNECTION_WRAPPER = "sqlite::Connection"
 );
 
-/// The connection argument `cached` holds first.
-fn conn(cached: &CachedVals) -> Option<Conn> {
-    conn_at(cached, 0)
-}
-
-fn conn_at(cached: &CachedVals, i: usize) -> Option<Conn> {
+fn conn(cached: &CachedVals, i: usize) -> Option<Conn> {
     cached.abstract_arg::<ConnectionValue>(i).map(|c| c.inner.clone())
 }
 
@@ -109,29 +105,16 @@ where
     .await
 }
 
-#[derive(Debug, Default)]
-struct SqliteOpenEv;
-
-impl EvalCachedAsync for SqliteOpenEv {
-    type Args = ArcStr;
-
-    const NAME: &str = "sqlite_open";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<ArcStr>(0)
-    }
-
-    fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
-        blocking(move || match rusqlite::Connection::open(&*path) {
-            Err(e) => errf!("SqliteError", "{e}"),
-            Ok(conn) => CONNECTION_WRAPPER.wrap(ConnectionValue {
-                inner: Arc::new(Reaped::new(Mutex::new(Some(conn)))),
-            }),
-        })
-    }
+#[builtin]
+async fn sqlite_open(path: ArcStr) -> Value {
+    blocking(move || match rusqlite::Connection::open(&*path) {
+        Err(e) => errf!("SqliteError", "{e}"),
+        Ok(conn) => CONNECTION_WRAPPER.wrap(ConnectionValue {
+            inner: Arc::new(Reaped::new(Mutex::new(Some(conn)))),
+        }),
+    })
+    .await
 }
-
-type SqliteOpen = CachedArgsAsync<SqliteOpenEv>;
 
 #[derive(Debug, Default)]
 struct SqliteExecEv;
@@ -139,13 +122,14 @@ struct SqliteExecEv;
 impl EvalCachedAsync for SqliteExecEv {
     type Args = (Conn, ArcStr, ValArray);
 
-    const NAME: &str = "sqlite_exec";
+    const NAME: &str = crate::sig::sqlite_exec::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let conn = conn(cached)?;
-        let sql = cached.get::<ArcStr>(1)?;
-        let params = elements_array(cached.value(2)?)?;
+        use crate::sig::sqlite_exec::index as a;
+        let conn = conn(cached, a::conn)?;
+        let sql = cached.get::<ArcStr>(a::sql)?;
+        let params = elements_array(cached.value(a::params)?)?;
         Some((conn, sql, params))
     }
 
@@ -171,12 +155,13 @@ struct SqliteExecBatchEv;
 impl EvalCachedAsync for SqliteExecBatchEv {
     type Args = (Conn, ArcStr);
 
-    const NAME: &str = "sqlite_exec_batch";
+    const NAME: &str = crate::sig::sqlite_exec_batch::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let conn = conn(cached)?;
-        let sql = cached.get::<ArcStr>(1)?;
+        use crate::sig::sqlite_exec_batch::index as a;
+        let conn = conn(cached, a::conn)?;
+        let sql = cached.get::<ArcStr>(a::sql)?;
         Some((conn, sql))
     }
 
@@ -230,7 +215,7 @@ impl ImageState for QueryEv {
 // the overtaking the CR describes was found by reading and is not reproduced, so a
 // revert to true would pass the suite.
 impl EvalCachedAsync for QueryEv {
-    const NAME: &str = "sqlite_query";
+    const NAME: &str = crate::sig::sqlite_query::NAME;
     const CANCEL_SAFE: bool = false;
     type Args = (bool, Conn, ArcStr, ValArray);
 
@@ -265,10 +250,11 @@ impl EvalCachedAsync for QueryEv {
     }
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let strict = cached.get::<bool>(0)?;
-        let conn = conn_at(cached, 1)?;
-        let sql = cached.get::<ArcStr>(2)?;
-        let params = elements_array(cached.value(3)?)?;
+        use crate::sig::sqlite_query::index as a;
+        let strict = cached.get::<bool>(a::strict)?;
+        let conn = conn(cached, a::conn)?;
+        let sql = cached.get::<ArcStr>(a::sql)?;
+        let params = elements_array(cached.value(a::params)?)?;
         Some((strict, conn, sql, params))
     }
 
@@ -338,18 +324,18 @@ impl EvalCachedAsync for QueryEv {
 type SqliteQuery = CachedArgsAsync<QueryEv>;
 
 macro_rules! simple_sql_builtin {
-    ($ev_name:ident, $type_name:ident, $builtin_name:literal, $sql:literal) => {
+    ($ev_name:ident, $type_name:ident, $sig:ident, $sql:literal) => {
         #[derive(Debug, Default)]
         struct $ev_name;
 
         impl EvalCachedAsync for $ev_name {
             type Args = Conn;
 
-            const NAME: &str = $builtin_name;
+            const NAME: &str = crate::sig::$sig::NAME;
             const CANCEL_SAFE: bool = false;
 
             fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-                conn(cached)
+                conn(cached, crate::sig::$sig::index::conn)
             }
 
             fn eval(conn_arc: Self::Args) -> impl Future<Output = Value> + Send {
@@ -369,9 +355,9 @@ macro_rules! simple_sql_builtin {
     };
 }
 
-simple_sql_builtin!(SqliteBeginEv, SqliteBegin, "sqlite_begin", "BEGIN");
-simple_sql_builtin!(SqliteCommitEv, SqliteCommit, "sqlite_commit", "COMMIT");
-simple_sql_builtin!(SqliteRollbackEv, SqliteRollback, "sqlite_rollback", "ROLLBACK");
+simple_sql_builtin!(SqliteBeginEv, SqliteBegin, sqlite_begin, "BEGIN");
+simple_sql_builtin!(SqliteCommitEv, SqliteCommit, sqlite_commit, "COMMIT");
+simple_sql_builtin!(SqliteRollbackEv, SqliteRollback, sqlite_rollback, "ROLLBACK");
 
 #[derive(Debug, Default)]
 struct SqliteCloseEv;
@@ -379,11 +365,11 @@ struct SqliteCloseEv;
 impl EvalCachedAsync for SqliteCloseEv {
     type Args = Conn;
 
-    const NAME: &str = "sqlite_close";
+    const NAME: &str = crate::sig::sqlite_close::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        conn(cached)
+        conn(cached, crate::sig::sqlite_close::index::conn)
     }
 
     fn eval(conn_arc: Self::Args) -> impl Future<Output = Value> + Send {
@@ -396,16 +382,11 @@ impl EvalCachedAsync for SqliteCloseEv {
 
 type SqliteClose = CachedArgsAsync<SqliteCloseEv>;
 
-graphix_package_core::unit_image_state!(
-    SqliteOpenEv,
-    SqliteExecEv,
-    SqliteExecBatchEv,
-    SqliteCloseEv,
-);
+graphix_package_core::unit_image_state!(SqliteExecEv, SqliteExecBatchEv, SqliteCloseEv);
 
 graphix_derive::defpackage! {
     builtins => [
-        SqliteOpen,
+        sqlite_open,
         SqliteExec,
         SqliteExecBatch,
         SqliteQuery,

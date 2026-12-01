@@ -15,8 +15,8 @@ use subscribe::{DbOnChange, DbOnInsert, DbOnRemove, DbSubscribe};
 use tree::{
     DbBatch, DbChecksum, DbCompareAndSwap, DbContainsKey, DbDropTree, DbExport, DbFirst,
     DbFlush, DbGenerateId, DbGet, DbGetGt, DbGetLt, DbGetMany, DbGetType, DbImport,
-    DbInsert, DbIsEmpty, DbLast, DbLen, DbOpen, DbPopMax, DbPopMin, DbRemove,
-    DbSizeOnDisk, DbTree, DbTreeNames, DbWasRecovered,
+    DbInsert, DbIsEmpty, DbLast, DbLen, DbPopMax, DbPopMin, DbRemove, DbSizeOnDisk,
+    DbTree, DbTreeNames, DbWasRecovered, db_open,
 };
 use txn::{
     DbTxnBatch, DbTxnBegin, DbTxnCommit, DbTxnGet, DbTxnInsert, DbTxnRemove,
@@ -28,7 +28,7 @@ pub use tree::{DbValue, TreeValue};
 graphix_derive::defpackage! {
     builtins => [
         DbGetType,
-        DbOpen,
+        db_open,
         DbFlush,
         DbGenerateId,
         DbTreeNames,
