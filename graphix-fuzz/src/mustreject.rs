@@ -758,6 +758,25 @@ fn names(t: &Type, name: &str) -> bool {
     found
 }
 
+/// The variables `l` declares that its signature holds: one a parameter,
+/// the return or the throws names, or the bound of one held.
+fn held_constraints(l: &LambdaExpr) -> Arc<[(TVar, Type)]> {
+    let written = || {
+        let args = l.args.iter().filter_map(|a| a.constraint.as_ref());
+        args.chain(l.vargs.iter().flatten()).chain(&l.rtype).chain(&l.throws)
+    };
+    let name = |i: usize| &*l.constraints[i].0.name;
+    let mut held: Vec<bool> =
+        (0..l.constraints.len()).map(|i| written().any(|t| names(t, name(i)))).collect();
+    while let Some(i) = (0..held.len()).find(|i| {
+        let bounds = l.constraints.iter().zip(&held).filter(|(_, h)| **h);
+        !held[*i] && bounds.map(|((_, b), _)| b).any(|b| names(b, name(*i)))
+    }) {
+        held[i] = true;
+    }
+    l.constraints.iter().zip(held).filter(|(_, h)| *h).map(|(c, _)| c.clone()).collect()
+}
+
 /// Whether `t` or a part of it satisfies `p`; a function's parts are not
 /// walked.
 fn holds(t: &Type, p: &impl Fn(&Type) -> bool) -> bool {
@@ -1994,6 +2013,7 @@ fn mono_reuse(
         };
         first.constraint = Some(Type::Primitive((*ta).into()));
         narrow.args = Arc::from(args);
+        narrow.constraints = held_constraints(&narrow);
         let narrowed = ExprKind::Lambda(Arc::new(narrow)).to_expr_nopos();
         let write = ExprKind::Connect {
             name: ModPath::from(["tm__1"]),

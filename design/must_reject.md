@@ -95,7 +95,9 @@ whose first parameter's declared variable another parameter or the return
 holds: the copy narrowed to one type asks its body to take the two as one,
 which the definition refuses ("['a, T] must be one type").
 Mutation: route the lambda through a binding something writes, and write
-it the lambda with its first parameter annotated at the first use's type,
+it the lambda with its first parameter annotated at the first use's type
+and without the declared variables that leaves its signature not holding
+(one declared and held nowhere is refused first, for itself),
 `let f = { let tm__0 = |..| ..; let tm__1 = &mut tm__0; *tm__1 <- |x: T,
 ..| ..; tm__0 }`. Rule: a binding something writes is not generalized
 (the value restriction, `CompileCtx::monomorphic`), and `f`, a `let` of a

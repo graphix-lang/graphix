@@ -6740,6 +6740,11 @@ mod tests {
                  let b = f(2.5); (a, g(2), b) }",
                 "mono-reuse#",
             ),
+            // a declared variable the narrowed copy no longer holds goes with it
+            (
+                "{ let f = 'x: NoError |a: 'x| -> i64 { 2; -100 }; f(f(true)) }",
+                "mono-reuse#",
+            ),
             ("{ let f = |#a: i64, x: i64| -> i64 a + x; f(#a: 1, 3) }", "label-unknown#"),
             ("{ let f = |#a: i64, x: i64| -> i64 a + x; f(#a: 1, 3) }", "label-missing#"),
             (
