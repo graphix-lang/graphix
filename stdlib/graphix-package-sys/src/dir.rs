@@ -51,14 +51,14 @@ pub(crate) async fn sys_fs_readdir(
     follow_root_symlink: bool,
     same_filesystem: bool,
     path: ArcStr,
-) -> Value {
+) -> Result<ValArray, Value> {
     let (Ok(max_depth), Ok(min_depth)) =
         (usize::try_from(max_depth), usize::try_from(min_depth))
     else {
-        return ioerr!(InvalidInput, "max_depth and min_depth must be non negative");
+        return Err(ioerr!(InvalidInput, "max_depth and min_depth must be non negative"));
     };
     if max_depth < min_depth {
-        return ioerr!(InvalidInput, "max_depth must be at least min_depth");
+        return Err(ioerr!(InvalidInput, "max_depth must be at least min_depth"));
     }
     let walk = Walk {
         path: path.clone(),
@@ -69,58 +69,52 @@ pub(crate) async fn sys_fs_readdir(
         follow_root_symlink,
         same_filesystem,
     };
-    match tokio::task::spawn_blocking(|| blocking_walkdir(walk)).await {
-        Err(e) => ioerr!(Other, "could not read directory {path}: {e}"),
-        Ok(Err(e)) => io_error(
-            IoKind::of_chain(&e),
-            format_args!("could not read directory {path}: {e:#}"),
-        ),
-        Ok(Ok(mut ents)) => {
-            #[derive(IntoValue)]
-            #[value(shape = "graphix_compiler::rep::GraphixShape")]
-            struct Fields {
-                depth: i64,
-                file_name: ArcStr,
-                kind: Value,
-                path: ArcStr,
-            }
-            let ents = ents.drain(..).map(|ent| {
-                Value::from(Fields {
-                    depth: ent.depth() as i64,
-                    file_name: ArcStr::from(&*ent.file_name().to_string_lossy()),
-                    kind: convert_filetype(ent.file_type()),
-                    path: convert_path(ent.path()),
-                })
-            });
-            Value::Array(ValArray::from_iter_exact(ents))
-        }
+    let mut ents = tokio::task::spawn_blocking(|| blocking_walkdir(walk))
+        .await
+        .map_err(|e| ioerr!(Other, "could not read directory {path}: {e}"))?
+        .map_err(|e| {
+            io_error(
+                IoKind::of_chain(&e),
+                format_args!("could not read directory {path}: {e:#}"),
+            )
+        })?;
+    #[derive(IntoValue)]
+    #[value(shape = "graphix_compiler::rep::GraphixShape")]
+    struct Fields {
+        depth: i64,
+        file_name: ArcStr,
+        kind: Value,
+        path: ArcStr,
     }
+    let ents = ents.drain(..).map(|ent| {
+        Value::from(Fields {
+            depth: ent.depth() as i64,
+            file_name: ArcStr::from(&*ent.file_name().to_string_lossy()),
+            kind: convert_filetype(ent.file_type()),
+            path: convert_path(ent.path()),
+        })
+    });
+    Ok(ValArray::from_iter_exact(ents))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Value {
+pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Result<(), Value> {
     let result = if all {
         tokio::fs::create_dir_all(&*path).await
     } else {
         tokio::fs::create_dir(&*path).await
     };
-    match result {
-        Ok(()) => Value::Null,
-        Err(e) => io_failed(format_args!("could not create directory {path}"), &e),
-    }
+    result.map_err(|e| io_failed(format_args!("could not create directory {path}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_remove_dir(all: bool, path: ArcStr) -> Value {
+pub(crate) async fn sys_fs_remove_dir(all: bool, path: ArcStr) -> Result<(), Value> {
     let result = if all {
         tokio::fs::remove_dir_all(&*path).await
     } else {
         tokio::fs::remove_dir(&*path).await
     };
-    match result {
-        Ok(()) => Value::Null,
-        Err(e) => io_failed(format_args!("could not remove directory {path}"), &e),
-    }
+    result.map_err(|e| io_failed(format_args!("could not remove directory {path}"), &e))
 }
 
 #[cfg(test)]
@@ -132,7 +126,9 @@ mod test {
     async fn readdir_errors_include_path_and_display_text() {
         let dir = tempfile::tempdir().unwrap();
         let path = convert_path(&dir.path().join("missing"));
-        let error = sys_fs_readdir(1, 0, false, false, false, true, path.clone()).await;
+        let error = sys_fs_readdir(1, 0, false, false, false, true, path.clone())
+            .await
+            .unwrap_err();
         assert_path_error(&error, &path);
     }
 }

@@ -37,8 +37,8 @@ fn some_pair(p: Option<(&str, &str)>) -> Value {
     }
 }
 
-fn strings<'a>(it: impl Iterator<Item = &'a str>) -> Value {
-    Value::Array(ValArray::from_iter(it.map(|s| Value::String(ArcStr::from(s)))))
+fn strings<'a>(it: impl Iterator<Item = &'a str>) -> ValArray {
+    ValArray::from_iter(it.map(|s| Value::String(ArcStr::from(s))))
 }
 
 #[builtin]
@@ -77,12 +77,12 @@ fn str_rsplit_once(pat: &str, s: &str) -> Value {
 }
 
 #[builtin]
-fn str_split(pat: &str, s: &str) -> Value {
+fn str_split(pat: &str, s: &str) -> ValArray {
     strings(s.split(pat))
 }
 
 #[builtin]
-fn str_rsplit(pat: &str, s: &str) -> Value {
+fn str_rsplit(pat: &str, s: &str) -> ValArray {
     strings(s.rsplit(pat))
 }
 
@@ -221,71 +221,71 @@ thread_local! {
 
 /// Run `f` over the escape table `esc` configures; an invalid
 /// configuration is the `StrError` value.
-fn with_escape(esc: &Value, f: impl FnOnce(&Escape) -> Value) -> Value {
+fn with_escape<T>(esc: &Value, f: impl FnOnce(&Escape) -> T) -> Result<T, Value> {
     ESCAPES.with(|c| {
         c.borrow_mut()
             .with(esc, || build_escape(esc.clone()), f)
-            .unwrap_or_else(|e| errf!(STR_ERROR, "escape: invalid argument {e:#}"))
+            .map_err(|e| errf!(STR_ERROR, "escape: invalid argument {e:#}"))
     })
 }
 
 #[builtin]
-fn str_escape(esc: &Value, s: &str) -> Value {
-    with_escape(esc, |esc| Value::String(ArcStr::from(esc.escape(s))))
+fn str_escape(esc: &Value, s: &str) -> Result<ArcStr, Value> {
+    with_escape(esc, |esc| ArcStr::from(esc.escape(s)))
 }
 
 #[builtin]
-fn str_unescape(esc: &Value, s: &str) -> Value {
-    with_escape(esc, |esc| Value::String(ArcStr::from(esc.unescape(s))))
+fn str_unescape(esc: &Value, s: &str) -> Result<ArcStr, Value> {
+    with_escape(esc, |esc| ArcStr::from(esc.unescape(s)))
 }
 
 /// What `parts` gives for a positive `n`, or the error.
 fn at_most<'a, I: Iterator<Item = &'a str>>(
     n: i64,
     parts: impl FnOnce(usize) -> I,
-) -> Value {
+) -> Result<ValArray, Value> {
     match n > 0 {
-        true => strings(parts(n as usize)),
-        false => errf!(STR_ERROR, "#n must be > 0, got {n}"),
+        true => Ok(strings(parts(n as usize))),
+        false => Err(errf!(STR_ERROR, "#n must be > 0, got {n}")),
     }
 }
 
 #[builtin]
-fn str_splitn(pat: &str, n: i64, s: &str) -> Value {
+fn str_splitn(pat: &str, n: i64, s: &str) -> Result<ValArray, Value> {
     at_most(n, |n| s.splitn(n, pat))
 }
 
 #[builtin]
-fn str_rsplitn(pat: &str, n: i64, s: &str) -> Value {
+fn str_rsplitn(pat: &str, n: i64, s: &str) -> Result<ValArray, Value> {
     at_most(n, |n| s.rsplitn(n, pat))
 }
 
 /// `s` split into at most `n` parts at `sep` where `esc` does not escape
 /// it. Each is one char and not the other: an escape that is the
 /// separator would escape every separator.
-fn split_esc(n: usize, esc: &str, sep: &str, s: &str) -> Value {
+fn split_esc(n: usize, esc: &str, sep: &str, s: &str) -> Result<ValArray, Value> {
     let Some(esc) = one_char(esc) else {
-        return err!(STR_ERROR, "invalid escape char");
+        return Err(err!(STR_ERROR, "invalid escape char"));
     };
     let Some(sep) = one_char(sep) else {
-        return err!(STR_ERROR, "invalid separator");
+        return Err(err!(STR_ERROR, "invalid separator"));
     };
     match esc == sep {
-        true => err!(STR_ERROR, "escape and separator must differ"),
-        false => strings(split_escaped(s, esc, sep, n)),
+        true => Err(err!(STR_ERROR, "escape and separator must differ")),
+        false => Ok(strings(split_escaped(s, esc, sep, n))),
     }
 }
 
 #[builtin]
-fn str_split_escaped(esc: &str, sep: &str, s: &str) -> Value {
+fn str_split_escaped(esc: &str, sep: &str, s: &str) -> Result<ValArray, Value> {
     split_esc(usize::MAX, esc, sep, s)
 }
 
 #[builtin]
-fn str_splitn_escaped(n: i64, esc: &str, sep: &str, s: &str) -> Value {
+fn str_splitn_escaped(n: i64, esc: &str, sep: &str, s: &str) -> Result<ValArray, Value> {
     match n > 0 {
         true => split_esc(n as usize, esc, sep, s),
-        false => errf!(STR_ERROR, "#n must be > 0, got {n}"),
+        false => Err(errf!(STR_ERROR, "#n must be > 0, got {n}")),
     }
 }
 
@@ -311,7 +311,12 @@ impl std::fmt::Write for Capped<'_> {
 }
 
 #[builtin(typed)]
-fn str_sprintf(env: &Env, _ft: &FnType, fmt: &str, args: &[Value]) -> Value {
+fn str_sprintf(
+    env: &Env,
+    _ft: &FnType,
+    fmt: &str,
+    args: &[Value],
+) -> Result<ArcStr, Value> {
     let composite = |v: &Value| {
         matches!(
             v,
@@ -332,11 +337,11 @@ fn str_sprintf(env: &Env, _ft: &FnType, fmt: &str, args: &[Value]) -> Value {
     let mut buf: LPooled<String> = LPooled::take();
     let mut out = Capped { buf: &mut buf, over: false };
     match netidx_value::printf(&mut out, fmt, args) {
-        Ok(_) => Value::String(ArcStr::from(buf.as_str())),
+        Ok(_) => Ok(ArcStr::from(buf.as_str())),
         Err(_) if out.over => {
-            errf!(STR_ERROR, "the result exceeds the {MAX_SPRINTF} byte limit")
+            Err(errf!(STR_ERROR, "the result exceeds the {MAX_SPRINTF} byte limit"))
         }
-        Err(e) => errf!(STR_ERROR, "{e}"),
+        Err(e) => Err(errf!(STR_ERROR, "{e}")),
     }
 }
 
@@ -351,15 +356,15 @@ fn str_char_len(s: &str) -> i64 {
 }
 
 #[builtin]
-fn str_sub(start: i64, len: i64, s: &ArcStr) -> Value {
+fn str_sub(start: i64, len: i64, s: &ArcStr) -> Result<ArcStr, Value> {
     if start < 0 || len < 0 {
         let (arg, n) = if start < 0 { ("#start", start) } else { ("#len", len) };
-        return errf!(STR_ERROR, "{arg} must be non negative, got {n}");
+        return Err(errf!(STR_ERROR, "{arg} must be non negative, got {n}"));
     }
     // the byte bounds of chars [start, start + len), cut at the end
     let a = s.char_indices().nth(start as usize).map_or(s.len(), |(i, _)| i);
     let b = s[a..].char_indices().nth(len as usize).map_or(s.len(), |(i, _)| a + i);
-    Value::String(match (a, b) {
+    Ok(match (a, b) {
         (0, b) if b == s.len() => s.clone(),
         (a, b) => ArcStr::from(&s[a..b]),
     })

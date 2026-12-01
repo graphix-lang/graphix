@@ -36,10 +36,17 @@ The Rust is an ordinary function named as the builtin is, whose
 parameters are the Graphix parameters BY NAME, in any order:
 
 ```rust
-use arcstr::{ArcStr, literal};
-use graphix_compiler::errf;
+use arcstr::ArcStr;
+use compact_str::format_compact;
 use graphix_derive::{builtin, defpackage};
+use netidx_derive::IntoValue;
 use netidx_value::Value;
+
+#[derive(IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum SizeErr {
+    IOError(ArcStr),
+}
 
 #[builtin]
 fn mylib_repeat(sep: &str, s: &str, n: i64) -> ArcStr {
@@ -52,11 +59,11 @@ fn mylib_any_true(args: &[Value]) -> bool {
 }
 
 #[builtin]
-async fn mylib_size(path: ArcStr) -> Value {
-    match tokio::fs::metadata(&*path).await {
-        Ok(m) => Value::U64(m.len()),
-        Err(e) => errf!(literal!("IOError"), "{path}: {e}"),
-    }
+async fn mylib_size(path: ArcStr) -> Result<u64, SizeErr> {
+    let m = tokio::fs::metadata(&*path)
+        .await
+        .map_err(|e| SizeErr::IOError(format_compact!("{path}: {e}").as_str().into()))?;
+    Ok(m.len())
 }
 
 defpackage! {
@@ -88,9 +95,13 @@ defpackage! {
   never calls it), as `array::sort` and `str::parse` do.
 - **No value versus an error value.** `None` from `-> Option<Value>` is
   no value this cycle: nothing downstream fires and nothing is reported.
-  A failure the caller should see is an error value, `err!(TAG, "..")` /
-  `errf!(TAG, "..{x}")`, with the tag declared in the result type
-  (``Result<T, `MyError(string)>``) so `?` and `catch` can take it.
+  A failure the caller should see is an error value under a `Result<T, E>`
+  signature: return `std::result::Result<T, E>` so `T` is checked against
+  the Graphix `Ok` type and `?` works. `Err(e)` takes any `Into<Value>`:
+  a derived `GraphixShape` `IntoValue` error enum (automatically wrapped
+  in `Value::Error`) or `err!(TAG, "..")` / `errf!(TAG, "..{x}")` (passed
+  through without double wrapping), with the tag declared in the result
+  type (``Result<T, `MyError(string)>``) so `?` and `catch` can take it.
 - **Composite values have a layout only `graphix_compiler::rep`
   knows.** A tuple, struct, variant and list are marked arrays: take
   one as a derived `FromValue` type and answer one as a derived
@@ -112,6 +123,7 @@ defpackage! {
 
 | Graphix type | pure `fn` parameter | `async fn` parameter |
 |---|---|---|
+| `null` | `()` | `()` |
 | `string` | `&str`, `&ArcStr` | `ArcStr` |
 | `bool`, `i64`, `u8`, `f64`, .. | the scalar | the scalar |
 | `v32` `z32` `v64` `z64` | `u32` `i32` `u64` `i64` | the same |
@@ -119,14 +131,20 @@ defpackage! {
 | `bytes` | `&[u8]`, `&PBytes` | `PBytes` |
 | `Array<T>` | `&[Value]`, `&ValArray` | `ValArray` |
 | `Map<K, V>` | `&netidx_value::Map` | `Map` |
-| `[T, null]` | `Option<..>` of T's | `Option<..>` of T's |
+| `[T, null]`, `Option<T>` | `Option<..>` of T's | `Option<..>` of T's |
 | the package's `type Conn;` | `&ConnValue` | `ConnValue` (below) |
 | anything else | `&Value` | `Value` (a clone) |
 | `@args: T` | `args: &[Value]` | not supported |
 
 `&Value` (`Value`) is accepted for every parameter. A result is a
-`Value`, an `Option<Value>` (pure only), or the Rust type of the row
-where the declared result is exactly that type.
+`Value`, an `Option<Value>` (pure only, where `None` is bottom), the
+Rust type of the row where the declared result is that type (`()` for
+`null`; `Option<T>` for `[T, null]` / `Option<T>` in an `async fn` or
+inside `Result`, where `None` is `Value::Null`), or
+`std::result::Result<T, E>` where the declared result is `Result<T, E>`
+(or `[T, Error<E>]`), checking `T` against the declared `Ok` type and
+converting `Err(e)` via `Into<Value>` (wrapping non-error values in
+`Value::Error`).
 
 The table's types are read in place for free and checked at compile
 time. A parameter that is a string, bytes, an array, a map or anything
@@ -176,16 +194,22 @@ struct ConnValue { inner: Arc<Client> }
 
 graphix_package_core::impl_abstract_arc!(ConnValue, static CONN = "mylib::Conn");
 
+#[derive(IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum ConnErr {
+    ConnError(ArcStr),
+}
+
 #[builtin]
-async fn mylib_connect(addr: ArcStr) -> Value {
-    match Client::connect(&addr).await {
-        Ok(c) => ConnValue { inner: Arc::new(c) }.into(),
-        Err(e) => errf!(literal!("ConnError"), "{addr}: {e}"),
-    }
+async fn mylib_connect(addr: ArcStr) -> Result<ConnValue, ConnErr> {
+    let c = Client::connect(&addr)
+        .await
+        .map_err(|e| ConnErr::ConnError(format_compact!("{addr}: {e}").as_str().into()))?;
+    Ok(ConnValue { inner: Arc::new(c) })
 }
 
 #[builtin(cancel_safe = false)]
-async fn mylib_send(conn: ConnValue, data: PBytes) -> Value { .. }
+async fn mylib_send(conn: ConnValue, data: PBytes) -> Result<(), ConnErr> { .. }
 
 #[builtin]
 fn mylib_peer(conn: &ConnValue) -> ArcStr { conn.inner.peer().into() }

@@ -200,13 +200,14 @@ A parameter's Rust type follows its Graphix type:
 
 | Graphix type | Rust parameter |
 |---|---|
+| `null` | `()` |
 | `string` | `&str`, `&ArcStr` |
 | `bool`, `i64`, `u8`, `f64`, ... | the scalar by value (`v32`/`z32` are `u32`/`i32`, `v64`/`z64` are `u64`/`i64`) |
 | `duration`, `datetime`, `decimal` | `std::time::Duration`, `chrono::DateTime<Utc>`, `rust_decimal::Decimal` |
 | `bytes` | `&[u8]`, `&PBytes` |
 | `Array<T>` | `&[Value]`, `&ValArray` |
 | `Map<K, V>` | `&netidx_value::Map` |
-| `[T, null]` | `Option<..>` of `T`'s |
+| `[T, null]`, `Option<T>` | `Option<..>` of `T`'s |
 | anything else | `&Value` |
 
 `&Value` reads every parameter, so it is always allowed: use it for a
@@ -256,11 +257,19 @@ parameter and the value. A scalar (`i64`, `bool`, `f64`, ...) is never
 converted this way: it is its exact Rust type, or a compile error.
 
 The function answers a `Value`; or `Option<Value>`, where `None` is no
-value this cycle; or, where the declared result is exactly one of the
-table's types, that type (`bool`, `i64`, `ArcStr`, `ValArray`, ...); or,
-where the result is a string, bytes, an array, a map or has parts, any
-type that is `Into<Value>` (a `Vec<T>`, a struct deriving `IntoValue`
-with the same `shape`).
+value this cycle; or, where the declared result is one of the table's
+types, that type (`()`, `bool`, `i64`, `ArcStr`, `ValArray`, ...; or
+`Option<T>` for `[T, null]` / `Option<T>` in an `async fn` or inside
+`Result`, where `None` is `Value::Null`); or, where the result is a
+string, bytes, an array, a map or has parts, any type that is
+`Into<Value>` (a `Vec<T>`, a struct deriving `IntoValue` with the same
+`shape`). Where the declared result is `Result<T, E>` (or
+`[T, Error<E>]`), the function may return `std::result::Result<T, E>`,
+in a pure `fn` or an `async fn`: `T` is checked against the declared
+`Ok` type, `?` works as usual, and `Err(e)` accepts any `Into<Value>` —
+a derived `GraphixShape` `IntoValue` error enum is wrapped in
+`Value::Error` automatically, while an error from `err!` / `errf!`
+passes through unchanged.
 
 For example, the smallest of its arguments:
 
@@ -319,15 +328,22 @@ val size: fn(path: string) -> Result<u64, `IOError(string)>;
 ```
 
 ```rust
-use arcstr::{ArcStr, literal};
-use graphix_compiler::errf;
+use arcstr::ArcStr;
+use compact_str::format_compact;
+use netidx_derive::IntoValue;
+
+#[derive(IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum SizeErr {
+    IOError(ArcStr),
+}
 
 #[builtin]
-async fn mylib_size(path: ArcStr) -> Value {
-    match tokio::fs::metadata(&*path).await {
-        Ok(m) => Value::U64(m.len()),
-        Err(e) => errf!(literal!("IOError"), "{path}: {e}"),
-    }
+async fn mylib_size(path: ArcStr) -> Result<u64, SizeErr> {
+    let m = tokio::fs::metadata(&*path)
+        .await
+        .map_err(|e| SizeErr::IOError(format_compact!("{path}: {e}").as_str().into()))?;
+    Ok(m.len())
 }
 ```
 
@@ -382,20 +398,26 @@ builtins. An `async fn` takes it by value (a clone of the `Arc`), a
 pure `fn` by reference, and `.into()` makes a value of one:
 
 ```rust
+#[derive(IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum ConnErr {
+    ConnError(ArcStr),
+}
+
 #[builtin]
-async fn mylib_connect(addr: ArcStr) -> Value {
-    match Client::connect(&addr).await {
-        Ok(client) => ConnValue { inner: Arc::new(client) }.into(),
-        Err(e) => errf!(literal!("ConnError"), "{addr}: {e}"),
-    }
+async fn mylib_connect(addr: ArcStr) -> Result<ConnValue, ConnErr> {
+    let client = Client::connect(&addr)
+        .await
+        .map_err(|e| ConnErr::ConnError(format_compact!("{addr}: {e}").as_str().into()))?;
+    Ok(ConnValue { inner: Arc::new(client) })
 }
 
 #[builtin(cancel_safe = false)]
-async fn mylib_send(conn: ConnValue, data: PBytes) -> Value {
-    match conn.inner.send(&data).await {
-        Ok(()) => Value::Null,
-        Err(e) => errf!(literal!("ConnError"), "{e}"),
-    }
+async fn mylib_send(conn: ConnValue, data: PBytes) -> Result<(), ConnErr> {
+    conn.inner
+        .send(&data)
+        .await
+        .map_err(|e| ConnErr::ConnError(format_compact!("{e}").as_str().into()))
 }
 
 #[builtin]

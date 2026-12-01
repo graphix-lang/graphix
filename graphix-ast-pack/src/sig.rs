@@ -7,7 +7,7 @@
 use anyhow::{Result, bail};
 use compact_str::{CompactString, format_compact};
 use graphix_types::{
-    arg::Kind,
+    arg::{Kind, ValKind},
     expr::{
         BindExpr, Expr, ExprKind, ImplExpr, LambdaBody, LambdaExpr, Sig, SigKind,
         TraitExpr,
@@ -57,17 +57,20 @@ fn agreed(a: Option<Kind>, b: Option<Kind>) -> Option<Kind> {
     match (a, b) {
         (None, k) | (k, None) => k,
         (Some(a), Some(b)) if a == b => Some(a),
-        (Some(_), Some(_)) => Some(Kind::Any),
+        (Some(Kind::Result(_)), Some(Kind::Result(_))) => {
+            Some(Kind::Result(ValKind::Any))
+        }
+        (Some(_), Some(_)) => Some(Kind::ANY),
     }
 }
 
 /// A kind no binding writes is any.
 fn path(k: Option<Kind>) -> CompactString {
-    k.unwrap_or(Kind::Any).path(&format_compact!("{ARG}::kind"))
+    k.unwrap_or(Kind::ANY).path(&format_compact!("{ARG}::kind"))
 }
 
 fn kind_expr(k: Option<Kind>) -> CompactString {
-    k.unwrap_or(Kind::Any).expr(&format_compact!("{ARG}::Kind"))
+    k.unwrap_or(Kind::ANY).expr(ARG)
 }
 
 struct Param {
@@ -484,8 +487,28 @@ mod test {
             &[
                 &format!("pub type a = {KIND}::Any;"),
                 &format!("pub type b = {KIND}::Any;"),
-                "arg::Kind::Any, ::graphix_package::__private::graphix_compiler::arg::Kind::Any],",
-                "ret: ::graphix_package::__private::graphix_compiler::arg::Kind::One(\"Bool\"),",
+                "arg::Kind::Value(::graphix_package::__private::graphix_compiler::arg::ValKind::Any), ::graphix_package::__private::graphix_compiler::arg::Kind::Value(::graphix_package::__private::graphix_compiler::arg::ValKind::Any)],",
+                "ret: ::graphix_package::__private::graphix_compiler::arg::Kind::Value(::graphix_package::__private::graphix_compiler::arg::ValKind::One(\"Bool\")),",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn result_and_null_kinds_are_emitted() -> Result<()> {
+        let out = sigs(&[
+            "let a = |x: Option<string>| -> Result<u64, `E(string)> 'p_a;",
+            "let b = |x: null| -> Result<null, `E> 'p_b;",
+            "let c = |x: i64| -> [i64, Error<`E>] 'p_c;",
+        ])?;
+        has(
+            &out,
+            &[
+                &format!("pub type x = {KIND}::Nullable<{KIND}::String>;"),
+                &format!("pub type Ret = {KIND}::Result<{KIND}::U64>;"),
+                &format!("pub type x = {KIND}::Null;"),
+                &format!("pub type Ret = {KIND}::Result<{KIND}::Null>;"),
+                &format!("pub type Ret = {KIND}::Result<{KIND}::I64>;"),
             ],
         );
         Ok(())

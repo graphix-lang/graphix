@@ -288,7 +288,7 @@ pub(crate) fn core_math_max(x: &Value, y: &Value) -> Value {
 }
 
 #[builtin]
-pub(crate) fn core_math_clamp(x: &Value, lo: &Value, hi: &Value) -> Value {
+pub(crate) fn core_math_clamp(x: &Value, lo: &Value, hi: &Value) -> Result<Value, Value> {
     // a float's `lo <= hi` is false for a NaN bound too, and `clamp`
     // panics on either
     let valid = match (lo, hi) {
@@ -297,18 +297,18 @@ pub(crate) fn core_math_clamp(x: &Value, lo: &Value, hi: &Value) -> Value {
         (lo, hi) => lo <= hi,
     };
     if !valid {
-        return errf!(
+        return Err(errf!(
             CLAMP_ERR_TAG,
             "math::clamp: invalid range lo={lo}, hi={hi} (lo > hi or NaN)"
-        );
+        ));
     }
-    match (x, lo, hi) {
+    Ok(match (x, lo, hi) {
         (Value::F32(x), Value::F32(lo), Value::F32(hi)) => Value::F32(x.clamp(*lo, *hi)),
         (Value::F64(x), Value::F64(lo), Value::F64(hi)) => Value::F64(x.clamp(*lo, *hi)),
         _ if x < lo => lo.clone(),
         _ if x > hi => hi.clone(),
         _ => x.clone(),
-    }
+    })
 }
 
 /// `n` as the one numeric type the call's result is: generic code has no

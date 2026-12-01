@@ -22,11 +22,13 @@ use std::{
     cell::Cell,
     fmt,
     marker::PhantomData,
+    result,
     time::Duration,
 };
 
 /// The kinds of Graphix types: the one `Value` variant a type's values
-/// have, [`Nullable`](kind::Nullable) of one, or [`Any`](kind::Any).
+/// have, [`Nullable`](kind::Nullable) of one, [`Result`](kind::Result)
+/// of one, or [`Any`](kind::Any).
 pub mod kind {
     use std::marker::PhantomData;
 
@@ -41,6 +43,7 @@ pub mod kind {
         /// A type the build names no one variant for: a type variable, a
         /// union, a struct, a named type.
         Any,
+        Null,
         Bool,
         U8,
         I8,
@@ -65,8 +68,11 @@ pub mod kind {
         Map,
     );
 
-    /// `[T, null]`, `T` of kind `K`.
+    /// `[T, null]` or `Option<T>`, `T` of kind `K`.
     pub struct Nullable<K>(PhantomData<K>);
+
+    /// `Result<T, E>` or `[T, Error<E>]`, `T` of kind `K`.
+    pub struct Result<K>(PhantomData<K>);
 }
 
 /// A Rust type that reads an argument whose Graphix type has kind `K`.
@@ -129,6 +135,27 @@ impl<K> Ret<K> for Option<Value> {
     }
 }
 
+impl<'a> Arg<'a, kind::Null> for () {
+    fn arg(v: &'a Value) -> Option<Self> {
+        match v {
+            Value::Null => Some(()),
+            _ => None,
+        }
+    }
+}
+
+impl Answer<kind::Null> for () {
+    fn answer(self) -> Value {
+        Value::Null
+    }
+}
+
+impl Ret<kind::Null> for () {
+    fn ret(self) -> Option<Value> {
+        Some(Value::Null)
+    }
+}
+
 impl<'a, K, T: Arg<'a, K>> Arg<'a, kind::Nullable<K>> for Option<T> {
     const PARTIAL: bool = T::PARTIAL;
 
@@ -137,6 +164,40 @@ impl<'a, K, T: Arg<'a, K>> Arg<'a, kind::Nullable<K>> for Option<T> {
             Value::Null => Some(None),
             v => T::arg(v).map(Some),
         }
+    }
+}
+
+impl<K, T: Answer<K>> Answer<kind::Nullable<K>> for Option<T> {
+    fn answer(self) -> Value {
+        match self {
+            Some(v) => v.answer(),
+            None => Value::Null,
+        }
+    }
+}
+
+/// An error payload as a Graphix error value: a `Value::Error` stays as
+/// it is (`err!`/`errf!`), and any other value (a derived `IntoValue`
+/// enum or struct) is wrapped as `Value::Error`.
+fn error_value(v: Value) -> Value {
+    match v {
+        e @ Value::Error(_) => e,
+        v => Value::Error(v.into()),
+    }
+}
+
+impl<K, T: Answer<K>, E: Into<Value>> Answer<kind::Result<K>> for result::Result<T, E> {
+    fn answer(self) -> Value {
+        match self {
+            Ok(v) => v.answer(),
+            Err(e) => error_value(e.into()),
+        }
+    }
+}
+
+impl<K, T: Answer<K>, E: Into<Value>> Ret<kind::Result<K>> for result::Result<T, E> {
+    fn ret(self) -> Option<Value> {
+        Some(self.answer())
     }
 }
 
@@ -406,6 +467,17 @@ impl<K: Casts, T: Into<Value>> RetCast for &Wrote<K, T> {
     }
 }
 
+impl<K: Casts, T: Into<Value>, E: Into<Value>> RetCast
+    for &Wrote<kind::Result<K>, result::Result<T, E>>
+{
+    fn ret(&self) -> Option<Value> {
+        Some(match self.0.take()? {
+            Ok(v) => v.into(),
+            Err(e) => error_value(e.into()),
+        })
+    }
+}
+
 pub trait AnswerExact {
     fn answer(&self) -> Value;
 }
@@ -423,6 +495,18 @@ pub trait AnswerCast {
 impl<K: Casts, T: Into<Value>> AnswerCast for &Wrote<K, T> {
     fn answer(&self) -> Value {
         self.0.take().map_or(Value::Null, Into::into)
+    }
+}
+
+impl<K: Casts, T: Into<Value>, E: Into<Value>> AnswerCast
+    for &Wrote<kind::Result<K>, result::Result<T, E>>
+{
+    fn answer(&self) -> Value {
+        match self.0.take() {
+            Some(Ok(v)) => v.into(),
+            Some(Err(e)) => error_value(e.into()),
+            None => Value::Null,
+        }
     }
 }
 
@@ -466,6 +550,18 @@ fn variant(t: Typ) -> Option<&'static str> {
     })
 }
 
+fn is_core_type<'a>(typ: &'a Type, name: &str, arity: usize) -> Option<&'a [Type]> {
+    match typ {
+        Type::Ref(r)
+            if r.params.len() == arity
+                && (r.name == [name] || r.name == ["core", name]) =>
+        {
+            Some(&r.params)
+        }
+        _ => None,
+    }
+}
+
 fn members(typ: &Type, null: &mut bool, out: &mut SmallVec<[Option<&'static str>; 4]>) {
     match typ {
         Type::Primitive(p) => p.iter().for_each(|t| match t {
@@ -475,7 +571,81 @@ fn members(typ: &Type, null: &mut bool, out: &mut SmallVec<[Option<&'static str>
         Type::Set(ts) => ts.iter().for_each(|t| members(t, null, out)),
         Type::Array(_) => out.push(Some("Array")),
         Type::Map(_) => out.push(Some("Map")),
-        _ => out.push(None),
+        t => match is_core_type(t, "Option", 1) {
+            Some([inner]) => {
+                *null = true;
+                members(inner, null, out);
+            }
+            _ => out.push(None),
+        },
+    }
+}
+
+fn val_kind_of(typ: &Type) -> ValKind {
+    let (mut null, mut out) = (false, SmallVec::new());
+    members(typ, &mut null, &mut out);
+    match (&out[..], null) {
+        ([Some(k)], false) => ValKind::One(k),
+        ([Some(k)], true) => ValKind::Nullable(k),
+        ([], true) => ValKind::One("Null"),
+        _ => ValKind::Any,
+    }
+}
+
+/// The non-error [`kind`] of a type: the one `Value` variant its values
+/// have, [`Nullable`](Self::Nullable) of one, or [`Any`](Self::Any).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValKind {
+    Any,
+    /// The one `Value` variant the type's values have, by its name.
+    One(&'static str),
+    /// `[T, null]` or `Option<T>`, `T` of that one variant.
+    Nullable(&'static str),
+}
+
+impl ValKind {
+    fn path(self, kinds: &str) -> CompactString {
+        match self {
+            ValKind::Any => format_compact!("{kinds}::Any"),
+            ValKind::One(k) => format_compact!("{kinds}::{k}"),
+            ValKind::Nullable(k) => format_compact!("{kinds}::Nullable<{kinds}::{k}>"),
+        }
+    }
+
+    fn expr(self, arg: &str) -> CompactString {
+        match self {
+            ValKind::Any => format_compact!("{arg}::ValKind::Any"),
+            ValKind::One(k) => format_compact!("{arg}::ValKind::One(\"{k}\")"),
+            ValKind::Nullable(k) => format_compact!("{arg}::ValKind::Nullable(\"{k}\")"),
+        }
+    }
+
+    fn reads(self, bound: ValKind) -> bool {
+        match (self, bound) {
+            (ValKind::Any, _) => true,
+            (ValKind::One(k), ValKind::One(b)) => k == b,
+            (ValKind::Nullable(k), ValKind::One(b) | ValKind::Nullable(b)) => k == b,
+            (ValKind::One(_), _) | (ValKind::Nullable(_), ValKind::Any) => false,
+        }
+    }
+
+    fn answers(self, bound: ValKind) -> bool {
+        match (self, bound) {
+            (ValKind::Any, _) | (_, ValKind::Any) => true,
+            (ValKind::One(k), ValKind::One(b) | ValKind::Nullable(b)) => k == b,
+            (ValKind::Nullable(k), ValKind::Nullable(b)) => k == b,
+            (ValKind::Nullable(_), ValKind::One(_)) => false,
+        }
+    }
+}
+
+impl fmt::Display for ValKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ValKind::Any => write!(f, "any type"),
+            ValKind::One(k) => write!(f, "{}", k.to_ascii_lowercase()),
+            ValKind::Nullable(k) => write!(f, "[{}, null]", k.to_ascii_lowercase()),
+        }
     }
 }
 
@@ -483,41 +653,66 @@ fn members(typ: &Type, null: &mut bool, out: &mut SmallVec<[Option<&'static str>
 /// each builtin ([`Built`]) and the compiler reads of a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Any,
-    /// The one `Value` variant the type's values have, by its name.
-    One(&'static str),
-    /// `[T, null]`, `T` of that one variant.
-    Nullable(&'static str),
+    /// A non-error type of kind `ValKind`.
+    Value(ValKind),
+    /// `Result<T, E>` or `[T, Error<E>]`, whose success type has this kind.
+    Result(ValKind),
 }
 
 impl Kind {
+    pub const ANY: Kind = Kind::Value(ValKind::Any);
+
     /// The kind of a type as written.
     pub fn of(typ: &Type) -> Self {
-        let (mut null, mut out) = (false, SmallVec::new());
-        members(typ, &mut null, &mut out);
-        match (&out[..], null) {
-            ([Some(k)], false) => Kind::One(k),
-            ([Some(k)], true) => Kind::Nullable(k),
-            _ => Kind::Any,
+        if let Some([ok, _]) = is_core_type(typ, "Result", 2) {
+            return Kind::Result(val_kind_of(ok));
         }
+        if let Type::Set(ts) = typ {
+            let (mut has_err, mut ok_count, mut null) = (false, 0usize, false);
+            let mut out = SmallVec::new();
+            let mut walk = |t: &Type| match t {
+                Type::Error(_) => has_err = true,
+                t => {
+                    ok_count += 1;
+                    members(t, &mut null, &mut out);
+                }
+            };
+            fn split(ts: &[Type], f: &mut impl FnMut(&Type)) {
+                for t in ts {
+                    match t {
+                        Type::Set(inner) => split(inner, f),
+                        t => f(t),
+                    }
+                }
+            }
+            split(ts, &mut walk);
+            if has_err && ok_count > 0 {
+                let v = match (&out[..], null) {
+                    ([Some(k)], false) => ValKind::One(k),
+                    ([Some(k)], true) => ValKind::Nullable(k),
+                    ([], true) => ValKind::One("Null"),
+                    _ => ValKind::Any,
+                };
+                return Kind::Result(v);
+            }
+        }
+        Kind::Value(val_kind_of(typ))
     }
 
     /// The kind as a type under the module `kinds`: what a generated
     /// `sig` module names a parameter's by.
     pub fn path(self, kinds: &str) -> CompactString {
         match self {
-            Kind::Any => format_compact!("{kinds}::Any"),
-            Kind::One(k) => format_compact!("{kinds}::{k}"),
-            Kind::Nullable(k) => format_compact!("{kinds}::Nullable<{kinds}::{k}>"),
+            Kind::Value(v) => v.path(kinds),
+            Kind::Result(v) => format_compact!("{kinds}::Result<{}>", v.path(kinds)),
         }
     }
 
-    /// The kind as an expression, where `Kind` is in scope as `kind`.
-    pub fn expr(self, kind: &str) -> CompactString {
+    /// The kind as an expression, where `arg` names this module.
+    pub fn expr(self, arg: &str) -> CompactString {
         match self {
-            Kind::Any => format_compact!("{kind}::Any"),
-            Kind::One(k) => format_compact!("{kind}::One(\"{k}\")"),
-            Kind::Nullable(k) => format_compact!("{kind}::Nullable(\"{k}\")"),
+            Kind::Value(v) => format_compact!("{arg}::Kind::Value({})", v.expr(arg)),
+            Kind::Result(v) => format_compact!("{arg}::Kind::Result({})", v.expr(arg)),
         }
     }
 
@@ -525,10 +720,10 @@ impl Kind {
     /// parameter bound with the kind `bound`.
     fn reads(self, bound: Kind) -> bool {
         match (self, bound) {
-            (Kind::Any, _) => true,
-            (Kind::One(k), Kind::One(b)) => k == b,
-            (Kind::Nullable(k), Kind::One(b) | Kind::Nullable(b)) => k == b,
-            (Kind::One(_), _) | (Kind::Nullable(_), Kind::Any) => false,
+            (Kind::Value(ValKind::Any), _) => true,
+            (Kind::Value(s), Kind::Value(b)) => s.reads(b),
+            (Kind::Value(_), Kind::Result(_)) => false,
+            (Kind::Result(s), Kind::Value(b) | Kind::Result(b)) => s.reads(b),
         }
     }
 
@@ -537,10 +732,10 @@ impl Kind {
     /// knows the kind of: the binding's word is taken for it.
     fn answers(self, bound: Kind) -> bool {
         match (self, bound) {
-            (Kind::Any, _) | (_, Kind::Any) => true,
-            (Kind::One(k), Kind::One(b) | Kind::Nullable(b)) => k == b,
-            (Kind::Nullable(k), Kind::Nullable(b)) => k == b,
-            (Kind::Nullable(_), Kind::One(_)) => false,
+            (Kind::Value(ValKind::Any), _) | (_, Kind::Value(ValKind::Any)) => true,
+            (Kind::Result(_), Kind::Value(_)) => false,
+            (Kind::Value(s), Kind::Value(b) | Kind::Result(b)) => s.answers(b),
+            (Kind::Result(s), Kind::Result(b)) => s.answers(b),
         }
     }
 }
@@ -548,9 +743,8 @@ impl Kind {
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Kind::Any => write!(f, "any type"),
-            Kind::One(k) => write!(f, "{}", k.to_ascii_lowercase()),
-            Kind::Nullable(k) => write!(f, "[{}, null]", k.to_ascii_lowercase()),
+            Kind::Value(v) => write!(f, "{v}"),
+            Kind::Result(v) => write!(f, "Result<{v}, _>"),
         }
     }
 }
@@ -572,7 +766,7 @@ impl Built {
     /// would not read an argument the binding takes, or answers what the
     /// binding does not return.
     pub fn admits(&self, name: &str, l: &LambdaExpr) -> Result<()> {
-        let bound = |t: Option<&Type>| t.map_or(Kind::Any, Kind::of);
+        let bound = |t: Option<&Type>| t.map_or(Kind::ANY, Kind::of);
         let takes = |n: usize, variadic: bool| {
             let s = if n == 1 { "" } else { "s" };
             let more = if variadic { " and more" } else { "" };
@@ -677,5 +871,81 @@ mod test {
         let v = s("a");
         let _: Option<Vec<i64>> =
             (&Read::<_, kind::Array, Vec<i64>>::new(&v)).read("b", "xs");
+    }
+
+    #[test]
+    fn result_and_null_answers() {
+        let err_payload = crate::rep::make_variant(arcstr::literal!("E"), [s("bad")]);
+        let err_val = Value::Error(err_payload.clone().into());
+        assert_eq!((&Wrote::<kind::Null, ()>::new(())).answer(), Value::Null);
+        assert_eq!((&Wrote::<kind::Null, ()>::new(())).ret(), Some(Value::Null));
+        let ok_u64: result::Result<u64, Value> = Ok(7);
+        assert_eq!(
+            (&Wrote::<kind::Result<kind::U64>, _>::new(ok_u64)).answer(),
+            Value::U64(7)
+        );
+        let ok_unit: result::Result<(), Value> = Ok(());
+        assert_eq!(
+            (&Wrote::<kind::Result<kind::Null>, _>::new(ok_unit)).ret(),
+            Some(Value::Null)
+        );
+        let ok_opt: result::Result<Option<i64>, Value> = Ok(None);
+        assert_eq!(
+            (&Wrote::<kind::Result<kind::Nullable<kind::I64>>, _>::new(ok_opt)).answer(),
+            Value::Null
+        );
+        let ok_cast: result::Result<String, Value> = Ok("hi".into());
+        assert_eq!(
+            (&Wrote::<kind::Result<kind::String>, _>::new(ok_cast)).answer(),
+            s("hi")
+        );
+        // an error payload is wrapped as Value::Error; an existing Value::Error is kept
+        let err_raw: result::Result<u64, Value> = Err(err_payload);
+        assert_eq!(
+            (&Wrote::<kind::Result<kind::U64>, _>::new(err_raw)).answer(),
+            err_val
+        );
+        let err_already: result::Result<u64, Value> = Err(err_val.clone());
+        assert_eq!(
+            (&Wrote::<kind::Result<kind::U64>, _>::new(err_already)).answer(),
+            err_val
+        );
+        let err_cast: result::Result<Vec<i64>, Value> = Err(err_val.clone());
+        assert_eq!(
+            (&Wrote::<kind::Result<kind::Array>, _>::new(err_cast)).ret(),
+            Some(err_val)
+        );
+    }
+
+    #[test]
+    fn result_and_option_kinds_of_types() {
+        let of = |src: &str| Kind::of(&crate::expr::parser::parse_type(src).unwrap());
+        assert_eq!(of("null"), Kind::Value(ValKind::One("Null")));
+        assert_eq!(of("Option<i64>"), Kind::Value(ValKind::Nullable("I64")));
+        assert_eq!(of("Result<u64, `E(string)>"), Kind::Result(ValKind::One("U64")));
+        assert_eq!(of("[u64, Error<`E(string)>]"), Kind::Result(ValKind::One("U64")));
+        assert_eq!(of("Result<null, `E>"), Kind::Result(ValKind::One("Null")));
+        assert_eq!(
+            of("Result<Option<string>, `E>"),
+            Kind::Result(ValKind::Nullable("String"))
+        );
+        assert_eq!(
+            of("[string, null, Error<`E>]"),
+            Kind::Result(ValKind::Nullable("String"))
+        );
+        assert_eq!(of("Result<Foo, `E>"), Kind::Result(ValKind::Any));
+        assert_eq!(of("Error<`E>"), Kind::ANY);
+        assert!(
+            !Kind::Result(ValKind::One("U64")).answers(Kind::Value(ValKind::One("U64")))
+        );
+        assert!(
+            Kind::Result(ValKind::One("U64")).answers(Kind::Result(ValKind::One("U64")))
+        );
+        assert!(
+            !Kind::Result(ValKind::One("U64")).answers(Kind::Result(ValKind::One("I64")))
+        );
+        assert!(
+            Kind::Value(ValKind::One("U64")).answers(Kind::Result(ValKind::One("U64")))
+        );
     }
 }

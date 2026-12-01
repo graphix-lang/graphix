@@ -1,6 +1,6 @@
 use crate::{
     encoding::{decode_key, decode_value, encode_key, encode_prefix},
-    tree::{Reaped, Tree, TreeValue, blocking},
+    tree::{DbError, Reaped, Tree, TreeValue, blocking},
 };
 use anyhow::{Result, bail};
 use arcstr::literal;
@@ -12,7 +12,7 @@ use netidx_derive::FromValue;
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
-use std::{fmt, ops::Bound, sync::Arc};
+use std::{fmt, ops::Bound, result, sync::Arc};
 
 /// A cursor's iterator; `None` iterates nothing (a prefix no key can
 /// have), and an error, every read answers (a key that cannot be written
@@ -129,14 +129,20 @@ impl<R: Rt> EvalCached<R> for DbCursorRangeEv {
 pub(crate) type DbCursorRange = CachedArgs<DbCursorRangeEv>;
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_cursor_read(c: CursorValue, trigger: Value) -> Value {
+pub(crate) async fn db_cursor_read(
+    c: CursorValue,
+    trigger: Value,
+) -> result::Result<Value, DbError> {
     let _ = trigger;
     let eof = || rep::make_variant(literal!("Eof"), std::iter::empty());
     blocking(move || Ok(c.inner.next()?.unwrap_or_else(eof))).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_cursor_read_many(c: CursorValue, n: i64) -> Value {
+pub(crate) async fn db_cursor_read_many(
+    c: CursorValue,
+    n: i64,
+) -> result::Result<ValArray, DbError> {
     blocking(move || {
         let mut entries: LPooled<Vec<Value>> = LPooled::take();
         for _ in 0..n.max(0) {
@@ -145,7 +151,7 @@ pub(crate) async fn db_cursor_read_many(c: CursorValue, n: i64) -> Value {
                 None => break,
             }
         }
-        Ok(Value::Array(ValArray::from_iter_exact(entries.drain(..))))
+        Ok(ValArray::from_iter_exact(entries.drain(..)))
     })
     .await
 }

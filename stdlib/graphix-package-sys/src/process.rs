@@ -2,7 +2,6 @@ use ahash::AHashMap;
 use anyhow::Result;
 use arcstr::ArcStr;
 use compact_str::format_compact;
-use graphix_compiler::errf;
 use graphix_derive::builtin;
 use graphix_package_core::Calls;
 use netidx_activation::process::{Job, Spawned, spawn as os_spawn, stop_proc};
@@ -157,7 +156,7 @@ pub(crate) struct SpawnOptions {
 
 #[derive(Debug, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
-struct ChildBundle {
+pub(crate) struct ChildBundle {
     proc: ProcValue,
     pid: i64,
     stdin: Option<Value>,
@@ -234,37 +233,46 @@ fn spawn_child(opts: SpawnOptions) -> Result<ChildBundle> {
     Ok(ChildBundle { proc, pid, stdin, stdout, stderr })
 }
 
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_process_spawn(options: Value) -> Value {
-    let opts = match SpawnOptions::from_value(options) {
-        Ok(opts) => opts,
-        Err(e) => return errf!("ProcessError", "{e}"),
-    };
-    match spawn_child(opts) {
-        Ok(child) => child.into(),
-        Err(e) => errf!("ProcessError", "spawn failed: {e}"),
+#[derive(IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum ProcessError {
+    ProcessError(ArcStr),
+}
+
+impl ProcessError {
+    fn msg(s: impl AsRef<str>) -> Self {
+        Self::ProcessError(ArcStr::from(s.as_ref()))
     }
+}
+
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_process_spawn(
+    options: Value,
+) -> std::result::Result<ChildBundle, ProcessError> {
+    let opts = SpawnOptions::from_value(options)
+        .map_err(|e| ProcessError::msg(format_compact!("{e}")))?;
+    spawn_child(opts).map_err(|e| ProcessError::msg(format_compact!("spawn failed: {e}")))
 }
 
 #[builtin(calls = Calls::Latest)]
-pub(crate) async fn sys_process_wait(proc: ProcValue) -> Value {
+pub(crate) async fn sys_process_wait(
+    proc: ProcValue,
+) -> std::result::Result<ExitStatusValue, ProcessError> {
     // the status alone: a pending wait does not keep a dropped child alive
     let mut status = proc.inner.status_rx.clone();
     drop(proc);
-    let result = match status.wait_for(|status| status.is_some()).await {
-        Ok(status) => status.clone().expect("wait_for predicate guarantees status"),
-        Err(e) => return errf!("ProcessError", "status channel closed: {e}"),
-    };
-    match result {
-        Ok(status) => status.into(),
-        Err(e) => errf!("ProcessError", "{e}"),
-    }
+    let result = status
+        .wait_for(|status| status.is_some())
+        .await
+        .map_err(|e| ProcessError::msg(format_compact!("status channel closed: {e}")))?
+        .clone()
+        .expect("wait_for predicate guarantees status");
+    result.map_err(ProcessError::ProcessError)
 }
 
 #[builtin]
-pub(crate) async fn sys_process_kill(grace: Duration, proc: ProcValue) -> Value {
+pub(crate) async fn sys_process_kill(grace: Duration, proc: ProcValue) -> () {
     proc.inner.kill(grace).await;
-    Value::Null
 }
 
 #[builtin]

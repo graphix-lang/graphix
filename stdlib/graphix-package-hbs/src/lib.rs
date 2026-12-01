@@ -408,7 +408,7 @@ fn hbs_render(
     partials: &Value,
     template: &ArcStr,
     data: &Value,
-) -> Value {
+) -> Result<ArcStr, Value> {
     use crate::sig::hbs_render::index as a;
     let data_type = ft.args.get(a::data).map(|a| &a.typ);
     // handlebars renders from a JSON tree, built here once
@@ -416,13 +416,13 @@ fn hbs_render(
     let json_data = match serde_json::to_value(view) {
         Ok(j @ handlebars::JsonValue::Object(_)) => j,
         Ok(_) => {
-            return errf!(
+            return Err(errf!(
                 "HbsError",
                 "the data must be a struct or a map, not {}",
                 NakedPrefix(data)
-            );
+            ));
         }
-        Err(e) => return errf!("HbsError", "{e}"),
+        Err(e) => return Err(errf!("HbsError", "{e}")),
     };
     let partials_type = ft.args.get(a::partials).map(|a| a.typ.clone());
     let key = (template.clone(), strict, partials.clone(), partials_type);
@@ -452,12 +452,14 @@ fn hbs_render(
             .with(
                 &key,
                 || build_registry(strict, env, ft, partials, template),
-                |registry| match registry.render("main", &json_data) {
-                    Ok(s) => Value::String(ArcStr::from(s.as_str())),
-                    Err(e) => errf!("HbsError", "{e}"),
+                |registry| {
+                    registry
+                        .render("main", &json_data)
+                        .map(ArcStr::from)
+                        .map_err(|e| errf!("HbsError", "{e}"))
                 },
             )
-            .unwrap_or_else(|e| errf!("HbsError", "{e}"))
+            .map_err(|e| errf!("HbsError", "{e}"))?
     })
 }
 

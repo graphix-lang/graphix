@@ -8,10 +8,10 @@ use crate::{CachedArgs, CachedVals, EvalCached};
 use graphix_compiler::{WriteTarget, node::place::read_path};
 
 #[builtin]
-pub(crate) fn core_bytes_to_string(b: &[u8]) -> Value {
+pub(crate) fn core_bytes_to_string(b: &[u8]) -> Result<ArcStr, Value> {
     match std::str::from_utf8(b) {
-        Ok(s) => Value::String(ArcStr::from(s)),
-        Err(e) => errf!("EncodingError", "invalid UTF-8: {e}"),
+        Ok(s) => Ok(ArcStr::from(s)),
+        Err(e) => Err(errf!("EncodingError", "invalid UTF-8: {e}")),
     }
 }
 

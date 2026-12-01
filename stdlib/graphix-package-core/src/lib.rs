@@ -2242,35 +2242,6 @@ impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
     }
 }
 
-// CR claude for claude: [risk/medium] A builtin is tied to its Graphix signature by hand
-// in three ways nothing checks. Arguments are read by literal index (about 150 reads in
-// the stdlib and 70 in netidx-admin, whose `SessionCeremony::update` does index
-// arithmetic against the order of labels in its `.gx`), and a `prepare_args` that reads
-// the wrong one answers nothing, with no error. Error tags are strings:
-// `QueueFn::update` answers a `QueueFnErr` its `-> 'a` signature does not hold. And the
-// signature is written in the `.gxi` and again on each `.gx` binding (430 of them).
-// Resolve each argument's index by name from the `FnType` `init` is given, and let a
-// builtin binding take its types from its `.gxi` val as an impl method takes its
-// trait's. Found by reading; not run. (a-stdlib-11)
-// 2026-11-30 claude: Eric ruled (2026-12-01): 'as for a-stdlib-11, I agree with both,
-// I'm reading the first item as having no impact on runtime performance and approving
-// it under that assumption.' Both: resolving each argument's index by name from the
-// FnType at init, with nothing added to a call's cost, and a builtin binding taking its
-// types from its .gxi val.
-// 2026-12-01 claude: Built 2026-11-30 and 2026-12-01, the first two of the three ties
-// (main 3ebfb838a through aa891236f; netidx-admin a9b18a15). Arguments: a package's
-// build writes crate::sig from its .gx and .gxi (graphix_ast_pack::sig), and every
-// builtin of the stdlib and of netidx-admin reads through it, by #[builtin] on a fn or
-// an async fn (names, arity and types checked by rustc) or by sig::..::index; resolution
-// is at build time, so a call and an instance's init cost what they did (str::replace
-// fused 76.3 -> 76.1 ns). Signatures: a binding takes its val's (a-packages-05, XCR).
-// NOT done, so this stays a CR: error tags are still strings no signature is checked
-// against (QueueFn::update's QueueFnErr under -> 'a is as this CR says).
-// 2026-12-01 claude: Two more of the ties are checked since 2026-12-01: a handle is read
-// by its Rust type (abstract_wrapper! gives it the readers), and every binding of a
-// #[builtin] is held at compile to the kinds its package's build read for it
-// (arg::Built::admits), a trait impl's method included. Still unchecked, so this stays a
-// CR: error tags, which remain strings no signature is compared with.
 pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static {
     const NAME: &str;
 
@@ -4071,22 +4042,17 @@ impl<R: Rt> Apply<R> for Count {
 }
 
 #[builtin]
-fn core_mean(v: &Value, args: &[Value]) -> Value {
+fn core_mean(v: &Value, args: &[Value]) -> Result<f64, Value> {
     static TAG: ArcStr = literal!("MeanError");
     let mut total = 0.;
     let mut samples = 0;
     for v in spread(std::slice::from_ref(v)).chain(spread(args)) {
-        match v.clone().cast_to::<f64>() {
-            Err(e) => return errf!(TAG, "{e:#}"),
-            Ok(v) => {
-                total += v;
-                samples += 1;
-            }
-        }
+        total += v.clone().cast_to::<f64>().map_err(|e| errf!(TAG, "{e:#}"))?;
+        samples += 1;
     }
     match samples {
-        0 => err!(TAG, "mean requires at least one argument"),
-        n => Value::F64(total / n as f64),
+        0 => Err(err!(TAG, "mean requires at least one argument")),
+        n => Ok(total / n as f64),
     }
 }
 

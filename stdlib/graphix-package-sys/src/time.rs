@@ -394,11 +394,9 @@ pub(crate) fn sys_time_sub(t: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
 }
 
 #[builtin]
-pub(crate) fn sys_time_add_dur(a: Duration, b: Duration) -> Value {
-    match a.checked_add(b) {
-        Some(d) => Value::Duration(d.into()),
-        None => graphix_compiler::err!(DURATION_ERR_TAG, "duration overflow"),
-    }
+pub(crate) fn sys_time_add_dur(a: Duration, b: Duration) -> Result<Duration, Value> {
+    a.checked_add(b)
+        .ok_or_else(|| graphix_compiler::err!(DURATION_ERR_TAG, "duration overflow"))
 }
 
 #[builtin]
@@ -412,31 +410,29 @@ pub(crate) fn sys_time_diff(later: DateTime<Utc>, earlier: DateTime<Utc>) -> Dur
 }
 
 #[builtin]
-pub(crate) fn sys_time_scale(d: Duration, by: f64) -> Value {
-    match Duration::try_from_secs_f64(d.as_secs_f64() * by) {
-        Ok(d) => Value::Duration(d.into()),
-        Err(_) => graphix_compiler::err!(
+pub(crate) fn sys_time_scale(d: Duration, by: f64) -> Result<Duration, Value> {
+    Duration::try_from_secs_f64(d.as_secs_f64() * by).map_err(|_| {
+        graphix_compiler::err!(
             DURATION_ERR_TAG,
             "invalid duration scale (negative, NaN, or overflow)"
-        ),
-    }
+        )
+    })
 }
 
 /// Variant tag for the catchable errors `format` and `parse` return.
 static TIME_ERR_TAG: ArcStr = literal!("TimeError");
 
 #[builtin]
-pub(crate) fn sys_time_format(t: DateTime<Utc>, fmt: &ArcStr) -> Value {
+pub(crate) fn sys_time_format(t: DateTime<Utc>, fmt: &ArcStr) -> Result<ArcStr, Value> {
     let mut out: LPooled<String> = LPooled::take();
     // an invalid format fails the write, and would panic `to_string`
-    match write!(out, "{}", t.format(fmt)) {
-        Ok(()) => Value::String(out.as_str().into()),
-        Err(_) => errf!(TIME_ERR_TAG, "{fmt:?} is not a format"),
-    }
+    write!(out, "{}", t.format(fmt))
+        .map_err(|_| errf!(TIME_ERR_TAG, "{fmt:?} is not a format"))?;
+    Ok(out.as_str().into())
 }
 
 #[builtin]
-pub(crate) fn sys_time_parse(fmt: &ArcStr, s: &ArcStr) -> Value {
+pub(crate) fn sys_time_parse(fmt: &ArcStr, s: &ArcStr) -> Result<DateTime<Utc>, Value> {
     let mut parsed = Parsed::new();
     let read = parse(&mut parsed, s, StrftimeItems::new(fmt)).and_then(|()| {
         parsed
@@ -447,10 +443,7 @@ pub(crate) fn sys_time_parse(fmt: &ArcStr, s: &ArcStr) -> Value {
                 parsed.to_naive_date().map(|d| d.and_time(NaiveTime::MIN).and_utc())
             })
     });
-    match read {
-        Ok(t) => Value::from(t),
-        Err(e) => errf!(TIME_ERR_TAG, "could not read {s:?} as {fmt:?}: {e}"),
-    }
+    read.map_err(|e| errf!(TIME_ERR_TAG, "could not read {s:?} as {fmt:?}: {e}"))
 }
 
 #[builtin]

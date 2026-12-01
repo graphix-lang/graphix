@@ -4,6 +4,7 @@
 )]
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
+use compact_str::format_compact;
 use graphix_compiler::{
     abstract_value::to_marked_data,
     env::Env,
@@ -14,6 +15,7 @@ use graphix_derive::builtin;
 use graphix_package_core::{CastTarget, FrontFormat, ReadFormat};
 use graphix_package_sys::typed::{Labels, ReadMany, ReadOne, StreamFormat};
 use netidx_core::pack::{Pack, PackError};
+use netidx_derive::IntoValue;
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
 
@@ -119,35 +121,42 @@ impl StreamFormat for PackStream {
 type PackRead = ReadOne<PackStream>;
 type PackReadMany = ReadMany<PackStream>;
 
-#[builtin(cached)]
-fn pack_write_bytes(value: &Value) -> Value {
-    let v = match to_marked_data(value) {
-        Ok(v) => v,
-        Err(e) => return errf!("PackError", "{e}"),
-    };
-    let len = v.encoded_len();
-    let mut buf = Vec::with_capacity(len);
-    match v.encode(&mut buf) {
-        Ok(()) => Value::Bytes(PBytes::new(Bytes::from(buf))),
-        Err(e) => errf!("PackError", "{e}"),
+#[derive(IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum PackErr {
+    PackError(ArcStr),
+}
+
+impl From<anyhow::Error> for PackErr {
+    fn from(e: anyhow::Error) -> Self {
+        Self::PackError(format_compact!("{e}").as_str().into())
     }
+}
+
+impl From<PackError> for PackErr {
+    fn from(e: PackError) -> Self {
+        Self::PackError(format_compact!("{e}").as_str().into())
+    }
+}
+
+#[builtin(cached)]
+fn pack_write_bytes(value: &Value) -> Result<PBytes, PackErr> {
+    let v = to_marked_data(value)?;
+    let mut buf = Vec::with_capacity(v.encoded_len());
+    v.encode(&mut buf)?;
+    Ok(PBytes::new(Bytes::from(buf)))
 }
 
 /// `values` packed one after another: they frame themselves.
 #[builtin(cached)]
-fn pack_write_many(values: &ValArray) -> Value {
+fn pack_write_many(values: &ValArray) -> Result<PBytes, PackErr> {
     let mut buf: Vec<u8> = Vec::new();
     for v in values.iter() {
-        let packed = to_marked_data(v).map_err(|e| errf!("PackError", "{e}"));
-        let packed = packed.and_then(|v| {
-            buf.reserve(v.encoded_len());
-            v.encode(&mut buf).map_err(|e| errf!("PackError", "{e}"))
-        });
-        if let Err(e) = packed {
-            return e;
-        }
+        let v = to_marked_data(v)?;
+        buf.reserve(v.encoded_len());
+        v.encode(&mut buf)?;
     }
-    Value::Bytes(PBytes::new(Bytes::from(buf)))
+    Ok(PBytes::new(Bytes::from(buf)))
 }
 
 graphix_derive::defpackage! {

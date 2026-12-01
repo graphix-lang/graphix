@@ -21,7 +21,7 @@ pub(crate) enum Mode {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_open(path: ArcStr, mode: Mode) -> Value {
+pub(crate) async fn sys_fs_open(path: ArcStr, mode: Mode) -> Result<Value, Value> {
     let mut opts = tokio::fs::OpenOptions::new();
     match mode {
         Mode::Read => opts.read(true),
@@ -31,13 +31,12 @@ pub(crate) async fn sys_fs_open(path: ArcStr, mode: Mode) -> Value {
         Mode::Create => opts.read(true).write(true).create(true).truncate(true),
         Mode::CreateNew => opts.read(true).write(true).create_new(true),
     };
-    match opts.open(&*path).await {
-        Ok(mut file) => {
-            file.set_max_buf_size(crate::io::MAX_FILL as usize);
-            wrap_file(StreamKind::duplex(file))
-        }
-        Err(e) => io_failed(format_args!("could not open {path}"), &e),
-    }
+    let mut file = opts
+        .open(&*path)
+        .await
+        .map_err(|e| io_failed(format_args!("could not open {path}"), &e))?;
+    file.set_max_buf_size(crate::io::MAX_FILL as usize);
+    Ok(wrap_file(StreamKind::duplex(file)))
 }
 
 /// Where a seek goes: `sys::fs::SeekFrom`.
@@ -50,17 +49,17 @@ pub(crate) enum Seek {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Value {
+pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Result<u64, Value> {
     s.stop_lines();
     let Some(mut kind) = s.take().await else {
-        return ioerr!(Closed, "stream unavailable");
+        return Err(ioerr!(Closed, "stream unavailable"));
     };
     let pos = match pos {
         Seek::Start(n) => SeekFrom::Start(n),
         Seek::End(n) => SeekFrom::End(n),
         Seek::Current(n) => match n.checked_sub(kind.buffered_len() as i64) {
             Some(n) => SeekFrom::Current(n),
-            None => return ioerr!(InvalidInput, "seek offset is out of range"),
+            None => return Err(ioerr!(InvalidInput, "seek offset is out of range")),
         },
     };
     let kind = &mut *kind;
@@ -69,58 +68,51 @@ pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Value {
         None => match kind.downcast_mut::<crate::memory::Memory>() {
             Some(m) => m.seek(pos),
             None => {
-                return ioerr!(InvalidInput, "this stream has no position to seek");
+                return Err(ioerr!(InvalidInput, "this stream has no position to seek"));
             }
         },
     };
-    match at {
-        Ok(n) => Value::U64(n),
-        Err(e) => io_failed(format_args!("seek failed"), &e),
-    }
+    at.map_err(|e| io_failed(format_args!("seek failed"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Value {
+pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Result<Value, Value> {
     let Some(kind) = file.take().await else {
-        return ioerr!(Closed, "stream unavailable");
+        return Err(ioerr!(Closed, "stream unavailable"));
     };
-    match kind.downcast_ref::<tokio::fs::File>() {
-        Some(f) => match f.metadata().await {
-            Ok(m) => convert_metadata(m),
-            Err(e) => io_failed(format_args!("fstat failed"), &e),
-        },
-        None => ioerr!(InvalidInput, "fstat is only supported on file streams"),
-    }
+    let Some(f) = kind.downcast_ref::<tokio::fs::File>() else {
+        return Err(ioerr!(InvalidInput, "fstat is only supported on file streams"));
+    };
+    let m =
+        f.metadata().await.map_err(|e| io_failed(format_args!("fstat failed"), &e))?;
+    Ok(convert_metadata(m))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_truncate(file: AnyStream, len: u64) -> Value {
+pub(crate) async fn sys_fs_truncate(file: AnyStream, len: u64) -> Result<(), Value> {
     let Some(kind) = file.take().await else {
-        return ioerr!(Closed, "stream unavailable");
+        return Err(ioerr!(Closed, "stream unavailable"));
     };
-    match kind.downcast_ref::<tokio::fs::File>() {
-        Some(f) => match f.set_len(len).await {
-            Ok(()) => Value::Null,
-            Err(e) => io_failed(format_args!("truncate failed"), &e),
-        },
-        None => ioerr!(InvalidInput, "truncate is only supported on file streams"),
-    }
+    let Some(f) = kind.downcast_ref::<tokio::fs::File>() else {
+        return Err(ioerr!(InvalidInput, "truncate is only supported on file streams"));
+    };
+    f.set_len(len).await.map_err(|e| io_failed(format_args!("truncate failed"), &e))
 }
 
 #[builtin]
-pub(crate) async fn sys_fs_read_all(path: ArcStr) -> Value {
-    match tokio::fs::read_to_string(&*path).await {
-        Ok(s) => Value::from(s),
-        Err(e) => io_failed(format_args!("could not read {path}"), &e),
-    }
+pub(crate) async fn sys_fs_read_all(path: ArcStr) -> Result<ArcStr, Value> {
+    tokio::fs::read_to_string(&*path)
+        .await
+        .map(ArcStr::from)
+        .map_err(|e| io_failed(format_args!("could not read {path}"), &e))
 }
 
 #[builtin]
-pub(crate) async fn sys_fs_read_all_bin(path: ArcStr) -> Value {
-    match tokio::fs::read(&*path).await {
-        Ok(s) => Value::from(Bytes::from(s)),
-        Err(e) => io_failed(format_args!("could not read {path}"), &e),
-    }
+pub(crate) async fn sys_fs_read_all_bin(path: ArcStr) -> Result<Bytes, Value> {
+    tokio::fs::read(&*path)
+        .await
+        .map(Bytes::from)
+        .map_err(|e| io_failed(format_args!("could not read {path}"), &e))
 }
 
 /// The contents of the file at `path` as bytes that are its mapping: no
@@ -144,37 +136,33 @@ fn map_file(path: &str) -> std::io::Result<Bytes> {
 }
 
 #[builtin]
-pub(crate) async fn sys_fs_mmap(path: ArcStr) -> Value {
+pub(crate) async fn sys_fs_mmap(path: ArcStr) -> Result<Bytes, Value> {
     let opened = path.clone();
-    match tokio::task::spawn_blocking(move || map_file(&opened)).await {
-        Ok(Ok(bytes)) => Value::from(bytes),
-        Ok(Err(e)) => io_failed(format_args!("could not map {path}"), &e),
-        Err(e) => ioerr!(Other, "could not map {path}: {e}"),
-    }
+    tokio::task::spawn_blocking(move || map_file(&opened))
+        .await
+        .map_err(|e| ioerr!(Other, "could not map {path}: {e}"))?
+        .map_err(|e| io_failed(format_args!("could not map {path}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_write_all(path: ArcStr, data: ArcStr) -> Value {
-    match tokio::fs::write(&*path, &*data).await {
-        Ok(()) => Value::Null,
-        Err(e) => io_failed(format_args!("could not write {path}"), &e),
-    }
+pub(crate) async fn sys_fs_write_all(path: ArcStr, data: ArcStr) -> Result<(), Value> {
+    tokio::fs::write(&*path, &*data)
+        .await
+        .map_err(|e| io_failed(format_args!("could not write {path}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_write_all_bin(path: ArcStr, data: Bytes) -> Value {
-    match tokio::fs::write(&*path, &*data).await {
-        Ok(()) => Value::Null,
-        Err(e) => io_failed(format_args!("could not write {path}"), &e),
-    }
+pub(crate) async fn sys_fs_write_all_bin(path: ArcStr, data: Bytes) -> Result<(), Value> {
+    tokio::fs::write(&*path, &*data)
+        .await
+        .map_err(|e| io_failed(format_args!("could not write {path}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_remove_file(path: ArcStr) -> Value {
-    match tokio::fs::remove_file(&*path).await {
-        Ok(()) => Value::Null,
-        Err(e) => io_failed(format_args!("could not remove file {path}"), &e),
-    }
+pub(crate) async fn sys_fs_remove_file(path: ArcStr) -> Result<(), Value> {
+    tokio::fs::remove_file(&*path)
+        .await
+        .map_err(|e| io_failed(format_args!("could not remove file {path}"), &e))
 }
 
 /// What a builtin `(#to, path)` that makes the path `to` out of `path`
@@ -185,45 +173,41 @@ async fn path_to_path<T>(
     verb: &str,
     to: &str,
     path: &str,
-) -> Value {
-    match done.await {
-        Ok(_) => Value::Null,
-        Err(e) => io_failed(format_args!("could not {verb} {path} to {to}"), &e),
-    }
+) -> Result<(), Value> {
+    done.await
+        .map(|_| ())
+        .map_err(|e| io_failed(format_args!("could not {verb} {path} to {to}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_copy(to: ArcStr, path: ArcStr) -> Value {
+pub(crate) async fn sys_fs_copy(to: ArcStr, path: ArcStr) -> Result<(), Value> {
     path_to_path(tokio::fs::copy(&*path, &*to), "copy", &to, &path).await
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_rename(to: ArcStr, path: ArcStr) -> Value {
+pub(crate) async fn sys_fs_rename(to: ArcStr, path: ArcStr) -> Result<(), Value> {
     path_to_path(tokio::fs::rename(&*path, &*to), "rename", &to, &path).await
 }
 
 /// `data` written at the end of the file at `path`, made if it is not
 /// there; not cancel-safe, as [`path_to_path`] is not.
-async fn append(path: &str, data: &[u8]) -> Value {
+async fn append(path: &str, data: &[u8]) -> Result<(), Value> {
     let appended = async {
         let mut file =
             tokio::fs::OpenOptions::new().append(true).create(true).open(path).await?;
         file.write_all(data).await?;
         file.flush().await
     };
-    match appended.await {
-        Ok(()) => Value::Null,
-        Err(e) => io_failed(format_args!("could not append to {path}"), &e),
-    }
+    appended.await.map_err(|e| io_failed(format_args!("could not append to {path}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_append(path: ArcStr, data: ArcStr) -> Value {
+pub(crate) async fn sys_fs_append(path: ArcStr, data: ArcStr) -> Result<(), Value> {
     append(&path, data.as_bytes()).await
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_append_bin(path: ArcStr, data: Bytes) -> Value {
+pub(crate) async fn sys_fs_append_bin(path: ArcStr, data: Bytes) -> Result<(), Value> {
     append(&path, &data).await
 }
 
@@ -275,7 +259,7 @@ mod test {
         assert!(map_file(dir.path().to_str().unwrap()).is_err());
     }
 
-    fn abort_file_op<F: Future<Output = Value>>(op: impl FnOnce(Arc<Halves>) -> F) {
+    fn abort_file_op<T, F: Future<Output = T>>(op: impl FnOnce(Arc<Halves>) -> F) {
         Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -340,10 +324,7 @@ mod test {
         let stream =
             Arc::new(Halves::new(StreamKind::duplex(tokio::fs::File::from_std(file))));
         stream.reader().await.as_mut().unwrap().pending.extend_from_slice(b"hello");
-        assert_eq!(
-            sys_fs_seek(AnyStream(stream.clone()), Seek::Current(0)).await,
-            Value::U64(0)
-        );
+        assert_eq!(sys_fs_seek(AnyStream(stream.clone()), Seek::Current(0)).await, Ok(0));
         assert!(
             matches!(crate::io::IoReadEv::eval((stream.clone(), 5, stream.ticket())).await,
             Value::Bytes(ref bytes) if &bytes[..] == b"hello")

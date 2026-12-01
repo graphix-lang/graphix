@@ -473,27 +473,40 @@ fn encode(
 }
 
 #[builtin(typed, cached)]
-fn json_write_str(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+fn json_write_str(
+    env: &Env,
+    ft: &FnType,
+    pretty: bool,
+    value: &Value,
+) -> Result<ArcStr, Value> {
     let typ = ft.args.get(crate::sig::json_write_str::index::value).map(|a| &a.typ);
+    let buf = encode(env, typ, pretty, value)?;
     // serde_json always produces valid UTF-8
-    encode(env, typ, pretty, value).map_or_else(
-        |e| e,
-        |buf| Value::String(ArcStr::from(unsafe { std::str::from_utf8_unchecked(&buf) })),
-    )
+    Ok(ArcStr::from(unsafe { std::str::from_utf8_unchecked(&buf) }))
 }
 
 #[builtin(typed, cached)]
-fn json_write_bytes(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+fn json_write_bytes(
+    env: &Env,
+    ft: &FnType,
+    pretty: bool,
+    value: &Value,
+) -> Result<PBytes, Value> {
     let typ = ft.args.get(crate::sig::json_write_bytes::index::value).map(|a| &a.typ);
-    encode(env, typ, pretty, value)
-        .map_or_else(|e| e, |buf| Value::Bytes(PBytes::new(Bytes::copy_from_slice(&buf))))
+    let buf = encode(env, typ, pretty, value)?;
+    Ok(PBytes::new(Bytes::copy_from_slice(&buf)))
 }
 
 /// `values` as JSON, each value followed by a newline and written as the
 /// array's element type at the call site says: values written one after
 /// another read back apart.
 #[builtin(typed, cached)]
-fn json_write_lines(env: &Env, ft: &FnType, pretty: bool, values: &ValArray) -> Value {
+fn json_write_lines(
+    env: &Env,
+    ft: &FnType,
+    pretty: bool,
+    values: &ValArray,
+) -> Result<PBytes, Value> {
     let elem = ft.args.get(crate::sig::json_write_lines::index::values).and_then(|a| {
         a.typ.with_deref(|t| match t? {
             Type::Array(e) => Some((**e).clone()),
@@ -508,12 +521,10 @@ fn json_write_lines(env: &Env, ft: &FnType, pretty: bool, values: &ValArray) -> 
         } else {
             serde_json::to_writer(&mut *buf, &json)
         };
-        if let Err(e) = res {
-            return errf!("JsonError", "{e}");
-        }
+        res.map_err(|e| errf!("JsonError", "{e}"))?;
         buf.push(b'\n')
     }
-    Value::Bytes(PBytes::new(Bytes::copy_from_slice(&buf)))
+    Ok(PBytes::new(Bytes::copy_from_slice(&buf)))
 }
 
 graphix_derive::defpackage! {

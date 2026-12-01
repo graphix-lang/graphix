@@ -31,15 +31,15 @@ use tokio::{
 // replaced by `sys::tcp::serve` (Eric, 11-29), whose socket is bound in the node,
 // not by an async call. The finding stands for connect.
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Value {
-    match TcpStream::connect(&*addr).await {
-        Ok(stream) => wrap_tcp(StreamKind::tcp(stream)),
-        Err(e) => errf!("TCPError", "connect to {addr} failed: {e}"),
-    }
+pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Result<Value, Value> {
+    let stream = TcpStream::connect(&*addr)
+        .await
+        .map_err(|e| errf!("TCPError", "connect to {addr} failed: {e}"))?;
+    Ok(wrap_tcp(StreamKind::tcp(stream)))
 }
 
 #[builtin]
-pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Value {
+pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Result<(), Value> {
     use tokio::io::AsyncWriteExt;
     s.on_writer(
         |_, text| errf!("TCPError", "{text}"),
@@ -47,7 +47,6 @@ pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Value {
         async |w| w.shutdown().await,
     )
     .await
-    .map_or_else(|e| e, |()| Value::Null)
 }
 
 #[builtin]

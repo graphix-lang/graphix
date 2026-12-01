@@ -1,18 +1,19 @@
 use crate::{
     tree::{
-        Db, DbValue, KeyTyp, META_TREE, MetaStore, OpenTreeEv, TreeOpener, TreeTypes,
-        blocking, encoded, insert_arg, key_arg, meta_key, value_or_null, writes_arg,
+        Db, DbError, DbValue, KeyTyp, META_TREE, MetaStore, OpenTreeEv, TreeOpener,
+        TreeTypes, blocking, encoded, insert_arg, key_arg, meta_key, value_or_null,
+        writes_arg,
     },
     watch::{self, Changes},
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
-use arcstr::{ArcStr, literal};
+use arcstr::ArcStr;
 use compact_str::format_compact;
-use graphix_compiler::rep;
 use graphix_derive::builtin;
 use graphix_package_core::{CachedArgsAsync, CachedVals};
 use netidx::publisher::Typ;
+use netidx_derive::IntoValue;
 use netidx_value::Value;
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
@@ -20,7 +21,21 @@ use sled::{
     IVec,
     transaction::{ConflictableTransactionError, TransactionError, TransactionalTree},
 };
-use std::{collections::hash_map::Entry, fmt, sync::Arc};
+use std::{collections::hash_map::Entry, fmt, result, sync::Arc};
+
+#[derive(Debug, PartialEq, Eq, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum CommitError {
+    DbError(ArcStr),
+    Conflict,
+    NotDurable(ArcStr),
+}
+
+impl From<DbError> for CommitError {
+    fn from(DbError::DbError(msg): DbError) -> Self {
+        Self::DbError(msg)
+    }
+}
 
 /// The tree a transaction's part is over: one that stood when it was
 /// opened, or a name the commit creates, empty until then.
@@ -165,7 +180,7 @@ impl TxnState {
     /// durable once `creating` is released: applied and visible either
     /// way, a failed flush is its own outcome, never a DbError a retry would
     /// apply again.
-    fn commit(self) -> Result<Value> {
+    fn commit(self) -> Result<result::Result<(), CommitError>> {
         let outcome = {
             let _creating = self.db.creating.lock();
             let mut created: LPooled<Vec<ArcStr>> = LPooled::take();
@@ -177,22 +192,16 @@ impl TxnState {
             }
             res?
         };
-        match outcome {
-            Outcome::Conflict => {
-                Ok(Value::Error(rep::make_variant(literal!("Conflict"), []).into()))
-            }
-            Outcome::Applied if !self.writes() => Ok(Value::Null),
+        Ok(match outcome {
+            Outcome::Conflict => Err(CommitError::Conflict),
+            Outcome::Applied if !self.writes() => Ok(()),
             Outcome::Applied => match self.db.flush() {
-                Ok(_) => Ok(Value::Null),
-                Err(e) => Ok(Value::Error(
-                    rep::make_variant(
-                        literal!("NotDurable"),
-                        [Value::String(format_compact!("{e}").as_str().into())],
-                    )
-                    .into(),
-                )),
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    Err(CommitError::NotDurable(format_compact!("{e}").as_str().into()))
+                }
             },
-        }
+        })
     }
 
     /// Whether applying the transaction writes anything.
@@ -315,14 +324,14 @@ graphix_package_core::impl_abstract_arc!(
 );
 
 #[builtin]
-pub(crate) async fn db_txn_begin(db: DbValue) -> Value {
+pub(crate) async fn db_txn_begin(db: DbValue) -> Result<TxnValue, DbError> {
     let state = TxnState {
         trees: Vec::new(),
         opened: AHashMap::new(),
         pending_meta: AHashMap::new(),
         db: db.inner,
     };
-    TxnValue { inner: Arc::new(TxnInner { state: Mutex::new(Some(state)) }) }.into()
+    Ok(TxnValue { inner: Arc::new(TxnInner { state: Mutex::new(Some(state)) }) })
 }
 
 #[derive(Debug)]
@@ -342,13 +351,17 @@ impl TreeOpener for FromTxn {
         name: Option<ArcStr>,
         types: TreeTypes,
     ) -> impl Future<Output = Value> + Send {
-        blocking(move || {
-            let key_typ = types.key;
-            let tree_idx = txn.with_state(|s| s.open_tree(name, types))?;
-            Ok(TXN_TREE_WRAPPER.wrap(TxnTreeValue {
-                inner: Arc::new(TxnTreeInner { txn, tree_idx, key_typ }),
-            }))
-        })
+        async move {
+            blocking(move || {
+                let key_typ = types.key;
+                let tree_idx = txn.with_state(|s| s.open_tree(name, types))?;
+                Ok(TXN_TREE_WRAPPER.wrap(TxnTreeValue {
+                    inner: Arc::new(TxnTreeInner { txn, tree_idx, key_typ }),
+                }))
+            })
+            .await
+            .unwrap_or_else(DbError::into_error)
+        }
     }
 }
 
@@ -356,28 +369,41 @@ pub(crate) type DbTxnTree = CachedArgsAsync<OpenTreeEv<FromTxn>>;
 
 /// One operation on a transaction's tree, over its arguments as `enc`
 /// encodes them; a failed encoding is the builtin's DbError.
-async fn txn_op<A, const N: usize>(
+async fn txn_op<A, T, const N: usize>(
     t: TxnTreeValue,
     args: [Value; N],
     enc: impl FnOnce(&Arc<TxnTreeInner>, [Value; N]) -> Result<A> + Send + 'static,
-    f: impl FnOnce(&mut TreeTxn, A) -> Result<Value> + Send + 'static,
-) -> Value {
+    f: impl FnOnce(&mut TreeTxn, A) -> Result<T> + Send + 'static,
+) -> result::Result<T, DbError>
+where
+    T: Send + 'static,
+{
     encoded(t.inner, args, enc, |tt, a| tt.txn.with_state(|s| f(s.tree(tt.tree_idx)?, a)))
         .await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_txn_get(t: TxnTreeValue, key: Value) -> Value {
+pub(crate) async fn db_txn_get(
+    t: TxnTreeValue,
+    key: Value,
+) -> result::Result<Value, DbError> {
     txn_op(t, [key], key_arg, |t, key| t.get(&key)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_txn_remove(t: TxnTreeValue, key: Value) -> Value {
+pub(crate) async fn db_txn_remove(
+    t: TxnTreeValue,
+    key: Value,
+) -> result::Result<Value, DbError> {
     txn_op(t, [key], key_arg, |t, key| t.put(&key, None)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key, value), data_result)]
-pub(crate) async fn db_txn_insert(t: TxnTreeValue, key: Value, value: Value) -> Value {
+pub(crate) async fn db_txn_insert(
+    t: TxnTreeValue,
+    key: Value,
+    value: Value,
+) -> result::Result<Value, DbError> {
     txn_op(t, [key, value], insert_arg, |t, (k, v)| {
         t.put(&k, Some(IVec::from(v.as_slice())))
     })
@@ -385,22 +411,25 @@ pub(crate) async fn db_txn_insert(t: TxnTreeValue, key: Value, value: Value) -> 
 }
 
 #[builtin(cancel_safe = false, data_args(ops), data_result)]
-pub(crate) async fn db_txn_batch(t: TxnTreeValue, ops: Value) -> Value {
+pub(crate) async fn db_txn_batch(
+    t: TxnTreeValue,
+    ops: Value,
+) -> result::Result<(), DbError> {
     txn_op(t, [ops], writes_arg, |t, mut writes| {
         t.write.extend(writes.drain(..));
-        Ok(Value::Null)
+        Ok(())
     })
     .await
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn db_txn_commit(txn: TxnValue) -> Value {
-    blocking(move || txn.inner.end()?.commit()).await
+pub(crate) async fn db_txn_commit(txn: TxnValue) -> result::Result<(), CommitError> {
+    blocking(move || txn.inner.end()?.commit()).await?
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn db_txn_rollback(txn: TxnValue) -> Value {
-    blocking(move || txn.inner.end().map(|_| Value::Null)).await
+pub(crate) async fn db_txn_rollback(txn: TxnValue) -> result::Result<(), DbError> {
+    blocking(move || txn.inner.end().map(|_| ())).await
 }
 
 #[cfg(test)]
@@ -447,7 +476,7 @@ mod test {
         let get =
             txn_op(tree, [Value::from("key")], probe_key_arg, |tree, key| tree.get(&key));
         assert!(ENCODED_ON.lock().is_none(), "a call not yet run must not encode");
-        assert_eq!(get.await, Value::Null);
+        assert_eq!(get.await.unwrap(), Value::Null);
         assert_ne!(*ENCODED_ON.lock(), Some(thread::current().id()));
         assert!(ENCODED_ON.lock().is_some());
         Ok(())
@@ -466,29 +495,30 @@ mod test {
         let enc = |v: &str| {
             crate::encoding::encode_value(&Value::String(ArcStr::from(v))).unwrap()
         };
-        let commit = |write: &str, read: bool| -> Result<Value> {
-            let write = IVec::from(enc(write).as_slice());
-            let mut state = TxnState {
-                trees: Vec::new(),
-                opened: AHashMap::new(),
-                pending_meta: AHashMap::new(),
-                db: db.clone(),
+        let commit =
+            |write: &str, read: bool| -> Result<result::Result<(), CommitError>> {
+                let write = IVec::from(enc(write).as_slice());
+                let mut state = TxnState {
+                    trees: Vec::new(),
+                    opened: AHashMap::new(),
+                    pending_meta: AHashMap::new(),
+                    db: db.clone(),
+                };
+                let t = state.open_tree(Some("t".into()), types.clone())?;
+                if read {
+                    state.tree(t)?.get(b"k1")?;
+                    tree.insert(b"k1", enc("moved").as_slice())?;
+                }
+                state.tree(t)?.put(b"k1", Some(write.clone()))?;
+                state.tree(t)?.put(b"other", Some(write))?;
+                state.commit()
             };
-            let t = state.open_tree(Some("t".into()), types.clone())?;
-            if read {
-                state.tree(t)?.get(b"k1")?;
-                tree.insert(b"k1", enc("moved").as_slice())?;
-            }
-            state.tree(t)?.put(b"k1", Some(write.clone()))?;
-            state.tree(t)?.put(b"other", Some(write))?;
-            state.commit()
-        };
-        assert_eq!(commit("v", false)?, Value::Null);
+        assert_eq!(commit("v", false)?, Ok(()));
         let change = heard.try_recv()?;
         assert_eq!(&*change.key, b"k1");
         assert_eq!(change.value.as_deref(), Some(enc("v").as_slice()));
         assert!(heard.try_recv().is_err(), "a key outside the prefix was heard");
-        assert!(matches!(commit("w", true)?, Value::Error(_)), "expected Conflict");
+        assert_eq!(commit("w", true)?, Err(CommitError::Conflict));
         assert!(heard.try_recv().is_err(), "a failed commit was heard");
         Ok(())
     }
@@ -514,7 +544,7 @@ mod test {
         state.tree(f)?.put(b"k", Some(IVec::from(b"v")))?;
         old.insert(b"k", b"changed")?;
         let conflict = state.commit()?;
-        assert!(matches!(conflict, Value::Error(_)), "expected Conflict: {conflict:?}");
+        assert_eq!(conflict, Err(CommitError::Conflict));
         assert!(!db.tree_names().iter().any(|n| &**n == b"fresh"));
         Ok(())
     }

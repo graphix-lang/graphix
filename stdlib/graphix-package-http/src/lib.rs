@@ -325,45 +325,42 @@ pub(crate) async fn http_request(
     max_body: Option<i64>,
     client: ClientValue,
     url: ArcStr,
-) -> Value {
-    let send = async {
-        let max_body = match max_body {
-            None => None,
-            Some(n) => Some(u64::try_from(n).map_err(|_| {
-                http_err(format_args!("max_body must be at least 0, got {n}"))
-            })?),
-        };
-        let mut req = client.inner.request(method.into(), &*url);
-        let headers = value_to_header_map(&headers)?;
-        if !headers.is_empty() {
-            req = req.headers(headers);
-        }
-        req = match body {
-            Outgoing::Empty => req,
-            Outgoing::Whole(body) => req.body(body),
-            Outgoing::Stream(body) => {
-                req.body(reqwest::Body::wrap_stream(chunks(body, CHUNK)))
-            }
-        };
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| http_err(format_args!("request failed: {}", chain(e))))?;
-        let status = resp.status().as_u16();
-        let url = ArcStr::from(resp.url().as_str());
-        let headers = headers_to_value(resp.headers().iter());
-        let declared = resp.content_length();
-        let arriving = resp.bytes_stream().map_err(Error::other);
-        let body = match max_body {
-            None => incoming(arriving),
-            Some(max) => incoming(capped(arriving, max, declared)),
-        };
-        Ok(Response { body, headers, status, url }.into())
+) -> std::result::Result<Response, Value> {
+    let max_body = match max_body {
+        None => None,
+        Some(n) => Some(u64::try_from(n).map_err(|_| {
+            http_err(format_args!("max_body must be at least 0, got {n}"))
+        })?),
     };
-    send.await.unwrap_or_else(|e: Value| e)
+    let mut req = client.inner.request(method.into(), &*url);
+    let headers = value_to_header_map(&headers)?;
+    if !headers.is_empty() {
+        req = req.headers(headers);
+    }
+    req = match body {
+        Outgoing::Empty => req,
+        Outgoing::Whole(body) => req.body(body),
+        Outgoing::Stream(body) => {
+            req.body(reqwest::Body::wrap_stream(chunks(body, CHUNK)))
+        }
+    };
+    if let Some(timeout) = timeout {
+        req = req.timeout(timeout);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| http_err(format_args!("request failed: {}", chain(e))))?;
+    let status = resp.status().as_u16();
+    let url = ArcStr::from(resp.url().as_str());
+    let headers = headers_to_value(resp.headers().iter());
+    let declared = resp.content_length();
+    let arriving = resp.bytes_stream().map_err(Error::other);
+    let body = match max_body {
+        None => incoming(arriving),
+        Some(max) => incoming(capped(arriving, max, declared)),
+    };
+    Ok(Response { body, headers, status, url })
 }
 
 /// Where a request's answer goes. A reply whose body is a stream keeps

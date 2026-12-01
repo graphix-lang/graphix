@@ -49,14 +49,18 @@ the builtin compiles (`node/lambda.rs`) `Built::admits` refuses one
 whose parameter its reader does not read, whose result its answer is
 not, or with another count of parameters: a trait impl whose trait was
 not the one the build took, another package's binding under a signature
-of its own, a test's. A reader built for `Any` reads every kind and one
-for `[K, null]` a `K`; an answer built as `Any`, a `Value`, is taken on
-the binding's word, and so is a hand-written `BuiltIn`, which records
-nothing. The check reads the lambda as written, as the build did, so
+of its own, a test's. A reader built for `Any` reads every kind and one for `[K, null]` (or
+`Option<K>`) a `K`; `null` is `kind::Null` (`()`). An answer built as
+`Any`, a `Value`, is taken on the binding's word, and so is a
+hand-written `BuiltIn`, which records nothing. `Result<T, E>` (and
+`[T, Error<E>]`) has kind `kind::Result<K>`, where `K` is `T`'s kind; an
+answer built as `Result<Any>` accepts any `Result` binding, and a
+`Result` binding refuses an answer that is not `Result` (except
+`Value`). The check reads the lambda as written, as the build did, so
 both see one kind for a named type (`Any`). Pins:
 `lang::interfaces::a_builtin_is_bound_*`,
-`a_builtin_bound_as_a_method_is_held_to_its_built_kinds`, and
-`graphix-ast-pack`'s `sig::test`.
+`a_builtin_bound_as_a_method_is_held_to_its_built_kinds`,
+`a_result_builtin_*`, and `graphix-ast-pack`'s `sig::test`.
 Nothing is resolved at run time or at an instance's `init`, which the
 node-walk runs once a collection slot. `#[builtin]` (graphix-derive)
 makes a builtin of a function named as it is. On a `fn`: a `Stateless`
@@ -76,8 +80,16 @@ Where the kind has parts or is a collection (`arg::Casts`: `Any`,
 `String`, `Bytes`, `Array`, `Map`, `Nullable` of those) any other type
 is read by `FromValue`, a clone and a conversion a call, and such a
 result is answered by `Into<Value>`: a derived struct or enum, a
-`Vec<T>`. A scalar kind does not cast, since `from_value` would turn one
-number into another silently. One set of impls cannot say "the exact
+`Vec<T>`. `Option<T>` answers `kind::Nullable<K>` in an `async fn` or
+inside a `Result` (`None` is `Value::Null`; not bare on a pure `fn`,
+where `Option<Value>` means bottom). A `kind::Result<K>` result may be
+`std::result::Result<T, E>` (in a pure `fn` or an `async fn`): `T` is
+checked against `K` (exact, or `Into<Value>` when `K: Casts`, including
+`()` for `null` and `Option<T>` for nullable) and `Err(e)` is converted
+via `Into<Value>`, passing an existing `Value::Error` through unchanged
+and wrapping any other value (such as a derived `GraphixShape`
+`IntoValue` error enum) in `Value::Error`. A scalar kind does not cast,
+since `from_value` would turn one number into another silently. One set of impls cannot say "the exact
 reader, else `FromValue`" (the two would overlap), so the expansion
 calls `(&arg::Read::new(v)).read(..)` and `(&arg::Wrote::new(r)).ret()`
 with the exact trait implemented for the value and the casting one for

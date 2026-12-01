@@ -6,7 +6,6 @@ use enumflags2::BitFlags;
 use graphix_compiler::{
     CompileCtx, ExecCtx, Node, Rt, Scope,
     env::Env,
-    errf,
     expr::ExprId,
     image::ImageBuf,
     rep,
@@ -18,7 +17,7 @@ use graphix_package_core::{
 };
 use netidx::{path::Path, publisher::Typ};
 use netidx_core::pack::{Pack, PackError};
-use netidx_derive::Pack;
+use netidx_derive::{IntoValue, Pack};
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::{global::GPooled, local::LPooled};
@@ -28,6 +27,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     pin::pin,
+    result,
     sync::{Arc, LazyLock, Weak},
 };
 
@@ -265,15 +265,36 @@ pub(super) fn wrap_tree(db: Db, tree: sled::Tree, key_typ: Option<Typ>) -> Value
     TREE_WRAPPER.wrap(TreeValue { inner: tree_inner(db, tree, key_typ) })
 }
 
+#[derive(Debug, PartialEq, Eq, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum DbError {
+    DbError(ArcStr),
+}
+
+impl DbError {
+    pub(crate) fn into_error(self) -> Value {
+        Value::Error(Value::from(self).into())
+    }
+}
+
+impl From<anyhow::Error> for DbError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::DbError(format_compact!("{e:#}").as_str().into())
+    }
+}
+
 /// Run `f` on a blocking thread; its error, or its panic, is a `DbError`.
-pub(crate) async fn blocking<F>(f: F) -> Value
+pub(crate) async fn blocking<T, F>(f: F) -> result::Result<T, DbError>
 where
-    F: FnOnce() -> Result<Value> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
 {
     match tokio::task::spawn_blocking(f).await {
-        Err(e) => errf!("DbError", "task panicked: {e}"),
-        Ok(Err(e)) => errf!("DbError", "{e:#}"),
-        Ok(Ok(v)) => v,
+        Err(e) => {
+            Err(DbError::DbError(format_compact!("task panicked: {e}").as_str().into()))
+        }
+        Ok(Err(e)) => Err(e.into()),
+        Ok(Ok(v)) => Ok(v),
     }
 }
 
@@ -536,14 +557,15 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
 
 /// `f` over a handle and its arguments as `enc` encodes them, both on a
 /// blocking thread; a failed encoding is the builtin's DbError.
-pub(crate) async fn encoded<H, A, const N: usize>(
+pub(crate) async fn encoded<H, A, T, const N: usize>(
     h: H,
     args: [Value; N],
     enc: impl FnOnce(&H, [Value; N]) -> Result<A> + Send + 'static,
-    f: impl FnOnce(&H, A) -> Result<Value> + Send + 'static,
-) -> Value
+    f: impl FnOnce(&H, A) -> Result<T> + Send + 'static,
+) -> result::Result<T, DbError>
 where
     H: Send + 'static,
+    T: Send + 'static,
 {
     blocking(move || {
         let a = enc(&h, args)?;
@@ -612,36 +634,36 @@ fn swap_arg(tree: &Tree, [key, old, new]: [Value; 3]) -> Result<Swap> {
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_flush(db: DbValue) -> Value {
+pub(crate) async fn db_flush(db: DbValue) -> result::Result<(), DbError> {
     blocking(move || {
         db.inner.flush()?;
-        Ok(Value::Null)
+        Ok(())
     })
     .await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_generate_id(db: DbValue) -> Value {
-    blocking(move || Ok(Value::U64(db.inner.generate_id()?))).await
+pub(crate) async fn db_generate_id(db: DbValue) -> result::Result<u64, DbError> {
+    blocking(move || Ok(db.inner.generate_id()?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_size_on_disk(db: DbValue) -> Value {
-    blocking(move || Ok(Value::U64(db.inner.size_on_disk()?))).await
+pub(crate) async fn db_size_on_disk(db: DbValue) -> result::Result<u64, DbError> {
+    blocking(move || Ok(db.inner.size_on_disk()?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_was_recovered(db: DbValue) -> Value {
-    blocking(move || Ok(Value::Bool(db.inner.was_recovered()))).await
+pub(crate) async fn db_was_recovered(db: DbValue) -> result::Result<bool, DbError> {
+    blocking(move || Ok(db.inner.was_recovered())).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_checksum(db: DbValue) -> Value {
-    blocking(move || Ok(Value::U32(db.inner.checksum()?))).await
+pub(crate) async fn db_checksum(db: DbValue) -> result::Result<u32, DbError> {
+    blocking(move || Ok(db.inner.checksum()?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_tree_names(db: DbValue) -> Value {
+pub(crate) async fn db_tree_names(db: DbValue) -> result::Result<ValArray, DbError> {
     blocking(move || {
         let mut names: LPooled<Vec<Value>> = LPooled::take();
         for n in db.inner.tree_names() {
@@ -651,69 +673,84 @@ pub(crate) async fn db_tree_names(db: DbValue) -> Value {
                 names.push(Value::String(ArcStr::from(s)));
             }
         }
-        Ok(Value::Array(ValArray::from_iter_exact(names.drain(..))))
+        Ok(ValArray::from_iter_exact(names.drain(..)))
     })
     .await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_first(t: TreeValue) -> Value {
+pub(crate) async fn db_first(t: TreeValue) -> result::Result<Value, DbError> {
     blocking(move || entry(&t.inner, t.inner.tree.first()?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_last(t: TreeValue) -> Value {
+pub(crate) async fn db_last(t: TreeValue) -> result::Result<Value, DbError> {
     blocking(move || entry(&t.inner, t.inner.tree.last()?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_pop_min(t: TreeValue) -> Value {
+pub(crate) async fn db_pop_min(t: TreeValue) -> result::Result<Value, DbError> {
     blocking(move || entry(&t.inner, t.inner.pop(false)?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_pop_max(t: TreeValue) -> Value {
+pub(crate) async fn db_pop_max(t: TreeValue) -> result::Result<Value, DbError> {
     blocking(move || entry(&t.inner, t.inner.pop(true)?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_len(t: TreeValue) -> Value {
-    blocking(move || Ok(Value::U64(t.inner.tree.len() as u64))).await
+pub(crate) async fn db_len(t: TreeValue) -> result::Result<u64, DbError> {
+    blocking(move || Ok(t.inner.tree.len() as u64)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_is_empty(t: TreeValue) -> Value {
-    blocking(move || Ok(Value::Bool(t.inner.tree.is_empty()))).await
+pub(crate) async fn db_is_empty(t: TreeValue) -> result::Result<bool, DbError> {
+    blocking(move || Ok(t.inner.tree.is_empty())).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_get(t: TreeValue, key: Value) -> Value {
+pub(crate) async fn db_get(t: TreeValue, key: Value) -> result::Result<Value, DbError> {
     encoded(t.inner, [key], key_arg, |t, k| value_or_null(t.tree.get(&*k)?)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_remove(t: TreeValue, key: Value) -> Value {
+pub(crate) async fn db_remove(
+    t: TreeValue,
+    key: Value,
+) -> result::Result<Value, DbError> {
     encoded(t.inner, [key], key_arg, |t, k| value_or_null(t.remove(&k)?)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_contains_key(t: TreeValue, key: Value) -> Value {
-    encoded(t.inner, [key], key_arg, |t, k| Ok(Value::Bool(t.tree.contains_key(&*k)?)))
-        .await
+pub(crate) async fn db_contains_key(
+    t: TreeValue,
+    key: Value,
+) -> result::Result<bool, DbError> {
+    encoded(t.inner, [key], key_arg, |t, k| Ok(t.tree.contains_key(&*k)?)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_get_lt(t: TreeValue, key: Value) -> Value {
+pub(crate) async fn db_get_lt(
+    t: TreeValue,
+    key: Value,
+) -> result::Result<Value, DbError> {
     encoded(t.inner, [key], key_arg, |t, k| entry(t, t.tree.get_lt(&*k)?)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_get_gt(t: TreeValue, key: Value) -> Value {
+pub(crate) async fn db_get_gt(
+    t: TreeValue,
+    key: Value,
+) -> result::Result<Value, DbError> {
     encoded(t.inner, [key], key_arg, |t, k| entry(t, t.tree.get_gt(&*k)?)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key, value), data_result)]
-pub(crate) async fn db_insert(t: TreeValue, key: Value, value: Value) -> Value {
+pub(crate) async fn db_insert(
+    t: TreeValue,
+    key: Value,
+    value: Value,
+) -> result::Result<Value, DbError> {
     encoded(t.inner, [key, value], insert_arg, |t, (k, v)| {
         value_or_null(t.insert(&k, &v)?)
     })
@@ -721,22 +758,21 @@ pub(crate) async fn db_insert(t: TreeValue, key: Value, value: Value) -> Value {
 }
 
 #[builtin(cancel_safe = false, data_args(ops), data_result)]
-pub(crate) async fn db_batch(t: TreeValue, ops: Value) -> Value {
-    encoded(t.inner, [ops], writes_arg, |t, writes| {
-        t.apply_batch(&writes)?;
-        Ok(Value::Null)
-    })
-    .await
+pub(crate) async fn db_batch(t: TreeValue, ops: Value) -> result::Result<(), DbError> {
+    encoded(t.inner, [ops], writes_arg, |t, writes| t.apply_batch(&writes)).await
 }
 
 #[builtin(cancel_safe = false, data_args(keys), data_result)]
-pub(crate) async fn db_get_many(t: TreeValue, keys: Value) -> Value {
+pub(crate) async fn db_get_many(
+    t: TreeValue,
+    keys: Value,
+) -> result::Result<ValArray, DbError> {
     encoded(t.inner, [keys], many_keys_arg, |t, keys| {
         let mut vals: LPooled<Vec<Value>> = LPooled::take();
         for k in keys.iter() {
             vals.push(value_or_null(t.tree.get(&**k)?)?);
         }
-        Ok(Value::Array(ValArray::from_iter_exact(vals.drain(..))))
+        Ok(ValArray::from_iter_exact(vals.drain(..)))
     })
     .await
 }
@@ -747,7 +783,7 @@ pub(crate) async fn db_compare_and_swap(
     key: Value,
     old: Value,
     new: Value,
-) -> Value {
+) -> result::Result<Value, DbError> {
     encoded(t.inner, [key, old, new], swap_arg, |t, (k, old, new)| {
         let old = old.as_ref().map(|v| v.as_slice());
         let new = new.as_ref().map(|v| v.as_slice());
@@ -762,7 +798,10 @@ pub(crate) async fn db_compare_and_swap(
 }
 
 #[builtin(cancel_safe = false, data_args(name), data_result)]
-pub(crate) async fn db_get_type(db: DbValue, name: Option<ArcStr>) -> Value {
+pub(crate) async fn db_get_type(
+    db: DbValue,
+    name: Option<ArcStr>,
+) -> result::Result<Value, DbError> {
     blocking(move || {
         let key = meta_key(name.as_ref())?;
         match db.inner.open_tree(META_TREE)?.get(key.as_bytes())? {
@@ -777,7 +816,10 @@ pub(crate) async fn db_get_type(db: DbValue, name: Option<ArcStr>) -> Value {
 }
 
 #[builtin(cancel_safe = false, data_args(name), data_result)]
-pub(crate) async fn db_drop_tree(db: DbValue, name: ArcStr) -> Value {
+pub(crate) async fn db_drop_tree(
+    db: DbValue,
+    name: ArcStr,
+) -> result::Result<bool, DbError> {
     blocking(move || {
         meta_key(Some(&name))?;
         let db = &db.inner;
@@ -785,7 +827,7 @@ pub(crate) async fn db_drop_tree(db: DbValue, name: ArcStr) -> Value {
         let existed = db.drop_tree(name.as_bytes())?;
         db.forget_watches(name.as_bytes());
         db.open_tree(META_TREE)?.remove(name.as_bytes())?;
-        Ok(Value::Bool(existed))
+        Ok(existed)
     })
     .await
 }
@@ -803,7 +845,7 @@ struct ExportData {
 }
 
 #[builtin(cancel_safe = false, data_args(path), data_result)]
-pub(crate) async fn db_export(db: DbValue, path: ArcStr) -> Value {
+pub(crate) async fn db_export(db: DbValue, path: ArcStr) -> result::Result<(), DbError> {
     blocking(move || {
         use std::io::Write;
         let data = ExportData {
@@ -823,7 +865,7 @@ pub(crate) async fn db_export(db: DbValue, path: ArcStr) -> Value {
         let mut w = std::io::BufWriter::new(std::fs::File::create(&*path)?);
         w.write_all(&buf)?;
         w.flush()?;
-        Ok(Value::Null)
+        Ok(())
     })
     .await
 }
@@ -910,22 +952,18 @@ fn import_data(db: &Database, data: ExportData) -> Result<()> {
 }
 
 #[builtin(cancel_safe = false, data_args(path), data_result)]
-pub(crate) async fn db_import(db: DbValue, path: ArcStr) -> Value {
+pub(crate) async fn db_import(db: DbValue, path: ArcStr) -> result::Result<(), DbError> {
     blocking(move || {
         let buf = std::fs::read(&*path)?;
         let data = ExportData::decode(&mut buf.as_slice())?;
-        import_data(&db.inner, data)?;
-        Ok(Value::Null)
+        import_data(&db.inner, data)
     })
     .await
 }
 
 #[builtin]
-pub(crate) async fn db_open(path: ArcStr) -> Value {
-    match open_db(path).await {
-        Ok(inner) => DB_WRAPPER.wrap(DbValue { inner }),
-        Err(e) => errf!("DbError", "{e:#}"),
-    }
+pub(crate) async fn db_open(path: ArcStr) -> result::Result<DbValue, DbError> {
+    Ok(DbValue { inner: open_db(path).await? })
 }
 
 /// How a tree opener reaches its tree: `db::tree` from a database,
@@ -1031,28 +1069,32 @@ impl TreeOpener for FromDb {
         name: Option<ArcStr>,
         types: TreeTypes,
     ) -> impl Future<Output = Value> {
-        blocking(move || {
-            types.concrete()?;
-            let key = meta_key(name.as_ref())?;
-            let tree = {
-                let _creating = db.creating.lock();
-                db.open_tree(META_TREE)?.check_or_store(key, &types)?;
-                match name {
-                    None => (*db.db).clone(),
-                    Some(n) => db.open_tree(n.as_bytes())?,
-                }
-            };
-            // CR claude for claude: [risk/low] wrap_tree registers the tree's Watches
-            // (db.watches) after `creating` is released. A db::drop_tree of the name
-            // can land in between: it drops the sled tree and finds no watches of this
-            // handle to end. This handle then puts a fresh, never-ended Watches under
-            // the name. Its subscriptions never hear "the tree was dropped". The next
-            // db::tree of the name (a new tree, maybe of other types, since the drop
-            // removed the meta) shares that Watches, so its writes reach subscriptions
-            // on the dead handle. Build the TreeInner inside the creating block. Found
-            // by reading; not run. (db2-06)
-            Ok(wrap_tree(db, tree, types.key))
-        })
+        async move {
+            blocking(move || {
+                types.concrete()?;
+                let key = meta_key(name.as_ref())?;
+                let tree = {
+                    let _creating = db.creating.lock();
+                    db.open_tree(META_TREE)?.check_or_store(key, &types)?;
+                    match name {
+                        None => (*db.db).clone(),
+                        Some(n) => db.open_tree(n.as_bytes())?,
+                    }
+                };
+                // CR claude for claude: [risk/low] wrap_tree registers the tree's Watches
+                // (db.watches) after `creating` is released. A db::drop_tree of the name
+                // can land in between: it drops the sled tree and finds no watches of this
+                // handle to end. This handle then puts a fresh, never-ended Watches under
+                // the name. Its subscriptions never hear "the tree was dropped". The next
+                // db::tree of the name (a new tree, maybe of other types, since the drop
+                // removed the meta) shares that Watches, so its writes reach subscriptions
+                // on the dead handle. Build the TreeInner inside the creating block. Found
+                // by reading; not run. (db2-06)
+                Ok(wrap_tree(db, tree, types.key))
+            })
+            .await
+            .unwrap_or_else(DbError::into_error)
+        }
     }
 }
 
@@ -1083,7 +1125,7 @@ pub(crate) mod test {
             value_or_null(tree.tree.get(&*key)?)
         });
         assert!(ENCODED_ON.lock().is_none(), "a call not yet run must not encode");
-        assert_eq!(get.await, Value::Null);
+        assert_eq!(get.await.unwrap(), Value::Null);
         assert_ne!(*ENCODED_ON.lock(), Some(thread::current().id()));
         assert!(ENCODED_ON.lock().is_some());
         Ok(())
@@ -1111,7 +1153,10 @@ pub(crate) mod test {
         }
     }
 
-    async fn import_result(db: Db, trees: Vec<ExportTree>) -> Value {
+    async fn import_result(
+        db: Db,
+        trees: Vec<ExportTree>,
+    ) -> result::Result<(), DbError> {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut buf: LPooled<Vec<u8>> = LPooled::take();
         ExportData { trees }.encode(&mut *buf).unwrap();
@@ -1119,12 +1164,10 @@ pub(crate) mod test {
         db_import(DbValue { inner: db }, file.path().to_str().unwrap().into()).await
     }
 
-    fn assert_import_error(value: Value) {
-        let Value::Error(e) = value else { panic!("expected DbError, got {value}") };
-        let Some((tag, [Value::String(msg)])) = graphix_compiler::rep::variant(&e) else {
-            panic!("expected tagged error text")
+    fn assert_import_error(res: result::Result<(), DbError>) {
+        let Err(DbError::DbError(msg)) = res else {
+            panic!("expected DbError, got {res:?}")
         };
-        assert_eq!(tag, "DbError");
         assert!(!msg.contains("panicked"), "import panicked: {msg}");
     }
 
@@ -1133,7 +1176,7 @@ pub(crate) mod test {
         let dir = tempfile::tempdir()?;
         let db = open_db(dir.path().to_str().unwrap().into()).await?;
         let checksum = db.checksum()?;
-        assert_eq!(import_result(db.clone(), vec![]).await, Value::Null);
+        assert_eq!(import_result(db.clone(), vec![]).await, Ok(()));
         assert_eq!(db.checksum()?, checksum);
         Ok(())
     }

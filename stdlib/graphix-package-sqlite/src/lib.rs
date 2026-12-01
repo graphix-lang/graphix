@@ -3,8 +3,9 @@
     html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
 )]
 use arcstr::{ArcStr, literal};
+use compact_str::format_compact;
 use graphix_compiler::{
-    CompileCtx, ExecCtx, Node, Rt, Scope, errf, expr::ExprId, image::ImageBuf,
+    CompileCtx, ExecCtx, Node, Rt, Scope, expr::ExprId, image::ImageBuf,
     node::coretraits, typ::FnType,
 };
 use graphix_derive::builtin;
@@ -13,10 +14,39 @@ use graphix_package_core::{
     elements_array, unnamed,
 };
 use netidx_core::pack::{Pack, PackError};
+use netidx_derive::IntoValue;
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use std::sync::Arc;
+
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum SqliteError {
+    SqliteError(ArcStr),
+}
+
+impl SqliteError {
+    fn msg(s: impl AsRef<str>) -> Self {
+        Self::SqliteError(ArcStr::from(s.as_ref()))
+    }
+
+    fn into_error(self) -> Value {
+        Value::Error(Value::from(self).into())
+    }
+}
+
+impl From<rusqlite::Error> for SqliteError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::msg(format_compact!("{e}"))
+    }
+}
+
+impl From<tokio::task::JoinError> for SqliteError {
+    fn from(e: tokio::task::JoinError) -> Self {
+        Self::msg(format_compact!("spawn_blocking failed: {e}"))
+    }
+}
 
 /// A connection, closed on a blocking thread when the last handle goes:
 /// closing a WAL database checkpoints and syncs.
@@ -37,7 +67,7 @@ graphix_package_core::impl_abstract_arc!(
 fn sqlite_to_value(
     v: rusqlite::types::ValueRef<'_>,
     col: &str,
-) -> std::result::Result<Value, Value> {
+) -> Result<Value, SqliteError> {
     use rusqlite::types::ValueRef;
     Ok(match v {
         ValueRef::Null => Value::Null,
@@ -45,7 +75,7 @@ fn sqlite_to_value(
         ValueRef::Real(f) => Value::F64(f),
         ValueRef::Text(s) => match std::str::from_utf8(s) {
             Ok(s) => Value::String(ArcStr::from(s)),
-            Err(e) => return Err(errf!("SqliteError", "column {col}: {e}")),
+            Err(e) => return Err(SqliteError::msg(format_compact!("column {col}: {e}"))),
         },
         ValueRef::Blob(b) => Value::Bytes(bytes::Bytes::copy_from_slice(b).into()),
     })
@@ -79,68 +109,68 @@ fn params(ps: &ValArray) -> impl rusqlite::Params + '_ {
 }
 
 /// `f` on a blocking thread.
-async fn blocking(f: impl FnOnce() -> Value + Send + 'static) -> Value {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(v) => v,
-        Err(e) => errf!("SqliteError", "spawn_blocking failed: {e}"),
-    }
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, SqliteError> + Send + 'static,
+) -> Result<T, SqliteError> {
+    tokio::task::spawn_blocking(f).await?
 }
 
-fn closed() -> Value {
-    errf!("SqliteError", "connection closed")
+fn closed() -> SqliteError {
+    SqliteError::SqliteError(literal!("connection closed"))
 }
 
-async fn with_conn<F>(conn: ConnectionValue, f: F) -> Value
+async fn with_conn<T, F>(conn: ConnectionValue, f: F) -> Result<T, SqliteError>
 where
-    F: FnOnce(&mut rusqlite::Connection) -> Value + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> Result<T, SqliteError> + Send + 'static,
 {
     blocking(move || match conn.inner.lock().as_mut() {
         Some(conn) => f(conn),
-        None => closed(),
+        None => Err(closed()),
     })
     .await
 }
 
 #[builtin]
-async fn sqlite_open(path: ArcStr) -> Value {
-    blocking(move || match rusqlite::Connection::open(&*path) {
-        Err(e) => errf!("SqliteError", "{e}"),
-        Ok(conn) => {
-            ConnectionValue { inner: Arc::new(Reaped::new(Mutex::new(Some(conn)))) }
-                .into()
-        }
+async fn sqlite_open(path: ArcStr) -> Result<ConnectionValue, SqliteError> {
+    blocking(move || {
+        let conn = rusqlite::Connection::open(&*path)?;
+        Ok(ConnectionValue { inner: Arc::new(Reaped::new(Mutex::new(Some(conn)))) })
     })
     .await
 }
 
 #[builtin(cancel_safe = false)]
-async fn sqlite_exec(conn: ConnectionValue, sql: ArcStr, params: Value) -> Value {
+async fn sqlite_exec(
+    conn: ConnectionValue,
+    sql: ArcStr,
+    params: Value,
+) -> Result<u64, SqliteError> {
     with_conn(conn, move |conn| {
         let Some(params) = elements_array(&params) else {
-            return errf!("SqliteError", "{params} is not a collection");
+            return Err(SqliteError::msg(format_compact!(
+                "{params} is not a collection"
+            )));
         };
-        match conn.prepare_cached(&sql) {
-            Err(e) => errf!("SqliteError", "{e}"),
-            Ok(mut stmt) => match stmt.execute(self::params(&params)) {
-                Err(e) => errf!("SqliteError", "{e}"),
-                Ok(n) => Value::U64(n as u64),
-            },
-        }
+        let mut stmt = conn.prepare_cached(&sql)?;
+        Ok(stmt.execute(self::params(&params))? as u64)
     })
     .await
 }
 
 /// `sql` run as a batch on `conn`.
-async fn batch(conn: ConnectionValue, sql: impl AsRef<str> + Send + 'static) -> Value {
-    with_conn(conn, move |conn| match conn.execute_batch(sql.as_ref()) {
-        Err(e) => errf!("SqliteError", "{e}"),
-        Ok(()) => Value::Null,
-    })
-    .await
+async fn batch(
+    conn: ConnectionValue,
+    sql: impl AsRef<str> + Send + 'static,
+) -> Result<(), SqliteError> {
+    with_conn(conn, move |conn| Ok(conn.execute_batch(sql.as_ref())?)).await
 }
 
 #[builtin(cancel_safe = false)]
-async fn sqlite_exec_batch(conn: ConnectionValue, sql: ArcStr) -> Value {
+async fn sqlite_exec_batch(
+    conn: ConnectionValue,
+    sql: ArcStr,
+) -> Result<(), SqliteError> {
     batch(conn, sql).await
 }
 
@@ -217,24 +247,13 @@ impl EvalCachedAsync for QueryEv {
     ) -> impl Future<Output = Value> + Send {
         async move {
             let rows = with_conn(conn, move |conn| {
-                let mut stmt = match conn.prepare_cached(&sql) {
-                    Ok(s) => s,
-                    Err(e) => return errf!("SqliteError", "{e}"),
-                };
-                let mut rows = match stmt.query(self::params(&params)) {
-                    Ok(r) => r,
-                    Err(e) => return errf!("SqliteError", "{e}"),
-                };
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut rows = stmt.query(self::params(&params))?;
                 // the columns of the statement as stepped: a schema change
                 // re-prepares it on its first step
                 let mut sorted_cols: LPooled<Vec<(usize, ArcStr)>> = LPooled::take();
                 let mut result_rows: LPooled<Vec<Value>> = LPooled::take();
-                loop {
-                    let row = match rows.next() {
-                        Err(e) => return errf!("SqliteError", "{e}"),
-                        Ok(None) => break,
-                        Ok(Some(row)) => row,
-                    };
+                while let Some(row) = rows.next()? {
                     if result_rows.is_empty() {
                         let stmt = row.as_ref();
                         sorted_cols.extend((0..stmt.column_count()).map(|i| {
@@ -243,31 +262,24 @@ impl EvalCachedAsync for QueryEv {
                         sorted_cols.sort_by(|a, b| a.1.cmp(&b.1));
                         // a row reads as a struct or a map by column name
                         if let Some(w) = sorted_cols.windows(2).find(|w| w[0].1 == w[1].1) {
-                            return errf!(
-                                "SqliteError",
+                            return Err(SqliteError::msg(format_compact!(
                                 "two columns are named {}: give each its own name with AS",
                                 w[0].1
-                            );
+                            )));
                         }
                     }
                     let mut vals: LPooled<Vec<Value>> = LPooled::take();
                     for (idx, name) in sorted_cols.iter() {
-                        let v = match row.get_ref(*idx) {
-                            Ok(v) => v,
-                            Err(e) => return errf!("SqliteError", "{e}"),
-                        };
-                        let v = match sqlite_to_value(v, name) {
-                            Ok(v) => v,
-                            Err(e) => return e,
-                        };
+                        let v = sqlite_to_value(row.get_ref(*idx)?, name)?;
                         vals.push(Value::Array([Value::String(name.clone()), v].into()));
                     }
                     result_rows
                         .push(Value::Array(ValArray::from_iter_exact(vals.drain(..))));
                 }
-                Value::Array(ValArray::from_iter_exact(result_rows.drain(..)))
+                Ok(Value::Array(ValArray::from_iter_exact(result_rows.drain(..))))
             })
-            .await;
+            .await
+            .unwrap_or_else(SqliteError::into_error);
             Value::Array(ValArray::from_iter_exact(
                 [Value::Bool(strict), rows].into_iter(),
             ))
@@ -278,25 +290,25 @@ impl EvalCachedAsync for QueryEv {
 type SqliteQuery = CachedArgsAsync<QueryEv>;
 
 #[builtin(cancel_safe = false)]
-async fn sqlite_begin(conn: ConnectionValue) -> Value {
+async fn sqlite_begin(conn: ConnectionValue) -> Result<(), SqliteError> {
     batch(conn, "BEGIN").await
 }
 
 #[builtin(cancel_safe = false)]
-async fn sqlite_commit(conn: ConnectionValue) -> Value {
+async fn sqlite_commit(conn: ConnectionValue) -> Result<(), SqliteError> {
     batch(conn, "COMMIT").await
 }
 
 #[builtin(cancel_safe = false)]
-async fn sqlite_rollback(conn: ConnectionValue) -> Value {
+async fn sqlite_rollback(conn: ConnectionValue) -> Result<(), SqliteError> {
     batch(conn, "ROLLBACK").await
 }
 
 #[builtin(cancel_safe = false)]
-async fn sqlite_close(conn: ConnectionValue) -> Value {
+async fn sqlite_close(conn: ConnectionValue) -> Result<(), SqliteError> {
     blocking(move || match conn.inner.lock().take() {
-        Some(_) => Value::Null,
-        None => closed(),
+        Some(_) => Ok(()),
+        None => Err(closed()),
     })
     .await
 }

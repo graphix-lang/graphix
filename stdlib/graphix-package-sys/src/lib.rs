@@ -1092,7 +1092,7 @@ pub(crate) async fn sys_tempdir(
     r#in: Option<ArcStr>,
     name: Value,
     trigger: Value,
-) -> Value {
+) -> Result<TempDirValue, Value> {
     let _ = trigger;
     let name = match rep::variant(&name) {
         Some((tag, [Value::String(v)])) => match tag.as_str() {
@@ -1110,20 +1110,16 @@ pub(crate) async fn sys_tempdir(
         (Some(dir), Some(Name::Prefix(pfx))) => TempDir::with_prefix_in(&*pfx, &*dir),
         (Some(dir), Some(Name::Suffix(sfx))) => TempDir::with_suffix_in(&*sfx, &*dir),
     })
-    .await;
-    match td {
-        Err(e) => ioerr!(Other, "failed to spawn create temp dir {e:?}"),
-        Ok(Err(e)) => {
-            io_error(IoKind::of(&e), format_args!("failed to create temp dir {e:?}"))
-        }
-        Ok(Ok(td)) => {
-            use std::fmt::Write;
-            let mut buf = CompactString::new("");
-            write!(buf, "{}", td.path().display()).unwrap();
-            let path = ArcStr::from(buf.as_str());
-            TempDirValue { path, _dir: Arc::new(td) }.into()
-        }
-    }
+    .await
+    .map_err(|e| ioerr!(Other, "failed to spawn create temp dir {e:?}"))?
+    .map_err(|e| {
+        io_error(IoKind::of(&e), format_args!("failed to create temp dir {e:?}"))
+    })?;
+    use std::fmt::Write;
+    let mut buf = CompactString::new("");
+    write!(buf, "{}", td.path().display()).unwrap();
+    let path = ArcStr::from(buf.as_str());
+    Ok(TempDirValue { path, _dir: Arc::new(td) })
 }
 
 #[builtin]

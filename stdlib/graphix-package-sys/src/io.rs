@@ -512,24 +512,19 @@ impl EvalCachedAsync for IoReadAllEv {
 pub(crate) type IoReadAll = CachedArgsAsync<IoReadAllEv>;
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_write(s: AnyStream, data: PBytes) -> Value {
-    s.on_writer(io_error, "write", async |w| w.write(&data).await)
-        .await
-        .map_or_else(|e| e, |n| Value::U64(n as u64))
+pub(crate) async fn sys_io_write(s: AnyStream, data: PBytes) -> Result<u64, Value> {
+    let n = s.on_writer(io_error, "write", async |w| w.write(&data).await).await?;
+    Ok(n as u64)
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_write_exact(s: AnyStream, data: PBytes) -> Value {
-    s.on_writer(io_error, "write_exact", async |w| w.write_all(&data).await)
-        .await
-        .map_or_else(|e| e, |()| Value::Null)
+pub(crate) async fn sys_io_write_exact(s: AnyStream, data: PBytes) -> Result<(), Value> {
+    s.on_writer(io_error, "write_exact", async |w| w.write_all(&data).await).await
 }
 
 #[builtin]
-pub(crate) async fn sys_io_flush(s: AnyStream) -> Value {
-    s.on_writer(io_error, "flush", async |w| w.flush().await)
-        .await
-        .map_or_else(|e| e, |()| Value::Null)
+pub(crate) async fn sys_io_flush(s: AnyStream) -> Result<(), Value> {
+    s.on_writer(io_error, "flush", async |w| w.flush().await).await
 }
 
 // CR claude for claude: [risk/low] Close is cancel-safe by default, but Halves::close
@@ -556,11 +551,8 @@ pub(crate) async fn sys_io_flush(s: AnyStream) -> Value {
 // fn under #[builtin] with the default CANCEL_SAFE, as before. Marking it not
 // cancel-safe is now #[builtin(cancel_safe = false)] on it.
 #[builtin]
-pub(crate) async fn sys_io_close(s: AnyStream) -> Value {
-    match s.close().await {
-        Ok(()) => Value::Null,
-        Err(e) => io_failed(format_args!("close failed"), &e),
-    }
+pub(crate) async fn sys_io_close(s: AnyStream) -> Result<(), Value> {
+    s.close().await.map_err(|e| io_failed(format_args!("close failed"), &e))
 }
 
 /// The most one `fill` reads, whatever it asks for: the request must not
@@ -572,28 +564,28 @@ pub(crate) const MAX_FILL: u64 = 64 << 20;
 /// stay the stream's, shared with the answer: a `consume`, or any read,
 /// takes them.
 #[builtin]
-pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Value {
-    s.on_reader(io_error, "read", async |r| {
-        if r.held() == 0 {
-            r.read_more(n.clamp(1, MAX_FILL) as usize).await?;
-        }
-        Ok(r.show())
-    })
-    .await
-    .map_or_else(|e| e, |bytes| read_bytes(bytes, 1))
+pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Result<Value, Value> {
+    let bytes = s
+        .on_reader(io_error, "read", async |r| {
+            if r.held() == 0 {
+                r.read_more(n.clamp(1, MAX_FILL) as usize).await?;
+            }
+            Ok(r.show())
+        })
+        .await?;
+    Ok(read_bytes(bytes, 1))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_consume(s: AnyStream, n: u64) -> Value {
+pub(crate) async fn sys_io_consume(s: AnyStream, n: u64) -> Result<(), Value> {
     let consumed = s
         .on_reader(io_error, "consume", async |r| {
             Ok(usize::try_from(n).is_ok_and(|n| r.consume(n)))
         })
-        .await;
+        .await?;
     match consumed {
-        Err(e) => e,
-        Ok(true) => Value::Null,
-        Ok(false) => ioerr!(InvalidInput, "consume of more than the stream holds"),
+        true => Ok(()),
+        false => Err(ioerr!(InvalidInput, "consume of more than the stream holds")),
     }
 }
 
@@ -749,14 +741,14 @@ impl<R: Rt> EvalCached<R> for IoCursorMutEv {
 pub(crate) type IoCursorMut = CachedArgs<IoCursorMutEv>;
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_take(c: AnyStream) -> Value {
+pub(crate) async fn sys_io_take(c: AnyStream) -> Result<PBytes, Value> {
     c.stop_lines();
     let Some(mut kind) = c.take().await else {
-        return ioerr!(Closed, "stream unavailable");
+        return Err(ioerr!(Closed, "stream unavailable"));
     };
     match kind.downcast_mut::<Memory>() {
-        Some(m) => Value::Bytes(PBytes::new(m.take_all())),
-        None => ioerr!(InvalidInput, "only a memory cursor's contents are taken"),
+        Some(m) => Ok(PBytes::new(m.take_all())),
+        None => Err(ioerr!(InvalidInput, "only a memory cursor's contents are taken")),
     }
 }
 
@@ -1019,7 +1011,10 @@ mod test {
     /// A write blocked on a child that never reads its stdin fails at the
     /// close, which answers.
     #[cfg(unix)]
-    async fn close_pending_write<F: Future<Output = Value>>(
+    async fn close_pending_write<
+        T: std::fmt::Debug,
+        F: Future<Output = std::result::Result<T, Value>>,
+    >(
         write: impl FnOnce(Arc<Halves>) -> F,
     ) {
         use futures::poll;
@@ -1051,7 +1046,7 @@ mod test {
             timeout(Duration::from_secs(5), futures::future::join(write, close))
                 .await
                 .expect("close waited on the blocked write");
-        assert!(matches!(written, Value::Error(_)), "{written:?}");
+        assert!(matches!(written, Err(Value::Error(_))), "{written:?}");
         closed.unwrap();
         assert!(stream.w.try_lock().unwrap().is_none());
         child.kill().await.unwrap();

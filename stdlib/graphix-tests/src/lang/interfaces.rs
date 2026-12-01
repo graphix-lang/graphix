@@ -4428,3 +4428,28 @@ run!(
     "{ let f = |s: string| -> [i64, null] 'str_len; f(\"ab\") }",
     |r| matches!(r, Ok(Value::I64(2)))
 );
+
+// A builtin built to answer a Result cannot be bound under a non-Result
+// type or a Result with a different scalar Ok type, and may be bound
+// under either `Result<T, E>` or `[T, Error<E>]`.
+run!(
+    a_result_builtin_refuses_a_non_result_binding,
+    "{ let f = |a: duration, b: duration| -> duration 'sys_time_add_dur; f(duration:1.s, duration:1.s) }",
+    refused(
+        "'sys_time_add_dur was built to answer Result<duration, _> and is bound here returning duration"
+    )
+);
+
+run!(
+    a_result_builtin_refuses_another_ok_kind,
+    "{ let f = |a: duration, b: duration| -> Result<i64, `E(string)> 'sys_time_add_dur; f(duration:1.s, duration:1.s) }",
+    refused(
+        "'sys_time_add_dur was built to answer Result<duration, _> and is bound here returning Result<i64, _>"
+    )
+);
+
+run!(
+    a_result_builtin_accepts_a_union_error_binding,
+    "{ let f = |a: duration, b: duration| -> [duration, Error<`DurationError(string)>] 'sys_time_add_dur; f(duration:1.s, duration:2.s) }",
+    |r| matches!(r, Ok(Value::Duration(d)) if **d == std::time::Duration::from_secs(3))
+);

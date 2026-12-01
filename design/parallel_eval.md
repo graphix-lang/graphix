@@ -798,7 +798,7 @@ values hidden under `Any` before comparing or inserting), and a reference prints
 | a watch stream output one cycle's events of several watches in `IntSet` order | id value | the order of those events | fixed: in the order its argument holds the watches (S/sys/watch.rs:484, `extract_bind_ids`) |
 | GUI windows iterated from an `IntMap<BindId, ..>` | id value | the order of several windows' messages | fixed: an `IndexMap` in the order they opened (S/gui/event_loop.rs:115) |
 | watch and db subscription handles `Ord`/`Hash` by `BindId` (S/sys/watch.rs:233, S/db/subscribe.rs:56) | id order | sorting those handles, a map keyed by them | accepted: a handle is an identity, and Rust-backed handles order by identity (most by `Arc` address, which varies between runs serially too): consistent within a run, arbitrary across runs |
-| an inferred tvar is named `'_<TVarId>` (T/typ/tvar.rs:715), synthesized names carry ids (`block_component` T/lib.rs:317, `#seam` C/node/coretraits.rs:319, `qfn` S/core/queuefn.rs:549) | id value | error text that becomes a value (a dynamic module's compile error, `QueueFnErr`) | accepted: error text is not a contract |
+| an inferred tvar is named `'_<TVarId>` (T/typ/tvar.rs:715), synthesized names carry ids (`block_component` T/lib.rs:317, `#seam` C/node/coretraits.rs:319, `qfn` S/core/queuefn.rs:549) | id value | error text that becomes a value (a dynamic module's compile error) | accepted: error text is not a contract |
 | `sorted_tvars` breaks name ties by `TVarId` (T/typ/fntyp.rs:284) | id order | constraint order in diagnostics | accepted: diagnostics only |
 
 Compile-time paths sort by id for stable image bytes (C/image/registration.rs:103) and kernel input order (C/fusion/mod.rs:656); neither is observable.

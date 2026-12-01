@@ -19,58 +19,58 @@ thread_local! {
 
 /// Run `f` over the compiled `pat`; an invalid pattern is the `ReError`
 /// value.
-fn with_regex(pat: &ArcStr, f: impl FnOnce(&Regex) -> Value) -> Value {
+fn with_regex<T>(pat: &ArcStr, f: impl FnOnce(&Regex) -> T) -> Result<T, Value> {
     PATTERNS.with(|c| {
         c.borrow_mut()
             .with(pat, || Ok(Regex::new(pat)?), f)
-            .unwrap_or_else(|e| errf!(TAG, "{e:#}"))
+            .map_err(|e| errf!(TAG, "{e:#}"))
     })
 }
 
-fn strings<'a>(it: impl Iterator<Item = &'a str>) -> Value {
-    Value::Array(ValArray::from_iter(it.map(|s| Value::String(s.into()))))
+fn strings<'a>(it: impl Iterator<Item = &'a str>) -> ValArray {
+    ValArray::from_iter(it.map(|s| Value::String(s.into())))
 }
 
 #[builtin(cached)]
-fn re_is_match(pat: &ArcStr, s: &str) -> Value {
-    with_regex(pat, |re| Value::Bool(re.is_match(s)))
+fn re_is_match(pat: &ArcStr, s: &str) -> Result<bool, Value> {
+    with_regex(pat, |re| re.is_match(s))
 }
 
 #[builtin(cached)]
-fn re_find(pat: &ArcStr, s: &str) -> Value {
+fn re_find(pat: &ArcStr, s: &str) -> Result<ValArray, Value> {
     with_regex(pat, |re| strings(re.find_iter(s).map(|m| m.as_str())))
 }
 
 #[builtin(cached)]
-fn re_captures(pat: &ArcStr, s: &str) -> Value {
+fn re_captures(pat: &ArcStr, s: &str) -> Result<ValArray, Value> {
     with_regex(pat, |re| {
-        Value::Array(ValArray::from_iter(re.captures_iter(s).map(|c| {
+        ValArray::from_iter(re.captures_iter(s).map(|c| {
             Value::Array(ValArray::from_iter(c.iter().map(|m| match m {
                 None => Value::Null,
                 Some(m) => Value::String(m.as_str().into()),
             })))
-        })))
+        }))
     })
 }
 
 #[builtin(cached)]
-fn re_split(pat: &ArcStr, s: &str) -> Value {
+fn re_split(pat: &ArcStr, s: &str) -> Result<ValArray, Value> {
     with_regex(pat, |re| strings(re.split(s)))
 }
 
 #[builtin(cached)]
-fn re_splitn(pat: &ArcStr, limit: i64, s: &str) -> Value {
+fn re_splitn(pat: &ArcStr, limit: i64, s: &str) -> Result<ValArray, Value> {
     match usize::try_from(limit) {
         Ok(lim) if lim > 0 => with_regex(pat, |re| strings(re.splitn(s, lim))),
-        _ => errf!(TAG, "splitn: #limit must be positive, not {limit}"),
+        _ => Err(errf!(TAG, "splitn: #limit must be positive, not {limit}")),
     }
 }
 
 #[builtin(cached)]
-fn re_replace(pat: &ArcStr, rep: &str, s: &ArcStr) -> Value {
+fn re_replace(pat: &ArcStr, rep: &str, s: &ArcStr) -> Result<ArcStr, Value> {
     with_regex(pat, |re| match re.replace_all(s, rep) {
-        Cow::Borrowed(_) => Value::String(s.clone()),
-        Cow::Owned(r) => Value::String(r.into()),
+        Cow::Borrowed(_) => s.clone(),
+        Cow::Owned(r) => r.into(),
     })
 }
 

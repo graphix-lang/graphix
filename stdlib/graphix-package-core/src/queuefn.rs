@@ -601,10 +601,11 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
                         new_lambda = Some(lv);
                     }
                     Err(e) => {
-                        return self.out.set(TagValue::fired(graphix_compiler::errf!(
-                            "QueueFnErr",
-                            "{e}"
-                        )));
+                        log::error!(
+                            target: graphix_compiler::FAILURE_TARGET,
+                            "queuefn: {e:#}"
+                        );
+                        return self.out.ride();
                     }
                 }
             }

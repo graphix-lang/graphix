@@ -257,17 +257,26 @@ fn encode(
 }
 
 #[builtin(cached, typed)]
-fn toml_write_str(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+fn toml_write_str(
+    env: &Env,
+    ft: &FnType,
+    pretty: bool,
+    value: &Value,
+) -> Result<ArcStr, Value> {
     use crate::sig::toml_write_str::index as a;
-    encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)
-        .map_or_else(|e| e, |s| Value::String(ArcStr::from(s.as_str())))
+    Ok(ArcStr::from(encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)?))
 }
 
 #[builtin(cached, typed)]
-fn toml_write_bytes(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+fn toml_write_bytes(
+    env: &Env,
+    ft: &FnType,
+    pretty: bool,
+    value: &Value,
+) -> Result<PBytes, Value> {
     use crate::sig::toml_write_bytes::index as a;
-    encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)
-        .map_or_else(|e| e, |s| Value::Bytes(PBytes::new(Bytes::from(s.into_bytes()))))
+    let s = encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)?;
+    Ok(PBytes::new(Bytes::from(s.into_bytes())))
 }
 
 graphix_derive::defpackage! {
