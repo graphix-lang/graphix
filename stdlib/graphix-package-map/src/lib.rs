@@ -7,8 +7,9 @@ use graphix_compiler::{
     rep,
     typ::{Type, bounds},
 };
+use graphix_derive::builtin;
 use netidx::subscriber::Value;
-use netidx_value::ValArray;
+use netidx_value::{Map, ValArray};
 use std::fmt::Debug;
 
 /// A lookup's key is held to the comparison rule against the map's keys,
@@ -90,8 +91,11 @@ graphix_package_core::fast_builtin!(Keys, KeysEv, "map_keys", fc_keys);
 struct MapElems;
 
 impl graphix_package_core::Elements for MapElems {
-    const ITER: &str = "map_iter";
-    const ITERQ: &str = "map_iterq";
+    const ITER: &str = crate::sig::map_iter::NAME;
+    const ITERQ: &str = crate::sig::map_iterq::NAME;
+    const ITER_SOURCE: usize = crate::sig::map_iter::index::m;
+    const ITERQ_CLOCK: usize = crate::sig::map_iterq::index::clock;
+    const ITERQ_SOURCE: usize = crate::sig::map_iterq::index::m;
     type Cursor = (usize, ValArray);
 
     fn cursor(v: Value) -> Option<Self::Cursor> {
@@ -114,8 +118,15 @@ impl graphix_package_core::Elements for MapElems {
 type Iter = graphix_package_core::Iter<MapElems>;
 type IterQ = graphix_package_core::IterQ<MapElems>;
 
+/// On a key in both, `b`'s value.
+#[builtin]
+fn map_union(a: &Map, b: &Map) -> Map {
+    a.insert_many(b.into_iter().map(|(k, v)| (k.clone(), v.clone())))
+}
+
 graphix_derive::defpackage! {
     builtins => [
+        map_union,
         Get,
         GetOr,
         Insert,

@@ -277,8 +277,11 @@ graphix_package_core::fast_builtin!(Unzip, UnzipEv, "list_unzip", fc_unzip);
 struct ListElems;
 
 impl graphix_package_core::Elements for ListElems {
-    const ITER: &str = "list_iter";
-    const ITERQ: &str = "list_iterq";
+    const ITER: &str = crate::sig::list_iter::NAME;
+    const ITERQ: &str = crate::sig::list_iterq::NAME;
+    const ITER_SOURCE: usize = crate::sig::list_iter::index::l;
+    const ITERQ_CLOCK: usize = crate::sig::list_iterq::index::clock;
+    const ITERQ_SOURCE: usize = crate::sig::list_iterq::index::l;
     type Cursor = Value;
 
     fn cursor(v: Value) -> Option<Value> {

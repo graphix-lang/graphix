@@ -20,7 +20,9 @@ use poolshark::local::LPooled;
 struct Packed;
 
 impl ReadFormat for Packed {
-    const NAME: &str = "pack_read";
+    const NAME: &str = crate::sig::pack_read::NAME;
+    const STRICT: usize = crate::sig::pack_read::index::strict;
+    const INPUT: usize = crate::sig::pack_read::index::input;
     const TAG: ArcStr = literal!("PackError");
     type Args = Bytes;
 

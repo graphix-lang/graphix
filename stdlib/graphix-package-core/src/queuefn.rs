@@ -442,7 +442,7 @@ impl<R: Rt> BuiltIn<R> for QueueFn<R> {
     }
 
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "core_queuefn";
+    const NAME: &str = crate::sig::core_queuefn::NAME;
     const ORDERED: bool = true;
 
     fn init<'a, 'b, 'c, 'd>(
@@ -453,12 +453,13 @@ impl<R: Rt> BuiltIn<R> for QueueFn<R> {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        if from.len() != 3 {
+        use crate::sig::core_queuefn::{ARITY, index as a};
+        if from.len() != ARITY {
             bail!("queuefn: expected three arguments (#count, #clock, f)")
         }
         let fid = BindId::new();
         ctx.record_ref(fid, top_id);
-        let ftyp = resolved.and_then(|r| extract_fn_arg_type(&ctx.env, r, 2));
+        let ftyp = resolved.and_then(|r| extract_fn_arg_type(&ctx.env, r, a::f));
         let state = Arc::new(Mutex::new(QueueState::new()));
         Ok(Box::new(Self::with(state, fid, ftyp, top_id, scope.clone())))
     }
@@ -568,10 +569,10 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        // from[0] = #count (a ref, possibly null)
-        // from[1] = #clock
-        // from[2] = f
-        if let Some(v) = seam_value(from[0].update(ctx)).map(|tv| tv.value_cloned()) {
+        use crate::sig::core_queuefn::index as a;
+        if let Some(v) =
+            seam_value(from[a::count].update(ctx)).map(|tv| tv.value_cloned())
+        {
             let new_ref =
                 graphix_compiler::reference::cell(&v).map(|c| (c, ctx.write_target(c)));
             let mut s = self.state.lock();
@@ -582,7 +583,7 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
             }
         }
         let mut new_lambda: Option<Value> = None;
-        if let Some(tv) = seam_value(from[2].update(ctx)) {
+        if let Some(tv) = seam_value(from[a::f].update(ctx)) {
             let tag = tv.tag();
             let v = tv.value_cloned();
             // A lazily-built instance never saw typecheck1; the runtime
@@ -609,7 +610,8 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
             }
         }
         // a fire born with the queuefn is no credit
-        let trigger_fired = seam_tick(from[1].update(ctx)).is_some() && !ctx.event.born();
+        let trigger_fired =
+            seam_tick(from[a::clock].update(ctx)).is_some() && !ctx.event.born();
         if trigger_fired {
             let popped = self.state.lock().trigger();
             release(ctx, popped);
@@ -628,7 +630,9 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
         _from: &mut [Node<R>],
         resolved: &FnType,
     ) -> Result<()> {
-        let Some(ft) = extract_fn_arg_type(&ctx.env, resolved, 2) else {
+        let Some(ft) =
+            extract_fn_arg_type(&ctx.env, resolved, crate::sig::core_queuefn::index::f)
+        else {
             bail!("queuefn: third argument must be a function")
         };
         self.ftyp = Some(ft);

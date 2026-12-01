@@ -382,8 +382,11 @@ impl<R: Rt> Apply<R> for Group<R> {
 struct ArrayElems;
 
 impl graphix_package_core::Elements for ArrayElems {
-    const ITER: &str = "array_iter";
-    const ITERQ: &str = "array_iterq";
+    const ITER: &str = crate::sig::array_iter::NAME;
+    const ITERQ: &str = crate::sig::array_iterq::NAME;
+    const ITER_SOURCE: usize = crate::sig::array_iter::index::a;
+    const ITERQ_CLOCK: usize = crate::sig::array_iterq::index::clock;
+    const ITERQ_SOURCE: usize = crate::sig::array_iterq::index::a;
     type Cursor = (usize, ValArray);
 
     fn cursor(v: Value) -> Option<Self::Cursor> {

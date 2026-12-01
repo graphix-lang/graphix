@@ -128,6 +128,9 @@ pub fn emit() -> Result<()> {
         };
         sigs.add(&file, declared.as_deref().map_or(&exprs[..], |d| &d[..]))?
     }
+    for (rel, sig) in &interfaces {
+        sigs.add_interface(&format!("{}.gxi", rel.display()), sig)?
+    }
     fs::write(&sig_path, sigs.write())
         .with_context(|| format!("writing {sig_path:?}"))?;
     Ok(())

@@ -303,6 +303,9 @@ pub(crate) fn entries_to_map(kv: &mut LPooled<Vec<(Value, Value)>>) -> Value {
     // union, both engines, exit 0). What stands: fc_map_union's insert_many (the probe
     // as written still dies on it, both engines) and the two Map::from_iter in
     // Type::cast_inner.
+    // 2026-11-30 claude: fc_map_union, which this CR names, is map_union in the map
+    // package since 2026-11-30 (stdlib/graphix-package-map/src/lib.rs): the builtin
+    // moved to the package that binds it, its insert_many unchanged.
     let bulk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         CMap::from_iter(kv.iter().rev().cloned())
     }));

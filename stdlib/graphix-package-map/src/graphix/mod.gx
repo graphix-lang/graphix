@@ -3,7 +3,7 @@ let get = 'map_get;
 let get_or = 'map_get_or;
 let insert = 'map_insert;
 let remove = 'map_remove;
-let union = 'core_map_union;
+let union = 'map_union;
 let iter = 'map_iter;
 let iterq = 'map_iterq;
 

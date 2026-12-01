@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use compact_str::{CompactString, format_compact};
 use graphix_types::{
     arg::kind_path,
-    expr::{Expr, ExprKind, LambdaBody, LambdaExpr},
+    expr::{Expr, ExprKind, LambdaBody, LambdaExpr, Sig, SigKind},
     typ::Type,
 };
 use std::{
@@ -135,6 +135,7 @@ impl Builtin {
         writeln!(out, "    /// `'{name}`, bound at {}: `{}`", self.at, self.text)?;
         writeln!(out, "    pub mod {} {{", ident(name))?;
         writeln!(out, "        pub const NAME: &str = \"{name}\";")?;
+        writeln!(out, "        pub const ARITY: usize = {n};")?;
         // the struct `args` answers and the one `args_mut` does, each as
         // (its name, its type there)
         let answers: [(&str, &str); 2] = match (&self.vargs, n) {
@@ -214,6 +215,19 @@ impl Builtin {
 pub struct Sigs(BTreeMap<CompactString, Builtin>);
 
 impl Sigs {
+    /// Take the builtins the interface in `file` binds: a trait's default
+    /// bodies are its expressions.
+    pub fn add_interface(&mut self, file: &str, sig: &Sig) -> Result<()> {
+        sig.iter().try_for_each(|si| match &si.kind {
+            SigKind::Trait(t) => t
+                .methods
+                .iter()
+                .filter_map(|m| m.default.as_ref())
+                .try_for_each(|body| self.add(file, std::slice::from_ref(body))),
+            _ => Ok(()),
+        })
+    }
+
     /// Take the builtins the module in `file` binds.
     pub fn add(&mut self, file: &str, exprs: &[Expr]) -> Result<()> {
         exprs.iter().try_for_each(|e| {

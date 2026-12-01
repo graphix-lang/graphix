@@ -26,6 +26,7 @@ use graphix_compiler::{
     rep,
     typ::{AbstractId, CastInput, FnType, Naked, TVal, Type, Unnamed},
 };
+use graphix_derive::builtin;
 use graphix_rt::GXRt;
 use netidx::{path::Path, publisher::Typ, subscriber::Value};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
@@ -349,6 +350,10 @@ impl ReadInput {
 pub trait ReadFormat: Debug + Send + Sync + 'static {
     const NAME: &str;
     const TAG: ArcStr;
+    /// Where the reader `NAME` takes `#strict` and its input, among its
+    /// arguments.
+    const STRICT: usize;
+    const INPUT: usize;
     type Args;
 
     /// What `parse` takes for the reader's `input`, none where the format
@@ -458,8 +463,8 @@ impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
     }
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
-        let unnamed = unnamed(from.get::<bool>(0)?);
-        let parsed = F::parse(F::args(from.value(1)?, self.exact)?);
+        let unnamed = unnamed(from.get::<bool>(F::STRICT)?);
+        let parsed = F::parse(F::args(from.value(F::INPUT)?, self.exact)?);
         Some(coretraits::with_display_hooks(ctx, |env| {
             F::read(&self.target, env, parsed, unnamed)
         }))
@@ -1170,6 +1175,11 @@ pub(crate) fn write_through<R: Rt>(ctx: &mut ExecCtx<'_, R>, r: BindId, v: Value
 pub trait Elements: Debug + Send + Sync + 'static {
     const ITER: &str;
     const ITERQ: &str;
+    /// Where `ITER` takes its collection, and `ITERQ` its clock and its
+    /// collection, among their arguments.
+    const ITER_SOURCE: usize;
+    const ITERQ_CLOCK: usize;
+    const ITERQ_SOURCE: usize;
     type Cursor: Debug + Send + Sync + 'static;
 
     /// A cursor at the first element, or `None` when `v` holds none.
@@ -1225,7 +1235,7 @@ impl<R: Rt, C: Elements> Apply<R> for Iter<C> {
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         // an element owed to a collection that fired earlier delivers;
         // a bottom collection stands in place of a ride
-        let x = from[0].update(ctx);
+        let x = from[C::ITER_SOURCE].update(ctx);
         let bottom = bottom_of([x.tag()]);
         if let Some(v) = seam_tick(x).map(|tv| tv.value_cloned())
             && let Some(mut c) = C::cursor(v)
@@ -1358,8 +1368,8 @@ impl<R: Rt, C: Elements> Apply<R> for IterQ<C> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let fired = seam_tick(from[0].update(ctx)).is_some();
-        let x = from[1].update(ctx);
+        let fired = seam_tick(from[C::ITERQ_CLOCK].update(ctx)).is_some();
+        let x = from[C::ITERQ_SOURCE].update(ctx);
         let x_tag = x.tag();
         if fired {
             self.triggered += 1;
@@ -2931,20 +2941,15 @@ impl<R: Rt, T: EvalCachedAsync> Apply<R> for CachedArgsAsync<T> {
     }
 }
 
-fn fc_is_err(args: &[Value]) -> Option<Value> {
-    match args {
-        [v] => Some(Value::Bool(matches!(v, Value::Error(_)))),
-        _ => None,
-    }
+#[builtin]
+fn core_is_err(e: &Value) -> bool {
+    matches!(e, Value::Error(_))
 }
 
-crate::fast_builtin!(IsErr, IsErrEv, "core_is_err", fc_is_err);
-
-fn fc_error(args: &[Value]) -> Option<Value> {
-    Some(Value::Error(args[0].clone().into()))
+#[builtin]
+fn core_error(e: &Value) -> Value {
+    Value::Error(e.clone().into())
 }
-
-crate::fast_builtin!(ToError, ToErrorEv, "core_error", fc_error);
 
 #[derive(Debug)]
 struct Once {
@@ -2969,7 +2974,7 @@ impl<R: Rt> BuiltIn<R> for Once {
     }
 
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "core_once";
+    const NAME: &str = crate::sig::core_once::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -2989,9 +2994,9 @@ impl<R: Rt> Apply<R> for Once {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let res = match from {
-            [s] => {
-                let x = s.update(ctx);
+        let res = match from.get_mut(crate::sig::core_once::index::v) {
+            Some(v) => {
+                let x = v.update(ctx);
                 // CR claude for eric: [bug/high] A `let` over once stays bottom for
                 // good after its input's bottom spell, while the same call written
                 // inline recovers. When the input comes back after the shot is spent,
@@ -3060,6 +3065,17 @@ impl<const TAKE: bool> Counted<TAKE> {
     fn with(n: Option<usize>) -> Self {
         Counted { n, out: TagValue::phantom() }
     }
+
+    const N: usize = if TAKE {
+        crate::sig::core_take::index::n
+    } else {
+        crate::sig::core_skip::index::n
+    };
+    const E: usize = if TAKE {
+        crate::sig::core_take::index::e
+    } else {
+        crate::sig::core_skip::index::e
+    };
 }
 
 type Take = Counted<true>;
@@ -3076,7 +3092,8 @@ impl<R: Rt, const TAKE: bool> BuiltIn<R> for Counted<TAKE> {
     }
 
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = if TAKE { "core_take" } else { "core_skip" };
+    const NAME: &str =
+        if TAKE { crate::sig::core_take::NAME } else { crate::sig::core_skip::NAME };
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -3096,10 +3113,10 @@ impl<R: Rt, const TAKE: bool> Apply<R> for Counted<TAKE> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let n = from[0].update(ctx);
+        let n = from[Self::N].update(ctx);
         let n_tag = n.tag();
         seed_count(n, &mut self.n);
-        let x = from[1].update(ctx);
+        let x = from[Self::E].update(ctx);
         if let Some(bottom) = bottom_of([n_tag, x.tag()]) {
             return bottom;
         }
@@ -3129,16 +3146,8 @@ impl<R: Rt, const TAKE: bool> Apply<R> for Counted<TAKE> {
 }
 
 fn fc_all(args: &[Value]) -> Option<Value> {
-    match args {
-        [] => None,
-        [hd, tl @ ..] => {
-            if tl.iter().all(|v1| v1 == hd) {
-                Some(hd.clone())
-            } else {
-                None
-            }
-        }
-    }
+    let crate::sig::core_all::Args { a, args } = crate::sig::core_all::args(args);
+    args.iter().all(|v| v == a).then(|| a.clone())
 }
 
 /// `all`: its first argument when every argument equals it, references
@@ -3179,7 +3188,7 @@ impl ImageState for AllEv {
 impl<R: Rt> EvalCached<R> for AllEv {
     const EFFECT: Effect =
         Effect::Stateless(Some(graphix_compiler::FastCall::Plain(fc_all)));
-    const NAME: &str = "core_all";
+    const NAME: &str = crate::sig::core_all::NAME;
 
     fn init(
         ctx: &mut CompileCtx<R>,
@@ -3189,16 +3198,17 @@ impl<R: Rt> EvalCached<R> for AllEv {
         from: &[Node<R>],
         _top_id: ExprId,
     ) -> Self {
-        let refs = from.first().map(|n| n.typ()).filter(|t| t.compares_refs(&ctx.env));
+        use crate::sig::core_all::index as a;
+        let refs = from.get(a::a).map(|n| n.typ()).filter(|t| t.compares_refs(&ctx.env));
         Self { refs: refs.cloned() }
     }
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+        use crate::sig::core_all::index as a;
         let Some(t) = &self.refs else { return fast_eval(ctx, fc_all, from) };
-        let mut vs = from.values();
-        let hd = vs.next()??;
+        let hd = from.value(a::a)?;
         let named = ctx.ref_targets(t, hd);
-        for v in vs {
+        for v in from.values().skip(a::args) {
             let v = ctx.ref_targets(t, v?);
             if !coretraits::with_hooks(ctx, || v == named) {
                 return None;
@@ -3210,38 +3220,37 @@ impl<R: Rt> EvalCached<R> for AllEv {
 
 pub(crate) type All = CachedArgs<AllEv>;
 
-/// The least (`keep` = Less) or greatest argument, each compared as a
-/// whole value, as `fn(a: 'a, @args: 'a) -> 'a` promises.
-fn extremum(args: &[Value], keep: std::cmp::Ordering) -> Option<Value> {
-    let mut res = args.first()?;
-    for v in &args[1..] {
+/// The least (`keep` = Less) or greatest of `a` and `args`, each compared
+/// as a whole value, as `fn(a: 'a, @args: 'a) -> 'a` promises.
+fn extremum<'a>(a: &'a Value, args: &'a [Value], keep: std::cmp::Ordering) -> Value {
+    let mut res = a;
+    for v in args {
         if v.partial_cmp(res) == Some(keep) {
             res = v
         }
     }
-    Some(res.clone())
+    res.clone()
 }
 
-fn fc_min(args: &[Value]) -> Option<Value> {
-    extremum(args, std::cmp::Ordering::Less)
+#[builtin(ordered(a..=args))]
+fn core_min(a: &Value, args: &[Value]) -> Value {
+    extremum(a, args, std::cmp::Ordering::Less)
 }
 
-fn fc_max(args: &[Value]) -> Option<Value> {
-    extremum(args, std::cmp::Ordering::Greater)
+#[builtin(ordered(a..=args))]
+fn core_max(a: &Value, args: &[Value]) -> Value {
+    extremum(a, args, std::cmp::Ordering::Greater)
 }
 
-fn fc_and(args: &[Value]) -> Option<Value> {
-    Some(Value::Bool(args.iter().all(|v| *v == Value::Bool(true))))
+#[builtin]
+fn core_and(args: &[Value]) -> bool {
+    args.iter().all(|v| *v == Value::Bool(true))
 }
 
-fn fc_or(args: &[Value]) -> Option<Value> {
-    Some(Value::Bool(args.iter().any(|v| *v == Value::Bool(true))))
+#[builtin]
+fn core_or(args: &[Value]) -> bool {
+    args.iter().any(|v| *v == Value::Bool(true))
 }
-
-crate::fast_builtin!(Min, MinEv, "core_min", fc_min; ordered(0..usize::MAX));
-crate::fast_builtin!(Max, MaxEv, "core_max", fc_max; ordered(0..usize::MAX));
-crate::fast_builtin!(And, AndEv, "core_and", fc_and);
-crate::fast_builtin!(Or, OrEv, "core_or", fc_or);
 
 macro_rules! int_binop {
     ($l:expr, $r:expr, $op:tt) => {
@@ -3283,34 +3292,34 @@ macro_rules! int_shift {
     };
 }
 
-fn fc_bit_and(args: &[Value]) -> Option<Value> {
-    int_binop!(&args[0], &args[1], &)
+#[builtin]
+fn core_bit_and(a: &Value, b: &Value) -> Option<Value> {
+    int_binop!(a, b, &)
 }
 
-fn fc_bit_or(args: &[Value]) -> Option<Value> {
-    int_binop!(&args[0], &args[1], |)
+#[builtin]
+fn core_bit_or(a: &Value, b: &Value) -> Option<Value> {
+    int_binop!(a, b, |)
 }
 
-fn fc_bit_xor(args: &[Value]) -> Option<Value> {
-    int_binop!(&args[0], &args[1], ^)
+#[builtin]
+fn core_bit_xor(a: &Value, b: &Value) -> Option<Value> {
+    int_binop!(a, b, ^)
 }
 
-fn fc_shl(args: &[Value]) -> Option<Value> {
-    int_shift!(&args[0], &args[1], wrapping_shl)
+#[builtin]
+fn core_shl(a: &Value, b: &Value) -> Option<Value> {
+    int_shift!(a, b, wrapping_shl)
 }
 
-fn fc_shr(args: &[Value]) -> Option<Value> {
-    int_shift!(&args[0], &args[1], wrapping_shr)
+#[builtin]
+fn core_shr(a: &Value, b: &Value) -> Option<Value> {
+    int_shift!(a, b, wrapping_shr)
 }
 
-crate::fast_builtin!(BitAnd, BitAndEv, "core_bit_and", fc_bit_and);
-
-crate::fast_builtin!(BitOr, BitOrEv, "core_bit_or", fc_bit_or);
-
-crate::fast_builtin!(BitXor, BitXorEv, "core_bit_xor", fc_bit_xor);
-
-fn fc_bit_not(args: &[Value]) -> Option<Value> {
-    match &args[0] {
+#[builtin]
+fn core_bit_not(a: &Value) -> Option<Value> {
+    match a {
         Value::U8(v) => Some(Value::U8(!v)),
         Value::I8(v) => Some(Value::I8(!v)),
         Value::U16(v) => Some(Value::U16(!v)),
@@ -3326,12 +3335,6 @@ fn fc_bit_not(args: &[Value]) -> Option<Value> {
         _ => None,
     }
 }
-
-crate::fast_builtin!(BitNot, BitNotEv, "core_bit_not", fc_bit_not);
-
-crate::fast_builtin!(Shl, ShlEv, "core_shl", fc_shl);
-
-crate::fast_builtin!(Shr, ShrEv, "core_shr", fc_shr);
 
 /// Feeds each input value to `pred` and emits it when `pred` returns
 /// `true`. A new input arriving while `pred` is still working replaces
@@ -3351,7 +3354,7 @@ impl<R: Rt> Filter<R> {
 
 impl<R: Rt> BuiltIn<R> for Filter<R> {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "core_filter";
+    const NAME: &str = crate::sig::core_filter::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -3361,9 +3364,10 @@ impl<R: Rt> BuiltIn<R> for Filter<R> {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        match from {
-            [_, _] => {
-                let ptyp = match &resolved.unwrap_or(typ).args[1].typ {
+        use crate::sig::core_filter::{ARITY, index as a};
+        match from.len() {
+            ARITY => {
+                let ptyp = match &resolved.unwrap_or(typ).args[a::f].typ {
                     Type::Fn(ft) => ft.clone(),
                     t => bail!("expected a function not {t}"),
                 };
@@ -3393,10 +3397,11 @@ impl<R: Rt> Apply<R> for Filter<R> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        if let Some(tv) = seam_value(from[1].update(ctx)) {
+        use crate::sig::core_filter::index as a;
+        if let Some(tv) = seam_value(from[a::f].update(ctx)) {
             self.pred.feed_fn(ctx, tv.clone());
         }
-        let x = from[0].update(ctx);
+        let x = from[a::v].update(ctx);
         let x_tag = x.tag();
         if let Some(tv) = seam_value(x) {
             self.pending = Some(tv.value_cloned());
@@ -3479,7 +3484,7 @@ impl<R: Rt> BuiltIn<R> for Queue {
         Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
     }
 
-    const NAME: &str = "core_queue";
+    const NAME: &str = crate::sig::core_queue::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -3489,8 +3494,10 @@ impl<R: Rt> BuiltIn<R> for Queue {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        match from {
-            [_, _, _, _] => Ok(Box::new(Self::new(RtVar::new(ctx, top_id)))),
+        match from.len() {
+            crate::sig::core_queue::ARITY => {
+                Ok(Box::new(Self::new(RtVar::new(ctx, top_id))))
+            }
             _ => {
                 bail!("queue: expected four arguments (#clock, #flush, #flush_before, v)")
             }
@@ -3508,14 +3515,15 @@ impl<R: Rt> Apply<R> for Queue {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let fired = seam_tick(from[0].update(ctx)).is_some();
-        let cleared = seam_tick(from[1].update(ctx)).is_some();
-        let before =
-            seam_tick(from[2].update(ctx)).and_then(|tv| match tv.value_cloned() {
-                Value::I64(n) => Some(n),
-                _ => None,
-            });
-        let x = from[3].update(ctx);
+        use crate::sig::core_queue::index as a;
+        let fired = seam_tick(from[a::clock].update(ctx)).is_some();
+        let cleared = seam_tick(from[a::flush].update(ctx)).is_some();
+        let before = seam_tick(from[a::flush_before].update(ctx));
+        let before = before.and_then(|tv| match tv.value_cloned() {
+            Value::I64(n) => Some(n),
+            _ => None,
+        });
+        let x = from[a::v].update(ctx);
         let x_tag = x.tag();
         if fired {
             self.triggered += 1;
@@ -3598,7 +3606,7 @@ impl<R: Rt> BuiltIn<R> for Hold {
     }
 
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "core_hold";
+    const NAME: &str = crate::sig::core_hold::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -3608,8 +3616,8 @@ impl<R: Rt> BuiltIn<R> for Hold {
         from: &'c [Node<R>],
         _top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        match from {
-            [_, _] => Ok(Box::new(Self::with(0, None))),
+        match from.len() {
+            crate::sig::core_hold::ARITY => Ok(Box::new(Self::with(0, None))),
             _ => bail!("expected two arguments"),
         }
     }
@@ -3622,12 +3630,13 @@ impl<R: Rt> Apply<R> for Hold {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+        use crate::sig::core_hold::index as a;
         let mut ticked = false;
-        if seam_tick(from[0].update(ctx)).is_some() {
+        if seam_tick(from[a::clock].update(ctx)).is_some() {
             self.triggered += 1;
             ticked = true;
         }
-        if let Some(tv) = seam_tick(from[1].update(ctx)) {
+        if let Some(tv) = seam_tick(from[a::v].update(ctx)) {
             self.current = Some(tv.value_cloned());
             ticked = true;
         }
@@ -3677,7 +3686,7 @@ impl<R: Rt> BuiltIn<R> for Range {
         Ok(Box::new(Self::with(var, args)))
     }
 
-    const NAME: &str = "core_range";
+    const NAME: &str = crate::sig::core_range::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -3706,9 +3715,10 @@ impl<R: Rt> Apply<R> for Range {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+        use crate::sig::core_range::index as a;
         let invocation = self.args.update(ctx, from);
         if invocation == Invocation::Fired {
-            let err = match (self.args.value(0), self.args.value(1)) {
+            let err = match (self.args.value(a::i), self.args.value(a::j)) {
                 (Some(Value::I64(i)), Some(Value::I64(j))) if i <= j => {
                     let e = literal!("RangeError");
                     if range_len_exceeds_cap(*i, *j) {
@@ -3819,7 +3829,7 @@ impl<R: Rt> BuiltIn<R> for Throttle {
         Ok(Box::new(Self::with(wait, top_id, last_v)))
     }
 
-    const NAME: &str = "core_throttle";
+    const NAME: &str = crate::sig::core_throttle::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -3850,7 +3860,8 @@ impl<R: Rt> Apply<R> for Throttle {
         // is an event to throttle.
         // a standing rate this throttle has not taken (a sibling consumed
         // its fire) is taken as a fired one is
-        let rate = from[0].update(ctx);
+        use crate::sig::core_throttle::index as a;
+        let rate = from[a::rate].update(ctx);
         let rate_tag = rate.tag();
         let new_wait = seam_value(rate)
             .and_then(|tv| {
@@ -3860,7 +3871,7 @@ impl<R: Rt> Apply<R> for Throttle {
                 })
             })
             .filter(|d| *d != self.wait);
-        let x = from[1].update(ctx);
+        let x = from[a::v].update(ctx);
         let x_tag = x.tag();
         let mut up1 = false;
         if let Some(tv) = seam_value(x) {
@@ -3977,7 +3988,7 @@ impl<R: Rt> BuiltIn<R> for Count {
     }
 
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "core_count";
+    const NAME: &str = crate::sig::core_count::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -3997,7 +4008,7 @@ impl<R: Rt> Apply<R> for Count {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let x = from[0].update(ctx);
+        let x = from[crate::sig::core_count::index::x].update(ctx);
         if let Some(bottom) = bottom_of([x.tag()]) {
             return bottom;
         }
@@ -4018,26 +4029,25 @@ impl<R: Rt> Apply<R> for Count {
     }
 }
 
-fn fc_mean(args: &[Value]) -> Option<Value> {
+#[builtin]
+fn core_mean(v: &Value, args: &[Value]) -> Value {
     static TAG: ArcStr = literal!("MeanError");
     let mut total = 0.;
     let mut samples = 0;
-    for v in spread(args) {
+    for v in spread(std::slice::from_ref(v)).chain(spread(args)) {
         match v.clone().cast_to::<f64>() {
-            Err(e) => return Some(errf!(TAG, "{e:#}")),
+            Err(e) => return errf!(TAG, "{e:#}"),
             Ok(v) => {
                 total += v;
                 samples += 1;
             }
         }
     }
-    Some(match samples {
+    match samples {
         0 => err!(TAG, "mean requires at least one argument"),
         n => Value::F64(total / n as f64),
-    })
+    }
 }
-
-crate::fast_builtin!(Mean, MeanEv, "core_mean", fc_mean);
 
 /// The last value, as compared; the output; the argument type when it
 /// holds a reference, which compares by what it names.
@@ -4046,7 +4056,10 @@ struct Uniq(Option<Value>, TagValue, Option<Type>);
 
 impl Uniq {
     fn new<R: Rt>(ctx: &CompileCtx<R>, last: Option<Value>, from: &[Node<R>]) -> Self {
-        let refs = from.first().map(|n| n.typ()).filter(|t| t.compares_refs(&ctx.env));
+        let refs = from
+            .get(crate::sig::core_uniq::index::v)
+            .map(|n| n.typ())
+            .filter(|t| t.compares_refs(&ctx.env));
         Self(last, TagValue::phantom(), refs.cloned())
     }
 }
@@ -4061,7 +4074,7 @@ impl<R: Rt> BuiltIn<R> for Uniq {
     }
 
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "core_uniq";
+    const NAME: &str = crate::sig::core_uniq::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -4082,7 +4095,7 @@ impl<R: Rt> Apply<R> for Uniq {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         let (last, out) = (&mut self.0, &mut self.1);
-        let tv = from[0].update(ctx);
+        let tv = from[crate::sig::core_uniq::index::v].update(ctx);
         // a bottom input is a bottom output, and what comes back from it
         // is new
         if tv.tag().is_bottom() {
@@ -4214,9 +4227,9 @@ impl FromValue for LogDest {
     }
 }
 
-/// The four printers. Each writes a line to `#dest` (argument 0) at
-/// every fire of its message (argument 1), and fused, through the same
-/// [`Printer::emit`] after its kernel's run.
+/// The four printers. Each writes a line to `#dest` at every fire of its
+/// message, and fused, through the same [`Printer::emit`] after its
+/// kernel's run.
 #[derive(Debug, Clone, Copy)]
 enum Printer {
     Dbg,
@@ -4272,57 +4285,64 @@ impl Printer {
         emit_line(ctx, dest, &line, suffix)
     }
 
-    /// A fused call's effect: the arguments its kernel queued.
-    fn perform<R: Rt>(self, ctx: &mut ExecCtx<'_, R>, site: &IoSite, args: &[Value]) {
-        let dest = args[0].clone().cast_to::<LogDest>().unwrap_or(self.default_dest());
-        self.emit(ctx, dest, &site.arg, site.typ(), &args[1])
+    /// A fused call's effect: the `#dest` and message its kernel queued.
+    fn perform<R: Rt>(
+        self,
+        ctx: &mut ExecCtx<'_, R>,
+        site: &IoSite,
+        dest: &Value,
+        msg: &Value,
+    ) {
+        let dest = dest.clone().cast_to::<LogDest>().unwrap_or(self.default_dest());
+        self.emit(ctx, dest, &site.arg, site.typ(), msg)
     }
 }
 
 fn dbg_result(args: &[Value]) -> Option<Value> {
-    Some(args[1].clone())
+    Some(args[crate::sig::core_dbg::index::v].clone())
 }
 
 fn null_result(_: &[Value]) -> Option<Value> {
     Some(Value::Null)
 }
 
-/// A printer's application. A bottom argument bottoms the call, and its
-/// tag is the message's: the kernel's fast call reads `#dest` as stale.
+/// A printer's application, `#dest` its argument `DEST` and the message
+/// its argument `MSG`. A bottom argument bottoms the call, and its tag is
+/// the message's: the kernel's fast call reads `#dest` as stale.
 #[derive(Debug)]
-struct PrintCall {
+struct PrintCall<const DEST: usize, const MSG: usize> {
     printer: Printer,
     dest: LogDest,
     out: TagValue,
 }
 
-impl PrintCall {
+impl<const DEST: usize, const MSG: usize> PrintCall<DEST, MSG> {
     fn with(printer: Printer, dest: LogDest) -> Self {
         PrintCall { printer, dest, out: TagValue::phantom() }
     }
 }
 
-impl<R: Rt> Apply<R> for PrintCall {
+impl<R: Rt, const DEST: usize, const MSG: usize> Apply<R> for PrintCall<DEST, MSG> {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.dest.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let dest = from[0].update(ctx);
+        let dest = from[DEST].update(ctx);
         let dest_bottom = dest.is_bottom();
         if let Some(d) =
             seam_value(dest).and_then(|tv| tv.value_cloned().cast_to::<LogDest>().ok())
         {
             self.dest = d;
         }
-        let msg = from[1].update(ctx);
+        let msg = from[MSG].update(ctx);
         let tag = msg.tag();
         let v = match seam_value(msg) {
             Some(tv) if !dest_bottom => tv.value_cloned(),
             _ => return self.out.set_bottom_as(tag),
         };
         if tag.is_fired() {
-            self.printer.emit(ctx, self.dest, from[1].spec(), from[1].typ(), &v);
+            self.printer.emit(ctx, self.dest, from[MSG].spec(), from[MSG].typ(), &v);
         }
         self.out.set(TagValue::tagged(self.printer.result(&v), tag))
     }
@@ -4367,17 +4387,23 @@ fn emit_line<R: Rt>(ctx: &mut ExecCtx<'_, R>, dest: LogDest, line: &str, suffix:
     }
 }
 
+/// The printer builtin `$sig`, its message the parameter `$msg`.
 macro_rules! printer {
-    ($type:ident, $name:literal, $printer:expr, $result:ident, $diagnostic:literal) => {
+    ($type:ident, $sig:ident, $msg:ident, $printer:expr, $result:ident, $diagnostic:literal) => {
         struct $type;
+
+        impl $type {
+            const DEST: usize = crate::sig::$sig::index::dest;
+            const MSG: usize = crate::sig::$sig::index::$msg;
+        }
 
         impl<R: Rt> BuiltIn<R> for $type {
             const EFFECT: Effect = Effect::Io(Some(IoCall {
                 result: $result,
-                trigger: 1,
+                trigger: Self::MSG,
                 diagnostic: $diagnostic,
             }));
-            const NAME: &str = $name;
+            const NAME: &str = crate::sig::$sig::NAME;
 
             fn init<'a, 'b, 'c, 'd>(
                 _ctx: &'a mut CompileCtx<R>,
@@ -4389,7 +4415,9 @@ macro_rules! printer {
             ) -> Result<Box<dyn Apply<R>>> {
                 let printer = $printer;
                 let dest = printer.default_dest();
-                Ok(Box::new(PrintCall::with(printer, dest)))
+                Ok(Box::new(PrintCall::<{ $type::DEST }, { $type::MSG }>::with(
+                    printer, dest,
+                )))
             }
 
             fn image_decode(
@@ -4398,102 +4426,68 @@ macro_rules! printer {
                 buf: &mut &[u8],
             ) -> Result<Box<dyn Apply<R>>, PackError> {
                 let dest = LogDest::decode(buf)?;
-                Ok(Box::new(PrintCall::with($printer, dest)))
+                Ok(Box::new(PrintCall::<{ $type::DEST }, { $type::MSG }>::with(
+                    $printer, dest,
+                )))
             }
 
             fn perform(ctx: &mut ExecCtx<'_, R>, site: &IoSite, args: &[Value]) {
-                $printer.perform(ctx, site, args)
+                $printer.perform(ctx, site, &args[Self::DEST], &args[Self::MSG])
             }
         }
     };
 }
 
-printer!(Dbg, "core_dbg", Printer::Dbg, dbg_result, true);
-printer!(Log, "core_log", Printer::Log, null_result, false);
-printer!(Print, "core_print", Printer::Print, null_result, false);
-printer!(Println, "core_println", Printer::Println, null_result, false);
+printer!(Dbg, core_dbg, v, Printer::Dbg, dbg_result, true);
+printer!(Log, core_log, msg, Printer::Log, null_result, false);
+printer!(Print, core_print, msg, Printer::Print, null_result, false);
+printer!(Println, core_println, msg, Printer::Println, null_result, false);
 
-crate::fast_builtin!(
-    /// `array::len` — registered here (the array package binds the name)
-    /// because core's `Collection` implementation for `Array` needs it.
-    ArrayLen,
-    ArrayLenEv,
-    "core_array_len",
-    array_len
-);
-
-fn array_len(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::Array(a)] => Some(Value::I64(a.len() as i64)),
+/// `array::len` — registered here (the array package binds the name)
+/// because core's `Collection` implementation for `Array` needs it.
+#[builtin]
+fn core_array_len(a: &Value) -> Option<Value> {
+    match a {
+        Value::Array(a) => Some(Value::I64(a.len() as i64)),
         _ => None,
     }
 }
 
-crate::fast_builtin!(
-    /// `list::len` — registered here because core's `Collection`
-    /// implementation for `List` needs it; the list package binds the name.
-    ListLen,
-    ListLenEv,
-    "core_list_len",
-    list_len
-);
-
-fn list_len(args: &[Value]) -> Option<Value> {
-    Some(Value::I64(list::len(&args[0])? as i64))
+/// `list::len` — registered here because core's `Collection`
+/// implementation for `List` needs it; the list package binds the name.
+#[builtin]
+fn core_list_len(l: &Value) -> Option<Value> {
+    Some(Value::I64(list::len(l)? as i64))
 }
 
-crate::fast_builtin!(
-    /// `map::len` — registered here for the `Collection` implementation
-    /// for `Map`; the map package binds the name.
-    MapLen,
-    MapLenEv,
-    "core_map_len",
-    map_len
-);
-
-fn map_len(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::Map(m)] => Some(Value::I64(m.len() as i64)),
+/// `map::len` — registered here for the `Collection` implementation
+/// for `Map`; the map package binds the name.
+#[builtin]
+fn core_map_len(m: &Value) -> Option<Value> {
+    match m {
+        Value::Map(m) => Some(Value::I64(m.len() as i64)),
         _ => None,
     }
 }
-
-/// `map::union` — the union of two maps, the second's value on a key in
-/// both. In core for `Collection::flat_map` over `Map`.
-fn fc_map_union(args: &[Value]) -> Option<Value> {
-    match (&args[0], &args[1]) {
-        (Value::Map(a), Value::Map(b)) => {
-            // chunkmap's union may hand f its values in either order
-            Some(Value::Map(
-                a.insert_many(b.into_iter().map(|(k, v)| (k.clone(), v.clone()))),
-            ))
-        }
-        _ => None,
-    }
-}
-
-crate::fast_builtin!(MapUnion, MapUnionEv, "core_map_union", fc_map_union);
 
 /// `list::cons`, in core because the default `Collection::to_array` builds
 /// its array through a list; the list package binds the name.
-fn fc_list_cons(args: &[Value]) -> Option<Value> {
-    Some(list::cons(args[0].clone(), args[1].clone()))
+#[builtin]
+fn core_list_cons(x: &Value, l: &Value) -> Value {
+    list::cons(x.clone(), l.clone())
 }
-
-crate::fast_builtin!(ListCons, ListConsEv, "core_list_cons", fc_list_cons);
 
 /// `list::to_array`, in core for `Collection::to_array` over `List`.
-fn fc_list_to_array(args: &[Value]) -> Option<Value> {
-    list::to_array(&args[0]).map(Value::Array)
+#[builtin]
+fn core_list_to_array(l: &Value) -> Option<Value> {
+    list::to_array(l).map(Value::Array)
 }
-
-crate::fast_builtin!(ListToArray, ListToArrayEv, "core_list_to_array", fc_list_to_array);
 
 /// `list::to_array_rev`: the list's elements as an array in REVERSE
 /// order, in one walk, the finish for a front-to-back accumulator that
 /// consed as it went. In core for the default `Collection::to_array`.
-fn fc_list_to_array_rev(args: &[Value]) -> Option<Value> {
-    let l = &args[0];
+#[builtin]
+fn core_list_to_array_rev(l: &Value) -> Option<Value> {
     if !list::is_list(l) {
         return None;
     }
@@ -4501,54 +4495,39 @@ fn fc_list_to_array_rev(args: &[Value]) -> Option<Value> {
     Some(Value::Array(ValArray::from_iter_exact(buf.drain(..).rev())))
 }
 
-crate::fast_builtin!(
-    ListToArrayRev,
-    ListToArrayRevEv,
-    "core_list_to_array_rev",
-    fc_list_to_array_rev
-);
-
 /// A map's values in key order, `Collection::to_array` over `Map`; the map
 /// package binds the name as `map::values`.
-fn fc_map_values(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::Map(m) => {
-            let mut values: LPooled<Vec<Value>> =
-                m.into_iter().map(|(_, v)| v.clone()).collect();
-            Some(Value::Array(ValArray::from_iter_exact(values.drain(..))))
-        }
-        _ => None,
-    }
+#[builtin]
+fn core_map_values(m: &netidx_value::Map) -> ValArray {
+    let mut values: LPooled<Vec<Value>> = m.into_iter().map(|(_, v)| v.clone()).collect();
+    ValArray::from_iter_exact(values.drain(..))
 }
-
-crate::fast_builtin!(MapValues, MapValuesEv, "core_map_values", fc_map_values);
 
 graphix_derive::defpackage! {
     builtins => [
-        ArrayLen,
-        ListLen,
-        MapLen,
-        MapUnion,
-        ListCons,
-        ListToArray,
-        ListToArrayRev,
-        MapValues,
-        IsErr,
-        ToError,
+        core_array_len,
+        core_list_len,
+        core_map_len,
+        core_list_cons,
+        core_list_to_array,
+        core_list_to_array_rev,
+        core_map_values,
+        core_is_err,
+        core_error,
         Once,
         Take,
         Skip,
         All,
-        Min,
-        Max,
-        And,
-        Or,
-        BitAnd,
-        BitOr,
-        BitXor,
-        BitNot,
-        Shl,
-        Shr,
+        core_min,
+        core_max,
+        core_and,
+        core_or,
+        core_bit_and,
+        core_bit_or,
+        core_bit_xor,
+        core_bit_not,
+        core_shl,
+        core_shr,
         Filter as Filter<GXRt<X>>,
         Queue,
         queuefn::QueueFn as queuefn::QueueFn<GXRt<X>>,
@@ -4556,73 +4535,73 @@ graphix_derive::defpackage! {
         Range,
         Throttle,
         Count,
-        Mean,
+        core_mean,
         Uniq,
         Dbg,
         Log,
         Print,
         Println,
-        buffer::BytesToString,
-        buffer::BytesToStringLossy,
-        buffer::BytesFromString,
-        buffer::BytesConcat,
-        buffer::BytesToArray,
-        buffer::BytesFromArray,
-        buffer::BytesLen,
-        buffer::BufferEncode,
+        buffer::core_bytes_to_string,
+        buffer::core_bytes_to_string_lossy,
+        buffer::core_bytes_from_string,
+        buffer::core_bytes_concat,
+        buffer::core_bytes_to_array,
+        buffer::core_bytes_from_array,
+        buffer::core_bytes_len,
+        buffer::core_buffer_encode,
         buffer::BufferDecode,
-        math::MathSin,
-        math::MathCos,
-        math::MathTan,
-        math::MathAsin,
-        math::MathAcos,
-        math::MathAtan,
-        math::MathAtan2,
-        math::MathSinh,
-        math::MathCosh,
-        math::MathTanh,
-        math::MathAsinh,
-        math::MathAcosh,
-        math::MathAtanh,
-        math::MathExp,
-        math::MathExp2,
-        math::MathExpM1,
-        math::MathLn,
-        math::MathLn1p,
-        math::MathLog2,
-        math::MathLog10,
-        math::MathLog,
-        math::MathPow,
-        math::MathSqrt,
-        math::MathCbrt,
-        math::MathHypot,
-        math::MathFloor,
-        math::MathCeil,
-        math::MathRound,
-        math::MathTrunc,
-        math::MathFract,
-        math::MathAbs,
-        math::MathSignum,
-        math::MathCopysign,
-        math::MathMin,
-        math::MathMax,
-        math::MathClamp,
-        math::MathZero,
-        math::MathOne,
-        math::MathIsNan,
-        math::MathIsFinite,
-        math::MathIsInfinite,
-        math::MathToDegrees,
-        math::MathToRadians,
-        opt::IsSome,
-        opt::IsNone,
-        opt::OrDefault,
-        opt::Or,
-        opt::And,
-        opt::Xor,
-        opt::OkOr,
-        opt::Zip,
-        opt::Unzip,
+        math::core_math_sin,
+        math::core_math_cos,
+        math::core_math_tan,
+        math::core_math_asin,
+        math::core_math_acos,
+        math::core_math_atan,
+        math::core_math_atan2,
+        math::core_math_sinh,
+        math::core_math_cosh,
+        math::core_math_tanh,
+        math::core_math_asinh,
+        math::core_math_acosh,
+        math::core_math_atanh,
+        math::core_math_exp,
+        math::core_math_exp2,
+        math::core_math_exp_m1,
+        math::core_math_ln,
+        math::core_math_ln_1p,
+        math::core_math_log2,
+        math::core_math_log10,
+        math::core_math_log,
+        math::core_math_pow,
+        math::core_math_sqrt,
+        math::core_math_cbrt,
+        math::core_math_hypot,
+        math::core_math_floor,
+        math::core_math_ceil,
+        math::core_math_round,
+        math::core_math_trunc,
+        math::core_math_fract,
+        math::core_math_abs,
+        math::core_math_signum,
+        math::core_math_copysign,
+        math::core_math_min,
+        math::core_math_max,
+        math::core_math_clamp,
+        math::core_math_zero,
+        math::core_math_one,
+        math::core_math_is_nan,
+        math::core_math_is_finite,
+        math::core_math_is_infinite,
+        math::core_math_to_degrees,
+        math::core_math_to_radians,
+        opt::core_opt_is_some,
+        opt::core_opt_is_none,
+        opt::core_opt_or_default,
+        opt::core_opt_or,
+        opt::core_opt_and,
+        opt::core_opt_xor,
+        opt::core_opt_ok_or,
+        opt::core_opt_zip,
+        opt::core_opt_unzip,
     ],
 }
 
@@ -4907,7 +4886,7 @@ mod order_check_test {
         let mut state = GXRt::<NoExt>::new_state()?;
         let sentinel = reference::reference(BindId::new(), None);
         let from = CachedVals::from_values([Some(sentinel.clone())]);
-        let mut eval = OrderChecked::<MinEv, 0, { usize::MAX }>::default();
+        let mut eval = OrderChecked::<__core_min_ev, 0, { usize::MAX }>::default();
         for (signature, check) in
             [("fn(a: i64) -> i64", false), ("fn(a: Any) -> Any", true)]
         {

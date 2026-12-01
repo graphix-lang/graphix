@@ -1,34 +1,29 @@
 use ::bytes::{BufMut, Bytes, BytesMut};
 use arcstr::ArcStr;
 use graphix_compiler::{BindId, ExecCtx, Rt, effects::Effect, errf, rep};
+use graphix_derive::builtin;
 use netidx_value::{PBytes, ValArray, Value};
 
-use crate::{CachedArgs, CachedVals, EvalCached, fast_get};
+use crate::{CachedArgs, CachedVals, EvalCached};
 use graphix_compiler::{WriteTarget, node::place::read_path};
 
-fn fc_bytes_to_string(args: &[Value]) -> Option<Value> {
-    let b = fast_get::<Bytes>(args, 0)?;
-    match std::str::from_utf8(&b) {
-        Ok(s) => Some(Value::String(ArcStr::from(s))),
-        Err(e) => Some(errf!("EncodingError", "invalid UTF-8: {e}")),
+#[builtin]
+pub(crate) fn core_bytes_to_string(b: &[u8]) -> Value {
+    match std::str::from_utf8(b) {
+        Ok(s) => Value::String(ArcStr::from(s)),
+        Err(e) => errf!("EncodingError", "invalid UTF-8: {e}"),
     }
 }
 
-crate::fast_builtin!(pub(crate) BytesToString, BytesToStringEv, "core_bytes_to_string", fc_bytes_to_string);
-
-fn fc_bytes_to_string_lossy(args: &[Value]) -> Option<Value> {
-    let b = fast_get::<Bytes>(args, 0)?;
-    Some(Value::String(ArcStr::from(&*String::from_utf8_lossy(&b))))
+#[builtin]
+pub(crate) fn core_bytes_to_string_lossy(b: &[u8]) -> ArcStr {
+    ArcStr::from(&*String::from_utf8_lossy(b))
 }
 
-crate::fast_builtin!(pub(crate) BytesToStringLossy, BytesToStringLossyEv, "core_bytes_to_string_lossy", fc_bytes_to_string_lossy);
-
-fn fc_bytes_from_string(args: &[Value]) -> Option<Value> {
-    let s = fast_get::<ArcStr>(args, 0)?;
-    Some(Value::Bytes(PBytes::new(Bytes::copy_from_slice(s.as_bytes()))))
+#[builtin]
+pub(crate) fn core_bytes_from_string(s: &str) -> PBytes {
+    PBytes::new(Bytes::copy_from_slice(s.as_bytes()))
 }
-
-crate::fast_builtin!(pub(crate) BytesFromString, BytesFromStringEv, "core_bytes_from_string", fc_bytes_from_string);
 
 /// Each run of bytes in `args`, in order, a collection's in its own (a
 /// map keyed by arrival takes each chunk in O(log n), where appending to
@@ -44,7 +39,8 @@ fn each_piece<'a>(args: &'a [Value], f: &mut impl FnMut(&'a PBytes)) -> Option<(
 }
 
 /// One piece joined to nothing is that piece, shared: nothing is copied.
-fn fc_bytes_concat(args: &[Value]) -> Option<Value> {
+#[builtin]
+pub(crate) fn core_bytes_concat(args: &[Value]) -> Option<Value> {
     let (mut held, mut len, mut last) = (0, 0, None);
     each_piece(args, &mut |b| {
         if !b.is_empty() {
@@ -62,22 +58,15 @@ fn fc_bytes_concat(args: &[Value]) -> Option<Value> {
     Some(Value::Bytes(PBytes::new(buf.freeze())))
 }
 
-crate::fast_builtin!(pub(crate) BytesConcat, BytesConcatEv, "core_bytes_concat", fc_bytes_concat);
-
-fn fc_bytes_to_array(args: &[Value]) -> Option<Value> {
-    let b = fast_get::<Bytes>(args, 0)?;
-    Some(Value::Array(ValArray::from_iter_exact(b.iter().map(|byte| Value::U8(*byte)))))
+#[builtin]
+pub(crate) fn core_bytes_to_array(b: &[u8]) -> ValArray {
+    ValArray::from_iter_exact(b.iter().map(|byte| Value::U8(*byte)))
 }
 
-crate::fast_builtin!(pub(crate) BytesToArray, BytesToArrayEv, "core_bytes_to_array", fc_bytes_to_array);
-
-fn fc_bytes_from_array(args: &[Value]) -> Option<Value> {
-    let arr = match &args[0] {
-        Value::Array(a) => a,
-        _ => return None,
-    };
-    let mut buf = BytesMut::with_capacity(arr.len());
-    for v in arr.iter() {
+#[builtin]
+pub(crate) fn core_bytes_from_array(a: &[Value]) -> Option<Value> {
+    let mut buf = BytesMut::with_capacity(a.len());
+    for v in a.iter() {
         match v {
             Value::U8(b) => buf.put_u8(*b),
             _ => return None,
@@ -86,14 +75,10 @@ fn fc_bytes_from_array(args: &[Value]) -> Option<Value> {
     Some(Value::Bytes(PBytes::new(buf.freeze())))
 }
 
-crate::fast_builtin!(pub(crate) BytesFromArray, BytesFromArrayEv, "core_bytes_from_array", fc_bytes_from_array);
-
-fn fc_bytes_len(args: &[Value]) -> Option<Value> {
-    let b = fast_get::<Bytes>(args, 0)?;
-    Some(Value::U64(b.len() as u64))
+#[builtin]
+pub(crate) fn core_bytes_len(b: &[u8]) -> u64 {
+    b.len() as u64
 }
-
-crate::fast_builtin!(pub(crate) BytesLen, BytesLenEv, "core_bytes_len", fc_bytes_len);
 
 /// Write one spec element; a payload of another shape than its tag
 /// declares (a checker hole) is no value, never undefined behaviour.
@@ -142,15 +127,14 @@ fn encode_spec(buf: &mut BytesMut, v: &Value) -> Option<()> {
     Some(())
 }
 
-fn fc_encode(args: &[Value]) -> Option<Value> {
+#[builtin]
+pub(crate) fn core_buffer_encode(spec: &Value) -> Option<Value> {
     let mut buf = BytesMut::new();
-    for v in crate::elements(&args[0])? {
+    for v in crate::elements(spec)? {
         encode_spec(&mut buf, v)?;
     }
     Some(Value::Bytes(PBytes::new(buf.freeze())))
 }
-
-crate::fast_builtin!(pub(crate) BufferEncode, EncodeEv, "core_buffer_encode", fc_encode);
 
 /// One decode pass: a cursor over the buffer and the writes it makes,
 /// held until the whole spec decodes.
@@ -315,7 +299,7 @@ crate::unit_image_state!(DecodeEv);
 
 impl<R: Rt> EvalCached<R> for DecodeEv {
     const EFFECT: Effect = Effect::Io(None);
-    const NAME: &str = "core_buffer_decode";
+    const NAME: &str = crate::sig::core_buffer_decode::NAME;
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
         decode(ctx, from, true)
@@ -333,9 +317,10 @@ fn decode<R: Rt>(
     from: &CachedVals,
     commit: bool,
 ) -> Option<Value> {
-    let buf = from.get::<Bytes>(0)?;
+    use crate::sig::core_buffer_decode::index as a;
+    let buf = from.get::<Bytes>(a::buf)?;
     let mut d = Decoder { buf: &buf, pos: 0, written: Default::default() };
-    for elem in crate::elements(from.value(1)?)? {
+    for elem in crate::elements(from.value(a::spec)?)? {
         let (tag, args) = rep::variant(elem)?;
         match d.element(ctx, tag, args) {
             Ok(Some(())) => (),
@@ -368,13 +353,13 @@ mod test {
         let piece = bytes(b"abc");
         let Value::Bytes(held) = &piece else { unreachable!() };
         let args = [bytes(b""), piece.clone(), Value::Array(ValArray::from_iter([]))];
-        let Some(Value::Bytes(lone)) = fc_bytes_concat(&args) else { panic!() };
+        let Some(Value::Bytes(lone)) = core_bytes_concat(&args) else { panic!() };
         assert_eq!(lone.as_ptr(), held.as_ptr());
         let args = [piece, Value::Array(ValArray::from_iter([bytes(b"de"), bytes(b"")]))];
-        let Some(Value::Bytes(joined)) = fc_bytes_concat(&args) else { panic!() };
+        let Some(Value::Bytes(joined)) = core_bytes_concat(&args) else { panic!() };
         assert_eq!(&joined[..], b"abcde");
-        let Some(Value::Bytes(none)) = fc_bytes_concat(&[bytes(b"")]) else { panic!() };
+        let Some(Value::Bytes(none)) = core_bytes_concat(&[bytes(b"")]) else { panic!() };
         assert!(none.is_empty());
-        assert!(fc_bytes_concat(&[Value::I64(1)]).is_none());
+        assert!(core_bytes_concat(&[Value::I64(1)]).is_none());
     }
 }

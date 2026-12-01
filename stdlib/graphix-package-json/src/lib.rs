@@ -330,7 +330,9 @@ fn serialize_leaf<S: Serializer>(value: &Value, s: S) -> Result<S::Ok, S::Error>
 struct Json;
 
 impl ReadFormat for Json {
-    const NAME: &str = "json_read";
+    const NAME: &str = crate::sig::json_read::NAME;
+    const STRICT: usize = crate::sig::json_read::index::strict;
+    const INPUT: usize = crate::sig::json_read::index::input;
     const TAG: ArcStr = literal!("JsonError");
     type Args = (ReadInput, bool);
 

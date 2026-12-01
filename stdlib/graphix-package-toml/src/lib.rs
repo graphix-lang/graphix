@@ -204,7 +204,9 @@ fn leaf_to_toml(value: &Value) -> Result<toml::Value, String> {
 struct Toml;
 
 impl ReadFormat for Toml {
-    const NAME: &str = "toml_read";
+    const NAME: &str = crate::sig::toml_read::NAME;
+    const STRICT: usize = crate::sig::toml_read::index::strict;
+    const INPUT: usize = crate::sig::toml_read::index::input;
     const TAG: ArcStr = literal!("TomlError");
     type Args = ReadInput;
 

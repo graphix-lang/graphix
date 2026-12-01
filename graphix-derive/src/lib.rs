@@ -640,8 +640,9 @@ struct BuiltinOpts {
     /// `cached`: no fast call, so the node-walk keeps its last answer
     /// while its arguments are stale and fused code never calls it.
     cached: bool,
-    /// `ordered(param)`: the parameter whose arguments it orders.
-    ordered: Option<Ident>,
+    /// `ordered(p)`, `ordered(p..=q)`: the parameters whose arguments it
+    /// orders, the first and the last.
+    ordered: Option<(Ident, Ident)>,
     /// `check = path`: its `EvalCached::check`.
     check: Option<syn::Path>,
     /// `typed`: the function's first two parameters are the env and the
@@ -667,7 +668,15 @@ impl syn::parse::Parse for BuiltinOpts {
                 "ordered" => {
                     let inner;
                     syn::parenthesized!(inner in input);
-                    opts.ordered = Some(inner.parse()?)
+                    let first: Ident = inner.parse()?;
+                    let last = match inner.is_empty() {
+                        true => first.clone(),
+                        false => {
+                            inner.parse::<Token![..=]>()?;
+                            inner.parse()?
+                        }
+                    };
+                    opts.ordered = Some((first, last))
                 }
                 "check" => {
                     input.parse::<Token![=]>()?;
@@ -684,7 +693,7 @@ impl syn::parse::Parse for BuiltinOpts {
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
-                        "expected `cached`, `typed`, `ordered(param)`, `check = path`, \
+                        "expected `cached`, `typed`, `ordered(p)`, `ordered(p..=q)`, `check = path`, \
                          `cancel_safe = false` or `calls = path`",
                     ));
                 }
@@ -734,7 +743,7 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
     if let Some(check) = opts.check.as_ref().filter(|_| opts.typed) {
         return Err(syn::Error::new_spanned(check, "a typed builtin has no `check`"));
     }
-    if let Some(p) = opts.ordered.as_ref().filter(|_| opts.typed) {
+    if let Some((p, _)) = opts.ordered.as_ref().filter(|_| opts.typed) {
         return Err(syn::Error::new_spanned(p, "a typed builtin is not `ordered`"));
     }
     let syn::ReturnType::Type(_, ret) = &f.sig.output else {
@@ -752,8 +761,11 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
     // reported there, by name
     let at = name.span();
     let sig = quote::quote_spanned! { at => crate::sig::#name };
+    // one name for the wrapper's argument slice, whatever hygiene the
+    // function's own name carries (a `macro_rules!` may have written it)
+    let args = quote::format_ident!("__args");
     let take = quote::quote_spanned! { at =>
-        let #sig::Args { #(#names),* } = #sig::args(args);
+        let #sig::Args { #(#names),* } = #sig::args(#args);
     };
     let arg = quote! { ::graphix_compiler::arg };
     let core = quote! { ::graphix_package_core };
@@ -833,9 +845,9 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
     };
     let wrapped = match &opts.ordered {
         None => quote! { #core::CachedArgs<#ev> },
-        Some(p) => quote! {
+        Some((p, q)) => quote! {
             #core::CachedArgs<
-                #core::OrderChecked<#ev, { #sig::index::#p }, { #sig::end::#p }>,
+                #core::OrderChecked<#ev, { #sig::index::#p }, { #sig::end::#q }>,
             >
         },
     };
@@ -851,7 +863,7 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
             #f
 
             #[doc(hidden)]
-            fn #fast(args: &[#value]) -> ::core::option::Option<#value> {
+            fn #fast(#args: &[#value]) -> ::core::option::Option<#value> {
                 #body
             }
 
@@ -867,7 +879,7 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
             fn #fast(
                 env: &::graphix_compiler::env::Env,
                 typ: &::graphix_compiler::typ::FnType,
-                args: &[#value],
+                #args: &[#value],
             ) -> ::core::option::Option<#value> {
                 #body
             }
@@ -890,7 +902,9 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
 ///
 /// `#[builtin(cached)]` gives it no fast call: the node-walk keeps its
 /// last answer while its arguments are stale, and fused code never calls
-/// it. `ordered(param)` names the parameter whose arguments it orders,
+/// it. `ordered(p)` (`ordered(p..=q)`) names the parameters whose
+/// arguments it orders, so that a value with no order reaching one
+/// through a type the check could not judge logs and answers nothing,
 /// `check = path` its `EvalCached::check`, and `typed` says its first two
 /// parameters are the `&Env` and the call's resolved `&FnType`.
 ///
