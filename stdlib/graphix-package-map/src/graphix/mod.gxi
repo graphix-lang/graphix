@@ -22,6 +22,16 @@
 // I now even understand it. I agree that keeping slot state indexed by key is the
 // correct solution.' A Map's callback slot keeps its state with its key; the Array and
 // List `#key` is not part of the ruling.
+// 2026-11-30 claude: Eric ruled on Array and List (2026-12-01): 'index is the key, if
+// you remove something from the middle, it shifts, and that's just the nature of the
+// beast IMHO'. No `#key`: their slots stay positions. Built so far (2026-12-01): the
+// node-walk keeps a Map's slot with its key (MapCollection::kept_slots, take_source's
+// keyed path) for every map loop and fold; this probe prints {"b" => 3, "c" => 2} at
+// tick 4 in both engines; pins lib_tests::map::a_map_slot_keeps_its_state_with_its_key
+// and an_array_slot_keeps_its_state_with_its_position. Not done: a fused map loop keeps
+// a row a slot for each nested loop in its body, and a fused fold tells a new slot, by
+// position, so the engines disagree on when a result fires after a key is replaced
+// (values agree). Eric: no de-fusing for it; the fused rows are to follow the key.
 /// A map is a collection of its values, as `Collection` has it: `map`,
 /// `filter`, `filter_map`, `fold`, `find`, `find_map` and `flat_map` give
 /// their callback a value and keep the keys. Each has a `_kv` form whose

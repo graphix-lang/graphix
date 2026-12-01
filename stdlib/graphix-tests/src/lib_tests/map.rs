@@ -693,3 +693,49 @@ run!(
         r#"[[[i64:0, i64:1], [i64:2, i64:1]], [[i64:0, i64:1], [i64:2, i64:1]], [[i64:0, [i64:1, i64:1]], [i64:2, [i64:1, i64:1]]], [[i64:0, i64:1], [i64:2, i64:1]], [[i64:0, i64:1], [i64:2, i64:1]]]"#
     )
 );
+
+// A map's callback slot keeps its state with its key: when a key leaves,
+// joins or is replaced anywhere in the map, every other key's callback
+// goes on counting where it was, and a new key's starts.
+run!(
+    a_map_slot_keeps_its_state_with_its_key,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 7 => k + 1, _ => never() };
+  let conns = select n {
+    0 => {"a" => 0},
+    1 => {"a" => 0, "b" => 0},
+    2 => {"a" => 0, "b" => 0, "c" => 0},
+    3 => {"b" => 0, "c" => 0},
+    4 => {"b" => 0, "c" => 0, "d" => 0},
+    5 => {"b" => 0, "bb" => 0, "c" => 0, "d" => 0},
+    6 => {"b" => 0, "c" => 0, "x" => 0},
+    _ => {"c" => 0}
+  };
+  let ticks = map::map_kv(conns, |id, _| (id, count(n ~ id)));
+  let seen = map::filter_kv(conns, |id, _| count(n ~ id) > 1);
+  let total = map::fold_kv(conns, 0, |acc, id, _| acc + count(n ~ id));
+  let by_value = map::map(conns, |v| count(n ~ v));
+  array::group((ticks, map::keys(seen), total, map::values(by_value)), |k, _| k == 8)
+}"#,
+    prints(
+        r#"[[{"a" => i64:1}, [], i64:1, [i64:1]], [{"a" => i64:2, "b" => i64:1}, ["a"], i64:3, [i64:2, i64:1]], [{"a" => i64:3, "b" => i64:2, "c" => i64:1}, ["a", "b"], i64:6, [i64:3, i64:2, i64:1]], [{"b" => i64:3, "c" => i64:2}, ["b", "c"], i64:5, [i64:3, i64:2]], [{"b" => i64:4, "c" => i64:3, "d" => i64:1}, ["b", "c"], i64:8, [i64:4, i64:3, i64:1]], [{"b" => i64:5, "bb" => i64:1, "c" => i64:4, "d" => i64:2}, ["b", "c", "d"], i64:12, [i64:5, i64:1, i64:4, i64:2]], [{"b" => i64:6, "c" => i64:5, "x" => i64:1}, ["b", "c"], i64:12, [i64:6, i64:5, i64:1]], [{"c" => i64:6}, ["c"], i64:6, [i64:6]]]"#
+    )
+);
+
+// An array's and a list's slot is its position: when an element leaves,
+// the ones after it take over the counts before them.
+run!(
+    an_array_slot_keeps_its_state_with_its_position,
+    r#"{
+  let n = 0;
+  n <- select n { k if k < 3 => k + 1, _ => never() };
+  let conns = select n { 0 => ["a"], 1 => ["a", "b"], 2 => ["a", "b", "c"], _ => ["b", "c"] };
+  let ticks = array::map(conns, |id| (id, count(n ~ id)));
+  let listed = list::map(list::from_array(conns), |id| (id, count(n ~ id)));
+  array::group((ticks, listed), |k, _| k == 4)
+}"#,
+    prints(
+        r#"[[[["a", i64:1]], [["a", i64:1]]], [[["a", i64:2], ["b", i64:1]], [["a", i64:2], ["b", i64:1]]], [[["a", i64:3], ["b", i64:2], ["c", i64:1]], [["a", i64:3], ["b", i64:2], ["c", i64:1]]], [[["b", i64:4], ["c", i64:3]], [["b", i64:4], ["c", i64:3]]]]"#
+    )
+);

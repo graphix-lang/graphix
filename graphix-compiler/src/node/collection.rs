@@ -43,7 +43,7 @@ use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, ValArray, Value};
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
-use std::{fmt::Debug, marker::PhantomData, sync::OnceLock};
+use std::{cmp::Ordering, fmt::Debug, sync::OnceLock};
 use triomphe::Arc;
 
 /// A traversal that calls its callback once per element.
@@ -178,7 +178,18 @@ trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
     fn found(args: Args) -> Option<Value> {
         element(args)
     }
+    /// Where the slots of `prev` go when they follow something other
+    /// than their position: for each of `self`'s elements in order, the
+    /// slot `prev` held for it, or none for an element it did not hold.
+    /// `None` where a slot is a position (an array, a list), and where
+    /// position answers the same.
+    fn kept_slots(&self, _prev: &Self) -> Option<Kept> {
+        None
+    }
 }
+
+/// See [`MapCollection::kept_slots`].
+type Kept = LPooled<Vec<Option<u32>>>;
 
 /// The element a slot's call took of a collection of single elements.
 fn element(args: Args) -> Option<Value> {
@@ -332,6 +343,37 @@ impl MapCollection for ValueMap {
             [k, v] => Some(make_pair(k, v)),
             _ => None,
         }
+    }
+
+    /// A map's slot follows its key. Key order reads the core-trait
+    /// hooks, so the caller runs this under them.
+    fn kept_slots(&self, prev: &Self) -> Option<Kept> {
+        fn keys(m: &ValueMap) -> impl Iterator<Item = &Value> {
+            m.into_iter().map(|(k, _)| k)
+        }
+        if keys(self).zip(keys(prev)).all(|(k, p)| k == p) {
+            return None;
+        }
+        let (mut old, mut at) = (keys(prev).peekable(), 0u32);
+        let mut kept: Kept = LPooled::take();
+        for k in keys(self) {
+            let mut held = None;
+            while let Some(o) = old.peek() {
+                match (*o).cmp(k) {
+                    Ordering::Greater => break,
+                    ord => {
+                        old.next();
+                        at += 1;
+                        if ord == Ordering::Equal {
+                            held = Some(at - 1);
+                            break;
+                        }
+                    }
+                }
+            }
+            kept.push(held)
+        }
+        Some(kept)
     }
 
     fn select(value: Value, _: bool) -> Option<Self> {
@@ -716,6 +758,9 @@ struct Sourced<C> {
     paused: bool,
     /// Its elements moved: it fired, or the collection woke.
     moved: bool,
+    /// Which slots are fresh, where they are not the ones past the old
+    /// length: slots that follow their elements ([`MapCollection::kept_slots`]).
+    born: Option<LPooled<Vec<bool>>>,
 }
 
 /// The source as the slots last saw it.
@@ -738,12 +783,13 @@ struct SlotKind<R: Rt, S> {
     elements: fn(&S) -> &[BindId],
 }
 
-/// Update a collection's source and, when it holds a collection, resize
+/// Update a collection's source and, when it holds a collection, fit
 /// the slots to it (`make` builds a slot of the call kind the prototype
-/// settled on), build the fresh slots' instances where `build` says, and
-/// deliver each slot its element, or a map's key and value: a fresh slot
-/// always, any slot when the elements moved. A bottom source forgets the
-/// length; the slots stay,
+/// settled on): by position, or, where `prev`'s slots follow their
+/// elements, each kept with its element. Build the fresh slots' instances
+/// where `build` says, and deliver each slot its element, or a map's key
+/// and value: a fresh slot always, any slot when the elements moved. A
+/// bottom source forgets the length; the slots stay,
 /// paused when it turns bottom (`kind.call`'s sleep, as a deselected arm's)
 /// and resumed when it returns ([`SourceSeen::Paused`]).
 #[allow(clippy::too_many_arguments)]
@@ -751,6 +797,7 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
     ctx: &mut ExecCtx<'_, R>,
     source: &mut Node<R>,
     prototype: &Node<R>,
+    prev: &C,
     slots: &mut Vec<S>,
     seen: &mut SourceSeen,
     woke: bool,
@@ -784,6 +831,7 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
             back: false,
             paused: false,
             moved,
+            born: None,
         };
     };
     let (back, paused) = match std::mem::replace(seen, SourceSeen::Present) {
@@ -793,19 +841,76 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
     };
     // what a slot calls, decided once a slot is added
     let mut call_kind = None;
-    let resized = resize(ctx, slots, source.len(), kind.delete, |ctx| {
+    let mut make = |ctx: &mut ExecCtx<'_, R>| {
         let k = call_kind.get_or_insert_with(|| CallKind::slot(ctx, prototype)).clone();
         make(ctx, k)
-    });
-    let fresh = old_len.min(slots.len());
-    build_fresh(ctx, &mut slots[fresh..], build, kind.call);
-    let from = if moved { 0 } else { fresh };
-    for (slot, args) in slots[from..].iter().zip(source.slot_args().skip(from)) {
+    };
+    let deliver = |ctx: &mut ExecCtx<'_, R>, slot: &S, args: Args| {
         for (id, value) in (kind.elements)(slot).iter().zip(args) {
             ctx.deliver(*id, TagValue::tagged(value, tag), Notify::Walk);
         }
+    };
+    // a standing source holds what it held: its slots stand where they are
+    let kept = match moved || back {
+        true => with_hooks(ctx, || source.kept_slots(prev)),
+        false => None,
+    };
+    let Some(kept) = kept else {
+        let resized = resize(ctx, slots, source.len(), kind.delete, &mut make);
+        let fresh = old_len.min(slots.len());
+        build_fresh(ctx, &mut slots[fresh..], build, kind.call);
+        let from = if moved { 0 } else { fresh };
+        for (slot, args) in slots[from..].iter().zip(source.slot_args().skip(from)) {
+            deliver(ctx, slot, args)
+        }
+        return Sourced {
+            tag,
+            source: Some(source),
+            resized,
+            back,
+            paused,
+            moved,
+            born: None,
+        };
+    };
+    let mut old: LPooled<Vec<S>> = slots.drain(..).collect();
+    let mut old = old.drain(..).enumerate();
+    let mut born: LPooled<Vec<bool>> = LPooled::take();
+    for held in kept.iter() {
+        // the slots kept keep their order, so one pass over the old ones
+        // finds each and deletes what stands before it
+        let found = held.and_then(|at| {
+            old.by_ref().find_map(|(i, mut slot)| match i == at as usize {
+                true => Some(slot),
+                false => {
+                    (kind.delete)(&mut slot, ctx);
+                    None
+                }
+            })
+        });
+        born.push(found.is_none());
+        let slot = match found {
+            Some(slot) => slot,
+            None => make(ctx),
+        };
+        slots.push(slot)
     }
-    Sourced { tag, source: Some(source), resized, back, paused, moved }
+    for (_, mut slot) in old {
+        (kind.delete)(&mut slot, ctx)
+    }
+    ctx.apply_deferred();
+    for (slot, args) in slots.iter().zip(source.slot_args()) {
+        deliver(ctx, slot, args)
+    }
+    Sourced {
+        tag,
+        source: Some(source),
+        resized: old_len != slots.len(),
+        back,
+        paused,
+        moved,
+        born: Some(born),
+    }
 }
 
 // CR claude for eric: [perf/medium] A node-walked slot costs several KB. array::init +
@@ -1205,6 +1310,9 @@ fn update_slots<R: Rt>(
         site.redecide();
         return update_slots_in_order(ctx, slots, 0, views);
     }
+    if views.born.is_some() {
+        return update_slots_in_order(ctx, slots, 0, views);
+    }
     site.decide_siblings(ctx, slots.len(), slots.iter().take(2).map(|s| &s.call));
     if site.in_order() {
         return update_slots_in_order(ctx, slots, 0, views);
@@ -1253,32 +1361,37 @@ fn merge_tags(a: Option<Tag>, b: Option<Tag>) -> Option<Tag> {
 fn woken_slots<R: Rt, T>(
     ctx: &mut ExecCtx<'_, R>,
     old_len: usize,
+    born: Option<&[bool]>,
     paused: bool,
     update: impl FnOnce(&mut ExecCtx<'_, R>, SlotViews) -> T,
 ) -> T {
     if !paused {
-        return update(
-            ctx,
-            SlotViews { old_len, standing: View::Cycle, skip_idle: false },
-        );
+        let views = SlotViews { old_len, born, standing: View::Cycle, skip_idle: false };
+        return update(ctx, views);
     }
     // a standing slot resumes; a fresh one is entered as any body is
-    let views = SlotViews { old_len, standing: View::Wake, skip_idle: false };
+    let views = SlotViews { old_len, born, standing: View::Wake, skip_idle: false };
     ctx.under(View::Wake, |ctx| super::wake::in_body(ctx, |ctx| update(ctx, views)))
 }
 
 /// The view each slot updates under: a fresh slot's birth, a standing
 /// one's cycle, or its wake when the source came back from bottom.
 #[derive(Clone, Copy)]
-struct SlotViews {
+struct SlotViews<'a> {
     old_len: usize,
+    /// The fresh slots, where they are not the ones from `old_len` on
+    /// ([`Sourced::born`]).
+    born: Option<&'a [bool]>,
     standing: View,
     skip_idle: bool,
 }
 
-impl SlotViews {
+impl SlotViews<'_> {
     fn fresh(self, i: usize) -> bool {
-        i >= self.old_len
+        match self.born {
+            Some(born) => born.get(i).copied().unwrap_or(true),
+            None => i >= self.old_len,
+        }
     }
 
     /// Run slot `i`'s update `f`: a fresh slot is a body entered, a
@@ -1515,10 +1628,11 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         let old_len = self.slots.len();
         let mut production = None;
         let (callback, element_types) = (&self.callback, &self.base.element_types);
-        let Sourced { tag, source, resized, back, paused, moved } = take_source::<_, C, _>(
+        let sourced = take_source::<_, C, _>(
             ctx,
             &mut self.base.source,
             &self.base.prototype,
+            &self.current,
             &mut self.slots,
             &mut self.seen,
             woke,
@@ -1530,6 +1644,7 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
             },
             |ctx, kind| Slot::new(ctx, callback, element_types, kind),
         );
+        let Sourced { tag, source, resized, back, paused, moved, born } = sourced;
         let Some(source) = source else {
             return self.resident.set_bottom_as(tag);
         };
@@ -1564,34 +1679,40 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         // update_slots; delete the catch-up comment. probe:
         // design/review-2026-11-16/repro/x-rerun-1-collection-pause-rebind-fork.gx
         // (x-rerun-1-01)
-        let slots = woken_slots(ctx, old_len, paused, |ctx, mut views| {
-            // after the paused slots' catch-up, which delivers a callback
-            // that changed meanwhile
-            // CR claude for claude: [perf/low] `rebound` is true whenever the callback
-            // binding is delivered, also when it fires with the function the slots
-            // already call: the slot calls keep their instances, yet `update_slots`
-            // runs them in order and redecides the site. A callback that fires every
-            // cycle (`let f = select n { .. => g1, .. }` over an `n` that fires) never
-            // forks. Take the cycle as a rebind only when the delivered function is not
-            // the one slot 0's call is bound to. probe:
-            // design/review-2026-11-16/repro/x-parallel-callback-refired-never-forks.gx
-            // (x-parallel-03)
-            // CR claude for claude: [bug/high] `rebound` reads the event overlay alone,
-            // and a callback a wake moved is stood in the store with no overlay entry
-            // (`publish_production` -> `ExecCtx::stand`). So `skip_idle` stays on and
-            // `skip_idle_slot` skips every slot's call: the slots keep the old
-            // function's results where an unpruned walk rebinds them, and
-            // `update_slots` is not told to run them in order. `array::map`,
-            // `array::filter` and `list::map` diverge under `Pair::Prune`, and
-            // `GRAPHIX_PRUNE=audit` panics. Take the callback as rebound when its entry
-            // was delivered this cycle by overlay or by stamp (`read_var` answering
-            // `VarRead::Delivered`), and pin a moved callback in `lang::prune`. probe:
-            // design/review-2026-11-16/repro/c-prune-wake-idle-slot-moved-callback.gx
-            // (c-prune-wake-01)
-            let rebound = ctx.event.variables.contains_key(&callback);
-            views.skip_idle = !moved && !rebound && ctx.event.view == View::Cycle;
-            update_slots(ctx, &mut self.slots, &mut self.fork, views, rebound)
-        });
+        let slots = woken_slots(
+            ctx,
+            old_len,
+            born.as_ref().map(|born| &born[..]),
+            paused,
+            |ctx, mut views| {
+                // after the paused slots' catch-up, which delivers a callback
+                // that changed meanwhile
+                // CR claude for claude: [perf/low] `rebound` is true whenever the callback
+                // binding is delivered, also when it fires with the function the slots
+                // already call: the slot calls keep their instances, yet `update_slots`
+                // runs them in order and redecides the site. A callback that fires every
+                // cycle (`let f = select n { .. => g1, .. }` over an `n` that fires) never
+                // forks. Take the cycle as a rebind only when the delivered function is not
+                // the one slot 0's call is bound to. probe:
+                // design/review-2026-11-16/repro/x-parallel-callback-refired-never-forks.gx
+                // (x-parallel-03)
+                // CR claude for claude: [bug/high] `rebound` reads the event overlay alone,
+                // and a callback a wake moved is stood in the store with no overlay entry
+                // (`publish_production` -> `ExecCtx::stand`). So `skip_idle` stays on and
+                // `skip_idle_slot` skips every slot's call: the slots keep the old
+                // function's results where an unpruned walk rebinds them, and
+                // `update_slots` is not told to run them in order. `array::map`,
+                // `array::filter` and `list::map` diverge under `Pair::Prune`, and
+                // `GRAPHIX_PRUNE=audit` panics. Take the callback as rebound when its entry
+                // was delivered this cycle by overlay or by stamp (`read_var` answering
+                // `VarRead::Delivered`), and pin a moved callback in `lang::prune`. probe:
+                // design/review-2026-11-16/repro/c-prune-wake-idle-slot-moved-callback.gx
+                // (c-prune-wake-01)
+                let rebound = ctx.event.variables.contains_key(&callback);
+                views.skip_idle = !moved && !rebound && ctx.event.view == View::Cycle;
+                update_slots(ctx, &mut self.slots, &mut self.fork, views, rebound)
+            },
+        );
         match slots {
             None => return self.resident.ride(),
             Some(Some(tag)) => production = merge_tag(production, tag),
@@ -1852,8 +1973,8 @@ struct FoldQ<R: Rt, C: MapCollection> {
     callback: Callback,
     acc_type: Type,
     slots: LPooled<Vec<FoldSlot<R>>>,
+    current: C,
     seen: SourceSeen,
-    collection: PhantomData<C>,
     resident: TagValue,
     build: ProbeSite,
 }
@@ -1866,8 +1987,8 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
             callback,
             acc_type,
             slots: LPooled::take(),
+            current: C::default(),
             seen: SourceSeen::Absent,
-            collection: PhantomData,
             resident: TagValue::phantom(),
             build: ProbeSite::default(),
         })
@@ -1987,10 +2108,11 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         let old_len = self.slots.len();
         let (callback, acc, elt) =
             (&self.callback, &self.acc_type, &self.base.element_types);
-        let Sourced { tag, source, resized, back, paused, moved } = take_source::<_, C, _>(
+        let sourced = take_source::<_, C, _>(
             ctx,
             &mut self.base.source,
             &self.base.prototype,
+            &self.current,
             &mut self.slots,
             &mut self.seen,
             woke,
@@ -2002,17 +2124,26 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
             },
             |ctx, kind| FoldSlot::new(ctx, callback, acc, elt, kind),
         );
+        let Sourced { tag, source, resized, back, paused, moved, born } = sourced;
         // A bottom init is a poisoned delivery to slot 0's acc, not a
         // whole-fold abort: a callback that never consumes the acc
         // recovers.
         let init = self.base.init.update(ctx).clone();
-        if source.is_none() {
+        let Some(source) = source else {
             return self.resident.set_bottom_as(tag);
-        }
+        };
+        self.current = source;
         // a quiet acc is news to no slot: it only stands, unless the
         // slots read their accs anew
         let anew = moved || woke || back;
+        // a slot kept with its element may follow another slot now: the
+        // accumulator it reads moved, whatever fed it
+        let reseated = born.is_some();
         let pass_acc = |ctx: &mut ExecCtx<'_, R>, id, tv: TagValue| {
+            let tv = match reseated && !tv.tag().is_bottom() {
+                true => TagValue::tagged(tv.value_cloned(), tv.tag().moved_if(true)),
+                false => tv,
+            };
             if tv.tag().triggers() || anew {
                 ctx.deliver(id, tv, Notify::Walk)
             } else {
@@ -2041,75 +2172,81 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
             prod = merge_tag(prod, tag.moved_if(true));
         }
         let slots = &mut self.slots;
-        let prod = woken_slots(ctx, old_len, paused, |ctx, views| {
-            for i in 0..slots.len() {
-                if ctx.interrupted() {
-                    return None;
-                }
-                // A fresh slot is entered with its acc seeded by the chain's
-                // state as it stands.
-                if views.fresh(i) {
-                    // CR claude for claude: [bug/medium] A fresh slot's accumulator is
-                    // seeded as a fire whatever feeds it, and deliver_acc_to_new_slot
-                    // does the same in a kernel, so a fold fires in a cycle where
-                    // nothing fired for it: at its arm's wake when its source grew
-                    // during the sleep, and at any entry of a body after the birth (a
-                    // guard's flip over a standing scrutinee). There `x <-
-                    // array::fold(..)` writes and a count over the fold ticks, while a
-                    // map or array::len over the same source is quiet. CLAUDE.md says a
-                    // wake fires nothing and nothing fires in a body but its binds;
-                    // bind_driven_bodies.md says an accumulator fires when what feeds
-                    // it fires. Seed the slot with the tag of the init or of the slot
-                    // before it, in both engines, fix kernel_instance_state.md's "takes
-                    // its accumulator as delivered", and pin a fold at an outer wake
-                    // and at a guard-flip entry. probe:
-                    // design/review-2026-11-16/repro/x-engine-firing-fold-fires-at-entry.gx
-                    // (x-engine-firing-03)
-                    let seed = match i {
-                        0 if init.tag().is_bottom() => {
-                            TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
-                        }
-                        // CR claude for claude: [bug/high] A fresh slot's acc is
-                        // delivered as a fire whatever its init did, so a fold whose
-                        // callback reads `acc` fires when its slots are first built in
-                        // a body entered after a birth (a select arm, a callee
-                        // activated with a standing argument).
-                        // design/bind_driven_bodies.md says an accumulator fires only
-                        // when the init or the slot before it fires. `select m { 0 =>
-                        // 100, _ => count(array::fold([1, 2, 3], 5, |acc, e| acc)) }`
-                        // counts 1 at the arm's first entry. `s <- array::fold(..)`
-                        // there writes, although the check warns that write acts only
-                        // in the program's first cycle; `|acc, e| e` and `array::map`
-                        // stay quiet. The kernel does the same in
-                        // `deliver_acc_to_new_slot` (fusion/emit/scaffold.rs), so both
-                        // engines agree on the wrong answer. Fix: seed a fresh slot's
-                        // acc with the tag of what feeds it (the init's tag for slot 0,
-                        // the previous slot's production for the rest), keep the
-                        // carried STALE in `deliver_acc_to_new_slot`, and pin both an
-                        // arm and a callee. probe:
-                        // design/review-2026-11-16/repro/tests-select-a-fold-acc-fires-at-entry.gx
-                        // (tests-select-a-01)
-                        0 => TagValue::fired(init.value_cloned()),
-                        _ => match &slots[i - 1].state {
-                            SlotState::Bottom => {
+        let prod = woken_slots(
+            ctx,
+            old_len,
+            born.as_ref().map(|born| &born[..]),
+            paused,
+            |ctx, views| {
+                for i in 0..slots.len() {
+                    if ctx.interrupted() {
+                        return None;
+                    }
+                    // A fresh slot is entered with its acc seeded by the chain's
+                    // state as it stands.
+                    if views.fresh(i) {
+                        // CR claude for claude: [bug/medium] A fresh slot's accumulator is
+                        // seeded as a fire whatever feeds it, and deliver_acc_to_new_slot
+                        // does the same in a kernel, so a fold fires in a cycle where
+                        // nothing fired for it: at its arm's wake when its source grew
+                        // during the sleep, and at any entry of a body after the birth (a
+                        // guard's flip over a standing scrutinee). There `x <-
+                        // array::fold(..)` writes and a count over the fold ticks, while a
+                        // map or array::len over the same source is quiet. CLAUDE.md says a
+                        // wake fires nothing and nothing fires in a body but its binds;
+                        // bind_driven_bodies.md says an accumulator fires when what feeds
+                        // it fires. Seed the slot with the tag of the init or of the slot
+                        // before it, in both engines, fix kernel_instance_state.md's "takes
+                        // its accumulator as delivered", and pin a fold at an outer wake
+                        // and at a guard-flip entry. probe:
+                        // design/review-2026-11-16/repro/x-engine-firing-fold-fires-at-entry.gx
+                        // (x-engine-firing-03)
+                        let seed = match i {
+                            0 if init.tag().is_bottom() => {
                                 TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
                             }
-                            SlotState::Value(v) => TagValue::fired(v.clone()),
-                        },
-                    };
-                    ctx.deliver(slots[i].acc_id, seed, Notify::Walk);
+                            // CR claude for claude: [bug/high] A fresh slot's acc is
+                            // delivered as a fire whatever its init did, so a fold whose
+                            // callback reads `acc` fires when its slots are first built in
+                            // a body entered after a birth (a select arm, a callee
+                            // activated with a standing argument).
+                            // design/bind_driven_bodies.md says an accumulator fires only
+                            // when the init or the slot before it fires. `select m { 0 =>
+                            // 100, _ => count(array::fold([1, 2, 3], 5, |acc, e| acc)) }`
+                            // counts 1 at the arm's first entry. `s <- array::fold(..)`
+                            // there writes, although the check warns that write acts only
+                            // in the program's first cycle; `|acc, e| e` and `array::map`
+                            // stay quiet. The kernel does the same in
+                            // `deliver_acc_to_new_slot` (fusion/emit/scaffold.rs), so both
+                            // engines agree on the wrong answer. Fix: seed a fresh slot's
+                            // acc with the tag of what feeds it (the init's tag for slot 0,
+                            // the previous slot's production for the rest), keep the
+                            // carried STALE in `deliver_acc_to_new_slot`, and pin both an
+                            // arm and a callee. probe:
+                            // design/review-2026-11-16/repro/tests-select-a-fold-acc-fires-at-entry.gx
+                            // (tests-select-a-01)
+                            0 => TagValue::fired(init.value_cloned()),
+                            _ => match &slots[i - 1].state {
+                                SlotState::Bottom => {
+                                    TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
+                                }
+                                SlotState::Value(v) => TagValue::fired(v.clone()),
+                            },
+                        };
+                        ctx.deliver(slots[i].acc_id, seed, Notify::Walk);
+                    }
+                    let slot = &mut slots[i];
+                    let tv = views.run(ctx, i, |ctx| slot.call.update(ctx).clone());
+                    prod = merge_tag(prod, tv.tag());
+                    slot.state.set(&tv);
+                    // The production, a bottom included, travels the acc chain.
+                    if let Some(next) = slots.get(i + 1) {
+                        pass_acc(ctx, next.acc_id, tv);
+                    }
                 }
-                let slot = &mut slots[i];
-                let tv = views.run(ctx, i, |ctx| slot.call.update(ctx).clone());
-                prod = merge_tag(prod, tv.tag());
-                slot.state.set(&tv);
-                // The production, a bottom included, travels the acc chain.
-                if let Some(next) = slots.get(i + 1) {
-                    pass_acc(ctx, next.acc_id, tv);
-                }
-            }
-            Some(prod)
-        });
+                Some(prod)
+            },
+        );
         let Some(prod) = prod else { return self.resident.ride() };
         // An interior slot's poison bottoms the fold only if a downstream
         // callback consumes it; only the last slot's state is the result.
