@@ -4306,6 +4306,27 @@ run!(
     FuseExpect::Jit
 );
 
+// A name is one type throughout a module: a body that declares a type of
+// its own under a name its interface writes for another is refused, where
+// its implementation would be taken to fit and handed the interface's
+// type. A static module at its check, a dynamic one at its load.
+run!(
+    a_body_s_own_type_takes_no_name_its_interface_writes,
+    refused("type Number is this module's own, and the module's interface writes Number for another type: a name is one type throughout a module, so give this one another name"),
+    "/test.gx" => "mod m; let result = str::len(m::g(48))",
+    "/test/m.gxi" => "val g: fn(x: Number) -> string;",
+    "/test/m.gx" => "type Number = string;\nlet g = |x: Number| x"
+);
+
+run!(
+    a_dynamic_body_s_own_type_takes_no_name_its_interface_writes,
+    r#"{
+    let st = mod foo dynamic { sig { val g: fn(x: Number) -> string }; source "type Number = string; let g = |x: Number| x" };
+    select st { error as e => str::contains(#part: "give this one another name", "[e]"), null as _ => false }
+}"#,
+    is(Value::Bool(true))
+);
+
 // A builtin's signature is written once, in its module's interface: the
 // binding names the builtin alone, and its parameters, their types, its
 // variadic and its bounds are the val's.

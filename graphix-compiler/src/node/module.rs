@@ -649,37 +649,6 @@ fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
         });
         anyhow!("val {name} is declared {declared} but implemented {typ}: {e:#}{settled}")
     };
-    // CR claude for claude: [bug/critical] This comparison runs outside the module's
-    // own env (Module::check_body calls check_sig after it leaves with_restored_mut),
-    // so a lambda parameter whose whole annotation is a type name is compared with the
-    // declared type by name: a body-private type named like one the interface sees (the
-    // prelude's Number, a `use super::C`) is taken for the interface's
-    // (TypeRef::same_definition answers true for two open cells of one scope and name),
-    // and a private alias the interface does not see is `undefined type D in m`. So
-    // `type Number = string; let g = |x: Number| x` passes under `val g: fn(x: Number)
-    // -> string`, and `m::g(48)` runs string code over an i64: SIGSEGV under the JIT,
-    // and from a dynamic module's body a runtime panic (`value I64(41) is not a
-    // function`). Fill the implementation type's references under the module's env
-    // before the comparison, or refuse a body typedef whose name an interface val
-    // writes, as check_redefinition does for a type the interface declares. probe:
-    // design/review-2026-11-16/repro/x-typecheck-generics-sig-shadowed-param-type.sh
-    // (x-typecheck-generics-01)
-    // 2026-11-18 claude: On bounds-spike the old comparison this sat on (sig_matches,
-    // hold_paired) is deleted with the old check; the val is held to its declaration by
-    // bounds::fits. The probe now gives: case 1 (body's Number over the prelude's)
-    // refused, case 2 (dynamic body's own C) refused at the load, case 3 (private alias
-    // D = i64) accepted. No fixture pins the three cases yet: pin them before this is
-    // cleared.
-    // 2026-12-01 claude: A second look (2026-12-01) found this not fixed: probe case 1
-    // reproduces as first observed. With m.gxi 'val g: fn(x: Number) -> string;' and
-    // m.gx 'type Number = string; let g = |x: Number| x', --check exits 0 and the run
-    // dumps core; GRAPHIX_DBG_BIND shows 'CONTAINS Number >= Number -> Ok(true)', so
-    // the body's Number and core's are still compared by name. A dynamic module has the
-    // same hole (sig 'val g: fn(x: Number) -> string', source 'type Number = string;
-    // let g = |x: Number| x': the load succeeds and a call panics in fusion/kernel.rs,
-    // 'runtime I64(48) does not match the compiled String slot'). Case 2 is refused at
-    // the load ('C is already defined in this scope') and case 3 is accepted. No pin
-    // covers case 1 or 2.
 
     // CR claude for claude: [bug/medium] Only a lambda implementation that is not
     // generalized reaches this arm, which means a written let (`let h = |x| x; h <-
@@ -914,7 +883,56 @@ fn check_interface_names(
     si: &SigItem,
     val: Option<&Type>,
 ) -> Result<()> {
-    interface_names(view, scope, si, val).map_err(|e| told_self_target(e, si))
+    interface_types(view, scope, si, val, &mut |t| t.resolve_names_only_in(view))
+        .map_err(|e| told_self_target(e, si))
+}
+
+/// Refuse a type the body declares for itself under a name the interface
+/// item `si` writes. There the name is another type, the one the
+/// interface's own scope gives it, and two types written alike in one
+/// scope are taken for one: a body compiled for its own would be handed
+/// the interface's.
+fn check_one_meaning<R: Rt>(
+    view: &Env,
+    scope: &ModPath,
+    sig: &Sig,
+    si: &SigItem,
+    val: Option<&Type>,
+    nodes: &[Node<R>],
+) -> Result<()> {
+    let own = |name: &ModPath| {
+        let declared = |n: &str| {
+            sig.items.iter().any(
+                |si| matches!(&si.kind, SigKind::TypeDef(td) if td.name.as_str() == n),
+            )
+        };
+        let n = Path::basename(&name.0).filter(|_| Path::levels(&name.0) == 1)?;
+        if declared(n) {
+            return None;
+        }
+        nodes
+            .iter()
+            .map(|node| node.spec())
+            .find(|e| matches!(&e.kind, ExprKind::TypeDef(td) if td.name.as_str() == n))
+    };
+    interface_types(view, scope, si, val, &mut |t| {
+        let mut res = Ok(());
+        t.for_each_written_name(&mut |tr| {
+            if res.is_ok()
+                && tr.scope == *scope
+                && let Some(e) = own(&tr.name)
+            {
+                res = Err(anyhow!(
+                    "type {0} is this module's own, and the module's interface writes \
+                     {0} for another type: a name is one type throughout a module, so \
+                     give this one another name",
+                    tr.name
+                )
+                .at(e))
+            }
+        });
+        res
+    })
 }
 
 /// A refused name written outside the item `si`, before it or in another
@@ -935,14 +953,17 @@ fn told_self_target(e: anyhow::Error, si: &SigItem) -> anyhow::Error {
     Told::over(e, &told)
 }
 
-fn interface_names(
+/// `f` over each type the interface item `si` writes, as `view`
+/// ([`interface_env`]) holds it; `val` is a `val` item's declared type.
+fn interface_types(
     view: &Env,
     scope: &ModPath,
     si: &SigItem,
     val: Option<&Type>,
+    f: &mut impl FnMut(&Type) -> Result<()>,
 ) -> Result<()> {
     match &si.kind {
-        SigKind::Bind(_) => val.map_or(Ok(()), |t| t.resolve_names_only_in(view)),
+        SigKind::Bind(_) => val.map_or(Ok(()), f),
         SigKind::TypeDef(td) => {
             let Some(def) =
                 view.lexical.typedefs.get(scope).and_then(|m| m.get(td.name.as_str()))
@@ -950,12 +971,12 @@ fn interface_names(
                 return Ok(());
             };
             for (_, c) in def.params().iter() {
-                c.as_ref().map_or(Ok(()), |c| c.resolve_names_only_in(view))?
+                c.as_ref().map_or(Ok(()), &mut *f)?
             }
-            def.typ().resolve_names_only_in(view)?;
+            f(def.typ())?;
             match (&td.body, &def.rep) {
                 (TypeDefBody::Abstract(None), _) | (_, None) => Ok(()),
-                (_, Some(rep)) => rep.resolve_names_only_in(view),
+                (_, Some(rep)) => f(rep),
             }
         }
         SigKind::Trait(t) => {
@@ -965,18 +986,14 @@ fn interface_names(
                 return Ok(());
             };
             let def = view.trait_def(*id).expect("a declared trait's def");
-            def.methods
-                .iter()
-                .try_for_each(|m| Type::Fn(m.typ.clone()).resolve_names_only_in(view))
+            def.methods.iter().try_for_each(|m| f(&Type::Fn(m.typ.clone())))
         }
         SigKind::Impl(im) => {
             if view.lookup_trait(scope, &im.trait_name)?.is_none() {
                 bail!("no trait `{}` in the interface's scope", im.trait_name)
             }
-            im.target.scope_refs(scope).resolve_names_only_in(view)?;
-            im.constraints
-                .iter()
-                .try_for_each(|(_, c)| c.scope_refs(scope).resolve_names_only_in(view))
+            f(&im.target.scope_refs(scope))?;
+            im.constraints.iter().try_for_each(|(_, c)| f(&c.scope_refs(scope)))
         }
         SigKind::Module(_) | SigKind::Use { .. } => Ok(()),
     }
@@ -1105,6 +1122,7 @@ fn check_sig_decls<R: Rt>(
         };
         check_redefinition(scope, si, nodes)
             .and_then(|()| check_interface_names(&view, scope, si, val))
+            .and_then(|()| check_one_meaning(&view, scope, sig, si, val, nodes))
             .placed(&si.ori, si.pos)?;
     }
     Ok(())

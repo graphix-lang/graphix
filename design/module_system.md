@@ -196,7 +196,16 @@ paths, never through the `.gx`'s imports or its own types, so an
 interface means one thing whatever its implementation imports. The
 interface check resolves each item's names in that view
 (`module.rs::interface_env`, `check_interface_names`) and refuses one it
-does not give; a script's interface alike. A dynamic module's `sig` is
+does not give; a script's interface alike. So the `.gx` may not declare
+a type of its own under a name its `.gxi` writes
+(`module.rs::check_one_meaning`): the two would be written alike in one
+scope and mean two types, and what compares types by their written name
+(`Type::takes_constructor_of`, `TypeRef`'s equality) would take the
+implementation's for the interface's, so `type Number = string; let g =
+|x: Number| x` would fit `val g: fn(x: Number) -> string` and be handed
+a number. The refusal is at the body's type and says to rename it. Pins:
+`lang::interfaces::a_body_s_own_type_takes_no_name_its_interface_writes`
+and its dynamic twin. A dynamic module's `sig` is
 held to it at the program's check as at each load
 (`module.rs::check_sig_decls`), both in the env its statement compiled
 in (`Body::Dynamic::sig_env`): a type the script or the module's body

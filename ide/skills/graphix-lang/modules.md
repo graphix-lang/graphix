@@ -56,7 +56,10 @@ type must be `Abstract<..>` or Rust-backed.
 
 An interface names by a bare name only what it imports or declares
 itself, never what its implementation imports or the code around the
-module declares. A dynamic module's `sig` is one, checked with the
+module declares. The implementation may not reuse such a name for a type
+of its own: `type Number = string` in a `.gx` whose `.gxi` writes
+`Number` is refused ("a name is one type throughout a module"); rename
+the body's type. A dynamic module's `sig` is one, checked with the
 program that declares it: a type of the program it names is imported
 there, `use super::Foo;`, or written by its path, `super::Foo`.
 
