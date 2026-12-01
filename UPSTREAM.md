@@ -450,30 +450,3 @@ the state of a fix, and Graphix's side.
   a later statement of this block declares", and a `let`'s typedef
   annotation kept its written form there where every other module expands
   it): `node::later_typedef` walks the path with `.rev()`. Not reported.
-
-## netidx-value (ours): hashing or comparing two values takes a pooled worklist
-
-- **Bug.** `Hash`, `PartialEq` and `PartialOrd` for `Value`
-  (`netidx-value/src/op.rs`) walk nested containers through an
-  `LPooled<Vec<..>>` worklist, so that a deeply nested value cannot
-  overflow the stack, and take it before they look at the values: two
-  scalars pay a pool take (a thread-local, a `RefCell` borrow, a map
-  lookup by the type's discriminant), a push, a pop and the pool's return
-  (the same lookup again) to compare one word.
-- **Repro.** A program timing a million calls (release, pinned, best of
-  seven): `cmp` of two `Value::I64` 12.8 ns, `==` 12.5 ns, `hash` 12.1 ns,
-  against 0.4 ns for the two integers compared directly; two short
-  strings 13.8 ns against 1.7. Sorting a million `Value::I64` takes 291 ms
-  against 21 ms. In Graphix, `perf` of `map::filter_kv` over 100,000 `i64`
-  keys (on immutable-chunkmap 2.1.6): 37% of the samples are these
-  functions, their worklists' takes and their drops; 22% of
-  `map::map_kv`. They come from the result map's sort, dedup and inserts,
-  and from a forked chunk's walk: a chunk that starts past a split point
-  reads through `Map::range`, whose iterator compares every key it yields
-  with its lower bound.
-- **Upstream fix.** Keep the worklist and take it on the first push: hold
-  the first pair in a local, and a pair of leaves is answered with no
-  pool. A container pays one take a call, as now.
-- **Graphix's side.** Not worked around. Every map insert, lookup and
-  build keyed by `Value`, and every sort of values, pays it. Not
-  reported: ours.
