@@ -13,7 +13,7 @@ use graphix_derive::builtin;
 use graphix_package_core::{CachedVals, ProgramArgs, seam_tick};
 use graphix_rt::GXRt;
 use netidx_core::pack::{Pack, PackError};
-use netidx_value::{PBytes, Value};
+use netidx_value::{FromValue, PBytes, Value};
 use poolshark::{global::GPooled, local::LPooled};
 use std::{
     any::Any,
@@ -459,6 +459,25 @@ pub type DynStream = dyn StreamHandle;
 pub fn stream_of(v: &Value) -> Option<Arc<Halves>> {
     let Value::Abstract(a) = v else { return None };
     Some(a.as_dyn::<DynStream>()?.halves().clone())
+}
+
+/// A builtin's parameter for a stream of whatever type: the Graphix
+/// type and its trait impls found the operation legal on it.
+#[derive(Debug, Clone)]
+pub struct AnyStream(pub Arc<Halves>);
+
+impl Deref for AnyStream {
+    type Target = Arc<Halves>;
+
+    fn deref(&self) -> &Arc<Halves> {
+        &self.0
+    }
+}
+
+impl FromValue for AnyStream {
+    fn from_value(v: Value) -> anyhow::Result<Self> {
+        stream_of(&v).map(Self).ok_or_else(|| anyhow::anyhow!("not a stream"))
+    }
 }
 
 /// Which type of stream a handle is.
@@ -1023,10 +1042,10 @@ pub fn get_stream(cached: &CachedVals, idx: usize) -> Option<Arc<Halves>> {
     stream_of(cached.value(idx)?)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct TempDirValue {
     path: ArcStr,
-    _dir: TempDir,
+    _dir: Arc<TempDir>,
 }
 
 impl PartialEq for TempDirValue {
@@ -1102,20 +1121,14 @@ pub(crate) async fn sys_tempdir(
             let mut buf = CompactString::new("");
             write!(buf, "{}", td.path().display()).unwrap();
             let path = ArcStr::from(buf.as_str());
-            TEMPDIR_WRAPPER.wrap(TempDirValue { path, _dir: td })
+            TempDirValue { path, _dir: Arc::new(td) }.into()
         }
     }
 }
 
 #[builtin]
-pub(crate) fn sys_tempdir_path(td: &Value) -> Option<Value> {
-    match td {
-        Value::Abstract(a) => {
-            let td = a.downcast_ref::<TempDirValue>()?;
-            Some(Value::String(td.path.clone()))
-        }
-        _ => None,
-    }
+pub(crate) fn sys_tempdir_path(td: &TempDirValue) -> ArcStr {
+    td.path.clone()
 }
 
 pub(crate) fn convert_path(path: &Path) -> ArcStr {
@@ -1271,10 +1284,10 @@ graphix_derive::defpackage! {
         fs::sys_fs_append,
         fs::sys_fs_append_bin,
         fs::sys_fs_open,
-        fs::FileSeek,
-        fs::FileFstat,
-        fs::FileTruncate,
-        dir::ReadDir,
+        fs::sys_fs_seek,
+        fs::sys_fs_fstat,
+        fs::sys_fs_truncate,
+        dir::sys_fs_readdir,
         dir::sys_fs_create_dir,
         dir::sys_fs_remove_dir,
         io::IoRead,
@@ -1282,30 +1295,30 @@ graphix_derive::defpackage! {
         io::IoReadAll,
         io::IoLines<false>,
         io::IoLines<true>,
-        io::IoWrite,
-        io::IoWriteExact,
-        io::IoFlush,
-        io::IoClose,
-        io::IoFill,
-        io::IoConsume,
+        io::sys_io_write,
+        io::sys_io_write_exact,
+        io::sys_io_flush,
+        io::sys_io_close,
+        io::sys_io_fill,
+        io::sys_io_consume,
         io::IoFed,
         io::IoStarved,
         io::IoFeed,
         io::IoCursor,
         io::IoCursorMut,
-        io::IoTake,
+        io::sys_io_take,
         io::IoStdin,
         io::IoStdout,
         io::IoStderr,
         tcp::sys_tcp_connect,
         tcp::TcpServe as tcp::TcpServe<GXRt<X>>,
         tcp::sys_tcp_server_addr,
-        tcp::TcpShutdown,
+        tcp::sys_tcp_shutdown,
         tcp::sys_tcp_peer_addr,
         tcp::sys_tcp_local_addr,
         process::sys_process_spawn,
-        process::ProcessWait,
-        process::ProcessKill,
+        process::sys_process_wait,
+        process::sys_process_kill,
         process::sys_process_pid,
         tls::TlsConnect,
         tls::TlsAccept,

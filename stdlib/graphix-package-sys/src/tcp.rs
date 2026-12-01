@@ -1,5 +1,5 @@
 use crate::{
-    Halves, StreamKind, get_stream,
+    AnyStream, StreamKind,
     serve::{Post, Running, Serve, Service, max_connections},
     stream_of, wrap_tcp,
 };
@@ -7,9 +7,7 @@ use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::errf;
 use graphix_derive::builtin;
-use graphix_package_core::{
-    CachedArgsAsync, CachedVals, EvalCachedAsync, Held, Release, Reply,
-};
+use graphix_package_core::{Held, Release, Reply};
 use netidx_value::Value;
 use std::{ops::Range, sync::Arc};
 use tokio::{
@@ -40,34 +38,17 @@ pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Value {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct TcpShutdownEv;
-
-impl EvalCachedAsync for TcpShutdownEv {
-    type Args = Arc<Halves>;
-
-    const NAME: &str = crate::sig::sys_tcp_shutdown::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, crate::sig::sys_tcp_shutdown::index::s)
-    }
-
-    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            use tokio::io::AsyncWriteExt;
-            stream
-                .on_writer(
-                    |_, text| errf!("TCPError", "{text}"),
-                    "shutdown",
-                    async |s| s.shutdown().await,
-                )
-                .await
-                .map_or_else(|e| e, |()| Value::Null)
-        }
-    }
+#[builtin]
+pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Value {
+    use tokio::io::AsyncWriteExt;
+    s.on_writer(
+        |_, text| errf!("TCPError", "{text}"),
+        "shutdown",
+        async |w| w.shutdown().await,
+    )
+    .await
+    .map_or_else(|e| e, |()| Value::Null)
 }
-
-pub(crate) type TcpShutdown = CachedArgsAsync<TcpShutdownEv>;
 
 #[builtin]
 pub(crate) fn sys_tcp_peer_addr(s: &Value) -> Option<Value> {
@@ -86,7 +67,7 @@ pub(crate) fn sys_tcp_local_addr(s: &Value) -> Option<Value> {
 }
 
 #[derive(Debug, Clone)]
-struct ServerValue {
+pub(crate) struct ServerValue {
     inner: Arc<Running>,
 }
 
@@ -180,17 +161,13 @@ impl Service for Tcp {
     }
 
     fn value(server: Arc<Running>) -> Value {
-        SERVER_WRAPPER.wrap(ServerValue { inner: server })
+        ServerValue { inner: server }.into()
     }
 }
 
 pub(crate) type TcpServe<R> = Serve<R, Tcp>;
 
 #[builtin]
-pub(crate) fn sys_tcp_server_addr(server: &Value) -> Option<Value> {
-    let Value::Abstract(a) = server else { return None };
-    let addr = a.downcast_ref::<ServerValue>()?.inner.addr();
-    Some(Value::String(format_compact!("{addr}").as_str().into()))
+pub(crate) fn sys_tcp_server_addr(server: &ServerValue) -> ArcStr {
+    format_compact!("{}", server.inner.addr()).as_str().into()
 }
-
-graphix_package_core::unit_image_state!(TcpShutdownEv);

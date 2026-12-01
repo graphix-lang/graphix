@@ -656,6 +656,22 @@ struct BuiltinOpts {
     /// `calls = path`, of an `async fn`: how calls made while one is in
     /// flight are run (`EvalCachedAsync::CALLS`).
     calls: Option<syn::Path>,
+    /// `data_args(p, ..)`, of an `async fn`: the parameters whose
+    /// arguments leave as data (`EvalCachedAsync::DATA_ARGS`).
+    data_args: Option<Punctuated<Ident, Comma>>,
+    /// `data_result`, of an `async fn`: its answer is data read back as
+    /// the call's result type (`EvalCachedAsync::DATA_RESULT`).
+    data_result: bool,
+}
+
+impl BuiltinOpts {
+    /// Whether an option only an `async fn` takes was given.
+    fn has_async(&self) -> bool {
+        self.cancel_safe.is_some()
+            || self.calls.is_some()
+            || self.data_args.is_some()
+            || self.data_result
+    }
 }
 
 impl syn::parse::Parse for BuiltinOpts {
@@ -691,11 +707,17 @@ impl syn::parse::Parse for BuiltinOpts {
                     input.parse::<Token![=]>()?;
                     opts.calls = Some(input.parse()?)
                 }
+                "data_args" => {
+                    let inner;
+                    syn::parenthesized!(inner in input);
+                    opts.data_args = Some(Punctuated::parse_terminated(&inner)?)
+                }
+                "data_result" => opts.data_result = true,
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
                         "expected `cached`, `typed`, `ordered(p)`, `ordered(p..=q)`, `check = path`, \
-                         `cancel_safe = false` or `calls = path`",
+                         `cancel_safe = false`, `calls = path`, `data_args(p, ..)` or `data_result`",
                     ));
                 }
             }
@@ -784,7 +806,8 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
         if opts.cached || opts.typed || opts.ordered.is_some() || opts.check.is_some() {
             return Err(syn::Error::new_spanned(
                 &f.sig,
-                "an async builtin takes `cancel_safe = false` and `calls = path` only",
+                "an async builtin takes `cancel_safe = false`, `calls = path`, \
+                 `data_args(p, ..)` and `data_result` only",
             ));
         }
         let tys = params.iter().map(|(_, t)| t).collect::<Vec<_>>();
@@ -803,6 +826,11 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
             quote::quote_spanned! { at => let _ = #sig::Args { #(#names: ()),* }; };
         let cancel_safe = opts.cancel_safe.iter();
         let calls = opts.calls.iter();
+        let data_args = opts.data_args.iter().map(|ps| {
+            let ps = ps.iter();
+            quote! { &[#(#sig::index::#ps),*] }
+        });
+        let data_result = opts.data_result.then(|| quote! { true }).into_iter();
         return Ok(quote! {
             #f
 
@@ -818,6 +846,8 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
                 const NAME: &str = #lit;
                 #(const CANCEL_SAFE: bool = #cancel_safe;)*
                 #(const CALLS: #core::Calls = #calls;)*
+                #(const DATA_ARGS: &[usize] = #data_args;)*
+                #(const DATA_RESULT: bool = #data_result;)*
 
                 fn prepare_args(
                     &mut self,
@@ -847,10 +877,11 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
             #vis type #name = #core::CachedArgsAsync<#ev>;
         });
     }
-    if opts.cancel_safe.is_some() || opts.calls.is_some() {
+    if opts.has_async() {
         return Err(syn::Error::new_spanned(
             &f.sig,
-            "`cancel_safe` and `calls` are an async builtin's: write an `async fn`",
+            "`cancel_safe`, `calls`, `data_args` and `data_result` are an async \
+             builtin's: write an `async fn`",
         ));
     }
     let fastcall = match (opts.cached, opts.typed) {
@@ -933,7 +964,8 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
 /// (`EvalCachedAsync`): each call's arguments are taken by value when
 /// every one has arrived (`ArcStr`, `Value`, the scalars: what is cheap
 /// to clone) and the function runs as a task. `cancel_safe = false` and
-/// `calls = path` set its `CANCEL_SAFE` and `CALLS`.
+/// `calls = path` set its `CANCEL_SAFE` and `CALLS`, `data_args(p, ..)`
+/// and `data_result` its `DATA_ARGS` and `DATA_RESULT`.
 #[proc_macro_attribute]
 pub fn builtin(
     attr: proc_macro::TokenStream,

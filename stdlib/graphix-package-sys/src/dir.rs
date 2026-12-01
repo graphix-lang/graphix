@@ -1,19 +1,17 @@
 use super::{convert_path, metadata::convert_filetype};
 use crate::{IoKind, io_error, io_failed, ioerr};
 use anyhow::Result;
-use arcstr::{ArcStr, literal};
+use arcstr::ArcStr;
 use graphix_derive::builtin;
-use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_derive::IntoValue;
 use netidx_value::{ValArray, Value};
 use poolshark::global::{GPooled, Pool};
-use std::{result, sync::LazyLock};
+use std::sync::LazyLock;
 use walkdir::{DirEntry, WalkDir};
 
 static ENTS: LazyLock<Pool<Vec<DirEntry>>> = LazyLock::new(|| Pool::new(4, 8192));
 
-#[derive(Debug)]
-pub(crate) struct ReadDirArgs {
+struct Walk {
     path: ArcStr,
     max_depth: usize,
     min_depth: usize,
@@ -23,23 +21,14 @@ pub(crate) struct ReadDirArgs {
     same_filesystem: bool,
 }
 
-fn blocking_walkdir(args: ReadDirArgs) -> Result<GPooled<Vec<DirEntry>>> {
-    let ReadDirArgs {
-        path,
-        max_depth,
-        min_depth,
-        contents_first,
-        follow_symlinks,
-        follow_root_symlink,
-        same_filesystem,
-    } = args;
-    let rd = WalkDir::new(&*path)
-        .max_depth(max_depth)
-        .min_depth(min_depth)
-        .contents_first(contents_first)
-        .follow_links(follow_symlinks)
-        .follow_root_links(follow_root_symlink)
-        .same_file_system(same_filesystem);
+fn blocking_walkdir(walk: Walk) -> Result<GPooled<Vec<DirEntry>>> {
+    let rd = WalkDir::new(&*walk.path)
+        .max_depth(walk.max_depth)
+        .min_depth(walk.min_depth)
+        .contents_first(walk.contents_first)
+        .follow_links(walk.follow_symlinks)
+        .follow_root_links(walk.follow_root_symlink)
+        .same_file_system(walk.same_filesystem);
     let mut ents = ENTS.take();
     // only the root unreadable fails the read; below it, what cannot
     // be read is left out
@@ -53,78 +42,60 @@ fn blocking_walkdir(args: ReadDirArgs) -> Result<GPooled<Vec<DirEntry>>> {
     Ok(ents)
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ReadDirEv;
-
-impl EvalCachedAsync for ReadDirEv {
-    type Args = result::Result<ReadDirArgs, ArcStr>;
-
-    const NAME: &str = crate::sig::sys_fs_readdir::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_fs_readdir::index as a;
-        let max_depth = cached.get::<i64>(a::max_depth)?;
-        let min_depth = cached.get::<i64>(a::min_depth)?;
-        let contents_first = cached.get::<bool>(a::contents_first)?;
-        let follow_symlinks = cached.get::<bool>(a::follow_symlinks)?;
-        let follow_root_symlink = cached.get::<bool>(a::follow_root_symlink)?;
-        let same_filesystem = cached.get::<bool>(a::same_filesystem)?;
-        let path = cached.get::<ArcStr>(a::path)?;
-        if max_depth < 0 || min_depth < 0 || max_depth < min_depth {
-            Some(Err(literal!(
-                "max_depth and min_depth must be non negative and max_depth >= min_depth"
-            )))
-        } else {
-            Some(Ok(ReadDirArgs {
-                max_depth: max_depth as usize,
-                min_depth: min_depth as usize,
-                contents_first,
-                follow_symlinks,
-                follow_root_symlink,
-                same_filesystem,
-                path,
-            }))
-        }
+#[builtin]
+pub(crate) async fn sys_fs_readdir(
+    max_depth: i64,
+    min_depth: i64,
+    contents_first: bool,
+    follow_symlinks: bool,
+    follow_root_symlink: bool,
+    same_filesystem: bool,
+    path: ArcStr,
+) -> Value {
+    let (Ok(max_depth), Ok(min_depth)) =
+        (usize::try_from(max_depth), usize::try_from(min_depth))
+    else {
+        return ioerr!(InvalidInput, "max_depth and min_depth must be non negative");
+    };
+    if max_depth < min_depth {
+        return ioerr!(InvalidInput, "max_depth must be at least min_depth");
     }
-
-    fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let args = match args {
-                Ok(args) => args,
-                Err(s) => return ioerr!(InvalidInput, "{s}"),
-            };
-            let path = args.path.clone();
-            match tokio::task::spawn_blocking(|| blocking_walkdir(args)).await {
-                Err(e) => ioerr!(Other, "could not read directory {path}: {e}"),
-                Ok(Err(e)) => io_error(
-                    IoKind::of_chain(&e),
-                    format_args!("could not read directory {path}: {e:#}"),
-                ),
-                Ok(Ok(mut ents)) => {
-                    #[derive(IntoValue)]
-                    #[value(shape = "graphix_compiler::rep::GraphixShape")]
-                    struct Fields {
-                        depth: i64,
-                        file_name: ArcStr,
-                        kind: Value,
-                        path: ArcStr,
-                    }
-                    let ents = ents.drain(..).map(|ent| {
-                        Value::from(Fields {
-                            depth: ent.depth() as i64,
-                            file_name: ArcStr::from(&*ent.file_name().to_string_lossy()),
-                            kind: convert_filetype(ent.file_type()),
-                            path: convert_path(ent.path()),
-                        })
-                    });
-                    Value::Array(ValArray::from_iter_exact(ents))
-                }
+    let walk = Walk {
+        path: path.clone(),
+        max_depth,
+        min_depth,
+        contents_first,
+        follow_symlinks,
+        follow_root_symlink,
+        same_filesystem,
+    };
+    match tokio::task::spawn_blocking(|| blocking_walkdir(walk)).await {
+        Err(e) => ioerr!(Other, "could not read directory {path}: {e}"),
+        Ok(Err(e)) => io_error(
+            IoKind::of_chain(&e),
+            format_args!("could not read directory {path}: {e:#}"),
+        ),
+        Ok(Ok(mut ents)) => {
+            #[derive(IntoValue)]
+            #[value(shape = "graphix_compiler::rep::GraphixShape")]
+            struct Fields {
+                depth: i64,
+                file_name: ArcStr,
+                kind: Value,
+                path: ArcStr,
             }
+            let ents = ents.drain(..).map(|ent| {
+                Value::from(Fields {
+                    depth: ent.depth() as i64,
+                    file_name: ArcStr::from(&*ent.file_name().to_string_lossy()),
+                    kind: convert_filetype(ent.file_type()),
+                    path: convert_path(ent.path()),
+                })
+            });
+            Value::Array(ValArray::from_iter_exact(ents))
         }
     }
 }
-
-pub(crate) type ReadDir = CachedArgsAsync<ReadDirEv>;
 
 #[builtin]
 pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Value {
@@ -152,8 +123,6 @@ pub(crate) async fn sys_fs_remove_dir(all: bool, path: ArcStr) -> Value {
     }
 }
 
-graphix_package_core::unit_image_state!(ReadDirEv);
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -163,16 +132,7 @@ mod test {
     async fn readdir_errors_include_path_and_display_text() {
         let dir = tempfile::tempdir().unwrap();
         let path = convert_path(&dir.path().join("missing"));
-        let error = ReadDirEv::eval(Ok(ReadDirArgs {
-            path: path.clone(),
-            max_depth: 1,
-            min_depth: 0,
-            contents_first: false,
-            follow_symlinks: false,
-            follow_root_symlink: false,
-            same_filesystem: true,
-        }))
-        .await;
+        let error = sys_fs_readdir(1, 0, false, false, false, true, path.clone()).await;
         assert_path_error(&error, &path);
     }
 }

@@ -10,6 +10,7 @@ use graphix_compiler::{
     image::{self, ImageBuf},
     typ::FnType,
 };
+use graphix_derive::builtin;
 use graphix_package_core::{
     CachedArgs, CachedArgsAsync, CachedVals, ErrorText, EvalCached, EvalCachedAsync,
     Reclaim, RtVar, seam_value,
@@ -28,7 +29,7 @@ use tokio::{
 };
 
 use crate::{
-    Halves, ReadTicket, StreamKind, eof,
+    AnyStream, Halves, ReadTicket, StreamKind, eof,
     fed::{Chunk, Feed},
     get_stream,
     memory::Memory,
@@ -510,84 +511,26 @@ impl EvalCachedAsync for IoReadAllEv {
 
 pub(crate) type IoReadAll = CachedArgsAsync<IoReadAllEv>;
 
-#[derive(Debug, Default)]
-pub(crate) struct IoWriteEv;
-
-impl EvalCachedAsync for IoWriteEv {
-    type Args = (Arc<Halves>, Bytes);
-
-    const NAME: &str = crate::sig::sys_io_write::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_io_write::index as a;
-        Some((get_stream(cached, a::s)?, cached.get::<Bytes>(a::data)?))
-    }
-
-    fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            stream
-                .on_writer(io_error, "write", async |s| s.write(&data).await)
-                .await
-                .map_or_else(|e| e, |n| Value::U64(n as u64))
-        }
-    }
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_io_write(s: AnyStream, data: Bytes) -> Value {
+    s.on_writer(io_error, "write", async |w| w.write(&data).await)
+        .await
+        .map_or_else(|e| e, |n| Value::U64(n as u64))
 }
 
-pub(crate) type IoWrite = CachedArgsAsync<IoWriteEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct IoWriteExactEv;
-
-impl EvalCachedAsync for IoWriteExactEv {
-    type Args = (Arc<Halves>, Bytes);
-
-    const NAME: &str = crate::sig::sys_io_write_exact::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_io_write_exact::index as a;
-        Some((get_stream(cached, a::s)?, cached.get::<Bytes>(a::data)?))
-    }
-
-    fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            stream
-                .on_writer(io_error, "write_exact", async |s| s.write_all(&data).await)
-                .await
-                .map_or_else(|e| e, |()| Value::Null)
-        }
-    }
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_io_write_exact(s: AnyStream, data: Bytes) -> Value {
+    s.on_writer(io_error, "write_exact", async |w| w.write_all(&data).await)
+        .await
+        .map_or_else(|e| e, |()| Value::Null)
 }
 
-pub(crate) type IoWriteExact = CachedArgsAsync<IoWriteExactEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct IoFlushEv;
-
-impl EvalCachedAsync for IoFlushEv {
-    type Args = Arc<Halves>;
-
-    const NAME: &str = crate::sig::sys_io_flush::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, crate::sig::sys_io_flush::index::s)
-    }
-
-    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            stream
-                .on_writer(io_error, "flush", async |s| s.flush().await)
-                .await
-                .map_or_else(|e| e, |()| Value::Null)
-        }
-    }
+#[builtin]
+pub(crate) async fn sys_io_flush(s: AnyStream) -> Value {
+    s.on_writer(io_error, "flush", async |w| w.flush().await)
+        .await
+        .map_or_else(|e| e, |()| Value::Null)
 }
-
-pub(crate) type IoFlush = CachedArgsAsync<IoFlushEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct IoCloseEv;
 
 // CR claude for claude: [risk/low] Close is cancel-safe by default, but Halves::close
 // sets `closing` before it awaits the locks and the writer's shutdown, which can take
@@ -597,6 +540,9 @@ pub(crate) struct IoCloseEv;
 // never released, so a child's stdin never sees EOF until the handle drops. Fix: const
 // CANCEL_SAFE: bool = false here; the close is bounded by CLOSE_SHUTDOWN. Found by
 // reading; not run. (sys-io-08)
+// 2026-12-01 claude: IoCloseEv is the function sys_io_close since 2026-12-01, an async
+// fn under #[builtin] with the default CANCEL_SAFE, as before. The fix this asks for is
+// now #[builtin(cancel_safe = false)] on it.
 // CR claude for claude: [bug/medium] A close is aborted by its arm's sleep (CANCEL_SAFE
 // is the default true), and Halves::close is not safe to drop: it sets closing first,
 // then waits for the read half, which a waiting line reader or read holds for a moment.
@@ -606,98 +552,50 @@ pub(crate) struct IoCloseEv;
 // its own task). probe:
 // design/review-2026-11-16/repro/x-async-io-close-aborted-half-closed.gx
 // (x-async-io-03)
-impl EvalCachedAsync for IoCloseEv {
-    type Args = Arc<Halves>;
-
-    const NAME: &str = crate::sig::sys_io_close::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, crate::sig::sys_io_close::index::s)
-    }
-
-    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match stream.close().await {
-                Ok(()) => Value::Null,
-                Err(e) => io_failed(format_args!("close failed"), &e),
-            }
-        }
+// 2026-12-01 claude: IoCloseEv is the function sys_io_close since 2026-12-01, an async
+// fn under #[builtin] with the default CANCEL_SAFE, as before. Marking it not
+// cancel-safe is now #[builtin(cancel_safe = false)] on it.
+#[builtin]
+pub(crate) async fn sys_io_close(s: AnyStream) -> Value {
+    match s.close().await {
+        Ok(()) => Value::Null,
+        Err(e) => io_failed(format_args!("close failed"), &e),
     }
 }
-
-pub(crate) type IoClose = CachedArgsAsync<IoCloseEv>;
 
 /// The most one `fill` reads, whatever it asks for: the request must not
 /// size the allocation past it. A file read is given as much at once.
 pub(crate) const MAX_FILL: u64 = 64 << 20;
 
-#[derive(Debug, Default)]
-pub(crate) struct IoFillEv;
-
-impl EvalCachedAsync for IoFillEv {
-    type Args = (Arc<Halves>, u64);
-
-    const NAME: &str = crate::sig::sys_io_fill::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_io_fill::index as a;
-        Some((get_stream(cached, a::s)?, cached.get::<u64>(a::n)?))
-    }
-
-    /// What the stream holds unread, after one read of up to `n` bytes
-    /// when it holds nothing, and its end where that read finds none. The
-    /// bytes stay the stream's, shared with the answer: a `consume`, or
-    /// any read, takes them.
-    fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            stream
-                .on_reader(io_error, "read", async |s| {
-                    if s.held() == 0 {
-                        s.read_more(n.clamp(1, MAX_FILL) as usize).await?;
-                    }
-                    Ok(s.show())
-                })
-                .await
-                .map_or_else(|e| e, |bytes| read_bytes(bytes, 1))
+/// What the stream holds unread, after one read of up to `n` bytes when
+/// it holds nothing, and its end where that read finds none. The bytes
+/// stay the stream's, shared with the answer: a `consume`, or any read,
+/// takes them.
+#[builtin]
+pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Value {
+    s.on_reader(io_error, "read", async |r| {
+        if r.held() == 0 {
+            r.read_more(n.clamp(1, MAX_FILL) as usize).await?;
         }
-    }
+        Ok(r.show())
+    })
+    .await
+    .map_or_else(|e| e, |bytes| read_bytes(bytes, 1))
 }
 
-pub(crate) type IoFill = CachedArgsAsync<IoFillEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct IoConsumeEv;
-
-impl EvalCachedAsync for IoConsumeEv {
-    type Args = (Arc<Halves>, u64);
-
-    const NAME: &str = crate::sig::sys_io_consume::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_io_consume::index as a;
-        Some((get_stream(cached, a::s)?, cached.get::<u64>(a::n)?))
-    }
-
-    fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let consumed = stream
-                .on_reader(io_error, "consume", async |s| {
-                    Ok(usize::try_from(n).is_ok_and(|n| s.consume(n)))
-                })
-                .await;
-            match consumed {
-                Err(e) => e,
-                Ok(true) => Value::Null,
-                Ok(false) => {
-                    ioerr!(InvalidInput, "consume of more than the stream holds")
-                }
-            }
-        }
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_io_consume(s: AnyStream, n: u64) -> Value {
+    let consumed = s
+        .on_reader(io_error, "consume", async |r| {
+            Ok(usize::try_from(n).is_ok_and(|n| r.consume(n)))
+        })
+        .await;
+    match consumed {
+        Err(e) => e,
+        Ok(true) => Value::Null,
+        Ok(false) => ioerr!(InvalidInput, "consume of more than the stream holds"),
     }
 }
-
-pub(crate) type IoConsume = CachedArgsAsync<IoConsumeEv>;
 
 #[derive(Debug, Default)]
 pub(crate) struct IoFedEv;
@@ -850,34 +748,17 @@ impl<R: Rt> EvalCached<R> for IoCursorMutEv {
 
 pub(crate) type IoCursorMut = CachedArgs<IoCursorMutEv>;
 
-#[derive(Debug, Default)]
-pub(crate) struct IoTakeEv;
-
-impl EvalCachedAsync for IoTakeEv {
-    type Args = Arc<Halves>;
-
-    const NAME: &str = crate::sig::sys_io_take::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, crate::sig::sys_io_take::index::c)
-    }
-
-    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            stream.stop_lines();
-            let Some(mut kind) = stream.take().await else {
-                return ioerr!(Closed, "stream unavailable");
-            };
-            match kind.downcast_mut::<Memory>() {
-                Some(m) => Value::Bytes(PBytes::new(m.take_all())),
-                None => ioerr!(InvalidInput, "only a memory cursor's contents are taken"),
-            }
-        }
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_io_take(c: AnyStream) -> Value {
+    c.stop_lines();
+    let Some(mut kind) = c.take().await else {
+        return ioerr!(Closed, "stream unavailable");
+    };
+    match kind.downcast_mut::<Memory>() {
+        Some(m) => Value::Bytes(PBytes::new(m.take_all())),
+        None => ioerr!(InvalidInput, "only a memory cursor's contents are taken"),
     }
 }
-
-pub(crate) type IoTake = CachedArgsAsync<IoTakeEv>;
 
 macro_rules! stdio {
     ($name:ident, $ev:ident, $sig:ident, $kind:ident, $constructor:ident, $wrap:ident) => {
@@ -923,17 +804,10 @@ graphix_package_core::unit_image_state!(
     IoReadEv,
     IoReadExactEv,
     IoReadAllEv,
-    IoWriteEv,
-    IoWriteExactEv,
-    IoFlushEv,
-    IoCloseEv,
-    IoFillEv,
-    IoConsumeEv,
     IoFedEv,
     IoFeedEv,
     IoCursorEv,
     IoCursorMutEv,
-    IoTakeEv,
     IoStdinEv,
     IoStdoutEv,
     IoStderrEv
@@ -1187,14 +1061,14 @@ mod test {
     #[tokio::test]
     async fn close_cancels_write() {
         let data = Bytes::from_static(b"more");
-        close_pending_write(|stream| IoWriteEv::eval((stream, data))).await;
+        close_pending_write(|stream| sys_io_write(AnyStream(stream), data)).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn close_cancels_write_exact() {
         let data = Bytes::from_static(b"more");
-        close_pending_write(|stream| IoWriteExactEv::eval((stream, data))).await;
+        close_pending_write(|stream| sys_io_write_exact(AnyStream(stream), data)).await;
     }
 
     #[cfg(unix)]

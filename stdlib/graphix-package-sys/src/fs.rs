@@ -1,18 +1,13 @@
 use crate::{io_failed, ioerr};
 use arcstr::ArcStr;
 use bytes::Bytes;
-use graphix_compiler::rep;
 use graphix_derive::builtin;
-use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_derive::FromValue;
 use netidx_value::Value;
-use std::{
-    io::{Error, ErrorKind, SeekFrom},
-    sync::Arc,
-};
+use std::io::{Error, ErrorKind, SeekFrom};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-use crate::{Halves, StreamKind, get_stream, metadata::convert_metadata, wrap_file};
+use crate::{AnyStream, StreamKind, metadata::convert_metadata, wrap_file};
 
 #[derive(Debug, Clone, Copy, FromValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -45,134 +40,72 @@ pub(crate) async fn sys_fs_open(path: ArcStr, mode: Mode) -> Value {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct FileSeekEv;
+/// Where a seek goes: `sys::fs::SeekFrom`.
+#[derive(Debug, Clone, Copy, FromValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum Seek {
+    Start(u64),
+    End(i64),
+    Current(i64),
+}
 
-impl EvalCachedAsync for FileSeekEv {
-    type Args = (Arc<Halves>, SeekFrom);
-
-    const NAME: &str = crate::sig::sys_fs_seek::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_fs_seek::index as a;
-        let stream = get_stream(cached, a::s)?;
-        let v = cached.value(a::pos)?;
-        let seek_from = parse_seek_from(v)?;
-        Some((stream, seek_from))
-    }
-
-    fn eval((stream, pos): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            stream.stop_lines();
-            let Some(mut kind) = stream.take().await else {
-                return ioerr!(Closed, "stream unavailable");
-            };
-            let pos = match pos {
-                SeekFrom::Current(n) => match n.checked_sub(kind.buffered_len() as i64) {
-                    Some(n) => SeekFrom::Current(n),
-                    None => return ioerr!(InvalidInput, "seek offset is out of range"),
-                },
-                pos => pos,
-            };
-            let kind = &mut *kind;
-            let at = match kind.downcast_mut::<tokio::fs::File>() {
-                Some(f) => f.seek(pos).await,
-                None => match kind.downcast_mut::<crate::memory::Memory>() {
-                    Some(m) => m.seek(pos),
-                    None => {
-                        return ioerr!(
-                            InvalidInput,
-                            "this stream has no position to seek"
-                        );
-                    }
-                },
-            };
-            match at {
-                Ok(n) => Value::U64(n),
-                Err(e) => io_failed(format_args!("seek failed"), &e),
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Value {
+    s.stop_lines();
+    let Some(mut kind) = s.take().await else {
+        return ioerr!(Closed, "stream unavailable");
+    };
+    let pos = match pos {
+        Seek::Start(n) => SeekFrom::Start(n),
+        Seek::End(n) => SeekFrom::End(n),
+        Seek::Current(n) => match n.checked_sub(kind.buffered_len() as i64) {
+            Some(n) => SeekFrom::Current(n),
+            None => return ioerr!(InvalidInput, "seek offset is out of range"),
+        },
+    };
+    let kind = &mut *kind;
+    let at = match kind.downcast_mut::<tokio::fs::File>() {
+        Some(f) => f.seek(pos).await,
+        None => match kind.downcast_mut::<crate::memory::Memory>() {
+            Some(m) => m.seek(pos),
+            None => {
+                return ioerr!(InvalidInput, "this stream has no position to seek");
             }
-        }
+        },
+    };
+    match at {
+        Ok(n) => Value::U64(n),
+        Err(e) => io_failed(format_args!("seek failed"), &e),
     }
 }
 
-fn parse_seek_from(v: &Value) -> Option<SeekFrom> {
-    let (tag, [payload]) = rep::variant(v)? else { return None };
-    let payload = payload.clone();
-    match tag.as_str() {
-        "Start" => Some(SeekFrom::Start(payload.cast_to::<u64>().ok()?)),
-        "End" => Some(SeekFrom::End(payload.cast_to::<i64>().ok()?)),
-        "Current" => Some(SeekFrom::Current(payload.cast_to::<i64>().ok()?)),
-        _ => None,
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Value {
+    let Some(kind) = file.take().await else {
+        return ioerr!(Closed, "stream unavailable");
+    };
+    match kind.downcast_ref::<tokio::fs::File>() {
+        Some(f) => match f.metadata().await {
+            Ok(m) => convert_metadata(m),
+            Err(e) => io_failed(format_args!("fstat failed"), &e),
+        },
+        None => ioerr!(InvalidInput, "fstat is only supported on file streams"),
     }
 }
 
-pub(crate) type FileSeek = CachedArgsAsync<FileSeekEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct FileFstatEv;
-
-impl EvalCachedAsync for FileFstatEv {
-    type Args = Arc<Halves>;
-
-    const NAME: &str = crate::sig::sys_fs_fstat::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, crate::sig::sys_fs_fstat::index::file)
-    }
-
-    fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let Some(kind) = stream.take().await else {
-                return ioerr!(Closed, "stream unavailable");
-            };
-            match kind.downcast_ref::<tokio::fs::File>() {
-                Some(f) => match f.metadata().await {
-                    Ok(m) => convert_metadata(m),
-                    Err(e) => io_failed(format_args!("fstat failed"), &e),
-                },
-                None => ioerr!(InvalidInput, "fstat is only supported on file streams"),
-            }
-        }
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_truncate(file: AnyStream, len: u64) -> Value {
+    let Some(kind) = file.take().await else {
+        return ioerr!(Closed, "stream unavailable");
+    };
+    match kind.downcast_ref::<tokio::fs::File>() {
+        Some(f) => match f.set_len(len).await {
+            Ok(()) => Value::Null,
+            Err(e) => io_failed(format_args!("truncate failed"), &e),
+        },
+        None => ioerr!(InvalidInput, "truncate is only supported on file streams"),
     }
 }
-
-pub(crate) type FileFstat = CachedArgsAsync<FileFstatEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct FileTruncateEv;
-
-impl EvalCachedAsync for FileTruncateEv {
-    type Args = (Arc<Halves>, u64);
-
-    const NAME: &str = crate::sig::sys_fs_truncate::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_fs_truncate::index as a;
-        Some((get_stream(cached, a::file)?, cached.get::<u64>(a::len)?))
-    }
-
-    fn eval((stream, len): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let Some(kind) = stream.take().await else {
-                return ioerr!(Closed, "stream unavailable");
-            };
-            match kind.downcast_ref::<tokio::fs::File>() {
-                Some(f) => match f.set_len(len).await {
-                    Ok(()) => Value::Null,
-                    Err(e) => io_failed(format_args!("truncate failed"), &e),
-                },
-                None => {
-                    ioerr!(InvalidInput, "truncate is only supported on file streams")
-                }
-            }
-        }
-    }
-}
-
-pub(crate) type FileTruncate = CachedArgsAsync<FileTruncateEv>;
 
 #[builtin]
 pub(crate) async fn sys_fs_read_all(path: ArcStr) -> Value {
@@ -331,15 +264,16 @@ pub(crate) async fn sys_fs_append_bin(path: ArcStr, data: Bytes) -> Value {
     append(&path, &data).await
 }
 
-graphix_package_core::unit_image_state!(FileSeekEv, FileFstatEv, FileTruncateEv);
-
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::Halves;
     use futures::poll;
+    use graphix_package_core::EvalCachedAsync;
     use std::{
-        io::{Seek, Write},
+        io::{Seek as _, Write},
         pin::pin,
+        sync::Arc,
     };
     use tokio::{io::AsyncReadExt, runtime::Builder, sync::oneshot};
 
@@ -402,17 +336,17 @@ mod test {
 
     #[test]
     fn aborted_fstat_preserves_file() {
-        abort_file_op(FileFstatEv::eval);
+        abort_file_op(|stream| sys_fs_fstat(AnyStream(stream)));
     }
 
     #[test]
     fn aborted_seek_preserves_file() {
-        abort_file_op(|stream| FileSeekEv::eval((stream, SeekFrom::Start(0))));
+        abort_file_op(|stream| sys_fs_seek(AnyStream(stream), Seek::Start(0)));
     }
 
     #[test]
     fn aborted_truncate_preserves_file() {
-        abort_file_op(|stream| FileTruncateEv::eval((stream, 5)));
+        abort_file_op(|stream| sys_fs_truncate(AnyStream(stream), 5));
     }
 
     #[tokio::test]
@@ -424,7 +358,7 @@ mod test {
             Arc::new(Halves::new(StreamKind::duplex(tokio::fs::File::from_std(file))));
         stream.reader().await.as_mut().unwrap().pending.extend_from_slice(b"hello");
         assert_eq!(
-            FileSeekEv::eval((stream.clone(), SeekFrom::Current(0))).await,
+            sys_fs_seek(AnyStream(stream.clone()), Seek::Current(0)).await,
             Value::U64(0)
         );
         assert!(

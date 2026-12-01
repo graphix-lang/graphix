@@ -1,14 +1,12 @@
 use crate::{
     encoding::{decode_key, decode_value, encode_key, encode_prefix},
-    tree::{Reaped, Tree, blocking, get_tree_inner},
+    tree::{Reaped, Tree, TreeValue, blocking},
 };
 use anyhow::{Result, bail};
 use arcstr::literal;
 use graphix_compiler::{ExecCtx, Rt, effects::Effect, rep};
-use graphix_package_core::{
-    CachedArgs, CachedArgsAsync, CachedVals, EvalCached, EvalCachedAsync,
-    write_marked_data,
-};
+use graphix_derive::builtin;
+use graphix_package_core::{CachedArgs, CachedVals, EvalCached, write_marked_data};
 use netidx::publisher::Typ;
 use netidx_derive::FromValue;
 use netidx_value::{ValArray, Value};
@@ -65,10 +63,6 @@ fn wrap_cursor(iter: Result<Option<sled::Iter>>, tree: Tree) -> Value {
     })
 }
 
-fn get_cursor(cached: &CachedVals, idx: usize) -> Option<Cursor> {
-    cached.abstract_arg::<CursorValue>(idx).map(|c| c.inner.clone())
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct DbCursorNewEv;
 
@@ -78,7 +72,7 @@ impl<R: Rt> EvalCached<R> for DbCursorNewEv {
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
         use crate::sig::db_cursor_new::index as a;
-        let tree = get_tree_inner(from, a::t)?;
+        let tree = from.get::<TreeValue>(a::t)?.inner;
         let iter =
             write_marked_data(ctx, from.value(a::prefix)?).map(|prefix| match prefix {
                 Value::Null => Some(tree.tree.iter()),
@@ -117,7 +111,7 @@ impl<R: Rt> EvalCached<R> for DbCursorRangeEv {
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
         use crate::sig::db_cursor_range::index as a;
-        let tree = get_tree_inner(from, a::t)?;
+        let tree = from.get::<TreeValue>(a::t)?.inner;
         let lo = write_marked_data(ctx, from.value(a::start)?);
         let hi = write_marked_data(ctx, from.value(a::end)?);
         let iter = match (lo, hi) {
@@ -134,72 +128,34 @@ impl<R: Rt> EvalCached<R> for DbCursorRangeEv {
 
 pub(crate) type DbCursorRange = CachedArgs<DbCursorRangeEv>;
 
-#[derive(Debug, Default)]
-pub(crate) struct DbCursorReadEv;
-
-impl EvalCachedAsync for DbCursorReadEv {
-    type Args = Cursor;
-
-    const NAME: &str = crate::sig::db_cursor_read::NAME;
-    const CANCEL_SAFE: bool = false;
-    const DATA_RESULT: bool = true;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::db_cursor_read::index as a;
-        cached.value(a::trigger)?;
-        get_cursor(cached, a::c)
-    }
-
-    fn eval(c: Self::Args) -> impl Future<Output = Value> + Send {
-        let eof = || rep::make_variant(literal!("Eof"), std::iter::empty());
-        blocking(move || Ok(c.next()?.unwrap_or_else(eof)))
-    }
+#[builtin(cancel_safe = false, data_result)]
+pub(crate) async fn db_cursor_read(c: CursorValue, trigger: Value) -> Value {
+    let _ = trigger;
+    let eof = || rep::make_variant(literal!("Eof"), std::iter::empty());
+    blocking(move || Ok(c.inner.next()?.unwrap_or_else(eof))).await
 }
 
-pub(crate) type DbCursorRead = CachedArgsAsync<DbCursorReadEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct DbCursorReadManyEv;
-
-impl EvalCachedAsync for DbCursorReadManyEv {
-    type Args = (Cursor, i64);
-
-    const NAME: &str = crate::sig::db_cursor_read_many::NAME;
-    const CANCEL_SAFE: bool = false;
-    const DATA_RESULT: bool = true;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::db_cursor_read_many::index as a;
-        Some((get_cursor(cached, a::c)?, cached.get::<i64>(a::n)?))
-    }
-
-    fn eval((c, n): Self::Args) -> impl Future<Output = Value> + Send {
-        blocking(move || {
-            let mut entries: LPooled<Vec<Value>> = LPooled::take();
-            for _ in 0..n.max(0) {
-                match c.next()? {
-                    Some(e) => entries.push(e),
-                    None => break,
-                }
+#[builtin(cancel_safe = false, data_result)]
+pub(crate) async fn db_cursor_read_many(c: CursorValue, n: i64) -> Value {
+    blocking(move || {
+        let mut entries: LPooled<Vec<Value>> = LPooled::take();
+        for _ in 0..n.max(0) {
+            match c.inner.next()? {
+                Some(e) => entries.push(e),
+                None => break,
             }
-            Ok(Value::Array(ValArray::from_iter_exact(entries.drain(..))))
-        })
-    }
+        }
+        Ok(Value::Array(ValArray::from_iter_exact(entries.drain(..))))
+    })
+    .await
 }
 
-pub(crate) type DbCursorReadMany = CachedArgsAsync<DbCursorReadManyEv>;
-
-graphix_package_core::unit_image_state!(
-    DbCursorNewEv,
-    DbCursorReadEv,
-    DbCursorReadManyEv,
-    DbCursorRangeEv,
-);
+graphix_package_core::unit_image_state!(DbCursorNewEv, DbCursorRangeEv);
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tree::{TreeValue, open_db, wrap_tree};
+    use crate::tree::{open_db, wrap_tree};
 
     #[tokio::test]
     async fn cursors_keep_the_database_registered() -> Result<()> {

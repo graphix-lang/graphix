@@ -32,7 +32,7 @@ use std::{
 
 use crate::{
     encoding::{decode_key, decode_value, encode_prefix},
-    tree::{TreeInner, get_tree_inner},
+    tree::{TreeInner, TreeValue},
     watch::{Change, Registered},
 };
 
@@ -220,7 +220,9 @@ impl DbSubscribe {
     fn watch<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) -> Result<()> {
         use crate::sig::db_subscription_new::index as a;
         self.stop();
-        let Some(tree) = get_tree_inner(&self.args, a::t) else { return Ok(()) };
+        let Some(TreeValue { inner: tree }) = self.args.get::<TreeValue>(a::t) else {
+            return Ok(());
+        };
         let prefix = match self.args.value(a::prefix).map(|v| write_marked_data(ctx, v)) {
             None => return Ok(()),
             Some(Err(e)) => return Err(e),

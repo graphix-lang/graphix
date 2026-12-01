@@ -2,15 +2,15 @@
     html_logo_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg",
     html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
 )]
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
 use futures::{StreamExt, TryStreamExt};
 use graphix_compiler::{ExecCtx, Rt, effects::Effect, errf, rep};
+use graphix_derive::builtin;
 use graphix_package_core::{
-    CachedArgs, CachedArgsAsync, CachedVals, Calls, EvalCached, EvalCachedAsync, Held,
-    Release, Reply,
+    CachedArgs, CachedVals, Calls, EvalCached, Held, Release, Reply,
 };
 use graphix_package_sys::{
     Chunks, Halves, StreamKind, chunks,
@@ -21,7 +21,7 @@ use graphix_rt::GXRt;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{StatusCode, body::Frame};
 use netidx_derive::{FromValue, IntoValue};
-use netidx_value::{ValArray, Value};
+use netidx_value::{FromValue, ValArray, Value};
 use std::{
     fmt,
     io::{Error, ErrorKind},
@@ -42,6 +42,9 @@ struct ClientValue {
     // here, in DEFAULT_CLIENT and in RequestArgs adds a second indirection and
     // allocation for nothing. Hold reqwest::Client directly and clone it. Found by
     // reading; not run. (http-sqlite-db1-07)
+    // 2026-12-01 claude: RequestArgs is gone since 2026-12-01: http_request is an
+    // async fn under #[builtin] that takes the client as a ClientValue parameter.
+    // The Arc this names is ClientValue's and DEFAULT_CLIENT's.
     inner: Arc<reqwest::Client>,
 }
 
@@ -153,6 +156,12 @@ enum Outgoing {
     Stream(Arc<Halves>),
 }
 
+impl FromValue for Outgoing {
+    fn from_value(v: Value) -> Result<Self> {
+        Self::of(&v).ok_or_else(|| anyhow!("not a body"))
+    }
+}
+
 impl Outgoing {
     fn of(v: &Value) -> Option<Self> {
         Some(match v {
@@ -173,16 +182,31 @@ struct Response {
     url: ArcStr,
 }
 
-fn parse_method(s: &str) -> std::result::Result<reqwest::Method, Value> {
-    match s {
-        "GET" => Ok(reqwest::Method::GET),
-        "POST" => Ok(reqwest::Method::POST),
-        "PUT" => Ok(reqwest::Method::PUT),
-        "DELETE" => Ok(reqwest::Method::DELETE),
-        "PATCH" => Ok(reqwest::Method::PATCH),
-        "HEAD" => Ok(reqwest::Method::HEAD),
-        "OPTIONS" => Ok(reqwest::Method::OPTIONS),
-        other => Err(http_err(format_args!("unknown HTTP method: {other}"))),
+/// `http::Method`.
+#[derive(Debug, Clone, Copy, FromValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+#[allow(clippy::upper_case_acronyms)]
+enum Method {
+    GET,
+    POST,
+    PUT,
+    DELETE,
+    PATCH,
+    HEAD,
+    OPTIONS,
+}
+
+impl From<Method> for reqwest::Method {
+    fn from(m: Method) -> Self {
+        match m {
+            Method::GET => Self::GET,
+            Method::POST => Self::POST,
+            Method::PUT => Self::PUT,
+            Method::DELETE => Self::DELETE,
+            Method::PATCH => Self::PATCH,
+            Method::HEAD => Self::HEAD,
+            Method::OPTIONS => Self::OPTIONS,
+        }
     }
 }
 
@@ -245,7 +269,7 @@ impl<R: Rt> EvalCached<R> for HttpClientEv {
             let client = builder.build().map_err(|e| {
                 http_err(format_args!("failed to build client: {}", chain(e)))
             })?;
-            Ok(CLIENT_WRAPPER.wrap(ClientValue { inner: Arc::new(client) }))
+            Ok(ClientValue { inner: Arc::new(client) }.into())
         };
         Some(build().unwrap_or_else(|e: Value| e))
     }
@@ -262,7 +286,7 @@ impl<R: Rt> EvalCached<R> for HttpDefaultClientEv {
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
         cached.value(crate::sig::http_default_client::index::trigger)?;
-        Some(CLIENT_WRAPPER.wrap(ClientValue { inner: DEFAULT_CLIENT.clone() }))
+        Some(ClientValue { inner: DEFAULT_CLIENT.clone() }.into())
     }
 }
 
@@ -276,8 +300,8 @@ impl<R: Rt> EvalCached<R> for HttpServerAddrEv {
     const NAME: &str = crate::sig::http_server_addr::NAME;
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        let sv = cached
-            .abstract_arg::<ServerValue>(crate::sig::http_server_addr::index::server)?;
+        let sv =
+            cached.get::<ServerValue>(crate::sig::http_server_addr::index::server)?;
         Some(Value::String(ArcStr::from(sv.inner.addr().to_string().as_str())))
     }
 }
@@ -290,91 +314,57 @@ graphix_package_core::unit_image_state!(
     HttpServerAddrEv
 );
 
-#[derive(Debug)]
-pub(crate) struct RequestArgs {
-    method: ArcStr,
+/// The answer is the response's head, as soon as it arrives, and its
+/// body as a stream of what follows.
+#[builtin(calls = Calls::Concurrent)]
+pub(crate) async fn http_request(
+    method: Method,
     headers: Value,
     body: Outgoing,
     timeout: Option<Duration>,
     max_body: Option<i64>,
-    client: Arc<reqwest::Client>,
+    client: ClientValue,
     url: ArcStr,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct HttpRequestEv;
-
-impl EvalCachedAsync for HttpRequestEv {
-    type Args = RequestArgs;
-
-    const NAME: &str = crate::sig::http_request::NAME;
-    const CALLS: Calls = Calls::Concurrent;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::http_request::index as a;
-        Some(RequestArgs {
-            method: match rep::variant(cached.value(a::method)?)? {
-                (method, []) => method.clone(),
-                _ => return None,
-            },
-            headers: cached.value(a::headers)?.clone(),
-            body: Outgoing::of(cached.value(a::body)?)?,
-            timeout: cached.get::<Option<Duration>>(a::timeout)?,
-            max_body: cached.get::<Option<i64>>(a::max_body)?,
-            client: cached.abstract_arg::<ClientValue>(a::client)?.inner.clone(),
-            url: cached.get::<ArcStr>(a::url)?,
-        })
-    }
-
-    /// The answer is the response's head, as soon as it arrives, and its
-    /// body as a stream of what follows.
-    fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let send = async {
-                let max_body = match args.max_body {
-                    None => None,
-                    Some(n) => Some(u64::try_from(n).map_err(|_| {
-                        http_err(format_args!("max_body must be at least 0, got {n}"))
-                    })?),
-                };
-                let mut req =
-                    args.client.request(parse_method(&args.method)?, &*args.url);
-                let headers = value_to_header_map(&args.headers)?;
-                if !headers.is_empty() {
-                    req = req.headers(headers);
-                }
-                req = match args.body {
-                    Outgoing::Empty => req,
-                    Outgoing::Whole(body) => req.body(body),
-                    Outgoing::Stream(body) => {
-                        req.body(reqwest::Body::wrap_stream(chunks(body, CHUNK)))
-                    }
-                };
-                if let Some(timeout) = args.timeout {
-                    req = req.timeout(timeout);
-                }
-                let resp = req.send().await.map_err(|e| {
-                    http_err(format_args!("request failed: {}", chain(e)))
-                })?;
-                let status = resp.status().as_u16();
-                let url = ArcStr::from(resp.url().as_str());
-                let headers = headers_to_value(resp.headers().iter());
-                let declared = resp.content_length();
-                let arriving = resp.bytes_stream().map_err(Error::other);
-                let body = match max_body {
-                    None => incoming(arriving),
-                    Some(max) => incoming(capped(arriving, max, declared)),
-                };
-                Ok(Response { body, headers, status, url }.into())
-            };
-            send.await.unwrap_or_else(|e: Value| e)
+) -> Value {
+    let send = async {
+        let max_body = match max_body {
+            None => None,
+            Some(n) => Some(u64::try_from(n).map_err(|_| {
+                http_err(format_args!("max_body must be at least 0, got {n}"))
+            })?),
+        };
+        let mut req = client.inner.request(method.into(), &*url);
+        let headers = value_to_header_map(&headers)?;
+        if !headers.is_empty() {
+            req = req.headers(headers);
         }
-    }
+        req = match body {
+            Outgoing::Empty => req,
+            Outgoing::Whole(body) => req.body(body),
+            Outgoing::Stream(body) => {
+                req.body(reqwest::Body::wrap_stream(chunks(body, CHUNK)))
+            }
+        };
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| http_err(format_args!("request failed: {}", chain(e))))?;
+        let status = resp.status().as_u16();
+        let url = ArcStr::from(resp.url().as_str());
+        let headers = headers_to_value(resp.headers().iter());
+        let declared = resp.content_length();
+        let arriving = resp.bytes_stream().map_err(Error::other);
+        let body = match max_body {
+            None => incoming(arriving),
+            Some(max) => incoming(capped(arriving, max, declared)),
+        };
+        Ok(Response { body, headers, status, url }.into())
+    };
+    send.await.unwrap_or_else(|e: Value| e)
 }
-
-graphix_package_core::unit_image_state!(HttpRequestEv);
-
-pub(crate) type HttpRequest = CachedArgsAsync<HttpRequestEv>;
 
 /// Where a request's answer goes. A reply whose body is a stream keeps
 /// the handler's instance, which may be feeding it, until it is sent.
@@ -809,7 +799,7 @@ impl Service for Http {
     }
 
     fn value(server: Arc<Running>) -> Value {
-        SERVER_WRAPPER.wrap(ServerValue { inner: server })
+        ServerValue { inner: server }.into()
     }
 }
 
@@ -823,7 +813,7 @@ graphix_derive::defpackage! {
         HttpClient,
         HttpDefaultClient,
         HttpServerAddr,
-        HttpRequest,
+        http_request,
         HttpServe as HttpServe<GXRt<X>>,
     ],
 }

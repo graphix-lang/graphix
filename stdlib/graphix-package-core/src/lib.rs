@@ -559,27 +559,36 @@ impl PrintSink {
     }
 }
 
+/// What this crate's macros name: a crate that calls them need not depend
+/// on these itself.
+#[doc(hidden)]
+pub mod __m {
+    pub use {bytes, graphix_compiler, netidx_core, netidx_value};
+}
+
 /// Implement `netidx_core::pack::Pack` as a non-serializable stub.
 /// Use this for abstract wrapper types that should never be encoded/decoded.
 #[macro_export]
 macro_rules! impl_no_pack {
     ($t:ty) => {
-        impl ::netidx_core::pack::Pack for $t {
+        impl $crate::__m::netidx_core::pack::Pack for $t {
             fn encoded_len(&self) -> usize {
                 0
             }
 
             fn encode(
                 &self,
-                _buf: &mut impl ::bytes::BufMut,
-            ) -> Result<(), ::netidx_core::pack::PackError> {
-                Err(::netidx_core::pack::PackError::Application(0))
+                _buf: &mut impl $crate::__m::bytes::BufMut,
+            ) -> ::core::result::Result<(), $crate::__m::netidx_core::pack::PackError>
+            {
+                Err($crate::__m::netidx_core::pack::PackError::Application(0))
             }
 
             fn decode(
-                _buf: &mut impl ::bytes::Buf,
-            ) -> Result<Self, ::netidx_core::pack::PackError> {
-                Err(::netidx_core::pack::PackError::Application(0))
+                _buf: &mut impl $crate::__m::bytes::Buf,
+            ) -> ::core::result::Result<Self, $crate::__m::netidx_core::pack::PackError>
+            {
+                Err($crate::__m::netidx_core::pack::PackError::Application(0))
             }
         }
     };
@@ -607,7 +616,7 @@ macro_rules! impl_abstract_arc {
         }
         impl Eq for $name {}
         impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            fn partial_cmp(&self, other: &Self) -> ::core::option::Option<::std::cmp::Ordering> {
                 Some(self.cmp(other))
             }
         }
@@ -628,18 +637,45 @@ macro_rules! impl_abstract_arc {
 /// The `LazyLock<AbstractWrapper<T>>` static for a Rust-backed abstract
 /// type, registered under the UUID derived from its Graphix path
 /// (`graphix_compiler::typ::abstract_uuid`), which is what makes a
-/// runtime type test (`File as f`) exact.
+/// runtime type test (`File as f`) exact; and what a builtin takes and
+/// answers a value of the type by. A parameter `&T` reads the handle in
+/// place and `T` a clone of it (so `T: Clone`: a handle holds an `Arc`),
+/// both panicking on a value of another type, since the parameter's
+/// Graphix type is then not the one `T` is registered as; `T` is a
+/// `Value` by `into()`.
 #[macro_export]
 macro_rules! abstract_wrapper {
     ($name:ty, $wrapper_vis:vis static $wrapper:ident = $path:literal) => {
-        $wrapper_vis static $wrapper: std::sync::LazyLock<
-            netidx_value::abstract_type::AbstractWrapper<$name>,
-        > = std::sync::LazyLock::new(|| {
-            netidx_value::Abstract::register::<$name>(
-                ::graphix_compiler::typ::abstract_uuid($path),
+        $wrapper_vis static $wrapper: ::std::sync::LazyLock<
+            $crate::__m::netidx_value::abstract_type::AbstractWrapper<$name>,
+        > = ::std::sync::LazyLock::new(|| {
+            $crate::__m::netidx_value::Abstract::register::<$name>(
+                $crate::__m::graphix_compiler::typ::abstract_uuid($path),
             )
             .expect(concat!("failed to register ", $path))
         });
+
+        impl<'a> $crate::__m::graphix_compiler::arg::Arg<'a, $crate::__m::graphix_compiler::arg::kind::Any>
+            for &'a $name
+        {
+            const PARTIAL: bool = true;
+
+            fn arg(v: &'a $crate::__m::netidx_value::Value) -> ::core::option::Option<Self> {
+                $crate::__m::graphix_compiler::arg::held(v)
+            }
+        }
+
+        impl $crate::__m::netidx_value::FromValue for $name {
+            fn from_value(v: $crate::__m::netidx_value::Value) -> $crate::__m::graphix_compiler::arg::Cast<Self> {
+                $crate::__m::graphix_compiler::arg::held_owned(&v)
+            }
+        }
+
+        impl ::core::convert::From<$name> for $crate::__m::netidx_value::Value {
+            fn from(t: $name) -> Self {
+                $wrapper.wrap(t)
+            }
+        }
     };
 }
 
@@ -4841,6 +4877,57 @@ mod reaped_test {
             );
             await_reaps().await;
         });
+    }
+}
+
+#[cfg(test)]
+mod handle_test {
+    use graphix_compiler::arg::{Read, ReadCast as _, ReadExact as _, kind};
+    use netidx_value::{FromValue, Value};
+    use std::sync::Arc;
+
+    #[derive(Debug, Clone)]
+    struct Probe {
+        inner: Arc<u64>,
+    }
+
+    crate::impl_abstract_arc!(Probe, static PROBE = "core::handle_test::Probe");
+
+    #[derive(Debug, Clone)]
+    struct Other {
+        inner: Arc<u64>,
+    }
+
+    crate::impl_abstract_arc!(Other, static OTHER = "core::handle_test::Other");
+
+    // What `#[builtin]` reads a parameter by: a handle in place as `&T`,
+    // cloned as `T` or as what holds one, and a value by `into`.
+    #[test]
+    fn a_handle_reads_and_answers_as_its_type() {
+        let v: Value = Probe { inner: Arc::new(7) }.into();
+        let r: Option<&Probe> = (&Read::<_, kind::Any, &Probe>::new(&v)).read("b", "p");
+        assert_eq!(*r.unwrap().inner, 7);
+        let r: Option<Probe> = (&Read::<_, kind::Any, Probe>::new(&v)).read("b", "p");
+        assert_eq!(*r.unwrap().inner, 7);
+        let null = Value::Null;
+        let r: Option<Option<Probe>> =
+            (&Read::<_, kind::Any, Option<Probe>>::new(&null)).read("b", "p");
+        assert!(matches!(r, Some(None)));
+        assert_eq!(Value::from(Probe::from_value(v.clone()).unwrap()), v);
+    }
+
+    #[test]
+    #[should_panic(expected = "builtin b: its argument p is")]
+    fn a_borrowed_handle_of_another_type_panics() {
+        let v: Value = Other { inner: Arc::new(7) }.into();
+        let _: Option<&Probe> = (&Read::<_, kind::Any, &Probe>::new(&v)).read("b", "p");
+    }
+
+    #[test]
+    #[should_panic(expected = "builtin b: its argument p is")]
+    fn an_owned_handle_of_another_type_panics() {
+        let v: Value = Other { inner: Arc::new(7) }.into();
+        let _: Option<Probe> = (&Read::<_, kind::Any, Probe>::new(&v)).read("b", "p");
     }
 }
 

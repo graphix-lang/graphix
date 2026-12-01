@@ -4,7 +4,7 @@ use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::errf;
 use graphix_derive::builtin;
-use graphix_package_core::{CachedArgsAsync, CachedVals, Calls, EvalCachedAsync};
+use graphix_package_core::Calls;
 use netidx_activation::process::{Job, Spawned, spawn as os_spawn, stop_proc};
 use netidx_derive::{FromValue, IntoValue};
 use netidx_value::{FromValue as _, Value};
@@ -109,19 +109,10 @@ pub(crate) struct ProcValue {
     inner: Arc<ManagedProc>,
 }
 
-graphix_package_core::impl_abstract_arc!(@identity ProcValue);
-
-graphix_package_core::abstract_wrapper!(
+graphix_package_core::impl_abstract_arc!(
     ProcValue,
     static PROC_WRAPPER = "sys::process::Proc"
 );
-
-fn get_proc(cached: &CachedVals, idx: usize) -> Option<ProcValue> {
-    match cached.value(idx)? {
-        Value::Abstract(a) => a.downcast_ref::<ProcValue>().cloned(),
-        _ => None,
-    }
-}
 
 #[derive(Debug, Clone, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -195,12 +186,6 @@ fn apply_env(cmd: &mut Command, mut env: LPooled<AHashMap<ArcStr, Option<ArcStr>
     }
 }
 
-impl From<ProcValue> for Value {
-    fn from(proc: ProcValue) -> Self {
-        PROC_WRAPPER.wrap(proc)
-    }
-}
-
 /// The one [`Job`] `kill_on_drop` children are assigned to. On Windows
 /// this is a `KILL_ON_JOB_CLOSE` job object, so those children die with
 /// the graphix process even if it crashes; a no-op handle on unix.
@@ -261,67 +246,28 @@ pub(crate) async fn sys_process_spawn(options: Value) -> Value {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ProcessWaitEv;
-
-impl EvalCachedAsync for ProcessWaitEv {
-    const NAME: &str = crate::sig::sys_process_wait::NAME;
-    const CALLS: Calls = Calls::Latest;
-    /// The status alone, not the handle, so a pending wait does not keep a
-    /// dropped child alive.
-    type Args = watch::Receiver<Status>;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_proc(cached, crate::sig::sys_process_wait::index::proc)
-            .map(|p| p.inner.status_rx.clone())
-    }
-
-    fn eval(mut status: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let result = match status.wait_for(|status| status.is_some()).await {
-                Ok(status) => {
-                    status.clone().expect("wait_for predicate guarantees status")
-                }
-                Err(e) => return errf!("ProcessError", "status channel closed: {e}"),
-            };
-            match result {
-                Ok(status) => status.into(),
-                Err(e) => errf!("ProcessError", "{e}"),
-            }
-        }
+#[builtin(calls = Calls::Latest)]
+pub(crate) async fn sys_process_wait(proc: ProcValue) -> Value {
+    // the status alone: a pending wait does not keep a dropped child alive
+    let mut status = proc.inner.status_rx.clone();
+    drop(proc);
+    let result = match status.wait_for(|status| status.is_some()).await {
+        Ok(status) => status.clone().expect("wait_for predicate guarantees status"),
+        Err(e) => return errf!("ProcessError", "status channel closed: {e}"),
+    };
+    match result {
+        Ok(status) => status.into(),
+        Err(e) => errf!("ProcessError", "{e}"),
     }
 }
-
-pub(crate) type ProcessWait = CachedArgsAsync<ProcessWaitEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct ProcessKillEv;
-
-impl EvalCachedAsync for ProcessKillEv {
-    const NAME: &str = crate::sig::sys_process_kill::NAME;
-    type Args = (ProcValue, Duration);
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        use crate::sig::sys_process_kill::index as a;
-        let grace = cached.value(a::grace)?.clone().cast_to::<Duration>().ok()?;
-        let proc = get_proc(cached, a::proc)?;
-        Some((proc, grace))
-    }
-
-    fn eval((proc, grace): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            proc.inner.kill(grace).await;
-            Value::Null
-        }
-    }
-}
-
-pub(crate) type ProcessKill = CachedArgsAsync<ProcessKillEv>;
 
 #[builtin]
-pub(crate) fn sys_process_pid(proc: &Value) -> Option<Value> {
-    let Value::Abstract(a) = proc else { return None };
-    Some(Value::I64(a.downcast_ref::<ProcValue>()?.inner.pid))
+pub(crate) async fn sys_process_kill(grace: Duration, proc: ProcValue) -> Value {
+    proc.inner.kill(grace).await;
+    Value::Null
 }
 
-graphix_package_core::unit_image_state!(ProcessWaitEv, ProcessKillEv);
+#[builtin]
+pub(crate) fn sys_process_pid(proc: &ProcValue) -> i64 {
+    proc.inner.pid
+}

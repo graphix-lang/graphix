@@ -585,7 +585,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct Handle {
         inner: triomphe::Arc<u8>,
     }

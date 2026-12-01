@@ -6,7 +6,8 @@
 //! [`Ret`] say which Rust types read and answer a kind in place, so a
 //! Rust function that disagrees with its Graphix signature does not
 //! build; a type of the author's own reads what has parts by `FromValue`
-//! ([`Read`], [`Casts`]).
+//! ([`Read`], [`Casts`]), and the Rust type behind an abstract Graphix
+//! type reads its values ([`held`]).
 
 use crate::typ::Type;
 use arcstr::ArcStr;
@@ -15,7 +16,12 @@ use compact_str::{CompactString, format_compact};
 use netidx_value::{FromValue, Map, PBytes, Typ, ValArray, Value};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
-use std::{cell::Cell, marker::PhantomData, time::Duration};
+use std::{
+    any::{Any, type_name},
+    cell::Cell,
+    marker::PhantomData,
+    time::Duration,
+};
 
 /// The kinds of Graphix types: the one `Value` variant a type's values
 /// have, [`Nullable`](kind::Nullable) of one, or [`Any`](kind::Any).
@@ -64,6 +70,13 @@ pub mod kind {
 /// A Rust type that reads an argument whose Graphix type has kind `K`.
 /// `&Value` reads every kind.
 pub trait Arg<'a, K>: Sized {
+    /// Whether this type reads only some values of the kind, by a test
+    /// of its own: an abstract type's handle, among the values of `Any`.
+    /// No build checks that test against the Graphix type, so a value it
+    /// does not read is a builtin that disagrees with its own signature,
+    /// and [`ReadExact`] panics.
+    const PARTIAL: bool = false;
+
     /// None where `v` is not of the kind: the signature a builtin is
     /// bound under is trusted, so only a binding it was not built from
     /// answers it.
@@ -115,6 +128,8 @@ impl<K> Ret<K> for Option<Value> {
 }
 
 impl<'a, K, T: Arg<'a, K>> Arg<'a, kind::Nullable<K>> for Option<T> {
+    const PARTIAL: bool = T::PARTIAL;
+
     fn arg(v: &'a Value) -> Option<Self> {
         match v {
             Value::Null => Some(None),
@@ -261,6 +276,25 @@ impl<'a> Arg<'a, kind::Array> for &'a [Value] {
     }
 }
 
+/// The Rust type `T` behind an abstract Graphix type, where `v` is a
+/// value of it: what `abstract_wrapper!` (graphix-package-core) reads a
+/// handle parameter by.
+pub fn held<T: Any + Send + Sync>(v: &Value) -> Option<&T> {
+    match v {
+        Value::Abstract(a) => a.downcast_ref::<T>(),
+        _ => None,
+    }
+}
+
+/// What `FromValue` answers: named here so that a macro's expansion in
+/// another crate need not.
+pub type Cast<T> = anyhow::Result<T>;
+
+/// [`held`], cloned: a handle a builtin's task keeps.
+pub fn held_owned<T: Any + Send + Sync + Clone>(v: &Value) -> Cast<T> {
+    held::<T>(v).cloned().ok_or_else(|| anyhow::anyhow!("not a {}", type_name::<T>()))
+}
+
 /// The kinds a Rust type of the author's own may read by `FromValue` and
 /// answer by `Into<Value>`: what has parts, or is none of the build's
 /// own. A scalar is read as itself alone: a cast would turn one number
@@ -289,14 +323,18 @@ impl<S, K, T> Read<S, K, T> {
 }
 
 /// An argument read in place ([`Arg`]): `None` where it is not of the
-/// kind.
+/// kind. A [partial](Arg::PARTIAL) reader that does not read it panics,
+/// as a cast that fails does.
 pub trait ReadExact<T> {
     fn read(&self, builtin: &str, param: &str) -> Option<T>;
 }
 
 impl<'a, K, T: Arg<'a, K>> ReadExact<T> for Read<&'a Value, K, T> {
-    fn read(&self, _: &str, _: &str) -> Option<T> {
-        T::arg(self.0)
+    fn read(&self, builtin: &str, param: &str) -> Option<T> {
+        match T::arg(self.0) {
+            None if T::PARTIAL => unread(builtin, param, self.0, None),
+            t => t,
+        }
     }
 }
 
@@ -318,17 +356,18 @@ impl<'a, K: Casts, T: FromValue> ReadCast<T> for &Read<&'a Value, K, T> {
     fn read(&self, builtin: &str, param: &str) -> Option<T> {
         match T::from_value(self.0.clone()) {
             Ok(t) => Some(t),
-            Err(e) => cast_failed(builtin, param, self.0, &e),
+            Err(e) => unread(builtin, param, self.0, Some(&e)),
         }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn cast_failed(builtin: &str, param: &str, v: &Value, e: &anyhow::Error) -> ! {
+fn unread(builtin: &str, param: &str, v: &Value, why: Option<&anyhow::Error>) -> ! {
+    let why = why.map(|e| format_compact!(" ({e:#})")).unwrap_or_default();
     panic!(
         "builtin {builtin}: its argument {param} is {v}, which the Rust type its \
-         function takes for {param} does not read ({e:#}): that type and the Graphix \
+         function takes for {param} does not read{why}: that type and the Graphix \
          type declared for {param} disagree"
     )
 }

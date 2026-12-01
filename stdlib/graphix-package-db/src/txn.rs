@@ -1,8 +1,7 @@
 use crate::{
     tree::{
-        Db, KeyTyp, META_TREE, MetaStore, OpenTreeEv, TreeOpener, TreeTypes, blocking,
-        blocking_op, get_db, insert_arg, key_arg, meta_key, raw_args, value_or_null,
-        writes_arg,
+        Db, DbValue, KeyTyp, META_TREE, MetaStore, OpenTreeEv, TreeOpener, TreeTypes,
+        blocking, encoded, insert_arg, key_arg, meta_key, value_or_null, writes_arg,
     },
     watch::{self, Changes},
 };
@@ -11,7 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use graphix_compiler::rep;
-use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
+use graphix_derive::builtin;
+use graphix_package_core::{CachedArgsAsync, CachedVals};
 use netidx::publisher::Typ;
 use netidx_value::Value;
 use parking_lot::Mutex;
@@ -277,7 +277,7 @@ impl fmt::Debug for TxnInner {
 }
 
 #[derive(Debug, Clone)]
-struct TxnValue {
+pub(crate) struct TxnValue {
     inner: Arc<TxnInner>,
 }
 
@@ -285,10 +285,6 @@ graphix_package_core::impl_abstract_arc!(
     TxnValue,
     static TXN_WRAPPER = "db::txn::Txn"
 );
-
-fn get_txn(cached: &CachedVals, idx: usize) -> Option<Arc<TxnInner>> {
-    cached.abstract_arg::<TxnValue>(idx).map(|t| t.inner.clone())
-}
 
 pub(crate) struct TxnTreeInner {
     txn: Arc<TxnInner>,
@@ -302,14 +298,14 @@ impl fmt::Debug for TxnTreeInner {
     }
 }
 
-impl KeyTyp for &Arc<TxnTreeInner> {
+impl KeyTyp for Arc<TxnTreeInner> {
     fn key_typ(&self) -> Option<Typ> {
         self.key_typ
     }
 }
 
 #[derive(Debug, Clone)]
-struct TxnTreeValue {
+pub(crate) struct TxnTreeValue {
     inner: Arc<TxnTreeInner>,
 }
 
@@ -318,34 +314,16 @@ graphix_package_core::impl_abstract_arc!(
     static TXN_TREE_WRAPPER = "db::txn::TxnTree"
 );
 
-#[derive(Debug, Default)]
-pub(crate) struct DbTxnBeginEv;
-
-impl EvalCachedAsync for DbTxnBeginEv {
-    type Args = Db;
-
-    const NAME: &str = crate::sig::db_txn_begin::NAME;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_db(cached, crate::sig::db_txn_begin::index::db)
-    }
-
-    fn eval(db: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let state = TxnState {
-                trees: Vec::new(),
-                opened: AHashMap::new(),
-                pending_meta: AHashMap::new(),
-                db,
-            };
-            TXN_WRAPPER.wrap(TxnValue {
-                inner: Arc::new(TxnInner { state: Mutex::new(Some(state)) }),
-            })
-        }
-    }
+#[builtin]
+pub(crate) async fn db_txn_begin(db: DbValue) -> Value {
+    let state = TxnState {
+        trees: Vec::new(),
+        opened: AHashMap::new(),
+        pending_meta: AHashMap::new(),
+        db: db.inner,
+    };
+    TxnValue { inner: Arc::new(TxnInner { state: Mutex::new(Some(state)) }) }.into()
 }
-
-pub(crate) type DbTxnBegin = CachedArgsAsync<DbTxnBeginEv>;
 
 #[derive(Debug)]
 pub(crate) struct FromTxn;
@@ -356,7 +334,7 @@ impl TreeOpener for FromTxn {
     type Handle = Arc<TxnInner>;
 
     fn handle(cached: &CachedVals) -> Option<Arc<TxnInner>> {
-        get_txn(cached, crate::sig::db_txn_tree::index::txn)
+        cached.get::<TxnValue>(crate::sig::db_txn_tree::index::txn).map(|txn| txn.inner)
     }
 
     fn open(
@@ -376,95 +354,59 @@ impl TreeOpener for FromTxn {
 
 pub(crate) type DbTxnTree = CachedArgsAsync<OpenTreeEv<FromTxn>>;
 
-/// A builtin applying one operation to a transaction's tree, built from
-/// the encoding of its arguments `$p`; a failed encoding is its DbError.
-macro_rules! txn_op {
-    ($ev:ident, $alias:ident, $sig:ident, $enc:expr, [$($p:ident),+],
-     |$t:ident, $a:pat_param| $body:expr) => {
-        blocking_op!(
-            $ev,
-            $alias,
-            $sig,
-            (Arc<TxnTreeInner>, [Value; [$(crate::sig::$sig::index::$p),+].len()]),
-            [$($p),+],
-            |cached| {
-                let tt = cached.abstract_arg::<TxnTreeValue>(crate::sig::$sig::index::t)?;
-                let tt = tt.inner.clone();
-                Some((tt, raw_args(cached, [$(crate::sig::$sig::index::$p),+])?))
-            },
-            |(tt, args)| {
-                let $a = $enc(&tt, args)?;
-                tt.txn.with_state(|s| {
-                    let $t = s.tree(tt.tree_idx)?;
-                    $body
-                })
-            }
-        );
-    };
+/// One operation on a transaction's tree, over its arguments as `enc`
+/// encodes them; a failed encoding is the builtin's DbError.
+async fn txn_op<A, const N: usize>(
+    t: TxnTreeValue,
+    args: [Value; N],
+    enc: impl FnOnce(&Arc<TxnTreeInner>, [Value; N]) -> Result<A> + Send + 'static,
+    f: impl FnOnce(&mut TreeTxn, A) -> Result<Value> + Send + 'static,
+) -> Value {
+    encoded(t.inner, args, enc, |tt, a| tt.txn.with_state(|s| f(s.tree(tt.tree_idx)?, a)))
+        .await
 }
 
-txn_op!(DbTxnGetEv, DbTxnGet, db_txn_get, key_arg, [key], |t, key| t.get(&key));
-txn_op!(DbTxnRemoveEv, DbTxnRemove, db_txn_remove, key_arg, [key], |t, key| t
-    .put(&key, None));
-txn_op!(
-    DbTxnInsertEv,
-    DbTxnInsert,
-    db_txn_insert,
-    insert_arg,
-    [key, value],
-    |t, (k, v)| t.put(&k, Some(IVec::from(v.as_slice())))
-);
-txn_op!(DbTxnBatchEv, DbTxnBatch, db_txn_batch, writes_arg, [ops], |t, mut writes| {
-    t.write.extend(writes.drain(..));
-    Ok(Value::Null)
-});
-
-#[derive(Debug, Default)]
-pub(crate) struct DbTxnCommitEv;
-
-impl EvalCachedAsync for DbTxnCommitEv {
-    type Args = Arc<TxnInner>;
-
-    const NAME: &str = crate::sig::db_txn_commit::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_txn(cached, crate::sig::db_txn_commit::index::txn)
-    }
-
-    fn eval(txn: Self::Args) -> impl Future<Output = Value> + Send {
-        blocking(move || txn.end()?.commit())
-    }
+#[builtin(cancel_safe = false, data_args(key), data_result)]
+pub(crate) async fn db_txn_get(t: TxnTreeValue, key: Value) -> Value {
+    txn_op(t, [key], key_arg, |t, key| t.get(&key)).await
 }
 
-pub(crate) type DbTxnCommit = CachedArgsAsync<DbTxnCommitEv>;
-
-#[derive(Debug, Default)]
-pub(crate) struct DbTxnRollbackEv;
-
-impl EvalCachedAsync for DbTxnRollbackEv {
-    type Args = Arc<TxnInner>;
-
-    const NAME: &str = crate::sig::db_txn_rollback::NAME;
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_txn(cached, crate::sig::db_txn_rollback::index::txn)
-    }
-
-    fn eval(txn: Self::Args) -> impl Future<Output = Value> + Send {
-        blocking(move || txn.end().map(|_| Value::Null))
-    }
+#[builtin(cancel_safe = false, data_args(key), data_result)]
+pub(crate) async fn db_txn_remove(t: TxnTreeValue, key: Value) -> Value {
+    txn_op(t, [key], key_arg, |t, key| t.put(&key, None)).await
 }
 
-pub(crate) type DbTxnRollback = CachedArgsAsync<DbTxnRollbackEv>;
+#[builtin(cancel_safe = false, data_args(key, value), data_result)]
+pub(crate) async fn db_txn_insert(t: TxnTreeValue, key: Value, value: Value) -> Value {
+    txn_op(t, [key, value], insert_arg, |t, (k, v)| {
+        t.put(&k, Some(IVec::from(v.as_slice())))
+    })
+    .await
+}
 
-graphix_package_core::unit_image_state!(DbTxnBeginEv, DbTxnCommitEv, DbTxnRollbackEv);
+#[builtin(cancel_safe = false, data_args(ops), data_result)]
+pub(crate) async fn db_txn_batch(t: TxnTreeValue, ops: Value) -> Value {
+    txn_op(t, [ops], writes_arg, |t, mut writes| {
+        t.write.extend(writes.drain(..));
+        Ok(Value::Null)
+    })
+    .await
+}
+
+#[builtin(cancel_safe = false)]
+pub(crate) async fn db_txn_commit(txn: TxnValue) -> Value {
+    blocking(move || txn.inner.end()?.commit()).await
+}
+
+#[builtin(cancel_safe = false)]
+pub(crate) async fn db_txn_rollback(txn: TxnValue) -> Value {
+    blocking(move || txn.inner.end().map(|_| Value::Null)).await
+}
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tree::{open_db, test::cached};
+    use crate::tree::open_db;
     use poolshark::global::GPooled;
     use std::thread::{self, ThreadId};
 
@@ -477,15 +419,6 @@ mod test {
         *ENCODED_ON.lock() = Some(thread::current().id());
         key_arg(tree, args)
     }
-
-    txn_op!(
-        EncodingProbeEv,
-        EncodingProbe,
-        db_txn_get,
-        probe_key_arg,
-        [key],
-        |tree, key| tree.get(&key)
-    );
 
     #[tokio::test]
     async fn txn_encoding_runs_on_a_blocking_thread() -> Result<()> {
@@ -504,20 +437,19 @@ mod test {
                 db,
             })),
         });
-        let tree = TXN_TREE_WRAPPER.wrap(TxnTreeValue {
+        let tree = TxnTreeValue {
             inner: Arc::new(TxnTreeInner {
                 txn,
                 tree_idx: 0,
                 key_typ: Some(Typ::String),
             }),
-        });
-        let args =
-            EncodingProbeEv.prepare_args(&cached([tree, Value::from("key")])).unwrap();
-        assert!(ENCODED_ON.lock().is_none(), "prepare_args must not encode");
-        assert_eq!(EncodingProbeEv::eval(args).await, Value::Null);
+        };
+        let get =
+            txn_op(tree, [Value::from("key")], probe_key_arg, |tree, key| tree.get(&key));
+        assert!(ENCODED_ON.lock().is_none(), "a call not yet run must not encode");
+        assert_eq!(get.await, Value::Null);
         assert_ne!(*ENCODED_ON.lock(), Some(thread::current().id()));
         assert!(ENCODED_ON.lock().is_some());
-        let _: Option<EncodingProbe> = None;
         Ok(())
     }
 
