@@ -10,7 +10,8 @@ use crate::{
     expr::{
         At, BindSig, Doc, ErrorSite, Expr, ExprId, ExprKind, ModPath, ModuleKind, Name,
         Origin, ParserContext, Sig, SigItem, SigKind, Source, Told, TypeDefBody,
-        TypeDefExpr, UseItem, WrittenAt, add_interface_modules, parser,
+        TypeDefExpr, UseItem, WrittenAt, add_interface_modules,
+        declared::declare_builtins, parser,
     },
     format_with_flags,
     ide::{ModuleRefSite, SigImplLink},
@@ -619,6 +620,10 @@ fn impl_sig(target: &Type, params: &[TVar]) -> FnType {
 // annotation, its variables rigid as a declared signature's are, and keep `sig_matches`
 // for what no annotation can say. probe:
 // design/review-2026-11-16/repro/a-packages-val-is-not-an-annotation.sh (a-packages-04)
+// 2026-11-30 claude: A builtin binding now takes its val's type whole (2026-11-30,
+// a-packages-05: graphix_types::expr::declared::declare_builtins rewrites the binding
+// before it compiles). A binding with a Graphix body is as this CR says: still compared
+// after the fact.
 fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
     // CR claude for claude: [readability/low] Two references of one name
     // over two definitions print alike in this note: `val f is declared
@@ -1750,6 +1755,18 @@ impl<R: Rt> Module<R> {
     /// Compile the body. A static body is checked with its module
     /// statement (`typecheck0`), a loaded one here.
     fn compile_inner(&mut self, ctx: &mut CompileCtx<R>, exprs: &[Expr]) -> Result<()> {
+        let declared = match self.body {
+            Body::Static => declare_builtins(&self.sig, exprs, |ft| {
+                traits::scoped_sig(
+                    &ctx.env,
+                    ft,
+                    &self.scope.lexical,
+                    &mut LPooled::take(),
+                )
+            })?,
+            Body::Dynamic { .. } => None,
+        };
+        let exprs = declared.as_deref().map_or(exprs, |d| &d[..]);
         let flags = match self.body {
             Body::Static => self.flags,
             // CR claude for eric: [risk/medium] What a loaded body is denied is names

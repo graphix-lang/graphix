@@ -1,19 +1,10 @@
-let write = 'a: Data |path: string, value: 'a| -> Result<_, `WriteError(string)> 'sys_net_write;
-let subscribe = 'a: Concrete |#strict: bool = false, path: string| -> Result<'a, [`SubscribeError(string), `InvalidCast(string)]> 'sys_net_subscribe;
-let call_id = |e: Any| -> RpcId 'sys_net_call_id;
-let call = 'a: Data, 'b: Concrete |#id: [RpcId, null] = null, #strict: bool = false, path: string, args: 'a|
-    -> (RpcId, Result<'b, [`RpcError(string), `InvalidCast(string), `Aborted]>) 'sys_net_call;
-let callq = 'a: Data, 'b: Concrete |#strict: bool = false, path: string, args: 'a|
-    -> Result<'b, [`RpcError(string), `InvalidCast(string)]> 'sys_net_callq;
-let abort_call = |id: RpcId| -> null 'sys_net_abort_call;
-let rpc = 'spec: Data, 'result: Data, 'args: Concrete + Data |
-    #path: string,
-    #doc: string,
-    #spec: 'spec,
-    #max_inflight: i64 = 1024,
-    #f: fn(args: 'args) -> 'result throws 'e,
-    #strict: bool = false
-| -> Result<_, `PublishRpcError(string)> throws 'e 'sys_net_publish_rpc;
+let write = 'sys_net_write;
+let subscribe = |#strict = false, path| 'sys_net_subscribe;
+let call_id = 'sys_net_call_id;
+let call = |#id = null, #strict = false, path, args| 'sys_net_call;
+let callq = |#strict = false, path, args| 'sys_net_callq;
+let abort_call = 'sys_net_abort_call;
+let rpc = |#path, #doc, #spec, #max_inflight = 1024, #f, #strict = false| 'sys_net_publish_rpc;
 let list_at = |update: Any, path: string|
     -> Result<Array<string>, `ListError(string)> 'sys_net_list;
 let list_table_at = |update: Any, path: string|
@@ -26,5 +17,4 @@ let list = |#trigger: Any = null, path: string| -> Result<Array<string>, `ListEr
     list_at(every_second(trigger, path), path);
 let list_table = |#trigger: Any = null, path: string| -> Result<Table, `ListError(string)>
     list_table_at(every_second(trigger, path), path);
-let publish = 'v: Data, 'a: Concrete + Data |#on_write: [fn(v: 'a) -> _ throws 'e, null] = null, #strict: bool = false, path: string, v: 'v|
-    -> Result<_, `PublishError(string)> throws 'e 'sys_net_publish
+let publish = |#on_write = null, #strict = false, path, v| 'sys_net_publish

@@ -1,23 +1,23 @@
-let len = |m: Map<'a, 'b>| -> i64 'core_map_len;
-let get = 'a: Ordered |m: Map<'a, 'b>, k: 'a| -> Option<'b> 'map_get;
-let get_or = 'a: Ordered |m: Map<'a, 'b>, k: 'a, default: 'b| -> 'b 'map_get_or;
-let insert = 'a: Ordered |m: Map<'a, 'b>, k: 'a, v: 'b| -> Map<'a, 'b> 'map_insert;
-let remove = 'a: Ordered |m: Map<'a, 'b>, k: 'a| -> Map<'a, 'b> 'map_remove;
-let union = 'a: Ordered |a: Map<'a, 'b>, b: Map<'a, 'b>| -> Map<'a, 'b> 'core_map_union;
-let iter = |m: Map<'a, 'b>| -> ('a, 'b) 'map_iter;
-let iterq = |#clock: Any, m: Map<'a, 'b>| -> ('a, 'b) 'map_iterq;
+let len = 'core_map_len;
+let get = 'map_get;
+let get_or = 'map_get_or;
+let insert = 'map_insert;
+let remove = 'map_remove;
+let union = 'core_map_union;
+let iter = 'map_iter;
+let iterq = 'map_iterq;
 
-let contains_key = 'a: Ordered |m: Map<'a, 'b>, k: 'a| -> bool 'map_contains_key;
-let keys = |m: Map<'a, 'b>| -> Array<'a> 'map_keys;
-let values = |m: Map<'a, 'b>| -> Array<'b> 'core_map_values;
+let contains_key = 'map_contains_key;
+let keys = 'map_keys;
+let values = 'core_map_values;
 
-let map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> ('c, 'd) throws 'e| -> Map<'c, 'd> throws 'e 'map_map;
-let filter_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Map<'a, 'b> throws 'e 'map_filter;
-let filter_map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> [`Keep(('c, 'd)), null] throws 'e| -> Map<'c, 'd> throws 'e 'map_filter_map;
-let fold_kv = |m: Map<'a, 'b>, init: 'c, f: fn(acc: 'c, k: 'a, v: 'b) -> 'c throws 'e| -> 'c throws 'e 'map_fold;
-let find_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> bool throws 'e| -> Option<('a, 'b)> throws 'e 'map_find;
-let find_map_kv = |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> Option<'c> throws 'e| -> Option<'c> throws 'e 'map_find_map;
-let flat_map_kv = 'c: Ordered |m: Map<'a, 'b>, f: fn(k: 'a, v: 'b) -> Map<'c, 'd> throws 'e| -> Map<'c, 'd> throws 'e 'map_flat_map;
+let map_kv = 'map_map;
+let filter_kv = 'map_filter;
+let filter_map_kv = 'map_filter_map;
+let fold_kv = 'map_fold;
+let find_kv = 'map_find;
+let find_map_kv = 'map_find_map;
+let flat_map_kv = 'map_flat_map;
 
 let map = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> 'c throws 'e| -> Map<'a, 'c> throws 'e Collection::map(m, f);
 let filter = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> bool throws 'e| -> Map<'a, 'b> throws 'e Collection::filter(m, f);

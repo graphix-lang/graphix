@@ -1,41 +1,41 @@
-let starts_with = |#pfx: string, s: string| -> bool 'str_starts_with;
-let ends_with = |#sfx: string, s: string| -> bool 'str_ends_with;
-let contains = |#part: string, s: string| -> bool 'str_contains;
-let strip_prefix = |#pfx: string, s: string| -> Option<string> 'str_strip_prefix;
-let strip_suffix = |#sfx: string, s: string| -> Option<string> 'str_strip_suffix;
-let trim = |s: string| -> string 'str_trim;
-let trim_start = |s: string| -> string 'str_trim_start;
-let trim_end = |s: string| -> string 'str_trim_end;
-let replace = |#pat: string, #rep: string, s: string| -> string 'str_replace;
-let dirname = |path: string| -> Option<string> 'str_dirname;
-let basename = |path: string| -> Option<string> 'str_basename;
-let row_col = |path: string| -> Option<(string, string)> 'str_row_col;
-let join = |#sep: string, @args: [string, Array<string>, List<string>, Map<'k, string>]| -> string 'str_join;
-let concat = |@args: [string, Array<string>, List<string>, Map<'k, string>]| -> string 'str_concat;
+let starts_with = 'str_starts_with;
+let ends_with = 'str_ends_with;
+let contains = 'str_contains;
+let strip_prefix = 'str_strip_prefix;
+let strip_suffix = 'str_strip_suffix;
+let trim = 'str_trim;
+let trim_start = 'str_trim_start;
+let trim_end = 'str_trim_end;
+let replace = 'str_replace;
+let dirname = 'str_dirname;
+let basename = 'str_basename;
+let row_col = 'str_row_col;
+let join = 'str_join;
+let concat = 'str_concat;
 let default_escape: Escape = {
     escape: "\\/\n\r\t\0",
     escape_char: "\\",
     tr: [("\n", "n"), ("\r", "r"), ("\t", "t"), ("\0", "0")]
 };
-let escape = |#esc: Escape = default_escape, s: string| -> Result<string, `StrError(string)> 'str_escape;
-let unescape = |#esc: Escape = default_escape, s: string| -> Result<string, `StrError(string)> 'str_unescape;
-let split = |#pat: string, s: string| -> Array<string> 'str_split;
-let rsplit = |#pat: string, s: string| -> Array<string> 'str_rsplit;
-let splitn = |#pat: string, #n: i64, s: string| -> Result<Array<string>, `StrError(string)> 'str_splitn;
-let rsplitn = |#pat: string, #n: i64, s: string| -> Result<Array<string>, `StrError(string)> 'str_rsplitn;
-let split_escaped = |#esc: string, #sep: string, s: string| -> Result<Array<string>, `StrError(string)> 'str_split_escaped;
-let splitn_escaped = |#n: i64, #esc: string, #sep: string, s: string| -> Result<Array<string>, `StrError(string)> 'str_splitn_escaped;
-let split_once = |#pat: string, s: string| -> Option<(string, string)> 'str_split_once;
-let rsplit_once = |#pat: string, s: string| -> Option<(string, string)> 'str_rsplit_once;
-let to_lower = |s: string| -> string 'str_to_lower;
-let to_upper = |s: string| -> string 'str_to_upper;
-let sprintf = |fmt: string, @args: Any| -> Result<string, `StrError(string)> 'str_sprintf;
-let len = |s: string| -> i64 'str_len;
-let char_len = |s: string| -> i64 'str_char_len;
-let sub = |#start: i64, #len: i64, s: string| -> Result<string, `StrError(string)> 'str_sub;
+let escape = |#esc = default_escape, s| 'str_escape;
+let unescape = |#esc = default_escape, s| 'str_unescape;
+let split = 'str_split;
+let rsplit = 'str_rsplit;
+let splitn = 'str_splitn;
+let rsplitn = 'str_rsplitn;
+let split_escaped = 'str_split_escaped;
+let splitn_escaped = 'str_splitn_escaped;
+let split_once = 'str_split_once;
+let rsplit_once = 'str_rsplit_once;
+let to_lower = 'str_to_lower;
+let to_upper = 'str_to_upper;
+let sprintf = 'str_sprintf;
+let len = 'str_len;
+let char_len = 'str_char_len;
+let sub = 'str_sub;
 let is_empty = |s: string| -> bool len(s) == 0;
-let repeat = |s: string, n: i64| -> string 'str_repeat;
-let pad_start = |#fill: string = " ", s: string, width: i64| -> string 'str_pad_start;
-let pad_end = |#fill: string = " ", s: string, width: i64| -> string 'str_pad_end;
-let find = |#pat: string, s: string| -> Option<i64> 'str_find;
-let parse = 'b: Concrete |s: string| -> Result<'b, `ParseError(string)> 'str_parse
+let repeat = 'str_repeat;
+let pad_start = |#fill = " ", s, width| 'str_pad_start;
+let pad_end = |#fill = " ", s, width| 'str_pad_end;
+let find = 'str_find;
+let parse = 'str_parse

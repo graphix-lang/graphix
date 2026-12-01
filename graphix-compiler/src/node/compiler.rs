@@ -501,6 +501,12 @@ fn compile_kind<R: Rt>(
             super::select::warn_undriven_writes(ctx, flags, spec, l)?;
             Lambda::compile(ctx, flags, spec.clone(), scope, l, top_id)
         }
+        ExprKind::Builtin(name) => bailat!(
+            spec,
+            "'{name} alone takes its signature from a declaration: bind it by a name \
+             its module's interface declares (`val f: fn(..) -> ..`), or write its \
+             parameters and their types (`|x: T| -> U '{name}`)"
+        ),
         ExprKind::Any { args } => {
             Any::compile(ctx, flags, spec.clone(), scope, top_id, args)
         }

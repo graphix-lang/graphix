@@ -39,6 +39,7 @@ use triomphe::Arc;
 
 mod binop;
 mod context;
+pub mod declared;
 pub mod format;
 mod modpath;
 mod ornament;
@@ -879,6 +880,9 @@ pub enum ExprKind {
     },
     StructWith(StructWithExpr),
     Lambda(Arc<LambdaExpr>),
+    /// `'name` alone: the builtin `name`, whose signature is the one its
+    /// binding is declared with (a `val` of its module's interface).
+    Builtin(ArcStr),
     TypeDef(Arc<TypeDefExpr>),
     Trait(Arc<TraitExpr>),
     Impl(Arc<ImplExpr>),
@@ -985,7 +989,7 @@ impl ExprKind {
     pub fn for_each_child<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
         use ExprKind::*;
         match self {
-            NoOp | Constant(_) | Use { .. } | Ref { .. } | TypeDef(_) => (),
+            NoOp | Constant(_) | Use { .. } | Ref { .. } | TypeDef(_) | Builtin(_) => (),
             Module { value, .. } => match &**value {
                 ModuleKind::Resolved { exprs, .. } => exprs.iter().for_each(|e| f(e)),
                 ModuleKind::Dynamic { source, .. } => f(source),
@@ -1914,7 +1918,7 @@ impl Expr {
             Arc::from_iter(xs.iter().map(|x| f(x)))
         };
         let kind = match &self.kind {
-            NoOp | Constant(_) | Use { .. } | Ref { .. } | TypeDef(_) => {
+            NoOp | Constant(_) | Use { .. } | Ref { .. } | TypeDef(_) | Builtin(_) => {
                 self.kind.clone()
             }
             Module { name, value } => match &**value {
@@ -2133,6 +2137,7 @@ impl Expr {
         let kind = match &self.kind {
             NoOp
             | Constant(_)
+            | Builtin(_)
             | ExplicitParens(_)
             | Block { .. }
             | Use { .. }

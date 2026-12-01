@@ -1,16 +1,16 @@
-let is_some = |v: ['a, null]| -> bool 'core_opt_is_some;
-let is_none = |v: ['a, null]| -> bool 'core_opt_is_none;
+let is_some = 'core_opt_is_some;
+let is_none = 'core_opt_is_none;
 let contains = 'a: Discernible |v: ['a, null], x: 'a| -> bool select v {
     null as _ => false,
     v => v == x
 };
-let or_default = |v: ['a, null], d: 'a| -> 'a 'core_opt_or_default;
-let or = |a: ['a, null], b: ['a, null]| -> ['a, null] 'core_opt_or;
-let and = |a: ['a, null], b: ['b, null]| -> ['b, null] 'core_opt_and;
-let xor = |a: ['a, null], b: ['a, null]| -> ['a, null] 'core_opt_xor;
-let ok_or = |v: ['a, null], e: 'e| -> Result<'a, 'e> 'core_opt_ok_or;
-let zip = |a: ['a, null], b: ['b, null]| -> [('a, 'b), null] 'core_opt_zip;
-let unzip = |p: [('a, 'b), null]| -> (['a, null], ['b, null]) 'core_opt_unzip;
+let or_default = 'core_opt_or_default;
+let or = 'core_opt_or;
+let and = 'core_opt_and;
+let xor = 'core_opt_xor;
+let ok_or = 'core_opt_ok_or;
+let zip = 'core_opt_zip;
+let unzip = 'core_opt_unzip;
 let map = |v: ['a, null], f: fn(x: 'a) -> 'b throws 'e| -> ['b, null] throws 'e select v {
     null as _ => null,
     x => f(x)

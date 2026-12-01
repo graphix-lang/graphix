@@ -2823,7 +2823,7 @@ impl Lambda {
                      package: a program calls it by the name its package gives it"
                 )
             }
-            // CR claude for eric: [structure/medium] A builtin's signature is written
+            // XCR claude for eric: [structure/medium] A builtin's signature is written
             // twice by rule: the binding lambda must annotate every argument and the
             // return here (`let trim = |s: string| -> string 'str_trim`), and the
             // package's `.gxi` declares the same type again (`val trim: fn(s: string)
@@ -2833,15 +2833,36 @@ impl Lambda {
             // take its type from it (`let trim = 'str_trim`), keeping the annotated
             // lambda for a builtin with labeled defaults, which an interface cannot
             // state. Found by reading; not run. (a-packages-05)
+            // 2026-11-30 claude: Built 2026-11-30 under Eric's ruling on a-stdlib-11
+            // (cr-discuss D81, 'I agree with both'): a module-level binding the
+            // interface declares takes its signature from the val. 'name alone
+            // (ExprKind::Builtin) becomes the val's lambda, and a builtin lambda short
+            // of an annotation (the form that keeps a label's default) takes its
+            // missing types, its variadic's and its header from it
+            // (graphix_types::expr::declared::declare_builtins, called by
+            // Module::compile_inner and by the build's sig generator). 340 stdlib
+            // bindings are bare now; the scaffold and netidx-admin's 74 are still to
+            // convert. A regression fails
+            // lang::interfaces::a_bare_builtin_takes_its_interface_signature,
+            // a_bare_builtin_keeps_its_declared_bound,
+            // a_builtin_lambda_takes_its_missing_types_from_the_interface,
+            // a_bare_builtin_cannot_default_a_label,
+            // a_bare_builtin_needs_a_declaration and the parser's bare_builtin.
             if argspec.iter().any(|a| a.constraint.is_none())
                 || matches!(l.vargs, Some(None))
             {
                 bail!(
-                    "builtin function {builtin} requires all arguments to have type annotations"
+                    "builtin function {builtin} requires all arguments to have type \
+                     annotations: write them, or declare the binding's name in its \
+                     module's interface (`val f: fn(..) -> ..`), which gives them"
                 )
             }
             if rtype.is_none() {
-                bail!("builtin function {builtin} requires a return type annotation")
+                bail!(
+                    "builtin function {builtin} requires a return type annotation: \
+                     write it, or declare the binding's name in its module's interface \
+                     (`val f: fn(..) -> ..`), which gives it"
+                )
             }
         }
         let typ = {

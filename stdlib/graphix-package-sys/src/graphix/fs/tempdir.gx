@@ -1,6 +1,2 @@
-let path = |td: T| -> string 'sys_tempdir_path;
-let create = |
-    #in: [null, string] = null,
-    #name: [null, `Prefix(string), `Suffix(string)] = null,
-    trigger: Any
-| -> Result<T, sys::io::IOError> 'sys_tempdir;
+let path = 'sys_tempdir_path;
+let create = |#in = null, #name = null, trigger| 'sys_tempdir;

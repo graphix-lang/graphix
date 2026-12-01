@@ -8,11 +8,15 @@
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use bytes::Bytes;
-use graphix_types::expr::{Origin, Source, parser, serialize};
+use graphix_types::expr::{
+    Expr, Origin, Sig, Source, declared::declare_builtins, parser, serialize,
+};
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Component, Path, PathBuf},
 };
+use triomphe::Arc;
 use walkdir::WalkDir;
 
 pub mod sig;
@@ -67,7 +71,9 @@ pub fn emit() -> Result<()> {
     }
 
     let mut entries: Vec<(ArcStr, ArcStr, Bytes)> = Vec::new();
-    let mut sigs = sig::Sigs::default();
+    // each module's statements and each interface, by path without extension
+    let mut bodies: Vec<(PathBuf, Arc<[Expr]>)> = Vec::new();
+    let mut interfaces: BTreeMap<PathBuf, Sig> = BTreeMap::new();
     for entry in WalkDir::new(&src_dir).sort_by_file_name() {
         let entry = entry?;
         let path = entry.path();
@@ -96,18 +102,32 @@ pub fn emit() -> Result<()> {
         let packed = if is_gx {
             let exprs =
                 parser::parse(ori).with_context(|| format!("parsing {path:?}"))?;
-            sigs.add(&rel.to_string_lossy(), &exprs)?;
-            serialize::pack_module(&exprs)?
+            let packed = serialize::pack_module(&exprs)?;
+            bodies.push((rel.to_path_buf(), exprs));
+            packed
         } else {
             let sig =
                 parser::parse_sig(ori).with_context(|| format!("parsing {path:?}"))?;
-            serialize::pack_sig(&sig)?
+            let packed = serialize::pack_sig(&sig)?;
+            interfaces.insert(rel.with_extension(""), sig);
+            packed
         };
         entries.push((ArcStr::from(key), source, packed));
     }
 
     let blob = serialize::pack_index(&entries)?;
     fs::write(&blob_path, &blob).with_context(|| format!("writing {blob_path:?}"))?;
+    let mut sigs = sig::Sigs::default();
+    for (rel, exprs) in &bodies {
+        let file = rel.to_string_lossy();
+        // a builtin its interface declares is read as the compiler reads it
+        let declared = match interfaces.get(&rel.with_extension("")) {
+            Some(sig) => declare_builtins(sig, exprs, |ft| Ok(ft.clone()))
+                .with_context(|| format!("the builtins {file} binds"))?,
+            None => None,
+        };
+        sigs.add(&file, declared.as_deref().map_or(&exprs[..], |d| &d[..]))?
+    }
     fs::write(&sig_path, sigs.write())
         .with_context(|| format!("writing {sig_path:?}"))?;
     Ok(())

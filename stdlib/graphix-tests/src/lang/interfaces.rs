@@ -4305,3 +4305,68 @@ run!(
     prints(r#""ok 1""#);
     FuseExpect::Jit
 );
+
+// A builtin's signature is written once, in its module's interface: the
+// binding names the builtin alone, and its parameters, their types, its
+// variadic and its bounds are the val's.
+run!(
+    a_bare_builtin_takes_its_interface_signature,
+    prints(r#"["a", "bb", "x,y", [i64:3, i64:1]]"#),
+    "/test.gx" => r#"mod m;
+let result = (
+  m::trim(" a "),
+  m::replace(#rep: "b", #pat: "a", "aa"),
+  m::join(#sep: ",", "x", "y"),
+  m::dedup([3, 1, 3])
+)"#,
+    "/test/m.gxi" => r#"val trim: fn(s: string) -> string;
+val replace: fn(#pat: string, #rep: string, s: string) -> string;
+val join: fn(#sep: string, @args: string) -> string;
+val dedup: fn<'a: Ordered>(a: Array<'a>) -> Array<'a>;"#,
+    "/test/m.gx" => "let trim = 'str_trim;\nlet replace = 'str_replace;\nlet join = 'str_join;\nlet dedup = 'array_dedup";
+    FuseExpect::None
+);
+
+// The bound the val declares holds at a call, as one a lambda's header
+// writes does.
+run!(
+    a_bare_builtin_keeps_its_declared_bound,
+    refused("'a must be Ordered, but fn(x: i64) -> i64 is a function"),
+    "/test.gx" => "mod m; let result = m::dedup([|x: i64| x])",
+    "/test/m.gxi" => "val dedup: fn<'a: Ordered>(a: Array<'a>) -> Array<'a>;",
+    "/test/m.gx" => "let dedup = 'array_dedup"
+);
+
+// A label a call may leave out has a default, a value: the binding
+// writes the lambda for it, and leaves the types to the val.
+run!(
+    a_builtin_lambda_takes_its_missing_types_from_the_interface,
+    prints(r#"["-- a", "**a"]"#),
+    "/test.gx" => r#"mod m; let result = (m::pad(" a", 4), m::pad(#fill: "*", "a", 3))"#,
+    "/test/m.gxi" => "val pad: fn(?#fill: string, s: string, width: i64) -> string;",
+    "/test/m.gx" => "let pad = |#fill = \"-\", s, width| 'str_pad_start";
+    FuseExpect::Jit
+);
+
+run!(
+    a_bare_builtin_cannot_default_a_label,
+    refused("'str_pad_start alone cannot say what #fill defaults to: write the lambda with its default, `|#fill = .., ..| 'str_pad_start`"),
+    "/test.gx" => "mod m; let result = m::pad(\"a\", 3)",
+    "/test/m.gxi" => "val pad: fn(?#fill: string, s: string, width: i64) -> string;",
+    "/test/m.gx" => "let pad = 'str_pad_start"
+);
+
+// With no val to take it from, a bare builtin has no signature.
+run!(
+    a_bare_builtin_needs_a_declaration,
+    refused("'str_trim alone takes its signature from a declaration: bind it by a name its module's interface declares (`val f: fn(..) -> ..`), or write its parameters and their types (`|x: T| -> U 'str_trim`)"),
+    "/test.gx" => "mod m; let result = m::t",
+    "/test/m.gxi" => "val t: i64;",
+    "/test/m.gx" => "let trim = 'str_trim;\nlet t = 1"
+);
+
+run!(
+    a_bare_builtin_in_a_script_needs_a_declaration,
+    "{ let trim = 'str_trim; trim(\" a \") }",
+    refused("'str_trim alone takes its signature from a declaration")
+);

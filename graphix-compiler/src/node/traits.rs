@@ -22,9 +22,9 @@ use crate::{
         Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef, TraitMethodSig,
     },
     expr::{
-        ApplyExpr, Arg, ArgKind, At, Attr, BindExpr, Decorations, ErrorSite, Expr,
-        ExprId, ExprKind, ImplExpr, ImplHead, LambdaExpr, ModPath, Name, Origin, Pattern,
-        SelectExpr, StructurePattern, Told, TraitExpr, TraitMethod, WrittenAt,
+        ApplyExpr, At, Attr, BindExpr, Decorations, ErrorSite, Expr, ExprId, ExprKind,
+        ImplExpr, ImplHead, ModPath, Name, Origin, Pattern, SelectExpr, StructurePattern,
+        Told, TraitExpr, TraitMethod, WrittenAt, declared::annotate_lambda,
     },
     ide::ModuleRefSite,
     image::{
@@ -50,6 +50,25 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
+/// A declared signature as parsed, scoped to the module declaring it
+/// and written as any declared signature is (`rewrite_declared_args`),
+/// its type names resolved: a lambda elsewhere takes these types as its
+/// annotations, where the names they were written by may mean nothing.
+/// `known` takes its variables by name.
+pub(crate) fn scoped_sig(
+    env: &Env,
+    parsed: &FnType,
+    scope: &ModPath,
+    known: &mut AHashMap<ArcStr, TVar>,
+) -> Result<FnType> {
+    let parsed = Type::Fn(Arc::new(parsed.scope_refs_named(scope, known)));
+    parsed.seed_refs(env);
+    match &parsed.rewrite_declared_args(env)? {
+        Type::Fn(ft) => Ok((**ft).clone()),
+        _ => unreachable!("a rewritten function type is a function type"),
+    }
+}
+
 /// The declared signature of a trait method, scoped to the declaring
 /// module and written as any declared signature is
 /// (`rewrite_declared_args`), with `self` a trait-bounded quantifier
@@ -61,14 +80,7 @@ pub(crate) fn method_sig(
     scope: &ModPath,
 ) -> Result<FnType> {
     let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    let parsed = Type::Fn(Arc::new(parsed.scope_refs_named(scope, &mut known)));
-    // an impl in another module takes these types as its lambda's
-    // annotations, where the names they were written by may mean nothing
-    parsed.seed_refs(env);
-    let ft = match &parsed.rewrite_declared_args(env)? {
-        Type::Fn(ft) => (**ft).clone(),
-        _ => unreachable!("a rewritten function type is a function type"),
-    };
+    let ft = scoped_sig(env, parsed, scope, &mut known)?;
     if let Some(tv) = known.get("self") {
         tv.add_cell_constraint(tref.clone());
     }
@@ -470,63 +482,6 @@ fn hold_declared<'a>(
     let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
     declared.for_each(|t| super::held_cells(t, &mut cells));
     cells.values().map(|tv| tv.open_rigid()).collect()
-}
-
-/// Fill a method lambda's missing parameter and return annotations
-/// from the declared signature (positional by position, labeled by
-/// name), through parentheses. Written annotations are kept.
-fn annotate_lambda(value: &Expr, sig: &FnType) -> Expr {
-    let l = match &value.kind {
-        ExprKind::Lambda(l) => l,
-        ExprKind::ExplicitParens(inner) => {
-            let mut e = value.clone();
-            e.kind = ExprKind::ExplicitParens(Arc::new(annotate_lambda(inner, sig)));
-            return e;
-        }
-        _ => return value.clone(),
-    };
-    let positional: LPooled<Vec<&Type>> = sig
-        .args
-        .iter()
-        .filter(|a| matches!(a.kind, FnArgKind::Positional { .. }))
-        .map(|a| &a.typ)
-        .collect();
-    let mut pos = 0usize;
-    let args = Arc::from_iter(l.args.iter().map(|a| {
-        let declared = match &a.kind {
-            ArgKind::Positional => {
-                let t = positional.get(pos).copied();
-                pos += 1;
-                t
-            }
-            ArgKind::Labeled | ArgKind::Defaulted(_) => a.pattern.single_bind().and_then(|n| {
-                sig.args
-                    .iter()
-                    .find(|d| matches!(&d.kind, FnArgKind::Labeled { name, .. } if name == n))
-                    .map(|d| &d.typ)
-            }),
-        };
-        let constraint = match (&a.constraint, declared) {
-            (None, Some(t)) => Some(t.clone()),
-            (c, _) => c.clone(),
-        };
-        Arg { constraint, ..a.clone() }
-    }));
-    let rtype = l.rtype.clone().or_else(|| Some(sig.rtype.clone()));
-    let throws =
-        l.throws.clone().or_else(|| sig.explicit_throws.then(|| sig.throws.clone()));
-    let mut e = value.clone();
-    e.kind = ExprKind::Lambda(Arc::new(LambdaExpr {
-        vargs_comments: l.vargs_comments.clone(),
-        below: l.below.clone(),
-        args,
-        vargs: l.vargs.clone(),
-        rtype,
-        throws,
-        constraints: l.constraints.clone(),
-        body: l.body.clone(),
-    }));
-    e
 }
 
 pub(crate) fn trait_ref(

@@ -2360,6 +2360,7 @@ impl PrettyDisplay for ExprKind {
             }
             Apply(ae) => ae.fmt_pretty_inner(buf),
             Lambda(l) => l.fmt_pretty_inner(buf),
+            Builtin(name) => write!(buf, "'{name}"),
             Not { expr } => match &expr.kind {
                 Block { exprs } => pretty_print_exprs(buf, exprs, "!{", "}", ";", false),
                 _ => pretty_prefixed(buf, "!", expr, false),
@@ -2922,6 +2923,7 @@ impl ExprKind {
                 print_exprs(f, &t.handler, "{ ", " }", "; ")
             }
             ExprKind::Lambda(l) => write!(f, "{l}"),
+            ExprKind::Builtin(name) => write!(f, "'{name}"),
             ExprKind::Array { args } => print_exprs(f, args, "[", "]", ", "),
             ExprKind::List { args } => print_exprs(f, args, "[<", ">]", ", "),
             ExprKind::Map { args } => {

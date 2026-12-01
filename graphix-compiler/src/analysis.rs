@@ -1236,6 +1236,7 @@ fn writes_nothing(e: &Expr) -> bool {
             | MapRef { .. }
             | StructWith(_)
             | Lambda(_)
+            | Builtin(_)
             | TypeDef(_)
             | TypeCast { .. }
             | Never { .. }

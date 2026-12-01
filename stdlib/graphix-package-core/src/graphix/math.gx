@@ -1,63 +1,63 @@
 // Trigonometric
-let sin = |x: f64| -> f64 'core_math_sin;
-let cos = |x: f64| -> f64 'core_math_cos;
-let tan = |x: f64| -> f64 'core_math_tan;
-let asin = |x: f64| -> f64 'core_math_asin;
-let acos = |x: f64| -> f64 'core_math_acos;
-let atan = |x: f64| -> f64 'core_math_atan;
-let atan2 = |y: f64, x: f64| -> f64 'core_math_atan2;
+let sin = 'core_math_sin;
+let cos = 'core_math_cos;
+let tan = 'core_math_tan;
+let asin = 'core_math_asin;
+let acos = 'core_math_acos;
+let atan = 'core_math_atan;
+let atan2 = 'core_math_atan2;
 
 // Hyperbolic
-let sinh = |x: f64| -> f64 'core_math_sinh;
-let cosh = |x: f64| -> f64 'core_math_cosh;
-let tanh = |x: f64| -> f64 'core_math_tanh;
-let asinh = |x: f64| -> f64 'core_math_asinh;
-let acosh = |x: f64| -> f64 'core_math_acosh;
-let atanh = |x: f64| -> f64 'core_math_atanh;
+let sinh = 'core_math_sinh;
+let cosh = 'core_math_cosh;
+let tanh = 'core_math_tanh;
+let asinh = 'core_math_asinh;
+let acosh = 'core_math_acosh;
+let atanh = 'core_math_atanh;
 
 // Exponential / logarithmic
-let exp = |x: f64| -> f64 'core_math_exp;
-let exp2 = |x: f64| -> f64 'core_math_exp2;
-let exp_m1 = |x: f64| -> f64 'core_math_exp_m1;
-let ln = |x: f64| -> f64 'core_math_ln;
-let ln_1p = |x: f64| -> f64 'core_math_ln_1p;
-let log2 = |x: f64| -> f64 'core_math_log2;
-let log10 = |x: f64| -> f64 'core_math_log10;
-let log = |x: f64, base: f64| -> f64 'core_math_log;
+let exp = 'core_math_exp;
+let exp2 = 'core_math_exp2;
+let exp_m1 = 'core_math_exp_m1;
+let ln = 'core_math_ln;
+let ln_1p = 'core_math_ln_1p;
+let log2 = 'core_math_log2;
+let log10 = 'core_math_log10;
+let log = 'core_math_log;
 
 // Power / root
-let pow = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a 'core_math_pow;
-let sqrt = |x: f64| -> f64 'core_math_sqrt;
-let cbrt = |x: f64| -> f64 'core_math_cbrt;
-let hypot = |x: f64, y: f64| -> f64 'core_math_hypot;
+let pow = 'core_math_pow;
+let sqrt = 'core_math_sqrt;
+let cbrt = 'core_math_cbrt;
+let hypot = 'core_math_hypot;
 
 // Rounding / sign
-let floor = |x: f64| -> f64 'core_math_floor;
-let ceil = |x: f64| -> f64 'core_math_ceil;
-let round = |x: f64| -> f64 'core_math_round;
-let trunc = |x: f64| -> f64 'core_math_trunc;
-let fract = |x: f64| -> f64 'core_math_fract;
-let abs = 'a: Number + Singleton |x: 'a| -> 'a 'core_math_abs;
-let signum = 'a: Number + Singleton |x: 'a| -> 'a 'core_math_signum;
-let copysign = |x: f64, y: f64| -> f64 'core_math_copysign;
+let floor = 'core_math_floor;
+let ceil = 'core_math_ceil;
+let round = 'core_math_round;
+let trunc = 'core_math_trunc;
+let fract = 'core_math_fract;
+let abs = 'core_math_abs;
+let signum = 'core_math_signum;
+let copysign = 'core_math_copysign;
 
 // Comparison / clamp
-let min = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a 'core_math_min;
-let max = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a 'core_math_max;
-let clamp = 'a: Number + Singleton |x: 'a, lo: 'a, hi: 'a| -> ['a, Error<`ClampError(string)>] 'core_math_clamp;
+let min = 'core_math_min;
+let max = 'core_math_max;
+let clamp = 'core_math_clamp;
 
 // Predicates
-let is_nan = |x: f64| -> bool 'core_math_is_nan;
-let is_finite = |x: f64| -> bool 'core_math_is_finite;
-let is_infinite = |x: f64| -> bool 'core_math_is_infinite;
+let is_nan = 'core_math_is_nan;
+let is_finite = 'core_math_is_finite;
+let is_infinite = 'core_math_is_infinite;
 
 // Conversion
-let to_degrees = |x: f64| -> f64 'core_math_to_degrees;
-let to_radians = |x: f64| -> f64 'core_math_to_radians;
+let to_degrees = 'core_math_to_degrees;
+let to_radians = 'core_math_to_radians;
 
 // Generic constants
-let zero = 'a: Concrete + Number || -> 'a 'core_math_zero;
-let one = 'a: Concrete + Number || -> 'a 'core_math_one;
+let zero = 'core_math_zero;
+let one = 'core_math_one;
 
 // Constants
 let pi: f64 = f64:3.141592653589793;

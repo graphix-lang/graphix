@@ -1,14 +1,13 @@
-let after_idle = |timeout: duration, v: 'a| -> 'a 'sys_time_after_idle;
-let timer = |timeout: duration, repeat: [bool, Number]|
-    -> Result<datetime, `TimerError(string)> 'sys_time_timer;
-let now = |trigger: Any| -> datetime 'sys_time_now;
-let add = |t: datetime, d: duration| -> datetime 'sys_time_add;
-let sub = |t: datetime, d: duration| -> datetime 'sys_time_sub;
-let add_dur = |a: duration, b: duration| -> Result<duration, `DurationError(string)> 'sys_time_add_dur;
-let sub_dur = |a: duration, b: duration| -> duration 'sys_time_sub_dur;
-let diff = |later: datetime, earlier: datetime| -> duration 'sys_time_diff;
-let scale = |d: duration, by: f64| -> Result<duration, `DurationError(string)> 'sys_time_scale;
-let format = |t: datetime, fmt: string| -> Result<string, `TimeError(string)> 'sys_time_format;
-let parse = |#fmt: string, s: string| -> Result<datetime, `TimeError(string)> 'sys_time_parse;
-let parts = |t: datetime| -> Parts 'sys_time_parts;
+let after_idle = 'sys_time_after_idle;
+let timer = 'sys_time_timer;
+let now = 'sys_time_now;
+let add = 'sys_time_add;
+let sub = 'sys_time_sub;
+let add_dur = 'sys_time_add_dur;
+let sub_dur = 'sys_time_sub_dur;
+let diff = 'sys_time_diff;
+let scale = 'sys_time_scale;
+let format = 'sys_time_format;
+let parse = 'sys_time_parse;
+let parts = 'sys_time_parts;
 let unix = |t: datetime| -> i64 cast<i64>(t)$

@@ -1,7 +1,5 @@
-let connect = |#ca_cert: [bytes, null] = null, hostname: string, stream: TcpStream|
-    -> Result<TlsStream, `TLSError(string)> 'sys_tls_connect;
-let accept = |#cert: bytes, #key: bytes, stream: TcpStream|
-    -> Result<TlsStream, `TLSError(string)> 'sys_tls_accept;
+let connect = |#ca_cert = null, hostname, stream| 'sys_tls_connect;
+let accept = 'sys_tls_accept;
 
 impl Read for TlsStream {
     let read = |s, n| 'sys_io_read;

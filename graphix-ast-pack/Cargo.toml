@@ -11,4 +11,5 @@ arcstr = { workspace = true }
 bytes = { workspace = true }
 compact_str = { workspace = true }
 netidx-core = { workspace = true }
+triomphe = { workspace = true }
 walkdir = { workspace = true }

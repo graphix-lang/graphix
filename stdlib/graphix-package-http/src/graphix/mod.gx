@@ -1,6 +1,6 @@
-let client = |#timeout: [duration, null] = null, #default_headers: Array<(string, string)> = [], #redirect_limit: u32 = u32:10, #ca_cert: [bytes, null] = null, #connect_timeout: [duration, null] = duration:30.s, trigger: Any| -> Result<Client, `HTTPError(string)> 'http_client;
-let default_client = |trigger: Any| -> Result<Client, `HTTPError(string)> 'http_default_client;
-let server_addr = |server: Server| -> string 'http_server_addr;
+let client = |#timeout = null, #default_headers = [], #redirect_limit = u32:10, #ca_cert = null, #connect_timeout = duration:30.s, trigger| 'http_client;
+let default_client = 'http_default_client;
+let server_addr = 'http_server_addr;
 
 impl sys::io::Read for Body {
     let read = |s, n| 'sys_io_read;

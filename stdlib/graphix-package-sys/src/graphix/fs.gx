@@ -1,30 +1,22 @@
-let read_all = |path: string| -> Result<string, IOError> 'sys_fs_read_all;
-let read_all_bin = |path: string| -> Result<bytes, IOError> 'sys_fs_read_all_bin;
-let mmap = |path: string| -> Result<bytes, IOError> 'sys_fs_mmap;
-let write_all = |#path: string, data: string| -> Result<null, IOError> 'sys_fs_write_all;
-let write_all_bin = |#path: string, data: bytes| -> Result<null, IOError> 'sys_fs_write_all_bin;
-let is_file = |path: string| -> Result<string, IOError> 'sys_fs_is_file;
-let is_dir = |path: string| -> Result<string, IOError> 'sys_fs_is_dir;
-let metadata = |#follow_symlinks: bool = true, path: string| -> Result<Metadata, IOError> 'sys_fs_metadata;
-let readdir = |
-    #max_depth: i64 = 1,
-    #min_depth: i64 = 1,
-    #contents_first: bool = false,
-    #follow_symlinks: bool = false,
-    #follow_root_symlink: bool = true,
-    #same_filesystem: bool = false,
-    path: string
-| -> Result<Array<DirEntry>, IOError> 'sys_fs_readdir;
-let create_dir = |#all: bool = false, path: string| -> Result<null, IOError> 'sys_fs_create_dir;
-let remove_dir = |#all: bool = false, path: string| -> Result<null, IOError> 'sys_fs_remove_dir;
-let remove_file = |path: string| -> Result<null, IOError> 'sys_fs_remove_file;
-let copy = |#to: string, path: string| -> Result<null, IOError> 'sys_fs_copy;
-let rename = |#to: string, path: string| -> Result<null, IOError> 'sys_fs_rename;
-let append = |#path: string, data: string| -> Result<null, IOError> 'sys_fs_append;
-let append_bin = |#path: string, data: bytes| -> Result<null, IOError> 'sys_fs_append_bin;
-let open = |path: string, mode: Mode| -> Result<File, IOError> 'sys_fs_open;
-let fstat = |file: File| -> Result<Metadata, IOError> 'sys_fs_fstat;
-let truncate = |file: File, len: u64| -> Result<null, IOError> 'sys_fs_truncate;
+let read_all = 'sys_fs_read_all;
+let read_all_bin = 'sys_fs_read_all_bin;
+let mmap = 'sys_fs_mmap;
+let write_all = 'sys_fs_write_all;
+let write_all_bin = 'sys_fs_write_all_bin;
+let is_file = 'sys_fs_is_file;
+let is_dir = 'sys_fs_is_dir;
+let metadata = |#follow_symlinks = true, path| 'sys_fs_metadata;
+let readdir = |#max_depth = 1, #min_depth = 1, #contents_first = false, #follow_symlinks = false, #follow_root_symlink = true, #same_filesystem = false, path| 'sys_fs_readdir;
+let create_dir = |#all = false, path| 'sys_fs_create_dir;
+let remove_dir = |#all = false, path| 'sys_fs_remove_dir;
+let remove_file = 'sys_fs_remove_file;
+let copy = 'sys_fs_copy;
+let rename = 'sys_fs_rename;
+let append = 'sys_fs_append;
+let append_bin = 'sys_fs_append_bin;
+let open = 'sys_fs_open;
+let fstat = 'sys_fs_fstat;
+let truncate = 'sys_fs_truncate;
 
 impl Read for File {
     let read = |s, n| 'sys_io_read;

@@ -22,10 +22,10 @@ let options = |
   kill_on_drop
 };
 
-let spawn = |options: SpawnOptions| -> Result<Child, `ProcessError(string)> 'sys_process_spawn;
-let wait = |proc: Proc| -> Result<ExitStatus, `ProcessError(string)> 'sys_process_wait;
-let pid = |proc: Proc| -> i64 'sys_process_pid;
-let kill = |#grace: duration = duration:0.s, proc: Proc| -> null 'sys_process_kill;
+let spawn = 'sys_process_spawn;
+let wait = 'sys_process_wait;
+let pid = 'sys_process_pid;
+let kill = |#grace = duration:0.s, proc| 'sys_process_kill;
 
 impl Read for ChildStdout {
     let read = |s, n| 'sys_io_read;

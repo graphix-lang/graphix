@@ -105,12 +105,12 @@ let write_result = 'w: Write, 'e: Any |s: 'w, data: Result<bytes, 'e>| -> Result
     any(failed, Write::write_exact(s, ok))
 };
 
-let stdin = |trigger: Any| -> Stdin 'sys_io_stdin;
-let stdout = |trigger: Any| -> Stdout 'sys_io_stdout;
-let stderr = |trigger: Any| -> Stderr 'sys_io_stderr;
-let cursor = |data: [string, bytes]| -> Cursor 'sys_io_cursor;
-let cursor_mut = |data: [string, bytes]| -> CursorMut 'sys_io_cursor_mut;
-let take = |c: CursorMut| -> Result<bytes, IOError> 'sys_io_take;
+let stdin = 'sys_io_stdin;
+let stdout = 'sys_io_stdout;
+let stderr = 'sys_io_stderr;
+let cursor = 'sys_io_cursor;
+let cursor_mut = 'sys_io_cursor_mut;
+let take = 'sys_io_take;
 // The stream is fed by this call: each time a read of it finds nothing it
 // says how many bytes it wants, the reader reads that many, and what it
 // read is fed in, sampled on the chunk so one chunk is one feed.

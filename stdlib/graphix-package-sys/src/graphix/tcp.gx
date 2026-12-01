@@ -1,6 +1,6 @@
-let connect = |addr: string| -> Result<TcpStream, `TCPError(string)> 'sys_tcp_connect;
-let serve = |#addr: string, #max_connections: i64 = 768, #handler: fn(conn: TcpStream) -> 'a throws 'e| -> Result<Server, `TCPError(string)> throws 'e 'sys_tcp_serve;
-let server_addr = |server: Server| -> string 'sys_tcp_server_addr;
+let connect = 'sys_tcp_connect;
+let serve = |#addr, #max_connections = 768, #handler| 'sys_tcp_serve;
+let server_addr = 'sys_tcp_server_addr;
 
 impl Read for TcpStream {
     let read = |s, n| 'sys_io_read;

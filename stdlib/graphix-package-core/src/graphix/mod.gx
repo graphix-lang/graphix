@@ -1,37 +1,36 @@
-let all = 'a: Discernible |a: 'a, @args: 'a| -> 'a 'core_all;
-let and = |@args: bool| -> bool 'core_and;
-let count = |x: Any| -> i64 'core_count;
+let all = 'core_all;
+let and = 'core_and;
+let count = 'core_count;
 let filter_err = |e: Result<'a, 'b>| -> Error<'b> select e {
     error as e => e,
     _ => never()
 };
-let filter = |v: 'a, f: fn(v: 'a) -> bool throws 'e| -> 'a throws 'e 'core_filter;
-let is_err = |e: Any| -> bool 'core_is_err;
-let error = |e: 'a| -> Error<'a> 'core_error;
-let max = 'a: Ordered |a: 'a, @args: 'a| -> 'a 'core_max;
-let mean = |v: [Number, Array<Number>, List<Number>, Map<'k, Number>], @args: [Number, Array<Number>, List<Number>, Map<'k, Number>]| -> Result<f64, `MeanError(string)> 'core_mean;
-let min = 'a: Ordered |a: 'a, @args: 'a| -> 'a 'core_min;
-let once = |v: 'a| -> 'a 'core_once;
-let take = |#n: i64, e: 'a| -> 'a 'core_take;
-let skip = |#n: i64, e: 'a| -> 'a 'core_skip;
-let range = |i: i64, j: i64| -> Result<i64, `RangeError(string)> 'core_range;
-let or = |@args: bool| -> bool 'core_or;
-let bit_and = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_bit_and;
-let bit_or = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_bit_or;
-let bit_xor = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_bit_xor;
-let bit_not = 'a: Int |a: 'a| -> 'a 'core_bit_not;
-let shl = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_shl;
-let shr = 'a: Int + Singleton |a: 'a, b: 'a| -> 'a 'core_shr;
-let uniq = 'a: Discernible |v: 'a| -> 'a 'core_uniq;
-let queue = |#clock: Any, #flush: Any = null, #flush_before: [i64, null] = null, v: 'a| -> 'a
-    'core_queue;
-let queuefn = 'a: Function |#count: [&mut i64, null] = null, #clock: Any, f: 'a| -> 'a 'core_queuefn;
-let hold = |#clock: Any, v: 'a| -> 'a 'core_hold;
-let dbg = |#dest: [`Stdout, `Stderr, Log] = `Stderr, v: 'a| -> 'a 'core_dbg;
-let log = |#dest: Log = `Stdout, msg: 'a| -> null 'core_log;
-let print = |#dest: Log = `Stdout, msg: 'a| -> null 'core_print;
-let println = |#dest: Log = `Stdout, msg: 'a| -> null 'core_println;
-let throttle = |#rate: duration = duration:0.5s, v: 'a| -> 'a 'core_throttle;
+let filter = 'core_filter;
+let is_err = 'core_is_err;
+let error = 'core_error;
+let max = 'core_max;
+let mean = 'core_mean;
+let min = 'core_min;
+let once = 'core_once;
+let take = 'core_take;
+let skip = 'core_skip;
+let range = 'core_range;
+let or = 'core_or;
+let bit_and = 'core_bit_and;
+let bit_or = 'core_bit_or;
+let bit_xor = 'core_bit_xor;
+let bit_not = 'core_bit_not;
+let shl = 'core_shl;
+let shr = 'core_shr;
+let uniq = 'core_uniq;
+let queue = |#clock, #flush = null, #flush_before = null, v| 'core_queue;
+let queuefn = |#count = null, #clock, f| 'core_queuefn;
+let hold = 'core_hold;
+let dbg = |#dest = `Stderr, v| 'core_dbg;
+let log = |#dest = `Stdout, msg| 'core_log;
+let print = |#dest = `Stdout, msg| 'core_print;
+let println = |#dest = `Stdout, msg| 'core_println;
+let throttle = |#rate = duration:0.5s, v| 'core_throttle;
 
 let map_values = |m: Map<'k, 'v>| -> Array<'v> 'core_map_values;
 let list_to_array = |l: List<'a>| -> Array<'a> 'core_list_to_array;

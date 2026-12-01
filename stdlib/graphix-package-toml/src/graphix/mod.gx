@@ -1,3 +1,3 @@
-let read = 'b: Concrete |#strict: bool = false, input: [string, bytes]| -> Result<'b, [`TomlError(string), `InvalidCast(string)]> 'toml_read;
-let write_str = 'a: Data |#pretty: bool = false, value: 'a| -> Result<string, `TomlError(string)> 'toml_write_str;
-let write_bytes = 'a: Data |#pretty: bool = false, value: 'a| -> Result<bytes, `TomlError(string)> 'toml_write_bytes
+let read = |#strict = false, input| 'toml_read;
+let write_str = |#pretty = false, value| 'toml_write_str;
+let write_bytes = |#pretty = false, value| 'toml_write_bytes

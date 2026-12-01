@@ -151,9 +151,23 @@ fn lambda_args(i: &mut Input) -> R<LambdaArgs> {
     }
 }
 
+/// `'name`, a builtin: a type variable heading a lambda is bounded
+/// (`'a: T |x| ..`).
+fn builtin_name(i: &mut Input) -> R<ArcStr> {
+    i.attempt(|i| {
+        i.token('\'')?;
+        let name = fname(i)?;
+        i.not_followed_by(|i| i.sptoken(':'))?;
+        Ok(name)
+    })
+}
+
 pub(super) fn lambda(i: &mut Input) -> R<Expr> {
     i.spaces();
     let pos = i.pos();
+    if let Some(name) = i.optional(builtin_name)? {
+        return Ok(ExprKind::Builtin(name).to_expr(pos).ending(i.pos()));
+    }
     let mut tvs = sep_by_tok(i, &tvar_bound, &|i| i.token('|').map(drop))?;
     let mut tvs = flatten_bounds(tvs.drain(..));
     let constraints = Arc::from_iter(tvs.drain(..));
@@ -175,16 +189,8 @@ pub(super) fn lambda(i: &mut Input) -> R<Expr> {
         })
     })?;
     i.spaces();
-    let body = choice!(
-        i,
-        |i| i.attempt(|i| {
-            i.token('\'')?;
-            let name = fname(i)?;
-            i.not_followed_by(|i| i.sptoken(':'))?;
-            Ok(LambdaBody::Builtin(name))
-        }),
-        |i| expr(i).map(LambdaBody::Expr)
-    )?;
+    let body = choice!(i, |i| builtin_name(i).map(LambdaBody::Builtin), |i| expr(i)
+        .map(LambdaBody::Expr))?;
     let end = i.pos();
     let args = Arc::from_iter(args.drain(..));
     Ok(ExprKind::Lambda(Arc::new(LambdaExpr {

@@ -1442,6 +1442,18 @@ fn apply_lambda() {
     assert_eq!(e, pe)
 }
 
+// `'name` alone is a builtin; a name with a bound heads a lambda.
+#[test]
+fn bare_builtin() {
+    let pe = parse_one("'str_trim").unwrap();
+    assert_eq!(ExprKind::Builtin("str_trim".into()).to_expr_nopos(), pe);
+    assert_eq!(format!("{pe}"), "'str_trim");
+    let headed = parse_one("'a: Number |x: 'a| x").unwrap();
+    assert!(matches!(headed.kind, ExprKind::Lambda(_)), "{headed:?}");
+    let bound = parse_one("let trim = 'str_trim").unwrap();
+    assert_eq!(format!("{bound}"), "let trim = 'str_trim");
+}
+
 #[test]
 fn apply_typed_lambda() {
     let e = call(
