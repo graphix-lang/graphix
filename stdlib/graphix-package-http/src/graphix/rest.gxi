@@ -13,21 +13,21 @@ val get: fn(
 ) -> Result<Response, `HTTPError(string)>;
 
 /// POST with JSON Content-Type/Accept headers and optional bearer auth.
-val post: fn(
+val post: fn<'r: sys::io::Read>(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
     ?#max_body: [i64, null],
-    #body: string,
+    #body: [bytes, string, 'r],
     client: Client,
     url: string
 ) -> Result<Response, `HTTPError(string)>;
 
 /// PUT with JSON Content-Type/Accept headers and optional bearer auth.
-val put: fn(
+val put: fn<'r: sys::io::Read>(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
     ?#max_body: [i64, null],
-    #body: string,
+    #body: [bytes, string, 'r],
     client: Client,
     url: string,
 ) -> Result<Response, `HTTPError(string)>;
@@ -42,11 +42,11 @@ val delete: fn(
 ) -> Result<Response, `HTTPError(string)>;
 
 /// PATCH with JSON Content-Type/Accept headers and optional bearer auth.
-val patch: fn(
+val patch: fn<'r: sys::io::Read>(
     ?#bearer: [string, null],
     ?#headers: Array<(string, string)>,
     ?#max_body: [i64, null],
-    #body: string,
+    #body: [bytes, string, 'r],
     client: Client,
     url: string,
 ) -> Result<Response, `HTTPError(string)>;

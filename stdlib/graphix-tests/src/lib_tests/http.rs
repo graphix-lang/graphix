@@ -764,3 +764,32 @@ run!(http_a_stream_past_max_body_is_a_read_error, r#"{
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == "[u16:200, u16:413]")
 }; FuseExpect::Jit);
+
+// rest::post, put and patch take bytes and any Read stream as #body,
+// keeping the default JSON headers.
+run!(http_rest_accepts_bytes_and_streams, r##"{
+    use sys::io::Read;
+    let text = |b: http::Body| Read::read_all_str(b)$;
+    type Slow = Abstract<sys::io::Cursor>;
+    impl Read for Slow {
+        let read = |s, n| Read::read(s.0, select n { k if k > u64:3 => k ~ u64:3, k => k })
+    };
+    let handler = |req: http::Request| {
+        let sent = text(req.body);
+        let ct = select array::find(req.headers, |(k, _)| k == "content-type") {
+            (_, v) => v,
+            null => ""
+        };
+        sent ~ {body: "[req.method] [ct] [sent]", headers: [], status: u16:200}
+    };
+    let server = http::serve(#addr: "127.0.0.1:0", #handler: handler)$;
+    let addr = http::server_addr(server);
+    let client = http::default_client(server)$;
+    let url = "http://[addr]/";
+    let a = http::rest::post(#body: json::write_bytes({a: 1})$, client, url)$;
+    let b = http::rest::put(#body: sys::io::cursor(r#"{"b":2}"#), client, url)$;
+    let c = http::rest::patch(#body: Slow(sys::io::cursor(r#"{"c":3}"#)), client, url)$;
+    (text(a.body), text(b.body), text(c.body))
+}"##, |v: Result<&Value>| {
+    matches!(v, Ok(v) if v.to_string() == r#"["POST application/json {\"a\":1}", "PUT application/json {\"b\":2}", "PATCH application/json {\"c\":3}"]"#)
+}; FuseExpect::Jit);

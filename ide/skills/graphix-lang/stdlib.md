@@ -204,9 +204,9 @@ comes. `request` answers with the head, before the body, and its
 `#max_body: n` makes a read of the body past `n` bytes an error (no
 bound unless said: give one where a body is read whole); `http::get` and
 `http::rest::*` take it too. A body that goes
-out (a reply's `body`, `request`'s `#body`) is `bytes`, a `string`, or
-anything `sys::io::Read`, sent as it is read: a file, a cursor, a reader
-of your own.
+out (a reply's `body`, `request`'s `#body`, `rest::post`/`put`/`patch`'s
+`#body`) is `bytes`, a `string`, or anything `sys::io::Read`, sent as it
+is read: a file, a cursor, a reader of your own.
 
 `sys::net::list(path)` and `list_table(path)` list again every second by
 default, from the first time `path` fires: in a select arm or a callback

@@ -1,7 +1,7 @@
-let send = |method: Method, bearer: [string, null], headers: Array<(string, string)>, max_body: [i64, null], body: [string, null], client: Client, url: string| {
+let send = 'r: sys::io::Read |method: Method, bearer: [string, null], headers: Array<(string, string)>, max_body: [i64, null], body: [bytes, string, 'r, null], client: Client, url: string| {
     let json = select body {
-        string as _ => [("content-type", "application/json"), ("accept", "application/json")],
-        null as _ => [("accept", "application/json")]
+        null as _ => [("accept", "application/json")],
+        _ => [("content-type", "application/json"), ("accept", "application/json")]
     };
     let auth = select bearer {
         string as b => [("authorization", "Bearer [b]")],
@@ -23,14 +23,14 @@ let send = |method: Method, bearer: [string, null], headers: Array<(string, stri
 let get = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, client, url|
     send(`GET, bearer, headers, max_body, null, client, url);
 
-let post = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: string, client, url|
+let post = 'r: sys::io::Read |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: [bytes, string, 'r], client, url|
     send(`POST, bearer, headers, max_body, body, client, url);
 
-let put = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: string, client, url|
+let put = 'r: sys::io::Read |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: [bytes, string, 'r], client, url|
     send(`PUT, bearer, headers, max_body, body, client, url);
 
 let delete = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, client, url|
     send(`DELETE, bearer, headers, max_body, null, client, url);
 
-let patch = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: string, client, url|
+let patch = 'r: sys::io::Read |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: [bytes, string, 'r], client, url|
     send(`PATCH, bearer, headers, max_body, body, client, url)
