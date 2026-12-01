@@ -12,7 +12,7 @@ let xs: Array<i64> = never();
 xs <- select ep { 2 => [1, 2], 6 => [], _ => never() };
 let ys: Array<i64> = never();
 ys <- select ep { 9 => [0, 1, 2], _ => never() };
-let f = |k: i64| { mod m; m::v <- once(k) ~ k * 100; m::get };
+let f = |k: i64| { mod m; m::set(once(k) ~ k * 100); m::get };
 let saved: fn(x: i64) -> i64 = never();
 let fs = array::map(xs, |x| f(x));
 saved <- select ep { 4 => ep ~ fs[1]$, _ => never() };
@@ -40,10 +40,16 @@ const PRINTED: &str = "\
 fn a_function_reads_the_binding_of_a_body_that_went_cold_and_warm() {
     for args in [&["--no-fusion"][..], &[]] {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("m.gxi"), "val v: i64; val get: fn(x: i64) -> i64")
-            .unwrap();
-        fs::write(dir.path().join("m.gx"), "let v = 1; let get = |x: i64| x + v")
-            .unwrap();
+        fs::write(
+            dir.path().join("m.gxi"),
+            "val v: i64; val set: fn(x: i64) -> null; val get: fn(x: i64) -> i64",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("m.gx"),
+            "let v = 1; let set = |x: i64| -> null { v <- x; null }; let get = |x: i64| x + v",
+        )
+        .unwrap();
         let cold = graphix(dir.path(), SOURCE, args, &[CACHE_LOG]);
         assert!(cold.status.success(), "{}", cold.stderr);
         assert_eq!(program_image(&cold), (true, false), "{}", cold.log);

@@ -1150,9 +1150,6 @@ fn check_sig_items<R: Rt>(
             let typ = implementation_type(bind, inner);
             proxy_bind.typ.unbind_tvars();
             check_val(&ctx.env, &inner.name, &proxy_bind.typ, typ)?;
-            if ctx.connect_targets.contains(&proxy_id) {
-                ctx.check_val_written(&inner.name, &proxy_bind.typ, typ)?
-            }
             Ok(inner.name.clone())
         };
         let name = checked().at(n.spec())?;
@@ -1977,40 +1974,6 @@ impl<R: Rt> Module<R> {
                 ctx.builtin_bindings.insert(*outer, info);
             }
         }
-    }
-
-    /// Refuse a write through a `val` of this static module, or of a
-    /// static module in it, that its implementation would not take
-    /// ([`CompileCtx::check_val_written`]), once the statements of the
-    /// block it stands in are checked: a sibling module's check, which
-    /// may have run beside this one's, writes it by then.
-    pub(crate) fn check_written_vals(&self, ctx: &CompileCtx<R>) -> Result<()> {
-        if let Body::Dynamic { .. } = self.body {
-            return Ok(());
-        }
-        let vals = implemented_vals(&ctx.env, &self.sig_binds, &self.nodes);
-        let written = || -> Result<()> {
-            for (i, id, outer) in
-                vals.iter().filter(|v| ctx.connect_targets.contains(&v.2))
-            {
-                let n = &self.nodes[*i];
-                let bind = n.downcast_ref::<Bind<R>>().expect("an implemented val's let");
-                if let (Some(inner), Some(val)) =
-                    (ctx.env.by_id.get(id), ctx.env.by_id.get(outer))
-                {
-                    let typ = implementation_type(bind, inner);
-                    ctx.check_val_written(&inner.name, &val.typ, typ).at(n.spec())?
-                }
-            }
-            for n in self.nodes.iter() {
-                if let crate::NodeView::Module(m) = n.view() {
-                    wrap!(n, m.check_written_vals(ctx))?
-                }
-            }
-            Ok(())
-        };
-        written()
-            .with_context(|| format_compact!("compiling module {}", self.scope.lexical))
     }
 
     /// Run the children's `typecheck1` under the module's private env,

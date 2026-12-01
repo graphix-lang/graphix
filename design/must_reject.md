@@ -393,22 +393,17 @@ definition; pins `lang::types::*_refused_at_its_use`,
 `val` at one type. A val's variable outside a function type is refused
 by a rule that reads the written type alone (`Type::
 variable_outside_functions`), the shallow kind left to its pins
-(`lang::interfaces::val_variable_*`). The rules that hold an
+(`lang::interfaces::val_variable_*`). The rule that holds an
 implementation cell no use copies under a val's variable
-(`module.rs::hold_paired`, trait methods included) and a written val to
-its implementation (`CompileCtx::check_val_written`) need a generated val
-with a variable, or a write through a val over a generic body, which the
-generator does not write; their pins are
+(`module.rs::hold_paired`, trait methods included) needs a generated val
+with a variable, which the generator does not write; its pins are
 `lang::interfaces::*_over_an_outer_binding_refused`,
-`narrow_write_through_a_val_refused`, `bounded_write_through_a_val_refused`,
-`write_through_a_*_val_refused`,
-`write_through_a_val_whose_result_*_refused`,
-`*_alike_named_*_refused`,
-`mut_ref_to_a_*_val_refused`, `mut_ref_to_a_function_field_of_a_generic_val_refused`,
-`write_through_a_typedef_val_after_*_refused`
-and `lang::traits::*method_over_an_outer_binding_refused`,
+`lang::traits::*method_over_an_outer_binding_refused`,
 `*method_value_no_lambda_*_refused`, `method_made_by_a_call_refused`,
-`method_value_read_*_refused`.
+`method_value_read_*_refused`. Direct cross-module writes (`<-` and
+`&mut`) are refused unconditionally (`node::check_same_module_write`),
+pinned in `lang::interfaces::cross_module_*_refused`, `sibling_*_refused`,
+and `lang::modules::a_dynamic_guest_cannot_*`.
 
 ## Labeled and optional arguments across the fuzzer
 

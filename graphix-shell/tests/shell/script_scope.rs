@@ -114,48 +114,64 @@ fn a_root_duplicate_names_the_top_level() {
 /// other name agree whether they stand before or after `mod m`.
 #[test]
 fn a_module_writes_a_holder_through_package() {
-    let main = |after: bool| {
-        let reads = "let z = b.f(\"z\");\n";
-        let (before, after) = if after { ("", reads) } else { (reads, "") };
-        format!(
-            "let s = {{f: |x| x}};\nlet (a, b) = (s, s);\nlet w = b.f(\"w\");\n{before}\
-             mod m;\n{after}{EXIT}println(\"[w] [z] [m::n]\")\n"
-        )
-    };
+    let holder = "let s = {f: |x| x};\nlet (a, b) = (s, s);\nlet w = b.f(\"w\");\n";
+    let reads = "let z = b.f(\"z\");\n";
+    let write = "never<{f: fn(x: i64) -> i64}>();\n";
+    for after in [false, true] {
+        let (before, after_) = if after { ("", reads) } else { (reads, "") };
+        let main = format!(
+            "{holder}{before}package::a <- {write}{after_}{EXIT}println(\"[w] [z] [a.f(1)]\")\n"
+        );
+        let case = format!("same module package path, reads after write: {after}");
+        accepted(&case, &main, &[], "w z 1");
+    }
+    let main = format!("{holder}mod m;\n{EXIT}println(\"[w] [m::n]\")\n");
     let by_path = "package::a <- never<{f: fn(x: i64) -> i64}>();\n\
                    let n = package::a.f(1)\n";
     let by_use = "use package::a;\na <- never<{f: fn(x: i64) -> i64}>();\n\
                   let n = a.f(1)\n";
-    for (case, m) in [("path", by_path), ("use", by_use)] {
-        for after in [false, true] {
-            let case = format!("{case}, reads after the module: {after}");
-            accepted(&case, &main(after), &[("m.gx", m)], "w z 1");
-        }
+    for (case, m) in [("cross-module path", by_path), ("cross-module use", by_use)] {
+        refused(
+            case,
+            &main,
+            &[("m.gx", m)],
+            "belongs to the root module, not this module",
+        );
     }
 }
 
-/// A module below the root whose child writes one of its holder names
-/// through `package::` and its path makes it written there, and so does a
+/// A module below the root writing one of its own holder names through
+/// `package::` and its path makes it written there, and so does a
 /// `self::` write in the holder's own block: the reads of the other name
-/// agree wherever they stand.
+/// agree wherever they stand. A child module writing through `package::`
+/// is refused.
 #[test]
 fn a_holder_written_through_self_or_its_package_path() {
     let holder = "let s = {f: |x| x};\nlet (a, b) = (s, s);\nlet w = b.f(\"w\");\n";
     let reads = "let z = b.f(\"z\");\n";
     let write = "never<{f: fn(x: i64) -> i64}>();\n";
     let main = format!("mod p;\n{EXIT}println(p::out)\n");
-    let m = format!("package::p::a <- {write}let n = package::p::a.f(1)\n");
     for after in [false, true] {
         let (before, after_) = if after { ("", reads) } else { (reads, "") };
-        let p = format!("{holder}{before}mod m;\n{after_}let out = \"[w] [z] [m::n]\"\n");
-        let case = format!("package path, reads after the module: {after}");
-        accepted(&case, &main, &[("p.gx", &p), ("p/m.gx", &m)], "w z 1");
+        let p = format!(
+            "{holder}{before}package::p::a <- {write}{after_}let out = \"[w] [z] [a.f(1)]\"\n"
+        );
+        let case = format!("package path, reads after the write: {after}");
+        accepted(&case, &main, &[("p.gx", &p)], "w z 1");
         let main = format!(
             "{holder}{before}self::a <- {write}{after_}{EXIT}println(\"[w] [z] [a.f(1)]\")\n"
         );
         let case = format!("self, reads after the write: {after}");
         accepted(&case, &main, &[], "w z 1");
     }
+    let m = format!("package::p::a <- {write}let n = package::p::a.f(1)\n");
+    let p = format!("{holder}mod m;\nlet out = \"[w] [m::n]\"\n");
+    refused(
+        "child writes parent through package path",
+        &main,
+        &[("p.gx", &p), ("p/m.gx", &m)],
+        "belongs to module p, not this module",
+    );
 }
 
 fn refused(case: &str, main: &str, files: &[(&str, &str)], says: &str) {
@@ -164,9 +180,8 @@ fn refused(case: &str, main: &str, files: &[(&str, &str)], says: &str) {
     assert!(e.contains(says), "{case}: refused with {e}");
 }
 
-/// A module aliased through `package::` from the script or a module
-/// beside it is written through the alias, so its generic let is one
-/// instance.
+/// Taking a writable reference to another module's binding through a
+/// `package::` alias is refused, from parent and sibling alike.
 #[test]
 fn a_write_through_a_package_alias_names_the_modules_let() {
     let m = ("m.gx", "let s = {g: |x| x};\nlet j = s.g;\nlet w = s.g\n");
@@ -177,7 +192,7 @@ fn a_write_through_a_package_alias_names_the_modules_let() {
             "mod m;\nuse package::m as q;\nlet r = &mut q::j;\n*r <- |x: i64| x + 1;\n{uses}"
         ),
         &[m],
-        "does not contain string",
+        "cannot take a writable reference (&mut) to `j`: it belongs to module m",
     );
     refused(
         "sibling",
@@ -186,23 +201,23 @@ fn a_write_through_a_package_alias_names_the_modules_let() {
             m,
             ("n.gx", "use package::m as q;\nlet r = &mut q::j;\n*r <- |x: i64| x + 1\n"),
         ],
-        "does not contain string",
+        "cannot take a writable reference (&mut) to `j`: it belongs to module m",
     );
-    accepted(
+    refused(
         "sibling-other",
         &format!("mod m;\nmod n;\n{uses}"),
         &[
             m,
             ("n.gx", "use package::m as q;\nlet r = &mut q::w;\n*r <- |x: i64| x + 1\n"),
         ],
-        r#"(1, "s")"#,
+        "cannot take a writable reference (&mut) to `w`: it belongs to module m",
     );
 }
 
 /// A function body compiles after the lets it writes are checked: a write
-/// in one through `self::`, `package::`, a module's `super::` (a path, a
-/// `&mut`, an import) or under a nested block's glob that does not provide
-/// the name makes its let one instance, so a write at one type runs.
+/// in one through `self::`, `package::`, or under a nested block's glob
+/// that does not provide the name makes its let one instance, so a write
+/// at one type runs. Cross-module writes through `super::` are refused.
 #[test]
 fn a_function_body_s_write_makes_its_let_one_instance() {
     let holder = "let s = {f: |x| x};\nlet j = s.f;\n";
@@ -245,6 +260,11 @@ fn a_function_body_s_write_makes_its_let_one_instance() {
             "use super::j;\nlet g = |v: i64| { j <- |x: i64| x + 1; v };\nlet n = g(1)\n",
         ),
     ] {
-        accepted(case, &main, &[("m.gx", m)], "(1, 1)");
+        refused(
+            case,
+            &main,
+            &[("m.gx", m)],
+            "belongs to the root module, not this module",
+        );
     }
 }

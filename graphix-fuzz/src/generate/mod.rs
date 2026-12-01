@@ -293,8 +293,10 @@ pub(crate) fn chance(rng: &mut Rng, p: f64) -> bool {
 /// What a name in scope is bound to.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Entry {
-    /// A value of the typed vocabulary.
+    /// A value of the typed vocabulary declared in the current module.
     Val(GenType),
+    /// A value imported from another module (readable, not writable).
+    Foreign(GenType),
     /// An explicitly-polymorphic numeric lambda, callable with all args
     /// at any one numeric type; the result type follows the argument type.
     Poly { arity: usize },
@@ -392,6 +394,10 @@ impl GenCtx {
         self.push_entry(name, Entry::Val(ty))
     }
 
+    fn push_foreign(&mut self, name: String, ty: GenType) {
+        self.push_entry(name, Entry::Foreign(ty))
+    }
+
     fn push_entry(&mut self, name: String, entry: Entry) {
         // path-qualified module callables are reference-only vocabulary
         if !name.contains("::") && !self.collision_pool.contains(&name) {
@@ -455,8 +461,20 @@ impl GenCtx {
         self.visible_entries()
             .into_iter()
             .filter_map(|(n, e)| match e {
-                Entry::Val(t) => Some((n, t)),
+                Entry::Val(t) | Entry::Foreign(t) => Some((n, t)),
                 Entry::Poly { .. } | Entry::Opaque => None,
+            })
+            .collect()
+    }
+
+    /// The visible values declared in the current module (writable via
+    /// `<-` or `&mut`).
+    fn local_values(&self) -> Vec<(&str, &GenType)> {
+        self.visible_entries()
+            .into_iter()
+            .filter_map(|(n, e)| match e {
+                Entry::Val(t) if !n.contains("::") => Some((n, t)),
+                _ => None,
             })
             .collect()
     }
@@ -464,6 +482,14 @@ impl GenCtx {
     /// Visible bindings of type `ty`.
     fn vars_of(&self, ty: &GenType) -> Vec<&str> {
         self.visible_values()
+            .into_iter()
+            .filter_map(|(n, t)| (t == ty).then_some(n))
+            .collect()
+    }
+
+    /// Visible same-module bindings of type `ty`.
+    fn local_vars_of(&self, ty: &GenType) -> Vec<&str> {
+        self.local_values()
             .into_iter()
             .filter_map(|(n, t)| (t == ty).then_some(n))
             .collect()

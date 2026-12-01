@@ -228,23 +228,18 @@ whose writers share one type: declare `f` at one type.
 A `val` whose type holds a variable is generic wherever its function
 types stand: in a struct (`val c: {f: fn(x: 'a) -> 'a}`), an array or a
 type alias, and with its own quantifiers written (`val f: fn<'a:
-Any>(..)`) or not; each use takes it at its own types. What is written
-through it must be as general as it is (`m::c <- {f: |x| x}`, not `{f:
-|x: i64| -> i64 x}`), each of its function types on its own, and a
-writable reference to it is refused where the referenced place holds
-one of its variables: `&mut m::c` and `&mut m::c.f` are, `&mut m::c.n`
-over a field `n: i64` is not. A function type with quantifiers of its
-own stands only as the val's whole type: inside its data, `val c: {f:
-fn<'b: Any>(x: 'b) -> 'b}`, it is refused. A name
-that copies a generic `val` and is written, `let g = m::c; g <- ..`, is
-one instance of it: what is written decides its type for every use of
-`g`.
+Any>(..)`) or not; each use takes it at its own types. A function type
+with quantifiers of its own stands only as the val's whole type: inside
+its data, `val c: {f: fn<'b: Any>(x: 'b) -> 'b}`, it is refused. A name
+that copies a generic `val` and is written locally, `let g = m::c; g <-
+..`, is one instance of it: what is written decides its type for every
+use of `g`.
 
-A `val` declared at one type over a generic implementation can be
-called, but what is written through it (`m::f <- ..`, or through `&mut
-m::f`) lands on the implementation, which other uses take at other
-types, so a `val` something writes must fit its implementation:
-annotate the implementation's `let` with the val's type.
+Direct writes (`<-`) and writable references (`&mut`) are restricted to
+bindings declared in the same module. A `val` exported by another module
+is read-only from outside; to allow callers to write to module state,
+export a writable reference (`val v: &mut T`, written via `*m::v <- ..`)
+or a setter function.
 
 ## Module Hierarchies
 

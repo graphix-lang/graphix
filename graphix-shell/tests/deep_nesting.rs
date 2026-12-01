@@ -1774,7 +1774,7 @@ fn a_foreign_write_refusal_beside_a_shared_type_dag_is_linear() {
         &[
             ("main.gx", &main),
             ("m.gxi", "val y: i64;\n"),
-            ("m.gx", "let y = { super::a <- 1; 1 };\n"),
+            ("m.gx", "let y = super::a + 1;\n"),
         ],
         10 * BILLION,
     );

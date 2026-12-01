@@ -329,19 +329,16 @@ call's result is one instance, so write a lambda in its place, <code>let k = |x|
 whose writers share one type: declare <code>f</code> at one type.</p>
 <p>A <code>val</code> whose type holds a variable is generic wherever its function
 types stand: in a struct (<code>val c: {f: fn(x: 'a) -&gt; 'a}</code>), an array or a
-type alias, and with its own quantifiers written (<code>val f: fn&lt;'a: Any&gt;(..)</code>) or not; each use takes it at its own types. What is written
-through it must be as general as it is (<code>m::c &lt;- {f: |x| x}</code>, not <code>{f: |x: i64| -&gt; i64 x}</code>), each of its function types on its own, and a
-writable reference to it is refused where the referenced place holds
-one of its variables: <code>&amp;mut m::c</code> and <code>&amp;mut m::c.f</code> are, <code>&amp;mut m::c.n</code>
-over a field <code>n: i64</code> is not. A function type with quantifiers of its
-own stands only as the val's whole type: inside its data, <code>val c: {f: fn&lt;'b: Any&gt;(x: 'b) -&gt; 'b}</code>, it is refused. A name
-that copies a generic <code>val</code> and is written, <code>let g = m::c; g &lt;- ..</code>, is
-one instance of it: what is written decides its type for every use of
-<code>g</code>.</p>
-<p>A <code>val</code> declared at one type over a generic implementation can be
-called, but what is written through it (<code>m::f &lt;- ..</code>, or through <code>&amp;mut m::f</code>) lands on the implementation, which other uses take at other
-types, so a <code>val</code> something writes must fit its implementation:
-annotate the implementation's <code>let</code> with the val's type.</p>
+type alias, and with its own quantifiers written (<code>val f: fn&lt;'a: Any&gt;(..)</code>) or not; each use takes it at its own types. A function type
+with quantifiers of its own stands only as the val's whole type: inside
+its data, <code>val c: {f: fn&lt;'b: Any&gt;(x: 'b) -&gt; 'b}</code>, it is refused. A name
+that copies a generic <code>val</code> and is written locally, <code>let g = m::c; g &lt;- ..</code>, is one instance of it: what is written decides its type for every
+use of <code>g</code>.</p>
+<p>Direct writes (<code>&lt;-</code>) and writable references (<code>&amp;mut</code>) are restricted to
+bindings declared in the same module. A <code>val</code> exported by another module
+is read-only from outside; to allow callers to write to module state,
+export a writable reference (<code>val v: &amp;mut T</code>, written via <code>*m::v &lt;- ..</code>)
+or a setter function.</p>
 <h2 id="module-hierarchies"><a class="header" href="#module-hierarchies">Module Hierarchies</a></h2>
 <p>For module hierarchies, each level can have its own interface. Here's an example
 structure:</p>

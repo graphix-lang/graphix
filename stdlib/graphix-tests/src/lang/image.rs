@@ -1159,17 +1159,19 @@ async fn a_restored_module_hears_its_interface() -> Result<()> {
         vec![VfsResolver::new(ahash::AHashMap::from_iter([
             (
                 netidx_core::path::Path::from("/m.gxi"),
-                VfsEntry::from(literal!("val x: i64; val y: i64")),
+                VfsEntry::from(literal!("val x: &mut i64; val y: i64")),
             ),
             (
                 netidx_core::path::Path::from("/m.gx"),
-                VfsEntry::from(literal!("let x = 0; let y = x + 1")),
+                VfsEntry::from(literal!(
+                    "let cell = 0; let x = &mut cell; let y = cell + 1"
+                )),
             ),
         ]))]
     };
     let program = literal!(
         "mod m; let n = 0; select n { k if k < 3 => n <- k + 1, _ => never() }; \
-         m::x <- n ~ n * 10; m::y"
+         *m::x <- n ~ n * 10; m::y"
     );
     let (tx, mut cold_rx) = mpsc::channel(10);
     let (reg_tx, _reg_rx) = oneshot::channel();
@@ -1437,24 +1439,32 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
 /// each carry their holds.
 #[tokio::test]
 async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> {
+    let cfg_with_f = |tx| -> Result<graphix_rt::GXConfigBuilder<NoExt>> {
+        let mut ctx = graphix_rt::GXRt::<NoExt>::new_state()?;
+        let (modules, root) =
+            graphix_package::register_packages(&mut ctx, TEST_REGISTER.iter().copied())?;
+        let root: ArcStr =
+            format!("{root};\nlet f = |s: string| -> i64 str::len(s)").into();
+        Ok(graphix_rt::GXConfig::builder(ctx, tx).root(root).resolvers(vec![modules]))
+    };
     let fused = graphix_compiler::BitFlags::empty();
     let walked = CFlag::FusionDisabled.into();
     for (program, flags) in [
-        ("str::len(\"abc\")", walked),
-        ("{ let h = str::len; h(\"abc\") }", walked),
-        ("{ let g = |s: string| -> i64 str::len(s); g(\"abc\") }", walked),
+        ("f(\"abc\")", walked),
+        ("{ let h = f; h(\"abc\") }", walked),
+        ("{ let g = |s: string| -> i64 f(s); g(\"abc\") }", walked),
         (
-            "{ let g = |s: string| -> i64 str::len(s); \
+            "{ let g = |s: string| -> i64 f(s); \
              let b = false; select b { true => g(\"abc\"), false => 0 } }",
             walked,
         ),
-        ("{ let g = |s: string| -> i64 str::len(s) + 1; g(\"abc\") }", fused),
+        ("{ let g = |s: string| -> i64 f(s) + 1; g(\"abc\") }", fused),
     ] {
         let (tx, _rx) = mpsc::channel(10);
         let (reg_tx, _reg_rx) = oneshot::channel();
         let (prog_tx, prog_rx) = oneshot::channel();
         let cold = TestCtx::start(
-            config(tx, TEST_REGISTER, vec![], |_| {})?
+            cfg_with_f(tx)?
                 .flags(flags)
                 .registration(RegistrationImage::save(reg_tx))
                 .program(Load::Text(program.into()))
@@ -1470,9 +1480,7 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
         cold.shutdown().await;
         let (tx, _rx) = mpsc::channel(10);
         let warm = TestCtx::start(
-            config(tx, TEST_REGISTER, vec![], |_| {})?
-                .flags(flags)
-                .registration(RegistrationImage::load(image)),
+            cfg_with_f(tx)?.flags(flags).registration(RegistrationImage::load(image)),
         )
         .await?;
         assert!(
@@ -1480,11 +1488,17 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
             "{program}: the warm runtime compiled cold"
         );
         let root = warm.rt.program().await?.expect("the program restored");
-        let write = || warm.rt.compile(literal!("str::len <- |s: string| 0"));
+        let write = || warm.rt.compile(literal!("f <- |s: string| 0"));
         let e = write().await.expect_err(program);
-        assert!(format!("{e:#}").contains("len cannot be written"), "{program}: {e:#}");
+        assert!(format!("{e:#}").contains("f cannot be written"), "{program}: {e:#}");
         drop(root);
         write().await?;
+        let stdlib_e =
+            warm.rt.compile(literal!("str::len <- |s: string| 0")).await.unwrap_err();
+        assert!(
+            format!("{stdlib_e:#}").contains("belongs to module str, not this module"),
+            "{program}: {stdlib_e:#}"
+        );
         warm.shutdown().await;
     }
     Ok(())

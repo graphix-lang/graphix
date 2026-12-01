@@ -2352,6 +2352,10 @@ impl<R: Rt> ByRef<R> {
                 Referent::Channel(c) => ((&**c as &dyn Any).downcast_ref::<Ref>(), None),
             };
             if let Some(r) = named {
+                if let Some(bind) = ctx.env.by_id.get(&r.id) {
+                    super::check_same_module_write(bind, scope, true)
+                        .map_err(|e| e.at(&spec))?;
+                }
                 if narrows_generic(ctx, r)
                     && place.is_none_or(|p| p.part_holds_generic(ctx, r))
                 {

@@ -83,3 +83,31 @@ async fn suspend_receiver_survives_an_unwinding_display() -> Result<()> {
     let _ = done.await??;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mouse_is_written_through_its_exported_mut_ref() -> Result<()> {
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::paragraph::paragraph;
+*tui::mouse <- true;
+let label = "mouse=[*tui::mouse]";
+let result = paragraph(&label)
+"#,
+    )
+    .await?;
+    h.wait_for(|h| Ok(h.render_lines()?.iter().any(|l| l.contains("mouse=true"))))
+        .await?;
+    let err = TuiTestHarness::new(
+        r#"
+use tui::paragraph::paragraph;
+tui::mouse <- true;
+let result = paragraph(&"x")
+"#,
+    )
+    .await
+    .err()
+    .expect("direct write to tui::mouse must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("belongs to module tui, not this module"), "{msg}");
+    Ok(())
+}

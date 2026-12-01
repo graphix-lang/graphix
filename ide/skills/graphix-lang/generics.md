@@ -496,20 +496,13 @@ ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, x: P<'a, 'b>| x; let
 ## Writes to a generic binding
 
 A write the compiler meets only after the binding was made generic (a
-module's `val` written from outside it, a REPL `let` written by a later
-input) must be as general as the binding, and a `&mut` of it is refused:
-to write it at one type, write that type on its `let` or `val`. A sample
-is no binding: `m::c <- t ~ {f: |x| x}` holds one instance and is
-refused, where the direct `m::c <- {f: |x| x}` names its lambda.
-
-```graphix,cases
-no "a generic binding, so what is written to it must be as general" let st = mod m dynamic { sig { val j: fn(x: 'a) -> 'a }; source "let j = |x| x" }; m::j <- |x: i64| x; st
-ok let st = mod m dynamic { sig { val j: fn(x: 'a) -> 'a }; source "let j = |x| x" }; m::j <- |x| x; st
-no "a writable reference to it would let a write narrow it" let st = mod m dynamic { sig { val j: fn(x: 'a) -> 'a }; source "let j = |x| x" }; let r = &mut m::j; st
-ok let st = mod m dynamic { sig { val j: fn(x: i64) -> i64 }; source "let j = |x| x" }; m::j <- |x: i64| x + 1; st
-no "it holds a type variable of the code around the write" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; let t = 1; m::c <- t ~ {f: |x| x}; st
-ok let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; m::c <- {f: |x| x}; st
-```
+REPL `let` written by a later input) must be as general as the binding,
+and a `&mut` of it is refused: to write it at one type, write that type
+on its `let`. A sample is no binding: `c <- t ~ {f: |x| x}` holds one
+instance and is refused, where the direct `c <- {f: |x| x}` names its
+lambda. Direct writes (`<-`) and `&mut` are restricted to bindings
+declared in the same module, so another module's `val` cannot be written
+directly at all (export a `&mut` or a setter function instead).
 
 ## A generic function at a written function type
 

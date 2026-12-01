@@ -224,16 +224,21 @@ the val's (`branch::VarAliases`, given to the runtime and the cycle's
 event at `ExecCtx::apply_deferred`; the runtime's store, reader and
 notify calls take the `branch::Var` an id names, resolved by each table
 a read or delivery consults, `VarAliases::var_of`): the body's `let` publishes to the
-val, its readers read it, a `<-` or a write through `&mut` to either
-waits in the val's one queue, in the order the writes were made, each
-landing on the value the one before it left, and a level written
-through either replaces the one waiting before it. A wake's re-raise
-of a seq machine's own name in the body (`design/sleep_and_wake.md`) is
-taken back by the block around the module, as a block's own is. A `<-` marks the binding it names, and its
-typing is that binding's; whether the variable is written reads every
-name, so a call through either binds statically only where neither is
-written (`CompileCtx::rebinds`) and a woken `let` keeps what was
-written through the `val` (`CompileCtx::var_written`); a seq's plan
+val, its readers read it, a `<-` in the body or a write through an
+exported `&mut` waits in the val's one queue, in the order the writes
+were made, each landing on the value the one before it left, and a
+level written through either replaces the one waiting before it. A
+wake's re-raise of a seq machine's own name in the body
+(`design/sleep_and_wake.md`) is taken back by the block around the
+module, as a block's own is. Direct `<-` and `&mut` are restricted to
+bindings declared in the same module (`node::check_same_module_write`:
+`mod_root(&bind.scope) == mod_root(&scope.lexical)`), so a module's
+`val` and a dynamic module's `sig` imports are read-only from outside;
+external writes go through an explicitly exported `&mut` (`*r <- v`) or
+a setter function. Whether a variable is written reads every name in its
+join, so a call through either binds statically only where nothing
+writes the implementing binding (`CompileCtx::rebinds`) and a woken
+`let` keeps what was written (`CompileCtx::var_written`); a seq's plan
 counts the pair one variable (`design/dependency_summaries.md` §3).
 
 The joins are one table (`StaticCallees`), shared by the runtime and
@@ -830,51 +835,26 @@ place of a signature variable a call decides first"). Pins: `lang::interfaces`
 `lang::traits::method_variable_in_two_bounds_*`,
 `method_variables_each_in_one_bound_*`.
 
-What is written through a val lands on the implementation, the pair
-being one variable, and every use takes the implementation's generic
-variables at its own types; so a val something writes must fit its
-implementation: a copy of the val's type contained in the
-implementation's, the implementation's variables rigid, none taking a
-bound its own bounds do not imply (`CompileCtx::check_val_written`).
-The copy's variables are solved by every position that meets them: in
-an argument one takes the implementation's part as a lower bound rather
-than binding to it (`ContainsFlags::LowerInArgs`), so `val f: fn(x: 'a)
--> B<'a>` over `let f = |x| B(x)` (`fn(x: 'x) -> B<'c>`, `'c` above
-`'x`) fits, `'a` being `'c`.
-Within one compile a `<-` or `&mut` among a block's statements compiles
-before the module checks, so the module's check asks it of a val that
-is a `<-` target; a later compile's write or `&mut` through a val
-already joined asks it as it marks the target
-(`CompileCtx::mark_connect_target`). One in a lambda body compiles at
-its definition's check, and in a sibling module that check may run
-beside the val's module's own: a write there through a sibling's val
-(`Env::in_sibling`) is not judged as it marks the target, and once a
-block's statements are checked each of its static modules, and the
-static modules in them, asks it again of every val a write reached
-(`Module::check_written_vals`), so the verdict and its message do not
-depend on which check ran first. The val as a
-whole is held, not each value written: `m::f <- |x| x` over `val f:
-fn(x: i64) -> i64` and a generic implementation is refused too.
+Direct writes (`<-`) and `&mut` are restricted to bindings declared in
+the same module (`node::check_same_module_write`): `Connect::compile`
+and `ByRef::compile` (when `Mutability::Mut` targets a named binding or
+a place rooted at one) compare `mod_root(&bind.scope) ==
+mod_root(&scope.lexical)`. This single rule enforces module
+encapsulation across packages, static submodules, and dynamic module
+`sig` imports alike. External mutation requires an explicitly exported
+`&mut T` (`ConnectDeref`, `*r <- v`) or a setter function. Because
+external code can never directly target a `val` proxy, `val`s are never
+written from outside and the intra-block written-lets pre-pass never
+descends into static child modules.
 
 A val generic in a variable, wherever its function types stand (a
 struct, an array, a typedef's arguments) and whether it writes its own
 quantifiers (`fn<'a: ..>`) or not, is read as a copy
 (`Type::scheme_read`, which copies a typedef application whose arguments
 hold a cell a copy takes, `Type::copied_outside_functions`, as it copies
-a function type), and holds a write through it as any generalized
-binding does: the value written must fit a copy of the val's type with
-its variables rigid, held by cell (two function types the copy took
-apart name their variables alike), a variable that stands only in a
-quantifier's bound included, and carry none of them out
-(`Connect::typecheck0_with`). `CompileCtx::monomorphic`, which makes that
-copy, instantiates a typedef's arguments as one, since they stand for
-what its body holds. A writable reference to a val is refused where the
-val is generic (`CompileCtx::generalized_earlier`, which counts a
-declared signature's own quantifiers, its scheme's), and one to a place of it where
-the place's type holds such a cell (`crate::holds_generic`, at the
-reference's check). A name that aliases a generalized binding and is
-written (`let g = m::c; g <- ..`) holds an instance of its own, the
-value restriction (`Bind::forwards`).
+a function type). A name that aliases a generalized binding and is
+written locally (`let g = m::c; g <- ..`) holds an instance of its own,
+the value restriction (`Bind::forwards`).
 
 ## Resolution
 
@@ -1097,15 +1077,17 @@ netidx-aware embedder (`ShellBuilder::setup_context`,
   of its own; a run of them checks in parallel, after the statements
   before it. Siblings reach each other only through interfaces: an impl
   a body adds undeclared is hidden from its siblings' checks
-  (`Env::hidden_impls`) and seen after them, a write through a sibling's
-  `val` is judged against its implementation once all are checked
-  (`Module::check_written_vals`), and a module's check that
+  (`Env::hidden_impls`) and seen after them, and a module's check that
   would write a cell created outside the module is refused and the
   write not made (`tvar::decided`; annotate the binding it would
   decide; `design/parallel_compile.md`); a raise of nothing joins no
   handler (`error::join_raised`), and an error the body raises to the
   function around the module, whose throws are a cell only its check
-  writes, is refused: catch it inside the module. A job a compile puts on a shared pool runs
+  writes, is refused: catch it inside the module. Direct writes (`<-`)
+  and `&mut` are restricted to bindings declared in the same module
+  (`node::check_same_module_write`), so cross-module, cross-package, and
+  dynamic-import writes require an explicitly exported `&mut` or setter
+  function. A job a compile puts on a shared pool runs
   under its spawner's `tvar::TaskContext` (task, level; the thread's
   foreign-write record set aside), never the thread's: a runtime
   compiles on its own pool (`Control::eval_pool`), and a worker blocked
@@ -1124,9 +1106,4 @@ netidx-aware embedder (`ShellBuilder::setup_context`,
   other method and a val's implementation by level). A val whose type
   holds a variable, its own quantifiers and a typedef's arguments
   included, is generic (`Env::poly_binds`): each read copies it, a
-  typedef's arguments as its function types (`Type::scheme_read`), and
-  it is held as an earlier compile's generalized binding is above. A val
-  something writes
-  (`<-`, `&mut`, in any compile) must fit its implementation, whose
-  variables are held rigid with their bounds
-  (`CompileCtx::check_val_written`).
+  typedef's arguments as its function types (`Type::scheme_read`).

@@ -378,14 +378,13 @@ run!(
         let f = s.g
     "#; FuseExpect::None);
 
-// A let of a module without an interface that a write from outside names
-// (`&mut m::j`, `m::j <-`, through an import) is written, so one instance,
-// whatever generic form its value takes.
-macro_rules! written_from_outside {
-    ($($name:ident => $body:expr, $test:expr,)*) => {$(
+// Direct writes (`<-`) and `&mut` to another module's binding are refused,
+// whether named by path, import, alias, or glob.
+macro_rules! cross_module_write_refused {
+    ($($name:ident => $body:expr, $test:expr, $says:expr,)*) => {$(
         run!(
             $name,
-            refused("does not contain string"),
+            refused($says),
             "/test.gx" => $test,
             "/test/m.gx" => $body
         );
@@ -395,55 +394,28 @@ macro_rules! written_from_outside {
 const WRITTEN_J: &str = "mod m; let r = &mut m::j; *r <- |x: i64| x + 1; \
      let result = (m::j(1), m::j(\"s\"))";
 
-written_from_outside! {
-    a_module_s_field_alias_a_parent_writes_is_one_instance =>
+cross_module_write_refused! {
+    a_module_s_binding_cannot_be_mut_refd_by_parent =>
         "let s = {g: |x| x}; let j = s.g", WRITTEN_J,
-    a_module_s_function_alias_a_parent_writes_is_one_instance =>
-        "let f = |x| x; let j = f", WRITTEN_J,
-    a_module_s_block_alias_a_parent_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = { let n = 1; s.g }", WRITTEN_J,
-    a_module_s_holder_a_parent_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = s",
-        "mod m; let r = &mut m::j; *r <- {g: |x: i64| x + 1}; \
-         let result = (m::j.g(1), m::j.g(\"s\"))",
-    a_module_s_alias_a_parent_imports_and_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = s.g",
-        "mod m; use m::j; let r = &mut j; *r <- |x: i64| x + 1; \
-         let result = (j(1), j(\"s\"))",
-    a_module_a_parent_aliases_and_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = s.g",
-        "mod m; use m as q; let r = &mut q::j; *r <- |x: i64| x + 1; \
-         let result = (m::j(1), m::j(\"s\"))",
-    a_module_a_parent_aliases_through_self_and_writes_is_one_instance =>
+        "cannot take a writable reference (&mut) to `j`: it belongs to module test::m",
+    a_module_s_binding_cannot_be_written_by_parent =>
         "let f = |x| x; let j = f",
-        "mod m; use self::m as q; let r = &mut q::j; *r <- |x: i64| x + 1; \
-         let result = (m::j(1), m::j(\"s\"))",
-    a_module_s_holder_a_parent_aliases_and_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = s",
-        "mod m; use m as q; let r = &mut q::j; *r <- {g: |x: i64| x + 1}; \
-         let result = (m::j.g(1), m::j.g(\"s\"))",
-    a_module_a_parent_s_block_aliases_and_writes_is_one_instance =>
+        "mod m; m::j <- |x: i64| x + 1; let result = m::j(1)",
+        "cannot write `j`: it belongs to module test::m",
+    a_module_s_binding_cannot_be_written_through_import =>
         "let s = {g: |x| x}; let j = s.g",
-        "mod m; let z = { use m as q; let r = &mut q::j; *r <- |x: i64| x + 1; 0 }; \
-         let result = (m::j(1), m::j(\"s\"))",
-    a_module_a_parent_s_seq_step_aliases_and_writes_is_one_instance =>
+        "mod m; use m::j; let r = &mut j; *r <- |x: i64| x + 1; let result = j(1)",
+        "cannot take a writable reference (&mut) to `j`: it belongs to module test::m",
+    a_module_s_binding_cannot_be_written_through_alias =>
         "let s = {g: |x| x}; let j = s.g",
-        "mod m; use m as q; let result = seq { let rj = &mut q::j; \
-         *rj <- |x: i64| x + 1; let a = 0; (m::j(1), m::j(\"s\")) }",
-    a_module_a_parent_s_block_globs_over_a_let_and_writes_is_one_instance =>
+        "mod m; use m as q; let r = &mut q::j; *r <- |x: i64| x + 1; let result = m::j(1)",
+        "cannot take a writable reference (&mut) to `j`: it belongs to module test::m",
+    a_module_s_binding_cannot_be_written_through_glob =>
         "let s = {g: |x| x}; let j = s.g",
         "mod m; let j = |x: i64| x; \
          let z = { use m::*; let r = &mut j; *r <- |x: i64| x + 1; 0 }; \
-         let result = (m::j(1), m::j(\"s\"))",
-    a_module_s_function_alias_a_parent_s_block_globs_over_a_let_and_writes_is_one_instance =>
-        "let f = |x| x; let j = f",
-        "mod m; let j = |x: i64| x; \
-         let z = { use m::*; let r = &mut j; *r <- |x: i64| x + 1; 0 }; \
-         let result = (m::j(1), m::j(\"s\"))",
-    a_module_a_parent_s_seq_statement_globs_over_a_let_and_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = s.g",
-        "mod m; let j = |x: i64| x; let result = seq { \
-         { use m::*; let r = &mut j; *r <- |x: i64| x + 1 }; (m::j(1), m::j(\"s\")) }",
+         let result = m::j(1)",
+        "cannot take a writable reference (&mut) to `j`: it belongs to module test::m",
 }
 
 // A name a pattern takes out of a generalized binding, which something
@@ -500,28 +472,8 @@ run!(
     FuseExpect::None
 );
 
-// A function body compiles after the definitions it reads are checked: a
-// write in it the block's walk does not see finds the binding generic, so
-// what it writes must be as general.
-macro_rules! written_after_the_check {
-    ($($name:ident => $test:expr,)*) => {$(
-        run!(
-            $name,
-            refused_renumbered(
-                "test::m::j is fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, \
-                 a generic binding, so what is written to it must be as general, and \
-                 '_2: unbound within fn(x: '_0_1: unbound within '_1_1: unbound) -> \
-                 '_1_1: unbound is not: it holds a type variable of the code around the \
-                 write; to write it at one type, write that type on its let"
-            ),
-            "/test.gx" => $test,
-            "/test/m.gx" => "let s = {g: |x| x}; let j = s.g"
-        );
-    )*};
-}
-
-// A refused write names the binding it reached by its module path, and a
-// package's binding, which the program cannot annotate, gets no hint.
+// A write a glob sends to a package's binding is refused as a cross-module
+// write, naming the owning package module.
 run!(
     a_write_a_glob_sends_to_a_package_s_binding_names_it,
     r#"{
@@ -530,95 +482,23 @@ run!(
         let r = { use array::*; let g = |v: i64| { len <- |x: i64| x + 1; v }; g(1) };
         (len("a"), r)
     }"#,
-    |v: Result<&Value>| matches!(v, Err(e) if {
-        let e = format!("{e:#}");
-        e.contains("array::len is fn(a: Array<'a: unbound>) -> i64, a generic binding, \
-                    so what is written to it must be as general, and fn(x: i64) -> i64 \
-                    is not")
-            && !e.contains("to write it at one type")
-    })
+    refused("cannot write `len`: it belongs to module array, not this module")
 );
 
-written_after_the_check! {
-    a_module_s_alias_a_parent_s_lambda_writes_is_held_to_its_scheme =>
-        "mod m; let set = |v| { m::j <- v; null }; let z = set(|x: i64| x + 1); \
-         let result = (m::j(1), m::j(\"s\"))",
-    a_module_s_alias_a_parent_s_lambda_writes_through_an_alias_is_held_to_its_scheme =>
-        "mod m; use m as q; let set = |v| { q::j <- v; null }; \
-         let z = set(|x: i64| x + 1); let result = (m::j(1), m::j(\"s\"))",
-}
-
+// Cross-module writes from a child module (`super::` or `use super::`) or a
+// sibling module are refused.
 run!(
-    a_module_s_annotated_alias_a_parent_s_lambda_writes_takes_its_one_type,
-    prints("[i64:1, i64:0]"),
-    "/test.gx" => "mod m; let set = |v| { m::j <- v; 0 }; let z = set(|x: i64| x + 1); \
-                   let result = (m::j(1), z)",
-    "/test/m.gx" => "let s = {g: |x| x}; let j: fn(x: i64) -> i64 = s.g"; FuseExpect::None
-);
-
-// A glob in a nested block names what it provides before a let outside
-// the block: the module's let, not the parent's, is written.
-run!(
-    a_parent_s_let_a_nested_glob_shadows_is_generic,
-    prints(r#"[i64:1, "s", i64:5]"#),
-    "/test.gx" => "mod m; let s = {g: |x| x}; let j = s.g; \
-                   let z = { use m::*; let r = &mut j; *r <- |x: i64| x; 0 }; \
-                   let result = (j(1), j(\"s\"), m::j(5))",
-    "/test/m.gx" => "let j = |x: i64| x"; FuseExpect::None
+    a_child_cannot_write_parent_binding,
+    refused("cannot write `j`: it belongs to module test, not this module"),
+    "/test.gx" => "let s = {f: |x| x}; let j = s.f; mod m; let result = (j(1), m::n)",
+    "/test/m.gx" => "let g = |v: i64| { super::j <- |x: i64| x + 1; v }; let n = g(1)"
 );
 
 run!(
-    a_parent_s_let_a_nested_glob_of_an_interface_shadows_is_generic,
-    prints(r#"[i64:1, "s", i64:0]"#),
-    "/test.gx" => "mod m; let s = {g: |x| x}; let j = s.g; \
-                   let z = { use m::*; let r = &mut j; *r <- |x: i64| x + 1; 0 }; \
-                   let result = (j(1), j(\"s\"), z)",
-    "/test/m.gxi" => "val j: fn(x: i64) -> i64",
-    "/test/m.gx" => "let j = |x: i64| x"; FuseExpect::None
-);
-
-// A write in a module's function body compiles at its definition's check,
-// after the parent's lets: a glob in the block around the `mod` hides
-// nothing from it, and it is held to one instance.
-run!(
-    a_module_s_function_body_writes_past_a_nested_glob_is_one_instance,
-    prints("[i64:1, i64:1]"),
-    "/test.gx" => "let s = {f: |x| x}; let j = s.f; \
-                   let r = { use array::*; mod m; m::n }; \
-                   let result = (j(1), r)",
-    "/test/m.gx" => "let g = |v: i64| { super::j <- |x: i64| x + 1; v }; let n = g(1)";
-    FuseExpect::None
-);
-
-run!(
-    a_module_s_function_body_writes_through_an_import_past_a_nested_glob,
-    prints("[i64:1, i64:1]"),
-    "/test.gx" => "let s = {f: |x| x}; let j = s.f; \
-                   let r = { use array::*; mod m; m::n }; \
-                   let result = (j(1), r)",
-    "/test/m.gx" => "use super::j; \
-                     let g = |v: i64| { let w = &mut j; *w <- |x: i64| x + 1; v }; \
-                     let n = g(1)";
-    FuseExpect::None
-);
-
-// A `use` of a value named like a module leaves the module's name alone.
-run!(
-    a_module_a_value_import_shares_the_name_of_is_written_through_it,
-    refused("does not contain string"),
-    "/test.gx" => "mod m; mod n; use n::m; let r = &mut m::j; *r <- |x: i64| x + 1; \
-                   let result = (m::j(1), m::j(\"s\"), m)",
-    "/test/m.gx" => "let s = {g: |x| x}; let j = s.g",
-    "/test/n.gx" => "let m = 3"
-);
-
-run!(
-    a_module_a_value_import_shares_the_name_of_takes_its_one_type,
-    prints("[i64:1, i64:2, i64:3]"),
-    "/test.gx" => "mod m; mod n; use n::m; let r = &mut m::j; *r <- |x: i64| x; \
-                   let result = (m::j(1), m::j(2), m)",
-    "/test/m.gx" => "let s = {g: |x| x}; let j = s.g",
-    "/test/n.gx" => "let m = 3"; FuseExpect::None
+    a_child_cannot_mut_ref_imported_parent_binding,
+    refused("cannot take a writable reference (&mut) to `j`: it belongs to module test, not this module"),
+    "/test.gx" => "let s = {f: |x| x}; let j = s.f; mod m; let result = (j(1), m::n)",
+    "/test/m.gx" => "use super::j; let g = |v: i64| { let w = &mut j; *w <- |x: i64| x + 1; v }; let n = g(1)"
 );
 
 // A nested block's `self::` import names the module's own let.
@@ -658,100 +538,23 @@ run!(
     FuseExpect::Jit
 );
 
-// The same through a submodule a parent imports, or a glob that brings
-// it in.
-macro_rules! written_into_submodule {
-    ($($name:ident => $test:expr,)*) => {$(
-        run!(
-            $name,
-            refused("does not contain string"),
-            "/test.gx" => $test,
-            "/test/m.gx" => "mod k",
-            "/test/m/k.gx" => "let s = {g: |x| x}; let j = s.g"
-        );
-    )*};
-}
-
-written_into_submodule! {
-    a_submodule_a_parent_imports_and_writes_is_one_instance =>
-        "mod m; use m::k; let r = &mut k::j; *r <- |x: i64| x + 1; \
-         let result = (m::k::j(1), m::k::j(\"s\"))",
-    a_submodule_a_parent_globs_and_writes_is_one_instance =>
-        "mod m; use m::*; let r = &mut k::j; *r <- |x: i64| x + 1; \
-         let result = (m::k::j(1), m::k::j(\"s\"))",
-}
-
-// A module without an interface inside one with an interface.
+// Submodule and sibling cross-module writes are refused through every
+// import path.
 run!(
-    a_submodule_of_an_interface_module_a_parent_writes_is_one_instance,
-    refused("does not contain string"),
-    "/test.gx" => "mod m; let r = &mut m::k::j; *r <- |x: i64| x + 1; \
-                   let result = (m::k::j(1), m::k::j(\"s\"))",
-    "/test/m.gxi" => "mod k",
+    a_submodule_binding_cannot_be_written_by_parent,
+    refused("cannot take a writable reference (&mut) to `j`: it belongs to module test::m::k"),
+    "/test.gx" => "mod m; use m::k; let r = &mut k::j; *r <- |x: i64| x + 1; \
+                   let result = m::k::j(1)",
     "/test/m.gx" => "mod k",
-    "/test/m/k.gx" => "let f = |x| x; let j = f"
-);
-
-// And from a module beside it, by any import of it.
-macro_rules! written_by_a_sibling {
-    ($($name:ident => $sibling:expr,)*) => {$(
-        run!(
-            $name,
-            refused("does not contain string"),
-            "/test.gx" => "mod m; mod n; let result = (m::j(1), m::j(\"s\"))",
-            "/test/m.gx" => "let s = {g: |x| x}; let j = s.g",
-            "/test/n.gx" => $sibling
-        );
-    )*};
-}
-
-written_by_a_sibling! {
-    a_module_a_sibling_globs_and_writes_is_one_instance =>
-        "use super::m::*; let r = &mut j; *r <- |x: i64| x + 1",
-    a_module_a_sibling_imports_and_writes_is_one_instance =>
-        "use super::m; let r = &mut m::j; *r <- |x: i64| x + 1",
-    a_module_a_sibling_aliases_and_writes_is_one_instance =>
-        "use super::m as q; let r = &mut q::j; *r <- |x: i64| x + 1",
-    a_module_a_sibling_globs_its_parent_and_writes_is_one_instance =>
-        "use super::*; let r = &mut m::j; *r <- |x: i64| x + 1",
-    a_module_a_sibling_writes_through_chained_globs_is_one_instance =>
-        "use super::*; use array::*; use list::*; use map::*; use str::*; \
-         use re::*; use rand::*; let r = &mut m::j; *r <- |x: i64| x + 1",
-    a_module_a_sibling_s_block_globs_over_a_let_and_writes_is_one_instance =>
-        "let j = |x: i64| x; \
-         let go = { use super::m::*; let r = &mut j; *r <- |x: i64| x + 1; 1 }",
-}
-
-run!(
-    a_module_s_alias_beside_one_a_sibling_writes_through_an_alias_is_generic,
-    prints(r#"[i64:1, "s", i64:2]"#),
-    "/test.gx" => "mod m; mod n; let result = (m::j(1), m::j(\"s\"), m::w(2))",
-    "/test/m.gx" => "let s = {g: |x| x}; let j = s.g; let w = s.g",
-    "/test/n.gx" => "use super::m as q; let r = &mut q::w; *r <- |x: i64| x"; FuseExpect::None
+    "/test/m/k.gx" => "let s = {g: |x| x}; let j = s.g"
 );
 
 run!(
-    a_module_s_alias_a_parent_writes_takes_its_one_type,
-    prints("[i64:1, i64:2]"),
-    "/test.gx" => "mod m; let r = &mut m::j; *r <- |x: i64| x; \
-                   let result = (m::j(1), m::j(2))",
-    "/test/m.gx" => "let s = {g: |x| x}; let j = s.g"; FuseExpect::None
-);
-
-run!(
-    a_module_s_alias_beside_one_a_parent_writes_is_generic,
-    prints(r#"[i64:1, "s", i64:2]"#),
-    "/test.gx" => "mod m; let r = &mut m::w; *r <- |x: i64| x; \
-                   let result = (m::j(1), m::j(\"s\"), m::w(2))",
-    "/test/m.gx" => "let s = {g: |x| x}; let j = s.g; let w = s.g"; FuseExpect::None
-);
-
-run!(
-    a_module_s_alias_beside_one_a_parent_writes_through_an_alias_is_generic,
-    prints(r#"[i64:1, "s", i64:2]"#),
-    "/test.gx" => "mod m; use m as q; let r = &mut q::w; *r <- |x: i64| x; \
-                   let result = (m::j(1), m::j(\"s\"), m::w(2))",
-    "/test/m.gx" => "let s = {g: |x| x}; let j = s.g; let w = s.g"; FuseExpect::None
+    a_sibling_cannot_mut_ref_another_module_s_binding,
+    refused("cannot take a writable reference (&mut) to `j`: it belongs to module test::m"),
+    "/test.gx" => "mod m; mod n; let result = m::j(1)",
+    "/test/m.gx" => "let s = {g: |x| x}; let j = s.g",
+    "/test/n.gx" => "use super::m as q; let r = &mut q::j; *r <- |x: i64| x + 1"
 );
 
 // A let in a seq step names what it holds as a let outside one does.
@@ -1862,13 +1665,24 @@ run!(
 );
 
 // A refused write names the generic binding by its scheme, header and all.
-run!(
-    a_refused_write_to_a_generic_binding_prints_its_header,
-    refused("m::f is fn<'a: Number>(x: 'a: unbound within Number) -> 'a: unbound within Number, a generic binding"),
-    "/test.gx" => "mod m; m::f <- |x: i64| -> i64 x; let result = 0",
-    "/test/m.gxi" => "val f: fn<'a: Number>(x: 'a) -> 'a",
-    "/test/m.gx" => "let f = 'a: Number |x: 'a| -> 'a x"
-);
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_write_to_a_generic_binding_prints_its_header() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::init;
+    let (tx, _rx) = tokio::sync::mpsc::channel(10);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let _f = ctx.rt.compile(ArcStr::from("let f = 'a: Number |x: 'a| -> 'a x")).await?;
+    let e = ctx.rt.compile(ArcStr::from("f <- |x: i64| -> i64 x")).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains(
+            "f is fn<'a: Number>(x: 'a: unbound within Number) -> 'a: unbound within Number, a generic binding"
+        ),
+        "{msg}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
 
 // Inside its own body a `let rec` is one instance: its variables are not
 // picked again, so a refusal there prints them where they occur.

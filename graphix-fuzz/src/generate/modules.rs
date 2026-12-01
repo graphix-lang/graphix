@@ -579,15 +579,15 @@ pub(super) fn gen_module(
                 let (k, kty) = konst.clone().unwrap();
                 stmts.push(format!("use {mname}::{k}"));
                 read_import(ctx, rng, &k, &kty, &mut stmts);
-                ctx.push(k, kty);
+                ctx.push_foreign(k, kty);
             }
             1 if idx == 0 => {
                 stmts.push(format!("use {mname}::*"));
                 for (fname, fty) in &public {
-                    ctx.push(fname.clone(), plain(fty));
+                    ctx.push_foreign(fname.clone(), plain(fty));
                 }
                 if let Some((k, kty)) = &konst {
-                    ctx.push(k.clone(), kty.clone());
+                    ctx.push_foreign(k.clone(), kty.clone());
                 }
                 let (fname, fty) = &public[rng.below(public.len())];
                 read_import(ctx, rng, fname, &plain(fty), &mut stmts);
@@ -597,7 +597,7 @@ pub(super) fn gen_module(
                 let alias = ctx.fresh();
                 stmts.push(format!("use {mname}::{fname} as {alias}"));
                 read_import(ctx, rng, &alias, &plain(fty), &mut stmts);
-                ctx.push(alias, plain(fty));
+                ctx.push_foreign(alias, plain(fty));
             }
         }
     }

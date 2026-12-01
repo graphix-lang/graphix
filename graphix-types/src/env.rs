@@ -1897,28 +1897,6 @@ impl Env {
     /// level's own names and the modules it declares, never a package. A
     /// package imported under its own name leaves no entry, the prelude
     /// naming it already: `packages` holds those.
-    // CR claude for eric: [risk/medium] A name this view imports can be written by the
-    // body as well as read: with `sig { use str; use super::limit; .. }` a body runs
-    // `let r = &mut limit; *r <- 0` and `str::len <- |s: string| -> i64 99`, and a
-    // module loaded afterwards that calls `str::len("abc")` gets 99. Only a function
-    // the host already calls as a fixed function is refused. If the sig's imports are
-    // meant as a sandbox, an import should grant a read, with `<-` and `&mut` on an
-    // imported binding refused at the load; if a write is meant,
-    // design/module_system.md and the skill should say that one loaded body can replace
-    // a package function for the next. probe:
-    // design/review-2026-11-16/repro/x-refs-dynamic-body-writes-imports.gx (x-refs-05)
-    // CR claude for eric: [bug/high] A name a dynamic module's sig imports is a write
-    // grant as well as a read grant: the body may `<-` it. A guest whose sig says `use
-    // super::limit` sets the host's `limit`, and one whose sig says `use str::trim`
-    // replaces `str::trim` for every module loaded after it (a second guest's `trim("
-    // host ")` answers the first guest's string); only a function an earlier compile
-    // already bound statically is refused. The book presents the sig's imports as what
-    // the body may see, so a host has no way to share a value or a stdlib function
-    // read-only. Refuse at the load a `<-` to or a `&mut` of a name the view brings,
-    // naming the remedy (the host hands the guest a `&mut` through a val or an
-    // argument), or rule that imports are writable and say so in the book. probe:
-    // design/review-2026-11-16/repro/a-packages-guest-replaces-stdlib-fn.gx and
-    // design/review-2026-11-16/repro/a-packages-guest-writes-import.gx (a-packages-01)
     pub fn imported_view(
         &self,
         scope: &ModPath,

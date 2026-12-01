@@ -92,10 +92,12 @@
 // interp: Trace([0:true 1:true])
 // jit:    Trace([0:true 1:false])
 // minimized:
-{let v3 = &mut m0::k0; *v3 <- true; select true {v4 if m0::k0 => m0::f1(u8:2), v4 => true}}
+{let v3 = m0::rk0; *v3 <- true; select true {v4 if m0::k0 => m0::f1(u8:2), v4 => true}}
 // file-v1: m0.gxi
 val k0: bool;
+val rk0: &mut bool;
 val f1: fn(a0: u8) -> bool;
 // file-v1: m0.gx
 let k0: bool = false;
+let rk0: &mut bool = &mut k0;
 let f1 = |v3: u8| -> bool k0

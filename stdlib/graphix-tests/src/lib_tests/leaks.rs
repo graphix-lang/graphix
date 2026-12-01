@@ -702,8 +702,19 @@ async fn a_function_escaping_deleted_interface_modules_keeps_nothing_once_droppe
 ) -> Result<()> {
     const ROUNDS: i64 = 1000;
     let files = [
-        ("/m.gxi", VfsEntry::from(literal!("val v: i64; val get: fn(x: i64) -> i64"))),
-        ("/m.gx", VfsEntry::from(literal!("let v = 1; let get = |x: i64| x + v"))),
+        (
+            "/m.gxi",
+            VfsEntry::from(literal!(
+                "val v: i64; val set: fn(x: i64) -> null; val get: fn(x: i64) -> i64"
+            )),
+        ),
+        (
+            "/m.gx",
+            VfsEntry::from(literal!(
+                "let v = 1; let set = |x: i64| -> null { v <- x; null }; \
+                 let get = |x: i64| x + v"
+            )),
+        ),
     ];
     let (ctx, mut rx) =
         fixture_runtime(files, crate::TEST_REGISTER, mode, |_| {}).await?;
@@ -711,7 +722,7 @@ async fn a_function_escaping_deleted_interface_modules_keeps_nothing_once_droppe
     let (eid, _expr) = compile_one(
         &ctx,
         r#"{
-          let f = |k: i64| { mod m; m::v <- once(k) ~ k * 100; m::get };
+          let f = |k: i64| { mod m; m::set(once(k) ~ k * 100); m::get };
           let xs = select tick % 2 { 0 => [tick], _ => [] };
           let fs = array::map(xs, |x| f(x));
           let saved: fn(x: i64) -> i64 = never();
@@ -754,13 +765,15 @@ async fn both_sides_of_deleted_interface_modules_keep_nothing_once_dropped(
         (
             "/m.gxi",
             VfsEntry::from(literal!(
-                "val v: i64; val get: fn(x: i64) -> i64; val set: fn(x: i64) -> null"
+                "val v: i64; val rv: &mut i64; val get: fn(x: i64) -> i64; \
+                 val set: fn(x: i64) -> null"
             )),
         ),
         (
             "/m.gx",
             VfsEntry::from(literal!(
-                "let v = 1; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }"
+                "let v = 1; let rv = &mut v; let get = |x: i64| x + v; \
+                 let set = |x: i64| -> null { v <- x; null }"
             )),
         ),
     ];
@@ -780,7 +793,7 @@ async fn both_sides_of_deleted_interface_modules_keep_nothing_once_dropped(
             let w: fn(x: i64) -> null = never();
             let f = |k: i64| {
                 mod m;
-                (m::get, m::set, |x: i64| x + m::v, |x: i64| -> null { m::v <- x; null })
+                (m::get, m::set, |x: i64| x + m::v, |x: i64| -> null { *m::rv <- x; null })
             };
             s(sv);
             w(wv)

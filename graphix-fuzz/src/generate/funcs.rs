@@ -534,9 +534,9 @@ pub(super) fn gen_ref_stmts(
     stats.ref_op = true;
     let inner = types::scalar_type(rng);
     let mut stmts = Vec::new();
-    let tgts = ctx.vars_of(&inner);
+    let tgts = ctx.local_vars_of(&inner);
     let places = places_of(ctx, &inner);
-    let arrays = ctx.vars_of(&GenType::Array(Box::new(inner.clone())));
+    let arrays = ctx.local_vars_of(&GenType::Array(Box::new(inner.clone())));
     let (val, var_target) = if !arrays.is_empty() && rng.below(4) == 0 {
         // a moving reference: its key is a variable written below
         let (arr, key) = (arrays[rng.below(arrays.len())].to_string(), ctx.fresh());
@@ -621,10 +621,7 @@ pub(super) fn gen_ref_stmts(
 /// nothing).
 fn places_of(ctx: &GenCtx, ty: &GenType) -> Vec<String> {
     let mut out = Vec::new();
-    for (name, t) in ctx.visible_values() {
-        if name.contains("::") {
-            continue;
-        }
+    for (name, t) in ctx.local_values() {
         match t {
             GenType::Struct(fs) => out.extend(
                 fs.iter().filter(|(_, ft)| ft == ty).map(|(f, _)| format!("{name}.{f}")),

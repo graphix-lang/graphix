@@ -1418,7 +1418,7 @@ fn what_the_check_tells_first_leads_the_diagnostic() {
     let mut c = Client::start(&[
         ("main.gx", "let a = never();\nmod m;\nm::y\n"),
         ("m.gxi", "val y: i64;\nval z: i64;\n"),
-        ("m.gx", "let y = { super::a <- 1; 1 };\n"),
+        ("m.gx", "let y = super::a + 1;\n"),
     ]);
     for f in ["main.gx", "m.gxi", "m.gx"] {
         c.open(f);

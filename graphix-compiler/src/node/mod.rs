@@ -1474,23 +1474,21 @@ pub(crate) fn later_typedef<R: Rt>(ctx: &CompileCtx<R>, tr: &TypeRef) -> bool {
 }
 
 /// The lets among a block's statements that a `<-` or a `&mut` in the
-/// block writes, lambda bodies and modules included, each as its
-/// statement's id and the written name: a write names the nearest binding
-/// of the name before it (its own let, for a `let rec`). A `self::` path,
-/// and a `package::` path through the block's own module path, name the
-/// block's lets where the block is its module's top (`top`, that path below
-/// the package root). Such a let is never generalized, whatever the order
-/// of its uses and writers. Outside a lambda body, a write under a nested
-/// block's glob is left to the resolver: it compiles before the binding's
-/// check, which then holds a binding it reaches to one instance
-/// ([`CompileCtx::mark_connect_target`]). What a module in the block writes
-/// outside it comes from `known`, and what this walk finds goes there.
+/// block writes, lambda bodies included, each as its statement's id and
+/// the written name: a write names the nearest binding of the name
+/// before it (its own let, for a `let rec`). A `self::` path, and a
+/// `package::` path through the block's own module path, name the
+/// block's lets where the block is its module's top (`top`, that path
+/// below the package root). Such a let is never generalized, whatever
+/// the order of its uses and writers. Outside a lambda body, a write
+/// under a nested block's glob is left to the resolver: it compiles
+/// before the binding's check, which then holds a binding it reaches to
+/// one instance ([`CompileCtx::mark_connect_target`]).
 fn written_lets(
     exprs: &[&Expr],
     top: Option<CompactString>,
-    known: &mut ModuleWrites,
 ) -> LPooled<AHashSet<(ExprId, CompactString)>> {
-    let mut w = Writes::new(Walk::Block { top }, known);
+    let mut w = Writes::new(top);
     w.statements(exprs.iter().copied());
     mem::take(&mut w.written)
 }
@@ -1499,42 +1497,25 @@ fn written_lets(
 /// its compile.
 fn written_ahead(exprs: &[Expr]) -> LPooled<AHashSet<(ExprId, CompactString)>> {
     let exprs: SmallVec<[&Expr; 32]> = exprs.iter().collect();
-    written_lets(&exprs, None, &mut ModuleWrites::default())
+    written_lets(&exprs, None)
 }
 
-/// What each module statement walked writes outside it, by the
-/// statement's id: a function of the module's body alone, kept for the
-/// compile of the outermost block, so a module nested d blocks deep is
-/// walked once, not once for each block around it.
-#[derive(Default)]
-struct ModuleWrites(AHashMap<ExprId, LPooled<Vec<OuterWrite>>>);
-
-/// A write a module's body makes outside it: where it lands, the name, and
-/// whether it sits in a lambda body (it compiles at its definition's check).
-type OuterWrite = (Anchor, CompactString, bool);
-
 /// Per block being compiled, innermost last, the lets something in it
-/// writes ([`written_lets`]), and what the modules they hold write
-/// outside them, kept while any of them compiles.
+/// writes ([`written_lets`]).
 #[derive(Default)]
 pub(crate) struct BlockWrites {
     blocks: Vec<LPooled<AHashSet<(ExprId, CompactString)>>>,
-    modules: ModuleWrites,
 }
 
 impl BlockWrites {
     /// A block's compile starts: walk its statements.
     pub(crate) fn enter(&mut self, exprs: &[&Expr], top: Option<CompactString>) {
-        let written = written_lets(exprs, top, &mut self.modules);
-        self.blocks.push(written)
+        self.blocks.push(written_lets(exprs, top))
     }
 
     /// The innermost block's compile ended.
     pub(crate) fn exit(&mut self) {
         self.blocks.pop();
-        if self.blocks.is_empty() {
-            self.modules.0.clear()
-        }
     }
 
     /// The lets the innermost block being compiled writes.
@@ -1542,92 +1523,18 @@ impl BlockWrites {
         self.blocks.last().map(|w| &**w)
     }
 
-    /// A compile task's copy: the blocks around it, and a memo of its own.
+    /// A compile task's copy: the blocks around it.
     pub(crate) fn fork(&self) -> Self {
-        Self { blocks: self.blocks.clone(), modules: ModuleWrites::default() }
+        Self { blocks: self.blocks.clone() }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.modules.0.is_empty()
+        self.blocks.is_empty()
     }
 
     pub(crate) fn clear(&mut self) {
         self.blocks.clear();
-        self.modules.0.clear()
     }
-}
-
-/// The names outside the module `id` that its body `exprs` may write, each
-/// with where it lands: through a `super::` or `package::` path, through a
-/// name it imports from there (a glob importing each name the body does
-/// not bind), and through what its own modules write there. Taken out of
-/// `known`, the caller puts it back.
-fn module_writes(
-    id: ExprId,
-    exprs: &[Expr],
-    known: &mut ModuleWrites,
-) -> LPooled<Vec<OuterWrite>> {
-    if let Some(outer) = known.0.remove(&id) {
-        return outer;
-    }
-    let mut w = Writes::new(Walk::Module, known);
-    w.statements(exprs.iter());
-    mem::take(&mut w.outer)
-}
-
-/// Where a name outside a module stands: `k` levels of `super` out, or
-/// in the module at a path below the package root (empty: the root).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Anchor {
-    Super(usize),
-    Package(CompactString),
-}
-
-impl Anchor {
-    /// The anchor `parts` leads with and the one name after it.
-    fn of<'a>(parts: &[&'a str]) -> Option<(Anchor, &'a str)> {
-        let (n, lead) = parts.split_last()?;
-        match lead {
-            ["package", path @ ..] if !path.iter().any(|p| is_path_keyword(p)) => {
-                let mut at = CompactString::default();
-                for (i, p) in path.iter().enumerate() {
-                    if i > 0 {
-                        at.push('/')
-                    }
-                    at.push_str(p)
-                }
-                Some((Anchor::Package(at), n))
-            }
-            [_, ..] if lead.iter().all(|p| *p == "super") => {
-                Some((Anchor::Super(lead.len()), n))
-            }
-            _ => None,
-        }
-    }
-}
-
-fn is_path_keyword(p: &str) -> bool {
-    matches!(p, "self" | "super" | "package")
-}
-
-/// What a name names at a point of the walk.
-#[derive(Debug, Clone)]
-enum Binding {
-    /// A let of the walked block.
-    Let(ExprId),
-    /// A name a module imports from outside it.
-    Outer(Anchor, CompactString),
-    /// Any other binding.
-    Other,
-}
-
-#[derive(Debug)]
-enum Walk {
-    /// A block's statements; `top`, the path below the package root of
-    /// the module whose top block it is.
-    Block { top: Option<CompactString> },
-    /// A module's body.
-    Module,
 }
 
 // CR claude for claude: [structure/low] This file holds two things that are not nodes:
@@ -1638,24 +1545,20 @@ enum Walk {
 // looking for `Sample` or `Block::update` pages through both. Move the walk to
 // `node/writes.rs` and the refusal wording to `node/write_mismatch.rs` as they are;
 // nothing else changes. Found by reading; not run. (c-node-mod-06)
-struct Writes<'a> {
-    walk: Walk,
-    /// The walked statements' binding of each name at the walk's position.
-    declared: LPooled<AHashMap<CompactString, Binding>>,
-    /// Each name's nearer bindings in scope at the walk's position,
-    /// innermost last.
-    shadow: LPooled<AHashMap<CompactString, SmallVec<[Binding; 1]>>>,
+struct Writes {
+    /// The path below the package root of the module whose top block is
+    /// walked, `None` for any nested block.
+    top: Option<CompactString>,
+    /// The walked statements' binding of each name at the walk's position:
+    /// `Some(id)` for a `let`, `None` for a shadowing import.
+    declared: LPooled<AHashMap<CompactString, Option<ExprId>>>,
+    /// Number of active inner bindings shadowing each name.
+    shadow: LPooled<AHashMap<CompactString, usize>>,
     /// The names bound into `shadow`, in order, so a scope's end takes
     /// back what it bound.
     shadowed: LPooled<Vec<CompactString>>,
-    /// Where the walked module's globs import from.
-    globs: SmallVec<[Anchor; 1]>,
-    /// A block walk's written lets.
+    /// The block walk's written lets.
     written: LPooled<AHashSet<(ExprId, CompactString)>>,
-    /// A module walk's writes outside it.
-    outer: LPooled<Vec<OuterWrite>>,
-    /// The modules' writes outside them known so far.
-    known: &'a mut ModuleWrites,
     /// The globs of the nested blocks around the walk's position.
     nested_globs: usize,
     /// The lambda bodies around the walk's position: a write in one
@@ -1675,17 +1578,14 @@ fn writes_step() {
     WRITES_STEPS.with(|n| n.set(n.get() + 1));
 }
 
-impl<'a> Writes<'a> {
-    fn new(walk: Walk, known: &'a mut ModuleWrites) -> Self {
+impl Writes {
+    fn new(top: Option<CompactString>) -> Self {
         Self {
-            walk,
+            top,
             declared: LPooled::take(),
             shadow: LPooled::take(),
             shadowed: LPooled::take(),
-            globs: SmallVec::new(),
             written: LPooled::take(),
-            outer: LPooled::take(),
-            known,
             nested_globs: 0,
             lambdas: 0,
         }
@@ -1705,8 +1605,8 @@ impl<'a> Writes<'a> {
                 }
                 ExprKind::Use { names, .. } => {
                     for item in names.iter() {
-                        if let Some((n, b)) = self.imported(item) {
-                            self.declared.insert(n, b);
+                        if let Some(local) = item.bound_name() {
+                            self.declared.insert(local.into(), None);
                         }
                     }
                 }
@@ -1716,130 +1616,53 @@ impl<'a> Writes<'a> {
     }
 
     fn declare(&mut self, id: ExprId, p: &expr::StructurePattern) {
-        let b = match self.walk {
-            Walk::Block { .. } => Binding::Let(id),
-            Walk::Module => Binding::Other,
-        };
         p.with_names(&mut |n| {
-            self.declared.insert(n.as_str().into(), b.clone());
+            self.declared.insert(n.as_str().into(), Some(id));
         });
     }
 
-    /// The name `item` binds and what it names; a glob from outside a
-    /// module is noted instead.
-    fn imported(&mut self, item: &expr::UseItem) -> Option<(CompactString, Binding)> {
-        let parts: SmallVec<[&str; 4]> = Path::parts(&*item.path.0).collect();
-        let outer = match self.walk {
-            Walk::Module => Anchor::of(&parts),
-            Walk::Block { .. } => None,
-        };
-        match (item.bound_name(), outer) {
-            (None, Some((a, _))) => {
-                self.globs.push(a);
-                None
-            }
-            (None, None) => None,
-            (Some(local), Some((a, n))) => {
-                Some((local.into(), Binding::Outer(a, n.into())))
-            }
-            (Some(local), None) => Some((local.into(), Binding::Other)),
+    fn matches_top(&self, mid: &[&str]) -> bool {
+        let Some(top) = &self.top else { return false };
+        if mid.is_empty() {
+            return top.is_empty();
         }
+        let mut parts = Path::parts(top.as_str());
+        mid.iter().all(|p| parts.next() == Some(*p)) && parts.next().is_none()
     }
 
     fn target(&mut self, name: &ModPath) {
         let parts: SmallVec<[&str; 4]> = Path::parts(&**name).collect();
         match &parts[..] {
             [n] => self.write(n, false),
-            ["self", n] => match self.walk {
-                Walk::Module | Walk::Block { top: Some(_) } => self.write(n, true),
-                Walk::Block { top: None } => (),
-            },
-            parts => {
-                if let Some((a, n)) = Anchor::of(parts) {
-                    self.write_outer(a, n)
-                }
-            }
+            ["self", n] if self.top.is_some() => self.write(n, true),
+            ["package", mid @ .., n] if self.matches_top(mid) => self.write(n, true),
+            _ => (),
         }
     }
 
     /// A write to `n` as it is named here: the nearest binding of `n`, or,
-    /// `top`, the walked statements' own (a `self::` path).
+    /// `top`, the walked statements' own (a `self::` or own `package::` path).
     fn write(&mut self, n: &str, top: bool) {
-        let nearer = match top {
-            true => None,
-            false => self.shadow.get(n).and_then(|bs| bs.last()),
-        };
-        let b = match nearer {
-            Some(b) => Some(b),
-            // a glob may provide `n`: the resolver names what this write
-            // reaches before the binding's check
-            None if !top && self.nested_globs > 0 && self.lambdas == 0 => return,
-            None => self.declared.get(n),
-        };
-        match b {
-            Some(Binding::Let(id)) => {
-                self.written.insert((*id, n.into()));
-            }
-            Some(Binding::Outer(a, m)) => {
-                self.outer.push((a.clone(), m.clone(), self.lambdas > 0))
-            }
-            Some(Binding::Other) => (),
-            None => {
-                for a in self.globs.iter() {
-                    self.outer.push((a.clone(), n.into(), self.lambdas > 0))
-                }
-            }
-        }
-    }
-
-    /// A write to `n` at `a` from here.
-    fn write_outer(&mut self, a: Anchor, n: &str) {
-        match (&self.walk, a) {
-            (Walk::Module, a) => self.outer.push((a, n.into(), self.lambdas > 0)),
-            (Walk::Block { top: Some(at) }, Anchor::Package(p)) if *at == p => {
-                if let Some(Binding::Let(id)) = self.declared.get(n) {
-                    self.written.insert((*id, n.into()));
-                }
-            }
-            (Walk::Block { .. }, _) => (),
-        }
-    }
-
-    /// What the module `id` written here writes outside it.
-    fn module(&mut self, id: ExprId, exprs: &[Expr]) {
-        if let Walk::Block { .. } = self.walk
-            && !self.declared.values().any(|b| matches!(b, Binding::Let(_)))
-        {
+        if !top && self.shadow.get(n).is_some_and(|c| *c > 0) {
             return;
         }
-        let outer = module_writes(id, exprs, self.known);
-        for (a, n, in_lambda) in outer.iter() {
-            let lambdas = self.lambdas;
-            self.lambdas += *in_lambda as usize;
-            match a {
-                Anchor::Super(1) => self.write(n, false),
-                Anchor::Super(k) => match self.walk {
-                    Walk::Module => self.outer.push((
-                        Anchor::Super(k - 1),
-                        n.clone(),
-                        self.lambdas > 0,
-                    )),
-                    Walk::Block { .. } => (),
-                },
-                Anchor::Package(_) => self.write_outer(a.clone(), n),
-            }
-            self.lambdas = lambdas;
+        // a glob may provide `n`: the resolver names what this write
+        // reaches before the binding's check
+        if !top && self.nested_globs > 0 && self.lambdas == 0 {
+            return;
         }
-        self.known.0.insert(id, outer);
+        if let Some(Some(id)) = self.declared.get(n) {
+            self.written.insert((*id, n.into()));
+        }
     }
 
-    fn nearer(&mut self, n: CompactString, b: Binding) {
-        self.shadow.entry(n.clone()).or_default().push(b);
+    fn nearer(&mut self, n: CompactString) {
+        *self.shadow.entry(n.clone()).or_insert(0) += 1;
         self.shadowed.push(n)
     }
 
     fn bound(&mut self, p: &expr::StructurePattern) {
-        p.with_names(&mut |n| self.nearer(n.as_str().into(), Binding::Other));
+        p.with_names(&mut |n| self.nearer(n.as_str().into()));
     }
 
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
@@ -1847,8 +1670,8 @@ impl<'a> Writes<'a> {
         f(self);
         self.nested_globs = globs;
         for n in self.shadowed.drain(len..) {
-            if let Some(bs) = self.shadow.get_mut(&n) {
-                bs.pop();
+            if let Some(c) = self.shadow.get_mut(&n) {
+                *c -= 1;
             }
         }
     }
@@ -1860,11 +1683,9 @@ impl<'a> Writes<'a> {
                 match &e.kind {
                     ExprKind::Use { names, .. } => {
                         for item in names.iter() {
-                            if item.bound_name().is_none() {
-                                w.nested_globs += 1
-                            }
-                            if let Some((n, b)) = w.imported(item) {
-                                w.nearer(n, b)
+                            match item.bound_name() {
+                                None => w.nested_globs += 1,
+                                Some(local) => w.nearer(local.into()),
                             }
                         }
                     }
@@ -1920,13 +1741,13 @@ impl<'a> Writes<'a> {
                 }
             }
             ExprKind::Catch(c) => self.scoped(|w| {
-                w.nearer(c.bind.name.as_str().into(), Binding::Other);
+                w.nearer(c.bind.name.as_str().into());
                 w.expr(&c.handler)
             }),
             ExprKind::TryWith(t) => {
                 self.block(&t.body);
                 self.scoped(|w| {
-                    w.nearer(t.bind.name.as_str().into(), Binding::Other);
+                    w.nearer(t.bind.name.as_str().into());
                     w.block(&t.handler)
                 })
             }
@@ -1950,8 +1771,8 @@ impl<'a> Writes<'a> {
                 })
             }
             ExprKind::Module { value, .. } => {
-                if let ModuleKind::Resolved { exprs, .. } = &**value {
-                    self.module(e.id, exprs)
+                if let ModuleKind::Dynamic { source, .. } = &**value {
+                    self.expr(source)
                 }
             }
             _ => e.for_each_child(&mut |c| self.expr(c)),
@@ -2216,9 +2037,7 @@ pub(crate) fn typecheck_in_order<R: Rt>(
 /// before it: a body reaches its siblings only through their
 /// interfaces (an impl a sibling's body adds undeclared is hidden from
 /// it, `Env::hidden_impls`), so no module's check reads another's. The
-/// tasks join in order; the first error in order is the block's. A
-/// sibling's write through a module's `val` is judged once all are
-/// checked (`Module::check_written_vals`).
+/// tasks join in order; the first error in order is the block's.
 pub(crate) fn typecheck0_statements<R: Rt>(
     ctx: &mut CompileCtx<R>,
     nodes: &mut [Node<R>],
@@ -2272,14 +2091,6 @@ pub(crate) fn typecheck0_statements<R: Rt>(
             ctx.env.hidden_impls = prev;
             statement_result(r, n, module)?;
             at += 1;
-        }
-    }
-    drop(slots);
-    if siblings.len() >= 2 {
-        for n in nodes.iter() {
-            if let NodeView::Module(m) = n.view() {
-                statement_result(m.check_written_vals(ctx), n, module)?
-            }
         }
     }
     Ok(())
@@ -2686,6 +2497,43 @@ fn target_pos(spec: &Expr) -> crate::SourcePosition {
     }
 }
 
+/// Whether a binding declared in `bind.scope` may be written directly
+/// (via `<-` or `&mut`) from `scope`: only within the same module.
+pub(crate) fn check_same_module_write(
+    bind: &env::Bind,
+    scope: &Scope,
+    by_ref: bool,
+) -> Result<()> {
+    let owner = crate::mod_root(&bind.scope);
+    let here = crate::mod_root(&scope.lexical);
+    if owner == here {
+        return Ok(());
+    }
+    let what = match by_ref {
+        true => "take a writable reference (&mut) to",
+        false => "write",
+    };
+    let owner_name = graphix_types::written_scope(owner);
+    let owner_desc = match owner_name.as_str() {
+        "/" => CompactString::const_new("the root module"),
+        path => {
+            let mut s = CompactString::const_new("module ");
+            for (i, part) in netidx_core::path::Path::parts(path).enumerate() {
+                if i > 0 {
+                    s.push_str("::");
+                }
+                s.push_str(part);
+            }
+            s
+        }
+    };
+    bail!(
+        "cannot {what} `{}`: it belongs to {owner_desc}, not this module; \
+         export a `&mut` reference or a setter function to allow writes from outside",
+        bind.name
+    )
+}
+
 impl<R: Rt> Connect<R> {
     fn with(spec: Arc<Expr>, node: Node<R>, id: BindId) -> Node<R> {
         Node::new(Self { spec, node, id })
@@ -2715,8 +2563,6 @@ impl<R: Rt> Connect<R> {
                 None => bailat!(spec, "{name} is undefined"),
                 Some((_, b)) => b.id,
             };
-        // a `<-` target is never a static call target
-        ctx.mark_connect_target(id).map_err(|e| e.at(&spec))?;
         if ctx.env.ide.is_lsp() {
             ctx.env.push_reference(ReferenceSite {
                 pos: target_pos(&spec),
@@ -2726,6 +2572,11 @@ impl<R: Rt> Connect<R> {
                 bind_id: id,
             });
         }
+        if let Some(bind) = ctx.env.by_id.get(&id) {
+            check_same_module_write(bind, scope, false).map_err(|e| e.at(&spec))?;
+        }
+        // a `<-` target is never a static call target
+        ctx.mark_connect_target(id).map_err(|e| e.at(&spec))?;
         let mut node = compile(ctx, flags, value.clone(), scope, top_id)?;
         // a generalized binding names what is written to it
         if ctx.env.poly_binds.contains(&id) {
@@ -4713,19 +4564,17 @@ mod test {
         WRITES_STEPS.with(|n| n.get())
     }
 
-    // A chain of d modules, each with a let before its `mod`, is walked
-    // once in all: each block's walk takes what a module in it writes
-    // outside it from the walk of a block around it, never walking the
-    // module again (d^2 / 2 statement visits across the d blocks).
+    // A chain of d modules, each with a let before its `mod`, visits each
+    // module's own statements once: cross-module writes are refused, so a
+    // block's walk never descends into static child modules.
     #[test]
     fn nested_modules_walk_linear() {
         for d in [100, 400] {
             let top = nested(d);
-            let steps = compile_steps(&top, true);
-            assert!(steps <= 7 * (d + 1), "{d}: {steps}");
-            let apart = compile_steps(&top, false);
-            eprintln!("{d} modules: {steps} steps, {apart} with a walk per block");
-            assert!(apart > d * d, "{d}: {apart} steps with a walk per block");
+            for nested in [true, false] {
+                let steps = compile_steps(&top, nested);
+                assert!(steps <= 4 * (d + 1), "{d} (nested={nested}): {steps}");
+            }
         }
     }
 }

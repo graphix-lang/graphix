@@ -5650,19 +5650,16 @@ call's result is one instance, so write a lambda in its place, <code>let k = |x|
 whose writers share one type: declare <code>f</code> at one type.</p>
 <p>A <code>val</code> whose type holds a variable is generic wherever its function
 types stand: in a struct (<code>val c: {f: fn(x: 'a) -&gt; 'a}</code>), an array or a
-type alias, and with its own quantifiers written (<code>val f: fn&lt;'a: Any&gt;(..)</code>) or not; each use takes it at its own types. What is written
-through it must be as general as it is (<code>m::c &lt;- {f: |x| x}</code>, not <code>{f: |x: i64| -&gt; i64 x}</code>), each of its function types on its own, and a
-writable reference to it is refused where the referenced place holds
-one of its variables: <code>&amp;mut m::c</code> and <code>&amp;mut m::c.f</code> are, <code>&amp;mut m::c.n</code>
-over a field <code>n: i64</code> is not. A function type with quantifiers of its
-own stands only as the val's whole type: inside its data, <code>val c: {f: fn&lt;'b: Any&gt;(x: 'b) -&gt; 'b}</code>, it is refused. A name
-that copies a generic <code>val</code> and is written, <code>let g = m::c; g &lt;- ..</code>, is
-one instance of it: what is written decides its type for every use of
-<code>g</code>.</p>
-<p>A <code>val</code> declared at one type over a generic implementation can be
-called, but what is written through it (<code>m::f &lt;- ..</code>, or through <code>&amp;mut m::f</code>) lands on the implementation, which other uses take at other
-types, so a <code>val</code> something writes must fit its implementation:
-annotate the implementation's <code>let</code> with the val's type.</p>
+type alias, and with its own quantifiers written (<code>val f: fn&lt;'a: Any&gt;(..)</code>) or not; each use takes it at its own types. A function type
+with quantifiers of its own stands only as the val's whole type: inside
+its data, <code>val c: {f: fn&lt;'b: Any&gt;(x: 'b) -&gt; 'b}</code>, it is refused. A name
+that copies a generic <code>val</code> and is written locally, <code>let g = m::c; g &lt;- ..</code>, is one instance of it: what is written decides its type for every
+use of <code>g</code>.</p>
+<p>Direct writes (<code>&lt;-</code>) and writable references (<code>&amp;mut</code>) are restricted to
+bindings declared in the same module. A <code>val</code> exported by another module
+is read-only from outside; to allow callers to write to module state,
+export a writable reference (<code>val v: &amp;mut T</code>, written via <code>*m::v &lt;- ..</code>)
+or a setter function.</p>
 <h2 id="module-hierarchies-1"><a class="header" href="#module-hierarchies-1">Module Hierarchies</a></h2>
 <p>For module hierarchies, each level can have its own interface. Here's an example
 structure:</p>
@@ -6101,27 +6098,22 @@ never a package.</li>
 </ul>
 <p>A signature import that names nothing is refused when the loading program is
 checked. Nothing a signature imports is added to the module's interface:
-<code>foo::limit</code> is not defined.</p>
+<code>foo::limit</code> is not defined. Signature imports grant reads only: direct writes
+(<code>&lt;-</code>) and <code>&amp;mut</code> are restricted to bindings declared in the same module, so a
+loaded body cannot write to host bindings or imported package functions. To let
+a dynamic module update host state, pass a writable reference (<code>let r = &amp;mut limit;</code> with <code>use super::r;</code>, written via <code>*r &lt;- ..</code>) or a setter function.</p>
 <h2 id="signature-checking"><a class="header" href="#signature-checking">Signature Checking</a></h2>
 <p>Obviously the loaded module must match the type signature defined in the dynamic
 mod statement. However, the signature checking only cares that every item
 mentioned in the signature is present in the dynamic module and that the types
 match. If extra items are present in the dynamic module they will simply be
 ignored, and will be inaccessible to the loading program.</p>
-<!-- CR claude for claude: [doc-drift/medium] This example predates sandboxing by sig
-imports. The body writes super::y, which it can name only when the sig imports it. As
-written, both the failing body and the fixed one (`let y: i64 = never()`, `val h: fn(x:
-i64) -> i64`) fail to load with "super::y is undefined", not for the reason given. Add
-`use super::y;` to both sigs. With it, the unannotated version fails as described ("it
-holds the type of `y` ... declare y's type") and the annotated one loads. probe:
-design/review-2026-11-16/repro/book-modules-udt-dyn-super-write-needs-import.gx
-(book-modules-udt-02) -->
 <p>A load is checked after the program that loads it, so the program's types are
 decided by then: what the program left undecided is <code>_</code>, and a load that would
 decide it otherwise is refused, naming the binding to annotate, and leaves the
-program's types as they were. A loaded body that writes a binding of the
-program is held to its type. With <code>let y = never()</code> in the program, the body
-<code>let h = |x| { super::y &lt;- x; x }</code> takes only <code>_</code>, so a <code>sig { val h: fn(x: 'a) -&gt; 'a }</code> is refused; declare <code>let y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
+program's types as they were. A loaded body that writes through a granted <code>&amp;mut</code>
+is held to its target's type. With <code>let y = never(); let r = &amp;mut y;</code> in the
+program and <code>use super::r;</code> in the <code>sig</code>, the body <code>let h = |x| { *super::r &lt;- x; x }</code> takes only <code>_</code>, so <code>val h: fn(x: 'a) -&gt; 'a</code> is refused; declare <code>let y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="the-graphix-shell"><a class="header" href="#the-graphix-shell">The Graphix Shell</a></h1>
 <p>The Graphix shell (<code>graphix</code>) is the primary way to interact with Graphix programs. It provides both an interactive REPL for experimentation and a runtime for executing Graphix scripts. This chapter explores the shell's behavior in depth, covering topics like output handling, module resolution, and project structure.</p>
 <h2 id="running-modes"><a class="header" href="#running-modes">Running Modes</a></h2>
@@ -12863,7 +12855,7 @@ before they propagate further.</p>
 <ul>
 <li><code>FocusGained</code> / <code>FocusLost</code>: Terminal window focus changes (enabled while the display runs, independently of mouse input)</li>
 <li><code>Key</code>: Keyboard input</li>
-<li><code>Mouse</code>: Mouse input (requires <code>tui::mouse &lt;- true</code>)</li>
+<li><code>Mouse</code>: Mouse input (requires <code>*tui::mouse &lt;- true</code>)</li>
 <li><code>Paste</code>: Bracketed paste content</li>
 <li><code>Resize</code>: Terminal was resized to (columns, rows)</li>
 </ul>
@@ -13025,7 +13017,7 @@ the level with the program's exit:</p>
 </code></pre>
 <h2 id="mouse-events"><a class="header" href="#mouse-events">Mouse Events</a></h2>
 <p>Mouse events require enabling mouse support first:</p>
-<pre><code class="language-graphix">tui::mouse &lt;- true
+<pre><code class="language-graphix">*tui::mouse &lt;- true
 </code></pre>
 <p>Mouse events contain position and action information:</p>
 <pre><code class="language-graphix">type MouseButton = [

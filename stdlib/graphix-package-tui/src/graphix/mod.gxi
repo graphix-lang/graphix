@@ -156,8 +156,8 @@ mod input_handler;
 val event: input_handler::Event;
 
 /// True if mouse input is enabled (and supported by the
-/// terminal). Set this to true to enable mouse input.
-val mouse: bool;
+/// terminal). Write `*tui::mouse <- true` to enable mouse input.
+val mouse: &mut bool;
 
 /// Stop the TUI display the way Ctrl-C does: the terminal is restored
 /// and the shell stops the program. A request before display startup

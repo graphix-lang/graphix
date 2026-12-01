@@ -310,27 +310,22 @@ never a package.</li>
 </ul>
 <p>A signature import that names nothing is refused when the loading program is
 checked. Nothing a signature imports is added to the module's interface:
-<code>foo::limit</code> is not defined.</p>
+<code>foo::limit</code> is not defined. Signature imports grant reads only: direct writes
+(<code>&lt;-</code>) and <code>&amp;mut</code> are restricted to bindings declared in the same module, so a
+loaded body cannot write to host bindings or imported package functions. To let
+a dynamic module update host state, pass a writable reference (<code>let r = &amp;mut limit;</code> with <code>use super::r;</code>, written via <code>*r &lt;- ..</code>) or a setter function.</p>
 <h2 id="signature-checking"><a class="header" href="#signature-checking">Signature Checking</a></h2>
 <p>Obviously the loaded module must match the type signature defined in the dynamic
 mod statement. However, the signature checking only cares that every item
 mentioned in the signature is present in the dynamic module and that the types
 match. If extra items are present in the dynamic module they will simply be
 ignored, and will be inaccessible to the loading program.</p>
-<!-- CR claude for claude: [doc-drift/medium] This example predates sandboxing by sig
-imports. The body writes super::y, which it can name only when the sig imports it. As
-written, both the failing body and the fixed one (`let y: i64 = never()`, `val h: fn(x:
-i64) -> i64`) fail to load with "super::y is undefined", not for the reason given. Add
-`use super::y;` to both sigs. With it, the unannotated version fails as described ("it
-holds the type of `y` ... declare y's type") and the annotated one loads. probe:
-design/review-2026-11-16/repro/book-modules-udt-dyn-super-write-needs-import.gx
-(book-modules-udt-02) -->
 <p>A load is checked after the program that loads it, so the program's types are
 decided by then: what the program left undecided is <code>_</code>, and a load that would
 decide it otherwise is refused, naming the binding to annotate, and leaves the
-program's types as they were. A loaded body that writes a binding of the
-program is held to its type. With <code>let y = never()</code> in the program, the body
-<code>let h = |x| { super::y &lt;- x; x }</code> takes only <code>_</code>, so a <code>sig { val h: fn(x: 'a) -&gt; 'a }</code> is refused; declare <code>let y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
+program's types as they were. A loaded body that writes through a granted <code>&amp;mut</code>
+is held to its target's type. With <code>let y = never(); let r = &amp;mut y;</code> in the
+program and <code>use super::r;</code> in the <code>sig</code>, the body <code>let h = |x| { *super::r &lt;- x; x }</code> takes only <code>_</code>, so <code>val h: fn(x: 'a) -&gt; 'a</code> is refused; declare <code>let y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
 
                     </main>
 

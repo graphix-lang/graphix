@@ -25,6 +25,7 @@ let line = |
 
 let size: Size = never();
 let event: input_handler::Event = never();
-let mouse: bool = never();
+let mouse_enabled: bool = never();
+let mouse: &mut bool = &mut mouse_enabled;
 let exit = 'tui_exit;
 let suspend = 'tui_suspend

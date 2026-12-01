@@ -333,20 +333,23 @@ use picks it: `val v: Array<'a>` is refused (declare it at one type,
 `Array<i64>`), and so is `val c: {f: fn(x: 'a) -> string, last: ['a,
 null]}`. A val generic in a variable (`val c: {f: fn(x: 'a) -> 'a}`,
 `val g: fn<'a: Any>(..)` at its top, `val h: F<'a>` over `type F<'a> =
-fn(x: 'a) -> 'a`) is copied by each use, takes only a write as general
-as it, and no `&mut` of it or of a place holding its variable (`&mut
-m::c.f`; `&mut m::c.n` over `n: i64` is fine): to write it at one type,
-declare the val at that type. `let g = m::c; g <- ..` makes `g` one
-instance of the val, which the write decides for every use of `g`. A
-dynamic module's `sig` is an interface, so one line shows these:
+fn(x: 'a) -> 'a`) is copied by each use. Direct writes (`<-`) and `&mut`
+are restricted to bindings declared in the same module: a `val` exported
+by another module is read-only unless it exports a `&mut T` (written via
+`*m::v <- ..`) or a setter function. The same rule governs a dynamic
+module's `sig` imports (`use super::x`, `use str::trim`): imports grant
+reads only; pass a `&mut` or a setter to grant writes. `let g = m::c; g
+<- ..` copies `m::c` into a local binding of the current module, making
+`g` one instance of the val, which the write decides for every use of
+`g`. A dynamic module's `sig` is an interface, so one line shows these:
 
 ```graphix,cases
 ok let st = mod m dynamic { sig { val x: [i64, null] }; source "let x = 3" }; m::x$ + 1
 no "declare the val at one type" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> string, last: ['a, null]} }; source "let c = 1" }; st
 ok let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; (m::c.f(1), m::c.f("s"))
-ok let st = mod m dynamic { sig { val f: fn(x: 'a) -> 'a }; source "let f = |x| x" }; m::f <- |x| x; st
-no "what is written to it must be as general" let st = mod m dynamic { sig { val f: fn(x: 'a) -> 'a }; source "let f = |x| x" }; m::f <- |x: i64| x; st
-no "a writable reference to it would let a write narrow it" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a, n: i64} }; source "let c = {f: |x| x, n: 1}" }; let r = &mut m::c.f; st
-ok let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a, n: i64} }; source "let c = {f: |x| x, n: 1}" }; let r = &mut m::c.n; st
+no "belongs to module m, not this module" let st = mod m dynamic { sig { val f: fn(x: 'a) -> 'a }; source "let f = |x| x" }; m::f <- |x| x; st
+no "belongs to module m, not this module" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a, n: i64} }; source "let c = {f: |x| x, n: 1}" }; let r = &mut m::c.n; st
+ok let st = mod m dynamic { sig { val v: &mut i64 }; source "let x = 1; let v = &mut x" }; *m::v <- 2; st
+no "belongs to module str, not this module" str::trim <- |s: string| s; 0
 no "i64 does not contain string" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; let g = m::c; g <- {f: |x: i64| x}; g.f("s")
 ```

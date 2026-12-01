@@ -1074,16 +1074,17 @@ run!(
         mod inner;
         let step = 0;
         select step { n if n < 5 => step <- n + 1, _ => never() };
-        inner::k <- step ~ step;
+        *inner::rk <- step ~ step;
         let seen = select step { 3 => inner::x, _ => never() };
         let result = any(seen ~ "stale", select step { 4 => "bottom", _ => never() })
     "#,
     "/test/inner.gxi" => r#"
-        val k: i64;
+        val rk: &mut i64;
         val x: i64
     "#,
     "/test/inner.gx" => r#"
         let k = 0;
+        let rk = &mut k;
         let x = select k { 0 => 1, _ => never() }
     "#
 ; FuseExpect::Jit);
@@ -2744,13 +2745,13 @@ run!(
     prints("[i64:1]"),
     "/test.gx" => r#"
         mod m;
-        let wr = |x| { m::v <- x; x };
+        let wr = |x| { *m::rv <- x; x };
         let rd = |u| u ~ m::v;
         let w = wr([1]);
         let result = rd(w)
     "#,
-    "/test/m.gxi" => "val v: Array<i64>",
-    "/test/m.gx" => "let v = never()"
+    "/test/m.gxi" => "val v: Array<i64>; val rv: &mut Array<i64>",
+    "/test/m.gx" => "let v = never(); let rv = &mut v"
 ; FuseExpect::None);
 
 run!(
@@ -3675,424 +3676,101 @@ run!(
 run!(
     rank2_val_over_an_open_let_refused,
     refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
-    "/test.gx" => "mod m; m::e <- |x| x; let result = (m::e(1), m::e(\"s\"))",
+    "/test.gx" => "mod m; let result = (m::e(1), m::e(\"s\"))",
     "/test/m.gxi" => "val e: fn<'a: Any>(x: 'a) -> 'a",
     "/test/m.gx" => "let e = never()"
 ; FuseExpect::None);
 
-// What is written through a val lands on its implementation, which every
-// use takes at its own types: the val must fit it, its bounds included.
+// Direct writes (`<-`) and `&mut` are restricted to the module that
+// declared the binding: another module's `val` is read-only unless it
+// exports a `&mut` reference or a setter function.
 run!(
-    narrow_write_through_a_val_refused,
-    refused("val f is written, and what is written lands on its implementation"),
+    cross_module_write_to_val_refused,
+    refused("cannot write `f`: it belongs to module test::m, not this module"),
     "/test.gx" => r#"
         mod m;
         m::f <- |x: i64| -> i64 x + 100;
-        let result = m::g(null)
+        let result = m::f(1)
     "#,
-    "/test/m.gxi" => "val f: fn(x: i64) -> i64; val g: fn(t: Any) -> string",
-    "/test/m.gx" => "let f = |x| x; let g = |t| f(t ~ \"s\")"
+    "/test/m.gxi" => "val f: fn(x: i64) -> i64",
+    "/test/m.gx" => "let f: fn(x: i64) -> i64 = |x| x"
 );
 
 run!(
-    write_through_a_val_over_an_implementation_at_its_type,
-    is(Value::I64(101)),
-    "/test.gx" => r#"
-        mod m;
-        m::f <- |x: i64| -> i64 x + 100;
-        let result = select m::g(null) { n if n > 2 => n, _ => never() }
-    "#,
-    "/test/m.gxi" => "val f: fn(x: i64) -> i64; val g: fn(t: Any) -> i64",
-    "/test/m.gx" => "let f: fn(x: i64) -> i64 = |x| x; let g = |t| f(t ~ 1)");
-
-// The val's variable is decided by every position it meets: the argument
-// puts it above the implementation's `'x`, and the result makes it the
-// implementation's `'c`, which holds `'x` from below.
-run!(
-    write_through_a_val_whose_result_holds_the_argument_from_below,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "s 7"),
-    "/test.gx" => r#"
-        mod m;
-        m::f <- |x| m::B(x);
-        let result = "[m::f("s").0] [m::f(7).0]"
-    "#,
-    "/test/m.gxi" => "type B<'p> = Abstract<'p>; val f: fn(x: 'a) -> B<'a>",
-    "/test/m.gx" => "let f = |x| B(x)"
-; FuseExpect::None);
-
-run!(
-    write_through_a_val_whose_result_holds_the_argument_from_below_lands,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "s 7"),
-    "/test.gx" => r#"
-        mod m;
-        m::f <- |x| m::B((x, 1));
-        let (r, q) = (m::f("s").0, m::f(7).0);
-        let result = select (r.1, q.1) { (1, 1) => "[r.0] [q.0]", _ => never() }
-    "#,
-    "/test/m.gxi" => "type B<'p> = Abstract<('p, i64)>; val f: fn(x: 'a) -> B<'a>",
-    "/test/m.gx" => "let f = |x| B((x, 0))"
-; FuseExpect::Jit);
-
-run!(
-    write_through_a_val_whose_variable_joins_two_arguments,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "i1"),
-    "/test.gx" => r#"
-        mod m;
-        m::f <- |x, y| x;
-        let result = select m::h(null) { "ss" => never(), s => s }
-    "#,
-    "/test/m.gxi" => "val f: fn(x: 'a, y: 'a) -> 'a; val h: fn(t: Any) -> string",
-    "/test/m.gx" => r#"
-        let f = |x, y| select true { true => y, false => x };
-        let h = |t| select f(t ~ 1, t ~ "s") { i64 as i => "i[i]", s => "s[s]" }
-    "#
-);
-
-run!(
-    write_through_a_val_whose_result_is_one_argument_refused,
-    refused("val f is written, and what is written lands on its implementation"),
-    "/test.gx" => r#"
-        mod m;
-        m::f <- |x, y| x;
-        let result = m::h(null)
-    "#,
-    "/test/m.gxi" => "val f: fn(x: 'a, y: 'a) -> 'a; val h: fn(t: Any) -> i64",
-    "/test/m.gx" => r#"
-        let f = |x, y| y;
-        let h = |t| { let r: string = f(t ~ 1, t ~ "s"); str::len(r) }
-    "#
-);
-
-run!(
-    write_through_a_val_whose_result_does_not_hold_the_argument_refused,
-    refused("val f is written, and what is written lands on its implementation"),
-    "/test.gx" => r#"
-        mod m;
-        m::f <- |x| m::B(x);
-        let result = m::g(null)
-    "#,
-    "/test/m.gxi" => "type B<'p> = Abstract<'p>; val f: fn(x: 'a) -> B<'a>; val g: fn(t: Any) -> string",
-    "/test/m.gx" => "let f = |x| B(never()); let g = |t| { let b: B<string> = f(t ~ 1); b.0 }"
-);
-
-run!(
-    bounded_write_through_a_val_refused,
-    refused("val f is written, and what is written lands on its implementation"),
-    "/test.gx" => r#"
-        mod m;
-        m::f <- |x| x * x;
-        let result = m::g(null)
-    "#,
-    "/test/m.gxi" => "val f: fn<'a: Number + Singleton>(x: 'a) -> 'a; val g: fn(t: Any) -> string",
-    "/test/m.gx" => "let f = |x| x; let g = |t| f(t ~ \"s\")"
-);
-
-// A writable reference to a val at one type is a write through it.
-run!(
-    mut_ref_to_a_val_at_one_type,
-    is(Value::I64(101)),
-    "/test.gx" => r#"
-        mod a;
-        let rf = &mut a::f;
-        *rf <- |x: i64| -> i64 x + 100;
-        let result = select a::f(1) { n if n > 2 => n, _ => never() }
-    "#,
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64",
-    "/test/a.gx" => "let f = |x: i64| -> i64 x + 1");
-
-run!(
-    mut_ref_to_a_val_at_one_type_over_a_generic_body_refused,
-    refused("val f is written, and what is written lands on its implementation"),
+    cross_module_mut_ref_to_val_refused,
+    refused("cannot take a writable reference (&mut) to `f`: it belongs to module test::m, not this module"),
     "/test.gx" => r#"
         mod m;
         let rf = &mut m::f;
         *rf <- |x: i64| -> i64 x + 100;
-        let result = m::g(null)
+        let result = m::f(1)
     "#,
-    "/test/m.gxi" => "val f: fn(x: i64) -> i64; val g: fn(t: Any) -> string",
-    "/test/m.gx" => "let f = |x| x; let g = |t| f(t ~ \"s\")"
+    "/test/m.gxi" => "val f: fn(x: i64) -> i64",
+    "/test/m.gx" => "let f: fn(x: i64) -> i64 = |x| x"
 );
 
-// A write a sibling module's lambda makes through a val is judged at the
-// val's implementation once the siblings are checked, whichever check ran
-// first.
 run!(
-    narrow_write_from_a_sibling_lambda_refused_at_the_val,
-    refused("in: let f = |x| x: val f is written, and what is written lands on its implementation"),
-    "/test.gx" => "mod a; mod w; let result = (a::g(null), w::z)",
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64; val g: fn(t: Any) -> string",
-    "/test/a.gx" => "let f = |x| x; let g = |t| f(t ~ \"s\")",
+    cross_module_mut_ref_to_val_field_refused,
+    refused("cannot take a writable reference (&mut) to `c`: it belongs to module test::m, not this module"),
+    "/test.gx" => r#"
+        mod m;
+        let r = &mut m::c.n;
+        *r <- 5;
+        let result = m::c.n
+    "#,
+    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, n: i64}",
+    "/test/m.gx" => "let c = {f: |x| x, n: 0}"
+);
+
+run!(
+    sibling_write_to_val_refused,
+    refused("cannot write `f`: it belongs to module test::a, not this module"),
+    "/test.gx" => "mod a; mod w; let result = (a::f(1), w::z)",
+    "/test/a.gxi" => "val f: fn(x: i64) -> i64",
+    "/test/a.gx" => "let f: fn(x: i64) -> i64 = |x| x",
     "/test/w.gxi" => "val z: null",
     "/test/w.gx" => "let set = |v| { super::a::f <- v; null }; let z = set(|x: i64| -> i64 x + 100)"
 );
 
 run!(
-    mut_ref_from_a_sibling_lambda_refused_at_the_val,
-    refused("in: let f = |x| x: val f is written, and what is written lands on its implementation"),
-    "/test.gx" => "mod a; mod w; let result = (a::g(null), w::z)",
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64; val g: fn(t: Any) -> string",
-    "/test/a.gx" => "let f = |x| x; let g = |t| f(t ~ \"s\")",
+    sibling_mut_ref_to_val_refused,
+    refused("cannot take a writable reference (&mut) to `f`: it belongs to module test::a, not this module"),
+    "/test.gx" => "mod a; mod w; let result = (a::f(1), w::z)",
+    "/test/a.gxi" => "val f: fn(x: i64) -> i64",
+    "/test/a.gx" => "let f: fn(x: i64) -> i64 = |x| x",
     "/test/w.gxi" => "val z: null",
     "/test/w.gx" => "let set = |v| { let r = &mut super::a::f; *r <- v; null }; let z = set(|x: i64| -> i64 x + 100)"
 );
 
 run!(
-    narrow_write_from_a_sibling_into_a_submodule_refused_at_the_val,
-    refused("a::s: at: line: 1, column: 1 in module /test/a/s, in: let f = |x| x: val f is written"),
-    "/test.gx" => "mod a; mod w; let result = (a::s::g(null), w::z)",
-    "/test/a.gxi" => "mod s",
-    "/test/a.gx" => "null",
-    "/test/a/s.gxi" => "val f: fn(x: i64) -> i64; val g: fn(t: Any) -> string",
-    "/test/a/s.gx" => "let f = |x| x; let g = |t| f(t ~ \"s\")",
-    "/test/w.gxi" => "val z: null",
-    "/test/w.gx" => "let set = |v| { super::a::s::f <- v; null }; let z = set(|x: i64| -> i64 x + 100)"
-);
-
-run!(
-    write_from_a_sibling_lambda_over_an_implementation_at_its_type,
+    exported_mut_ref_allows_external_write,
     is(Value::I64(101)),
-    "/test.gx" => "mod a; mod w; let result = select a::f(w::z ~ 1) { n if n > 2 => n, _ => never() }",
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64",
-    "/test/a.gx" => "let f: fn(x: i64) -> i64 = |x| x",
-    "/test/w.gxi" => "val z: null",
-    "/test/w.gx" => "let set = |v| { super::a::f <- v; null }; let z = set(|x: i64| -> i64 x + 100)"
-; FuseExpect::Jit);
-
-// A variable standing only in a quantifier's bound is the val's too, held
-// rigid against what is written.
-run!(
-    write_through_a_val_deciding_a_bound_variable_refused,
-    refused("a generic binding, so what is written to it must be as general, and fn(x: [i64, null]) -> i64 is not"),
-    "/test.gx" => "mod m; m::f <- |x: [i64, null]| -> i64 x$ + 1; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn<'b: ['a, null]>(x: 'b) -> i64",
-    "/test/m.gx" => "let f = 'b: ['a, null] |x: 'b| -> i64 0"
-);
-
-run!(
-    write_through_a_val_with_a_bound_variable_as_general,
-    is(Value::I64(0)),
-    "/test.gx" => "mod m; m::f <- |x| 0; let result = m::f(1) + m::f(\"s\")",
-    "/test/m.gxi" => "val f: fn<'b: ['a, null]>(x: 'b) -> i64",
-    "/test/m.gx" => "let f = 'b: ['a, null] |x: 'b| -> i64 0"
-; FuseExpect::None);
-
-// A writable reference to a generic val, which uses have taken at their
-// own types, is refused.
-run!(
-    mut_ref_to_a_generic_val_refused,
-    refused("a::f is generic, and a writable reference to it would let a write narrow it: write it with <- a value as general; to write it at one type, write that type on its let (on its val, where an interface declares it)"),
-    "/test.gx" => "mod a; let rf = &mut a::f; let result = a::f(1)",
-    "/test/a.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/a.gx" => "let f = |x| x"
-);
-
-// The val is what makes the binding generic: its implementation's
-// annotation alone does not let the write pass, the val's does
-// (mut_ref_to_a_val_at_one_type).
-run!(
-    mut_ref_to_a_generic_val_over_a_typed_let_refused,
-    refused("a::f is generic, and a writable reference to it would let a write narrow it: write it with <- a value as general; to write it at one type, write that type on its let (on its val, where an interface declares it)"),
-    "/test.gx" => "mod a; let rf = &mut a::f; let result = a::f(1)",
-    "/test/a.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/a.gx" => "let f: fn(x: i64) -> i64 = |x| x"
-);
-
-// A val's own quantifiers are its scheme's, which each use copies, as an
-// unquantified val's variables are.
-run!(
-    mut_ref_to_a_quantified_val_refused,
-    refused("a::f is generic, and a writable reference to it would let a write narrow it"),
     "/test.gx" => r#"
         mod a;
-        let set = |r: &mut fn(x: i64) -> i64, v| { *r <- v; null };
-        let z = set(&mut a::f, |x: i64| -> i64 x + 100);
-        let result = a::f("s")
+        *a::rf <- |x: i64| -> i64 x + 100;
+        let result = select a::f(1) { n if n > 2 => n, _ => never() }
     "#,
-    "/test/a.gxi" => "val f: fn<'b: Any>(x: 'b) -> 'b",
-    "/test/a.gx" => "let f = |x| x"
-);
-
-// A val whose type holds a variable is generic wherever its function types
-// stand (a typedef, a struct, an array): what is written through it must
-// be as general, and a writable reference to it is refused.
-// CR claude for claude: [test-gap/medium] This fixture,
-// write_through_a_struct_of_functions_val_refused and
-// write_through_an_array_of_functions_val_refused all write through `wr = |x| { m::f <-
-// x; x }`. Their refusal is for x being wr's own variable ("it holds a type variable of
-// the code around the write"), and it comes the same when wr is never called or is
-// called with a value as general as the val. The narrow `fn(x: i64) -> i64` they pass
-// is never judged, and the struct fixture pins wr's cell `'a1` as the written type. A
-// check that let a narrow write into a struct or array val through would keep all three
-// green, and no other fixture pins the array case. Write the narrow value directly
-// (`m::v <- [|x: i64| -> i64 x + 100]`) and pin "and Array<fn(x: i64) -> i64> is not"
-// (likewise the struct and the typedef). Keep one wr fixture, named for the
-// outer-variable rule. probe:
-// design/review-2026-11-16/repro/tests-interfaces-image-write-through-wr.sh
-// (tests-interfaces-image-02)
-run!(
-    write_through_a_typedef_val_refused,
-    refused("f is F<'a: unbound>, a generic binding, so what is written to it must be as general"),
-    "/test.gx" => r#"
-        mod m;
-        let wr = |x| { m::f <- x; x };
-        let w = wr(|x: i64| -> i64 x + 100);
-        let result = m::f("s")
-    "#,
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
-    "/test/m.gx" => "let f = |x| x"
+    "/test/a.gxi" => "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64",
+    "/test/a.gx" => "let f = |x: i64| -> i64 x + 1; let rf = &mut f"
 );
 
 run!(
-    write_through_a_typedef_val_as_general,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; m::f <- |x| x; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
-    "/test/m.gx" => "let f = |x| x"
-; FuseExpect::None);
-
-// The val ties both fields to one 'a, where the implementation's lambdas
-// have one each; what is written through the val lands on the
-// implementation, so its let is written at the val's type.
-run!(
-    write_through_a_typedef_of_two_functions_val_as_general,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; m::c <- {f: |x| x, g: |x| x}; let result = (m::c.f(1), m::c.g(\"s\"))",
-    "/test/m.gxi" => "type S<'a> = {f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a}; val c: S<'a>",
-    "/test/m.gx" => "let c: S<'a> = {f: |x| x, g: |x| x}"
-; FuseExpect::None);
-
-run!(
-    write_through_a_typedef_of_two_typedefs_val_as_general,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; m::c <- {f: |x| x, g: |x| x}; let result = (m::c.f(1), m::c.g(\"s\"))",
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; type S<'a> = {f: F<'a>, g: F<'a>}; val c: S<'a>",
-    "/test/m.gx" => "let c: S<'a> = {f: |x| x, g: |x| x}"
-; FuseExpect::None);
-
-run!(
-    write_through_a_recursive_typedef_of_two_functions_val_over_a_bare_variant_refused,
+    recursive_typedef_of_two_functions_val_over_a_bare_variant_refused,
     refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share"),
-    "/test.gx" => "mod m; m::c <- `Cons(|x| x, |x| x, `Nil); let result = (select m::c { `Cons(f, _, _) => f(1), `Nil => never() }, select m::c { `Cons(_, g, _) => g(\"s\"), `Nil => never() })",
+    "/test.gx" => "mod m; let result = (select m::c { `Cons(f, _, _) => f(1), `Nil => never() }, select m::c { `Cons(_, g, _) => g(\"s\"), `Nil => never() })",
     "/test/m.gxi" => "type L<'a> = [`Cons(fn(x: 'a) -> 'a, fn(x: 'a) -> 'a, L<'a>), `Nil]; val c: L<'a>",
     "/test/m.gx" => "let c: L<'a> = `Nil"
 ; FuseExpect::Jit);
 
-run!(
-    write_through_an_alias_of_a_typedef_application_val_as_general,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; m::c <- {f: |x| x, g: |x| x}; let result = (m::c.f(1), m::c.g(\"s\"))",
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; type P<'a, 'b> = {f: F<'a>, g: F<'b>}; type S<'a> = P<'a, 'a>; val c: S<'a>",
-    "/test/m.gx" => "let c: S<'a> = {f: |x| x, g: |x| x}"
-; FuseExpect::None);
-
-// A typedef whose body names its parameter twice, applied to a typedef of
-// a function type: its expansion copies each place apart.
-run!(
-    write_through_a_typedef_naming_a_function_typedef_twice_val_as_general,
-    prints("[i64:1, \"s\", i64:2, \"t\"]"),
-    "/test.gx" => "mod m; m::c <- {f: |x| x, g: |x| x}; m::d <- (|x| x, |x| x); let result = (m::c.f(1), m::c.g(\"s\"), m::d.0(2), m::d.1(\"t\"))",
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; type P<'t> = {f: 't, g: 't}; type Q<'t> = ('t, 't); val c: P<F<'a>>; val d: Q<F<'a>>",
-    "/test/m.gx" => "let c: P<F<'a>> = {f: |x| x, g: |x| x}; let d: Q<F<'a>> = (|x| x, |x| x)"
-; FuseExpect::None);
-
 // Each application of a nest of typedefs doubling at every level is
 // copied as its expansion only so many times; the rest as one.
 run!(
-    write_through_a_deep_nest_of_typedef_applications_ends,
+    deep_nest_of_typedef_applications_ends,
     refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
-    "/test.gx" => "mod m; m::c <- m::c; let result = 1",
+    "/test.gx" => "mod m; let result = 1",
     "/test/m.gxi" => "type T0<'a> = fn(x: 'a) -> 'a; type T1<'a> = {f: T0<'a>, g: T0<'a>}; type T2<'a> = {f: T1<'a>, g: T1<'a>}; type T3<'a> = {f: T2<'a>, g: T2<'a>}; type T4<'a> = {f: T3<'a>, g: T3<'a>}; type T5<'a> = {f: T4<'a>, g: T4<'a>}; type T6<'a> = {f: T5<'a>, g: T5<'a>}; type T7<'a> = {f: T6<'a>, g: T6<'a>}; type T8<'a> = {f: T7<'a>, g: T7<'a>}; type T9<'a> = {f: T8<'a>, g: T8<'a>}; type T10<'a> = {f: T9<'a>, g: T9<'a>}; type T11<'a> = {f: T10<'a>, g: T10<'a>}; type T12<'a> = {f: T11<'a>, g: T11<'a>}; type T13<'a> = {f: T12<'a>, g: T12<'a>}; type T14<'a> = {f: T13<'a>, g: T13<'a>}; type T15<'a> = {f: T14<'a>, g: T14<'a>}; type T16<'a> = {f: T15<'a>, g: T15<'a>}; type T17<'a> = {f: T16<'a>, g: T16<'a>}; type T18<'a> = {f: T17<'a>, g: T17<'a>}; type T19<'a> = {f: T18<'a>, g: T18<'a>}; type T20<'a> = {f: T19<'a>, g: T19<'a>}; type T21<'a> = {f: T20<'a>, g: T20<'a>}; type T22<'a> = {f: T21<'a>, g: T21<'a>}; type T23<'a> = {f: T22<'a>, g: T22<'a>}; type T24<'a> = {f: T23<'a>, g: T23<'a>}; val c: T24<'a>",
     "/test/m.gx" => "let c: T24<'a> = never()"
 ; FuseExpect::None);
-
-run!(
-    write_through_a_struct_of_functions_val_refused,
-    refused_renumbered("test::m::c is { f: fn(x: 'a: unbound) -> 'a: unbound }, a generic binding, so what is written to it must be as general, and '_0: unbound within { f: fn(x: 'a1: unbound) -> 'a1: unbound } is not: it holds a type variable of the code around the write; to write it at one type, write that type on its let (on its val, where an interface declares it)"),
-    "/test.gx" => r#"
-        mod m;
-        let wr = |x| { m::c <- x; x };
-        let w = wr({f: |x: i64| -> i64 x + 100});
-        let result = m::c.f("s")
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x}"
-);
-
-run!(
-    write_through_a_struct_of_functions_val_as_general,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; m::c <- {f: |x| x}; let result = (m::c.f(1), m::c.f(\"s\"))",
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x}"
-; FuseExpect::None);
-
-run!(
-    write_through_an_array_of_functions_val_refused,
-    refused_renumbered("test::m::v is Array<fn(x: 'a: unbound) -> 'a: unbound>, a generic binding, so what is written to it must be as general, and '_0: unbound within Array<fn(x: 'a1: unbound) -> 'a1: unbound> is not: it holds a type variable of the code around the write; to write it at one type, write that type on its let (on its val, where an interface declares it)"),
-    "/test.gx" => r#"
-        mod m;
-        let wr = |x| { m::v <- x; x };
-        let w = wr([|x: i64| -> i64 x + 100]);
-        let result = m::v[0]$("s")
-    "#,
-    "/test/m.gxi" => "val v: Array<fn(x: 'a) -> 'a>",
-    "/test/m.gx" => "let v = [|x| x]"
-);
-
-run!(
-    mut_ref_to_a_struct_of_functions_val_refused,
-    refused("m::c is generic, and a writable reference to it would let a write narrow it"),
-    "/test.gx" => r#"
-        mod m;
-        let wr = |x| { let r = &mut m::c; *r <- x; x };
-        let w = wr({f: |x: i64| -> i64 x + 100});
-        let result = m::c.f("s")
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x}"
-);
-
-// Two function types of one val that name their variable alike are two
-// schemes: a write is held to each, whatever their names.
-run!(
-    write_through_a_val_of_alike_named_functions_refused,
-    refused_renumbered("val c is written, and what is written lands on its implementation, of type { f: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, g: fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound }, which the val's { f: fn(x: 'a: unbound) -> 'a: unbound, g: fn(x: 'a: unbound) -> 'a: unbound } does not fit: annotate the implementation's let with the val's type"),
-    "/test.gx" => r#"
-        mod m;
-        let y = never();
-        let store = |x| { y <- x; y };
-        m::c <- {f: |x| x, g: store};
-        let result = (m::c.g(1), m::c.g("s"))
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x, g: |x| x}"
-);
-
-run!(
-    write_through_a_val_of_alike_named_typedefs_refused,
-    refused_renumbered("val c is written, and what is written lands on its implementation, of type { f: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, g: fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound }, which the val's { f: F<'a: unbound>, g: F<'a: unbound> } does not fit: annotate the implementation's let with the val's type"),
-    "/test.gx" => r#"
-        mod m;
-        let y = never();
-        let store = |x| { y <- x; y };
-        m::c <- {f: |x| x, g: store};
-        let result = (m::c.g(1), m::c.g("s"))
-    "#,
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val c: {f: F<'a>, g: F<'a>}",
-    "/test/m.gx" => "let c = {f: |x| x, g: |x| x}"
-);
-
-run!(
-    narrow_write_through_a_val_of_alike_named_functions_refused,
-    refused_renumbered("val c is written, and what is written lands on its implementation, of type { f: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, g: fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound }, which the val's { f: fn(x: 'a: unbound) -> 'a: unbound, g: fn(x: 'a: unbound) -> 'a: unbound } does not fit: annotate the implementation's let with the val's type"),
-    "/test.gx" => r#"
-        mod m;
-        m::c <- {f: |x| x, g: |x: i64| -> i64 x + 100};
-        let result = m::c.g("s")
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x, g: |x| x}"
-);
 
 // A name that aliases a generic val and is written holds one instance of
 // the val, its own: what is written decides it, for every use.
@@ -4166,35 +3844,6 @@ run!(
 ; FuseExpect::Jit);
 
 run!(
-    write_through_a_typedef_val_after_an_annotated_read_refused,
-    refused("type mismatch F<'a> does not contain fn(x: i64) -> i64"),
-    "/test.gx" => r#"
-        mod m;
-        let s: string = m::f("s");
-        let g: fn(x: i64) -> i64 = m::f;
-        m::f <- |x: i64| -> i64 x + 1;
-        let result = (g(1), s)
-    "#,
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
-    "/test/m.gx" => "let f = |x| x"
-);
-
-run!(
-    write_through_a_typedef_val_after_a_call_takes_it_refused,
-    refused("type mismatch F<'a> does not contain fn(x: i64) -> i64"),
-    "/test.gx" => r#"
-        mod m;
-        let s: string = m::f("s");
-        let app = |h: fn(x: i64) -> i64, v| h(v);
-        let k = app(m::f, 1);
-        m::f <- |x: i64| -> i64 x + 1;
-        let result = (k, s)
-    "#,
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
-    "/test/m.gx" => "let f = |x| x"
-);
-
-run!(
     struct_of_typedef_val_annotated_read_decides_nothing,
     prints("[i64:1, \"s\"]"),
     "/test.gx" => r#"
@@ -4204,49 +3853,6 @@ run!(
     "#,
     "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val c: {f: F<'a>}",
     "/test/m.gx" => "let c = {f: |x| x}"
-; FuseExpect::None);
-
-// A writable reference to a place of a generic val is refused only where
-// the place's type holds one of the val's variables.
-run!(
-    mut_ref_to_a_plain_field_of_a_generic_val,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => r#"
-        mod m;
-        let r = &mut m::c.n;
-        *r <- 5;
-        let result = (m::c.f(1), m::c.f("s"))
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, n: i64}",
-    "/test/m.gx" => "let c = {f: |x| x, n: 0}"
-; FuseExpect::None);
-
-run!(
-    mut_ref_to_a_function_field_of_a_generic_val_refused,
-    refused("m::c is generic, and a writable reference to it would let a write narrow it"),
-    "/test.gx" => r#"
-        mod m;
-        let r = &mut m::c.f;
-        *r <- |x: i64| -> i64 x + 100;
-        let result = m::c.f("s")
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, n: i64}",
-    "/test/m.gx" => "let c = {f: |x| x, n: 0}"
-);
-
-// A part of a generic val that holds none of its variables narrows
-// nothing: a writable reference to it checks.
-run!(
-    mut_ref_to_a_monomorphic_field_of_a_generic_val,
-    is(Value::I64(5)),
-    "/test.gx" => r#"
-        mod m;
-        let r = &mut m::c.n;
-        *r <- 5;
-        let result = select m::c.n { 0 => never(), n => n }
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, n: i64}",
-    "/test/m.gx" => "let c = {f: |x| x, n: 0}"
 ; FuseExpect::None);
 
 // A val whose signature and implementation hold unions of open variables

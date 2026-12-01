@@ -860,7 +860,8 @@ pub(super) fn gen_typed(
                 return ref_vars[rng.below(ref_vars.len())].to_string();
             }
             let amp = if *mutable { "&mut " } else { "&" };
-            let tgt_vars = ctx.vars_of(inner);
+            let tgt_vars =
+                if *mutable { ctx.local_vars_of(inner) } else { ctx.vars_of(inner) };
             if !tgt_vars.is_empty() && rng.below(2) == 0 {
                 return format!("{amp}{}", tgt_vars[rng.below(tgt_vars.len())]);
             }

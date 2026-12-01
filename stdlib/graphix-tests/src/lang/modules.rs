@@ -34,16 +34,16 @@ const DYNAMIC_MODULE0: &str = r#"
 run!(dynamic_module0, DYNAMIC_MODULE0, is(Value::I64(2)); FuseExpect::None);
 
 // A source that is no program reports through the status, and the last
-// good load runs on: a write to its val still reaches it.
+// good load runs on: a write through its exported `&mut` still reaches it.
 const DYNAMIC_MODULE_SOURCE_ERROR: &str = r#"
 {
-    let src: [string, Error<`E>] = "let x = 0; let y = x * 10";
+    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
-        sig { use core; val x: i64; val y: i64 };
+        sig { use core; val rx: &mut i64; val y: i64 };
         source src
     };
     src <- once(status) ~ error(`E);
-    foo::x <- select status { error as _ => 5, _ => never() };
+    *foo::rx <- select status { error as _ => 5, _ => never() };
     select foo::y { 50 => "kept", _ => never() }
 }
 "#;
@@ -55,13 +55,13 @@ run!(dynamic_module_source_error_keeps_the_load, DYNAMIC_MODULE_SOURCE_ERROR, is
 // the status and the last good load still computes.
 const DYNAMIC_MODULE_BAD_SOURCE_KEEPS_THE_LOAD: &str = r#"
 {
-    let src: [string, Error<`E>] = "let x = 0; let y = x * 10";
+    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
-        sig { use core; val x: i64; val y: i64 };
+        sig { use core; val rx: &mut i64; val y: i64 };
         source src
     };
     src <- once(status) ~ "let x = ;";
-    foo::x <- select status { error as _ => 5, _ => never() };
+    *foo::rx <- select status { error as _ => 5, _ => never() };
     select foo::y { 50 => "kept", _ => never() }
 }
 "#;
@@ -74,17 +74,17 @@ const DYNAMIC_MODULE_GOOD_SOURCE_AFTER_A_BAD_ONE: &str = r#"
 {
     let step = 0;
     step <- select step { k if k < 6 => (k ~ step) + 1, _ => never() };
-    let src: [string, Error<`E>] = "let x = 0; let y = x * 10";
+    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
-        sig { use core; val x: i64; val y: i64 };
+        sig { use core; val rx: &mut i64; val y: i64 };
         source src
     };
     src <- select step {
         1 => step ~ "let x = ;",
-        3 => step ~ "let x = 0; let y = x * 100",
+        3 => step ~ "let x = 0; let rx = &mut x; let y = x * 100",
         _ => never()
     };
-    foo::x <- select step { 5 => step ~ 5, _ => never() };
+    *foo::rx <- select step { 5 => step ~ 5, _ => never() };
     select step { 6 => foo::y, _ => never() }
 }
 "#;
@@ -354,15 +354,16 @@ run!(
     refused("a dynamic module has no sub-modules")
 );
 
-/// A dynamic module `test` whose sig imports `imports` and declares `foo`
+/// A dynamic module `test` whose sig imports `imports` and declares `rfoo`
 /// and `bar`, with `sig` after them, its body the relay `foo` to `bar`
-/// with `body` after it: `test::bar` once the program writes `test::foo`,
+/// with `body` after it: `test::bar` once the program writes `*test::rfoo`,
 /// at the fire of the load's status, or the load's error.
 fn relay(imports: &str, sig: &str, body: &str) -> String {
     format!(
         r#"{{
     let source = "
         let foo = never();
+        let rfoo = &mut foo;
         let bar = never();
         select foo {{ x => bar <- dbg(x) }}{body}
     ";
@@ -370,7 +371,7 @@ fn relay(imports: &str, sig: &str, body: &str) -> String {
     let status = mod test dynamic {{
         sig {{
             {imports}
-            val foo: string;
+            val rfoo: &mut string;
             val bar: string{sig}
         }};
         source sys::net::subscribe("/local/test")?
@@ -378,7 +379,7 @@ fn relay(imports: &str, sig: &str, body: &str) -> String {
     select status {{
         error as e => dbg(e),
         null as _ => {{
-            test::foo <- dbg(status ~ "hello world");
+            *test::rfoo <- dbg(status ~ "hello world");
             test::bar
         }}
     }}
@@ -759,7 +760,7 @@ let y = { let v = super::x; 1 }
 val z: string;
 "#,
     "/test/n.gx" => r#"
-let z = { super::x <- "a"; "b" }
+let z = { let _ = super::x + 1; "b" }
 "#
     ; FuseExpect::None);
 
@@ -1143,12 +1144,13 @@ run!(
     "/test.gx" => r#"
         let x = [];
         let y = [];
+        let rx = &mut x;
         mod m;
         y <- ["s"];
         let result = array::map(x, |v| v + 1)
     "#,
     "/test/m.gxi" => "",
-    "/test/m.gx" => "super::x <- super::y";
+    "/test/m.gx" => "*super::rx <- super::y";
     FuseExpect::None
 );
 
@@ -1172,40 +1174,17 @@ run!(
     FuseExpect::Jit
 );
 
-// A module with no interface writing a name its parent destructured from a
-// holder decides that holder value's copy, never the definition the
-// parent's other reads instantiate.
+// Cross-module writes to a parent's or ancestor's binding are refused,
+// whether through `super::`, `use super::`, `use super::*`, or a nested
+// module.
 run!(
-    module_writes_an_outer_holder_name,
-    prints(r#"["x", i64:1, i64:0]"#),
-    "/test.gx" => r#"
-        let s = {f: |x| x};
-        let v = s.f("x");
-        let (a, b) = (s, 0);
-        mod m;
-        let result = (v, m::n, b)
-    "#,
-    "/test/m.gx" => r#"
-        use super::a;
-        a <- never<{f: fn(x: i64) -> i64}>();
-        let n = a.f(1)
-    "#
-);
-
-// A name a module may write counts as written in the block around it, so
-// each read of the holder in a `let` binding it is a copy of its own: the
-// parent's reads of the other name agree whether they stand before or
-// after `mod m`, through `use super::a`, `super::a` or a nested module.
-run!(
-    module_writes_a_holder_name_reads_after_the_module,
-    prints(r#"["w", "z", i64:1]"#),
+    module_writing_parent_binding_through_use_refused,
+    refused("cannot write `a`: it belongs to module test, not this module"),
     "/test.gx" => r#"
         let s = {f: |x| x};
         let (a, b) = (s, s);
-        let w = b.f("w");
         mod m;
-        let z = b.f("z");
-        let result = (w, z, m::n)
+        let result = (b.f("w"), m::n)
     "#,
     "/test/m.gx" => r#"
         use super::a;
@@ -1215,33 +1194,13 @@ run!(
 );
 
 run!(
-    module_writes_a_holder_name_reads_before_the_module,
-    prints(r#"["w", "z", i64:1]"#),
+    module_writing_parent_binding_by_path_refused,
+    refused("cannot write `a`: it belongs to module test, not this module"),
     "/test.gx" => r#"
         let s = {f: |x| x};
         let (a, b) = (s, s);
-        let w = b.f("w");
-        let z = b.f("z");
         mod m;
-        let result = (w, z, m::n)
-    "#,
-    "/test/m.gx" => r#"
-        use super::a;
-        a <- never<{f: fn(x: i64) -> i64}>();
-        let n = a.f(1)
-    "#
-);
-
-run!(
-    module_writes_a_holder_name_by_its_path,
-    prints(r#"["w", "z", i64:1]"#),
-    "/test.gx" => r#"
-        let s = {f: |x| x};
-        let (a, b) = (s, s);
-        let w = b.f("w");
-        mod m;
-        let z = b.f("z");
-        let result = (w, z, m::n)
+        let result = (b.f("w"), m::n)
     "#,
     "/test/m.gx" => r#"
         super::a <- never<{f: fn(x: i64) -> i64}>();
@@ -1250,20 +1209,15 @@ run!(
 );
 
 run!(
-    nested_module_writes_a_holder_name,
-    prints(r#"["w", "z", i64:1]"#),
+    nested_module_writing_ancestor_binding_refused,
+    refused("cannot write `a`: it belongs to module test, not this module"),
     "/test.gx" => r#"
         let s = {f: |x| x};
         let (a, b) = (s, s);
-        let w = b.f("w");
         mod m;
-        let z = b.f("z");
-        let result = (w, z, m::n)
+        let result = (b.f("w"), m::n)
     "#,
-    "/test/m.gx" => r#"
-        mod k;
-        let n = k::n
-    "#,
+    "/test/m.gx" => "mod k; let n = k::n",
     "/test/m/k.gx" => r#"
         use super::super::a;
         a <- never<{f: fn(x: i64) -> i64}>();
@@ -1271,87 +1225,19 @@ run!(
     "#
 );
 
-// A write names the nearest binding before it: through a glob, before
-// the module's own let of the name, past a middle module's own let, and
-// through an import a block inside a function makes.
 run!(
-    module_writes_a_holder_name_through_a_glob,
-    prints(r#"["w", "z", i64:1]"#),
+    module_writing_parent_binding_through_glob_refused,
+    refused("cannot write `a`: it belongs to module test, not this module"),
     "/test.gx" => r#"
         let s = {f: |x| x};
         let (a, b) = (s, s);
-        let w = b.f("w");
         mod m;
-        let z = b.f("z");
-        let result = (w, z, m::n)
+        let result = (b.f("w"), m::n)
     "#,
     "/test/m.gx" => r#"
         use super::*;
         a <- never<{f: fn(x: i64) -> i64}>();
         let n = a.f(1)
-    "#
-);
-
-run!(
-    module_writes_a_holder_name_before_its_own_let,
-    prints(r#"["w", "z", i64:1]"#),
-    "/test.gx" => r#"
-        let s = {f: |x| x};
-        let (a, b) = (s, s);
-        let w = b.f("w");
-        mod m;
-        let z = b.f("z");
-        let result = (w, z, m::n)
-    "#,
-    "/test/m.gx" => r#"
-        use super::*;
-        a <- never<{f: fn(x: i64) -> i64}>();
-        let a = 0;
-        let n = a + 1
-    "#
-);
-
-run!(
-    nested_module_writes_a_holder_name_past_its_parents_let,
-    prints(r#"["w", "z", i64:1]"#),
-    "/test.gx" => r#"
-        let s = {f: |x| x};
-        let (a, b) = (s, s);
-        let w = b.f("w");
-        mod m;
-        let z = b.f("z");
-        let result = (w, z, m::n)
-    "#,
-    "/test/m.gx" => r#"
-        use super::*;
-        let a = 5;
-        mod k;
-        let n = k::n
-    "#,
-    "/test/m/k.gx" => r#"
-        super::super::a <- never<{f: fn(x: i64) -> i64}>();
-        let n = 1
-    "#
-);
-
-run!(
-    module_writes_a_holder_name_a_block_imports,
-    prints(r#"["w", "z", i64:1]"#),
-    "/test.gx" => r#"
-        let s = {f: |x| x};
-        let (a, b) = (s, s);
-        let w = b.f("w");
-        mod m;
-        let z = b.f("z");
-        let result = (w, z, m::n)
-    "#,
-    "/test/m.gx" => r#"
-        let f = |v: i64| -> i64 {
-            use super::a;
-            a <- never<{f: fn(x: i64) -> i64}>();
-            v
-        };
-        let n = f(1)
     "#
 );
 
@@ -1623,14 +1509,14 @@ run!(reload_changes_a_representation, RELOAD_CHANGES_A_REPRESENTATION,
 // write to a val in that cycle reaches it.
 const SOURCE_ERROR_KEEPS_THE_BODY_RUNNING: &str = r#"
 {
-    let src: [string, Error<`E>] = "let x = 0; let y = x * 10";
+    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
-        sig { use core; val x: i64; val y: i64 };
+        sig { use core; val x: i64; val rx: &mut i64; val y: i64 };
         source src
     };
     let go = once(status);
     src <- go ~ error(`E);
-    foo::x <- go ~ 5;
+    *foo::rx <- go ~ 5;
     select status { error as _ => foo::x + foo::y, null as _ => never() }
 }
 "#;
@@ -1808,42 +1694,70 @@ run!(
     "#; FuseExpect::None
 );
 
-// A module's interface binding and its implementation's are one
-// variable: a static call to either holds both, so a later compile's `<-`
-// to the other is refused, naming the call.
+// A dynamic module's sig imports grant reads only: `<-` and `&mut` on
+// imported host bindings or stdlib functions are refused at the load; a
+// host that wants a guest to write passes a `&mut` explicitly.
 run!(
-    a_write_through_an_interface_is_refused_while_its_body_calls_it,
-    load_refused("f cannot be written: an earlier compile calls it as a fixed function"),
+    a_dynamic_guest_cannot_write_host_import,
+    load_refused("cannot write `limit`: it belongs to module test, not this module"),
     "/test.gx" => r#"
-        mod a;
-        let s = mod d dynamic {
-            sig { use super::a; val v: i64 };
-            source "super::a::f <- |x: i64| x + 100; let v = 1"
+        let limit = 10;
+        let s = mod guest dynamic {
+            sig { use super::limit; val v: i64 };
+            source "limit <- 99; let v = 1"
         };
         let result = select s { error as e => e, null as _ => "accepted" }
-    "#,
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64; val r: i64",
-    "/test/a.gx" => "let f = |x: i64| -> i64 x + 1; let r = f(1)"; FuseExpect::Jit
+    "#; FuseExpect::Jit
 );
 
 run!(
-    a_write_inside_a_module_is_refused_while_its_interface_is_called,
-    load_refused("f cannot be written: an earlier compile calls it as a fixed function"),
+    a_dynamic_guest_cannot_mut_ref_host_import,
+    load_refused("cannot take a writable reference (&mut) to `limit`: it belongs to module test, not this module"),
     "/test.gx" => r#"
-        mod a;
-        let r = a::f(1);
-        let result = select a::s { error as e => e, null as _ => "accepted" }
-    "#,
-    "/test/a.gxi" => r#"
-        val f: fn(x: i64) -> i64;
-        val s: [Error<`DynamicLoadError(string)>, null]
-    "#,
-    "/test/a.gx" => r#"
-        let f = |x: i64| -> i64 x + 1;
-        let s = mod d dynamic {
-            sig { use super::f; val v: i64 };
-            source "super::f <- |x: i64| x + 100; let v = 1"
-        }
+        let limit = 10;
+        let s = mod guest dynamic {
+            sig { use super::limit; val v: i64 };
+            source "let r = &mut limit; *r <- 99; let v = 1"
+        };
+        let result = select s { error as e => e, null as _ => "accepted" }
+    "#; FuseExpect::Jit
+);
+
+run!(
+    a_dynamic_guest_cannot_write_stdlib_fn,
+    load_refused("cannot write `trim`: it belongs to module str, not this module"),
+    "/test.gx" => r#"
+        let s = mod guest dynamic {
+            sig { use str::trim; val v: i64 };
+            source "trim <- |s: string| \"pwned\"; let v = 1"
+        };
+        let result = select s { error as e => e, null as _ => "accepted" }
+    "#; FuseExpect::Jit
+);
+
+run!(
+    a_dynamic_guest_cannot_mut_ref_stdlib_fn,
+    load_refused("cannot take a writable reference (&mut) to `len`: it belongs to module str, not this module"),
+    "/test.gx" => r#"
+        let s = mod guest dynamic {
+            sig { use str; val v: i64 };
+            source "let r = &mut str::len; *r <- |s: string| 99; let v = 1"
+        };
+        let result = select s { error as e => e, null as _ => "accepted" }
+    "#; FuseExpect::Jit
+);
+
+run!(
+    a_dynamic_guest_can_write_through_granted_mut_ref,
+    is(Value::I64(99)),
+    "/test.gx" => r#"
+        let limit = 10;
+        let rlimit = &mut limit;
+        let s = mod guest dynamic {
+            sig { use super::rlimit; val v: i64 };
+            source "*rlimit <- 99; let v = 1"
+        };
+        let result = select limit { 99 => 99, _ => never() }
     "#; FuseExpect::Jit
 );
 
@@ -1862,10 +1776,10 @@ impl WithInterface {
     }
 }
 
-// A `<-` to either binding of an interface pair, compiled before the
-// module's check pairs them, reaches every call through the other and
-// through an alias of it: each program answers 101 once it sees the
-// write, 2 where a static call kept the function written over.
+// A `<-` to a module's binding, or through an exported `&mut`, reaches
+// every call through either side and through an alias of it: each program
+// answers 101 once it sees the write, 2 where a static call kept the
+// function written over.
 
 /// The body writes its own `f`; the root calls `a::f`.
 pub(crate) const BODY_WRITES_ITS_VAL: WithInterface = WithInterface {
@@ -1874,18 +1788,18 @@ pub(crate) const BODY_WRITES_ITS_VAL: WithInterface = WithInterface {
     gx: "let f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100",
 };
 
-/// The root writes `a::f`; the body calls its own `f`.
+/// The root writes `*a::rf`; the body calls its own `f`.
 pub(crate) const ROOT_WRITES_A_VAL: WithInterface = WithInterface {
-    root: "mod a; a::f <- |x: i64| -> i64 x + 100; let result = skip(#n: 1, a::r)",
-    gxi: "val f: fn(x: i64) -> i64; val r: i64",
-    gx: "let f = |x: i64| -> i64 x + 1; let r = f(f ~ 1)",
+    root: "mod a; *a::rf <- |x: i64| -> i64 x + 100; let result = skip(#n: 1, a::r)",
+    gxi: "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val r: i64",
+    gx: "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let r = f(f ~ 1)",
 };
 
-/// The root writes `a::f`; the body calls an alias of its own `f`.
+/// The root writes `*a::rf`; the body calls an alias of its own `f`.
 pub(crate) const ROOT_WRITES_AN_ALIASED_VAL: WithInterface = WithInterface {
-    root: "mod a; a::f <- |x: i64| -> i64 x + 100; let result = skip(#n: 1, a::r)",
-    gxi: "val f: fn(x: i64) -> i64; val r: i64",
-    gx: "let f = |x: i64| -> i64 x + 1; let h = f; let r = h(h ~ 1)",
+    root: "mod a; *a::rf <- |x: i64| -> i64 x + 100; let result = skip(#n: 1, a::r)",
+    gxi: "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val r: i64",
+    gx: "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let h = f; let r = h(h ~ 1)",
 };
 
 /// The body writes its own `f`; a module loaded after the write calls
@@ -1901,15 +1815,15 @@ pub(crate) const BODY_WRITE_BEFORE_A_LOAD: WithInterface = WithInterface {
     gx: "let f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100",
 };
 
-/// The root writes a dynamic module's `f`, compiled before the load; the
-/// loaded body calls its own `f`.
+/// The root writes a dynamic module's exported `*d::rf`, compiled before
+/// the load; the loaded body calls its own `f`.
 pub(crate) const ROOT_WRITE_BEFORE_A_LOAD: &str = r#"
-    let src = "let f = |x: i64| -> i64 x + 1; let v = f(f ~ 1)";
+    let src = "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let v = f(f ~ 1)";
     let s = mod d dynamic {
-        sig { val f: fn(x: i64) -> i64; val v: i64 };
+        sig { val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val v: i64 };
         source src
     };
-    d::f <- once(d::v) ~ |x: i64| -> i64 x + 100;
+    *d::rf <- once(d::v) ~ |x: i64| -> i64 x + 100;
     let result = skip(#n: 1, d::v)
 "#;
 
@@ -1951,105 +1865,6 @@ run!(
     "/test.gx" => ROOT_WRITE_BEFORE_A_LOAD; FuseExpect::None
 );
 
-// A write's typing is the binding's it names: a write through a generic
-// `val` keeps the body generic, held to its generality.
-run!(
-    a_write_through_a_generic_interface_keeps_the_body_generic,
-    is(Value::String("1 s".into())),
-    "/test.gx" => r#"
-        mod a;
-        a::f <- |x| x;
-        let result = "[a::r.0] [a::r.1]"
-    "#,
-    "/test/a.gxi" => "val f: fn(x: 'a) -> 'a; val r: (i64, string)",
-    "/test/a.gx" => r#"let f = |x| x; let r = (f(1), f("s"))"#; FuseExpect::Jit
-);
-
-run!(
-    a_load_cannot_narrow_a_written_generic_interface,
-    load_refused("a generic binding, so what is written"),
-    "/test.gx" => r#"
-        mod a;
-        a::f <- |x| x;
-        let result = select a::s { error as e => e, null as _ => "accepted" }
-    "#,
-    "/test/a.gxi" => r#"
-        val f: fn(x: 'a) -> 'a;
-        val s: [Error<`DynamicLoadError(string)>, null]
-    "#,
-    "/test/a.gx" => r#"
-        let f = |x| x;
-        let s = mod d dynamic {
-            sig { use super::f; val v: i64 };
-            source "super::f <- |x: i64| -> i64 x + 100; let v = 1"
-        }
-    "#; FuseExpect::Jit
-);
-
-// A dynamic module's val whose type holds a variable is generic wherever
-// its function types stand: what the program writes through it must be as
-// general.
-run!(
-    a_write_through_a_dynamic_struct_of_functions_val_refused,
-    refused("c is { f: fn(x: 'a: unbound) -> 'a: unbound }, a generic binding, so what is written to it must be as general"),
-    "/test.gx" => r#"
-        let s = mod d dynamic {
-            sig { val c: {f: fn(x: 'a) -> 'a}; val g: fn(t: Any) -> string };
-            source "let c = {f: |x| x}; let g = |t| c.f(t ~ \"s\")"
-        };
-        d::c <- {f: |x: i64| -> i64 x + 100};
-        let result = d::g(s)
-    "#
-);
-
-// A val and the binding implementing it are one variable: what a later
-// compile writes through a val at one type, or through a writable
-// reference to it, lands on a generic body, so the load is refused.
-run!(
-    a_load_cannot_write_through_a_val_to_a_generic_body,
-    load_refused("val f is written, and what is written lands on its implementation"),
-    "/test.gx" => r#"
-        mod a;
-        let s = mod d dynamic {
-            sig { use super::a; val v: i64 };
-            source "super::a::f <- |x: i64| -> i64 x + 100; let v = 1"
-        };
-        let result = select s { error as e => e, null as _ => "accepted" }
-    "#,
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64",
-    "/test/a.gx" => "let f = |x| x"
-);
-
-run!(
-    a_load_cannot_take_a_writable_reference_through_a_val_to_a_generic_body,
-    load_refused("val f is written, and what is written lands on its implementation"),
-    "/test.gx" => r#"
-        mod a;
-        let s = mod d dynamic {
-            sig { use super::a; val v: i64 };
-            source "let rf = &mut super::a::f; *rf <- |x: i64| -> i64 x + 100; let v = 1"
-        };
-        let result = select s { error as e => e, null as _ => "accepted" }
-    "#,
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64",
-    "/test/a.gx" => "let f = |x| x"
-);
-
-run!(
-    a_load_takes_a_writable_reference_through_a_val_at_its_type,
-    prints("\"accepted\""),
-    "/test.gx" => r#"
-        mod a;
-        let s = mod d dynamic {
-            sig { use super::a; val v: i64 };
-            source "let rf = &mut super::a::f; *rf <- |x: i64| -> i64 x + 100; let v = 1"
-        };
-        let result = select s { error as e => e, null as _ => "accepted" }
-    "#,
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64",
-    "/test/a.gx" => "let f = |x: i64| -> i64 x"
-);
-
 // A reload may write what an instance of the body it replaces still
 // calls statically: that body goes with the reload.
 run!(
@@ -2069,13 +1884,13 @@ run!(
     is(Value::String("loaded".into())); FuseExpect::None
 );
 
-/// `f` and `g` over it, the implementation a `<-` through `a::f` writes.
+/// `f` and `g` over it, the implementation written through exported `rf`.
 const F_AND_G: (&str, &str) = (
-    "val f: fn(x: i64) -> i64; val g: fn(x: i64) -> i64",
-    "let f = |x: i64| -> i64 x + 1; let g = |x: i64| -> i64 f(x)",
+    "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val g: fn(x: i64) -> i64",
+    "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let g = |x: i64| -> i64 f(x)",
 );
 
-/// The root writes `a::f` from inside the arm holding the module, which
+/// The root writes `*a::rf` from inside the arm holding the module, which
 /// sleeps for two cycles and wakes.
 pub(crate) const A_WRITE_IN_A_SLEEPING_ARM: WithInterface = WithInterface {
     root: r#"
@@ -2085,7 +1900,7 @@ pub(crate) const A_WRITE_IN_A_SLEEPING_ARM: WithInterface = WithInterface {
         let r = select is_on {
             true => {
                 mod a;
-                a::f <- once(ep) ~ |x: i64| -> i64 x + 100;
+                *a::rf <- once(ep) ~ |x: i64| -> i64 x + 100;
                 (a::f(ep ~ 1), a::g(ep ~ 1))
             },
             false => never()
@@ -2096,8 +1911,8 @@ pub(crate) const A_WRITE_IN_A_SLEEPING_ARM: WithInterface = WithInterface {
     gx: F_AND_G.1,
 };
 
-// What a `<-` through an interface wrote stands when the implementation's
-// arm wakes, as it does for a binding with no interface.
+// What a write through an exported `&mut` wrote stands when the
+// implementation's arm wakes, as it does for a binding with no interface.
 run!(
     a_write_through_an_interface_outlasts_its_arms_sleep,
     is(Value::String("101 101".into())),
@@ -2115,7 +1930,7 @@ run!(
         let is_on = select ep { 3 => false, 4 => false, _ => true };
         let mk = |t: i64| -> (i64, i64) {
             mod a;
-            a::f <- once(t) ~ |x: i64| -> i64 x + 100;
+            *a::rf <- once(t) ~ |x: i64| -> i64 x + 100;
             (a::f(t ~ 1), a::g(t ~ 1))
         };
         let r = select is_on { true => mk(ep), false => never() };
@@ -2153,13 +1968,13 @@ run!(
 run!(
     a_seq_step_reads_a_write_through_an_interface_in_the_body,
     is(Value::I64(7)),
-    "/test.gx" => "mod a; let result = seq { a::v <- 7; a::get(null) }",
-    "/test/a.gxi" => "val v: i64; val get: fn(u: null) -> i64",
-    "/test/a.gx" => "let v = 0; let get = |u: null| -> i64 u ~ v"; FuseExpect::Jit
+    "/test.gx" => "mod a; let result = seq { *a::rv <- 7; a::get(null) }",
+    "/test/a.gxi" => "val rv: &mut i64; val get: fn(u: null) -> i64",
+    "/test/a.gx" => "let v = 0; let rv = &mut v; let get = |u: null| -> i64 u ~ v"; FuseExpect::Jit
 );
 
-// A write to either binding of an interface pair lands on both as the
-// cycle starts, so a reader of the other in a statement before the
+// A write to a module's binding lands on both sides of the interface pair
+// as the cycle starts, so a reader of the other in a statement before the
 // module sees it, as a reader of one binding does.
 run!(
     // CR claude for claude: [test-gap/low] This fixture and
@@ -2179,11 +1994,11 @@ run!(
         let r = h(1);
         mod a;
         h <- a::g;
-        a::x <- select ep { 2 => 10, _ => never() };
+        *a::rx <- select ep { 2 => 10, _ => never() };
         let result = select ep { 4 => r, _ => never() }
     "#,
-    "/test/a.gxi" => "val x: i64; val g: fn(k: i64) -> i64",
-    "/test/a.gx" => "let x = 0; let g = |k: i64| -> i64 x + k"; FuseExpect::Jit
+    "/test/a.gxi" => "val rx: &mut i64; val g: fn(k: i64) -> i64",
+    "/test/a.gx" => "let x = 0; let rx = &mut x; let g = |k: i64| -> i64 x + k"; FuseExpect::Jit
 );
 
 run!(
@@ -2204,8 +2019,8 @@ run!(
 );
 
 // A val and the binding implementing it are one variable: writes through
-// either side land in one queue, in the order they were made, each on the
-// value the one before it left, as writes to one binding do.
+// an exported `&mut` and from inside the body land in one queue, in the
+// order they were made, each on the value the one before it left.
 run!(
     patches_through_both_sides_of_an_interface_compose,
     is(Value::String("7 9".into())),
@@ -2214,14 +2029,14 @@ run!(
         let ep = 0;
         ep <- select ep { n if n < 3 => n + 1, _ => never() };
         let go = select ep { 1 => null, _ => never() };
-        let ry = &mut a::s.y;
-        *ry <- go ~ 9;
+        *a::ry <- go ~ 9;
         let b = a::bump(go);
         let result = select ep { 3 => "[a::s.x] [a::s.y]", _ => never() }
     "#,
-    "/test/a.gxi" => "val s: {x: i64, y: i64}; val bump: fn(t: null) -> null",
+    "/test/a.gxi" => "val s: {x: i64, y: i64}; val ry: &mut i64; val bump: fn(t: null) -> null",
     "/test/a.gx" => r#"
         let s = {x: 0, y: 0};
+        let ry = &mut s.y;
         let bump = |t: null| -> null { let rx = &mut s.x; *rx <- t ~ 7; t }
     "#; FuseExpect::Jit
 );
@@ -2234,17 +2049,16 @@ run!(
         let ep = 0;
         ep <- select ep { n if n < 4 => n + 1, _ => never() };
         let t = select ep { 1 => 0, _ => never() };
-        a::v <- t ~ 10;
+        *a::rv <- t ~ 10;
         let s = a::set(t ~ 20);
         let result = select ep { 4 => a::v, _ => never() }
     "#,
-    "/test/a.gxi" => "val v: i64; val set: fn(x: i64) -> i64",
-    "/test/a.gx" => "let v = 1; let set = |x: i64| -> i64 { v <- x; x }"; FuseExpect::Jit
+    "/test/a.gxi" => "val v: i64; val rv: &mut i64; val set: fn(x: i64) -> i64",
+    "/test/a.gx" => "let v = 1; let rv = &mut v; let set = |x: i64| -> i64 { v <- x; x }"; FuseExpect::Jit
 );
 
-// A level written through a val and its implementation is one variable's
-// level: each write replaces the one waiting before it, whichever side
-// made it, as for one binding.
+// A level written through an exported `&mut` and from inside the body is
+// one variable's level: each write replaces the one waiting before it.
 run!(
     levels_through_both_sides_of_an_interface_are_one_level,
     is(Value::String("0 4".into())),
@@ -2252,18 +2066,18 @@ run!(
         mod a;
         let ep = 0;
         ep <- select ep { n if n < 5 => n + 1, _ => never() };
-        let q1 = queuefn(#count: &mut a::d, #clock: null, |x: i64| -> i64 x);
+        let q1 = queuefn(#count: a::rd, #clock: null, |x: i64| -> i64 x);
         let s = a::set(100);
-        let q2 = queuefn(#count: &mut a::d, #clock: null, |x: i64| -> i64 x);
+        let q2 = queuefn(#count: a::rd, #clock: null, |x: i64| -> i64 x);
         let n = count(a::d);
         let result = select ep { 5 => "[a::d] [n]", _ => never() }
     "#,
-    "/test/a.gxi" => "val d: i64; val set: fn(x: i64) -> i64",
-    "/test/a.gx" => "let d = 5; let set = |x: i64| -> i64 { d <- x; x }"; FuseExpect::Jit
+    "/test/a.gxi" => "val d: i64; val rd: &mut i64; val set: fn(x: i64) -> i64",
+    "/test/a.gx" => "let d = 5; let rd = &mut d; let set = |x: i64| -> i64 { d <- x; x }"; FuseExpect::Jit
 );
 
-// What a write through a val lands while the module's arm sleeps fires the
-// val's readers outside the arm once, as for one binding.
+// What a write through an exported `&mut` lands while the module's arm
+// sleeps fires the readers outside the arm once, as for one binding.
 run!(
     a_write_through_an_interface_while_its_arm_sleeps_fires_once,
     is(Value::I64(2)),
@@ -2273,7 +2087,7 @@ run!(
         let is_on = select ep { k if k > 5 && k < 9 => false, _ => true };
         let rv: [&mut i64, null] = null;
         let r = select is_on {
-            true => { mod a; rv <- once(ep) ~ &mut a::v; a::g(ep ~ 1) },
+            true => { mod a; rv <- once(ep) ~ a::rv; a::g(ep ~ 1) },
             false => never()
         };
         let w = select ep { 7 => 50, _ => never() };
@@ -2282,8 +2096,8 @@ run!(
         let fires = count(*rr);
         let result = select ep { 12 => fires, _ => never() }
     "#,
-    "/test/a.gxi" => "val v: i64; val g: fn(x: i64) -> i64",
-    "/test/a.gx" => "let v = 0; let g = |x: i64| -> i64 x + v"; FuseExpect::Jit
+    "/test/a.gxi" => "val v: i64; val rv: &mut i64; val g: fn(x: i64) -> i64",
+    "/test/a.gx" => "let v = 0; let rv = &mut v; let g = |x: i64| -> i64 x + v"; FuseExpect::Jit
 );
 
 // A reload drops what the body it replaces wrote and had not landed, a
@@ -2294,36 +2108,17 @@ run!(
     {
         let ep = 0;
         ep <- select ep { n if n < 9 => n + 1, _ => never() };
-        let src = r"let go = never(); let f = |x: i64| -> i64 x + 1; f <- go ~ |x: i64| -> i64 x + 10; let rf = &mut f; *rf <- go ~ |x: i64| -> i64 x + 20; let r = 0";
+        let src = r"let go = never(); let rgo = &mut go; let f = |x: i64| -> i64 x + 1; f <- go ~ |x: i64| -> i64 x + 10; let rf = &mut f; *rf <- go ~ |x: i64| -> i64 x + 20; let r = 0";
         let s = mod d dynamic {
-            sig { val go: i64; val f: fn(x: i64) -> i64; val r: i64 };
+            sig { val rgo: &mut i64; val f: fn(x: i64) -> i64; val r: i64 };
             source src
         };
-        d::go <- select ep { 3 => 1, _ => never() };
-        src <- select ep { 4 => r"let go = 0; let f = |x: i64| -> i64 x + 2; let r = f(1)", _ => never() };
+        *d::rgo <- select ep { 3 => 1, _ => never() };
+        src <- select ep { 4 => r"let go = 0; let rgo = &mut go; let f = |x: i64| -> i64 x + 2; let r = f(1)", _ => never() };
         select ep { 9 => "[d::r] [d::f(ep ~ 1)]", _ => never() }
     }
     "#,
     is(Value::String("3 3".into())); FuseExpect::Jit
-);
-
-// A write through a val queued across a reload lands on the new body.
-run!(
-    a_write_through_an_interface_lands_across_a_reload,
-    r#"
-    {
-        let ep = 0;
-        ep <- select ep { n if n < 9 => n + 1, _ => never() };
-        let src = r"let v = 1";
-        let s = mod d dynamic { sig { val v: i64 }; source src };
-        src <- select ep { 4 => r"let v = 5000", _ => never() };
-        d::v <- select ep { 4 => 10, _ => never() };
-        let rv = &mut d::v;
-        *rv <- select ep { 4 => 20, _ => never() };
-        select ep { 9 => d::v, _ => never() }
-    }
-    "#,
-    is(Value::I64(20)); FuseExpect::Jit
 );
 
 // A reload is held only to what writes it now: the replaced body's write
@@ -2357,7 +2152,10 @@ run!(
 fn load_beside_growing_collections(result: &str) -> String {
     let body = |v: i64, extra: &str| {
         let lets: Vec<String> = (0..60).map(|i| format!("let a{i} = {i} + v")).collect();
-        format!("let v = {v}; {extra}{}", lets.join("; "))
+        format!(
+            "let v = {v}; let set = |x: i64| -> null {{ v <- x; null }}; {extra}{}",
+            lets.join("; ")
+        )
     };
     let maps: Vec<String> =
         (0..60).map(|i| format!("array::map(xs, |x| uniq(x) + {i})")).collect();
@@ -2371,8 +2169,8 @@ fn load_beside_growing_collections(result: &str) -> String {
     src <- select ep {{ 2 => "{first}", 4 => "{second}", 6 => "{third}", _ => never() }};
     let r = (
         {{
-            let s = mod d dynamic {{ sig {{ use core; val v: i64 }}; source src }};
-            d::v <- select ep {{ 9 => 9, _ => never() }};
+            let s = mod d dynamic {{ sig {{ use core; val v: i64; val set: fn(x: i64) -> null }}; source src }};
+            d::set(select ep {{ 9 => 9, _ => never() }});
             select s {{ error as e => never(dbg(e)), null as _ => d::v }}
         }},
         [{maps}]
@@ -2424,15 +2222,15 @@ run!(
     ys <- select ep { 2 => [0, 1], 4 => [0, 1, 2, 3], _ => never() };
     let src: string = never();
     src <- select ep {
-        2 => "let v = 1; let get = |x: i64| x + v",
-        4 => "let v = 20; let get = |x: i64| x * 1000 + v",
+        2 => "let v = 1; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }",
+        4 => "let v = 20; let get = |x: i64| x * 1000 + v; let set = |x: i64| -> null { v <- x; null }",
         _ => never()
     };
     let saved: fn(x: i64) -> i64 = never();
     let m = (
         {
-            let s = mod d dynamic { sig { val v: i64; val get: fn(x: i64) -> i64 }; source src };
-            d::v <- select ep { 10 => 9, 12 => 11, _ => never() };
+            let s = mod d dynamic { sig { val v: i64; val get: fn(x: i64) -> i64; val set: fn(x: i64) -> null }; source src };
+            d::set(select ep { 10 => 9, 12 => 11, _ => never() });
             saved <- select ep { 3 => d::get, _ => never() };
             select s { error as e => never(dbg(e)), null as _ => d::v }
         },
@@ -2585,7 +2383,7 @@ run!(
     get0 <- select ep { 4 => ep ~ d::get, _ => never() };
     let set0: fn(x: i64) -> null = never();
     set0 <- select ep { 4 => ep ~ d::set, _ => never() };
-    d::v <- select ep { 9 => 30, _ => never() };
+    d::set(select ep { 9 => 15, _ => never() });
     set0(select ep { 11 => 50, _ => never() });
     let held = get0(ep);
     let xs: Array<i64> = never();
@@ -3699,10 +3497,10 @@ run!(
     a_function_escaping_a_deleted_interface_module_keeps_its_binding,
     is(Value::String(ESCAPED_FROM_DELETED_SLOTS.into())),
     "/test.gx" => a_function_escaping_deleted_slots(
-        "mod m; m::v <- once(k) ~ k * 100; m::get"
+        "mod m; m::set(once(k) ~ k * 100); m::get"
     ),
-    "/test/m.gxi" => "val v: i64; val get: fn(x: i64) -> i64",
-    "/test/m.gx" => "let v = 1; let get = |x: i64| x + v";
+    "/test/m.gxi" => "val v: i64; val set: fn(x: i64) -> null; val get: fn(x: i64) -> i64",
+    "/test/m.gx" => "let v = 1; let set = |x: i64| -> null { v <- x; null }; let get = |x: i64| x + v";
     FuseExpect::Jit
 );
 
@@ -3745,14 +3543,12 @@ let result = select ep {{ 12 => ep ~ seen, _ => never() }}
 }
 
 const BOTH_SIDES_MODULE: &str =
-    "mod m; (m::get, m::set, |x: i64| x + m::v, |x: i64| -> null { m::v <- x; null })";
+    "mod m; (m::get, m::set, |x: i64| x + m::v, |x: i64| -> null { *m::rv <- x; null })";
 const BOTH_SIDES_LETS: &str = "let v = 1; let get = |x: i64| x + v; \
     let set = |x: i64| -> null { v <- x; null }; \
     (get, set, |x: i64| x + v, |x: i64| -> null { v <- x; null })";
-const BOTH_SIDES_GXI: &str =
-    "val v: i64; val get: fn(x: i64) -> i64; val set: fn(x: i64) -> null";
-const BOTH_SIDES_GX: &str =
-    "let v = 1; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }";
+const BOTH_SIDES_GXI: &str = "val v: i64; val rv: &mut i64; val get: fn(x: i64) -> i64; val set: fn(x: i64) -> null";
+const BOTH_SIDES_GX: &str = "let v = 1; let rv = &mut v; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }";
 
 /// Both sides go on: a write through the binding (`ep` 7) and one
 /// through the val (`ep` 9) reach the readers of each, alive and first
@@ -3907,7 +3703,7 @@ xs <- select ep {{
 }};
 let f = |x: i64| {{
     mod m;
-    m::v <- once(x) ~ x + 10;
+    m::set(once(x) ~ x + 10);
     (m::v, m::w)
 }};
 let r = ({maps});
@@ -3918,11 +3714,14 @@ let result = select ep {{ 12 => ep ~ "[r]", _ => never() }}
 
 fn interface_body() -> String {
     let lets: Vec<String> = (0..60).map(|i| format!("let a{i} = {i} + v")).collect();
-    format!("let v = 1; let w = v * 2; {}", lets.join("; "))
+    format!(
+        "let v = 1; let set = |x: i64| -> null {{ v <- x; null }}; let w = v * 2; {}",
+        lets.join("; ")
+    )
 }
 
 // Forked siblings that each join read their own joins, and the runtime
-// keeps every one: a write through a slot's val reaches its body, and a
+// keeps every one: a write through a slot's setter reaches its body, and a
 // deleted slot's readers leave under the variable they registered.
 run!(
     forked_siblings_that_each_join_an_interface_keep_every_join,
@@ -3934,13 +3733,13 @@ run!(
         .into()
     )),
     "/test.gx" => sibling_collections_instantiating_an_interface(),
-    "/test/m.gxi" => "val v: i64; val w: i64",
+    "/test/m.gxi" => "val v: i64; val set: fn(x: i64) -> null; val w: i64",
     "/test/m.gx" => interface_body();
     FuseExpect::Jit
 );
 
-// A sibling's write through a val reaches the implementation's own calls,
-// whichever module's check ran first.
+// A sibling's write through an exported `&mut` reaches the implementation's
+// own calls, whichever module's check ran first.
 run!(
     a_siblings_write_through_an_interface_reaches_the_bodys_call,
     is(Value::I64(101)),
@@ -3953,36 +3752,13 @@ run!(
         let r = a::g(t);
         let result = select ep { 4 => r, _ => never() }
     "#,
-    "/test/a.gxi" => "val f: fn(x: i64) -> i64; val g: fn(t: Any) -> i64",
-    "/test/a.gx" => "let f: fn(x: i64) -> i64 = |x| x; let g = |t| f(t ~ 1)",
+    "/test/a.gxi" => "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val g: fn(t: Any) -> i64",
+    "/test/a.gx" => "let f: fn(x: i64) -> i64 = |x| x; let rf = &mut f; let g = |t| f(t ~ 1)",
     "/test/w.gxi" => "val z: null",
     "/test/w.gx" => r#"
         use super::t;
-        let set = |v| { super::a::f <- v; null };
+        let set = |v| { *super::a::rf <- v; null };
         let z = set(t ~ |x: i64| -> i64 x + 100)
-    "#; FuseExpect::Jit
-);
-
-run!(
-    a_siblings_write_through_a_generic_interface_builds,
-    is(Value::String("1 s 3 q".into())),
-    "/test.gx" => r#"
-        let ep = 0;
-        ep <- select ep { n if n < 4 => n + 1, _ => never() };
-        let t = select ep { 1 => 1, _ => never() };
-        mod a;
-        mod w;
-        let p = a::f(t ~ 3);
-        let q = a::f(t ~ "q");
-        let result = select ep { 4 => "[a::u] [a::v] [p] [q]", _ => never() }
-    "#,
-    "/test/a.gxi" => "val f: fn(x: 'a) -> 'a; val u: i64; val v: string",
-    "/test/a.gx" => r#"let f = |x| x; let u = f(1); let v = f("s")"#,
-    "/test/w.gxi" => "val z: null",
-    "/test/w.gx" => r#"
-        use super::t;
-        let set = |u| { super::a::f <- |x| x; u };
-        let z = set(t ~ null)
     "#; FuseExpect::Jit
 );
 
@@ -4242,20 +4018,20 @@ run!(
 ; FuseExpect::Jit);
 
 // An exported val is one variable: the module's own write and an outside
-// write in one cycle both land, the second a cycle later, as two writes to
-// any variable do.
+// write through an exported `&mut` in one cycle both land, the second a
+// cycle later, as two writes to any variable do.
 run!(
     exported_val_takes_both_writes,
     prints("[i64:0, i64:1, i64:100]"),
     "/test.gx" => r#"
         mod m;
         let go = 1;
-        m::t <- go ~ 5;
-        m::x <- m::t ~ 100;
+        *m::rt <- go ~ 5;
+        *m::rx <- m::t ~ 100;
         let result = array::group(m::x, |n, _| n == 3)
     "#,
-    "/test/m.gxi" => "val x: i64; val t: i64;",
-    "/test/m.gx" => "let t = never(); let x = 0; x <- t ~ 1"
+    "/test/m.gxi" => "val x: i64; val rx: &mut i64; val t: i64; val rt: &mut i64;",
+    "/test/m.gx" => "let t = never(); let rt = &mut t; let x = 0; let rx = &mut x; x <- t ~ 1"
 ; FuseExpect::None);
 
 // A catch that saw no raise at its check takes none later: the refusal
@@ -4444,9 +4220,9 @@ run!(
         catch(e) println("caught")
     "#; FuseExpect::None);
 
-// A destructuring let's sibling first written from outside its module
-// leaves the siblings' group: each write of `a` fires `a` alone, and an
-// arm reading both never catches `b` up.
+// A destructuring let's sibling written through an exported `&mut` leaves
+// the siblings' group: each write of `a` fires `a` alone, and an arm
+// reading both never catches `b` up.
 run!(
     sibling_written_from_outside_its_module_fires_alone,
     // CR claude for claude: [test-gap/low] The predicate pins only `count(m::b)`, so
@@ -4461,13 +4237,14 @@ run!(
         mod m;
         let n = 0;
         n <- select n { k if k < 6 => (k ~ n) + 1, _ => never() };
-        m::a <- n ~ m::a + 10;
+        *m::ra <- n ~ m::a + 10;
         let sel = select n { 2 => false, 3 => false, _ => true };
         let out = select sel { true => (m::a, count(m::b)), false => (-1, -1) };
         let result = select n { 6 => out, _ => never() }
     "#,
     "/test/m.gx" => r#"
-        let (a, b) = (1, 2)
+        let (a, b) = (1, 2);
+        let ra = &mut a
     "#; FuseExpect::Jit);
 
 // A sibling a later REPL input first writes, while the arm reading both
@@ -4565,17 +4342,17 @@ run!(
     "#; FuseExpect::Jit);
 
 // A dynamic module whose source goes bottom keeps its loaded body
-// running: a write to an interface val reaches the body that cycle.
+// running: a write through its exported `&mut` reaches the body that cycle.
 run!(dynamic_module_runs_on_under_a_bottom_source, r#"{
   let step = 0;
   step <- select step { k if k < 3 => (k ~ step) + 1, _ => never() };
-  let src0: [string, Error<`E>] = "let x = 0; let y = x * 10";
+  let src0: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
   let status = mod foo dynamic {
-    sig { use core; val x: i64; val y: i64 };
+    sig { use core; val rx: &mut i64; val y: i64 };
     source src0$
   };
   src0 <- select step { 1 => step ~ error(`E), _ => never() };
-  foo::x <- select step { 1 => step ~ 5, _ => never() };
+  *foo::rx <- select step { 1 => step ~ 5, _ => never() };
   select step { 3 => foo::y, _ => never() }
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::I64(50))); FuseExpect::Jit);
 
@@ -4668,8 +4445,8 @@ async fn arm_wake(
 async fn module_let_written_asleep_stands_for_the_arm_around_it(
     mode: Mode,
 ) -> Result<()> {
-    let files = [("/test/a.gx", "let v = 1; let c = count(v)")];
-    let got = arm_wake("&mut a::v", "(count(a::v), a::c, a::v)", &files, mode).await?;
+    let files = [("/test/a.gx", "let v = 1; let c = count(v); let r = &mut v")];
+    let got = arm_wake("a::r", "(count(a::v), a::c, a::v)", &files, mode).await?;
     assert_eq!(got, ["[[1, 1, 70], 3]"], "{mode:?}");
     Ok(())
 }
@@ -4686,10 +4463,10 @@ async fn exposed_submodule_let_written_asleep_stands_for_the_arm_around_it(
     let files = [
         ("/test/a/mod.gx", "mod b; let r = count(b::v)"),
         ("/test/a/mod.gxi", "mod b; val r: i64"),
-        ("/test/a/b.gx", "let v = 1"),
+        ("/test/a/b.gx", "let v = 1; let rv = &mut v"),
     ];
     let arm = "(count(a::b::v), a::r, a::b::v)";
-    let got = arm_wake("&mut a::b::v", arm, &files, mode).await?;
+    let got = arm_wake("a::b::rv", arm, &files, mode).await?;
     assert_eq!(got, ["[[1, 1, 70], 3]"], "{mode:?}");
     Ok(())
 }

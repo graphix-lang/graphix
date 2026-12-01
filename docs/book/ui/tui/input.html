@@ -174,7 +174,7 @@ before they propagate further.</p>
 <ul>
 <li><code>FocusGained</code> / <code>FocusLost</code>: Terminal window focus changes (enabled while the display runs, independently of mouse input)</li>
 <li><code>Key</code>: Keyboard input</li>
-<li><code>Mouse</code>: Mouse input (requires <code>tui::mouse &lt;- true</code>)</li>
+<li><code>Mouse</code>: Mouse input (requires <code>*tui::mouse &lt;- true</code>)</li>
 <li><code>Paste</code>: Bracketed paste content</li>
 <li><code>Resize</code>: Terminal was resized to (columns, rows)</li>
 </ul>
@@ -336,7 +336,7 @@ the level with the program's exit:</p>
 </code></pre>
 <h2 id="mouse-events"><a class="header" href="#mouse-events">Mouse Events</a></h2>
 <p>Mouse events require enabling mouse support first:</p>
-<pre><code class="language-graphix">tui::mouse &lt;- true
+<pre><code class="language-graphix">*tui::mouse &lt;- true
 </code></pre>
 <p>Mouse events contain position and action information:</p>
 <pre><code class="language-graphix">type MouseButton = [

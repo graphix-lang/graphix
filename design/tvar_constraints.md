@@ -90,7 +90,7 @@ was first bounded, at the select, or at the use that made the instance.
 
 **Interfaces and traits.** An implementation is held to a declared signature by one
 instance of it fitting the declaration with the declaration's variables as constants
-(`bounds::fits`, `written_fits`): it may take more and give less.
+(`bounds::fits`): it may take more and give less.
 
 ## Rules
 

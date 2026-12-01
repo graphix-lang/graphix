@@ -1057,9 +1057,10 @@ async fn returned_default_of_a_returned_function_is_judged_in_a_later_input() ->
 // val over such a write is refused.
 const LOAD_WRITE_HELD: &str = r#"{
     let y = never();
+    let r = &mut y;
     let status = mod d dynamic {
-        sig { use super::y; val h: fn(x: 'a) -> 'a };
-        source "let h = |x| { super::y <- x; x }"
+        sig { use super::r; val h: fn(x: 'a) -> 'a };
+        source "let h = |x| { *super::r <- x; x }"
     };
     select status { error as e => "[e]", null as _ => "loaded" }
 }"#;
@@ -1073,9 +1074,10 @@ run!(
 
 const LOAD_WRITE_ANNOTATED: &str = r#"{
     let y: i64 = never();
+    let r = &mut y;
     let status = mod d dynamic {
-        sig { use super::y; val h: fn(x: i64) -> i64; val g: fn(u: i64) -> i64 };
-        source "let h = |x| { super::y <- x; x }; let g = |u: i64| -> i64 u + super::y"
+        sig { use super::y; use super::r; val h: fn(x: i64) -> i64; val g: fn(u: i64) -> i64 };
+        source "let h = |x| { *super::r <- x; x }; let g = |u: i64| -> i64 u + super::y"
     };
     select status { error as e => never(dbg(e)), null as _ => d::g(d::h(5)) }
 }"#;

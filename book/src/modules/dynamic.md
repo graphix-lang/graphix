@@ -168,7 +168,11 @@ status
 
 A signature import that names nothing is refused when the loading program is
 checked. Nothing a signature imports is added to the module's interface:
-`foo::limit` is not defined.
+`foo::limit` is not defined. Signature imports grant reads only: direct writes
+(`<-`) and `&mut` are restricted to bindings declared in the same module, so a
+loaded body cannot write to host bindings or imported package functions. To let
+a dynamic module update host state, pass a writable reference (`let r = &mut
+limit;` with `use super::r;`, written via `*r <- ..`) or a setter function.
 
 ## Signature Checking
 
@@ -178,19 +182,11 @@ mentioned in the signature is present in the dynamic module and that the types
 match. If extra items are present in the dynamic module they will simply be
 ignored, and will be inaccessible to the loading program.
 
-<!-- CR claude for claude: [doc-drift/medium] This example predates sandboxing by sig
-imports. The body writes super::y, which it can name only when the sig imports it. As
-written, both the failing body and the fixed one (`let y: i64 = never()`, `val h: fn(x:
-i64) -> i64`) fail to load with "super::y is undefined", not for the reason given. Add
-`use super::y;` to both sigs. With it, the unannotated version fails as described ("it
-holds the type of `y` ... declare y's type") and the annotated one loads. probe:
-design/review-2026-11-16/repro/book-modules-udt-dyn-super-write-needs-import.gx
-(book-modules-udt-02) -->
 A load is checked after the program that loads it, so the program's types are
 decided by then: what the program left undecided is `_`, and a load that would
 decide it otherwise is refused, naming the binding to annotate, and leaves the
-program's types as they were. A loaded body that writes a binding of the
-program is held to its type. With `let y = never()` in the program, the body
-`let h = |x| { super::y <- x; x }` takes only `_`, so a `sig { val h: fn(x: 'a)
--> 'a }` is refused; declare `let y: i64 = never()` and `val h: fn(x: i64) ->
-i64`.
+program's types as they were. A loaded body that writes through a granted `&mut`
+is held to its target's type. With `let y = never(); let r = &mut y;` in the
+program and `use super::r;` in the `sig`, the body `let h = |x| { *super::r <-
+x; x }` takes only `_`, so `val h: fn(x: 'a) -> 'a` is refused; declare `let y:
+i64 = never()` and `val h: fn(x: i64) -> i64`.

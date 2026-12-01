@@ -2082,18 +2082,6 @@ impl<R: Rt> CompileCtx<R> {
                 call.pos
             )
         }
-        let mut pairs: LPooled<Vec<(BindId, BindId)>> = LPooled::take();
-        self.static_callees.pairs_of(std::iter::once(id), &mut pairs);
-        for (inner, outer) in pairs.iter().filter(|(_, outer)| *outer == id) {
-            // a sibling module's val is judged once the siblings' checks
-            // end (`Module::check_written_vals`)
-            if let (Some(i), Some(o)) =
-                (self.env.by_id.get(inner), self.env.by_id.get(outer))
-                && !self.env.in_sibling(&o.scope)
-            {
-                self.check_val_written(&o.name, &o.typ, &i.typ)?
-            }
-        }
         for written in ids.iter() {
             self.builtin_bindings.remove(written);
         }
@@ -2135,40 +2123,6 @@ impl<R: Rt> CompileCtx<R> {
                 .variable(id)
                 .iter()
                 .any(|n| self.connect_targets.contains(n))
-    }
-
-    /// Refuse writes through the `val` `name`, declared `val`, that the
-    /// binding implementing it, of type `imp`, would not take: what is
-    /// written through the val is of the val's type, which must fit the
-    /// implementation's with each variable held rigid, every use having
-    /// taken those at its own types.
-    pub(crate) fn check_val_written(
-        &self,
-        name: &str,
-        val: &Type,
-        imp: &Type,
-    ) -> Result<()> {
-        let refused = || {
-            format_with_flags(PrintFlag::DerefTVars, || {
-                bail!(
-                    "val {name} is written, and what is written lands on its \
-                     implementation, of type {}, which the val's {val} does not fit: \
-                     annotate the implementation's let with the val's type",
-                    typ::Brief(imp)
-                )
-            })
-        };
-        // what is written flows into the implementation's binding; where
-        // that is generic, the val's type, as general as it is declared, is
-        // the implementation's for whatever each of its variables stands for
-        let fit = match typ::bounds::scheme(imp) {
-            true => {
-                let level = typ::tvar::current_level();
-                typ::bounds::written_fits(&self.env, val, imp, level)
-            }
-            false => imp.check_contains(&self.env, val),
-        };
-        fit.or_else(|_| refused())
     }
 
     /// Join `inner`, a body's binding implementing an interface `val`, with
@@ -3994,30 +3948,6 @@ impl StaticCallees {
         let mut all: SmallVec<[BindId; 8]> = ids.iter().copied().collect();
         held.close_over_joins(&mut all);
         ids.extend(all);
-    }
-
-    /// The interface pairs, `(inner, outer)`, with a side among
-    /// `delivered`.
-    pub(crate) fn pairs_of(
-        &self,
-        delivered: impl Iterator<Item = BindId>,
-        pairs: &mut Vec<(BindId, BindId)>,
-    ) {
-        let held = self.0.lock();
-        if held.joined.is_empty() {
-            return;
-        }
-        for id in delivered {
-            match held.joined.get(&id) {
-                None => (),
-                Some(Side::Inner(outer)) => pairs.push((id, *outer)),
-                Some(Side::Outer(inners)) => {
-                    pairs.extend(inners.iter().map(|inner| (*inner, id)))
-                }
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
     }
 
     /// Forget `id`, a deleted binding: nothing can write it again.

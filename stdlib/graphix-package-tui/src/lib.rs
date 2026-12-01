@@ -1275,9 +1275,15 @@ async fn display<X: GXExt>(
     suspend_rx: &mut mpsc::UnboundedReceiver<Suspend>,
 ) -> Result<oneshot::Sender<()>> {
     let mut screen = Screen::new(gx.clone(), &env, root_exp.id)?;
-    let mut mouse: TRef<X, bool> =
+    let mut mouse_ref: TRef<X, BindId> =
         TRef::new(gx.compile_ref(get_id(&env, &["tui", "mouse"].into())?).await?)?;
-    let mut term = Term::Live(Live::take(mouse.t == Some(true))?);
+    let mut mouse: Option<TRef<X, bool>> = match mouse_ref.t {
+        Some(id) => Some(TRef::new(gx.compile_ref(id).await?)?),
+        None => None,
+    };
+    let mouse_on =
+        |m: &Option<TRef<X, bool>>| m.as_ref().is_some_and(|m| m.t == Some(true));
+    let mut term = Term::Live(Live::take(mouse_on(&mouse))?);
     screen.resize(SizeV::from_terminal()?)?;
     let mut dirty = true;
     // an update arrived since the last batch ended
@@ -1287,7 +1293,7 @@ async fn display<X: GXExt>(
     let mut pending = VecDeque::new();
     loop {
         if let Term::Live(live) = &mut term {
-            dirty |= live.recover(mouse.t == Some(true))?;
+            dirty |= live.recover(mouse_on(&mouse))?;
         }
         if let Term::Live(live) = &mut term
             && std::mem::take(&mut dirty)
@@ -1316,7 +1322,16 @@ async fn display<X: GXExt>(
                 Some(ToTui::Draw) => dirty |= std::mem::take(&mut updated),
                 Some(ToTui::Update(id, v)) => {
                     updated = true;
-                    if let Ok(Some(v)) = mouse.update(id, &v)
+                    if let Ok(Some(target)) = mouse_ref.update_changed(id, &v) {
+                        let next = TRef::new(gx.compile_ref(*target).await?)?;
+                        if let Term::Live(_) = term
+                            && let Some(v) = next.t
+                        {
+                            set_mouse(v)
+                        }
+                        mouse = Some(next);
+                    } else if let Some(m) = &mut mouse
+                        && let Ok(Some(v)) = m.update(id, &v)
                         && let Term::Live(_) = term
                     {
                         set_mouse(*v)
@@ -1367,7 +1382,7 @@ async fn display<X: GXExt>(
             },
             t = term.next() => match t {
                 None => {
-                    term = Term::Live(Live::take(mouse.t == Some(true))?);
+                    term = Term::Live(Live::take(mouse_on(&mouse))?);
                     screen.resize(SizeV::from_terminal()?)?;
                     dirty = true;
                 },
