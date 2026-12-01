@@ -24,7 +24,7 @@ costs more: when in doubt, read it.
 | write a generic function, or hold lambdas in data; or the check refuses a type variable, a bound, a quantifier or a "generic binding" | `generics.md` |
 | select over a declared type variable, an unannotated parameter or a value still undecided; or the check says "missing match cases", "will never match", "cannot name a declared type variable" or "same runtime form" | `select.md` |
 | write a `.gxi`, a module or a trait | `modules.md` |
-| read or write JSON, TOML or pack, cast, parse, or print a number | `data.md` |
+| read or write JSON, TOML, pack or unmarked netidx data (Rust `IntoValue`/`FromValue`), cast, parse, or print a number | `data.md` |
 | write a TUI or GUI | `ui.md` |
 | call a package beyond core, `sys::net`'s rpc, or a line reader | `stdlib.md`, and the package's `.gxi` |
 
@@ -311,7 +311,7 @@ datetime duration  v32 v64 z32 z64
 Array<i64>  Map<string, i64>  List<i64>   // List: [<1, 2>] literals, O(1) tail
 (i64, string)                  // tuple, 2+ elements
 {x: f64, y: f64}               // struct
-`Tag | `Tag(i64, string)       // variants
+`Tag | `Tag(i64, string)       // variants (tags must start uppercase)
 [i64, string]                  // union; [T, null] is the option type
 Error<`MyErr>  &i64  &mut i64  // error; read-only, writable reference
 Result<T, `E>                  // [T, Error<`E>]; T may hold no error (NoError bound)
@@ -319,6 +319,19 @@ fn(x: i64) -> string throws `E // positional params in fn TYPES must be named
 type Point = {x: f64, y: f64}; type Maybe<'a> = ['a, null]
 type List2<'a> = [`Cons('a, List2<'a>), `Nil]   // recursive
 'a: Number  'a: Int  'a: Float   // constraints; sets Number Int Sint Uint Float Real
+```
+
+Type names and variant tags must start with an uppercase ASCII letter
+(`type Foo`, `` `Star ``, never `type foo` or `` `star ``). Model closed
+sets and tagged data with unions of variants (`` [`Star, `Planet, ..] ``,
+`` [`Line({x1: f64, ..}), `Circle({r: f64, ..})] ``) rather than strings
+or integer codes: `select` enforces exhaustiveness with no `_ =>`
+fallback, and casts over `sys::net` or data refuse unknown tags instead
+of falling through silently.
+
+```graphix,cases
+no "Unexpected" `star
+no "Unexpected" type foo = i64; 0
 ```
 
 <!-- CR claude for eric: [doc-drift/low] This paragraph lists casts among the ways an

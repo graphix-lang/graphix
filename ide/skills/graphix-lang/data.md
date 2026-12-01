@@ -96,7 +96,39 @@ reads printed UTC datetimes, every printed duration unit and bare
 NaN/inf/-inf. These do not extend source syntax.
 Error diagnostics keep unescaped brackets in their strings.
 
+## Unmarked netidx data and Rust interop
+
+`sys::net` (`subscribe`, `publish`, `write`, `rpc`, `call`/`callq`) sends
+and receives unmarked `netidx::Value` data — Graphix strips its internal
+composite markers on write and reconstructs them on typed read (and `cast`
+reads the same forms):
+
+- **Bare variant** `` `Tag `` ↔ `Value::String("Tag")` (capitalized tag; bare variants also cast to/from `string`)
+- **Payload variant** `` `Tag(a, b) `` or `` `Tag({x: 1}) `` ↔ `Value::Array([Value::String("Tag"), payload..])`
+- **Struct** `{a: 1, b: "x"}` ↔ `Value::Array([[Value::String("a"), 1], [Value::String("b"), "x"]])`, sorted by field name (`sys::net` drops extra fields unless `#strict: true`, and reads omitted nullable fields as `null`)
+- **Tuple** `(a, b)` ↔ `Value::Array([a, b])`
+- **List** `[<a, b>]` ↔ flat `Value::Array([a, b])`
+- **Option** `[T, null]` ↔ `Value::Null` or `T`
+
+On the Rust side, derive `netidx_derive::{IntoValue, FromValue}` rather
+than building `Value::Array` composites by hand: its default `NetidxShape`
+emits and reads these exact Graphix forms (compile-time sorted struct
+fields, `arcstr::literal!` keys and tags, unit/tuple/struct variants,
+`Option<T>` ↔ `Value::Null`, plus `#[value(skip)]`, `#[value(default)]`
+and `#[value(rename = "...")]`). Because Graphix variant tags must be
+capitalized, match PascalCase Rust variant names directly (or rename with
+`#[value(rename = "...")]`).
+
+When a `sys::net::subscribe` target mismatches what Rust published (wrong
+tag case, missing field, wrong type), it yields `` `InvalidCast(string) ``
+naming the failing path; behind `$` the binding stays bottom and logs once
+to stderr (`ignored error in ..`), so read stderr first when a subscribed
+value never arrives.
+
 ```graphix,cases
 no "JsonData refuses" let v: [i64, string] = 1; json::write_str(v)
 ok let v: [`N(i64), `S(string)] = `N(1); json::write_str(v)
+ok cast<[`Star, `Moon]>("Star")
+ok cast<string>(`Star)
+ok cast<[`Line({x: f64}), `Dot]>(["Line", [["x", 1.0]]])
 ```
