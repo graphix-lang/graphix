@@ -2286,6 +2286,11 @@ impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
 // fused 76.3 -> 76.1 ns). Signatures: a binding takes its val's (a-packages-05, XCR).
 // NOT done, so this stays a CR: error tags are still strings no signature is checked
 // against (QueueFn::update's QueueFnErr under -> 'a is as this CR says).
+// 2026-12-01 claude: Two more of the ties are checked since 2026-12-01: a handle is read
+// by its Rust type (abstract_wrapper! gives it the readers), and every binding of a
+// #[builtin] is held at compile to the kinds its package's build read for it
+// (arg::Built::admits), a trait impl's method included. Still unchecked, so this stays a
+// CR: error tags, which remain strings no signature is compared with.
 pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static {
     const NAME: &str;
 
