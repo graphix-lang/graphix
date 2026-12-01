@@ -109,10 +109,10 @@ pub(crate) struct ReadTextOp;
 impl ClipboardOp for ReadTextOp {
     type Args = ();
 
-    const NAME: &str = "gui_clipboard_read_text";
+    const NAME: &str = crate::sig::gui_clipboard_read_text::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<()> {
-        cached.value(0)?;
+        cached.value(crate::sig::gui_clipboard_read_text::index::trigger)?;
         Some(())
     }
 
@@ -129,10 +129,10 @@ pub(crate) struct WriteTextOp;
 impl ClipboardOp for WriteTextOp {
     type Args = ArcStr;
 
-    const NAME: &str = "gui_clipboard_write_text";
+    const NAME: &str = crate::sig::gui_clipboard_write_text::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<ArcStr> {
-        cached.get::<ArcStr>(0)
+        cached.get::<ArcStr>(crate::sig::gui_clipboard_write_text::index::text)
     }
 
     fn exec(text: ArcStr) -> Value {
@@ -151,10 +151,10 @@ pub(crate) struct ReadImageOp;
 impl ClipboardOp for ReadImageOp {
     type Args = ();
 
-    const NAME: &str = "gui_clipboard_read_image";
+    const NAME: &str = crate::sig::gui_clipboard_read_image::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<()> {
-        cached.value(0)?;
+        cached.value(crate::sig::gui_clipboard_read_image::index::trigger)?;
         Some(())
     }
 
@@ -181,10 +181,11 @@ pub(crate) struct WriteImageOp;
 impl ClipboardOp for WriteImageOp {
     type Args = Result<ImageArgs, Value>;
 
-    const NAME: &str = "gui_clipboard_write_image";
+    const NAME: &str = crate::sig::gui_clipboard_write_image::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<Self::Args> {
-        Some(image_args_from_value(cached.value(0)?))
+        use crate::sig::gui_clipboard_write_image::index as a;
+        Some(image_args_from_value(cached.value(a::image)?))
     }
 
     fn exec(args: Self::Args) -> Value {
@@ -212,10 +213,10 @@ pub(crate) struct ReadHtmlOp;
 impl ClipboardOp for ReadHtmlOp {
     type Args = ();
 
-    const NAME: &str = "gui_clipboard_read_html";
+    const NAME: &str = crate::sig::gui_clipboard_read_html::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<()> {
-        cached.value(0)?;
+        cached.value(crate::sig::gui_clipboard_read_html::index::trigger)?;
         Some(())
     }
 
@@ -238,10 +239,11 @@ pub(crate) struct WriteHtmlOp;
 impl ClipboardOp for WriteHtmlOp {
     type Args = HtmlArgs;
 
-    const NAME: &str = "gui_clipboard_write_html";
+    const NAME: &str = crate::sig::gui_clipboard_write_html::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<HtmlArgs> {
-        html_args_from_value(cached.value(0)?)
+        use crate::sig::gui_clipboard_write_html::index as a;
+        html_args_from_value(cached.value(a::content)?)
     }
 
     fn exec(args: HtmlArgs) -> Value {
@@ -262,10 +264,10 @@ pub(crate) struct ReadFilesOp;
 impl ClipboardOp for ReadFilesOp {
     type Args = ();
 
-    const NAME: &str = "gui_clipboard_read_files";
+    const NAME: &str = crate::sig::gui_clipboard_read_files::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<()> {
-        cached.value(0)?;
+        cached.value(crate::sig::gui_clipboard_read_files::index::trigger)?;
         Some(())
     }
 
@@ -282,10 +284,11 @@ pub(crate) struct WriteFilesOp;
 impl ClipboardOp for WriteFilesOp {
     type Args = Vec<String>;
 
-    const NAME: &str = "gui_clipboard_write_files";
+    const NAME: &str = crate::sig::gui_clipboard_write_files::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<Vec<String>> {
-        file_list_from_value(cached.value(0)?)
+        use crate::sig::gui_clipboard_write_files::index as a;
+        file_list_from_value(cached.value(a::files)?)
     }
 
     fn exec(paths: Vec<String>) -> Value {
@@ -305,10 +308,10 @@ pub(crate) struct ClearOp;
 impl ClipboardOp for ClearOp {
     type Args = ();
 
-    const NAME: &str = "gui_clipboard_clear";
+    const NAME: &str = crate::sig::gui_clipboard_clear::NAME;
 
     fn prepare(cached: &CachedVals) -> Option<()> {
-        cached.value(0)?;
+        cached.value(crate::sig::gui_clipboard_clear::index::trigger)?;
         Some(())
     }
 

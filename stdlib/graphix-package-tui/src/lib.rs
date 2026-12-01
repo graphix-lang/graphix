@@ -770,7 +770,7 @@ impl Drop for SuspendEv {
 impl EvalCachedAsync for SuspendEv {
     type Args = (TuiControl, Arc<Mutex<Option<oneshot::Sender<()>>>>, bool);
 
-    const NAME: &str = "tui_suspend";
+    const NAME: &str = crate::sig::tui_suspend::NAME;
 
     fn attach<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
         if self.control.is_none() {
@@ -779,7 +779,7 @@ impl EvalCachedAsync for SuspendEv {
     }
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let suspended = cached.get::<bool>(0)?;
+        let suspended = cached.get::<bool>(crate::sig::tui_suspend::index::suspended)?;
         Some((self.control.clone()?, self.held.clone(), suspended))
     }
 
@@ -842,7 +842,7 @@ struct Exit;
 
 impl<R: Rt> BuiltIn<R> for Exit {
     const EFFECT: Effect = Effect::Io(None);
-    const NAME: &str = "tui_exit";
+    const NAME: &str = crate::sig::tui_exit::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -870,7 +870,7 @@ impl<R: Rt> Apply<R> for Exit {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        if let Some(n) = from.get_mut(0)
+        if let Some(n) = from.get_mut(crate::sig::tui_exit::index::trigger)
             && seam_tick(n.update(ctx)).is_some()
         {
             ctx.libstate.get_or_default::<TuiControl>().request_exit();

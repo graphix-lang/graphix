@@ -203,15 +203,16 @@ pub(crate) struct HttpClientEv;
 
 impl<R: Rt> EvalCached<R> for HttpClientEv {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "http_client";
+    const NAME: &str = crate::sig::http_client::NAME;
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        let timeout = cached.get::<Option<Duration>>(0)?;
-        let default_headers = cached.value(1)?;
-        let redirect_limit = cached.get::<u32>(2)?;
-        let ca_cert = cached.get::<Option<Bytes>>(3)?;
-        let connect_timeout = cached.get::<Option<Duration>>(4)?;
-        cached.value(5)?;
+        use crate::sig::http_client::index as a;
+        let timeout = cached.get::<Option<Duration>>(a::timeout)?;
+        let default_headers = cached.value(a::default_headers)?;
+        let redirect_limit = cached.get::<u32>(a::redirect_limit)?;
+        let ca_cert = cached.get::<Option<Bytes>>(a::ca_cert)?;
+        let connect_timeout = cached.get::<Option<Duration>>(a::connect_timeout)?;
+        cached.value(a::trigger)?;
         let build = || {
             // CR claude for claude: [bug/low] #redirect_limit: u32:0 builds
             // Policy::limited(0), which answers every 3xx with a 'too many redirects'
@@ -257,10 +258,10 @@ pub(crate) struct HttpDefaultClientEv;
 
 impl<R: Rt> EvalCached<R> for HttpDefaultClientEv {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "http_default_client";
+    const NAME: &str = crate::sig::http_default_client::NAME;
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        cached.value(0)?;
+        cached.value(crate::sig::http_default_client::index::trigger)?;
         Some(CLIENT_WRAPPER.wrap(ClientValue { inner: DEFAULT_CLIENT.clone() }))
     }
 }
@@ -272,10 +273,11 @@ pub(crate) struct HttpServerAddrEv;
 
 impl<R: Rt> EvalCached<R> for HttpServerAddrEv {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "http_server_addr";
+    const NAME: &str = crate::sig::http_server_addr::NAME;
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        let sv = cached.abstract_arg::<ServerValue>(0)?;
+        let sv = cached
+            .abstract_arg::<ServerValue>(crate::sig::http_server_addr::index::server)?;
         Some(Value::String(ArcStr::from(sv.inner.addr().to_string().as_str())))
     }
 }
@@ -305,21 +307,22 @@ pub(crate) struct HttpRequestEv;
 impl EvalCachedAsync for HttpRequestEv {
     type Args = RequestArgs;
 
-    const NAME: &str = "http_request";
+    const NAME: &str = crate::sig::http_request::NAME;
     const CALLS: Calls = Calls::Concurrent;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
+        use crate::sig::http_request::index as a;
         Some(RequestArgs {
-            method: match rep::variant(cached.value(0)?)? {
+            method: match rep::variant(cached.value(a::method)?)? {
                 (method, []) => method.clone(),
                 _ => return None,
             },
-            headers: cached.value(1)?.clone(),
-            body: Outgoing::of(cached.value(2)?)?,
-            timeout: cached.get::<Option<Duration>>(3)?,
-            max_body: cached.get::<Option<i64>>(4)?,
-            client: cached.abstract_arg::<ClientValue>(5)?.inner.clone(),
-            url: cached.get::<ArcStr>(6)?,
+            headers: cached.value(a::headers)?.clone(),
+            body: Outgoing::of(cached.value(a::body)?)?,
+            timeout: cached.get::<Option<Duration>>(a::timeout)?,
+            max_body: cached.get::<Option<i64>>(a::max_body)?,
+            client: cached.abstract_arg::<ClientValue>(a::client)?.inner.clone(),
+            url: cached.get::<ArcStr>(a::url)?,
         })
     }
 
@@ -753,7 +756,7 @@ impl Service for Http {
     type Asker = Asker;
     type Settings = Settings;
 
-    const NAME: &str = "http_serve";
+    const NAME: &str = crate::sig::http_serve::NAME;
     const TAG: &str = "HTTPError";
     const ARITY: usize = crate::sig::http_serve::ARITY;
     const ADDR: usize = crate::sig::http_serve::index::addr;
@@ -762,9 +765,12 @@ impl Service for Http {
     const HANDLER: usize = crate::sig::http_serve::index::handler;
 
     fn settings(args: &[Value]) -> std::result::Result<(usize, Settings), Value> {
-        let [cert, key, max_conns, max_body, header_timeout, body_timeout] = args else {
+        use crate::sig::http_serve::index as a;
+        if args.len() != Self::SETTINGS.len() {
             return Err(http_err("expected six settings"));
-        };
+        }
+        let setting = |i: usize| &args[i - Self::SETTINGS.start];
+        let (cert, key) = (setting(a::cert), setting(a::key));
         let tls = match (cert, key) {
             (Value::Bytes(cert), Value::Bytes(key)) => {
                 Some(build_tls_acceptor(cert, key)?)
@@ -780,15 +786,15 @@ impl Service for Http {
             Value::Duration(d) => Ok(**d),
             v => Err(http_err(format_args!("expected a duration, got {v}"))),
         };
-        let max_conns = max_connections(Self::TAG, max_conns)?;
-        let n = int(max_body)?;
+        let max_conns = max_connections(Self::TAG, setting(a::max_connections))?;
+        let n = int(setting(a::max_body))?;
         let max_body = usize::try_from(n).map_err(|_| {
             http_err(format_args!("max_body must be at least 0, got {n}"))
         })?;
         let limits = Limits {
             max_body,
-            header_timeout: duration(header_timeout)?,
-            body_timeout: duration(body_timeout)?,
+            header_timeout: duration(setting(a::header_timeout))?,
+            body_timeout: duration(setting(a::body_timeout))?,
         };
         Ok((max_conns, Settings { tls, limits }))
     }
