@@ -68,9 +68,15 @@ pub trait Arg<'a, K>: Sized {
     fn arg(v: &'a Value) -> Option<Self>;
 }
 
-/// A Rust type a builtin answers where its Graphix result has kind `K`.
-/// `Value` answers every kind, and `Option<Value>` too: `None` is no
-/// answer this cycle.
+/// A Rust type that is a value of a Graphix type of kind `K`. `Value`
+/// is one of every kind.
+pub trait Answer<K> {
+    fn answer(self) -> Value;
+}
+
+/// A Rust type a builtin answers where its Graphix result has kind `K`:
+/// an [`Answer`], or `Option<Value>`, whose `None` is no answer this
+/// cycle.
 pub trait Ret<K> {
     fn ret(self) -> Option<Value>;
 }
@@ -78,6 +84,19 @@ pub trait Ret<K> {
 impl<'a, K> Arg<'a, K> for &'a Value {
     fn arg(v: &'a Value) -> Option<Self> {
         Some(v)
+    }
+}
+
+/// An argument cloned: what a builtin's task keeps past the call.
+impl<'a, K> Arg<'a, K> for Value {
+    fn arg(v: &'a Value) -> Option<Self> {
+        Some(v.clone())
+    }
+}
+
+impl<K> Answer<K> for Value {
+    fn answer(self) -> Value {
+        self
     }
 }
 
@@ -110,6 +129,12 @@ macro_rules! copied {
                     Value::$variant(x) => Some(*x),
                     _ => None,
                 }
+            }
+        }
+
+        impl Answer<kind::$kind> for $t {
+            fn answer(self) -> Value {
+                Value::$variant(self)
             }
         }
 
@@ -150,6 +175,12 @@ macro_rules! boxed {
             }
         }
 
+        impl Answer<kind::$kind> for $t {
+            fn answer(self) -> Value {
+                Value::from(self)
+            }
+        }
+
         impl Ret<kind::$kind> for $t {
             fn ret(self) -> Option<Value> {
                 Some(Value::from(self))
@@ -177,6 +208,12 @@ macro_rules! shared {
                     Value::$variant(x) => Some(x.clone()),
                     _ => None,
                 }
+            }
+        }
+
+        impl Answer<kind::$kind> for $t {
+            fn answer(self) -> Value {
+                Value::$variant(self)
             }
         }
 

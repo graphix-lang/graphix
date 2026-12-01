@@ -1304,7 +1304,7 @@ graphix_derive::defpackage! {
         fs::Rename,
         fs::Append,
         fs::AppendBin,
-        fs::FileOpen,
+        fs::sys_fs_open,
         fs::FileSeek,
         fs::FileFstat,
         fs::FileTruncate,

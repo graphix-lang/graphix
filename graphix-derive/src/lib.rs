@@ -648,6 +648,12 @@ struct BuiltinOpts {
     /// call site's resolved function type, for a builtin its types
     /// direct.
     typed: bool,
+    /// `cancel_safe = false`, of an `async fn`: a call in flight when
+    /// its arm sleeps finishes, unanswered (`EvalCachedAsync::CANCEL_SAFE`).
+    cancel_safe: Option<syn::LitBool>,
+    /// `calls = path`, of an `async fn`: how calls made while one is in
+    /// flight are run (`EvalCachedAsync::CALLS`).
+    calls: Option<syn::Path>,
 }
 
 impl syn::parse::Parse for BuiltinOpts {
@@ -667,10 +673,19 @@ impl syn::parse::Parse for BuiltinOpts {
                     input.parse::<Token![=]>()?;
                     opts.check = Some(input.parse()?)
                 }
+                "cancel_safe" => {
+                    input.parse::<Token![=]>()?;
+                    opts.cancel_safe = Some(input.parse()?)
+                }
+                "calls" => {
+                    input.parse::<Token![=]>()?;
+                    opts.calls = Some(input.parse()?)
+                }
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
-                        "expected `cached`, `typed`, `ordered(param)` or `check = path`",
+                        "expected `cached`, `typed`, `ordered(param)`, `check = path`, \
+                         `cancel_safe = false` or `calls = path`",
                     ));
                 }
             }
@@ -745,6 +760,72 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
     let reads = params.iter().map(|(n, t)| {
         quote! { let #n = #arg::Slot::<#sig::kind::#n, #t>::read(#n)?; }
     });
+    if f.sig.asyncness.is_some() {
+        if opts.cached || opts.typed || opts.ordered.is_some() || opts.check.is_some() {
+            return Err(syn::Error::new_spanned(
+                &f.sig,
+                "an async builtin takes `cancel_safe = false` and `calls = path` only",
+            ));
+        }
+        let tys = params.iter().map(|(_, t)| t).collect::<Vec<_>>();
+        // every parameter of the signature, by name: one it lacks or one
+        // left out does not build
+        let held =
+            quote::quote_spanned! { at => let _ = #sig::Args { #(#names: ()),* }; };
+        let cancel_safe = opts.cancel_safe.iter();
+        let calls = opts.calls.iter();
+        return Ok(quote! {
+            #f
+
+            #[doc(hidden)]
+            #[allow(non_camel_case_types)]
+            #[derive(Debug, Default)]
+            #vis struct #ev;
+            #core::unit_image_state!(#ev);
+
+            impl #core::EvalCachedAsync for #ev {
+                type Args = (#(#tys,)*);
+
+                const NAME: &str = #lit;
+                #(const CANCEL_SAFE: bool = #cancel_safe;)*
+                #(const CALLS: #core::Calls = #calls;)*
+
+                fn prepare_args(
+                    &mut self,
+                    cached: &#core::CachedVals,
+                ) -> ::core::option::Option<Self::Args> {
+                    #held
+                    #(
+                        let #names = <#tys as #arg::Arg<#sig::kind::#names>>::arg(
+                            cached.value(#sig::index::#names)?,
+                        )?;
+                    )*
+                    Some((#(#names,)*))
+                }
+
+                fn eval(
+                    (#(#names,)*): Self::Args,
+                ) -> impl ::core::future::Future<Output = ::netidx_value::Value>
+                + ::core::marker::Send {
+                    async move {
+                        <#ret as #arg::Answer<#sig::Ret>>::answer(
+                            #name(#(#names),*).await,
+                        )
+                    }
+                }
+            }
+
+            #[doc(hidden)]
+            #[allow(non_camel_case_types)]
+            #vis type #name = #core::CachedArgsAsync<#ev>;
+        });
+    }
+    if opts.cancel_safe.is_some() || opts.calls.is_some() {
+        return Err(syn::Error::new_spanned(
+            &f.sig,
+            "`cancel_safe` and `calls` are an async builtin's: write an `async fn`",
+        ));
+    }
     let fastcall = match (opts.cached, opts.typed) {
         (true, _) => quote! { None },
         (false, false) => quote! { Some(::graphix_compiler::FastCall::Plain(#fast)) },
@@ -812,6 +893,12 @@ fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
 /// it. `ordered(param)` names the parameter whose arguments it orders,
 /// `check = path` its `EvalCached::check`, and `typed` says its first two
 /// parameters are the `&Env` and the call's resolved `&FnType`.
+///
+/// On an `async fn` it makes a builtin that answers later
+/// (`EvalCachedAsync`): each call's arguments are taken by value when
+/// every one has arrived (`ArcStr`, `Value`, the scalars: what is cheap
+/// to clone) and the function runs as a task. `cancel_safe = false` and
+/// `calls = path` set its `CANCEL_SAFE` and `CALLS`.
 #[proc_macro_attribute]
 pub fn builtin(
     attr: proc_macro::TokenStream,

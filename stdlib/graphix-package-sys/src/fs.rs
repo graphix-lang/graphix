@@ -2,6 +2,7 @@ use crate::{io_failed, ioerr};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use graphix_compiler::rep;
+use graphix_derive::builtin;
 use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_value::Value;
 use std::{
@@ -12,56 +13,41 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::{Halves, StreamKind, get_stream, metadata::convert_metadata, wrap_file};
 
-#[derive(Debug, Default)]
-pub(crate) struct FileOpenEv;
-
-impl EvalCachedAsync for FileOpenEv {
-    type Args = (ArcStr, ArcStr);
-
-    const NAME: &str = "sys_fs_open";
-    const CANCEL_SAFE: bool = false;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let (mode, []) = rep::variant(cached.value(1)?)? else { return None };
-        Some((mode.clone(), cached.get::<ArcStr>(0)?))
-    }
-
-    fn eval((mode, path): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let mut opts = tokio::fs::OpenOptions::new();
-            match &*mode {
-                "Read" => {
-                    opts.read(true);
-                }
-                "Write" => {
-                    opts.write(true).create(true).truncate(true);
-                }
-                "Append" => {
-                    opts.append(true).create(true);
-                }
-                "ReadWrite" => {
-                    opts.read(true).write(true);
-                }
-                "Create" => {
-                    opts.read(true).write(true).create(true).truncate(true);
-                }
-                "CreateNew" => {
-                    opts.read(true).write(true).create_new(true);
-                }
-                other => return ioerr!(InvalidInput, "unknown mode: {other}"),
-            };
-            match opts.open(&*path).await {
-                Ok(mut file) => {
-                    file.set_max_buf_size(crate::io::MAX_FILL as usize);
-                    wrap_file(StreamKind::duplex(file))
-                }
-                Err(e) => io_failed(format_args!("could not open {path}"), &e),
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_open(path: ArcStr, mode: Value) -> Value {
+    let mut opts = tokio::fs::OpenOptions::new();
+    match rep::variant(&mode) {
+        Some((mode, [])) => match &**mode {
+            "Read" => {
+                opts.read(true);
             }
+            "Write" => {
+                opts.write(true).create(true).truncate(true);
+            }
+            "Append" => {
+                opts.append(true).create(true);
+            }
+            "ReadWrite" => {
+                opts.read(true).write(true);
+            }
+            "Create" => {
+                opts.read(true).write(true).create(true).truncate(true);
+            }
+            "CreateNew" => {
+                opts.read(true).write(true).create_new(true);
+            }
+            other => return ioerr!(InvalidInput, "unknown mode: {other}"),
+        },
+        _ => return ioerr!(InvalidInput, "unknown mode: {mode}"),
+    };
+    match opts.open(&*path).await {
+        Ok(mut file) => {
+            file.set_max_buf_size(crate::io::MAX_FILL as usize);
+            wrap_file(StreamKind::duplex(file))
         }
+        Err(e) => io_failed(format_args!("could not open {path}"), &e),
     }
 }
-
-pub(crate) type FileOpen = CachedArgsAsync<FileOpenEv>;
 
 #[derive(Debug, Default)]
 pub(crate) struct FileSeekEv;
@@ -468,7 +454,6 @@ append_op!(AppendOp, Append, "sys_fs_append", ArcStr, |data| data.as_bytes());
 append_op!(AppendBinOp, AppendBin, "sys_fs_append_bin", Bytes, |data| &data);
 
 graphix_package_core::unit_image_state!(
-    FileOpenEv,
     FileSeekEv,
     FileFstatEv,
     FileTruncateEv,
