@@ -13,6 +13,7 @@ use graphix_compiler::{
     rep,
     typ::{FnType, Type},
 };
+use graphix_derive::builtin;
 use graphix_package_core::{bottom_of, seam_tick, seam_value, sort_by_key};
 use graphix_rt::GXRt;
 use netidx::subscriber::Value;
@@ -27,184 +28,115 @@ fn array_of(len: usize, it: impl Iterator<Item = Value>) -> Value {
     Value::Array(graphix_compiler::valarray_of(len, it))
 }
 
-/// `vs` with every array spread into its elements, and how many that is.
-fn spread(vs: &[Value]) -> (usize, impl Iterator<Item = Value> + '_) {
+/// The values of `vs` with every array spread into its elements, and how
+/// many that is.
+fn spread<'a>(
+    vs: impl Iterator<Item = &'a Value> + Clone,
+) -> (usize, impl Iterator<Item = Value>) {
     fn elems(v: &Value) -> &[Value] {
         match v {
             Value::Array(a) => &a[..],
             v => std::slice::from_ref(v),
         }
     }
-    let len = vs.iter().map(|v| elems(v).len()).sum();
-    (len, vs.iter().flat_map(move |v| elems(v).iter().cloned()))
+    let len = vs.clone().map(|v| elems(v).len()).sum();
+    (len, vs.flat_map(move |v| elems(v).iter().cloned()))
 }
 
-fn fc_concat(args: &[Value]) -> Option<Value> {
-    let (len, it) = spread(args);
-    Some(array_of(len, it))
+#[builtin]
+fn array_concat(x: &Value, args: &[Value]) -> Value {
+    let (len, it) = spread(std::iter::once(x).chain(args));
+    array_of(len, it)
 }
 
-graphix_package_core::fast_builtin!(Concat, ConcatEv, "array_concat", fc_concat);
-
-fn fc_push_back(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::Array(a), tl @ ..] => {
-            Some(array_of(a.len() + tl.len(), a.iter().chain(tl).cloned()))
-        }
-        _ => None,
-    }
+#[builtin]
+fn array_push_back(a: &ValArray, args: &[Value]) -> Value {
+    array_of(a.len() + args.len(), a.iter().chain(args).cloned())
 }
 
-graphix_package_core::fast_builtin!(
-    PushBack,
-    PushBackEv,
-    "array_push_back",
-    fc_push_back
-);
-
-fn fc_push_front(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::Array(a), tl @ ..] => {
-            Some(array_of(a.len() + tl.len(), tl.iter().chain(a.iter()).cloned()))
-        }
-        _ => None,
-    }
+#[builtin]
+fn array_push_front(a: &ValArray, args: &[Value]) -> Value {
+    array_of(a.len() + args.len(), args.iter().chain(a.iter()).cloned())
 }
-
-graphix_package_core::fast_builtin!(
-    PushFront,
-    PushFrontEv,
-    "array_push_front",
-    fc_push_front
-);
 
 /// The last `#n` of the array's elements and the pushed values; a
 /// negative size keeps none.
-fn fc_window(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::I64(n), Value::Array(a), tl @ ..] => {
-            let n = usize::try_from(*n).unwrap_or(0);
-            let total = a.len() + tl.len();
-            let skip = total.saturating_sub(n);
-            Some(array_of(total - skip, a.iter().chain(tl).skip(skip).cloned()))
+#[builtin]
+fn array_window(n: i64, a: &ValArray, args: &[Value]) -> Value {
+    let n = usize::try_from(n).unwrap_or(0);
+    let total = a.len() + args.len();
+    let skip = total.saturating_sub(n);
+    array_of(total - skip, a.iter().chain(args).skip(skip).cloned())
+}
+
+#[builtin]
+fn array_flatten(a: &[Value]) -> Value {
+    let (len, it) = spread(a.iter());
+    array_of(len, it)
+}
+
+#[builtin(cached, ordered(a))]
+fn array_sort(dir: &Value, numeric: bool, a: &ValArray) -> Option<Value> {
+    let mut sorted = sort_by_key(dir, numeric, a.iter().cloned(), |v| v)?;
+    Some(Value::Array(ValArray::from_iter_exact(sorted.drain(..))))
+}
+
+/// `a` in the order of `keys`, the key of each at its index.
+#[builtin(cached, ordered(keys))]
+fn array_sort_keyed(
+    dir: &Value,
+    numeric: bool,
+    keys: &ValArray,
+    a: &ValArray,
+) -> Option<Value> {
+    if keys.len() != a.len() {
+        return None;
+    }
+    let keyed = keys.iter().cloned().zip(a.iter().cloned());
+    let mut sorted = sort_by_key(dir, numeric, keyed, |(k, _)| k)?;
+    Some(array_of(sorted.len(), sorted.drain(..).map(|(_, row)| row)))
+}
+
+#[builtin(cached, ordered(a))]
+fn array_dedup(a: &ValArray) -> ValArray {
+    let mut seen: LPooled<AHashSet<Value>> = LPooled::take();
+    let mut kept: LPooled<Vec<Value>> = LPooled::take();
+    for v in a.iter() {
+        if seen.insert(v.clone()) {
+            kept.push(v.clone());
         }
-        _ => None,
     }
+    ValArray::from_iter_exact(kept.drain(..))
 }
 
-graphix_package_core::fast_builtin!(Window, WindowEv, "array_window", fc_window);
+#[builtin]
+fn array_enumerate(a: &ValArray) -> ValArray {
+    ValArray::from_iter_exact(
+        a.iter().enumerate().map(|(i, v)| rep::tuple([Value::I64(i as i64), v.clone()])),
+    )
+}
 
-fn fc_flatten(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::Array(a) => {
-            let (len, it) = spread(a);
-            Some(array_of(len, it))
+#[builtin]
+fn array_zip(a0: &ValArray, a1: &ValArray) -> ValArray {
+    ValArray::from_iter_exact(
+        a0.iter().zip(a1.iter()).map(|(v0, v1)| rep::tuple([v0.clone(), v1.clone()])),
+    )
+}
+
+#[builtin]
+fn array_unzip(a: &ValArray) -> Value {
+    let mut t0: LPooled<Vec<Value>> = LPooled::take();
+    let mut t1: LPooled<Vec<Value>> = LPooled::take();
+    for v in a {
+        if let Some([v0, v1]) = rep::tuple_elems(v) {
+            t0.push(v0.clone());
+            t1.push(v1.clone());
         }
-        _ => None,
     }
+    let v0 = Value::Array(ValArray::from_iter_exact(t0.drain(..)));
+    let v1 = Value::Array(ValArray::from_iter_exact(t1.drain(..)));
+    rep::tuple([v0, v1])
 }
-
-graphix_package_core::fast_builtin!(Flatten, FlattenEv, "array_flatten", fc_flatten);
-
-fn fc_sort(args: &[Value]) -> Option<Value> {
-    match args {
-        [dir, Value::Bool(numeric), Value::Array(a)] => {
-            let mut sorted = sort_by_key(dir, *numeric, a.iter().cloned(), |v| v)?;
-            Some(Value::Array(ValArray::from_iter_exact(sorted.drain(..))))
-        }
-        _ => None,
-    }
-}
-
-graphix_package_core::fast_builtin!(Sort, SortEv, "array_sort", fc_sort; cached; ordered(2..3));
-
-/// `rows` in the order of `keys`, the key of each at its index.
-fn fc_sort_keyed(args: &[Value]) -> Option<Value> {
-    match args {
-        [dir, Value::Bool(numeric), Value::Array(keys), Value::Array(rows)]
-            if keys.len() == rows.len() =>
-        {
-            let keyed = keys.iter().cloned().zip(rows.iter().cloned());
-            let mut sorted = sort_by_key(dir, *numeric, keyed, |(k, _)| k)?;
-            Some(array_of(sorted.len(), sorted.drain(..).map(|(_, row)| row)))
-        }
-        _ => None,
-    }
-}
-
-graphix_package_core::fast_builtin!(SortKeyed, SortKeyedEv, "array_sort_keyed", fc_sort_keyed; cached; ordered(2..3));
-
-fn fc_dedup(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::Array(a) => {
-            let mut seen: LPooled<AHashSet<Value>> = LPooled::take();
-            let mut kept: LPooled<Vec<Value>> = LPooled::take();
-            for v in a.iter() {
-                if seen.insert(v.clone()) {
-                    kept.push(v.clone());
-                }
-            }
-            Some(Value::Array(ValArray::from_iter_exact(kept.drain(..))))
-        }
-        _ => None,
-    }
-}
-
-graphix_package_core::fast_builtin!(Dedup, DedupEv, "array_dedup", fc_dedup; cached; ordered(0..1));
-
-fn fc_enumerate(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::Array(a) => Some(Value::Array(ValArray::from_iter_exact(
-            a.iter()
-                .enumerate()
-                .map(|(i, v)| rep::tuple([Value::I64(i as i64), v.clone()])),
-        ))),
-        _ => None,
-    }
-}
-
-graphix_package_core::fast_builtin!(
-    Enumerate,
-    EnumerateEv,
-    "array_enumerate",
-    fc_enumerate
-);
-
-fn fc_zip(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::Array(a0), Value::Array(a1)] => {
-            Some(Value::Array(ValArray::from_iter_exact(
-                a0.iter()
-                    .zip(a1.iter())
-                    .map(|(v0, v1)| rep::tuple([v0.clone(), v1.clone()])),
-            )))
-        }
-        _ => None,
-    }
-}
-
-graphix_package_core::fast_builtin!(Zip, ZipEv, "array_zip", fc_zip);
-
-fn fc_unzip(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::Array(a)] => {
-            let mut t0: LPooled<Vec<Value>> = LPooled::take();
-            let mut t1: LPooled<Vec<Value>> = LPooled::take();
-            for v in a {
-                if let Some([v0, v1]) = rep::tuple_elems(v) {
-                    t0.push(v0.clone());
-                    t1.push(v1.clone());
-                }
-            }
-            let v0 = Value::Array(ValArray::from_iter_exact(t0.drain(..)));
-            let v1 = Value::Array(ValArray::from_iter_exact(t1.drain(..)));
-            Some(rep::tuple([v0, v1]))
-        }
-        _ => None,
-    }
-}
-
-graphix_package_core::fast_builtin!(Unzip, UnzipEv, "array_unzip", fc_unzip);
 
 #[derive(Debug)]
 struct Group<R: Rt> {
@@ -229,7 +161,7 @@ impl<R: Rt> Group<R> {
 
 impl<R: Rt> BuiltIn<R> for Group<R> {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "array_group";
+    const NAME: &str = crate::sig::array_group::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -239,10 +171,11 @@ impl<R: Rt> BuiltIn<R> for Group<R> {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        match from {
-            [_, _] => {
+        use crate::sig::array_group::{ARITY, index as a};
+        match from.len() {
+            ARITY => {
                 let scope = scope.append_block("fn", LambdaId::new().inner());
-                let mftyp = match &resolved.unwrap_or(typ).args[1].typ {
+                let mftyp = match &resolved.unwrap_or(typ).args[a::f].typ {
                     Type::Fn(ft) => ft.clone(),
                     t => bail!("expected function not {t}"),
                 };
@@ -274,12 +207,13 @@ impl<R: Rt> Apply<R> for Group<R> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let x = from[0].update(ctx);
+        use crate::sig::array_group::index as a;
+        let x = from[a::v].update(ctx);
         let x_tag = x.tag();
         if let Some(tv) = seam_tick(x) {
             self.queue.push_back(tv.value_cloned());
         }
-        if let Some(tv) = seam_value(from[1].update(ctx)) {
+        if let Some(tv) = seam_value(from[a::f].update(ctx)) {
             self.pred.feed_fn(ctx, tv.clone());
         }
         if self.ready
@@ -406,48 +340,38 @@ impl graphix_package_core::Elements for ArrayElems {
 type Iter = graphix_package_core::Iter<ArrayElems>;
 type IterQ = graphix_package_core::IterQ<ArrayElems>;
 
-fn fc_rotate(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::I64(n), Value::Array(a)] => {
-            let r = if a.is_empty() { 0 } else { n.rem_euclid(a.len() as i64) as usize };
-            if r == 0 {
-                return Some(Value::Array(a.clone()));
-            }
-            let p = a.len() - r;
-            Some(array_of(a.len(), a[p..].iter().chain(&a[..p]).cloned()))
-        }
-        _ => None,
+#[builtin]
+fn array_rotate(n: i64, a: &ValArray) -> Value {
+    let r = if a.is_empty() { 0 } else { n.rem_euclid(a.len() as i64) as usize };
+    if r == 0 {
+        return Value::Array(a.clone());
     }
+    let p = a.len() - r;
+    array_of(a.len(), a[p..].iter().chain(&a[..p]).cloned())
 }
 
-graphix_package_core::fast_builtin!(Rotate, RotateEv, "array_rotate", fc_rotate);
-
-fn fc_reverse(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::Array(a) => Some(array_of(a.len(), a.iter().rev().cloned())),
-        _ => None,
-    }
+#[builtin]
+fn array_reverse(a: &[Value]) -> Value {
+    array_of(a.len(), a.iter().rev().cloned())
 }
-
-graphix_package_core::fast_builtin!(Reverse, ReverseEv, "array_reverse", fc_reverse);
 
 graphix_derive::defpackage! {
     builtins => [
-        Concat,
-        Dedup,
-        Enumerate,
-        Zip,
-        Unzip,
-        Flatten,
+        array_concat,
+        array_dedup,
+        array_enumerate,
+        array_zip,
+        array_unzip,
+        array_flatten,
         Group as Group<GXRt<X>>,
         Iter,
         IterQ,
-        PushBack,
-        PushFront,
-        Sort,
-        SortKeyed,
-        Window,
-        Rotate,
-        Reverse,
+        array_push_back,
+        array_push_front,
+        array_sort,
+        array_sort_keyed,
+        array_window,
+        array_rotate,
+        array_reverse,
     ],
 }

@@ -3,6 +3,7 @@ use anyhow::Result;
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::errf;
+use graphix_derive::builtin;
 use graphix_package_core::{CachedArgsAsync, CachedVals, Calls, EvalCachedAsync};
 use netidx_activation::process::{Job, Spawned, spawn as os_spawn, stop_proc};
 use netidx_derive::{FromValue, IntoValue};
@@ -248,47 +249,31 @@ fn spawn_child(opts: SpawnOptions) -> Result<ChildBundle> {
     Ok(ChildBundle { proc, pid, stdin, stdout, stderr })
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ProcessSpawnEv;
-
-impl EvalCachedAsync for ProcessSpawnEv {
-    const NAME: &str = "sys_process_spawn";
-    const CANCEL_SAFE: bool = false;
-    type Args = Result<SpawnOptions>;
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let options = cached.value(0)?;
-        Some(SpawnOptions::from_value(options.clone()))
-    }
-
-    fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let opts = match args {
-                Ok(opts) => opts,
-                Err(e) => return errf!("ProcessError", "{e}"),
-            };
-            match spawn_child(opts) {
-                Ok(child) => child.into(),
-                Err(e) => errf!("ProcessError", "spawn failed: {e}"),
-            }
-        }
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_process_spawn(options: Value) -> Value {
+    let opts = match SpawnOptions::from_value(options) {
+        Ok(opts) => opts,
+        Err(e) => return errf!("ProcessError", "{e}"),
+    };
+    match spawn_child(opts) {
+        Ok(child) => child.into(),
+        Err(e) => errf!("ProcessError", "spawn failed: {e}"),
     }
 }
-
-pub(crate) type ProcessSpawn = CachedArgsAsync<ProcessSpawnEv>;
 
 #[derive(Debug, Default)]
 pub(crate) struct ProcessWaitEv;
 
 impl EvalCachedAsync for ProcessWaitEv {
-    const NAME: &str = "sys_process_wait";
+    const NAME: &str = crate::sig::sys_process_wait::NAME;
     const CALLS: Calls = Calls::Latest;
     /// The status alone, not the handle, so a pending wait does not keep a
     /// dropped child alive.
     type Args = watch::Receiver<Status>;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_proc(cached, 0).map(|p| p.inner.status_rx.clone())
+        get_proc(cached, crate::sig::sys_process_wait::index::proc)
+            .map(|p| p.inner.status_rx.clone())
     }
 
     fn eval(mut status: Self::Args) -> impl Future<Output = Value> + Send {
@@ -313,12 +298,13 @@ pub(crate) type ProcessWait = CachedArgsAsync<ProcessWaitEv>;
 pub(crate) struct ProcessKillEv;
 
 impl EvalCachedAsync for ProcessKillEv {
-    const NAME: &str = "sys_process_kill";
+    const NAME: &str = crate::sig::sys_process_kill::NAME;
     type Args = (ProcValue, Duration);
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let grace = cached.value(0)?.clone().cast_to::<Duration>().ok()?;
-        let proc = get_proc(cached, 1)?;
+        use crate::sig::sys_process_kill::index as a;
+        let grace = cached.value(a::grace)?.clone().cast_to::<Duration>().ok()?;
+        let proc = get_proc(cached, a::proc)?;
         Some((proc, grace))
     }
 
@@ -332,11 +318,10 @@ impl EvalCachedAsync for ProcessKillEv {
 
 pub(crate) type ProcessKill = CachedArgsAsync<ProcessKillEv>;
 
-fn fc_pid(args: &[Value]) -> Option<Value> {
-    let Value::Abstract(a) = &args[0] else { return None };
+#[builtin]
+pub(crate) fn sys_process_pid(proc: &Value) -> Option<Value> {
+    let Value::Abstract(a) = proc else { return None };
     Some(Value::I64(a.downcast_ref::<ProcValue>()?.inner.pid))
 }
 
-graphix_package_core::fast_builtin!(pub(crate) ProcessPid, ProcessPidEv, "sys_process_pid", fc_pid);
-
-graphix_package_core::unit_image_state!(ProcessSpawnEv, ProcessWaitEv, ProcessKillEv);
+graphix_package_core::unit_image_state!(ProcessWaitEv, ProcessKillEv);

@@ -12,10 +12,11 @@ use graphix_compiler::{
     errf,
     typ::{CastInput, FnType, Type, Unnamed},
 };
+use graphix_derive::builtin;
 use graphix_package_core::{
     CastTarget, Form, FrontFormat, ReadFormat, ReadInput, Shape, f32_as_written, shape,
 };
-use graphix_package_sys::typed::{ReadMany, ReadOne, StreamFormat};
+use graphix_package_sys::typed::{Labels, ReadMany, ReadOne, StreamFormat};
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -432,68 +433,68 @@ impl StreamFormat for JsonStream {
     type Text = Json;
     type Front = JsonFront;
 
-    const READ: &str = "json_read";
-    const READ_MANY: &str = "json_read_many";
+    const READ: &str = crate::sig::json_read::NAME;
+    const READ_LABELS: Labels = Labels {
+        strict: crate::sig::json_read::index::strict,
+        buf_size: crate::sig::json_read::index::buf_size,
+        limit: crate::sig::json_read::index::limit,
+    };
+    const READ_INPUT: usize = crate::sig::json_read::index::input;
+    const READ_MANY: &str = crate::sig::json_read_many::NAME;
+    const MANY_LABELS: Labels = Labels {
+        strict: crate::sig::json_read_many::index::strict,
+        buf_size: crate::sig::json_read_many::index::buf_size,
+        limit: crate::sig::json_read_many::index::limit,
+    };
+    const MANY_BATCH: usize = crate::sig::json_read_many::index::batch;
+    const MANY_CLOCK: usize = crate::sig::json_read_many::index::clock;
+    const MANY_STREAM: usize = crate::sig::json_read_many::index::s;
 }
 
 type JsonRead = ReadOne<JsonStream>;
 type JsonReadMany = ReadMany<JsonStream>;
 
-/// `[pretty, value]` as JSON, `value` written as its type at the call
-/// site says, or the error to answer with.
+/// `value` as JSON, written as its type `typ` at the call site says,
+/// or the error to answer with.
 fn encode(
     env: &Env,
-    ft: &FnType,
-    args: &[Value],
-) -> Option<Result<LPooled<Vec<u8>>, Value>> {
-    let pretty = graphix_package_core::fast_get::<bool>(args, 0)?;
-    let json =
-        JsonView::new(env, ft.args.get(1).map(|a| &a.typ), args.get(1)?, Form::Text);
+    typ: Option<&Type>,
+    pretty: bool,
+    value: &Value,
+) -> Result<LPooled<Vec<u8>>, Value> {
+    let json = JsonView::new(env, typ, value, Form::Text);
     let mut buf: LPooled<Vec<u8>> = LPooled::take();
     let res = if pretty {
         serde_json::to_writer_pretty(&mut *buf, &json)
     } else {
         serde_json::to_writer(&mut *buf, &json)
     };
-    Some(res.map(|()| buf).map_err(|e| errf!("JsonError", "{e}")))
+    res.map(|()| buf).map_err(|e| errf!("JsonError", "{e}"))
 }
 
-fn fc_write_str(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
+#[builtin(typed, cached)]
+fn json_write_str(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+    let typ = ft.args.get(crate::sig::json_write_str::index::value).map(|a| &a.typ);
     // serde_json always produces valid UTF-8
-    Some(encode(env, ft, args)?.map_or_else(
+    encode(env, typ, pretty, value).map_or_else(
         |e| e,
         |buf| Value::String(ArcStr::from(unsafe { std::str::from_utf8_unchecked(&buf) })),
-    ))
+    )
 }
 
-graphix_package_core::typed_fast_builtin!(
-    JsonWriteStr,
-    JsonWriteStrEv,
-    "json_write_str",
-    fc_write_str; cached
-);
-
-fn fc_write_bytes(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
-    Some(encode(env, ft, args)?.map_or_else(
-        |e| e,
-        |buf| Value::Bytes(PBytes::new(Bytes::copy_from_slice(&buf))),
-    ))
+#[builtin(typed, cached)]
+fn json_write_bytes(env: &Env, ft: &FnType, pretty: bool, value: &Value) -> Value {
+    let typ = ft.args.get(crate::sig::json_write_bytes::index::value).map(|a| &a.typ);
+    encode(env, typ, pretty, value)
+        .map_or_else(|e| e, |buf| Value::Bytes(PBytes::new(Bytes::copy_from_slice(&buf))))
 }
 
-graphix_package_core::typed_fast_builtin!(
-    JsonWriteBytes,
-    JsonWriteBytesEv,
-    "json_write_bytes",
-    fc_write_bytes; cached
-);
-
-/// `[pretty, values]` as JSON, each value followed by a newline and
-/// written as the array's element type at the call site says: values
-/// written one after another read back apart.
-fn fc_write_lines(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
-    let pretty = graphix_package_core::fast_get::<bool>(args, 0)?;
-    let Value::Array(values) = args.get(1)? else { return None };
-    let elem = ft.args.get(1).and_then(|a| {
+/// `values` as JSON, each value followed by a newline and written as the
+/// array's element type at the call site says: values written one after
+/// another read back apart.
+#[builtin(typed, cached)]
+fn json_write_lines(env: &Env, ft: &FnType, pretty: bool, values: &ValArray) -> Value {
+    let elem = ft.args.get(crate::sig::json_write_lines::index::values).and_then(|a| {
         a.typ.with_deref(|t| match t? {
             Type::Array(e) => Some((**e).clone()),
             _ => None,
@@ -508,27 +509,20 @@ fn fc_write_lines(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
             serde_json::to_writer(&mut *buf, &json)
         };
         if let Err(e) = res {
-            return Some(errf!("JsonError", "{e}"));
+            return errf!("JsonError", "{e}");
         }
         buf.push(b'\n')
     }
-    Some(Value::Bytes(PBytes::new(Bytes::copy_from_slice(&buf))))
+    Value::Bytes(PBytes::new(Bytes::copy_from_slice(&buf)))
 }
-
-graphix_package_core::typed_fast_builtin!(
-    JsonWriteLines,
-    JsonWriteLinesEv,
-    "json_write_lines",
-    fc_write_lines; cached
-);
 
 graphix_derive::defpackage! {
     builtins => [
         JsonRead,
         JsonReadMany,
-        JsonWriteStr,
-        JsonWriteBytes,
-        JsonWriteLines,
+        json_write_str,
+        json_write_bytes,
+        json_write_lines,
     ],
 }
 

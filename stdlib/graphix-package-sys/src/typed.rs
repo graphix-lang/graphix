@@ -33,8 +33,26 @@ pub trait StreamFormat: Debug + Send + Sync + 'static {
 
     /// The builtin that reads one value of text or of a stream.
     const READ: &str;
+    /// Where `READ` takes its labels and its input, among its arguments.
+    const READ_LABELS: Labels;
+    const READ_INPUT: usize;
     /// The builtin that reads a stream in batches.
     const READ_MANY: &str;
+    /// Where `READ_MANY` takes its labels, `#batch`, `#clock` and its
+    /// stream, among its arguments.
+    const MANY_LABELS: Labels;
+    const MANY_BATCH: usize;
+    const MANY_CLOCK: usize;
+    const MANY_STREAM: usize;
+}
+
+/// Where a reader takes `#strict`, `#buf_size` and `#limit`, among its
+/// arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct Labels {
+    pub strict: usize,
+    pub buf_size: usize,
+    pub limit: usize,
 }
 
 type Posts = GPooled<Vec<(BindId, Box<dyn CustomBuiltinType>)>>;
@@ -178,16 +196,21 @@ impl Site {
         Ok(Self::new(&ctx.env, var, target))
     }
 
-    /// `#strict`, `#buf_size` and `#limit`, the first arguments of every
-    /// reader.
-    fn labels<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) {
-        if let (Some(Value::Bool(strict)), _) = seam_arg(ctx, &mut from[0]) {
+    /// `#strict`, `#buf_size` and `#limit`, which every reader takes
+    /// where `at` says.
+    fn labels<R: Rt>(
+        &mut self,
+        ctx: &mut ExecCtx<'_, R>,
+        from: &mut [Node<R>],
+        at: Labels,
+    ) {
+        if let (Some(Value::Bool(strict)), _) = seam_arg(ctx, &mut from[at.strict]) {
             self.strict = strict
         }
-        if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[1]) {
+        if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[at.buf_size]) {
             self.buf_size = n.clamp(1, MAX_FILL) as usize
         }
-        if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[2]) {
+        if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[at.limit]) {
             self.limit = usize::try_from(n).unwrap_or(usize::MAX)
         }
     }
@@ -327,8 +350,8 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        self.site.labels(ctx, from);
-        if let (Some(input), true) = seam_arg(ctx, &mut from[3]) {
+        self.site.labels(ctx, from, S::READ_LABELS);
+        if let (Some(input), true) = seam_arg(ctx, &mut from[S::READ_INPUT]) {
             match stream_of(&input) {
                 Some(stream) => self.asked.push_back(stream),
                 None => {
@@ -484,18 +507,18 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        self.site.labels(ctx, from);
-        match seam_arg(ctx, &mut from[3]) {
+        self.site.labels(ctx, from, S::MANY_LABELS);
+        match seam_arg(ctx, &mut from[S::MANY_BATCH]) {
             (Some(Value::I64(n)), _) => {
                 self.batch = usize::try_from(n).unwrap_or(1).max(1)
             }
             (Some(_), _) => self.batch = usize::MAX,
             (None, _) => (),
         }
-        let (clock, clock_fired) = seam_arg(ctx, &mut from[4]);
+        let (clock, clock_fired) = seam_arg(ctx, &mut from[S::MANY_CLOCK]);
         let clock = clock.as_ref().and_then(rep::variant).map(|(tag, _)| tag.clone());
         self.free = clock.as_deref() == Some("Free");
-        if let (Some(stream), true) = seam_arg(ctx, &mut from[5])
+        if let (Some(stream), true) = seam_arg(ctx, &mut from[S::MANY_STREAM])
             && self.run.is_none()
             && let Some(stream) = stream_of(&stream)
         {

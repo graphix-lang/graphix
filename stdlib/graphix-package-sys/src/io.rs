@@ -50,7 +50,7 @@ pub(crate) struct IoReadEv;
 impl EvalCachedAsync for IoReadEv {
     type Args = (Arc<Halves>, u64, Arc<ReadTicket>);
 
-    const NAME: &str = "sys_io_read";
+    const NAME: &str = crate::sig::sys_io_read::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn reclaim((_, _, ticket): &Self::Args) -> Option<Reclaim> {
@@ -58,9 +58,10 @@ impl EvalCachedAsync for IoReadEv {
     }
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let stream = get_stream(cached, 0)?;
+        use crate::sig::sys_io_read::index as a;
+        let stream = get_stream(cached, a::s)?;
         let ticket = stream.ticket();
-        Some((stream, cached.get::<u64>(1)?, ticket))
+        Some((stream, cached.get::<u64>(a::n)?, ticket))
     }
 
     fn eval((stream, n, ticket): Self::Args) -> impl Future<Output = Value> + Send {
@@ -324,11 +325,21 @@ impl<const BATCHED: bool> IoLines<BATCHED> {
     fn with(var: RtVar) -> Self {
         Self { var, reading: None, out: TagValue::phantom() }
     }
+
+    const S: usize = if BATCHED {
+        crate::sig::sys_io_lines_batched::index::s
+    } else {
+        crate::sig::sys_io_lines::index::s
+    };
 }
 
 impl<R: Rt, const BATCHED: bool> BuiltIn<R> for IoLines<BATCHED> {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = if BATCHED { "sys_io_lines_batched" } else { "sys_io_lines" };
+    const NAME: &str = if BATCHED {
+        crate::sig::sys_io_lines_batched::NAME
+    } else {
+        crate::sig::sys_io_lines::NAME
+    };
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -362,7 +373,7 @@ impl<R: Rt, const BATCHED: bool> Apply<R> for IoLines<BATCHED> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        if let Some(tv) = seam_value(from[0].update(ctx))
+        if let Some(tv) = seam_value(from[Self::S].update(ctx))
             && tv.is_fired()
             && let Some(stream) = stream_of(&tv.value_cloned())
             && !self.reading.as_ref().is_some_and(|r| r.active_for(&stream))
@@ -433,7 +444,7 @@ pub(crate) struct IoReadExactEv;
 impl EvalCachedAsync for IoReadExactEv {
     type Args = (Arc<Halves>, u64, Arc<ReadTicket>);
 
-    const NAME: &str = "sys_io_read_exact";
+    const NAME: &str = crate::sig::sys_io_read_exact::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn reclaim((_, _, ticket): &Self::Args) -> Option<Reclaim> {
@@ -441,9 +452,10 @@ impl EvalCachedAsync for IoReadExactEv {
     }
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let stream = get_stream(cached, 0)?;
+        use crate::sig::sys_io_read_exact::index as a;
+        let stream = get_stream(cached, a::s)?;
         let ticket = stream.ticket();
-        Some((stream, cached.get::<u64>(1)?, ticket))
+        Some((stream, cached.get::<u64>(a::n)?, ticket))
     }
 
     fn eval((stream, n, ticket): Self::Args) -> impl Future<Output = Value> + Send {
@@ -469,7 +481,7 @@ pub(crate) struct IoReadAllEv;
 impl EvalCachedAsync for IoReadAllEv {
     type Args = (Arc<Halves>, Arc<ReadTicket>);
 
-    const NAME: &str = "sys_io_read_all";
+    const NAME: &str = crate::sig::sys_io_read_all::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn reclaim((_, ticket): &Self::Args) -> Option<Reclaim> {
@@ -477,7 +489,7 @@ impl EvalCachedAsync for IoReadAllEv {
     }
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let stream = get_stream(cached, 0)?;
+        let stream = get_stream(cached, crate::sig::sys_io_read_all::index::s)?;
         let ticket = stream.ticket();
         Some((stream, ticket))
     }
@@ -504,11 +516,12 @@ pub(crate) struct IoWriteEv;
 impl EvalCachedAsync for IoWriteEv {
     type Args = (Arc<Halves>, Bytes);
 
-    const NAME: &str = "sys_io_write";
+    const NAME: &str = crate::sig::sys_io_write::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((get_stream(cached, 0)?, cached.get::<Bytes>(1)?))
+        use crate::sig::sys_io_write::index as a;
+        Some((get_stream(cached, a::s)?, cached.get::<Bytes>(a::data)?))
     }
 
     fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
@@ -529,11 +542,12 @@ pub(crate) struct IoWriteExactEv;
 impl EvalCachedAsync for IoWriteExactEv {
     type Args = (Arc<Halves>, Bytes);
 
-    const NAME: &str = "sys_io_write_exact";
+    const NAME: &str = crate::sig::sys_io_write_exact::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((get_stream(cached, 0)?, cached.get::<Bytes>(1)?))
+        use crate::sig::sys_io_write_exact::index as a;
+        Some((get_stream(cached, a::s)?, cached.get::<Bytes>(a::data)?))
     }
 
     fn eval((stream, data): Self::Args) -> impl Future<Output = Value> + Send {
@@ -554,10 +568,10 @@ pub(crate) struct IoFlushEv;
 impl EvalCachedAsync for IoFlushEv {
     type Args = Arc<Halves>;
 
-    const NAME: &str = "sys_io_flush";
+    const NAME: &str = crate::sig::sys_io_flush::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, 0)
+        get_stream(cached, crate::sig::sys_io_flush::index::s)
     }
 
     fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
@@ -595,10 +609,10 @@ pub(crate) struct IoCloseEv;
 impl EvalCachedAsync for IoCloseEv {
     type Args = Arc<Halves>;
 
-    const NAME: &str = "sys_io_close";
+    const NAME: &str = crate::sig::sys_io_close::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, 0)
+        get_stream(cached, crate::sig::sys_io_close::index::s)
     }
 
     fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
@@ -623,10 +637,11 @@ pub(crate) struct IoFillEv;
 impl EvalCachedAsync for IoFillEv {
     type Args = (Arc<Halves>, u64);
 
-    const NAME: &str = "sys_io_fill";
+    const NAME: &str = crate::sig::sys_io_fill::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((get_stream(cached, 0)?, cached.get::<u64>(1)?))
+        use crate::sig::sys_io_fill::index as a;
+        Some((get_stream(cached, a::s)?, cached.get::<u64>(a::n)?))
     }
 
     /// What the stream holds unread, after one read of up to `n` bytes
@@ -656,11 +671,12 @@ pub(crate) struct IoConsumeEv;
 impl EvalCachedAsync for IoConsumeEv {
     type Args = (Arc<Halves>, u64);
 
-    const NAME: &str = "sys_io_consume";
+    const NAME: &str = crate::sig::sys_io_consume::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((get_stream(cached, 0)?, cached.get::<u64>(1)?))
+        use crate::sig::sys_io_consume::index as a;
+        Some((get_stream(cached, a::s)?, cached.get::<u64>(a::n)?))
     }
 
     fn eval((stream, n): Self::Args) -> impl Future<Output = Value> + Send {
@@ -687,14 +703,14 @@ pub(crate) type IoConsume = CachedArgsAsync<IoConsumeEv>;
 pub(crate) struct IoFedEv;
 
 impl<R: Rt> EvalCached<R> for IoFedEv {
-    const NAME: &str = "sys_io_fed";
+    const NAME: &str = crate::sig::sys_io_fed::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     /// A stream for each reader delivered: the reader's own where it is a
     /// stream of the runtime's already, which nothing need feed, else a
     /// new fed one.
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        Some(match stream_of(cached.value(0)?) {
+        Some(match stream_of(cached.value(crate::sig::sys_io_fed::index::r)?) {
             Some(stream) => crate::BUFFERED_WRAPPER.wrap(crate::Stream::of(stream)),
             None => {
                 let (fed, feed) = crate::fed::fed();
@@ -710,13 +726,14 @@ pub(crate) type IoFed = CachedArgs<IoFedEv>;
 pub(crate) struct IoFeedEv;
 
 impl<R: Rt> EvalCached<R> for IoFeedEv {
-    const NAME: &str = "sys_io_feed";
+    const NAME: &str = crate::sig::sys_io_feed::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     /// Feed a stream what its reader read: bytes, its end, or its error.
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        let stream = get_stream(cached, 0)?;
-        let chunk = match cached.value(1)? {
+        use crate::sig::sys_io_feed::index as a;
+        let stream = get_stream(cached, a::b)?;
+        let chunk = match cached.value(a::chunk)? {
             Value::Bytes(b) => Chunk::Bytes((**b).clone()),
             Value::Error(e) => Chunk::Failed(format_compact!("{}", ErrorText(e))),
             _ => Chunk::End,
@@ -738,7 +755,7 @@ pub(crate) struct IoStarved {
 
 impl<R: Rt> BuiltIn<R> for IoStarved {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_io_starved";
+    const NAME: &str = crate::sig::sys_io_starved::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -767,7 +784,8 @@ impl<R: Rt> Apply<R> for IoStarved {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        if let Some(tv) = seam_value(from[0].update(ctx))
+        if let Some(tv) =
+            seam_value(from[crate::sig::sys_io_starved::index::b].update(ctx))
             && tv.is_fired()
             && let Some(stream) = stream_of(&tv.value_cloned())
             && let Some(feed) = stream.shared::<Feed>()
@@ -805,11 +823,11 @@ fn shared_bytes(v: &Value) -> Option<Bytes> {
 pub(crate) struct IoCursorEv;
 
 impl<R: Rt> EvalCached<R> for IoCursorEv {
-    const NAME: &str = "sys_io_cursor";
+    const NAME: &str = crate::sig::sys_io_cursor::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        let data = shared_bytes(cached.value(0)?)?;
+        let data = shared_bytes(cached.value(crate::sig::sys_io_cursor::index::data)?)?;
         Some(wrap_cursor(StreamKind::duplex(Memory::fixed(data))))
     }
 }
@@ -820,11 +838,12 @@ pub(crate) type IoCursor = CachedArgs<IoCursorEv>;
 pub(crate) struct IoCursorMutEv;
 
 impl<R: Rt> EvalCached<R> for IoCursorMutEv {
-    const NAME: &str = "sys_io_cursor_mut";
+    const NAME: &str = crate::sig::sys_io_cursor_mut::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
-        let data = shared_bytes(cached.value(0)?)?;
+        let data =
+            shared_bytes(cached.value(crate::sig::sys_io_cursor_mut::index::data)?)?;
         Some(wrap_cursor_mut(StreamKind::duplex(Memory::growable(&data))))
     }
 }
@@ -837,11 +856,11 @@ pub(crate) struct IoTakeEv;
 impl EvalCachedAsync for IoTakeEv {
     type Args = Arc<Halves>;
 
-    const NAME: &str = "sys_io_take";
+    const NAME: &str = crate::sig::sys_io_take::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, 0)
+        get_stream(cached, crate::sig::sys_io_take::index::c)
     }
 
     fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
@@ -861,12 +880,12 @@ impl EvalCachedAsync for IoTakeEv {
 pub(crate) type IoTake = CachedArgsAsync<IoTakeEv>;
 
 macro_rules! stdio {
-    ($name:ident, $ev:ident, $builtin:literal, $kind:ident, $constructor:ident, $wrap:ident) => {
+    ($name:ident, $ev:ident, $sig:ident, $kind:ident, $constructor:ident, $wrap:ident) => {
         #[derive(Debug, Default)]
         pub(crate) struct $ev;
 
         impl<R: Rt> EvalCached<R> for $ev {
-            const NAME: &str = $builtin;
+            const NAME: &str = crate::sig::$sig::NAME;
             const EFFECT: Effect = Effect::Sync;
 
             fn eval(
@@ -874,7 +893,7 @@ macro_rules! stdio {
                 _ctx: &mut ExecCtx<'_, R>,
                 cached: &CachedVals,
             ) -> Option<Value> {
-                cached.value(0)?;
+                cached.value(crate::sig::$sig::index::trigger)?;
                 // CR claude for eric: [bug/medium] Each fire of sys::io::stdin(trigger)
                 // wraps a fresh tokio::io::stdin() in its own Halves, so two handles
                 // read fd 0 into two separate read-ahead buffers. Two lines readers
@@ -896,9 +915,9 @@ macro_rules! stdio {
     };
 }
 
-stdio!(IoStdin, IoStdinEv, "sys_io_stdin", reader, stdin, wrap_stdin);
-stdio!(IoStdout, IoStdoutEv, "sys_io_stdout", writer, stdout, wrap_stdout);
-stdio!(IoStderr, IoStderrEv, "sys_io_stderr", writer, stderr, wrap_stderr);
+stdio!(IoStdin, IoStdinEv, sys_io_stdin, reader, stdin, wrap_stdin);
+stdio!(IoStdout, IoStdoutEv, sys_io_stdout, writer, stdout, wrap_stdout);
+stdio!(IoStderr, IoStderrEv, sys_io_stderr, writer, stderr, wrap_stderr);
 
 graphix_package_core::unit_image_state!(
     IoReadEv,

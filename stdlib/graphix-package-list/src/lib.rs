@@ -10,60 +10,52 @@ use graphix_compiler::{
     },
     rep,
 };
+use graphix_derive::builtin;
 use graphix_package_core::sort_by_key;
 use netidx::subscriber::Value;
+use netidx_value::ValArray;
 use poolshark::local::LPooled;
 use std::fmt::Debug;
 
-fn fc_nil(_args: &[Value]) -> Option<Value> {
-    Some(make_nil())
+#[builtin]
+fn list_nil(trig: &Value) -> Value {
+    let _ = trig;
+    make_nil()
 }
 
-graphix_package_core::fast_builtin!(Nil, NilEv, "list_nil", fc_nil);
-
-fn fc_singleton(args: &[Value]) -> Option<Value> {
-    Some(make_cons(args[0].clone(), make_nil()))
+#[builtin]
+fn list_singleton(x: &Value) -> Value {
+    make_cons(x.clone(), make_nil())
 }
 
-graphix_package_core::fast_builtin!(
-    Singleton,
-    SingletonEv,
-    "list_singleton",
-    fc_singleton
-);
-
-fn fc_head(args: &[Value]) -> Option<Value> {
-    match get_cons(&args[0]) {
-        Some((head, _)) => Some(head.clone()),
-        None => Some(Value::Null),
+#[builtin]
+fn list_head(l: &Value) -> Value {
+    match get_cons(l) {
+        Some((head, _)) => head.clone(),
+        None => Value::Null,
     }
 }
 
-graphix_package_core::fast_builtin!(Head, HeadEv, "list_head", fc_head);
-
-fn fc_tail(args: &[Value]) -> Option<Value> {
-    match get_cons(&args[0]) {
-        Some((_, tail)) => Some(tail.clone()),
-        None => Some(Value::Null),
+#[builtin]
+fn list_tail(l: &Value) -> Value {
+    match get_cons(l) {
+        Some((_, tail)) => tail.clone(),
+        None => Value::Null,
     }
 }
 
-graphix_package_core::fast_builtin!(Tail, TailEv, "list_tail", fc_tail);
-
-fn fc_uncons(args: &[Value]) -> Option<Value> {
-    match get_cons(&args[0]) {
-        Some((head, tail)) => Some(rep::tuple([head.clone(), tail.clone()])),
-        None => Some(Value::Null),
+#[builtin]
+fn list_uncons(l: &Value) -> Value {
+    match get_cons(l) {
+        Some((head, tail)) => rep::tuple([head.clone(), tail.clone()]),
+        None => Value::Null,
     }
 }
 
-graphix_package_core::fast_builtin!(Uncons, UnconsEv, "list_uncons", fc_uncons);
-
-fn fc_is_empty(args: &[Value]) -> Option<Value> {
-    Some(Value::Bool(is_nil(&args[0])))
+#[builtin]
+fn list_is_empty(l: &Value) -> bool {
+    is_nil(l)
 }
-
-graphix_package_core::fast_builtin!(IsEmpty, IsEmptyEv, "list_is_empty", fc_is_empty);
 
 // CR claude for claude: [perf/low] fc_nth and fc_drop clone every tail they pass, an
 // atomic refcount increment and decrement per cell, and repeat the same loop. Every
@@ -73,68 +65,52 @@ graphix_package_core::fast_builtin!(IsEmpty, IsEmptyEv, "list_is_empty", fc_is_e
 // take, to_array_rev, concat, flatten, sort, enumerate, zip and unzip can take
 // heads(list).cloned() in place of ListIter::new(list.clone()). Found by reading; not
 // run. (collections-str-03)
-fn fc_nth(args: &[Value]) -> Option<Value> {
-    let list = &args[0];
-    let n = match &args[1] {
-        Value::I64(n) => *n,
-        _ => return None,
-    };
+#[builtin]
+fn list_nth(l: &Value, n: i64) -> Value {
     if n < 0 {
-        return Some(Value::Null);
+        return Value::Null;
     }
-    let mut cur = list.clone();
+    let mut cur = l.clone();
     for _ in 0..n {
         match get_cons(&cur) {
             Some((_, tail)) => cur = tail.clone(),
-            None => return Some(Value::Null),
+            None => return Value::Null,
         }
     }
     match get_cons(&cur) {
-        Some((head, _)) => Some(head.clone()),
-        None => Some(Value::Null),
+        Some((head, _)) => head.clone(),
+        None => Value::Null,
     }
 }
 
-graphix_package_core::fast_builtin!(Nth, NthEv, "list_nth", fc_nth);
-
-fn fc_reverse(args: &[Value]) -> Option<Value> {
-    let list = &args[0];
-    if !is_list(list) {
+#[builtin]
+fn list_reverse(l: &Value) -> Option<Value> {
+    if !is_list(l) {
         return None;
     }
     let mut result = make_nil();
-    for v in ListIter::new(list.clone()) {
+    for v in ListIter::new(l.clone()) {
         result = make_cons(v, result);
     }
     Some(result)
 }
 
-graphix_package_core::fast_builtin!(Reverse, ReverseEv, "list_reverse", fc_reverse);
-
-fn fc_take(args: &[Value]) -> Option<Value> {
-    let n = match &args[1] {
-        Value::I64(n) => (*n).max(0) as usize,
-        _ => return None,
-    };
-    let list = &args[0];
-    if !is_list(list) {
+#[builtin]
+fn list_take(l: &Value, n: i64) -> Option<Value> {
+    let n = n.max(0) as usize;
+    if !is_list(l) {
         return None;
     }
-    Some(from_iter_back(ListIter::new(list.clone()).take(n)))
+    Some(from_iter_back(ListIter::new(l.clone()).take(n)))
 }
 
-graphix_package_core::fast_builtin!(Take, TakeEv, "list_take", fc_take);
-
-fn fc_drop(args: &[Value]) -> Option<Value> {
-    let n = match &args[1] {
-        Value::I64(n) => (*n).max(0) as usize,
-        _ => return None,
-    };
-    let list = &args[0];
-    if !is_list(list) {
+#[builtin]
+fn list_drop(l: &Value, n: i64) -> Option<Value> {
+    let n = n.max(0) as usize;
+    if !is_list(l) {
         return None;
     }
-    let mut cur = list.clone();
+    let mut cur = l.clone();
     for _ in 0..n {
         match get_cons(&cur) {
             Some((_, tail)) => cur = tail.clone(),
@@ -144,71 +120,54 @@ fn fc_drop(args: &[Value]) -> Option<Value> {
     Some(cur)
 }
 
-graphix_package_core::fast_builtin!(Drop_, DropEv, "list_drop", fc_drop);
-
-fn fc_from_array(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::Array(a) => Some(from_iter_back(a.iter().cloned())),
-        _ => None,
-    }
+#[builtin]
+fn list_from_array(a: &ValArray) -> Value {
+    from_iter_back(a.iter().cloned())
 }
-
-graphix_package_core::fast_builtin!(
-    FromArray,
-    FromArrayEv,
-    "list_from_array",
-    fc_from_array
-);
 
 /// The lists in order; the last is shared, the others' elements consed
 /// onto it from the back, so the cost is the size of all but the last.
-fn fc_concat(args: &[Value]) -> Option<Value> {
-    let (last, front) = args.split_last()?;
-    if !args.iter().all(is_list) {
+#[builtin]
+fn list_concat(l: &Value, args: &[Value]) -> Option<Value> {
+    if !is_list(l) || !args.iter().all(is_list) {
         return None;
     }
     let mut buf: LPooled<Vec<Value>> = LPooled::take();
-    for l in front {
-        buf.extend(ListIter::new(l.clone()));
+    let mut last = l;
+    for next in args {
+        buf.extend(ListIter::new(last.clone()));
+        last = next;
     }
     Some(cons_all(&mut buf, last.clone()))
 }
 
-graphix_package_core::fast_builtin!(Concat, ConcatEv, "list_concat", fc_concat);
-
-fn fc_flatten(args: &[Value]) -> Option<Value> {
-    let list = &args[0];
-    if !is_list(list) {
+#[builtin]
+fn list_flatten(l: &Value) -> Option<Value> {
+    if !is_list(l) {
         return None;
     }
     let mut buf: LPooled<Vec<Value>> =
-        ListIter::new(list.clone()).flat_map(ListIter::new).collect();
+        ListIter::new(l.clone()).flat_map(ListIter::new).collect();
     Some(cons_all(&mut buf, make_nil()))
 }
 
-graphix_package_core::fast_builtin!(Flatten, FlattenEv, "list_flatten", fc_flatten);
-
-fn fc_sort(args: &[Value]) -> Option<Value> {
-    match args {
-        [dir, Value::Bool(numeric), list] if is_list(list) => {
-            let mut sorted =
-                sort_by_key(dir, *numeric, ListIter::new(list.clone()), |v| v)?;
-            Some(cons_all(&mut sorted, make_nil()))
-        }
-        _ => None,
+#[builtin(cached, ordered(l))]
+fn list_sort(dir: &Value, numeric: bool, l: &Value) -> Option<Value> {
+    if !is_list(l) {
+        return None;
     }
+    let mut sorted = sort_by_key(dir, numeric, ListIter::new(l.clone()), |v| v)?;
+    Some(cons_all(&mut sorted, make_nil()))
 }
 
-graphix_package_core::fast_builtin!(Sort, SortEv, "list_sort", fc_sort; cached; ordered(2..3));
-
-fn fc_dedup(args: &[Value]) -> Option<Value> {
-    let [list] = args else { return None };
-    if !is_list(list) {
+#[builtin(cached, ordered(l))]
+fn list_dedup(l: &Value) -> Option<Value> {
+    if !is_list(l) {
         return None;
     }
     let mut seen: LPooled<AHashSet<Value>> = LPooled::take();
     let mut kept: LPooled<Vec<Value>> = LPooled::take();
-    for v in heads(list) {
+    for v in heads(l) {
         if seen.insert(v.clone()) {
             kept.push(v.clone())
         }
@@ -216,29 +175,20 @@ fn fc_dedup(args: &[Value]) -> Option<Value> {
     Some(cons_all(&mut kept, make_nil()))
 }
 
-graphix_package_core::fast_builtin!(Dedup, DedupEv, "list_dedup", fc_dedup; cached; ordered(0..1));
-
-fn fc_enumerate(args: &[Value]) -> Option<Value> {
-    let list = &args[0];
-    if !is_list(list) {
+#[builtin]
+fn list_enumerate(l: &Value) -> Option<Value> {
+    if !is_list(l) {
         return None;
     }
     Some(from_iter_back(
-        ListIter::new(list.clone())
+        ListIter::new(l.clone())
             .enumerate()
             .map(|(i, v)| rep::tuple([Value::I64(i as i64), v])),
     ))
 }
 
-graphix_package_core::fast_builtin!(
-    Enumerate_,
-    EnumerateEv,
-    "list_enumerate",
-    fc_enumerate
-);
-
-fn fc_zip(args: &[Value]) -> Option<Value> {
-    let (l0, l1) = (&args[0], &args[1]);
+#[builtin]
+fn list_zip(l0: &Value, l1: &Value) -> Option<Value> {
     if !is_list(l0) || !is_list(l1) {
         return None;
     }
@@ -249,16 +199,14 @@ fn fc_zip(args: &[Value]) -> Option<Value> {
     ))
 }
 
-graphix_package_core::fast_builtin!(Zip, ZipEv, "list_zip", fc_zip);
-
-fn fc_unzip(args: &[Value]) -> Option<Value> {
-    let list = &args[0];
-    if !is_list(list) {
+#[builtin]
+fn list_unzip(l: &Value) -> Option<Value> {
+    if !is_list(l) {
         return None;
     }
     let mut t0: LPooled<Vec<Value>> = LPooled::take();
     let mut t1: LPooled<Vec<Value>> = LPooled::take();
-    for v in ListIter::new(list.clone()) {
+    for v in ListIter::new(l.clone()) {
         if let Some([v0, v1]) = rep::tuple_elems(&v) {
             t0.push(v0.clone());
             t1.push(v1.clone());
@@ -268,8 +216,6 @@ fn fc_unzip(args: &[Value]) -> Option<Value> {
     let v1 = cons_all(&mut t1, make_nil());
     Some(rep::tuple([v0, v1]))
 }
-
-graphix_package_core::fast_builtin!(Unzip, UnzipEv, "list_unzip", fc_unzip);
 
 /// A list's elements, front to back; the cursor is the rest of the
 /// list, so a queued list is never copied.
@@ -300,25 +246,25 @@ type ListIterQ = graphix_package_core::IterQ<ListElems>;
 
 graphix_derive::defpackage! {
     builtins => [
-        Concat,
-        Drop_ as Drop_,
-        Enumerate_ as Enumerate_,
-        Flatten,
-        FromArray,
-        Head,
-        IsEmpty,
+        list_concat,
+        list_drop,
+        list_enumerate,
+        list_flatten,
+        list_from_array,
+        list_head,
+        list_is_empty,
         ListIterBI,
         ListIterQ,
-        Nil,
-        Nth,
-        Reverse,
-        Singleton,
-        Sort,
-        Dedup,
-        Tail,
-        Take,
-        Uncons,
-        Unzip,
-        Zip,
+        list_nil,
+        list_nth,
+        list_reverse,
+        list_singleton,
+        list_sort,
+        list_dedup,
+        list_tail,
+        list_take,
+        list_uncons,
+        list_unzip,
+        list_zip,
     ],
 }

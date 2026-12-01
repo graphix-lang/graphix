@@ -15,6 +15,7 @@ use graphix_compiler::{
     rep,
     typ::FnType,
 };
+use graphix_derive::builtin;
 use graphix_package_core::{seam_arg, seam_tick, seam_value};
 use netidx::subscriber::Value;
 use netidx_core::pack::{Pack, PackError};
@@ -53,7 +54,7 @@ impl AfterIdle {
 
 impl<R: Rt> BuiltIn<R> for AfterIdle {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_time_after_idle";
+    const NAME: &str = crate::sig::sys_time_after_idle::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -90,14 +91,15 @@ impl<R: Rt> Apply<R> for AfterIdle {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+        use crate::sig::sys_time_after_idle::index as a;
         let resume = self.slept.take();
         let mut timeout_up = false;
-        if let Some(tv) = seam_value(from[0].update(ctx)) {
+        if let Some(tv) = seam_value(from[a::timeout].update(ctx)) {
             timeout_up = tv.is_fired();
             self.timeout_v = Some(tv.value_cloned());
         }
         let mut val_up = false;
-        if let Some(tv) = seam_value(from[1].update(ctx)) {
+        if let Some(tv) = seam_value(from[a::v].update(ctx)) {
             val_up = tv.is_fired();
             self.last_v = Some(tv.value_cloned());
         }
@@ -186,7 +188,7 @@ pub(crate) struct Timer {
 
 impl<R: Rt> BuiltIn<R> for Timer {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_time_timer";
+    const NAME: &str = crate::sig::sys_time_timer::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -253,8 +255,9 @@ impl<R: Rt> Apply<R> for Timer {
         if self.slept.take() {
             self.arm(ctx);
         }
-        let (timeout, timeout_fired) = seam_arg(ctx, &mut from[0]);
-        let (repeat, repeat_fired) = seam_arg(ctx, &mut from[1]);
+        use crate::sig::sys_time_timer::index as a;
+        let (timeout, timeout_fired) = seam_arg(ctx, &mut from[a::timeout]);
+        let (repeat, repeat_fired) = seam_arg(ctx, &mut from[a::repeat]);
         if (timeout_fired || repeat_fired)
             && let (Some(Value::Duration(dur)), Some(repeat)) = (timeout, repeat)
         {
@@ -316,7 +319,7 @@ impl Now {
 
 impl<R: Rt> BuiltIn<R> for Now {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "sys_time_now";
+    const NAME: &str = crate::sig::sys_time_now::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -355,7 +358,8 @@ impl<R: Rt> Apply<R> for Now {
         // self.out.set_bottom(tv.tag().triggers()) }`. probe:
         // design/review-2026-11-16/repro/x-builtin-effects-now-rides-bottom.gx Also
         // reported as (x-node-contract-03). (x-builtin-effects-03)
-        if seam_tick(from[0].update(ctx)).is_some() {
+        if seam_tick(from[crate::sig::sys_time_now::index::trigger].update(ctx)).is_some()
+        {
             self.out.set(TagValue::fired(Value::from(Utc::now())))
         } else {
             self.out.ride()
@@ -367,66 +371,48 @@ impl<R: Rt> Apply<R> for Now {
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
 }
 
-macro_rules! time_fn {
-    ($ev:ident, $ty:ident, $fc:ident, $name:literal, |$a:ident, $b:ident| $body:expr) => {
-        fn $fc(args: &[Value]) -> Option<Value> {
-            let $a = args[0].clone().cast_to().ok()?;
-            let $b = args[1].clone().cast_to().ok()?;
-            Some($body)
-        }
-
-        graphix_package_core::fast_builtin!(pub(crate) $ty, $ev, $name, $fc);
-    };
-}
-
 /// Variant tag for the catchable errors the duration functions return.
 static DURATION_ERR_TAG: ArcStr = literal!("DurationError");
 
 // datetime ± duration saturates at the datetime range limits; duration −
 // duration saturates at zero; duration + duration and scaling return
 // catchable errors on overflow / negative / NaN.
-time_fn!(TimeAddEv, TimeAdd, fc_time_add, "sys_time_add", |t, d| {
-    let t: chrono::DateTime<Utc> = t;
-    let d: Duration = d;
+#[builtin]
+pub(crate) fn sys_time_add(t: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
     match chrono::Duration::from_std(d).ok().and_then(|d| t.checked_add_signed(d)) {
-        Some(t) => Value::from(t),
-        None => Value::from(chrono::DateTime::<Utc>::MAX_UTC),
+        Some(t) => t,
+        None => DateTime::<Utc>::MAX_UTC,
     }
-});
+}
 
-time_fn!(TimeSubEv, TimeSub, fc_time_sub, "sys_time_sub", |t, d| {
-    let t: chrono::DateTime<Utc> = t;
-    let d: Duration = d;
+#[builtin]
+pub(crate) fn sys_time_sub(t: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
     match chrono::Duration::from_std(d).ok().and_then(|d| t.checked_sub_signed(d)) {
-        Some(t) => Value::from(t),
-        None => Value::from(chrono::DateTime::<Utc>::MIN_UTC),
+        Some(t) => t,
+        None => DateTime::<Utc>::MIN_UTC,
     }
-});
+}
 
-time_fn!(TimeAddDurEv, TimeAddDur, fc_time_add_dur, "sys_time_add_dur", |a, b| {
-    let a: Duration = a;
-    let b: Duration = b;
+#[builtin]
+pub(crate) fn sys_time_add_dur(a: Duration, b: Duration) -> Value {
     match a.checked_add(b) {
         Some(d) => Value::Duration(d.into()),
         None => graphix_compiler::err!(DURATION_ERR_TAG, "duration overflow"),
     }
-});
+}
 
-time_fn!(TimeSubDurEv, TimeSubDur, fc_time_sub_dur, "sys_time_sub_dur", |a, b| {
-    let a: Duration = a;
-    let b: Duration = b;
-    Value::Duration(a.saturating_sub(b).into())
-});
+#[builtin]
+pub(crate) fn sys_time_sub_dur(a: Duration, b: Duration) -> Duration {
+    a.saturating_sub(b)
+}
 
-time_fn!(TimeDiffEv, TimeDiff, fc_time_diff, "sys_time_diff", |later, earlier| {
-    let later: chrono::DateTime<Utc> = later;
-    let earlier: chrono::DateTime<Utc> = earlier;
-    Value::Duration((later - earlier).to_std().unwrap_or(Duration::ZERO).into())
-});
+#[builtin]
+pub(crate) fn sys_time_diff(later: DateTime<Utc>, earlier: DateTime<Utc>) -> Duration {
+    (later - earlier).to_std().unwrap_or(Duration::ZERO)
+}
 
-time_fn!(TimeScaleEv, TimeScale, fc_time_scale, "sys_time_scale", |d, by| {
-    let d: Duration = d;
-    let by: f64 = by;
+#[builtin]
+pub(crate) fn sys_time_scale(d: Duration, by: f64) -> Value {
     match Duration::try_from_secs_f64(d.as_secs_f64() * by) {
         Ok(d) => Value::Duration(d.into()),
         Err(_) => graphix_compiler::err!(
@@ -434,27 +420,25 @@ time_fn!(TimeScaleEv, TimeScale, fc_time_scale, "sys_time_scale", |d, by| {
             "invalid duration scale (negative, NaN, or overflow)"
         ),
     }
-});
+}
 
 /// Variant tag for the catchable errors `format` and `parse` return.
 static TIME_ERR_TAG: ArcStr = literal!("TimeError");
 
-time_fn!(TimeFormatEv, TimeFormat, fc_time_format, "sys_time_format", |t, fmt| {
-    let t: DateTime<Utc> = t;
-    let fmt: ArcStr = fmt;
+#[builtin]
+pub(crate) fn sys_time_format(t: DateTime<Utc>, fmt: &ArcStr) -> Value {
     let mut out: LPooled<String> = LPooled::take();
     // an invalid format fails the write, and would panic `to_string`
-    match write!(out, "{}", t.format(&fmt)) {
+    match write!(out, "{}", t.format(fmt)) {
         Ok(()) => Value::String(out.as_str().into()),
         Err(_) => errf!(TIME_ERR_TAG, "{fmt:?} is not a format"),
     }
-});
+}
 
-time_fn!(TimeParseEv, TimeParse, fc_time_parse, "sys_time_parse", |fmt, s| {
-    let fmt: ArcStr = fmt;
-    let s: ArcStr = s;
+#[builtin]
+pub(crate) fn sys_time_parse(fmt: &ArcStr, s: &ArcStr) -> Value {
     let mut parsed = Parsed::new();
-    let read = parse(&mut parsed, &s, StrftimeItems::new(&fmt)).and_then(|()| {
+    let read = parse(&mut parsed, s, StrftimeItems::new(fmt)).and_then(|()| {
         parsed
             .to_datetime()
             .map(|t| t.with_timezone(&Utc))
@@ -467,9 +451,10 @@ time_fn!(TimeParseEv, TimeParse, fc_time_parse, "sys_time_parse", |fmt, s| {
         Ok(t) => Value::from(t),
         Err(e) => errf!(TIME_ERR_TAG, "could not read {s:?} as {fmt:?}: {e}"),
     }
-});
+}
 
-fn fc_time_parts(args: &[Value]) -> Option<Value> {
+#[builtin]
+pub(crate) fn sys_time_parts(t: DateTime<Utc>) -> Value {
     static DAYS: [ArcStr; 7] = [
         literal!("Mon"),
         literal!("Tue"),
@@ -491,21 +476,16 @@ fn fc_time_parts(args: &[Value]) -> Option<Value> {
         weekday: Value,
         year: i64,
     }
-    let t: DateTime<Utc> = args[0].clone().cast_to().ok()?;
     let weekday = DAYS[t.weekday().num_days_from_monday() as usize].clone();
-    Some(
-        Parts {
-            day: t.day() as i64,
-            hour: t.hour() as i64,
-            minute: t.minute() as i64,
-            month: t.month() as i64,
-            nanosecond: t.nanosecond() as i64,
-            second: t.second() as i64,
-            weekday: rep::make_variant(weekday, []),
-            year: t.year() as i64,
-        }
-        .into(),
-    )
+    Parts {
+        day: t.day() as i64,
+        hour: t.hour() as i64,
+        minute: t.minute() as i64,
+        month: t.month() as i64,
+        nanosecond: t.nanosecond() as i64,
+        second: t.second() as i64,
+        weekday: rep::make_variant(weekday, []),
+        year: t.year() as i64,
+    }
+    .into()
 }
-
-graphix_package_core::fast_builtin!(pub(crate) TimeParts, TimePartsEv, "sys_time_parts", fc_time_parts);

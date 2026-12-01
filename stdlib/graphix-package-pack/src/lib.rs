@@ -10,8 +10,9 @@ use graphix_compiler::{
     errf, rep,
     typ::{CastInput, Unnamed},
 };
+use graphix_derive::builtin;
 use graphix_package_core::{CastTarget, FrontFormat, ReadFormat};
-use graphix_package_sys::typed::{ReadMany, ReadOne, StreamFormat};
+use graphix_package_sys::typed::{Labels, ReadMany, ReadOne, StreamFormat};
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
@@ -97,36 +98,44 @@ impl StreamFormat for PackStream {
     type Text = Packed;
     type Front = PackedFront;
 
-    const READ: &str = "pack_read";
-    const READ_MANY: &str = "pack_read_many";
+    const READ: &str = crate::sig::pack_read::NAME;
+    const READ_LABELS: Labels = Labels {
+        strict: crate::sig::pack_read::index::strict,
+        buf_size: crate::sig::pack_read::index::buf_size,
+        limit: crate::sig::pack_read::index::limit,
+    };
+    const READ_INPUT: usize = crate::sig::pack_read::index::input;
+    const READ_MANY: &str = crate::sig::pack_read_many::NAME;
+    const MANY_LABELS: Labels = Labels {
+        strict: crate::sig::pack_read_many::index::strict,
+        buf_size: crate::sig::pack_read_many::index::buf_size,
+        limit: crate::sig::pack_read_many::index::limit,
+    };
+    const MANY_BATCH: usize = crate::sig::pack_read_many::index::batch;
+    const MANY_CLOCK: usize = crate::sig::pack_read_many::index::clock;
+    const MANY_STREAM: usize = crate::sig::pack_read_many::index::s;
 }
 
 type PackRead = ReadOne<PackStream>;
 type PackReadMany = ReadMany<PackStream>;
 
-fn fc_write_bytes(args: &[Value]) -> Option<Value> {
-    let v = match to_marked_data(args.first()?) {
+#[builtin(cached)]
+fn pack_write_bytes(value: &Value) -> Value {
+    let v = match to_marked_data(value) {
         Ok(v) => v,
-        Err(e) => return Some(errf!("PackError", "{e}")),
+        Err(e) => return errf!("PackError", "{e}"),
     };
     let len = v.encoded_len();
     let mut buf = Vec::with_capacity(len);
-    Some(match v.encode(&mut buf) {
+    match v.encode(&mut buf) {
         Ok(()) => Value::Bytes(PBytes::new(Bytes::from(buf))),
         Err(e) => errf!("PackError", "{e}"),
-    })
+    }
 }
 
-graphix_package_core::fast_builtin!(
-    PackWriteBytes,
-    PackWriteBytesEv,
-    "pack_write_bytes",
-    fc_write_bytes; cached
-);
-
-/// `[values]` packed one after another: they frame themselves.
-fn fc_write_many(args: &[Value]) -> Option<Value> {
-    let Value::Array(values) = args.first()? else { return None };
+/// `values` packed one after another: they frame themselves.
+#[builtin(cached)]
+fn pack_write_many(values: &ValArray) -> Value {
     let mut buf: Vec<u8> = Vec::new();
     for v in values.iter() {
         let packed = to_marked_data(v).map_err(|e| errf!("PackError", "{e}"));
@@ -135,25 +144,18 @@ fn fc_write_many(args: &[Value]) -> Option<Value> {
             v.encode(&mut buf).map_err(|e| errf!("PackError", "{e}"))
         });
         if let Err(e) = packed {
-            return Some(e);
+            return e;
         }
     }
-    Some(Value::Bytes(PBytes::new(Bytes::from(buf))))
+    Value::Bytes(PBytes::new(Bytes::from(buf)))
 }
-
-graphix_package_core::fast_builtin!(
-    PackWriteMany,
-    PackWriteManyEv,
-    "pack_write_many",
-    fc_write_many; cached
-);
 
 graphix_derive::defpackage! {
     builtins => [
         PackRead,
         PackReadMany,
-        PackWriteBytes,
-        PackWriteMany,
+        pack_write_bytes,
+        pack_write_many,
     ],
 }
 

@@ -93,7 +93,7 @@ pub(crate) struct Write {
 
 impl<R: Rt> BuiltIn<R> for Write {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_net_write";
+    const NAME: &str = crate::sig::sys_net_write::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -161,9 +161,10 @@ impl<R: Rt> Apply<R> for Write {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+        use crate::sig::sys_net_write::index as a;
         let woke = self.slept.take();
-        let (path, path_fired) = seam_arg(ctx, &mut from[0]);
-        let (val, val_fired) = seam_arg(ctx, &mut from[1]);
+        let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
+        let (val, val_fired) = seam_arg(ctx, &mut from[a::value]);
         // the standing value goes to a new path when nothing queued is newer
         let mut standing = val_fired;
         if (woke || path_fired)
@@ -269,7 +270,7 @@ impl Subscribe {
 
 impl<R: Rt> BuiltIn<R> for Subscribe {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_net_subscribe";
+    const NAME: &str = crate::sig::sys_net_subscribe::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -307,9 +308,10 @@ impl<R: Rt> Apply<R> for Subscribe {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         static ERR_TAG: ArcStr = literal!("SubscribeError");
+        use crate::sig::sys_net_subscribe::index as a;
         let woke = self.slept.take();
-        strict_arg(ctx, &mut from[0], &mut self.strict);
-        let (path, path_fired) = seam_arg(ctx, &mut from[1]);
+        strict_arg(ctx, &mut from[a::strict], &mut self.strict);
+        let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
         match (path, path_fired || woke) {
             (_, false) | (None, true) => (),
             (Some(Value::String(path)), true) => {
@@ -434,7 +436,7 @@ impl CallId {
 
 impl<R: Rt> BuiltIn<R> for CallId {
     const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = "sys_net_call_id";
+    const NAME: &str = crate::sig::sys_net_call_id::NAME;
     /// Ids order as they are minted.
     const ORDERED: bool = true;
 
@@ -464,7 +466,7 @@ impl<R: Rt> Apply<R> for CallId {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let tag = from[0].update(ctx).tag();
+        let tag = from[crate::sig::sys_net_call_id::index::e].update(ctx).tag();
         if tag.is_bottom() {
             self.out.set_bottom_as(tag)
         } else if tag.is_fired() {
@@ -492,7 +494,7 @@ impl AbortCall {
 
 impl<R: Rt> BuiltIn<R> for AbortCall {
     const EFFECT: Effect = Effect::Io(None);
-    const NAME: &str = "sys_net_abort_call";
+    const NAME: &str = crate::sig::sys_net_abort_call::NAME;
     /// Calls and aborts under one id decide each other's answers.
     const ORDERED: bool = true;
 
@@ -522,7 +524,7 @@ impl<R: Rt> Apply<R> for AbortCall {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let id = from[0].update(ctx);
+        let id = from[crate::sig::sys_net_abort_call::index::id].update(ctx);
         let tag = id.tag();
         let Some(id) = seam_value(id).map(|tv| tv.value_cloned()) else {
             return self.out.set_bottom_as(tag);
@@ -655,7 +657,7 @@ pub(crate) struct RpcCall {
 
 impl<R: Rt> BuiltIn<R> for RpcCall {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_net_call";
+    const NAME: &str = crate::sig::sys_net_call::NAME;
     /// Calls and aborts under one id decide each other's answers.
     const ORDERED: bool = true;
 
@@ -689,10 +691,11 @@ impl<R: Rt> Apply<R> for RpcCall {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let (id, id_fired) = seam_arg(ctx, &mut from[0]);
-        strict_arg(ctx, &mut from[1], &mut self.site.strict);
-        let (path, path_fired) = seam_arg(ctx, &mut from[2]);
-        let (args, args_fired) = seam_arg(ctx, &mut from[3]);
+        use crate::sig::sys_net_call::index as a;
+        let (id, id_fired) = seam_arg(ctx, &mut from[a::id]);
+        strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
+        let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
+        let (args, args_fired) = seam_arg(ctx, &mut from[a::args]);
         if (id_fired || path_fired || args_fired)
             && let (Some(id), Some(path), Some(args)) = (&id, &path, &args)
         {
@@ -766,7 +769,7 @@ impl RpcCallQ {
 
 impl<R: Rt> BuiltIn<R> for RpcCallQ {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_net_callq";
+    const NAME: &str = crate::sig::sys_net_callq::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -800,9 +803,10 @@ impl<R: Rt> Apply<R> for RpcCallQ {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        strict_arg(ctx, &mut from[0], &mut self.site.strict);
-        let (path, path_fired) = seam_arg(ctx, &mut from[1]);
-        let (args, args_fired) = seam_arg(ctx, &mut from[2]);
+        use crate::sig::sys_net_callq::index as a;
+        strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
+        let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
+        let (args, args_fired) = seam_arg(ctx, &mut from[a::args]);
         if (path_fired || args_fired)
             && let (Some(path), Some(args)) = (&path, &args)
         {
@@ -877,7 +881,7 @@ enum Listing {
 }
 
 macro_rules! list {
-    ($name:ident, $builtin:literal, $table:expr) => {
+    ($name:ident, $sig:ident, $table:expr) => {
         #[derive(Debug)]
         pub(crate) struct $name {
             slept: WakeBit,
@@ -917,7 +921,7 @@ macro_rules! list {
 
         impl<R: Rt> BuiltIn<R> for $name {
             const EFFECT: Effect = Effect::Async;
-            const NAME: &str = $builtin;
+            const NAME: &str = crate::sig::$sig::NAME;
 
             fn init<'a, 'b, 'c, 'd>(
                 ctx: &'a mut CompileCtx<R>,
@@ -957,8 +961,9 @@ macro_rules! list {
                 from: &mut [Node<R>],
             ) -> &TagValue {
                 let woke = self.slept.take();
-                let (_, trigger_fired) = seam_arg(ctx, &mut from[0]);
-                let (path, path_fired) = seam_arg(ctx, &mut from[1]);
+                use crate::sig::$sig::index as a;
+                let (_, trigger_fired) = seam_arg(ctx, &mut from[a::update]);
+                let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
                 if (woke || path_fired || trigger_fired)
                     && let Some(requested) = path
                 {
@@ -1019,8 +1024,8 @@ macro_rules! list {
     };
 }
 
-list!(List, "sys_net_list", false);
-list!(ListTable, "sys_net_list_table", true);
+list!(List, sys_net_list, false);
+list!(ListTable, sys_net_list_table, true);
 
 /// The handler's type: the function member of `#on_write`'s type.
 fn on_write_ftype(typ: &FnType) -> Option<TArc<FnType>> {
@@ -1030,11 +1035,13 @@ fn on_write_ftype(typ: &FnType) -> Option<TArc<FnType>> {
             _ => None,
         })
     };
-    typ.args.first()?.typ.with_deref(|t| match t {
-        Some(Type::Set(ts)) => ts.iter().find_map(member),
-        Some(t) => member(t),
-        None => None,
-    })
+    typ.args.get(crate::sig::sys_net_publish::index::on_write)?.typ.with_deref(
+        |t| match t {
+            Some(Type::Set(ts)) => ts.iter().find_map(member),
+            Some(t) => member(t),
+            None => None,
+        },
+    )
 }
 
 /// What a write is cast to for the handler: its argument type, none where
@@ -1092,7 +1099,7 @@ impl<R: Rt> Publish<R> {
 
 impl<R: Rt> BuiltIn<R> for Publish<R> {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_net_publish";
+    const NAME: &str = crate::sig::sys_net_publish::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx<R>,
@@ -1102,12 +1109,13 @@ impl<R: Rt> BuiltIn<R> for Publish<R> {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        match from {
-            [_, _, _, _] => {
+        use crate::sig::sys_net_publish::{ARITY, index as a};
+        match from.len() {
+            ARITY => {
                 let typ = resolved.unwrap_or(typ);
                 let scope = scope.append_block("fn", LambdaId::new().inner());
                 let Some(mftyp) = on_write_ftype(typ) else {
-                    bail!("expected a function or null not {}", typ.args[0].typ)
+                    bail!("expected a function or null not {}", typ.args[a::on_write].typ)
                 };
                 let on_write = genn::Callback::new(ctx, &scope, &mftyp, &["x"], top_id)?;
                 let wid = BindId::new();
@@ -1172,11 +1180,12 @@ impl<R: Rt> Apply<R> for Publish<R> {
                 }
             }};
         }
+        use crate::sig::sys_net_publish::index as a;
         let woke = self.slept.take();
-        let (fv, f_fired) = seam_arg(ctx, &mut from[0]);
-        strict_arg(ctx, &mut from[1], &mut self.strict);
-        let (pathv, path_fired) = seam_arg(ctx, &mut from[2]);
-        let (val, val_fired) = seam_arg(ctx, &mut from[3]);
+        let (fv, f_fired) = seam_arg(ctx, &mut from[a::on_write]);
+        strict_arg(ctx, &mut from[a::strict], &mut self.strict);
+        let (pathv, path_fired) = seam_arg(ctx, &mut from[a::path]);
+        let (val, val_fired) = seam_arg(ctx, &mut from[a::v]);
         if f_fired && let Some(v) = fv {
             self.handler = !matches!(v, Value::Null);
             if self.handler {
@@ -1412,7 +1421,7 @@ impl<R: Rt> PublishRpc<R> {
     }
 
     fn handler_arg(resolved: &FnType) -> Option<Type> {
-        match &resolved.args.get(4)?.typ {
+        match &resolved.args.get(crate::sig::sys_net_publish_rpc::index::f)?.typ {
             Type::Fn(ft) => Some(ft.args.first()?.typ.clone()),
             _ => None,
         }
@@ -1482,7 +1491,7 @@ impl<R: Rt> PublishRpc<R> {
 
 impl<R: Rt> BuiltIn<R> for PublishRpc<R> {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_net_publish_rpc";
+    const NAME: &str = crate::sig::sys_net_publish_rpc::NAME;
 
     fn init<'a, 'b, 'c>(
         ctx: &'a mut CompileCtx<R>,
@@ -1492,9 +1501,12 @@ impl<R: Rt> BuiltIn<R> for PublishRpc<R> {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        let [_, _, _, _, _, _] = from else { bail!("expected six arguments") };
+        use crate::sig::sys_net_publish_rpc::{ARITY, index as a};
+        if from.len() != ARITY {
+            bail!("expected six arguments")
+        }
         let typ = resolved.unwrap_or(typ);
-        let handler = Handler::new(ctx, &typ.args[4].typ, scope, top_id)?;
+        let handler = Handler::new(ctx, &typ.args[a::f].typ, scope, top_id)?;
         let var = RtVar::new(ctx, top_id);
         let cast_typ = resolved.and_then(Self::handler_arg);
         Ok(Box::new(Self::with(var, handler, cast_typ)))
@@ -1524,13 +1536,14 @@ impl<R: Rt> Apply<R> for PublishRpc<R> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+        use crate::sig::sys_net_publish_rpc::index as a;
         let woke = self.slept.take();
-        let (pathv, path_fired) = seam_arg(ctx, &mut from[0]);
-        let (docv, doc_fired) = seam_arg(ctx, &mut from[1]);
-        let (specv, spec_fired) = seam_arg(ctx, &mut from[2]);
-        let (maxv, max_fired) = seam_arg(ctx, &mut from[3]);
-        let (fv, f_fired) = seam_arg(ctx, &mut from[4]);
-        strict_arg(ctx, &mut from[5], &mut self.strict);
+        let (pathv, path_fired) = seam_arg(ctx, &mut from[a::path]);
+        let (docv, doc_fired) = seam_arg(ctx, &mut from[a::doc]);
+        let (specv, spec_fired) = seam_arg(ctx, &mut from[a::spec]);
+        let (maxv, max_fired) = seam_arg(ctx, &mut from[a::max_inflight]);
+        let (fv, f_fired) = seam_arg(ctx, &mut from[a::f]);
+        strict_arg(ctx, &mut from[a::strict], &mut self.strict);
         self.handler.set_fn(ctx, fv, f_fired);
         let mut failed = None;
         if max_fired && let Some(Value::I64(n)) = maxv {

@@ -238,7 +238,7 @@ impl CreateWatcher {
 
 impl<R: Rt> BuiltIn<R> for CreateWatcher {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_watch_create";
+    const NAME: &str = crate::sig::sys_watch_create::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -269,9 +269,10 @@ impl<R: Rt> Apply<R> for CreateWatcher {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
-        let (poll_interval, pi_fired) = seam_arg(ctx, &mut from[0]);
-        let (batch_size, bs_fired) = seam_arg(ctx, &mut from[1]);
-        let trigger = seam_tick(from[2].update(ctx)).is_some();
+        use crate::sig::sys_watch_create::index as a;
+        let (poll_interval, pi_fired) = seam_arg(ctx, &mut from[a::poll_interval]);
+        let (batch_size, bs_fired) = seam_arg(ctx, &mut from[a::poll_batch_size]);
+        let trigger = seam_tick(from[a::trigger].update(ctx)).is_some();
         // a bad setting is an error when it is delivered, not every cycle after
         match poll_interval.and_then(|v| v.cast_to::<Option<Duration>>().ok().flatten()) {
             Some(pi) if pi < Duration::from_millis(100) => {
@@ -352,7 +353,7 @@ impl WatchApply {
 
 impl<R: Rt> BuiltIn<R> for WatchApply {
     const EFFECT: Effect = Effect::Async;
-    const NAME: &str = "sys_watch_watch";
+    const NAME: &str = crate::sig::sys_watch_watch::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -397,10 +398,11 @@ impl<R: Rt> Apply<R> for WatchApply {
         // MOVED (WatchStream would then re-extract on a moved argument, as it does on
         // its own wake), or whether this exception is written into the rule. probe:
         // design/review-2026-11-16/repro/sys-io-watch-fires-at-wake.gx (sys-io-07)
+        use crate::sig::sys_watch_watch::index as a;
         let woke = self.slept.take();
-        let (interest, interest_fired) = seam_arg(ctx, &mut from[0]);
-        let (watcher, watcher_fired) = seam_arg(ctx, &mut from[1]);
-        let (path, path_fired) = seam_arg(ctx, &mut from[2]);
+        let (interest, interest_fired) = seam_arg(ctx, &mut from[a::interest]);
+        let (watcher, watcher_fired) = seam_arg(ctx, &mut from[a::watcher]);
+        let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
         let up = woke || interest_fired || watcher_fired || path_fired;
         if let Some(Ok(mut int)) =
             interest.map(|v| v.cast_to::<LPooled<Vec<WInterest>>>())
@@ -483,7 +485,7 @@ pub(crate) trait WatchKind: Debug + Send + Sync + 'static {
 pub(crate) struct PathKind;
 
 impl WatchKind for PathKind {
-    const NAME: &str = "sys_watch_path";
+    const NAME: &str = crate::sig::sys_watch_path::NAME;
 
     fn convert(w: &WEvent) -> Value {
         w.0.paths.iter().next().map(|p| utf8_path(p.clone())).unwrap_or(Value::Null)
@@ -494,7 +496,7 @@ impl WatchKind for PathKind {
 pub(crate) struct EventsKind;
 
 impl WatchKind for EventsKind {
-    const NAME: &str = "sys_watch_events";
+    const NAME: &str = crate::sig::sys_watch_events::NAME;
 
     fn convert(w: &WEvent) -> Value {
         let event: Value = match &w.0.event {

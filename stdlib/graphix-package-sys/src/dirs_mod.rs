@@ -3,7 +3,7 @@ use netidx::subscriber::Value;
 /// A builtin that produces `$value` once, where it is born (again at a
 /// rebirth), and nothing after: `$ctx` names the `ExecCtx` for `$value`.
 macro_rules! born_builtin {
-    ($name:ident, $builtin:literal, |$ctx:ident| $value:expr) => {
+    ($name:ident, $sig:ident, |$ctx:ident| $value:expr) => {
         #[derive(Debug)]
         pub(crate) struct $name {
             once: ::graphix_package_core::FireOnce,
@@ -19,7 +19,7 @@ macro_rules! born_builtin {
         impl<R: ::graphix_compiler::Rt> ::graphix_compiler::BuiltIn<R> for $name {
             const EFFECT: ::graphix_compiler::effects::Effect =
                 ::graphix_compiler::effects::Effect::Sync;
-            const NAME: &str = $builtin;
+            const NAME: &str = crate::sig::$sig::NAME;
 
             fn init<'a, 'b, 'c, 'd>(
                 _ctx: &'a mut ::graphix_compiler::CompileCtx<R>,
@@ -81,30 +81,30 @@ macro_rules! born_builtin {
 pub(crate) use born_builtin;
 
 macro_rules! dirs_builtin {
-    ($name:ident, $builtin:literal, $fn:path) => {
-        born_builtin!($name, $builtin, |_ctx| match $fn() {
+    ($name:ident, $sig:ident, $fn:path) => {
+        born_builtin!($name, $sig, |_ctx| match $fn() {
             Some(p) => Value::String(crate::convert_path(&p)),
             None => Value::Null,
         });
     };
 }
 
-dirs_builtin!(HomeDir, "sys_dirs_home_dir", dirs::home_dir);
-dirs_builtin!(CacheDir, "sys_dirs_cache_dir", dirs::cache_dir);
-dirs_builtin!(ConfigDir, "sys_dirs_config_dir", dirs::config_dir);
-dirs_builtin!(ConfigLocalDir, "sys_dirs_config_local_dir", dirs::config_local_dir);
-dirs_builtin!(DataDir, "sys_dirs_data_dir", dirs::data_dir);
-dirs_builtin!(DataLocalDir, "sys_dirs_data_local_dir", dirs::data_local_dir);
-dirs_builtin!(ExecutableDir, "sys_dirs_executable_dir", dirs::executable_dir);
-dirs_builtin!(PreferenceDir, "sys_dirs_preference_dir", dirs::preference_dir);
-dirs_builtin!(RuntimeDir, "sys_dirs_runtime_dir", dirs::runtime_dir);
-dirs_builtin!(StateDir, "sys_dirs_state_dir", dirs::state_dir);
-dirs_builtin!(AudioDir, "sys_dirs_audio_dir", dirs::audio_dir);
-dirs_builtin!(DesktopDir, "sys_dirs_desktop_dir", dirs::desktop_dir);
-dirs_builtin!(DocumentDir, "sys_dirs_document_dir", dirs::document_dir);
-dirs_builtin!(DownloadDir, "sys_dirs_download_dir", dirs::download_dir);
-dirs_builtin!(FontDir, "sys_dirs_font_dir", dirs::font_dir);
-dirs_builtin!(PictureDir, "sys_dirs_picture_dir", dirs::picture_dir);
-dirs_builtin!(PublicDir, "sys_dirs_public_dir", dirs::public_dir);
-dirs_builtin!(TemplateDir, "sys_dirs_template_dir", dirs::template_dir);
-dirs_builtin!(VideoDir, "sys_dirs_video_dir", dirs::video_dir);
+dirs_builtin!(HomeDir, sys_dirs_home_dir, dirs::home_dir);
+dirs_builtin!(CacheDir, sys_dirs_cache_dir, dirs::cache_dir);
+dirs_builtin!(ConfigDir, sys_dirs_config_dir, dirs::config_dir);
+dirs_builtin!(ConfigLocalDir, sys_dirs_config_local_dir, dirs::config_local_dir);
+dirs_builtin!(DataDir, sys_dirs_data_dir, dirs::data_dir);
+dirs_builtin!(DataLocalDir, sys_dirs_data_local_dir, dirs::data_local_dir);
+dirs_builtin!(ExecutableDir, sys_dirs_executable_dir, dirs::executable_dir);
+dirs_builtin!(PreferenceDir, sys_dirs_preference_dir, dirs::preference_dir);
+dirs_builtin!(RuntimeDir, sys_dirs_runtime_dir, dirs::runtime_dir);
+dirs_builtin!(StateDir, sys_dirs_state_dir, dirs::state_dir);
+dirs_builtin!(AudioDir, sys_dirs_audio_dir, dirs::audio_dir);
+dirs_builtin!(DesktopDir, sys_dirs_desktop_dir, dirs::desktop_dir);
+dirs_builtin!(DocumentDir, sys_dirs_document_dir, dirs::document_dir);
+dirs_builtin!(DownloadDir, sys_dirs_download_dir, dirs::download_dir);
+dirs_builtin!(FontDir, sys_dirs_font_dir, dirs::font_dir);
+dirs_builtin!(PictureDir, sys_dirs_picture_dir, dirs::picture_dir);
+dirs_builtin!(PublicDir, sys_dirs_public_dir, dirs::public_dir);
+dirs_builtin!(TemplateDir, sys_dirs_template_dir, dirs::template_dir);
+dirs_builtin!(VideoDir, sys_dirs_video_dir, dirs::video_dir);

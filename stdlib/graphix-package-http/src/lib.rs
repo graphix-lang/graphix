@@ -755,7 +755,11 @@ impl Service for Http {
 
     const NAME: &str = "http_serve";
     const TAG: &str = "HTTPError";
-    const SETTINGS: usize = 6;
+    const ARITY: usize = crate::sig::http_serve::ARITY;
+    const ADDR: usize = crate::sig::http_serve::index::addr;
+    const SETTINGS: std::ops::Range<usize> =
+        crate::sig::http_serve::index::cert..crate::sig::http_serve::end::body_timeout;
+    const HANDLER: usize = crate::sig::http_serve::index::handler;
 
     fn settings(args: &[Value]) -> std::result::Result<(usize, Settings), Value> {
         let [cert, key, max_conns, max_body, header_timeout, body_timeout] = args else {

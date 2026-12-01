@@ -9,9 +9,8 @@ use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
     expr::ExprId, image::ImageBuf, rep, typ::FnType,
 };
-use graphix_package_core::{
-    CachedArgsAsync, CachedVals, EvalCachedAsync, ProgramArgs, seam_tick,
-};
+use graphix_derive::builtin;
+use graphix_package_core::{CachedVals, ProgramArgs, seam_tick};
 use graphix_rt::GXRt;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{PBytes, Value};
@@ -1069,75 +1068,48 @@ enum Name {
     Suffix(ArcStr),
 }
 
-#[derive(Debug)]
-pub(crate) struct TempDirArgs {
-    dir: Option<ArcStr>,
-    name: Option<Name>,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct GxTempDirEv;
-
-impl EvalCachedAsync for GxTempDirEv {
-    type Args = TempDirArgs;
-
-    const NAME: &str = "sys_tempdir";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        if cached.values().any(|v| v.is_none()) {
-            None
-        } else {
-            let dir = cached.get::<Option<ArcStr>>(0).flatten();
-            let name = match cached.value(1).and_then(rep::variant) {
-                Some((tag, [Value::String(v)])) => match tag.as_str() {
-                    "Prefix" => Some(Name::Prefix(v.clone())),
-                    "Suffix" => Some(Name::Suffix(v.clone())),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let _ = cached.get::<Value>(2)?;
-            Some(TempDirArgs { dir, name })
+#[builtin]
+pub(crate) async fn sys_tempdir(
+    r#in: Option<ArcStr>,
+    name: Value,
+    trigger: Value,
+) -> Value {
+    let _ = trigger;
+    let name = match rep::variant(&name) {
+        Some((tag, [Value::String(v)])) => match tag.as_str() {
+            "Prefix" => Some(Name::Prefix(v.clone())),
+            "Suffix" => Some(Name::Suffix(v.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let td = tokio::task::spawn_blocking(|| match (r#in, name) {
+        (None, None) => TempDir::new(),
+        (None, Some(Name::Prefix(pfx))) => TempDir::with_prefix(&*pfx),
+        (None, Some(Name::Suffix(sfx))) => TempDir::with_suffix(&*sfx),
+        (Some(dir), None) => TempDir::new_in(&*dir),
+        (Some(dir), Some(Name::Prefix(pfx))) => TempDir::with_prefix_in(&*pfx, &*dir),
+        (Some(dir), Some(Name::Suffix(sfx))) => TempDir::with_suffix_in(&*sfx, &*dir),
+    })
+    .await;
+    match td {
+        Err(e) => ioerr!(Other, "failed to spawn create temp dir {e:?}"),
+        Ok(Err(e)) => {
+            io_error(IoKind::of(&e), format_args!("failed to create temp dir {e:?}"))
         }
-    }
-
-    fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let td = tokio::task::spawn_blocking(|| match (args.dir, args.name) {
-                (None, None) => TempDir::new(),
-                (None, Some(Name::Prefix(pfx))) => TempDir::with_prefix(&*pfx),
-                (None, Some(Name::Suffix(sfx))) => TempDir::with_suffix(&*sfx),
-                (Some(dir), None) => TempDir::new_in(&*dir),
-                (Some(dir), Some(Name::Prefix(pfx))) => {
-                    TempDir::with_prefix_in(&*pfx, &*dir)
-                }
-                (Some(dir), Some(Name::Suffix(sfx))) => {
-                    TempDir::with_suffix_in(&*sfx, &*dir)
-                }
-            })
-            .await;
-            match td {
-                Err(e) => ioerr!(Other, "failed to spawn create temp dir {e:?}"),
-                Ok(Err(e)) => io_error(
-                    IoKind::of(&e),
-                    format_args!("failed to create temp dir {e:?}"),
-                ),
-                Ok(Ok(td)) => {
-                    use std::fmt::Write;
-                    let mut buf = CompactString::new("");
-                    write!(buf, "{}", td.path().display()).unwrap();
-                    let path = ArcStr::from(buf.as_str());
-                    TEMPDIR_WRAPPER.wrap(TempDirValue { path, _dir: td })
-                }
-            }
+        Ok(Ok(td)) => {
+            use std::fmt::Write;
+            let mut buf = CompactString::new("");
+            write!(buf, "{}", td.path().display()).unwrap();
+            let path = ArcStr::from(buf.as_str());
+            TEMPDIR_WRAPPER.wrap(TempDirValue { path, _dir: td })
         }
     }
 }
 
-pub(crate) type GxTempDir = CachedArgsAsync<GxTempDirEv>;
-
-fn fc_tempdir_path(args: &[Value]) -> Option<Value> {
-    match &args[0] {
+#[builtin]
+pub(crate) fn sys_tempdir_path(td: &Value) -> Option<Value> {
+    match td {
         Value::Abstract(a) => {
             let td = a.downcast_ref::<TempDirValue>()?;
             Some(Value::String(td.path.clone()))
@@ -1146,14 +1118,14 @@ fn fc_tempdir_path(args: &[Value]) -> Option<Value> {
     }
 }
 
-graphix_package_core::fast_builtin!(pub(crate) TempDirPath, TempDirPathEv, "sys_tempdir_path", fc_tempdir_path);
-
 pub(crate) fn convert_path(path: &Path) -> ArcStr {
     ArcStr::from(&*path.to_string_lossy())
 }
 
-fn fc_join_path(args: &[Value]) -> Option<Value> {
+#[builtin]
+pub(crate) fn sys_join_path(path: &ArcStr, args: &[Value]) -> Option<Value> {
     let mut parts: LPooled<Vec<ArcStr>> = LPooled::take();
+    parts.push(path.clone());
     for part in graphix_package_core::spread(args) {
         match part {
             Value::String(s) => parts.push(s.clone()),
@@ -1172,26 +1144,20 @@ fn fc_join_path(args: &[Value]) -> Option<Value> {
     })
 }
 
-graphix_package_core::fast_builtin!(pub(crate) JoinPath, JoinPathEv, "sys_join_path", fc_join_path);
-
-graphix_package_core::unit_image_state!(GxTempDirEv);
-
-dirs_mod::born_builtin!(Cwd, "sys_cwd", |_ctx| match std::env::current_dir() {
+dirs_mod::born_builtin!(Cwd, sys_cwd, |_ctx| match std::env::current_dir() {
     Ok(dir) => Value::String(convert_path(&dir)),
     Err(_) => Value::Null,
 });
 
-fn fc_env(args: &[Value]) -> Option<Value> {
-    let [Value::String(name)] = args else { return None };
-    Some(match std::env::var(&**name) {
+#[builtin(cached)]
+pub(crate) fn sys_env(name: &str) -> Value {
+    match std::env::var(name) {
         Ok(v) => Value::String(v.into()),
         Err(_) => Value::Null,
-    })
+    }
 }
 
-graphix_package_core::fast_builtin!(pub(crate) EnvVar, EnvVarEv, "sys_env", fc_env; cached);
-
-dirs_mod::born_builtin!(Args, "sys_args", |ctx| {
+dirs_mod::born_builtin!(Args, sys_args, |ctx| {
     let pargs = ctx.libstate.get_or_default::<ProgramArgs>();
     Value::Array(pargs.0.iter().map(|s| Value::String(s.clone())).collect())
 });
@@ -1201,7 +1167,7 @@ pub(crate) struct Exit;
 
 impl<R: Rt> BuiltIn<R> for Exit {
     const EFFECT: Effect = Effect::Io(None);
-    const NAME: &str = "sys_exit";
+    const NAME: &str = crate::sig::sys_exit::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx<R>,
@@ -1230,7 +1196,7 @@ impl<R: Rt> Apply<R> for Exit {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         if let Some(Value::I64(code)) = from
-            .get_mut(0)
+            .get_mut(crate::sig::sys_exit::index::code)
             .and_then(|n| seam_tick(n.update(ctx)))
             .map(|tv| tv.value_cloned())
         {
@@ -1282,35 +1248,35 @@ graphix_derive::defpackage! {
     builtins => [
         Args,
         Cwd,
-        EnvVar,
+        sys_env,
         Exit,
-        GxTempDir,
-        TempDirPath,
-        JoinPath,
-        metadata::IsFile,
-        metadata::IsDir,
-        metadata::Metadata,
+        sys_tempdir,
+        sys_tempdir_path,
+        sys_join_path,
+        metadata::sys_fs_is_file,
+        metadata::sys_fs_is_dir,
+        metadata::sys_fs_metadata,
         watch::CreateWatcher,
         watch::WatchApply,
         watch::WatchPath,
         watch::WatchEvents,
-        fs::ReadAll,
-        fs::ReadAllBin,
-        fs::Mmap,
-        fs::WriteAll,
-        fs::WriteAllBin,
-        fs::RemoveFile,
-        fs::CopyFile,
-        fs::Rename,
-        fs::Append,
-        fs::AppendBin,
+        fs::sys_fs_read_all,
+        fs::sys_fs_read_all_bin,
+        fs::sys_fs_mmap,
+        fs::sys_fs_write_all,
+        fs::sys_fs_write_all_bin,
+        fs::sys_fs_remove_file,
+        fs::sys_fs_copy,
+        fs::sys_fs_rename,
+        fs::sys_fs_append,
+        fs::sys_fs_append_bin,
         fs::sys_fs_open,
         fs::FileSeek,
         fs::FileFstat,
         fs::FileTruncate,
         dir::ReadDir,
-        dir::CreateDir,
-        dir::RemoveDir,
+        dir::sys_fs_create_dir,
+        dir::sys_fs_remove_dir,
         io::IoRead,
         io::IoReadExact,
         io::IoReadAll,
@@ -1331,16 +1297,16 @@ graphix_derive::defpackage! {
         io::IoStdin,
         io::IoStdout,
         io::IoStderr,
-        tcp::TcpConnect,
+        tcp::sys_tcp_connect,
         tcp::TcpServe as tcp::TcpServe<GXRt<X>>,
-        tcp::TcpServerAddr,
+        tcp::sys_tcp_server_addr,
         tcp::TcpShutdown,
-        tcp::TcpPeerAddr,
-        tcp::TcpLocalAddr,
-        process::ProcessSpawn,
+        tcp::sys_tcp_peer_addr,
+        tcp::sys_tcp_local_addr,
+        process::sys_process_spawn,
         process::ProcessWait,
         process::ProcessKill,
-        process::ProcessPid,
+        process::sys_process_pid,
         tls::TlsConnect,
         tls::TlsAccept,
         net::Write,
@@ -1356,15 +1322,15 @@ graphix_derive::defpackage! {
         time::AfterIdle,
         time::Timer,
         time::Now,
-        time::TimeAdd,
-        time::TimeSub,
-        time::TimeAddDur,
-        time::TimeSubDur,
-        time::TimeDiff,
-        time::TimeScale,
-        time::TimeFormat,
-        time::TimeParse,
-        time::TimeParts,
+        time::sys_time_add,
+        time::sys_time_sub,
+        time::sys_time_add_dur,
+        time::sys_time_sub_dur,
+        time::sys_time_diff,
+        time::sys_time_scale,
+        time::sys_time_format,
+        time::sys_time_parse,
+        time::sys_time_parts,
         dirs_mod::HomeDir,
         dirs_mod::CacheDir,
         dirs_mod::ConfigDir,

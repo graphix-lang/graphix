@@ -2,6 +2,7 @@ use super::{convert_path, metadata::convert_filetype};
 use crate::{IoKind, io_error, io_failed, ioerr};
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
+use graphix_derive::builtin;
 use graphix_package_core::{CachedArgsAsync, CachedVals, EvalCachedAsync};
 use netidx_derive::IntoValue;
 use netidx_value::{ValArray, Value};
@@ -58,16 +59,17 @@ pub(crate) struct ReadDirEv;
 impl EvalCachedAsync for ReadDirEv {
     type Args = result::Result<ReadDirArgs, ArcStr>;
 
-    const NAME: &str = "sys_fs_readdir";
+    const NAME: &str = crate::sig::sys_fs_readdir::NAME;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let max_depth = cached.get::<i64>(0)?;
-        let min_depth = cached.get::<i64>(1)?;
-        let contents_first = cached.get::<bool>(2)?;
-        let follow_symlinks = cached.get::<bool>(3)?;
-        let follow_root_symlink = cached.get::<bool>(4)?;
-        let same_filesystem = cached.get::<bool>(5)?;
-        let path = cached.get::<ArcStr>(6)?;
+        use crate::sig::sys_fs_readdir::index as a;
+        let max_depth = cached.get::<i64>(a::max_depth)?;
+        let min_depth = cached.get::<i64>(a::min_depth)?;
+        let contents_first = cached.get::<bool>(a::contents_first)?;
+        let follow_symlinks = cached.get::<bool>(a::follow_symlinks)?;
+        let follow_root_symlink = cached.get::<bool>(a::follow_root_symlink)?;
+        let same_filesystem = cached.get::<bool>(a::same_filesystem)?;
+        let path = cached.get::<ArcStr>(a::path)?;
         if max_depth < 0 || min_depth < 0 || max_depth < min_depth {
             Some(Err(literal!(
                 "max_depth and min_depth must be non negative and max_depth >= min_depth"
@@ -124,69 +126,33 @@ impl EvalCachedAsync for ReadDirEv {
 
 pub(crate) type ReadDir = CachedArgsAsync<ReadDirEv>;
 
-#[derive(Debug, Default)]
-pub(crate) struct CreateDirOp;
-
-impl EvalCachedAsync for CreateDirOp {
-    type Args = (bool, ArcStr);
-
-    const NAME: &str = "sys_fs_create_dir";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((cached.get::<bool>(0)?, cached.get::<ArcStr>(1)?))
-    }
-
-    fn eval((all, path): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let result = if all {
-                tokio::fs::create_dir_all(&*path).await
-            } else {
-                tokio::fs::create_dir(&*path).await
-            };
-            match result {
-                Ok(()) => Value::Null,
-                Err(e) => {
-                    io_failed(format_args!("could not create directory {path}"), &e)
-                }
-            }
-        }
+#[builtin]
+pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Value {
+    let result = if all {
+        tokio::fs::create_dir_all(&*path).await
+    } else {
+        tokio::fs::create_dir(&*path).await
+    };
+    match result {
+        Ok(()) => Value::Null,
+        Err(e) => io_failed(format_args!("could not create directory {path}"), &e),
     }
 }
 
-pub(crate) type CreateDir = CachedArgsAsync<CreateDirOp>;
-
-#[derive(Debug, Default)]
-pub(crate) struct RemoveDirOp;
-
-impl EvalCachedAsync for RemoveDirOp {
-    type Args = (bool, ArcStr);
-
-    const NAME: &str = "sys_fs_remove_dir";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((cached.get::<bool>(0)?, cached.get::<ArcStr>(1)?))
-    }
-
-    fn eval((all, path): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let result = if all {
-                tokio::fs::remove_dir_all(&*path).await
-            } else {
-                tokio::fs::remove_dir(&*path).await
-            };
-            match result {
-                Ok(()) => Value::Null,
-                Err(e) => {
-                    io_failed(format_args!("could not remove directory {path}"), &e)
-                }
-            }
-        }
+#[builtin]
+pub(crate) async fn sys_fs_remove_dir(all: bool, path: ArcStr) -> Value {
+    let result = if all {
+        tokio::fs::remove_dir_all(&*path).await
+    } else {
+        tokio::fs::remove_dir(&*path).await
+    };
+    match result {
+        Ok(()) => Value::Null,
+        Err(e) => io_failed(format_args!("could not remove directory {path}"), &e),
     }
 }
 
-pub(crate) type RemoveDir = CachedArgsAsync<RemoveDirOp>;
-
-graphix_package_core::unit_image_state!(ReadDirEv, CreateDirOp, RemoveDirOp);
+graphix_package_core::unit_image_state!(ReadDirEv);
 
 #[cfg(test)]
 mod test {

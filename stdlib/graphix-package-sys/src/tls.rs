@@ -61,9 +61,10 @@ fn timed_out() -> Value {
 struct Started(Weak<Halves>);
 
 impl Started {
-    /// The stream argument, when it is one this site has not started on.
-    fn take_new(&mut self, cached: &CachedVals) -> Option<Arc<Halves>> {
-        let sv = get_stream(cached, 2)?;
+    /// The stream argument at `stream`, when it is one this site has not
+    /// started on.
+    fn take_new(&mut self, cached: &CachedVals, stream: usize) -> Option<Arc<Halves>> {
+        let sv = get_stream(cached, stream)?;
         if ptr::eq(self.0.as_ptr(), Arc::as_ptr(&sv)) {
             return None;
         }
@@ -162,19 +163,20 @@ fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value>
 impl EvalCachedAsync for TlsConnectEv {
     type Args = Result<(Arc<rustls::ClientConfig>, ArcStr, Arc<Halves>), Value>;
 
-    const NAME: &str = "sys_tls_connect";
+    const NAME: &str = crate::sig::sys_tls_connect::NAME;
     const CANCEL_SAFE: bool = false;
     const CALLS: Calls = Calls::Concurrent;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let ca_cert = match cached.value(0)? {
+        use crate::sig::sys_tls_connect::index as a;
+        let ca_cert = match cached.value(a::ca_cert)? {
             Value::Null => None,
             Value::Bytes(b) => Some((**b).clone()),
             _ => {
                 return Some(Err(errf!("TLSError", "ca_cert must be bytes or null")));
             }
         };
-        let hostname = cached.get::<ArcStr>(1)?;
+        let hostname = cached.get::<ArcStr>(a::hostname)?;
         // CR claude for claude: [bug/medium] take_new records the stream as started
         // before the config is built and before eval parses the hostname. An upgrade
         // refused before the handshake (a #ca_cert PEM with no certificate, an invalid
@@ -188,7 +190,7 @@ impl EvalCachedAsync for TlsConnectEv {
         // reachable case. probe:
         // design/review-2026-11-16/repro/sys-io-tls-bad-ca-no-retry.gx Also reported as
         // (x-async-io-07). (sys-io-03)
-        let sv = self.started.take_new(cached)?;
+        let sv = self.started.take_new(cached, a::stream)?;
         Some(built(&mut self.config, ca_cert, client_config).map(|c| (c, hostname, sv)))
     }
 
@@ -254,14 +256,15 @@ fn server_config(
 impl EvalCachedAsync for TlsAcceptEv {
     type Args = (Result<Arc<rustls::ServerConfig>, Value>, Arc<Halves>);
 
-    const NAME: &str = "sys_tls_accept";
+    const NAME: &str = crate::sig::sys_tls_accept::NAME;
     const CANCEL_SAFE: bool = false;
     const CALLS: Calls = Calls::Concurrent;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let cert = cached.get::<Bytes>(0)?;
-        let key = cached.get::<Bytes>(1)?;
-        let sv = self.started.take_new(cached)?;
+        use crate::sig::sys_tls_accept::index as a;
+        let cert = cached.get::<Bytes>(a::cert)?;
+        let key = cached.get::<Bytes>(a::key)?;
+        let sv = self.started.take_new(cached, a::stream)?;
         Some((built(&mut self.config, (cert, key), server_config), sv))
     }
 

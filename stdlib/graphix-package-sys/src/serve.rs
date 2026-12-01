@@ -19,7 +19,9 @@ use netidx_value::Value;
 use parking_lot::Mutex;
 use poolshark::{global::GPooled, local::LPooled};
 use smallvec::SmallVec;
-use std::{fmt::Debug, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug, future::Future, net::SocketAddr, ops::Range, sync::Arc, time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
@@ -32,8 +34,14 @@ pub trait Service: Debug + Send + Sync + 'static {
     const NAME: &str;
     /// The tag of the errors a start answers.
     const TAG: &str;
-    /// How many arguments stand between the address and the handler.
-    const SETTINGS: usize;
+    /// How many arguments the builtin `NAME` takes.
+    const ARITY: usize;
+    /// Where `NAME` takes its address, its settings (the arguments
+    /// between the address and the handler) and its handler, among its
+    /// arguments.
+    const ADDR: usize;
+    const SETTINGS: Range<usize>;
+    const HANDLER: usize;
     /// Where a request's answer goes.
     type Asker: Reply + Debug + Sync;
     /// What every connection is served under.
@@ -262,11 +270,11 @@ impl<R: Rt, S: Service> BuiltIn<R> for Serve<R, S> {
         from: &'c [Node<R>],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply<R>>> {
-        if from.len() != S::SETTINGS + 2 {
-            bail!("expected {} arguments", S::SETTINGS + 2)
+        if from.len() != S::ARITY {
+            bail!("expected {} arguments", S::ARITY)
         }
         let typ = resolved.unwrap_or(typ);
-        let handler = Handler::new(ctx, &typ.args[S::SETTINGS + 1].typ, scope, top_id)?;
+        let handler = Handler::new(ctx, &typ.args[S::HANDLER].typ, scope, top_id)?;
         let var = RtVar::new(ctx, top_id);
         Ok(Box::new(Self::with(var, handler)))
     }
@@ -369,7 +377,7 @@ impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
         let woke = self.slept.take();
-        let (addr, mut fired) = seam_arg(ctx, &mut from[0]);
+        let (addr, mut fired) = seam_arg(ctx, &mut from[S::ADDR]);
         // CR claude for eric: [bug/medium] A wake counts as an argument fire, so the
         // server restarts and its new handle goes out Fired. A reader in the woken arm
         // (a `<-` sampling the server, or a client built over it and the request after
@@ -387,18 +395,18 @@ impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
         fired |= woke;
         // a bottom argument bottoms the call, and no server runs
         let mut args: SmallVec<[Value; 8]> = SmallVec::new();
-        for arg in &mut from[1..=S::SETTINGS] {
+        for arg in &mut from[S::SETTINGS] {
             let (v, f) = seam_arg(ctx, arg);
             args.extend(v);
             fired |= f;
         }
-        let (f, f_fired) = seam_arg(ctx, &mut from[S::SETTINGS + 1]);
+        let (f, f_fired) = seam_arg(ctx, &mut from[S::HANDLER]);
         self.handler.set_fn(ctx, f, f_fired);
         let mut started = None;
         if fired {
             self.stop();
             started = Some(match &addr {
-                Some(Value::String(addr)) if args.len() == S::SETTINGS => {
+                Some(Value::String(addr)) if args.len() == S::SETTINGS.len() => {
                     let started = S::settings(&args)
                         .and_then(|(max, settings)| self.start(ctx, addr, max, settings));
                     Some(started.unwrap_or_else(|e| e))

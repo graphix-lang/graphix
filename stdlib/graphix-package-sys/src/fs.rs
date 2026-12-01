@@ -51,12 +51,13 @@ pub(crate) struct FileSeekEv;
 impl EvalCachedAsync for FileSeekEv {
     type Args = (Arc<Halves>, SeekFrom);
 
-    const NAME: &str = "sys_fs_seek";
+    const NAME: &str = crate::sig::sys_fs_seek::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let stream = get_stream(cached, 0)?;
-        let v = cached.value(1)?;
+        use crate::sig::sys_fs_seek::index as a;
+        let stream = get_stream(cached, a::s)?;
+        let v = cached.value(a::pos)?;
         let seek_from = parse_seek_from(v)?;
         Some((stream, seek_from))
     }
@@ -114,11 +115,11 @@ pub(crate) struct FileFstatEv;
 impl EvalCachedAsync for FileFstatEv {
     type Args = Arc<Halves>;
 
-    const NAME: &str = "sys_fs_fstat";
+    const NAME: &str = crate::sig::sys_fs_fstat::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        get_stream(cached, 0)
+        get_stream(cached, crate::sig::sys_fs_fstat::index::file)
     }
 
     fn eval(stream: Self::Args) -> impl Future<Output = Value> + Send {
@@ -145,11 +146,12 @@ pub(crate) struct FileTruncateEv;
 impl EvalCachedAsync for FileTruncateEv {
     type Args = (Arc<Halves>, u64);
 
-    const NAME: &str = "sys_fs_truncate";
+    const NAME: &str = crate::sig::sys_fs_truncate::NAME;
     const CANCEL_SAFE: bool = false;
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((get_stream(cached, 0)?, cached.get::<u64>(1)?))
+        use crate::sig::sys_fs_truncate::index as a;
+        Some((get_stream(cached, a::file)?, cached.get::<u64>(a::len)?))
     }
 
     fn eval((stream, len): Self::Args) -> impl Future<Output = Value> + Send {
@@ -172,53 +174,21 @@ impl EvalCachedAsync for FileTruncateEv {
 
 pub(crate) type FileTruncate = CachedArgsAsync<FileTruncateEv>;
 
-#[derive(Debug, Default)]
-pub(crate) struct ReadAllOp;
-
-impl EvalCachedAsync for ReadAllOp {
-    type Args = ArcStr;
-
-    const NAME: &str = "sys_fs_read_all";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<ArcStr>(0)
-    }
-
-    fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match tokio::fs::read_to_string(&*path).await {
-                Ok(s) => Value::from(s),
-                Err(e) => io_failed(format_args!("could not read {path}"), &e),
-            }
-        }
+#[builtin]
+pub(crate) async fn sys_fs_read_all(path: ArcStr) -> Value {
+    match tokio::fs::read_to_string(&*path).await {
+        Ok(s) => Value::from(s),
+        Err(e) => io_failed(format_args!("could not read {path}"), &e),
     }
 }
 
-pub(crate) type ReadAll = CachedArgsAsync<ReadAllOp>;
-
-#[derive(Debug, Default)]
-pub(crate) struct ReadAllBinOp;
-
-impl EvalCachedAsync for ReadAllBinOp {
-    type Args = ArcStr;
-
-    const NAME: &str = "sys_fs_read_all_bin";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<ArcStr>(0)
-    }
-
-    fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match tokio::fs::read(&*path).await {
-                Ok(s) => Value::from(Bytes::from(s)),
-                Err(e) => io_failed(format_args!("could not read {path}"), &e),
-            }
-        }
+#[builtin]
+pub(crate) async fn sys_fs_read_all_bin(path: ArcStr) -> Value {
+    match tokio::fs::read(&*path).await {
+        Ok(s) => Value::from(Bytes::from(s)),
+        Err(e) => io_failed(format_args!("could not read {path}"), &e),
     }
 }
-
-pub(crate) type ReadAllBin = CachedArgsAsync<ReadAllBinOp>;
 
 /// The contents of the file at `path` as bytes that are its mapping: no
 /// byte is read until it is used, and none is copied. An empty file maps
@@ -240,34 +210,15 @@ fn map_file(path: &str) -> std::io::Result<Bytes> {
     Ok(Bytes::from_owner(map))
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct MmapOp;
-
-impl EvalCachedAsync for MmapOp {
-    type Args = ArcStr;
-
-    const NAME: &str = "sys_fs_mmap";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<ArcStr>(0)
-    }
-
-    fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            let opened = path.clone();
-            match tokio::task::spawn_blocking(move || map_file(&opened)).await {
-                Ok(Ok(bytes)) => Value::from(bytes),
-                Ok(Err(e)) => io_failed(format_args!("could not map {path}"), &e),
-                Err(e) => ioerr!(Other, "could not map {path}: {e}"),
-            }
-        }
+#[builtin]
+pub(crate) async fn sys_fs_mmap(path: ArcStr) -> Value {
+    let opened = path.clone();
+    match tokio::task::spawn_blocking(move || map_file(&opened)).await {
+        Ok(Ok(bytes)) => Value::from(bytes),
+        Ok(Err(e)) => io_failed(format_args!("could not map {path}"), &e),
+        Err(e) => ioerr!(Other, "could not map {path}: {e}"),
     }
 }
-
-pub(crate) type Mmap = CachedArgsAsync<MmapOp>;
-
-#[derive(Debug, Default)]
-pub(crate) struct WriteAllOp;
 
 // CR claude for claude: [bug/high] `WriteAllOp` and `WriteAllBinOp` keep the default
 // `CANCEL_SAFE = true`, but `tokio::fs::write` runs on a blocking thread that dropping
@@ -283,6 +234,12 @@ pub(crate) struct WriteAllOp;
 // design/review-2026-11-16/repro/x-builtin-effects-write-all-sleep-race.gx (a 48 MB
 // write, an arm sleep, a wake and a 5-byte write leave the file 48 MB of zeros)
 // (x-builtin-effects-02)
+// 2026-11-30 claude: The types this CR names are functions since 2026-11-30:
+// WriteAllOp and WriteAllBinOp are sys_fs_write_all and sys_fs_write_all_bin,
+// RemoveFileOp is sys_fs_remove_file, and dir.rs's CreateDirOp and RemoveDirOp are
+// sys_fs_create_dir and sys_fs_remove_dir, each an async fn under #[builtin] with the
+// default CANCEL_SAFE, as before. The fix it asks for is now #[builtin(cancel_safe =
+// false)] on each.
 // CR claude for claude: [bug/high] WriteAllOp is cancel-safe by default, but tokio::fs
 // runs the write on the blocking pool, which an abort does not stop. When the arm
 // holding a write_all sleeps mid-write, the write goes on, and the woken site's next
@@ -294,176 +251,87 @@ pub(crate) struct WriteAllOp;
 // filesystem. design/async_sleep_outputs.md already applies that rule to db and sqlite
 // work on a blocking thread; add these ops to its audit table. probe:
 // design/review-2026-11-16/repro/sys-io-write-all-lands-after-successor.sh (sys-io-01)
-impl EvalCachedAsync for WriteAllOp {
-    type Args = (ArcStr, ArcStr);
-
-    const NAME: &str = "sys_fs_write_all";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((cached.get::<ArcStr>(0)?, cached.get::<ArcStr>(1)?))
-    }
-
-    fn eval((path, value): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match tokio::fs::write(&*path, &*value).await {
-                Ok(()) => Value::Null,
-                Err(e) => io_failed(format_args!("could not write {path}"), &e),
-            }
-        }
+// 2026-11-30 claude: The types this CR names are functions since 2026-11-30:
+// WriteAllOp and WriteAllBinOp are sys_fs_write_all and sys_fs_write_all_bin,
+// RemoveFileOp is sys_fs_remove_file, and dir.rs's CreateDirOp and RemoveDirOp are
+// sys_fs_create_dir and sys_fs_remove_dir, each an async fn under #[builtin] with the
+// default CANCEL_SAFE, as before. The fix it asks for is now #[builtin(cancel_safe =
+// false)] on each.
+#[builtin]
+pub(crate) async fn sys_fs_write_all(path: ArcStr, data: ArcStr) -> Value {
+    match tokio::fs::write(&*path, &*data).await {
+        Ok(()) => Value::Null,
+        Err(e) => io_failed(format_args!("could not write {path}"), &e),
     }
 }
 
-pub(crate) type WriteAll = CachedArgsAsync<WriteAllOp>;
-
-#[derive(Debug, Default)]
-pub(crate) struct WriteAllBinOp;
-
-impl EvalCachedAsync for WriteAllBinOp {
-    type Args = (ArcStr, Bytes);
-
-    const NAME: &str = "sys_fs_write_all_bin";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        Some((cached.get::<ArcStr>(0)?, cached.get::<Bytes>(1)?))
-    }
-
-    fn eval((path, value): Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match tokio::fs::write(&*path, &*value).await {
-                Ok(()) => Value::Null,
-                Err(e) => io_failed(format_args!("could not write {path}"), &e),
-            }
-        }
+#[builtin]
+pub(crate) async fn sys_fs_write_all_bin(path: ArcStr, data: Bytes) -> Value {
+    match tokio::fs::write(&*path, &*data).await {
+        Ok(()) => Value::Null,
+        Err(e) => io_failed(format_args!("could not write {path}"), &e),
     }
 }
 
-pub(crate) type WriteAllBin = CachedArgsAsync<WriteAllBinOp>;
-
-#[derive(Debug, Default)]
-pub(crate) struct RemoveFileOp;
-
-impl EvalCachedAsync for RemoveFileOp {
-    type Args = ArcStr;
-
-    const NAME: &str = "sys_fs_remove_file";
-
-    fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        cached.get::<ArcStr>(0)
-    }
-
-    fn eval(path: Self::Args) -> impl Future<Output = Value> + Send {
-        async move {
-            match tokio::fs::remove_file(&*path).await {
-                Ok(()) => Value::Null,
-                Err(e) => io_failed(format_args!("could not remove file {path}"), &e),
-            }
-        }
+#[builtin]
+pub(crate) async fn sys_fs_remove_file(path: ArcStr) -> Value {
+    match tokio::fs::remove_file(&*path).await {
+        Ok(()) => Value::Null,
+        Err(e) => io_failed(format_args!("could not remove file {path}"), &e),
     }
 }
 
-pub(crate) type RemoveFile = CachedArgsAsync<RemoveFileOp>;
-
-/// A builtin `(#to, path)` that makes the path `to` out of `path`: `$run`
-/// does it and `$verb` names it in the error. The work is on a blocking
-/// thread, which dropping the call does not stop.
-macro_rules! path_to_path {
-    ($op:ident, $ty:ident, $name:literal, $run:path, $verb:literal) => {
-        #[derive(Debug, Default)]
-        pub(crate) struct $op;
-
-        impl EvalCachedAsync for $op {
-            type Args = (ArcStr, ArcStr);
-
-            const NAME: &str = $name;
-            const CANCEL_SAFE: bool = false;
-
-            fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-                Some((cached.get::<ArcStr>(0)?, cached.get::<ArcStr>(1)?))
-            }
-
-            fn eval((to, path): Self::Args) -> impl Future<Output = Value> + Send {
-                async move {
-                    match $run(&*path, &*to).await {
-                        Ok(_) => Value::Null,
-                        Err(e) => io_failed(
-                            format_args!(
-                                concat!("could not ", $verb, " {} to {}"),
-                                path, to
-                            ),
-                            &e,
-                        ),
-                    }
-                }
-            }
-        }
-
-        pub(crate) type $ty = CachedArgsAsync<$op>;
-    };
+/// What a builtin `(#to, path)` that makes the path `to` out of `path`
+/// answers: `done` is its work, which `verb` names in the error. The work
+/// is on a blocking thread, which dropping the call does not stop.
+async fn path_to_path<T>(
+    done: impl Future<Output = std::io::Result<T>>,
+    verb: &str,
+    to: &str,
+    path: &str,
+) -> Value {
+    match done.await {
+        Ok(_) => Value::Null,
+        Err(e) => io_failed(format_args!("could not {verb} {path} to {to}"), &e),
+    }
 }
 
-path_to_path!(CopyOp, CopyFile, "sys_fs_copy", tokio::fs::copy, "copy");
-path_to_path!(RenameOp, Rename, "sys_fs_rename", tokio::fs::rename, "rename");
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_copy(to: ArcStr, path: ArcStr) -> Value {
+    path_to_path(tokio::fs::copy(&*path, &*to), "copy", &to, &path).await
+}
+
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_rename(to: ArcStr, path: ArcStr) -> Value {
+    path_to_path(tokio::fs::rename(&*path, &*to), "rename", &to, &path).await
+}
 
 /// `data` written at the end of the file at `path`, made if it is not
-/// there.
-async fn append(path: &str, data: &[u8]) -> std::io::Result<()> {
-    let mut file =
-        tokio::fs::OpenOptions::new().append(true).create(true).open(path).await?;
-    file.write_all(data).await?;
-    file.flush().await
-}
-
-/// A builtin `(#path, data)` that appends `data`, a `$data` whose bytes
-/// are `$bytes` of it. Not cancel-safe, as [`path_to_path`] is not.
-macro_rules! append_op {
-    ($op:ident, $ty:ident, $name:literal, $data:ty, |$v:ident| $bytes:expr) => {
-        #[derive(Debug, Default)]
-        pub(crate) struct $op;
-
-        impl EvalCachedAsync for $op {
-            type Args = (ArcStr, $data);
-
-            const NAME: &str = $name;
-            const CANCEL_SAFE: bool = false;
-
-            fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-                Some((cached.get::<ArcStr>(0)?, cached.get::<$data>(1)?))
-            }
-
-            fn eval((path, $v): Self::Args) -> impl Future<Output = Value> + Send {
-                async move {
-                    match append(&path, $bytes).await {
-                        Ok(()) => Value::Null,
-                        Err(e) => {
-                            io_failed(format_args!("could not append to {path}"), &e)
-                        }
-                    }
-                }
-            }
-        }
-
-        pub(crate) type $ty = CachedArgsAsync<$op>;
+/// there; not cancel-safe, as [`path_to_path`] is not.
+async fn append(path: &str, data: &[u8]) -> Value {
+    let appended = async {
+        let mut file =
+            tokio::fs::OpenOptions::new().append(true).create(true).open(path).await?;
+        file.write_all(data).await?;
+        file.flush().await
     };
+    match appended.await {
+        Ok(()) => Value::Null,
+        Err(e) => io_failed(format_args!("could not append to {path}"), &e),
+    }
 }
 
-append_op!(AppendOp, Append, "sys_fs_append", ArcStr, |data| data.as_bytes());
-append_op!(AppendBinOp, AppendBin, "sys_fs_append_bin", Bytes, |data| &data);
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_append(path: ArcStr, data: ArcStr) -> Value {
+    append(&path, data.as_bytes()).await
+}
 
-graphix_package_core::unit_image_state!(
-    FileSeekEv,
-    FileFstatEv,
-    FileTruncateEv,
-    ReadAllOp,
-    ReadAllBinOp,
-    MmapOp,
-    WriteAllOp,
-    WriteAllBinOp,
-    RemoveFileOp,
-    CopyOp,
-    RenameOp,
-    AppendOp,
-    AppendBinOp
-);
+#[builtin(cancel_safe = false)]
+pub(crate) async fn sys_fs_append_bin(path: ArcStr, data: Bytes) -> Value {
+    append(&path, &data).await
+}
+
+graphix_package_core::unit_image_state!(FileSeekEv, FileFstatEv, FileTruncateEv);
 
 #[cfg(test)]
 mod test {
