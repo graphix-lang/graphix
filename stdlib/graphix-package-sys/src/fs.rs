@@ -153,44 +153,7 @@ pub(crate) async fn sys_fs_mmap(path: ArcStr) -> Value {
     }
 }
 
-// CR claude for claude: [bug/high] `WriteAllOp` and `WriteAllBinOp` keep the default
-// `CANCEL_SAFE = true`, but `tokio::fs::write` runs on a blocking thread that dropping
-// the future does not stop. The trait's own doc lists "work on a blocking thread" as
-// not cancel-safe. When the call's arm sleeps mid-write, the site answers nothing and
-// stops counting the call, but the write goes on. The site's next call after the wake
-// is not held behind it (`waits_on_old` sees no running call), so the stale write can
-// finish last and overwrite the newer one. Fix: `const CANCEL_SAFE: bool = false` on
-// `WriteAllOp` and `WriteAllBinOp`, and for the rule's sake on the other blocking fs
-// mutations (`RemoveFileOp`, `CreateDirOp`, `RemoveDirOp`). The sleep then lets the
-// write finish unanswered and the Fifo site's next call waits for it. Pin the
-// overtaking case. probe:
-// design/review-2026-11-16/repro/x-builtin-effects-write-all-sleep-race.gx (a 48 MB
-// write, an arm sleep, a wake and a 5-byte write leave the file 48 MB of zeros)
-// (x-builtin-effects-02)
-// 2026-11-30 claude: The types this CR names are functions since 2026-11-30:
-// WriteAllOp and WriteAllBinOp are sys_fs_write_all and sys_fs_write_all_bin,
-// RemoveFileOp is sys_fs_remove_file, and dir.rs's CreateDirOp and RemoveDirOp are
-// sys_fs_create_dir and sys_fs_remove_dir, each an async fn under #[builtin] with the
-// default CANCEL_SAFE, as before. The fix it asks for is now #[builtin(cancel_safe =
-// false)] on each.
-// CR claude for claude: [bug/high] WriteAllOp is cancel-safe by default, but tokio::fs
-// runs the write on the blocking pool, which an abort does not stop. When the arm
-// holding a write_all sleeps mid-write, the write goes on, and the woken site's next
-// call runs beside it instead of after it, so the stale write can land last. A 30 MB
-// write_all_bin cut off by a one-cycle sleep, followed by a write of "B" to the same
-// path, leaves the 30 MB on disk on every run (without the sleep: 1 byte).
-// WriteAllBinOp, RemoveFileOp and dir.rs's CreateDirOp and RemoveDirOp are the same
-// case. Fix: const CANCEL_SAFE: bool = false on these path operations that change the
-// filesystem. design/async_sleep_outputs.md already applies that rule to db and sqlite
-// work on a blocking thread; add these ops to its audit table. probe:
-// design/review-2026-11-16/repro/sys-io-write-all-lands-after-successor.sh (sys-io-01)
-// 2026-11-30 claude: The types this CR names are functions since 2026-11-30:
-// WriteAllOp and WriteAllBinOp are sys_fs_write_all and sys_fs_write_all_bin,
-// RemoveFileOp is sys_fs_remove_file, and dir.rs's CreateDirOp and RemoveDirOp are
-// sys_fs_create_dir and sys_fs_remove_dir, each an async fn under #[builtin] with the
-// default CANCEL_SAFE, as before. The fix it asks for is now #[builtin(cancel_safe =
-// false)] on each.
-#[builtin]
+#[builtin(cancel_safe = false)]
 pub(crate) async fn sys_fs_write_all(path: ArcStr, data: ArcStr) -> Value {
     match tokio::fs::write(&*path, &*data).await {
         Ok(()) => Value::Null,
@@ -198,7 +161,7 @@ pub(crate) async fn sys_fs_write_all(path: ArcStr, data: ArcStr) -> Value {
     }
 }
 
-#[builtin]
+#[builtin(cancel_safe = false)]
 pub(crate) async fn sys_fs_write_all_bin(path: ArcStr, data: Bytes) -> Value {
     match tokio::fs::write(&*path, &*data).await {
         Ok(()) => Value::Null,
@@ -206,7 +169,7 @@ pub(crate) async fn sys_fs_write_all_bin(path: ArcStr, data: Bytes) -> Value {
     }
 }
 
-#[builtin]
+#[builtin(cancel_safe = false)]
 pub(crate) async fn sys_fs_remove_file(path: ArcStr) -> Value {
     match tokio::fs::remove_file(&*path).await {
         Ok(()) => Value::Null,
@@ -276,6 +239,26 @@ mod test {
         sync::Arc,
     };
     use tokio::{io::AsyncReadExt, runtime::Builder, sync::oneshot};
+
+    // A path operation that changes the filesystem runs on a blocking
+    // thread no drop stops, so a sleep lets it finish and its site counts
+    // it until it does: the site's next call would otherwise run beside it
+    // (graphix-tests' `calls_in_order_across_a_sleep` pins the waiting).
+    #[test]
+    fn what_changes_the_filesystem_finishes_across_a_sleep() {
+        fn finishes<T: EvalCachedAsync>() -> bool {
+            !T::CANCEL_SAFE
+        }
+        assert!(finishes::<__sys_fs_write_all_ev>());
+        assert!(finishes::<__sys_fs_write_all_bin_ev>());
+        assert!(finishes::<__sys_fs_remove_file_ev>());
+        assert!(finishes::<__sys_fs_copy_ev>());
+        assert!(finishes::<__sys_fs_rename_ev>());
+        assert!(finishes::<__sys_fs_append_ev>());
+        assert!(finishes::<__sys_fs_append_bin_ev>());
+        assert!(finishes::<crate::dir::__sys_fs_create_dir_ev>());
+        assert!(finishes::<crate::dir::__sys_fs_remove_dir_ev>());
+    }
 
     // A part of mapped bytes holds the mapping after the whole is gone.
     #[test]

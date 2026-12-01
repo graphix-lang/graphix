@@ -97,7 +97,7 @@ pub(crate) async fn sys_fs_readdir(
     }
 }
 
-#[builtin]
+#[builtin(cancel_safe = false)]
 pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Value {
     let result = if all {
         tokio::fs::create_dir_all(&*path).await
@@ -110,7 +110,7 @@ pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Value {
     }
 }
 
-#[builtin]
+#[builtin(cancel_safe = false)]
 pub(crate) async fn sys_fs_remove_dir(all: bool, path: ArcStr) -> Value {
     let result = if all {
         tokio::fs::remove_dir_all(&*path).await

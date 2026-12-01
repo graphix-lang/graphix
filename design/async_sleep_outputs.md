@@ -18,9 +18,9 @@ first cycle, it starts nothing until one fires
   sleep. A call whose eval is not `EvalCachedAsync::CANCEL_SAFE` is not
   aborted: stopping it mid-way would lose what it already did (the bytes
   a read consumed, a partial write, a cursor's advance, the stream a
-  handshake or a file operation holds, the work of a db or sqlite op on a
-  blocking thread no abort stops, a spawned child, a connection or a
-  bound listener). It finishes asleep and nothing answers it: the sleep
+  handshake or a file operation holds, the work of a db or sqlite op or
+  of a path operation that changes the filesystem, on a blocking thread
+  no abort stops, a spawned child, a connection or a bound listener). It finishes asleep and nothing answers it: the sleep
   counts a generation in the site's `kept` replies, and a reply of an
   older generation, kept or arriving later, is settled by
   `EvalCachedAsync::reclaim` (a stream read's bytes go back to the
@@ -76,7 +76,7 @@ then hold no answer: the last one was the last run's.
 
 | Family | Sleep | Wake |
 | --- | --- | --- |
-| `CachedArgsAsync` (files, stream I/O, processes, HTTP requests, db, sqlite, other packages on the wrapper) | aborts the call in flight, remints the reply ID; keeps args and result; an eval not cancel-safe (stream reads and writes, cursor reads, tls handshakes, file open/seek/fstat/truncate, db and sqlite ops, process spawn, tcp connect) finishes instead, unanswered, and a one-at-a-time site's next call waits for it; a read's bytes return to the stream | starts a call only on an argument fire |
+| `CachedArgsAsync` (files, stream I/O, processes, HTTP requests, db, sqlite, other packages on the wrapper) | aborts the call in flight, remints the reply ID; keeps args and result; an eval not cancel-safe (stream reads and writes, cursor reads, tls handshakes, file open/seek/fstat/truncate, the path operations that change the filesystem (write_all, append, copy, rename, remove_file, create_dir, remove_dir), db and sqlite ops, process spawn, tcp connect) finishes instead, unanswered, and a one-at-a-time site's next call waits for it; a read's bytes return to the stream | starts a call only on an argument fire |
 | rpc `call`, `callq` | abandons its calls in flight (aborts their requests, remints the reply ID), none answers, and `callq` drops the answers held behind them; keeps the result; remote work may finish unanswered | starts a call only on an argument fire |
 | `timer` | cancels the armed fire; keeps the run; clears its output | re-arms the run if fires remain |
 | `after_idle` | cancels a pending wait; clears its output | resumes a pending wait |
