@@ -7,6 +7,7 @@ use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
+use compact_str::format_compact;
 use graphix_compiler::{
     env::Env,
     errf,
@@ -17,6 +18,7 @@ use graphix_package_core::{
     CachedArgs, CastTarget, Form, Keys, ReadFormat, ReadInput, Shape, TypedRead,
     f32_as_written, shape,
 };
+use netidx_derive::IntoValue;
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
 use serde::Serialize;
@@ -238,22 +240,37 @@ type TomlRead = CachedArgs<TypedRead<Toml>>;
 
 /// `value` as TOML, written as its type `typ` at the call site says, or
 /// the error to answer with.
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum TomlError {
+    TomlError(ArcStr),
+}
+
+impl From<String> for TomlError {
+    fn from(s: String) -> Self {
+        Self::TomlError(s.into())
+    }
+}
+
+impl From<toml::ser::Error> for TomlError {
+    fn from(e: toml::ser::Error) -> Self {
+        Self::TomlError(format_compact!("{e}").as_str().into())
+    }
+}
+
 fn encode(
     env: &Env,
     typ: Option<&Type>,
     pretty: bool,
     value: &Value,
-) -> Result<String, Value> {
-    let toml_val = match value_to_toml(env, typ, value) {
-        Ok(t) => t,
-        Err(e) => return Err(errf!("TomlError", "{e}")),
-    };
-    let res = if pretty {
-        toml::to_string_pretty(&toml_val)
+) -> std::result::Result<String, TomlError> {
+    let toml_val = value_to_toml(env, typ, value)?;
+    let s = if pretty {
+        toml::to_string_pretty(&toml_val)?
     } else {
-        toml::to_string(&toml_val)
+        toml::to_string(&toml_val)?
     };
-    res.map_err(|e| errf!("TomlError", "{e}"))
+    Ok(s)
 }
 
 #[builtin(cached, typed)]
@@ -262,7 +279,7 @@ fn toml_write_str(
     ft: &FnType,
     pretty: bool,
     value: &Value,
-) -> Result<ArcStr, Value> {
+) -> std::result::Result<ArcStr, TomlError> {
     use crate::sig::toml_write_str::index as a;
     Ok(ArcStr::from(encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)?))
 }
@@ -273,7 +290,7 @@ fn toml_write_bytes(
     ft: &FnType,
     pretty: bool,
     value: &Value,
-) -> Result<PBytes, Value> {
+) -> std::result::Result<PBytes, TomlError> {
     use crate::sig::toml_write_bytes::index as a;
     let s = encode(env, ft.args.get(a::value).map(|p| &p.typ), pretty, value)?;
     Ok(PBytes::new(Bytes::from(s.into_bytes())))

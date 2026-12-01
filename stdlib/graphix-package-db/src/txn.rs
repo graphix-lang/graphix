@@ -1,7 +1,7 @@
 use crate::{
     tree::{
         Db, DbError, DbValue, KeyTyp, META_TREE, MetaStore, OpenTreeEv, TreeOpener,
-        TreeTypes, blocking, encoded, insert_arg, key_arg, meta_key, value_or_null,
+        TreeTypes, blocking, encoded, insert_arg, key_arg, meta_key, opt_value,
         writes_arg,
     },
     watch::{self, Changes},
@@ -67,16 +67,16 @@ impl TreeTxn {
         Ok(v)
     }
 
-    fn get(&mut self, key: &[u8]) -> Result<Value> {
-        value_or_null(self.current(&IVec::from(key))?)
+    fn get(&mut self, key: &[u8]) -> Result<Option<Value>> {
+        opt_value(self.current(&IVec::from(key))?)
     }
 
     /// Buffer a write and answer the value it replaces.
-    fn put(&mut self, key: &[u8], value: Option<IVec>) -> Result<Value> {
+    fn put(&mut self, key: &[u8], value: Option<IVec>) -> Result<Option<Value>> {
         let key = IVec::from(key);
         let prev = self.current(&key)?;
         self.write.insert(key, value);
-        value_or_null(prev)
+        opt_value(prev)
     }
 }
 
@@ -386,7 +386,7 @@ where
 pub(crate) async fn db_txn_get(
     t: TxnTreeValue,
     key: Value,
-) -> result::Result<Value, DbError> {
+) -> result::Result<Option<Value>, DbError> {
     txn_op(t, [key], key_arg, |t, key| t.get(&key)).await
 }
 
@@ -394,7 +394,7 @@ pub(crate) async fn db_txn_get(
 pub(crate) async fn db_txn_remove(
     t: TxnTreeValue,
     key: Value,
-) -> result::Result<Value, DbError> {
+) -> result::Result<Option<Value>, DbError> {
     txn_op(t, [key], key_arg, |t, key| t.put(&key, None)).await
 }
 
@@ -403,7 +403,7 @@ pub(crate) async fn db_txn_insert(
     t: TxnTreeValue,
     key: Value,
     value: Value,
-) -> result::Result<Value, DbError> {
+) -> result::Result<Option<Value>, DbError> {
     txn_op(t, [key, value], insert_arg, |t, (k, v)| {
         t.put(&k, Some(IVec::from(v.as_slice())))
     })
@@ -476,7 +476,7 @@ mod test {
         let get =
             txn_op(tree, [Value::from("key")], probe_key_arg, |tree, key| tree.get(&key));
         assert!(ENCODED_ON.lock().is_none(), "a call not yet run must not encode");
-        assert_eq!(get.await.unwrap(), Value::Null);
+        assert_eq!(get.await.unwrap(), None);
         assert_ne!(*ENCODED_ON.lock(), Some(thread::current().id()));
         assert!(ENCODED_ON.lock().is_some());
         Ok(())

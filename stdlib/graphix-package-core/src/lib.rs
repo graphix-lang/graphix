@@ -4041,17 +4041,24 @@ impl<R: Rt> Apply<R> for Count {
     }
 }
 
+#[derive(Debug, netidx_derive::IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum MeanError {
+    MeanError(ArcStr),
+}
+
 #[builtin]
-fn core_mean(v: &Value, args: &[Value]) -> Result<f64, Value> {
-    static TAG: ArcStr = literal!("MeanError");
+fn core_mean(v: &Value, args: &[Value]) -> Result<f64, MeanError> {
     let mut total = 0.;
     let mut samples = 0;
     for v in spread(std::slice::from_ref(v)).chain(spread(args)) {
-        total += v.clone().cast_to::<f64>().map_err(|e| errf!(TAG, "{e:#}"))?;
+        total += v.clone().cast_to::<f64>().map_err(|e| {
+            MeanError::MeanError(format_compact!("{e:#}").as_str().into())
+        })?;
         samples += 1;
     }
     match samples {
-        0 => Err(err!(TAG, "mean requires at least one argument")),
+        0 => Err(MeanError::MeanError(literal!("mean requires at least one argument"))),
         n => Ok(total / n as f64),
     }
 }

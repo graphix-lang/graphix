@@ -6,18 +6,44 @@ use arcstr::ArcStr;
 use bytes::Bytes;
 use calamine::{Data, Reader, Sheets, open_workbook_auto_from_rs};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use graphix_compiler::errf;
+use compact_str::format_compact;
 use graphix_derive::builtin;
+use netidx_derive::IntoValue;
 use netidx_value::{ValArray, Value};
 use poolshark::local::LPooled;
 use quick_xml::events::{BytesStart, Event};
 use std::{
+    fmt,
     io::{BufReader, Cursor, Read, Seek},
     time::Duration,
 };
 use tokio::task;
 use triomphe::Arc as TArc;
 use zip::ZipArchive;
+
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum XlsError {
+    XlsError(ArcStr),
+}
+
+impl XlsError {
+    fn new(msg: impl fmt::Display) -> Self {
+        Self::XlsError(format_compact!("{msg}").as_str().into())
+    }
+}
+
+impl From<calamine::Error> for XlsError {
+    fn from(e: calamine::Error) -> Self {
+        Self::new(e)
+    }
+}
+
+impl From<task::JoinError> for XlsError {
+    fn from(e: task::JoinError) -> Self {
+        Self::new(e)
+    }
+}
 
 fn data_to_value(cell: &Data) -> Value {
     match cell {
@@ -332,16 +358,16 @@ fn check_shared_strings<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(),
     Ok(())
 }
 
-fn open<RS: Read + Seek + Clone>(rs: RS) -> Result<Sheets<RS>, Value> {
+fn open<RS: Read + Seek + Clone>(rs: RS) -> Result<Sheets<RS>, XlsError> {
     if let Ok(mut zip) = ZipArchive::new(rs.clone())
         && let Err(e) = check_ods(&mut zip).and_then(|()| check_shared_strings(&mut zip))
     {
-        return Err(errf!("XlsError", "{e}"));
+        return Err(XlsError::XlsError(e.into()));
     }
-    open_workbook_auto_from_rs(rs).map_err(|e| errf!("XlsError", "{e}"))
+    Ok(open_workbook_auto_from_rs(rs)?)
 }
 
-fn parse_sheets<RS: Read + Seek + Clone>(rs: RS) -> Result<ValArray, Value> {
+fn parse_sheets<RS: Read + Seek + Clone>(rs: RS) -> Result<ValArray, XlsError> {
     let wb = open(rs)?;
     let names = wb.sheet_names();
     let mut vals: LPooled<Vec<Value>> =
@@ -356,23 +382,23 @@ const MAX_CELLS: usize = 1 << 24;
 /// A sheet's cells by position, sparse.
 type Cells = LPooled<Vec<(u32, u32, Value)>>;
 
-fn parse_sheet<RS: Read + Seek + Clone>(rs: RS, sheet: &str) -> Result<ValArray, Value> {
+fn parse_sheet<RS: Read + Seek + Clone>(
+    rs: RS,
+    sheet: &str,
+) -> Result<ValArray, XlsError> {
     let mut wb = open(rs)?;
     let mut cells: Cells = LPooled::take();
     macro_rules! sparse {
         ($wb:expr) => {{
-            let mut reader = $wb
-                .worksheet_cells_reader(sheet)
-                .map_err(|e| errf!("XlsError", "{e}"))?;
+            let mut reader = $wb.worksheet_cells_reader(sheet).map_err(XlsError::new)?;
             loop {
                 match reader.next_cell() {
-                    Err(e) => return Err(errf!("XlsError", "{e}")),
+                    Err(e) => return Err(XlsError::new(e)),
                     Ok(None) => break,
                     Ok(Some(_)) if cells.len() >= MAX_CELLS => {
-                        return Err(errf!(
-                            "XlsError",
+                        return Err(XlsError::new(format_args!(
                             "the sheet has over {MAX_CELLS} cells"
-                        ));
+                        )));
                     }
                     Ok(Some(c)) => {
                         let (row, col) = c.get_position();
@@ -388,8 +414,7 @@ fn parse_sheet<RS: Read + Seek + Clone>(rs: RS, sheet: &str) -> Result<ValArray,
         Sheets::Xlsb(wb) => sparse!(wb),
         // xls and ods read their sheets whole when the workbook opens
         wb => {
-            let range =
-                wb.worksheet_range(sheet).map_err(|e| errf!("XlsError", "{e}"))?;
+            let range = wb.worksheet_range(sheet)?;
             let (r0, c0) = range.start().unwrap_or((0, 0));
             for (r, c, d) in range.cells() {
                 cells.push((r0 + r as u32, c0 + c as u32, data_to_value(d)));
@@ -400,14 +425,13 @@ fn parse_sheet<RS: Read + Seek + Clone>(rs: RS, sheet: &str) -> Result<ValArray,
 }
 
 /// `cells` as rows of values from A1, a cell not given null.
-fn grid(mut cells: Cells) -> Result<ValArray, Value> {
+fn grid(mut cells: Cells) -> Result<ValArray, XlsError> {
     let rows = cells.iter().map(|(r, _, _)| *r as usize + 1).max().unwrap_or(0);
     let cols = cells.iter().map(|(_, c, _)| *c as usize + 1).max().unwrap_or(0);
     if rows.saturating_mul(cols) > MAX_CELLS {
-        return Err(errf!(
-            "XlsError",
+        return Err(XlsError::new(format_args!(
             "the sheet spans {rows} rows by {cols} columns, over {MAX_CELLS} cells"
-        ));
+        )));
     }
     cells.sort_unstable_by_key(|(r, c, _)| (*r, *c));
     let mut cells = cells.drain(..).peekable();
@@ -424,10 +448,8 @@ fn grid(mut cells: Cells) -> Result<ValArray, Value> {
 }
 
 #[builtin]
-async fn xls_sheets(input: Bytes) -> Result<ValArray, Value> {
-    task::spawn_blocking(move || parse_sheets(Cursor::new(input)))
-        .await
-        .map_err(|e| errf!("XlsError", "{e}"))?
+async fn xls_sheets(input: Bytes) -> Result<ValArray, XlsError> {
+    task::spawn_blocking(move || parse_sheets(Cursor::new(input))).await?
 }
 
 // CR claude for claude: [bug/medium] This eval and XlsSheetsEv run their parse on
@@ -439,11 +461,9 @@ async fn xls_sheets(input: Bytes) -> Result<ValArray, Value> {
 // waits for the old parse (waits_on_old). probe:
 // design/review-2026-11-16/repro/small-pkgs-xls-blocking-cancel.sh (small-pkgs-05)
 #[builtin]
-async fn xls_read(input: Bytes, sheet: ArcStr) -> Result<ValArray, Value> {
+async fn xls_read(input: Bytes, sheet: ArcStr) -> Result<ValArray, XlsError> {
     // a parse holds its thread for its whole length: not a runtime worker's
-    task::spawn_blocking(move || parse_sheet(Cursor::new(input), &sheet))
-        .await
-        .map_err(|e| errf!("XlsError", "{e}"))?
+    task::spawn_blocking(move || parse_sheet(Cursor::new(input), &sheet)).await?
 }
 
 graphix_derive::defpackage! {
@@ -592,10 +612,10 @@ mod test {
                 parse_sheets(Cursor::new(bytes.clone())),
                 parse_sheet(Cursor::new(bytes.clone()), "S"),
             ] {
-                let Err(Value::Error(e)) = v else {
+                let Err(XlsError::XlsError(e)) = v else {
                     panic!("{path}: expected XlsError, got {v:?}")
                 };
-                assert!(format!("{e}").contains("declares 100000000000 strings"), "{e}");
+                assert!(e.contains("declares 100000000000 strings"), "{e}");
             }
         }
     }
@@ -612,8 +632,10 @@ mod test {
             )),
             "S",
         );
-        let Err(Value::Error(e)) = v else { panic!("expected XlsError, got {v:?}") };
-        assert!(format!("{e}").contains("declares 1000 strings and holds 1"), "{e}");
+        let Err(XlsError::XlsError(e)) = v else {
+            panic!("expected XlsError, got {v:?}")
+        };
+        assert!(e.contains("declares 1000 strings and holds 1"), "{e}");
     }
 
     /// More strings than `MAX_CELLS` are refused whether the table declares
@@ -633,10 +655,9 @@ mod test {
             let case = format!("{unique:?} {}..", &inside[..15]);
             let bytes = xlsx_padded("xl/sharedStrings.xml", unique, &inside);
             let v = parse_sheets(Cursor::new(bytes));
-            let Err(Value::Error(e)) = v else {
+            let Err(XlsError::XlsError(e)) = v else {
                 panic!("{case}: expected XlsError, got {v:?}")
             };
-            let e = format!("{e}");
             assert!(
                 e.contains(&format!("holds over {MAX_CELLS} strings")),
                 "{case}: {e}"
@@ -660,8 +681,10 @@ mod test {
         assert_eq!(&names[..], &[Value::String(arcstr::literal!("A"))]);
         let two = ods_of(&format!("{}{}", table("A"), table("B")));
         let v = parse_sheets(Cursor::new(two));
-        let Err(Value::Error(e)) = v else { panic!("expected XlsError, got {v:?}") };
-        assert!(format!("{e}").contains("ods tables span"), "{e}");
+        let Err(XlsError::XlsError(e)) = v else {
+            panic!("expected XlsError, got {v:?}")
+        };
+        assert!(e.contains("ods tables span"), "{e}");
     }
 
     const ONE: &str = r#"<table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell>"#;
@@ -693,8 +716,10 @@ mod test {
             parse_sheets(Cursor::new(bytes.clone())),
             parse_sheet(Cursor::new(bytes), "S"),
         ] {
-            let Err(Value::Error(e)) = v else { panic!("expected XlsError, got {v:?}") };
-            assert!(format!("{e}").contains("ods tables span"), "{e}");
+            let Err(XlsError::XlsError(e)) = v else {
+                panic!("expected XlsError, got {v:?}")
+            };
+            assert!(e.contains("ods tables span"), "{e}");
         }
     }
 
@@ -714,10 +739,10 @@ mod test {
                 r#"<table:table-row><table:table-cell table:number-columns-repeated="16383"/><table:table-cell {value}/></table:table-row>"#
             );
             let v = parse_sheets(Cursor::new(ods(&row.repeat(2000))));
-            let Err(Value::Error(e)) = v else {
+            let Err(XlsError::XlsError(e)) = v else {
                 panic!("{value}: expected XlsError, got {v:?}")
             };
-            assert!(format!("{e}").contains("ods tables span"), "{value}: {e}");
+            assert!(e.contains("ods tables span"), "{value}: {e}");
         }
     }
 
@@ -729,8 +754,10 @@ mod test {
             r#"<table:table-row>{ONE}</table:table-row><table:table-row table:number-rows-repeated="5000"><table:table-cell table:number-columns-repeated="16383"/>{ONE}</table:table-row>"#
         );
         let v = parse_sheets(Cursor::new(ods(&rows)));
-        let Err(Value::Error(e)) = v else { panic!("expected XlsError, got {v:?}") };
-        assert!(format!("{e}").contains("ods tables span"), "{e}");
+        let Err(XlsError::XlsError(e)) = v else {
+            panic!("expected XlsError, got {v:?}")
+        };
+        assert!(e.contains("ods tables span"), "{e}");
     }
 
     /// A table or row inside a cell, which calamine skips, counts for
@@ -742,8 +769,10 @@ mod test {
             r#"<table:table-row>{nested}<table:table-cell table:number-columns-repeated="16382"/>{ONE}</table:table-row>"#
         );
         let v = parse_sheets(Cursor::new(ods(&row.repeat(2000))));
-        let Err(Value::Error(e)) = v else { panic!("expected XlsError, got {v:?}") };
-        assert!(format!("{e}").contains("ods tables span"), "{e}");
+        let Err(XlsError::XlsError(e)) = v else {
+            panic!("expected XlsError, got {v:?}")
+        };
+        assert!(e.contains("ods tables span"), "{e}");
     }
 
     /// A duration-formatted cell is a duration, an ods time value too; a

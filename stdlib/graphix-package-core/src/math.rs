@@ -1,14 +1,18 @@
 use arcstr::ArcStr;
-use graphix_compiler::{FAILURE_TARGET, env::Env, errf, typ::FnType};
+use compact_str::format_compact;
+use graphix_compiler::{FAILURE_TARGET, env::Env, typ::FnType};
 use graphix_derive::builtin;
+use netidx_derive::IntoValue;
 use netidx_value::{Num, Value};
 use rust_decimal::{MathematicalOps, prelude::Signed};
 use std::cmp::Ordering;
 use triomphe::Arc;
 
-/// Variant tag for the catchable error `math::clamp` returns on an
-/// invalid range (`Error<`ClampError(string)>`).
-static CLAMP_ERR_TAG: ArcStr = arcstr::literal!("ClampError");
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum ClampError {
+    ClampError(ArcStr),
+}
 
 #[builtin]
 pub(crate) fn core_math_sin(x: f64) -> f64 {
@@ -288,7 +292,11 @@ pub(crate) fn core_math_max(x: &Value, y: &Value) -> Value {
 }
 
 #[builtin]
-pub(crate) fn core_math_clamp(x: &Value, lo: &Value, hi: &Value) -> Result<Value, Value> {
+pub(crate) fn core_math_clamp(
+    x: &Value,
+    lo: &Value,
+    hi: &Value,
+) -> Result<Value, ClampError> {
     // a float's `lo <= hi` is false for a NaN bound too, and `clamp`
     // panics on either
     let valid = match (lo, hi) {
@@ -297,9 +305,12 @@ pub(crate) fn core_math_clamp(x: &Value, lo: &Value, hi: &Value) -> Result<Value
         (lo, hi) => lo <= hi,
     };
     if !valid {
-        return Err(errf!(
-            CLAMP_ERR_TAG,
-            "math::clamp: invalid range lo={lo}, hi={hi} (lo > hi or NaN)"
+        return Err(ClampError::ClampError(
+            format_compact!(
+                "math::clamp: invalid range lo={lo}, hi={hi} (lo > hi or NaN)"
+            )
+            .as_str()
+            .into(),
         ));
     }
     Ok(match (x, lo, hi) {

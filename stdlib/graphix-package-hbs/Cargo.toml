@@ -33,6 +33,7 @@ handlebars = { workspace = true }
 stacker = { workspace = true }
 poolshark = { workspace = true }
 netidx-core = { workspace = true }
+netidx-derive = { workspace = true }
 netidx-value = { workspace = true }
 netidx = { workspace = true }
 tokio = { workspace = true }

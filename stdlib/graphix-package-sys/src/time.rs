@@ -5,14 +5,14 @@ use chrono::{
     DateTime, Datelike, NaiveTime, Timelike, Utc,
     format::{Parsed, StrftimeItems, parse},
 };
+use compact_str::format_compact;
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
     effects::Effect,
-    err, errf,
+    err,
     expr::ExprId,
     image::{self, ImageBuf},
     node::WakeBit,
-    rep,
     typ::FnType,
 };
 use graphix_derive::builtin;
@@ -371,8 +371,11 @@ impl<R: Rt> Apply<R> for Now {
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
 }
 
-/// Variant tag for the catchable errors the duration functions return.
-static DURATION_ERR_TAG: ArcStr = literal!("DurationError");
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum DurationError {
+    DurationError(ArcStr),
+}
 
 // datetime ± duration saturates at the datetime range limits; duration −
 // duration saturates at zero; duration + duration and scaling return
@@ -394,9 +397,12 @@ pub(crate) fn sys_time_sub(t: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
 }
 
 #[builtin]
-pub(crate) fn sys_time_add_dur(a: Duration, b: Duration) -> Result<Duration, Value> {
+pub(crate) fn sys_time_add_dur(
+    a: Duration,
+    b: Duration,
+) -> Result<Duration, DurationError> {
     a.checked_add(b)
-        .ok_or_else(|| graphix_compiler::err!(DURATION_ERR_TAG, "duration overflow"))
+        .ok_or_else(|| DurationError::DurationError(literal!("duration overflow")))
 }
 
 #[builtin]
@@ -410,29 +416,38 @@ pub(crate) fn sys_time_diff(later: DateTime<Utc>, earlier: DateTime<Utc>) -> Dur
 }
 
 #[builtin]
-pub(crate) fn sys_time_scale(d: Duration, by: f64) -> Result<Duration, Value> {
+pub(crate) fn sys_time_scale(d: Duration, by: f64) -> Result<Duration, DurationError> {
     Duration::try_from_secs_f64(d.as_secs_f64() * by).map_err(|_| {
-        graphix_compiler::err!(
-            DURATION_ERR_TAG,
+        DurationError::DurationError(literal!(
             "invalid duration scale (negative, NaN, or overflow)"
-        )
+        ))
     })
 }
 
-/// Variant tag for the catchable errors `format` and `parse` return.
-static TIME_ERR_TAG: ArcStr = literal!("TimeError");
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum TimeError {
+    TimeError(ArcStr),
+}
 
 #[builtin]
-pub(crate) fn sys_time_format(t: DateTime<Utc>, fmt: &ArcStr) -> Result<ArcStr, Value> {
+pub(crate) fn sys_time_format(
+    t: DateTime<Utc>,
+    fmt: &ArcStr,
+) -> Result<ArcStr, TimeError> {
     let mut out: LPooled<String> = LPooled::take();
     // an invalid format fails the write, and would panic `to_string`
-    write!(out, "{}", t.format(fmt))
-        .map_err(|_| errf!(TIME_ERR_TAG, "{fmt:?} is not a format"))?;
+    write!(out, "{}", t.format(fmt)).map_err(|_| {
+        TimeError::TimeError(format_compact!("{fmt:?} is not a format").as_str().into())
+    })?;
     Ok(out.as_str().into())
 }
 
 #[builtin]
-pub(crate) fn sys_time_parse(fmt: &ArcStr, s: &ArcStr) -> Result<DateTime<Utc>, Value> {
+pub(crate) fn sys_time_parse(
+    fmt: &ArcStr,
+    s: &ArcStr,
+) -> Result<DateTime<Utc>, TimeError> {
     let mut parsed = Parsed::new();
     let read = parse(&mut parsed, s, StrftimeItems::new(fmt)).and_then(|()| {
         parsed
@@ -443,33 +458,54 @@ pub(crate) fn sys_time_parse(fmt: &ArcStr, s: &ArcStr) -> Result<DateTime<Utc>, 
                 parsed.to_naive_date().map(|d| d.and_time(NaiveTime::MIN).and_utc())
             })
     });
-    read.map_err(|e| errf!(TIME_ERR_TAG, "could not read {s:?} as {fmt:?}: {e}"))
+    read.map_err(|e| {
+        TimeError::TimeError(
+            format_compact!("could not read {s:?} as {fmt:?}: {e}").as_str().into(),
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl From<chrono::Weekday> for Weekday {
+    fn from(w: chrono::Weekday) -> Self {
+        match w {
+            chrono::Weekday::Mon => Self::Mon,
+            chrono::Weekday::Tue => Self::Tue,
+            chrono::Weekday::Wed => Self::Wed,
+            chrono::Weekday::Thu => Self::Thu,
+            chrono::Weekday::Fri => Self::Fri,
+            chrono::Weekday::Sat => Self::Sat,
+            chrono::Weekday::Sun => Self::Sun,
+        }
+    }
+}
+
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) struct Parts {
+    day: i64,
+    hour: i64,
+    minute: i64,
+    month: i64,
+    nanosecond: i64,
+    second: i64,
+    weekday: Weekday,
+    year: i64,
 }
 
 #[builtin]
-pub(crate) fn sys_time_parts(t: DateTime<Utc>) -> Value {
-    static DAYS: [ArcStr; 7] = [
-        literal!("Mon"),
-        literal!("Tue"),
-        literal!("Wed"),
-        literal!("Thu"),
-        literal!("Fri"),
-        literal!("Sat"),
-        literal!("Sun"),
-    ];
-    #[derive(IntoValue)]
-    #[value(shape = "graphix_compiler::rep::GraphixShape")]
-    struct Parts {
-        day: i64,
-        hour: i64,
-        minute: i64,
-        month: i64,
-        nanosecond: i64,
-        second: i64,
-        weekday: Value,
-        year: i64,
-    }
-    let weekday = DAYS[t.weekday().num_days_from_monday() as usize].clone();
+pub(crate) fn sys_time_parts(t: DateTime<Utc>) -> Parts {
     Parts {
         day: t.day() as i64,
         hour: t.hour() as i64,
@@ -477,8 +513,7 @@ pub(crate) fn sys_time_parts(t: DateTime<Utc>) -> Value {
         month: t.month() as i64,
         nanosecond: t.nanosecond() as i64,
         second: t.second() as i64,
-        weekday: rep::make_variant(weekday, []),
+        weekday: t.weekday().into(),
         year: t.year() as i64,
     }
-    .into()
 }

@@ -7,7 +7,7 @@ use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
 use futures::{StreamExt, TryStreamExt};
-use graphix_compiler::{ExecCtx, Rt, effects::Effect, errf, rep};
+use graphix_compiler::{ExecCtx, Rt, effects::Effect, rep};
 use graphix_derive::builtin;
 use graphix_package_core::{
     CachedArgs, CachedVals, Calls, EvalCached, Held, Release, Reply,
@@ -63,8 +63,20 @@ graphix_package_core::impl_abstract_arc!(
     static SERVER_WRAPPER = "http::Server"
 );
 
-fn http_err(e: impl fmt::Display) -> Value {
-    errf!("HTTPError", "{e}")
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum HttpError {
+    HTTPError(ArcStr),
+}
+
+impl HttpError {
+    fn into_error(self) -> Value {
+        Value::Error(Value::from(self).into())
+    }
+}
+
+fn http_err(e: impl fmt::Display) -> HttpError {
+    HttpError::HTTPError(format_compact!("{e}").as_str().into())
 }
 
 /// `e` with its whole source chain, which reqwest's and hyper's Display
@@ -77,7 +89,7 @@ fn chain(e: impl std::error::Error + Send + Sync + 'static) -> impl fmt::Display
 /// Headers from `[(name, value)]`; one that cannot be sent is an error.
 fn value_to_header_map(
     v: &Value,
-) -> std::result::Result<reqwest::header::HeaderMap, Value> {
+) -> std::result::Result<reqwest::header::HeaderMap, HttpError> {
     use reqwest::header::{HeaderName, HeaderValue};
     let mut map = reqwest::header::HeaderMap::new();
     let Value::Array(arr) = v else { return Ok(map) };
@@ -99,14 +111,14 @@ fn headers_to_value<'a>(
     iter: impl Iterator<
         Item = (&'a hyper::header::HeaderName, &'a hyper::header::HeaderValue),
     >,
-) -> Value {
-    Value::Array(ValArray::from_iter(iter.map(|(k, v)| {
+) -> ValArray {
+    ValArray::from_iter(iter.map(|(k, v)| {
         let v = String::from_utf8_lossy(v.as_bytes());
         rep::tuple([
             Value::String(ArcStr::from(k.as_str())),
             Value::String(ArcStr::from(&*v)),
         ])
-    })))
+    }))
 }
 
 graphix_package_sys::stream_type!(pub(crate) BodyMark => "http::Body", BODY_WRAPPER, wrap_body);
@@ -117,8 +129,8 @@ const CHUNK: usize = 64 << 10;
 /// A body that arrives, read as a stream of the chunks it comes in.
 fn incoming(
     arriving: impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
-) -> Value {
-    wrap_body(StreamKind::reader(Chunks::new(Box::pin(arriving))))
+) -> graphix_package_sys::Stream<BodyMark> {
+    graphix_package_sys::Stream::new(StreamKind::reader(Chunks::new(Box::pin(arriving))))
 }
 
 /// `arriving` as a body of at most `max` bytes: a read past them fails,
@@ -175,9 +187,9 @@ impl Outgoing {
 
 #[derive(IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
-struct Response {
-    body: Value,
-    headers: Value,
+pub(crate) struct Response {
+    body: graphix_package_sys::Stream<BodyMark>,
+    headers: ValArray,
     status: u16,
     url: ArcStr,
 }
@@ -271,7 +283,7 @@ impl<R: Rt> EvalCached<R> for HttpClientEv {
             })?;
             Ok(ClientValue { inner: Arc::new(client) }.into())
         };
-        Some(build().unwrap_or_else(|e: Value| e))
+        Some(build().unwrap_or_else(HttpError::into_error))
     }
 }
 
@@ -325,7 +337,7 @@ pub(crate) async fn http_request(
     max_body: Option<i64>,
     client: ClientValue,
     url: ArcStr,
-) -> std::result::Result<Response, Value> {
+) -> std::result::Result<Response, HttpError> {
     let max_body = match max_body {
         None => None,
         Some(n) => Some(u64::try_from(n).map_err(|_| {
@@ -562,8 +574,8 @@ async fn handle_http_request(
     #[derive(IntoValue)]
     #[value(shape = "graphix_compiler::rep::GraphixShape")]
     struct Fields {
-        body: Value,
-        headers: Value,
+        body: graphix_package_sys::Stream<BodyMark>,
+        headers: ValArray,
         method: ArcStr,
         path: ArcStr,
         query: Option<ArcStr>,
@@ -597,7 +609,7 @@ async fn ask(mut post: Post<Asker>, request: Value) -> hyper::Response<ResBody> 
 fn build_tls_acceptor(
     cert_pem: &[u8],
     key_pem: &[u8],
-) -> std::result::Result<tokio_rustls::TlsAcceptor, Value> {
+) -> std::result::Result<tokio_rustls::TlsAcceptor, HttpError> {
     let certs: Vec<_> = rustls_pemfile::certs(&mut &*cert_pem)
         .collect::<std::result::Result<_, _>>()
         .map_err(|e| http_err(format_args!("invalid cert PEM: {e}")))?;
@@ -754,29 +766,33 @@ impl Service for Http {
     fn settings(args: &[Value]) -> std::result::Result<(usize, Settings), Value> {
         use crate::sig::http_serve::index as a;
         if args.len() != Self::SETTINGS.len() {
-            return Err(http_err("expected six settings"));
+            return Err(http_err("expected six settings").into_error());
         }
         let setting = |i: usize| &args[i - Self::SETTINGS.start];
         let (cert, key) = (setting(a::cert), setting(a::key));
         let tls = match (cert, key) {
             (Value::Bytes(cert), Value::Bytes(key)) => {
-                Some(build_tls_acceptor(cert, key)?)
+                Some(build_tls_acceptor(cert, key).map_err(HttpError::into_error)?)
             }
             (Value::Null, Value::Null) => None,
-            _ => return Err(http_err("both cert and key must be provided for TLS")),
+            _ => {
+                return Err(
+                    http_err("both cert and key must be provided for TLS").into_error()
+                );
+            }
         };
         let int = |v: &Value| match v {
             Value::I64(n) => Ok(*n),
-            v => Err(http_err(format_args!("expected an integer, got {v}"))),
+            v => Err(http_err(format_args!("expected an integer, got {v}")).into_error()),
         };
         let duration = |v: &Value| match v {
             Value::Duration(d) => Ok(**d),
-            v => Err(http_err(format_args!("expected a duration, got {v}"))),
+            v => Err(http_err(format_args!("expected a duration, got {v}")).into_error()),
         };
         let max_conns = max_connections(Self::TAG, setting(a::max_connections))?;
         let n = int(setting(a::max_body))?;
         let max_body = usize::try_from(n).map_err(|_| {
-            http_err(format_args!("max_body must be at least 0, got {n}"))
+            http_err(format_args!("max_body must be at least 0, got {n}")).into_error()
         })?;
         let limits = Limits {
             max_body,

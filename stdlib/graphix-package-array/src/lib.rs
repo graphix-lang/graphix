@@ -18,14 +18,15 @@ use graphix_package_core::{bottom_of, seam_tick, seam_value, sort_by_key};
 use graphix_rt::GXRt;
 use netidx::subscriber::Value;
 use netidx_core::pack::PackError;
+use netidx_derive::IntoValue;
 use netidx_value::ValArray;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use std::{collections::VecDeque, fmt::Debug};
 
 /// The array of the `len` values `it` yields; `it` yields exactly `len`.
-fn array_of(len: usize, it: impl Iterator<Item = Value>) -> Value {
-    Value::Array(graphix_compiler::valarray_of(len, it))
+fn array_of(len: usize, it: impl Iterator<Item = Value>) -> ValArray {
+    graphix_compiler::valarray_of(len, it)
 }
 
 /// The values of `vs` with every array spread into its elements, and how
@@ -44,25 +45,25 @@ fn spread<'a>(
 }
 
 #[builtin]
-fn array_concat(x: &Value, args: &[Value]) -> Value {
+fn array_concat(x: &Value, args: &[Value]) -> ValArray {
     let (len, it) = spread(std::iter::once(x).chain(args));
     array_of(len, it)
 }
 
 #[builtin]
-fn array_push_back(a: &ValArray, args: &[Value]) -> Value {
+fn array_push_back(a: &ValArray, args: &[Value]) -> ValArray {
     array_of(a.len() + args.len(), a.iter().chain(args).cloned())
 }
 
 #[builtin]
-fn array_push_front(a: &ValArray, args: &[Value]) -> Value {
+fn array_push_front(a: &ValArray, args: &[Value]) -> ValArray {
     array_of(a.len() + args.len(), args.iter().chain(a.iter()).cloned())
 }
 
 /// The last `#n` of the array's elements and the pushed values; a
 /// negative size keeps none.
 #[builtin]
-fn array_window(n: i64, a: &ValArray, args: &[Value]) -> Value {
+fn array_window(n: i64, a: &ValArray, args: &[Value]) -> ValArray {
     let n = usize::try_from(n).unwrap_or(0);
     let total = a.len() + args.len();
     let skip = total.saturating_sub(n);
@@ -70,7 +71,7 @@ fn array_window(n: i64, a: &ValArray, args: &[Value]) -> Value {
 }
 
 #[builtin]
-fn array_flatten(a: &[Value]) -> Value {
+fn array_flatten(a: &[Value]) -> ValArray {
     let (len, it) = spread(a.iter());
     array_of(len, it)
 }
@@ -94,7 +95,7 @@ fn array_sort_keyed(
     }
     let keyed = keys.iter().cloned().zip(a.iter().cloned());
     let mut sorted = sort_by_key(dir, numeric, keyed, |(k, _)| k)?;
-    Some(array_of(sorted.len(), sorted.drain(..).map(|(_, row)| row)))
+    Some(Value::Array(array_of(sorted.len(), sorted.drain(..).map(|(_, row)| row))))
 }
 
 #[builtin(cached, ordered(a))]
@@ -123,8 +124,12 @@ fn array_zip(a0: &ValArray, a1: &ValArray) -> ValArray {
     )
 }
 
+#[derive(IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+struct Unzip(ValArray, ValArray);
+
 #[builtin]
-fn array_unzip(a: &ValArray) -> Value {
+fn array_unzip(a: &ValArray) -> Unzip {
     let mut t0: LPooled<Vec<Value>> = LPooled::take();
     let mut t1: LPooled<Vec<Value>> = LPooled::take();
     for v in a {
@@ -133,9 +138,10 @@ fn array_unzip(a: &ValArray) -> Value {
             t1.push(v1.clone());
         }
     }
-    let v0 = Value::Array(ValArray::from_iter_exact(t0.drain(..)));
-    let v1 = Value::Array(ValArray::from_iter_exact(t1.drain(..)));
-    rep::tuple([v0, v1])
+    Unzip(
+        ValArray::from_iter_exact(t0.drain(..)),
+        ValArray::from_iter_exact(t1.drain(..)),
+    )
 }
 
 #[derive(Debug)]
@@ -341,17 +347,17 @@ type Iter = graphix_package_core::Iter<ArrayElems>;
 type IterQ = graphix_package_core::IterQ<ArrayElems>;
 
 #[builtin]
-fn array_rotate(n: i64, a: &ValArray) -> Value {
+fn array_rotate(n: i64, a: &ValArray) -> ValArray {
     let r = if a.is_empty() { 0 } else { n.rem_euclid(a.len() as i64) as usize };
     if r == 0 {
-        return Value::Array(a.clone());
+        return a.clone();
     }
     let p = a.len() - r;
     array_of(a.len(), a[p..].iter().chain(&a[..p]).cloned())
 }
 
 #[builtin]
-fn array_reverse(a: &[Value]) -> Value {
+fn array_reverse(a: &[Value]) -> ValArray {
     array_of(a.len(), a.iter().rev().cloned())
 }
 

@@ -1,4 +1,11 @@
-use crate::{io_error, io_failed, ioerr};
+use crate::{
+    AnyStream, Halves, IoError, ReadChunk, ReadTicket, StreamKind, eof,
+    fed::{Chunk, Feed},
+    get_stream, io_error, io_failed, ioerr,
+    memory::Memory,
+    read_bytes, read_chunk as to_read_chunk, stream_of, wrap_buffered, wrap_cursor,
+    wrap_cursor_mut, wrap_stderr, wrap_stdin, wrap_stdout,
+};
 use anyhow::Result;
 use bytes::{BufMut, Bytes};
 use compact_str::format_compact;
@@ -26,15 +33,6 @@ use std::sync::{Arc, LazyLock};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{Notify, watch},
-};
-
-use crate::{
-    AnyStream, Halves, ReadTicket, StreamKind, eof,
-    fed::{Chunk, Feed},
-    get_stream,
-    memory::Memory,
-    read_bytes, stream_of, wrap_buffered, wrap_cursor, wrap_cursor_mut, wrap_stderr,
-    wrap_stdin, wrap_stdout,
 };
 
 #[derive(Debug, Default)]
@@ -73,7 +71,7 @@ impl EvalCachedAsync for IoReadEv {
                     read_chunk(s, n).await
                 })
                 .await
-                .map_or_else(|e| e, |bytes| read_bytes(bytes, n))
+                .map_or_else(IoError::into_error, |bytes| read_bytes(bytes, n))
         }
     }
 }
@@ -210,7 +208,10 @@ fn line_reader(
                 let mut out = LBATCH.take();
                 let done = match read {
                     Err(e) => {
-                        out.push((id, io_failed(format_args!("read failed"), &e)));
+                        out.push((
+                            id,
+                            io_failed(format_args!("read failed"), &e).into_error(),
+                        ));
                         true
                     }
                     Ok(n) => {
@@ -244,7 +245,8 @@ fn line_reader(
                                 ioerr!(
                                     InvalidInput,
                                     "a line is longer than {MAX_LINE} bytes"
-                                ),
+                                )
+                                .into_error(),
                             ));
                             true
                         } else {
@@ -469,7 +471,7 @@ impl EvalCachedAsync for IoReadExactEv {
                     s.take(n).read_to_end(&mut buf).await
                 })
                 .await
-                .map_or_else(|e| e, |_| read_bytes(Bytes::from(buf), n))
+                .map_or_else(IoError::into_error, |_| read_bytes(Bytes::from(buf), n))
         }
     }
 }
@@ -504,7 +506,9 @@ impl EvalCachedAsync for IoReadAllEv {
                     s.read_to_end(&mut buf).await
                 })
                 .await
-                .map_or_else(|e| e, |_| Value::Bytes(PBytes::new(Bytes::from(buf))))
+                .map_or_else(IoError::into_error, |_| {
+                    Value::Bytes(PBytes::new(Bytes::from(buf)))
+                })
         }
     }
 }
@@ -512,18 +516,21 @@ impl EvalCachedAsync for IoReadAllEv {
 pub(crate) type IoReadAll = CachedArgsAsync<IoReadAllEv>;
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_write(s: AnyStream, data: PBytes) -> Result<u64, Value> {
+pub(crate) async fn sys_io_write(s: AnyStream, data: PBytes) -> Result<u64, IoError> {
     let n = s.on_writer(io_error, "write", async |w| w.write(&data).await).await?;
     Ok(n as u64)
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_write_exact(s: AnyStream, data: PBytes) -> Result<(), Value> {
+pub(crate) async fn sys_io_write_exact(
+    s: AnyStream,
+    data: PBytes,
+) -> Result<(), IoError> {
     s.on_writer(io_error, "write_exact", async |w| w.write_all(&data).await).await
 }
 
 #[builtin]
-pub(crate) async fn sys_io_flush(s: AnyStream) -> Result<(), Value> {
+pub(crate) async fn sys_io_flush(s: AnyStream) -> Result<(), IoError> {
     s.on_writer(io_error, "flush", async |w| w.flush().await).await
 }
 
@@ -551,7 +558,7 @@ pub(crate) async fn sys_io_flush(s: AnyStream) -> Result<(), Value> {
 // fn under #[builtin] with the default CANCEL_SAFE, as before. Marking it not
 // cancel-safe is now #[builtin(cancel_safe = false)] on it.
 #[builtin]
-pub(crate) async fn sys_io_close(s: AnyStream) -> Result<(), Value> {
+pub(crate) async fn sys_io_close(s: AnyStream) -> Result<(), IoError> {
     s.close().await.map_err(|e| io_failed(format_args!("close failed"), &e))
 }
 
@@ -564,7 +571,7 @@ pub(crate) const MAX_FILL: u64 = 64 << 20;
 /// stay the stream's, shared with the answer: a `consume`, or any read,
 /// takes them.
 #[builtin]
-pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Result<Value, Value> {
+pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Result<ReadChunk, IoError> {
     let bytes = s
         .on_reader(io_error, "read", async |r| {
             if r.held() == 0 {
@@ -573,11 +580,11 @@ pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Result<Value, Value> {
             Ok(r.show())
         })
         .await?;
-    Ok(read_bytes(bytes, 1))
+    Ok(to_read_chunk(bytes, 1))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_consume(s: AnyStream, n: u64) -> Result<(), Value> {
+pub(crate) async fn sys_io_consume(s: AnyStream, n: u64) -> Result<(), IoError> {
     let consumed = s
         .on_reader(io_error, "consume", async |r| {
             Ok(usize::try_from(n).is_ok_and(|n| r.consume(n)))
@@ -741,7 +748,7 @@ impl<R: Rt> EvalCached<R> for IoCursorMutEv {
 pub(crate) type IoCursorMut = CachedArgs<IoCursorMutEv>;
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_take(c: AnyStream) -> Result<PBytes, Value> {
+pub(crate) async fn sys_io_take(c: AnyStream) -> Result<PBytes, IoError> {
     c.stop_lines();
     let Some(mut kind) = c.take().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
@@ -1013,7 +1020,7 @@ mod test {
     #[cfg(unix)]
     async fn close_pending_write<
         T: std::fmt::Debug,
-        F: Future<Output = std::result::Result<T, Value>>,
+        F: Future<Output = std::result::Result<T, IoError>>,
     >(
         write: impl FnOnce(Arc<Halves>) -> F,
     ) {
@@ -1046,7 +1053,7 @@ mod test {
             timeout(Duration::from_secs(5), futures::future::join(write, close))
                 .await
                 .expect("close waited on the blocked write");
-        assert!(matches!(written, Err(Value::Error(_))), "{written:?}");
+        assert!(written.is_err(), "{written:?}");
         closed.unwrap();
         assert!(stream.w.try_lock().unwrap().is_none());
         child.kill().await.unwrap();

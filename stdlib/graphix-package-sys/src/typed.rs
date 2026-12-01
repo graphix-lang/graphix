@@ -82,6 +82,7 @@ const DEFAULT_LIMIT: usize = 16 << 20;
 
 fn over(limit: usize) -> Value {
     ioerr!(InvalidInput, "a value of more than {limit} bytes: raise #limit to read it")
+        .into_error()
 }
 
 /// How many of the values `found` come before the first that takes more
@@ -111,7 +112,7 @@ async fn read_front(
     let mut at_end = false;
     loop {
         let held = match guard.as_mut() {
-            None => Err(ioerr!(Closed, "stream unavailable")),
+            None => Err(ioerr!(Closed, "stream unavailable").into_error()),
             Some(s) => {
                 let read = match more {
                     false => Ok(()),
@@ -122,7 +123,9 @@ async fn read_front(
                 };
                 match read {
                     Ok(()) => Ok((s.show(), at_end)),
-                    Err(e) => Err(io_failed(format_args!("read failed"), &e)),
+                    Err(e) => {
+                        Err(io_failed(format_args!("read failed"), &e).into_error())
+                    }
                 }
             }
         };

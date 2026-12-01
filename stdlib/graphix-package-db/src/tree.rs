@@ -1,6 +1,6 @@
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
-use arcstr::{ArcStr, literal};
+use arcstr::ArcStr;
 use compact_str::format_compact;
 use enumflags2::BitFlags;
 use graphix_compiler::{
@@ -8,7 +8,6 @@ use graphix_compiler::{
     env::Env,
     expr::ExprId,
     image::ImageBuf,
-    rep,
     typ::{FnType, Type},
 };
 use graphix_derive::builtin;
@@ -298,17 +297,27 @@ where
     }
 }
 
-pub(crate) fn value_or_null(v: Option<sled::IVec>) -> Result<Value> {
-    v.map_or(Ok(Value::Null), |v| decode_value(&v))
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) struct Entry(pub(crate) Value, pub(crate) Value);
+
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum CasMismatch {
+    Mismatch(Option<Value>),
 }
 
-fn entry(tree: &TreeInner, e: Option<(sled::IVec, sled::IVec)>) -> Result<Value> {
-    match e {
-        None => Ok(Value::Null),
-        Some((k, v)) => {
-            Ok(rep::tuple([decode_key(tree.key_typ, &k)?, decode_value(&v)?]))
-        }
-    }
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) struct TypePair(ArcStr, ArcStr);
+
+pub(crate) fn opt_value(v: Option<sled::IVec>) -> Result<Option<Value>> {
+    v.map(|v| decode_value(&v)).transpose()
+}
+
+fn entry(tree: &TreeInner, e: Option<(sled::IVec, sled::IVec)>) -> Result<Option<Entry>> {
+    e.map(|(k, v)| Ok(Entry(decode_key(tree.key_typ, &k)?, decode_value(&v)?)))
+        .transpose()
 }
 
 pub(crate) const META_TREE: &[u8] = b"$$__graphix_meta__$$";
@@ -679,22 +688,22 @@ pub(crate) async fn db_tree_names(db: DbValue) -> result::Result<ValArray, DbErr
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_first(t: TreeValue) -> result::Result<Value, DbError> {
+pub(crate) async fn db_first(t: TreeValue) -> result::Result<Option<Entry>, DbError> {
     blocking(move || entry(&t.inner, t.inner.tree.first()?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_last(t: TreeValue) -> result::Result<Value, DbError> {
+pub(crate) async fn db_last(t: TreeValue) -> result::Result<Option<Entry>, DbError> {
     blocking(move || entry(&t.inner, t.inner.tree.last()?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_pop_min(t: TreeValue) -> result::Result<Value, DbError> {
+pub(crate) async fn db_pop_min(t: TreeValue) -> result::Result<Option<Entry>, DbError> {
     blocking(move || entry(&t.inner, t.inner.pop(false)?)).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
-pub(crate) async fn db_pop_max(t: TreeValue) -> result::Result<Value, DbError> {
+pub(crate) async fn db_pop_max(t: TreeValue) -> result::Result<Option<Entry>, DbError> {
     blocking(move || entry(&t.inner, t.inner.pop(true)?)).await
 }
 
@@ -709,16 +718,19 @@ pub(crate) async fn db_is_empty(t: TreeValue) -> result::Result<bool, DbError> {
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
-pub(crate) async fn db_get(t: TreeValue, key: Value) -> result::Result<Value, DbError> {
-    encoded(t.inner, [key], key_arg, |t, k| value_or_null(t.tree.get(&*k)?)).await
+pub(crate) async fn db_get(
+    t: TreeValue,
+    key: Value,
+) -> result::Result<Option<Value>, DbError> {
+    encoded(t.inner, [key], key_arg, |t, k| opt_value(t.tree.get(&*k)?)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
 pub(crate) async fn db_remove(
     t: TreeValue,
     key: Value,
-) -> result::Result<Value, DbError> {
-    encoded(t.inner, [key], key_arg, |t, k| value_or_null(t.remove(&k)?)).await
+) -> result::Result<Option<Value>, DbError> {
+    encoded(t.inner, [key], key_arg, |t, k| opt_value(t.remove(&k)?)).await
 }
 
 #[builtin(cancel_safe = false, data_args(key), data_result)]
@@ -733,7 +745,7 @@ pub(crate) async fn db_contains_key(
 pub(crate) async fn db_get_lt(
     t: TreeValue,
     key: Value,
-) -> result::Result<Value, DbError> {
+) -> result::Result<Option<Entry>, DbError> {
     encoded(t.inner, [key], key_arg, |t, k| entry(t, t.tree.get_lt(&*k)?)).await
 }
 
@@ -741,7 +753,7 @@ pub(crate) async fn db_get_lt(
 pub(crate) async fn db_get_gt(
     t: TreeValue,
     key: Value,
-) -> result::Result<Value, DbError> {
+) -> result::Result<Option<Entry>, DbError> {
     encoded(t.inner, [key], key_arg, |t, k| entry(t, t.tree.get_gt(&*k)?)).await
 }
 
@@ -750,11 +762,9 @@ pub(crate) async fn db_insert(
     t: TreeValue,
     key: Value,
     value: Value,
-) -> result::Result<Value, DbError> {
-    encoded(t.inner, [key, value], insert_arg, |t, (k, v)| {
-        value_or_null(t.insert(&k, &v)?)
-    })
-    .await
+) -> result::Result<Option<Value>, DbError> {
+    encoded(t.inner, [key, value], insert_arg, |t, (k, v)| opt_value(t.insert(&k, &v)?))
+        .await
 }
 
 #[builtin(cancel_safe = false, data_args(ops), data_result)]
@@ -770,7 +780,7 @@ pub(crate) async fn db_get_many(
     encoded(t.inner, [keys], many_keys_arg, |t, keys| {
         let mut vals: LPooled<Vec<Value>> = LPooled::take();
         for k in keys.iter() {
-            vals.push(value_or_null(t.tree.get(&**k)?)?);
+            vals.push(opt_value(t.tree.get(&**k)?)?.unwrap_or(Value::Null));
         }
         Ok(ValArray::from_iter_exact(vals.drain(..)))
     })
@@ -783,15 +793,13 @@ pub(crate) async fn db_compare_and_swap(
     key: Value,
     old: Value,
     new: Value,
-) -> result::Result<Value, DbError> {
+) -> result::Result<Option<CasMismatch>, DbError> {
     encoded(t.inner, [key, old, new], swap_arg, |t, (k, old, new)| {
         let old = old.as_ref().map(|v| v.as_slice());
         let new = new.as_ref().map(|v| v.as_slice());
         match t.compare_and_swap(&k, old, new)? {
-            Ok(()) => Ok(Value::Null),
-            Err(e) => {
-                Ok(rep::make_variant(literal!("Mismatch"), [value_or_null(e.current)?]))
-            }
+            Ok(()) => Ok(None),
+            Err(e) => Ok(Some(CasMismatch::Mismatch(opt_value(e.current)?))),
         }
     })
     .await
@@ -801,14 +809,14 @@ pub(crate) async fn db_compare_and_swap(
 pub(crate) async fn db_get_type(
     db: DbValue,
     name: Option<ArcStr>,
-) -> result::Result<Value, DbError> {
+) -> result::Result<Option<TypePair>, DbError> {
     blocking(move || {
         let key = meta_key(name.as_ref())?;
         match db.inner.open_tree(META_TREE)?.get(key.as_bytes())? {
-            None => Ok(Value::Null),
+            None => Ok(None),
             Some(stored) => {
                 let (k, v) = parse_meta(key, &stored)?;
-                Ok(rep::tuple([Value::String(k.into()), Value::String(v.into())]))
+                Ok(Some(TypePair(k.into(), v.into())))
             }
         }
     })
@@ -1122,10 +1130,10 @@ pub(crate) mod test {
         let db = open_db(dir.path().to_str().unwrap().into()).await?;
         let tree = tree_inner(db.clone(), db.open_tree("t")?, Some(Typ::String));
         let get = encoded(tree, [Value::from("key")], probe_key_arg, |tree, key| {
-            value_or_null(tree.tree.get(&*key)?)
+            opt_value(tree.tree.get(&*key)?)
         });
         assert!(ENCODED_ON.lock().is_none(), "a call not yet run must not encode");
-        assert_eq!(get.await.unwrap(), Value::Null);
+        assert_eq!(get.await.unwrap(), None);
         assert_ne!(*ENCODED_ON.lock(), Some(thread::current().id()));
         assert!(ENCODED_ON.lock().is_some());
         Ok(())

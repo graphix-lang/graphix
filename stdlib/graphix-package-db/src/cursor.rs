@@ -1,14 +1,13 @@
 use crate::{
     encoding::{decode_key, decode_value, encode_key, encode_prefix},
-    tree::{DbError, Reaped, Tree, TreeValue, blocking},
+    tree::{DbError, Entry, Reaped, Tree, TreeValue, blocking},
 };
 use anyhow::{Result, bail};
-use arcstr::literal;
-use graphix_compiler::{ExecCtx, Rt, effects::Effect, rep};
+use graphix_compiler::{ExecCtx, Rt, effects::Effect};
 use graphix_derive::builtin;
 use graphix_package_core::{CachedArgs, CachedVals, EvalCached, write_marked_data};
 use netidx::publisher::Typ;
-use netidx_derive::FromValue;
+use netidx_derive::{FromValue, IntoValue};
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
@@ -23,7 +22,7 @@ pub(crate) struct CursorInner {
 }
 
 impl CursorInner {
-    fn next(&self) -> Result<Option<Value>> {
+    fn next(&self) -> Result<Option<Entry>> {
         let next = match &mut *self.iter.lock() {
             Err(e) => bail!("{e:#}"),
             Ok(iter) => iter.as_mut().and_then(|i| i.next()),
@@ -32,8 +31,7 @@ impl CursorInner {
             None => Ok(None),
             Some(r) => {
                 let (k, v) = r?;
-                let entry = [decode_key(self.tree.key_typ, &k)?, decode_value(&v)?];
-                Ok(Some(rep::tuple(entry)))
+                Ok(Some(Entry(decode_key(self.tree.key_typ, &k)?, decode_value(&v)?)))
             }
         }
     }
@@ -128,14 +126,34 @@ impl<R: Rt> EvalCached<R> for DbCursorRangeEv {
 
 pub(crate) type DbCursorRange = CachedArgs<DbCursorRangeEv>;
 
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum Eof {
+    Eof,
+}
+
+#[derive(Debug)]
+pub(crate) enum CursorItem {
+    Entry(Entry),
+    Eof,
+}
+
+impl From<CursorItem> for Value {
+    fn from(item: CursorItem) -> Self {
+        match item {
+            CursorItem::Entry(e) => e.into(),
+            CursorItem::Eof => Eof::Eof.into(),
+        }
+    }
+}
+
 #[builtin(cancel_safe = false, data_result)]
 pub(crate) async fn db_cursor_read(
     c: CursorValue,
     trigger: Value,
-) -> result::Result<Value, DbError> {
+) -> result::Result<CursorItem, DbError> {
     let _ = trigger;
-    let eof = || rep::make_variant(literal!("Eof"), std::iter::empty());
-    blocking(move || Ok(c.inner.next()?.unwrap_or_else(eof))).await
+    blocking(move || Ok(c.inner.next()?.map_or(CursorItem::Eof, CursorItem::Entry))).await
 }
 
 #[builtin(cancel_safe = false, data_result)]
@@ -147,7 +165,7 @@ pub(crate) async fn db_cursor_read_many(
         let mut entries: LPooled<Vec<Value>> = LPooled::take();
         for _ in 0..n.max(0) {
             match c.inner.next()? {
-                Some(e) => entries.push(e),
+                Some(e) => entries.push(e.into()),
                 None => break,
             }
         }

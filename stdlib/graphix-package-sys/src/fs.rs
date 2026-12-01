@@ -1,13 +1,13 @@
-use crate::{io_failed, ioerr};
+use crate::{
+    AnyStream, FileMark, IoError, Stream, StreamKind, io_failed, ioerr,
+    metadata::{Metadata, convert_metadata},
+};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use graphix_derive::builtin;
 use netidx_derive::FromValue;
-use netidx_value::Value;
 use std::io::{Error, ErrorKind, SeekFrom};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-
-use crate::{AnyStream, StreamKind, metadata::convert_metadata, wrap_file};
 
 #[derive(Debug, Clone, Copy, FromValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -21,7 +21,10 @@ pub(crate) enum Mode {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_open(path: ArcStr, mode: Mode) -> Result<Value, Value> {
+pub(crate) async fn sys_fs_open(
+    path: ArcStr,
+    mode: Mode,
+) -> Result<Stream<FileMark>, IoError> {
     let mut opts = tokio::fs::OpenOptions::new();
     match mode {
         Mode::Read => opts.read(true),
@@ -36,7 +39,7 @@ pub(crate) async fn sys_fs_open(path: ArcStr, mode: Mode) -> Result<Value, Value
         .await
         .map_err(|e| io_failed(format_args!("could not open {path}"), &e))?;
     file.set_max_buf_size(crate::io::MAX_FILL as usize);
-    Ok(wrap_file(StreamKind::duplex(file)))
+    Ok(Stream::new(StreamKind::duplex(file)))
 }
 
 /// Where a seek goes: `sys::fs::SeekFrom`.
@@ -49,7 +52,7 @@ pub(crate) enum Seek {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Result<u64, Value> {
+pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Result<u64, IoError> {
     s.stop_lines();
     let Some(mut kind) = s.take().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
@@ -76,7 +79,7 @@ pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Result<u64, Value> {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Result<Value, Value> {
+pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Result<Metadata, IoError> {
     let Some(kind) = file.take().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
     };
@@ -89,7 +92,7 @@ pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Result<Value, Value> {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_truncate(file: AnyStream, len: u64) -> Result<(), Value> {
+pub(crate) async fn sys_fs_truncate(file: AnyStream, len: u64) -> Result<(), IoError> {
     let Some(kind) = file.take().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
     };
@@ -100,7 +103,7 @@ pub(crate) async fn sys_fs_truncate(file: AnyStream, len: u64) -> Result<(), Val
 }
 
 #[builtin]
-pub(crate) async fn sys_fs_read_all(path: ArcStr) -> Result<ArcStr, Value> {
+pub(crate) async fn sys_fs_read_all(path: ArcStr) -> Result<ArcStr, IoError> {
     tokio::fs::read_to_string(&*path)
         .await
         .map(ArcStr::from)
@@ -108,7 +111,7 @@ pub(crate) async fn sys_fs_read_all(path: ArcStr) -> Result<ArcStr, Value> {
 }
 
 #[builtin]
-pub(crate) async fn sys_fs_read_all_bin(path: ArcStr) -> Result<Bytes, Value> {
+pub(crate) async fn sys_fs_read_all_bin(path: ArcStr) -> Result<Bytes, IoError> {
     tokio::fs::read(&*path)
         .await
         .map(Bytes::from)
@@ -136,7 +139,7 @@ fn map_file(path: &str) -> std::io::Result<Bytes> {
 }
 
 #[builtin]
-pub(crate) async fn sys_fs_mmap(path: ArcStr) -> Result<Bytes, Value> {
+pub(crate) async fn sys_fs_mmap(path: ArcStr) -> Result<Bytes, IoError> {
     let opened = path.clone();
     tokio::task::spawn_blocking(move || map_file(&opened))
         .await
@@ -145,21 +148,24 @@ pub(crate) async fn sys_fs_mmap(path: ArcStr) -> Result<Bytes, Value> {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_write_all(path: ArcStr, data: ArcStr) -> Result<(), Value> {
+pub(crate) async fn sys_fs_write_all(path: ArcStr, data: ArcStr) -> Result<(), IoError> {
     tokio::fs::write(&*path, &*data)
         .await
         .map_err(|e| io_failed(format_args!("could not write {path}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_write_all_bin(path: ArcStr, data: Bytes) -> Result<(), Value> {
+pub(crate) async fn sys_fs_write_all_bin(
+    path: ArcStr,
+    data: Bytes,
+) -> Result<(), IoError> {
     tokio::fs::write(&*path, &*data)
         .await
         .map_err(|e| io_failed(format_args!("could not write {path}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_remove_file(path: ArcStr) -> Result<(), Value> {
+pub(crate) async fn sys_fs_remove_file(path: ArcStr) -> Result<(), IoError> {
     tokio::fs::remove_file(&*path)
         .await
         .map_err(|e| io_failed(format_args!("could not remove file {path}"), &e))
@@ -173,25 +179,25 @@ async fn path_to_path<T>(
     verb: &str,
     to: &str,
     path: &str,
-) -> Result<(), Value> {
+) -> Result<(), IoError> {
     done.await
         .map(|_| ())
         .map_err(|e| io_failed(format_args!("could not {verb} {path} to {to}"), &e))
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_copy(to: ArcStr, path: ArcStr) -> Result<(), Value> {
+pub(crate) async fn sys_fs_copy(to: ArcStr, path: ArcStr) -> Result<(), IoError> {
     path_to_path(tokio::fs::copy(&*path, &*to), "copy", &to, &path).await
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_rename(to: ArcStr, path: ArcStr) -> Result<(), Value> {
+pub(crate) async fn sys_fs_rename(to: ArcStr, path: ArcStr) -> Result<(), IoError> {
     path_to_path(tokio::fs::rename(&*path, &*to), "rename", &to, &path).await
 }
 
 /// `data` written at the end of the file at `path`, made if it is not
 /// there; not cancel-safe, as [`path_to_path`] is not.
-async fn append(path: &str, data: &[u8]) -> Result<(), Value> {
+async fn append(path: &str, data: &[u8]) -> Result<(), IoError> {
     let appended = async {
         let mut file =
             tokio::fs::OpenOptions::new().append(true).create(true).open(path).await?;
@@ -202,12 +208,12 @@ async fn append(path: &str, data: &[u8]) -> Result<(), Value> {
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_append(path: ArcStr, data: ArcStr) -> Result<(), Value> {
+pub(crate) async fn sys_fs_append(path: ArcStr, data: ArcStr) -> Result<(), IoError> {
     append(&path, data.as_bytes()).await
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_append_bin(path: ArcStr, data: Bytes) -> Result<(), Value> {
+pub(crate) async fn sys_fs_append_bin(path: ArcStr, data: Bytes) -> Result<(), IoError> {
     append(&path, &data).await
 }
 
@@ -217,6 +223,7 @@ mod test {
     use crate::Halves;
     use futures::poll;
     use graphix_package_core::EvalCachedAsync;
+    use netidx_value::Value;
     use std::{
         io::{Seek as _, Write},
         pin::pin,

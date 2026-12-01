@@ -1,18 +1,27 @@
 use ::bytes::{BufMut, Bytes, BytesMut};
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use graphix_compiler::{BindId, ExecCtx, Rt, effects::Effect, errf, rep};
 use graphix_derive::builtin;
+use netidx_derive::IntoValue;
 use netidx_value::{PBytes, ValArray, Value};
 
 use crate::{CachedArgs, CachedVals, EvalCached};
 use graphix_compiler::{WriteTarget, node::place::read_path};
 
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum EncodingError {
+    EncodingError(ArcStr),
+}
+
 #[builtin]
-pub(crate) fn core_bytes_to_string(b: &[u8]) -> Result<ArcStr, Value> {
-    match std::str::from_utf8(b) {
-        Ok(s) => Ok(ArcStr::from(s)),
-        Err(e) => Err(errf!("EncodingError", "invalid UTF-8: {e}")),
-    }
+pub(crate) fn core_bytes_to_string(b: &[u8]) -> Result<ArcStr, EncodingError> {
+    std::str::from_utf8(b).map(ArcStr::from).map_err(|e| {
+        EncodingError::EncodingError(
+            format_compact!("invalid UTF-8: {e}").as_str().into(),
+        )
+    })
 }
 
 #[builtin]

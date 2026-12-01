@@ -8,7 +8,7 @@ use compact_str::format_compact;
 use escaping::Escape;
 use graphix_compiler::{
     env::Env,
-    err, errf,
+    errf,
     expr::{parser::parse_literal_value, split_escaped},
     rep,
     typ::{FnType, TVal, Type},
@@ -16,13 +16,23 @@ use graphix_compiler::{
 use graphix_derive::{builtin, defpackage};
 use graphix_package_core::{ErrorText, FastMemo, cast_target, spread};
 use netidx::{path::Path, subscriber::Value};
-use netidx_derive::FromValue;
+use netidx_derive::{FromValue, IntoValue};
 use netidx_value::{Typ, ValArray};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::cell::RefCell;
 
-static STR_ERROR: ArcStr = literal!("StrError");
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum StrError {
+    StrError(ArcStr),
+}
+
+impl StrError {
+    fn new(msg: impl Into<ArcStr>) -> Self {
+        Self::StrError(msg.into())
+    }
+}
 
 /// A string, or null for none.
 fn some_str(s: Option<&str>) -> Value {
@@ -221,21 +231,21 @@ thread_local! {
 
 /// Run `f` over the escape table `esc` configures; an invalid
 /// configuration is the `StrError` value.
-fn with_escape<T>(esc: &Value, f: impl FnOnce(&Escape) -> T) -> Result<T, Value> {
+fn with_escape<T>(esc: &Value, f: impl FnOnce(&Escape) -> T) -> Result<T, StrError> {
     ESCAPES.with(|c| {
-        c.borrow_mut()
-            .with(esc, || build_escape(esc.clone()), f)
-            .map_err(|e| errf!(STR_ERROR, "escape: invalid argument {e:#}"))
+        c.borrow_mut().with(esc, || build_escape(esc.clone()), f).map_err(|e| {
+            StrError::new(format_compact!("escape: invalid argument {e:#}").as_str())
+        })
     })
 }
 
 #[builtin]
-fn str_escape(esc: &Value, s: &str) -> Result<ArcStr, Value> {
+fn str_escape(esc: &Value, s: &str) -> Result<ArcStr, StrError> {
     with_escape(esc, |esc| ArcStr::from(esc.escape(s)))
 }
 
 #[builtin]
-fn str_unescape(esc: &Value, s: &str) -> Result<ArcStr, Value> {
+fn str_unescape(esc: &Value, s: &str) -> Result<ArcStr, StrError> {
     with_escape(esc, |esc| ArcStr::from(esc.unescape(s)))
 }
 
@@ -243,49 +253,54 @@ fn str_unescape(esc: &Value, s: &str) -> Result<ArcStr, Value> {
 fn at_most<'a, I: Iterator<Item = &'a str>>(
     n: i64,
     parts: impl FnOnce(usize) -> I,
-) -> Result<ValArray, Value> {
+) -> Result<ValArray, StrError> {
     match n > 0 {
         true => Ok(strings(parts(n as usize))),
-        false => Err(errf!(STR_ERROR, "#n must be > 0, got {n}")),
+        false => Err(StrError::new(format_compact!("#n must be > 0, got {n}").as_str())),
     }
 }
 
 #[builtin]
-fn str_splitn(pat: &str, n: i64, s: &str) -> Result<ValArray, Value> {
+fn str_splitn(pat: &str, n: i64, s: &str) -> Result<ValArray, StrError> {
     at_most(n, |n| s.splitn(n, pat))
 }
 
 #[builtin]
-fn str_rsplitn(pat: &str, n: i64, s: &str) -> Result<ValArray, Value> {
+fn str_rsplitn(pat: &str, n: i64, s: &str) -> Result<ValArray, StrError> {
     at_most(n, |n| s.rsplitn(n, pat))
 }
 
 /// `s` split into at most `n` parts at `sep` where `esc` does not escape
 /// it. Each is one char and not the other: an escape that is the
 /// separator would escape every separator.
-fn split_esc(n: usize, esc: &str, sep: &str, s: &str) -> Result<ValArray, Value> {
+fn split_esc(n: usize, esc: &str, sep: &str, s: &str) -> Result<ValArray, StrError> {
     let Some(esc) = one_char(esc) else {
-        return Err(err!(STR_ERROR, "invalid escape char"));
+        return Err(StrError::new(literal!("invalid escape char")));
     };
     let Some(sep) = one_char(sep) else {
-        return Err(err!(STR_ERROR, "invalid separator"));
+        return Err(StrError::new(literal!("invalid separator")));
     };
     match esc == sep {
-        true => Err(err!(STR_ERROR, "escape and separator must differ")),
+        true => Err(StrError::new(literal!("escape and separator must differ"))),
         false => Ok(strings(split_escaped(s, esc, sep, n))),
     }
 }
 
 #[builtin]
-fn str_split_escaped(esc: &str, sep: &str, s: &str) -> Result<ValArray, Value> {
+fn str_split_escaped(esc: &str, sep: &str, s: &str) -> Result<ValArray, StrError> {
     split_esc(usize::MAX, esc, sep, s)
 }
 
 #[builtin]
-fn str_splitn_escaped(n: i64, esc: &str, sep: &str, s: &str) -> Result<ValArray, Value> {
+fn str_splitn_escaped(
+    n: i64,
+    esc: &str,
+    sep: &str,
+    s: &str,
+) -> Result<ValArray, StrError> {
     match n > 0 {
         true => split_esc(n as usize, esc, sep, s),
-        false => Err(errf!(STR_ERROR, "#n must be > 0, got {n}")),
+        false => Err(StrError::new(format_compact!("#n must be > 0, got {n}").as_str())),
     }
 }
 
@@ -316,7 +331,7 @@ fn str_sprintf(
     _ft: &FnType,
     fmt: &str,
     args: &[Value],
-) -> Result<ArcStr, Value> {
+) -> Result<ArcStr, StrError> {
     let composite = |v: &Value| {
         matches!(
             v,
@@ -338,10 +353,10 @@ fn str_sprintf(
     let mut out = Capped { buf: &mut buf, over: false };
     match netidx_value::printf(&mut out, fmt, args) {
         Ok(_) => Ok(ArcStr::from(buf.as_str())),
-        Err(_) if out.over => {
-            Err(errf!(STR_ERROR, "the result exceeds the {MAX_SPRINTF} byte limit"))
-        }
-        Err(e) => Err(errf!(STR_ERROR, "{e}")),
+        Err(_) if out.over => Err(StrError::new(
+            format_compact!("the result exceeds the {MAX_SPRINTF} byte limit").as_str(),
+        )),
+        Err(e) => Err(StrError::new(format_compact!("{e}").as_str())),
     }
 }
 
@@ -356,10 +371,12 @@ fn str_char_len(s: &str) -> i64 {
 }
 
 #[builtin]
-fn str_sub(start: i64, len: i64, s: &ArcStr) -> Result<ArcStr, Value> {
+fn str_sub(start: i64, len: i64, s: &ArcStr) -> Result<ArcStr, StrError> {
     if start < 0 || len < 0 {
         let (arg, n) = if start < 0 { ("#start", start) } else { ("#len", len) };
-        return Err(errf!(STR_ERROR, "{arg} must be non negative, got {n}"));
+        return Err(StrError::new(
+            format_compact!("{arg} must be non negative, got {n}").as_str(),
+        ));
     }
     // the byte bounds of chars [start, start + len), cut at the end
     let a = s.char_indices().nth(start as usize).map_or(s.len(), |(i, _)| i);

@@ -17,6 +17,7 @@ use graphix_package_core::{
     CastTarget, Form, FrontFormat, ReadFormat, ReadInput, Shape, f32_as_written, shape,
 };
 use graphix_package_sys::typed::{Labels, ReadMany, ReadOne, StreamFormat};
+use netidx_derive::IntoValue;
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -454,6 +455,18 @@ impl StreamFormat for JsonStream {
 type JsonRead = ReadOne<JsonStream>;
 type JsonReadMany = ReadMany<JsonStream>;
 
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum JsonError {
+    JsonError(ArcStr),
+}
+
+impl From<serde_json::Error> for JsonError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::JsonError(format_compact!("{e}").as_str().into())
+    }
+}
+
 /// `value` as JSON, written as its type `typ` at the call site says,
 /// or the error to answer with.
 fn encode(
@@ -461,15 +474,15 @@ fn encode(
     typ: Option<&Type>,
     pretty: bool,
     value: &Value,
-) -> Result<LPooled<Vec<u8>>, Value> {
+) -> Result<LPooled<Vec<u8>>, JsonError> {
     let json = JsonView::new(env, typ, value, Form::Text);
     let mut buf: LPooled<Vec<u8>> = LPooled::take();
-    let res = if pretty {
-        serde_json::to_writer_pretty(&mut *buf, &json)
+    if pretty {
+        serde_json::to_writer_pretty(&mut *buf, &json)?;
     } else {
-        serde_json::to_writer(&mut *buf, &json)
-    };
-    res.map(|()| buf).map_err(|e| errf!("JsonError", "{e}"))
+        serde_json::to_writer(&mut *buf, &json)?;
+    }
+    Ok(buf)
 }
 
 #[builtin(typed, cached)]
@@ -478,7 +491,7 @@ fn json_write_str(
     ft: &FnType,
     pretty: bool,
     value: &Value,
-) -> Result<ArcStr, Value> {
+) -> Result<ArcStr, JsonError> {
     let typ = ft.args.get(crate::sig::json_write_str::index::value).map(|a| &a.typ);
     let buf = encode(env, typ, pretty, value)?;
     // serde_json always produces valid UTF-8
@@ -491,7 +504,7 @@ fn json_write_bytes(
     ft: &FnType,
     pretty: bool,
     value: &Value,
-) -> Result<PBytes, Value> {
+) -> Result<PBytes, JsonError> {
     let typ = ft.args.get(crate::sig::json_write_bytes::index::value).map(|a| &a.typ);
     let buf = encode(env, typ, pretty, value)?;
     Ok(PBytes::new(Bytes::copy_from_slice(&buf)))
@@ -506,7 +519,7 @@ fn json_write_lines(
     ft: &FnType,
     pretty: bool,
     values: &ValArray,
-) -> Result<PBytes, Value> {
+) -> Result<PBytes, JsonError> {
     let elem = ft.args.get(crate::sig::json_write_lines::index::values).and_then(|a| {
         a.typ.with_deref(|t| match t? {
             Type::Array(e) => Some((**e).clone()),
@@ -516,12 +529,11 @@ fn json_write_lines(
     let mut buf: LPooled<Vec<u8>> = LPooled::take();
     for v in values.iter() {
         let json = JsonView::new(env, elem.as_ref(), v, Form::Text);
-        let res = if pretty {
-            serde_json::to_writer_pretty(&mut *buf, &json)
+        if pretty {
+            serde_json::to_writer_pretty(&mut *buf, &json)?;
         } else {
-            serde_json::to_writer(&mut *buf, &json)
-        };
-        res.map_err(|e| errf!("JsonError", "{e}"))?;
+            serde_json::to_writer(&mut *buf, &json)?;
+        }
         buf.push(b'\n')
     }
     Ok(PBytes::new(Bytes::copy_from_slice(&buf)))

@@ -1,19 +1,25 @@
 use crate::{
-    AnyStream, StreamKind,
+    AnyStream, Stream, StreamKind, TcpMark,
     serve::{Post, Running, Serve, Service, max_connections},
     stream_of, wrap_tcp,
 };
-use arcstr::ArcStr;
+use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
-use graphix_compiler::errf;
 use graphix_derive::builtin;
 use graphix_package_core::{Held, Release, Reply};
+use netidx_derive::IntoValue;
 use netidx_value::Value;
 use std::{ops::Range, sync::Arc};
 use tokio::{
     net::TcpStream,
     sync::{oneshot, watch},
 };
+
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum TcpError {
+    TCPError(ArcStr),
+}
 
 // CR claude for eric: [bug/medium] Because connect is not cancel-safe, a connect
 // still in flight when its arm sleeps runs on, and the Fifo site's next connect
@@ -31,18 +37,20 @@ use tokio::{
 // replaced by `sys::tcp::serve` (Eric, 11-29), whose socket is bound in the node,
 // not by an async call. The finding stands for connect.
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Result<Value, Value> {
-    let stream = TcpStream::connect(&*addr)
-        .await
-        .map_err(|e| errf!("TCPError", "connect to {addr} failed: {e}"))?;
-    Ok(wrap_tcp(StreamKind::tcp(stream)))
+pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Result<Stream<TcpMark>, TcpError> {
+    let stream = TcpStream::connect(&*addr).await.map_err(|e| {
+        TcpError::TCPError(
+            format_compact!("connect to {addr} failed: {e}").as_str().into(),
+        )
+    })?;
+    Ok(Stream::new(StreamKind::tcp(stream)))
 }
 
 #[builtin]
-pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Result<(), Value> {
+pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Result<(), TcpError> {
     use tokio::io::AsyncWriteExt;
     s.on_writer(
-        |_, text| errf!("TCPError", "{text}"),
+        |_, text| TcpError::TCPError(format_compact!("{text}").as_str().into()),
         "shutdown",
         async |w| w.shutdown().await,
     )
@@ -50,19 +58,19 @@ pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Result<(), Value> {
 }
 
 #[builtin]
-pub(crate) fn sys_tcp_peer_addr(s: &Value) -> Option<Value> {
-    Some(match stream_of(s)?.addrs() {
-        Some((peer, _)) => Value::String(format_compact!("{peer}").as_str().into()),
-        None => errf!("TCPError", "peer_addr: not a socket"),
-    })
+pub(crate) fn sys_tcp_peer_addr(s: AnyStream) -> Result<ArcStr, TcpError> {
+    match s.addrs() {
+        Some((peer, _)) => Ok(format_compact!("{peer}").as_str().into()),
+        None => Err(TcpError::TCPError(literal!("peer_addr: not a socket"))),
+    }
 }
 
 #[builtin]
-pub(crate) fn sys_tcp_local_addr(s: &Value) -> Option<Value> {
-    Some(match stream_of(s)?.addrs() {
-        Some((_, local)) => Value::String(format_compact!("{local}").as_str().into()),
-        None => errf!("TCPError", "local_addr: not a socket"),
-    })
+pub(crate) fn sys_tcp_local_addr(s: AnyStream) -> Result<ArcStr, TcpError> {
+    match s.addrs() {
+        Some((_, local)) => Ok(format_compact!("{local}").as_str().into()),
+        None => Err(TcpError::TCPError(literal!("local_addr: not a socket"))),
+    }
 }
 
 #[derive(Debug, Clone)]

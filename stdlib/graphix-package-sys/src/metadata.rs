@@ -1,18 +1,15 @@
-use crate::{io_failed, ioerr};
+use crate::{IoError, io_failed, ioerr};
+use arcstr::ArcStr;
+use chrono::{DateTime, TimeDelta, Utc};
+use graphix_derive::builtin;
+use netidx_derive::IntoValue;
 use std::{
     fs::FileType,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use arcstr::{ArcStr, literal};
-use chrono::{DateTime, TimeDelta, Utc};
-use graphix_compiler::rep;
-use graphix_derive::builtin;
-use netidx_derive::IntoValue;
-use netidx_value::Value;
-
 #[builtin]
-pub(crate) async fn sys_fs_is_file(path: ArcStr) -> Result<ArcStr, Value> {
+pub(crate) async fn sys_fs_is_file(path: ArcStr) -> Result<ArcStr, IoError> {
     let m = tokio::fs::metadata(&*path)
         .await
         .map_err(|e| io_failed(format_args!("can't stat {path}"), &e))?;
@@ -23,7 +20,7 @@ pub(crate) async fn sys_fs_is_file(path: ArcStr) -> Result<ArcStr, Value> {
 }
 
 #[builtin]
-pub(crate) async fn sys_fs_is_dir(path: ArcStr) -> Result<ArcStr, Value> {
+pub(crate) async fn sys_fs_is_dir(path: ArcStr) -> Result<ArcStr, IoError> {
     let m = tokio::fs::metadata(&*path)
         .await
         .map_err(|e| io_failed(format_args!("can't stat {path}"), &e))?;
@@ -33,44 +30,82 @@ pub(crate) async fn sys_fs_is_dir(path: ArcStr) -> Result<ArcStr, Value> {
     }
 }
 
-pub(crate) fn convert_filetype(typ: FileType) -> Value {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum FileKind {
+    Dir,
+    File,
+    Symlink,
+    #[cfg(windows)]
+    SymlinkDir,
     #[cfg(unix)]
-    let tag = {
+    BlockDev,
+    #[cfg(unix)]
+    CharDev,
+    #[cfg(unix)]
+    Fifo,
+    #[cfg(unix)]
+    Socket,
+}
+
+#[cfg(unix)]
+pub(crate) type Permissions = u32;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum Permissions {
+    ReadOnly(bool),
+}
+
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) struct Metadata {
+    pub(crate) accessed: Option<DateTime<Utc>>,
+    pub(crate) created: Option<DateTime<Utc>>,
+    pub(crate) kind: Option<FileKind>,
+    pub(crate) len: u64,
+    pub(crate) modified: Option<DateTime<Utc>>,
+    pub(crate) permissions: Permissions,
+}
+
+pub(crate) fn convert_filetype(typ: FileType) -> Option<FileKind> {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::FileTypeExt;
         if typ.is_dir() {
-            literal!("Dir")
+            Some(FileKind::Dir)
         } else if typ.is_file() {
-            literal!("File")
+            Some(FileKind::File)
         } else if typ.is_symlink() {
-            literal!("Symlink")
+            Some(FileKind::Symlink)
         } else if typ.is_block_device() {
-            literal!("BlockDev")
+            Some(FileKind::BlockDev)
         } else if typ.is_char_device() {
-            literal!("CharDev")
+            Some(FileKind::CharDev)
         } else if typ.is_fifo() {
-            literal!("Fifo")
+            Some(FileKind::Fifo)
         } else if typ.is_socket() {
-            literal!("Socket")
+            Some(FileKind::Socket)
         } else {
-            return Value::Null;
+            None
         }
-    };
+    }
     #[cfg(windows)]
-    let tag = {
+    {
         use std::os::windows::fs::FileTypeExt;
         if typ.is_dir() {
-            literal!("Dir")
+            Some(FileKind::Dir)
         } else if typ.is_file() {
-            literal!("File")
+            Some(FileKind::File)
         } else if typ.is_symlink_file() {
-            literal!("Symlink")
+            Some(FileKind::Symlink)
         } else if typ.is_symlink_dir() {
-            literal!("SymlinkDir")
+            Some(FileKind::SymlinkDir)
         } else {
-            return Value::Null;
+            None
         }
-    };
-    rep::make_variant(tag, [])
+    }
 }
 
 fn utc(t: SystemTime) -> Option<DateTime<Utc>> {
@@ -86,7 +121,7 @@ fn utc(t: SystemTime) -> Option<DateTime<Utc>> {
     }
 }
 
-pub(crate) fn convert_metadata(m: std::fs::Metadata) -> Value {
+pub(crate) fn convert_metadata(m: std::fs::Metadata) -> Metadata {
     let accessed = m.accessed().ok().and_then(utc);
     let created = m.created().ok().and_then(utc);
     let modified = m.modified().ok().and_then(utc);
@@ -96,34 +131,21 @@ pub(crate) fn convert_metadata(m: std::fs::Metadata) -> Value {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            Value::U32(m.mode())
+            m.mode()
         }
         #[cfg(windows)]
         {
-            rep::make_variant(
-                literal!("ReadOnly"),
-                [Value::Bool(m.permissions().readonly())],
-            )
+            Permissions::ReadOnly(m.permissions().readonly())
         }
     };
-    #[derive(IntoValue)]
-    #[value(shape = "graphix_compiler::rep::GraphixShape")]
-    struct Fields {
-        accessed: Option<DateTime<Utc>>,
-        created: Option<DateTime<Utc>>,
-        kind: Value,
-        len: u64,
-        modified: Option<DateTime<Utc>>,
-        permissions: Value,
-    }
-    Fields { accessed, created, kind, len, modified, permissions }.into()
+    Metadata { accessed, created, kind, len, modified, permissions }
 }
 
 #[builtin]
 pub(crate) async fn sys_fs_metadata(
     follow_symlinks: bool,
     path: ArcStr,
-) -> Result<Value, Value> {
+) -> Result<Metadata, IoError> {
     let md = if follow_symlinks {
         tokio::fs::metadata(&*path).await
     } else {
@@ -137,10 +159,14 @@ pub(crate) async fn sys_fs_metadata(
 pub(crate) mod test {
     use super::*;
     use crate::{convert_path, dir, fs};
+    use arcstr::literal;
     use bytes::Bytes;
+    use graphix_compiler::rep;
+    use netidx_value::Value;
 
-    pub(crate) fn assert_path_error(value: &Value, path: &str) {
-        let Value::Error(error) = value else {
+    pub(crate) fn assert_path_error(error: &IoError, path: &str) {
+        let value = error.clone().into_error();
+        let Value::Error(error) = &value else {
             panic!("expected IOError, got {value:?}")
         };
         let Some((tag, [kind, Value::String(message)])) = rep::variant(error) else {
@@ -200,10 +226,8 @@ pub(crate) mod test {
             .unwrap();
         drop(file);
         let md = sys_fs_metadata(true, convert_path(&path)).await.unwrap();
-        let fields = rep::struct_fields(&md).unwrap_or_else(|| panic!("{md:?}"));
-        for name in ["accessed", "modified"] {
-            assert_eq!(rep::field_named(fields, name).unwrap().1, &Value::Null);
-        }
+        assert_eq!(md.accessed, None);
+        assert_eq!(md.modified, None);
         let before = UNIX_EPOCH - Duration::from_millis(1500);
         assert_eq!(utc(before).unwrap().timestamp_millis(), -1500);
         assert_eq!(utc(SystemTime::UNIX_EPOCH).unwrap().timestamp(), 0);

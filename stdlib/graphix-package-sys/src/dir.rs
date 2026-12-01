@@ -1,5 +1,7 @@
-use super::{convert_path, metadata::convert_filetype};
-use crate::{IoKind, io_error, io_failed, ioerr};
+use crate::{
+    IoError, IoKind, convert_path, io_error, io_failed, ioerr,
+    metadata::{FileKind, convert_filetype},
+};
 use anyhow::Result;
 use arcstr::ArcStr;
 use graphix_derive::builtin;
@@ -51,7 +53,7 @@ pub(crate) async fn sys_fs_readdir(
     follow_root_symlink: bool,
     same_filesystem: bool,
     path: ArcStr,
-) -> Result<ValArray, Value> {
+) -> Result<ValArray, IoError> {
     let (Ok(max_depth), Ok(min_depth)) =
         (usize::try_from(max_depth), usize::try_from(min_depth))
     else {
@@ -83,7 +85,7 @@ pub(crate) async fn sys_fs_readdir(
     struct Fields {
         depth: i64,
         file_name: ArcStr,
-        kind: Value,
+        kind: Option<FileKind>,
         path: ArcStr,
     }
     let ents = ents.drain(..).map(|ent| {
@@ -98,7 +100,7 @@ pub(crate) async fn sys_fs_readdir(
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Result<(), Value> {
+pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Result<(), IoError> {
     let result = if all {
         tokio::fs::create_dir_all(&*path).await
     } else {
@@ -108,7 +110,7 @@ pub(crate) async fn sys_fs_create_dir(all: bool, path: ArcStr) -> Result<(), Val
 }
 
 #[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_remove_dir(all: bool, path: ArcStr) -> Result<(), Value> {
+pub(crate) async fn sys_fs_remove_dir(all: bool, path: ArcStr) -> Result<(), IoError> {
     let result = if all {
         tokio::fs::remove_dir_all(&*path).await
     } else {

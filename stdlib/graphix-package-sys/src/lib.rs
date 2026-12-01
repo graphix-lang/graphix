@@ -7,12 +7,13 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use compact_str::CompactString;
 use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
-    expr::ExprId, image::ImageBuf, rep, typ::FnType,
+    expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_derive::builtin;
 use graphix_package_core::{CachedVals, ProgramArgs, seam_tick};
 use graphix_rt::GXRt;
 use netidx_core::pack::{Pack, PackError};
+use netidx_derive::{FromValue, IntoValue};
 use netidx_value::{FromValue, PBytes, Value};
 use poolshark::{global::GPooled, local::LPooled};
 use std::{
@@ -488,11 +489,19 @@ impl FromValue for AnyStream {
 /// package): the io code is shared, each type carries the trait impls
 /// that say what it can do, so a read of a write-only stream is a type
 /// error, and the marker is what the abstract registry keys a UUID on.
-pub trait StreamMark: 'static + Send + Sync {
+pub trait StreamMark: 'static + Send + Sync + Sized {
     /// The type's canonical Graphix path. Its UUID is derived from it
     /// ([`abstract_uuid`]), so a type test (`File as f`) recognizes
     /// the value by the path alone.
     const PATH: &'static str;
+
+    fn wrap(s: Stream<Self>) -> Value;
+}
+
+impl<K: StreamMark> From<Stream<K>> for Value {
+    fn from(s: Stream<K>) -> Self {
+        K::wrap(s)
+    }
 }
 
 /// How long a close waits for its stream's shutdown.
@@ -617,12 +626,12 @@ impl Halves {
     /// `op` on the read half under [`Self::until_closed`]: the error
     /// `fail` tells is `stream unavailable` once the half is closed, else
     /// `{what} failed: ..` with the kind of what failed.
-    pub(crate) async fn on_reader<T>(
+    pub(crate) async fn on_reader<T, E>(
         &self,
-        fail: Fail,
+        fail: Fail<E>,
         what: &str,
         op: impl AsyncFnOnce(&mut BufferedRead<ReadHalf<StreamKind>>) -> IoResult<T>,
-    ) -> Result<T, Value> {
+    ) -> Result<T, E> {
         self.on_half(self.reader().await, fail, what, op).await
     }
 
@@ -638,22 +647,22 @@ impl Halves {
     // stream are unordered. probe:
     // design/review-2026-11-16/repro/x-async-io-same-cycle-writes-race.gx
     // (x-async-io-04)
-    pub(crate) async fn on_writer<T>(
+    pub(crate) async fn on_writer<T, E>(
         &self,
-        fail: Fail,
+        fail: Fail<E>,
         what: &str,
         op: impl AsyncFnOnce(&mut WriteHalf<StreamKind>) -> IoResult<T>,
-    ) -> Result<T, Value> {
+    ) -> Result<T, E> {
         self.on_half(self.w.lock().await, fail, what, op).await
     }
 
-    async fn on_half<H, T>(
+    async fn on_half<H, T, E>(
         &self,
         mut guard: MutexGuard<'_, Option<H>>,
-        fail: Fail,
+        fail: Fail<E>,
         what: &str,
         op: impl AsyncFnOnce(&mut H) -> IoResult<T>,
-    ) -> Result<T, Value> {
+    ) -> Result<T, E> {
         let Some(h) = guard.as_mut() else {
             return Err(fail(IoKind::Closed, format_args!("stream unavailable")));
         };
@@ -781,7 +790,8 @@ impl Halves {
 
 /// What kind of failure an `IOError` is, for a program to test; the text
 /// beside it is for a person.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
 pub enum IoKind {
     NotFound,
     PermissionDenied,
@@ -819,32 +829,29 @@ impl IoKind {
         let os = e.chain().find_map(|e| e.downcast_ref::<std::io::Error>());
         os.map_or(Self::Other, Self::of)
     }
+}
 
-    fn tag(self) -> arcstr::ArcStr {
-        use arcstr::literal;
-        match self {
-            Self::NotFound => literal!("NotFound"),
-            Self::PermissionDenied => literal!("PermissionDenied"),
-            Self::AlreadyExists => literal!("AlreadyExists"),
-            Self::TimedOut => literal!("TimedOut"),
-            Self::Closed => literal!("Closed"),
-            Self::InvalidInput => literal!("InvalidInput"),
-            Self::Other => literal!("Other"),
-        }
+/// `sys::io::IOError`: a typed kind and message.
+#[derive(Debug, Clone, PartialEq, Eq, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub enum IoError {
+    IOError(IoKind, ArcStr),
+}
+
+impl IoError {
+    pub fn into_error(self) -> Value {
+        Value::Error(Value::from(self).into())
     }
 }
 
 /// An `IOError` of `kind` over `text`.
-pub fn io_error(kind: IoKind, text: std::fmt::Arguments<'_>) -> Value {
-    use graphix_compiler::rep::make_variant;
-    let kind = make_variant(kind.tag(), std::iter::empty());
-    let text = Value::String(compact_str::format_compact!("{text}").as_str().into());
-    Value::Error(make_variant(arcstr::literal!("IOError"), [kind, text]).into())
+pub fn io_error(kind: IoKind, text: std::fmt::Arguments<'_>) -> IoError {
+    IoError::IOError(kind, compact_str::format_compact!("{text}").as_str().into())
 }
 
 /// The `IOError` of `what` failing with the operating system's `e`, whose
 /// kind it takes.
-pub fn io_failed(what: std::fmt::Arguments<'_>, e: &std::io::Error) -> Value {
+pub fn io_failed(what: std::fmt::Arguments<'_>, e: &std::io::Error) -> IoError {
     io_error(IoKind::of(e), format_args!("{what}: {e}"))
 }
 
@@ -857,20 +864,47 @@ macro_rules! ioerr {
 }
 
 /// How a failure on a stream's half is told: its kind and its text.
-pub(crate) type Fail = fn(IoKind, std::fmt::Arguments<'_>) -> Value;
+pub(crate) type Fail<E> = fn(IoKind, std::fmt::Arguments<'_>) -> E;
+
+#[derive(Debug, Clone, Copy, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum Eof {
+    Eof,
+}
 
 /// What a reader answers at the end of its stream.
 pub(crate) fn eof() -> Value {
-    graphix_compiler::rep::make_variant(arcstr::literal!("Eof"), std::iter::empty())
+    Eof::Eof.into()
+}
+
+/// A read's non-error answer: bytes, or the end of the stream.
+#[derive(Debug)]
+pub(crate) enum ReadChunk {
+    Bytes(PBytes),
+    Eof,
+}
+
+impl From<ReadChunk> for Value {
+    fn from(chunk: ReadChunk) -> Self {
+        match chunk {
+            ReadChunk::Bytes(b) => Value::Bytes(b),
+            ReadChunk::Eof => eof(),
+        }
+    }
 }
 
 /// What a read of `asked` bytes answers with `bytes`: none is the end of
 /// the stream, unless none were asked for.
-pub(crate) fn read_bytes(bytes: Bytes, asked: u64) -> Value {
+pub(crate) fn read_chunk(bytes: Bytes, asked: u64) -> ReadChunk {
     match bytes.is_empty() && asked > 0 {
-        true => eof(),
-        false => Value::Bytes(PBytes::new(bytes)),
+        true => ReadChunk::Eof,
+        false => ReadChunk::Bytes(PBytes::new(bytes)),
     }
+}
+
+/// [`read_chunk`] as a [`Value`].
+pub(crate) fn read_bytes(bytes: Bytes, asked: u64) -> Value {
+    read_chunk(bytes, asked).into()
 }
 
 /// One read, from the moment it holds the read half until its site
@@ -992,6 +1026,10 @@ macro_rules! stream_type {
 
         impl $crate::StreamMark for $mark {
             const PATH: &'static str = $path;
+
+            fn wrap(s: $crate::Stream<Self>) -> ::netidx_value::Value {
+                $wrapper.wrap(s)
+            }
         }
 
         $vis static $wrapper: ::std::sync::LazyLock<
@@ -1005,6 +1043,7 @@ macro_rules! stream_type {
             wrapper
         });
 
+        #[allow(dead_code)]
         $vis fn $wrap(kind: $crate::StreamKind) -> ::netidx_value::Value {
             $wrapper.wrap($crate::Stream::<$mark>::new(kind))
         }
@@ -1081,8 +1120,9 @@ graphix_package_core::abstract_wrapper!(
     static TEMPDIR_WRAPPER = "sys::fs::tempdir::T"
 );
 
-#[derive(Debug)]
-enum Name {
+#[derive(Debug, FromValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) enum Name {
     Prefix(ArcStr),
     Suffix(ArcStr),
 }
@@ -1090,18 +1130,10 @@ enum Name {
 #[builtin]
 pub(crate) async fn sys_tempdir(
     r#in: Option<ArcStr>,
-    name: Value,
+    name: Option<Name>,
     trigger: Value,
-) -> Result<TempDirValue, Value> {
+) -> Result<TempDirValue, IoError> {
     let _ = trigger;
-    let name = match rep::variant(&name) {
-        Some((tag, [Value::String(v)])) => match tag.as_str() {
-            "Prefix" => Some(Name::Prefix(v.clone())),
-            "Suffix" => Some(Name::Suffix(v.clone())),
-            _ => None,
-        },
-        _ => None,
-    };
     let td = tokio::task::spawn_blocking(|| match (r#in, name) {
         (None, None) => TempDir::new(),
         (None, Some(Name::Prefix(pfx))) => TempDir::with_prefix(&*pfx),

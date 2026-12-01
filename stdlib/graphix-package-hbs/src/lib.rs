@@ -4,9 +4,9 @@
 )]
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use graphix_compiler::{
     env::Env,
-    errf,
     typ::{FnType, NakedPrefix, Type},
 };
 use graphix_derive::builtin;
@@ -17,6 +17,7 @@ use handlebars::{
     RenderErrorReason, Renderable,
     template::{Parameter, Template, TemplateElement},
 };
+use netidx_derive::IntoValue;
 use netidx_value::Value;
 use std::{
     cell::{Cell, RefCell},
@@ -400,6 +401,30 @@ fn build_registry(
     Ok(registry)
 }
 
+#[derive(Debug, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+enum HbsError {
+    HbsError(ArcStr),
+}
+
+impl From<anyhow::Error> for HbsError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::HbsError(format_compact!("{e}").as_str().into())
+    }
+}
+
+impl From<serde_json::Error> for HbsError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::HbsError(format_compact!("{e}").as_str().into())
+    }
+}
+
+impl From<handlebars::RenderError> for HbsError {
+    fn from(e: handlebars::RenderError) -> Self {
+        Self::HbsError(format_compact!("{e}").as_str().into())
+    }
+}
+
 #[builtin(typed, cached)]
 fn hbs_render(
     env: &Env,
@@ -408,21 +433,23 @@ fn hbs_render(
     partials: &Value,
     template: &ArcStr,
     data: &Value,
-) -> Result<ArcStr, Value> {
+) -> std::result::Result<ArcStr, HbsError> {
     use crate::sig::hbs_render::index as a;
     let data_type = ft.args.get(a::data).map(|a| &a.typ);
     // handlebars renders from a JSON tree, built here once
     let view = JsonView::new(env, data_type, data, Form::Template);
-    let json_data = match serde_json::to_value(view) {
-        Ok(j @ handlebars::JsonValue::Object(_)) => j,
-        Ok(_) => {
-            return Err(errf!(
-                "HbsError",
-                "the data must be a struct or a map, not {}",
-                NakedPrefix(data)
+    let json_data = match serde_json::to_value(view)? {
+        j @ handlebars::JsonValue::Object(_) => j,
+        _ => {
+            return Err(HbsError::HbsError(
+                format_compact!(
+                    "the data must be a struct or a map, not {}",
+                    NakedPrefix(data)
+                )
+                .as_str()
+                .into(),
             ));
         }
-        Err(e) => return Err(errf!("HbsError", "{e}")),
     };
     let partials_type = ft.args.get(a::partials).map(|a| a.typ.clone());
     let key = (template.clone(), strict, partials.clone(), partials_type);
@@ -448,18 +475,11 @@ fn hbs_render(
     // design/review-2026-11-16/repro/small-pkgs-hbs-reentrant-panic.gx
     // (small-pkgs-01)
     TEMPLATES.with(|c| {
-        c.borrow_mut()
-            .with(
-                &key,
-                || build_registry(strict, env, ft, partials, template),
-                |registry| {
-                    registry
-                        .render("main", &json_data)
-                        .map(ArcStr::from)
-                        .map_err(|e| errf!("HbsError", "{e}"))
-                },
-            )
-            .map_err(|e| errf!("HbsError", "{e}"))?
+        c.borrow_mut().with(
+            &key,
+            || build_registry(strict, env, ft, partials, template),
+            |registry| Ok(ArcStr::from(registry.render("main", &json_data)?)),
+        )?
     })
 }
 
