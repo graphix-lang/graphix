@@ -9,8 +9,8 @@
 compile_error!("graphix supports little-endian targets only");
 pub use graphix_types::{
     AbstractTypeRegistry, BindId, CFlag, LambdaId, LambdaInstanceId, LibState, MINT_BASE,
-    PrintFlag, SourcePosition, abstract_value, block_component, dbg_flag, defetyp, env,
-    err, errf, expr, format_with_flags, ide, is_block_component, is_do_block,
+    PrintFlag, SourcePosition, abstract_value, arg, block_component, dbg_flag, defetyp,
+    env, err, errf, expr, format_with_flags, ide, is_block_component, is_do_block,
     is_fn_block, is_lowered, is_method_block, list, mod_root, place_component, reference,
     rep, shared_map, tracked, typ, valarray_of,
 };

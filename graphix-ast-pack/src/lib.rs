@@ -15,6 +15,8 @@ use std::{
 };
 use walkdir::WalkDir;
 
+pub mod sig;
+
 /// The package name as `defpackage!` computes it: the crate name with
 /// hyphens as underscores and the `graphix_package_` prefix stripped (a
 /// package crate may not rename its lib target, so its crate name is its
@@ -42,7 +44,8 @@ fn vfs_path(package: &str, rel: &Path) -> String {
 }
 
 /// Parse and pack every `.gx`/`.gxi` under `src/graphix` (except `main.gx`,
-/// the standalone user program) into `OUT_DIR/graphix_ast.pack`.
+/// the standalone user program) into `OUT_DIR/graphix_ast.pack`, and write
+/// `OUT_DIR/graphix_sig.rs`, the [`sig`] module `defpackage!` includes.
 /// Call from a package `build.rs`.
 pub fn emit() -> Result<()> {
     let manifest =
@@ -50,6 +53,7 @@ pub fn emit() -> Result<()> {
     let src_dir = PathBuf::from(&manifest).join("src").join("graphix");
     let out_dir = env::var("OUT_DIR").context("OUT_DIR not set")?;
     let blob_path = PathBuf::from(&out_dir).join("graphix_ast.pack");
+    let sig_path = PathBuf::from(&out_dir).join("graphix_sig.rs");
     let package = package_name()?;
     println!("cargo:rerun-if-changed={}", src_dir.display());
 
@@ -57,10 +61,13 @@ pub fn emit() -> Result<()> {
     if !src_dir.exists() {
         fs::write(&blob_path, &serialize::pack_index(&[])?)
             .with_context(|| format!("writing {blob_path:?}"))?;
+        fs::write(&sig_path, sig::Sigs::default().write())
+            .with_context(|| format!("writing {sig_path:?}"))?;
         return Ok(());
     }
 
     let mut entries: Vec<(ArcStr, ArcStr, Bytes)> = Vec::new();
+    let mut sigs = sig::Sigs::default();
     for entry in WalkDir::new(&src_dir).sort_by_file_name() {
         let entry = entry?;
         let path = entry.path();
@@ -89,6 +96,7 @@ pub fn emit() -> Result<()> {
         let packed = if is_gx {
             let exprs =
                 parser::parse(ori).with_context(|| format!("parsing {path:?}"))?;
+            sigs.add(&rel.to_string_lossy(), &exprs)?;
             serialize::pack_module(&exprs)?
         } else {
             let sig =
@@ -100,5 +108,7 @@ pub fn emit() -> Result<()> {
 
     let blob = serialize::pack_index(&entries)?;
     fs::write(&blob_path, &blob).with_context(|| format!("writing {blob_path:?}"))?;
+    fs::write(&sig_path, sigs.write())
+        .with_context(|| format!("writing {sig_path:?}"))?;
     Ok(())
 }

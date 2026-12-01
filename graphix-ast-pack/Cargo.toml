@@ -9,5 +9,6 @@ graphix-types = { version = "0.9.0", path = "../graphix-types" }
 anyhow = { workspace = true }
 arcstr = { workspace = true }
 bytes = { workspace = true }
+compact_str = { workspace = true }
 netidx-core = { workspace = true }
 walkdir = { workspace = true }

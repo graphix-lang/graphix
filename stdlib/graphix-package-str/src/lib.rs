@@ -13,6 +13,7 @@ use graphix_compiler::{
     rep,
     typ::{FnType, TVal, Type},
 };
+use graphix_derive::{builtin, defpackage};
 use graphix_package_core::{ErrorText, FastMemo, cast_target, spread};
 use netidx::{path::Path, subscriber::Value};
 use netidx_derive::FromValue;
@@ -21,34 +22,7 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::cell::RefCell;
 
-/// A fast builtin over one string argument `$s`, its value `$e`.
-macro_rules! str_fn {
-    ($name:ident, $ev:ident, $builtin:literal, $fc:ident, |$s:ident| $e:expr) => {
-        fn $fc(args: &[Value]) -> Option<Value> {
-            match args {
-                [Value::String($s)] => Some($e),
-                _ => None,
-            }
-        }
-
-        graphix_package_core::fast_builtin!($name, $ev, $builtin, $fc);
-    };
-}
-
-/// A fast builtin over a pattern `$p` and then a string `$s`, its value
-/// `$e`.
-macro_rules! str_pat_fn {
-    ($name:ident, $ev:ident, $builtin:literal, $fc:ident, |$p:ident, $s:ident| $e:expr) => {
-        fn $fc(args: &[Value]) -> Option<Value> {
-            match args {
-                [Value::String($p), Value::String($s)] => Some($e),
-                _ => None,
-            }
-        }
-
-        graphix_package_core::fast_builtin!($name, $ev, $builtin, $fc);
-    };
-}
+static STR_ERROR: ArcStr = literal!("StrError");
 
 /// A string, or null for none.
 fn some_str(s: Option<&str>) -> Value {
@@ -63,116 +37,109 @@ fn some_pair(p: Option<(&str, &str)>) -> Value {
     }
 }
 
-str_pat_fn!(StartsWith, StartsWithEv, "str_starts_with", fc_starts_with, |p, s| {
-    Value::Bool(s.starts_with(&**p))
-});
-str_pat_fn!(EndsWith, EndsWithEv, "str_ends_with", fc_ends_with, |p, s| {
-    Value::Bool(s.ends_with(&**p))
-});
-str_pat_fn!(Contains, ContainsEv, "str_contains", fc_contains, |p, s| {
-    Value::Bool(s.contains(&**p))
-});
-str_pat_fn!(StripPrefix, StripPrefixEv, "str_strip_prefix", fc_strip_prefix, |p, s| {
-    some_str(s.strip_prefix(&**p))
-});
-str_pat_fn!(StripSuffix, StripSuffixEv, "str_strip_suffix", fc_strip_suffix, |p, s| {
-    some_str(s.strip_suffix(&**p))
-});
-str_pat_fn!(
-    StringSplitOnce,
-    StringSplitOnceEv,
-    "str_split_once",
-    fc_split_once,
-    |p, s| some_pair(s.split_once(&**p))
-);
-str_pat_fn!(
-    StringRSplitOnce,
-    StringRSplitOnceEv,
-    "str_rsplit_once",
-    fc_rsplit_once,
-    |p, s| some_pair(s.rsplit_once(&**p))
-);
-str_pat_fn!(StringSplit, StringSplitEv, "str_split", fc_split, |p, s| strings(
-    s.split(&**p)
-));
-str_pat_fn!(StringRSplit, StringRSplitEv, "str_rsplit", fc_rsplit, |p, s| {
-    strings(s.rsplit(&**p))
-});
-str_fn!(Trim, TrimEv, "str_trim", fc_trim, |s| Value::String(s.trim().into()));
-str_fn!(TrimStart, TrimStartEv, "str_trim_start", fc_trim_start, |s| {
-    Value::String(s.trim_start().into())
-});
-str_fn!(TrimEnd, TrimEndEv, "str_trim_end", fc_trim_end, |s| {
-    Value::String(s.trim_end().into())
-});
-str_fn!(StringToLower, StringToLowerEv, "str_to_lower", fc_to_lower, |s| {
-    Value::String(s.to_lowercase().into())
-});
-str_fn!(StringToUpper, StringToUpperEv, "str_to_upper", fc_to_upper, |s| {
-    Value::String(s.to_uppercase().into())
-});
+fn strings<'a>(it: impl Iterator<Item = &'a str>) -> Value {
+    Value::Array(ValArray::from_iter(it.map(|s| Value::String(ArcStr::from(s)))))
+}
 
-fn fc_replace(args: &[Value]) -> Option<Value> {
-    match (&args[0], &args[1], &args[2]) {
-        (Value::String(pat), Value::String(rep), Value::String(val)) => {
-            Some(Value::String(val.replace(&**pat, &**rep).into()))
-        }
-        _ => None,
+#[builtin]
+fn str_starts_with(pfx: &str, s: &str) -> bool {
+    s.starts_with(pfx)
+}
+
+#[builtin]
+fn str_ends_with(sfx: &str, s: &str) -> bool {
+    s.ends_with(sfx)
+}
+
+#[builtin]
+fn str_contains(part: &str, s: &str) -> bool {
+    s.contains(part)
+}
+
+#[builtin]
+fn str_strip_prefix(pfx: &str, s: &str) -> Value {
+    some_str(s.strip_prefix(pfx))
+}
+
+#[builtin]
+fn str_strip_suffix(sfx: &str, s: &str) -> Value {
+    some_str(s.strip_suffix(sfx))
+}
+
+#[builtin]
+fn str_split_once(pat: &str, s: &str) -> Value {
+    some_pair(s.split_once(pat))
+}
+
+#[builtin]
+fn str_rsplit_once(pat: &str, s: &str) -> Value {
+    some_pair(s.rsplit_once(pat))
+}
+
+#[builtin]
+fn str_split(pat: &str, s: &str) -> Value {
+    strings(s.split(pat))
+}
+
+#[builtin]
+fn str_rsplit(pat: &str, s: &str) -> Value {
+    strings(s.rsplit(pat))
+}
+
+#[builtin]
+fn str_trim(s: &str) -> ArcStr {
+    s.trim().into()
+}
+
+#[builtin]
+fn str_trim_start(s: &str) -> ArcStr {
+    s.trim_start().into()
+}
+
+#[builtin]
+fn str_trim_end(s: &str) -> ArcStr {
+    s.trim_end().into()
+}
+
+#[builtin]
+fn str_to_lower(s: &str) -> ArcStr {
+    s.to_lowercase().into()
+}
+
+#[builtin]
+fn str_to_upper(s: &str) -> ArcStr {
+    s.to_uppercase().into()
+}
+
+#[builtin]
+fn str_replace(pat: &str, rep: &str, s: &str) -> ArcStr {
+    s.replace(pat, rep).into()
+}
+
+#[builtin]
+fn str_dirname(path: &str) -> Value {
+    match Path::dirname(path) {
+        // only an absolute path one level below the root has it as parent
+        None if path.starts_with('/') && path.len() > 1 => Value::String(literal!("/")),
+        None => Value::Null,
+        Some(dn) => Value::String(dn.into()),
     }
 }
 
-graphix_package_core::fast_builtin!(Replace, ReplaceEv, "str_replace", fc_replace);
-
-fn fc_dirname(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::String(path) => match Path::dirname(path) {
-            // only an absolute path one level below the root has it as parent
-            None if path.starts_with('/') && path.len() > 1 => {
-                Some(Value::String(literal!("/")))
-            }
-            None => Some(Value::Null),
-            Some(dn) => Some(Value::String(dn.into())),
-        },
-        _ => None,
-    }
+#[builtin]
+fn str_basename(path: &str) -> Value {
+    some_str(Path::basename(path))
 }
 
-graphix_package_core::fast_builtin!(Dirname, DirnameEv, "str_dirname", fc_dirname);
-
-fn fc_basename(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::String(path) => match Path::basename(path) {
-            None => Some(Value::Null),
-            Some(dn) => Some(Value::String(dn.into())),
-        },
-        _ => None,
-    }
+#[builtin]
+fn str_row_col(path: &str) -> Value {
+    let row_col = || {
+        let col = Path::basename(path)?;
+        let row = Path::basename(Path::dirname(path)?)?;
+        Some((row, col))
+    };
+    some_pair(row_col())
 }
-
-graphix_package_core::fast_builtin!(Basename, BasenameEv, "str_basename", fc_basename);
-
-fn fc_row_col(args: &[Value]) -> Option<Value> {
-    match &args[0] {
-        Value::String(path) => {
-            let col = match Path::basename(path) {
-                Some(s) => s,
-                None => return Some(Value::Null),
-            };
-            let parent = match Path::dirname(path) {
-                Some(s) => s,
-                None => return Some(Value::Null),
-            };
-            let row = match Path::basename(parent) {
-                Some(s) => s,
-                None => return Some(Value::Null),
-            };
-            Some(rep::tuple([Value::String(row.into()), Value::String(col.into())]))
-        }
-        _ => None,
-    }
-}
-
-graphix_package_core::fast_builtin!(RowCol, RowColEv, "str_row_col", fc_row_col);
 
 /// `f` over each string of `parts`, a collection's strings in its order;
 /// `None` where a part holds anything else.
@@ -186,14 +153,14 @@ fn each_part(parts: &[Value], mut f: impl FnMut(&str)) -> Option<()> {
     Some(())
 }
 
-fn fc_join(args: &[Value]) -> Option<Value> {
-    let [Value::String(sep), parts @ ..] = args else { return None };
-    if parts.is_empty() {
+#[builtin]
+fn str_join(sep: &str, args: &[Value]) -> Option<Value> {
+    if args.is_empty() {
         return None;
     }
     let mut buf: LPooled<String> = LPooled::take();
     let mut first = true;
-    each_part(parts, |c| {
+    each_part(args, |c| {
         if !first {
             buf.push_str(sep);
         }
@@ -203,20 +170,21 @@ fn fc_join(args: &[Value]) -> Option<Value> {
     Some(Value::String(ArcStr::from(buf.as_str())))
 }
 
-graphix_package_core::fast_builtin!(StringJoin, StringJoinEv, "str_join", fc_join);
-
-fn fc_concat(args: &[Value]) -> Option<Value> {
+#[builtin]
+fn str_concat(args: &[Value]) -> Option<Value> {
     let mut buf: LPooled<String> = LPooled::take();
     each_part(args, |c| buf.push_str(c))?;
     Some(Value::String(ArcStr::from(buf.as_str())))
 }
 
-graphix_package_core::fast_builtin!(
-    StringConcat,
-    StringConcatEv,
-    "str_concat",
-    fc_concat
-);
+/// The one char a string holds.
+fn one_char(s: &str) -> Option<char> {
+    let mut cs = s.chars();
+    match (cs.next(), cs.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
 
 fn build_escape(esc: Value) -> Result<Escape> {
     fn escape_non_printing(c: char) -> bool {
@@ -230,14 +198,14 @@ fn build_escape(esc: Value) -> Result<Escape> {
         tr: SmallVec<[Value; 8]>,
     }
     let Fields { escape, escape_char, tr } = esc.cast_to().context("parse escape")?;
-    let Some(escape_char) = one_char(&Value::String(escape_char)) else {
+    let Some(escape_char) = one_char(&escape_char) else {
         bail!("expected a single escape char")
     };
     let to_escape = escape.chars().collect::<SmallVec<[char; 32]>>();
     let tr = tr
         .iter()
         .map(|kv| match rep::read_tuple(kv).map(rep::Parts::elems) {
-            Some([key @ Value::String(k), Value::String(v)]) => match one_char(key) {
+            Some([Value::String(k), Value::String(v)]) => match one_char(k) {
                 Some(c) => Ok((c, v.as_str())),
                 None => bail!("escape: tr key {k} is invalid, expected 1 character"),
             },
@@ -254,128 +222,72 @@ thread_local! {
 /// Run `f` over the escape table `esc` configures; an invalid
 /// configuration is the `StrError` value.
 fn with_escape(esc: &Value, f: impl FnOnce(&Escape) -> Value) -> Value {
-    static TAG: ArcStr = literal!("StrError");
     ESCAPES.with(|c| {
         c.borrow_mut()
             .with(esc, || build_escape(esc.clone()), f)
-            .unwrap_or_else(|e| errf!(TAG, "escape: invalid argument {e:#}"))
+            .unwrap_or_else(|e| errf!(STR_ERROR, "escape: invalid argument {e:#}"))
     })
 }
 
-macro_rules! escape_fn {
-    ($ev:ident, $name:ident, $builtin:literal, $fc:ident, $escape:ident) => {
-        fn $fc(args: &[Value]) -> Option<Value> {
-            match args {
-                [esc, Value::String(s)] => Some(with_escape(esc, |esc| {
-                    Value::String(ArcStr::from(esc.$escape(s)))
-                })),
-                _ => None,
-            }
-        }
-
-        graphix_package_core::fast_builtin!($name, $ev, $builtin, $fc);
-    };
+#[builtin]
+fn str_escape(esc: &Value, s: &str) -> Value {
+    with_escape(esc, |esc| Value::String(ArcStr::from(esc.escape(s))))
 }
 
-escape_fn!(StringEscapeEv, StringEscape, "str_escape", fc_escape, escape);
-escape_fn!(StringUnescapeEv, StringUnescape, "str_unescape", fc_unescape, unescape);
-
-fn strings<'a>(it: impl Iterator<Item = &'a str>) -> Value {
-    Value::Array(ValArray::from_iter(it.map(|s| Value::String(ArcStr::from(s)))))
+#[builtin]
+fn str_unescape(esc: &Value, s: &str) -> Value {
+    with_escape(esc, |esc| Value::String(ArcStr::from(esc.unescape(s))))
 }
 
-macro_rules! string_splitn {
-    ($ev:ident, $name:ident, $builtin:literal, $fc:ident, $fn:ident) => {
-        fn $fc(args: &[Value]) -> Option<Value> {
-            static TAG: ArcStr = literal!("StrError");
-            match args {
-                [Value::String(pat), Value::I64(n), Value::String(s)] if *n > 0 => {
-                    Some(strings(s.$fn(*n as usize, &**pat)))
-                }
-                [_, Value::I64(n), _] => Some(errf!(TAG, "#n must be > 0, got {n}")),
-                _ => None,
-            }
-        }
-
-        graphix_package_core::fast_builtin!($name, $ev, $builtin, $fc);
-    };
-}
-
-string_splitn!(StringSplitNEv, StringSplitN, "str_splitn", fc_splitn, splitn);
-string_splitn!(StringRSplitNEv, StringRSplitN, "str_rsplitn", fc_rsplitn, rsplitn);
-
-/// The one char a string holds.
-fn one_char(v: &Value) -> Option<char> {
-    let Value::String(s) = v else { return None };
-    let mut cs = s.chars();
-    match (cs.next(), cs.next()) {
-        (Some(c), None) => Some(c),
-        _ => None,
+/// What `parts` gives for a positive `n`, or the error.
+fn at_most<'a, I: Iterator<Item = &'a str>>(
+    n: i64,
+    parts: impl FnOnce(usize) -> I,
+) -> Value {
+    match n > 0 {
+        true => strings(parts(n as usize)),
+        false => errf!(STR_ERROR, "#n must be > 0, got {n}"),
     }
 }
 
-/// The escape and separator chars of a split, each one char and not the
-/// other: an escape that is the separator would escape every separator.
-fn esc_sep(tag: &ArcStr, esc: &Value, sep: &Value) -> Result<(char, char), Value> {
-    let esc = one_char(esc).ok_or_else(|| err!(tag, "invalid escape char"))?;
-    let sep = one_char(sep).ok_or_else(|| err!(tag, "invalid separator"))?;
-    match esc == sep {
-        true => Err(err!(tag, "escape and separator must differ")),
-        false => Ok((esc, sep)),
-    }
+#[builtin]
+fn str_splitn(pat: &str, n: i64, s: &str) -> Value {
+    at_most(n, |n| s.splitn(n, pat))
+}
+
+#[builtin]
+fn str_rsplitn(pat: &str, n: i64, s: &str) -> Value {
+    at_most(n, |n| s.rsplitn(n, pat))
 }
 
 /// `s` split into at most `n` parts at `sep` where `esc` does not escape
-/// it, or the error `tag` names a bad `esc` or `sep` by.
-fn split_esc(
-    tag: &ArcStr,
-    n: usize,
-    esc: &Value,
-    sep: &Value,
-    s: &Value,
-) -> Option<Value> {
-    let (esc, sep) = match esc_sep(tag, esc, sep) {
-        Ok(es) => es,
-        Err(e) => return Some(e),
+/// it. Each is one char and not the other: an escape that is the
+/// separator would escape every separator.
+fn split_esc(n: usize, esc: &str, sep: &str, s: &str) -> Value {
+    let Some(esc) = one_char(esc) else {
+        return err!(STR_ERROR, "invalid escape char");
     };
-    match s {
-        Value::String(s) => Some(strings(split_escaped(s, esc, sep, n))),
-        _ => None,
+    let Some(sep) = one_char(sep) else {
+        return err!(STR_ERROR, "invalid separator");
+    };
+    match esc == sep {
+        true => err!(STR_ERROR, "escape and separator must differ"),
+        false => strings(split_escaped(s, esc, sep, n)),
     }
 }
 
-fn fc_split_escaped(args: &[Value]) -> Option<Value> {
-    static TAG: ArcStr = literal!("StrError");
-    match args {
-        [esc, sep, s] => split_esc(&TAG, usize::MAX, esc, sep, s),
-        _ => None,
-    }
+#[builtin]
+fn str_split_escaped(esc: &str, sep: &str, s: &str) -> Value {
+    split_esc(usize::MAX, esc, sep, s)
 }
 
-graphix_package_core::fast_builtin!(
-    StringSplitEscaped,
-    StringSplitEscapedEv,
-    "str_split_escaped",
-    fc_split_escaped
-);
-
-fn fc_splitn_escaped(args: &[Value]) -> Option<Value> {
-    static TAG: ArcStr = literal!("StrError");
-    match args {
-        [Value::I64(n), esc, sep, s] if *n > 0 => {
-            split_esc(&TAG, *n as usize, esc, sep, s)
-        }
-        [Value::I64(n), ..] => Some(errf!(TAG, "#n must be > 0, got {n}")),
-        _ => None,
+#[builtin]
+fn str_splitn_escaped(n: i64, esc: &str, sep: &str, s: &str) -> Value {
+    match n > 0 {
+        true => split_esc(n as usize, esc, sep, s),
+        false => errf!(STR_ERROR, "#n must be > 0, got {n}"),
     }
 }
-
-graphix_package_core::fast_builtin!(
-    StringSplitNEscaped,
-    StringSplitNEscapedEv,
-    "str_splitn_escaped",
-    fc_splitn_escaped
-);
 
 /// The most text sprintf writes, as much as `buffer::encode` pads: a
 /// width or precision from data allocates no further.
@@ -398,9 +310,8 @@ impl std::fmt::Write for Capped<'_> {
     }
 }
 
-fn fc_sprintf(env: &Env, _ft: &FnType, args: &[Value]) -> Option<Value> {
-    static TAG: ArcStr = literal!("StrError");
-    let [Value::String(fmt), rest @ ..] = args else { return None };
+#[builtin(typed)]
+fn str_sprintf(env: &Env, _ft: &FnType, fmt: &str, args: &[Value]) -> Value {
     let composite = |v: &Value| {
         matches!(
             v,
@@ -408,8 +319,8 @@ fn fc_sprintf(env: &Env, _ft: &FnType, args: &[Value]) -> Option<Value> {
         )
     };
     let mut printed: LPooled<Vec<Value>> = LPooled::take();
-    if rest.iter().any(composite) {
-        printed.extend(rest.iter().map(|v| match v {
+    if args.iter().any(composite) {
+        printed.extend(args.iter().map(|v| match v {
             v if composite(v) => {
                 let v = TVal { env, typ: &Type::Any, v };
                 Value::String(format_compact!("{v}").as_str().into())
@@ -417,61 +328,42 @@ fn fc_sprintf(env: &Env, _ft: &FnType, args: &[Value]) -> Option<Value> {
             v => v.clone(),
         }));
     }
-    let rest = if printed.is_empty() { rest } else { &printed[..] };
+    let args = if printed.is_empty() { args } else { &printed[..] };
     let mut buf: LPooled<String> = LPooled::take();
     let mut out = Capped { buf: &mut buf, over: false };
-    match netidx_value::printf(&mut out, fmt, rest) {
-        Ok(_) => Some(Value::String(ArcStr::from(buf.as_str()))),
+    match netidx_value::printf(&mut out, fmt, args) {
+        Ok(_) => Value::String(ArcStr::from(buf.as_str())),
         Err(_) if out.over => {
-            Some(errf!(TAG, "the result exceeds the {MAX_SPRINTF} byte limit"))
+            errf!(STR_ERROR, "the result exceeds the {MAX_SPRINTF} byte limit")
         }
-        Err(e) => Some(errf!(TAG, "{e}")),
+        Err(e) => errf!(STR_ERROR, "{e}"),
     }
 }
 
-graphix_package_core::typed_fast_builtin!(Sprintf, SprintfEv, "str_sprintf", fc_sprintf);
-
-graphix_package_core::fast_builtin!(Len, LenEv, "str_len", str_len);
-
-fn str_len(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::String(s)] => Some(Value::I64(s.len() as i64)),
-        _ => None,
-    }
+#[builtin]
+fn str_len(s: &str) -> i64 {
+    s.len() as i64
 }
 
-graphix_package_core::fast_builtin!(CharLen, CharLenEv, "str_char_len", str_char_len);
-
-fn str_char_len(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::String(s)] => Some(Value::I64(s.chars().count() as i64)),
-        _ => None,
-    }
+#[builtin]
+fn str_char_len(s: &str) -> i64 {
+    s.chars().count() as i64
 }
 
-fn fc_sub(args: &[Value]) -> Option<Value> {
-    match args {
-        [Value::I64(start), Value::I64(len), Value::String(s)]
-            if *start >= 0 && *len >= 0 =>
-        {
-            // the byte bounds of chars [start, start + len), cut at the end
-            let a = s.char_indices().nth(*start as usize).map_or(s.len(), |(i, _)| i);
-            let b =
-                s[a..].char_indices().nth(*len as usize).map_or(s.len(), |(i, _)| a + i);
-            Some(Value::String(match (a, b) {
-                (0, b) if b == s.len() => s.clone(),
-                (a, b) => ArcStr::from(&s[a..b]),
-            }))
-        }
-        [Value::I64(start), Value::I64(len), _] => {
-            let (arg, n) = if *start < 0 { ("#start", start) } else { ("#len", len) };
-            Some(errf!(literal!("StrError"), "{arg} must be non negative, got {n}"))
-        }
-        _ => None,
+#[builtin]
+fn str_sub(start: i64, len: i64, s: &ArcStr) -> Value {
+    if start < 0 || len < 0 {
+        let (arg, n) = if start < 0 { ("#start", start) } else { ("#len", len) };
+        return errf!(STR_ERROR, "{arg} must be non negative, got {n}");
     }
+    // the byte bounds of chars [start, start + len), cut at the end
+    let a = s.char_indices().nth(start as usize).map_or(s.len(), |(i, _)| i);
+    let b = s[a..].char_indices().nth(len as usize).map_or(s.len(), |(i, _)| a + i);
+    Value::String(match (a, b) {
+        (0, b) if b == s.len() => s.clone(),
+        (a, b) => ArcStr::from(&s[a..b]),
+    })
 }
-
-graphix_package_core::fast_builtin!(Sub, SubEv, "str_sub", fc_sub);
 
 /// Nothing, logged: `name`'s result is larger than can be allocated.
 fn too_large(name: &str) -> Option<Value> {
@@ -482,24 +374,19 @@ fn too_large(name: &str) -> Option<Value> {
     None
 }
 
-fn fc_repeat(args: &[Value]) -> Option<Value> {
-    let [Value::String(s), Value::I64(n)] = args else { return None };
-    match ArcStr::try_repeat(s, usize::try_from(*n).unwrap_or(0)) {
+#[builtin]
+fn str_repeat(s: &str, n: i64) -> Option<Value> {
+    match ArcStr::try_repeat(s, usize::try_from(n).unwrap_or(0)) {
         Some(s) => Some(Value::String(s)),
         None => too_large("str::repeat"),
     }
 }
 
-graphix_package_core::fast_builtin!(Repeat, RepeatEv, "str_repeat", fc_repeat);
-
 /// `s` made `width` characters long by `fill`, repeated before it
 /// (`start`) or after it; `s` itself where it is that long already or
 /// `fill` is empty.
-fn pad(name: &str, args: &[Value], start: bool) -> Option<Value> {
-    let [Value::String(fill), Value::String(s), Value::I64(width)] = args else {
-        return None;
-    };
-    let missing = usize::try_from(*width).unwrap_or(0).saturating_sub(s.chars().count());
+fn pad(name: &str, fill: &str, s: &ArcStr, width: i64, start: bool) -> Option<Value> {
+    let missing = usize::try_from(width).unwrap_or(0).saturating_sub(s.chars().count());
     if missing == 0 || fill.is_empty() {
         return Some(Value::String(s.clone()));
     }
@@ -522,25 +409,27 @@ fn pad(name: &str, args: &[Value], start: bool) -> Option<Value> {
     Some(Value::String(ArcStr::from(out.as_str())))
 }
 
-fn fc_pad_start(args: &[Value]) -> Option<Value> {
-    pad("str::pad_start", args, true)
+#[builtin]
+fn str_pad_start(fill: &str, s: &ArcStr, width: i64) -> Option<Value> {
+    pad("str::pad_start", fill, s, width, true)
 }
 
-fn fc_pad_end(args: &[Value]) -> Option<Value> {
-    pad("str::pad_end", args, false)
+#[builtin]
+fn str_pad_end(fill: &str, s: &ArcStr, width: i64) -> Option<Value> {
+    pad("str::pad_end", fill, s, width, false)
 }
 
-graphix_package_core::fast_builtin!(PadStart, PadStartEv, "str_pad_start", fc_pad_start);
-graphix_package_core::fast_builtin!(PadEnd, PadEndEv, "str_pad_end", fc_pad_end);
+#[builtin]
+fn str_find(pat: &str, s: &str) -> Value {
+    match s.find(pat) {
+        None => Value::Null,
+        Some(at) => Value::I64(s[..at].chars().count() as i64),
+    }
+}
 
-str_pat_fn!(Find, FindEv, "str_find", fc_find, |pat, s| match s.find(&**pat) {
-    None => Value::Null,
-    Some(at) => Value::I64(s[..at].chars().count() as i64),
-});
-
-fn fc_parse(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
+#[builtin(typed, cached)]
+fn str_parse(env: &Env, ft: &FnType, s: &ArcStr) -> Option<Value> {
     static TAG: ArcStr = literal!("ParseError");
-    let [Value::String(s)] = args else { return None };
     // every failure is the declared ParseError
     let Some(typ) = cast_target(&ft.rtype) else {
         return Some(errf!(TAG, "parse requires a concrete type annotation"));
@@ -587,44 +476,42 @@ fn fc_parse(env: &Env, ft: &FnType, args: &[Value]) -> Option<Value> {
     })
 }
 
-graphix_package_core::typed_fast_builtin!(Parse, ParseEv, "str_parse", fc_parse; cached);
-
-graphix_derive::defpackage! {
+defpackage! {
     builtins => [
-        StartsWith,
-        EndsWith,
-        Contains,
-        StripPrefix,
-        StripSuffix,
-        Trim,
-        TrimStart,
-        TrimEnd,
-        Replace,
-        Dirname,
-        Basename,
-        RowCol,
-        StringJoin,
-        StringConcat,
-        StringEscape,
-        StringUnescape,
-        StringSplit,
-        StringRSplit,
-        StringSplitN,
-        StringRSplitN,
-        StringSplitOnce,
-        StringRSplitOnce,
-        StringSplitEscaped,
-        StringSplitNEscaped,
-        StringToLower,
-        StringToUpper,
-        Sprintf,
-        Len,
-        CharLen,
-        Sub,
-        Repeat,
-        PadStart,
-        PadEnd,
-        Find,
-        Parse,
+        str_starts_with,
+        str_ends_with,
+        str_contains,
+        str_strip_prefix,
+        str_strip_suffix,
+        str_trim,
+        str_trim_start,
+        str_trim_end,
+        str_replace,
+        str_dirname,
+        str_basename,
+        str_row_col,
+        str_join,
+        str_concat,
+        str_escape,
+        str_unescape,
+        str_split,
+        str_rsplit,
+        str_splitn,
+        str_rsplitn,
+        str_split_once,
+        str_rsplit_once,
+        str_split_escaped,
+        str_splitn_escaped,
+        str_to_lower,
+        str_to_upper,
+        str_sprintf,
+        str_len,
+        str_char_len,
+        str_sub,
+        str_repeat,
+        str_pad_start,
+        str_pad_end,
+        str_find,
+        str_parse,
     ],
 }

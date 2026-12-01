@@ -9,6 +9,7 @@ mod ids;
 pub use ids::{AddrMap, AddrSet, MINT_BASE};
 
 pub mod abstract_value;
+pub mod arg;
 pub(crate) mod dbgenv;
 pub mod env;
 pub mod eval_pool;

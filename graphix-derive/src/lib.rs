@@ -487,6 +487,8 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         }
     });
     quote! {
+        include!(concat!(env!("OUT_DIR"), "/graphix_sig.rs"));
+
         pub struct P;
 
         #custom_helpers
@@ -630,4 +632,192 @@ mod test {
         let want = quote!(include_str!(#main)).to_string();
         assert!(got.contains(&want), "{got}");
     }
+}
+
+/// What `#[builtin(..)]` is given.
+#[derive(Default)]
+struct BuiltinOpts {
+    /// `cached`: no fast call, so the node-walk keeps its last answer
+    /// while its arguments are stale and fused code never calls it.
+    cached: bool,
+    /// `ordered(param)`: the parameter whose arguments it orders.
+    ordered: Option<Ident>,
+    /// `check = path`: its `EvalCached::check`.
+    check: Option<syn::Path>,
+    /// `typed`: the function's first two parameters are the env and the
+    /// call site's resolved function type, for a builtin its types
+    /// direct.
+    typed: bool,
+}
+
+impl syn::parse::Parse for BuiltinOpts {
+    fn parse(input: syn::parse::ParseStream) -> Result<Self> {
+        let mut opts = Self::default();
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            match key.to_string().as_str() {
+                "cached" => opts.cached = true,
+                "typed" => opts.typed = true,
+                "ordered" => {
+                    let inner;
+                    syn::parenthesized!(inner in input);
+                    opts.ordered = Some(inner.parse()?)
+                }
+                "check" => {
+                    input.parse::<Token![=]>()?;
+                    opts.check = Some(input.parse()?)
+                }
+                _ => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "expected `cached`, `typed`, `ordered(param)` or `check = path`",
+                    ));
+                }
+            }
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(opts)
+    }
+}
+
+fn builtin_impl(opts: BuiltinOpts, f: syn::ItemFn) -> Result<TokenStream> {
+    let name = &f.sig.ident;
+    if let Some(g) = f.sig.generics.params.first() {
+        return Err(syn::Error::new_spanned(g, "a builtin function is not generic"));
+    }
+    let params = f.sig.inputs.iter().map(|input| match input {
+        syn::FnArg::Typed(pt) => match &*pt.pat {
+            Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() => {
+                Ok((&p.ident, &*pt.ty))
+            }
+            p => Err(syn::Error::new_spanned(
+                p,
+                "a builtin's parameter is a name: the one its Graphix signature gives it",
+            )),
+        },
+        syn::FnArg::Receiver(r) => {
+            Err(syn::Error::new_spanned(r, "a builtin function takes no `self`"))
+        }
+    });
+    let mut params = params.collect::<Result<Vec<_>>>()?;
+    // what a typed builtin takes ahead of its arguments
+    let ahead = match opts.typed {
+        false => quote! {},
+        true if params.len() < 2 => {
+            return Err(syn::Error::new_spanned(
+                &f.sig,
+                "a typed builtin takes the env and the call's function type first",
+            ));
+        }
+        true => {
+            params.drain(..2);
+            quote! { env, typ, }
+        }
+    };
+    if let Some(check) = opts.check.as_ref().filter(|_| opts.typed) {
+        return Err(syn::Error::new_spanned(check, "a typed builtin has no `check`"));
+    }
+    if let Some(p) = opts.ordered.as_ref().filter(|_| opts.typed) {
+        return Err(syn::Error::new_spanned(p, "a typed builtin is not `ordered`"));
+    }
+    let syn::ReturnType::Type(_, ret) = &f.sig.output else {
+        return Err(syn::Error::new_spanned(
+            &f.sig,
+            "a builtin answers a value: give it a return type",
+        ));
+    };
+    let vis = &f.vis;
+    let lit = name.to_string();
+    let names = params.iter().map(|(n, _)| n).collect::<Vec<_>>();
+    let fast = quote::format_ident!("__{name}_fast");
+    let ev = quote::format_ident!("__{name}_ev");
+    // spanned as the function is, so that what its signature lacks is
+    // reported there, by name
+    let at = name.span();
+    let sig = quote::quote_spanned! { at => crate::sig::#name };
+    let take = quote::quote_spanned! { at =>
+        let #sig::Args { #(#names),* } = #sig::args(args);
+    };
+    let arg = quote! { ::graphix_compiler::arg };
+    let core = quote! { ::graphix_package_core };
+    let reads = params.iter().map(|(n, t)| {
+        quote! { let #n = #arg::Slot::<#sig::kind::#n, #t>::read(#n)?; }
+    });
+    let fastcall = match (opts.cached, opts.typed) {
+        (true, _) => quote! { None },
+        (false, false) => quote! { Some(::graphix_compiler::FastCall::Plain(#fast)) },
+        (false, true) => quote! { Some(::graphix_compiler::FastCall::Typed(#fast)) },
+    };
+    let wrapped = match &opts.ordered {
+        None => quote! { #core::CachedArgs<#ev> },
+        Some(p) => quote! {
+            #core::CachedArgs<
+                #core::OrderChecked<#ev, { #sig::index::#p }, { #sig::end::#p }>,
+            >
+        },
+    };
+    let check = opts.check.iter();
+    let body = quote! {
+        #take
+        #(#reads)*
+        <#ret as #arg::Ret<#sig::Ret>>::ret(#name(#ahead #(#names),*))
+    };
+    let value = quote! { ::netidx_value::Value };
+    Ok(match opts.typed {
+        false => quote! {
+            #f
+
+            #[doc(hidden)]
+            fn #fast(args: &[#value]) -> ::core::option::Option<#value> {
+                #body
+            }
+
+            #core::fast_builtin!(
+                @impl #[doc(hidden)] #vis #name, #ev, #lit, #fast, #fastcall, #wrapped
+                #(, #check)*
+            );
+        },
+        true => quote! {
+            #f
+
+            #[doc(hidden)]
+            fn #fast(
+                env: &::graphix_compiler::env::Env,
+                typ: &::graphix_compiler::typ::FnType,
+                args: &[#value],
+            ) -> ::core::option::Option<#value> {
+                #body
+            }
+
+            #core::typed_fast_builtin!(
+                @impl #[doc(hidden)] #vis #name, #ev, #lit, #fast, #fastcall
+            );
+        },
+    })
+}
+
+/// A pure builtin from a Rust function named as Graphix binds it
+/// (`'pkg_name`), whose parameters are the Graphix signature's by name,
+/// in any order. A parameter the signature lacks, one left out, a Rust
+/// type that does not read its Graphix type's kind
+/// (`graphix_compiler::arg`) and a name the package binds nowhere are
+/// compile errors. The variadic arguments are a parameter `args:
+/// &[Value]`. The builtin's type is named as the function is: list it in
+/// `defpackage!`'s `builtins`.
+///
+/// `#[builtin(cached)]` gives it no fast call: the node-walk keeps its
+/// last answer while its arguments are stale, and fused code never calls
+/// it. `ordered(param)` names the parameter whose arguments it orders,
+/// `check = path` its `EvalCached::check`, and `typed` says its first two
+/// parameters are the `&Env` and the call's resolved `&FnType`.
+#[proc_macro_attribute]
+pub fn builtin(
+    attr: proc_macro::TokenStream,
+    item: proc_macro::TokenStream,
+) -> proc_macro::TokenStream {
+    let opts = parse_macro_input!(attr as BuiltinOpts);
+    let f = parse_macro_input!(item as syn::ItemFn);
+    builtin_impl(opts, f).unwrap_or_else(|e| e.to_compile_error()).into()
 }

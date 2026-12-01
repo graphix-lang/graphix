@@ -2,6 +2,9 @@
     html_logo_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg",
     html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
 )]
+// what `#[builtin]` and the generated `sig` module name this crate by
+extern crate self as graphix_package_core;
+
 use ahash::AHashSet;
 use anyhow::{Result, bail};
 use arcstr::{ArcStr, literal};
@@ -1472,6 +1475,7 @@ macro_rules! fast_builtin {
     };
     (@impl $(#[$meta:meta])* $vis:vis $alias:ident, $ev:ident, $name:literal, $fc:path, $fast:expr, $wrapped:ty $(, $check:path)?) => {
         $(#[$meta])*
+        #[allow(non_camel_case_types)]
         #[derive(Debug, Default)]
         $vis struct $ev;
         $crate::unit_image_state!($ev);
@@ -1501,6 +1505,7 @@ macro_rules! fast_builtin {
             )?
         }
 
+        #[allow(non_camel_case_types)]
         $vis type $alias = $wrapped;
     };
 }
@@ -1608,6 +1613,7 @@ macro_rules! typed_fast_builtin {
     };
     (@impl $(#[$meta:meta])* $vis:vis $alias:ident, $ev:ident, $name:literal, $fc:path, $fast:expr) => {
         $(#[$meta])*
+        #[allow(non_camel_case_types)]
         #[derive(Debug, Default)]
         $vis struct $ev {
             resolved: Option<::graphix_compiler::typ::FnType>,
@@ -1666,6 +1672,7 @@ macro_rules! typed_fast_builtin {
             }
         }
 
+        #[allow(non_camel_case_types)]
         $vis type $alias = $crate::CachedArgs<$ev>;
     };
 }

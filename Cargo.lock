@@ -2457,6 +2457,7 @@ dependencies = [
  "anyhow",
  "arcstr",
  "bytes",
+ "compact_str",
  "graphix-types",
  "netidx-core",
  "walkdir",
