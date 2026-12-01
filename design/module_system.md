@@ -286,229 +286,132 @@ retirements does not put each back one at a time. Pins:
 `static_callees_tests::a_view_takes_in_only_what_changed_since_its_table`
 and `env::test::unshared_pairs_hold_every_difference_and_little_else`.
 
-A reload joins its new body's binding before the body it replaces
-retires; while the new source compiles, the replaced body's bindings
-are no names of the variable (`StaticCallees::set_aside`), so a write
-it made marks nothing the reload sees. The retirement drops the writes
-the replaced body made through its binding and had not landed, a
-reference to that binding alive or not, while a write made through the
-val waiting across the reload lands on the new body.
+**A dynamic module load retires whole.** A reload joins its new body's
+binding before the body it replaces retires; while the new source compiles,
+the replaced body's bindings are no names of the variable
+(`StaticCallees::set_aside`), so a write it made marks nothing the reload
+sees. On a failed compile the set-aside body is put back intact
+(`Module::put_back`, `Retire::Rollback`) and runs on unchanged.
 
-**A binding that leaves its join is a variable of its own again.** It
-leaves at its retirement by a reload, and at its body's deletion (a slot
-of a function whose body declares the module) unless values name both
-it and its val. Where a function value or a reference still names it
-(`Lives::pinned`), it keeps what the val's variable held at that moment
-as its own, that cycle's fire included (`RtView::store_own`), and the
-readers registered through it go with it, with the fires they are owed
-(`GXRt::set_var_aliases`, `alias_reads`). This is the rule of a deleted
-slot (`design/activation_state.md`, Closure lifetimes): the capture is
-kept alive, its initializer no longer runs.
+On a successful reload (`Retire::Reload`) or module deletion
+(`Retire::Delete`), the previous load retires whole (`Module::retire`,
+`LoadToken::retire`):
 
-At a reload (`ExecCtx::forget_binding`) the val goes on as the new
-body's. So a function saved from a module is a closure over the
-bindings of the body it was made in, whenever it is first called, and
-an instance of it alive at the reload is too. After a reload it reads
-what that body's bindings last held; a write through the val reaches
-the new body alone, and a write through the saved function the retired
-binding alone. Code that wants the new body calls through the module
-again. A forked branch that retires a binding stops naming it the val's
-there and then, and so does each branch that merges it, so a first call
-later in the reload's own cycle reads the retired binding too.
+- **Identity and lifetime (`LoadToken`, `ActiveLoads`).** Each dynamic
+  load mints a `LoadToken` carrying its `outer` load, `scope`, `key`,
+  `interface`, an atomic `retired` flag, the module's `reload_var: BindId`,
+  and a live-only state holding the load's private abstract types and its
+  import tables (`LoadToken::keep_names`, `names_at`: concurrent live
+  instances of a function declaring `mod d dynamic` share one
+  `scope.lexical`, so each live load reads its own tables while live;
+  `LoadToken::retire` clears `names` immediately). A lexical view carries
+  `ActiveLoads { own, callers }`: `own` is the load a definition belongs
+  to, and `callers` is a flat deduplicated list of other loads whose
+  generic call instantiated it (`ActiveLoads::called_in`). A function value
+  retires as soon as *any* token in its `ActiveLoads` retires
+  (`ActiveLoads::is_retired`).
+- **Invalidation and walk pruning (`CallSite::load_watch`).** Calls
+  through the module (`d::f(x)`) follow reloads automatically through the
+  `sig`'s proxy bindings. A function value copied out of a dynamic load
+  (`saved <- d::f`, or a closure created in that load, including one
+  returned by a host helper called from inside the load) is invalidated
+  when its load retires:
+  - Calling a retired function refuses to bind in `CallSite::build_bound`,
+    produces bottom, and logs once under `FAILURE_TARGET`.
+  - Any standing `CallSite` bound to a function with a non-empty
+    `ActiveLoads` watches each token's `reload_var` via a `late_reader`
+    (`LoadWatch`). When `Module::retire` fires `reload_var`
+    (`Notify::Roots`), every standing site — whether placed before or after
+    the module, over constant arguments under walk pruning, or inside a
+    collection slot (`skip_idle_slot` / `MapQ`) — wakes on that cycle,
+    tears down its instance, and publishes `FRESH_BOTTOM`.
+  - Writes the retired body made through its private bindings and had not
+    landed are dropped (`RtView::forget_writes`), and its proxy joins are
+    unjoined (`StaticCallees::unjoin`); the `val` goes on as the new
+    body's.
+- **Undeclared non-core `impl`s are private to their load.** Public
+  `impl`s that outside code should dispatch to are declared in `sig`
+  (`impl Show for T;`), so callers dispatch through the `sig`'s proxy
+  method bindings and follow reloads automatically (including under walk
+  pruning and constant arguments). A non-core `impl` written in a dynamic
+  body without a `sig` declaration carries `ImplDef::load = Some(token)`
+  and is hidden from views whose `ActiveLoads` does not include that load
+  (`Env::impl_hidden`), while remaining visible inside the load and to
+  host or cross-module helpers called from inside it (`ActiveLoads::called_in`).
+  Because public dispatch goes through `sig` proxies and private impls
+  retire with their load, call sites keep no registry-impl dependency
+  tracking.
+- **Private abstract types clean up immediately.** An abstract type
+  declared only in a dynamic body belongs to that load alone (keyed by
+  `LoadToken::key`, `design/nominal_abstract_types.md`), so each reload
+  may declare a new type of the name with any representation and core
+  impls (`Eq`, `Ord`, `Display`, `Cast`). When the load retires,
+  `LoadToken::retire` immediately clears its private types' names
+  (`AbstractId::load_gone`), `Module::retire` removes their
+  `abstract_reps` and drops their core-trait hook sites
+  (`coretraits::drop_sites`), and `Impl::delete` unregisters their core
+  impls without leaving them in `kept_impls` or `kept_traits`. An abstract
+  type declared in `sig` is one type across reloads (its first load fixes
+  its representation) and dispatches its `sig`-declared core impls through
+  the current load.
 
-**A load keeps what it registered.** The registries hold one record of
-a trait, one impl of a trait for a type and one import table a scope, and
-the two bodies name them alike (a trait and a type the interface
-declares are their paths), so a reload gives each to the new source (`Trait::unregister`,
-`Impl::unregister`, `Env::clear_names_under`). A function made in the
-retired body compiles its body in that body's lexical view whenever it is
-first called, so the view carries the load (`Lexical::body`, one
-`LoadedBody` shared by every definition made in the load): the traits it
-declares, with their own dispatchers and defaults; the impls it writes,
-with the bindings of the methods they write; and the import tables at
-the module's scope and below as its compile left them
-(`LoadedBody::keep_names`, at the end of `Module::compile_source`). The
-tables are the load's from its own end: every instance of a function
-whose body declares the module names the module's scope alike, so another
-instance's load scrubs the registry's tables as a reload does. A reload
-that fails changes none of them: the body that runs on reads its own.
-They are whole at that end: a load's blocks are named by their place in
-its source, so a function of the load compiled later imports into the
-scopes its definition's check did. The registry's tables serve the
-compile in progress. A module declared in a loaded body starts from the
-load around it (`LoadedBody::under`), and a scope's table is the
-innermost load's around it, the registry's while that load compiles.
-`Env::trait_def`, `impls_of`, `find_impl` and name resolution read the
-load's own first and the registries after. A call in a loaded body
-therefore resolves to the body's own method binding from the start, a
-method the impl leaves out to the body's own default, never to the
-declared entry's binding (the val's side, which the next body joins): an
-instance alive across the reload runs on over the methods it was made
-with, and one made later finds them. Their bindings are kept as captures
-are: every function made in the load pins the load's dispatchers,
-defaults and impl methods (`LoadedBody::dispatch_bindings`, at
-`Lambda::update`), a dispatcher deleted while pinned is orphaned as a
-binding is (`ExecCtx::delete_dispatcher`), and they go with the last such
-function. Outside the body a call resolves to the declared entry as
-before; the core traits read the registries, below. Pins:
-`lang::modules::
-a_function_saved_across_a_reload_dispatches_to_its_own_bodys_methods`,
-`.._dispatches_past_a_declared_impl`,
-`.._dispatches_an_outside_trait_to_its_own_impl`, `.._keeps_its_imports`,
-`a_function_saved_past_another_instances_load_keeps_its_imports`,
-`.._reads_its_own_import`, `.._keeps_a_blocks_imports`,
-`.._keeps_its_imports_past_a_failed_reload`,
-`.._keeps_a_nested_modules_imports`,
-`a_function_made_before_another_instances_load_keeps_a_blocks_imports`,
-`a_function_saved_across_a_nested_reload_dispatches_to_its_own_bodys_methods`,
-`a_dynamic_module_in_a_loaded_body_reads_its_own_imports` and
-`lib_tests::leaks::
-a_dispatching_function_saved_across_reloads_keeps_nothing_once_dropped`,
+An image holds no scope with a live load (`image::scope_encode`), and
+`Body::Dynamic`'s `reload_var` is minted fresh on image decode. Pins:
+`lang::modules::a_function_saved_across_a_reload_retires_and_bottoms`,
+`a_retired_saved_function_with_constant_arg_tears_down_under_pruning`,
+`a_closure_an_outside_function_made_for_a_load_retires_on_reload`,
+`a_failed_reload_keeps_the_live_load_and_saved_functions_running`,
+`a_sig_declared_impl_follows_reloads_through_constant_args_wrappers_and_other_modules`,
+`an_undeclared_non_core_impl_in_a_dynamic_module_is_private_to_its_load`,
+`a_reload_declares_a_new_private_abstract_type_with_a_new_representation`,
+`a_sig_declared_abstract_type_and_core_impl_follow_reloads`,
+`a_call_of_an_outside_function_follows_a_reloaded_impl`,
+`a_call_of_an_outside_function_keeps_its_instance_over_a_reload_that_leaves_its_impl`,
+`a_reload_of_an_outer_dynamic_module_retires_saved_functions`,
+`a_nested_dynamic_module_reload_retires_saved_functions_and_follows_through_module`,
+`a_function_saved_past_another_instances_load_keeps_its_imports` (and its
+`reads_its_own_import`, `keeps_a_blocks_imports`, `past_a_failed_reload`,
+`keeps_a_nested_modules_imports` siblings),
+`a_dynamic_module_in_a_loaded_body_reads_its_own_imports`,
+`lib_tests::leaks::a_function_saved_across_reloads_keeps_nothing_once_dropped`,
+`a_dispatching_function_saved_across_reloads_keeps_nothing_once_dropped`,
+`a_function_saved_across_reloads_keeps_its_loads_type_no_longer`,
+`a_retired_loads_type_goes_immediately_on_reload`,
+`a_reloaded_module_keeps_its_retired_loads_type_no_longer`,
+`a_deleted_modules_type_goes_immediately`,
+`a_saved_function_calling_an_outside_function_keeps_nothing_once_dropped`,
+`a_saved_function_calling_another_modules_function_keeps_nothing_once_dropped`,
 `a_function_saved_past_a_declared_impl_keeps_nothing_once_dropped`,
-`a_saved_function_calling_another_modules_function_keeps_nothing_once_dropped`.
+`a_function_escaping_a_dropped_dynamic_module_retires_cleanly`,
+`a_function_over_a_dropped_dynamic_modules_trait_retires_cleanly`,
+`a_function_escaping_a_dropped_load_around_a_dynamic_module_retires_cleanly`,
+and graphix-shell's `retired_binding_image` (cold and from an image).
 
-**A load's types are its own.** An abstract type a load's source
-declares and its interface does not is the load's, its id keyed by the
-load (design/nominal_abstract_types.md, Identity), so a reload declares
-another type of the name, with any representation. The core traits
-(`Eq`, `Ord`, `Display`, `Cast`), which the runtime consults by a value's
-abstract id from `Value`'s own comparison, sorts, map keys, printing,
-casts and writers, find a load's type's impls in the registry, and those
-stay while a function made in the load lives: `Impl::give_back` leaves a
-core impl of the load's own type registered, and the load keeps it with
-the typedefs its head names (`Env::load_keeps_impl`). When the load is
-gone, its last function and view with it, its `Drop` hands its types and
-those impls to `Env::sweep_load_types`, which unregisters the impls and
-drops the representations (after a reload's retirement, at a module's
-deletion and after each cycle's collection). A core hook site
-(`node::coretraits`) holds the impl's method where no collection counts
-it, so at a collection that may find a retired load gone
-(`Lives::changed`) the sites of the retired loads' types go first
-(`coretraits::drop_sites`), built again by the next call. The sites of
-any other type go where its implementation is given back
-(`Impl::give_back`), once the trait has none for it (pin
-`lib_tests::leaks::core_hook_sites_go_with_their_implementation`). A
-load's type is named for diagnostics while a load that took it lives
-(`AbstractId::named_by_load`, `load_gone`); a declaration's name stays.
-A type the
-interface declares is one type across reloads, compared and printed by
-the impl registered now. Pins: `lang::modules::
-a_function_saved_across_a_reload_compares_its_loads_type_by_its_loads_eq`,
-`.._compares_an_interface_type_by_the_impl_registered_now`,
-`a_reload_declares_its_own_type_beside_the_retired_loads` and
-`lib_tests::leaks::
-a_function_saved_across_reloads_keeps_its_loads_type_no_longer`,
-`a_retired_loads_type_goes_with_its_last_function`,
-`a_deleted_modules_type_goes_with_its_last_function`,
-`a_reloaded_module_keeps_its_retired_loads_type_no_longer`.
-
-**An instance is made in its call's load.** A function defined outside
-the module that a loaded body calls dispatches on that body's types (a
-trait-bounded parameter, a trait's default calling its sibling), so its
-instance for the call is inside the caller's load: `Lexical::called_in`
-gives the definition's view the load of the call. A definition made in a
-load the call's is inside (an inner module's body calling a function of the
-body around it) keeps the call's, and one made in a load the call's is
-beside (another module's function) takes a join (`LoadedBody::join`): it
-names as its own load, whose imports its body reads, and dispatches as both,
-the definition's own traits and impls first. A join declares nothing, so
-`names_at` skips it and `trait_def`, `impls` and `dispatch_bindings` walk
-its other loads too; a call made under a join passes the join on
-(`Scope::load`), and a call whose load the definition's already dispatches
-as, or is inside it, makes no new one. A join lists the other loads flat,
-each once, never a join inside a join, so a recursion across loads (a
-function of one calling back through another's, to any depth) holds one
-node of a constant size per level and no chain to walk or drop
-(`env::test::joins_made_down_a_cross_load_recursion_stay_flat`). A call is often made long after its text
-compiled, in a cycle, when the env's view is the root's: a run-time bind,
-a collection's slot, a builtin calling a function it was handed. So the
-point of the call carries the load: `Scope::load` is the `Lexical::body`
-of the view the scope compiled under. `Module::compile_inner` puts it on
-the scope of a body's own statements and `lambda::make_init` on an
-instance's, every scope derived from one keeps it, and a labeled default
-compiles in its definition's view and load. A lambda literal in such an
-instance is a definition made in the load, so it pins the load's
-dispatch bindings as the body's own functions do: a closure an outside
-function returns to a body dispatches to that body's impl when no
-function of the body's own is left. Run-time bound instances share
-kernels by definition, type and the callees their bodies resolved
-(`fusion::fuse_instance`, `lowering::body_fingerprint`), so two loads'
-instances of one outside function at one type share none. An instance of
-<!-- CR claude for claude: [doc-drift/low] Stale. An instance of a retired load's
-function that is first built after the reload binds that load's functions statically and
-fuses them. `#[native] helper(x)` in the retired body holds at that late instance, and
-`#[native] helper(x ~ x)` is refused there, so the attribute really is checked. The CR
-this sentence cites is closed, and
-lang::modules::a_retired_bodys_function_first_called_after_the_reload_binds_*_statically
-pin the opposite of what it says. Rewrite the sentence to say the late instance binds
-statically, and name those pins. probe:
-design/review-2026-11-16/repro/tests-modules-retired-late-native.gx (tests-modules-03)
--->
-a retired load's function built after the reload binds that load's own
-functions at run time and fuses none of those calls (CR
-`orphan-fn-late-bind-defuse-01`). An image holds no scope with a load
-(`image::scope_encode`). Pins: `lang::modules::
-a_function_saved_across_a_reload_dispatches_an_outside_function_to_its_own_impl`,
-`.._an_outside_default_to_its_own_impl`,
-`.._an_outside_function_to_its_own_i64_impl`,
-`.._a_function_it_binds_at_run_time_to_its_own_impl`,
-`.._a_collections_callback_to_its_own_impl`,
-`.._a_builtins_callback_to_its_own_impl`,
-`.._a_defaults_call_to_its_own_impl`,
-`.._an_outside_union_call_to_its_own_impls`,
-`.._an_outside_impls_method_to_its_own_impl`,
-`.._a_seq_steps_call_to_its_own_impl`,
-`.._another_modules_function_to_its_own_impl`,
-`.._passes_another_modules_load_on_to_the_root`,
-`a_function_saved_across_a_reload_binds_an_outside_function_the_next_body_implements_nothing_for`,
-`a_function_saved_across_a_reload_shares_no_run_time_bind_with_the_next_body`,
-`a_closure_an_outside_function_made_for_a_reloaded_body_dispatches_to_that_bodys_impl`,
-`a_function_saved_across_a_nested_reload_dispatches_the_outer_loads_function_to_its_own_impl`
-and `lib_tests::leaks::
-a_saved_function_calling_an_outside_function_keeps_nothing_once_dropped`.
-
-A call made outside every load has no load to dispatch in, so its
-instance of an outside function reads the registry's impls. Each run-time
-bind records the registry entries its dispatches chose
-(`CompileCtx::impl_reads`, `CallSite::impl_reads`; an entry a load's own
-view supplied is not one, since that load keeps it), and the site builds its
-instance again when the registry no longer holds one: a reload replaced or
-removed the impl. That holds for the call through the module's val and for
-a function saved from the module where both are `let make = app`, the
-outside function itself, alike, whether or not the instance was alive
-across the reload. A bind that failed (`Callee::Failed`) is tried again
-when the registry's impls changed since it failed. A reload that leaves the
-impls an instance chose alone keeps the instance and its state. Pins:
-`lang::modules::a_call_of_an_outside_function_follows_a_reloaded_impl`,
-`.._binds_again_once_a_reload_implements_its_trait` and
-`.._keeps_its_instance_over_a_reload_that_leaves_its_impl`.
-
-At a deletion the val's binding is deleted with the body's, as a
-`let`'s is (`ExecCtx::delete_binding`), and the pair is what one plain
-`let` would be. Where values name each of the two (a function the body
-made and one made outside it over `m::v`), they stay one variable
+**A deleted static interface module keeps what values still name.** At a
+static module's deletion (e.g. a deleted collection slot whose body
+declares `mod m`), a `val`'s binding is deleted with the body's as a
+`let`'s is (`ExecCtx::delete_binding`), and the pair behaves as one plain
+`let`. Where values name each of the two (a function the body made and one
+made outside it over `m::v`), they stay one variable
 (`StaticCallees::keep`, `ExecCtx::part_deleted_pair`): a write through
 either reaches the readers of both. When the last value naming one of
 them goes, the other keeps the variable's value
 (`ExecCtx::release_kept`); until then the orphan collection walks that
 value once, as the val's. Where values name the body's binding alone it
-leaves with the value, and a write made through it that has not landed
-lands on it (`Waiting::move_from`); a reload drops such a write, above.
-
-The kept value goes with the last function value or reference that
-names the binding (`ExecCtx::release_references`): nothing of a module
-outlives it but what a value still names. Pins: `lang::modules::
-a_function_saved_across_a_reload_reads_the_retired_binding`,
-`a_function_first_called_in_its_reloads_cycle_reads_the_retired_binding`,
-`a_function_escaping_a_deleted_interface_module_keeps_its_binding`,
-`both_sides_of_a_deleted_interface_module_stay_one_variable` and
-`a_write_waiting_at_an_interface_modules_deletion_lands` (each against
-the same program over plain lets), `lib_tests::leaks::
-a_function_saved_across_reloads_keeps_nothing_once_dropped`,
-`a_function_escaping_deleted_interface_modules_keeps_nothing_once_dropped`,
+leaves with the value (`RtView::store_own`, `GXRt::set_var_aliases`), and
+a write made through it that has not landed lands on it
+(`Waiting::move_from`). This is the rule of a deleted slot
+(`design/activation_state.md`, Closure lifetimes): the capture is kept
+alive, its initializer no longer runs, and the kept value goes with the
+last function value or reference that names it
+(`ExecCtx::release_references`). Pins:
+`lang::modules::a_function_escaping_a_deleted_interface_module_keeps_its_binding`,
+`both_sides_of_a_deleted_interface_module_stay_one_variable`,
+`a_write_waiting_at_an_interface_modules_deletion_lands`,
+`lib_tests::leaks::a_function_escaping_deleted_interface_modules_keeps_nothing_once_dropped`,
 `both_sides_of_deleted_interface_modules_keep_nothing_once_dropped`,
-`a_held_function_outlives_a_collected_reader_of_its_val`
-and graphix-shell's `retired_binding_image` (cold and from an image).
+`a_held_function_outlives_a_collected_reader_of_its_val`, and
+graphix-shell's `retired_binding_image` (cold and from an image).
 
 What the interface declared goes with the module too (`SigDecls`,
 `Module::delete`). A declared impl's method bindings are deleted as the
@@ -518,38 +421,30 @@ and its record is given back; and every name the interface made at the
 module's scope or below leaves the lexical maps
 (`Env::unbind_lexical_under`). So a module an embedder drops is declared
 again by the next compile, its core-trait impls included. A reload of a
-source that declares the module gives the record and the entries back
-before the new source compiles (`Module::unregister`), as a body's own
-`trait` and `impl` do, and the module's delete, which follows, leaves the
-new load's: a declared impl is its load's (`ImplDef::same_definition`
-compares the origin, since every load names the declaration's block
-alike). The load that reload replaces keeps what the registries gave
-back (`LoadedBody::give`: the record with its defaults, the declared
-impl), so a function made in it still dispatches through the module's
-trait wherever it is first called; its functions pin the interface's
-dispatchers and impl methods from the load's compile
-(`LoadedBody::declare`), and a reload that fails gives nothing
-(`LoadedBody::revive`). The import tables at scopes that cross a body
-go with their input ("A body's table goes with its input", below); the
-one at the module's own path stays (CR `root-module-table-01`). Pins:
-`lib_tests::leaks::a_dropped_module_takes_its_declared_core_impl`,
+source that declares a nested dynamic module gives the record and the
+entries back before the new source compiles (`Module::unregister`), as a
+body's own `trait` and `impl` do, and the module's delete, which follows,
+leaves the new load's: a declared impl is its load's
+(`ImplDef::same_definition` compares the origin, since every load names
+the declaration's block alike). On a failed reload, the previous load's
+interface declarations are put back intact. The import tables at scopes
+that cross a body go with their input ("A table goes with its input",
+below). Pins: `lib_tests::leaks::a_dropped_module_takes_its_declared_core_impl`,
 `a_dropped_module_takes_its_declared_trait_and_impl`,
 `a_dropped_interface_module_takes_what_its_interface_declared`,
 `a_dropped_root_module_is_declared_again`,
 `a_function_saved_across_reloads_around_an_interface_module_keeps_nothing_once_dropped`,
-`lang::image::a_restored_module_dropped_is_declared_again` and
-`lang::modules::
-a_reload_around_an_interface_module_declares_its_impl_again`,
+`lang::image::a_restored_module_dropped_is_declared_again`, and
+`lang::modules::a_reload_around_an_interface_module_declares_its_impl_again`,
 `a_reload_around_a_declared_core_impl_declares_it_again`,
-`a_function_saved_across_a_reload_around_an_interface_module_dispatches_to_its_own`,
 `a_failed_reload_around_an_interface_module_leaves_its_interface_registered`.
 
-**A function keeps the trait it dispatches through.** A function value
-may outlive the declaration of a trait its body calls: an embedder drops
-the expression that declared it and keeps the function in a root
-binding. The function builds its body in its definition's view whenever
-it is next called, so what that view names must still mean what it did.
-Every declaration mints an anchor binding beside its methods'
+**A function keeps the static trait it dispatches through.** A function
+value may outlive the declaration of a static trait its body calls: an
+embedder drops the expression that declared it and keeps the function in a
+root binding. The function builds its body in its definition's view
+whenever it is next called, so what that view names must still mean what
+it did. Every declaration mints an anchor binding beside its methods'
 dispatchers (`TraitDef::anchor`, at `<trait path>::#decl`), which a trait
 with no method needs and which tells two declarations at one path apart.
 A function names a dispatcher as it names any capture, and a function
@@ -560,19 +455,20 @@ check; a nested lambda's come in with its captures). The walk reads the
 trait a bound's resolution cell holds, which the definition's gate
 fills, and stops at a typedef's name: a typedef's body holds no trait,
 so only its arguments are walked. So a dispatcher deleted while a value
-names it is orphaned (`ExecCtx::delete_dispatcher`), and those dispatchers keep the rest
-(`Env::kept_traits`, a `KeptTrait` per deleted declaration, under each
-of its dispatchers a value names). `ExecCtx::keep_trait` opens one
-before a declaration is deleted, a `trait` statement's at
-`Trait::delete` and an interface's at `Module::delete`. It takes the
-record of record with its defaults, the impl entries the registry holds
-for the record at that moment, and the typedefs those signatures and
-heads name, which a resolution cell holds only weakly. An impl still
-registered then is kept whenever it is dropped later: one in another
-input, or one a module's interface declares of a trait outside the
-module. A declaration that is not the record opens none: a retired
-load's is kept by the load (`LoadedBody`), and an interface's splice
-into its module's body is kept with the interface's. Each such dispatcher holds the bindings a call through it
+names it is orphaned (`ExecCtx::delete_dispatcher`), and those dispatchers
+keep the rest (`Env::kept_traits`, a `KeptTrait` per deleted static
+declaration, under each of its dispatchers a value names).
+`ExecCtx::keep_trait` opens one before a static declaration is deleted, a
+`trait` statement's at `Trait::delete` and a static interface's at
+`Module::delete` (dynamic modules skip `keep_trait` and `keep_impl` since
+their loads retire whole). It takes the record with its defaults, the impl
+entries the registry holds for the record at that moment, and the typedefs
+those signatures and heads name, which a resolution cell holds only
+weakly. An impl still registered then is kept whenever it is dropped
+later: one in another input, or one a static module's interface declares
+of a trait outside the module. A declaration that is not the record opens
+none: an interface's splice into its module's body is kept with the
+interface's. Each such dispatcher holds the bindings a call through it
 reaches, the defaults and the impls' methods, as a function value holds
 its captures (`Lives::hold`), so they are orphaned when their own
 declarations go, whichever function was made first. The collection of
@@ -623,9 +519,6 @@ a_function_escaping_a_dropped_block_dispatches_to_its_impl`,
 `.._to_its_defaults`,
 `a_function_escaping_a_dropped_interface_module_dispatches_to_its_impl`,
 `a_function_over_a_dropped_interface_modules_trait_dispatches_to_its_impl`,
-`a_function_escaping_a_dropped_dynamic_module_dispatches_to_its_impl`,
-`a_function_over_a_dropped_dynamic_modules_trait_dispatches_to_its_impl`,
-`a_function_escaping_a_dropped_load_around_an_interface_module_dispatches`,
 `a_function_escaping_a_dropped_trait_dispatches_past_its_redeclaration`,
 `a_function_escaping_dropped_impls_of_plain_heads_dispatches_past_their_redeclaration`,
 `a_function_escaping_a_dropped_block_dispatches_to_its_impl_of_a_standing_trait`,
@@ -907,7 +800,8 @@ a_dropped_block_takes_its_import_table`,
 `a_blocks_imported_type_outlives_its_table`,
 `a_dropped_module_at_the_root_takes_its_import_table`,
 `a_module_declared_at_a_dropped_modules_path_reads_none_of_its_imports`,
-`a_function_escaping_a_dropped_module_keeps_its_imports_beside_a_new_module`
+`a_function_escaping_a_dropped_dynamic_module_retires_beside_a_new_module`,
+`a_function_escaping_a_dropped_file_module_keeps_its_imports_past_an_edit`,
 and the `a_dropped_*module*` tests there, whose count includes
 `env.names`.
 

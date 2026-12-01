@@ -2430,12 +2430,12 @@ pub(crate) fn make_init<R: Rt>(
         let env = match mode {
             BindMode::Definition => def_env.clone(),
             BindMode::Static { .. } => {
-                let mut env = def_env.called_in(scope.load.as_ref());
+                let mut env = def_env.called_in(&scope.load);
                 ctx.env.name_kept_impls(&mut env);
                 env
             }
             BindMode::Dynamic(_, kept) => {
-                let mut env = def_env.called_in(scope.load.as_ref());
+                let mut env = def_env.called_in(&scope.load);
                 if let Some(kept) = kept {
                     kept.name_in(&mut env)
                 }
@@ -2446,7 +2446,7 @@ pub(crate) fn make_init<R: Rt>(
         let scope = Scope {
             dynamic: scope.dynamic.clone(),
             lexical: def_scope.lexical.clone(),
-            load: env.body.clone(),
+            load: env.load.clone(),
         };
         ctx.with_restored(env, |ctx| match &body {
             DefBody::Expr(body) => {
@@ -3315,9 +3315,6 @@ impl<R: Rt> Update<R> for Lambda {
             def.captures.get_or_init(|| {
                 let mut ids: LPooled<Vec<BindId>> = LPooled::take();
                 def.captured_ids(&mut |id| ids.push(id));
-                if let Some(body) = &def.env.body {
-                    body.dispatch_bindings(&mut |id| ids.push(id))
-                }
                 Lives::capture(ctx.control.lives(), ids.drain(..))
             });
         }

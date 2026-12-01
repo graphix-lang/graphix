@@ -1059,7 +1059,7 @@ impl AbstractId {
 
     /// This id, of a type `name` that the load `key` of a dynamic
     /// module's source declares and its interface does not: each load's
-    /// type is its own ([`crate::env::LoadedBody`]).
+    /// type is its own ([`crate::env::LoadToken`]).
     // CR claude for eric: [bug/medium] A load's own type takes an id hashed from its
     // base id and the load's key, and values of different abstract types order by id,
     // so the order among the types one source declares changes with the load's number:

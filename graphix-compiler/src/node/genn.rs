@@ -259,9 +259,16 @@ impl<R: Rt> SynthCall<R> {
         let mut nodes: SmallVec<[Node<R>; 2]> = SmallVec::new();
         for (k, typ) in arg_types.into_iter().enumerate() {
             let name = format_compact!("{prefix}_{k}");
-            let (id, n) = self::bind(ctx, &scope.lexical, &name, typ, top_id);
+            let id = ctx.env.bind_synthetic(
+                &scope.lexical,
+                &name,
+                typ.clone(),
+                SourcePosition::default(),
+                SYNTHETIC.clone(),
+            );
+            let spec = name_spec(&name, SourcePosition::default(), SYNTHETIC.clone());
             args.push(id);
-            nodes.push(n);
+            nodes.push(Ref::new(ctx, id, typ, top_id, spec));
         }
         let fnode = reference(ctx, bind, Type::Fn(ftype.clone()), top_id);
         let site = match apply(fnode, scope.clone(), nodes, ftype, top_id) {

@@ -1532,7 +1532,7 @@ fn build_fresh<R: Rt, S: Send>(
 // (c-collection-01)
 fn skip_idle_slot<R: Rt>(ctx: &mut ExecCtx<'_, R>, slot: &mut Slot<R>) -> bool {
     let NodeView::CallSite(site) = slot.call.view() else { return false };
-    if site.slept.is_set() || site.args.len() != slot.ids.len() {
+    if site.slept.is_set() || site.is_retired() || site.args.len() != slot.ids.len() {
         return false;
     }
     let passed = site.args.values().zip(slot.ids.iter()).all(|(arg, id)| {
@@ -1711,7 +1711,10 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
                 // `VarRead::Delivered`), and pin a moved callback in `lang::prune`. probe:
                 // design/review-2026-11-16/repro/c-prune-wake-idle-slot-moved-callback.gx
                 // (c-prune-wake-01)
-                let rebound = ctx.event.variables.contains_key(&callback);
+                let retired = self.slots.iter().any(|s| {
+                    matches!(s.call.view(), NodeView::CallSite(site) if site.is_retired())
+                });
+                let rebound = ctx.event.variables.contains_key(&callback) || retired;
                 views.skip_idle = !moved && !rebound && ctx.event.view == View::Cycle;
                 update_slots(ctx, &mut self.slots, &mut self.fork, views, rebound)
             },

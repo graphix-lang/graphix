@@ -19,8 +19,7 @@ use crate::{
     BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Rt, Scope,
     SourcePosition, TagValue, Update, bailat,
     env::{
-        Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef,
-        TraitMethodSig, scope_is_under,
+        Env, Glob, ImplDef, Map, TraitDef, TraitMethodRef, TraitMethodSig, scope_is_under,
     },
     expr::{
         ApplyExpr, At, Attr, BindExpr, Decorations, ErrorSite, Expr, ExprId, ExprKind,
@@ -561,16 +560,6 @@ impl<R: Rt> Trait<R> {
                 defaults_by_name.push((CompactString::from(n), *id));
             }
         }
-        if let Some(body) = &ctx.env.lexical.body {
-            let methods = def.methods.iter().map(|m| {
-                let default = defaults_by_name
-                    .iter()
-                    .find_map(|(n, id)| (n.as_str() == m.name.as_str()).then_some(*id));
-                TraitMethodDef { default, ..m.clone() }
-            });
-            let methods = Arc::from_iter(methods);
-            body.declare_trait(Arc::new(TraitDef { methods, ..(*def).clone() }))
-        }
         // the node keeps its own declaration: deleting it removes the
         // dispatchers it minted, and the record only when it is the record
         ctx.env.set_trait_defaults(def.id, defaults_by_name.drain(..));
@@ -692,7 +681,9 @@ impl<R: Rt> Update<R> for Trait<R> {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
-        ctx.keep_trait(&self.def, std::iter::empty());
+        if ctx.env.lexical.load.own.is_none() {
+            ctx.keep_trait(&self.def, std::iter::empty());
+        }
         self.defaults.delete(ctx);
         for id in self.def.dispatchers() {
             ctx.delete_dispatcher(id)
@@ -766,7 +757,7 @@ pub(crate) fn check_target(
     target: &Type,
     declared: bool,
 ) -> Result<()> {
-    let load_scope = env.lexical.body.as_ref().map(|b| b.scope());
+    let load_scope = env.lexical.load.own.as_ref().map(|b| b.scope());
     let here = env.package_root(scope);
     let trait_pkg = env.package_root(&trait_def.scope);
     let owns_trait = match load_scope {
@@ -1178,6 +1169,7 @@ impl<R: Rt> Impl<R> {
             scope: bscope.lexical.clone(),
             methods,
             declared: false,
+            load: ctx.env.lexical.load.own.clone(),
             pos: spec.pos,
             ori: spec.ori.clone(),
         });
@@ -1186,9 +1178,6 @@ impl<R: Rt> Impl<R> {
             .register_impl(def.clone())
             .at(&spec)?
             .map(|declared| narrow_to_implementation(ctx, declared, &def));
-        if let Some(body) = &ctx.env.lexical.body {
-            body.implement(def.clone())
-        }
         Ok(Self::with(spec, def, fulfils, trait_def, body, Vec::new()))
     }
 
@@ -1328,14 +1317,14 @@ impl<R: Rt> Impl<R> {
     /// its own entry, or the declaration it narrowed. Another
     /// implementation's entry is not identified with this one, so a
     /// reload that unregistered this body and registered a new one
-    /// finds nothing to give back. A core impl of a load's own type stays
-    /// until the load is gone ([`Env::sweep_load_types`]). The hook sites
-    /// of a type left with no implementation of a core trait go with it.
+    /// finds nothing to give back. The hook sites of a type left with no
+    /// implementation of a core trait go with it.
     fn give_back(&self, ctx: &mut ExecCtx<'_, R>) {
         match &self.fulfils {
-            None if ctx.env.load_keeps_impl(&self.def) => (),
             None => {
-                ctx.keep_impl(&self.def);
+                if self.def.load.is_none() {
+                    ctx.keep_impl(&self.def);
+                }
                 ctx.env.unregister_impl(&self.def);
                 if let Some(t) = CoreTrait::of_id(self.def.trait_id) {
                     super::coretraits::drop_sites(ctx, |env, of, id| {
@@ -1652,7 +1641,6 @@ impl<R: Rt> CallSite<R> {
                 m.name
             )
         };
-        ctx.read_impl(&im);
         self.retarget(ctx, bind);
         let fv = ctx.bind_to_lambda.get(&bind).cloned();
         if let Some(fv) = fv
@@ -1806,7 +1794,6 @@ impl<R: Rt> CallSite<R> {
             else {
                 bailat!(self.spec, "impl {} for {mem} has no method {}", def.name, m.name)
             };
-            ctx.read_impl(&im);
             targets.push((mem.clone(), bind));
         }
         let spec = (*self.spec).clone();

@@ -450,8 +450,8 @@ async fn a_function_saved_across_reloads_keeps_nothing_once_dropped(
     saved_across_reloads(mode, "", "", "let get = |x: i64| x + v").await
 }
 
-/// A retired body's dispatchers, defaults and impl methods go with the
-/// last function made in it.
+/// A retired body's dispatchers, defaults and impl methods leave nothing
+/// behind across reloads.
 async fn a_dispatching_function_saved_across_reloads_keeps_nothing_once_dropped(
     mode: Mode,
 ) -> Result<()> {
@@ -466,9 +466,8 @@ async fn a_dispatching_function_saved_across_reloads_keeps_nothing_once_dropped(
     .await
 }
 
-/// Each load's type is its own, and so is its `Eq`, which decides the
-/// saved function's comparisons past the reload: the representation and
-/// the impl go with the last function made in the load.
+/// Each load's private abstract type and its `Eq` impl go immediately when
+/// the load retires across reloads, leaving nothing behind.
 async fn a_function_saved_across_reloads_keeps_its_loads_type_no_longer(
     mode: Mode,
 ) -> Result<()> {
@@ -511,17 +510,17 @@ async fn types(ctx: &TestCtx) -> Result<Vec<AbstractId>> {
     Ok((&*env.abstract_reps).into_iter().map(|(id, _)| *id).collect())
 }
 
-/// A load's type keeps its representation, its name and its `Eq` past the
-/// reload that retires the load while a function made in it lives, and
-/// loses them once that function goes, with no reload after.
-async fn a_retired_loads_type_goes_with_its_last_function(mode: Mode) -> Result<()> {
+/// A load's private abstract type loses its representation, its name and
+/// its `Eq` immediately when a reload retires the load, even while a
+/// function saved from the retired load is still held.
+async fn a_retired_loads_type_goes_immediately_on_reload(mode: Mode) -> Result<()> {
     let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
-    let roots = literal!("let tick: i64 = 0; let held: fn(x: i64) -> i64 = never();");
+    let roots = literal!(
+        "let tick: i64 = 0; let probe: i64 = 0; let held: fn(x: i64) -> i64 = never();"
+    );
     let _roots = ctx.rt.compile(roots).await?;
     let before = impls_and_types(&ctx).await?;
     let declared = types(&ctx).await?;
-    // a type of the mode's own: the modes run side by side, and one name
-    // in one module is one id in each
     let name = ArcStr::from(format!("C{mode:?}"));
     let module = format!(
         r#"let src = select tick {{
@@ -532,7 +531,8 @@ async fn a_retired_loads_type_goes_with_its_last_function(mode: Mode) -> Result<
     );
     let _module = ctx.rt.compile(ArcStr::from(module)).await?;
     let tick = root_bind(&ctx, "tick").await?;
-    let (e_held, _held) = compile_one(&ctx, "(tick, held(tick))").await?;
+    let probe = root_bind(&ctx, "probe").await?;
+    let (e_held, _held) = compile_one(&ctx, "(probe, held(probe))").await?;
     ctx.rt.set(tick, 1i64)?;
     let (id, w) = compile_one(&ctx, "{ held <- d::get; d::get(tick) }").await?;
     await_update(&ctx, &mut rx, id, |v| *v == Value::I64(2))
@@ -541,83 +541,95 @@ async fn a_retired_loads_type_goes_with_its_last_function(mode: Mode) -> Result<
     drop(w);
     let mut loaded = types(&ctx).await?;
     loaded.retain(|id| !declared.contains(id));
-    for n in 2..=5i64 {
-        ctx.rt.set(tick, n)?;
-        await_update(&ctx, &mut rx, e_held, is_pair(n, n + 1)).await.context("held")?;
-        let kept = impls_and_types(&ctx).await?;
-        assert_eq!(kept, (before.0 + 1, before.1 + 1), "{mode:?}: dropped at {n}");
-        let names: Vec<_> = loaded.iter().map(|id| id.name()).collect();
-        assert_eq!(names, [Some(name.clone())], "{mode:?}: unnamed at {n}");
-    }
-    let (id, w) = compile_one(&ctx, "{ held <- d::get; d::get(tick) }").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(50))
+    assert_eq!(loaded.len(), 1, "{mode:?}: expected one private type");
+    assert_eq!(
+        impls_and_types(&ctx).await?,
+        (before.0 + 1, before.1 + 1),
+        "{mode:?}: missing live type or impl"
+    );
+    assert_eq!(loaded[0].name(), Some(name.clone()), "{mode:?}: unnamed while live");
+
+    ctx.rt.set(tick, 2i64)?;
+    let (id, w) = compile_one(&ctx, "d::get(tick)").await?;
+    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(20))
         .await
-        .context("later load")?;
+        .context("reloaded")?;
     drop(w);
-    let mut n = 5;
-    // CR claude for claude: [test-gap/low] The doc says the load's type goes once its
-    // last function does, "with no reload after", but every `ctx.rt.set(tick, n)` in
-    // this loop fires `src` (a select fires its arm's constant at each scrutinee fire).
-    // A dynamic module reloads on every fire of its source, identical text included,
-    // and each reload runs `Env::sweep_load_types`. So the test passes even if only a
-    // reload frees a retired load's type. Drive `e_held` from a root binding the module
-    // does not read (`(probe, held(probe))`, set `probe` here) so nothing reloads after
-    // `drop(w)`. probe:
-    // design/review-2026-11-16/repro/tests-lib-b-a-retired-load-reloads.gx (prints a
-    // load at every tick). (tests-lib-b-a-03)
-    while impls_and_types(&ctx).await? != before && n < 100 {
-        n += 1;
-        ctx.rt.set(tick, n)?;
-        await_update(&ctx, &mut rx, e_held, is_pair(n, 10 * n)).await?;
-    }
+    // `held` still holds load 1's retired function, yet load 1's private
+    // type and core impl are already gone.
+    assert_eq!(
+        impls_and_types(&ctx).await?,
+        before,
+        "{mode:?}: retired load's type or impl lingered after reload"
+    );
+    assert_eq!(loaded[0].name(), None, "{mode:?}: retired load's type stayed named");
+
+    let (id, w) = compile_one(&ctx, "{ held <- d::get; 1 }").await?;
+    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(1)).await?;
+    drop(w);
+    ctx.rt.set(probe, 5i64)?;
+    await_update(&ctx, &mut rx, e_held, is_pair(5, 50)).await?;
     let after = impls_and_types(&ctx).await?;
     ctx.shutdown().await;
-    assert_eq!(after, before, "{mode:?}: held past its last function");
-    assert_eq!(loaded[0].name(), None, "{mode:?}: named past its last function");
+    assert_eq!(after, before, "{mode:?}: held after rebind");
     Ok(())
 }
 
-/// A deleted module's load keeps its type and its `Eq` while a function
-/// made in it lives, and loses them once that function goes.
-async fn a_deleted_modules_type_goes_with_its_last_function(mode: Mode) -> Result<()> {
+/// A deleted dynamic module's load loses its private abstract type, its
+/// name and its `Eq` immediately on deletion, even while a function saved
+/// from it is still held.
+async fn a_deleted_modules_type_goes_immediately(mode: Mode) -> Result<()> {
     let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
     let roots = literal!("let tick: i64 = 0; let held: fn(x: i64) -> i64 = never();");
     let _roots = ctx.rt.compile(roots).await?;
     let before = impls_and_types(&ctx).await?;
+    let declared = types(&ctx).await?;
+    let name = ArcStr::from(format!("D{mode:?}"));
     let tick = root_bind(&ctx, "tick").await?;
     let (e_held, _held) = compile_one(&ctx, "(tick, held(tick))").await?;
-    let (id, module) = compile_one(
-        &ctx,
-        r#"{
-             let s = mod d dynamic {
-               sig { use core; val get: fn(x: i64) -> i64 };
-               source "type C = Abstract<i64>; impl Eq for C { let eq = |a, b| a.0 != b.0 }; let get = |x: i64| select C(x) == C(x) { true => 0, false => x + 1 }"
-             };
+    let code = format!(
+        r#"{{
+             let s = mod d dynamic {{
+               sig {{ use core; val get: fn(x: i64) -> i64 }};
+               source "type {name} = Abstract<i64>; impl Eq for {name} {{ let eq = |a, b| a.0 != b.0 }}; let get = |x: i64| select {name}(x) == {name}(x) {{ true => 0, false => x + 1 }}"
+             }};
              held <- d::get;
              d::get(tick)
-           }"#,
-    )
-    .await?;
+           }}"#
+    );
+    let (id, module) = compile_one(&ctx, code).await?;
     ctx.rt.set(tick, 1i64)?;
     await_update(&ctx, &mut rx, id, |v| *v == Value::I64(2)).await.context("load")?;
+    let mut loaded = types(&ctx).await?;
+    loaded.retain(|id| !declared.contains(id));
+    assert_eq!(loaded.len(), 1, "{mode:?}: expected one private type");
+    assert_eq!(
+        impls_and_types(&ctx).await?,
+        (before.0 + 1, before.1 + 1),
+        "{mode:?}: missing live type or impl"
+    );
+    assert_eq!(loaded[0].name(), Some(name.clone()), "{mode:?}: unnamed while live");
+
     drop(module);
-    for n in 2..=5i64 {
-        ctx.rt.set(tick, n)?;
-        await_update(&ctx, &mut rx, e_held, is_pair(n, n + 1)).await.context("held")?;
-        let kept = impls_and_types(&ctx).await?;
-        assert_eq!(kept, (before.0 + 1, before.1 + 1), "{mode:?}: dropped at {n}");
-    }
+    let (bar, fence) = compile_one(&ctx, "99").await?;
+    await_update(&ctx, &mut rx, bar, |v| *v == Value::I64(99)).await?;
+    drop(fence);
+    // `held` still holds the deleted module's retired function, yet its
+    // private type and core impl are already gone.
+    assert_eq!(
+        impls_and_types(&ctx).await?,
+        before,
+        "{mode:?}: deleted module's type or impl lingered"
+    );
+    assert_eq!(loaded[0].name(), None, "{mode:?}: deleted module's type stayed named");
+
     let (_, w) = compile_one(&ctx, "held <- |x: i64| 10 * x").await?;
-    let mut n = 5;
-    while impls_and_types(&ctx).await? != before && n < 100 {
-        n += 1;
-        ctx.rt.set(tick, n)?;
-        await_update(&ctx, &mut rx, e_held, is_pair(n, 10 * n)).await?;
-    }
+    ctx.rt.set(tick, 6i64)?;
+    await_update(&ctx, &mut rx, e_held, is_pair(6, 60)).await?;
     drop(w);
     let after = impls_and_types(&ctx).await?;
     ctx.shutdown().await;
-    assert_eq!(after, before, "{mode:?}: held past its last function");
+    assert_eq!(after, before, "{mode:?}: held after rebind");
     Ok(())
 }
 
@@ -1280,11 +1292,38 @@ async fn a_module_declared_at_a_dropped_modules_path_reads_none_of_its_imports()
     Ok(())
 }
 
-/// A function that left a dropped module builds its body against the
-/// imports its source wrote, while a module declared at the path imports
-/// the names of its own.
+/// Wait until `bar` produces `want`, failing if `quiet` produces any value first.
+async fn await_without(
+    rx: &mut Events,
+    quiet: ExprId,
+    bar: ExprId,
+    want: Value,
+) -> Result<()> {
+    loop {
+        let Some(batch) = rx.recv().await else {
+            bail!("runtime stopped before {bar:?} produced {want:?}");
+        };
+        let mut saw_bar = false;
+        for ev in batch.iter() {
+            if let graphix_rt::GXEvent::Updated(id, v) = ev {
+                if *id == quiet {
+                    bail!("retired call {quiet:?} unexpectedly produced {v:?}");
+                }
+                if *id == bar && *v == want {
+                    saw_bar = true;
+                }
+            }
+        }
+        if saw_bar {
+            return Ok(());
+        }
+    }
+}
+
+/// Dropping a dynamic module frees its path for a new static module and
+/// retires any function that escaped from the dropped load.
 #[tokio::test(flavor = "current_thread")]
-async fn a_function_escaping_a_dropped_module_keeps_its_imports_beside_a_new_module()
+async fn a_function_escaping_a_dropped_dynamic_module_retires_beside_a_new_module()
 -> Result<()> {
     let files = [(
         "/m.gx",
@@ -1307,8 +1346,11 @@ async fn a_function_escaping_a_dropped_module_keeps_its_imports_beside_a_new_mod
     drop(x);
     let made = ctx.rt.compile(literal!("mod m; m::make([1, 2])")).await?;
     await_update(&ctx, &mut rx, made.exprs[1].id, |v| *v == Value::I64(2)).await?;
-    let late = ctx.rt.compile(literal!(r#"g("abc")"#)).await?;
-    await_update(&ctx, &mut rx, late.exprs[0].id, |v| *v == Value::I64(3)).await?;
+    let late = ctx.rt.compile(literal!(r#"g("abc"); 99"#)).await?;
+    await_without(&mut rx, late.exprs[0].id, late.exprs[1].id, Value::I64(99)).await?;
+    let (bar, fence) = compile_one(&ctx, "100").await?;
+    await_without(&mut rx, late.exprs[0].id, bar, Value::I64(100)).await?;
+    drop((fence, late));
     ctx.shutdown().await;
     Ok(())
 }
@@ -1550,14 +1592,52 @@ async fn a_function_over_a_dropped_interface_modules_trait_dispatches_to_its_imp
     .await
 }
 
-/// The same for a function of a dropped dynamic module, whose view
-/// carries its load.
-async fn a_function_escaping_a_dropped_dynamic_module_dispatches_to_its_impl(
+/// `ROUNDS` times over: compile `code`, which declares a dynamic module and
+/// saves a function into `saved` before producing `1`; drop the dynamic
+/// module; call `saved(3)` at a new site, verifying it retires cleanly and
+/// produces bottom without keeping any traits or impls alive. The session
+/// holds after the last round what it held after the fifth.
+async fn escaped_and_retired(mode: Mode, code: &'static str) -> Result<()> {
+    const ROUNDS: usize = 30;
+    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    let _saved =
+        ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
+    let mut early = None;
+    for i in 0..5 + ROUNDS {
+        if i == 5 {
+            early = Some(held(&ctx).await?)
+        }
+        let made = match ctx.rt.compile(ArcStr::from(code)).await {
+            Ok(r) => r,
+            Err(e) => bail!("compile {i} failed: {e:?}"),
+        };
+        let eid = made.exprs[made.exprs.len() - 1].id;
+        await_update(&ctx, &mut rx, eid, |v| *v == Value::I64(1)).await?;
+        let (landed, read) = compile_one(&ctx, "{ let f = saved; 7 }").await?;
+        await_update(&ctx, &mut rx, landed, |v| *v == Value::I64(7)).await?;
+        drop((made, read));
+        let late = ctx.rt.compile(literal!("saved(3); 99")).await?;
+        await_without(&mut rx, late.exprs[0].id, late.exprs[1].id, Value::I64(99))
+            .await?;
+        let (bar, fence) = compile_one(&ctx, "100").await?;
+        await_without(&mut rx, late.exprs[0].id, bar, Value::I64(100)).await?;
+        drop((fence, late));
+    }
+    let late = held(&ctx).await?;
+    ctx.shutdown().await;
+    assert_eq!(late[8], 0, "{mode:?}: deleted dynamic module left kept_traits");
+    assert_eq!(late[15], 0, "{mode:?}: deleted dynamic module left kept_impls");
+    assert_eq!(early, Some(late), "{mode:?}: grew over {ROUNDS} retired functions");
+    Ok(())
+}
+
+/// A function escaping a dropped dynamic module retires cleanly and leaves
+/// no kept traits or impls behind.
+async fn a_function_escaping_a_dropped_dynamic_module_retires_cleanly(
     mode: Mode,
 ) -> Result<()> {
-    escaped_and_called(
+    escaped_and_retired(
         mode,
-        [],
         r#"{ let status = mod m dynamic {
                sig { use core; trait Sh { val sh: fn(self) -> i64 }; type C; impl Sh for C; val get: fn(x: i64) -> i64 };
                source "type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let get = |x: i64| Sh::sh(C(x))"
@@ -1568,13 +1648,13 @@ async fn a_function_escaping_a_dropped_dynamic_module_dispatches_to_its_impl(
     .await
 }
 
-/// The same for a function made outside the dynamic module.
-async fn a_function_over_a_dropped_dynamic_modules_trait_dispatches_to_its_impl(
+/// The same for a function made outside the dynamic module calling its
+/// declared trait and val.
+async fn a_function_over_a_dropped_dynamic_modules_trait_retires_cleanly(
     mode: Mode,
 ) -> Result<()> {
-    escaped_and_called(
+    escaped_and_retired(
         mode,
-        [],
         r#"{ let status = mod m dynamic {
                sig { use core; trait Sh { val sh: fn(self) -> i64 }; type C; impl Sh for C; val make: fn(x: i64) -> C };
                source "type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let make = |x: i64| C(x)"
@@ -1585,15 +1665,13 @@ async fn a_function_over_a_dropped_dynamic_modules_trait_dispatches_to_its_impl(
     .await
 }
 
-/// The same for a function made in a dynamic module's load where the
-/// interface of a module that load declares declares the trait and the
-/// impl.
-async fn a_function_escaping_a_dropped_load_around_an_interface_module_dispatches(
+/// The same for a function made in a dynamic module's load around a nested
+/// dynamic module.
+async fn a_function_escaping_a_dropped_load_around_a_dynamic_module_retires_cleanly(
     mode: Mode,
 ) -> Result<()> {
-    escaped_and_called(
+    escaped_and_retired(
         mode,
-        [],
         r#"{ let status = mod d dynamic {
                sig { val make: fn(x: i64) -> i64 };
                source "let r = mod inner dynamic { sig { trait Sh { val sh: fn(self) -> i64 }; type C; impl Sh for C; val mk: fn(x: i64) -> C }; source \"type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let mk = |x: i64| C(x)\" }; let make = |x: i64| inner::Sh::sh(inner::mk(x))"
@@ -1645,20 +1723,6 @@ async fn a_function_over_a_dropped_trait_with_no_methods_binds_its_calls(
     .await
 }
 
-/// A module at the root whose interface declares `Sh`, a type and its
-/// impl, `sh` its value times `k`; `name` is `(x)`'s `sh` through the
-/// module, made outside it.
-fn root_module_and_function(name: &str, k: i64) -> String {
-    format!(
-        r#"mod m dynamic {{
-               sig {{ use core; trait Sh {{ val sh: fn(self) -> i64 }}; type C; impl Sh for C; val make: fn(x: i64) -> C }};
-               source "type C = Abstract<i64>; impl Sh for C {{ let sh = |c: C| c.0 * {k} }}; let make = |x: i64| C(x)"
-           }};
-           {name} <- |x: i64| m::Sh::sh(m::make(x));
-           1"#
-    )
-}
-
 /// The root functions `names` replaced by the identity, once that has
 /// landed and the functions they held are collected.
 async fn released(ctx: &TestCtx, rx: &mut Events, names: &[&str]) -> Result<()> {
@@ -1682,7 +1746,20 @@ async fn released(ctx: &TestCtx, rx: &mut Events, names: &[&str]) -> Result<()> 
 async fn a_function_escaping_a_dropped_trait_dispatches_past_its_redeclaration(
     mode: Mode,
 ) -> Result<()> {
-    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("m.gxi"),
+        "trait Sh { val sh: fn(self) -> i64 }; type C; impl Sh for C; val make: fn(x: i64) -> C",
+    )?;
+    let gx = dir.path().join("m.gx");
+    let (tx, mut rx) = mpsc::channel(1024);
+    let files = FilesResolver::new(dir.path().to_path_buf(), None);
+    let cfg = config(tx, crate::TEST_REGISTER, vec![files], |ctx| {
+        ctx.control.set_par_mode(mode.par());
+        ctx.control.set_prune_mode(mode.fixture_prune());
+    })?
+    .flags(mode.flags());
+    let ctx = TestCtx::start(cfg).await?;
     let _roots = ctx
         .rt
         .compile(literal!(
@@ -1695,7 +1772,19 @@ async fn a_function_escaping_a_dropped_trait_dispatches_past_its_redeclaration(
     for (name, k) in [("old", 10), ("new", 20)] {
         // the first declaration is gone before the second is made
         made.clear();
-        let res = ctx.rt.compile(ArcStr::from(root_module_and_function(name, k))).await?;
+        std::fs::write(
+            &gx,
+            format!(
+                "type C = Abstract<i64>; impl Sh for C {{ let sh = |c: C| c.0 * {k} }}; \
+                 let make = |x: i64| C(x)"
+            ),
+        )?;
+        let res = ctx
+            .rt
+            .compile(ArcStr::from(format!(
+                "mod m; {name} <- |x: i64| m::Sh::sh(m::make(x)); 1"
+            )))
+            .await?;
         await_update(&ctx, &mut rx, res.exprs[res.exprs.len() - 1].id, is(1)).await?;
         made.push(res);
         let (id, call) = compile_one(&ctx, format!("{name}(3)")).await?;
@@ -1786,8 +1875,31 @@ async fn inputs_dropped_in_order(
     want: i64,
     order: [usize; 3],
 ) -> Result<()> {
+    inputs_dropped_in_order_with_files(
+        mode,
+        [],
+        trait_input,
+        impl_input,
+        function,
+        want,
+        order,
+    )
+    .await
+}
+
+async fn inputs_dropped_in_order_with_files(
+    mode: Mode,
+    files: impl IntoIterator<Item = (&'static str, &'static str)>,
+    trait_input: &'static str,
+    impl_input: &'static str,
+    function: &'static str,
+    want: i64,
+    order: [usize; 3],
+) -> Result<()> {
     const ROUNDS: usize = 30;
-    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    let files = files.into_iter().map(|(p, s)| (p, VfsEntry::from(ArcStr::from(s))));
+    let (ctx, mut rx) =
+        fixture_runtime(files, crate::TEST_REGISTER, mode, |_| {}).await?;
     let _saved =
         ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
     let is = |n: i64| move |v: &Value| *v == Value::I64(n);
@@ -2088,15 +2200,20 @@ async fn a_function_passed_to_another_beside_a_dropped_impl_dispatches_to_it(
 async fn a_function_over_an_interfaces_impl_of_a_dropped_outside_trait_dispatches(
     mode: Mode,
 ) -> Result<()> {
-    trait_dropped_before_its_impl(
+    inputs_dropped_in_order_with_files(
         mode,
+        [
+            ("/m.gxi", "use super::Sh; type C; impl Sh for C; val make: fn(x: i64) -> C"),
+            (
+                "/m.gx",
+                "type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let make = |x: i64| C(x)",
+            ),
+        ],
         "trait Sh { val sh: fn(self) -> i64 }; let app = |v: Sh| Sh::sh(v)",
-        r#"mod m dynamic {
-               sig { use super::Sh; type C; impl Sh for C; val make: fn(x: i64) -> C };
-               source "use super::Sh; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let make = |x: i64| C(x)"
-           }"#,
+        "mod m",
         "|x: i64| Sh::sh(m::make(x))",
         30,
+        [0, 1, 2],
     )
     .await
 }
@@ -2221,9 +2338,9 @@ modes!(
     a_function_saved_across_reloads_keeps_nothing_once_dropped,
     a_dispatching_function_saved_across_reloads_keeps_nothing_once_dropped,
     a_function_saved_across_reloads_keeps_its_loads_type_no_longer,
-    a_retired_loads_type_goes_with_its_last_function,
+    a_retired_loads_type_goes_immediately_on_reload,
     a_reloaded_module_keeps_its_retired_loads_type_no_longer,
-    a_deleted_modules_type_goes_with_its_last_function,
+    a_deleted_modules_type_goes_immediately,
     a_saved_function_calling_an_outside_function_keeps_nothing_once_dropped,
     a_saved_function_calling_another_modules_function_keeps_nothing_once_dropped,
     a_function_saved_past_a_declared_impl_keeps_nothing_once_dropped,
@@ -2235,9 +2352,9 @@ modes!(
     a_function_escaping_a_dropped_block_dispatches_to_its_defaults,
     a_function_escaping_a_dropped_interface_module_dispatches_to_its_impl,
     a_function_over_a_dropped_interface_modules_trait_dispatches_to_its_impl,
-    a_function_escaping_a_dropped_dynamic_module_dispatches_to_its_impl,
-    a_function_over_a_dropped_dynamic_modules_trait_dispatches_to_its_impl,
-    a_function_escaping_a_dropped_load_around_an_interface_module_dispatches,
+    a_function_escaping_a_dropped_dynamic_module_retires_cleanly,
+    a_function_over_a_dropped_dynamic_modules_trait_retires_cleanly,
+    a_function_escaping_a_dropped_load_around_a_dynamic_module_retires_cleanly,
     a_function_escaping_a_dropped_trait_dispatches_past_its_redeclaration,
     a_function_outliving_another_inputs_trait_dispatches_to_its_impl,
     a_function_made_before_an_impl_dispatches_to_it_once_both_are_dropped,

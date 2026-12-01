@@ -92,46 +92,36 @@ is the side that is right. Further up, the page says a `type T;` in the sig must
 defined by the loaded module: a source that never defines T loads. probe:
 design/review-2026-11-16/repro/x-dyn-modules-failed-reload-keeps-body.gx
 (x-dyn-modules-12) -->
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says the previous load is
-deleted "regardless of the outcome". On a failed compile the code does the opposite:
-Module::update puts the set-aside body back (put_back) and retires it only when the new
-source checks. So after a bad source the status is the DynamicLoadError while foo::add
-keeps answering from the last good load, and a reader will expect the module's values to
-stop. Say that a failed load leaves the last good load running, and only a successful
-one replaces it. probe:
-design/review-2026-11-16/repro/book-modules-udt-dyn-failed-load-keeps-module.gx
-(book-modules-udt-01) -->
-The runtime will try to load the module every time the source updates. If it
-succeeds it will update with `null`, if it fails it will update with an error
-indicating what went wrong. Regardless of the outcome the previous loaded
-module, if any, will be deleted. If compilation succeeded the new module will be
-initialized, possibly causing values it exports to update.
+<!-- 2026-12-01 claude: The failed-reload paragraph below is now fixed; only the
+missing `type T;` definition check remains. -->
+The runtime tries to load the module every time the source updates. If
+compilation succeeds, the module updates with `null`, replaces and retires the
+previous load whole, and initializes the new load (updating any exported values
+and functions). If compilation fails, the module updates with a
+`DynamicLoadError` and leaves the last good load running.
 
-A function taken out of the module and kept somewhere else (`saved <-
-foo::add`) is the function of the body it was taken from. After a reload it
-still runs that body's code, over that body's bindings as they last stood, and
-it sees nothing of the new module: a trait method its code calls is the one that
-body implemented, also where a function outside the module that it calls makes
-the call, and a name it uses is what that body imported. Code that should follow
-a reload calls through the module each time, `foo::add(x)`.
+Calls through the module (`foo::add(x)`) follow reloads automatically. A
+function value taken out of a load and kept elsewhere (`saved <- foo::add`, or
+a closure created inside that load) belongs to that load: when a successful
+reload replaces the load, or the dynamic module is deleted, the load retires
+whole — its nodes are torn down, any standing call running a retired function
+tears down immediately, and calling a retired function produces bottom and logs
+once under `graphix::failure`.
 
-<!-- CR claude for claude: [doc-drift/low] This page never says that a hidden type the
-sig declares (`type T;`) keeps the representation of the first load that defines it. A
-reload that defines `T = Abstract<string>` after `Abstract<i64>` fails with "T is
-already defined as Abstract<i64>: a value of it may still be held, so its representation
-cannot change", and the old load runs on. The sig bullet on abstract types reads as if
-each load may choose its own hidden definition. Add a sentence here: a sig-declared type
-is one type across loads, so the first load fixes its representation, and changing it
-takes a new name or a restart. probe:
-design/review-2026-11-16/repro/book-modules-udt-dyn-sig-type-fixed.gx
-(book-modules-udt-07) -->
-An abstract type the module's body declares and its interface does not belongs
-to that load alone. The next load may declare a type of the same name, even with
-another representation, and it is a different type: a function kept from the
-first body compares, sorts, prints and casts its values by the first body's
-`Eq`, `Ord`, `Display` and `Cast`. A type the interface declares is one type for
-every load, and its values compare and print by the implementation the current
-load registered.
+Non-core `impl` blocks written in a dynamic module without a matching `impl T
+for X;` declaration in `sig` are private to that load. To expose an `impl` to
+outside code across reloads, declare it in `sig`.
+
+An abstract type declared only in the module's body belongs to that load alone.
+The next load may declare a type of the same name with another representation;
+when a load retires, its private abstract types' representations and core-trait
+implementations (`Eq`, `Ord`, `Display`, `Cast`) are unregistered immediately
+so code from a retired load never runs. Do not hold private abstract values in
+host data structures across reloads expecting custom `Eq`, `Ord`, `Display`, or
+`Cast` behavior to persist. A type declared in `sig` (`type T;`) is one type
+across reloads: the first load that defines it fixes its representation, and
+its values compare, sort, print, and cast through the `sig`-declared core
+implementations of the current load.
 
 ## What a Loaded Module Can See
 

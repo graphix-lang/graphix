@@ -2206,135 +2206,6 @@ run!(
     FuseExpect::Jit
 );
 
-// A function of a retired body is no reader of the module's val: `saved`
-// is the first body's `get`, first called once the reload has retired
-// that body, so its `v` is the retired binding's, which keeps the last
-// value it had and never takes the val's later writes, in the branch that
-// reloaded as in the cycle's event once the branches merge.
-run!(
-    a_reload_in_a_forked_branch_retires_its_binding_in_the_event,
-    r#"{
-    let ep = 0;
-    ep <- select ep { n if n < 14 => n + 1, _ => never() };
-    let xs: Array<i64> = never();
-    xs <- select ep { 8 => [0, 1, 2], _ => never() };
-    let ys: Array<i64> = never();
-    ys <- select ep { 2 => [0, 1], 4 => [0, 1, 2, 3], _ => never() };
-    let src: string = never();
-    src <- select ep {
-        2 => "let v = 1; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }",
-        4 => "let v = 20; let get = |x: i64| x * 1000 + v; let set = |x: i64| -> null { v <- x; null }",
-        _ => never()
-    };
-    let saved: fn(x: i64) -> i64 = never();
-    let m = (
-        {
-            let s = mod d dynamic { sig { val v: i64; val get: fn(x: i64) -> i64; val set: fn(x: i64) -> null }; source src };
-            d::set(select ep { 10 => 9, 12 => 11, _ => never() });
-            saved <- select ep { 3 => d::get, _ => never() };
-            select s { error as e => never(dbg(e)), null as _ => d::v }
-        },
-        array::map(ys, |y| y * 2)
-    );
-    let escaped = array::map(xs, |x| saved(x + ep));
-    let seen = "";
-    seen <- escaped ~ "[seen] [escaped]";
-    select ep { 14 => ep ~ "[m.0][seen]", _ => never() }
-}"#,
-    is(Value::String(
-        "11 [10, 11, 12] [11, 12, 13] [12, 13, 14] [13, 14, 15] [14, 15, 16]".into()
-    ));
-    FuseExpect::Jit
-);
-
-// The same in the reload's own cycle: `saved` is first called in the
-// branch that merged the reload, beside the val the new body has just
-// published.
-run!(
-    a_function_first_called_in_its_reloads_cycle_reads_the_retired_binding,
-    r#"{
-    let ep = 0;
-    ep <- select ep { n if n < 9 => n + 1, _ => never() };
-    let xs: Array<i64> = never();
-    xs <- select ep { 4 => [0, 1, 2], _ => never() };
-    let ys: Array<i64> = never();
-    ys <- select ep { 2 => [0, 1], 4 => [0, 1, 2, 3], _ => never() };
-    let src: string = never();
-    src <- select ep {
-        2 => "let v = 1; let get = |x: i64| x + v",
-        4 => "let v = 20; let get = |x: i64| x * 1000 + v",
-        _ => never()
-    };
-    let saved: fn(x: i64) -> i64 = never();
-    let m = (
-        {
-            let s = mod d dynamic { sig { val v: i64; val get: fn(x: i64) -> i64 }; source src };
-            saved <- select ep { 3 => d::get, _ => never() };
-            select s { error as e => never(dbg(e)), null as _ => d::v }
-        },
-        array::map(ys, |y| y * 2),
-        array::map(xs, |x| saved(x + ep))
-    );
-    let seen = "";
-    seen <- m.2 ~ "[seen] [m.2]";
-    select ep { 9 => ep ~ "[m.0][seen]", _ => never() }
-}"#,
-    is(Value::String("20 [6, 7, 8] [7, 8, 9] [8, 9, 10] [9, 10, 11]".into()));
-    FuseExpect::Jit
-);
-
-/// `saved` is the first body's `make`, whose `#[native]` expression is
-/// `native`. `late` first calls it after the reload has retired that body
-/// (`ep` 10), so its instance builds over bindings the body no longer
-/// names. The program's value is `late` at the last cycle.
-fn retired_function_first_called_after_the_reload(native: &str) -> String {
-    format!(
-        r#"{{
-    trait Sh {{ val sh: fn(self) -> i64 }};
-    let app = |x: Sh| Sh::sh(x) + 5;
-    let ep = 0;
-    ep <- select ep {{ n if n < 14 => n + 1, _ => never() }};
-    let src: string = never();
-    src <- select ep {{
-        2 => "use super::{{Sh, app}}; type C = Abstract<i64>; impl Sh for C {{ let sh = |c: C| c.0 + 1 }}; let helper = |y: i64| y + 6; let make = |x: i64| #\[native\] {native}",
-        6 => "use super::{{Sh, app}}; type C = Abstract<i64>; impl Sh for C {{ let sh = |c: C| c.0 + 2000 }}; let helper = |y: i64| y + 6; let make = |x: i64| #\[native\] {native} * 10",
-        _ => never()
-    }};
-    let s = mod d dynamic {{ sig {{ use super::{{Sh, app}}; val make: fn(x: i64) -> i64 }}; source src }};
-    let saved: fn(x: i64) -> i64 = never();
-    saved <- select ep {{ 4 => ep ~ d::make, _ => never() }};
-    let xs: Array<i64> = never();
-    xs <- select ep {{ 10 => [0, 1], _ => never() }};
-    let late = array::map(xs, |x| saved(x + ep));
-    select ep {{ 14 => late, _ => never() }}
-}}"#
-    )
-}
-
-// The call sites of a retired body's function that is first called after
-// the reload still bind their callees statically, so `#[native]` holds
-// there as in the instance that was alive across the reload.
-run!(
-    a_retired_bodys_function_first_called_after_the_reload_binds_its_helper_statically,
-    retired_function_first_called_after_the_reload("helper(x)"),
-    prints("[i64:20, i64:21]");
-    FuseExpect::Jit
-);
-
-run!(
-    a_retired_bodys_function_first_called_after_the_reload_binds_its_own_impl_statically,
-    retired_function_first_called_after_the_reload("(Sh::sh(C(x)) + 5)"),
-    prints("[i64:20, i64:21]");
-    FuseExpect::Jit
-);
-
-run!(
-    a_retired_bodys_function_first_called_after_the_reload_binds_an_outside_function_statically,
-    retired_function_first_called_after_the_reload("app(C(x))"),
-    prints("[i64:20, i64:21]");
-    FuseExpect::Jit
-);
-
 // A closure that left a deleted collection slot calls the sibling function
 // the slot declared: an instance of it first built after the slot is gone
 // binds that call statically too.
@@ -2357,559 +2228,332 @@ run!(
     FuseExpect::Jit
 );
 
-// A function saved from a dynamic module is a closure over the bindings
-// of the body it was made in. `get0` and `set0` are the first body's:
-// after the reload (`ep` 7) the instance `held` has kept and the ones
-// `late` first calls (`ep` 9) read that body's `v` as it last stood, a
-// write through the val (`ep` 10) reaches the new body alone, and a write
-// through `set0` (`ep` 12) the retired binding alone. Each entry is the
-// val, `held` and `late`.
+// A dynamic module load retires whole on a successful reload: calls
+// through the module (`d::get(ep)`) follow the reload seamlessly, while a
+// function saved out of load 1 (`saved <- d::get`) retires — its standing
+// call `held` and any later call `late` produce bottom until `saved` is
+// rebound to a live function.
 run!(
-    a_function_saved_across_a_reload_reads_the_retired_binding,
+    a_function_saved_across_a_reload_retires_and_bottoms,
     r#"{
     let ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
     let src: string = never();
     src <- select ep {
-        2 => "let v = 1; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }",
-        6 => "let v = 20; let get = |x: i64| x * 1000 + v; let set = |x: i64| -> null { v <- x * 2; null }",
+        2 => "let v = 1; let get = |x: i64| x + v",
+        6 => "let v = 20; let get = |x: i64| x * 1000 + v",
         _ => never()
     };
     let s = mod d dynamic {
-        sig { val v: i64; val get: fn(x: i64) -> i64; val set: fn(x: i64) -> null };
+        sig { val v: i64; val get: fn(x: i64) -> i64 };
         source src
     };
-    let get0: fn(x: i64) -> i64 = never();
-    get0 <- select ep { 4 => ep ~ d::get, _ => never() };
-    let set0: fn(x: i64) -> null = never();
-    set0 <- select ep { 4 => ep ~ d::set, _ => never() };
-    d::set(select ep { 9 => 15, _ => never() });
-    set0(select ep { 11 => 50, _ => never() });
-    let held = get0(ep);
+    let saved: fn(x: i64) -> i64 = never();
+    saved <- select ep {
+        4 => ep ~ d::get,
+        11 => ep ~ d::get,
+        _ => never()
+    };
+    let held = saved(ep);
     let xs: Array<i64> = never();
     xs <- select ep { 8 => [0, 1], _ => never() };
-    let late = array::map(xs, |x| get0(x + ep));
-    let seen = "";
-    seen <- late ~ "[seen] [d::v] [held] [late]";
-    select ep { 14 => ep ~ seen, _ => never() }
+    let late = array::map(xs, |x| saved(x + ep));
+    let seen_held = "";
+    seen_held <- held ~ "[seen_held] [ep]:[held]";
+    let seen_late = "";
+    seen_late <- late ~ "[seen_late] [ep]:[late]";
+    let cur = d::get(ep);
+    select ep { 14 => ep ~ "[cur] |[seen_held] |[seen_late]", _ => never() }
 }"#,
     is(Value::String(
-        " 20 10 [10, 11] 30 11 [11, 12] 30 12 [12, 13] 30 62 [62, 63] 30 63 [63, 64]"
-            .into()
+        "14020 | 5:6 6:7 12:12020 13:13020 | 12:[12020, 13020] 13:[13020, 14020]".into()
     ));
     FuseExpect::Jit
 );
 
-/// A dynamic module `d` declaring `sig` loads `first` at `ep` 2 and
-/// `second` at 6, after `above`. `saved` is the first body's `make` from
-/// 5: `held` is an instance of it alive across the reload, and `late`
-/// first calls it at 9. The program's value is, at each `ep` from 9 to
-/// 13, the second body's `make(ep)`, `held` and `late`.
-fn a_function_saved_across_a_reload(
-    above: &str,
-    sig: &str,
-    first: &str,
-    second: &str,
-) -> String {
-    format!(
-        r#"
-{above}
-let ep = 0;
-ep <- select ep {{ n if n < 14 => n + 1, _ => never() }};
-let src: string = never();
-src <- select ep {{ 2 => "{first}", 6 => "{second}", _ => never() }};
-let s = mod d dynamic {{ sig {{ {sig} }}; source src }};
-let saved: fn(x: i64) -> i64 = never();
-saved <- select ep {{ 4 => ep ~ d::make, _ => never() }};
-let held = saved(ep);
-let xs: Array<i64> = never();
-xs <- select ep {{ 8 => [0, 1], _ => never() }};
-let late = array::map(xs, |x| saved(x + ep));
-let seen = "";
-seen <- late ~ "[seen] [d::make(ep)] [held] [late]";
-let result = select ep {{ 14 => ep ~ seen, _ => never() }}
-"#
-    )
-}
-
-// A function saved from a dynamic module dispatches to the methods of the
-// body it was made in, whenever it is first called. The first body
-// declares a trait with a default that calls its sibling bare and an impl
-// of it; the second declares another trait of the name and no impl.
+// A standing call site to a retired function with a constant argument
+// tears down immediately on reload under walk pruning — whether placed
+// before or after the dynamic module, and inside a collection over a
+// constant source — so load 1 stops writing to host state immediately.
 run!(
-    a_function_saved_across_a_reload_dispatches_to_its_own_bodys_methods,
-    is(Value::String(
-        " 9000 15 [15, 16] 10000 16 [16, 17] 11000 17 [17, 18] 12000 18 [18, 19] 13000 19 [19, 20]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "",
-        "val make: fn(x: i64) -> i64",
-        "trait T { val d: fn(self) -> i64; val e: fn(self) -> i64 = |s| d(s) + 5 }; \
-         type C = Abstract<i64>; impl T for C { let d = |c: C| c.0 + 1 }; \
-         let make = |x: i64| T::e(C(x))",
-        "trait T { val q: fn(self, k: string) -> string }; let make = |x: i64| x * 1000"
-    );
+    a_retired_saved_function_with_constant_arg_tears_down_under_pruning,
+    r#"{
+    let ep = 0;
+    ep <- select ep { n if n < 12 => n + 1, _ => never() };
+    let ticks_before = 0;
+    let ticks_after = 0;
+    let ticks_map0 = 0;
+    let ticks_map1 = 0;
+    let rb = &mut ticks_before;
+    let ra = &mut ticks_after;
+    let rm0 = &mut ticks_map0;
+    let rm1 = &mut ticks_map1;
+    let saved: fn(x: i64, r: &mut i64) -> i64 = never();
+    let before = saved(5, rb);
+    let src: string = never();
+    src <- select ep {
+        2 => "use super::ep; let f = |x: i64, r: &mut i64| -> i64 { *r <- ep ~ (*r + 1); x + ep }",
+        6 => "let f = |x: i64, r: &mut i64| -> i64 x * 10",
+        _ => never()
+    };
+    let s = mod d dynamic {
+        sig { use super::ep; val f: fn(x: i64, r: &mut i64) -> i64 };
+        source src
+    };
+    saved <- select ep { 3 => ep ~ d::f, _ => never() };
+    let after = saved(5, ra);
+    let mapped = array::map([rm0, rm1], |r| saved(5, r));
+    select ep {
+        12 => ep ~ "[ticks_before] [ticks_after] [ticks_map0] [ticks_map1] [d::f(5, ra)]",
+        _ => never()
+    }
+}"#,
+    is(Value::String("4 3 3 3 50".into()));
     FuseExpect::Jit
 );
 
-// An abstract type a body declares and its interface does not is its
-// load's own, and so are its core impls: the first body's `Eq` decides the
-// comparison of a function saved from it after the reload, the second body
-// declaring no `C`.
+// A closure created by a host helper called from inside a dynamic load
+// belongs to that load and retires when the load reloads.
 run!(
-    a_function_saved_across_a_reload_compares_its_loads_type_by_its_loads_eq,
-    is(Value::String(
-        " 90 10 [10, 11] 100 11 [11, 12] 110 12 [12, 13] 120 13 [13, 14] 130 14 [14, 15]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "",
-        "use core; val make: fn(x: i64) -> i64",
-        "type C = Abstract<i64>; impl Eq for C { let eq = |a, b| true }; \
-         let make = |x: i64| select C(x) == C(x + 1) { true => x + 1, false => x + 5000 }",
-        "let make = |x: i64| x * 10"
-    );
+    a_closure_an_outside_function_made_for_a_load_retires_on_reload,
+    r#"{
+    trait Sh { val sh: fn(self) -> i64 };
+    let mk = |x: Sh| |u: i64| Sh::sh(x) + u + 5;
+    let ep = 0;
+    ep <- select ep { n if n < 12 => n + 1, _ => never() };
+    let src: string = never();
+    src <- select ep {
+        2 => "use super::{Sh, mk}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 1 }; let make = mk(C(0))",
+        6 => "use super::{Sh, mk}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 2000 }; let make = mk(C(0))",
+        _ => never()
+    };
+    let s = mod d dynamic {
+        sig { use super::{Sh, mk}; val make: fn(x: i64) -> i64 };
+        source src
+    };
+    let saved: fn(x: i64) -> i64 = never();
+    saved <- select ep { 4 => ep ~ d::make, _ => never() };
+    let held = saved(ep);
+    let seen = "";
+    seen <- held ~ "[seen] [ep]:[held]";
+    select ep { 12 => ep ~ "[d::make(ep)] |[seen]", _ => never() }
+}"#,
+    is(Value::String("2017 | 5:11 6:12".into()));
     FuseExpect::Jit
 );
 
-// A type the interface declares is one type across reloads, compared by the
-// impl registered now: the saved function's comparison follows the second
-// body's `Eq`.
+// A failed reload puts the previous load back intact: calls through the
+// module and functions saved from that load both keep running.
 run!(
-    a_function_saved_across_a_reload_compares_an_interface_type_by_the_impl_registered_now,
-    is(Value::String(
-        " 180 5009 [5009, 5010] 200 5010 [5010, 5011] 220 5011 [5011, 5012] 240 5012 [5012, 5013] 260 5013 [5013, 5014]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "",
-        "use core; type C; val make: fn(x: i64) -> i64",
-        "type C = Abstract<i64>; impl Eq for C { let eq = |a, b| true }; \
-         let make = |x: i64| select C(x) == C(x + 1) { true => x + 1, false => x + 5000 }",
-        "type C = Abstract<i64>; impl Eq for C { let eq = |a, b| false }; \
-         let make = |x: i64| select C(x) == C(x) { true => x * 10, false => x * 20 }"
-    );
+    a_failed_reload_keeps_the_live_load_and_saved_functions_running,
+    r#"{
+    let ep = 0;
+    ep <- select ep { n if n < 10 => n + 1, _ => never() };
+    let src: string = never();
+    src <- select ep {
+        2 => "let v = 10; let get = |x: i64| x + v",
+        6 => "let v = 99; let get = |x: i64| nope(x)",
+        _ => never()
+    };
+    let s = mod d dynamic {
+        sig { val v: i64; val get: fn(x: i64) -> i64 };
+        source src
+    };
+    let saved: fn(x: i64) -> i64 = never();
+    saved <- select ep { 4 => ep ~ d::get, _ => never() };
+    let errs = 0;
+    errs <- select s { error as e => e ~ (errs + 1), null as _ => never() };
+    select ep { 10 => ep ~ "[errs] [d::get(ep)] [saved(ep)]", _ => never() }
+}"#,
+    is(Value::String("1 20 20".into()));
     FuseExpect::Jit
 );
 
-// Each load's type is its own: the second body declares `C` again with
-// another representation and other impls, and the function saved from the
-// first compares, prints, sorts and writes its `C` by the first body's
-// `Eq`, `Display`, `Ord` and `Cast`.
+// A dynamic module's `sig`-declared impl dispatches through the sig's
+// proxy bindings, so reloads propagate through constant arguments under
+// walk pruning, through nested static helpers (`wrap -> app -> inner`),
+// and through other dynamic modules.
 run!(
-    a_reload_declares_its_own_type_beside_the_retired_loads,
+    a_sig_declared_impl_follows_reloads_through_constant_args_wrappers_and_other_modules,
+    r#"{
+    trait Sh { val sh: fn(self) -> i64 };
+    let inner = |x: Sh| Sh::sh(x);
+    let app = |x: Sh| inner(x) + 5;
+    let wrap = |x: Sh| app(x);
+    let ep = 0;
+    ep <- select ep { n if n < 12 => n + 1, _ => never() };
+    let src: string = never();
+    src <- select ep {
+        2 => "use super::{Sh, wrap}; impl Sh for i64 { let sh = |c: i64| c + 1 }; let make = wrap",
+        7 => "use super::{Sh, wrap}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; let make = wrap",
+        _ => never()
+    };
+    let s = mod d dynamic {
+        sig { use super::{Sh, wrap}; impl Sh for i64; val make: fn(x: i64) -> i64 };
+        source src
+    };
+    let sb = mod b dynamic {
+        sig { use super::{Sh, app}; val g: fn(x: i64) -> i64 };
+        source "use super::{Sh, app}; let g = |x: i64| Sh::sh(x) + app(x)"
+    };
+    let saved: fn(x: i64) -> i64 = never();
+    saved <- select ep { 4 => ep ~ d::make, _ => never() };
+    let const_saved = saved(5);
+    let const_wrap = wrap(5);
+    let const_other = b::g(5);
+    let log = "";
+    log <- select ep {
+        5 => ep ~ "[const_saved],[const_wrap],[const_other]",
+        11 => ep ~ "[log] | [const_saved],[const_wrap],[const_other]",
+        _ => never()
+    };
+    select ep { 12 => ep ~ log, _ => never() }
+}"#,
+    is(Value::String("11,11,17 | 2010,2010,4015".into()));
+    FuseExpect::Jit
+);
+
+// A non-core `impl` written in a dynamic module without a matching `impl`
+// in `sig` is private to that load: usable inside the load and by host
+// helpers called from inside the load, but invisible outside the module.
+run!(
+    an_undeclared_non_core_impl_in_a_dynamic_module_is_private_to_its_load,
+    r#"{
+    trait H { val h: fn(self) -> i64 };
+    let app = |x: H| H::h(x);
+    let ep = 0;
+    ep <- select ep { n if n < 8 => n + 1, _ => never() };
+    let s = mod d dynamic {
+        sig {
+            use super::{H, app};
+            trait T { val m: fn(self) -> i64 };
+            val inside: fn(x: i64) -> i64
+        };
+        source "type P = Abstract<i64>; impl H for P { let h = |p: P| p.0 + 10 }; impl T for i64 { let m = |x: i64| x + 1 }; let inside = |x: i64| T::m(x) + app(P(x))"
+    };
+    let s2 = mod probe dynamic {
+        sig { use super::d; val f: fn(x: i64) -> i64 };
+        source select ep { 4 => ep ~ "let f = |x: i64| d::T::m(x)", _ => never() }
+    };
+    let err = "";
+    err <- select s2 { error as e => e ~ "refused", null as _ => "accepted" };
+    select ep { 8 => ep ~ "[d::inside(5)] [err]", _ => never() }
+}"#,
+    is(Value::String("21 refused".into()));
+    FuseExpect::Jit
+);
+
+// Each load's private abstract type is its own, so a reload may declare a
+// type of the same name with another representation and other core impls.
+run!(
+    a_reload_declares_a_new_private_abstract_type_with_a_new_representation,
     r##"{
-let ep = 0;
-ep <- select ep { n if n < 10 => n + 1, _ => never() };
-let src: string = never();
-src <- select ep {
-  2 => """type C = Abstract<i64>;
-    impl Eq for C { let eq = |a, b| true };
-    impl Display for C { let fmt = |c| "one[c.0]" };
-    impl Ord for C { let cmp = |a, b| select a.0 < b.0 { true => `Greater, false => select a.0 == b.0 { true => `Equal, false => `Less } } };
-    impl Cast for C { let to_value = |c| cast<Any>(c.0 * 100) };
-    let make = |x: i64| "[C(x) == C(x + 1)] [C(x)] [array::sort([C(1), C(3), C(2)])] [json::write_str(C(x))$]"
-  """,
-  6 => """type C = Abstract<string>;
-    impl Eq for C { let eq = |a, b| false };
-    impl Display for C { let fmt = |c| "two[c.0]" };
-    let make = |x: i64| "[C("a") == C("a")] [C("q")]"
-  """,
-  _ => never()
-};
-let s = mod d dynamic { sig { use core; use array; use json; val make: fn(x: i64) -> string }; source src };
-let saved: fn(x: i64) -> string = never();
-saved <- select ep { 4 => ep ~ d::make, _ => never() };
-select ep { 10 => ep ~ "[s] [saved(ep)] | [d::make(ep)]", _ => never() }
+    let ep = 0;
+    ep <- select ep { n if n < 10 => n + 1, _ => never() };
+    let src: string = never();
+    src <- select ep {
+      2 => """type C = Abstract<i64>;
+        impl Eq for C { let eq = |a, b| true };
+        impl Display for C { let fmt = |c| "one[c.0]" };
+        impl Ord for C { let cmp = |a, b| select a.0 < b.0 { true => `Greater, false => select a.0 == b.0 { true => `Equal, false => `Less } } };
+        impl Cast for C { let to_value = |c| cast<Any>(c.0 * 100) };
+        let make = |x: i64| "[C(x) == C(x + 1)] [C(x)] [array::sort([C(1), C(3), C(2)])] [json::write_str(C(x))$]"
+      """,
+      6 => """type C = Abstract<string>;
+        impl Eq for C { let eq = |a, b| false };
+        impl Display for C { let fmt = |c| "two[c.0]" };
+        let make = |x: i64| "[C("a") == C("a")] [C("q")]"
+      """,
+      _ => never()
+    };
+    let s = mod d dynamic { sig { use core; use array; use json; val make: fn(x: i64) -> string }; source src };
+    let log = "";
+    log <- select ep {
+        4 => ep ~ d::make(4),
+        9 => ep ~ "[log] | [d::make(9)]",
+        _ => never()
+    };
+    select ep { 10 => ep ~ log, _ => never() }
 }"##,
     is(Value::String(
-        r#"null true one10 [one3, one2, one1] {"C":1000} | false twoq"#.into()
+        r#"true one4 [one3, one2, one1] {"C":400} | false twoq"#.into()
     ));
     FuseExpect::Jit
 );
 
-// Where the interface declares the trait, the type and the impl, the first
-// body's `make` still runs the first body's `d` over the first body's `v`,
-// through the default the interface wrote.
+// A `sig`-declared abstract type is one type across reloads, and its
+// `sig`-declared core impls follow reloads seamlessly on held values.
 run!(
-    a_function_saved_across_a_reload_dispatches_past_a_declared_impl,
-    is(Value::String(
-        " 20140 15 [15, 16] 20150 16 [16, 17] 20160 17 [17, 18] 20170 18 [18, 19] 20180 19 [19, 20]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "",
-        "trait T { val d: fn(self) -> i64; val e: fn(self) -> i64 = |s| d(s) + 5 }; \
-         type C; impl T for C; val make: fn(x: i64) -> i64",
-        "let v = 1; type C = Abstract<i64>; impl T for C { let d = |c: C| c.0 + v }; \
-         let make = |x: i64| T::e(C(x))",
-        "let v = 2000; type C = Abstract<i64>; impl T for C { let d = |c: C| c.0 + v }; \
-         let make = |x: i64| T::e(C(x)) * 10"
-    );
-    FuseExpect::Jit
-);
-
-// A trait declared outside the module: the first body's `make` runs the
-// first body's impl of it, though the second body wrote the impl now
-// registered for the type.
-run!(
-    a_function_saved_across_a_reload_dispatches_an_outside_trait_to_its_own_impl,
-    is(Value::String(
-        " 20090 10 [10, 11] 20100 11 [11, 12] 20110 12 [12, 13] 20120 13 [13, 14] 20130 14 [14, 15]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "trait Sh { val sh: fn(self) -> i64 };",
-        "use super::Sh; val make: fn(x: i64) -> i64",
-        "use super::Sh; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 1 }; \
-         let make = |x: i64| Sh::sh(C(x))",
-        "use super::Sh; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 2000 }; \
-         let make = |x: i64| Sh::sh(C(x)) * 10"
-    );
-    FuseExpect::Jit
-);
-
-/// `first` and `second` for [`a_function_saved_across_a_reload`]: each
-/// implements the outside trait `Sh` for a `C` of its own, the first's
-/// `sh` adding 1 and the second's 2000, and its `make` is `make`, the
-/// second's times 10. `more` is declared after the impl.
-fn bodies_implementing_sh(names: &str, more: &str, make: &str) -> (String, String) {
-    let body = |add: i64, times: &str| {
-        format!(
-            "use super::{{{names}}}; type C = Abstract<i64>; \
-             impl Sh for C {{ let sh = |c: C| c.0 + {add} }}; {more}\
-             let make = |x: i64| {make}{times}"
-        )
+    a_sig_declared_abstract_type_and_core_impl_follow_reloads,
+    r##"{
+    let ep = 0;
+    ep <- select ep { n if n < 10 => n + 1, _ => never() };
+    let src: string = never();
+    src <- select ep {
+        2 => """type C = Abstract<i64>;
+            impl Eq for C { let eq = |a, b| true };
+            impl Display for C { let fmt = |c| "v1:[c.0]" };
+            let mk = |x: i64| C(x)
+        """,
+        6 => """type C = Abstract<i64>;
+            impl Eq for C { let eq = |a, b| a.0 == b.0 };
+            impl Display for C { let fmt = |c| "v2:[c.0]" };
+            let mk = |x: i64| C(x)
+        """,
+        _ => never()
     };
-    (body(1, ""), body(2000, " * 10"))
-}
-
-/// The value of [`a_function_saved_across_a_reload`] where the first
-/// body's `make(x)` is `x + 6` and the second's `(x + 2005) * 10`.
-const EACH_BODY_RUNS_ITS_OWN_SH: &str = " 20140 15 [15, 16] 20150 16 [16, 17] 20160 17 [17, 18] 20170 18 [18, 19] 20180 19 [19, 20]";
-
-const ANOTHER_MODULES_APP: &str = "trait Sh { val sh: fn(self) -> i64 }; \
-     let sa = mod a dynamic { sig { use super::Sh; val app: fn(x: Sh) -> i64 }; \
-     source \"use super::Sh; let app = |x: Sh| Sh::sh(x) + 5\" };";
-
-const OUTSIDE_APP: &str =
-    "trait Sh { val sh: fn(self) -> i64 }; let app = |x: Sh| Sh::sh(x) + 5;";
-
-// A function defined outside the module and called by the first body is
-// instantiated for that call: its dispatch finds the first body's impl,
-// where `late` first calls it after the reload too.
-run!(
-    a_function_saved_across_a_reload_dispatches_an_outside_function_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh("Sh, app", "", "app(C(x))");
-        a_function_saved_across_a_reload(
-            OUTSIDE_APP,
-            "use super::{Sh, app}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
+    let s = mod d dynamic {
+        sig { use core; type C; impl Eq for C; impl Display for C; val mk: fn(x: i64) -> C };
+        source src
     };
-    FuseExpect::Jit
-);
-
-// The outside function is another dynamic module's: the first body's
-// instance of it dispatches by the first body's impl, beside its own
-// module's names.
-run!(
-    a_function_saved_across_a_reload_dispatches_another_modules_function_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh("Sh, a", "", "a::app(C(x))");
-        a_function_saved_across_a_reload(
-            ANOTHER_MODULES_APP,
-            "use super::{Sh, a}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
+    let held: d::C = never();
+    held <- select ep { 3 => ep ~ d::mk(1), _ => never() };
+    let log = "";
+    log <- select ep {
+        4 => ep ~ "[held == d::mk(2)] [held]",
+        8 => ep ~ "[log] | [held == d::mk(2)] [held]",
+        _ => never()
     };
-    FuseExpect::Jit
-);
-
-// The other module's function calls a function of the root, which
-// dispatches as the first body does too: a call made under a join passes
-// the join on.
-run!(
-    a_function_saved_across_a_reload_passes_another_modules_load_on_to_the_root,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh("Sh, a", "", "a::app(C(x))");
-        a_function_saved_across_a_reload(
-            "trait Sh { val sh: fn(self) -> i64 }; let relay = |x: Sh| Sh::sh(x) + 5; \
-             let sa = mod a dynamic { sig { use super::{Sh, relay}; val app: fn(x: Sh) -> i64 }; \
-             source \"use super::{Sh, relay}; let app = |x: Sh| relay(x)\" };",
-            "use super::{Sh, a}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// So is the outside trait's default, which calls the method bare.
-run!(
-    a_function_saved_across_a_reload_dispatches_an_outside_default_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh("Sh", "", "Sh::e(C(x))");
-        a_function_saved_across_a_reload(
-            "trait Sh { val sh: fn(self) -> i64; val e: fn(self) -> i64 = |s| sh(s) + 5 };",
-            "use super::{Sh}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// An impl for a type that is no abstract type of the body's, declared
-// in the sig: the registry holds one impl of `Sh` for `i64`, the second
-// body's, while the first body's saved function still dispatches to its own.
-run!(
-    a_function_saved_across_a_reload_dispatches_an_outside_function_to_its_own_i64_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => a_function_saved_across_a_reload(
-        OUTSIDE_APP,
-        "use super::{Sh, app}; impl Sh for i64; val make: fn(x: i64) -> i64",
-        "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 1 }; \
-         let make = |x: i64| app(x)",
-        "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; \
-         let make = |x: i64| app(x) * 10"
-    );
-    FuseExpect::Jit
-);
-
-// The body binds the outside function at run time, as the value of a
-// select: the bind is a call in the body's load, though it runs in a cycle
-// long after the load compiled.
-run!(
-    a_function_saved_across_a_reload_dispatches_a_function_it_binds_at_run_time_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh(
-            "Sh, app, app2",
-            "",
-            "{ let f: fn(x: C) -> i64 = select x >= 0 { true => app, false => app2 }; f(C(x)) }",
-        );
-        a_function_saved_across_a_reload(
-            &format!("{OUTSIDE_APP} let app2 = |x: Sh| Sh::sh(x) + 500;"),
-            "use super::{Sh, app, app2}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// Both bodies bind `app2` at run time at one type, and its dispatch is a
-// static call down, in `app`: the second body's instance and the first's
-// `late` one share no kernel.
-run!(
-    a_function_saved_across_a_reload_shares_no_run_time_bind_with_the_next_body,
-    is(Value::String(
-        " 21140 115 [115, 116] 21150 116 [116, 117] 21160 117 [117, 118] 21170 118 [118, 119] 21180 119 [119, 120]"
-            .into()
-    )),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh(
-            "Sh, app, app2",
-            "",
-            "{ let f: fn(x: C) -> i64 = select x >= 0 { true => app2, false => app }; f(C(x)) }",
-        );
-        a_function_saved_across_a_reload(
-            &format!("{OUTSIDE_APP} let app2 = |x: Sh| app(x) + 100;"),
-            "use super::{Sh, app, app2}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// The outside function is a collection's callback: each slot's call of it
-// is a call in the body's load.
-run!(
-    a_function_saved_across_a_reload_dispatches_a_collections_callback_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh(
-            "Sh, app",
-            "",
-            r"array::fold(array::map(\[C(x)\], app), 0, |a, b| a + b)",
-        );
-        a_function_saved_across_a_reload(
-            OUTSIDE_APP,
-            "use array; use super::{Sh, app}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// A builtin calls the outside function it is handed: `filter`'s call of
-// its predicate is a call in the body's load. The second body's `sh` would
-// fail the predicate, and `late` would have no value.
-run!(
-    a_function_saved_across_a_reload_dispatches_a_builtins_callback_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "trait Sh { val sh: fn(self) -> i64 }; let small = |x: Sh| Sh::sh(x) < 1000;",
-        "use core; use super::{Sh, small}; val make: fn(x: i64) -> i64",
-        "use super::{Sh, small}; type C = Abstract<i64>; \
-         impl Sh for C { let sh = |c: C| c.0 + 1 }; \
-         let make = |x: i64| Sh::sh(filter(C(x), small)) + 5",
-        "use super::{Sh, small}; type C = Abstract<i64>; \
-         impl Sh for C { let sh = |c: C| c.0 + 2000 }; \
-         let make = |x: i64| (Sh::sh(C(x)) + 5) * 10"
-    );
-    FuseExpect::Jit
-);
-
-// The call is in a labeled default of a function of the body's, which
-// compiles in that function's view at each call that omits it.
-run!(
-    a_function_saved_across_a_reload_dispatches_a_defaults_call_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh(
-            "Sh, app",
-            "",
-            "{ let g = |#k: i64 = app(C(x)), y: i64| k + y; g(0) }",
-        );
-        a_function_saved_across_a_reload(
-            OUTSIDE_APP,
-            "use super::{Sh, app}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// A union self: the outside function's call lowers to a select over the
-// first body's two impls.
-run!(
-    a_function_saved_across_a_reload_dispatches_an_outside_union_call_to_its_own_impls,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh(
-            "Sh, app",
-            "type D = Abstract<i64>; impl Sh for D { let sh = |c: D| c.0 + 7 }; ",
-            r"{ let v: \[C, D\] = select x >= 0 { true => C(x), false => D(x) }; app(v) }",
-        );
-        a_function_saved_across_a_reload(
-            OUTSIDE_APP,
-            "use super::{Sh, app}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// `make` is the closure an outside function made over the first body's
-// value. It is first called after the reload, when no function of that
-// body's own is left: it is a function of the body's load, and keeps the
-// impl its call reaches.
-run!(
-    a_closure_an_outside_function_made_for_a_reloaded_body_dispatches_to_that_bodys_impl,
-    is(Value::String(
-        " 2014 15 [15, 16] 2015 16 [16, 17] 2016 17 [17, 18] 2017 18 [18, 19] 2018 19 [19, 20]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "trait Sh { val sh: fn(self) -> i64 }; \
-         let mk = |x: Sh| |u: i64| Sh::sh(x) + u + 5;",
-        "use super::{Sh, mk}; val make: fn(x: i64) -> i64",
-        "use super::{Sh, mk}; type C = Abstract<i64>; \
-         impl Sh for C { let sh = |c: C| c.0 + 1 }; let make = mk(C(0))",
-        "use super::{Sh, mk}; type C = Abstract<i64>; \
-         impl Sh for C { let sh = |c: C| c.0 + 2000 }; let make = mk(C(0))"
-    );
-    FuseExpect::Jit
-);
-
-// The second body implements nothing, so the registry holds no impl of
-// `Sh` when `late` binds the outside function at run time: the bind's
-// bound and its dispatch are both the first body's.
-run!(
-    a_function_saved_across_a_reload_binds_an_outside_function_the_next_body_implements_nothing_for,
-    is(Value::String(
-        " 9000 15 [15, 16] 10000 16 [16, 17] 11000 17 [17, 18] 12000 18 [18, 19] 13000 19 [19, 20]"
-            .into()
-    )),
-    "/test.gx" => {
-        let (first, _) = bodies_implementing_sh(
-            "Sh, app, app2",
-            "",
-            "{ let f: fn(x: C) -> i64 = select x >= 0 { true => app, false => app2 }; f(C(x)) }",
-        );
-        a_function_saved_across_a_reload(
-            &format!("{OUTSIDE_APP} let app2 = |x: Sh| Sh::sh(x) + 500;"),
-            "use super::{Sh, app, app2}; val make: fn(x: i64) -> i64",
-            &first,
-            "let make = |x: i64| x * 1000",
-        )
-    };
+    select ep { 10 => ep ~ log, _ => never() }
+}"##,
+    is(Value::String("true v1:1 | false v2:1".into()));
     FuseExpect::Jit
 );
 
 // A function made outside every load is called from outside every load, so
-// it dispatches by the registry as it stands: both bodies give the val the
-// outside `app` and differ in the impl of `Sh` for `i64`, and the call
-// through the val, the instance `held` has kept and the ones `late` first
-// calls all run the second body's impl.
+// it dispatches through the sig-declared impl: both bodies give the val
+// the outside `app` and differ in the impl of `Sh` for `i64`, and the
+// call through the val, the held call and the late call all run the
+// second body's impl.
 run!(
     a_call_of_an_outside_function_follows_a_reloaded_impl,
-    is(Value::String(
-        " 2014 2014 [2014, 2015] 2015 2015 [2015, 2016] 2016 2016 [2016, 2017] 2017 2017 [2017, 2018] 2018 2018 [2018, 2019]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        OUTSIDE_APP,
-        "use super::{Sh, app}; impl Sh for i64; val make: fn(x: i64) -> i64",
-        "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 1 }; let make = app",
-        "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; let make = app",
-    );
-    FuseExpect::Jit
-);
-
-// The second body implements nothing, so the bind of `late` at 9 fails, and
-// so does the rebuild of `held`; the third implements `Sh` for `C`, and
-// both are tried again. `d::make` is the second body's own function.
-run!(
-    a_call_of_an_outside_function_binds_again_once_a_reload_implements_its_trait,
     r#"{
-    trait Sh { val sh: fn(self) -> i64 }; let app = |x: Sh| Sh::sh(x) + 5;
+    trait Sh { val sh: fn(self) -> i64 };
+    let app = |x: Sh| Sh::sh(x) + 5;
     let ep = 0;
-    ep <- select ep { n if n < 18 => n + 1, _ => never() };
+    ep <- select ep { n if n < 14 => n + 1, _ => never() };
     let src: string = never();
     src <- select ep {
-        2 => "use super::{Sh, app}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 1 }; let mk = |x: i64| C(x); let make = app",
-        6 => "use super::{Sh, app}; type C = Abstract<i64>; let mk = |x: i64| C(x); let make = |c: C| c.0 * 10",
-        12 => "use super::{Sh, app}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 2000 }; let mk = |x: i64| C(x); let make = app",
+        2 => "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 1 }; let make = app",
+        6 => "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; let make = app",
         _ => never()
     };
-    let s = mod d dynamic { sig { use super::{Sh, app}; type C; val mk: fn(x: i64) -> C; val make: fn(x: C) -> i64 }; source src };
-    let saved: fn(x: d::C) -> i64 = never();
+    let s = mod d dynamic {
+        sig { use super::{Sh, app}; impl Sh for i64; val make: fn(x: i64) -> i64 };
+        source src
+    };
+    let saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
-    let held = saved(d::mk(ep));
+    let held = saved(ep);
     let xs: Array<i64> = never();
-    xs <- select ep { 9 => [0, 1], _ => never() };
-    let late = array::map(xs, |x| saved(d::mk(x + ep)));
+    xs <- select ep { 8 => [0, 1], _ => never() };
+    let late = array::map(xs, |x| saved(x + ep));
     let seen = "";
-    seen <- late ~ "[seen] [held] [late]";
-    select ep { 18 => ep ~ seen, _ => never() }
+    seen <- late ~ "[seen] [d::make(ep)] [held] [late]";
+    select ep { 14 => ep ~ seen, _ => never() }
 }"#,
     is(Value::String(
-        " 2018 [2018, 2019] 2019 [2019, 2020] 2020 [2020, 2021] 2021 [2021, 2022] 2022 [2022, 2023]"
+        " 2014 2014 [2014, 2015] 2015 2015 [2015, 2016] 2016 2016 [2016, 2017] 2017 2017 [2017, 2018] 2018 2018 [2018, 2019]"
             .into()
     ));
     FuseExpect::Jit
@@ -2920,78 +2564,33 @@ run!(
 // reload, in the call through the val and in `held`.
 run!(
     a_call_of_an_outside_function_keeps_its_instance_over_a_reload_that_leaves_its_impl,
+    r#"{
+    trait Sh { val sh: fn(self) -> i64 };
+    impl Sh for i64 { let sh = |c: i64| c + 1 };
+    let tick = |x: i64| Sh::sh(x) + count(x) * 1000;
+    let ep = 0;
+    ep <- select ep { n if n < 14 => n + 1, _ => never() };
+    let src: string = never();
+    src <- select ep {
+        2 => "use super::tick; let make = tick",
+        6 => "use super::tick; let make = tick",
+        _ => never()
+    };
+    let s = mod d dynamic { sig { use super::tick; val make: fn(x: i64) -> i64 }; source src };
+    let saved: fn(x: i64) -> i64 = never();
+    saved <- select ep { 4 => ep ~ d::make, _ => never() };
+    let held = saved(ep);
+    let xs: Array<i64> = never();
+    xs <- select ep { 8 => [0, 1], _ => never() };
+    let late = array::map(xs, |x| saved(x + ep));
+    let seen = "";
+    seen <- late ~ "[seen] [d::make(ep)] [held] [late]";
+    select ep { 14 => ep ~ seen, _ => never() }
+}"#,
     is(Value::String(
         " 7010 5010 [1010, 1011] 8011 6011 [2011, 2012] 9012 7012 [3012, 3013] 10013 8013 [4013, 4014] 11014 9014 [5014, 5015]"
             .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "trait Sh { val sh: fn(self) -> i64 }; impl Sh for i64 { let sh = |c: i64| c + 1 }; \
-         let tick = |x: i64| Sh::sh(x) + count(x) * 1000;",
-        "use super::tick; val make: fn(x: i64) -> i64",
-        "use super::tick; let make = tick",
-        "use super::tick; let make = tick"
-    );
-    FuseExpect::Jit
-);
-
-// The call is to a method of an outside impl whose head is generic over
-// `Sh`: the method's instance dispatches its element to the first body's
-// impl.
-run!(
-    a_function_saved_across_a_reload_dispatches_an_outside_impls_method_to_its_own_impl,
-    is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh("Sh, Out", "", r"Out::o(\[C(x)\])");
-        a_function_saved_across_a_reload(
-            "trait Sh { val sh: fn(self) -> i64 }; trait Out { val o: fn(self) -> i64 }; \
-             impl<'a: Sh> Out for Array<'a> { \
-                 let o = |a| array::fold(array::map(a, |e| Sh::sh(e)), 5, |p, q| p + q) \
-             };",
-            "use super::{Sh, Out}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// The call is a seq's step in the first body's function, built at each
-// run of the seq. A seq drops the triggers that fire while it runs, and a
-// run takes the cycles the instance alive across the reload takes, so
-// `late` has two values by the end.
-run!(
-    a_function_saved_across_a_reload_dispatches_a_seq_steps_call_to_its_own_impl,
-    is(Value::String(" 20140 15 [15, 16] 20160 17 [17, 18]".into())),
-    "/test.gx" => {
-        let (first, second) = bodies_implementing_sh(
-            "Sh, app",
-            "",
-            "seq x { let r = app(C(x)); r }",
-        );
-        a_function_saved_across_a_reload(
-            OUTSIDE_APP,
-            "use core; use super::{Sh, app}; val make: fn(x: i64) -> i64",
-            &first,
-            &second,
-        )
-    };
-    FuseExpect::Jit
-);
-
-// What the first body imported is in scope for its `make` after a reload
-// whose source imports nothing.
-run!(
-    a_function_saved_across_a_reload_keeps_its_imports,
-    is(Value::String(
-        " 9000 11 [11, 12] 10000 12 [12, 13] 11000 13 [13, 14] 12000 14 [14, 15] 13000 15 [15, 16]"
-            .into()
-    )),
-    "/test.gx" => a_function_saved_across_a_reload(
-        "",
-        "use str; use array; val make: fn(x: i64) -> i64",
-        r#"use str::len; let make = |x: i64| len(\"ab\") + x"#,
-        "let make = |x: i64| x * 1000"
-    );
+    ));
     FuseExpect::Jit
 );
 
@@ -3116,7 +2715,7 @@ run!(
     let f = |i: i64| {
         let s = mod d dynamic {
             sig { use str; use array; val make: fn(x: i64) -> i64 };
-            source select i {
+            source select once(i) {
                 0 => src0,
                 _ => once(i) ~ r"use array::len; let make = |x: i64| len([1, 2, 3]) + x * 1000"
             }
@@ -3282,14 +2881,10 @@ let make = |x: i64| "[json::write_str(inner::mk(x))$] \[k]" """;
     FuseExpect::Jit
 );
 
-// A function saved out of a source that declares a module is its load's
-// across the reload of that source: the load keeps the trait and the impl
-// the module's interface declared, which the registries gave back. `saved`
-// is the first load's `make`, first called at 7, after the load at 5
-// failed, and at a new site at 11, after the load at 8 replaced its body:
-// both run the first load's default over its impl.
+// A reload of an outer dynamic module retires any saved function of its
+// previous load, including one delegating to a nested dynamic module.
 run!(
-    a_function_saved_across_a_reload_around_an_interface_module_dispatches_to_its_own,
+    a_reload_of_an_outer_dynamic_module_retires_saved_functions,
     r##"{
     let ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
@@ -3312,15 +2907,12 @@ let make = |x: i64| \[make]""";
     };
     let saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
-    let xs: Array<i64> = never();
-    xs <- select ep { 7 => ep ~ [0], _ => never() };
-    let ys: Array<i64> = never();
-    ys <- select ep { 11 => ep ~ [0, 1], _ => never() };
-    let a = array::map(xs, |x| saved(x + ep));
-    let b = array::map(ys, |x| saved(x + ep));
-    select ep { 14 => ep ~ "[a] [b] [d::make(ep)]", _ => never() }
+    let held = saved(ep);
+    let seen = "";
+    seen <- held ~ "[seen] [ep]:[held]";
+    select ep { 14 => ep ~ "[d::make(ep)] |[seen]", _ => never() }
 }"##,
-    is(Value::String("[281] [281, 301] 282".into()));
+    is(Value::String("282 | 5:101 6:121 7:141 8:161".into()));
     FuseExpect::Jit
 );
 
@@ -3364,62 +2956,11 @@ let make2 = |x: i64| \[make] + 1000""";
     FuseExpect::Jit
 );
 
-// A dynamic module `inner` declared in a loaded body that runs on reloads
-// its own source: `saved` is its first body's `f`, which `late` first
-// calls after the reload, and it runs that body's trait, impl and import.
-// The value is the second body's `f(ep)`, `held` and `late` at `ep` 16.
+// A nested dynamic module `inner` reloads its own source while the outer
+// load runs on: `d::make(ep)` follows the reload while a function saved
+// out of `inner`'s first load retires immediately on `inner`'s reload.
 run!(
-    a_function_saved_across_a_nested_reload_dispatches_to_its_own_bodys_methods,
-    r##"{
-    let ep = 0;
-    ep <- select ep { n if n < 16 => n + 1, _ => never() };
-    let src: string = never();
-    src <- select ep {
-        2 => """let n = 0;
-n <- select n { k if k < 6 => k + 1, _ => never() };
-let isrc: string = never();
-isrc <- select n {
-    0 => r"use array::len;
-        trait T { val d: fn(self) -> i64; val e: fn(self) -> i64 = |s| d(s) + 5 };
-        type C = Abstract<i64>;
-        impl T for C { let d = |c: C| c.0 + len([1, 2]) };
-        let f = |x: i64| T::e(C(x))",
-    5 => r"let len = |a: Array<i64>| 7000;
-        trait T { val d: fn(self) -> i64 };
-        type C = Abstract<i64>;
-        impl T for C { let d = |c: C| c.0 + len([1]) };
-        let f = |x: i64| T::d(C(x)) * 10",
-    _ => never()
-};
-let r = mod inner dynamic {
-    sig { use array; val f: fn(x: i64) -> i64 };
-    source isrc
-};
-let make = inner::f""",
-        _ => never()
-    };
-    let s = mod d dynamic {
-        sig { use array; val make: fn(x: i64) -> i64 };
-        source src
-    };
-    let saved: fn(x: i64) -> i64 = never();
-    saved <- select ep { 6 => ep ~ d::make, _ => never() };
-    let held = saved(ep);
-    let xs: Array<i64> = never();
-    xs <- select ep { 12 => [0, 1], _ => never() };
-    let late = array::map(xs, |x| saved(x + ep));
-    let out = "[d::make(ep)] [held] [late]";
-    select ep { 16 => ep ~ out, _ => never() }
-}"##,
-    is(Value::String("70160 23 [23, 24]".into()));
-    FuseExpect::Jit
-);
-
-// The function the first inner body calls is the outer load's: its
-// instance for that call is in the inner load, which is declared in the
-// outer one, and dispatches to the first inner body's impl.
-run!(
-    a_function_saved_across_a_nested_reload_dispatches_the_outer_loads_function_to_its_own_impl,
+    a_nested_dynamic_module_reload_retires_saved_functions_and_follows_through_module,
     r##"{
     let ep = 0;
     ep <- select ep { n if n < 16 => n + 1, _ => never() };
@@ -3453,13 +2994,11 @@ let make = inner::f""",
     let saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 6 => ep ~ d::make, _ => never() };
     let held = saved(ep);
-    let xs: Array<i64> = never();
-    xs <- select ep { 12 => [0, 1], _ => never() };
-    let late = array::map(xs, |x| saved(x + ep));
-    let out = "[d::make(ep)] [held] [late]";
-    select ep { 16 => ep ~ out, _ => never() }
+    let seen = "";
+    seen <- held ~ "[seen] [ep]:[held]";
+    select ep { 16 => ep ~ "[d::make(ep)] |[seen]", _ => never() }
 }"##,
-    is(Value::String("20210 22 [22, 23]".into()));
+    is(Value::String("20210 | 7:13 8:14".into()));
     FuseExpect::Jit
 );
 

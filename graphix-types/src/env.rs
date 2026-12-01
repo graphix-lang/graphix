@@ -320,15 +320,8 @@ struct BlockRegistry {
     /// The loads numbered so far ([`BlockTypes::next_load`]).
     loads: u32,
     /// The loads of each dynamic module made so far, by the module's
-    /// place ([`Env::own_types`]).
+    /// place ([`Env::load_key`]).
     module_loads: AHashMap<CompactString, u32>,
-    /// The types of the loads a reload or a deletion retired that are not
-    /// gone yet ([`LoadedBody::retire`]).
-    retired_types: AHashSet<AbstractId>,
-    /// The types of the loads that are gone, whose representations and
-    /// core impls [`Env::sweep_load_types`] has still to drop.
-    dead_types: Vec<AbstractId>,
-    dead_impls: Vec<KeptImpl>,
 }
 
 #[derive(Clone, Debug)]
@@ -432,37 +425,6 @@ impl BlockTypes {
         let n = reg.module_loads.entry(CompactString::from(place)).or_default();
         *n += 1;
         *n
-    }
-
-    fn bury(
-        &self,
-        types: impl IntoIterator<Item = AbstractId>,
-        impls: impl IntoIterator<Item = KeptImpl>,
-    ) {
-        let mut reg = self.0.write();
-        for id in types {
-            reg.retired_types.remove(&id);
-            reg.dead_types.push(id)
-        }
-        reg.dead_impls.extend(impls)
-    }
-
-    /// The types of the retired loads not yet gone.
-    pub fn retired_types(&self, f: impl FnOnce(&AHashSet<AbstractId>)) {
-        let reg = self.0.read();
-        if !reg.retired_types.is_empty() {
-            f(&reg.retired_types)
-        }
-    }
-
-    fn take_dead(&self) -> Option<(Vec<AbstractId>, Vec<KeptImpl>)> {
-        let reg = self.0.read();
-        if reg.dead_types.is_empty() && reg.dead_impls.is_empty() {
-            return None;
-        }
-        drop(reg);
-        let mut reg = self.0.write();
-        Some((mem::take(&mut reg.dead_types), mem::take(&mut reg.dead_impls)))
     }
 
     /// Every live entry at `scope` or below, with its name.
@@ -826,6 +788,9 @@ pub struct ImplDef {
     /// bindings were minted by the signature and the implementation's
     /// methods proxy to them.
     pub declared: bool,
+    /// The dynamic module load that registered this impl, if any:
+    /// non-core impls of a load are visible only inside that load.
+    pub load: Option<Arc<LoadToken>>,
     pub pos: SourcePosition,
     pub ori: Arc<Origin>,
 }
@@ -1058,9 +1023,8 @@ pub struct Lexical {
     /// type of the name or one a `use` or a prelude brings. A module's and
     /// a script's are held only while their statements compile.
     pub block_names: Map<ModPath, Map<CompactString, ()>>,
-    /// The load of a dynamic module's source this view is inside, whose
-    /// own traits, impls and imports it reads before the registries'.
-    pub body: Option<Arc<LoadedBody>>,
+    /// The active dynamic module loads this view is inside.
+    pub load: ActiveLoads,
     /// The top-level input this view was made in.
     pub input: Option<InputHold>,
     /// What the statement lists open when the view was made had still to
@@ -1080,11 +1044,8 @@ impl Lexical {
     /// Whether the two are one snapshot, every name meaning in one what
     /// it means in the other; false says nothing.
     pub fn same_snapshot(&self, other: &Self) -> bool {
-        let body = match (&self.body, &other.body) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        body && self.binds.ptr_eq(&other.binds)
+        self.load.same_snapshot(&other.load)
+            && self.binds.ptr_eq(&other.binds)
             && self.modules.ptr_eq(&other.modules)
             && self.typedefs.ptr_eq(&other.typedefs)
             && self.traits.ptr_eq(&other.traits)
@@ -1095,181 +1056,148 @@ impl Lexical {
             }
     }
 
-    /// This view, a definition's, for an instance a call in the load
-    /// `site` makes. The instance dispatches as its caller does: it is
-    /// inside `site` unless the definition was made in a load `site` is
-    /// not inside, where it dispatches by both and names by its own
-    /// ([`LoadedBody::join`]).
-    pub fn called_in(&self, site: Option<&Arc<LoadedBody>>) -> Self {
+    /// This view, a definition's, for an instance a call under `site`
+    /// makes. The instance keeps its own load's imports and coherence
+    /// scope while also seeing any additional live caller loads' private
+    /// impls (and retiring if any of them retires).
+    pub fn called_in(&self, site: &ActiveLoads) -> Self {
         let mut view = self.clone();
-        if let Some(site) = site {
-            view.body = Some(match &self.body {
-                None => site.clone(),
-                Some(own) => LoadedBody::join(own, site),
-            })
-        }
+        view.load = self.load.called_in(site);
         view
     }
 }
 
-/// What one load of a dynamic module's source registered, shared by the
-/// lexical view of every definition made in it. The registries name one
-/// trait record, one impl of a trait for a type and one import table a
-/// scope; a reload gives each to the source that replaces this one, and
-/// a load of another instance of the module's function takes the import
-/// tables. A function made here still compiles its body against these,
-/// whenever it is first called.
-#[derive(Debug)]
-// CR claude for eric: [structure/medium] The rule that a function taken out of a
-// dynamic module outlives its load, with that load's bindings, imports, traits, impls,
-// defaults and types, is what this struct, its joins, `KeptImpl`, `impl_reads`,
-// `set_aside`, `displace_names` and `sweep_load_types` exist for. It takes about 350 of
-// design/module_system.md's 1096 lines, 47 tests named for a reload or a load and 88 of
-// the 2316 commits since the last review, it is unsoaked, and no program in graphix or
-// netidx loads a dynamic module outside tests and the book. It also means a host cannot
-// unload a guest: code a guest left in a host variable runs on after the reload. Many
-// rulings on one mechanism question the model: consider retiring a load whole (its
-// nodes deleted, a function value of it bottoms and logs when called, as an aborted
-// async call does), which keeps `foo::f(x)` following reloads and deletes the kept
-// state. What is lost is a saved callback that survives a reload. Found by reading; not
-// run. (a-packages-03)
-pub struct LoadedBody {
-    /// The load around the module, when it is declared in one.
-    outer: Option<Arc<LoadedBody>>,
-    /// A join's other loads: a load made for one load's function called
-    /// from another that is not inside it, which names as the one and
-    /// dispatches as both. It declares nothing of its own, and its
-    /// `beside` holds every other load a dispatch in it reads, each once
-    /// and none of them a join, however many calls made it.
-    beside: Box<[Arc<LoadedBody>]>,
-    /// The module's scope: the load's import tables are the ones there
-    /// and below.
-    scope: ModPath,
-    /// The types it declares for itself, for a load of a source.
-    own: Option<OwnTypes>,
-    /// Never held across a call into the env: a name looked up under it
-    /// reads it again.
-    state: RwLock<LoadedState>,
-    /// The arena of a source load's compile: what the load made holds
-    /// this view of it, and so the cells it made.
-    _arena: Option<ArenaRef>,
+/// The dynamic module loads active at a lexical view or call site: the
+/// load the code was written in (`own`), plus any distinct caller loads
+/// whose private impls an instantiated helper may dispatch to (`callers`).
+#[derive(Debug, Clone, Default)]
+pub struct ActiveLoads {
+    pub own: Option<Arc<LoadToken>>,
+    callers: Option<Arc<[Arc<LoadToken>]>>,
 }
 
-/// A load's own types: every abstract type declared at its module's scope
-/// or below but the ones its interface declares takes its key
-/// ([`AbstractId::in_load`]), and their representations and core impls go
-/// with the load, when no function made in it is left.
-#[derive(Debug)]
-pub struct OwnTypes {
-    key: ArcStr,
-    interface: Box<[ArcStr]>,
-    registry: BlockTypes,
-}
+impl ActiveLoads {
+    pub fn is_empty(&self) -> bool {
+        self.own.is_none() && self.callers.is_none()
+    }
 
-impl Drop for LoadedBody {
-    fn drop(&mut self) {
-        if let Some(own) = &self.own {
-            let st = self.state.get_mut();
-            let types = st.types.drain(..).inspect(|id| id.load_gone());
-            own.registry.bury(types, st.core_impls.drain(..))
+    pub fn with_own(&self, load: Arc<LoadToken>) -> Self {
+        Self { own: Some(load), callers: self.callers.clone() }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.own.as_ref().is_some_and(|l| l.is_retired())
+            || self.callers.as_ref().is_some_and(|cs| cs.iter().any(|l| l.is_retired()))
+    }
+
+    pub fn sees_load(&self, other: &LoadToken) -> bool {
+        self.own.as_ref().is_some_and(|l| l.is_within(other))
+            || self
+                .callers
+                .as_ref()
+                .is_some_and(|cs| cs.iter().any(|l| l.is_within(other)))
+    }
+
+    pub fn tokens(&self) -> impl Iterator<Item = &Arc<LoadToken>> {
+        self.own.iter().chain(self.callers.iter().flat_map(|cs| cs.iter()))
+    }
+
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        let own = match (&self.own, &other.own) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let callers = match (&self.callers, &other.callers) {
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(x, y)| Arc::ptr_eq(x, y)))
+            }
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        own && callers
+    }
+
+    pub fn called_in(&self, site: &Self) -> Self {
+        if site.is_empty() {
+            return self.clone();
         }
+        let mut extra: LPooled<Vec<Arc<LoadToken>>> = LPooled::take();
+        for t in site.tokens() {
+            if !self.sees_load(t) && !extra.iter().any(|e| e.is_within(t)) {
+                extra.retain(|e| !t.is_within(e));
+                extra.push(t.clone());
+            }
+        }
+        if extra.is_empty() {
+            return self.clone();
+        }
+        let mut callers: LPooled<Vec<Arc<LoadToken>>> = LPooled::take();
+        if let Some(prev) = &self.callers {
+            for p in prev.iter() {
+                if !extra.iter().any(|e| e.is_within(p)) {
+                    callers.push(p.clone());
+                }
+            }
+        }
+        callers.extend(extra.drain(..));
+        Self { own: self.own.clone(), callers: Some(Arc::from_iter(callers.drain(..))) }
     }
 }
 
 #[derive(Debug, Default)]
-struct LoadedState {
-    /// The ids that took its key.
+struct LoadState {
     types: SmallVec<[AbstractId; 2]>,
-    /// A reload replaced it, or its module was deleted.
-    retired: bool,
-    /// The core impls of its types, registered until it is gone, with
-    /// the typedefs their heads name.
-    core_impls: SmallVec<[KeptImpl; 1]>,
-    /// Each trait it declares, with its own dispatchers and defaults.
-    traits: SmallVec<[Arc<TraitDef>; 1]>,
-    /// Each impl it writes, by the bindings of the methods it writes.
-    impls: SmallVec<[Arc<ImplDef>; 2]>,
-    /// The import tables at its module's scope and below as its compile
-    /// left them.
-    names: Option<Arc<Map<ModPath, ScopeNames>>>,
-    /// The dispatchers and impl methods the interfaces of the modules
-    /// it declares minted. Their traits and impls stand in the
-    /// registries until a reload replaces the load.
-    declared: SmallVec<[BindId; 4]>,
-    /// Those traits and impls as the registries gave them back, once a
-    /// reload replaced it.
-    given: Option<Given>,
+    names: Option<Map<ModPath, ScopeNames>>,
 }
 
-#[derive(Debug, Default)]
-struct Given {
-    traits: SmallVec<[Arc<TraitDef>; 1]>,
-    impls: SmallVec<[Arc<ImplDef>; 2]>,
+/// One load of a dynamic module's source, shared by the lexical view of
+/// every definition made in it. Retiring the load invalidates every
+/// function value made in it, releases its private abstract types and
+/// import snapshot, and wakes standing call sites through `reload_var`.
+#[derive(Debug)]
+pub struct LoadToken {
+    /// The load around the module, when it is declared in one.
+    outer: Option<Arc<LoadToken>>,
+    /// The dynamic module's scope.
+    scope: ModPath,
+    /// The load's unique key for private abstract type ids.
+    key: ArcStr,
+    /// Abstract type names declared in the module's interface (which keep
+    /// their stable interface ids across reloads).
+    interface: Box<[ArcStr]>,
+    /// The synthetic variable fired when this load retires.
+    reload_var: BindId,
+    /// Set once a reload replaces this load or its module is deleted.
+    retired: AtomicBool,
+    /// Private abstract type ids minted during this load and the load's
+    /// own import tables (while live, so concurrent instances of a function
+    /// declaring a dynamic module do not clobber each other's imports).
+    state: RwLock<LoadState>,
+    /// The arena of this load's compile, kept alive while any lexical
+    /// view referencing this load survives.
+    _arena: ArenaRef,
 }
 
-impl LoadedBody {
-    pub fn under(outer: Option<Arc<LoadedBody>>, scope: ModPath) -> Arc<Self> {
-        Arc::new(Self {
-            outer,
-            beside: Box::default(),
-            scope,
-            own: None,
-            state: RwLock::default(),
-            _arena: None,
-        })
-    }
-
-    /// A load of a dynamic module's source, `own` its types
-    /// ([`Env::own_types`]).
-    pub fn of_source(
-        outer: Option<Arc<LoadedBody>>,
+impl LoadToken {
+    pub fn new(
+        outer: Option<Arc<LoadToken>>,
         scope: ModPath,
-        own: OwnTypes,
+        key: ArcStr,
+        interface: impl Iterator<Item = ArcStr>,
+        reload_var: BindId,
         arena: ArenaRef,
     ) -> Arc<Self> {
         Arc::new(Self {
             outer,
-            beside: Box::default(),
             scope,
-            own: Some(own),
+            key,
+            interface: interface.collect(),
+            reload_var,
+            retired: AtomicBool::new(false),
             state: RwLock::default(),
-            _arena: Some(arena),
+            _arena: arena,
         })
-    }
-
-    /// The id `id` of the abstract type `name` declared at `scope` takes
-    /// in this view: the key of the innermost load around `scope` whose
-    /// interface does not declare it, else `id`.
-    fn own_id(&self, scope: &ModPath, name: &str, id: AbstractId) -> AbstractId {
-        let declares = |b: &LoadedBody, own: &OwnTypes| {
-            b.scope == *scope && own.interface.iter().any(|n| n.as_str() == name)
-        };
-        let owner = self.chain().find_map(|b| {
-            let own = b.own.as_ref().filter(|_| scope_is_under(scope, &b.scope))?;
-            (!declares(b, own)).then_some((b, own))
-        });
-        let Some((b, own)) = owner else { return id };
-        let id = id.in_load(&own.key);
-        let mut st = b.state.write();
-        if !st.types.contains(&id) {
-            st.types.push(id);
-            id.named_by_load(name);
-            if st.retired {
-                own.registry.0.write().retired_types.insert(id);
-            }
-        }
-        id
-    }
-
-    /// A reload replaced the load or its module was deleted: a function
-    /// made in it may still call its types' core impls, whose hook sites
-    /// go at each collection that may find the load gone
-    /// ([`Env::sweep_load_types`]).
-    pub fn retire(&self) {
-        let Some(own) = &self.own else { return };
-        let mut st = self.state.write();
-        st.retired = true;
-        own.registry.0.write().retired_types.extend(st.types.iter().copied())
     }
 
     /// The dynamic module's scope.
@@ -1277,164 +1205,66 @@ impl LoadedBody {
         &self.scope
     }
 
-    /// Whether `id` is one of this load's own types.
-    pub fn owns(&self, id: AbstractId) -> bool {
-        self.own.is_some() && self.state.read().types.contains(&id)
+    /// The variable fired when this load retires.
+    pub fn reload_var(&self) -> BindId {
+        self.reload_var
     }
 
-    /// The load of an instance of a function made in `own`, for a call in
-    /// `site`. It is `site` where that is inside `own`, and `own` where
-    /// `own` already dispatches as `site` does; else `own` joined with
-    /// the loads `site` dispatches by.
-    pub fn join(own: &Arc<LoadedBody>, site: &Arc<LoadedBody>) -> Arc<Self> {
-        if site.is_within(own) {
-            return site.clone();
-        }
-        if own.dispatches_as(site) {
-            return own.clone();
-        }
-        let base = match own.beside.is_empty() {
-            true => own,
-            false => own.outer.as_ref().unwrap_or(own),
-        };
-        let mut beside: Vec<Arc<LoadedBody>> = own.beside.to_vec();
-        let site_loads = iter::successors(Some(site), |b| b.outer.as_ref())
-            .flat_map(|b| iter::once(b).chain(b.beside.iter()));
-        for b in site_loads {
-            let known = base.nodes().any(|o| ptr::eq(o, &**b))
-                || beside.iter().any(|o| Arc::ptr_eq(o, b));
-            if b.beside.is_empty() && !known {
-                beside.push(b.clone())
-            }
-        }
-        Arc::new(Self {
-            outer: Some(base.clone()),
-            beside: beside.into(),
-            scope: own.scope.clone(),
-            own: None,
-            state: RwLock::default(),
-            _arena: None,
-        })
-    }
-
-    fn chain(&self) -> impl Iterator<Item = &LoadedBody> {
-        iter::successors(Some(self), |b| b.outer.as_deref())
-    }
-
-    /// The loads a dispatch here reads: the chain of loads, then the ones
-    /// joined to it.
-    fn nodes(&self) -> impl Iterator<Item = &LoadedBody> {
-        self.chain().chain(self.chain().flat_map(|b| b.beside.iter().map(|a| &**a)))
+    /// Whether this load (or an enclosing load) has been retired.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+            || self.outer.as_ref().is_some_and(|o| o.is_retired())
     }
 
     /// Whether this load is `other` or is declared inside it.
-    fn is_within(&self, other: &LoadedBody) -> bool {
+    pub fn is_within(&self, other: &LoadToken) -> bool {
         self.chain().any(|b| ptr::eq(b, other))
     }
 
-    /// The first `f` answers over the loads a dispatch here reads.
-    fn find_dispatch<T>(
-        &self,
-        f: &mut impl FnMut(&LoadedBody) -> Option<T>,
-    ) -> Option<T> {
-        self.nodes().find_map(f)
+    fn chain(&self) -> impl Iterator<Item = &LoadToken> {
+        iter::successors(Some(self), |b| b.outer.as_deref())
     }
 
-    /// Whether every load a dispatch in `other` reads is one a dispatch
-    /// here reads.
-    fn dispatches_as(&self, other: &LoadedBody) -> bool {
-        other
-            .nodes()
-            .filter(|o| o.beside.is_empty())
-            .all(|o| self.nodes().any(|b| ptr::eq(b, o)))
-    }
-
-    pub fn declare_trait(&self, def: Arc<TraitDef>) {
-        self.state.write().traits.push(def)
-    }
-
-    pub fn implement(&self, im: Arc<ImplDef>) {
-        self.state.write().impls.push(im)
-    }
-
-    /// The interface of a module the load declares minted `ids` for
-    /// dispatch: its traits' dispatchers and its impls' methods.
-    pub fn declare(&self, ids: impl Iterator<Item = BindId>) {
-        self.state.write().declared.extend(ids)
-    }
-
-    /// A reload is replacing the load, and the registries give back what
-    /// the interface of a module it declares registered.
-    pub fn give(
-        &self,
-        traits: impl Iterator<Item = Arc<TraitDef>>,
-        impls: impl Iterator<Item = Arc<ImplDef>>,
-    ) {
-        let new = Given { traits: traits.collect(), impls: impls.collect() };
-        let mut st = self.state.write();
-        let given = st.given.get_or_insert_default();
-        given.traits.extend(new.traits);
-        given.impls.extend(new.impls)
-    }
-
-    /// The load's source compiled: `names` are its import tables.
+    /// Record this live load's import tables once its compile succeeds.
     pub fn keep_names(&self, names: Map<ModPath, ScopeNames>) {
-        self.state.write().names = Some(Arc::new(names))
+        self.state.write().names = Some(names);
     }
 
-    /// The reload that would have replaced the load failed: what its
-    /// modules' interfaces declared is the registry's again.
-    pub fn revive(&self) {
-        self.state.write().given = None
-    }
-
-    fn trait_def(&self, id: TraitId) -> Option<Arc<TraitDef>> {
-        self.find_dispatch(&mut |b| {
-            let st = b.state.read();
-            let given = st.given.iter().flat_map(|g| g.traits.iter());
-            st.traits.iter().chain(given).find(|t| t.id == id).cloned()
-        })
-    }
-
-    fn impls(&self, trait_id: TraitId, own: &mut Vec<Arc<ImplDef>>) {
-        self.find_dispatch::<()>(&mut |b| {
-            let st = b.state.read();
-            let given = st.given.iter().flat_map(|g| g.impls.iter());
-            let all = st.impls.iter().chain(given);
-            for im in all.filter(|im| im.trait_id == trait_id) {
-                if !own.iter().any(|o| Arc::ptr_eq(o, im)) {
-                    own.push(im.clone())
-                }
-            }
-            None
-        });
-    }
-
-    /// The table at `level` of the innermost load around it, once that
-    /// load's compile has ended.
     fn names_at(&self, level: &str) -> Option<ScopeNames> {
-        let own = self
-            .chain()
-            .find(|b| b.beside.is_empty() && scope_is_under(level, &b.scope))?;
+        let own = self.chain().find(|b| scope_is_under(level, &b.scope))?;
         own.state.read().names.as_ref()?.get(level).cloned()
     }
 
-    /// The bindings a dispatch in this load can reach: its traits'
-    /// dispatchers and defaults and its impls' methods. A function made
-    /// here keeps them as it keeps what it captures.
-    pub fn dispatch_bindings(&self, f: &mut impl FnMut(BindId)) {
-        self.find_dispatch::<()>(&mut |b| {
-            let st = b.state.read();
-            for t in st.traits.iter() {
-                t.dispatchers().for_each(&mut *f);
-                t.methods.iter().for_each(|m| m.default.into_iter().for_each(&mut *f))
-            }
-            for im in st.impls.iter() {
-                im.methods.into_iter().for_each(|(_, id)| f(*id))
-            }
-            st.declared.iter().copied().for_each(&mut *f);
-            None
+    /// The id `id` of the abstract type `name` declared at `scope` takes
+    /// in this view: the key of the innermost load around `scope` whose
+    /// interface does not declare it, else `id`.
+    fn own_id(&self, scope: &ModPath, name: &str, id: AbstractId) -> AbstractId {
+        let owner = self.chain().find(|b| {
+            scope_is_under(scope, &b.scope)
+                && !(b.scope == *scope && b.interface.iter().any(|n| n.as_str() == name))
         });
+        let Some(b) = owner else { return id };
+        let id = id.in_load(&b.key);
+        let mut st = b.state.write();
+        if !st.types.contains(&id) {
+            st.types.push(id);
+            id.named_by_load(name);
+        }
+        id
+    }
+
+    /// Retire this load, forget its private abstract type names and import
+    /// snapshot, and return its private abstract type ids for immediate
+    /// representation and hook cleanup.
+    pub fn retire(&self) -> SmallVec<[AbstractId; 2]> {
+        self.retired.store(true, Ordering::Release);
+        let mut st = self.state.write();
+        st.names = None;
+        let ids = mem::take(&mut st.types);
+        for id in &ids {
+            id.load_gone();
+        }
+        ids
     }
 }
 
@@ -2098,7 +1928,8 @@ impl Env {
         let kind = || scope_kind(level);
         let kept = self
             .lexical
-            .body
+            .load
+            .own
             .as_ref()
             .and_then(|b| b.names_at(level))
             .or_else(|| self.displaced_at(level));
@@ -2770,21 +2601,11 @@ impl Env {
         }
     }
 
-    /// `def` as the record holds it, with the defaults its implementation
-    /// compiled, where `def` is the definition of record.
-    pub fn trait_of_record(&self, def: &Arc<TraitDef>) -> Arc<TraitDef> {
-        match self.trait_defs.get(&def.id) {
-            Some(rec) if rec.same_definition(def) => rec.clone(),
-            Some(_) | None => def.clone(),
-        }
-    }
-
-    /// The trait `id` as this view sees it: the declaration of the load
-    /// it is inside, else the deleted declaration it names, else the
-    /// definition of record.
+    /// The trait `id` as this view sees it: a deleted declaration it
+    /// names, else the definition of record.
     pub fn trait_def(&self, id: TraitId) -> Option<Arc<TraitDef>> {
-        let own = self.lexical.body.as_ref().and_then(|b| b.trait_def(id));
-        own.or_else(|| self.kept_trait(id).map(|k| k.def.clone()))
+        self.kept_trait(id)
+            .map(|k| k.def.clone())
             .or_else(|| self.trait_defs.get(&id).cloned())
     }
 
@@ -2860,10 +2681,8 @@ impl Env {
     /// name `named` among its `dispatchers`: each of those keeps the
     /// record and the impl entries the registry holds for it, and holds
     /// the bindings a call through it reaches ([`Lives::hold`]), until
-    /// [`Self::release_dispatcher`]. A declaration that is not the record
-    /// is kept elsewhere: a load's, given back at its reload, by the load
-    /// ([`LoadedBody`]), and an interface's splice into its body with the
-    /// interface's.
+    /// [`Self::release_dispatcher`]. An interface's splice into its body
+    /// is kept with the interface's.
     pub fn keep_trait(
         &mut self,
         lives: &Lives,
@@ -3156,21 +2975,15 @@ impl Env {
     }
 
     /// Every impl of `trait_id`, hidden ones included (see
-    /// [`Self::impl_hidden`]). Inside a load of a dynamic module's
-    /// source the impls it writes come first, in place of the registered
-    /// ones of their heads: its own entry, the interface's declaration it
-    /// fulfils, or the entry of the source that replaced it. So do the
-    /// ones kept with a deleted declaration the view names.
+    /// [`Self::impl_hidden`]). Kept impls of a deleted declaration the
+    /// view names come before the registered ones of their heads.
     pub(crate) fn impls_all(&self, trait_id: TraitId) -> Option<Arc<Vec<Arc<ImplDef>>>> {
         let registered = self.impls.get(&trait_id);
         let kept = self.kept_trait(trait_id);
-        if self.lexical.body.is_none() && kept.is_none() && self.kept_impls.len() == 0 {
+        if kept.is_none() && self.kept_impls.len() == 0 {
             return registered.cloned();
         }
         let mut own: LPooled<Vec<Arc<ImplDef>>> = LPooled::take();
-        if let Some(body) = &self.lexical.body {
-            body.impls(trait_id, &mut own)
-        }
         if let Some(k) = kept {
             own.extend(k.impls.iter().cloned())
         }
@@ -3190,22 +3003,19 @@ impl Env {
         Some(Arc::new(own.iter().chain(rest).cloned().collect()))
     }
 
-    /// Whether `im`, an impl this view found for a dispatch, is the
-    /// registry's entry itself: a view inside a load reads the load's own
-    /// impls first, and those stay what they were past a reload.
-    pub fn is_registered_impl(&self, im: &Arc<ImplDef>) -> bool {
-        self.lexical.body.is_none()
-            && self.kept_trait(im.trait_id).is_none()
-            && self
-                .impls
-                .get(&im.trait_id)
-                .is_some_and(|list| list.iter().any(|r| Arc::ptr_eq(r, im)))
-    }
-
-    /// An impl a sibling module's body added undeclared, hidden from the
-    /// other siblings' checks.
+    /// An impl hidden from this view: a sibling module's undeclared impl
+    /// during parallel checking, or a non-core impl registered inside a
+    /// dynamic module load this view is not within.
     pub(crate) fn impl_hidden(&self, im: &ImplDef) -> bool {
-        !im.declared && self.in_sibling(&im.scope)
+        if !im.declared && self.in_sibling(&im.scope) {
+            return true;
+        }
+        if CoreTrait::of_id(im.trait_id).is_none()
+            && let Some(im_load) = &im.load
+        {
+            return !self.lexical.load.sees_load(im_load);
+        }
+        false
     }
 
     /// Whether `scope` is in a sibling module of the one this task checks
@@ -3532,18 +3342,10 @@ impl Env {
         }
     }
 
-    /// The types of the next load of the dynamic module at `scope`,
-    /// declared at `pos` in `ori`, whose interface declares the types
-    /// `interface`. Its key is the module's place, the same in every
-    /// process, and how many loads of it the session has made: no two
-    /// loads share it, and a run makes each one again cold or warm.
-    pub fn own_types(
-        &self,
-        scope: &ModPath,
-        ori: &Origin,
-        pos: SourcePosition,
-        interface: impl Iterator<Item = ArcStr>,
-    ) -> OwnTypes {
+    /// A unique key for the next load of the dynamic module at `scope`,
+    /// declared at `pos` in `ori`: no two loads share it, and a run makes
+    /// each one again cold or warm.
+    pub fn load_key(&self, scope: &ModPath, ori: &Origin, pos: SourcePosition) -> ArcStr {
         let place = match crosses_body(scope) {
             false => format_compact!("{scope}"),
             true => {
@@ -3553,59 +3355,7 @@ impl Env {
             }
         };
         let n = self.block_types.next_module_load(&place);
-        OwnTypes {
-            key: format_compact!("{place}#{n}").as_str().into(),
-            interface: interface.collect(),
-            registry: self.block_types.clone(),
-        }
-    }
-
-    /// Drop the representations and the core impls of the types of the
-    /// loads that are gone ([`OwnTypes`]).
-    // CR claude for eric: [bug/medium] A load's core impls and representations go with
-    // its last function, not its last value. A value of a load's own type that the
-    // program still holds (it leaves through a `val` of type Any) compares by the
-    // load's `Eq` and prints by its `Display` until the cycle after the reload, then by
-    // its payload: `a == b` goes from true to false and `C-one` to `C(1)` with no
-    // event, and a Cast impl is lost the same way. Either a value keeps its load's
-    // impls alive, as a function does, or such a value must not leave the module.
-    // probe: design/review-2026-11-16/repro/x-dyn-modules-retired-value-impls.gx
-    // (x-dyn-modules-05)
-    pub fn sweep_load_types(&mut self) {
-        // CR claude for eric: [bug/high] The sweep unregisters a retired load's core
-        // impls when its last function is gone, but values of the load's types are not
-        // counted and live on wherever the program holds them as `Any`. A `Map<Any,
-        // i64>` keyed by such values under the load's `Ord` answers MapKeyError for
-        // every key it holds from the cycle after the reload, since the keys now
-        // compare structurally; a sorted array and a dedup lose their meaning the same
-        // way. Keep the impls and the representation while a value of the type can
-        // exist (never sweep them, or keep a load's own type from leaving the load
-        // untyped). probe:
-        // design/review-2026-11-16/repro/x-traits-abstract-retired-load-ord-corrupts-map.gx
-        // (x-traits-abstract-03)
-        let Some((dead, impls)) = self.block_types.take_dead() else { return };
-        for k in impls.iter() {
-            self.unregister_impl(&k.im)
-        }
-        for id in dead.iter() {
-            self.abstract_reps.remove(id);
-        }
-    }
-
-    /// Whether the core impl `im`, being given back, stays registered
-    /// until the load this view is inside is gone, its head a type of
-    /// that load: the load keeps it.
-    pub fn load_keeps_impl(&self, im: &Arc<ImplDef>) -> bool {
-        let Some(body) = &self.lexical.body else { return false };
-        let owned = CoreTrait::of_id(im.trait_id).is_some()
-            && self.head_abstract(&im.target).is_some_and(|id| body.owns(id));
-        if owned {
-            let mut st = body.state.write();
-            if !st.core_impls.iter().any(|k| Arc::ptr_eq(&k.im, im)) {
-                st.core_impls.push(KeptImpl::new(im.clone()))
-            }
-        }
-        owned
+        format_compact!("{place}#{n}").as_str().into()
     }
 
     /// Where the innermost module around `scope` whose path crosses a
@@ -3862,8 +3612,8 @@ impl Env {
                     Arc::from_iter(params.iter().map(|(tv, _)| Type::TVar(tv.clone())));
                 let site = self.module_site(scope);
                 let id = AbstractId::declared(scope, name, decl, &ori, site.as_deref());
-                let id = match &self.lexical.body {
-                    Some(body) => body.own_id(scope, name, id),
+                let id = match &self.lexical.load.own {
+                    Some(load) => load.own_id(scope, name, id),
                     None => id,
                 };
                 let typ = Type::Abstract { id, params: formals };
@@ -4471,6 +4221,31 @@ impl Env {
         Arc::make_mut(self.by_id.get_mut(&id).expect("just inserted"))
     }
 
+    /// Create a compiler-synthesized binding by id alone, not entered in
+    /// `lexical.binds` (so it never shadows or leaks into a lexical view).
+    pub fn bind_synthetic(
+        &mut self,
+        scope: &ModPath,
+        name: &str,
+        typ: Type,
+        pos: SourcePosition,
+        ori: Arc<Origin>,
+    ) -> BindId {
+        let id = BindId::new();
+        let bind = Bind {
+            id,
+            scope: scope.clone(),
+            doc: None,
+            name: CompactString::from(name),
+            typ,
+            pos,
+            ori,
+            binder: None,
+        };
+        self.by_id.insert(id, Arc::new(bind));
+        id
+    }
+
     /// Give the binding `id` the type `typ`. Every reference compiled
     /// afterwards reads it; the IDE mirror gets the binding again, and
     /// its latest entry wins.
@@ -4956,6 +4731,7 @@ mod test {
             scope: pkg.clone(),
             methods: Map::default(),
             declared: false,
+            load: None,
             pos,
             ori: ori.clone(),
         });
@@ -5051,42 +4827,5 @@ mod test {
         let messages: Vec<_> =
             recorded.iter().map(|w| w.rsplit(": ").next().unwrap()).collect();
         assert_eq!(messages, ["first", "second"]);
-    }
-
-    #[test]
-    fn a_join_names_as_its_own_load_and_dispatches_as_both() {
-        let root = LoadedBody::under(None, ModPath::root());
-        let a = LoadedBody::under(Some(root.clone()), ModPath::from(["a"]));
-        let d = LoadedBody::under(Some(root.clone()), ModPath::from(["d"]));
-        let inner = LoadedBody::under(Some(a.clone()), ModPath::from(["a", "i"]));
-        assert!(Arc::ptr_eq(&LoadedBody::join(&a, &inner), &inner));
-        assert!(Arc::ptr_eq(&LoadedBody::join(&inner, &a), &inner));
-        assert!(Arc::ptr_eq(&LoadedBody::join(&inner, &root), &inner));
-        let j = LoadedBody::join(&a, &d);
-        assert!(!Arc::ptr_eq(&j, &a) && !Arc::ptr_eq(&j, &d));
-        assert!(j.is_within(&a) && !j.is_within(&d));
-        assert!(j.dispatches_as(&a) && j.dispatches_as(&d) && j.dispatches_as(&root));
-        assert!(!a.dispatches_as(&d));
-        assert!(Arc::ptr_eq(&LoadedBody::join(&a, &j), &j));
-        assert!(Arc::ptr_eq(&LoadedBody::join(&j, &d), &j));
-        let back = LoadedBody::join(&d, &j);
-        assert!(back.is_within(&d) && !back.is_within(&a));
-        assert!(back.dispatches_as(&a) && back.dispatches_as(&d));
-    }
-
-    #[test]
-    fn joins_made_down_a_cross_load_recursion_stay_flat() {
-        let root = LoadedBody::under(None, ModPath::root());
-        let a = LoadedBody::under(Some(root.clone()), ModPath::from(["a"]));
-        let d = LoadedBody::under(Some(root.clone()), ModPath::from(["d"]));
-        let mut cur = LoadedBody::join(&a, &d);
-        for _ in 0..200_000 {
-            let through_d = LoadedBody::join(&d, &cur);
-            cur = LoadedBody::join(&a, &through_d);
-        }
-        assert_eq!(cur.beside.len(), 1);
-        assert!(cur.chain().count() <= 3);
-        assert!(cur.dispatches_as(&a) && cur.dispatches_as(&d));
-        assert!(cur.is_within(&a) && !cur.is_within(&d));
     }
 }

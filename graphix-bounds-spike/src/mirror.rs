@@ -481,6 +481,7 @@ impl Mirror {
             scope: ModPath::root(),
             methods: Default::default(),
             declared: false,
+            load: None,
             pos: Default::default(),
             ori: Arc::new(Default::default()),
         }));

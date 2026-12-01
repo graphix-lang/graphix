@@ -519,21 +519,20 @@ A dynamic module's body sees only what its `sig` imports with `use`, not
 even `core`: a body that calls `dbg` or `array::len` without the import
 fails to load, which the check never shows (`modules.md`).
 
-A function saved out of a dynamic module (`saved <- d::get`) is the
-function of the body it was taken from. After a reload it runs that body's
-code over that body's bindings as they last stood, a call already running
-included: it never sees the new module, or a later write to `d::v`, and
-a trait method its code calls is the one that body implemented, also where
-a function outside the module that it calls makes the call. Call through
-the module, `d::get(x)`, to follow a reload. A call made outside every load
-of a function outside every load (`let make = app` in the body, `saved <-
-d::make`) is the root's own: it dispatches by the impl registered now, so a
-reload that replaces the body's impl moves it, a saved one included.
-A type the body declares and the `sig` does not is that load's own: the
-next load's `C` is another type, with any representation, and the saved
-function's `C` compares, sorts, prints and casts by its own body's `Eq`,
-`Ord`, `Display` and `Cast`. A type the `sig` declares is one type across
-reloads, and compares and prints by the impl registered now.
+A dynamic module load retires whole when a successful reload replaces it
+or the module is deleted; a failed reload leaves the last good load
+running. Calls through the module (`d::get(x)`) follow reloads
+automatically. A function value saved out of a dynamic module (`saved <-
+d::get`, or a closure created in that load) is invalidated when its load
+retires: standing calls tear down immediately, and calling a retired
+function produces bottom and logs once. Undeclared non-core `impl`s in a
+dynamic body are private to its load; public `impl`s that outside code
+should dispatch to are declared in `sig` (`impl Show for T;`). A private
+abstract type declared only in the body belongs to that load alone and
+its representation and core-trait impls (`Eq`, `Ord`, `Display`, `Cast`)
+are unregistered immediately on retirement; a type declared in `sig` is
+one type across reloads (its first load fixes its representation) and
+uses the current load's `sig`-declared core impls.
 
 A closure or reference that left a select arm, held where the arm's sleep
 does not reach (`let h = once(g)`, a `<-` to an outer variable), reads the

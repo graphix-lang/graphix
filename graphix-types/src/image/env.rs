@@ -9,8 +9,8 @@ use super::{
 use crate::{
     BindId,
     env::{
-        AbstractRep, Bind, BlockType, BlockTypes, Env, ImplDef, ImportEntry, Lexical,
-        Map, TraitDef, TypeDef,
+        AbstractRep, ActiveLoads, Bind, BlockType, BlockTypes, Env, ImplDef, ImportEntry,
+        Lexical, Map, TraitDef, TypeDef,
     },
     expr::ModPath,
     shared_map::{self, RelocatedMap, RelocatedSet, SharedMap, SharedSet},
@@ -294,8 +294,17 @@ impl Pack for TraitDef {
 
 impl Pack for ImplDef {
     fn encoded_len(&self) -> usize {
-        let ImplDef { trait_id, target, params, scope, methods, declared, pos, ori } =
-            self;
+        let ImplDef {
+            trait_id,
+            target,
+            params,
+            scope,
+            methods,
+            declared,
+            load: _,
+            pos,
+            ori,
+        } = self;
         trait_id.encoded_len()
             + target.encoded_len()
             + params.encoded_len()
@@ -307,8 +316,20 @@ impl Pack for ImplDef {
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let ImplDef { trait_id, target, params, scope, methods, declared, pos, ori } =
-            self;
+        let ImplDef {
+            trait_id,
+            target,
+            params,
+            scope,
+            methods,
+            declared,
+            load,
+            pos,
+            ori,
+        } = self;
+        if load.is_some() {
+            return Err(PackError::InvalidFormat);
+        }
         trait_id.encode(buf)?;
         target.encode(buf)?;
         params.encode(buf)?;
@@ -327,6 +348,7 @@ impl Pack for ImplDef {
             scope: Pack::decode(buf)?,
             methods: SharedMap::decode(buf)?.0,
             declared: Pack::decode(buf)?,
+            load: None,
             pos: pos_decode(buf)?,
             ori: origin_decode(buf)?,
         })
@@ -378,7 +400,7 @@ pub(crate) fn lexical_len(lex: &Lexical) -> usize {
         typedefs,
         traits,
         block_names,
-        body: _,
+        load: _,
         input: _,
         open: _,
         kept: _,
@@ -398,14 +420,14 @@ pub fn lexical_encode(lex: &Lexical, buf: &mut impl BufMut) -> Result<(), PackEr
         typedefs,
         traits,
         block_names,
-        body,
+        load,
         input: _,
         open: _,
         kept,
     } = lex;
     // a load happens in a cycle, and an impl is kept in one: an image is
     // written before any
-    if body.is_some() || kept.is_some() {
+    if !load.is_empty() || kept.is_some() {
         return Err(PackError::InvalidFormat);
     }
     nested_encode(binds, buf)?;
@@ -427,7 +449,7 @@ pub fn lexical_decode(buf: &mut impl Buf) -> Result<Lexical, PackError> {
         })?,
         traits: nested_decode(buf, &|_, _| ())?,
         block_names: nested_decode(buf, &|_, _| ())?,
-        body: None,
+        load: ActiveLoads::default(),
         input: None,
         open: Map::default(),
         kept: None,

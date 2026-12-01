@@ -3,7 +3,7 @@ use crate::{
     Saved, Scope, StaticCallees, Tag, TagValue, Update, View,
     compiler::compile,
     env::{
-        Env, Glob, ImplDef, ImportEntry, Lexical, LoadedBody, Map, Redeclared, TraitDef,
+        Env, Glob, ImplDef, ImportEntry, Lexical, LoadToken, Map, Redeclared, TraitDef,
         UseAnchor, scope_params,
     },
     errf,
@@ -349,13 +349,6 @@ impl SigDecls {
         self.impls.iter().for_each(|im| env.unregister_impl(im));
         self.traits.iter().for_each(|def| env.unrecord_trait(def))
     }
-
-    /// The bindings a dispatch through these declarations names.
-    fn dispatch_bindings(&self) -> impl Iterator<Item = BindId> {
-        let dispatchers = self.traits.iter().flat_map(|def| def.dispatchers());
-        let methods = self.impls.iter().flat_map(|im| im.methods.iter());
-        dispatchers.chain(methods.map(|(_, id)| *id))
-    }
 }
 
 fn bind_sig(
@@ -375,9 +368,6 @@ fn bind_sig(
     for (i, si) in sig.items.iter().enumerate() {
         bind_sig_item(env, pending, &mut decls, scope, i, si, &si.ori)
             .placed(&si.ori, si.pos)?;
-    }
-    if let Some(body) = &env.lexical.body {
-        body.declare(decls.dispatch_bindings())
     }
     Ok(decls)
 }
@@ -526,6 +516,7 @@ fn bind_sig_item(
                 scope: bscope.lexical,
                 methods,
                 declared: true,
+                load: env.lexical.load.own.clone(),
                 pos: si.pos,
                 ori: si_ori.clone(),
             });
@@ -1363,12 +1354,12 @@ enum Body<R: Rt> {
     /// check of the signature and each load's run in `sig_env`: a dynamic
     /// module not exported from its parent would otherwise lose its bound
     /// signature.
-    Dynamic { source: Node<R>, sig_env: Lexical },
+    Dynamic { source: Node<R>, sig_env: Lexical, reload_var: BindId },
 }
 
 impl<R: Rt> Body<R> {
     fn dynamic(source: Node<R>, sig_env: Lexical) -> Self {
-        Body::Dynamic { source, sig_env }
+        Body::Dynamic { source, sig_env, reload_var: BindId::new() }
     }
 }
 
@@ -1425,9 +1416,20 @@ struct SetAside<R: Rt> {
 
 /// The load of the module's source that `env` is the view of: none where
 /// it is still `base`, whose load is the one around the module.
-fn own_load<'a>(base: &Lexical, env: &'a Lexical) -> Option<&'a Arc<LoadedBody>> {
-    let around = base.body.as_ref();
-    env.body.as_ref().filter(|b| around.is_none_or(|a| !Arc::ptr_eq(a, b)))
+fn own_load<'a>(base: &Lexical, env: &'a Lexical) -> Option<&'a Arc<LoadToken>> {
+    let around = base.load.own.as_ref();
+    env.load.own.as_ref().filter(|b| around.is_none_or(|a| !Arc::ptr_eq(a, b)))
+}
+
+/// Why a compiled module body is being retired.
+#[derive(Clone, Copy)]
+enum Retire {
+    /// A successful reload replaced the body.
+    Reload,
+    /// The module itself is being deleted.
+    Delete,
+    /// Rolling back a failed compile of a replacement body that never ran.
+    Rollback,
 }
 
 impl<R: Rt> Module<R> {
@@ -1725,25 +1727,24 @@ impl<R: Rt> Module<R> {
             SigKind::TypeDef(td) => Some(td.name.name.clone()),
             _ => None,
         });
-        let own = ctx.env.own_types(
-            &self.scope.lexical,
-            &self.spec.ori,
-            self.spec.pos,
-            interface,
-        );
-        // the load is a compile epoch of its own: its view keeps the arena
+        let key = ctx.env.load_key(&self.scope.lexical, &self.spec.ori, self.spec.pos);
+        let (sig_env, reload_var) = match &self.body {
+            Body::Static => unreachable!("compile_source on a static module"),
+            Body::Dynamic { sig_env, reload_var, .. } => {
+                (Some(sig_env.clone()), *reload_var)
+            }
+        };
+        // the load is a compile epoch of its own: its token keeps the arena
         let arena = crate::typ::tvar::Arena::new();
-        let load = LoadedBody::of_source(
-            env.body.clone(),
+        let load = LoadToken::new(
+            env.load.own.clone(),
             self.scope.lexical.clone(),
-            own,
+            key,
+            interface,
+            reload_var,
             arena.clone(),
         );
-        self.env.body = Some(load.clone());
-        let sig_env = match &self.body {
-            Body::Static => None,
-            Body::Dynamic { sig_env, .. } => Some(sig_env.clone()),
-        };
+        self.env.load = env.load.with_own(load.clone());
         let pending = mem::take(&mut ctx.pending_imports);
         let names = mem::take(&mut ctx.pending_names);
         let census = ctx.attr_census.lock().len();
@@ -1774,7 +1775,8 @@ impl<R: Rt> Module<R> {
         if res.is_err() {
             // before `drop_deferred`: a reference the body took under the
             // module's statement cancels while it is still pending
-            self.clear_compiled(ctx);
+            let failed = self.set_aside();
+            self.retire(ctx, failed, Retire::Rollback);
             ctx.drop_deferred();
             self.env = env;
             if let (Body::Dynamic { sig_env, .. }, Some(saved_sig)) =
@@ -1784,7 +1786,7 @@ impl<R: Rt> Module<R> {
             }
             saved.restore(ctx);
         } else {
-            load.keep_names(ctx.env.names_under(&self.scope.lexical))
+            load.keep_names(ctx.env.names_under(&self.scope.lexical));
         }
         res
     }
@@ -1980,13 +1982,13 @@ impl<R: Rt> Module<R> {
 
     fn clear_compiled(&mut self, ctx: &mut ExecCtx<'_, R>) {
         let set_aside = self.set_aside();
-        self.retire(ctx, set_aside, false)
+        self.retire(ctx, set_aside, Retire::Delete)
     }
 
     /// Take the compiled body out of the module and start its env again
     /// from the module statement's own: a replacement compiles into
-    /// fresh names, as the first load did, while the body it replaces
-    /// keeps the env it declared its names in.
+    /// fresh names, as the first load did, while a failed compile lets
+    /// the previous body be put back intact.
     fn set_aside(&mut self) -> SetAside<R> {
         // CR claude for claude: [structure/low] A loaded body is six loose fields of
         // `Module` (`env`, `nodes`, `lets`, `catches`, `proxy`, `runs`) mirrored by
@@ -2012,9 +2014,6 @@ impl<R: Rt> Module<R> {
     /// replace it failed, so it runs on.
     fn put_back(&mut self, body: SetAside<R>) {
         let SetAside { env, nodes, lets, catches, proxy, runs } = body;
-        if let Some(body) = own_load(&self.base, &env) {
-            body.revive()
-        }
         self.env = env;
         self.nodes = nodes;
         self.lets = lets;
@@ -2023,19 +2022,21 @@ impl<R: Rt> Module<R> {
         self.runs = runs;
     }
 
-    /// Release a set-aside body, one a `reload` replaced or one deleted
-    /// with its module. Its references go to the runtime, so what still
-    /// holds one keeps it.
-    fn retire(&self, ctx: &mut ExecCtx<'_, R>, body: SetAside<R>, reload: bool) {
+    /// Tear down a set-aside body: one a reload replaced, one deleted
+    /// with its module, or a failed compile being rolled back. A dynamic
+    /// load retires whole: its private abstract types and core hook sites
+    /// are unregistered immediately, and `reload_var` wakes any standing
+    /// call sites bound to its functions so they tear down too.
+    fn retire(&self, ctx: &mut ExecCtx<'_, R>, body: SetAside<R>, kind: Retire) {
         let SetAside { mut env, nodes, proxy, .. } = body;
-        if let Some(load) = own_load(&self.base, &env) {
-            load.retire()
-        }
+        let dynamic = matches!(self.body, Body::Dynamic { .. });
+        let load = own_load(&self.base, &env).cloned();
+        let own_types = load.as_ref().map(|l| l.retire());
         for Proxy { inner, outer, .. } in proxy.iter() {
             ctx.unref_var(*inner, self.top_id);
             ctx.unref_var(*outer, self.top_id);
         }
-        if !reload {
+        if !dynamic && matches!(kind, Retire::Delete) {
             for p in proxy.iter().filter(|p| p.private_inner) {
                 ctx.static_callees.keep(p.inner, p.outer)
             }
@@ -2047,11 +2048,24 @@ impl<R: Rt> Module<R> {
                 n.delete(ctx)
             }
         });
+        if let Some(own_types) = own_types {
+            for id in &own_types {
+                ctx.env.abstract_reps.remove(id);
+            }
+            if !own_types.is_empty() {
+                super::coretraits::drop_sites(ctx, |_, _, id| own_types.contains(&id));
+            }
+        }
+        if let Some(load) = load
+            && !matches!(kind, Retire::Rollback)
+        {
+            ctx.deliver(load.reload_var(), TagValue::fired(Value::Null), Notify::Roots);
+        }
         for Proxy { inner, outer, private_inner } in proxy {
             if !private_inner {
                 continue;
             }
-            if reload {
+            if dynamic || !matches!(kind, Retire::Delete) {
                 // what the body wrote through its binding and has not
                 // landed goes with it, a reference to it alive or not
                 ctx.rt.forget_writes(inner);
@@ -2127,7 +2141,7 @@ impl<R: Rt> Update<R> for Module<R> {
         image::flags_encode(self.flags, buf)?;
         match &self.body {
             Body::Static => 0u8.encode(buf)?,
-            Body::Dynamic { source, sig_env } => {
+            Body::Dynamic { source, sig_env, reload_var: _ } => {
                 1u8.encode(buf)?;
                 source.image_encode(buf)?;
                 image::lexical_encode(sig_env, buf)?;
@@ -2188,8 +2202,7 @@ impl<R: Rt> Update<R> for Module<R> {
                             failed = Some(errf!(ERR_TAG, "compile error {e:?}"))
                         }
                         Ok(()) => {
-                            self.retire(ctx, set_aside, true);
-                            ctx.env.sweep_load_types();
+                            self.retire(ctx, set_aside, Retire::Reload);
                             compiled = true
                         }
                     }
@@ -2255,17 +2268,25 @@ impl<R: Rt> Update<R> for Module<R> {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
-        if let Body::Dynamic { source, .. } = &mut self.body {
-            source.delete(ctx);
-        }
-        for def in self.sig_decls.traits.iter() {
-            let body = self.env.binds.get(&def.path);
-            let names = def.methods.iter().map(|m| m.name.as_str());
-            let splice = names.chain([TraitDef::ANCHOR]).filter_map(|n| body?.get(n));
-            ctx.keep_trait(def, splice.copied())
+        let reload_var = match &mut self.body {
+            Body::Static => None,
+            Body::Dynamic { source, reload_var, .. } => {
+                source.delete(ctx);
+                Some(*reload_var)
+            }
+        };
+        if reload_var.is_none() {
+            for def in self.sig_decls.traits.iter() {
+                let body = self.env.binds.get(&def.path);
+                let names = def.methods.iter().map(|m| m.name.as_str());
+                let splice = names.chain([TraitDef::ANCHOR]).filter_map(|n| body?.get(n));
+                ctx.keep_trait(def, splice.copied())
+            }
         }
         self.clear_compiled(ctx);
-        ctx.env.sweep_load_types();
+        if let Some(reload_var) = reload_var {
+            ctx.rt.store_release(&reload_var);
+        }
         self.sig_decls.unregister(&mut ctx.env);
         let SigDecls { traits, impls } = &self.sig_decls;
         let methods = impls.iter().flat_map(|im| im.methods.iter());
@@ -2281,11 +2302,6 @@ impl<R: Rt> Update<R> for Module<R> {
 
     fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
         self.for_each_child_mut(&mut |c| c.unregister(ctx));
-        if let Some(body) = &ctx.env.lexical.body {
-            let SigDecls { traits, impls } = &self.sig_decls;
-            let traits = traits.iter().map(|def| ctx.env.trait_of_record(def));
-            body.give(traits, impls.iter().cloned())
-        }
         self.sig_decls.unregister(&mut ctx.env)
     }
 
@@ -2309,7 +2325,7 @@ impl<R: Rt> Update<R> for Module<R> {
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
         match &mut self.body {
-            Body::Dynamic { source, sig_env } => {
+            Body::Dynamic { source, sig_env, .. } => {
                 ctx.with_restored_mut(sig_env, |ctx| {
                     check_sig_decls(
                         &ctx.env,

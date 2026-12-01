@@ -79,7 +79,11 @@ module, `use super::*;` every name the enclosing scope declares and no
 package. The body may still write a granted name by its path
 (`array::len`, `super::limit`). A dynamic module is also its own trait
 coherence boundary: it may only implement a trait it declares, for a
-type it declares, or an `impl` declared in its `sig`. Signatures confine
+type it declares, or an `impl` declared in its `sig`, and undeclared
+non-core `impl`s are private to its load. A successful reload or module
+deletion retires the previous load whole (standing calls to functions
+saved from it tear down, and calling a retired function bottoms and logs
+once; calls through the module follow reloads). Signatures confine
 names and capabilities, not CPU or memory. An import that names nothing
 above the module is refused at the check; a body that reaches past its
 sig's imports fails at the load, so it shows in the module's status and

@@ -14,7 +14,7 @@ use crate::{
     Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, FnArgIdentity,
     LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs, ResolvingLambda, Rt, Scope,
     StaticHold, TagValue, Update, View, analysis, bailat, dbgenv,
-    env::{Env, ImplDef, KeptView, Map},
+    env::{Env, KeptView, LoadToken},
     explain::{self, Because, Explain, Note, Reached},
     expr::{ApplyExpr, At, Expr, ExprId, ExprKind, Told},
     fusion::{
@@ -38,7 +38,7 @@ use crate::{
     seek::BoundBy,
     stack::ensure_sufficient,
     typ::{
-        FnArgKind, FnArgType, FnType, TVar, TraitId, Type,
+        FnArgKind, FnArgType, FnType, TVar, Type,
         bounds::{self, Use},
         tvar::{AtLevel, BoundAt, Judgment, Level, RigidGate, current_level},
     },
@@ -270,7 +270,7 @@ fn checked_default<R: Rt>(
         let local_scope = Scope {
             dynamic: scope.dynamic.clone(),
             lexical: f.scope.lexical.clone(),
-            load: f.env.body.clone(),
+            load: f.env.load.clone(),
         };
         let types = match judge {
             Judge::Bind => Some(InstanceTypes::of_default(ctx, f, name, expr.id, site)?),
@@ -1360,9 +1360,8 @@ pub(crate) enum Callee<R: Rt> {
     /// variables the defaults it compiled read, and binds it.
     Prebound { def: Value, apply: Box<dyn Apply<R>>, defaults: SmallVec<[BindId; 2]> },
     /// Binding `def` failed: the call is bottom until `fnode` yields
-    /// another definition, or an impl is registered or removed (`impls`,
-    /// the registry's as the bind found it).
-    Failed { def: Value, impls: ImplTable },
+    /// another definition.
+    Failed(Value),
     /// Pre-bound at compile time by [`CallSite::try_static_resolve`]; the
     /// per-cycle identity check is skipped (`fnode.update()` still runs
     /// for effects). `first_update` marks the next update as the
@@ -1405,8 +1404,13 @@ pub(crate) enum Callee<R: Rt> {
     },
 }
 
-/// The registry's impls by trait ([`Env::impls`]).
-pub(crate) type ImplTable = Map<TraitId, TArc<Vec<TArc<ImplDef>>>>;
+/// Watches the dynamic module load a bound callee belongs to so the
+/// site wakes and tears down when that load retires.
+#[derive(Debug)]
+struct LoadWatch {
+    load: TArc<LoadToken>,
+    reader: crate::prune::Reader,
+}
 
 /// The reads of an imaged instance's whole tree, flattened from the
 /// image's table when first asked.
@@ -1482,9 +1486,7 @@ impl<R: Rt> Callee<R> {
 
     fn apply(&self) -> Option<&dyn Apply<R>> {
         match self {
-            Callee::DynamicUnbound | Callee::Failed { .. } | Callee::Imaged { .. } => {
-                None
-            }
+            Callee::DynamicUnbound | Callee::Failed(_) | Callee::Imaged { .. } => None,
             Callee::DynamicBound { apply, .. }
             | Callee::Prebound { apply, .. }
             | Callee::Static { apply, .. } => Some(&**apply),
@@ -1504,9 +1506,7 @@ impl<R: Rt> Callee<R> {
 
     pub(crate) fn apply_mut(&mut self) -> Option<&mut (dyn Apply<R> + 'static)> {
         match self {
-            Callee::DynamicUnbound | Callee::Failed { .. } | Callee::Imaged { .. } => {
-                None
-            }
+            Callee::DynamicUnbound | Callee::Failed(_) | Callee::Imaged { .. } => None,
             Callee::DynamicBound { apply, .. }
             | Callee::Prebound { apply, .. }
             | Callee::Static { apply, .. } => Some(&mut **apply),
@@ -1520,9 +1520,7 @@ impl<R: Rt> Callee<R> {
             return None;
         }
         match mem::replace(self, Callee::DynamicUnbound) {
-            Callee::DynamicUnbound | Callee::Failed { .. } | Callee::Imaged { .. } => {
-                None
-            }
+            Callee::DynamicUnbound | Callee::Failed(_) | Callee::Imaged { .. } => None,
             Callee::DynamicBound { apply, .. }
             | Callee::Prebound { apply, .. }
             | Callee::Static { apply, .. } => Some(apply),
@@ -1562,9 +1560,9 @@ pub struct CallSite<R: Rt> {
     /// The bindings this call bound statically, its function's and its
     /// fn-typed arguments', and, for an imaged callee, its whole tree's.
     static_holds: SmallVec<[StaticHold; 1]>,
-    /// The registry's impls the bound instance's dispatches chose: the
-    /// instance is built again when the registry no longer holds one.
-    impl_reads: Option<Box<SmallVec<[TArc<ImplDef>; 2]>>>,
+    /// The dynamic module loads the bound callee depends on and the
+    /// readers registered on their retirement variables, if any.
+    load_watch: Option<Box<SmallVec<[LoadWatch; 1]>>>,
     /// What the view this site was checked in names of the kept impls:
     /// the instance a run-time bind builds dispatches to them as a static
     /// call's does.
@@ -1664,7 +1662,7 @@ impl<R: Rt> CallSite<R> {
             absent: None,
             step_due: false,
             kind: SiteKind::Call,
-            impl_reads: None,
+            load_watch: None,
             kept: None,
             copies: None,
             decoded: false,
@@ -1682,6 +1680,11 @@ impl<R: Rt> CallSite<R> {
     /// Whether this is a seq's `await`.
     pub(crate) fn is_await(&self) -> bool {
         self.kind == SiteKind::Await
+    }
+
+    /// Whether any dynamic module load the bound callee depends on has retired.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.load_watch.as_ref().is_some_and(|ws| ws.iter().any(|w| w.load.is_retired()))
     }
 
     fn note_kept_view(&mut self, ctx: &CompileCtx<R>) {
@@ -1896,6 +1899,11 @@ impl<R: Rt> CallSite<R> {
     }
 
     fn clear_prepared_bind(&mut self, ctx: &mut CompileCtx<R>) {
+        if let Some(watches) = self.load_watch.take() {
+            for watch in watches.into_iter() {
+                ctx.discard_reader(watch.load.reload_var(), watch.reader);
+            }
+        }
         if let Some(apply) = self.callee.take_apply() {
             ctx.discard_apply(apply);
         }
@@ -2239,7 +2247,7 @@ impl<R: Rt> CallSite<R> {
                     format_compact!("{}: binding the callee failed: {e:#}", self.spec);
                 super::error::report_failure!(&msg);
                 self.clear_prepared_bind(ctx);
-                self.callee = Callee::Failed { def: fv, impls: (*ctx.env.impls).clone() };
+                self.callee = Callee::Failed(fv);
             }
         }
     }
@@ -2258,20 +2266,10 @@ impl<R: Rt> CallSite<R> {
         if perfdbg::enabled() {
             perfdbg::BIND_CALLS.fetch_add(1, Relaxed);
         }
-        // CR claude for claude: [bug/high] The reads collected here miss every dispatch
-        // made in a statically bound callee of the instance: such a callee is bound in
-        // a forked task (`resolve_static_entered`), `CompileCtx::fork` starts the task
-        // with `impl_reads: None` and `join` drops the field. So `CallSite::impl_reads`
-        // stays empty, `impl_reads_moved` is never true, and after a reload the site
-        // keeps the retired impl: `d::make(ep)` over `let wrap = |x: Sh| app(x)`
-        // answers with the first body's `sh` for good, where `let make = app` follows
-        // the reload, and every engine agrees on the wrong value. Give a forked task an
-        // empty list when its parent holds one and append it in `join`; pin it with a
-        // wrapper between the bind and the dispatch. probe:
-        // design/review-2026-11-16/repro/c-callsite-nested-impl-read-lost.gx
-        // (c-callsite-01)
-        let outer = ctx.impl_reads.replace(SmallVec::new());
-        let built = crate::with_attribute_frame(ctx, |ctx| {
+        if f.env.load.is_retired() {
+            bail!("callee belongs to a retired dynamic module load");
+        }
+        let defaults = crate::with_attribute_frame(ctx, |ctx| -> Result<_> {
             let (scope, flags) = (self.scope.clone(), self.flags);
             // The lazy-bound body's typecheck defers settles no statement
             // boundary will drain.
@@ -2292,50 +2290,17 @@ impl<R: Rt> CallSite<R> {
                 fused?;
             }
             Ok(defaults)
-        });
-        let reads = mem::replace(&mut ctx.impl_reads, outer).unwrap_or_default();
-        self.impl_reads = match built {
-            Ok(_) if !reads.is_empty() => Some(Box::new(reads)),
-            _ => None,
-        };
-        built
-    }
-
-    /// Whether the registry has dropped an impl this site's instance
-    /// dispatches to: a reload replaced or removed it.
-    // CR claude for eric: [bug/medium] This follows a reloaded impl only where the
-    // bound function is the outside function itself. A function a load defines that
-    // dispatches through an impl another module's load registered (`let g = |x|
-    // Sh::sh(x) + 1`, or through a program function it calls, `|x| app(x)`) keeps that
-    // impl for good: it answers with the first impl through a reload that removes it
-    // and one that replaces it, while `let g = app` goes bottom and then follows, as
-    // design/module_system.md says a call outside every load does. Record the read for
-    // every instance built inside a load that takes an entry its own view did not
-    // supply, or rule that a load keeps the registry impls it met. Found by running;
-    // the cause is not traced. probe:
-    // design/review-2026-11-16/repro/x-dyn-modules-cross-load-dispatch.gx
-    // (x-dyn-modules-06)
-    fn impl_reads_moved(&self, env: &Env) -> bool {
-        // CR claude for claude: [bug/high] A site judges its instance by the registry's
-        // impls here, and a `Callee::Failed` by its `impls` snapshot, but the registry
-        // is no variable: a reload that replaces or removes an impl marks no boundary,
-        // so a site none of whose arguments fire is not walked and keeps the retired
-        // impl. `saved(5)` stays on the first body's impl under the default pruned walk
-        // and follows the reload under GRAPHIX_PRUNE=off; GRAPHIX_PRUNE=audit panics
-        // and graphix-fuzz check reports a walk pruning divergence. The pins of this
-        // rule all pass an argument that fires every cycle, so they cannot fail on it.
-        // Have a site that holds `impl_reads` or is `Failed` read a variable that an
-        // impl's registration and `Impl::give_back` publish, and pin the
-        // constant-argument call. probe:
-        // design/review-2026-11-16/repro/c-callsite-impl-reload-not-marked.gx
-        // (c-callsite-02)
-        self.impl_reads.as_ref().is_some_and(|reads| {
-            reads.iter().any(|im| {
-                !env.impls
-                    .get(&im.trait_id)
-                    .is_some_and(|l| l.iter().any(|r| TArc::ptr_eq(r, im)))
-            })
-        })
+        })?;
+        if !f.env.load.is_empty() {
+            let mut watches = SmallVec::new();
+            for load in f.env.load.tokens() {
+                let reader = ctx.late_reader(self.top_id);
+                ctx.record_reader(load.reload_var(), reader.clone());
+                watches.push(LoadWatch { load: load.clone(), reader });
+            }
+            self.load_watch = Some(Box::new(watches));
+        }
+        Ok(defaults)
     }
 
     /// Fuse the instance of `f` [`Self::build_bound`] just built, and
@@ -2422,7 +2387,7 @@ impl<R: Rt> CallSite<R> {
                     mem::replace(&mut self.callee, Callee::DynamicUnbound)
                 {
                     ctx.discard_apply(apply);
-                    self.callee = Callee::Failed { def, impls: (*ctx.env.impls).clone() };
+                    self.callee = Callee::Failed(def);
                 }
                 return Err(e.context(format!(
                     "a run-time bind at {} did not elaborate",
@@ -2930,8 +2895,14 @@ impl<R: Rt> CallSite<R> {
         if fnode_tag.is_bottom() && !static_callee {
             // a bound instance sleeps while its callee is bottom and
             // resumes when the same function returns, or is born then if a
-            // seq step's call was due a birth meanwhile
-            if let Some(f) = self.callee.apply_mut() {
+            // seq step's call was due a birth meanwhile; one whose dynamic
+            // module load retired tears down immediately
+            if self.is_retired() {
+                self.clear_prepared_bind(ctx);
+                ctx.apply_deferred();
+                self.absent = None;
+                self.callee = Callee::DynamicUnbound;
+            } else if let Some(f) = self.callee.apply_mut() {
                 let absent = self.absent.get_or_insert_with(|| {
                     Box::new(Absent {
                         // a call a seq step issues is the step's: as built
@@ -2974,6 +2945,7 @@ impl<R: Rt> CallSite<R> {
             }
             return self.resident.set_bottom(false);
         }
+        let retired = !static_callee && self.is_retired();
         let bound = if let Callee::Static { first_update, .. } = &mut self.callee {
             mem::replace(first_update, false)
         } else {
@@ -3096,17 +3068,17 @@ impl<R: Rt> CallSite<R> {
                 tv.retag(tag);
                 self.resident.set(tv)
             }
-            None if matches!(self.callee, Callee::Failed { .. }) => {
-                self.resident.set_bottom(fnode_tag.triggers() || arg_fired)
+            None if matches!(self.callee, Callee::Failed(_)) => {
+                self.resident.set_bottom(fnode_tag.triggers() || arg_fired || retired)
             }
             None => self.resident.ride(),
         }
     }
 
-    /// Bind the definition `v` unless it is the one bound, or the one
-    /// whose bind failed; true when a fresh callee was bound. Under
-    /// `renew` the one bound is bound again: its instance goes and a new
-    /// one is built.
+    /// Bind the definition `v` unless it is the one bound (and still live),
+    /// or the one whose bind failed; true when a fresh callee was bound.
+    /// Under `renew` the one bound is bound again: its instance goes and a
+    /// new one is built.
     fn rebind(
         &mut self,
         ctx: &mut ExecCtx<'_, R>,
@@ -3115,13 +3087,9 @@ impl<R: Rt> CallSite<R> {
         renew: bool,
     ) -> bool {
         let same = match &self.callee {
-            Callee::DynamicBound { def, .. } => {
-                def == &v && !self.impl_reads_moved(&ctx.env)
-            }
-            Callee::Failed { def, impls } => def == &v && impls.ptr_eq(&ctx.env.impls),
-            Callee::Prebound { def, .. }
-                if def == &v && !self.impl_reads_moved(&ctx.env) =>
-            {
+            Callee::DynamicBound { def, .. } => def == &v && !self.is_retired(),
+            Callee::Failed(def) => def == &v,
+            Callee::Prebound { def, .. } if def == &v && !self.is_retired() => {
                 let Callee::Prebound { def, apply, defaults } =
                     mem::replace(&mut self.callee, Callee::DynamicUnbound)
                 else {
@@ -3145,7 +3113,7 @@ impl<R: Rt> CallSite<R> {
                 let msg =
                     format_compact!("{}: binding the callee failed: {e:#}", self.spec);
                 super::error::report_failure!(&msg);
-                self.callee = Callee::Failed { def: v, impls: (*ctx.env.impls).clone() };
+                self.callee = Callee::Failed(v);
                 false
             }
         }
@@ -3215,9 +3183,9 @@ impl<R: Rt> CallSite<R> {
     fn callee_mode(&self) -> Result<u8, PackError> {
         match &self.callee {
             Callee::DynamicUnbound => Ok(CALLEE_UNBOUND),
-            Callee::DynamicBound { .. }
-            | Callee::Prebound { .. }
-            | Callee::Failed { .. } => Err(PackError::Application(image::NOT_QUIESCENT)),
+            Callee::DynamicBound { .. } | Callee::Prebound { .. } | Callee::Failed(_) => {
+                Err(PackError::Application(image::NOT_QUIESCENT))
+            }
             Callee::Static { apply, .. } => match apply.view() {
                 ApplyView::Lambda(_) => Ok(CALLEE_INSTANCE),
                 ApplyView::BuiltIn(_) => Ok(CALLEE_BUILTIN),
@@ -3714,6 +3682,11 @@ impl<R: Rt> CallSite<R> {
     }
 
     pub(crate) fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+        if let Some(watches) = self.load_watch.take() {
+            for watch in watches.into_iter() {
+                ctx.unref_reader(watch.load.reload_var(), watch.reader);
+            }
+        }
         self.release_held(ctx);
         if let Some(mut f) = self.callee.take_apply() {
             f.delete(ctx)

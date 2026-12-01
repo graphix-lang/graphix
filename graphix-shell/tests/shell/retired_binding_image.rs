@@ -2,9 +2,11 @@ use super::common;
 use common::{CACHE_LOG, graphix, program_image};
 use std::fs;
 
-/// `saved` escapes a slot whose body declares the interface module `m`,
-/// and `get0` is a dynamic module's first body's `get`. The slot is
-/// deleted and the module reloaded before either is first called.
+/// `saved` escapes a slot whose body declares the static interface module `m`,
+/// and `get0` is a dynamic module's first body's `get`. The slot is deleted
+/// and the dynamic module reloaded before either is called: `saved` keeps its
+/// deleted module's binding, `d::get` follows the reload, and `get0` retires
+/// cleanly (bottoming and logging once), both cold and from a program image.
 const SOURCE: &str = r#"
 let ep = 0;
 ep <- select ep { n if n < 12 => n + 1, _ => never() };
@@ -25,15 +27,17 @@ src <- select ep {
 let s = mod d dynamic { sig { val v: i64; val get: fn(x: i64) -> i64 }; source src };
 let get0: fn(x: i64) -> i64 = never();
 get0 <- select ep { 4 => ep ~ d::get, _ => never() };
-let escaped = array::map(ys, |y| (saved(y + ep), get0(y + ep)));
+let escaped = array::map(ys, |y| (saved(y + ep), d::get(y + ep)));
+let retired = get0(select ep { 10 => ep, _ => never() });
+println("retired [retired]");
 println("[ep] [d::v] [escaped]");
 sys::exit(select ep { 12 => ep ~ 0, _ => never() })
 "#;
 
 const PRINTED: &str = "\
-10 20 [(210, 11), (211, 12), (212, 13)]
-11 20 [(211, 12), (212, 13), (213, 14)]
-12 20 [(212, 13), (213, 14), (214, 15)]
+10 20 [(210, 10020), (211, 11020), (212, 12020)]
+11 20 [(211, 11020), (212, 12020), (213, 13020)]
+12 20 [(212, 12020), (213, 13020), (214, 14020)]
 ";
 
 #[test]
@@ -54,9 +58,19 @@ fn a_function_reads_the_binding_of_a_body_that_went_cold_and_warm() {
         assert!(cold.status.success(), "{}", cold.stderr);
         assert_eq!(program_image(&cold), (true, false), "{}", cold.log);
         assert_eq!(cold.stdout, PRINTED, "{args:?}");
+        assert!(
+            cold.stderr.contains("retired dynamic module load"),
+            "expected retired-load error on cold stderr: {}",
+            cold.stderr
+        );
         let warm = graphix(dir.path(), SOURCE, args, &[CACHE_LOG]);
         assert!(warm.status.success(), "{}", warm.stderr);
         assert_eq!(program_image(&warm), (false, true), "{}", warm.log);
         assert_eq!(warm.stdout, PRINTED, "{args:?}");
+        assert!(
+            warm.stderr.contains("retired dynamic module load"),
+            "expected retired-load error on warm stderr: {}",
+            warm.stderr
+        );
     }
 }

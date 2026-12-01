@@ -50,7 +50,7 @@ pub use fusion::FusionStats;
 pub use tval::{Tag, TagValue, TagView};
 
 use crate::{
-    env::{Env, ImplDef, KeptView, Lexical, LoadedBody, TraitDef},
+    env::{ActiveLoads, Env, ImplDef, KeptView, Lexical, TraitDef},
     expr::{ExprId, ModPath},
     fusion::emit::{BodyCx, CompiledExpr},
     node::{
@@ -1666,9 +1666,6 @@ pub struct CompileCtx<R: Rt> {
     /// innermost last: a site its own omitted default's elaboration
     /// reaches stays dynamic.
     pub(crate) defaults_in_check: SmallVec<[(LambdaId, ArcStr); 4]>,
-    /// While a run-time bind builds its instance: the registry's impls its
-    /// dispatches chose, which the bound site judges its instance by.
-    pub(crate) impl_reads: Option<SmallVec<[Arc<ImplDef>; 2]>>,
     /// Per-instance fn-formal BindId → the `LambdaId` forwarded to it:
     /// the persistent record the kernel cache fingerprint reads after
     /// the re-drive's `bind_to_lambda` entry is gone.
@@ -1712,6 +1709,7 @@ enum Discarded<R: Rt> {
     Node(Node<R>),
     Apply(Box<dyn Apply<R>>),
     Stored(BindId),
+    Reader(BindId, prune::Reader),
 }
 
 /// The compile context, the runtime and the cycle's event: what an
@@ -1849,23 +1847,6 @@ impl<R: Rt> CompileCtx<R> {
             def_gate_depth: self.def_gate_depth,
             resolving_lambdas: Mutex::new(self.resolving_lambdas.lock().clone()),
             defaults_in_check: self.defaults_in_check.clone(),
-            // CR claude for claude: [bug/high] A compile task starts with no impl_reads
-            // and CompileCtx::join drops the fork's, so a dispatch made inside a
-            // statically called function's instance (CallSite::resolve_static_entered
-            // elaborates each in a fork) is never recorded by the run-time bind
-            // building the caller (CallSite::build_bound). The bound site then never
-            // sees impl_reads_moved, and after a dynamic module's reload replaces the
-            // impl it keeps running the retired body's method: with `let inner = |x:
-            // Sh| Sh::sh(x); let app = |x: Sh| inner(x) + 5`, `d::make(ep)` and a held
-            // `saved(ep)` answer 15 where the registered impl gives 2014; with
-            // `Sh::sh(x)` written in `app` itself they answer 2014. Give the fork an
-            // empty list when this context is collecting
-            // (`self.impl_reads.as_ref().map(|_| SmallVec::new())`), have join push the
-            // fork's reads into this one's, and pin the helper form beside
-            // a_call_of_an_outside_function_follows_a_reloaded_impl. probe:
-            // design/review-2026-11-16/repro/c-lib-impl-reads-lost-in-fork.gx
-            // (c-lib-01)
-            impl_reads: None,
             fn_forward_resolutions: self.fn_forward_resolutions.fork(),
             body: self.body.clone(),
             pending_imports: Vec::new(),
@@ -1879,15 +1860,6 @@ impl<R: Rt> CompileCtx<R> {
             boundary: self.boundary.clone(),
             profile: profile::Task::fork(),
             fusion: self.fusion.fork(),
-        }
-    }
-
-    /// A dispatch chose `im`: the instance being built, if any, follows it
-    /// while the registry holds it.
-    pub(crate) fn read_impl(&mut self, im: &Arc<ImplDef>) {
-        let Some(reads) = &mut self.impl_reads else { return };
-        if self.env.is_registered_impl(im) && !reads.iter().any(|r| Arc::ptr_eq(r, im)) {
-            reads.push(im.clone())
         }
     }
 
@@ -1925,7 +1897,6 @@ impl<R: Rt> CompileCtx<R> {
             def_gate_depth: _,
             resolving_lambdas: _,
             defaults_in_check: _,
-            impl_reads: _,
             fn_forward_resolutions,
             body: _,
             pending_imports,
@@ -2042,6 +2013,12 @@ impl<R: Rt> CompileCtx<R> {
     /// [`ExecCtx::apply_deferred`].
     pub fn discard_stored(&mut self, id: BindId) {
         self.discarded.push((Discarded::Stored(id), self.boundary.clone()));
+    }
+
+    /// Unregister a previously recorded reader at the next
+    /// [`ExecCtx::apply_deferred`].
+    pub(crate) fn discard_reader(&mut self, id: BindId, reader: prune::Reader) {
+        self.discarded.push((Discarded::Reader(id, reader), self.boundary.clone()));
     }
 
     env_restore_methods!();
@@ -2283,7 +2260,6 @@ impl<R: Rt> ExecState<R> {
                 def_gate_depth: 0,
                 resolving_lambdas: Mutex::new(Resolving::default()),
                 defaults_in_check: SmallVec::new(),
-                impl_reads: None,
                 fn_forward_resolutions: TrackedMap::default(),
                 body: None,
                 pending_imports: Vec::new(),
@@ -2573,15 +2549,6 @@ impl<'a, R: Rt> ExecCtx<'a, R> {
     /// reference named it.
     pub fn release_references(&mut self) {
         let lives = self.control.lives().clone();
-        // a retired load's hook sites hold its impls' methods where no
-        // collection counts them: they go, to be built again by a call
-        if lives.changed() {
-            let mut retired: LPooled<Vec<typ::AbstractId>> = LPooled::take();
-            self.cx.env.block_types.retired_types(|t| retired.extend(t.iter().copied()));
-            if !retired.is_empty() {
-                node::coretraits::drop_sites(self, |_, _, id| retired.contains(&id))
-            }
-        }
         let rt = &self.rt;
         let functions = &self.cx.bind_to_lambda;
         lives.collect(
@@ -2611,7 +2578,6 @@ impl<'a, R: Rt> ExecCtx<'a, R> {
             self.forget_function_records(id);
             self.rt.store_release(&id);
         });
-        self.cx.env.sweep_load_types();
     }
 
     /// The same view, borrowed for a shorter time, over `event`.
@@ -2929,6 +2895,7 @@ impl<'a, R: Rt> ExecCtx<'a, R> {
                 Discarded::Node(mut n) => n.delete(ctx),
                 Discarded::Apply(mut a) => a.delete(ctx),
                 Discarded::Stored(id) => ctx.rt.store_release(&id),
+                Discarded::Reader(id, reader) => ctx.unref_reader(id, reader),
             })
         }
     }
@@ -2973,7 +2940,6 @@ impl<'a, R: Rt> ExecCtx<'a, R> {
             && self.block_typedefs.is_empty()
             && self.resolving_lambdas.lock().0.is_none()
             && self.defaults_in_check.is_empty()
-            && self.impl_reads.is_none()
             && self.body.is_none()
     }
 
@@ -2989,7 +2955,6 @@ impl<'a, R: Rt> ExecCtx<'a, R> {
         self.block_typedefs.clear();
         *self.resolving_lambdas.lock() = Resolving::default();
         self.defaults_in_check.clear();
-        self.impl_reads = None;
         self.body = None;
     }
     env_restore_methods!();
@@ -3011,10 +2976,10 @@ pub(crate) struct PendingImport {
 pub struct Scope {
     pub lexical: ModPath,
     pub dynamic: DynScope,
-    /// The load of a dynamic module's source the point is in, the
-    /// [`Lexical::body`] of the view it compiled under. A call made
-    /// here, in whatever cycle, is a call in it ([`Lexical::called_in`]).
-    pub load: Option<Arc<LoadedBody>>,
+    /// The active dynamic module loads at this point, the [`Lexical::load`]
+    /// of the view it compiled under. A call made here, in whatever cycle,
+    /// is a call in them ([`Lexical::called_in`]).
+    pub load: ActiveLoads,
 }
 
 impl Scope {
@@ -3024,7 +2989,7 @@ impl Scope {
 
     /// This scope for what compiles under `view`.
     pub fn in_view(&self, view: &Lexical) -> Self {
-        Self { load: view.body.clone(), ..self.clone() }
+        Self { load: view.load.clone(), ..self.clone() }
     }
 
     /// Append a generated block-scope component a scope Rust builds at
@@ -3046,7 +3011,11 @@ impl Scope {
     }
 
     pub fn root() -> Self {
-        Self { lexical: ModPath::root(), dynamic: DynScope::root(), load: None }
+        Self {
+            lexical: ModPath::root(),
+            dynamic: DynScope::root(),
+            load: ActiveLoads::default(),
+        }
     }
 }
 
@@ -4116,7 +4085,6 @@ impl Saved {
             def_gate_depth: _,
             resolving_lambdas: _,
             defaults_in_check: _,
-            impl_reads: _,
             fn_forward_resolutions,
             body: _,
             pending_imports: _,
