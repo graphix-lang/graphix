@@ -1012,6 +1012,17 @@ same items the load splices into the body.
   syntax and need no name.
 - The sig still grants the traits it declares impls of (`Env::grant_trait`),
   wherever they are declared.
+- A dynamic module is its own trait coherence boundary
+  (`traits::check_target`): a loaded body may only implement a trait it
+  declares, for a type it declares, or an `impl` explicitly declared in
+  its `sig`. It cannot hijack global core or host trait impls for
+  imported host types.
+- **Trust model**: a dynamic module's `sig` confines names and
+  capabilities (reads, explicit `&mut`/setter write grants, and
+  `sig`-declared impls), not CPU time or memory. A loaded body runs on
+  the host's runtime; isolating untrusted code belongs at the OS level
+  (separate process, container, or micro-VM), not in per-load runtime
+  fuel checks.
 - A block's types are named through the global `Env::block_types`
   wherever a view lists no names for the block, so the view lists, for
   each block around the module, the names the imports bring of it, if

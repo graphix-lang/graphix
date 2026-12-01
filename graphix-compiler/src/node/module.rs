@@ -1806,20 +1806,6 @@ impl<R: Rt> Module<R> {
         let exprs = declared.as_deref().map_or(exprs, |d| &d[..]);
         let flags = match self.body {
             Body::Static => self.flags,
-            // CR claude for eric: [risk/medium] What a loaded body is denied is names
-            // (the imported view) and builtin markers (this flag); it is denied no
-            // resource. A body of operators alone, importing nothing, wedges the host's
-            // cycle for good with a tail loop (`let rec f = |x: i64| -> i64 f(x + 1);
-            // let v = f(0)`: the host's timer never ticks again), and its non-tail twin
-            // grows past 6 GB; the stack and activation budgets are unlimited by
-            // default and stop the whole runtime, not the load. So a sig is a naming
-            // discipline for code the host trusts not to hang it, which the book's
-            // dynamic chapter does not say. Either say so there, or charge budgets to
-            // the load (`Scope::load` names it at every call) so that exceeding one
-            // fails the load into its status: a per-load activation count and a
-            // back-edge check in kernels compiled under a load. probe:
-            // design/review-2026-11-16/repro/a-packages-guest-wedges-host.gx
-            // (a-packages-02)
             Body::Dynamic { .. } => self.flags | CFlag::NoBuiltins,
         };
         let dynamic = matches!(self.body, Body::Dynamic { .. });

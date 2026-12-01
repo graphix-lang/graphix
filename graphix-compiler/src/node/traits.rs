@@ -19,7 +19,8 @@ use crate::{
     BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Rt, Scope,
     SourcePosition, TagValue, Update, bailat,
     env::{
-        Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef, TraitMethodSig,
+        Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef,
+        TraitMethodSig, scope_is_under,
     },
     expr::{
         ApplyExpr, At, Attr, BindExpr, Decorations, ErrorSite, Expr, ExprId, ExprKind,
@@ -753,8 +754,11 @@ pub struct Impl<R: Rt> {
 
 /// The orphan rule: an abstract type's impl belongs to the type's
 /// package or the trait's; any other target only to the trait's
-/// package. `declared` is an interface's `impl T for X;`, whose
-/// abstract kind is checked by the implementation's own `impl` block.
+/// package. A dynamic module is its own coherence boundary: it may only
+/// implement a trait it declares, for a type it declares, or an impl
+/// declared in its `sig`. `declared` is an interface's `impl T for X;`,
+/// whose abstract kind is checked by the implementation's own `impl`
+/// block.
 pub(crate) fn check_target(
     env: &Env,
     scope: &ModPath,
@@ -762,36 +766,42 @@ pub(crate) fn check_target(
     target: &Type,
     declared: bool,
 ) -> Result<()> {
-    // CR claude for eric: [bug/high] A dynamic module's body is the program's own
-    // package here, so a body whose sig only imports a type (`use super::K`) and
-    // declares no impl may write `impl Ord for K`. The impl is global once the load
-    // compiles, under values the program already holds: a map keyed by K built before
-    // the load answers MapKeyError for every key it holds, and `<` flips.
-    // design/traits.md §4 names this case as what coherence is for, and a dynamic body
-    // is otherwise held to what its sig grants. Refuse at the load an impl for a type
-    // the load does not own unless the sig declares it, or rule what a body may
-    // implement. probe:
-    // design/review-2026-11-16/repro/x-traits-abstract-dynamic-impl-corrupts-map.gx
-    // (x-traits-abstract-01)
-    // CR claude for eric: [bug/high] A dynamic module's body counts as the program's
-    // package here, so a loaded source may write a core-trait impl for any abstract
-    // type of the program its sig lets it name, with no `impl` item in the sig. `impl
-    // Ord for W { let cmp = |a, b| `Less }` in a body granted `use core; use super::W;`
-    // makes every lookup in the host's own `Map<W, _>` fail and reorders its sorts
-    // until the next reload, though the body cannot read W's payload; Eq and Display go
-    // the same way. A loaded body should implement a trait only for a type its own
-    // source or its sig declares, or where the sig declares the impl. probe:
-    // design/review-2026-11-16/repro/x-dyn-modules-core-impl-hijack.gx
-    // (x-dyn-modules-03)
+    let load_scope = env.lexical.body.as_ref().map(|b| b.scope());
     let here = env.package_root(scope);
     let trait_pkg = env.package_root(&trait_def.scope);
-    if trait_def.sealed && here != trait_pkg {
-        bail!(
-            "impl {} for {target}: {} is sealed, so only its own package \
-             ({trait_pkg}) implements it",
-            trait_def.name,
+    let owns_trait = match load_scope {
+        Some(ls) => scope_is_under(&trait_def.scope, ls),
+        None => here == trait_pkg,
+    };
+    let owns_type = |type_scope: &str| match load_scope {
+        Some(ls) => scope_is_under(type_scope, ls),
+        None => here == env.package_root(type_scope),
+    };
+    let sig_declared = !declared
+        && load_scope.is_some_and(|ls| scope == ls)
+        && env.has_declared_impl(scope, trait_def.id, target)?;
+    let dyn_refused = || {
+        anyhow!(
+            "impl {} for {target}: a dynamic module may only implement a trait it \
+             declares, for a type it declares, or an impl declared in its sig",
             trait_def.name
         )
+    };
+    if trait_def.sealed && !owns_trait && !sig_declared {
+        match load_scope {
+            Some(_) => bail!(
+                "impl {} for {target}: {} is sealed and not declared in this dynamic \
+                 module or its sig",
+                trait_def.name,
+                trait_def.name
+            ),
+            None => bail!(
+                "impl {} for {target}: {} is sealed, so only its own package \
+                 ({trait_pkg}) implements it",
+                trait_def.name,
+                trait_def.name
+            ),
+        }
     }
     // a constructor trait's reference head is the named constructor,
     // never expanded: it belongs to the package defining the name
@@ -810,9 +820,12 @@ pub(crate) fn check_target(
         && env.trait_of_ref(tr).is_none()
     {
         let resolved = tr.resolve_in(env);
-        let type_pkg =
-            resolved.as_ref().map_or("", |r| env.package_root(r.canonical_scope()));
-        if here != trait_pkg && here != type_pkg {
+        let type_scope = resolved.as_ref().map_or("", |r| r.canonical_scope());
+        if !owns_trait && !owns_type(type_scope) && !sig_declared {
+            if load_scope.is_some() {
+                return Err(dyn_refused());
+            }
+            let type_pkg = env.package_root(type_scope);
             bail!(
                 "impl {} for {target}: a named type's implementation must live in the \
                  type's package ({type_pkg}) or the trait's ({trait_pkg})",
@@ -876,24 +889,15 @@ pub(crate) fn check_target(
                 Type::Ref(tr) => tr.resolve_in(env),
                 _ => None,
             };
-            let type_pkg = match env.abstract_reps.get(id) {
-                Some(rep) => env.package_root(&rep.scope),
-                None => resolved
-                    .as_ref()
-                    .map_or("", |r| env.package_root(r.canonical_scope())),
+            let type_scope = match env.abstract_reps.get(id) {
+                Some(rep) => &*rep.scope,
+                None => resolved.as_ref().map_or("", |r| r.canonical_scope()),
             };
-            // CR claude for eric: [bug/high] A dynamic module's body counts as the
-            // program's own package here, so it may implement core Eq, Ord and Display
-            // for a host abstract type its sig imports (`use core; use super::C;`)
-            // though the sig declares no impl. The impl is global: after the load the
-            // host's own `m{C(2)}` over a map built before it answers MapKeyError, its
-            // sorts and `==` of C follow the body's `cmp` and `eq`, and `"[c]"` prints
-            // what the body says, until the next load. A sig can already declare `impl
-            // Ord for C;`: require that declaration for an impl in a load whose target
-            // the load does not own, so the host grants it. probe:
-            // design/review-2026-11-16/repro/x-typecheck-generics-dyn-core-impl-host-type.gx
-            // (x-typecheck-generics-02)
-            if here != trait_pkg && here != type_pkg {
+            if !owns_trait && !owns_type(type_scope) && !sig_declared {
+                if load_scope.is_some() {
+                    return Err(dyn_refused());
+                }
+                let type_pkg = env.package_root(type_scope);
                 bail!(
                     "impl {} for {target}: an abstract type's implementation must live \
                      in the type's package ({type_pkg}) or the trait's ({trait_pkg})",
@@ -919,7 +923,10 @@ pub(crate) fn check_target(
             bail!("impl {} for {target}: not an implementation target", trait_def.name)
         }
         _ => {
-            if here != trait_pkg {
+            if !owns_trait && !sig_declared {
+                if load_scope.is_some() {
+                    return Err(dyn_refused());
+                }
                 bail!(
                     "impl {} for {target}: only the trait's own package ({trait_pkg}) may \
                      implement it for a non-abstract type; give the type a name with \

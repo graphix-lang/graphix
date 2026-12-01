@@ -77,10 +77,13 @@ literals need no import. `use core;` brings a package whole, `use
 array::len;` one name, `use super::limit;` a binding declared above the
 module, `use super::*;` every name the enclosing scope declares and no
 package. The body may still write a granted name by its path
-(`array::len`, `super::limit`). An import that names nothing above the
-module is refused at the check; a body that reaches past its sig's
-imports fails at the load, so it shows in the module's status and never
-at the check. There is no `sandbox` statement.
+(`array::len`, `super::limit`). A dynamic module is also its own trait
+coherence boundary: it may only implement a trait it declares, for a
+type it declares, or an `impl` declared in its `sig`. Signatures confine
+names and capabilities, not CPU or memory. An import that names nothing
+above the module is refused at the check; a body that reaches past its
+sig's imports fails at the load, so it shows in the module's status and
+never at the check. There is no `sandbox` statement.
 
 ```graphix,cases
 ok let k = 1; let st = mod m dynamic { sig { use core; use array::len; use super::k; val v: i64 }; source "let v = k" }; st

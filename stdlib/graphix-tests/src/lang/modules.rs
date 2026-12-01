@@ -2668,14 +2668,15 @@ run!(
     FuseExpect::Jit
 );
 
-// An impl for a type that is no abstract type of the body's: the registry
-// holds one impl of `Sh` for `i64`, the second body's.
+// An impl for a type that is no abstract type of the body's, declared
+// in the sig: the registry holds one impl of `Sh` for `i64`, the second
+// body's, while the first body's saved function still dispatches to its own.
 run!(
     a_function_saved_across_a_reload_dispatches_an_outside_function_to_its_own_i64_impl,
     is(Value::String(EACH_BODY_RUNS_ITS_OWN_SH.into())),
     "/test.gx" => a_function_saved_across_a_reload(
         OUTSIDE_APP,
-        "use super::{Sh, app}; val make: fn(x: i64) -> i64",
+        "use super::{Sh, app}; impl Sh for i64; val make: fn(x: i64) -> i64",
         "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 1 }; \
          let make = |x: i64| app(x)",
         "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; \
@@ -2873,7 +2874,7 @@ run!(
     )),
     "/test.gx" => a_function_saved_across_a_reload(
         OUTSIDE_APP,
-        "use super::{Sh, app}; val make: fn(x: i64) -> i64",
+        "use super::{Sh, app}; impl Sh for i64; val make: fn(x: i64) -> i64",
         "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 1 }; let make = app",
         "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; let make = app",
     );
@@ -2881,7 +2882,7 @@ run!(
 );
 
 // The second body implements nothing, so the bind of `late` at 9 fails, and
-// so does the rebuild of `held`; the third implements `Sh` for `i64`, and
+// so does the rebuild of `held`; the third implements `Sh` for `C`, and
 // both are tried again. `d::make` is the second body's own function.
 run!(
     a_call_of_an_outside_function_binds_again_once_a_reload_implements_its_trait,
@@ -2891,18 +2892,18 @@ run!(
     ep <- select ep { n if n < 18 => n + 1, _ => never() };
     let src: string = never();
     src <- select ep {
-        2 => "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 1 }; let make = app",
-        6 => "use super::{Sh, app}; let make = |x: i64| x * 10",
-        12 => "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; let make = app",
+        2 => "use super::{Sh, app}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 1 }; let mk = |x: i64| C(x); let make = app",
+        6 => "use super::{Sh, app}; type C = Abstract<i64>; let mk = |x: i64| C(x); let make = |c: C| c.0 * 10",
+        12 => "use super::{Sh, app}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 2000 }; let mk = |x: i64| C(x); let make = app",
         _ => never()
     };
-    let s = mod d dynamic { sig { use super::{Sh, app}; val make: fn(x: i64) -> i64 }; source src };
-    let saved: fn(x: i64) -> i64 = never();
+    let s = mod d dynamic { sig { use super::{Sh, app}; type C; val mk: fn(x: i64) -> C; val make: fn(x: C) -> i64 }; source src };
+    let saved: fn(x: d::C) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
-    let held = saved(ep);
+    let held = saved(d::mk(ep));
     let xs: Array<i64> = never();
     xs <- select ep { 9 => [0, 1], _ => never() };
-    let late = array::map(xs, |x| saved(x + ep));
+    let late = array::map(xs, |x| saved(d::mk(x + ep)));
     let seen = "";
     seen <- late ~ "[seen] [held] [late]";
     select ep { 18 => ep ~ seen, _ => never() }

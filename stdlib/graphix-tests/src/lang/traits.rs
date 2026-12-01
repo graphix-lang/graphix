@@ -7266,3 +7266,157 @@ val count: fn(c: CoreCollection<string>) -> i64
 let count = |c| Collection::len(c)
 "#
 );
+
+// A dynamic module is its own trait coherence boundary: it cannot attach
+// global core-trait impls to an imported host abstract type unless its
+// sig explicitly declares the impl.
+run!(
+    dynamic_module_cannot_implement_core_trait_for_host_abstract,
+    is(Value::Bool(true)),
+    "/test.gx" => r#"
+type K = Abstract<i64>;
+let m = {K(1) => "a", K(2) => "b"};
+let s1 = mod d1 dynamic {
+    sig { use core; use super::K; val v: i64 };
+    source "impl Ord for K { let cmp = |a, b| `Less }; let v = 1"
+};
+let s2 = mod d2 dynamic {
+    sig { use core; use super::K; val v: i64 };
+    source "impl Eq for K { let eq = |a, b| false }; let v = 1"
+};
+let s3 = mod d3 dynamic {
+    sig { use core; use super::K; val v: i64 };
+    source "impl Display for K { let fmt = |k| \"hijacked\" }; let v = 1"
+};
+let refused = |s| select s {
+    error as e => str::contains(#part: "a dynamic module may only implement a trait it declares", "[e]"),
+    null as _ => false
+};
+let result = refused(s1) && refused(s2) && refused(s3)
+    && m{K(2)}$ == "b"
+    && K(1) < K(2)
+"#
+);
+
+// When the host explicitly declares `impl Display for K;` in a dynamic
+// module's sig, the loaded body may fulfil it.
+run!(
+    dynamic_module_may_implement_host_abstract_when_sig_declares_it,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "dyn"),
+    "/test.gx" => r#"
+type K = Abstract<i64>;
+let st = mod d dynamic {
+    sig { use core; use super::K; impl Display for K; val v: i64 };
+    source "impl Display for K { let fmt = |k| \"dyn\" }; let v = 1"
+};
+let result = select st {
+    error as e => never(dbg(e)),
+    null as _ => "[st ~ K(7)]"
+}
+"#; FuseExpect::None
+);
+
+// A dynamic module cannot implement an imported host trait for a host
+// type or a built-in type unless its sig declares the impl, but it may
+// implement an unsealed host trait for its own abstract type.
+run!(
+    dynamic_module_host_trait_coherence,
+    is(Value::Bool(true)),
+    "/test.gx" => r#"
+trait Show { val show: fn(self) -> string };
+type K = Abstract<i64>;
+let s_host = mod d1 dynamic {
+    sig { use core; use super::Show; use super::K; val v: i64 };
+    source "impl Show for K { let show = |k| \"bad\" }; let v = 1"
+};
+let s_builtin = mod d2 dynamic {
+    sig { use core; use super::Show; val v: i64 };
+    source "impl Show for i64 { let show = |x| \"bad\" }; let v = 1"
+};
+let s_own = mod d3 dynamic {
+    sig { use core; use super::Show; val out: string };
+    source """
+        type Local = Abstract<i64>;
+        impl Show for Local { let show = |x| "local:[x.0]" };
+        let out = Show::show(Local(9))
+    """
+};
+let s_declared = mod d4 dynamic {
+    sig { use core; use super::Show; impl Show for i64; val ok: bool };
+    source """impl Show for i64 { let show = |x| "i:[x]" }; let ok = true"""
+};
+let refused = |s| select s {
+    error as e => str::contains(#part: "a dynamic module may only implement a trait it declares", "[e]"),
+    null as _ => false
+};
+let own_ok = select s_own { error as _ => false, null as _ => d3::out == "local:9" };
+let decl_ok = select s_declared { error as _ => false, null as _ => Show::show(s_declared ~ 4) == "i:4" };
+let result = refused(s_host) && refused(s_builtin) && own_ok && decl_ok
+"#
+);
+
+// A host's sealed trait cannot be implemented by a dynamic module even
+// for the module's own abstract type, unless its sig declares the impl.
+run!(
+    dynamic_module_sealed_host_trait_coherence,
+    is(Value::Bool(true)),
+    "/test.gx" => r#"
+#[sealed]
+trait Secret { val val_of: fn(self) -> i64 };
+let s_bad = mod d1 dynamic {
+    sig { use core; use super::Secret; val v: i64 };
+    source """
+        type Local = Abstract<i64>;
+        impl Secret for Local { let val_of = |x| x.0 };
+        let v = 1
+    """
+};
+let s_ok = mod d2 dynamic {
+    sig {
+        use core;
+        use super::Secret;
+        type T;
+        impl Secret for T;
+        val mk: fn(x: i64) -> T
+    };
+    source """
+        type T = Abstract<i64>;
+        impl Secret for T { let val_of = |x| x.0 };
+        let mk = |x| T(x)
+    """
+};
+let bad_refused = select s_bad {
+    error as e => str::contains(#part: "is sealed and not declared in this dynamic module or its sig", "[e]"),
+    null as _ => false
+};
+let ok_runs = select s_ok {
+    error as _ => false,
+    null as _ => Secret::val_of(d2::mk(5)) == 5
+};
+let result = bad_refused && ok_runs
+"#
+);
+
+// A nested dynamic module's sig cannot grant an impl for a type the outer
+// dynamic module does not own.
+run!(
+    nested_dynamic_module_sig_cannot_grant_host_impl,
+    is(Value::Bool(true)),
+    "/test.gx" => r#"
+type K = Abstract<i64>;
+let st = mod outer dynamic {
+    sig { use core; use super::K; val v: i64 };
+    source """
+        let inner_st = mod inner dynamic {
+            sig { use core; use super::K; impl Ord for K; val v: i64 };
+            source "impl Ord for K { let cmp = |a, b| `Less }; let v = 1"
+        };
+        let v = 1
+    """
+};
+let result = select st {
+    error as e => str::contains(#part: "a dynamic module may only implement a trait it declares", "[e]"),
+    null as _ => false
+}
+"#
+);

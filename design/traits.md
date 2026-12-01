@@ -173,12 +173,14 @@ shape.
 or Rust-backed), impl'd in the type's package or the trait's (the
 orphan rule); or ANY other type (primitive, constructor with
 constrained element tvars, struct, tuple, variant, alias) — but ONLY
-inside the trait's own package. Unions are never targets (members
-resolve first, §3); a bare tvar as the whole target (blanket impl) is
-not offered; `Any` and ⊥ refuse. Coherence is one key — one impl per
-(trait, canonical type) — and a conflict can only ever be between two
-impls in one package: the author's own bug, never a load-time surprise
-between strangers.
+inside the trait's own package. A dynamic module is its own coherence
+boundary: its loaded body may only implement a trait it declares, for a
+type it declares, or an `impl` explicitly declared in its `sig`. Unions
+are never targets (members resolve first, §3); a bare tvar as the whole
+target (blanket impl) is not offered; `Any` and ⊥ refuse. Coherence is
+one key — one impl per (trait, canonical type) — and a conflict can only
+ever be between two impls in one package: the author's own bug, never a
+load-time surprise between strangers.
 
 Consequences. Core writes NO impls: its structural default for the
 core traits IS the typed walk (§6), so outside core those traits are

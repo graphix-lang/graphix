@@ -959,7 +959,7 @@ fn crosses_body(scope: &str) -> bool {
 }
 
 /// True if scope `s` is `prefix` itself or a path descendant of it.
-pub(crate) fn scope_is_under(s: &str, prefix: &str) -> bool {
+pub fn scope_is_under(s: &str, prefix: &str) -> bool {
     if prefix == "/" || s == prefix {
         return true;
     }
@@ -1270,6 +1270,11 @@ impl LoadedBody {
         let mut st = self.state.write();
         st.retired = true;
         own.registry.0.write().retired_types.extend(st.types.iter().copied())
+    }
+
+    /// The dynamic module's scope.
+    pub fn scope(&self) -> &ModPath {
+        &self.scope
     }
 
     /// Whether `id` is one of this load's own types.
@@ -2950,6 +2955,38 @@ impl Env {
         (!named.is_empty()).then_some(KeptView(named))
     }
 
+    fn impl_overlaps(
+        &self,
+        id: Option<AbstractId>,
+        other: &ImplDef,
+        target: &Type,
+    ) -> Result<bool> {
+        let distinct_abstracts = id
+            .is_some_and(|id| self.head_abstract(&other.target).is_some_and(|o| o != id));
+        Ok(!distinct_abstracts && self.heads_overlap(&other.target, target)?)
+    }
+
+    /// Whether `self` already has a declared (`sig` / `.gxi`) impl of
+    /// `trait_id` at `scope` that `target` would fulfil.
+    pub fn has_declared_impl(
+        &self,
+        scope: &ModPath,
+        trait_id: TraitId,
+        target: &Type,
+    ) -> Result<bool> {
+        let Some(list) = self.impls.get(&trait_id) else { return Ok(false) };
+        let id = self.head_abstract(target);
+        for other in list.iter() {
+            if !other.declared || Path::dirname(&*other.scope) != Some(&**scope) {
+                continue;
+            }
+            if self.impl_overlaps(id, other, target)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Register an implementation. One impl per (trait, target): an
     /// overlapping head is a conflict unless it is the same module's
     /// interface declaration, which the implementation fulfils — the
@@ -2960,10 +2997,7 @@ impl Env {
         let list = self.impls.get(&im.trait_id).cloned().unwrap_or(empty);
         let id = self.head_abstract(&im.target);
         for other in list.iter() {
-            let distinct_abstracts = id.is_some_and(|id| {
-                self.head_abstract(&other.target).is_some_and(|o| o != id)
-            });
-            if !distinct_abstracts && self.heads_overlap(&other.target, &im.target)? {
+            if self.impl_overlaps(id, other, &im.target)? {
                 if other.declared
                     && !im.declared
                     && Path::dirname(&*other.scope) == Path::dirname(&*im.scope)

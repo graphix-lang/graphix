@@ -173,6 +173,22 @@ checked. Nothing a signature imports is added to the module's interface:
 loaded body cannot write to host bindings or imported package functions. To let
 a dynamic module update host state, pass a writable reference (`let r = &mut
 limit;` with `use super::r;`, written via `*r <- ..`) or a setter function.
+Likewise, a dynamic module is its own trait coherence boundary: it may only
+implement a trait it declares, for a type it declares, or an `impl` explicitly
+declared in its `sig`, so it cannot attach global `Eq`, `Ord`, or `Display`
+implementations to imported host types without permission.
+
+### Scope of Isolation
+
+A dynamic module's signature confines **names and capabilities**, not CPU time
+or memory. A loaded module executes in the same Graphix runtime as the host: an
+infinite loop or runaway allocation inside a dynamic module can hang or exhaust
+the host process. Process-wide recursion limits (`GRAPHIX_ACTIVATION_BUDGET` or
+`Control::set_activation_budget`) guard the whole runtime rather than an
+individual load. Use signatures to define clean plugin boundaries and prevent
+accidental coupling; if you need to run genuinely untrusted Graphix code, put
+the entire Graphix runtime inside an OS-level sandbox such as a separate
+process with resource limits, a container, or a micro-VM.
 
 ## Signature Checking
 
