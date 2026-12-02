@@ -326,20 +326,6 @@ fn compile_module_inner(
     // the module's own file, where its body's errors are
     let body_ori = value.implementation_origin().cloned();
     if ctx.env.ide.is_lsp() {
-        // CR claude for claude: [bug/low] A package root's `mod <pkg>` wrapper
-        // (RootFile::into_module) has no written name, but this site records it at 1:1
-        // of mod.gx. Query::references therefore lists a phantom reference of the
-        // package module there, the package name's length long, underlining whatever
-        // mod.gx starts with (`let local = ` in netidx-admin). definition reads this
-        // site's def_ori, so keep the site but mark it unwritten: make
-        // ModuleRefSite::pos an Option (None when name.at is NOWHERE) and skip such
-        // sites in Query::target and Query::references. probe:
-        // design/review-2026-11-16/repro/x-lsp-probe-package-phantom-reference.py
-        // (x-lsp-probe-05)
-        // 2026-12-02 claude: `node/compiler.rs` now passes
-        // `name.pos_or(SourcePosition::NOWHERE)` (with `ModuleRefSite::written_pos()`
-        // returning `None` for unwritten wrappers); awaiting `@stdlib-ui` to gate
-        // `graphix-lsp/src/query.rs:310,514` on `m.written_pos()` before closing.
         ctx.env.push_module_reference(ModuleRefSite {
             pos: name.pos_or(crate::SourcePosition::NOWHERE),
             ori: spec.ori.clone(),

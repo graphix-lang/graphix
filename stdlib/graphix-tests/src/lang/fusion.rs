@@ -1292,9 +1292,7 @@ run!(bottom_typed_arm_runs, BOTTOM_TYPED_ARM_RUNS, is(Value::I64(5)); FuseExpect
 
 // A `never(args..)` arm is a standing bottom whatever its args do, and
 // its args are consumed: the handler-ful `?` inside one delivers its
-// raise at the fire of `x` that takes the arm (the `never(..)` arm keeps
-// the select node-walked because its discarded open `?` result does not
-// classify).
+// raise at the fire of `x` that takes the arm, and the select fuses.
 const NEVER_ARM_ARGS_RAISE: &str = r#"
 {
   let x = array::iter([1, 2, 3]);
@@ -1304,7 +1302,7 @@ const NEVER_ARM_ARGS_RAISE: &str = r#"
 }
 "#;
 
-run!(never_arm_args_raise, NEVER_ARM_ARGS_RAISE, is(Value::I64(1)); FuseExpect::None);
+run!(never_arm_args_raise, NEVER_ARM_ARGS_RAISE, is(Value::I64(1)); FuseExpect::Jit);
 
 // The error derives from `n`, which stands when the arm is entered:
 // nothing fires in the arm, so nothing raises and `n` stays 0.
@@ -1317,7 +1315,7 @@ const ARM_RAISE_STANDING_INPUT: &str = r#"
 }
 "#;
 
-run!(arm_raise_standing_input_does_not_raise, ARM_RAISE_STANDING_INPUT, is(Value::I64(0)); FuseExpect::None);
+run!(arm_raise_standing_input_does_not_raise, ARM_RAISE_STANDING_INPUT, is(Value::I64(0)); FuseExpect::Jit);
 
 // A handler-ful `?` directly in an arm's body fuses under `#[native]`:
 // raising over the firing `x` increments `n` once, while raising over the

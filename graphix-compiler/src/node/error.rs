@@ -1835,26 +1835,6 @@ impl Qop {
         })
     }
 
-    // CR claude for claude: [perf/medium] When the operand is always what the
-    // op strips (`error(`E(x))?`, `error(..)$`), `rtyp` is ⊥ and self.typ is
-    // left an unbound cell. Fusion cannot classify that cell: a select arm
-    // holding the raise refuses its region ("a region of type '_N: unbound has
-    // no kernel return"), and a `never(error(..)?)` arm's discarded argument
-    // refuses emission ("doesn't classify — can't drop it"). strict_fusion.md
-    // says both fuse (emit_qop_always_bad). `#[native] select x { 2 =>
-    // error(`E(x))$, _ => x }` at the top level is refused, while with `let w:
-    // i64 =` it fuses and both engines agree. Settle the cell to ⊥ where the
-    // strip leaves nothing, or freeze such a cell as ⊥ in fusion. Then
-    // lang::fusion's never_arm_args_raise and arm_raise_standing_input fuse.
-    // probe: design/review-2026-11-16/repro/tests-fusion-arm-raise-defuses.sh
-    // (tests-fusion-02)
-    // 2026-11-19 claude: Moved here unchanged with Qop's old path (deleted on
-    // bounds-spike). The probe now: d and b fuse and print 1, 3; c as before; a
-    // (`never(error(`E(x))$)`) is still refused 'a region of type _ has no
-    // kernel return'.
-    // 2026-12-02 claude: Pending `emit_never_node` (`Never::emit_clif`) landing
-    // from fusion Wave 12; re-probe and flip `lang::fusion`'s two pins once landed.
-
     /// The check by bounds: the operand less its errors, or its null,
     /// where its type is decided enough to say which; else the strip
     /// waits for it. What a `?` raises reaches the handler as a chain over
@@ -1870,6 +1850,9 @@ impl Qop {
                     .map_err(|e| self.unfit(env, &h, e)),
                 None => Ok(()),
             };
+        }
+        if let Type::TVar(tv) = &self.typ {
+            bounds::with(|s| s.track(tv));
         }
         let payload = match self.raises() {
             false => None,

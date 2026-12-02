@@ -2197,3 +2197,64 @@ run!(
     is(Value::I64(6));
     FuseExpect::Jit
 );
+
+// Always-stripped Qop operands settle to Bottom so never(error(..)$) and
+// never(error(..)?) arms fuse natively.
+
+run!(
+    never_arm_with_always_ignored_error_fuses,
+    r#"{
+    let x = array::iter([1, 2, 3]);
+    let w = #[native] select x { 2 => never(error(`E(x))$), _ => x };
+    array::group(w, |n, _| n == 2)
+}"#,
+    prints("[i64:1, i64:3]");
+    FuseExpect::Jit
+);
+
+run!(
+    never_arm_with_always_raised_error_fuses,
+    r#"{
+    let x = array::iter([1, 2, 3]);
+    let n = 0;
+    let w = {
+        catch(e) n <- e ~ n + 1;
+        #[native] select x { 2 => never(error(`E(x))?), _ => x }
+    };
+    select count(x) { 3 => (w, n), _ => never() }
+}"#,
+    prints("[i64:3, i64:1]");
+    FuseExpect::Jit
+);
+
+run!(
+    never_arm_with_deferred_always_error_fuses,
+    r#"{
+    let x = array::iter([1, 2, 3]);
+    let n = 0;
+    let w = {
+        catch(e) n <- e ~ n + 1;
+        #[native] select x {
+            2 => {
+                let e = error(`E(x));
+                never(e?)
+            },
+            _ => x
+        }
+    };
+    select count(x) { 3 => (w, n), _ => never() }
+}"#,
+    prints("[i64:3, i64:1]");
+    FuseExpect::Jit
+);
+
+run!(
+    unannotated_select_always_error_arms_fuse,
+    r#"{
+    let x = array::iter([1, 2, 3]);
+    let w = #[native] select x { 2 => error(`E(x))$, _ => x };
+    array::group(w, |n, _| n == 2)
+}"#,
+    prints("[i64:1, i64:3]");
+    FuseExpect::Jit
+);

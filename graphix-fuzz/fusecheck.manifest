@@ -14,7 +14,7 @@
 2	arm-local-bind-aug2026/01_frame_never_published.gx
 2	arm-local-bind-aug2026/02_wake_reseeds_connect.gx
 2	arm-local-bind-aug2026/03_wake_const_call.gx
-1	arm-raise-unseen-fire-sep2026/00_standing_input.gx
+2	arm-raise-unseen-fire-sep2026/00_standing_input.gx
 1	arm-rewake-ref-fired-aug2026/00_lifted_selfconnect.gx
 0	arm-scope-sep2026/00_arm_typedef_in_the_signature.gx
 1	arm-wake-body-fire-jul2026/01_refwrite_filter_refire.gx
