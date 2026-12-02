@@ -286,7 +286,7 @@ The type checker then refuses every program in which `'b` is not fully
 known where it settles, at the call or inside a function that is never
 called, and a generic wrapper (`let p = |s| str::parse(s)`) carries the
 requirement to its own callers. The builtin's `typecheck1` only extracts
-the type with `extract_cast_type(Some(resolved))`. It never refuses: a
+the type with `data_target(&ctx.env, Some(resolved))`. It never refuses: a
 program that type checked has a known type there.
 
 #### Builtins that wrap a function
