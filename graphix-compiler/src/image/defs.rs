@@ -132,7 +132,7 @@ fn body_share_decode(buf: &mut impl Buf) -> Result<BodyShare, PackError> {
             if bool::decode(sub)? {
                 let id = LambdaId::decode(sub)?;
                 let n = image::count_decode(sub)?;
-                let mut binds = Vec::with_capacity(n);
+                let mut binds = Vec::with_capacity(image::prealloc(n));
                 for _ in 0..n {
                     binds.push(Arc::new(Bind::decode(sub)?));
                 }

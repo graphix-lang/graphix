@@ -87,7 +87,7 @@ pub fn decode_nodes(
 ) -> Result<Vec<Node>, PackError> {
     // every node is one tag byte at least
     let n = crate::image::count_decode(buf)?;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(crate::image::prealloc(n));
     for _ in 0..n {
         out.push(decode_node(ctx, buf)?);
     }

@@ -200,23 +200,6 @@ macro_rules! props {
             ) -> $crate::rt::__private::anyhow::Result<bool> {
                 use $crate::rt::__private::anyhow::Context as _;
                 let mut changed = false;
-                // CR claude for claude: [perf/medium] Every TUI widget property is
-                // converted again at each delivery, equal or not. A place reference
-                // such as `&s.items` re-delivers its unchanged value at every write of
-                // `s`, so a list over `&s.items` converts its whole Vec<LineV> each
-                // time `s.sel` moves. With 2^16 lines a 1 ms writer gets 460 ticks in 6
-                // s against 1330 over a plain binding. No TUI widget calls
-                // TRef::update_changed. The GUI's input widgets count deliveries
-                // (Echoes::delivered), so `update` itself must not change. Have props!
-                // also generate an `update_changed` (each field's TRef::update_changed)
-                // and call it from the TUI widgets, whose properties are all display
-                // levels. Apply the same skip in DatasetW::set_data, the
-                // set_data/set_rows/set_shapes reconciles and CalendarW::set_events.
-                // probe:
-                // design/review-2026-11-16/repro/tui-widgets-place-ref-reconvert.sh
-                // (tui-widgets-04)
-                // 2026-12-02 claude: Added `props!::update_changed`; waiting on
-                // @stdlib-ui to wire TUI widgets before closing.
                 $(changed |= self.$field.update(id, v).context(stringify!($field))?.is_some();)*
                 Ok(changed)
             }
@@ -781,19 +764,6 @@ impl GXHandle {
     /// else `what`.
     pub fn stopped(&self, what: &'static str) -> anyhow::Error {
         match self.0.control.stopped_by() {
-            // CR claude for claude: [readability/low] Both budget causes share one
-            // message that says a runaway recursion did it and names both variables,
-            // though `stopped_by` knows which budget tripped and the activation budget
-            // counts collection slots and queued effects too. A 60,000-element
-            // `array::map` with no recursion, under an activation budget of 50,000, is
-            // reported as a runaway recursion. Give each cause its own message, the
-            // activation one saying it counts calls and collection slots and naming its
-            // variable alone, and word the log line in `Control::holds` the same way.
-            // probe: design/review-2026-11-16/repro/x-recursion-budget-message.gx
-            // (x-recursion-07)
-            // 2026-12-02 claude: Split `GXHandle::stopped` into distinct Stack and
-            // Activations messages; waiting on @types to update `Control::holds` log
-            // line in `graphix-types/src/stack.rs:748` before closing.
             Some(StopCause::Stack) => anyhow!(
                 "call stack depth exceeded the runtime's budget \
                  (GRAPHIX_STACK_BUDGET) and it stopped"
