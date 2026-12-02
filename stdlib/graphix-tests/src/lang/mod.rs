@@ -59,20 +59,49 @@ mod wake_outside;
 
 /// `src` is refused with `needle` in its message, in every mode and by
 /// the check alone.
-// CR claude for claude: [test-gap/low] The doc says the needle holds in every mode and
-// by the check alone, but `eval_modes` holds only Interp's build message to it. The
-// other three modes need only refuse, and the check's refusal (what `--check` and the
-// editor show) is compared for its verdict and then discarded. A check or a fused build
-// that refuses for another reason passes every caller, including quantified's
-// `refused_positions!`, whose rule is the check's. Expand `refused_positions!` to
-// `run!(.., refused(QUANTIFIED); FuseExpect::None)`, which holds the predicate to the
-// check's refusal and each mode's. Have `eval_modes` hand back every mode's message and
-// the check's for this helper to test, or narrow this doc. Found by reading; not run.
-// (tests-lang-rest-c-06)
 async fn refused_everywhere(src: &str, needle: &str) -> anyhow::Result<()> {
-    match graphix_package_core::testing::eval_modes(src, crate::TEST_REGISTER).await? {
-        Err(msg) => assert!(msg.contains(needle), "wrong refusal for {src}: {msg}"),
-        Ok(v) => panic!("must be refused: {src} => {v:?}"),
+    use graphix_package_core::testing::{
+        Mode, check_fixture, compile_result, fixture_runtime, result_source,
+        verdicts_agree,
+    };
+    for mode in Mode::ALL {
+        let (ctx, _rx) = fixture_runtime(
+            [("/test.gx", result_source(src))],
+            crate::TEST_REGISTER,
+            mode,
+            |_| {},
+        )
+        .await?;
+        let checked = match mode {
+            Mode::Interp => Some(check_fixture(&ctx).await),
+            _ => None,
+        };
+        let built = compile_result(&ctx).await;
+        let check_refusal = match checked {
+            Some(checked) => verdicts_agree(checked, built.as_ref().map(|_| ()))?,
+            None => None,
+        };
+        ctx.shutdown().await;
+        if let Some(c) = check_refusal {
+            let msg = format!("{c:#}");
+            assert!(msg.contains(needle), "wrong check refusal for {src}: {msg}");
+        }
+        match built {
+            Err(e) => {
+                let msg = format!("{e:#}");
+                assert!(msg.contains(needle), "wrong {mode:?} refusal for {src}: {msg}");
+            }
+            Ok(_) => panic!("must be refused in {mode:?}: {src}"),
+        }
     }
     Ok(())
+}
+
+/// A [`run!`] predicate for an array of `i64` values equal to `expected`.
+fn i64s(
+    expected: &'static [i64],
+) -> impl Fn(anyhow::Result<&netidx::publisher::Value>) -> bool {
+    use graphix_package_core::testing::as_i64s;
+    use netidx::publisher::Value;
+    move |v| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == expected)
 }

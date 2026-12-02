@@ -1,5 +1,6 @@
 // Tests for select/match expressions
 
+use super::i64s;
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use graphix_compiler::CFlag;
@@ -2719,15 +2720,6 @@ async fn silent(code: &str, mode: Mode) -> Result<()> {
 // callee the arm calls, resolved statically or through a function value
 // bound only at that entry, samples `a` when `a` fires while the arm runs
 // and at no other time, so the select produces nothing.
-// CR claude for claude: [test-gap/low] These fixtures (and the build-cycle pair below)
-// assert only that nothing arrives. A call in a later-entered arm that never fires at
-// all, even when `a` fires while the arm runs, passes them, so the half this comment
-// states ("samples `a` when `a` fires while the arm runs") has no pin. Keep the arm
-// selected past its entry and fire `a` again: `a <- select n { 3 => 7, 7 => 8, _ =>
-// never() }` with `select n >= 6 { true => CALL(n), false => never() }`. Expect exactly
-// [8] for both callees. probe:
-// design/review-2026-11-16/repro/tests-select-a-first-entry-positive-control.gx
-// (tests-select-a-03)
 const FIRST_ENTRY_CALLEE: &str = r#"
 {
   let a = 0;
@@ -2741,6 +2733,19 @@ const FIRST_ENTRY_CALLEE: &str = r#"
 }
 "#;
 
+const FIRST_ENTRY_CALLEE_LIVE: &str = r#"
+{
+  let a = 0;
+  let mode = 0;
+  let gs = |x| a ~ x;
+  let gd = select mode { 0 => |x| a ~ x, _ => |x| x };
+  let n = 0;
+  n <- select n { k if k < 8 => k + 1, _ => never() };
+  a <- select n { 3 => 7, 7 => 8, _ => never() };
+  select n >= 6 { true => CALL(n), false => never() }
+}
+"#;
+
 async fn first_entry_static_callee_is_owed_nothing(mode: Mode) -> Result<()> {
     silent(&FIRST_ENTRY_CALLEE.replace("CALL", "gs"), mode).await
 }
@@ -2749,9 +2754,35 @@ async fn first_entry_dynamic_callee_is_owed_nothing(mode: Mode) -> Result<()> {
     silent(&FIRST_ENTRY_CALLEE.replace("CALL", "gd"), mode).await
 }
 
+async fn first_entry_static_callee_samples_live_fire(mode: Mode) -> Result<()> {
+    use super::dense_deltas::run_delta_fused;
+    let (values, _) = run_delta_fused(
+        &FIRST_ENTRY_CALLEE_LIVE.replace("CALL", "gs"),
+        mode,
+        FuseExpect::Jit,
+    )
+    .await?;
+    assert_eq!(as_i64s(&values), [8]);
+    Ok(())
+}
+
+async fn first_entry_dynamic_callee_samples_live_fire(mode: Mode) -> Result<()> {
+    use super::dense_deltas::run_delta_fused;
+    let (values, _) = run_delta_fused(
+        &FIRST_ENTRY_CALLEE_LIVE.replace("CALL", "gd"),
+        mode,
+        FuseExpect::Jit,
+    )
+    .await?;
+    assert_eq!(as_i64s(&values), [8]);
+    Ok(())
+}
+
 modes!(
     first_entry_static_callee_is_owed_nothing,
-    first_entry_dynamic_callee_is_owed_nothing
+    first_entry_dynamic_callee_is_owed_nothing,
+    first_entry_static_callee_samples_live_fire,
+    first_entry_dynamic_callee_samples_live_fire
 );
 
 // The same with the fire in the root's first cycle: the arm never saw it,
@@ -2824,36 +2855,19 @@ run!(select_arm_local_persists, SELECT_ARM_LOCAL_PERSISTS, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 // Same shape with the connect RHS computed by a fold: re-entry sees 6.
-// CR claude for claude: [bug/medium] This fixture pins the fold's phantom first-entry
-// fire (see the CR on FoldQ::update's fresh-slot seed in node/collection.rs). x arrives
-// after the program's first cycle, so the arm is entered, not born. The write reads no
-// variable, and the check warns on this fixture that it acts only in the first cycle.
-// By CLAUDE.md the run is 0, 100, 0, 100, yet the test asserts 6 at re-entry, so a
-// correct fold fails it. Sample the bind, `s <- x ~ array::fold([1, 2, 3], 0, |acc, e|
-// acc + e)`: the test keeps its point (a write that persists across the sleep) and its
-// 6 for the right reason. probe:
-// design/review-2026-11-16/repro/tests-select-a-arm-local-fold-pin.gx
-// (tests-select-a-02)
 const SELECT_ARM_LOCAL_PERSISTS_FOLD: &str = r#"
 {
   let x = array::iter([1, 2, 3, 4]);
   let m = x % 2;
   let sel = select m {
     0 => 100,
-    _ => { let s = 0; s <- array::fold([1, 2, 3], 0, |acc, e| acc + e); s }
+    _ => { let s = 0; s <- x ~ array::fold([1, 2, 3], 0, |acc, e| acc + e); s }
   };
   array::group(sel, |n, _| n == 4)
 }
 "#;
 
-run!(select_arm_local_persists_fold, SELECT_ARM_LOCAL_PERSISTS_FOLD, |v: Result<&Value>| {
-    match v {
-        Ok(Value::Array(a)) => {
-            as_i64s(a) == [0, 100, 6, 100]
-        }
-        _ => false,
-    }
-}; FuseExpect::Jit);
+run!(select_arm_local_persists_fold, SELECT_ARM_LOCAL_PERSISTS_FOLD, super::i64s(&[0, 100, 6, 100]); FuseExpect::Jit);
 
 // A guard reading a capture inside a rec callee's tail select emits per
 // m fire; the init-phantom guard bottoms init: [1, 1, 2].
@@ -3131,27 +3145,21 @@ run!(
 // A select's type is the union of its arm types; a free tvar arm beside
 // an `i64` arm stays free, whether the `i64` is a literal or arrives
 // through a bound tvar.
-// CR claude for claude: [test-gap/low] This test and
-// `select_optional_fn_member_matches` go through `testing::eval`, which runs the jit
-// mode alone and never checks the program. Neither holds the node-walk, the forked
-// modes or the check to the build, as every `run!` fixture does. Make them `run!`
-// fixtures (`refused("must be fully known here")` for each program,
-// `is(Value::I64(42))`), or use `eval_modes`. --check refuses both programs here with
-// that message today. Found by reading. (tests-select-a-05)
-#[tokio::test]
-async fn free_union_arm_is_not_inferred_from_sibling() {
-    for code in [
+mod free_union_arm_is_not_inferred_from_sibling {
+    use super::*;
+
+    run!(
+        literal_sibling,
         r#"{let y = i64:0; select i64:1 {i64:1 => str::parse("42")?, _ => y}}"#,
+        refused("must be known here");
+        FuseExpect::None
+    );
+    run!(
+        iter_sibling,
         r#"{let y = array::iter([i64:0, i64:2]); let m = array::map([i64:1], |x| select i64:1 {i64:1 => str::parse("42")?, _ => y}); m}"#,
-    ] {
-        let msg = match eval(code, crate::TEST_REGISTER).await {
-            Err(e) => format!("{e:#}"),
-            Ok((v, _)) => panic!(
-                "parse's result must not be inferred from a sibling arm: {code} -> {v:?}"
-            ),
-        };
-        assert!(msg.contains("must be known here"), "{code}: {msg}");
-    }
+        refused("must be known here");
+        FuseExpect::None
+    );
 }
 
 // The annotation types the union: `i64 ⊇ ['b, i64]` binds `'b`.
@@ -3497,7 +3505,7 @@ const SELECT_TUPLE_UNION_MEMBER_NATIVE: &str = r#"
 "#;
 
 run!(select_tuple_union_member_native, SELECT_TUPLE_UNION_MEMBER_NATIVE,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(9))); FuseExpect::Jit);
+    is(Value::I64(9)); FuseExpect::Jit);
 
 // An @-capture in an or-arm types as the union of its per-alternative
 // narrowed types.
@@ -3584,12 +3592,12 @@ const SELECT_OPTIONAL_FN: &str = r#"
 }
 "#;
 
-#[tokio::test]
-async fn select_optional_fn_member_matches() -> Result<()> {
-    let (v, _ctx) = eval(SELECT_OPTIONAL_FN, crate::TEST_REGISTER).await?;
-    assert_eq!(v, Value::I64(42));
-    Ok(())
-}
+run!(
+    select_optional_fn_member_matches,
+    SELECT_OPTIONAL_FN,
+    is(Value::I64(42));
+    FuseExpect::None
+);
 
 // Bool literals pool coverage per position inside a composite pattern.
 const BOOL_PAIR_LADDER: &str = r#"
@@ -4100,7 +4108,7 @@ const WAKE_KEEPS_A_MUT_REFERENT_IN_A_FUNCTION: &str = r#"
 run!(
     wake_keeps_a_mut_referent_in_a_function,
     WAKE_KEEPS_A_MUT_REFERENT_IN_A_FUNCTION,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(100)));
+    is(Value::I64(100));
     FuseExpect::Jit
 );
 
@@ -4123,7 +4131,7 @@ const WAKE_KEEPS_A_MUT_REFERENT_IN_A_CALLBACK: &str = r#"
 run!(
     wake_keeps_a_mut_referent_in_a_callback,
     WAKE_KEEPS_A_MUT_REFERENT_IN_A_CALLBACK,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(12100)));
+    is(Value::I64(12100));
     FuseExpect::Jit
 );
 
@@ -4975,8 +4983,7 @@ run!(
         };
         array::concat(k(1), k(-2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 1, 5, 3, 11, 11, 1, 2, 2, 3, 0, 0]);
+    i64s(&[1, 1, 5, 3, 11, 11, 1, 2, 2, 3, 0, 0]);
     FuseExpect::Jit
 );
 
@@ -4994,7 +5001,7 @@ run!(
         };
         array::concat(k(2), k(-2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [12, 2, 3, 0]);
+    i64s(&[12, 2, 3, 0]);
     FuseExpect::Jit
 );
 
@@ -5029,8 +5036,7 @@ run!(
         };
         array::concat(k(2), k(-2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [12, 12, 11, 1, 12, 12, 0, 3, 1, 0, 0, 3]);
+    i64s(&[12, 12, 11, 1, 12, 12, 0, 3, 1, 0, 0, 3]);
     FuseExpect::Jit
 );
 
@@ -5102,8 +5108,7 @@ run!(
         };
         array::concat(k(1), k(-2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 5, 1, 1, 7, 2, 2, 2, 2, 7]);
+    i64s(&[1, 5, 1, 1, 7, 2, 2, 2, 2, 7]);
     FuseExpect::Jit
 );
 
@@ -5123,8 +5128,7 @@ run!(
         };
         array::concat(k(1), k(-2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 3, 2, 3]);
+    i64s(&[1, 3, 2, 3]);
     FuseExpect::Jit
 );
 
@@ -5157,8 +5161,7 @@ run!(
         };
         array::concat(k(1), k(-2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 5, 1, 1, 2, 2, 2, 2]);
+    i64s(&[1, 5, 1, 1, 2, 2, 2, 2]);
     FuseExpect::Jit
 );
 
@@ -5171,8 +5174,7 @@ run!(
         };
         [k(1), k(2), k(3)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 2, 2]);
+    i64s(&[1, 2, 2]);
     FuseExpect::Jit
 );
 
@@ -5215,18 +5217,8 @@ run!(
     FuseExpect::None
 );
 
-// A variable a test writes twice that the members hold at different types
-// is left open at the select, and the arm's binds at it are refused.
-// CR claude for claude: [test-gap/low] [test-gap/low] This fixture is refused by the
-// type mismatch its own `let z: bool = a1` makes ("bool does not contain [fn(x: i64) ->
-// i64, 'q]", since `a1` holds the function member's part). That is not the rule the
-// comment names. With the arm body `0` or `a0`, the same select is refused "binds a0 at
-// 'q, a variable of the test's own that nothing decided by the arm's end". Deleting
-// that refusal (`PatternNode::open_written_bind`) would leave this fixture refused and
-// passing. Pin the open-variable message on the select without the `let`, or, if the
-// point is the function member, pin the full mismatch text. probe:
-// design/review-2026-11-16/repro/tests-select-b-written-variable-twice-pin.gx
-// (tests-select-b-03)
+// A variable a test writes twice takes the union of what reaches it at
+// both positions, so a bind at it holds those types.
 run!(
     written_variable_twice_over_an_undecided_part_is_refused,
     r#"{
@@ -5241,7 +5233,7 @@ run!(
         };
         k(0)
     }"#,
-    refused("type mismatch bool does not contain");
+    refused("type mismatch bool does not contain i64");
     FuseExpect::None
 );
 
@@ -5282,8 +5274,7 @@ run!(
         };
         [k(0), k(1)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 2]);
+    i64s(&[1, 2]);
     FuseExpect::Jit
 );
 
@@ -5348,8 +5339,7 @@ run!(
         };
         [k(0), k(1), k(2)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [0, 1, 2]);
+    i64s(&[0, 1, 2]);
     FuseExpect::None
 );
 
@@ -5454,7 +5444,7 @@ run!(
         let f = |v: i64| select k(v) { null as _ => 1, y => 2 };
         [f(0), f(1), f(2)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 1, 2]);
+    i64s(&[1, 1, 2]);
     FuseExpect::Jit
 );
 
@@ -5485,7 +5475,7 @@ run!(
         let z = select r { `C(_, `C(y, _)) => y, _ => null };
         select z { null as _ => 1, _ => 2 }
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(2)));
+    is(Value::I64(2));
     FuseExpect::Jit
 );
 
@@ -5497,7 +5487,7 @@ run!(
         let r = nested([5]);
         select r { null as _ => 1, _ => 2 }
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(2)));
+    is(Value::I64(2));
     FuseExpect::Jit
 );
 
@@ -5524,7 +5514,7 @@ run!(
         let u: U<i64> = `C(1, `C(2, `C(3, `Nil)));
         select grown(u) { `C(_, `C(y, _)) => 1, _ => 0 }
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(1)));
+    is(Value::I64(1));
     FuseExpect::Jit
 );
 
@@ -5547,7 +5537,7 @@ run!(
         };
         [k(0), k(1), k(2)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [11, 101, 3]);
+    i64s(&[11, 101, 3]);
     FuseExpect::Jit
 );
 
@@ -5599,8 +5589,7 @@ run!(
         };
         array::concat(k(2), k(-2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [2, 2, 1, 1, 7, 7, 2, 2, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    i64s(&[2, 2, 1, 1, 7, 7, 2, 2, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
     FuseExpect::Jit
 );
 
@@ -5711,17 +5700,7 @@ run!(trait_bound_tells_tag_from_string, SAME_FORM_TRAIT_BOUND, |v: Result<&Value
 }; FuseExpect::Jit);
 
 // An open member beside one whose runtime form another type may share is
-// refused at the definition: no call is checked against the arm's test
-// (x-typecheck-patterns-04/05).
-// CR claude for claude: [style/low] [style/low] Comments in this file cite finding ids
-// or narrate a past bug: "(x-typecheck-patterns-04/05)" above this fixture,
-// "tvar-interp-defuse-01:" above interpolated_bind_inside_a_declared_variable_refused,
-// "or-capture-rigid-01:" above or_capture_inside_a_declared_variable_refused,
-// "slice-bind-mismatch-01:" above slice_literal_inside_an_unbounded_variable_refused,
-// "pool-open-member-01:" above literal_inside_a_variable_beside_null_refused, and "(the
-// kernel read it as bottom)" above slice_over_a_union_member_binds_its_element_type.
-// Delete the ids and the past-bug clause and keep the rule each comment states. Found
-// by reading; not run. (tests-select-b-05)
+// refused at the definition: no call is checked against the arm's test.
 run!(open_member_beside_a_reference_refused, r#"{
   let f = |x: [&i64, 'b]| select x { &i64 as r => "int ref", _ => "other" };
   let s = "s";
@@ -5932,8 +5911,7 @@ run!(pattern_beside_a_declared_variable_written, r#"{
   (f(v), f(w))
 }"#, prints(r#"["s", "2"]"#); FuseExpect::Jit);
 
-// tvar-interp-defuse-01: the bind a written test types interpolates in a
-// fused region.
+// The bind a written test types interpolates in a fused region.
 run!(interpolated_bind_inside_a_declared_variable_binds_at_its_bound, r#"{
   let g = 'b: [`A(i64), `B(i64)] |x: 'b| #[native] select x { `A(z) => "ga [z]", _ => "gn" };
   let o: [`A(i64), `B(i64)] = `A(3);
@@ -5950,8 +5928,8 @@ run!(interpolated_bind_inside_a_declared_variable_written, r#"{
   (g(o), g(p))
 }"#, prints(r#"["ga 3", "gn"]"#); FuseExpect::Jit);
 
-// or-capture-rigid-01: a capture whose alternatives test inside the variable
-// is refused as each arm of the two-arm form is.
+// A capture whose alternatives test inside the variable is refused as
+// each arm of the two-arm form is.
 run!(or_capture_inside_a_declared_variable_refused, r#"{
   let f = 'b: [`A(i64), `B(i64)] |x: 'b| -> 'b select x { a@ `A(_) | a@ `B(_) => a };
   f(`A(1))
@@ -5969,9 +5947,9 @@ run!(or_capture_inside_a_declared_variable_written, r#"{
   select f(`B(2)) { `A(n) => n, `B(n) => n * 10 }
 }"#, is(Value::I64(20)); FuseExpect::Jit);
 
-// slice-bind-mismatch-01: a literal element tests inside a variable that may
-// hold it; one bounded apart takes the other member, and the element bind
-// beside it the whole element type.
+// A literal element tests inside a variable that may hold it; one bounded
+// apart takes the other member, and the element bind beside it the whole
+// element type.
 run!(slice_literal_inside_an_unbounded_variable_binds_any, r#"{
   let f = |x: Array<['b, i64]>| select x { [h, 1] => h, _ => null };
   f([5, 1])
@@ -6022,11 +6000,11 @@ run!(
   let f = |(n, s): (i64, string)| n + 1;
   f((1, "a"))
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(2)))
+    is(Value::I64(2))
 );
 
-// pool-open-member-01: a literal at a union holding the variable that may be
-// one of its values tests inside it.
+// A literal at a union holding the variable that may be one of its values
+// tests inside it.
 run!(literal_inside_a_variable_beside_null_refused, r#"{
   let f = 'b: [i64, string] |x: (['b, null], i64)| select x { (7, n) => n, (null, n) => n * 2 };
   let w: [i64, string] = "w";
@@ -6160,19 +6138,15 @@ run!(
 // variable is dead; a variable with no bound is bounded first, since a test
 // beside an unbounded variable may share its runtime form; a variable its
 // bound names is written as its own bound.
-// CR claude for claude: [test-gap/low] [test-gap/low] The build stops at the first
-// refusal, `g`'s `C(z) arm, and that is the phrase pinned. So `h` (`null => 1` over
-// `'a: Number`) is never judged, though alone it is refused "unreachable arm: null
-// matches no value of 'a, whose bound is Number". A change that accepted a literal arm
-// matching no value of a bounded variable would leave this fixture passing. Give `h` a
-// fixture of its own that pins its message. probe:
-// design/review-2026-11-16/repro/tests-select-b-second-select-never-judged.gx
-// (tests-select-b-04)
 run!(arm_matching_no_value_of_a_declared_variable_refused, r#"{
   let g = 'b: [`A(i64), `B(i64)] |x: 'b| select x { `C(z) => z, _ => 0 };
-  let h = 'a: Number |x: 'a| select x { null => 1, _ => 2 };
-  (g(`A(1)), h(3))
+  g(`A(1))
 }"#, refused("pattern `C(z) will never match: nothing reaches it (2:49; the value is 'b)"); FuseExpect::None);
+
+run!(literal_arm_matching_no_value_of_a_bounded_variable_refused, r#"{
+  let h = 'a: Number |x: 'a| select x { null => 1, _ => 2 };
+  h(3)
+}"#, refused("pattern null will never match: nothing reaches it (2:37; the value is 'a)"); FuseExpect::None);
 
 run!(pattern_inside_an_unbounded_variable_binds_any, r#"{
   let g = |x: 'a| select x { (true, k) => k, _ => 0 };
@@ -6451,8 +6425,7 @@ run!(
         };
         array::concat(k(true), k(false))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [2, 3, 4, 5, 6, 8, 2, 3, 4, 5, 5, 7, 9, 2]);
+    i64s(&[2, 3, 4, 5, 6, 8, 2, 3, 4, 5, 5, 7, 9, 2]);
     FuseExpect::Jit
 );
 
@@ -6673,8 +6646,7 @@ run!(
         };
         array::concat(k(true, 0), k(false, 1))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [7, 7, 7, 9, 7, 8, 8, 8, 10, 8]);
+    i64s(&[7, 7, 7, 9, 7, 8, 8, 8, 10, 8]);
     FuseExpect::None
 );
 
@@ -7050,7 +7022,7 @@ run!(partial_struct_under_a_test_of_decided_members, r#"{
     let r = select v { [{a: Array<i64>, c: i64}, {a: Array<i64>, c: string}] as {a, ..} => a };
     x <- 1;
     r
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1]); FuseExpect::Jit);
+}"#, i64s(&[1]); FuseExpect::Jit);
 
 // A part of an arm's pattern is refused the same way, the test written
 // over the whole pattern, inferred or under a written test.
@@ -7156,14 +7128,14 @@ run!(partial_struct_call_copies_annotated_where_built, r#"{
     let v: [{a: Array<i64>, c: Array<string>}, {a: Array<string>, c: Array<string>}] =
         select b { true => {a: [1], c: f(never())}, false => {a: ["s"], c: f(never())} };
     select v { {a: Array<string>, c: Array<string>} as s => 0, {a, ..} => array::len(a) }
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::I64(1))); FuseExpect::Jit);
+}"#, is(Value::I64(1)); FuseExpect::Jit);
 
 run!(partial_struct_unnamed_empty_cells_annotated_where_built, r#"{
     let b = true;
     let v: [{a: Array<i64>, c: Array<string>}, {a: Array<string>, c: Array<string>}] =
         select b { true => {a: [1], c: []}, false => {a: ["s"], c: []} };
     select v { {a: Array<string>, c: Array<string>} as s => 0, {a, ..} => array::len(a) }
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::I64(1))); FuseExpect::Jit);
+}"#, is(Value::I64(1)); FuseExpect::Jit);
 
 // An empty array's element nothing decides is a type of its own at the
 // select; naming every field matches both members.
@@ -7537,7 +7509,7 @@ run!(literal_after_wildcard_in_tuple_unreachable, "{ let f = |x: (i64, i64)| -> 
     prints("i64:0"); FuseExpect::Jit);
 
 run!(literal_after_wildcard_in_tuple_twin, "{ let f = |x: (i64, i64)| -> i64 select x { (_, 1) => 0, (3, 2) => 1, _ => 2 }; (f((3, 1)), f((3, 2)), f((4, 2))) }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 2]); FuseExpect::Jit);
+    i64s(&[0, 1, 2]); FuseExpect::Jit);
 
 run!(literal_after_bind_in_tuple_unreachable, "{ let f = |x: (i64, bool)| -> i64 select x { (n, true) => n, (3, true) => 1, _ => 2 }; f((3, true)) }",
     refused("pattern (3, true) will never match: nothing reaches it (1:55; the value is (i64, bool))"); FuseExpect::None);
@@ -7558,10 +7530,10 @@ run!(literal_after_wildcard_in_or_alternative_unreachable, "{ let f = |x: (i64, 
     prints("i64:0"); FuseExpect::Jit);
 
 run!(literal_after_guarded_wildcard_runs, "{ let f = |x: (i64, i64)| -> i64 select x { (n, 1) if n > 0 => 0, (3, 1) => 1, _ => 2 }; (f((3, 1)), f((-3, 1)), f((3, 2))) }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 2, 2]); FuseExpect::Jit);
+    i64s(&[0, 2, 2]); FuseExpect::Jit);
 
 run!(literal_before_wildcard_runs, "{ let f = |x: (i64, i64)| -> i64 select x { (3, 1) => 1, (_, 1) => 0, _ => 2 }; (f((3, 1)), f((4, 1)), f((3, 2))) }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 0, 2]); FuseExpect::Jit);
+    i64s(&[1, 0, 2]); FuseExpect::Jit);
 
 // A guarded arm before an unguarded one over a payload holding null leaves
 // the unguarded arm's bind its whole type.
@@ -7641,7 +7613,7 @@ run!(
         g([<(`A, 3)>]), g([<(`B, "abc")>])
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0])
+    i64s(&[4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0])
 );
 
 run!(
@@ -7662,7 +7634,7 @@ run!(
         g([{a: 1, v: 3}]), g([{a: 1, v: "abc", w: 2}])
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [6, 0, 4, 0, 4, 0, 4, 0, 4, 0, 0, 4, 0, 4, 0])
+    i64s(&[6, 0, 4, 0, 4, 0, 4, 0, 4, 0, 0, 4, 0, 4, 0])
 );
 
 // A union inside one member is told apart the same way, and so is a
@@ -7679,7 +7651,7 @@ run!(
         c([(`A, 3), (`B, "abc")]), c([(`B, "abc"), (`A, 3)]), d([(`C, 3)]), d([(`B, "abc")]), d([`W(5)])
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0, 4, 0, 6, 0, 4, 0, 6])
+    i64s(&[4, 0, 4, 0, 6, 0, 4, 0, 6])
 );
 
 run!(
@@ -7783,7 +7755,7 @@ run!(struct_field_tuple_names_cover_its_member, "{ let f = |x: [`A({a: i64, b: (
 run!(
     variant_tuple_payload_names_leave_the_other_members,
     "{ let f = |x: [`A((i64, i64)), `B(string)]| select x { `A((a, _)) => a, v => select v { `B(s) => str::len(s) } }; [f(`A((3, 4))), f(`B(\"ab\"))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 2])
+    i64s(&[3, 2])
 );
 
 // A bind covers a position whatever name its type has there: a union, a
@@ -7800,7 +7772,7 @@ run!(variant_abstract_position_names_cover_its_member, "{ type W = Abstract<(i64
 run!(
     variant_named_positions_leave_the_other_members,
     "{ type U = [i64, string]; type L = [`Cons(i64, L), `Nil]; let f = |x: [`A((U, L)), `B]| select x { `A((u, l)) => select l { `Cons(h, _) => h, `Nil => 0 }, v => select v { `B => 100 } }; [f(`A((1, `Cons(7, `Nil)))), f(`A((\"s\", `Nil))), f(`B)] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [7, 0, 100])
+    i64s(&[7, 0, 100])
 );
 
 // A written test of one declared variable covers no part of another's: an
@@ -7851,13 +7823,13 @@ run!(product_position_recursive_name_holds_a_narrower_member, "{ type L = [`Cons
 run!(
     product_position_union_takes_a_narrower_members_values,
     "{ type A = [([i64, string], i64), null]; type B = [(i64, i64), string]; let f = |x: [A, B]| select x { ([i64, string], i64) as t => 1, null as _ => 3, string as s => 4 }; [f((1, 2)), f((\"a\", 2)), f(null), f(\"s\")] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 1, 3, 4])
+    i64s(&[1, 1, 3, 4])
 );
 
 run!(
     product_position_union_leaves_a_member_it_does_not_hold,
     "{ type A = [([i64, string], i64), null]; type B = [(f64, i64), string]; let f = |x: [A, B]| select x { ([i64, string], i64) as t => 1, (f64, i64) as t => 2, null as _ => 3, string as s => 4 }; [f((1, 2)), f((1.5, 2)), f(null), f(\"s\")] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3, 4])
+    i64s(&[1, 2, 3, 4])
 );
 
 run!(
@@ -7884,7 +7856,7 @@ run!(
     let c = |x: Array<[(i64, string), (f64, bool)]>| -> i64 select x { [(0, _), ..] => 1, _ => 0 };
     [a([(0, "a")]), a([(1, "a")]), b([u8:1]), b([u8:2]), c([(0, "z")]), c([(0.5, true)])]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 0, 1, 0, 1, 0])
+    i64s(&[1, 0, 1, 0, 1, 0])
 );
 
 // Under a written test a slice element's literal rules out the members it
@@ -7899,7 +7871,7 @@ run!(
     let b = 'a: Q |x: 'a| -> i64 select x { Q as ([(h, 0.5), ..], m) => str::len(h) + m, _ => 0 };
     [a([("abc", 0.5)]), a([(true, 1)]), b(([("abc", 0.5)], 1)), b(([(true, 1)], 1))]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 4, 0])
+    i64s(&[3, 0, 4, 0])
 );
 
 // Under a written union a bind takes its part of the members the
@@ -7920,7 +7892,7 @@ run!(
         c(`W((`A, 3))), c(`W((`B, "abc"))), d([(`A, 3)]), d([(`B, "abc")]), e((`A, 3)), e((`B, "abc"))
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0, 0, 4, 0, 4, 0, 4, 0, 4, 0])
+    i64s(&[4, 0, 0, 4, 0, 4, 0, 4, 0, 4, 0])
 );
 
 run!(
@@ -7944,7 +7916,7 @@ run!(
     let g = |x: [P, null]| -> i64 select x { P as (0, h) | (1, h) => h + 1, _ => 0 };
     [f((0, 3)), f((0.5, "s")), f(null), g((1, 3)), g((0.5, "s"))]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0, 0, 4, 0])
+    i64s(&[4, 0, 0, 4, 0])
 );
 
 run!(
@@ -7977,7 +7949,7 @@ run!(
     let g = |x: Array<P>| -> i64 select x { [(0, h), ..] => h + 1, _ => 0 };
     [f((0, 3)), f((0.5, "s")), g([(0, 3)]), g([(0.5, "s")])]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0, 4, 0])
+    i64s(&[4, 0, 4, 0])
 );
 
 // An or-alternative's bind holds its part of every member the alternative
@@ -7996,7 +7968,7 @@ run!(
         c(`V(true, "a")), c({t: 0.5, c: 1.5}), c({t: "a", c: 1})
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 0, 0, 2, 1, 2, 0])
+    i64s(&[1, 0, 0, 2, 1, 2, 0])
 );
 
 // An instance whose scrutinee is the one member a written test's literal
@@ -8019,7 +7991,7 @@ run!(
         f([(`A, 3)]), f([(`B, "abc")])
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3, 0, 3, 0, 3, 0, 4, 0, 4, 0])
+    i64s(&[3, 0, 3, 0, 3, 0, 3, 0, 4, 0, 4, 0])
 );
 
 // An instance whose scrutinee is the one member a literal rules out types its
@@ -8037,7 +8009,7 @@ run!(
         d((("abc", 0.5), (true, 1))), d(((true, 1), (true, 1)))
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3, 0, 3, 0, 3, 0])
+    i64s(&[3, 0, 3, 0, 3, 0, 3, 0])
 );
 
 // An instance whose scrutinee is a member a written test's structure admits
@@ -8068,7 +8040,7 @@ run!(
         k([{a: "abc", b: 0.5}]), k([{a: true, b: 0.5, c: 0.5}])
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 7, 3, 10])
+    i64s(&[3, 0, 3, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 7, 3, 10])
 );
 
 // A written test every value of the scrutinee passes tells no member from
@@ -8089,7 +8061,7 @@ run!(
         o((0, 3)), o((0.5, "s")), o((7, 4)), q((0, 3)), q({a: 0.5, b: "s"})
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, -1, -1, -1, 3, -1, 3, -1, 4, 3, 101])
+    i64s(&[3, -1, -1, -1, 3, -1, 3, -1, 4, 3, 101])
 );
 
 // A guarded arm above arms that are dead at an instance, by their type or
@@ -8109,7 +8081,7 @@ run!(
         j(`A(1)), j(`B(2)), k(`A(1)), k(`A(9)), k(`B(2)), k(`B(9))
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 0, 1, 10, 1, 0, 1, 9, 20, 0])
+    i64s(&[1, 0, 1, 10, 1, 0, 1, 9, 20, 0])
 );
 
 // A bind under a written test is laid out by the test's type and typed by
@@ -8139,9 +8111,7 @@ run!(
         h(["abc"]), h(1), k(["abc"]), k(1), m((0, "abc")), m((1, "abc")), m((0.5, 7))
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [
-        3, 0, 0, 3, 0, 0, 2, 0, 0, 5, 0, 0, 1, 2, 0, 0, 9, 0, 9, 0, 6, -1, -1
-    ])
+    i64s(&[3, 0, 0, 3, 0, 0, 2, 0, 0, 5, 0, 0, 1, 2, 0, 0, 9, 0, 9, 0, 6, -1, -1])
 );
 
 // A scalar bind a written test lays out as a value is read as its scalar,
@@ -8165,7 +8135,7 @@ run!(
         j([true]), j([false]), j(1), cast<i64>(q([1.5]))$, cast<i64>(q(1))$
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 0, 1, 2, 0, 13, 23, 0, 4, 0])
+    i64s(&[1, 2, 0, 1, 2, 0, 13, 23, 0, 4, 0])
 );
 
 // A pattern that takes apart an `Any` part is a run-time test of the
@@ -8344,7 +8314,7 @@ run!(
     let v: Any = (|s: string| str::len(s), 2);
     f(v)
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(1)))
+    is(Value::I64(1))
 );
 
 run!(
@@ -8873,7 +8843,7 @@ run!(
 
 // A slice over a union's array member binds its elements at that member's
 // element type, so a generic one is the definition's variable, not a cell
-// of its own the signature then settles to ⊥ (the kernel read it as bottom).
+// of its own the signature then settles to ⊥.
 run!(
     slice_over_a_union_member_binds_its_element_type,
     "{ let first = |rows: [null, Array<'a>]| select rows { null as _ => 0, [a, ..] => a, _ => 0 }; first([4, 2]) }",
@@ -8941,10 +8911,7 @@ run!(
     };
     [n((("a", 1), 2)), n(((3, "b"), 4)), w(`W(("c", 5))), w(`W((6, "d")))]
 }"#,
-    |v: Result<&Value>| match v {
-        Ok(Value::Array(a)) => as_i64s(a) == [3, 7, 50, 6],
-        _ => false,
-    }
+    i64s(&[3, 7, 50, 6])
 );
 
 run!(
@@ -9589,7 +9556,7 @@ run!(
 
 run!(
     arms_after_a_deep_test_cover_the_rest,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(2))),
+    is(Value::I64(2)),
     "/test.gx" => r#"
         type T = [Error<T>, Error<U>, `A];
         type U = [Error<T>, Error<U>, `B];
@@ -10029,70 +9996,62 @@ run!(native_guard_below_a_claim_narrows_inside_a_tuple, r#"{
 // tuple, an or-pattern of tuples, a struct field, a variant's payload, an
 // option's composite, and a scrutinee whose union of two tuples keeps the
 // node-walk's full test.
-// CR claude for claude: [test-gap/low] The comment says "the same" as the tuple fixture
-// above it: a guard runs below the claim where its pattern admits the value. But every
-// guard here divides with `/`, which bottoms silently, and a guard is consulted only
-// where no arm above claims. So nothing here observes whether a kernel's guard runs
-// below the claim or sleeps where its pattern refuses the value, and a kernel that got
-// either wrong passes. Make each guard raise, `(10 /? n)?`. Feed claimed values with a
-// zero at an admitted position and at a refused one, and count the catch, as
-// native_guard_below_a_claim_narrows_inside_a_tuple does. The probe's program expects 7
-// raises and agrees in both engines today. probe:
-// design/review-2026-11-16/repro/tests-select-c-guard-raises-below-a-claim-in-composites.gx
-// (tests-select-c-05)
 run!(native_guard_below_a_claim_narrows_inside_a_composite, r#"{
+  let step = 0;
+  step <- select step { n if n < 12 => n + 1, _ => never() };
+  let caught = 0;
   let lit = |v: ([i64, string], i64)| -> i64 #[native] select v {
-    (_, 1) => 1,
-    (0, n) if (10 / n) > 1 => n,
+    (_, 0) => 0,
+    (0, n) if (10 /? n)? > 1 => n,
     (_, n) => n
   };
   let top = |v: ([`A(i64), `B(i64), `C], i64)| -> i64 #[native] select v {
     (_, 0) => 0,
-    (`A(x), n) | (`B(x), n) if (10 / n) > 1 => x,
+    (`A(x), n) | (`B(x), n) if (10 /? n)? > 1 => x,
     (_, n) => n
   };
   let field = |v: {a: [`A(i64), `B(i64), `C], b: i64}| -> i64 #[native] select v {
     {a: _, b: 0} => 0,
-    {a: `A(x) | `B(x), b: n} if (10 / n) > 1 => x,
+    {a: `A(x) | `B(x), b: n} if (10 /? n)? > 1 => x,
     {a: _, b: n} => n
   };
   let variant = |v: `V([i64, string], i64)| -> i64 #[native] select v {
     `V(_, 0) => 0,
-    `V(0, n) if (10 / n) > 1 => n,
+    `V(0, n) if (10 /? n)? > 1 => n,
     `V(_, n) => n
   };
   let opt = |v: [([`A(i64), `B(i64), `C], i64), null]| -> i64 #[native] select v {
     null => 0,
-    (`A(x) | `B(x), n) if (10 / n) > 1 => x,
+    (_, 0) => 0,
+    (`A(x) | `B(x), n) if (10 /? n)? > 1 => x,
     _ => 1
   };
   let deep = |v: ([(i64, i64), (string, string)], [`A(i64), `B(i64), `C])| -> i64
     #[native] select v {
       (_, `A(0) | `B(0)) => 0,
-      (p, `A(x) | `B(x)) if (10 / x) > 1 => x,
+      (p, `A(x) | `B(x)) if (10 /? x)? > 1 => x,
       (_, _) => 1
     };
-  let ls: Array<([i64, string], i64)> = [(0, 1), ("a", 2), (0, 2), (0, 20), (5, 3)];
-  let ts: Array<([`A(i64), `B(i64), `C], i64)> =
-    [(`A(3), 0), (`B(4), 2), (`C, 2), (`A(5), 20)];
-  let fs: Array<{a: [`A(i64), `B(i64), `C], b: i64}> =
-    [{a: `C, b: 0}, {a: `A(4), b: 2}, {a: `C, b: 2}, {a: `B(5), b: 20}];
-  let vs: Array<`V([i64, string], i64)> =
-    [`V("a", 0), `V(0, 2), `V("a", 2), `V(0, 20), `V(1, 3)];
-  let os: Array<[([`A(i64), `B(i64), `C], i64), null]> =
-    [null, (`A(4), 2), (`C, 2), (`B(5), 20)];
+  let ls: Array<([i64, string], i64)> = [(0, 0), ("a", 0), (5, 0), (0, 2)];
+  let ts: Array<([`A(i64), `B(i64), `C], i64)> = [(`A(3), 0), (`C, 0), (`B(1), 0)];
+  let fs: Array<{a: [`A(i64), `B(i64), `C], b: i64}> = [{a: `A(1), b: 0}, {a: `C, b: 0}];
+  let vs: Array<`V([i64, string], i64)> = [`V(0, 0), `V("a", 0), `V(1, 0)];
+  let os: Array<[([`A(i64), `B(i64), `C], i64), null]> = [null, (`A(4), 0), (`C, 0), (`B(5), 20)];
   let ds: Array<([(i64, i64), (string, string)], [`A(i64), `B(i64), `C])> =
-    [((0, 4), `A(0)), (("a", "b"), `B(2)), ((1, 6), `C), (("0", "x"), `B(3)), ((0, 7), `A(20))];
-  (
-    array::map(ls, lit), array::map(ts, top), array::map(fs, field),
-    array::map(vs, variant), array::map(os, opt), array::map(ds, deep)
-  )
-}"#, |v: Result<&Value>| {
-    matches!(v, Ok(v) if v.to_string() == "[\
-        [i64:1, i64:2, i64:2, i64:20, i64:3], [i64:0, i64:4, i64:2, i64:20], \
-        [i64:0, i64:4, i64:2, i64:20], [i64:0, i64:2, i64:2, i64:20, i64:3], \
-        [i64:0, i64:4, i64:1, i64:1], [i64:0, i64:2, i64:1, i64:3, i64:1]]")
-}; FuseExpect::Jit);
+    [((0, 4), `A(0)), (("a", "b"), `B(0)), ((1, 6), `C)];
+  let r = {
+    catch(e) caught <- e ~ caught + 1;
+    (
+      array::map(ls, lit), array::map(ts, top), array::map(fs, field),
+      array::map(vs, variant), array::map(os, opt), array::map(ds, deep)
+    )
+  };
+  select step { 12 => (r, caught), _ => never() }
+}"#, prints(
+    "[[[i64:0, i64:0, i64:0, i64:2], [i64:0, i64:0, i64:0], \
+      [i64:0, i64:0], [i64:0, i64:0, i64:0], \
+      [i64:0, i64:0, i64:0, i64:1], [i64:0, i64:0, i64:1]], i64:8]"
+); FuseExpect::Jit);
 
 // A guarded arm whose pattern covers every member of a union of
 // composites, over a scrutinee that is bottom in the first cycle: the
@@ -10228,8 +10187,10 @@ run!(
         o({a: 1, c: 0.5}), o({a: "s", b: 0.5})
     ]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 105, 1, 100, 1, 105, 3, 1, 0, 6, 2, 105, 1, 105, 1, 5, 1, 105, 1, 2, 105, 6, 0, 1, 0])
+    i64s(&[
+        1, 105, 1, 100, 1, 105, 3, 1, 0, 6, 2, 105, 1, 105, 1, 5, 1, 105, 1, 2, 105, 6,
+        0, 1, 0
+    ])
 );
 
 // A slice pattern's element cells are the arm's own to narrow: over an
@@ -10710,10 +10671,7 @@ run!(
     h((`K, (1, {a: 5, b: 2}))), h((`K, ("x", v))), h((`K, (2, {a: 5, b: 2})))
   ]
 }"#,
-    |v: Result<&Value>| match v {
-        Ok(Value::Array(a)) => as_i64s(a) == [6, 0, 6, 0, 6, 0, 0],
-        _ => false,
-    }
+    i64s(&[6, 0, 6, 0, 6, 0, 0])
 );
 
 run!(
@@ -10752,27 +10710,13 @@ run!(
   let y: Any = {a: 5};
   [f((1, w)), f((1, y)), f((1, s))]
 }"#,
-    |v: Result<&Value>| match v {
-        Ok(Value::Array(a)) => as_i64s(a) == [6, 0, 0],
-        _ => false,
-    }
+    i64s(&[6, 0, 0])
 );
 
 // The warning is for an act over constants in an arm, which fire only if
 // the arm is taken in the program's first cycle: a write, an effect, a
 // raise, a seq with no trigger, and an event source (a timer) alike. A
 // builtin given no argument has a value that stands and is not warned of.
-// CR claude for claude: [test-gap/low] The comment lists a write and a seq with no
-// trigger, but neither is among the cases: `set(5)` is warned as "this call" and `seq
-// 1` as "this seq's trigger reads no variable". Deleting the `NodeView::Connect` arm of
-// node/select.rs warn_constant_action ("this write") or the `None` arm of
-// warn_triggerless_seq ("this seq has no trigger") passes this test, and nothing else
-// in the tree pins either message. Add a constant write, `let screen: [`Menu, `Game] =
-// `Menu; select x { 0 => screen <- `Game, _ => never() }`, expecting "this write reads
-// no variable". Add `select x { 0 => seq { println("a"); 0 }, _ => 1 }` expecting "this
-// seq has no trigger". Add a sampled write (`screen <- x ~ `Game`) to the programs that
-// compile. Found by reading and grep; both warnings fire today under --check.
-// (tests-select-c-03)
 async fn constant_arm_action_warnings(mode: Mode) -> Result<()> {
     let (tx, _rx) = tokio::sync::mpsc::channel(100);
     let flags = mode.flags() | CFlag::WarningsAreErrors;
@@ -10793,7 +10737,18 @@ async fn constant_arm_action_warnings(mode: Mode) -> Result<()> {
             "{ let x = 0; select x { 0 => sys::time::timer(x ~ duration:10.ms, true), _ => never() } }"
         ))
         .await?;
+    ctx.rt
+        .compile(literal!(
+            "{ let screen: [`Menu, `Game] = `Menu; let x = 0; select x { 0 => screen <- x ~ `Game, _ => never() } }"
+        ))
+        .await?;
     for (src, warning) in [
+        (
+            literal!(
+                "{ let screen: [`Menu, `Game] = `Menu; let x = 0; select x { 0 => screen <- `Game, _ => never() } }"
+            ),
+            "this write reads no variable",
+        ),
         (
             literal!(
                 "{ let x = 0; select x { 0 => sys::time::timer(duration:10.ms, true), _ => never() } }"
@@ -10817,6 +10772,12 @@ async fn constant_arm_action_warnings(mode: Mode) -> Result<()> {
                  select x { 0 => error(`Bad)?, _ => never() } }"
             ),
             "this raise reads no variable",
+        ),
+        (
+            literal!(
+                "{ let x = 0; select x { 0 => seq { println(\"a\"); 0 }, _ => 1 } }"
+            ),
+            "this seq has no trigger",
         ),
         (
             literal!(
@@ -11565,7 +11526,7 @@ run!(
         let f = |v| select (v, 0) { ([x, ..], _) => x + 1, (_, _) => 0 };
         [f([3, 4]), f([])]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0])
+    i64s(&[4, 0])
 );
 
 run!(
@@ -11574,7 +11535,7 @@ run!(
         let f = |v: Array<i64>| select {a: v, b: 0} { {a: [x, ..], b: _} => x + 1, {a: _, b: _} => 0 };
         [f([3, 4]), f([])]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0])
+    i64s(&[4, 0])
 );
 
 // A union position's one tuple member is a head beside its variants, and
@@ -11588,7 +11549,7 @@ run!(
         };
         [f(`B((false, true))), f(`B((true, false))), f(`B(`A((true, true)))), f(`C(1))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [5, 6, 7, 8]);
+    i64s(&[5, 6, 7, 8]);
     FuseExpect::Jit
 );
 
@@ -11605,7 +11566,7 @@ run!(
         };
         [f((false, true)), f(`A((false, true))), f(`B((true, false))), f(`B(`A((true, false)))), f(`C((true, true)))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [2, 4, 6, 7, 8]);
+    i64s(&[2, 4, 6, 7, 8]);
     FuseExpect::Jit
 );
 
@@ -11617,7 +11578,7 @@ run!(
         };
         [f(`B({a: true, b: 3})), f(`B({a: false, b: 3})), f(`B(`A)), f(`C)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 7, 8])
+    i64s(&[3, 0, 7, 8])
 );
 
 // Under the tuple's head its positions must still be covered.
@@ -11670,7 +11631,7 @@ run!(
         let w: [i64, string] = 5;
         [u(`B(w)), u(`B((true, true))), u(`B(`A)), u(`C)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [9, 5, 7, 8])
+    i64s(&[9, 5, 7, 8])
 );
 
 run!(
@@ -11695,7 +11656,7 @@ run!(
         let w: [i64, string] = 5;
         [u((true, w)), u((true, (true, true))), u((false, `A))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [9, 5, 7])
+    i64s(&[9, 5, 7])
 );
 
 run!(
@@ -11726,7 +11687,7 @@ run!(
         z <- 5;
         r
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(9)));
+    is(Value::I64(9));
     FuseExpect::Jit
 );
 
@@ -11786,7 +11747,7 @@ run!(
 );
 
 run!(
-    pool_takes_no_composite_head_holding_an_undeclared_variable,
+    pool_takes_no_composite_head_holding_an_unbounded_variable,
     r#"{
         let u = |x: [`B([(bool, ['q, bool]), `A]), `C]| select x {
             `B((_, true)) => 5, `B((_, false)) => 6, `B(`A) => 7, `C => 8
@@ -11806,7 +11767,7 @@ run!(
         let w: [i64, string] = 5;
         [u(`B((true, w))), u(`B((true, true))), u(`B(`A)), u(`C)]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [9, 5, 7, 8]);
+    i64s(&[9, 5, 7, 8]);
     FuseExpect::Jit
 );
 
@@ -11838,7 +11799,7 @@ run!(
         let (v0, v1): ([i64, string], [i64, string]) = (7, "w");
         [u((v0, 3)), u((v1, 3)), u(((true, 1), 3)), u(((false, 1), 3))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3, 4, 6])
+    i64s(&[3, 3, 4, 6])
 );
 
 run!(
@@ -11898,7 +11859,7 @@ run!(
         let (v0, v1): ([i64, string], [i64, string]) = (7, "w");
         [u((true, v0)), u((false, null)), u((false, v1))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3])
+    i64s(&[1, 2, 3])
 );
 
 // Set coverage splits a position holding a declared variable into its
@@ -11942,7 +11903,7 @@ run!(
         let w: [i64, string] = 7;
         [u((`A, null)), u((`B, w)), u((`B, null))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 2, 1])
+    i64s(&[0, 2, 1])
 );
 
 // Written tests that split the bound between them cover the variable: each
@@ -11959,7 +11920,7 @@ run!(
         let (w0, w1): ([i64, string], [i64, string]) = (7, "four");
         [u((`A, null)), u((`B, w0)), u((`B, w1)), u((`B, null))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 7, 4, 3])
+    i64s(&[0, 7, 4, 3])
 );
 
 run!(
@@ -11972,7 +11933,7 @@ run!(
         };
         [u((`A, null)), u((`B, 7)), u((`B, "w")), u((`B, null))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 1, 3]);
+    i64s(&[0, 1, 1, 3]);
     FuseExpect::Jit
 );
 
@@ -11998,7 +11959,7 @@ run!(
         let w: [`X, `Y] = `Y;
         select f((`A, w)) { (`A, `X) => 1, (`A, `Y) => 2, (`B, _) => 3 }
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(2)))
+    is(Value::I64(2))
 );
 
 run!(
@@ -12008,7 +11969,7 @@ run!(
         let w: [`X, `Y] = `Y;
         select f((`A, w)) { (`A, `X) => 1, (`A, `Y) => 2, (`A, null) => 3, (`B, _) => 4 }
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(2)))
+    is(Value::I64(2))
 );
 
 // A variable the bound names splits by its own bound.
@@ -12040,16 +12001,8 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for claude: [readability/low] The name says the written tests cover the
-// variable, but the fixture pins the opposite, "missing match cases": `[`X, null]`
-// leaves out the 'a: string member of 'b's bound. The passing twin is
-// written_tests_over_a_variable_its_bound_names_covered. Rename to say they miss it.
-// Likewise pool_takes_no_composite_head_holding_an_undeclared_variable holds 'q, which
-// its parameter annotation declares and the refusal calls "a type variable of the
-// definition": it is unbounded, not undeclared, and select.md uses "undeclared" for a
-// variable only a type test writes. Found by reading. (tests-select-c-06)
 run!(
-    written_tests_over_a_variable_its_bound_names_cover_it,
+    written_tests_missing_a_variable_its_bound_names_refused,
     r#"{
         let g = 'a: string, 'b: ['a, `X] |x: (['b, null], [`A, `B])| select x {
             ([`X, null], `A) as (_, _) => "xa",
@@ -12085,7 +12038,7 @@ run!(
         let w: [`X, `Y] = `Y;
         [u((`A, null)), u((`B, w)), u((`B, null))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 2, 3])
+    i64s(&[0, 2, 3])
 );
 
 // A written test types the binds inside a declared variable only by a
@@ -12181,7 +12134,7 @@ run!(
 
 run!(
     written_test_closed_typedef_inside_a_declared_variable,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 3]),
+    i64s(&[4, 3]),
     "/test.gx" => r#"
         type AB = [`A(i64), `B(i64)];
         type I = i64;
@@ -12261,7 +12214,7 @@ run!(
 
 run!(
     collection_variable_element_written_test,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 0, 0, 4, 8, 0]),
+    i64s(&[4, 0, 0, 4, 8, 0]),
     "/test.gx" => r#"
         let g = 'c: Collection, 'b: [`A(i64), `B(i64)] |x: 'c<'b>| select x {
             Array<[`A(i64), `B(i64)]> as [`A(z), ..] => z + 1,
@@ -12324,7 +12277,7 @@ run!(
 
 run!(
     collection_variable_element_bind_typed,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 4, 1, 0, 0]),
+    i64s(&[4, 4, 1, 0, 0]),
     "/test.gx" => r#"
         let g = 'c: Collection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x {
             [h, ..] => h.0 + 1,
@@ -12410,7 +12363,7 @@ run!(
 
 run!(
     nested_slice_element_bind_typed,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 4, 4, 4, 7, 10, 4, 5, 3, 5, 0, 0]),
+    i64s(&[4, 4, 4, 4, 7, 10, 4, 5, 3, 5, 0, 0]),
     "/test.gx" => r#"
         let t = 'b: (i64, i64) |x: (Array<'b>, i64)| -> i64 select x {
             ([h, ..], _) => h.0 + 1,
@@ -12501,7 +12454,7 @@ run!(
 
 run!(
     nested_slice_element_bind_typed_per_member,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 5, 7, 9, 3, 6, 0, 4, 0]),
+    i64s(&[3, 5, 7, 9, 3, 6, 0, 4, 0]),
     "/test.gx" => r#"
         let m = 'b: (i64, i64) |x: [(Array<'b>, i64), (Array<'b>, string)]| -> i64 select x {
             ([h, ..], _) => h.0,
@@ -12540,7 +12493,7 @@ run!(
         let o: [`A(i64), `B(i64)] = `A(3);
         g((o, 1))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(4)));
+    is(Value::I64(4));
     FuseExpect::Jit
 );
 
@@ -12596,7 +12549,7 @@ run!(
 
 run!(
     abstract_pattern_beside_a_later_typedef_of_another_name,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(4))),
+    is(Value::I64(4)),
     "/test.gx" => r#"
         type W<'a> = Abstract<'a>;
         let g = 'b: [`A(i64), `B(i64)] |x: W<'b>| {
@@ -12664,7 +12617,7 @@ run!(
         let o: [`C(i64), `B(i64)] = `C(3);
         g([o])
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(3)));
+    is(Value::I64(3));
     FuseExpect::Jit
 );
 
@@ -12726,7 +12679,7 @@ run!(
 
 run!(
     abstract_pattern_beside_a_declared_variable_written,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(4))),
+    is(Value::I64(4)),
     "/test.gx" => r#"
         type W<'a> = Abstract<'a>;
         let g = 'b: [`A(i64), `B(i64)] |x: ['b, W<'b>]| select x {
@@ -12765,7 +12718,7 @@ run!(
         };
         g(`A(7))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(7)));
+    is(Value::I64(7));
     FuseExpect::Jit
 );
 
@@ -12797,7 +12750,7 @@ run!(
         };
         g(W(3))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(3)));
+    is(Value::I64(3));
     FuseExpect::None
 );
 
@@ -12908,7 +12861,7 @@ run!(
         let o: [`A(i64), `B(string)] = `A(3);
         g(o, "s")
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(3)));
+    is(Value::I64(3));
     FuseExpect::Jit
 );
 
@@ -12958,7 +12911,7 @@ run!(
         let o: [`A(i64), `B(i64)] = `B(4);
         g(o)
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(40)));
+    is(Value::I64(40));
     FuseExpect::Jit
 );
 
@@ -13065,7 +13018,7 @@ run!(
 
 run!(
     abstract_parameter_in_a_struct_field_declared_without_the_variable,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(7))),
+    is(Value::I64(7)),
     "/test.gx" => r#"
         type W<'a> = Abstract<'a>;
         let g = |x: {z: i64, a: W<(i64, i64)>}| {
@@ -13079,7 +13032,7 @@ run!(
 
 run!(
     abstract_alias_let_over_a_written_parameter,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(1))),
+    is(Value::I64(1)),
     "/test.gx" => r#"
         type W<'a> = Abstract<'a>;
         use self::W as V;
@@ -13104,7 +13057,7 @@ run!(
         let v: At = `R;
         select v { K as k => 0, _ => 1 }
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(1)))
+    is(Value::I64(1))
 );
 
 run!(
@@ -13118,7 +13071,7 @@ run!(
         let v: Bt = `Q;
         select v { Ct as x0 => 0, Et as x1 => 1, Bt as x2 => 2 }
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(2)))
+    is(Value::I64(2))
 );
 
 run!(
@@ -13317,7 +13270,7 @@ run!(
         };
         [f((1, true)), f((2, false)), f(`A((3, true)))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 12, 103]);
+    i64s(&[0, 12, 103]);
     FuseExpect::Jit
 );
 
@@ -13332,7 +13285,7 @@ run!(
         };
         [f(`B({x: 1, y: true})), f(`B({x: 2, y: false})), f(`B(`A(3))), f(`C(4))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 12, 103, 1004]);
+    i64s(&[1, 12, 103, 1004]);
     FuseExpect::Jit
 );
 
@@ -13352,7 +13305,7 @@ run!(
             f(`C)
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 1, 2, 2, 3]);
+    i64s(&[1, 1, 2, 2, 3]);
     FuseExpect::Jit
 );
 
@@ -13368,7 +13321,7 @@ run!(
         };
         [f((true, false)), f((false, true)), f((3, "ab")), f((4, ""))]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 5, 4]);
+    i64s(&[1, 2, 5, 4]);
     FuseExpect::Jit
 );
 
@@ -13398,8 +13351,7 @@ run!(
             h(([1, 2], 10)), h(([], 10)), h(([1, null], 10))
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [7, -7, 9, 3, 30, 400, 11, 10, -1]);
+    i64s(&[7, -7, 9, 3, 30, 400, 11, 10, -1]);
     FuseExpect::Jit
 );
 
@@ -13435,8 +13387,7 @@ run!(
             nested(["s"]), closed([1]), closed(["s"])
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [7, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0]);
+    i64s(&[7, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0]);
     FuseExpect::Jit
 );
 
@@ -13461,8 +13412,7 @@ run!(
             str::len(val(["abcd"]))
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 0, 2, 1, 1, 2, 1, 0, 2, 1, 1, 2, 4]);
+    i64s(&[1, 0, 2, 1, 1, 2, 1, 0, 2, 1, 1, 2, 4]);
     FuseExpect::Jit
 );
 
@@ -13492,8 +13442,7 @@ run!(
             rev((["abc"], [1])), rev(([7], [1])), rev(([w], [1]))
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [1, 1, 0, 1, 1, -1, 1, 1, 1]);
+    i64s(&[1, 1, 0, 1, 1, -1, 1, 1, 1]);
     FuseExpect::Jit
 );
 
@@ -13522,8 +13471,7 @@ run!(
             rev((["abc"], [1])), rev(([7], [1])), rev(([w], [1]))
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [-1, 1, 1, -1, 1, 3, -1, 1, 0, -1, -1, -1, -1, 1, 1]);
+    i64s(&[-1, 1, 1, -1, 1, 3, -1, 1, 0, -1, -1, -1, -1, 1, 1]);
     FuseExpect::Jit
 );
 
@@ -13566,8 +13514,7 @@ run!(
             cut(("ab", "cde")), cut(("x", 4)), cut(9)
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [7, 0, 0, 3, 0, 0, 6, 0, 3, 0, 3, 0, 0, 5, 20, 0, 6, 0, 8, 4, 0, 5, 4, 9]);
+    i64s(&[7, 0, 0, 3, 0, 0, 6, 0, 3, 0, 3, 0, 0, 5, 20, 0, 6, 0, 8, 4, 0, 5, 4, 9]);
     FuseExpect::Jit
 );
 
@@ -13596,8 +13543,7 @@ run!(
             nested(["s"]), closed([1]), closed(["s"])
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [7, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0]);
+    i64s(&[7, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0]);
     FuseExpect::Jit
 );
 
@@ -13629,8 +13575,7 @@ run!(
             decl([u]), decl([o]), decl([`Q]), decl(2)
         ]
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a))
-        if as_i64s(a) == [10, 3, -1, 5, 10, 10, 3, 10, 3, 1, 2, 7, 3, 6, 6, 4, -1]);
+    i64s(&[10, 3, -1, 5, 10, 10, 3, 10, 3, 1, 2, 7, 3, 6, 6, 4, -1]);
     FuseExpect::Jit
 );
 
@@ -13923,72 +13868,72 @@ run!(
 run!(
     variant_union_part_member_leaves_the_other_members,
     "{ let f = |x: [`A([i64, string, null])]| select x { `A(i64) as `A(n) => n, v => select v { `A(string) as `A(s) => str::len(s), `A(null) => 100 } }; [f(`A(7)), f(`A(\"ab\")), f(`A(null))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [7, 2, 100]);
+    i64s(&[7, 2, 100]);
     FuseExpect::Jit
 );
 
 run!(
     tuple_union_part_member_leaves_the_other_member,
     "{ let f = |x: ([i64, null], i64)| select x { (i64, i64) as (n, _) => n, v => select v { (null, m) => m } }; [f((1, 2)), f((null, 5))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 5]);
+    i64s(&[1, 5]);
     FuseExpect::Jit
 );
 
 run!(
     tuple_union_part_member_with_another_position_open_leaves_both,
     "{ let f = |x: ([i64, null], [i64, null])| select x { (i64, i64) as (n, m) => n + m, _ => 0 }; [f((1, 2)), f((null, 5)), f((3, null))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 0]);
+    i64s(&[3, 0, 0]);
     FuseExpect::Jit
 );
 
 run!(
     variant_bool_literals_beside_a_written_array_cover_the_payload,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(false) => 1, `A(Array<i64>) as `A(a) => 2 }; [f(`A(true)), f(`A(false)), f(`A([5]))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 2]);
+    i64s(&[0, 1, 2]);
     FuseExpect::None);
 
 run!(
     variant_written_array_before_bool_literals_cover_the_payload,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(Array<i64>) as `A(a) => 2, `A(true) => 0, `A(false) => 1 }; [f(`A(true)), f(`A(false)), f(`A([5]))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 2]);
+    i64s(&[0, 1, 2]);
     FuseExpect::None);
 
 run!(
     variant_bool_literals_beside_an_array_slice_ladder_cover_the_payload,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(false) => 1, `A([a, ..]) => 2, `A([]) => 3 }; [f(`A(true)), f(`A(false)), f(`A([5])), f(`A([]))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 2, 3]);
+    i64s(&[0, 1, 2, 3]);
     FuseExpect::Jit
 );
 
 run!(
     variant_bool_literals_beside_a_list_slice_ladder_cover_the_payload,
     "{ let f = |x: [`A([bool, List<i64>])]| select x { `A(true) => 0, `A(false) => 1, `A([<h, t..>]) => 2, `A([<>]) => 3 }; [f(`A(true)), f(`A(false)), f(`A([<5>])), f(`A([<>]))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 2, 3]);
+    i64s(&[0, 1, 2, 3]);
     FuseExpect::Jit);
 
 run!(
     variant_bool_literals_beside_a_written_map_and_a_number_cover_the_payload,
     "{ let f = |x: [`A([bool, Map<string, i64>, i64])]| select x { `A(true) => 0, `A(false) => 1, `A(Map<string, i64>) as `A(m) => 2, `A(i64) as `A(n) => n }; [f(`A(true)), f(`A(false)), f(`A({\"a\" => 1})), f(`A(7))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 2, 7]);
+    i64s(&[0, 1, 2, 7]);
     FuseExpect::None
 );
 
 run!(
     variant_bool_null_and_slice_ladder_cover_the_payload,
     "{ let f = |x: [`A([bool, null, Array<i64>]), `B]| select x { `A(true) => 0, `A(false) => 1, `A(null) => 4, `A([a, ..]) => 2, `A([]) => 3, `B => 5 }; [f(`A(true)), f(`A(false)), f(`A(null)), f(`A([1])), f(`A([])), f(`B)] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 4, 2, 3, 5]);
+    i64s(&[0, 1, 4, 2, 3, 5]);
     FuseExpect::Jit);
 
 run!(
     variant_bool_or_pattern_beside_a_written_array_covers_the_payload,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) | `A(false) => 0, `A(Array<i64>) as `A(a) => 2 }; [f(`A(true)), f(`A([1]))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 2]);
+    i64s(&[0, 2]);
     FuseExpect::None);
 
 run!(
     tuple_bool_literals_beside_an_array_slice_ladder_cover_the_member,
     "{ let f = |x: ([bool, Array<i64>], i64)| select x { (true, _) => 0, (false, _) => 1, ([a, ..], _) => 2, ([], _) => 3 }; [f((true, 0)), f((false, 0)), f(([5], 0)), f(([], 0))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 2, 3]);
+    i64s(&[0, 1, 2, 3]);
     FuseExpect::Jit
 );
 
@@ -14044,28 +13989,28 @@ run!(
 run!(
     two_struct_members_at_a_tuple_position_cover_it,
     "{ type E = [{a: i64, d: i64}, {c: i64}]; let f = |x: (i64, E)| select x { (n, {a: _, d: _}) => 2, (n, {c: _}) => 1 }; [f((0, {a: 1, d: 2})), f((0, {c: 1}))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [2, 1]);
+    i64s(&[2, 1]);
     FuseExpect::Jit
 );
 
 run!(
     two_struct_members_at_a_tuple_position_with_bool_fields_cover_it,
     "{ type E = [{a: bool, d: i64}, {c: bool}]; let f = |x: (i64, E)| select x { (n, {a: true, d: _}) => 1, (n, {a: false, d: _}) => 2, (n, {c: true}) => 3, (n, {c: false}) => 4 }; [f((0, {a: true, d: 0})), f((0, {a: false, d: 0})), f((0, {c: true})), f((0, {c: false}))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3, 4]);
+    i64s(&[1, 2, 3, 4]);
     FuseExpect::Jit
 );
 
 run!(
     two_tuple_members_at_a_tuple_position_with_bool_heads_cover_it,
     "{ type E = [(bool, i64), (bool, i64, i64)]; let f = |x: (i64, E)| select x { (n, (true, _)) => 1, (n, (false, _)) => 2, (n, (true, b, c)) => 3, (n, (false, b, c)) => 4 }; [f((0, (true, 0))), f((0, (false, 0))), f((0, (true, 0, 0))), f((0, (false, 0, 0)))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3, 4]);
+    i64s(&[1, 2, 3, 4]);
     FuseExpect::Jit
 );
 
 run!(
     two_struct_members_beside_null_and_a_bool_cover_it,
     "{ type E = [{a: bool, d: i64}, {c: bool}, null]; let f = |x: (bool, E)| select x { (true, {a: _, d: _}) => 1, (true, {c: _}) => 2, (true, null) => 5, (false, _) => 3 }; [f((true, {a: true, d: 0})), f((true, {c: true})), f((true, null)), f((false, null))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 5, 3]);
+    i64s(&[1, 2, 5, 3]);
     FuseExpect::Jit
 );
 
@@ -14121,35 +14066,35 @@ run!(
 run!(
     pool_over_a_referent_the_arms_decide_exhausts_it,
     "{ let f = |b: bool, c: bool| { let r = &mut (select c { true => (b, \"s\"), false => (`L, `Z) }); select *r { (true, _) => 1, (false, _) => 2, (_, `Z) => 3 } }; [f(true, true), f(false, true), f(true, false)] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3]);
+    i64s(&[1, 2, 3]);
     FuseExpect::Jit
 );
 
 run!(
     pool_over_a_referent_the_arms_decide_exhausts_it_cover_first,
     "{ let f = |b: bool, c: bool| { let r = &mut (select c { true => (b, \"s\"), false => (`L, `Z) }); select *r { (_, `Z) => 3, (true, _) => 1, (false, _) => 2 } }; [f(true, true), f(false, true), f(true, false)] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3]);
+    i64s(&[1, 2, 3]);
     FuseExpect::Jit
 );
 
 run!(
     pool_over_a_struct_referent_the_arms_decide_exhausts_it,
     "{ let f = |b: bool, c: bool| { let r = &mut (select c { true => {k: b, v: \"s\"}, false => {k: `L, v: `Z} }); select *r { {k: true, v: _} => 1, {k: false, v: _} => 2, {k: _, v: `Z} => 3 } }; [f(true, true), f(false, true), f(true, false)] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3]);
+    i64s(&[1, 2, 3]);
     FuseExpect::Jit
 );
 
 run!(
     pool_over_a_variant_referent_the_arms_decide_exhausts_it,
     "{ let f = |b: bool, c: bool| { let r = &mut (select c { true => `P(b, \"s\"), false => `P(`L, `Z) }); select *r { `P(true, _) => 1, `P(false, _) => 2, `P(_, `Z) => 3 } }; [f(true, true), f(false, true), f(true, false)] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3]);
+    i64s(&[1, 2, 3]);
     FuseExpect::Jit
 );
 
 run!(
     pool_beside_an_any_position_exhausts_the_tuple,
     "{ let f = |x: (bool, Any)| select x { (_, `Z) => 3, (true, _) => 1, (false, _) => 2 }; [f((true, 1)), f((false, 1)), f((true, `Z))] }",
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 2, 3]);
+    i64s(&[1, 2, 3]);
     FuseExpect::None
 );
 
