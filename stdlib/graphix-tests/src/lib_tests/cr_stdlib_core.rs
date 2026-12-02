@@ -86,3 +86,26 @@ run!(
     };
     FuseExpect::Jit
 );
+
+const QUEUEFN_STANDING_ARG_NEW_SLOT: &str = r#"
+{
+    let c = 0;
+    c <- select c { n if n < 5 => n + 1, _ => never() };
+    let k = 100;
+    let f = |x: i64, y: i64| -> i64 x + y;
+    let q = queuefn(#clock: c, f);
+    let xs = select c { n if n < 2 => [1], _ => [1, 2] };
+    let rq = array::map(xs, |x| q(x, k));
+    select c { 5 => rq, _ => never() }
+}
+"#;
+
+run!(
+    queuefn_standing_arg_new_slot,
+    QUEUEFN_STANDING_ARG_NEW_SLOT,
+    |v: Result<&Value>| match v {
+        Ok(Value::Array(a)) => matches!(&a[..], [Value::I64(101), Value::I64(102)]),
+        _ => false,
+    };
+    FuseExpect::Jit
+);

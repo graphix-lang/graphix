@@ -35,6 +35,17 @@ struct QueueEntry {
     /// A credit is spent on it: it waits only for its site's release in
     /// flight to land.
     paid: bool,
+    /// When returned from `in_flight` during the release's own cycle, the
+    /// cycle on which the original `set_var` is due to land. If the site
+    /// wakes on that exact cycle with the write landing, this entry has
+    /// already landed and is dropped rather than re-sent.
+    land_cycle: Option<u64>,
+}
+
+#[derive(Debug)]
+struct InFlight {
+    entry: QueueEntry,
+    sent_cycle: u64,
 }
 
 #[derive(Debug, Default)]
@@ -43,10 +54,10 @@ struct QueueState {
     /// The sites asleep: their calls keep their place and none is released
     /// until the site wakes.
     asleep: SmallVec<[SiteId; 2]>,
-    /// The sites whose last release has not landed yet. A site releases
+    /// Releases sent with `set_var` that have not landed yet. A site releases
     /// one call a cycle, since writes to its argument bindings made in one
     /// cycle land together and would merge two calls into one.
-    in_flight: SmallVec<[SiteId; 2]>,
+    in_flight: SmallVec<[InFlight; 2]>,
     pop_count: i64,
     /// The writable `#count` reference's cell and where a write through it
     /// lands (None while its place has no address), or None if not provided.
@@ -79,10 +90,27 @@ impl QueueState {
         self.queue.len() as i64
     }
 
+    fn has_in_flight(&self, site: SiteId) -> bool {
+        self.in_flight.iter().any(|f| f.entry.site == site)
+    }
+
+    fn launch(
+        &mut self,
+        mut entry: QueueEntry,
+        cycle: u64,
+    ) -> LPooled<Vec<(BindId, Value)>> {
+        entry.paid = true;
+        entry.land_cycle = None;
+        let mut updates: LPooled<Vec<(BindId, Value)>> = LPooled::take();
+        updates.extend(entry.updates.iter().cloned());
+        self.in_flight.push(InFlight { entry, sent_cycle: cycle });
+        updates
+    }
+
     /// A trigger's fire: the oldest unpaid call of a site awake, released
     /// now unless its site has a release in flight, when it is paid and
     /// waits; with none, a banked credit.
-    fn trigger(&mut self) -> Option<QueueEntry> {
+    fn trigger(&mut self, cycle: u64) -> Option<LPooled<Vec<(BindId, Value)>>> {
         let asleep = &self.asleep;
         let Some(i) =
             self.queue.iter().position(|e| !e.paid && !asleep.contains(&e.site))
@@ -91,34 +119,46 @@ impl QueueState {
             return None;
         };
         let site = self.queue[i].site;
-        if self.in_flight.contains(&site) {
+        if self.has_in_flight(site) {
             self.queue[i].paid = true;
             return None;
         }
-        self.in_flight.push(site);
-        self.queue.remove(i)
+        let entry = self.queue.remove(i)?;
+        Some(self.launch(entry, cycle))
     }
 
-    /// `site` wakes: the credit banked pays its calls, oldest first, and
-    /// what it released before its sleep has landed. True if it slept.
-    fn wake(&mut self, site: SiteId) -> bool {
+    /// `site` sleeps: keep its place in the queue, returning any release in
+    /// flight back to the front, paid, so it is not lost while asleep.
+    fn sleep_site(&mut self, site: SiteId, cycle: u64) {
+        if !self.asleep.contains(&site) {
+            self.asleep.push(site);
+        }
+        if let Some(i) = self.in_flight.iter().position(|f| f.entry.site == site) {
+            let mut inf = self.in_flight.swap_remove(i);
+            inf.entry.paid = true;
+            inf.entry.land_cycle =
+                (inf.sent_cycle == cycle).then_some(inf.sent_cycle + 1);
+            self.queue.push_front(inf.entry);
+        }
+    }
+
+    /// `site` wakes: drop a returned entry whose `set_var` landed on this
+    /// very cycle, and spend banked credits on its unpaid calls, oldest
+    /// first. True if it slept.
+    fn wake(&mut self, site: SiteId, landed: bool, cycle: u64) -> bool {
         let Some(i) = self.asleep.iter().position(|s| *s == site) else {
             return false;
         };
         self.asleep.swap_remove(i);
-        // CR claude for claude: [bug/medium] A call released in the cycle before its
-        // site sleeps is lost. `release` writes the call's arguments with `set_var`;
-        // they land while the site sleeps, and this wake counts the release as landed.
-        // The entry has already left the queue and spent its credit, so `f` never runs
-        // it and the wrapper never answers. A sleep is a pause: keep the released
-        // `QueueEntry` in `in_flight` until its arguments land, and have
-        // `WrapperApply::sleep` put one that has not landed back at the front of the
-        // queue, paid, as `Queue::sleep` does with `InFlight`. The paid direct
-        // `set_var` in `WrapperApply::update` needs the same. `Group` in the array
-        // package has the same loss. probe:
-        // design/review-2026-11-16/repro/x-node-contract-queuefn-release-lost-at-sleep.gx
-        // (x-node-contract-01)
-        self.landed(site);
+        if let Some(pos) =
+            self.queue.iter().position(|e| e.site == site && e.land_cycle.is_some())
+        {
+            if landed && self.queue[pos].land_cycle == Some(cycle) {
+                self.queue.remove(pos);
+            } else {
+                self.queue[pos].land_cycle = None;
+            }
+        }
         for e in self.queue.iter_mut().filter(|e| e.site == site && !e.paid) {
             if self.pop_count == 0 {
                 break;
@@ -130,17 +170,21 @@ impl QueueState {
     }
 
     fn landed(&mut self, site: SiteId) {
-        self.in_flight.retain(|s| *s != site)
+        self.in_flight.retain(|f| f.entry.site != site)
     }
 
     /// The oldest paid call of `site`, unless a release is in flight.
-    fn release(&mut self, site: SiteId) -> Option<QueueEntry> {
-        if self.in_flight.contains(&site) {
+    fn release(
+        &mut self,
+        site: SiteId,
+        cycle: u64,
+    ) -> Option<LPooled<Vec<(BindId, Value)>>> {
+        if self.has_in_flight(site) {
             return None;
         }
         let i = self.queue.iter().position(|e| e.site == site && e.paid)?;
-        self.in_flight.push(site);
-        self.queue.remove(i)
+        let entry = self.queue.remove(i)?;
+        Some(self.launch(entry, cycle))
     }
 
     /// Forget `site`: its calls, its sleep and its release in flight.
@@ -172,15 +216,27 @@ fn write_count(ctx: &mut ExecCtx<'_>, w: Option<(BindId, i64)>) {
     }
 }
 
-fn release(ctx: &mut ExecCtx<'_>, e: Option<QueueEntry>) {
-    if let Some(mut e) = e {
-        for (bid, v) in e.updates.drain(..) {
+fn release(ctx: &mut ExecCtx<'_>, e: Option<LPooled<Vec<(BindId, Value)>>>) {
+    if let Some(mut updates) = e {
+        for (bid, v) in updates.drain(..) {
             ctx.rt.set_var(bid, v);
         }
     }
 }
 
 type StateRef = Arc<Mutex<QueueState>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgState {
+    /// Never written to the site's binding and not pending in a queued or
+    /// in-flight call.
+    Unset,
+    /// A fired value is queued or in flight; wait for it to land rather than
+    /// seeding the binding from the standing input.
+    Queued,
+    /// The site's binding holds a value.
+    Present,
+}
 
 /// Per-call-site Apply impl for the wrapper lambda. Each invocation of the
 /// wrapper at a user call site goes through this. Push/pop coordination is
@@ -192,6 +248,7 @@ struct WrapperApply {
     /// The call of `f`, through the queuefn's binding of it, over one
     /// binding per argument of this site's (`from[i]` feeds the `i`th).
     call: genn::Callback,
+    arg_state: SmallVec<[ArgState; 4]>,
     typ: Arc<FnType>,
     out: Resident,
 }
@@ -207,67 +264,37 @@ impl Apply for WrapperApply {
         // a site's paid calls are released one a cycle, each once the one
         // before lands; at a wake the credit banked while it slept pays its
         // calls, and a call it makes meanwhile queues behind them
-        // CR claude for claude: [bug/high] A wrapper site called from a seq step
-        // answers the previous run's call from the second run on: `q2(go)` over go = 1,
-        // 10, 20 gives 2, 2, 11. The step's fresh frame (`wake::FreshFrame`) delivers,
-        // fired, every binding the call references, and `genn::Callback::refs` names
-        // this site's own argument bindings, which still hold the last run's arguments:
-        // `landed` reads true, the new arguments are written for the next cycle, and
-        // the call fires over the old ones, which completes the step. An unpaid call
-        // does the same, and its real release lands in a passed step. Fix: mark the
-        // callback's argument bindings bound in `genn::Callback::refs` (as the
-        // collection nodes do for a slot's) so no frame replays them, have `reborn`
-        // leave them empty, and pin a paid and an unpaid call across two runs. probe:
-        // design/review-2026-11-16/repro/x-engine-seq-errors-queuefn-seq-step-stale-answer.gx
-        // (x-engine-seq-errors-01)
-        let landed = self.call.args().iter().any(|b| ctx.event.variables.contains_key(b));
+        let cycle = ctx.rt.cycle();
+        let mut landed = false;
+        for (i, b) in self.call.args().iter().enumerate() {
+            if ctx.event.variables.contains_key(b) {
+                landed = true;
+                self.arg_state[i] = ArgState::Present;
+            }
+        }
         let (released, count_write) = {
             let mut s = self.state.lock();
-            if !s.wake(self.site) && landed {
-                s.landed(self.site)
+            let woke = s.wake(self.site, landed, cycle);
+            if !woke && landed {
+                s.landed(self.site);
             }
-            // CR claude for claude: [perf/medium] Every wrapper call scans the whole
-            // queue in QueueState::release looking for a paid call of its site. A
-            // backlog that grows by one call a cycle therefore costs O(n) per call and
-            // O(n²) in all, and a queue that backs up is what queuefn is for. A site
-            // holds a paid call only while it has a release in flight or has just
-            // woken: trigger, wake and the paid push below pay only then. So call
-            // release only when wake returned true or a release landed, and the
-            // steady-state call is O(1). probe:
-            // design/review-2026-11-16/repro/core-aux-queuefn-backlog-quadratic.sh
-            // (debug build: 191/390/1104 ms for 10k/20k/40k queued calls, against
-            // 115/161/200 ms for the direct call). (core-aux-03)
-            let e = s.release(self.site);
+            let e = (woke || landed).then(|| s.release(self.site, cycle)).flatten();
             (e, s.count_write())
         };
         write_count(ctx, count_write);
         release(ctx, released);
-        let mut delta: LPooled<Vec<(BindId, Value)>> = LPooled::take();
+        let mut delta: LPooled<Vec<(usize, BindId, Value)>> = LPooled::take();
+        let mut standing: LPooled<Vec<(usize, BindId, TagValue)>> = LPooled::take();
         let mut tags: LPooled<Vec<Tag>> = LPooled::take();
         for (i, n) in from.iter_mut().enumerate() {
             let tv = n.update(ctx);
-            tags.push(tv.tag());
-            // CR claude for claude: [bug/high] Only arguments that fire reach the
-            // site's bindings, so an argument that stands without firing never reaches
-            // f. Cases: a fire dropped beside a bottom argument (q(x, y$) with y null
-            // at first never answers when y arrives, while the direct call answers (5,
-            // 7)); a constant or capture in a select branch entered later, or in a
-            // collection slot added later (array::map(xs, |x| q(x, k)) stops answering
-            // when xs grows); and a value a wake moved (f keeps the old k).
-            // design/queue_fn.md says the wrapped fn cannot observe the queueing. The
-            // direct call seeds a fresh formal with the standing value and stands a
-            // moved one (callsite::publish_production, QuietAtRoot::Stand). Do the same
-            // here: use ctx.stand for an argument that does not fire, when its binding
-            // holds no value and always when the production is moved, and queue only
-            // what fires. QueueFn::update already reads f with seam_value for this
-            // reason. probe:
-            // design/review-2026-11-16/repro/core-aux-queuefn-standing-arg-top-level.gx,
-            // plus -standing-arg-never-reaches-f.gx, -standing-arg-new-slot.gx and
-            // -moved-arg-not-stood.gx beside it. graphix-fuzz check AGREEs on the wrong
-            // answer. (core-aux-02)
-            if let Some(v) = seam_tick(tv) {
-                if let Some(bid) = self.call.args().get(i) {
-                    delta.push((*bid, v.value_cloned()));
+            let tag = tv.tag();
+            tags.push(tag);
+            if let Some(&bid) = self.call.args().get(i) {
+                if let Some(v) = seam_tick(tv) {
+                    delta.push((i, bid, v.value_cloned()));
+                } else if let Some(v) = seam_value(tv) {
+                    standing.push((i, bid, TagValue::tagged(v.value_cloned(), tag)));
                 }
             }
         }
@@ -277,27 +304,72 @@ impl Apply for WrapperApply {
         if bottom.is_some() {
             delta.clear();
         }
+        for (i, bid, tv) in standing.drain(..) {
+            if ctx.event.variables.contains_key(&bid) {
+                continue;
+            }
+            match self.arg_state[i] {
+                ArgState::Unset => {
+                    ctx.stand(bid, TagValue::tagged(tv.value_cloned(), Tag::MOVED));
+                    self.arg_state[i] = ArgState::Present;
+                }
+                ArgState::Present if tv.tag().moved() => {
+                    ctx.stand(bid, tv);
+                }
+                ArgState::Queued | ArgState::Present => (),
+            }
+        }
         if !delta.is_empty() {
+            let mut updates: LPooled<Vec<(BindId, Value)>> = LPooled::take();
+            let mut indices: LPooled<Vec<usize>> = LPooled::take();
+            for (i, bid, v) in delta.drain(..) {
+                indices.push(i);
+                updates.push((bid, v));
+            }
             let mut s = self.state.lock();
             let paid = s.pop_count > 0;
             if paid {
                 s.pop_count -= 1;
             }
-            if paid && !s.in_flight.contains(&self.site) {
+            if paid && !s.has_in_flight(self.site) {
                 // a release landing in these binds this cycle goes first, and
                 // this call lands next cycle
                 if landed {
-                    s.in_flight.push(self.site);
-                }
-                drop(s);
-                for (bid, v) in delta.drain(..) {
-                    match landed {
-                        true => ctx.rt.set_var(bid, v),
-                        false => ctx.deliver(bid, TagValue::fired(v), Notify::Walk),
+                    let entry = QueueEntry {
+                        site: self.site,
+                        updates,
+                        paid: true,
+                        land_cycle: None,
+                    };
+                    let to_send = s.launch(entry, cycle);
+                    drop(s);
+                    for i in indices.drain(..) {
+                        if self.arg_state[i] == ArgState::Unset {
+                            self.arg_state[i] = ArgState::Queued;
+                        }
+                    }
+                    release(ctx, Some(to_send));
+                } else {
+                    drop(s);
+                    for i in indices.drain(..) {
+                        self.arg_state[i] = ArgState::Present;
+                    }
+                    for (bid, v) in updates.drain(..) {
+                        ctx.deliver(bid, TagValue::fired(v), Notify::Walk);
                     }
                 }
             } else {
-                s.queue.push_back(QueueEntry { site: self.site, updates: delta, paid });
+                for i in indices.drain(..) {
+                    if self.arg_state[i] == ArgState::Unset {
+                        self.arg_state[i] = ArgState::Queued;
+                    }
+                }
+                s.queue.push_back(QueueEntry {
+                    site: self.site,
+                    updates,
+                    paid,
+                    land_cycle: None,
+                });
                 let w = s.count_write();
                 drop(s);
                 write_count(ctx, w);
@@ -306,6 +378,9 @@ impl Apply for WrapperApply {
         match self.call.update(ctx).view() {
             TagView::Fired(v) => self.out.set(TagValue::fired(v.value_cloned())),
             _ if bottom.is_some() => self.out.ride_or(bottom),
+            TagView::Stale(v) if v.tag().moved() => {
+                self.out.set(TagValue::tagged(v.value_cloned(), Tag::MOVED))
+            }
             TagView::Stale(_) => self.out.ride(),
             // the wrapped call's bottom is the wrapper's
             TagView::FreshBottom => self.out.set_bottom(true),
@@ -332,53 +407,28 @@ impl Apply for WrapperApply {
     }
 
     /// A pause: the site's calls keep their place, released once it wakes.
-    // CR claude for claude: [bug/high] A call released the cycle before this sleep is
-    // lost. The release removed it from the queue and wrote its argument binds with
-    // set_var; the write lands in the cycle the site is asleep, nothing sees it, and
-    // QueueState::wake then clears in_flight as if it had landed, so f never runs for
-    // that call. design/queue_fn.md says a sleeping site's calls keep their place. Keep
-    // the released entry until the site sees it land and put it back, paid, at the
-    // front of the queue here, as Queue::sleep takes back its InFlight. probe:
-    // design/review-2026-11-16/repro/x-async-io-queuefn-release-lost-at-sleep.gx Also
-    // reported as (x-engine-seq-errors-02). (x-async-io-01)
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        // CR claude for claude: [bug/high] A call the trigger releases into this site
-        // is lost if the site sleeps before the release lands, and the trigger fire
-        // that paid for it is used up. QueueFn::update runs QueueState::trigger above
-        // the site, so the site can fall asleep in the release's cycle or the next. The
-        // values then land in its bindings while it sleeps, and at the wake
-        // QueueState::wake clears the in-flight mark while nothing delivers the call,
-        // since a wake fires nothing. design/queue_fn.md says a sleeping site's calls
-        // keep their place. Fix: keep the released entry in QueueState until the site's
-        // update sees it land. Here, while the site is still in flight, push that entry
-        // back at the head of the queue, marked paid, so the wake's release sends it
-        // again. A direct call sent with set_var because a release landed beside it
-        // needs the same. probe:
-        // design/review-2026-11-16/repro/core-aux-queuefn-release-lost-at-sleep.gx
-        // prints [10, 15]; with the trigger one cycle later it prints [10, 11, 15].
-        // graphix-fuzz check AGREEs. (core-aux-01)
         self.call.sleep(ctx);
-        let mut s = self.state.lock();
-        if !s.asleep.contains(&self.site) {
-            s.asleep.push(self.site)
-        }
+        let count_write = {
+            let mut s = self.state.lock();
+            s.sleep_site(self.site, ctx.rt.cycle());
+            s.count_write()
+        };
+        write_count(ctx, count_write);
     }
 
     /// Born again, the site makes its calls afresh.
-    // CR claude for claude: [bug/high] A wrapper site reborn by a seq step's next run
-    // keeps its argument bindings and `out`. The run is a birth, so the wrapped call
-    // fires `f` over the previous run's arguments. `seqq t { qf(t) }` answers each run
-    // with the run before's result ([0, 0, 10, 20, ..] where [0, 10, 20, ..] is right).
-    // With `#trigger: never()`, every later run answers at once with the first result
-    // where its queued call should stall. Leave the site with no arguments until its
-    // own call is dispatched or released: release the stored values of
-    // `self.call.args()` (as `Callback::delete` does) and reset `out` to phantom (as
-    // array::group's reborn does). No queuefn pin in lib_tests/core.rs runs under a
-    // seq; add one with the fix. probe:
-    // design/review-2026-11-16/repro/tests-lib-a-queuefn-seq-step-answers-previous-call.gx
-    // (tests-lib-a-01)
     fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
         self.forget(ctx);
+        for &id in self.call.args() {
+            ctx.rt.store_release(&id);
+            ctx.stand(
+                id,
+                TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true)),
+            );
+        }
+        self.arg_state.fill(ArgState::Unset);
+        self.out.clear();
     }
 }
 
@@ -540,8 +590,8 @@ impl QueueFn {
 impl Apply for QueueFn {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         let s = self.state.lock();
-        // the wrapper lambda and queued invocations exist only once a cycle ran
-        if self.lambda.is_some() || !s.queue.is_empty() {
+        // the wrapper lambda and queued or in-flight invocations exist only once a cycle ran
+        if self.lambda.is_some() || !s.queue.is_empty() || !s.in_flight.is_empty() {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         s.pop_count.encode(buf)?;
@@ -599,7 +649,7 @@ impl Apply for QueueFn {
         let trigger_fired =
             seam_tick(from[a::clock].update(ctx)).is_some() && !ctx.event.born();
         if trigger_fired {
-            let popped = self.state.lock().trigger();
+            let popped = self.state.lock().trigger(ctx.rt.cycle());
             release(ctx, popped);
         }
         self.maybe_write_count(ctx);
@@ -666,10 +716,12 @@ fn build_wrapper_apply(
         (0..ftyp.args.len()).map(|i| format_compact!("qa{i}")).collect();
     let names: LPooled<Vec<&str>> = names.iter().map(|n| n.as_str()).collect();
     let call = genn::Callback::through(ctx, &scope, &ftyp, &names, fid, tid)?;
+    let arg_state = SmallVec::from_elem(ArgState::Unset, ftyp.args.len());
     Ok(Box::new(WrapperApply {
         site: SiteId::new(),
         state,
         call,
+        arg_state,
         typ: ftyp,
         out: Resident::phantom(),
     }))
@@ -686,4 +738,161 @@ fn extract_fn_arg_type(env: &Env, ft: &FnType, idx: usize) -> Option<Arc<FnType>
             _ => return None,
         }
     }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{run, testing::prints};
+
+    run!(
+        queuefn_release_kept_across_sleep_in_release_cycle,
+        r#"{
+            let c = 0;
+            c <- select c { n if n < 10 => n + 1, _ => never() };
+            let trig: Any = select c { 2 => null, 7 => null, _ => never() };
+            let calls = "";
+            let q = queuefn(#clock: trig, |x: i64| -> i64 {
+                calls <- x ~ "[calls][x],";
+                x
+            });
+            let mode = uniq(select c { n if n < 2 => `On, n if n < 5 => `Off, _ => `On });
+            let x = select c { 0 => 10, 1 => 11, 5 => 15, _ => never() };
+            let _ = select mode { `On => q(x), `Off => never() };
+            select c { 10 => calls, _ => never() }
+        }"#,
+        prints(r#""10,11,15,""#)
+    );
+
+    run!(
+        queuefn_release_kept_across_sleep_in_landing_cycle,
+        r#"{
+            let c = 0;
+            c <- select c { n if n < 10 => n + 1, _ => never() };
+            let trig: Any = select c { 2 => null, 7 => null, _ => never() };
+            let calls = "";
+            let q = queuefn(#clock: trig, |x: i64| -> i64 {
+                calls <- x ~ "[calls][x],";
+                x
+            });
+            let mode = uniq(select c { n if n < 3 => `On, n if n < 5 => `Off, _ => `On });
+            let x = select c { 0 => 10, 1 => 11, 5 => 15, _ => never() };
+            let _ = select mode { `On => q(x), `Off => never() };
+            select c { 10 => calls, _ => never() }
+        }"#,
+        prints(r#""10,11,15,""#)
+    );
+
+    run!(
+        queuefn_release_one_cycle_blink_no_double_delivery,
+        r#"{
+            let c = 0;
+            c <- select c { n if n < 10 => n + 1, _ => never() };
+            let trig: Any = select c { 2 => null, 7 => null, _ => never() };
+            let calls = "";
+            let q = queuefn(#clock: trig, |x: i64| -> i64 {
+                calls <- x ~ "[calls][x],";
+                x
+            });
+            let mode = uniq(select c { 2 => `Off, _ => `On });
+            let x = select c { 0 => 10, 1 => 11, 5 => 15, _ => never() };
+            let _ = select mode { `On => q(x), `Off => never() };
+            select c { 10 => calls, _ => never() }
+        }"#,
+        prints(r#""10,11,15,""#)
+    );
+
+    run!(
+        queuefn_standing_arg_after_bottom,
+        r#"{
+            let c = 0;
+            c <- select c { n if n < 4 => n + 1, _ => never() };
+            let f = |x: i64, y: i64| -> (i64, i64) (x, y);
+            let q = queuefn(#clock: c, f);
+            let x = 5;
+            let y: [i64, null] = select c { 0 => null, 2 => 7, _ => never() };
+            let rd = f(x, y$);
+            let rq = q(x, y$);
+            let ld = "";
+            ld <- rd ~ "[ld][rd];";
+            let lq = "";
+            lq <- rq ~ "[lq][rq];";
+            select c { 4 => (ld, lq, ld == lq), _ => never() }
+        }"#,
+        prints(r#"["(5, 7);", "(5, 7);", true]"#)
+    );
+
+    run!(
+        queuefn_standing_arg_in_late_arm,
+        r#"{
+            let c = 0;
+            c <- select c { n if n < 6 => n + 1, _ => never() };
+            let f = |x: i64, y: i64| -> (i64, i64) (x, y);
+            let q = queuefn(#clock: c, f);
+            let mode = uniq(select c { n if n < 2 => `A, _ => `B });
+            let rd = select mode { `B => f(c, 2), `A => never() };
+            let rq = select mode { `B => q(c, 2), `A => never() };
+            let ld = "";
+            ld <- rd ~ "[ld][rd];";
+            let lq = "";
+            lq <- rq ~ "[lq][rq];";
+            select c { 6 => (ld == lq, lq), _ => never() }
+        }"#,
+        prints(r#"[true, "(2, 2);(3, 2);(4, 2);(5, 2);"]"#)
+    );
+
+    run!(
+        queuefn_moved_arg_reaches_f_after_wake,
+        r#"{
+            let c = 0;
+            c <- select c { n if n < 8 => n + 1, _ => never() };
+            let f = |x: i64, y: i64| -> (i64, i64) (x, y);
+            let q = queuefn(#clock: c, f);
+            let k = 1;
+            k <- select c { 3 => 2, _ => never() };
+            let mode = uniq(select c { n if n < 2 => `On, n if n < 5 => `Off, _ => `On });
+            let rd = select mode { `On => f(c, k), `Off => never() };
+            let rq = select mode { `On => q(c, k), `Off => never() };
+            let ld = "";
+            ld <- rd ~ "[ld][rd];";
+            let lq = "";
+            lq <- rq ~ "[lq][rq];";
+            select c { 8 => (ld == lq, lq), _ => never() }
+        }"#,
+        prints(r#"[true, "(0, 1);(1, 1);(5, 2);(6, 2);(7, 2);"]"#)
+    );
+
+    run!(
+        queuefn_seq_step_paid_and_unpaid,
+        r#"{
+            let step = 0;
+            step <- select step { n if n < 30 => n + 1, _ => never() };
+            let go = select step { 1 | 10 | 20 => step, _ => never() };
+            let q2 = queuefn(#clock: step, |y: i64| -> i64 y + 1);
+            let r = seq go { let a = q2(go); let b = q2(a); let d = q2(b); (a, b, d) };
+            let log_paid = "";
+            log_paid <- r ~ "[log_paid][r];";
+            let t = select step { n if n < 4 => n, _ => never() };
+            let qf = queuefn(#clock: never(), |x: i64| -> i64 x * 10);
+            let ru = seqq t { qf(t) };
+            let log_unpaid = "";
+            log_unpaid <- ru ~ "[log_unpaid][ru],";
+            select step { 30 => (log_paid, log_unpaid), _ => never() }
+        }"#,
+        prints(r#"["(2, 3, 4);(11, 12, 13);(21, 22, 23);", "0,"]"#)
+    );
+
+    run!(
+        queuefn_seqq_paid_answers_each_run,
+        r#"{
+            let step = 0;
+            step <- select step { n if n < 35 => n + 1, _ => never() };
+            let t = select step { n if n <= 6 => n, _ => never() };
+            let qf = queuefn(#clock: step, |x: i64| -> i64 x * 10);
+            let r = seqq t { qf(t) };
+            let log = "";
+            log <- r ~ "[log][r],";
+            select step { 35 => log, _ => never() }
+        }"#,
+        prints(r#""0,10,20,30,40,50,60,""#)
+    );
 }
