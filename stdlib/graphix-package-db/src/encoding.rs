@@ -1,7 +1,6 @@
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use chrono::DateTime;
-use enumflags2::BitFlags;
 use graphix_compiler::{
     list,
     rep::{self, Kind},
@@ -24,27 +23,61 @@ pub(crate) static ENCODE_MANY_POOL: LazyLock<Pool<Vec<GPooled<Vec<u8>>>>> =
 /// A key nests at most this deep.
 const MAX_DEPTH: usize = 64;
 
+/// A stored value nests at most this deep (matches `typ::cast::MAX_DATA_DEPTH`).
+const MAX_VALUE_DEPTH: usize = 1024;
+
+/// Verify `v` does not nest deeper than `MAX_VALUE_DEPTH`, counting container
+/// levels as `Type::cast_int` does (a native list's spine counts once).
+fn check_value_depth(v: &Value) -> Result<()> {
+    let mut stack: LPooled<Vec<(&Value, usize)>> = LPooled::take();
+    stack.push((v, 0));
+    while let Some((cur, depth)) = stack.pop() {
+        if depth >= MAX_VALUE_DEPTH {
+            bail!("the value is nested deeper than {MAX_VALUE_DEPTH} levels");
+        }
+        let next = depth + 1;
+        match rep::kind(cur) {
+            Some(Kind::Tuple) => {
+                if let Some(elts) = rep::tuple_elems(cur) {
+                    stack.extend(elts.iter().map(|e| (e, next)));
+                }
+            }
+            Some(Kind::Struct) => {
+                if let Some(fields) = rep::struct_fields(cur) {
+                    for f in fields {
+                        if let Some((_, fv)) = rep::field(f) {
+                            stack.push((fv, next));
+                        }
+                    }
+                }
+            }
+            Some(Kind::Variant) => {
+                if let Some((_, payload)) = rep::variant(cur) {
+                    stack.extend(payload.iter().map(|e| (e, next)));
+                }
+            }
+            Some(Kind::List) => {
+                stack.extend(list::heads(cur).map(|e| (e, next)));
+            }
+            None => match cur {
+                Value::Array(a) => stack.extend(a.iter().map(|e| (e, next))),
+                Value::Map(m) => {
+                    for (k, val) in m.into_iter() {
+                        stack.push((k, next));
+                        stack.push((val, next));
+                    }
+                }
+                Value::Error(e) => stack.push((&**e, next)),
+                _ => (),
+            },
+        }
+    }
+    Ok(())
+}
+
 /// `v` stored with its tuple, struct, variant and list kinds preserved.
-// CR claude for claude: [bug/medium] A value is stored at any nesting depth, and a
-// typed read refuses data nested deeper than typ::cast::MAX_DATA_DEPTH (1024):
-// db::insert commits a 1100-deep value that db::get then answers with "can't cast .. no
-// member admits it", for good. pack::write_bytes (fc_write_bytes) has the same gap, and
-// its walk of a 1.5 million deep value exhausts 6 GB. The JSON and TOML writers and db
-// keys refuse at write what their reader cannot read. Refuse a value deeper than
-// MAX_DATA_DEPTH here and in to_marked_data's walk, counting levels as cast_int does,
-// pin 1024 and 1025, and let the union cast name the depth. probe:
-// design/review-2026-11-16/repro/x-unsafe-pack-write-deeper-than-read.gx and
-// x-unsafe-db-value-deeper-than-read.gx (x-unsafe-01)
-// CR claude for claude: [bug/medium] small-pkgs-09 variant: nothing here bounds a
-// stored value's nesting, but db::get reads it back through a cast that refuses data
-// nested past typ::cast::MAX_DATA_DEPTH (1024). So db::insert of a 1100-element user
-// cons list (`type L = [`Cons(i64, L), `Nil]`) is acknowledged, and every later get of
-// the key fails with DbErr. pack::write_bytes (fc_write_bytes) has the same gap against
-// pack::read. Refuse a value nested MAX_DATA_DEPTH or deeper at write, sharing the
-// cast's constant, as json::write refuses its 128th container. probe:
-// design/review-2026-11-16/repro/x-rerun-6-pack-db-deep-write-unreadable.gx
-// (x-rerun-6-03)
 pub(crate) fn encode_value(v: &Value) -> Result<GPooled<Vec<u8>>> {
+    check_value_depth(v)?;
     let mut buf = ENCODE_POOL.take();
     buf.reserve(v.encoded_len());
     v.encode(&mut *buf).map_err(|e| anyhow!("the value cannot be stored: {e}"))?;
@@ -119,19 +152,64 @@ pub(crate) fn decode_key(key_typ: Option<Typ>, mut data: &[u8]) -> Result<Value>
     Ok(v)
 }
 
-// CR claude for claude: [bug/high] A tagged key's type byte is the Typ bit position,
-// which puts decimal after bool, null, the abstract markers, duration and datetime, but
-// the language orders every number, decimal included, before every other kind
-// (netidx-value kind_cmp). So a tree keyed by [decimal, null], or a struct key with an
-// optional decimal field, holds null first: cursors, first/last, pop_min/pop_max,
-// get_lt/get_gt and cursor::range disagree with `<` and array::sort, against mod.gxi's
-// 'Keys are kept in the language's order'. Fix: tag through an order table that puts
-// every numeric type (decimal included) before bool, null and the rest, decode through
-// the same table, and bump META_VERSION. probe:
-// design/review-2026-11-16/repro/http-sqlite-db1-decimal-key-order.gx
-// (http-sqlite-db1-01)
+/// Type tags in the language's kind order: every numeric type (including
+/// decimal) before bool, null and the rest in `Typ` order.
+const TAG_ORDER: [Typ; 25] = [
+    Typ::U8,
+    Typ::I8,
+    Typ::U16,
+    Typ::I16,
+    Typ::U32,
+    Typ::V32,
+    Typ::I32,
+    Typ::Z32,
+    Typ::U64,
+    Typ::V64,
+    Typ::I64,
+    Typ::Z64,
+    Typ::F32,
+    Typ::F64,
+    Typ::Decimal,
+    Typ::Bool,
+    Typ::Null,
+    Typ::Abstract,
+    Typ::Duration,
+    Typ::DateTime,
+    Typ::Map,
+    Typ::Array,
+    Typ::Error,
+    Typ::Bytes,
+    Typ::String,
+];
+
 fn tag(t: Typ) -> u8 {
-    (t as u64).trailing_zeros() as u8
+    match t {
+        Typ::U8 => 0,
+        Typ::I8 => 1,
+        Typ::U16 => 2,
+        Typ::I16 => 3,
+        Typ::U32 => 4,
+        Typ::V32 => 5,
+        Typ::I32 => 6,
+        Typ::Z32 => 7,
+        Typ::U64 => 8,
+        Typ::V64 => 9,
+        Typ::I64 => 10,
+        Typ::Z64 => 11,
+        Typ::F32 => 12,
+        Typ::F64 => 13,
+        Typ::Decimal => 14,
+        Typ::Bool => 15,
+        Typ::Null => 16,
+        Typ::Abstract => 17,
+        Typ::Duration => 18,
+        Typ::DateTime => 19,
+        Typ::Map => 20,
+        Typ::Array => 21,
+        Typ::Error => 22,
+        Typ::Bytes => 23,
+        Typ::String => 24,
+    }
 }
 
 fn write_tagged(v: &Value, buf: &mut Vec<u8>, depth: usize) -> Result<()> {
@@ -140,9 +218,10 @@ fn write_tagged(v: &Value, buf: &mut Vec<u8>, depth: usize) -> Result<()> {
 }
 
 fn read_tagged(data: &mut &[u8], depth: usize) -> Result<Value> {
-    let t = BitFlags::<Typ>::from_bits(1u64 << (take::<1>(data)?[0] & 63))
-        .ok()
-        .and_then(|f| f.exactly_one())
+    let b = take::<1>(data)?[0];
+    let t = TAG_ORDER
+        .get(b as usize)
+        .copied()
         .ok_or_else(|| anyhow!("undecodable key: unknown type tag"))?;
     read_payload(t, data, depth)
 }
@@ -513,6 +592,8 @@ mod test {
             rep::tuple([Value::I64(1), Value::I64(2), Value::I64(0)]),
             rep::structure([("a".into(), Value::I64(0)), ("b".into(), "y".into())]),
             rep::structure([("a".into(), Value::I64(1)), ("b".into(), "x".into())]),
+            rep::structure([("a".into(), dec("1.5")), ("b".into(), "x".into())]),
+            rep::structure([("a".into(), Value::Null), ("b".into(), "x".into())]),
             variant("A", []),
             variant("A", [Value::I64(1)]),
             variant("A", [Value::I64(3)]),
@@ -572,36 +653,77 @@ mod test {
         }
     }
 
-    /// Keys of one type sort as the language orders their values, and keys
-    /// of different types by type, where the language orders numbers by
-    /// value and before every other kind (the db's documented byte order).
+    /// Keys sort as the language orders their values (`Value::cmp`), for
+    /// every pair one `Ordered` key type can hold (skipping pairs of two
+    /// different numeric types, which `Ordered` refuses).
     #[test]
     fn key_bytes_sort_as_values() {
         let vs = values();
+        let is_num = |v: &Value| Typ::get(v).is_number();
+        let has_mixed_nums = |a: &Value, b: &Value| {
+            let mut stack = vec![(a, b)];
+            while let Some((x, y)) = stack.pop() {
+                if is_num(x) && is_num(y) && Typ::get(x) != Typ::get(y) {
+                    return true;
+                }
+                if let (Value::Array(ax), Value::Array(ay)) = (x, y) {
+                    for (ex, ey) in ax.iter().zip(ay.iter()) {
+                        if ex != ey {
+                            stack.push((ex, ey));
+                            break;
+                        }
+                    }
+                }
+            }
+            false
+        };
         for a in &vs {
             for b in &vs {
-                // CR claude for claude: [test-gap/medium] For two keys of different
-                // types this expects Typ's order, which is the encoding's own rule
-                // rather than the language's, so the test cannot fail when the two
-                // differ: values() mixes decimal with null and bool, and it passes
-                // while a [decimal, null] tree misorders. Compare with a.cmp(b) for
-                // every pair one key type can hold (skip only pairs of two different
-                // numeric types, which Ordered refuses), and add a struct key with a
-                // [decimal, null] field. Drop the doc comment's 'the db's documented
-                // byte order': mod.gxi documents the language's order. Found by
-                // reading; the bug it misses is probe:
-                // design/review-2026-11-16/repro/http-sqlite-db1-decimal-key-order.gx
-                // (http-sqlite-db1-02)
-                let want = match Typ::get(a) == Typ::get(b) {
-                    true => a.cmp(b),
-                    false => Typ::get(a).cmp(&Typ::get(b)),
-                };
-                assert_eq!(want, key(a).cmp(&key(b)), "{a} vs {b}");
+                if has_mixed_nums(a, b) {
+                    continue;
+                }
+                assert_eq!(a.cmp(b), key(a).cmp(&key(b)), "{a} vs {b}");
                 if Typ::get(a) == Typ::get(b) {
                     assert_eq!(a.cmp(b), typed(a).cmp(&typed(b)), "typed {a} vs {b}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn tag_order_roundtrips_every_typ() {
+        for (i, &t) in TAG_ORDER.iter().enumerate() {
+            assert_eq!(tag(t) as usize, i, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn encode_value_enforces_max_data_depth() {
+        let mk_nested = |n: usize| {
+            let mut v = Value::Array(ValArray::from([]));
+            for _ in 0..n {
+                v = Value::Array(ValArray::from([v]));
+            }
+            v
+        };
+        assert!(encode_value(&mk_nested(MAX_VALUE_DEPTH - 1)).is_ok());
+        assert!(encode_value(&mk_nested(MAX_VALUE_DEPTH)).is_err());
+
+        // A native list's spine counts as one container level, not per cons cell.
+        let long_list =
+            list::from_iter((0..MAX_VALUE_DEPTH + 100).map(|i| Value::I64(i as i64)));
+        assert!(encode_value(&long_list).is_ok());
+
+        // A user cons list (`Cons(i64, L)`) counts one level per variant.
+        let mk_cons = |n: usize| {
+            let mut v = variant("Nil", []);
+            for i in 0..n {
+                v = variant("Cons", [Value::I64(i as i64), v]);
+            }
+            v
+        };
+        assert!(encode_value(&mk_cons(MAX_VALUE_DEPTH - 1)).is_ok());
+        assert!(encode_value(&mk_cons(MAX_VALUE_DEPTH)).is_err());
     }
 
     #[test]

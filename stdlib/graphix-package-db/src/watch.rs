@@ -142,23 +142,16 @@ impl Changes {
 static LATE: Mutex<()> = Mutex::new(());
 
 /// Write to `trees` with `write`, which records what it changed (tree `i`
-/// is `trees[i]`); each change is sent to the watches whose prefix its key
-/// has before the trees are released. A watch registered while a write
-/// that found none ran gets each key it changed as the tree holds it
+/// is `trees[i]`); on `Ok`, each change is sent to the watches whose prefix
+/// its key has before the trees are released. On `Err`, recorded changes are
+/// discarded so a failed write notifies no watch. A watch registered while a
+/// write that found none ran gets each key it changed as the tree holds it
 /// after, sent under [`LATE`], so the last value a watch receives for a
 /// key is the key's.
-// CR claude for claude: [risk/low] write sends whatever the closure recorded, whether
-// or not the write happened. transaction and apply_batch's failed sled batch clear by
-// hand. But apply_batch's watched path records each key before applying, and its
-// `tree.get(k)?` returns without clearing. So a read error sends changes for a batch
-// that never applied: for example, a db::drop_tree whose sled drop lands between the
-// gets, which the exclusive order lock does not hold off. Have the closure return a
-// Result and clear the changes on Err here, which also retires both manual clears.
-// Found by reading; not run. (db2-05)
-pub(crate) fn write<T>(
+pub(crate) fn write<T, E>(
     trees: &[(&Watches, &sled::Tree)],
-    write: impl FnOnce(&mut Changes) -> T,
-) -> T {
+    write: impl FnOnce(&mut Changes) -> Result<T, E>,
+) -> Result<T, E> {
     let mut order: SmallVec<[&Watches; 4]> = trees.iter().map(|(w, _)| *w).collect();
     order.sort_unstable_by_key(|w| *w as *const Watches);
     order.dedup_by(|a, b| ptr::eq(*a, *b));
@@ -167,6 +160,10 @@ pub(crate) fn write<T>(
     if !exact {
         let _shared: SmallVec<[_; 4]> = order.iter().map(|w| w.order.read()).collect();
         let res = write(&mut changes);
+        if res.is_err() {
+            changes.clear();
+            return res;
+        }
         if order.iter().any(|w| w.watched()) {
             let _late = LATE.lock();
             send(trees, &mut changes, true);
@@ -175,7 +172,11 @@ pub(crate) fn write<T>(
     }
     let _exclusive: SmallVec<[_; 4]> = order.iter().map(|w| w.order.write()).collect();
     let res = write(&mut changes);
-    send(trees, &mut changes, false);
+    if res.is_ok() {
+        send(trees, &mut changes, false);
+    } else {
+        changes.clear();
+    }
     res
 }
 
@@ -198,15 +199,11 @@ pub(crate) fn transaction<T, E>(
         watches.iter().map(|w| &**w).zip(trees.iter()).collect();
     write(&locked, |changes| {
         let changes = RefCell::new(changes);
-        let res = trees.transaction(|tx| {
+        trees.transaction(|tx| {
             let mut changes = changes.borrow_mut();
             changes.clear();
             attempt(tx, &mut changes)
-        });
-        if res.is_err() {
-            changes.borrow_mut().clear();
-        }
-        res
+        })
     })
 }
 

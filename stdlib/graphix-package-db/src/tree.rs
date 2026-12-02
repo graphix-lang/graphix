@@ -234,10 +234,7 @@ impl TreeInner {
                     None => batch.remove(k.clone()),
                 }
             }
-            if let Err(e) = tree.apply_batch(batch) {
-                changes.clear();
-                return Err(e.into());
-            }
+            tree.apply_batch(batch)?;
             Ok(())
         })
     }
@@ -341,7 +338,7 @@ pub(crate) fn meta_key(name: Option<&ArcStr>) -> Result<&str> {
 
 /// The version of the stored form: the meta entry's text and the key
 /// encoding. A tree written under another version does not open.
-const META_VERSION: &str = "3";
+const META_VERSION: &str = "4";
 
 /// The types a tree was opened with, `key` set when its keys are one
 /// primitive type (stored untagged).
@@ -1075,24 +1072,16 @@ impl TreeOpener for FromDb {
             blocking(move || {
                 types.concrete()?;
                 let key = meta_key(name.as_ref())?;
-                let tree = {
+                let wrapped = {
                     let _creating = db.creating.lock();
                     db.open_tree(META_TREE)?.check_or_store(key, &types)?;
-                    match name {
+                    let tree = match name {
                         None => (*db.db).clone(),
                         Some(n) => db.open_tree(n.as_bytes())?,
-                    }
+                    };
+                    wrap_tree(db.clone(), tree, types.key)
                 };
-                // CR claude for claude: [risk/low] wrap_tree registers the tree's Watches
-                // (db.watches) after `creating` is released. A db::drop_tree of the name
-                // can land in between: it drops the sled tree and finds no watches of this
-                // handle to end. This handle then puts a fresh, never-ended Watches under
-                // the name. Its subscriptions never hear "the tree was dropped". The next
-                // db::tree of the name (a new tree, maybe of other types, since the drop
-                // removed the meta) shares that Watches, so its writes reach subscriptions
-                // on the dead handle. Build the TreeInner inside the creating block. Found
-                // by reading; not run. (db2-06)
-                Ok(wrap_tree(db, tree, types.key))
+                Ok(wrapped)
             })
             .await
             .unwrap_or_else(DbError::into_error)

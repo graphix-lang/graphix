@@ -261,6 +261,7 @@ impl Apply for DbSubscribe {
         let t = self.args.value(a::t).cloned();
         match self.args.update(ctx, from) {
             Invocation::Bottom { fresh } => {
+                self.slept = WakeBit::default();
                 self.stop();
                 self.out.set_bottom(fresh)
             }
@@ -281,20 +282,7 @@ impl Apply for DbSubscribe {
             }
             Invocation::Quiet => {
                 // a prefix's error was reported when the subscription fired
-                // CR claude for claude: [bug/high] A wake re-registers the watch
-                // whenever the slept bit is set, even while the subscription is bottom.
-                // Take this sequence: a prefix goes bottom (out set to bottom, watch
-                // stopped), the arm sleeps, and it wakes with its arguments standing.
-                // That leaves abort Some while out holds the bottom's Null. The next
-                // fire of equal arguments takes the identity shortcut and retags that
-                // Null FIRED. A null then reaches the program as Subscription<'k, 'v>,
-                // and its accessors find no bind id and never hear a change. Re-watch
-                // at a wake only while the subscription value stands (out not bottom),
-                // or clear the slept bit in the Bottom arm, so abort Some always means
-                // a fired subscription. probe:
-                // design/review-2026-11-16/repro/db2-subscription-fires-null.gx
-                // (db2-02)
-                if self.slept.take() {
+                if self.slept.take() && !self.out.tag().is_bottom() {
                     let _ = self.watch(ctx);
                 }
                 self.out.ride()
@@ -411,36 +399,23 @@ macro_rules! db_event_accessor {
                 match self.cached.update(ctx, from) {
                     Invocation::Bottom { fresh } => {
                         if let Some(bid) = self.bind_id.take() {
-                            ctx.release_var(bid, self.top_id);
+                            ctx.unref_var(bid, self.top_id);
                         }
                         return self.out.set_bottom(fresh);
                     }
                     // after a sleep, the standing subscription again
                     Invocation::Quiet if self.bind_id.is_some() => (),
-                    // CR claude for claude: [bug/high] The accessors release the
-                    // subscription's bind id with release_var, which also forgets the
-                    // deliveries queued for it (store_release, then forget_writes, then
-                    // custom_updates.forget). But the id is DbSubscribe's, and every
-                    // accessor of the subscription reads it. So each of these drops the
-                    // queued deliveries of every reader: a re-fire of the same tree and
-                    // prefix (which the interface says keeps the subscription), an
-                    // accessor's sleep, a bottom, or a delete. In the probes, 5000
-                    // inserts reach on_change as about 2200 when the prefix re-fires
-                    // every millisecond, and as about 3000 when an on_insert of the
-                    // same subscription sleeps and wakes beside it. Drop the id with
-                    // unref_var here and in sleep, delete and the Bottom arm, keep the
-                    // ref when the id is unchanged, and pin both shapes. probe:
-                    // design/review-2026-11-16/repro/db2-refire-loses-events.gx,
-                    // design/review-2026-11-16/repro/db2-sleeping-accessor-loses-events.gx
-                    // (db2-01)
                     Invocation::Quiet | Invocation::Fired => {
-                        if let Some(bid) = self.bind_id.take() {
-                            ctx.release_var(bid, self.top_id);
-                        }
                         let sub = self.cached.value(crate::sig::$sig::index::sub);
-                        self.bind_id = sub.and_then(extract_sub_bind_id);
-                        if let Some(bid) = self.bind_id {
-                            ctx.ref_var(bid, self.top_id);
+                        let new_bid = sub.and_then(extract_sub_bind_id);
+                        if new_bid != self.bind_id {
+                            if let Some(bid) = self.bind_id.take() {
+                                ctx.unref_var(bid, self.top_id);
+                            }
+                            self.bind_id = new_bid;
+                            if let Some(bid) = self.bind_id {
+                                ctx.ref_var(bid, self.top_id);
+                            }
                         }
                     }
                 }
@@ -460,13 +435,13 @@ macro_rules! db_event_accessor {
             fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
                 self.out = TagValue::phantom();
                 if let Some(bid) = self.bind_id.take() {
-                    ctx.release_var(bid, self.top_id);
+                    ctx.unref_var(bid, self.top_id);
                 }
             }
 
             fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-                if let Some(bid) = self.bind_id {
-                    ctx.release_var(bid, self.top_id);
+                if let Some(bid) = self.bind_id.take() {
+                    ctx.unref_var(bid, self.top_id);
                 }
             }
         }
@@ -869,4 +844,169 @@ mod test {
             ]
         );
     }
+
+    /// A failed `watch::write` discards its recorded changes and notifies no watch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_write_sends_no_changes() {
+        let (_dir, tree) = temp_tree().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let _watch = spawn_watch(&tree, &[], BindId::new(), tx);
+        let t = tree.clone();
+        tokio::task::spawn_blocking(move || {
+            let err: anyhow::Result<()> =
+                crate::watch::write(&[(&t.watches, &t.tree)], |changes| {
+                    changes.record(0, &key(0), None, Some(&value(Value::U64(99))));
+                    anyhow::bail!("simulated write failure")
+                });
+            assert!(err.is_err());
+            t.insert(&key(1), &value(Value::U64(7))).unwrap();
+        })
+        .await
+        .unwrap();
+        let events = received(&mut rx, |e| !e.is_empty()).await;
+        assert!(matches!(
+            &events[..],
+            [DbEvent::Insert { key: Value::U64(1), value: Value::U64(7) }]
+        ));
+    }
+
+    graphix_package_core::run_with_tempdir!(
+        name: decimal_null_key_order,
+        code: r#"{{
+            let d = db::open("{}")$;
+            let t: db::Tree<[decimal, null], i64> = db::tree(d, null)$;
+            let w1 = db::insert(t, null, 1)$;
+            let w2 = db::insert(t, w1 ~ decimal:1.5, 2)$;
+            let first = db::first(w2 ~ t)$;
+            let last = db::last(w2 ~ t)$;
+            (first, last)
+        }}"#,
+        setup: |td| {
+            td.path().join("dec_null.db")
+        },
+        expect: |v: Value| -> Result<()> {
+            assert_eq!(v.to_string(), "[[decimal:1.5, i64:2], [null, i64:1]]");
+            Ok(())
+        }
+    );
+
+    graphix_package_core::run_with_tempdir!(
+        name: subscription_bottom_sleep_wake_refire_not_null,
+        code: r#"{{
+            let d = db::open("{}")$;
+            let t: db::Tree<i64, i64> = db::tree(d, null)$;
+            let denom = 1;
+            let x = 2 / denom;
+            let is_on = true;
+            let sub = select is_on {{
+                true => db::subscription::new(#prefix: x, t),
+                false => never()
+            }};
+            let ch = db::subscription::on_change(sub)$;
+            let sub_is_null = false;
+            sub_is_null <- sub ~ (sub_is_null || "[sub]" == "null");
+            let step = 0;
+            step <- once(sub ~ 1);
+            step <- select step {{ k if k > 0 && k < 8 => k + 1, _ => never() }};
+            denom <- select step {{ 1 => 0, 7 => 1, _ => never() }};
+            is_on <- select step {{ 3 => false, 5 => true, _ => never() }};
+            let _ = db::insert(
+                t,
+                select count(sub) {{ 2 => 2, _ => never() }},
+                20
+            )$;
+            (ch, ch ~ sub_is_null)
+        }}"#,
+        setup: |td| {
+            td.path().join("sub_bottom_sleep.db")
+        },
+        expect: |v: Value| -> Result<()> {
+            assert_eq!(v.to_string(), r#"[[["Insert", i64:2, i64:20]], false]"#);
+            Ok(())
+        }
+    );
+
+    graphix_package_core::run_with_tempdir!(
+        name: subscription_refire_keeps_events,
+        code: r#"{{
+            let d = db::open("{}")$;
+            let t: db::Tree<i64, i64> = db::tree(d, null)$;
+            let prefix: [i64, null] = null;
+            let sub = db::subscription::new(#prefix: prefix, t);
+            let ch = db::subscription::on_change(sub)$;
+            let rec tally = |xs: Array<[`Insert(i64, i64), `Remove(i64)]>| -> (i64, bool) select xs {{
+                [] => (0, false),
+                [`Insert(-1, _), rest..] => {{
+                    let (n, _) = tally(rest);
+                    (n, true)
+                }},
+                [_, rest..] => {{
+                    let (n, done) = tally(rest);
+                    (n + 1, done)
+                }}
+            }};
+            let (batch_n, batch_done) = tally(ch);
+            let seen = 0;
+            seen <- ch ~ (seen + batch_n);
+            let i = never();
+            i <- once(sub ~ 0);
+            i <- select i {{ k if k < 99 => k + 1, _ => never() }};
+            prefix <- i ~ null;
+            let w = db::insert(t, i, i)$;
+            let done_w = select count(w) {{ 100 => -1, _ => never() }};
+            let _ = db::insert(t, done_w, -1)$;
+            select batch_done {{ true => seen + batch_n, false => never() }}
+        }}"#,
+        setup: |td| {
+            td.path().join("sub_refire.db")
+        },
+        expect: |v: Value| -> Result<()> {
+            assert_eq!(v, Value::I64(100));
+            Ok(())
+        }
+    );
+
+    graphix_package_core::run_with_tempdir!(
+        name: subscription_sibling_sleep_keeps_events,
+        code: r#"{{
+            let d = db::open("{}")$;
+            let t: db::Tree<i64, i64> = db::tree(d, null)$;
+            let sub = db::subscription::new(t);
+            let ch = db::subscription::on_change(sub)$;
+            let rec tally = |xs: Array<[`Insert(i64, i64), `Remove(i64)]>| -> (i64, bool) select xs {{
+                [] => (0, false),
+                [`Insert(-1, _), rest..] => {{
+                    let (n, _) = tally(rest);
+                    (n, true)
+                }},
+                [_, rest..] => {{
+                    let (n, done) = tally(rest);
+                    (n + 1, done)
+                }}
+            }};
+            let (batch_n, batch_done) = tally(ch);
+            let seen = 0;
+            seen <- ch ~ (seen + batch_n);
+            let is_on = true;
+            let _ = select is_on {{
+                true => db::subscription::on_insert(sub)$,
+                false => never()
+            }};
+            let i = never();
+            i <- once(sub ~ 0);
+            i <- select i {{ k if k < 99 => k + 1, _ => never() }};
+            is_on <- i ~ !is_on;
+            let w = db::insert(t, i, i)$;
+            let done_w = select count(w) {{ 100 => -1, _ => never() }};
+            let _ = db::insert(t, done_w, -1)$;
+            select batch_done {{ true => seen + batch_n, false => never() }}
+        }}"#,
+        setup: |td| {
+            td.path().join("sub_sibling_sleep.db")
+        },
+        expect: |v: Value| -> Result<()> {
+            assert_eq!(v, Value::I64(100));
+            Ok(())
+        }
+    );
 }
