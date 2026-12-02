@@ -112,6 +112,10 @@ type Chart = {
   style: &[ChartStyle, null]
 };
 
+/// Pixel sizes (`stroke_width`, `point_size`, `bar_width`, `dash`, `gap`,
+/// `margin`, `x_label_area_size`, `y_label_area_size`) clamp to `[0, 4096]`;
+/// `label_offset` clamps to `[-1000, 1000]` percent of radius, and 3D
+/// `projection.scale` clamps to `[0.01, 100]`.
 val chart: fn(
   ?#title: &[string, null],
   ?#x_label: &[string, null],

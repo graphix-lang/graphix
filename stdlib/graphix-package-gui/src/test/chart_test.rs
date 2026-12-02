@@ -14,16 +14,11 @@ fn chart(h: &GuiTestHarness) -> &ChartW {
     h.root.w.as_any().downcast_ref::<ChartW>().expect("a chart")
 }
 
-/// Draw the chart through its program into `state` at `size`, returning
+const CHART_SIZE: Size = Size::new(400.0, 300.0);
+
+/// Draw the chart through its program with `state` at `size`, returning
 /// the plot area the draw recorded.
-// CR claude for claude: [structure/low] draw_in and draw are async fns that await
-// nothing, so their ~50 call sites each carry a dead .await. Size::new(400.0, 300.0) is
-// re-spelled in 17 tests beside draw's own copy. The CursorMoved handle_event call
-// (event, bounds, Cursor::Available) is written out in about a dozen tests although
-// hover_at_fraction already wraps it. Make both plain fns, name the size once as a
-// const, and give the cursor move one helper; draw_in's doc should also say it draws
-// through `state`, not into it. Found by reading; not run. (tests-gui-b-04)
-async fn draw_in(h: &GuiTestHarness, state: &ChartState, size: Size) -> Option<PlotInfo> {
+fn draw_in(h: &GuiTestHarness, state: &ChartState, size: Size) -> Option<PlotInfo> {
     let frame = h.frame_state();
     let theme = GraphixTheme { inner: iced_core::Theme::Dark, overrides: None };
     let bounds = Rectangle::new(Point::ORIGIN, size);
@@ -38,8 +33,22 @@ async fn draw_in(h: &GuiTestHarness, state: &ChartState, size: Size) -> Option<P
     chart(h).plot_info()
 }
 
-async fn draw(h: &GuiTestHarness) -> Option<PlotInfo> {
-    draw_in(h, &ChartState::default(), Size::new(400.0, 300.0)).await
+fn draw(h: &GuiTestHarness) -> Option<PlotInfo> {
+    draw_in(h, &ChartState::default(), CHART_SIZE)
+}
+
+fn move_cursor(
+    state: &mut ChartState,
+    h: &GuiTestHarness,
+    size: Size,
+    p: Point,
+) -> Option<iced_widget::canvas::Action<crate::widgets::Message>> {
+    state.handle_event(
+        chart(h),
+        &iced_core::Event::Mouse(mouse::Event::CursorMoved { position: p }),
+        Rectangle::with_size(size),
+        mouse::Cursor::Available(p),
+    )
 }
 
 fn color_pixels(rgba: &[u8], color: [u8; 3]) -> usize {
@@ -65,7 +74,7 @@ async fn axis_range_renders() -> Result<()> {
          &[chart::line(#label: \"test\", &[(0.0, 1.0)])]",
     )
     .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     Ok(())
 }
 
@@ -77,7 +86,7 @@ async fn empty_line_draws_nothing() -> Result<()> {
     ))
     .await?;
     assert_eq!(chart(&h).mode(), ChartMode::Empty);
-    assert!(draw(&h).await.is_none());
+    assert!(draw(&h).is_none());
     Ok(())
 }
 
@@ -89,7 +98,7 @@ async fn empty_colored_scatter_draws_nothing() -> Result<()> {
     )
     .await?;
     assert_eq!(chart(&h).mode(), ChartMode::Empty);
-    assert!(draw(&h).await.is_none());
+    assert!(draw(&h).is_none());
     Ok(())
 }
 
@@ -102,7 +111,7 @@ async fn candlestick_renders() -> Result<()> {
              {x: 2.0, open: 12.0, high: 14.0, low: 9.0, close: 11.0}])]",
     )
     .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     Ok(())
 }
 
@@ -115,7 +124,7 @@ async fn error_bar_renders() -> Result<()> {
              {x: 2.0, min: 4.0, avg: 6.0, max: 8.0}])]",
     )
     .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     Ok(())
 }
 
@@ -177,33 +186,62 @@ async fn background_color() -> Result<()> {
     )
     .await?;
     assert!(color_pixels(&h.screenshot(400, 200), [255, 0, 255]) > 40_000);
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     Ok(())
 }
 
-// CR claude for claude: [test-gap/low] mesh_style sets show_x_grid: true and
-// show_y_grid: false but asserts only that some bold-green pixels appear. That still
-// holds with both grids drawn, with neither flag honoured, or with disable_x_mesh and
-// disable_y_mesh swapped in configure_mesh, and no other test touches these documented
-// options. Assert the direction: with show_y_grid false, no row of the plot rect is
-// mostly bold green while some column is, and the mirror for show_x_grid false. Found
-// by reading; not run. (tests-gui-b-03)
 #[tokio::test(flavor = "current_thread")]
 async fn mesh_style() -> Result<()> {
-    let mut h = chart_harness(
-        "#width: &`Fill, #height: &`Fixed(200.0), \
-         #style: &chart_style(#mesh: {show_x_grid: true, show_y_grid: false, \
-                   grid_color: null, bold_line_color: color(#r: 0.0, #g: 1.0, #b: 0.0)$, \
-                   axis_color: null, \
-                   label_color: null, label_size: 12.0, \
-                   x_label_area_size: null, x_labels: 5, x_light_lines: 0, \
-                   y_label_area_size: null, y_labels: 5, y_light_lines: 2, \
-                   z_labels: null, z_light_lines: null}), \
-         &[chart::line(&[(0.0, 0.0), (5.0, 5.0)])]",
-    )
-    .await?;
-    assert!(color_pixels(&h.screenshot(400, 200), [0, 255, 0]) > 100);
-    assert!(draw(&h).await.is_some());
+    let has_green_line = |rgba: &[u8], info: &PlotInfo, vertical: bool| {
+        let w = 400usize;
+        let x0 = (info.rect.x.ceil() as usize + 2).min(w);
+        let x1 =
+            ((info.rect.x + info.rect.width).floor() as usize).saturating_sub(2).min(w);
+        let y0 = (info.rect.y.ceil() as usize + 2).min(200);
+        let y1 = ((info.rect.y + info.rect.height).floor() as usize)
+            .saturating_sub(2)
+            .min(200);
+        let is_green = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            rgba[i] < 40 && rgba[i + 1] > 200 && rgba[i + 2] < 40
+        };
+        if vertical {
+            let need = (y1.saturating_sub(y0)) / 2;
+            need > 0
+                && (x0..x1).any(|x| (y0..y1).filter(|&y| is_green(x, y)).count() > need)
+        } else {
+            let need = (x1.saturating_sub(x0)) / 2;
+            need > 0
+                && (y0..y1).any(|y| (x0..x1).filter(|&x| is_green(x, y)).count() > need)
+        }
+    };
+    for (show_x, show_y) in [(true, false), (false, true)] {
+        let mut h = chart_harness(&format_compact!(
+            "#width: &`Fill, #height: &`Fixed(200.0), \
+             #style: &chart_style(#mesh: {{show_x_grid: {show_x}, show_y_grid: {show_y}, \
+                       grid_color: null, bold_line_color: color(#r: 0.0, #g: 1.0, #b: 0.0)$, \
+                       axis_color: null, \
+                       label_color: null, label_size: 12.0, \
+                       x_label_area_size: null, x_labels: 5, x_light_lines: 0, \
+                       y_label_area_size: null, y_labels: 5, y_light_lines: 0, \
+                       z_labels: null, z_light_lines: null}}), \
+             &[chart::line(&[(0.0, 0.0), (5.0, 5.0)])]"
+        ))
+        .await?;
+        let rgba = h.screenshot(400, 200);
+        let info =
+            draw_in(&h, &ChartState::default(), Size::new(400.0, 200.0)).expect("drawn");
+        assert_eq!(
+            has_green_line(&rgba, &info, true),
+            show_x,
+            "x grid ({show_x}, {show_y})"
+        );
+        assert_eq!(
+            has_green_line(&rgba, &info, false),
+            show_y,
+            "y grid ({show_x}, {show_y})"
+        );
+    }
     Ok(())
 }
 
@@ -226,7 +264,7 @@ async fn dark_background_label_colors() -> Result<()> {
          &[chart::line(#label: \"Series\", &[(0.0, 0.0), (5.0, 5.0)])]",
     )
     .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     let mut h = chart_harness(
         "#width: &`Fill, #height: &`Fixed(200.0), \
          #title: &\"Dark Chart\", #x_label: &\"X axis\", \
@@ -254,7 +292,7 @@ async fn legend_style() -> Result<()> {
          &[chart::line(#label: \"Test\", &[(0.0, 0.0), (5.0, 5.0)])]",
     )
     .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     let mut h = chart_harness(
         "#width: &`Fill, #height: &`Fixed(200.0), \
          #style: &chart_style(#legend: { \
@@ -331,21 +369,20 @@ async fn the_tooltip_follows_new_data_under_a_resting_cursor() -> Result<()> {
     )
     .await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
+    let size = CHART_SIZE;
     let bounds = Rectangle::with_size(size);
-    let p = draw_in(&h, &state, size).await.unwrap().rect.center();
+    let p = draw_in(&h, &state, size).unwrap().rect.center();
     let at = mouse::Cursor::Available(p);
-    let moved = iced_core::Event::Mouse(mouse::Event::CursorMoved { position: p });
-    state.handle_event(chart(&h), &moved, bounds, at);
-    assert_eq!(state.tooltip(chart(&h), bounds, at).unwrap().value, "(5.0000, 5.0000)");
+    move_cursor(&mut state, &h, size, p);
+    assert_eq!(state.tooltip(chart(&h), bounds, at).unwrap().value, "(5, 5)");
     let moved_pts = Value::Array(ValArray::from_iter([graphix_compiler::rep::tuple([
         Value::F64(5.0),
         Value::F64(5.1),
     ])]));
     h.set_var("test::pts", moved_pts)?;
     h.drain().await?;
-    draw_in(&h, &state, size).await;
-    assert_eq!(state.tooltip(chart(&h), bounds, at).unwrap().value, "(5.0000, 5.1000)");
+    draw_in(&h, &state, size);
+    assert_eq!(state.tooltip(chart(&h), bounds, at).unwrap().value, "(5, 5.1)");
     Ok(())
 }
 
@@ -360,18 +397,13 @@ async fn a_view_zooms_to_under_a_second() -> Result<()> {
     ] {
         let h = chart_harness(&format_compact!("&[{data}]")).await?;
         let mut state = ChartState::default();
-        let size = Size::new(400.0, 300.0);
+        let size = CHART_SIZE;
         let bounds = Rectangle::with_size(size);
-        let p = draw_in(&h, &state, size).await.unwrap().rect.center();
+        let p = draw_in(&h, &state, size).unwrap().rect.center();
         let at = mouse::Cursor::Available(p);
-        state.handle_event(
-            chart(&h),
-            &Event::Mouse(ME::CursorMoved { position: p }),
-            bounds,
-            at,
-        );
+        move_cursor(&mut state, &h, size, p);
         state.x_view = Some((x0, x0 + span));
-        draw_in(&h, &state, size).await;
+        draw_in(&h, &state, size);
         let wheel =
             ME::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 } };
         state.handle_event(chart(&h), &Event::Mouse(wheel), bounds, at);
@@ -439,7 +471,7 @@ async fn markers_draw_on_every_series_kind() -> Result<()> {
         ]"#,
     )
     .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     Ok(())
 }
 
@@ -470,11 +502,11 @@ async fn non_finite_data_draws() -> Result<()> {
          &[line(&[(0.0, 1.0), (1.0, 1.0 / 0.0), (2.0, 0.0 / 0.0), (3.0, 2.0)])]",
     )
     .await?;
-    let info = draw(&h).await.expect("drawn");
+    let info = draw(&h).expect("drawn");
     let finite = |r: (f64, f64)| r.0.is_finite() && r.1.is_finite() && r.0 < r.1;
     assert!(finite(info.x_range) && finite(info.y_range), "{info:?}");
     let h = chart_harness("&[bar(&[(\"a\", 1.0 / 0.0), (\"b\", 2.0)])]").await?;
-    assert!(draw(&h).await.is_some_and(|i| finite(i.y_range)));
+    assert!(draw(&h).is_some_and(|i| finite(i.y_range)));
     Ok(())
 }
 
@@ -490,7 +522,7 @@ async fn far_points_outside_the_view_draw() -> Result<()> {
          error_bar(&[{x: 1.0, min: -1e300, avg: 0.5, max: 1e300}])]",
     )
     .await?;
-    assert_eq!(draw(&h).await.map(|i| i.y_range), Some((0.0, 1.0)));
+    assert_eq!(draw(&h).map(|i| i.y_range), Some((0.0, 1.0)));
     Ok(())
 }
 
@@ -498,15 +530,15 @@ async fn far_points_outside_the_view_draw() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn degenerate_pies_draw_what_they_can() -> Result<()> {
     let h = chart_harness(r#"&[pie(&[("in", 100.0), ("out", -100.0)])]"#).await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     let h =
         chart_harness(r#"&[pie(#start_angle: 1.0 / 0.0, &[("a", 1.0), ("b", 2.0)])]"#)
             .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     let h = chart_harness(r#"&[pie(&[("a", 0.0), ("b", 0.0)])]"#).await?;
-    assert!(draw(&h).await.is_none());
+    assert!(draw(&h).is_none());
     let h = chart_harness(r#"#title: &"pie", &[pie(&[("a", 1.0)])]"#).await?;
-    let _ = draw_in(&h, &ChartState::default(), Size::new(400.0, 20.0)).await;
+    let _ = draw_in(&h, &ChartState::default(), Size::new(400.0, 20.0));
     Ok(())
 }
 
@@ -520,7 +552,7 @@ async fn zero_and_negative_mesh_counts_draw() -> Result<()> {
         [r#"line(&day1)"#, r#"bar(&[("only", 1.0)])"#, "line(&[(0.0, 1.0), (1.0, 2.0)])"]
     {
         let h = chart_harness(&format!("{style}, &[{data}]")).await?;
-        assert!(draw(&h).await.is_some(), "{data}");
+        assert!(draw(&h).is_some(), "{data}");
     }
     let mut h = chart_harness(&format!(
         "{style}, &[scatter3d(#color: color(#r: 1.0, #g: 0.0, #b: 1.0)$, #point_size: 6.0, \
@@ -542,7 +574,7 @@ let d = [(datetime:"2026-01-01T00:00:00Z", 1.0), (datetime:"+262142-12-31T23:59:
 let result = chart(&[line(&d)])"#,
     )
     .await?;
-    assert!(draw(&h).await.is_some());
+    assert!(draw(&h).is_some());
     Ok(())
 }
 
@@ -554,10 +586,10 @@ async fn a_time_view_past_the_end_of_time_draws() -> Result<()> {
     use chrono::{DateTime, Utc};
     use iced_core::{event::Event, mouse::Event as ME};
     let h = chart_harness("&[line(&day1)]").await?;
-    let size = Size::new(400.0, 300.0);
+    let size = CHART_SIZE;
     let bounds = Rectangle::with_size(size);
     let mut state = ChartState::default();
-    let center = draw_in(&h, &state, size).await.expect("drawn").rect.center();
+    let center = draw_in(&h, &state, size).expect("drawn").rect.center();
     let to = Point::new(center.x - 300.0, center.y);
     let wheel =
         ME::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 } };
@@ -574,7 +606,7 @@ async fn a_time_view_past_the_end_of_time_draws() -> Result<()> {
             mouse::Cursor::Available(p),
         );
     }
-    let drawn = draw_in(&h, &state, size).await.expect("drawn").x_range;
+    let drawn = draw_in(&h, &state, size).expect("drawn").x_range;
     assert_eq!(state.x_view, Some(drawn));
     let start = datetime_ms(&DateTime::<Utc>::MIN_UTC);
     let end = datetime_ms(&DateTime::<Utc>::MAX_UTC);
@@ -585,7 +617,7 @@ async fn a_time_view_past_the_end_of_time_draws() -> Result<()> {
         (start - 2e15, start - 1e15),
     ] {
         state.x_view = Some(view);
-        let (a, b) = draw_in(&h, &state, size).await.expect("drawn").x_range;
+        let (a, b) = draw_in(&h, &state, size).expect("drawn").x_range;
         assert_eq!(b - a, view.1 - view.0, "{view:?}");
     }
     Ok(())
@@ -605,7 +637,7 @@ let result = chart(
     )
     .await?;
     let ms = |d: &str| datetime_ms(&d.parse().unwrap());
-    let x = draw(&h).await.expect("drawn").x_range;
+    let x = draw(&h).expect("drawn").x_range;
     assert_eq!(x, (ms("2024-01-05T00:00:00Z"), ms("2024-01-06T00:00:00Z")));
     Ok(())
 }
@@ -618,10 +650,10 @@ async fn a_view_belongs_to_its_chart() -> Result<()> {
     let numeric = chart_harness("&[line(&[(0.0, 0.0), (10.0, 10.0)])]").await?;
     let time = chart_harness(r#"&[line(&day1)]"#).await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
+    let size = CHART_SIZE;
     let bounds = Rectangle::new(Point::ORIGIN, size);
-    let base = draw_in(&time, &ChartState::default(), size).await.expect("drawn").x_range;
-    let _ = draw_in(&numeric, &state, size).await;
+    let base = draw_in(&time, &ChartState::default(), size).expect("drawn").x_range;
+    let _ = draw_in(&numeric, &state, size);
     let at = mouse::Cursor::Available(Point::new(200.0, 150.0));
     let c = chart(&numeric);
     let _ = state.handle_event(
@@ -630,15 +662,9 @@ async fn a_view_belongs_to_its_chart() -> Result<()> {
         bounds,
         at,
     );
-    let moved = Event::Mouse(ME::CursorMoved { position: Point::new(300.0, 150.0) });
-    let _ = state.handle_event(
-        c,
-        &moved,
-        bounds,
-        mouse::Cursor::Available(Point::new(300.0, 150.0)),
-    );
+    let _ = move_cursor(&mut state, &numeric, size, Point::new(300.0, 150.0));
     assert!(state.x_view.is_some(), "the drag panned");
-    assert_eq!(draw_in(&time, &state, size).await.map(|i| i.x_range), Some(base));
+    assert_eq!(draw_in(&time, &state, size).map(|i| i.x_range), Some(base));
     Ok(())
 }
 
@@ -653,9 +679,9 @@ async fn a_view_belongs_to_its_chart_mode() -> Result<()> {
         let result = chart(&[line(&data)])
     "#).await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
+    let size = CHART_SIZE;
     let bounds = Rectangle::new(Point::ORIGIN, size);
-    draw_in(&h, &state, size).await.expect("numeric plot");
+    draw_in(&h, &state, size).expect("numeric plot");
     let start = Point::new(100.0, 100.0);
     let end = Point::new(200.0, 100.0);
     for (ev, p) in [
@@ -675,7 +701,7 @@ async fn a_view_belongs_to_its_chart_mode() -> Result<()> {
     h.call_callback(change, ValArray::from_iter([Value::Null])).await?;
     assert_eq!(chart(&h).mode(), ChartMode::TimeSeries);
     assert_eq!(state.view_for(chart(&h)).x, None);
-    assert!(draw_in(&h, &state, size).await.expect("time plot").x_range.0 > 1e12);
+    assert!(draw_in(&h, &state, size).expect("time plot").x_range.0 > 1e12);
     Ok(())
 }
 
@@ -687,10 +713,10 @@ async fn double_clicks_are_clicks_in_one_place() -> Result<()> {
     use iced_core::{event::Event, mouse::Event as ME};
     let h = chart_harness("&[line(&[(0.0, 0.0), (10.0, 10.0)])]").await?;
     let c = chart(&h);
-    let size = Size::new(400.0, 300.0);
+    let size = CHART_SIZE;
     let bounds = Rectangle::new(Point::ORIGIN, size);
     let mut state = ChartState::default();
-    let _ = draw_in(&h, &state, size).await;
+    let _ = draw_in(&h, &state, size);
     let away = Event::Mouse(ME::CursorMoved { position: Point::new(1.0, 1.0) });
     let _ = state.handle_event(c, &away, bounds, mouse::Cursor::Unavailable);
     let click = |state: &mut ChartState, p: Point| {
@@ -731,22 +757,20 @@ async fn double_clicks_are_clicks_in_one_place() -> Result<()> {
 /// The bar tooltip reads the hovered slot's category from each series.
 #[tokio::test(flavor = "current_thread")]
 async fn the_bar_tooltip_reads_its_slot() -> Result<()> {
-    use iced_core::{event::Event, mouse::Event as ME};
     let h = chart_harness(
         r#"&[bar(#label: "A", &[("a", 4.0)]), bar(#label: "B", &[("b", 2.0), ("a", 3.0)])]"#,
     )
     .await?;
-    let size = Size::new(400.0, 300.0);
+    let size = CHART_SIZE;
     let mut state = ChartState::default();
-    let info = draw_in(&h, &state, size).await.expect("drawn");
+    let info = draw_in(&h, &state, size).expect("drawn");
     let x = info.rect.x + info.rect.width * 0.875;
     let p = Point::new(x, info.rect.y + info.rect.height / 2.0);
-    let moved = Event::Mouse(ME::CursorMoved { position: p });
     let bounds = Rectangle::new(Point::ORIGIN, size);
     let at = mouse::Cursor::Available(p);
-    let _ = state.handle_event(chart(&h), &moved, bounds, at);
+    let _ = move_cursor(&mut state, &h, size, p);
     let snap = state.tooltip(chart(&h), bounds, at).expect("a bar under the cursor");
-    assert_eq!((snap.label.as_str(), snap.value.as_str()), ("B", "b: 2.00"));
+    assert_eq!((snap.label.as_str(), snap.value.as_str()), ("B", "b: 2"));
     Ok(())
 }
 
@@ -756,7 +780,7 @@ async fn the_bar_tooltip_reads_its_slot() -> Result<()> {
 async fn numeric_and_datetime_series_do_not_mix() -> Result<()> {
     let h = chart_harness(r#"&[line(&[(0.0, 1.0)]), line(&day1)]"#).await?;
     assert_eq!(chart(&h).mode(), ChartMode::Empty);
-    assert!(draw(&h).await.is_none());
+    assert!(draw(&h).is_none());
     Ok(())
 }
 
@@ -927,11 +951,11 @@ async fn kept_charts_keep_their_own_cache() -> Result<()> {
     let tall = chart_harness("&[line(&[(1.0, 1000.0), (2.0, 2000.0)])]").await?;
     let short = chart_harness("&[line(&[(1.0, 1.0), (2.0, 2.0)])]").await?;
     let (mut top, bottom) = (ChartState::default(), ChartState::default());
-    let size = Size::new(400.0, 300.0);
-    let tall_range = draw_in(&tall, &top, size).await.unwrap().y_range;
-    let short_range = draw_in(&short, &bottom, size).await.unwrap().y_range;
-    assert_eq!(draw_in(&short, &top, size).await.unwrap().y_range, short_range);
-    assert_eq!(draw_in(&tall, &bottom, size).await.unwrap().y_range, tall_range);
+    let size = CHART_SIZE;
+    let tall_range = draw_in(&tall, &top, size).unwrap().y_range;
+    let short_range = draw_in(&short, &bottom, size).unwrap().y_range;
+    assert_eq!(draw_in(&short, &top, size).unwrap().y_range, short_range);
+    assert_eq!(draw_in(&tall, &bottom, size).unwrap().y_range, tall_range);
     let event = iced_core::Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
     });
@@ -949,8 +973,8 @@ async fn kept_charts_keep_their_own_cache() -> Result<()> {
 async fn a_cached_chart_discards_a_view_from_its_previous_slot() -> Result<()> {
     let h = chart_harness("&[line(&[(1.0, 1.0), (2.0, 2.0)])]").await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
-    let base = draw_in(&h, &state, size).await.unwrap().y_range;
+    let size = CHART_SIZE;
+    let base = draw_in(&h, &state, size).unwrap().y_range;
     state.handle_event(
         chart(&h),
         &iced_core::Event::Mouse(mouse::Event::WheelScrolled {
@@ -959,8 +983,8 @@ async fn a_cached_chart_discards_a_view_from_its_previous_slot() -> Result<()> {
         Rectangle::with_size(size),
         mouse::Cursor::Available(Point::new(200.0, 150.0)),
     );
-    assert_ne!(draw_in(&h, &state, size).await.unwrap().y_range, base);
-    assert_eq!(draw_in(&h, &ChartState::default(), size).await.unwrap().y_range, base);
+    assert_ne!(draw_in(&h, &state, size).unwrap().y_range, base);
+    assert_eq!(draw_in(&h, &ChartState::default(), size).unwrap().y_range, base);
     Ok(())
 }
 
@@ -974,8 +998,7 @@ async fn a_single_bar_label_is_centered_in_the_plot() -> Result<()> {
         &[bar(&[("only", 5.0)])]"#,
     )
     .await?;
-    let info =
-        draw_in(&h, &ChartState::default(), Size::new(400.0, 200.0)).await.unwrap();
+    let info = draw_in(&h, &ChartState::default(), Size::new(400.0, 200.0)).unwrap();
     let pixels = h.screenshot(400, 200);
     let mut xs = pixels.chunks_exact(4).enumerate().filter_map(|(i, px)| {
         (i / 400 > info.rect.y as usize + info.rect.height as usize
@@ -1009,20 +1032,15 @@ async fn pie_drawing_skips_empty_and_nonpositive_datasets() -> Result<()> {
 async fn pie_tooltip_uses_the_drawn_dataset() -> Result<()> {
     let h = chart_harness(r#"&[pie(&[("first", 1.0)]), pie(&[("other", 2.0)])]"#).await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
-    let info = draw_in(&h, &state, size).await.unwrap();
+    let size = CHART_SIZE;
+    let info = draw_in(&h, &state, size).unwrap();
     let p = info.rect.center();
-    state.handle_event(
-        chart(&h),
-        &iced_core::Event::Mouse(mouse::Event::CursorMoved { position: p }),
-        Rectangle::with_size(size),
-        mouse::Cursor::Available(p),
-    );
+    move_cursor(&mut state, &h, size, p);
     let snap =
         state.tooltip(chart(&h), Rectangle::with_size(size), mouse::Cursor::Available(p));
     let snap = snap.unwrap();
     assert_eq!(snap.label, "first");
-    assert_eq!(snap.value, "1.00 (100.0%)");
+    assert_eq!(snap.value, "1 (100.0%)");
     Ok(())
 }
 
@@ -1030,18 +1048,13 @@ async fn pie_tooltip_uses_the_drawn_dataset() -> Result<()> {
 async fn chart_motion_redraws_only_changed_content() -> Result<()> {
     let h = centered_point_chart().await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
-    let center = draw_in(&h, &state, size).await.unwrap().rect.center();
+    let size = CHART_SIZE;
+    let center = draw_in(&h, &state, size).unwrap().rect.center();
     let away = Point::new(-10.0, -10.0);
     for (p, redraw) in
         [(away, false), (center, true), (center, false), (away, true), (away, false)]
     {
-        let action = state.handle_event(
-            chart(&h),
-            &iced_core::Event::Mouse(mouse::Event::CursorMoved { position: p }),
-            Rectangle::with_size(size),
-            mouse::Cursor::Available(p),
-        );
+        let action = move_cursor(&mut state, &h, size, p);
         assert_eq!(action.is_some(), redraw);
     }
     Ok(())
@@ -1052,8 +1065,8 @@ async fn pie_and_empty_charts_do_not_capture_drags() -> Result<()> {
     for data in [r#"&[pie(&[("a", 1.0)])]"#, "&[]"] {
         let h = chart_harness(data).await?;
         let mut state = ChartState::default();
-        let size = Size::new(400.0, 300.0);
-        draw_in(&h, &state, size).await;
+        let size = CHART_SIZE;
+        draw_in(&h, &state, size);
         assert!(
             state
                 .handle_event(
@@ -1074,8 +1087,8 @@ async fn pie_and_empty_charts_do_not_capture_drags() -> Result<()> {
 async fn unchanged_chart_drag_does_not_redraw() -> Result<()> {
     let h = chart_harness("&[line(&[(1.0, 1.0), (2.0, 2.0)])]").await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
-    draw_in(&h, &state, size).await;
+    let size = CHART_SIZE;
+    draw_in(&h, &state, size);
     let at = Point::new(200.0, 150.0);
     state.handle_event(
         chart(&h),
@@ -1089,14 +1102,7 @@ async fn unchanged_chart_drag_does_not_redraw() -> Result<()> {
         (Point::new(220.0, 150.0), NextFrame),
         (Point::new(220.0, 150.0), Wait),
     ] {
-        let action = state
-            .handle_event(
-                chart(&h),
-                &iced_core::Event::Mouse(mouse::Event::CursorMoved { position: p }),
-                Rectangle::with_size(size),
-                mouse::Cursor::Available(p),
-            )
-            .unwrap();
+        let action = move_cursor(&mut state, &h, size, p).unwrap();
         assert_eq!(action.into_inner().1, redraw);
     }
     Ok(())
@@ -1106,8 +1112,8 @@ async fn unchanged_chart_drag_does_not_redraw() -> Result<()> {
 async fn chart_hover_uses_translated_cursor() -> Result<()> {
     let h = centered_point_chart().await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
-    let p = draw_in(&h, &state, size).await.unwrap().rect.center();
+    let size = CHART_SIZE;
+    let p = draw_in(&h, &state, size).unwrap().rect.center();
     let bounds = Rectangle::new(Point::new(30.0, 500.0), size);
     let at = mouse::Cursor::Available(Point::new(p.x + 30.0, p.y + 500.0));
     state.handle_event(
@@ -1126,8 +1132,8 @@ async fn chart_hover_uses_translated_cursor() -> Result<()> {
 async fn chart_drag_uses_translated_cursor_outside_bounds() -> Result<()> {
     let h = centered_point_chart().await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
-    let info = draw_in(&h, &state, size).await.unwrap();
+    let size = CHART_SIZE;
+    let info = draw_in(&h, &state, size).unwrap();
     let bounds = Rectangle::new(Point::new(30.0, 500.0), size);
     state.handle_event(
         chart(&h),
@@ -1161,16 +1167,11 @@ async fn hover_at_fraction(
 ) -> Result<(PlotInfo, Option<crate::widgets::chart::SnapPoint>)> {
     let h = chart_harness(args).await?;
     let mut state = ChartState::default();
-    let size = Size::new(400.0, 300.0);
-    let info = draw_in(&h, &state, size).await.unwrap();
+    let size = CHART_SIZE;
+    let info = draw_in(&h, &state, size).unwrap();
     let p =
         Point::new(info.rect.x + x * info.rect.width, info.rect.y + y * info.rect.height);
-    state.handle_event(
-        chart(&h),
-        &iced_core::Event::Mouse(mouse::Event::CursorMoved { position: p }),
-        Rectangle::with_size(size),
-        mouse::Cursor::Available(p),
-    );
+    move_cursor(&mut state, &h, size, p);
     Ok((
         info,
         state.tooltip(chart(&h), Rectangle::with_size(size), mouse::Cursor::Available(p)),
@@ -1187,7 +1188,7 @@ async fn bar_hover_anchors_the_visible_value() -> Result<()> {
     .await?;
     let snap = snap.unwrap();
     assert_eq!(snap.pixel.y, info.rect.y);
-    assert_eq!(snap.value, "a: 1000.00");
+    assert_eq!(snap.value, "a: 1000");
     Ok(())
 }
 
@@ -1309,10 +1310,10 @@ async fn grouped_bars_remain_visible_and_hover_their_subslot() -> Result<()> {
     assert!(color_pixels(&rgba, [255, 0, 255]) > 500, "first series hidden");
     assert!(color_pixels(&rgba, [0, 255, 255]) > 500);
     for (x, label, value) in [
-        (0.125, "A", "a: 2.00"),
-        (0.375, "B", "a: 4.00"),
-        (0.625, "A", "b: -2.00"),
-        (0.875, "B", "b: -4.00"),
+        (0.125, "A", "a: 2"),
+        (0.375, "B", "a: 4"),
+        (0.625, "A", "b: -2"),
+        (0.875, "B", "b: -4"),
     ] {
         let (_, snap) = hover_at_fraction(args, x, 0.5).await?;
         let snap = snap.expect("a bar in this sub-slot");
@@ -1322,5 +1323,99 @@ async fn grouped_bars_remain_visible_and_hover_their_subslot() -> Result<()> {
         hover_at_fraction(r#"&[bar(&[("a", 1.0)]), bar(&[("b", 2.0)])]"#, 0.375, 0.5)
             .await?;
     assert!(snap.is_none(), "missing values keep their empty sub-slot");
+    Ok(())
+}
+
+/// A one-label axis over an extreme user range or extreme zoom-out refuses
+/// ranges outside `RANGE_LIMIT` instead of hanging plotters' tick loop.
+#[tokio::test(flavor = "current_thread")]
+async fn one_label_axis_bounds_extreme_ranges_and_zoom_out() -> Result<()> {
+    let h = chart_harness(
+        "#y_range: &{min: -6e307, max: 6e307}, \
+         #style: &chart_style(#mesh: mesh_style(#y_labels: 1)), \
+         &[line(&[(0.0, 1.0), (1.0, 2.0)])]",
+    )
+    .await?;
+    let info = draw(&h).expect("drawn with fallback auto range");
+    assert!(info.y_range.1 < 10.0, "{info:?}");
+
+    let h = chart_harness(
+        "#style: &chart_style(#mesh: mesh_style(#y_labels: 1)), \
+         &[line(&[(0.0, -4e307), (1.0, 4e307)])]",
+    )
+    .await?;
+    let mut state = ChartState::default();
+    let center = draw_in(&h, &state, CHART_SIZE).expect("drawn").rect.center();
+    let bounds = Rectangle::with_size(CHART_SIZE);
+    let wheel = iced_core::Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    for _ in 0..4 {
+        state.handle_event(chart(&h), &wheel, bounds, mouse::Cursor::Available(center));
+        assert!(draw_in(&h, &state, CHART_SIZE).is_some());
+    }
+    Ok(())
+}
+
+/// Redelivering an unchanged dataset data value does not report a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_dataset_data_events_do_not_report_change() -> Result<()> {
+    let mut h = chart_harness("&[line(&[(1.0, 1.0)])]").await?;
+    let (id, val) = match &chart(&h).datasets()[0] {
+        crate::widgets::chart::DatasetEntry::XY { data, .. } => {
+            (data.r.id, data.r.last.clone().unwrap())
+        }
+        _ => panic!("an XY dataset"),
+    };
+    assert!(!super::update_widget(
+        &mut h.root,
+        &h.f.gx,
+        &tokio::runtime::Handle::current(),
+        id,
+        &val,
+    )?);
+    Ok(())
+}
+
+/// Tooltips preserve tiny and huge values instead of rounding to zero or
+/// printing long fixed-decimal strings.
+#[tokio::test(flavor = "current_thread")]
+async fn tooltip_formats_small_and_large_values() -> Result<()> {
+    let (_, snap) = hover_at_fraction(
+        "#x_range: &{min: 0.0, max: 3e20}, #y_range: &{min: 0.0, max: 6e-5}, \
+         &[line(&[(1.5e20, 3e-5)])]",
+        0.5,
+        0.5,
+    )
+    .await?;
+    assert_eq!(snap.unwrap().value, "(1.5e20, 3e-5)");
+
+    let (_, snap) = hover_at_fraction(
+        "#x_range: &{min: 0.0, max: 2.0}, #y_range: &{min: 0.0, max: 2.8e-5}, \
+         &[candlestick(&[{x: 1.0, open: 1.23e-5, high: 1.5e-5, low: 1.0e-5, close: 1.4e-5}])]",
+        0.5,
+        0.5,
+    )
+    .await?;
+    assert_eq!(snap.unwrap().value, "O:1.23e-5 H:1.5e-5 L:1e-5 C:1.4e-5");
+    Ok(())
+}
+
+/// Extreme pixel sizes, pie label offsets, and 3D projection scales clamp
+/// safely instead of overflowing plotters' i32 layout arithmetic.
+#[tokio::test(flavor = "current_thread")]
+async fn extreme_pixel_sizes_and_offsets_clamp() -> Result<()> {
+    for args in [
+        "#style: &chart_style(#margin: 2e9, \
+           #mesh: mesh_style(#x_label_area_size: 2e9, #y_label_area_size: 2e9)), \
+         &[dashed_line(#dash: 3e9, #gap: 3e9, #point_size: 1e12, &[(0.0, 0.0), (1.0, 1.0)])]",
+        r#"&[pie(#label_offset: 1e12, &[("a", 1.0), ("b", 2.0)])]"#,
+        "#projection: &{yaw: 0.5, pitch: 0.5, scale: 1e12}, \
+         #style: &chart_style(#mesh: mesh_style(#x_label_area_size: 2e9, #y_label_area_size: 2e9)), \
+         &[scatter3d(#point_size: 1e12, &[(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)])]",
+    ] {
+        let h = chart_harness(args).await?;
+        let _ = draw(&h);
+    }
     Ok(())
 }

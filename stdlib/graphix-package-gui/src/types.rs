@@ -107,6 +107,11 @@ impl FromValue for SizeV {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowSizeV(Size);
 
+/// The smallest window edge in logical pixels: winit rounds logical sizes
+/// to whole pixels, so an edge under 1.0 can become 0 and fail under
+/// Wayland (`set_window_geometry(0x0)`) or X11 (`CreateWindow`).
+const MIN_WINDOW_EDGE: f32 = 1.0;
+
 /// The largest window edge in logical pixels: X11 takes a window's size
 /// in 16 bits of physical pixels, which this leaves room to scale into.
 const MAX_WINDOW_EDGE: f32 = 8192.;
@@ -114,20 +119,9 @@ const MAX_WINDOW_EDGE: f32 = 8192.;
 impl WindowSizeV {
     pub fn new(size: Size) -> Result<Self> {
         for edge in [size.width, size.height] {
-            // CR claude for claude: [bug/medium] Any positive edge passes here, but
-            // winit rounds the logical size to whole pixels, so an edge under 0.5
-            // becomes 0. Under Wayland, set_window_geometry(0x0) is a protocol error:
-            // the compositor drops the connection, every window of the program closes
-            // and the GUI ends with 'Exit Failure: 1' (misreported as 'gpu init: no
-            // suitable GPU adapter' when it happens at creation). Under X11,
-            // CreateWindow fails. `reported` lets a 1 px window at scale 3 (0.33)
-            // through too. Fix: a MIN_WINDOW_EDGE of 1.0 beside MAX_WINDOW_EDGE, and a
-            // sub-pixel case in window_sizes_fit_the_window_system. probe:
-            // design/review-2026-11-16/repro/gui-core-subpixel-window-size.sh
-            // (gui-core-02)
-            if !(edge > 0. && edge <= MAX_WINDOW_EDGE) {
+            if !(edge >= MIN_WINDOW_EDGE && edge <= MAX_WINDOW_EDGE) {
                 bail!(
-                    "a window edge must be positive and at most {MAX_WINDOW_EDGE}, not {edge}"
+                    "a window edge must be between {MIN_WINDOW_EDGE} and {MAX_WINDOW_EDGE}, not {edge}"
                 )
             }
         }
@@ -722,9 +716,12 @@ mod tests {
     #[test]
     fn window_sizes_fit_the_window_system() {
         let size = |w, h| Value::from(SizeV(Size::new(w, h))).cast_to::<WindowSizeV>();
-        for (w, h) in [(70000., 10.), (10., 0.), (-5., 10.), (10., 8193.)] {
+        for (w, h) in
+            [(70000., 10.), (10., 0.), (-5., 10.), (10., 8193.), (0.33, 10.), (10., 0.99)]
+        {
             assert!(size(w, h).is_err(), "{w} x {h}");
         }
+        assert_eq!(size(1., 1.).unwrap(), WindowSizeV(Size::new(1., 1.)));
         assert_eq!(size(800., 8192.).unwrap(), WindowSizeV(Size::new(800., 8192.)));
     }
 
@@ -735,7 +732,8 @@ mod tests {
         use winit::dpi::PhysicalSize;
         let reported =
             |w, h, scale| WindowSizeV::reported(PhysicalSize::new(w, h), scale);
-        for (w, h, scale) in [(0, 0, 1.), (800, 0, 1.), (9000, 600, 1.), (20000, 600, 2.)]
+        for (w, h, scale) in
+            [(0, 0, 1.), (800, 0, 1.), (1, 1, 3.), (9000, 600, 1.), (20000, 600, 2.)]
         {
             assert_eq!(reported(w, h, scale), None, "{w} x {h} at {scale}");
         }

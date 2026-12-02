@@ -131,22 +131,18 @@ fn ticks(n: i64, min: usize) -> usize {
     n.clamp(min as i64, MAX_TICKS) as usize
 }
 
-/// A size in pixels as plotters takes it: a positive size rounds to at
-/// least one pixel, anything else is none.
-// CR claude for claude: [bug/low] pixels bounds a size below but not above, while
-// plotters reads every u32 size as an i32 and lays out in i32. `chart_style(#margin:
-// 2e9)` gets through ChartBuilder::margin, and then DrawingArea::dim_in_pixel subtracts
-// x0 = 2e9 from x1 = width - 2e9 and overflows, which panics in dev and soak builds. A
-// size at or above 2^31 wraps negative and becomes 0 instead, so `dashed_line(#dash:
-// 3e9)` draws nothing. The same class covers: label areas sized `s as u32` in
-// label_areas and draw_3d_chart; a pie's label_offset (plotters' label x saturates,
-// then `mid_coord.0 -= label_size.0` overflows); a 3D projection scale (projected
-// depths saturate and draw_axis_line adds two of them); and a point_size of 1e12, which
-// makes each marker a circle of u32::MAX pixels. Bound these where they are read, as
-// TextSizeV bounds font sizes at 4096 pixels, and document the bound in chart.gxi.
-// Found by reading; not run. (gui-chart-04)
+/// Largest pixel size passed to plotters, keeping every i32 layout
+/// calculation away from overflow.
+const MAX_PIXELS: f64 = 4096.0;
+
+/// A size in pixels as plotters takes it: a finite positive size clamps
+/// to `[1, MAX_PIXELS]`, anything else is 0.
 pub(crate) fn pixels(size: f64) -> u32 {
-    if size > 0.0 { (size.round() as u32).max(1) } else { 0 }
+    if size.is_finite() && size > 0.0 {
+        (size.min(MAX_PIXELS).round() as u32).max(1)
+    } else {
+        0
+    }
 }
 
 fn stroke(style: &SeriesStyleV) -> u32 {
@@ -245,7 +241,7 @@ fn label_areas<DB: DrawingBackend>(
         estimate_text(if lo.len() > hi.len() { &lo } else { &hi }, label_sz);
     let auto_y = if descs.1 { tick_w + tick_h + 15 } else { tick_w + 8 };
     let auto_x = if descs.0 { tick_h * 2 + x_pad.0 } else { tick_h + x_pad.1 };
-    let size = |s: Option<f64>, auto: u32| s.map_or(auto, |s| s as u32);
+    let size = |s: Option<f64>, auto: u32| s.map_or(auto, pixels);
     builder.x_label_area_size(size(mesh.and_then(|m| m.x_label_area_size), auto_x));
     builder.y_label_area_size(size(mesh.and_then(|m| m.y_label_area_size), auto_y));
 }
@@ -948,7 +944,7 @@ fn draw_pie_chart<DB: DrawingBackend>(
         pie.percentages(("sans-serif", label_sz * 0.9).into_font());
     }
     if let Some(offset) = pie_style.label_offset.filter(|o| o.is_finite()) {
-        pie.label_offset(radius * offset / 100.0);
+        pie.label_offset(radius * offset.clamp(-1000.0, 1000.0) / 100.0);
     }
     if let Err(e) = area.draw(&pie) {
         error!("chart draw pie: {e:?}");
@@ -976,7 +972,7 @@ fn draw_3d_chart<DB: DrawingBackend>(
     let y = user_range(w.drawn.y_range.t.as_ref()).unwrap_or(auto_y);
     let (z_min, z_max) = user_range(w.drawn.z_range.t.as_ref()).unwrap_or(auto_z);
     let mesh_style = cs.and_then(|s| s.mesh.as_ref());
-    let size = |s: Option<f64>| s.map_or(30, |s| s as u32);
+    let size = |s: Option<f64>| s.map_or(30, pixels);
     builder.x_label_area_size(size(mesh_style.and_then(|m| m.x_label_area_size)));
     builder.y_label_area_size(size(mesh_style.and_then(|m| m.y_label_area_size)));
     let mut chart = match builder.build_cartesian_3d(x.0..x.1, z_min..z_max, y.0..y.1) {
@@ -989,13 +985,19 @@ fn draw_3d_chart<DB: DrawingBackend>(
     let proj = w.drawn.projection.t.as_ref().and_then(|o| o.0.as_ref());
     chart.with_projection(|mut pb| {
         if let Some(p) = proj {
-            pb.yaw = p.yaw.unwrap_or(pb.yaw);
-            pb.pitch = p.pitch.unwrap_or(pb.pitch);
-            pb.scale = p.scale.unwrap_or(pb.scale);
+            if let Some(yaw) = p.yaw.filter(|v| v.is_finite()) {
+                pb.yaw = yaw;
+            }
+            if let Some(pitch) = p.pitch.filter(|v| v.is_finite()) {
+                pb.pitch = pitch;
+            }
+            if let Some(scale) = p.scale.filter(|v| v.is_finite() && *v > 0.0) {
+                pb.scale = scale;
+            }
         }
         pb.yaw += view.yaw;
         pb.pitch += view.pitch;
-        pb.scale *= view.scale;
+        pb.scale = (pb.scale * view.scale).clamp(0.01, 100.0);
         pb.into_matrix()
     });
     {
@@ -1279,9 +1281,9 @@ mod grouped_tests {
         let info = w.plot_info.get().unwrap();
         let bounds = iced_core::Rectangle::with_size(iced_core::Size::new(400.0, 300.0));
         for (x, value) in [
-            (0.125, Some("a: 2.00")),
-            (0.375, Some("a: 4.00")),
-            (0.625, Some("b: -2.00")),
+            (0.125, Some("a: 2")),
+            (0.375, Some("a: 4")),
+            (0.625, Some("b: -2")),
             (0.875, None),
         ] {
             let p = iced_core::Point::new(

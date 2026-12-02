@@ -130,23 +130,17 @@ async fn circle_with_stroke_only() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-// CR claude for claude: [test-gap/low] The stroke is black on the black background the
-// screenshot clears to, so this test sees only the fill: a Circle arm that dropped the
-// stroke whenever a fill is set would pass. Draw the stroke in a colour (e.g. red,
-// width 3, radius 10, as `circle_with_stroke_only` does) and probe a ring pixel for it,
-// e.g. (7, 7), and an inner pixel for the fill, e.g. (2, 2). Found by reading; not run.
-// (tests-gui-a-04)
 async fn circle_with_both() -> Result<()> {
     let mut h = canvas_harness(
         1,
         concat!(
-            "`Circle({center: {x: 0.0, y: 0.0}, radius: 5.0, ",
+            "`Circle({center: {x: 0.0, y: 0.0}, radius: 10.0, ",
             "fill: color(#r: 1.0, #g: 1.0, #b: 1.0, #a: 1.0)$, ",
-            "stroke: {color: color(#r: 0.0, #g: 0.0, #b: 0.0, #a: 1.0)$, width: 1.0}})",
+            "stroke: {color: color(#r: 1.0, #g: 0.0, #b: 0.0, #a: 1.0)$, width: 3.0}})",
         ),
     )
     .await?;
-    draws(&mut h, &[(1, 1, WHITE)]);
+    draws(&mut h, &[(2, 2, WHITE), (7, 7, RED)]);
     Ok(())
 }
 
@@ -331,6 +325,40 @@ async fn canvas_overflowing_filled_rectangle_is_skipped() -> Result<()> {
     )
     .await?;
     h.render();
+    assert!(invalid_geometry(&h));
+    Ok(())
+}
+
+/// Redelivering the same shapes value does not re-parse, report a change,
+/// or clear the invalid-geometry marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_canvas_shapes_do_not_report_change() -> Result<()> {
+    let mut h = canvas_harness(
+        1,
+        "`Rect({top_left: {x: 300000000000000000000000000000000000000.0, y: 0.0}, \
+         size: {width: 300000000000000000000000000000000000000.0, height: 10.0}, \
+         fill: color(#g: 1.0)$, stroke: null})",
+    )
+    .await?;
+    h.render();
+    assert!(invalid_geometry(&h));
+    let (id, val) = {
+        let r = h
+            .root
+            .w
+            .as_any()
+            .downcast_ref::<crate::widgets::canvas::CanvasW>()
+            .expect("canvas")
+            .shapes_ref();
+        (r.id, r.last.clone().expect("shapes value"))
+    };
+    assert!(!super::update_widget(
+        &mut h.root,
+        &h.f.gx,
+        &tokio::runtime::Handle::current(),
+        id,
+        &val,
+    )?);
     assert!(invalid_geometry(&h));
     Ok(())
 }

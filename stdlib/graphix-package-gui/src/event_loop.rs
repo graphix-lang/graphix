@@ -110,6 +110,7 @@ fn mouse_interaction_to_cursor(interaction: mouse::Interaction) -> CursorIcon {
 /// All GUI state, implementing winit's ApplicationHandler.
 struct GuiHandler {
     gx: GXHandle,
+    session: crate::GuiSessionId,
     root_exp: CompExp,
     gpu: Option<GpuState>,
     rt: tokio::runtime::Handle,
@@ -503,9 +504,11 @@ impl ApplicationHandler<ToGui> for GuiHandler {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ToGui) {
         match event {
-            ToGui::Stop(tx) => {
-                if !tx.is_closed() {
-                    let _ = tx.send(());
+            ToGui::Stop(session, tx) => {
+                if crate::stop_matches(self.session, session, tx.as_ref()) {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
                     self.finish(event_loop, Ok(Ended::Requested));
                 }
             }
@@ -595,6 +598,7 @@ thread_local! {
 
 pub(crate) fn run(
     gx: GXHandle,
+    session: crate::GuiSessionId,
     root_exp: CompExp,
     proxy_tx: oneshot::Sender<Result<EventLoopProxy<ToGui>>>,
     stop: Stop,
@@ -613,13 +617,17 @@ pub(crate) fn run(
     };
     let proxy = event_loop.create_proxy();
     let _ = crate::REDRAW_WAKER.set(crate::RedrawWaker::new(proxy.clone()));
-    let _ = proxy_tx.send(Ok(proxy));
+    if proxy_tx.send(Ok(proxy)).is_err() {
+        EVENT_LOOP.with(|l| *l.borrow_mut() = Some(Ok(event_loop)));
+        return;
+    }
     let resize_proxy = event_loop.create_proxy();
     let (resize_end_tx, resize_end_rx) = mpsc::unbounded_channel();
     let resize_end_proxy = event_loop.create_proxy();
     rt.spawn(resize_end_debounce(resize_end_rx, resize_end_proxy));
     let mut handler = GuiHandler {
         gx,
+        session,
         root_exp,
         gpu: None,
         rt,

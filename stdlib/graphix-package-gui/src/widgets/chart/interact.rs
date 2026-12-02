@@ -496,16 +496,19 @@ fn nearest(chart: &ChartW, cursor: Point) -> Option<Hit> {
     best.or(bar).or(pie)
 }
 
+/// Format a finite value for a tooltip without losing small non-zero
+/// magnitudes to fixed decimals or printing long strings for large ones.
+fn fmt_tooltip_val(v: f64) -> CompactString {
+    let v = if v == 0.0 { 0.0 } else { v };
+    let mag = v.abs();
+    if mag >= 1e7 || (mag > 0.0 && mag < 1e-3) {
+        format_compact!("{v:e}")
+    } else {
+        format_compact!("{v}")
+    }
+}
+
 /// The tooltip of the point `hit`.
-// CR claude for claude: [bug/low] The tooltip prints values with fixed decimals:
-// `{x:.4}`/`{y:.4}` for an XY point, and `{:.2}` for candles, error bars, bars and pie
-// slices. A point at y = 3e-5 reads `(1.0000, 0.0000)`, a candle priced 0.0000123 reads
-// `O:0.00 H:0.00 L:0.00 C:0.00`, and x = 1.5e20 prints 21 integer digits. The axes
-// beside the tooltip write the same values through TickFormat, and the tooltip, the
-// place to read an exact value, should never show zero for a non-zero one. Format
-// tooltip numbers with a significant-digit rule (TickFormat over the plot's ranges, or
-// `{}`'s shortest round-trip form). Update the chart_test.rs pins that hold the fixed
-// forms. Found by reading; not run. (gui-chart-03)
 fn describe(chart: &ChartW, hit: Hit) -> Option<SnapPoint> {
     let ds = chart.datasets.get(hit.ds)?;
     let categories = chart.bar_categories();
@@ -518,9 +521,10 @@ fn describe(chart: &ChartW, hit: Hit) -> Option<SnapPoint> {
         DatasetEntry::XY { data, .. } => {
             let d = data.t.as_ref()?;
             let (x, y) = *d.pts.get(hit.at)?;
+            let fy = fmt_tooltip_val(y);
             let v = match d.time {
-                true => format_compact!("({}, {y:.4})", time(x)),
-                false => format_compact!("({x:.4}, {y:.4})"),
+                true => format_compact!("({}, {fy})", time(x)),
+                false => format_compact!("({}, {fy})", fmt_tooltip_val(x)),
             };
             (series(), v)
         }
@@ -528,11 +532,11 @@ fn describe(chart: &ChartW, hit: Hit) -> Option<SnapPoint> {
             let d = data.t.as_ref()?;
             let p = *d.pts.get(hit.at)?;
             let ohlc = format_compact!(
-                "O:{:.2} H:{:.2} L:{:.2} C:{:.2}",
-                p.open,
-                p.high,
-                p.low,
-                p.close
+                "O:{} H:{} L:{} C:{}",
+                fmt_tooltip_val(p.open),
+                fmt_tooltip_val(p.high),
+                fmt_tooltip_val(p.low),
+                fmt_tooltip_val(p.close),
             );
             let v = match d.time {
                 true => format_compact!("{}: {ohlc}", time(p.x)),
@@ -543,7 +547,12 @@ fn describe(chart: &ChartW, hit: Hit) -> Option<SnapPoint> {
         DatasetEntry::ErrorBar { data, .. } => {
             let d = data.t.as_ref()?;
             let p = *d.pts.get(hit.at)?;
-            let eb = format_compact!("avg:{:.2} [{:.2}, {:.2}]", p.avg, p.min, p.max);
+            let eb = format_compact!(
+                "avg:{} [{}, {}]",
+                fmt_tooltip_val(p.avg),
+                fmt_tooltip_val(p.min),
+                fmt_tooltip_val(p.max),
+            );
             let v = match d.time {
                 true => format_compact!("{}: {eb}", time(p.x)),
                 false => eb,
@@ -554,14 +563,17 @@ fn describe(chart: &ChartW, hit: Hit) -> Option<SnapPoint> {
             let cat = categories.get(hit.at)?;
             let v = chart.bars.value(hit.ds, hit.at)?;
             let label = style.label.as_deref().unwrap_or(cat);
-            (CompactString::from(label), format_compact!("{cat}: {v:.2}"))
+            (CompactString::from(label), format_compact!("{cat}: {}", fmt_tooltip_val(v)))
         }
         DatasetEntry::Pie { data, .. } => {
             let bd = data.t.as_ref()?;
             let total: f64 = pie_slices(bd).map(|(_, v)| v).sum();
             let (cat, v) = pie_slices(bd).nth(hit.at)?;
             let pct = v / total * 100.0;
-            (CompactString::from(cat), format_compact!("{v:.2} ({pct:.1}%)"))
+            (
+                CompactString::from(cat),
+                format_compact!("{} ({pct:.1}%)", fmt_tooltip_val(v)),
+            )
         }
         DatasetEntry::Scatter3D { .. }
         | DatasetEntry::Line3D { .. }

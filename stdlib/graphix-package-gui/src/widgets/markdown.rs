@@ -52,8 +52,18 @@ impl super::GuiWidget for MarkdownW {
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
-        let mut changed = self.p.update(id, v).context("markdown")?;
-        if id == self.p.content.r.id {
+        let content_changed =
+            self.p.content.update_changed(id, v).context("markdown content")?.is_some();
+        let mut changed = content_changed
+            | self.p.spacing.update_changed(id, v).context("markdown spacing")?.is_some()
+            | self
+                .p
+                .text_size
+                .update_changed(id, v)
+                .context("markdown text_size")?
+                .is_some()
+            | self.p.width.update_changed(id, v).context("markdown width")?.is_some();
+        if content_changed {
             self.items = Self::parse(&self.p);
         }
         self.on_link

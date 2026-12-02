@@ -13,6 +13,8 @@ use graphix_compiler::{
 use graphix_package::{CustomDisplay, Stop};
 use log::error;
 use netidx::publisher::Value;
+use netidx_core::atomic_id;
+use serde_derive::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use triomphe::Arc;
 use winit::{event_loop::EventLoopProxy, window::WindowId};
@@ -30,6 +32,8 @@ pub mod window;
 #[cfg(test)]
 mod test;
 
+atomic_id!(GuiSessionId);
+
 pub(crate) enum ToGui {
     Update(ExprId, Value),
     /// Render tick during a resize drag; the size comes from the
@@ -44,7 +48,7 @@ pub(crate) enum ToGui {
     /// The runtime went idle, every update before it delivered: an edit a
     /// widget sent and saw answered but not echoed is rejected.
     Idle,
-    Stop(oneshot::Sender<()>),
+    Stop(GuiSessionId, Option<oneshot::Sender<()>>),
 }
 
 /// Thread-safe, cheaply cloned handle for widgets that update view
@@ -69,19 +73,26 @@ impl RedrawWaker {
 pub(crate) static REDRAW_WAKER: std::sync::OnceLock<RedrawWaker> =
     std::sync::OnceLock::new();
 
-// CR claude for claude: [bug/medium] Nothing stops this Gui's event loop when the Gui
-// is dropped without clear(), and event_loop::run ignores a failed proxy_tx.send. The
-// shell's script loop selects load_env, which holds Output::from_expr, against SIGTERM
-// and Ctrl-C. A signal during Gui::start or Output::chosen therefore drops the display
-// unseen: the tokio thread ends, and the main thread stays in the winit loop forever
-// with no window. Fix: run returns when proxy_tx.send fails, and Gui gets a Drop that
-// sends a Stop naming its session (an id per run in GuiHandler) so a stale one cannot
-// end a later session. probe:
-// design/review-2026-11-16/repro/gui-core-sigterm-at-start-orphans-event-loop.sh
-// (gui-core-03)
 struct Gui {
+    session: GuiSessionId,
     proxy: EventLoopProxy<ToGui>,
     done: oneshot::Receiver<()>,
+}
+
+impl Drop for Gui {
+    fn drop(&mut self) {
+        if matches!(self.done.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            let _ = self.proxy.send_event(ToGui::Stop(self.session, None));
+        }
+    }
+}
+
+pub(crate) fn stop_matches(
+    active: GuiSessionId,
+    target: GuiSessionId,
+    tx: Option<&oneshot::Sender<()>>,
+) -> bool {
+    active == target && tx.is_none_or(|tx| !tx.is_closed())
 }
 
 async fn wait_for_stop(rx: oneshot::Receiver<()>, done: &mut oneshot::Receiver<()>) {
@@ -109,6 +120,19 @@ mod shutdown_tests {
         .expect("clear waited for a stopped event loop");
         assert!(stop_tx.is_closed());
     }
+
+    #[test]
+    fn stop_only_ends_its_own_session() {
+        let s1 = GuiSessionId::new();
+        let s2 = GuiSessionId::new();
+        assert!(stop_matches(s1, s1, None));
+        assert!(!stop_matches(s2, s1, None));
+        let (tx, rx) = oneshot::channel();
+        assert!(stop_matches(s1, s1, Some(&tx)));
+        assert!(!stop_matches(s2, s1, Some(&tx)));
+        drop(rx);
+        assert!(!stop_matches(s1, s1, Some(&tx)));
+    }
 }
 
 impl Gui {
@@ -120,17 +144,18 @@ impl Gui {
         run_on_main: graphix_package::MainThreadHandle,
     ) -> Result<Self> {
         let gx = gx.clone();
+        let session = GuiSessionId::new();
         let (proxy_tx, proxy_rx) = oneshot::channel();
         let (done_tx, done) = oneshot::channel();
         let rt_handle = tokio::runtime::Handle::current();
         run_on_main
             .run(Box::new(move || {
-                event_loop::run(gx, root, proxy_tx, stop, rt_handle);
+                event_loop::run(gx, session, root, proxy_tx, stop, rt_handle);
                 let _ = done_tx.send(());
             }))
             .context("a gui needs the main thread")?;
         let proxy = proxy_rx.await.context("the event loop did not start")??;
-        Ok(Self { proxy, done })
+        Ok(Self { session, proxy, done })
     }
 
     fn update(&self, id: ExprId, v: Value) {
@@ -147,7 +172,7 @@ impl CustomDisplay for Gui {
             return;
         }
         let (tx, rx) = oneshot::channel::<()>();
-        let _ = self.proxy.send_event(ToGui::Stop(tx));
+        let _ = self.proxy.send_event(ToGui::Stop(self.session, Some(tx)));
         wait_for_stop(rx, &mut self.done).await;
     }
 

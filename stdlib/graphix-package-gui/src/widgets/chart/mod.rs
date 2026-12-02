@@ -50,6 +50,31 @@ graphix_compiler::rt::props! {
     }
 }
 
+impl Drawn {
+    fn update_changed(&mut self, id: ExprId, v: &Value) -> Result<bool> {
+        let mut changed = false;
+        changed |= self.projection.update_changed(id, v).context("projection")?.is_some();
+        changed |= self.style.update_changed(id, v).context("style")?.is_some();
+        changed |= self.title.update_changed(id, v).context("title")?.is_some();
+        changed |= self.x_label.update_changed(id, v).context("x_label")?.is_some();
+        changed |= self.x_range.update_changed(id, v).context("x_range")?.is_some();
+        changed |= self.y_label.update_changed(id, v).context("y_label")?.is_some();
+        changed |= self.y_range.update_changed(id, v).context("y_range")?.is_some();
+        changed |= self.z_label.update_changed(id, v).context("z_label")?.is_some();
+        changed |= self.z_range.update_changed(id, v).context("z_range")?.is_some();
+        Ok(changed)
+    }
+}
+
+impl Size {
+    fn update_changed(&mut self, id: ExprId, v: &Value) -> Result<bool> {
+        let mut changed = false;
+        changed |= self.height.update_changed(id, v).context("height")?.is_some();
+        changed |= self.width.update_changed(id, v).context("width")?.is_some();
+        Ok(changed)
+    }
+}
+
 pub(crate) struct ChartW {
     gx: GXHandle,
     datasets_ref: Ref,
@@ -168,30 +193,25 @@ impl GuiWidget for ChartW {
             self.cache.clear();
             changed = true;
         }
-        // CR claude for claude: [perf/medium] Every delivery of a dataset's data
-        // reference is taken with TRef::update. So an unchanged value re-converts the
-        // whole series (XYData::from_value and the like), clears the plot cache and
-        // reports a change, and the window then redraws and re-renders every series
-        // through plotters. A place reference re-delivers its element at every write of
-        // its root: the cell the GUI reads is published on every root fire, see
-        // ByRef::update's `moved`. So `line(&st.hist)` re-parses and redraws the chart
-        // whenever only `st.status` is written. The datasets array is already
-        // deduplicated above. Take the data refs with TRef::update_changed, as
-        // window.rs does for its props, and give props! the same path for Drawn and
-        // Size. probe: design/review-2026-11-16/repro/gui-chart-place-ref-refires.gx
-        // shows `*(&s.hist)` firing once per sibling write. The chart's re-render was
-        // found by reading. (gui-chart-02)
         for ds in self.datasets.iter_mut() {
             let updated = match ds {
-                DatasetEntry::XY { data, .. } => data.update(id, v)?.is_some(),
+                DatasetEntry::XY { data, .. } => data.update_changed(id, v)?.is_some(),
                 DatasetEntry::Bar { data, .. } | DatasetEntry::Pie { data, .. } => {
-                    data.update(id, v)?.is_some()
+                    data.update_changed(id, v)?.is_some()
                 }
-                DatasetEntry::Candlestick { data, .. } => data.update(id, v)?.is_some(),
-                DatasetEntry::ErrorBar { data, .. } => data.update(id, v)?.is_some(),
+                DatasetEntry::Candlestick { data, .. } => {
+                    data.update_changed(id, v)?.is_some()
+                }
+                DatasetEntry::ErrorBar { data, .. } => {
+                    data.update_changed(id, v)?.is_some()
+                }
                 DatasetEntry::Scatter3D { data, .. }
-                | DatasetEntry::Line3D { data, .. } => data.update(id, v)?.is_some(),
-                DatasetEntry::Surface { data, .. } => data.update(id, v)?.is_some(),
+                | DatasetEntry::Line3D { data, .. } => {
+                    data.update_changed(id, v)?.is_some()
+                }
+                DatasetEntry::Surface { data, .. } => {
+                    data.update_changed(id, v)?.is_some()
+                }
             };
             if updated {
                 self.cache.clear();
@@ -201,11 +221,11 @@ impl GuiWidget for ChartW {
         if changed {
             self.refresh_data();
         }
-        if self.drawn.update(id, v).context("chart")? {
+        if self.drawn.update_changed(id, v).context("chart")? {
             self.cache.clear();
             changed = true;
         }
-        changed |= self.size.update(id, v).context("chart size")?;
+        changed |= self.size.update_changed(id, v).context("chart size")?;
         Ok(changed)
     }
 

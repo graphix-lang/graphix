@@ -257,6 +257,11 @@ impl CanvasW {
         self.p.shapes.t.as_ref().map(|shapes| shapes.0.as_slice())
     }
 
+    #[cfg(test)]
+    pub(crate) fn shapes_ref(&self) -> &graphix_compiler::rt::Ref {
+        &self.p.shapes.r
+    }
+
     pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let p = Props::compile(&gx, &source).await.context("canvas")?;
         Ok(GuiW::new(Self {
@@ -279,24 +284,25 @@ impl GuiWidget for CanvasW {
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
-        let changed = self.p.update(id, v).context("canvas")?;
-        if id == self.p.shapes.r.id {
+        let shapes_changed =
+            self.p.shapes.update_changed(id, v).context("canvas shapes")?.is_some();
+        let bg_changed = self
+            .p
+            .background
+            .update_changed(id, v)
+            .context("canvas background")?
+            .is_some();
+        let w_changed =
+            self.p.width.update_changed(id, v).context("canvas width")?.is_some();
+        let h_changed =
+            self.p.height.update_changed(id, v).context("canvas height")?.is_some();
+        if shapes_changed {
             self.invalid_geometry.set(false);
         }
-        // CR claude for claude: [perf/low] A shapes or background delivery clears the
-        // geometry cache whether or not its value changed, and Props::update has
-        // already re-read every shape. A reference re-delivers an unchanged value
-        // whenever its root is written (see TRef::update_changed), so a canvas over
-        // `&app.shapes` re-parses and re-tessellates all its shapes at every write of
-        // `app`. An invalid shape also logs its FAILURE_TARGET errors again each time,
-        // and the shell shows them. MarkdownW re-parses its content the same way. Skip
-        // a value equal to `r.last`, as Child::update and ImageW do, or have props! use
-        // TRef::update_changed so no widget re-casts or redraws a value it already
-        // holds. Found by reading; not run. (gui-widgets-a-02)
-        if id == self.p.shapes.r.id || id == self.p.background.r.id {
+        if shapes_changed || bg_changed {
             self.cache.clear();
         }
-        Ok(changed)
+        Ok(shapes_changed || bg_changed || w_changed || h_changed)
     }
 
     fn view(&self) -> IcedElement<'_> {
