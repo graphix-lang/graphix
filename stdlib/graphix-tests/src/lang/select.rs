@@ -7492,8 +7492,8 @@ run!(coverage_positions_are_paths, "{ let f = |v: ((bool, bool), (bool, bool))| 
     refused("missing match cases"); FuseExpect::None);
 
 // a repeat matches nothing new
-run!(repeated_literal_arm_runs, "{ let x = 0; select x { 0 => 1, 0 => 2, _ => 3 } }",
-    prints("i64:1"); FuseExpect::Jit);
+run!(repeated_literal_arm_unreachable, "{ let x = 0; select x { 0 => 1, 0 => 2, _ => 3 } }",
+    refused("pattern 0 will never match: nothing reaches it (1:34; the value is i64)"); FuseExpect::None);
 
 run!(repeated_bool_arm_unreachable, "{ let t = true; select t { true => 1, true => 2, false => 3 } }",
     refused("pattern true will never match: nothing reaches it (1:37; the value is bool)"); FuseExpect::None);
@@ -7501,12 +7501,12 @@ run!(repeated_bool_arm_unreachable, "{ let t = true; select t { true => 1, true 
 run!(repeated_tuple_arm_unreachable, "{ let p = (true, false); select p { (true, _) => 1, (true, false) => 2, (false, _) => 3 } }",
     refused("pattern (true, false) will never match: nothing reaches it (1:46; the value is (bool, bool))"); FuseExpect::None);
 
-run!(repeated_payload_arm_runs, "{ let f = |v: [`A(i64), `B]| select v { `A(0) => 1, `A(0) => 2, `A(_) => 3, `B => 4 }; f(`A(0)) }",
-    prints("i64:1"); FuseExpect::Jit);
+run!(repeated_payload_arm_unreachable, "{ let f = |v: [`A(i64), `B]| select v { `A(0) => 1, `A(0) => 2, `A(_) => 3, `B => 4 }; f(`A(0)) }",
+    refused("pattern `A(0) will never match: nothing reaches it (1:50; the value is [`A(i64), `B])"); FuseExpect::None);
 
 // a name or `_` before a literal at one position takes the literal's values
 run!(literal_after_wildcard_in_tuple_unreachable, "{ let f = |x: (i64, i64)| -> i64 select x { (_, 1) => 0, (3, 1) => 1, _ => 2 }; f((3, 1)) }",
-    prints("i64:0"); FuseExpect::Jit);
+    refused("pattern (3, 1) will never match: nothing reaches it (1:54; the value is (i64, i64))"); FuseExpect::None);
 
 run!(literal_after_wildcard_in_tuple_twin, "{ let f = |x: (i64, i64)| -> i64 select x { (_, 1) => 0, (3, 2) => 1, _ => 2 }; (f((3, 1)), f((3, 2)), f((4, 2))) }",
     i64s(&[0, 1, 2]); FuseExpect::Jit);
@@ -7515,10 +7515,10 @@ run!(literal_after_bind_in_tuple_unreachable, "{ let f = |x: (i64, bool)| -> i64
     refused("pattern (3, true) will never match: nothing reaches it (1:55; the value is (i64, bool))"); FuseExpect::None);
 
 run!(literal_after_wildcard_in_slice_unreachable, "{ let f = |x: Array<i64>| -> i64 select x { [_, 1] => 0, [3, 1] => 1, _ => 2 }; f([3, 1]) }",
-    prints("i64:0"); FuseExpect::Jit);
+    refused("pattern [3, 1] will never match: nothing reaches it (1:54; the value is Array<i64>)"); FuseExpect::None);
 
 run!(literal_after_wildcard_in_payload_unreachable, "{ let f = |x: [`A(i64, i64), `B]| -> i64 select x { `A(_, 1) => 0, `A(3, 1) => 1, _ => 2 }; f(`A(3, 1)) }",
-    prints("i64:0"); FuseExpect::Jit);
+    refused("pattern `A(3, 1) will never match: nothing reaches it (1:62; the value is [`A(i64, i64), `B])"); FuseExpect::None);
 
 run!(literal_after_wildcard_in_struct_unreachable, "{ let f = |x: {b: string, c: bool}| -> i64 select x { {b: _, c: true} => 0, {b: \"s\", c: true} => 1, _ => 2 }; f({b: \"s\", c: true}) }",
     refused(r#"pattern { b: "s", c: true } will never match: nothing reaches it (1:64; the value is { b: string, c: bool })"#); FuseExpect::None);
@@ -7527,7 +7527,7 @@ run!(literal_after_wildcard_in_written_struct_unreachable, "{ type E = [{b: stri
     refused("pattern E will never match: nothing reaches it (1:88; the value is [{ b: string, c: bool }, { d: i64 }])"); FuseExpect::None);
 
 run!(literal_after_wildcard_in_or_alternative_unreachable, "{ let f = |x: (i64, i64)| -> i64 select x { (_, 1) => 0, (3, 1) | (4, 1) => 1, _ => 2 }; f((3, 1)) }",
-    prints("i64:0"); FuseExpect::Jit);
+    refused("pattern (3, 1) | (4, 1) will never match: nothing reaches it (1:54; the value is (i64, i64))"); FuseExpect::None);
 
 run!(literal_after_guarded_wildcard_runs, "{ let f = |x: (i64, i64)| -> i64 select x { (n, 1) if n > 0 => 0, (3, 1) => 1, _ => 2 }; (f((3, 1)), f((-3, 1)), f((3, 2))) }",
     i64s(&[0, 2, 2]); FuseExpect::Jit);

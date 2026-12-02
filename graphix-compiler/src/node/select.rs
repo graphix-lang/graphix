@@ -1376,45 +1376,6 @@ impl Select {
     // helpers only it used), deleted on bounds-spike once every definition is checked by
     // the solver; re-probe under check_by_bounds before closing.
 
-    // CR claude for claude: [perf/low] This compares each arm's atoms with every earlier
-    // unguarded arm, and Reach re-walks what still reaches at every arm (its doc says so),
-    // so a select's check is quadratic in its arms. An 800-tag union with one arm per tag
-    // takes 427 ms of Typecheck0 (109 ms at 400), and 1600 literal arms take 54 ms (14 at
-    // 800). Key the earlier unguarded atoms by type test and head (literal value, tag,
-    // shape) and compare a new atom only within its key and against earlier binds and
-    // wildcards; index Reach's members by head as its doc describes. probe:
-    // design/review-2026-11-16/repro/x-perf-compile-select-arms-quadratic.py
-    // (x-perf-compile-06)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked by
-    // the solver; re-probe under check_by_bounds before closing.
-    // 2026-12-02 claude: Verified under check_by_bounds: probe still scales
-    // superlinearly (tags N=100 21.4ms / N=400 136.8ms / N=800 357.1ms; lits
-    // N=200 4.5ms / N=800 25.4ms / N=1600 73.3ms). Select::check_by_bounds is
-    // O(arms); the remaining work lives in graphix-types/src/typ/bounds/select.rs.
-
-    // CR claude for claude: [bug/low] This finds a repeat only between arms whose type
-    // tests are equal (an inferred test never equals a written one), and skips every atom
-    // that covers its own test. So a written test repeated with a name or `_` (`Array<i64>
-    // as _ => 0, Array<i64> as b => 1` over `Array<[i64, bool]>`) and a pattern repeated
-    // across a written and an inferred test (`true => 0, bool as true => 1`) are accepted
-    // as live arms wherever `Type::diff` cannot take the first arm out of what reaches.
-    // Compare the tests by containment (the earlier arm's predicate holds the later atom's)
-    // and drop the skip for a written test: `subsumes` already answers a name or `_`.
-    // probe: design/review-2026-11-16/repro/c-select-seq-dead-arms-accepted.sh
-    // (c-select-seq-02)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked by
-    // the solver; re-probe under check_by_bounds before closing.
-    // 2026-12-02 claude: Verified under check_by_bounds: whole-test repeats
-    // (`Array<i64> as _` / `Array<i64> as b`, `((bool, i64), bool) as _` / `as b`,
-    // `true` / `bool as true`) are now refused, but repeated literal and slice
-    // patterns (`Array<i64> as [a, ..]` / `[b, ..]`, `` `A(1) `` / `` `A(i64) as `A(1) ``,
-    // `` `A(1) `` / `` `A(1) ``) are still accepted because `bounds::Pat::covers` in
-    // graphix-types/src/typ/bounds/select.rs does not track literal values or `Pat::Elems`.
-
     fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.arg.node, self.arg.node.typecheck0(ctx))?;
         let bool = Type::Primitive(Typ::Bool.into());

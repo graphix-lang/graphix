@@ -1643,20 +1643,6 @@ pub(crate) fn solving<T>(f: impl FnOnce(&mut Solving) -> T) -> T {
 fn statement_result(r: Result<()>, n: &Node, module: bool) -> Result<()> {
     let r = wrap!(n, r);
     match module {
-        // CR claude for claude: [readability/low] This adds a frame that prints as "in
-        // file F" with no position to every refusal in a module body, an impl's
-        // included. The frames around it already name that file, so it says nothing.
-        // The method frames under it also print the lambda annotate_lambda rebuilt
-        // ("let m: fn(self: i64, x: string) -> str..", "|s: i64, x: i64| -> string x")
-        // where the author wrote `let m = |s, x: self| x`. Add the origin only where it
-        // differs from the frames' own, and print a rebuilt expression by its source
-        // span (ErrorContext::source_text), as is done for lowered ones. probe:
-        // design/review-2026-11-16/repro/x-diagnostics-impl-frames.gx
-        // (x-diagnostics-12)
-        // 2026-12-02 claude: `statement_result` now skips adding a redundant origin frame
-        // when the error's site/context frame already names the same origin; the rebuilt
-        // `annotate_lambda` / `ErrorContext::source_text` display lives in `graphix-types`
-        // (`expr/{context,declared}.rs`, `@types`).
         true => r.map_err(|e| {
             let ori = &n.spec().ori;
             let frame_ori = e

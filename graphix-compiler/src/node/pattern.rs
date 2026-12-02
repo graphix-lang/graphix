@@ -4,7 +4,7 @@ use crate::{
     env::{ChangesLater, Env, scope_kind},
     expr::{
         AbstractOf, Apart, ExprId, ManyMembers, Name, Origin, Pattern, StructurePattern,
-        WrittenAt, union_members, union_members_with,
+        WrittenAt,
     },
     format_with_flags,
     image::{ImageBuf, count_decode},
@@ -753,7 +753,7 @@ fn unbounded_in_bounds(
 /// the whole of it and not over the members a pattern may hold.
 fn nullable_variable(env: &Env, typ: &Type) -> bool {
     let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-    union_members_with(env, typ, &mut members, &mut |_| ()).is_ok()
+    typ.union_members_with(env, &mut members, &mut |_| ()).is_ok()
         && !members.is_empty()
         && members
             .iter()
@@ -777,7 +777,7 @@ fn rigid_written(
     let t = typ.written_form(&mut |t| is_tv(t).then(|| bound.clone()))?;
     let t = slices_written(env, pat, &t)?;
     let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-    union_members(env, &t, &mut members).ok()?;
+    t.union_members(env, &mut members).ok()?;
     let held: SmallVec<[Type; 8]> = members
         .iter()
         .filter(|m| pat.may_hold(env, ids, m).unwrap_or(true))
@@ -817,7 +817,7 @@ fn abstract_parts_held(
     ensure_sufficient(|| match (pat, t) {
         (P::Abstract { .. }, Type::Set(_) | Type::Ref(_)) => {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            if union_members(env, t, &mut members).is_err() {
+            if t.union_members(env, &mut members).is_err() {
                 return t.clone();
             }
             let held: SmallVec<[Type; 8]> = members
@@ -1017,8 +1017,7 @@ impl StructPatternNode {
                 Pat::Variant(named(whole)?, if *b { TRUE } else { FALSE }, vec![])
             }
             Self::Literal { all: whole, value } => {
-                let lit =
-                    Pat::Lit(Type::of_literal(value)?, matches!(value, Value::Null));
+                let lit = Pat::LitVal(Type::of_literal(value)?, value.clone());
                 match named(whole)? {
                     Some(whole) => Pat::Whole(whole, Box::new(lit)),
                     None => lit,
@@ -1033,17 +1032,17 @@ impl StructPatternNode {
                 elems: all(binds)?,
                 open: None,
             },
-            Self::SlicePrefix { list, all: whole, prefix, tail } => Pat::Elems {
+            Self::SlicePrefix { list, all: whole, prefix, tail } => Pat::ElemsPrefix {
                 all: named(whole)?,
                 list: *list,
                 elems: all(prefix)?,
-                open: Some(named(tail)?),
+                tail: named(tail)?,
             },
-            Self::SliceSuffix { all: whole, head, suffix } => Pat::Elems {
+            Self::SliceSuffix { all: whole, head, suffix } => Pat::ElemsSuffix {
                 all: named(whole)?,
                 list: false,
+                head: named(head)?,
                 elems: all(suffix)?,
-                open: Some(named(head)?),
             },
             Self::Struct { all: whole, width, binds } => {
                 let fs: Result<Vec<(ArcStr, Pat)>> = binds
@@ -1200,7 +1199,7 @@ impl StructPatternNode {
             return ts.map(|ts| (typ.clone(), ts)).into_iter().collect();
         }
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-        if union_members(env, typ, &mut members).is_err() {
+        if typ.union_members(env, &mut members).is_err() {
             return SmallVec::new();
         }
         members
@@ -1320,26 +1319,6 @@ impl StructPatternNode {
             }
             let mut all: SmallVec<[Leaf; 4]> = SmallVec::new();
             for (m, ts) in members.iter() {
-                // CR claude for claude: [perf/medium] `leaves` asks `admits` for each
-                // member, which is a `footprint` of the whole pattern beneath, and then
-                // recurses into each child once per member; `footprint` goes member by
-                // member the same way. Nested D deep over a union with two members of
-                // the pattern's shape at each level that is 2^D walks: `|((((v, _), _),
-                // _), _): T|` over `type T = [(T, i64), (U, string)]; type U = [(T,
-                // bool), (U, f64)]` takes 3.6 s to check at D=16 and 14 s at D=18
-                // (debug build), and stack samples stand in `leaves_inner`, `admits`,
-                // `footprint` and `member_footprint` under `names_by_member`. Memo both
-                // walks by pattern node and part type for one call, as `Narrowing` does
-                // for `narrow_pattern_in`, or return a member's leaves and its
-                // admission from one walk. probe:
-                // design/review-2026-11-16/repro/c-pattern-nested-pattern-check-exponential.sh
-                // (c-pattern-05)
-                // 2026-12-02 claude: `leaves_memo`, `footprint_memo` (with normalized
-                // `union_of`), `admits_memo`, `may_admit_memo` and `covers_memo` now
-                // memoize by `(node_ptr, closed Type)` (D=22 runs in milliseconds in
-                // unit tests); the remaining exponential walks on the full `--check`
-                // repro live in `graphix-types` (`typ/bounds/select.rs::route` and
-                // `typ/tvar.rs::narrow_pattern_in`, `@types`).
                 if !self.admits_memo(env, m, inferred, memo)? {
                     continue;
                 }
@@ -1654,7 +1633,7 @@ impl StructPatternNode {
             };
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
             if struct_fields(env, typ).is_some()
-                || union_members(env, typ, &mut members).is_err()
+                || typ.union_members(env, &mut members).is_err()
             {
                 return self.realign_with(env, typ, true);
             }
@@ -1761,7 +1740,7 @@ impl StructPatternNode {
             return Some(ts);
         }
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-        union_members(env, typ, &mut members).ok()?;
+        typ.union_members(env, &mut members).ok()?;
         let taken: SmallVec<[_; 4]> =
             members.iter().filter_map(|m| self.child_types(env, m, false)).collect();
         let places = taken.first()?.len();
@@ -2305,7 +2284,7 @@ impl StructPatternNode {
         memo: &mut PatMemo,
     ) -> Result<SmallVec<[Leaf; 4]>> {
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-        union_members(env, typ, &mut members)?;
+        typ.union_members(env, &mut members)?;
         if members.len() > 1 {
             memo.leaves.get_or_insert_with(LPooled::take);
             memo.footprints.get_or_insert_with(LPooled::take);
@@ -2700,7 +2679,7 @@ impl StructPatternNode {
         // one of them
         if let Self::Or { alts } = self {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            if union_members(env, typ, &mut members).is_err() || members.is_empty() {
+            if typ.union_members(env, &mut members).is_err() || members.is_empty() {
                 return false;
             }
             if members.len() > 1 {
@@ -2715,7 +2694,7 @@ impl StructPatternNode {
         // payload covers
         if let Self::Abstract { id, bind, .. } = self {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            if union_members(env, typ, &mut members).is_err() || members.is_empty() {
+            if typ.union_members(env, &mut members).is_err() || members.is_empty() {
                 return false;
             }
             if members.len() > 1 {
@@ -2742,7 +2721,7 @@ impl StructPatternNode {
         };
         if matches!(&shape, Some(Type::Set(_))) {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            if union_members(env, typ, &mut members).is_err() || members.is_empty() {
+            if typ.union_members(env, &mut members).is_err() || members.is_empty() {
                 return false;
             }
             if members.len() > 1 {
@@ -2850,7 +2829,7 @@ impl StructPatternNode {
             None => true,
             Some(t) => {
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-                let listed = union_members(env, t, &mut members).is_ok();
+                let listed = t.union_members(env, &mut members).is_ok();
                 let mut shaped = members
                     .iter()
                     .filter_map(|m| self.child_types(env, m, false))

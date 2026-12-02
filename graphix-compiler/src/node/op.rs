@@ -2,7 +2,7 @@ use super::{CFlag, WakeBit, compiler::compile, coretraits, dense_gate};
 use crate::{
     CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, Update, defetyp,
     env::Env,
-    expr::{Expr, ExprId, Told, union_members},
+    expr::{Expr, ExprId, Told},
     fusion::{
         self,
         emit::{
@@ -724,7 +724,7 @@ fn arith_advice(env: &Env, lt: &Type, rt: &Type) -> &'static str {
     let held = |t: &Type| {
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
         let (mut numbers, mut strips, mut string) = (BitFlags::empty(), false, false);
-        if union_members(env, &bounds::standing_whole(t), &mut members).is_ok() {
+        if bounds::standing_whole(t).union_members(env, &mut members).is_ok() {
             for m in members.iter() {
                 match m {
                     Type::Primitive(p) => {

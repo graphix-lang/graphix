@@ -2069,6 +2069,16 @@ async fn impl_method_refusal_omits_redundant_bare_origin_frame() -> Result<()> {
     let bare_origins =
         err.chain().filter(|c| c.to_string().starts_with("in expr ")).count();
     assert_eq!(bare_origins, 1, "unexpected redundant Origin frame in chain: {err:?}");
+    let rendered = format!("{err:?}");
+    assert!(
+        rendered.contains("in: let m = |s, x: self| x")
+            && rendered.contains("in: |s, x: self| x"),
+        "expected written source text in impl refusal frames: {rendered}"
+    );
+    assert!(
+        !rendered.contains("let m: fn(") && !rendered.contains("|s: i64, x: i64|"),
+        "unexpected synthetic annotated lambda in impl refusal frames: {rendered}"
+    );
     ctx.shutdown().await;
     Ok(())
 }
@@ -2256,5 +2266,46 @@ run!(
     array::group(w, |n, _| n == 2)
 }"#,
     prints("[i64:1, i64:3]");
+    FuseExpect::Jit
+);
+
+// Duplicate literal and slice prefix/suffix arms are refused as dead while
+// distinct prefix and suffix arms remain live.
+
+run!(
+    repeated_literal_arm_refused,
+    r#"|x: i64| select x { 1 => 0, 1 => 1, _ => 2 }"#,
+    refused("will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+run!(
+    repeated_variant_literal_across_written_test_refused,
+    r#"|x: [`A(i64), `B]| select x { `A(1) => 0, `A(i64) as `A(1) => 1, _ => 2 }"#,
+    refused("will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+run!(
+    repeated_slice_prefix_arm_refused,
+    r#"|x: Array<[i64, bool]>| select x { Array<i64> as [a, ..] => 0, Array<i64> as [b, ..] => 1, _ => 2 }"#,
+    refused("will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+run!(
+    repeated_slice_suffix_arm_refused,
+    r#"|x: Array<i64>| select x { [.., a] => 0, [.., b] => 1, _ => 2 }"#,
+    refused("will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+run!(
+    distinct_slice_prefix_and_suffix_both_live,
+    r#"{
+    let f = |x: Array<i64>| select x { [1, ..] => 0, [.., 1] => 1, _ => 2 };
+    (f([1, 2]), f([2, 1]), f([2, 3]))
+}"#,
+    prints("[i64:0, i64:1, i64:2]");
     FuseExpect::Jit
 );
