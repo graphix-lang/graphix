@@ -989,3 +989,194 @@ run!(
     refused("the type 'a must be known here, a type-directed operation reads it: annotate it (parameter #h)");
     FuseExpect::None
 );
+
+run!(
+    read_target_union_with_ref_member_refused,
+    r#"{
+        let y: Result<[null, {v: i64, next: &i64}], json::ReadError> = json::read("{}");
+        y
+    }"#,
+    refused("&i64");
+    FuseExpect::None
+);
+
+run!(
+    read_target_recursive_union_with_ref_member_refused,
+    r#"{
+        type L = [`Nil, `Cons(i64, &L)];
+        let y: Result<L, json::ReadError> = json::read("\"Nil\"");
+        y
+    }"#,
+    refused("&L");
+    FuseExpect::None
+);
+
+run!(
+    read_target_union_two_data_and_ref_member_refused,
+    r#"{
+        let y: Result<[null, {v: i64}, {v: i64, next: &i64}], json::ReadError> = json::read("{}");
+        y
+    }"#,
+    refused("&i64");
+    FuseExpect::None
+);
+
+run!(
+    lookup_captured_map_in_generic_fn_refuses_bad_key,
+    r#"{
+        let m = {"a" => 1};
+        let f = |k| m{k}$ + 1;
+        f(2)
+    }"#,
+    refused("cannot compare string with i64");
+    FuseExpect::None
+);
+
+run!(
+    lookup_captured_map_in_nested_generic_fn_refuses_bad_key,
+    r#"{
+        let g = |m| { let f = |k| m{k}$ + 1; f };
+        g({"a" => 1})(2)
+    }"#,
+    refused("cannot compare string with i64");
+    FuseExpect::None
+);
+
+run!(
+    lookup_captured_map_in_generic_fn_accepts_good_key,
+    r#"{
+        let m = {"a" => 1};
+        let f = |k| m{k}$ + 1;
+        f("a")
+    }"#,
+    prints("i64:2");
+    FuseExpect::Jit
+);
+
+run!(
+    parse_compared_with_declared_var_refused_at_definition,
+    r#"{
+        let f = 'a: Concrete + NoError + Discernible |x: 'a, y: string| x == str::parse(y)$;
+        0
+    }"#,
+    refused("the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes");
+    FuseExpect::None
+);
+
+run!(
+    parse_compared_with_declared_var_refused_when_called,
+    r#"{
+        let f = 'a: Concrete + NoError + Discernible |x: 'a, y: string| x == str::parse(y)$;
+        f(1, "1")
+    }"#,
+    refused("the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes");
+    FuseExpect::None
+);
+
+run!(
+    parse_annotated_compared_with_declared_var_accepted,
+    r#"{
+        let f = 'a: Concrete + NoError + Discernible |x: 'a, y: string| {
+            let n: 'a = str::parse(y)$;
+            x == n
+        };
+        f(1, "1")
+    }"#,
+    prints("true");
+    FuseExpect::Jit
+);
+
+run!(
+    parse_added_in_bare_declared_fn_refused_as_unknown,
+    r#"'a: Number + Singleton + Concrete + NoError |x: 'a, y: string| x + str::parse(y)$"#,
+    refused("must be known here");
+    FuseExpect::None
+);
+
+run!(
+    parse_added_in_bare_declared_nonconcrete_fn_refused_as_unknown,
+    r#"'a: Number + Singleton + NoError |x: 'a, y: string| x + str::parse(y)$"#,
+    refused("the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes");
+    FuseExpect::None
+);
+
+run!(
+    parse_added_in_bare_untyped_fn_refused_as_unknown,
+    r#"|x, y: string| x + str::parse(y)$"#,
+    refused("the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes");
+    FuseExpect::None
+);
+
+run!(
+    parse_annotated_added_in_declared_fn_accepted,
+    r#"{
+        let f = 'a: Number + Singleton + Concrete + NoError |x: 'a, y: string| {
+            let n: 'a = str::parse(y)$;
+            x + n
+        };
+        f(1, "41")
+    }"#,
+    prints("i64:42");
+    FuseExpect::Jit
+);
+
+run!(
+    declared_var_in_array_literal_uniq_refused,
+    r#"{
+        let f = 'a: Any |x: 'a| uniq([x]);
+        0
+    }"#,
+    refused("the body needs 'a within Discernible, which the signature does not declare: add Discernible to the bound of 'a");
+    FuseExpect::None
+);
+
+run!(
+    declared_var_in_array_literal_eq_refused,
+    r#"{
+        let f = 'a: Any |x: 'a, y: 'a| [x] == [y];
+        0
+    }"#,
+    refused("the body needs 'a within Discernible, which the signature does not declare: add Discernible to the bound of 'a");
+    FuseExpect::None
+);
+
+run!(
+    declared_var_in_nested_array_sort_refused,
+    r#"{
+        let f = 'a: Any |x: 'a| array::sort([[x]]);
+        0
+    }"#,
+    refused("the body needs 'a within Ordered, which the signature does not declare: add Ordered to the bound of 'a");
+    FuseExpect::None
+);
+
+run!(
+    declared_var_in_variant_json_write_refused_data,
+    r#"{
+        let f = 'a: Any |x: 'a| json::write_str(`A(x));
+        0
+    }"#,
+    refused("the body needs 'a within Data, which the signature does not declare: add Data to the bound of 'a");
+    FuseExpect::None
+);
+
+run!(
+    declared_var_in_array_dedup_refused,
+    r#"{
+        let f = 'a: Any |x: 'a| array::dedup([(x, 1)]);
+        0
+    }"#,
+    refused("the body needs 'a within Ordered, which the signature does not declare: add Ordered to the bound of 'a");
+    FuseExpect::None
+);
+
+run!(
+    declared_var_with_bounds_under_constructors_accepted,
+    r#"{
+        let f = 'a: Discernible |x: 'a| uniq([x]);
+        let g = 'a: Data + JsonData |x: 'a| json::write_str(`A(x))$;
+        (f(1), g(1))
+    }"#,
+    prints(r#"[[i64:1], "[\"A\",1]"]"#);
+    FuseExpect::None
+);

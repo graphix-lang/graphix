@@ -206,6 +206,7 @@ impl Type {
                 (self, c),
                 (Type::Bound(Bound::Ordered), Type::Bound(Bound::Discernible))
                     | (Type::Bound(Bound::Singleton), Type::Bound(Bound::OneNumber))
+                    | (Type::Bound(Bound::Concrete), Type::Bound(Bound::Data))
             )
         {
             return Ok(true);

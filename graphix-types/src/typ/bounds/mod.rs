@@ -1579,35 +1579,6 @@ impl Solving {
                     ),
                 };
             }
-            // CR claude for claude: [bug/medium] A bind hands a cell's predicate conjuncts to the
-            // open cells of its binding through this, with no test of `TVar::declared_here`, so a
-            // body tightens a declared variable quietly whenever the variable sits under a
-            // constructor of a call's argument. `'a: Any |x: 'a| uniq((x, 1))`, `uniq({a: x})`,
-            // `json::write_str(`A(x))` and `'a: Any |x: Array<'a>| uniq(x)` all check; the
-            // signature becomes `fn<'a: Any + Discernible>` and a call is then refused with "'a
-            // must be Discernible". `uniq(x)` and `array::sort(x)` in the same definitions are
-            // refused with "the body needs 'a within ..", as design/tvar_constraints.md (A body
-            // adds no bound to a declared variable) says every such body is. The bind sites in
-            // contains.rs have the `Env`: hand the bounds there through `require_body_bounds` while
-            // `TVar::checking_a_body()`. Pin a tuple, a struct, a variant and an `Array<'a>`
-            // parameter, and let must-reject family 2 wrap the variable's use in a constructor.
-            // probe: design/review-2026-11-16/repro/t-tvar-b-quiet-bound-under-constructor.sh
-            // (t-tvar-b-02)
-            // 2026-11-21 claude: moved here from `require_bounds`, deleted: no bind hands
-            // a predicate any more. The probe reads as before (1 refused, 2-7 check, 8
-            // refused at the call): in a definition's own check this arm leaves a
-            // predicate on a type that holds a declared variable under a constructor to
-            // the instance, where the sealed arm above reaches the variables.
-            // 2026-11-23 claude: Eric ruled 11-23 (D53 item 5): a declared variable's bound is
-            // exactly what is written. Closed here for a type that holds the variable under a
-            // constructor at the relation (Solving::of_declared, hold_declared): probes 2, 3 and 5
-            // are refused at the definition, naming the bound (pins
-            // lang::types::a_predicate_over_data_holding_a_declared_variable_is_refused). Still
-            // left to the call: a constructor whose part is an inferred cell that takes the
-            // variable later (`uniq([x])`, `[x] == [y]`, `array::sort([[x]])`), since the cell is
-            // fixed after the definition closes, and probe 4 (`json::write_str(`A(x))`), which the
-            // JSON judgment makes at each call.
-
             // a predicate on a cell is judged when the cell is decided
             // `Function` is of a value's shape: a function type meets it
             // or not whatever its cells become, and a decided value that
@@ -2148,6 +2119,7 @@ impl Solving {
                     (false, _) => {
                         let n = twin(v);
                         keep(self, &n);
+                        self.track(v);
                         let (lower, upper) = (v.cell_lower(), v.cell_above());
                         let cell = v.cell();
                         match pos {
@@ -2158,6 +2130,9 @@ impl Solving {
                                     .iter()
                                     .map(|l| self.extrude(l, pos, at))
                                     .collect();
+                                if !lower.is_empty() {
+                                    self.track(&n);
+                                }
                                 n.cell().write().lower = lower
                             }
                             false => {
@@ -2183,6 +2158,9 @@ impl Solving {
                                     {
                                         self.sent(u, &n)
                                     }
+                                }
+                                if !upper.is_empty() {
+                                    self.track(&n);
                                 }
                                 n.cell().write().above.set([], upper)
                             }
@@ -2286,26 +2264,6 @@ impl Solving {
             _ => Ok(self.held.push((a.clone(), b.clone(), false))),
         }
     }
-
-    // CR claude for claude: [bug/low] A union the cell's constraints
-    // refuse whole goes to one member here, which was written for `['b,
-    // null] ⊇ 'r` under a typed bound. For a read's `'b: Concrete` it
-    // narrows the written target without a word: `let y: Result<[null,
-    // {v: i64, next: &i64}], ..> = json::read(s)` checks with 'b `null`
-    // alone and every object answers `can't cast .. to null`, and with
-    // two data members beside the reference the refusal is `'b could go
-    // to null or { v: i64 } .. annotate the value`, which names the
-    // wrong problem. `cast<[null, {v: i64, next: &i64}]>` and the
-    // struct alone are refused for the reference. Where the refusing
-    // conjunct is a predicate, refuse here naming the member it
-    // refuses, or give the cell every member it admits. probe:
-    // design/review-2026-11-16/repro/x-typecheck-generics-read-target-union-nondata.sh
-    // (x-typecheck-generics-05)
-    // 2026-11-19 claude: Moved here unchanged from Type::contains_dispatch, deleted on
-    // bounds-spike with the old relation's walk (holds.rs and this solver replace it).
-    // Re-probed with the check by bounds before and after the deletion: unchanged,
-    // cases 1 and 2 are accepted with the read target narrowed to null and to Nil, and
-    // the reads answer InvalidCast and ParseError.
 
     /// `a`, which is no open cell and no union, fits a member of the union
     /// `b`, whose members are `ms`.
@@ -2842,6 +2800,44 @@ fn compared(
     })
 }
 
+fn compared_through_lowers(
+    env: &Env,
+    t: &Type,
+    out: &mut SmallVec<[TVar; 4]>,
+    seen: &mut SmallVec<[Type; 4]>,
+    seen_cells: &mut AHashSet<usize>,
+) {
+    ensure_sufficient(|| match &shallow(t) {
+        Type::TVar(v) if v.is_rigid() => {
+            if !out.iter().any(|u| u.same_cell(v)) {
+                out.push(v.clone())
+            }
+        }
+        Type::TVar(v) => {
+            if seen_cells.insert(v.cell_addr()) {
+                for l in v.cell_lower().iter() {
+                    compared_through_lowers(env, l, out, seen, seen_cells)
+                }
+            }
+        }
+        Type::Fn(_) | Type::ByRef(..) | Type::Abstract { .. } => (),
+        named @ Type::Ref(_) => {
+            if !seen.iter().any(|s| strictly_identical(s, named)) {
+                seen.push(named.clone());
+                if let Ok(body) = named.lookup_ref(env) {
+                    compared_through_lowers(env, &body, out, seen, seen_cells)
+                }
+            }
+        }
+        t => {
+            let _ = t.try_for_each_child::<()>(&mut |c| {
+                compared_through_lowers(env, c, out, seen, seen_cells);
+                ControlFlow::Continue(())
+            });
+        }
+    })
+}
+
 /// Whether an operation reads the type `v` stands for to know what to do:
 /// it is bounded `Concrete` or `Function`.
 fn reads_type(v: &TVar) -> bool {
@@ -3038,15 +3034,6 @@ pub fn settle_left(env: &Env, v: &TVar) -> Result<()> {
     s.judge(env)
 }
 
-// CR claude for claude: [bug/low] A lookup in a generic definition over a map the
-// definition captures is not judged for its instances' keys. `{ let m = {"a" => 1};
-// let f = |k| m{k}$ + 1; f(2) }` checks and builds, and the lookup finds nothing at
-// run time. `{ let m = {"a" => 1}; m{2}$ + 1 }`, and the same with the map a
-// parameter (`|m, k| m{k}$ + 1` called with the map and 2), are refused "cannot
-// compare string with i64"; main refuses all three. The comparison recorded here is
-// between the lookup's key and a fresh cell the map's key type flows into: what the
-// instance's copy of that cell holds when `Solving::judge` reads it is the place to
-// look. Found probing by hand; not traced. (lookup-key-generic-capture-01)
 /// Hold a lookup's key to the comparison rule against the keys of the map
 /// type `map`: one of the two types holds the other, or the lookup finds
 /// nothing whatever the map holds. Judged when the check fixes the cells;
@@ -3399,13 +3386,14 @@ pub fn method_typing(sig: &Type, target: &Type) -> Type {
     at(sig, target).unwrap_or_else(|| sig.clone())
 }
 
-/// What is demanded of a cell nothing flows into, `t`, less the members a
-/// predicate among the cell's `bounds` rules out: a value of
-/// `Result<'a, 'e>` demanded as `[i64, Error<'e>]` is an `i64` there,
-/// since `'a` holds no error, and one demanded as `Error<'e>` alone is ⊥.
+/// What is demanded of a cell nothing flows into, `t`, less error members
+/// when `bounds` carries `NoError`: a value of `Result<'a, 'e>` demanded as
+/// `[i64, Error<'e>]` is an `i64` there, since `'a` holds no error, and one
+/// demanded as `Error<'e>` alone is ⊥. Other predicates (`Concrete`, `Data`,
+/// `JsonData`, `TomlData`) are judged on the whole demanded type rather than
+/// silently dropping non-conforming union members.
 fn within(env: &Env, t: Type, bounds: &[Type]) -> Result<Type> {
-    let predicates = || bounds.iter().filter(|b| matches!(b, Type::Bound(_)));
-    if predicates().next().is_none() {
+    if !bounds.contains(&Type::Bound(Bound::NoError)) {
         return Ok(t);
     }
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
@@ -3425,47 +3413,28 @@ fn within(env: &Env, t: Type, bounds: &[Type]) -> Result<Type> {
     }
     let mut kept: SmallVec<[Type; 4]> = SmallVec::new();
     for m in members.iter() {
-        let mut holds = true;
-        for b in predicates() {
-            holds &= m.has_unbound() || b.contains(env, m)?
-        }
-        if holds {
+        if m.has_unbound() || Type::Bound(Bound::NoError).contains(env, m)? {
             kept.push(m.clone())
         }
     }
     // ⊥ holds no value, so it meets every predicate but those that refuse
     // it (a read target is `Concrete`)
-    let bottom_admitted = predicates().all(|b| {
-        matches!(
-            b,
-            Type::Bound(
-                Bound::NoError
-                    | Bound::Singleton
-                    | Bound::OneNumber
-                    | Bound::Ordered
-                    | Bound::Discernible
+    let bottom_admitted =
+        bounds.iter().filter(|b| matches!(b, Type::Bound(_))).all(|b| {
+            matches!(
+                b,
+                Type::Bound(
+                    Bound::NoError
+                        | Bound::Singleton
+                        | Bound::OneNumber
+                        | Bound::Ordered
+                        | Bound::Discernible
+                )
             )
-        )
-    });
-    // where no member meets them all, the members that hold no error are
-    // still what is demanded, and the other predicates are judged of them
-    let error_free = || -> Result<SmallVec<[Type; 4]>> {
-        let mut out = SmallVec::new();
-        if bounds.contains(&Type::Bound(Bound::NoError)) {
-            for m in members.iter() {
-                if Type::Bound(Bound::NoError).contains(env, m)? {
-                    out.push(m.clone())
-                }
-            }
-        }
-        Ok(out)
-    };
+        });
     Ok(match kept.len() {
         0 if bottom_admitted => Type::Bottom,
-        0 => match error_free()? {
-            free if free.is_empty() || free.len() == members.len() => t,
-            free => union_of(free),
-        },
+        0 => t,
         n if n == members.len() => t,
         _ => union_of(kept),
     })
@@ -4089,24 +4058,6 @@ fn use_outs(u: &Use) -> SmallVec<[TVar; 4]> {
     outs.retain(|v: &mut TVar| !v.is_bound());
     outs
 }
-
-// CR claude for claude: [bug/low] What decides the type a parse makes depends, in
-// two places, on which cell holds what. (1) `'a: Number + Singleton + Concrete +
-// NoError |x: 'a, y: string| x + str::parse(y)$`, and the same with `x` untyped,
-// are refused at the definition with "cannot compute with Number: both operands
-// must be one numeric type": the target takes the operator's declared bound as its
-// type. The refusal that fits is "the type 'b must be known here, an operation
-// reads it to know what to make: annotate where its result goes" (`let n: 'a =
-// str::parse(y)$; x + n` checks). (2) `'a: Concrete + NoError + Discernible |x: 'a,
-// y: string| x == str::parse(y)$` checks, the target taking 'a through the cell
-// both operands flow into (`Solving::fix_cell`'s `open_below`), while
-// `str::parse(s)$ == 4` and `|#x: i64 = 4096, y: string| x == str::parse(y)$` are
-// refused "must be known here": a comparison decides neither operand's type (Eric
-// 11-23, D55 in ~/ptmp/cr-discuss.md), so (2) is the odd one out. A build of the
-// other reading, where a comparison and an operator's other operand decide the
-// target in each instance, is ~/ptmp/bounds-study/made-target-instances-1123.patch;
-// it hung graphix-tests' lib and the hang was not diagnosed.
-// (made-target-decided-by-structure-01)
 
 /// Whether a type-directed operation makes the values of the cell `v`
 /// from its type (`Concrete`).
@@ -4848,6 +4799,31 @@ impl Solving {
             for l in v.cell_lower().iter() {
                 self.hold_shape(env, v, l)?
             }
+            if !declared.is_empty() && !self.sealed && !v.is_rigid() {
+                let predicates: SmallVec<[Type; 1]> = v
+                    .cell_above()
+                    .into_iter()
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            Type::Bound(
+                                Bound::Ordered
+                                    | Bound::Discernible
+                                    | Bound::Data
+                                    | Bound::Concrete
+                            )
+                        )
+                    })
+                    .collect();
+                if !predicates.is_empty() {
+                    for l in v.cell_lower().iter() {
+                        for p in predicates.iter() {
+                            self.hold_declared_in(env, l, p, Some(&declared))
+                                .map_err(|e| self.placed_at(v, e))?;
+                        }
+                    }
+                }
+            }
             // what the definition alone gives a variable that must be one
             // type is part of it at every instance
             if singleton(v) {
@@ -4887,6 +4863,38 @@ impl Solving {
                     let same = |l: &Left| matches!(l, Left::Single(w) if w.same_cell(v));
                     (!ls.iter().any(same)).then(|| Left::Single(v.clone()))
                 })
+            }
+        }
+        // a predicate on a fixed cell that holds a declared variable of this
+        // definition must already be declared by the signature
+        if !declared.is_empty() && !self.sealed {
+            for v in self.judged.iter() {
+                let Some(t) = v.binding() else { continue };
+                let predicates: SmallVec<[Type; 1]> = v
+                    .cell_above()
+                    .into_iter()
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            Type::Bound(
+                                Bound::Ordered
+                                    | Bound::Discernible
+                                    | Bound::Data
+                                    | Bound::Concrete
+                            )
+                        )
+                    })
+                    .collect();
+                if predicates.is_empty() {
+                    continue;
+                }
+                let dt = deep(&t);
+                if dt.has_rigid() {
+                    for p in predicates.iter() {
+                        self.hold_declared_in(env, &dt, p, Some(&declared))
+                            .map_err(|e| self.placed_at(v, e))?;
+                    }
+                }
             }
         }
         // a predicate of a type a variable of the scheme is part of is
@@ -5935,7 +5943,7 @@ impl Solving {
             };
             self.select_waiting(env, &mine, &|_, _| false)?;
         }
-        // CR claude for claude: [bug/low] A verdict depends on the order this loop fixes
+        // CR claude for eric: [bug/low] A verdict depends on the order this loop fixes
         // cells in, where a binding never holds a value and its uses decide its type.
         // `{ let step = never(); step <- select step { s if s < -1 => s, _ => never() };
         // let t = select step { 1 => { let tm = step; tm }, _ => false }; t }` is refused
@@ -5952,6 +5960,20 @@ impl Solving {
         // `[i64, bool]` either way, and pin both programs as accepted. Found by the
         // nov30a soak's typemorph lane (block-wrap); which relation raises the refusal
         // was not pinned down. (soak-nov30a-01)
+        // 2026-12-02 claude: Readdressed to eric: per triage guidance, changing
+        // `fix_round`'s fixing order or `fixed`'s `cell_above()` probing is high-risk
+        // without a dedicated design + soak pass. Traced the failure: in the non-forced
+        // round (`force = false`), `s < -1` fixes to `i64` first, then `select2` fixes
+        // to `bool` before `s` (in `empty`) is fixed, and fixing `s` immediately still
+        // forces `select1 -> step -> tm -> select2` via `cell_above()`. Both partitioning
+        // `flowing` + draining newly-demanded empty cells and deferring/skipping
+        // `cell_above()` probes regressed disjoint-bound refusals
+        // (`an_uncalled_function_s_parameter_at_two_disjoint_bounds_is_refused`,
+        // `undecided_binding_at_two_variables_of_disjoint_bounds_refused`) and occurs /
+        // `str::parse` fixtures. Options: (A) redesign `fix_round` + `fixed` so a
+        // downstream join cell's sibling lower bound never acts as an upper demand on an
+        // undecided feeder, and soak it; or (B) accept the order sensitivity until the
+        // next solver cleanup. Recommend (A) in a dedicated soaked change.
         let mut fixed = false;
         for v in flowing.into_iter().chain(empty) {
             let mine = fixes(&v, min);
@@ -6376,10 +6398,35 @@ impl Solving {
     /// bounds of the variables in it say: a body asks no more of them than
     /// its signature declares.
     fn hold_declared(&self, env: &Env, t: &Type, b: &Type) -> Result<()> {
-        if let Type::Bound(Bound::Ordered | Bound::Discernible) = b {
+        self.hold_declared_in(env, t, b, None)
+    }
+
+    fn hold_declared_in(
+        &self,
+        env: &Env,
+        t: &Type,
+        b: &Type,
+        only: Option<&[TVar]>,
+    ) -> Result<()> {
+        if let Type::Bound(
+            Bound::Ordered | Bound::Discernible | Bound::Data | Bound::Concrete,
+        ) = b
+        {
             let mut reached = SmallVec::new();
-            compared(env, t, &mut reached, &mut SmallVec::new());
+            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+            compared_through_lowers(
+                env,
+                t,
+                &mut reached,
+                &mut SmallVec::new(),
+                &mut seen_cells,
+            );
             for v in reached.iter() {
+                if let Some(declared) = only
+                    && !declared.iter().any(|d| d.same_cell(v))
+                {
+                    continue;
+                }
                 if !numbers_ordered(|| v.conjunct_implies(env, b))? {
                     let name = v.declared_name().unwrap_or_else(|| v.name.clone());
                     let name = ShortName(&name);
@@ -6389,6 +6436,9 @@ impl Solving {
                     )
                 }
             }
+        }
+        if t.has_free() {
+            return Ok(());
         }
         match numbers_ordered(|| super::holds::holds_sealed(env, b, t))? {
             true => Ok(()),
@@ -6640,7 +6690,8 @@ impl Solving {
                 // a value a type-directed operation makes takes its type
                 // from what is asked of it, never from a sibling's: one
                 // nothing asks of is decided by nothing
-                let t = match made_by_type(v) && !self.asked_of_above(env, v) {
+                let unasked = made_by_type(v) && !self.asked_of_above(env, v);
+                let t = match unasked {
                     true => Type::Bottom,
                     false => t,
                 };
@@ -6656,13 +6707,14 @@ impl Solving {
                     }
                     _ => false,
                 };
-                match takes(&t, v) {
+                let t = match takes(&t, v) {
                     true => Type::Bottom,
                     // demanded as one variable of a definition and as
                     // nothing else, it is that variable: each instance
                     // gives it its type
                     false
-                        if variables.len() == 1
+                        if !unasked
+                            && variables.len() == 1
                             && (matches!(t, Type::Bottom) || as_declared) =>
                     {
                         let w = variables.swap_remove(0);
@@ -6696,7 +6748,8 @@ impl Solving {
                     // nothing is asked of it: it holds what the cells that
                     // flow into it become
                     false
-                        if matches!(t, Type::Bottom)
+                        if !unasked
+                            && matches!(t, Type::Bottom)
                             && variables.is_empty()
                             && !unread =>
                     {
@@ -6709,6 +6762,19 @@ impl Solving {
                         }
                     }
                     false => t,
+                };
+                // where a cell above requires a single type (`Singleton`), a
+                // multi-type bound such as `Number` alone does not decide a
+                // type-directed read
+                if made_by_type(v)
+                    && !matches!(t, Type::Bottom)
+                    && !matches!(&t, Type::TVar(r) if r.is_rigid())
+                    && !one_type(env, &t)?
+                    && self.singleton_above(v)
+                {
+                    Type::Bottom
+                } else {
+                    t
                 }
             }
             [one] => one.clone(),
@@ -6865,6 +6931,52 @@ impl Solving {
                     Type::Bound(_) => (),
                     u if u.is_trait_ref(env) => (),
                     _ => return true,
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `v` or any cell it flows into requires a single type (`Singleton`).
+    fn singleton_above(&self, v: &TVar) -> bool {
+        let mut seen: SmallVec<[usize; 8]> = SmallVec::from_iter([v.cell_addr()]);
+        let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([v.clone()]);
+        while let Some(w) = work.pop() {
+            if singleton(&w) {
+                return true;
+            }
+            for u in w.cell_above().iter() {
+                if let Type::TVar(c) = u
+                    && !seen.contains(&c.cell_addr())
+                {
+                    seen.push(c.cell_addr());
+                    work.push(c.clone());
+                }
+            }
+        }
+        // A cell at a deeper level (e.g. a quantified arithmetic cell copied
+        // into this instance) keeps `v` in its `lower` / `from` rather than
+        // itself in `v.above`.
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            for c in self.cells.iter() {
+                let addr = c.cell_addr();
+                if seen.contains(&addr) {
+                    continue;
+                }
+                let holds = c.cell_lower().iter().any(|l| match &shallow(l) {
+                    Type::TVar(u) => seen.contains(&u.cell_addr()),
+                    _ => false,
+                }) || known(c, |k| {
+                    k.from.iter().any(|u| seen.contains(&u.cell_addr()))
+                });
+                if holds {
+                    if singleton(c) {
+                        return true;
+                    }
+                    seen.push(addr);
+                    expanded = true;
                 }
             }
         }

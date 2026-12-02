@@ -1305,7 +1305,7 @@ run!(
 run!(
     json_declared_variable_beside_a_tag_judged_at_the_call,
     r#"{
-    let w = 'a: JsonData |x: 'a| json::write_str([x, `A]);
+    let w = 'a: Data + JsonData |x: 'a| json::write_str([x, `A]);
     w(`B)
 }"#,
     prints(r#""[\"B\",\"A\"]""#); FuseExpect::None
@@ -1314,7 +1314,7 @@ run!(
 run!(
     json_declared_variable_beside_a_tag_refused_at_an_untagged_call,
     r#"{
-    let w = 'a: JsonData |x: 'a| json::write_str([x, `A]);
+    let w = 'a: Data + JsonData |x: 'a| json::write_str([x, `A]);
     w(5)
 }"#,
     refused("'a: JsonData refuses Array<[i64, `A]>: i64 in [i64, `A] has no tag")
