@@ -83,11 +83,8 @@ let result = layout(&[child(
 }
 
 /// A disabled handler steps aside: its child, nested handlers included,
-/// gets every event until it is enabled again (tests-tui-03, tui-core-07).
+/// gets every event until it is enabled again.
 #[tokio::test]
-// CR claude for claude: [style/low] The doc comment above ends with review finding ids,
-// (tests-tui-03, tui-core-07). That is history, which the comment rule forbids; delete
-// the parenthetical. Found by reading; not run. (tests-tui-07)
 async fn a_disabled_handler_steps_aside() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
@@ -830,4 +827,230 @@ async fn line_edit_types_moves_and_deletes() -> Result<()> {
     assert_eq!(h.get_watched("test::v"), Some(&Value::from("Xh!")));
     assert_eq!(h.get_watched("test::cur"), Some(&Value::I64(3)));
     h.assert_lines(&["Xh!"])
+}
+
+/// Scrolling across columns of unequal width settles on one window and
+/// selected path instead of oscillating as widths are measured.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_column_window_settles_across_unequal_widths() -> Result<()> {
+    let mut h = TuiTestHarness::with_viewport(
+        r##"
+use tui::{Tui, browser::{MoveCursor, browser}};
+let long = "abcdefghijklmnopqrstuvwxyz0123";
+let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+let pubs = array::map(names, |c| {
+  let v = select c { "a" => long, _ => "x" };
+  [sys::net::publish("/local/osc/row0/[c]", v), sys::net::publish("/local/osc/row1/[c]", v)]
+});
+let listed = sys::net::list_table("/local/osc")$;
+let path: string = never();
+path <- select (array::len(listed.rows), array::len(listed.columns)) {
+  l@ (2, 8) => l ~ "/local/osc",
+  _ => never()
+};
+let cur: MoveCursor = never();
+let sel: [string, null] = never();
+let b: Tui = browser(
+  #rate: duration:10.ms,
+  #size: {width: 40, height: 6},
+  #cursor: cur,
+  #selected_path: &mut sel,
+  path
+);
+let shown = select b { `Table(t) => array::len((*t.widths)$) - 1, _ => never() };
+let want = array::map(["a", "b", "c", "d", "e"], |c| "/local/osc/row0/[c]");
+let step = 0;
+step <- select (step, shown, sel$) {
+  (0, 4, "/local/osc/row0/a") => 1,
+  (s, _, r) if s >= 1 && s < 5 && r == want[s]$ => s + 1,
+  _ => never()
+};
+cur <- select step { s if s >= 1 && s <= 4 => s ~ `Right(1), _ => never() };
+let settled = select step { s@ 5 => s ~ true, _ => never() };
+let settle_wait = sys::time::timer(settled ~ duration:1300.ms, false)$;
+let check_wait = sys::time::timer(settle_wait ~ duration:2300.ms, false)$;
+let monitoring = false;
+monitoring <- settle_wait ~ true;
+let changes = 0;
+changes <- select (sel, shown) {
+  ev if monitoring => (ev ~ changes) + 1,
+  _ => never()
+};
+let done = check_wait ~ "[changes] [shown] [sel]";
+let result = b
+"##,
+        40,
+        6,
+    )
+    .await?;
+    h.watch("test::done").await?;
+    h.wait_for(|h| Ok(matches!(h.get_watched("test::done"), Some(Value::String(_)))))
+        .await?;
+    assert_eq!(h.get_watched("test::done"), Some(&Value::from("0 7 /local/osc/row0/e")));
+    Ok(())
+}
+
+/// When row names leave no room for any column in Table mode,
+/// `#selected_path` clears to null instead of staying on the old row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_clears_selected_path_when_no_column_fits() -> Result<()> {
+    let mut h = TuiTestHarness::with_viewport(
+        r##"
+use tui::{Tui, browser::{MoveCursor, browser}};
+let rows = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"];
+let pubs = array::map(rows, |r| sys::net::publish("/local/nocol/[r]/x", 1));
+let listed = sys::net::list_table("/local/nocol")$;
+let path: string = never();
+path <- select (array::len(listed.rows), array::len(listed.columns)) {
+  l@ (2, 1) => l ~ "/local/nocol",
+  _ => never()
+};
+let cur: MoveCursor = never();
+let srow: [string, null] = never();
+let spath: [string, null] = never();
+let size = {width: 60, height: 6};
+let b: Tui = browser(
+  #rate: duration:10.ms,
+  #size: size,
+  #cursor: cur,
+  #selected_row: &mut srow,
+  #selected_path: &mut spath,
+  path
+);
+let step = 0;
+step <- select (step, srow, spath) {
+  (0, _, p) if p == "/local/nocol/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0/x" => 1,
+  (1, _, null) => 2,
+  (2, r, null) if r == "/local/nocol/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1" => 3,
+  _ => never()
+};
+size <- select step { s@ 1 => s ~ {width: 30, height: 6}, _ => never() };
+cur <- select step { s@ 2 => s ~ `Down(1), _ => never() };
+let done = select step { s@ 3 => s ~ "[srow] [spath]", _ => never() };
+let result = b
+"##,
+        60,
+        6,
+    )
+    .await?;
+    done_reaches(&mut h, "/local/nocol/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1 null").await
+}
+
+/// Scrolling a row slot onto an unpublished cell does not display the
+/// previous cell's throttled value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_does_not_leak_throttled_value_across_scroll() -> Result<()> {
+    let mut h = TuiTestHarness::with_viewport(
+        r##"
+use tui::{Tui, browser::{MoveCursor, browser}};
+let clock = sys::time::timer(duration:20.ms, true)$;
+let n = 0;
+n <- clock ~ n + 1;
+let pa = sys::net::publish("/local/thr/a/x", n);
+let pb = sys::net::publish("/local/thr/b/x", 7);
+let pc = sys::net::publish("/local/thr/c/y", 1);
+let listed = sys::net::list("/local/thr")$;
+let path: string = never();
+path <- select array::len(listed) { l if l == 3 => l ~ "/local/thr", _ => never() };
+let cur: MoveCursor = never();
+let sel: [string, null] = never();
+let b: Tui = browser(
+  #rate: duration:250.ms,
+  #size: {width: 40, height: 3},
+  #cursor: cur,
+  #selected_row: &mut sel,
+  path
+);
+let row_c = select b {
+  `Table(t) => {
+    let rows = *t.rows;
+    let r = (*(rows[1]$)).cells;
+    "[r[0]$.content.spans]:[r[1]$.content.spans]:[r[2]$.content.spans]"
+  },
+  _ => never()
+};
+let row0_x = select b {
+  `Table(t) => {
+    let rows = *t.rows;
+    "[(*(rows[0]$)).cells[1]$.content.spans]"
+  },
+  _ => never()
+};
+let step = 0;
+step <- select (step, sel$, row0_x) {
+  (0, "/local/thr/a", v) if v != "#SUB" => 1,
+  (1, "/local/thr/b", _) => 2,
+  (2, "/local/thr/c", _) => 3,
+  _ => never()
+};
+cur <- select step { s@ 1 | s@ 2 => s ~ `Down(1), _ => never() };
+let wait = sys::time::timer(select step { s@ 3 => s ~ duration:600.ms, _ => never() }, false)$;
+let done = wait ~ row_c;
+let result = b
+"##,
+        40,
+        3,
+    )
+    .await?;
+    done_reaches(&mut h, "c:#SUB:1").await
+}
+
+/// An idle browser in Table mode stops re-emitting widths once measured.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_table_browser_settles_its_widths() -> Result<()> {
+    let mut h = TuiTestHarness::with_viewport(
+        r##"
+use tui::{Tui, browser::browser};
+let names = ["a", "b", "c"];
+let pubs = array::map(names, |c| [
+  sys::net::publish("/local/idle/row0/[c]", 1),
+  sys::net::publish("/local/idle/row1/[c]", 2)
+]);
+let listed = sys::net::list_table("/local/idle")$;
+let path: string = never();
+path <- select (array::len(listed.rows), array::len(listed.columns)) {
+  l@ (2, 3) => l ~ "/local/idle",
+  _ => never()
+};
+let b: Tui = browser(#rate: duration:10.ms, #size: {width: 60, height: 6}, path);
+let wf = 0;
+wf <- select b { `Table(t) => (*t.widths) ~ wf + 1, _ => never() };
+let t1 = sys::time::timer(path ~ duration:1300.ms, false)$;
+let t2 = sys::time::timer(t1 ~ duration:2300.ms, false)$;
+let before = t1 ~ wf;
+let done = t2 ~ "[wf - before]";
+let result = b
+"##,
+        60,
+        6,
+    )
+    .await?;
+    done_reaches(&mut h, "0").await
+}
+
+/// `form.handle` answers once per editing event instead of firing a second
+/// time when the edited field's state update lands.
+#[tokio::test]
+async fn a_form_handle_answers_once_per_edited_key() -> Result<()> {
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::{form::form, input_handler::{Event, input_handler}};
+let out: Array<string> = [];
+let answers = 0;
+let f = form(#title: "t", #on_submit: |v| { out <- v; null }, [{label: "a", value: ""}]);
+let handle = |e: Event| {
+    let r = f.handle(e);
+    answers <- (r ~ answers) + 1;
+    r
+};
+let result = input_handler(#handle: &handle, &f.view)
+"#,
+    )
+    .await?;
+    h.watch("test::answers").await?;
+    h.watch("test::out").await?;
+    h.dispatch_events([ch('x'), ch('y'), key(KeyCode::Tab), key(KeyCode::Enter)]).await?;
+    assert_eq!(h.get_watched("test::answers"), Some(&Value::I64(4)));
+    assert_eq!(h.get_watched("test::out"), Some(&strings(&["xy"])));
+    Ok(())
 }

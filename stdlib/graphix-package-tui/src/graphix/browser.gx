@@ -12,6 +12,8 @@ let browser = |
 | {
     let selected: {x: i64, y: i64} = { x: 1, y: 0 };
     let viewport: {x: i64, y: i64} = { x: 0, y: 0 };
+    let name_measured: i64 = 0;
+    let col_widths: Map<string, i64> = {};
     let listing = net::list_table(path)$;
     // until a path's first listing arrives the old one stands, and the
     // selection names none of its rows
@@ -24,7 +26,9 @@ let browser = |
     };
     on restart {
         selected <- { x: 1, y: 0 };
-        viewport <- { x: 0, y: 0 }
+        viewport <- { x: 0, y: 0 };
+        name_measured <- 0;
+        col_widths <- {}
     };
     let (mode, structure) = select listing {
         { columns, rows: listed } => {
@@ -66,35 +70,22 @@ let browser = |
     // one item to another slot and leaves every other where it was.
     let slot_item = |first, n, k| first + ((k - first) % n + n) % n;
     let in_order = |first, len, slots| array::init(len, |p| slots[(first + p) % array::len(slots)]$);
-    // CR claude for claude: [bug/high] content_widths holds the widest drawn cell per
-    // POSITION counted from first_col. But window(scrolled_col) reads get_width(i + 1)
-    // as the width of column scrolled_col + i, and the back-fill's cost reads
-    // get_width(1) for every column before it. The back-fill also takes a column while
-    // left > 0, before paying its cost. After a Right scroll across columns of unequal
-    // width, the window drawn from first_col 0 measures widths that move first_col to
-    // 1, and the one drawn from 1 moves it back. The drawn columns and #selected_path
-    // then flip once a second forever with no input, and netidx-tools' browser `:w`
-    // writes to whichever path stands at that moment. Fix: key the measured widths by
-    // column name (a Map<string, i64> updated for the drawn columns), read them by name
-    // in window and cost, and take a back column only while what is left covers its
-    // cost. A local copy with those changes settles. probe:
-    // design/review-2026-11-16/repro/gx-ui-browser-column-oscillation.gx (gx-ui-01)
-    let content_widths: Array<i64> = [];
-    let get_width = |i| select content_widths[i] {
+    let get_width = |col| select col_widths{col} {
         error as _ => 0,
         w => w
     };
-    let name_width = max(4, get_width(0));
+    let name_width = max(4, name_measured);
     let max_width = size.width / 2;
+    let col_width = |col| min(max_width, max(str::char_len(col), get_width(col)));
     let window = |first| {
         let init: { total: i64, cols: Array<string>, widths: Array<Constraint> } = {
             total: size.width - name_width,
             cols: [],
             widths: [`Min(name_width)]
         };
-        let candidates = array::enumerate((structure.columns)[first ..]$);
-        array::fold(candidates, init, |{total, cols, widths}, (i, col)| {
-            let len = min(max_width, max(str::char_len(col), get_width(i + 1)));
+        let candidates = (structure.columns)[first ..]$;
+        array::fold(candidates, init, |{total, cols, widths}, col| {
+            let len = col_width(col);
             select total {
                 x if x > 0 => {
                     total: x - len - 4,
@@ -105,32 +96,37 @@ let browser = |
             }
         })
     };
-    // What a column costs is only known once it is drawn, so how wide a window
-    // is follows from where it starts: a start with room left over takes in the
-    // columns before it, at the cost of the slot one of them would land in,
-    // until the room is spent.
+    // What a column costs is only known once it is drawn. A suffix that
+    // fits whole pulls in preceding columns while the headroom before the
+    // last column stays positive, so `window(first_col)` still shows every
+    // column from `scrolled_col` to the end.
     let scrolled = window(scrolled_col);
-    let first_col = select scrolled.total {
-        x if x <= 0 => scrolled_col,
-        x => {
-            let cost = |c| {
-                let col = (structure.columns)[c]$;
-                min(max_width, max(str::char_len(col), get_width(1))) + 4
-            };
-            let back = array::init(scrolled_col, |k| scrolled_col - 1 - k);
-            let start = array::fold(
-                back,
-                { left: x, first: scrolled_col },
-                |{left, first}, c| select left {
-                    y if y > 0 => { left: y - cost(c), first: c },
-                    y => { left: y, first }
-                }
-            );
-            start.first
+    let first_col = {
+        let n_cols = array::len(structure.columns);
+        let n_shown = array::len(scrolled.cols);
+        select (scrolled_col, n_shown, n_shown < n_cols - scrolled_col) {
+            (0, _, _) | (_, 0, _) | (_, _, true) => scrolled_col,
+            (sc, _, false) => {
+                let cost = |c| col_width((structure.columns)[c]$) + 4;
+                let back = array::init(sc, |k| sc - 1 - k);
+                let start = array::fold(
+                    back,
+                    { left: scrolled.total + cost(n_cols - 1), first: sc },
+                    |{left, first}, c| {
+                        let rem = left - cost(c);
+                        select rem {
+                            y if y > 0 => { left: y, first: c },
+                            _ => { left: 0, first }
+                        }
+                    }
+                );
+                start.first
+            }
         }
     };
     let { total: _, cols: visible_columns, widths } = window(first_col);
     let visible_columns: Array<string> = uniq(visible_columns);
+    let widths: Array<Constraint> = uniq(widths);
     let sel = {
         x: max(1, min(array::len(visible_columns), selected.x)),
         y: max(0, min(array::len(visible_rows) - 1, selected.y))
@@ -143,17 +139,10 @@ let browser = |
         null as n => n,
         r => select mode {
             `List => r,
-            // CR claude for claude: [bug/medium] When no column fits beside the name
-            // column (row names as wide as the browser), window takes no column,
-            // visible_columns is [], and this index's `$` is bottom. cell_path then
-            // stops firing, so #selected_path keeps the cell of the row the selection
-            // left while #selected_row moves on, and netidx-tools' browser writes `:w`
-            // to that stale path. The gxi promises a path or null. Fix: read the column
-            // with a select that gives null when it is missing, or have window always
-            // take its first candidate. probe:
-            // design/review-2026-11-16/repro/gx-ui-browser-stale-selected-path.gx
-            // (gx-ui-03)
-            `Table => "[r]/[visible_columns[sel.x - 1]$]"
+            `Table => select visible_columns[sel.x - 1] {
+                error as _ => null,
+                col => "[r]/[col]"
+            }
         }
     };
     *selected_row <- select unlisted {
@@ -171,40 +160,29 @@ let browser = |
             row(#style:header_style, array::push_front(cols, cell(line("Name"))))
         }
     };
+    let sub_cell = |p: string| {
+        let gen = count(uniq(p));
+        let v: Result<PrimNoErr, [`InvalidCast(string), `SubscribeError(string)]> =
+            net::subscribe(p);
+        let held = throttle(#rate, v ~ (gen, v));
+        let shown = select held {
+            (g, x) if g == gen => "[x]",
+            _ => never()
+        };
+        any(gen ~ "#SUB", shown)
+    };
     let row_cells = array::map(array::init(row_slots, |k| k), |k|
         select (structure.rows)[slot_item(first_row, row_slots, k)] {
             error as _ => [],
             row => {
                 let name = select str::basename(row) { null as _ => "", s => s };
                 select mode {
-                    `List => {
-                        let v: Result<PrimNoErr, [`InvalidCast(string), `SubscribeError(string)]> =
-                            throttle(#rate, net::subscribe(row));
-                        [name, "[any(uniq(row) ~ "#SUB", v)]"]
-                    },
+                    `List => [name, sub_cell(row)],
                     `Table => {
                         let col_slots = array::len(visible_columns);
                         let a = array::map(array::init(col_slots, |c| c), |c| {
                             let col = (structure.columns)[slot_item(first_col, col_slots, c)]$;
-                            let path = "[row]/[col]";
-                            // CR claude for claude: [bug/medium] The slot's throttle
-                            // keeps the value it holds for the slot's previous path. A
-                            // scroll can move this slot to a cell that never publishes
-                            // (a row without this column). Then uniq(path) ~ "#SUB"
-                            // shows, the throttle delivers the previous cell's held
-                            // value, and that value stays in the new cell for good and
-                            // counts in content_widths. The List arm's throttle over
-                            // row has the same shape. Fix: throttle the value paired
-                            // with the path it came from, and show it only while that
-                            // path is still the slot's: `let held = throttle(#rate, v ~
-                            // (path, v)); let shown = select held { (p, x) if p == path
-                            // => "[x]", _ => never() }` (checked on a local copy).
-                            // probe:
-                            // design/review-2026-11-16/repro/gx-ui-browser-throttle-stale-cell.gx
-                            // (gx-ui-02)
-                            let v: Result<PrimNoErr, [`InvalidCast(string), `SubscribeError(string)]> =
-                                throttle(#rate, net::subscribe(path));
-                            "[any(uniq(path) ~ "#SUB", v)]"
+                            sub_cell("[row]/[col]")
                         });
                         array::push_front(in_order(first_col, col_slots, a), name)
                     }
@@ -212,25 +190,56 @@ let browser = |
             }
         });
     let cells = in_order(first_row, array::len(visible_rows), row_cells);
-    // CR claude for claude: [perf/low] In Table mode this write feeds itself.
-    // content_widths re-fires name_width, window and first_col; first_col re-fires
-    // every row through in_order(first_col, ..); and the throttled cells write
-    // content_widths again a second later, whether or not it changed. An idle browser
-    // therefore recomputes its window and re-sends its table widths once a second
-    // forever (the widths fire 13 times in 12 s with no input). Fix: write only a
-    // change, `content_widths <- uniq(array::fold(..))`. On a local copy the widths
-    // then settle after 3 fires. probe:
-    // design/review-2026-11-16/repro/gx-ui-browser-idle-widths-loop.gx (gx-ui-04)
-    content_widths <- array::fold(throttle(#rate:duration:1.0s, cells), [], |acc, row| {
-            let row = array::map(row, |s| select s {
-                "#SUB" => 0,
-                s => str::char_len(s)
+    let measured = throttle(#rate:duration:1.0s, cells ~ (visible_columns, cells));
+    let width_updates = select measured {
+        m@ (cols, rows) => {
+            let by_pos = array::fold(rows, [], |acc, row| {
+                let row = array::map(row, |s| select s {
+                    "#SUB" => -1,
+                    s => str::char_len(s)
+                });
+                select acc {
+                    [] => row,
+                    acc => array::map(array::zip(row, acc), |(l0, l1)| max(l0, l1))
+                }
             });
-            select acc {
-                [] => row,
-                acc => array::map(array::zip(row, acc), |(l0, l1)| max(l0, l1))
-            }
-        });
+            let nw = select by_pos[0] {
+                error as _ => 0,
+                w => max(0, w)
+            };
+            let col_w = select by_pos[1 ..] {
+                error as _ => [],
+                ws => ws
+            };
+            let drawn_pairs = array::filter_map(array::zip(cols, col_w), |(c, w)| select w >= 0 {
+                true => `Keep((c, w)),
+                false => null
+            });
+            let drawn = cast<Map<string, i64>>(drawn_pairs)$;
+            let prev_nw = m ~ name_measured;
+            let prev_cw = m ~ col_widths;
+            let kept = array::filter(
+                cast<Array<(string, i64)>>(prev_cw)$,
+                |(k, _)| select drawn{k} {
+                    error as _ => true,
+                    _ => false
+                }
+            );
+            let next_cw = cast<Map<string, i64>>(array::concat(kept, drawn_pairs))$;
+            (
+                select nw == prev_nw { true => null, false => nw },
+                select next_cw == prev_cw { true => null, false => next_cw }
+            )
+        }
+    };
+    name_measured <- select width_updates.0 {
+        null as _ => never(),
+        w => w
+    };
+    col_widths <- select width_updates.1 {
+        null as _ => never(),
+        w => w
+    };
     let rows = array::map(cells, |row|
         &tui::table::row(array::map(array::enumerate(row), |(i, s)| select i {
             0 => cell(#style:header_style, line(s)),
