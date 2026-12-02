@@ -333,12 +333,15 @@ graphix myprogram.gx
 ```
 
 The syntax is a comma-separated list of entries:
-- `file:` entries, and entries with no registered scheme, are
-  filesystem paths (on Windows, the prefix keeps drive letters
-  unambiguous: `file:C:\graphix\lib`)
+- `file:` entries, and entries with no scheme (a scheme is two or more
+  ASCII letters followed by `:`, so Windows drive letters like `C:` are
+  not schemes), are filesystem paths; prefix with `file:` to write a
+  path whose first component looks like a scheme (e.g. `file:lib:mods`)
+  or to make drive letters explicit (`file:C:\graphix\lib`)
 - `netidx:` entries are netidx paths (available when netidx is
   enabled)
-- Other schemes can be registered by embedders
+- Other schemes can be registered by embedders; an entry whose scheme no
+  resolver reads is skipped with a warning
 - Escape literal commas in paths with `\`
 - An entry a resolver refuses stops the shell at startup, naming it
 

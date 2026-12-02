@@ -47,8 +47,11 @@ $ graphix test.gx
 
 The graphix shell reads the `GRAPHIX_MODPATH` environment variable at startup
 and searches its entries after the program's own directory and before the
-Graphix init directory. The syntax is a comma separated list of paths. Paths
-that start with `netidx:` are netidx paths, otherwise file paths are expected. The comma separator can be escaped with `\`.
+Graphix init directory. The syntax is a comma-separated list of entries:
+`netidx:` entries are netidx paths, `file:` entries and entries with no
+scheme are filesystem paths (prefix with `file:` if a path's first
+component looks like a scheme), and entries with an unregistered scheme
+are skipped with a warning. The comma separator can be escaped with `\`.
 For example,
 
 ```bash
