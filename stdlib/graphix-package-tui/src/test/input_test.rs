@@ -988,7 +988,7 @@ step <- select (step, sel$, row0_x, n) {
 };
 cur <- select step { s@ 1 | s@ 2 => s ~ `Down(1), _ => never() };
 let c_ready = uniq(select (step, row_c) {
-  (3, s) if str::ends_with(#sfx: ":1", s) => s ~ true,
+  t@ (3, s) if str::ends_with(#sfx: ":1", s) => t ~ true,
   _ => never()
 });
 let wait = sys::time::timer(select c_ready { r@ true => r ~ duration:400.ms, _ => never() }, false)$;

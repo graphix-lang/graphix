@@ -164,12 +164,12 @@ let browser = |
         let gen = count(uniq(p));
         let v: Result<PrimNoErr, [`InvalidCast(string), `SubscribeError(string)]> =
             net::subscribe(p);
-        let held = throttle(#rate, v ~ (gen, v));
-        let shown = select held {
+        let held: [(i64, Result<PrimNoErr, [`InvalidCast(string), `SubscribeError(string)]>), null] =
+            any(throttle(#rate, v ~ (gen, v)), gen ~ null);
+        uniq(select held {
             (g, x) if g == gen => "[x]",
-            _ => never()
-        };
-        any(gen ~ "#SUB", shown)
+            _ => "#SUB"
+        })
     };
     let row_cells = array::map(array::init(row_slots, |k| k), |k|
         select (structure.rows)[slot_item(first_row, row_slots, k)] {
