@@ -385,7 +385,7 @@ async fn steps_rpc_answer_their_own_runs(
         .replace("NAME", name)
         .replace("RET", ret)
         .replace("ANSWER", answer);
-        let (values, _) = run_delta_serving(&code, mode).await?;
+        let (values, _) = run_delta_serving(&code, mode, 3).await?;
         assert_eq!(as_i64s(&values), [1, 2, 3], "{name}: {call}");
     }
     Ok(())

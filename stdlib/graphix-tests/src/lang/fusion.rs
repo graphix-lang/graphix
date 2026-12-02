@@ -1,5 +1,6 @@
 // End-to-end fusion tests over `rt.load()`.
 
+use super::i64s;
 use crate::init;
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
@@ -27,18 +28,9 @@ run!(first_cycle_bind_is_not_the_builds, r#"
 
 // A call whose function changes binds again at each change: a later bind
 // of a definition takes the kernels its first bind built.
-// CR claude for claude: [test-gap/low] This fixture,
-// bound_function_rebinds_over_a_deleted_builder and
-// bound_definitions_raise_to_their_slots_handler say the bound lambdas run in kernels.
-// But FuseExpect counts only what the build fused, and a run-time bind fuses after it.
-// A change that left fusion::fuse_instance node-walking them would pass every mode. Put
-// `#[native]` in the bound lambdas' bodies, as first_cycle_bind_is_not_the_builds does:
-// a bind that fails it leaves the call bottom. With it, this fixture and the slots one
-// run and give their values today. probe:
-// design/review-2026-11-16/repro/tests-fusion-bound-defs-unpinned.sh (tests-fusion-06)
 run!(bound_function_value_rebinds, r#"
 {
-    let fs = [|x: i64| -> i64 x * 2, |x: i64| -> i64 x + 7];
+    let fs = [|x: i64| -> i64 #[native] (x * 2), |x: i64| -> i64 #[native] (x + 7)];
     let i = array::iter([0, 1, 0, 1, 0]);
     let f = fs[i]$;
     array::group(f(i + 10), |n, _| n == 5)
@@ -49,8 +41,8 @@ run!(bound_function_value_rebinds, r#"
 // the instance that built them and its lambda are deleted.
 run!(bound_function_rebinds_over_a_deleted_builder, r#"
 {
-    let oa = |n: i64| -> i64 { let h = |x: i64| -> i64 x + n; h(n) };
-    let ob = |n: i64| -> i64 { let h = |x: i64| -> i64 x * n; h(n) };
+    let oa = |n: i64| -> i64 { let h = |x: i64| -> i64 #[native] (x + n); h(n) };
+    let ob = |n: i64| -> i64 { let h = |x: i64| -> i64 #[native] (x * n); h(n) };
     let fs = [oa, ob];
     let i = array::iter([0, 1, 0, 1, 0, 1]);
     let f = fs[i]$;
@@ -67,8 +59,8 @@ run!(
     let r = array::map(array::init(8, |i| i), |k| {
         let res = -1;
         let h = select k % 2 {
-            0 => |x: i64| -> i64 select x % 4 { 0 => error(`Bad(x))?, _ => x },
-            _ => |x: i64| -> i64 x * 10
+            0 => |x: i64| -> i64 #[native] select x % 4 { 0 => error(`Bad(x))?, _ => x },
+            _ => |x: i64| -> i64 #[native] (x * 10)
         };
         let v = { catch(e) res <- select e.0.error { `Bad(b) => b + 100 }; h(k) };
         res <- v;
@@ -283,15 +275,6 @@ async fn load_and_count(code: &str) -> Result<(Value, (u64, u64))> {
 }
 
 /// [`load_and_count`]'s value.
-// CR claude for claude: [structure/low] About 45 value tests here (closure_*,
-// nested_hof_*, impure_*, fused_select_*, load_*) run the fused engine alone through
-// run_code. It reads the first update without holding it to its static type
-// (testing::observed), and three programs are written twice by hand to get the
-// node-walk (the *_node_walk twins). As run! fixtures (is/prints, `#[native]` where the
-// point is a kernel, a fn building the impure program text) they would run all four
-// modes and the check against the build. Then the twins and
-// assert_i64s/assert_strs/assert_nested_i64s go. Keep run_code for the tests that read
-// fusion stats or counts. Found by reading; not run. (tests-fusion-09)
 async fn load_and_await(code: &str) -> Result<Value> {
     Ok(load_and_count(code).await?.0)
 }
@@ -328,18 +311,12 @@ async fn load_variadic_fuses() -> Result<()> {
 async fn load_array_literal_jits() -> Result<()> {
     // `[1, 2, 3]` as a program body; the counter proves the kernel ran.
     let (v, (_, inv)) = load_and_count("[1, 2, 3]").await?;
-    assert_i64s(&v, &[1, 2, 3])?;
+    assert_eq!(v.to_string(), "[i64:1, i64:2, i64:3]");
     assert!(inv > 0, "JIT_INVOCATIONS=0 — array literal kernel didn't run via JIT");
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn load_single_arith() -> Result<()> {
-    // The smallest fusable program: one expression, no free variables.
-    let v = load_and_await("1 + 2").await?;
-    assert_eq!(v, Value::I64(3));
-    Ok(())
-}
+run!(load_single_arith, "1 + 2", is(Value::I64(3)); FuseExpect::Jit);
 
 /// A sync builtin call (`core::bit_and`) in a fused region.
 #[cfg(debug_assertions)]
@@ -366,21 +343,8 @@ async fn jit_counter_bumps_on_load() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn load_arith_chain() -> Result<()> {
-    // Nested arithmetic, zero free variables.
-    let v = load_and_await("(2 * 3) + (4 * 5)").await?;
-    assert_eq!(v, Value::I64(26));
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn load_bind_then_expr() -> Result<()> {
-    // A Bind followed by an output expression referencing it.
-    let v = load_and_await("let x = 5; x + 1").await?;
-    assert_eq!(v, Value::I64(6));
-    Ok(())
-}
+run!(load_arith_chain, "(2 * 3) + (4 * 5)", is(Value::I64(26)); FuseExpect::Jit);
+run!(load_bind_then_expr, "{ let x = 5; x + 1 }", is(Value::I64(6)); FuseExpect::Jit);
 
 #[tokio::test(flavor = "current_thread")]
 async fn compile_then_compile_external_scalar() -> Result<()> {
@@ -626,131 +590,84 @@ async fn load_uses_external_scalar() -> Result<()> {
 // Closure conversion: a capturing lambda's captures become extra kernel
 // args the caller forwards.
 
-/// A single primitive capture: `let y = 7; let f = |x| x + y; f(3)` is 10.
-#[tokio::test(flavor = "current_thread")]
-async fn closure_primitive_capture() -> Result<()> {
-    let v = load_and_await("let y = 7; let f = |x| x + y; #[native] f(3)").await?;
-    assert_eq!(v, Value::I64(10));
-    Ok(())
-}
+run!(
+    closure_primitive_capture,
+    "{ let y = 7; let f = |x| x + y; #[native] f(3) }",
+    is(Value::I64(10));
+    FuseExpect::Jit
+);
 
-/// A composite (tuple) capture passed across the kernel boundary:
-/// `g(10)` is 13.
-#[tokio::test(flavor = "current_thread")]
-async fn closure_tuple_capture() -> Result<()> {
-    let v = load_and_await("let t = (1, 2); let g = |x| t.0 + t.1 + x; #[native] g(10)")
-        .await?;
-    assert_eq!(v, Value::I64(13));
-    Ok(())
-}
+run!(
+    closure_tuple_capture,
+    "{ let t = (1, 2); let g = |x| t.0 + t.1 + x; #[native] g(10) }",
+    is(Value::I64(13));
+    FuseExpect::Jit
+);
 
-/// Nested closures both capturing `z`: `outer(5)` is 105.
-#[tokio::test(flavor = "current_thread")]
-async fn closure_nested_capture() -> Result<()> {
-    let v = load_and_await(
-        "let z = 100; let outer = |x| { let inner = |y| y + z; inner(x) }; #[native] outer(5)",
-    )
-    .await?;
-    assert_eq!(v, Value::I64(105));
-    Ok(())
-}
+run!(
+    closure_nested_capture,
+    "{ let z = 100; let outer = |x| { let inner = |y| y + z; inner(x) }; #[native] outer(5) }",
+    is(Value::I64(105));
+    FuseExpect::Jit
+);
 
-/// A capture resolves by BindId, not name: `f` captures the outer y=7
-/// past an inner `let y = 100`, so `f(5)` is 12.
-#[tokio::test(flavor = "current_thread")]
-async fn closure_capture_respects_shadow() -> Result<()> {
-    let v = load_and_await("let y = 7; let f = |x| x + y; { let y = 100; f(5) }").await?;
-    assert_eq!(v, Value::I64(12));
-    Ok(())
-}
+run!(
+    closure_capture_respects_shadow,
+    "{ let y = 7; let f = |x| x + y; { let y = 100; #[native] f(5) } }",
+    is(Value::I64(12));
+    FuseExpect::Jit
+);
 
-/// A fn-typed external resolves statically to a cross-kernel call:
-/// `g(5)` is 12.
-#[tokio::test(flavor = "current_thread")]
-async fn closure_fn_external_static() -> Result<()> {
-    let v = load_and_await("let f = |x| x + 1; let g = |y| f(y) * 2; g(5)").await?;
-    assert_eq!(v, Value::I64(12));
-    Ok(())
-}
+run!(
+    closure_fn_external_static,
+    "{ let f = |x| x + 1; let g = |y| f(y) * 2; #[native] g(5) }",
+    is(Value::I64(12));
+    FuseExpect::Jit
+);
 
-/// Cross-kernel call args are bucketed by ABI kind: `g((10,20), 5)` is
-/// 35 with `(composite, scalar)` formals.
-#[tokio::test(flavor = "current_thread")]
-async fn call_arg_order_composite_then_scalar() -> Result<()> {
-    let v = load_and_await(
-        "let g = |p: (i64, i64), n: i64| p.0 + p.1 + n; let pair = (10, 20); g(pair, 5)",
-    )
-    .await?;
-    assert_eq!(v, Value::I64(35));
-    Ok(())
-}
+run!(
+    call_arg_order_composite_then_scalar,
+    "{ let g = |p: (i64, i64), n: i64| p.0 + p.1 + n; let pair = (10, 20); #[native] g(pair, 5) }",
+    is(Value::I64(35));
+    FuseExpect::Jit
+);
 
-/// An impure HOF callback (`counter <- v`): the sync sub-region fuses
-/// while the connect node-walks.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_hof_callback_splits() -> Result<()> {
-    let v = load_and_await(
-        "let counter = 0; \
-         array::map([1, 2, 3], |x| { let v = #[native] (x * 2 + 1); counter <- v; v })",
-    )
-    .await?;
-    match v {
-        Value::Array(a) if &a[..] == [Value::I64(3), Value::I64(5), Value::I64(7)] => {}
-        other => bail!("unexpected value: {other:?}"),
-    }
-    Ok(())
-}
+// An impure HOF callback (`counter <- v`): the sync sub-region fuses
+// while the connect node-walks.
+run!(
+    impure_hof_callback_splits,
+    "{ let counter = 0; array::map([1, 2, 3], |x| { let v = #[native] (x * 2 + 1); counter <- v; v }) }",
+    i64s(&[3, 5, 7]);
+    FuseExpect::Jit
+);
 
-/// The impure callback's sync sub-region captures an outer binding `k`:
-/// `[10,20,30]`.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_hof_callback_split_captures() -> Result<()> {
-    let v = load_and_await(
-        "let k = 10; let counter = 0; \
-         array::map([1, 2, 3], |x| { let v = #[native] (x * k); counter <- v; v })",
-    )
-    .await?;
-    match v {
-        Value::Array(a) if &a[..] == [Value::I64(10), Value::I64(20), Value::I64(30)] => {
-        }
-        other => bail!("unexpected value: {other:?}"),
-    }
-    Ok(())
-}
+run!(
+    impure_hof_callback_split_captures,
+    "{ let k = 10; let counter = 0; array::map([1, 2, 3], |x| { let v = #[native] (x * k); counter <- v; v }) }",
+    i64s(&[10, 20, 30]);
+    FuseExpect::Jit
+);
 
-/// An async builtin (`sys::net::publish`) inside an impure callback
-/// leaves the map value `[2,4,6]`.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_hof_builtin_in_residue() -> Result<()> {
-    let v = load_and_await(
-        "array::map([1, 2, 3], |x| { \
-           let v = x * 2; \
-           sys::net::publish(\"/local/clone_residue_test_[x]\", v); \
-           v \
-         })",
-    )
-    .await?;
-    match v {
-        Value::Array(a) if &a[..] == [Value::I64(2), Value::I64(4), Value::I64(6)] => {}
-        other => bail!("unexpected value: {other:?}"),
-    }
-    Ok(())
-}
+run!(
+    impure_hof_builtin_in_residue,
+    "array::map([1, 2, 3], |x| { let v = x * 2; sys::net::publish(\"/local/clone_residue_test_[x]\", v); v })",
+    i64s(&[2, 4, 6]);
+    FuseExpect::Jit
+);
 
 // Impure callbacks: `counter <- x` gives each slot an instance of its
 // own (sharing the prototype's kernels); each fixture captures an outer
 // `k`.
 
-/// Map `body` (an expr over element `x: i64` and captured `k: i64 = 3`)
-/// over `[1,2,3,4]` as an impure callback.
-/// Its build must fuse.
-async fn impure_map(body: &str) -> Result<Value> {
-    Ok(impure_run(body).await?.fused_as(FuseExpect::Jit).value)
+fn impure_program(body: &str) -> String {
+    format!(
+        "{{ let counter = 0; let k = 3; \
+         array::map([1, 2, 3, 4], |x: i64| {{ counter <- x; {body} }}) }}"
+    )
 }
 
-/// [`impure_map`]'s run, whatever its build fused.
+/// [`impure_program`] run through `run_code` (used by `impure_matches_pure`).
 async fn impure_run(body: &str) -> Result<Run> {
-    // `counter <- x` makes the callback async; `body` may be `let …; expr`.
     let prog = format!(
         "let counter = 0; let k = 3; \
          array::map([1, 2, 3, 4], |x: i64| {{ counter <- x; {body} }})"
@@ -768,367 +685,115 @@ fn pure_map_program(body: &str) -> String {
     format!("let k = 3; array::map([1, 2, 3, 4], |x: i64| {body})")
 }
 
-fn assert_i64s(v: &Value, expected: &[i64]) -> Result<()> {
-    let Value::Array(a) = v else { bail!("not an array: {v:?}") };
-    let got: Vec<Option<i64>> = a
-        .iter()
-        .map(|x| match x {
-            Value::I64(n) => Some(*n),
-            _ => None,
-        })
-        .collect();
-    let ok = got.len() == expected.len()
-        && got.iter().zip(expected).all(|(g, e)| *g == Some(*e));
-    if ok { Ok(()) } else { bail!("expected {expected:?}, got {v:?}") }
+fn region_program(body: &str) -> String {
+    format!("{{ let k = 3; array::map([1, 2, 3, 4], |x: i64| {{ {body} }}) }}")
 }
 
-fn assert_strs(v: &Value, expected: &[&str]) -> Result<()> {
-    let Value::Array(a) = v else { bail!("not an array: {v:?}") };
-    let ok = a.len() == expected.len()
-        && a.iter()
-            .zip(expected)
-            .all(|(x, e)| matches!(x, Value::String(s) if s.as_str() == *e));
-    if ok { Ok(()) } else { bail!("expected {expected:?}, got {v:?}") }
-}
-
-fn assert_nested_i64s(v: &Value, expected: &[&[i64]]) -> Result<()> {
-    let Value::Array(outer) = v else { bail!("not an array: {v:?}") };
-    if outer.len() != expected.len() {
-        bail!("outer len {} != {}, got {v:?}", outer.len(), expected.len());
-    }
-    for (inner, exp) in outer.iter().zip(expected) {
-        assert_i64s(inner, exp)?;
-    }
-    Ok(())
+fn native_program(body: &str) -> String {
+    format!("{{ let k = 3; array::map([1, 2, 3, 4], |x: i64| #[native] ({body})) }}")
 }
 
 // Nested HOFs: an inner callback referencing a grandparent capture (a
 // binding outside both HOFs) resolves.
+run!(
+    nested_hof_grandparent_capture,
+    "{ let n = 100; array::map([1, 2], |y: i64| array::map([1], |x: i64| x + n)) }",
+    prints("[[i64:101], [i64:101]]");
+    FuseExpect::Jit
+);
 
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_grandparent_capture() -> Result<()> {
-    let v = load_and_await(
-        "let n = 100; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| x + n))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[101], &[101]])
-}
+run!(
+    nested_hof_capture_element_and_grandparent,
+    "{ let n = 5; array::map([1, 2], |y: i64| array::map([1], |x: i64| x + y + n)) }",
+    prints("[[i64:7], [i64:8]]");
+    FuseExpect::Jit
+);
 
-/// The inner callback captures both the outer element `y` and a
-/// grandparent `n`.
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_capture_element_and_grandparent() -> Result<()> {
-    let v = load_and_await(
-        "let n = 5; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| x + y + n))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[7], &[8]])
-}
-
-/// A nested `fold` referencing a grandparent capture.
-#[tokio::test(flavor = "current_thread")]
-async fn nested_fold_grandparent_capture() -> Result<()> {
-    let v = load_and_await(
-        "let n = 100; \
-         array::map([1, 2], |y: i64| \
-           array::fold([1], 0, |acc: i64, x: i64| acc + x + n))",
-    )
-    .await?;
-    assert_i64s(&v, &[101, 101])
-}
-
-/// The grandparent-capture nest under the pure node-walk.
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_grandparent_capture_node_walk() -> Result<()> {
-    let v = load_node_walked(
-        "let n = 100; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| x + n))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[101], &[101]])
-}
+run!(
+    nested_fold_grandparent_capture,
+    "{ let n = 100; array::map([1, 2], |y: i64| array::fold([1], 0, |acc: i64, x: i64| acc + x + n)) }",
+    i64s(&[101, 101]);
+    FuseExpect::Jit
+);
 
 // A function-typed grandparent capture called from a nested HOF's
 // inner callback resolves.
+run!(
+    nested_hof_function_capture,
+    "{ let f = |z: i64| z * 2; array::map([1, 2], |y: i64| array::map([1], |x: i64| f(x))) }",
+    prints("[[i64:2], [i64:2]]");
+    FuseExpect::Jit
+);
 
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_function_capture() -> Result<()> {
-    let v = load_and_await(
-        "let f = |z: i64| z * 2; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| f(x)))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[2], &[2]])
-}
+run!(
+    nested_hof_function_and_value_capture,
+    "{ let n = 100; let f = |z: i64| z * 2; array::map([1, 2], |y: i64| array::map([1], |x: i64| f(x) + n)) }",
+    prints("[[i64:102], [i64:102]]");
+    FuseExpect::Jit
+);
 
-/// A function capture mixed with a value capture.
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_function_and_value_capture() -> Result<()> {
-    let v = load_and_await(
-        "let n = 100; let f = |z: i64| z * 2; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| f(x) + n))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[102], &[102]])
-}
-
-/// A nested anonymous lambda call capturing a grandparent.
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_anon_lambda_capture() -> Result<()> {
-    let v = load_and_await(
-        "let n = 5; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| (|z: i64| z + n)(x)))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[6], &[6]])
-}
-
-/// The function-typed grandparent capture under the pure node-walk.
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_function_capture_node_walk() -> Result<()> {
-    let v = load_node_walked(
-        "let f = |z: i64| z * 2; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| f(x)))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[2], &[2]])
-}
+run!(
+    nested_hof_anon_lambda_capture,
+    "{ let n = 5; array::map([1, 2], |y: i64| array::map([1], |x: i64| (|z: i64| z + n)(x))) }",
+    prints("[[i64:6], [i64:6]]");
+    FuseExpect::Jit
+);
 
 // Captures in `StructWith.source` and labeled-arg default positions
 // inside a nested HOF resolve.
+run!(
+    nested_hof_structwith_source_capture,
+    "{ let base = {a: 1, b: 9}; array::map([1, 2], |y: i64| array::map([10], |x: i64| { let r = {base with a: x}; r.b })) }",
+    prints("[[i64:9], [i64:9]]");
+    FuseExpect::Jit
+);
 
-/// `{base with a: x}` whose `base` is a grandparent capture.
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_structwith_source_capture() -> Result<()> {
-    let v = load_and_await(
-        "let base = {a: 1, b: 9}; \
-         array::map([1, 2], |y: i64| \
-           array::map([10], |x: i64| { let r = {base with a: x}; r.b }))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[9], &[9]])
-}
+run!(
+    nested_hof_labeled_default_capture,
+    "{ let n = 100; let g = |#off: i64 = n, x: i64| x + off; array::map([1, 2], |y: i64| array::map([1], |x: i64| g(x))) }",
+    prints("[[i64:101], [i64:101]]");
+    FuseExpect::Jit
+);
 
-/// A labeled-arg default that captures a grandparent (`#off = n`).
-#[tokio::test(flavor = "current_thread")]
-async fn nested_hof_labeled_default_capture() -> Result<()> {
-    let v = load_and_await(
-        "let n = 100; let g = |#off: i64 = n, x: i64| x + off; \
-         array::map([1, 2], |y: i64| array::map([1], |x: i64| g(x)))",
-    )
-    .await?;
-    assert_nested_i64s(&v, &[&[101], &[101]])
-}
-
-/// `Add`/`Mul` carrying a capture (`x*k + k`).
-#[tokio::test(flavor = "current_thread")]
-async fn impure_arith_capture() -> Result<()> {
-    assert_i64s(&impure_map("x * k + k").await?, &[6, 9, 12, 15])
-}
-
-/// `Select` (single arm + wildcard) on the element, returning a capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_select_capture() -> Result<()> {
-    assert_i64s(&impure_map("select x { 1 => k, n => n * k }").await?, &[3, 6, 9, 12])
-}
-
-/// `Select` with TWO arms binding the SAME name (`a`) — the transient
-/// name-map case; each arm re-mints `a` and its body must resolve to the
-/// fresh id.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_select_same_name() -> Result<()> {
-    assert_i64s(
-        &impure_map("select x { i64 as a if a > k => a + k, i64 as a => a * k }").await?,
-        &[3, 6, 9, 7],
-    )
-}
-
-/// Comparison (`Gt`) + capture in the scrutinee.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_compare_capture() -> Result<()> {
-    assert_i64s(
-        &impure_map("select x > k { true => k * 10, false => x }").await?,
-        &[1, 2, 3, 30],
-    )
-}
-
-/// `Or` + `Eq` + capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_boolops_capture() -> Result<()> {
-    assert_i64s(
-        &impure_map("select (x > k) || (x == 1) { true => 1, false => 0 }").await?,
-        &[1, 0, 0, 1],
-    )
-}
-
-/// `Not` + capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_not_capture() -> Result<()> {
-    assert_i64s(
-        &impure_map("select !(x > k) { true => x, false => k }").await?,
-        &[1, 2, 3, 3],
-    )
-}
-
-/// `Tuple` producer + `TupleRef` accessor, both touching a capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_tuple_accessor_capture() -> Result<()> {
-    assert_i64s(&impure_map("let t = (x, k); t.0 + t.1").await?, &[4, 5, 6, 7])
-}
-
-/// `Struct` producer + `StructRef` accessor + capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_struct_accessor_capture() -> Result<()> {
-    assert_i64s(&impure_map("let s = {a: x, b: k}; s.a * s.b").await?, &[3, 6, 9, 12])
-}
-
-/// `Array` producer + `ArrayRef` accessor + capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_array_accessor_capture() -> Result<()> {
-    assert_i64s(&impure_map("let a2 = [x, k, x + k]; a2[2]").await?, &[4, 5, 6, 7])
-}
-
-/// `Variant` producer + `Select` destructure of it + capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_variant_capture() -> Result<()> {
-    assert_i64s(
-        &impure_map("let v = `Pair(x, k); select v { `Pair(a, b) => a + b }").await?,
-        &[4, 5, 6, 7],
-    )
-}
-
-/// `Map` producer + `MapRef` access + capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_map_accessor_capture() -> Result<()> {
-    assert_i64s(
-        &impure_map("let m = {\"a\" => x, \"b\" => k}; m{\"b\"}").await?,
-        &[3, 3, 3, 3],
-    )
-}
-
-/// `StringInterpolate` carrying both element and capture.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_string_capture() -> Result<()> {
-    assert_strs(&impure_map("\"[x]:[k]\"").await?, &["1:3", "2:3", "3:3", "4:3"])
-}
-
-/// Nested: `Tuple` + `Add`/`Mul` + `TupleRef` + `StringInterpolate`.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_nested_capture() -> Result<()> {
-    assert_strs(
-        &impure_map("let p = (x * k, x + k); \"[p.0]/[p.1]\"").await?,
-        &["3/4", "6/5", "9/6", "12/7"],
-    )
-}
-
-/// A `select` with an arm binding (`n =>` catch-all) as a `let` value
-/// inside an impure callback.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_select_let_bound() -> Result<()> {
-    assert_i64s(
-        &impure_map("let r = select x { 1 => k, n => n * k }; r").await?,
-        &[3, 6, 9, 12],
-    )
-}
-
-/// The same body as a pure block-bodied callback.
-async fn region_map(body: &str) -> Result<Value> {
-    let prog = format!("let k = 3; array::map([1, 2, 3, 4], |x: i64| {{ {body} }})");
-    load_and_await(&prog).await
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn region_select_let_bound() -> Result<()> {
-    assert_i64s(
-        &region_map("let r = select x { 1 => k, n => n * k }; r").await?,
-        &[3, 6, 9, 12],
-    )
-}
+run!(impure_arith_capture, impure_program("x * k + k"), i64s(&[6, 9, 12, 15]); FuseExpect::Jit);
+run!(impure_select_capture, impure_program("select x { 1 => k, n => n * k }"), i64s(&[3, 6, 9, 12]); FuseExpect::Jit);
+run!(impure_select_same_name, impure_program("select x { i64 as a if a > k => a + k, i64 as a => a * k }"), i64s(&[3, 6, 9, 7]); FuseExpect::Jit);
+run!(impure_compare_capture, impure_program("select x > k { true => k * 10, false => x }"), i64s(&[1, 2, 3, 30]); FuseExpect::Jit);
+run!(impure_boolops_capture, impure_program("select (x > k) || (x == 1) { true => 1, false => 0 }"), i64s(&[1, 0, 0, 1]); FuseExpect::Jit);
+run!(impure_not_capture, impure_program("select !(x > k) { true => x, false => k }"), i64s(&[1, 2, 3, 3]); FuseExpect::Jit);
+run!(impure_tuple_accessor_capture, impure_program("let t = (x, k); t.0 + t.1"), i64s(&[4, 5, 6, 7]); FuseExpect::Jit);
+run!(impure_struct_accessor_capture, impure_program("let s = {a: x, b: k}; s.a * s.b"), i64s(&[3, 6, 9, 12]); FuseExpect::Jit);
+run!(impure_array_accessor_capture, impure_program("let a2 = [x, k, x + k]; a2[2]"), i64s(&[4, 5, 6, 7]); FuseExpect::Jit);
+run!(impure_variant_capture, impure_program("let v = `Pair(x, k); select v { `Pair(a, b) => a + b }"), i64s(&[4, 5, 6, 7]); FuseExpect::Jit);
+run!(impure_map_accessor_capture, impure_program("let m = {\"a\" => x, \"b\" => k}; m{\"b\"}"), i64s(&[3, 3, 3, 3]); FuseExpect::Jit);
+run!(impure_string_capture, impure_program("\"[x]:[k]\""), prints(r#"["1:3", "2:3", "3:3", "4:3"]"#); FuseExpect::Jit);
+run!(impure_nested_capture, impure_program("let p = (x * k, x + k); \"[p.0]/[p.1]\""), prints(r#"["3/4", "6/5", "9/6", "12/7"]"#); FuseExpect::Jit);
+run!(impure_select_let_bound, impure_program("let r = select x { 1 => k, n => n * k }; r"), i64s(&[3, 6, 9, 12]); FuseExpect::Jit);
+run!(region_select_let_bound, region_program("let r = select x { 1 => k, n => n * k }; r"), i64s(&[3, 6, 9, 12]); FuseExpect::Jit);
 
 // Selects with bindings in a pure callback, #[native]: the select is
 // in the callback's kernel.
+run!(fused_select_catch_all, native_program("select x { 1 => k, n => n * k }"), i64s(&[3, 6, 9, 12]); FuseExpect::Jit);
+run!(fused_select_typed_capture, native_program("select x { 1 => k, i64 as n => n * k }"), i64s(&[3, 6, 9, 12]); FuseExpect::Jit);
+run!(fused_select_guard_capture, native_program("select x { i64 as a if a > k => a + k, i64 as a => a * k }"), i64s(&[3, 6, 9, 7]); FuseExpect::Jit);
+run!(fused_select_arith_wrapped, native_program("1 + (select x { 1 => k, n => n * k })"), i64s(&[4, 7, 10, 13]); FuseExpect::Jit);
+run!(fused_select_stabilize_multiref, native_program("select (x + 1) { m => m + m + m }"), i64s(&[6, 9, 12, 15]); FuseExpect::Jit);
 
-/// [`pure_map`] with `body` under `#[native]`.
-async fn native_map(body: &str) -> Result<Value> {
-    load_and_await(&pure_map_program(&format!("#[native] ({body})"))).await
-}
+// A variant payload bind whose name shadows a kernel input reads the
+// payload, not the input.
+run!(
+    fused_variant_payload_shadow,
+    "{ let k = 3; array::map([1, 2, 3, 4], |x: i64| { let v = `Pair(x + 10, k); select v { `Pair(x, b) => x + b } }) }",
+    i64s(&[14, 15, 16, 17]);
+    FuseExpect::Jit
+);
 
-/// Catch-all binding `n =>` binds the scrutinee. `[3,6,9,12]`, fused.
-#[tokio::test(flavor = "current_thread")]
-async fn fused_select_catch_all() -> Result<()> {
-    assert_i64s(&native_map("select x { 1 => k, n => n * k }").await?, &[3, 6, 9, 12])
-}
-
-/// Typed capture `i64 as n =>`: `[3,6,9,12]`, fused.
-#[tokio::test(flavor = "current_thread")]
-async fn fused_select_typed_capture() -> Result<()> {
-    assert_i64s(
-        &native_map("select x { 1 => k, i64 as n => n * k }").await?,
-        &[3, 6, 9, 12],
-    )
-}
-
-/// Typed capture used in a guard and the body: `[3,6,9,7]`, fused.
-#[tokio::test(flavor = "current_thread")]
-async fn fused_select_guard_capture() -> Result<()> {
-    assert_i64s(
-        &native_map("select x { i64 as a if a > k => a + k, i64 as a => a * k }").await?,
-        &[3, 6, 9, 7],
-    )
-}
-
-/// A binding select in arithmetic position: `[4,7,10,13]`, fused.
-#[tokio::test(flavor = "current_thread")]
-async fn fused_select_arith_wrapped() -> Result<()> {
-    assert_i64s(
-        &native_map("1 + (select x { 1 => k, n => n * k })").await?,
-        &[4, 7, 10, 13],
-    )
-}
-
-/// A non-Local scrutinee `x + 1` bound to a temp and referenced three
-/// times: `[6,9,12,15]`, fused.
-#[tokio::test(flavor = "current_thread")]
-async fn fused_select_stabilize_multiref() -> Result<()> {
-    assert_i64s(&native_map("select (x + 1) { m => m + m + m }").await?, &[6, 9, 12, 15])
-}
-
-/// A variant payload bind whose name shadows a kernel input reads the
-/// payload, not the input: `[14,15,16,17]`.
-#[tokio::test(flavor = "current_thread")]
-async fn fused_variant_payload_shadow() -> Result<()> {
-    let v = load_and_await(
-        "let k = 3; \
-         array::map([1, 2, 3, 4], |x: i64| { \
-           let v = `Pair(x + 10, k); \
-           select v { `Pair(x, b) => x + b } })",
-    )
-    .await?;
-    assert_i64s(&v, &[14, 15, 16, 17])
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn shadow_arm_binding_outer_ref() -> Result<()> {
-    let v = load_and_await(
-        "let n = 100; \
-         array::map([1, 2, 3, 4], |x: i64| select x { 1 => n, n => n * 2 })",
-    )
-    .await?;
-    assert_i64s(&v, &[100, 4, 6, 8])
-}
-
-/// The same under the pure node-walk: `[100,4,6,8]`.
-#[tokio::test(flavor = "current_thread")]
-async fn shadow_arm_binding_node_walk() -> Result<()> {
-    let v = load_node_walked(
-        "let n = 100; \
-         array::map([1, 2, 3, 4], |x: i64| select x { 1 => n, n => n * 2 })",
-    )
-    .await?;
-    assert_i64s(&v, &[100, 4, 6, 8])
-}
+run!(
+    shadow_arm_binding_outer_ref,
+    "{ let n = 100; array::map([1, 2, 3, 4], |x: i64| select x { 1 => n, n => n * 2 }) }",
+    i64s(&[100, 4, 6, 8]);
+    FuseExpect::Jit
+);
 
 // Env accounting: every per-slot grow mints bindings and every shrink
 // must reverse them. Drives an impure HOF array up and down and asserts
@@ -1272,48 +937,38 @@ async fn deleted_sample_releases_store() -> Result<()> {
 // impure callback that captures the outer `k`: each slot must resolve
 // the capture without contaminating a sibling slot.
 
-/// A catch handler that fires for the even elements only and captures
-/// both the element `x` and the outer `k`, driving `res <- x + k`; an odd
-/// element writes itself: `[1,5,3,7]`.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_trycatch_catch_capture() -> Result<()> {
-    assert_i64s(
-        &impure_run(
-            "let res = never(); \
-             catch(e) res <- e ~ (x + k); \
-             res <- (k /? (x % 2))? ~ x; \
-             res",
-        )
-        .await?
-        .fused_as(FuseExpect::None)
-        .value,
-        &[1, 5, 3, 7],
-    )
-}
+run!(
+    impure_trycatch_catch_capture,
+    impure_program(
+        "let res = never(); \
+         catch(e) res <- e ~ (x + k); \
+         res <- (k /? (x % 2))? ~ x; \
+         res"
+    ),
+    i64s(&[1, 5, 3, 7]);
+    FuseExpect::None
+);
 
-/// A covered block that captures `k` and does not error: `x / k`.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_trycatch_try_capture() -> Result<()> {
-    assert_i64s(&impure_map("{ catch(e) -1; x / k }").await?, &[0, 0, 1, 1])
-}
+run!(
+    impure_trycatch_try_capture,
+    impure_program("{ catch(e) -1; x / k }"),
+    i64s(&[0, 0, 1, 1]);
+    FuseExpect::Jit
+);
 
-/// `x ~ k` emits `k` when the element fires: `[3,3,3,3]`.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_sample_capture() -> Result<()> {
-    assert_i64s(
-        &impure_run("x ~ k").await?.fused_as(FuseExpect::None).value,
-        &[3, 3, 3, 3],
-    )
-}
+run!(
+    impure_sample_capture,
+    impure_program("x ~ k"),
+    i64s(&[3, 3, 3, 3]);
+    FuseExpect::None
+);
 
-/// ByRef + Deref capturing `k`: `*r + x` is `[4,5,6,7]`.
-#[tokio::test(flavor = "current_thread")]
-async fn impure_byref_deref_capture() -> Result<()> {
-    assert_i64s(
-        &impure_run("let r = &k; *r + x").await?.fused_as(FuseExpect::None).value,
-        &[4, 5, 6, 7],
-    )
-}
+run!(
+    impure_byref_deref_capture,
+    impure_program("let r = &k; *r + x"),
+    i64s(&[4, 5, 6, 7]);
+    FuseExpect::None
+);
 
 // Proptest swarm: random total i64 callback bodies over `x` and `k`;
 // the impure callback must agree with the pure one.
@@ -1592,18 +1247,12 @@ async fn native_block_discards_unused_reference() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn root_rejection_preserves_binding_values_and_dead_statements() -> Result<()> {
-    assert_eq!(
-        load_and_await(
-            "let x = #[native] 1 + 2; \
-             #[native] { let unused = never<i64>(x); x * 2 }"
-        )
-        .await?,
-        Value::I64(6)
-    );
-    Ok(())
-}
+run!(
+    root_rejection_preserves_binding_values_and_dead_statements,
+    "{ let x = #[native] 1 + 2; #[native] { let unused = never<i64>(x); x * 2 } }",
+    is(Value::I64(6));
+    FuseExpect::Jit
+);
 
 // A `never()` arm is a bottom production of the merge shape: the select
 // fuses, fires only with the scrutinee, and never writes a connect.
@@ -1641,21 +1290,11 @@ const BOTTOM_TYPED_ARM_RUNS: &str = r#"
 
 run!(bottom_typed_arm_runs, BOTTOM_TYPED_ARM_RUNS, is(Value::I64(5)); FuseExpect::Jit);
 
-// A `never(args..)` arm is a standing bottom whatever its args do, but
-// the args are consumed: the handler-ful `?` inside one delivers its
-// raise at the fire of `x` that takes the arm (its select node-walks: a
-// raise to a handler under an arm is refused a kernel).
-// CR claude for claude: [doc-drift/medium] The comment above says a raise to a handler
-// under an arm is refused a kernel. strict_fusion.md says a handler-ful `?` in an arm's
-// body fuses, and it does once the select's type is decided: `let w: i64 = #[native]
-// select x { 2 => error(`E(n))?, _ => x }` fuses and gives 0 here, and 1 for the `E(x)`
-// form, in both engines. What keeps this select and ARM_RAISE_STANDING_INPUT's
-// node-walked is the open result type of `error(..)?` ("discarded result of type '_N
-// doesn't classify", see Qop::typecheck0_with). So FuseExpect::None pins that cliff,
-// and neither JIT run runs the kernel the next comment speaks of. Fix both comments;
-// once the cliff is fixed, put `#[native]` on the selects and assert FuseExpect::Jit.
-// probe: design/review-2026-11-16/repro/tests-fusion-arm-raise-defuses.sh
-// (tests-fusion-03)
+// A `never(args..)` arm is a standing bottom whatever its args do, and
+// its args are consumed: the handler-ful `?` inside one delivers its
+// raise at the fire of `x` that takes the arm (the `never(..)` arm keeps
+// the select node-walked because its discarded open `?` result does not
+// classify).
 const NEVER_ARM_ARGS_RAISE: &str = r#"
 {
   let x = array::iter([1, 2, 3]);
@@ -1668,8 +1307,7 @@ const NEVER_ARM_ARGS_RAISE: &str = r#"
 run!(never_arm_args_raise, NEVER_ARM_ARGS_RAISE, is(Value::I64(1)); FuseExpect::None);
 
 // The error derives from `n`, which stands when the arm is entered:
-// nothing fires in the arm, so nothing raises and `n` stays 0, in the
-// node-walk as in a kernel reading `n` standing.
+// nothing fires in the arm, so nothing raises and `n` stays 0.
 const ARM_RAISE_STANDING_INPUT: &str = r#"
 {
   let x = array::iter([1, 2, 3]);
@@ -1680,6 +1318,33 @@ const ARM_RAISE_STANDING_INPUT: &str = r#"
 "#;
 
 run!(arm_raise_standing_input_does_not_raise, ARM_RAISE_STANDING_INPUT, is(Value::I64(0)); FuseExpect::None);
+
+// A handler-ful `?` directly in an arm's body fuses under `#[native]`:
+// raising over the firing `x` increments `n` once, while raising over the
+// standing `n` raises nothing.
+run!(
+    arm_raise_fuses,
+    r#"{
+  let x = array::iter([1, 2, 3]);
+  let n = 0;
+  let v = { catch(e) n <- e ~ n + 1; let w: i64 = #[native] select x { 2 => error(`E(x))?, _ => x }; w };
+  select count(x) { 3 => n, _ => never() }
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    arm_raise_standing_input_fuses,
+    r#"{
+  let x = array::iter([1, 2, 3]);
+  let n = 0;
+  let v = { catch(e) n <- e ~ n + 1; let w: i64 = #[native] select x { 2 => error(`E(n))?, _ => x }; w };
+  select count(x) { 3 => n, _ => never() }
+}"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
+);
 
 // The soak's shape: a call into a connecting body inside a never arm of
 // a collection callback. The call must reach `g` and land the write;
@@ -3006,18 +2671,9 @@ run!(struct_pattern_over_placeholder, r#"{
     null
 }"#, is(Value::Null); FuseExpect::Jit);
 
-// Two instances of one generic callback in a region share their call
-// sites' ids; each must call its own instance's kernel (u64::MAX < 0 is
-// false, and an f64 instance never calls an i64 kernel).
-// CR claude for claude: [test-gap/low] The comment says each instance calls its own
-// kernel inside one region. But a region holding both maps is refused ("two instances
-// in one region call this site's lambda apart", fusion::build_region), and this fixture
-// and the next pass because each map fuses alone: `#[native]` on the tuple is refused,
-// while `#[native]` on each map fuses. Say what happens. Put `#[native]` on each map,
-// and pin the tuple's refusal by its reason in a jit_only fixture once the #[native]
-// message names it. probe:
-// design/review-2026-11-16/repro/tests-fusion-two-instances-region-refused.sh
-// (tests-fusion-07)
+// Two instances of one generic callback share their call sites' ids; each
+// map fuses in its own region and calls its own instance's kernel
+// (u64::MAX < 0 is false, and an f64 instance never calls an i64 kernel).
 run!(callback_instances_call_their_own_kernels, r#"{
   let h = |a, b| a < b;
   let g = |x| h(x, x - x);
@@ -3025,7 +2681,7 @@ run!(callback_instances_call_their_own_kernels, r#"{
   n <- select n { k if k < 2 => k + 1, _ => never() };
   let xs: Array<i64> = [0 - 1, n];
   let ys: Array<u64> = [u64:18446744073709551615, cast<u64>(n)$];
-  (array::map(xs, g), array::map(ys, g))
+  (#[native] array::map(xs, g), #[native] array::map(ys, g))
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == "[[true, false], [false, false]]")
 }; FuseExpect::Jit);
@@ -3037,7 +2693,7 @@ run!(callback_instances_at_float_and_int, r#"{
   n <- select n { k if k < 2 => k + 1, _ => never() };
   let xs: Array<i64> = [1, 2, n];
   let ys: Array<f64> = [1.5, 2.5, cast<f64>(n)$];
-  (array::map(xs, g), array::map(ys, g))
+  (#[native] array::map(xs, g), #[native] array::map(ys, g))
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == "[[i64:2, i64:8, i64:0], [f64:4.5, f64:12.5, f64:0.]]")
 }; FuseExpect::Jit);

@@ -7,58 +7,26 @@
 // on it. Each program runs in every mode.
 
 use super::{
-    dense_deltas::run_delta_with,
+    dense_deltas::agrees_with,
     test_builtins::{NoneAt, RawStateless},
 };
 use anyhow::Result;
-use graphix_package_core::testing::{Collect, Mode, TestState, data};
+use graphix_package_core::testing::TestState;
 
-const MODES: [Mode; 5] =
-    [Mode::Interp, Mode::Unpruned, Mode::Jit, Mode::Par, Mode::JitPar];
-
-/// `code`'s updates in `mode`, each update's data form printed without
-/// its integer type prefixes, and the regions the build fused.
-// CR claude for claude: [test-gap/low] The setup's set_prune_mode(mode.prune())
-// overrides the harness's Mode::fixture_prune (Audit in Interp and JitPar) with On, so
-// no wake fixture runs under PruneMode::Audit. These are the fixtures where MOVED marks
-// meet pruning, and they measure no walks. The function also drops Delta.out, so
-// an_io_call_passes_its_moved_argument_on's claim that 'the event the arm slept through
-// is not printed' is asserted nowhere: a PrintCall acting on a moved tag would pass.
-// Delete the set_prune_mode line (fixture_runtime already sets fixture_prune) and
-// return d.out, asserting it where a comment makes a claim about prints. For the dbg
-// program, the CLI prints 1, 2, 3, 4, 5, 6 and nothing at the wake. Found by reading;
-// not run. (tests-lang-rest-b-03)
-async fn updates(code: &str, mode: Mode) -> Result<(Vec<String>, usize)> {
-    let setup = |ctx: &mut TestState| {
-        ctx.control.set_prune_mode(mode.prune());
-        ctx.register_builtin::<RawStateless>().unwrap();
-        ctx.register_builtin::<NoneAt>().unwrap();
-    };
-    let d = run_delta_with(code, mode, setup, Collect::Settled).await?;
-    let got =
-        d.values.into_iter().map(|v| data(v).to_string().replace("i64:", "")).collect();
-    Ok((got, d.regions))
+fn register_test_builtins(ctx: &mut TestState) {
+    ctx.register_builtin::<RawStateless>().unwrap();
+    ctx.register_builtin::<NoneAt>().unwrap();
 }
 
 /// `code`'s updates are `expected` in every mode.
 async fn agrees(code: impl AsRef<str>, expected: &[impl AsRef<str>]) -> Result<()> {
-    let expected: Vec<&str> = expected.iter().map(|s| s.as_ref()).collect();
-    for mode in MODES {
-        let (got, _) = updates(code.as_ref(), mode).await?;
-        assert_eq!(got, expected, "{mode:?}");
-    }
+    agrees_with(code.as_ref(), expected, register_test_builtins, false).await?;
     Ok(())
 }
 
 /// [`agrees`], and the fused modes fused a region.
 async fn fused_agrees(code: &str, expected: &[&str]) -> Result<()> {
-    for mode in MODES {
-        let (got, regions) = updates(code, mode).await?;
-        assert_eq!(got, expected, "{mode:?}");
-        if matches!(mode, Mode::Jit | Mode::JitPar) {
-            assert!(regions > 0, "{mode:?} fused nothing")
-        }
-    }
+    agrees_with(code, expected, register_test_builtins, true).await?;
     Ok(())
 }
 
@@ -326,22 +294,20 @@ async fn a_moved_capture_routes_a_select_and_writes_nothing() -> Result<()> {
 // `count` over it does not tick.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_reader_of_a_moved_reference_agrees() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
+    let code = format!(
+        "{{
+  {CLOCK}
   let k = 0;
-  let g = select sel { 0 => { let z = n * 1; &z }, _ => { let z = n + 100; &z } };
+  let g = select sel {{ 0 => {{ let z = n * 1; &z }}, _ => {{ let z = n + 100; &z }} }};
   let h = once(g);
-  let d = clk ~ select k { 0 => *h, _ => -1 };
-  let o = clk ~ select k { 0 => (*h) + 0, _ => -1 };
-  let r = select k { 0 => *h, _ => -1 };
+  let d = clk ~ select k {{ 0 => *h, _ => -1 }};
+  let o = clk ~ select k {{ 0 => (*h) + 0, _ => -1 }};
+  let r = select k {{ 0 => *h, _ => -1 }};
   let l = clk ~ r;
-  let f = clk ~ count(select k { 0 => *h, _ => -1 });
+  let f = clk ~ count(select k {{ 0 => *h, _ => -1 }});
   (clk, n, sel, d, o, l, f)
-}";
+}}"
+    );
     agrees(
         code,
         &[
@@ -366,22 +332,20 @@ async fn every_reader_of_a_moved_reference_agrees() -> Result<()> {
 // neither fires.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_moved_array_stands_through_a_reference() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let g = select sel {
-    0 => { let a = array::init(2, |i| i + n); &a },
-    _ => { let a = array::init(2, |i| i + n + 100); &a }
-  };
+    let code = format!(
+        "{{
+  {CLOCK}
+  let g = select sel {{
+    0 => {{ let a = array::init(2, |i| i + n); &a }},
+    _ => {{ let a = array::init(2, |i| i + n + 100); &a }}
+  }};
   let h = once(g);
   let m = array::map(*h, |x| x * 2);
   let fm = count(m);
   let s = array::fold(m, 0, |acc, x| acc + x);
   clk ~ (clk, n, sel, m, fm, s, count(s))
-}";
+}}"
+    );
     agrees(
         code,
         &[
@@ -404,22 +368,20 @@ async fn a_moved_array_stands_through_a_reference() -> Result<()> {
 // `count` does not tick for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn readers_the_walk_passed_take_the_value_a_cycle_late() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
+    let code = format!(
+        "{{
+  {CLOCK}
   let k = 0;
   let hh: fn(y: i64) -> i64 = never();
-  let d = clk ~ select k { 0 => hh(1), _ => -1 };
-  let o = clk ~ select k { 0 => hh(1) + 0, _ => -1 };
-  let f = clk ~ count(select k { 0 => hh(1), _ => -1 });
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(n), _ => mk(n + 100) };
+  let d = clk ~ select k {{ 0 => hh(1), _ => -1 }};
+  let o = clk ~ select k {{ 0 => hh(1) + 0, _ => -1 }};
+  let f = clk ~ count(select k {{ 0 => hh(1), _ => -1 }});
+  let mk = |x: i64| |y: i64| {{ let z = y; x }};
+  let g = select sel {{ 0 => mk(n), _ => mk(n + 100) }};
   hh <- once(g);
   (clk, n, sel, d, o, f)
-}";
+}}"
+    );
     agrees(
         code,
         &[
@@ -443,19 +405,15 @@ async fn readers_the_walk_passed_take_the_value_a_cycle_late() -> Result<()> {
 // move, its `let` stands as it was and nothing outside fires.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_count_that_missed_its_events_stands_silent() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let g = select sel { 0 => { let c = count(n); &c }, _ => { let c = count(n) + 100; &c } };
+    let code = format!("{{
+  {CLOCK}
+  let g = select sel {{ 0 => {{ let c = count(n); &c }}, _ => {{ let c = count(n) + 100; &c }} }};
   let h = once(g);
   let k = 0;
-  let d = clk ~ select k { 0 => *h, _ => -1 };
-  let f = clk ~ count(select k { 0 => *h, _ => -1 });
+  let d = clk ~ select k {{ 0 => *h, _ => -1 }};
+  let f = clk ~ count(select k {{ 0 => *h, _ => -1 }});
   (clk, n, sel, d, f)
-}";
+}}");
     agrees(
         code,
         &[
@@ -698,18 +656,16 @@ async fn an_escaped_handler_does_not_act_at_the_wake() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pattern_bind_of_a_woken_arm_fires_outside() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let g = select (sel, n) { (0, x) => |y: i64| x, (_, x) => |y: i64| x + 100 };
+    let code = format!(
+        "{{
+  {CLOCK}
+  let g = select (sel, n) {{ (0, x) => |y: i64| x, (_, x) => |y: i64| x + 100 }};
   let h = once(g);
   let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
+  let v = select k {{ 0 => h(1), _ => -1 }};
   clk ~ (clk, n, sel, v, count(v))
-}";
+}}"
+    );
     agrees(
         code,
         &[
@@ -733,18 +689,16 @@ async fn a_pattern_bind_of_a_woken_arm_fires_outside() -> Result<()> {
 // not tick.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_waking_in_the_same_cycle_reads_it_standing() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(n), _ => mk(n + 100) };
+    let code = format!(
+        "{{
+  {CLOCK}
+  let mk = |x: i64| |y: i64| {{ let z = y; x }};
+  let g = select sel {{ 0 => mk(n), _ => mk(n + 100) }};
   let h = once(g);
-  let v = select sel { 0 => (h(1), count(h(1))), _ => (-1, -1) };
+  let v = select sel {{ 0 => (h(1), count(h(1))), _ => (-1, -1) }};
   clk ~ (clk, n, sel, v)
-}";
+}}"
+    );
     agrees(
         code,
         &[
@@ -766,210 +720,37 @@ async fn a_reader_waking_in_the_same_cycle_reads_it_standing() -> Result<()> {
 // A kernel inside the woken arm ORs the bit into its result as it does
 // bottomness, so the formal it feeds gives the reader outside the new
 // value, with no fire.
-// CR claude for claude: [structure/low] This fixture and the five below it (kernel
-// select, kernel loop, kernel call, collection, stateless builtin) are in_arm's program
-// with one expression spliced in, plus a hand-written ten-row table that formal()
-// computes: about 200 lines. Each is one call, e.g. `in_arm_agrees("n * 2 + 1",
-// &formal(|x| 2 * x + 1))`, which also runs the node-walk and #[native] forms together
-// (the collection fixture is the loop's node-walk twin). 13 fixtures in this file also
-// spell out CLOCK's five lines verbatim; write `{CLOCK}`. Found by reading; not run.
-// (tests-lang-rest-b-04)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kernel_in_the_woken_arm_carries_the_move() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(#[native] (n * 2 + 1)), _ => mk(n + 100) };
-  let h = once(g);
-  let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
-  clk ~ (clk, n, sel, v, count(v))
-}";
-    agrees(
-        code,
-        &[
-            "[0, 0, 0, 1, 1]",
-            "[1, 1, 0, 3, 2]",
-            "[2, 1, 1, 3, 2]",
-            "[3, 2, 1, 3, 2]",
-            "[4, 2, 1, 3, 2]",
-            "[5, 3, 1, 3, 2]",
-            "[6, 3, 0, 7, 2]",
-            "[7, 4, 0, 9, 3]",
-            "[8, 4, 0, 9, 3]",
-            "[9, 5, 0, 11, 4]",
-        ],
-    )
-    .await
+    in_arm_agrees("n * 2 + 1", &formal(|x| 2 * x + 1)).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kernel_select_in_the_woken_arm_carries_the_move() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(#[native] select n { 3 => max(n, 30), v => v * 2 }), _ => mk(n + 100) };
-  let h = once(g);
-  let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
-  clk ~ (clk, n, sel, v, count(v))
-}";
-    agrees(
-        code,
-        &[
-            "[0, 0, 0, 0, 1]",
-            "[1, 1, 0, 2, 2]",
-            "[2, 1, 1, 2, 2]",
-            "[3, 2, 1, 2, 2]",
-            "[4, 2, 1, 2, 2]",
-            "[5, 3, 1, 2, 2]",
-            "[6, 3, 0, 30, 2]",
-            "[7, 4, 0, 8, 3]",
-            "[8, 4, 0, 8, 3]",
-            "[9, 5, 0, 10, 4]",
-        ],
+    in_arm_agrees(
+        "select n { 3 => max(n, 30), v => v * 2 }",
+        &formal(|x| if x == 3 { 30 } else { x * 2 }),
     )
     .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kernel_loop_in_the_woken_arm_carries_the_move() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(#[native] array::fold(array::map([n, n], |e| e + 1), 0, |a, e| a + e)), _ => mk(n + 100) };
-  let h = once(g);
-  let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
-  clk ~ (clk, n, sel, v, count(v))
-}";
-    agrees(
-        code,
-        &[
-            "[0, 0, 0, 2, 1]",
-            "[1, 1, 0, 4, 2]",
-            "[2, 1, 1, 4, 2]",
-            "[3, 2, 1, 4, 2]",
-            "[4, 2, 1, 4, 2]",
-            "[5, 3, 1, 4, 2]",
-            "[6, 3, 0, 8, 2]",
-            "[7, 4, 0, 10, 3]",
-            "[8, 4, 0, 10, 3]",
-            "[9, 5, 0, 12, 4]",
-        ],
+    in_arm_agrees(
+        "array::fold(array::map([n, n], |e| e + 1), 0, |a, e| a + e)",
+        &formal(|x| 2 * (x + 1)),
     )
     .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kernel_call_in_the_woken_arm_carries_the_move() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(#[native] { let f = |a: i64| a * 3; f(n) }), _ => mk(n + 100) };
-  let h = once(g);
-  let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
-  clk ~ (clk, n, sel, v, count(v))
-}";
-    agrees(
-        code,
-        &[
-            "[0, 0, 0, 0, 1]",
-            "[1, 1, 0, 3, 2]",
-            "[2, 1, 1, 3, 2]",
-            "[3, 2, 1, 3, 2]",
-            "[4, 2, 1, 3, 2]",
-            "[5, 3, 1, 3, 2]",
-            "[6, 3, 0, 9, 2]",
-            "[7, 4, 0, 12, 3]",
-            "[8, 4, 0, 12, 3]",
-            "[9, 5, 0, 15, 4]",
-        ],
-    )
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_collection_in_the_woken_arm_carries_the_move() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(array::fold(array::map([n, n], |e| e + 1), 0, |a, e| a + e)), _ => mk(n + 100) };
-  let h = once(g);
-  let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
-  clk ~ (clk, n, sel, v, count(v))
-}";
-    agrees(
-        code,
-        &[
-            "[0, 0, 0, 2, 1]",
-            "[1, 1, 0, 4, 2]",
-            "[2, 1, 1, 4, 2]",
-            "[3, 2, 1, 4, 2]",
-            "[4, 2, 1, 4, 2]",
-            "[5, 3, 1, 4, 2]",
-            "[6, 3, 0, 8, 2]",
-            "[7, 4, 0, 10, 3]",
-            "[8, 4, 0, 10, 3]",
-            "[9, 5, 0, 12, 4]",
-        ],
-    )
-    .await
+    in_arm_agrees("{ let f = |a: i64| a * 3; f(n) }", &formal(|x| x * 3)).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stateless_builtin_in_the_woken_arm_carries_the_move() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(max(n, 2)), _ => mk(n + 100) };
-  let h = once(g);
-  let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
-  clk ~ (clk, n, sel, v, count(v))
-}";
-    agrees(
-        code,
-        &[
-            "[0, 0, 0, 2, 1]",
-            "[1, 1, 0, 2, 2]",
-            "[2, 1, 1, 2, 2]",
-            "[3, 2, 1, 2, 2]",
-            "[4, 2, 1, 2, 2]",
-            "[5, 3, 1, 2, 2]",
-            "[6, 3, 0, 3, 2]",
-            "[7, 4, 0, 4, 3]",
-            "[8, 4, 0, 4, 3]",
-            "[9, 5, 0, 5, 4]",
-        ],
-    )
-    .await
+    in_arm_agrees("max(n, 2)", &formal(|x| x.max(2))).await
 }
 
 const ESCAPED: [&str; 10] = [
@@ -1040,21 +821,17 @@ async fn a_closure_a_helper_connects_out_stands() -> Result<()> {
 // no fire.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_generic_callee_passes_the_move() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let pick = |s: i64, mk: fn(x: i64) -> 'a, v: i64| -> 'a select s { 0 => mk(v), _ => mk(v + 100) };
-  let mk = |x: i64| |y: i64| { let z = y; x };
+    let code = format!("{{
+  {CLOCK}
+  let pick = |s: i64, mk: fn(x: i64) -> 'a, v: i64| -> 'a select s {{ 0 => mk(v), _ => mk(v + 100) }};
+  let mk = |x: i64| |y: i64| {{ let z = y; x }};
   let h = once(pick(sel, mk, n));
   let k = 0;
-  let d = clk ~ select k { 0 => h(1), _ => -1 };
-  let o = clk ~ select k { 0 => h(1) + 0, _ => -1 };
-  let f = clk ~ count(select k { 0 => h(1), _ => -1 });
+  let d = clk ~ select k {{ 0 => h(1), _ => -1 }};
+  let o = clk ~ select k {{ 0 => h(1) + 0, _ => -1 }};
+  let f = clk ~ count(select k {{ 0 => h(1), _ => -1 }});
   (clk, n, sel, d, o, f)
-}";
+}}");
     agrees(
         code,
         &[
@@ -1280,12 +1057,20 @@ fn in_arm(expr: &str) -> String {
     )
 }
 
+/// `expr` in the woken arm gives `expected` node-walked and as a kernel,
+/// returning each run's captured print output.
+async fn in_arm_agrees_out(expr: &str, expected: &[String]) -> Result<Vec<String>> {
+    let mut outs =
+        agrees_with(&in_arm(expr), expected, register_test_builtins, false).await?;
+    let native = in_arm(&format!("#[native] {expr}"));
+    outs.extend(agrees_with(&native, expected, register_test_builtins, true).await?);
+    Ok(outs)
+}
+
 /// `expr` in the woken arm gives `expected` node-walked and as a kernel.
 async fn in_arm_agrees(expr: &str, expected: &[String]) -> Result<()> {
-    agrees(in_arm(expr), expected).await?;
-    let native = in_arm(&format!("#[native] {expr}"));
-    let expected: Vec<&str> = expected.iter().map(|s| s.as_str()).collect();
-    fused_agrees(&native, &expected).await
+    in_arm_agrees_out(expr, expected).await?;
+    Ok(())
 }
 
 /// [`in_arm`]'s ticks for a value that stays `v` and never fires again.
@@ -1332,7 +1117,13 @@ async fn a_tail_loop_whose_guard_moved_moves() -> Result<()> {
 // the arm slept through is not printed.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_io_call_passes_its_moved_argument_on() -> Result<()> {
-    in_arm_agrees("dbg(n + 1)", &formal(|x| x + 1)).await
+    let outs = in_arm_agrees_out("dbg(n + 1)", &formal(|x| x + 1)).await?;
+    for out in outs {
+        let printed: Vec<&str> =
+            out.lines().map(|l| l.rsplit_once(": ").map_or(l, |(_, v)| v)).collect();
+        assert_eq!(printed, ["1", "2", "3", "4", "5", "6"], "{out}");
+    }
+    Ok(())
 }
 
 // A map's result holds what its callback made of each element, and a fold

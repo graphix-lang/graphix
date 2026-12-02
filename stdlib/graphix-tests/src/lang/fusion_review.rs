@@ -1,7 +1,8 @@
+use super::i64s;
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, as_i64s, is},
+    testing::{FuseExpect, is},
 };
 use netidx_value::Value;
 
@@ -257,7 +258,7 @@ run!(cross_kernel_chain_stack_space, {
     }
     src.push_str("#[native] f0(1) }");
     arcstr::ArcStr::from(src.as_str())
-}, |v: Result<&Value>| matches!(v, Ok(Value::I64(124751))); FuseExpect::Jit);
+}, is(Value::I64(124751)); FuseExpect::Jit);
 
 // A value-shaped production, bottom included, entering a composite
 // slot: an argument, a composite return, a tail loop's rebind and a
@@ -405,7 +406,7 @@ run!(native_tail_loop_polls_by_count, r#"
     let rec sum = |n: i64, acc: i64| -> i64 select n { 0 => acc, n => sum(n - 1, acc + n) };
     #[native] sum(10000, 0)
 }
-"#, |v: Result<&Value>| matches!(v, Ok(Value::I64(50005000))); FuseExpect::Jit);
+"#, is(Value::I64(50005000)); FuseExpect::Jit);
 
 // Checked integer arithmetic fuses inline and fails as the node-walk
 // does, at every width.
@@ -802,7 +803,7 @@ run!(
   let u = |x: [([bool, null], i64), bool]| select x { (false, n) => 0, _ => 3 };
   [u((null, 1)), u((false, 1)), u(true)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3]);
+    i64s(&[3, 0, 3]);
     FuseExpect::Jit
 );
 
@@ -812,7 +813,7 @@ run!(
   let u = |x: [([bool, null], i64), bool]| select x { (true, n) => 0, _ => 3 };
   [u((null, 1)), u((false, 1)), u((true, 1)), u(true)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3, 0, 3]);
+    i64s(&[3, 3, 0, 3]);
     FuseExpect::Jit
 );
 
@@ -822,7 +823,7 @@ run!(
   let u = |x: [([bool, null], i64), null]| select x { (false, n) => 0, _ => 3 };
   [u((null, 1)), u((true, 1)), u(null)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3, 3]);
+    i64s(&[3, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -832,7 +833,7 @@ run!(
   let u = |x: [([bool, null], i64), i64]| select x { (false, n) => 0, _ => 3 };
   [u((null, 1)), u((true, 1)), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3, 3]);
+    i64s(&[3, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -842,7 +843,7 @@ run!(
   let u = |x: [([bool, `C], i64), bool]| select x { (false, n) => 0, _ => 3 };
   [u((`C, 1)), u((true, 1)), u(true)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3, 3]);
+    i64s(&[3, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -852,7 +853,7 @@ run!(
   let u = |x: [([bool, null], i64), `Z]| select x { (false, n) => 0, _ => 3 };
   [u((null, 1)), u((true, 1)), u(`Z)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3, 3]);
+    i64s(&[3, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -862,7 +863,7 @@ run!(
   let u = |x: [([bool, null], i64), bool]| select x { (null, n) => 0, _ => 3 };
   [u((null, 1)), u((false, 1)), u(false)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 3, 3]);
+    i64s(&[0, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -872,7 +873,7 @@ run!(
   let u = |x: [(bool, i64), null]| select x { (false, n) => 0, _ => 3 };
   [u((true, 1)), u(null)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3]);
+    i64s(&[3, 3]);
     FuseExpect::Jit
 );
 
@@ -882,7 +883,7 @@ run!(
   let u = |x: [([i64, null], i64), bool]| select x { (0, n) => 0, _ => 3 };
   [u((null, 1)), u((5, 1)), u(true)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 3, 3]);
+    i64s(&[3, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -892,7 +893,7 @@ run!(
   let u = |x: [([u8, null], i64), bool]| select x { (u8:0, n) => 0, _ => 3 };
   [u((null, 1)), u((u8:0, 1)), u(true)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3]);
+    i64s(&[3, 0, 3]);
     FuseExpect::Jit
 );
 
@@ -902,7 +903,7 @@ run!(
   let u = |x: [([f64, null], i64), bool]| select x { (0.0, n) => 0, _ => 3 };
   [u((null, 1)), u((0.0, 1)), u(true)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3]);
+    i64s(&[3, 0, 3]);
     FuseExpect::Jit
 );
 
@@ -914,7 +915,7 @@ run!(
   let u = |x: [{a: [bool, null], b: i64}, i64]| select x { {a: false, b} => b, _ => 3 };
   [u({a: null, b: 1}), u({a: false, b: 1}), u({a: true, b: 1}), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 1, 3, 3]);
+    i64s(&[3, 1, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -924,7 +925,7 @@ run!(
   let u = |x: [{a: [bool, null], b: i64}, i64]| select x { {a: false, ..} => 0, _ => 3 };
   [u({a: null, b: 1}), u({a: false, b: 1}), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3]);
+    i64s(&[3, 0, 3]);
     FuseExpect::Jit
 );
 
@@ -934,7 +935,7 @@ run!(
   let u = |x: [(([bool, null], i64), i64), i64]| select x { ((false, n), m) => n + m, _ => 3 };
   [u(((null, 1), 1)), u(((false, 1), 1)), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 2, 3]);
+    i64s(&[3, 2, 3]);
     FuseExpect::Jit
 );
 
@@ -944,7 +945,7 @@ run!(
   let u = |x: [Array<[bool, null]>, i64]| select x { [false, ..] => 0, _ => 3 };
   [u([null]), u([false]), u([true]), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3, 3]);
+    i64s(&[3, 0, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -954,7 +955,7 @@ run!(
   let u = |x: [`A([bool, null], i64), i64]| select x { `A(false, n) => n, _ => 3 };
   [u(`A(null, 1)), u(`A(false, 1)), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 1, 3]);
+    i64s(&[3, 1, 3]);
     FuseExpect::Jit
 );
 
@@ -968,7 +969,7 @@ run!(
   let u = |x: [`A((bool, bool)), i64]| #[native] select x { `A((false, _) | (true, true)) => 0, _ => 3 };
   [u(`A((false, true))), u(`A((true, false))), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 3, 3]);
+    i64s(&[0, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -978,7 +979,7 @@ run!(
   let u = |x: [`A([(bool, bool), null]), i64]| #[native] select x { `A((false, _) | (true, true)) => 0, _ => 3 };
   [u(`A(null)), u(`A((false, true))), u(`A((true, false))), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 0, 3, 3]);
+    i64s(&[3, 0, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -988,7 +989,7 @@ run!(
   let u = |x: [`A((bool, i64)), `B]| #[native] select x { `A((false, 1) | (true, 2)) => 1, _ => 3 };
   [u(`A((false, 1))), u(`A((true, 1))), u(`B)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 3, 3]);
+    i64s(&[1, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -998,7 +999,7 @@ run!(
   let u = |x: [(([bool, null], i64), i64), bool]| #[native] select x { ((false, 1) | (true, 2), n) => n, _ => 3 };
   [u(((null, 1), 1)), u(((false, 1), 1)), u(((true, 2), 1)), u(((null, 2), 1)), u(true)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [3, 1, 1, 3, 3]);
+    i64s(&[3, 1, 1, 3, 3]);
     FuseExpect::Jit
 );
 
@@ -1008,7 +1009,7 @@ run!(
   let u = |x: [((bool, i64), i64), null]| #[native] select x { ((false, 1) | (true, 2), n) => n, _ => 0 };
   [u(null), u(((false, 1), 5)), u(((true, 1), 5))]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 5, 0]);
+    i64s(&[0, 5, 0]);
     FuseExpect::Jit
 );
 
@@ -1018,7 +1019,7 @@ run!(
   let u = |x: [((bool, i64), i64), bool]| #[native] select x { ((false, 1) | (true, 2), n) => n, _ => 0 };
   [u(true), u(((false, 1), 5)), u(((true, 1), 5))]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 5, 0]);
+    i64s(&[0, 5, 0]);
     FuseExpect::Jit
 );
 
@@ -1028,7 +1029,7 @@ run!(
   let u = |x: [{a: (bool, i64), b: i64}, null]| #[native] select x { {a: (false, 1) | (true, 2), b} => b, _ => 0 };
   [u(null), u({a: (false, 1), b: 5}), u({a: (true, 1), b: 5})]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 5, 0]);
+    i64s(&[0, 5, 0]);
     FuseExpect::Jit
 );
 
@@ -1038,7 +1039,7 @@ run!(
   let u = |xs: Array<(i64, i64)>| #[native] select xs { [(1, _) | (2, _), ..] => 1, _ => 0 };
   [u([]), u([(1, 5)]), u([(3, 5)]), u([(2, 5), (1, 1)])]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 0, 1]);
+    i64s(&[0, 1, 0, 1]);
     FuseExpect::Jit
 );
 
@@ -1048,7 +1049,7 @@ run!(
   let u = |xs: Array<(i64, i64)>| #[native] select xs { [.., (1, _) | (2, _)] => 1, _ => 0 };
   [u([]), u([(1, 5)]), u([(3, 5)]), u([(1, 1), (2, 5)])]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 0, 1]);
+    i64s(&[0, 1, 0, 1]);
     FuseExpect::Jit
 );
 
@@ -1058,7 +1059,7 @@ run!(
   let u = |xs: Array<(i64, i64)>| #[native] select xs { [(1, _) | (2, _)] => 1, _ => 0 };
   [u([]), u([(1, 5)]), u([(3, 5)]), u([(2, 5), (1, 1)])]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 0, 0]);
+    i64s(&[0, 1, 0, 0]);
     FuseExpect::Jit
 );
 
@@ -1068,7 +1069,7 @@ run!(
   let u = |xs: Array<{a: bool, b: i64}>| #[native] select xs { [{a: false, b: 1} | {a: true, b: 2}, ..] => 1, _ => 0 };
   [u([]), u([{a: false, b: 1}]), u([{a: true, b: 1}])]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 0]);
+    i64s(&[0, 1, 0]);
     FuseExpect::Jit
 );
 
@@ -1078,7 +1079,7 @@ run!(
   let u = |xs: List<(bool, i64)>| #[native] select xs { [<(false, 1) | (true, 2), ..>] => 1, _ => 0 };
   [u([<>]), u([<(false, 1)>]), u([<(true, 1)>])]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [0, 1, 0]);
+    i64s(&[0, 1, 0]);
     FuseExpect::Jit
 );
 
@@ -1088,19 +1089,10 @@ run!(
   let u = |x: [`A((bool, i64)), `A((i64, i64)), i64]| #[native] select x { `A((false, 1) | (true, 2)) => 1, _ => 3 };
   [u(`A((false, 1))), u(`A((0, 1))), u(`A((true, 1))), u(5)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [1, 3, 3, 3]);
+    i64s(&[1, 3, 3, 3]);
     FuseExpect::Jit
 );
 
-// CR claude for claude: [test-gap/low] The name says the HOFs wait for their source,
-// but nothing this reads can show an early answer. The result array is bottom until
-// m[2]$ and k[0]$ have values, and they are bottom whether the map and filter wait or
-// wrongly answer [] over the bottom source, so a fold, filter or list::map that
-// answered its init or an empty collection early passes. Only array::map over a bottom
-// union source is pinned (the next fixture, through len). Pin the rest that way: over
-// never() sources, `(any(fold, -1), any(array::len(filter), -2), any(list::len(list
-// map), -3))` gives (-1, -2, -3) today. Found by reading; not run.
-// (tests-lang-rest-b-06)
 run!(
     hof_over_a_union_of_arrays_waits_for_its_source,
     r#"{
@@ -1112,7 +1104,7 @@ run!(
   let l = #[native] list::map(ls, |v| v * 2);
   [m[2]$, f, k[0]$, list::fold(l, 0, |a, v| a + v)]
 }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if as_i64s(a) == [4, 6, 2, 12]);
+    i64s(&[4, 6, 2, 12]);
     FuseExpect::Jit
 );
 
@@ -1120,8 +1112,19 @@ run!(
     hof_over_a_bottom_union_of_arrays_is_bottom,
     r#"{
   let xs: [Array<_>, Array<i64>] = never();
-  any(array::len(#[native] array::map(xs, |v| v + 1)), sys::time::after_idle(duration:10.ms, 7))
+  let ls: [List<_>, List<i64>] = never();
+  let map = #[native] array::map(xs, |v| v + 1);
+  let fold = #[native] array::fold(xs, 0, |acc, v| acc + v);
+  let flt = #[native] array::filter(xs, |v| v > 1);
+  let list_map = #[native] list::map(ls, |v| v * 2);
+  let t = sys::time::after_idle(duration:10.ms, null);
+  [
+    any(array::len(map), t ~ -1),
+    any(fold, t ~ -2),
+    any(array::len(flt), t ~ -3),
+    any(list::len(list_map), t ~ -4)
+  ]
 }"#,
-    is(Value::I64(7));
+    i64s(&[-1, -2, -3, -4]);
     FuseExpect::Jit
 );

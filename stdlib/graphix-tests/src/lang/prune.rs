@@ -2,9 +2,9 @@
 // delivered to is not walked, and the program computes what the unpruned
 // node-walk does.
 
-use super::dense_deltas::run_delta_with;
+use super::dense_deltas::{FIVE_MODES, agrees, run_delta_with, show_value};
 use anyhow::Result;
-use graphix_package_core::testing::{Collect, Mode, TestState, data};
+use graphix_package_core::testing::{Collect, Mode, TestState};
 use netidx::publisher::Value;
 
 /// Every update of `code`'s result and the boundaries walked and skipped,
@@ -83,34 +83,6 @@ async fn ticks_skip_the_idle_map(program: fn(usize) -> String) -> Result<()> {
     Ok(())
 }
 
-/// An update's data form, printed without its integer type prefixes.
-fn show(v: Value) -> String {
-    data(v).to_string().replace("i64:", "")
-}
-
-/// `code`'s updates in every mode, which must agree with each other and
-/// with `expected` (each update's data form, printed).
-// CR claude for claude: [structure/low] show/agrees re-implement wake_outside's
-// updates/agrees (both re-strip values updates_until already stripped) with three modes
-// instead of five. So write_landing_at_the_deselect_stands, the fresh_callee_*
-// fixtures, fresh_closure_at_a_wake_counts_nothing and
-// a_guard_statement_counts_each_fire_of_its_bind_once never run in Par or JitPar.
-// standing_formal_refresh_marks_its_readers_quietly is
-// wake_outside::a_bare_read_of_a_moved_formal_stands verbatim (program, rows, modes).
-// standing_reference_refresh_marks_its_readers takes its expectation from the Unpruned
-// run and pins one row of eleven. Put one five-mode agrees beside run_delta_with in
-// dense_deltas and use it from both files, delete the duplicate fixture, and write the
-// reference fixture's eleven rows out. Found by reading; not run.
-// (tests-lang-rest-b-05)
-async fn agrees(code: &str, expected: &[&str]) -> Result<()> {
-    for mode in [Mode::Interp, Mode::Unpruned, Mode::Jit] {
-        let (values, _) = walks(code, mode).await?;
-        let got: Vec<String> = values.into_iter().map(|v| show(v)).collect();
-        assert_eq!(got, expected, "{mode:?}");
-    }
-    Ok(())
-}
-
 // A standing refresh of a reference cell at an arm's wake (ByRef) marks
 // the cell's readers, so a pruned reader reads the refreshed cell.
 #[tokio::test(flavor = "multi_thread")]
@@ -128,50 +100,23 @@ async fn standing_reference_refresh_marks_its_readers() -> Result<()> {
   let b = clk ~ select k { 0 => *holder, _ => -1 };
   (clk, n, sel, a, b)
 }";
-    let (unpruned, _) = walks(code, Mode::Unpruned).await?;
-    let expected: Vec<String> = unpruned.into_iter().map(|v| show(v)).collect();
-    let expected: Vec<&str> = expected.iter().map(|s| s.as_str()).collect();
-    assert!(expected.contains(&"[6, 3, 0, 4, 4]"), "{expected:?}");
-    agrees(code, &expected).await
-}
-
-// A callee's formal a wake re-seeds from a fire its arm slept through
-// marks the closure's reader outside the arm, which recomputes with no
-// fire: `v` reads 3 at clk 6 and `count` does not tick, in every mode.
-#[tokio::test(flavor = "multi_thread")]
-async fn standing_formal_refresh_marks_its_readers_quietly() -> Result<()> {
-    let code = "{
-  let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
-  n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
-  sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
-  let mk = |x: i64| |y: i64| { let z = y; x };
-  let g = select sel { 0 => mk(n), _ => mk(n + 100) };
-  let h = once(g);
-  let k = 0;
-  let v = select k { 0 => h(1), _ => -1 };
-  clk ~ (clk, n, sel, v, count(v))
-}";
-    let expected = [
-        "[0, 0, 0, 0, 1]",
-        "[1, 1, 0, 1, 2]",
-        "[2, 1, 1, 1, 2]",
-        "[3, 2, 1, 1, 2]",
-        "[4, 2, 1, 1, 2]",
-        "[5, 3, 1, 1, 2]",
-        "[6, 3, 0, 3, 2]",
-        "[7, 4, 0, 4, 3]",
-        "[8, 4, 0, 4, 3]",
-        "[9, 5, 0, 5, 4]",
-    ];
-    agrees(code, &expected).await?;
-    for mode in [Mode::Par, Mode::JitPar] {
-        let (values, _) = walks(code, mode).await?;
-        let got: Vec<String> = values.into_iter().map(|v| show(v)).collect();
-        assert_eq!(got, expected, "{mode:?}");
-    }
-    Ok(())
+    agrees(
+        code,
+        &[
+            "[0, 0, 0, 1, 1]",
+            "[1, 1, 0, 2, 2]",
+            "[2, 1, 1, 2, 2]",
+            "[3, 2, 1, 2, 2]",
+            "[4, 2, 1, 2, 2]",
+            "[5, 3, 1, 2, 2]",
+            "[6, 3, 0, 4, 4]",
+            "[7, 4, 0, 5, 5]",
+            "[8, 4, 0, 5, 5]",
+            "[9, 5, 0, 6, 6]",
+            "[9, 5, 1, 6, 6]",
+        ],
+    )
+    .await
 }
 
 // A write that lands in the cycle its let's arm is deselected stands: the
@@ -220,9 +165,6 @@ async fn write_between_two_sleeps_stands() -> Result<()> {
   *h <- select n { 3 => n ~ 100, _ => never() };
   inner
 }";
-    let (values, _) = walks(code, Mode::Interp).await?;
-    let last = values.into_iter().map(|v| show(v)).last();
-    assert_eq!(last.as_deref(), Some("[100, 1]"));
     agrees_last(code, "[100, 1]").await
 }
 
@@ -304,9 +246,9 @@ async fn fresh_closure_at_a_wake_counts_nothing() -> Result<()> {
 }
 
 async fn agrees_last(code: &str, expected: &str) -> Result<()> {
-    for mode in [Mode::Unpruned, Mode::Jit] {
-        let (values, _) = walks(code, mode).await?;
-        let last = values.into_iter().map(|v| show(v)).last();
+    for mode in FIVE_MODES {
+        let d = run_delta_with(code, mode, |_| (), Collect::Settled).await?;
+        let last = d.values.into_iter().map(show_value).last();
         assert_eq!(last.as_deref(), Some(expected), "{mode:?}");
     }
     Ok(())

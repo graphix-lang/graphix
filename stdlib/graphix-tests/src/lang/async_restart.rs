@@ -240,7 +240,7 @@ async fn seq_network(mode: Mode) -> Result<()> {
                 out
             }}"#
         );
-        let (values, _) = run_delta_serving(&code, mode).await?;
+        let (values, _) = run_delta_serving(&code, mode, 2).await?;
         assert_eq!(as_i64s(&values), [1, 2], "{expr}");
     }
     Ok(())

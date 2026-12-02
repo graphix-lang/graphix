@@ -11,7 +11,7 @@ use graphix_compiler::{
     expr::{ModPath, Origin, Source, parser},
     format_with_flags,
 };
-use graphix_package_core::testing::{Mode, fixture_runtime};
+use graphix_package_core::testing::{Mode, fixture_runtime, renumbered};
 
 /// A fuzz finding, by its path under `graphix-fuzz/findings`, and its text.
 macro_rules! witness {
@@ -33,18 +33,23 @@ let u = v.0 + 1;
 let w: string = v;
 w",
     ),
-    // CR claude for claude: [test-gap/low] This and the next two witnesses are single
-    // statements that the check refuses in typecheck0, before compile_stmt first
-    // consults fusion_on. The package root they read always compiles with
-    // FusionDisabled (GXRt's compile_root), restored from one image for both modes. So
-    // the two modes run identical code up to the refusal, and these three cannot fail
-    // for a fusion reason, including the seed_typedef_refs regression they were written
-    // for. Drop them, or give each an earlier statement that fuses over the typedef.
-    // Found by reading; graphix --check prints the same refusal for each with and
-    // without --no-fusion. (tests-fusion-08)
-    witness!("typedef-cell-mode-parity-aug2026/00_stdlib_alias_partial_bind.gx"),
-    witness!("typedef-cell-mode-parity-aug2026/01_labeled_args_sort.gx"),
-    witness!("typedef-cell-mode-parity-aug2026/02_fold_seeded_acc.gx"),
+    // A fusing statement over `List` runs before the refused call so fusion
+    // runs in the fused mode before the next statement checks the typedef.
+    (
+        "typedef_stdlib_alias_partial_bind",
+        "let w = #[native] list::fold([<1, 2>], 0, |a, x| a + x);\n\
+         list::drop(`Cons(true, true), i64:0)",
+    ),
+    (
+        "typedef_labeled_args_sort",
+        "let w = #[native] list::fold([<1, 2>], 0, |a, x| a + x);\n\
+         list::sort(#dir: `Descending, #numeric: true, `Cons(true, \"-c\"))",
+    ),
+    (
+        "typedef_fold_seeded_acc",
+        "let w = #[native] list::fold([<1, 2>], 0, |a, x| a + x);\n\
+         { let seed: [i64, null] = null; list::fold(`Cons(true, true), seed, true) }",
+    ),
 ];
 
 /// What compiling `text`'s statements one at a time, the earlier ones
@@ -87,30 +92,6 @@ async fn first_refusal(name: &str, text: &str, mode: Mode) -> Result<(String, St
     anyhow::bail!("{name} compiled")
 }
 
-/// Strip tvar numbers (`'_6070` → `'_N`) so counter drift between the
-/// two compiles neither hides nor fakes a difference.
-// CR claude for claude: [test-gap/medium] norm turns every type variable into `'_N`, so
-// a binding whose two variables fusion merged into one cell prints the same as one
-// whose variables stay apart: `fn('_5, '_5)` and `fn('_5, '_6)` both become `fn('_N,
-// '_N)`. That merge is the fusion-mutates-tvars class this test exists to catch.
-// testing::renumbered numbers variables by first appearance and keeps them apart;
-// compare through it and delete norm. Found by reading; not run. (tests-fusion-05)
-fn norm(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c == '\'' && chars.peek() == Some(&'_') {
-            out.push(chars.next().unwrap());
-            while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                chars.next();
-            }
-            out.push('N');
-        }
-    }
-    out
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn refusals_and_types_identical_across_fusion() -> Result<()> {
     for (w, text) in WITNESSES {
@@ -118,13 +99,13 @@ async fn refusals_and_types_identical_across_fusion() -> Result<()> {
         let (walked, walked_types) =
             first_refusal(w, text, Mode::Interp).await.context(*w)?;
         assert_eq!(
-            norm(&fused),
-            norm(&walked),
+            renumbered(&fused),
+            renumbered(&walked),
             "{w}: the refusal differs between fusion modes:\nfused: {fused}\nnode-walked: {walked}"
         );
         assert_eq!(
-            norm(&fused_types),
-            norm(&walked_types),
+            renumbered(&fused_types),
+            renumbered(&walked_types),
             "{w}: a binding's type differs between fusion modes"
         );
     }
