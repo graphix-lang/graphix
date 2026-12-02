@@ -466,7 +466,7 @@ pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     // An assertion whose definition is not yet reached stays pending
     // for a later compile or a runtime bind.
     let mut due = TailLoops::default();
-    check_def_assertions(&graph, ctx, &mut due)?;
+    check_def_assertions(&graph, ctx, &mut due, false)?;
     Ok(due)
 }
 
@@ -587,7 +587,9 @@ pub(crate) fn analyze_bound_callee(
     let parallels =
         graph.parallels.iter().try_for_each(|f| check_parallel(&f.spec, &f.n, ctx));
     let mut due = TailLoops::default();
-    if let Err(e) = parallels.and_then(|()| check_def_assertions(&graph, ctx, &mut due)) {
+    if let Err(e) =
+        parallels.and_then(|()| check_def_assertions(&graph, ctx, &mut due, true))
+    {
         crate::node::error::report_failure!(&format_compact!("{e:#}"));
     }
     due
@@ -597,11 +599,14 @@ pub(crate) fn analyze_bound_callee(
 /// reached, retiring a passed `#[async]`, which no later instance undoes.
 /// A passed `#[tail_recursive]` is `due`, and stays as the loops the
 /// instances later analyses reach owe (`TailLoop`), its definition's check
-/// not run again. Stops at the first failure.
+/// not run again. A failed assertion stays pending so later inputs and
+/// dynamic module loads keep refusing it; at a run-time bind (`runtime_bind`),
+/// each failure is reported once. Stops at the first failure.
 fn check_def_assertions(
     graph: &StaticCallGraph<'_>,
     ctx: &CompileCtx,
     due: &mut TailLoops,
+    runtime_bind: bool,
 ) -> Result<()> {
     let mut pending = ctx.def_assertions.lock();
     if pending.is_empty() {
@@ -617,21 +622,14 @@ fn check_def_assertions(
             continue;
         };
         if let Some(msg) = assertion_failure(pending[i].kind, d) {
-            // CR claude for claude: [bug/medium] A failed assertion is removed as its
-            // refusal is returned, and nothing puts it back (Saved leaves
-            // def_assertions out), so a definition's assertion is enforced once: the
-            // next input, or the next dynamic module load, that calls the same function
-            // is accepted and runs it. `#[tail_recursive] let rec g = ..` with a
-            // non-tail self-call refuses the first load of `let v = g(3)` and loads
-            // `let v = g(4)`; at the REPL the second `g(3)` prints 3, and #[sync] and
-            // #[pure] behave alike. Leave the assertion pending when its check fails
-            // (take the error's site from `pending[i].spec`), and have
-            // analyze_bound_callee set `said` so a run-time bind still reports once.
-            // probe:
-            // design/review-2026-11-16/repro/c-lib-def-assertion-enforced-once.gx
-            // (c-lib-02)
-            let a = pending.remove(i);
-            return Err(anyhow!("{msg}").at(&a.spec));
+            if runtime_bind {
+                if pending[i].said {
+                    i += 1;
+                    continue;
+                }
+                pending[i].said = true;
+            }
+            return Err(anyhow!("{msg}").at(&pending[i].spec));
         }
         let a = &mut pending[i];
         if a.kind == DefAssertionKind::Pure && !a.said && def_facts(d).io {
@@ -872,28 +870,40 @@ pub(crate) fn def_body_facts(
         }
         _ if recursive(cs) => LambdaFacts::PURE,
         _ => {
-            if calls_builtin(cs, ctx) {
+            let callee = callee_def(cs, ctx).filter(|d| d.id != g.id());
+            let mut callee_calls_own = false;
+            if let Some(d) = callee
+                && !d.is_builtin()
+            {
+                let dc = d.param_calls.lock();
+                callee_calls_own = dc.own;
+                for &id in dc.captured.iter() {
+                    param(id, &mut calls);
+                }
+            }
+            let builtin = calls_builtin(cs, ctx);
+            if builtin || callee_calls_own {
                 for a in cs.arg_nodes() {
-                    if let NodeView::Ref(r) = a.view()
-                        && a.typ().is_function(&ctx.env)
-                    {
+                    if !a.typ().is_function(&ctx.env) {
+                        continue;
+                    }
+                    if let NodeView::Ref(r) = a.view() {
                         param(r.id, &mut calls);
+                    }
+                    if let Some(cb) = handed_def(a, ctx)
+                        && cb.id != g.id()
+                    {
+                        for &id in cb.param_calls.lock().captured.iter() {
+                            param(id, &mut calls);
+                        }
                     }
                 }
             }
-            // CR claude for claude: [bug/medium] c-lambda-04 variant: a call to a local
-            // lambda adds that lambda's facts but not the fn parameters it calls (its
-            // `param_calls.captured`). So a callback that reaches the enclosing
-            // definition's parameter through another local lambda records no call of
-            // it, and callback_facts finds the callback pure. `#[sync]` then passes on
-            // `|f, v| { let k = |y| f(y); let g = |x| k(x); filter(v, g) }` and on
-            // `filter(v, |x| { let k = |y| f(y); k(x) })` when `f` is async. `filter(v,
-            // |x| f(x))` and a direct `k(v)` are refused. When callee_def resolves to a
-            // source definition, merge its `param_calls.captured` into `calls.captured`
-            // here. probe:
-            // design/review-2026-11-16/repro/x-rerun-6-sync-callback-via-local-callee.gx
-            // (x-rerun-6-02)
-            callee_facts(cs, None, ctx, &unresolved, &mut |_| ())
+            let facts = callee_facts(cs, None, ctx, &unresolved, &mut |_| ());
+            match callee_calls_own && !builtin {
+                true => facts.join(callback_facts(cs, ctx, &unresolved)),
+                false => facts,
+            }
         }
     });
     (facts, calls)
@@ -2082,20 +2092,10 @@ impl Summary {
 
 /// Whether `n` itself may run a core-trait impl (`Eq`, `Ord`,
 /// `Display`): a comparison or a print of a value that can hold an
-/// abstract one, or a kernel whose region holds one.
-// CR claude for claude: [bug/medium] Only the six comparison operators, a string
-// interpolation and a kernel count as running a core-trait impl. A builtin handed a
-// value holding an abstract (`array::sort`) and a map literal keyed by one run the same
-// `Ord`/`Eq` impls, whose reads no summary holds, and are summarised as reading nothing
-// unknown: `(mk(1), array::sort([C(a + 10), ..]))` forks and the forked sort orders by
-// what the impl read the cycle before, where the same tuple over `C(a + 10) < C(1)`
-// stays in order. Under `Auto` the map-literal form answers differently from run to
-// run. Make a builtin call with an argument whose type holds an abstract, and a map
-// literal or lookup keyed by one, opaque here as the operators are. probe:
-// design/review-2026-11-16/repro/c-analysis-branch-fork-builtin-hook-reads.gx
-// (c-analysis-branch-02)
-fn runs_hooks(n: &Node, env: &Env) -> bool {
-    let holds = |n: &Node| n.typ().holds_abstract(env);
+/// abstract one, a map literal or lookup keyed by one, a builtin handed
+/// one, or a kernel whose region holds one.
+fn runs_hooks(n: &Node, ctx: &CompileCtx) -> bool {
+    let holds = |n: &Node| n.typ().holds_abstract(&ctx.env);
     match n.view() {
         NodeView::Eq(o) => holds(&o.lhs) || holds(&o.rhs),
         NodeView::Ne(o) => holds(&o.lhs) || holds(&o.rhs),
@@ -2104,6 +2104,14 @@ fn runs_hooks(n: &Node, env: &Env) -> bool {
         NodeView::Lte(o) => holds(&o.lhs) || holds(&o.rhs),
         NodeView::Gte(o) => holds(&o.lhs) || holds(&o.rhs),
         NodeView::StringInterpolate(si) => si.args.iter().any(holds),
+        NodeView::Map(m) => m.n.iter().step_by(2).any(holds),
+        NodeView::MapRef(mr) => holds(&mr.key),
+        NodeView::CallSite(cs)
+            if matches!(cs.resolved_apply(), Some(ApplyView::BuiltIn(_)))
+                || (cs.resolved_apply().is_none() && calls_builtin(cs, ctx)) =>
+        {
+            cs.arg_nodes().any(holds)
+        }
         NodeView::FusedKernel(k) => k.facts().hooks,
         _ => false,
     }
@@ -2164,7 +2172,7 @@ impl Pack for RegionFacts {
 pub(crate) fn region_facts(n: &Node, ctx: &CompileCtx) -> RegionFacts {
     let mut f = RegionFacts::default();
     fusion::for_each_node(n, &mut |x| {
-        f.hooks |= runs_hooks(x, &ctx.env);
+        f.hooks |= runs_hooks(x, ctx);
         f.recurses |= calls_recursive(x, ctx);
         let facts = node_facts(x, OwnTargets::All, &mut |cs| {
             callee_facts(cs, None, ctx, &Unresolved::ASYNC, &mut |_| ())
@@ -2270,9 +2278,9 @@ fn own_access(
         }
         NodeView::Deref(_) => s.reads.refs = true,
         NodeView::Module(m) if is_dynamic_module(m) => s.opaque(),
-        // a comparison or a print of an abstract value runs its core-trait
-        // impl, whose reads no summary holds
-        _ if runs_hooks(x, &ctx.env) => s.opaque(),
+        // a comparison, print, map operation, or builtin over an abstract
+        // value runs its core-trait impl, whose reads no summary holds
+        _ if runs_hooks(x, ctx) => s.opaque(),
         _ if compares_places(x, &ctx.env) => s.reads.refs = true,
         NodeView::CallSite(cs) => {
             if let Some(t) = cs.static_target()
@@ -2281,9 +2289,16 @@ fn own_access(
                 return callees.push(t.instance);
             }
             let current = current.is_some_and(|c| std::ptr::eq(c, x));
+            let forwarded = match cs.fnode().view() {
+                NodeView::Ref(r) if !ctx.var_written(r.id) => {
+                    ctx.fn_forward_resolutions.get(&r.id).copied()
+                }
+                _ => None,
+            };
             match cs.resolved_apply() {
                 Some(ApplyView::Lambda(g))
-                    if current && graph.instances.contains_key(&g.instance_id()) =>
+                    if (current || forwarded == Some(g.id()))
+                        && graph.instances.contains_key(&g.instance_id()) =>
                 {
                     return callees.push(g.instance_id());
                 }
@@ -2291,7 +2306,13 @@ fn own_access(
                     s.ordered = true;
                     return s.opaque();
                 }
-                Some(ApplyView::BuiltIn(name)) if current || cs.bound_statically() => {
+                Some(ApplyView::BuiltIn(name))
+                    if current
+                        || cs.bound_statically()
+                        || forwarded.is_some_and(|lid| {
+                            lambda_def(ctx, lid).is_some_and(|d| d.is_builtin())
+                        }) =>
+                {
                     s.ordered |= ctx.builtin_ordered(name);
                     builtin_access(cs, ctx, detail, s);
                     if (s.reads.all || s.writes.all) && gxdbg_seqplan() {
@@ -2320,20 +2341,8 @@ fn own_access(
                     }
                 );
             }
-            // CR claude for claude: [perf/medium] A slot's call through a function
-            // parameter of the function around the collection (`|xs, t, f|
-            // array::map(xs, |x| f(x, t))`) binds at run time, after the enclosing
-            // check's `bind_to_lambda` entry is gone, so it lands here as opaque and
-            // ordered: the slots are dependent and never fork, under Auto and under
-            // `#[parallel]`, which `check_parallel` accepts because `slots_fork` judges
-            // the statically resolved prototype. The effect analysis (`handed_def`,
-            // `callee_own_facts`) and fusion's lowering read `fn_forward_resolutions`
-            // for such a call; read it here too and count the call as the instance it
-            // is bound to, as a slot's own call is. probe:
-            // design/review-2026-11-16/repro/x-parallel-slot-call-through-formal-never-forks.gx
-            // (x-parallel-01)
             s.unbound |= cs.resolved_apply().is_none()
-                && (cs.static_target().is_some() || current);
+                && (cs.static_target().is_some() || current || forwarded.is_some());
             s.opaque()
         }
         NodeView::Bind(_)

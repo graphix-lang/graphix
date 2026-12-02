@@ -1,12 +1,14 @@
 // Integration tests for compiler runtime and analysis invariants.
 
-use super::dense_deltas::run_delta;
+use super::dense_deltas::{run_delta, run_delta_with};
 use anyhow::Result;
+use graphix_compiler::ParMode;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, Mode, as_i64s, is, refused},
+    testing::{Collect, FuseExpect, Mode, as_i64s, is, refused},
 };
 use netidx::publisher::Value;
+use std::time::Duration;
 
 // A builtin handed a callback that calls a pure function or writes an
 // unrelated variable keeps `seqq` captures of other variables as snapshots.
@@ -220,6 +222,202 @@ async fn fork_builtin_callback_ref_is_dependent() -> Result<()> {
             want_after
         );
         assert_eq!(run_delta(FORK_BUILTIN_CALLBACK_REF_FIRST, mode).await?.0, want_first);
+    }
+    Ok(())
+}
+
+// A failed definition assertion stays pending so subsequent dynamic module
+// loads calling the same definition keep refusing it.
+const DEF_ASSERTION_REPEATED_LOAD: &str = r#"{
+  #[tail_recursive]
+  let rec g = |x: i64| -> i64 select x { 0 => 0, n => g(n - 1) + 1 };
+  let ep = 0;
+  ep <- select ep { n if n < 8 => n + 1, _ => never() };
+  let src: string = never();
+  src <- select ep { 2 => "let v = g(3)", 5 => "let v = g(4)", _ => never() };
+  let st = mod m dynamic { sig { use super::g; val v: i64 }; source src };
+  let seen = "";
+  seen <- st ~ "[seen]|[select st { error as e => "refused", null as _ => "loaded" }]";
+  let v = any(-1, m::v);
+  select ep { 8 => ep ~ "[seen]|v=[v]", _ => never() }
+}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn def_assertion_refused_on_every_load() -> Result<()> {
+    let want = Value::from("|refused|refused|v=-1");
+    for mode in Mode::ALL {
+        assert_eq!(run_delta(DEF_ASSERTION_REPEATED_LOAD, mode).await?.0, [want.clone()]);
+    }
+    Ok(())
+}
+
+// `#[sync]` refuses a builtin callback that reaches an async fn parameter
+// through a local lambda or nested builtin, and accepts a sync argument.
+const SYNC_CALLBACK_VIA_LOCAL_CALLEE: &str = r#"{
+  #[sync]
+  let d = |f: fn(v: i64) -> bool, v: i64| {
+    let k = |y| f(y);
+    let g = |x| k(x);
+    filter(v, g)
+  };
+  d(|x| sys::time::after_idle(duration:10.ms, x) > 0, 3)
+}"#;
+
+const SYNC_INLINE_CALLBACK_VIA_LOCAL_CALLEE: &str = r#"{
+  #[sync]
+  let d = |f: fn(v: i64) -> bool, v: i64|
+    filter(v, |x| {
+      let k = |y| f(y);
+      k(x)
+    });
+  d(|x| sys::time::after_idle(duration:10.ms, x) > 0, 3)
+}"#;
+
+const SYNC_CALLBACK_VIA_LOCAL_CALLEE_SYNC_OK: &str = r#"{
+  #[sync]
+  let d = |f: fn(v: i64) -> bool, v: i64| {
+    let k = |y| f(y);
+    let g = |x| k(x);
+    filter(v, g)
+  };
+  d(|x| x > 0, 3)
+}"#;
+
+run!(
+    sync_callback_via_local_callee_refused,
+    SYNC_CALLBACK_VIA_LOCAL_CALLEE,
+    refused("#[sync]: this function is async");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    sync_inline_callback_via_local_callee_refused,
+    SYNC_INLINE_CALLBACK_VIA_LOCAL_CALLEE,
+    refused("#[sync]: this function is async");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    sync_callback_via_local_callee_sync_ok,
+    SYNC_CALLBACK_VIA_LOCAL_CALLEE_SYNC_OK,
+    is(Value::I64(3));
+    FuseExpect::None
+);
+
+// Builtins handed values holding an abstract type (`array::sort`) and map
+// literals/lookups keyed by one run core-trait impls and stay ordered
+// relative to siblings that publish what the impl reads.
+const FORK_SORT_HOOK_READS: &str = r#"{
+  type C = Abstract<i64>;
+  let a = 0;
+  let seed = 0;
+  let r: &i64 = &seed;
+  impl Eq for C { let eq = |x, y| x.0 == y.0 };
+  impl Ord for C {
+    let cmp = |x, y|
+      select (x.0 * *r, y.0 * *r) {
+        (p, q) if p < q => `Less,
+        (p, q) if p > q => `Greater,
+        _ => `Equal
+      }
+  };
+  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r <- once(&y); y + v };
+  let t = (mk(1), array::map(array::sort([C(a + 10), C(1), C(30)]), |c: C| c.0));
+  select a { n if n < 4 => a <- a + 1, _ => never() };
+  t
+}"#;
+
+const FORK_MAP_HOOK_READS: &str = r#"{
+  type C = Abstract<i64>;
+  let a = 0;
+  let seed = 0;
+  let r: &i64 = &seed;
+  impl Eq for C { let eq = |x, y| x.0 == y.0 };
+  impl Ord for C {
+    let cmp = |x, y|
+      select (x.0 * *r, y.0 * *r) {
+        (p, q) if p < q => `Less,
+        (p, q) if p > q => `Greater,
+        _ => `Equal
+      }
+  };
+  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r <- once(&y); y + v };
+  let t = (
+    mk(1),
+    map::fold({C(a + 10) => 1, C(1) => 2, C(30) => 3}, 0, |acc: i64, v: i64| acc * 10 + v)
+  );
+  select a { n if n < 4 => a <- a + 1, _ => never() };
+  t
+}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_builtin_and_map_hook_reads_stay_ordered() -> Result<()> {
+    let want_sort = vec![
+        Value::from([
+            Value::I64(2),
+            Value::from([Value::I64(10), Value::I64(1), Value::I64(30)]),
+        ]),
+        Value::from([
+            Value::I64(0),
+            Value::from([Value::I64(30), Value::I64(11), Value::I64(1)]),
+        ]),
+        Value::from([
+            Value::I64(2),
+            Value::from([Value::I64(1), Value::I64(12), Value::I64(30)]),
+        ]),
+        Value::from([
+            Value::I64(0),
+            Value::from([Value::I64(30), Value::I64(13), Value::I64(1)]),
+        ]),
+        Value::from([
+            Value::I64(2),
+            Value::from([Value::I64(1), Value::I64(14), Value::I64(30)]),
+        ]),
+    ];
+    let want_map = vec![
+        Value::from([Value::I64(2), Value::I64(3)]),
+        Value::from([Value::I64(0), Value::I64(312)]),
+        Value::from([Value::I64(2), Value::I64(213)]),
+        Value::from([Value::I64(0), Value::I64(312)]),
+        Value::from([Value::I64(2), Value::I64(213)]),
+    ];
+    for mode in Mode::ALL {
+        assert_eq!(run_delta(FORK_SORT_HOOK_READS, mode).await?.0, want_sort);
+        assert_eq!(run_delta(FORK_MAP_HOOK_READS, mode).await?.0, want_map);
+    }
+    Ok(())
+}
+
+// A collection callback calling a function forwarded through an enclosing
+// function's formal parameter resolves via `fn_forward_resolutions` and forks.
+const PARALLEL_SLOT_THROUGH_FORMAL: &str = r#"{
+  let n = 0;
+  n <- select n { k if k < 6 => k + 1, _ => never() };
+  let work = |x: i64, t: i64| -> i64 x * 2 + t;
+  let apply = |xs: Array<i64>, t: i64, f: fn(x: i64, t: i64) -> i64| -> Array<i64>
+    #[parallel] array::map(xs, |x| f(x, t));
+  let r = apply([1, 2, 3, 4, 5, 6, 7, 8], n, work);
+  array::fold(r, 0, |a, v| a + v)
+}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_slot_call_through_formal_forks() -> Result<()> {
+    while graphix_compiler::cost::calibration().is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let want = Value::I64(72 + 8 * 6);
+    for mode in [Mode::Interp, Mode::Jit] {
+        let ran = run_delta_with(
+            PARALLEL_SLOT_THROUGH_FORMAL,
+            mode,
+            |ctx| ctx.control.set_par_mode(ParMode::Auto),
+            Collect::Settled,
+        )
+        .await?;
+        assert_eq!(ran.values.last(), Some(&want));
+        assert!(ran.forks > 0, "{mode:?}: #[parallel] slot through formal did not fork");
     }
     Ok(())
 }
