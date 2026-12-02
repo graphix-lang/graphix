@@ -225,6 +225,8 @@ impl Instructions {
         }
         const HARDWARE: u32 = 0;
         const INSTRUCTIONS: u64 = 1;
+        const TOTAL_TIME_ENABLED: u64 = 1 << 0;
+        const TOTAL_TIME_RUNNING: u64 = 1 << 1;
         const INHERIT: u64 = 1 << 1;
         const EXCLUDE_KERNEL: u64 = 1 << 5;
         const EXCLUDE_HV: u64 = 1 << 6;
@@ -236,7 +238,7 @@ impl Instructions {
                 config: pmu << 32 | INSTRUCTIONS,
                 sample_period: 0,
                 sample_type: 0,
-                read_format: 0,
+                read_format: TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING,
                 flags: INHERIT | EXCLUDE_KERNEL | EXCLUDE_HV,
                 wakeup_events: 0,
                 bp_type: 0,
@@ -269,17 +271,24 @@ impl Instructions {
         }
     }
 
-    /// The count so far, running threads' included.
+    /// The count so far, running threads' included, scaled when the kernel
+    /// multiplexed the counter.
     pub fn read(&self) -> u64 {
         use std::os::fd::AsRawFd;
         self.0
             .iter()
             .map(|fd| {
-                let mut n = 0u64;
-                // SAFETY: reads one u64 into n.
-                let r = unsafe { libc::read(fd.as_raw_fd(), (&raw mut n).cast(), 8) };
-                assert_eq!(r, 8, "read the instruction count");
-                n
+                let mut buf = [0u64; 3];
+                // SAFETY: reads [value, time_enabled, time_running] into buf.
+                let r =
+                    unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), 24) };
+                assert_eq!(r, 24, "read the instruction count");
+                let [value, enabled, running] = buf;
+                if running == 0 || enabled == running {
+                    value
+                } else {
+                    ((value as u128 * enabled as u128) / running as u128) as u64
+                }
             })
             .sum()
     }

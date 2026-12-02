@@ -571,3 +571,58 @@ fn tui_displays_ending_at_once_give_the_prompt_back() {
     assert!(!shown.contains("cursor position"), "{shown}");
     assert_eq!(status.code(), Some(0), "{shown}");
 }
+
+/// Exceeding the runtime's stack or activation budget in a REPL resets the
+/// session naming the budget and runs the following line cleanly rather
+/// than exiting with an error.
+#[test]
+fn repl_budget_exceeded_resets_the_session() {
+    for (envs, args, expr, expected_msg) in [
+        (
+            &[("GRAPHIX_ACTIVATION_BUDGET", "20")][..],
+            &["--no-netidx", "--no-cache", "--no-init", "--no-fusion"][..],
+            "{ let rec f = |n: i64| -> i64 select n { 0 => 0, k => k + f(k - 1) }; f(100) }",
+            "activation budget exceeded (GRAPHIX_ACTIVATION_BUDGET): the session was reset",
+        ),
+        (
+            &[("GRAPHIX_STACK_BUDGET", "1M")][..],
+            &["--no-netidx", "--no-cache", "--no-init", "--no-fusion"][..],
+            "{ let rec f = |n: i64| -> i64 select n { 0 => 0, k => k + f(k - 1) }; f(20000) }",
+            "stack budget exceeded (GRAPHIX_STACK_BUDGET): the session was reset",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_graphix"))
+            .args(args)
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .env_remove("GRAPHIX_ACTIVATION_BUDGET")
+            .env_remove("GRAPHIX_STACK_BUDGET")
+            .envs(envs.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn graphix");
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = collect(child.stdout.take().unwrap());
+        let stderr = collect(child.stderr.take().unwrap());
+        writeln!(stdin, "let kept = 1").unwrap();
+        writeln!(stdin, "{expr}").unwrap();
+        writeln!(stdin, r#"println("after=[40 + 2]")"#).unwrap();
+        writeln!(stdin, "kept").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let status = exited(&mut child, || {
+            format!("stdout:\n{}\nstderr:\n{}", text(&stdout), text(&stderr))
+        });
+        let out = text(&stdout);
+        let err = text(&stderr);
+        assert_eq!(status.code(), Some(0), "{envs:?}\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(err.contains(expected_msg), "{envs:?}\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("after=42"), "{envs:?}\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(
+            err.contains("kept not defined"),
+            "{envs:?}\nstdout:\n{out}\nstderr:\n{err}"
+        );
+    }
+}

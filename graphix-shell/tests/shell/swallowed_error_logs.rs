@@ -184,9 +184,9 @@ sys::exit(select n { 300000 => 0, _ => never() })
     assert!(!log.contains(said), "{log}");
 }
 
-/// An integer division that bottoms says so in both engines, in the same
-/// words: a zero divisor, `MIN / -1` and a zero remainder divisor. `rand`
-/// keeps the operands from folding.
+/// An integer, varint, or decimal division that bottoms says so in both
+/// engines, in the same words: a zero divisor, `MIN / -1` and a zero
+/// remainder divisor. `rand` keeps the operands from folding.
 #[test]
 fn a_failed_division_is_reported_by_both_engines() {
     const PROGRAM: &str = r#"
@@ -196,6 +196,14 @@ let a = 7 / z;
 let b = 7 % z;
 let c = min / (z - 1);
 let d = u32:7 / cast<u32>(z)$;
+let e = v32:7 / cast<v32>(z)$;
+let f = v64:7 % cast<v64>(z)$;
+let g = z32:7 / cast<z32>(z)$;
+let h = z64:7 % cast<z64>(z)$;
+let min_z64: z64 = cast<z64>(min)$;
+let i = min_z64 / cast<z64>(z - 1)$;
+let j = decimal:7.0 / cast<decimal>(z)$;
+let k = decimal:7.0 % cast<decimal>(z)$;
 sys::exit(sys::time::after_idle(duration:200.ms, 0))
 "#;
     let said = [
@@ -203,6 +211,13 @@ sys::exit(sys::time::after_idle(duration:200.ms, 0))
         "line: 5, column: 9 \"attempt to calculate the remainder with a divisor of zero\"",
         "line: 6, column: 9 \"attempt to divide with overflow\"",
         "line: 7, column: 9 \"attempt to divide by zero\"",
+        "line: 8, column: 9 \"attempt to divide by zero\"",
+        "line: 9, column: 9 \"attempt to calculate the remainder with a divisor of zero\"",
+        "line: 10, column: 9 \"attempt to divide by zero\"",
+        "line: 11, column: 9 \"attempt to calculate the remainder with a divisor of zero\"",
+        "line: 13, column: 9 \"attempt to divide with overflow\"",
+        "line: 14, column: 9 \"decimal arithmetic error\"",
+        "line: 15, column: 9 \"decimal arithmetic error\"",
     ];
     for (label, no_fusion) in [("jit", false), ("interp", true)] {
         let (stderr, _) = run(PROGRAM, no_fusion, label);
