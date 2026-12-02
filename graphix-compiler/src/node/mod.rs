@@ -3771,16 +3771,8 @@ impl Update for Any {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // the first triggering value-bearing production wins; a
         // triggering bottom never beats one (`any(risky?, default)`); at a
-        // wake, the child the resident came from standing bottom now
-        // stands the resident bottom, moved
-        // CR claude for claude: [bug/low] The rule that an `any` stands bottom when the
-        // child its value came from is bottom at a wake is applied only where the `any`
-        // itself slept. An `any` outside the arm, reading the same value through a
-        // reference that left it, sees the child as a moved bottom and keeps the old
-        // value, while an operator in its place and an `any` inside the arm are bottom.
-        // Take the child's `tag.moved()` beside `woke` in the `lost` test. probe:
-        // design/review-2026-11-16/repro/x-sleep-wake-any-outside-keeps-bottomed-child.gx
-        // (x-sleep-wake-06)
+        // wake, or when the child the resident came from moves to bottom,
+        // the resident stands bottom, moved
         let woke = self.slept.take();
         let mut winner: Option<(usize, TagValue)> = None;
         let mut bottomed = false;
@@ -3794,7 +3786,7 @@ impl Update for Any {
                 } else if winner.is_none() {
                     winner = Some((i, tv.clone()));
                 }
-            } else if woke && tag.is_bottom() && self.from == Some(i) {
+            } else if (woke || tag.moved()) && tag.is_bottom() && self.from == Some(i) {
                 lost = true;
             }
         }
@@ -3803,8 +3795,14 @@ impl Update for Any {
                 self.from = Some(i);
                 self.resident.set(tv)
             }
-            None if bottomed => self.resident.set_bottom(true),
-            None if lost => self.resident.set_bottom_as(Tag::MOVED),
+            None if bottomed => {
+                self.from = None;
+                self.resident.set_bottom(true)
+            }
+            None if lost => {
+                self.from = None;
+                self.resident.set_bottom_as(Tag::MOVED)
+            }
             None => self.resident.ride(),
         }
     }
@@ -4066,20 +4064,8 @@ impl Update for Sample {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        // CR claude for claude: [bug/high] A sample's rebirth clears its bank and keeps
-        // its last output: `resident` rides into the step's next run, so a step, or a
-        // callee a step calls, whose `~` is not triggered in that run completes on the
-        // previous run's sample. `seq go { let s = live(ev) ~ 7; s }` waits for `ev` in
-        // its first run and completes at once in every later one, where
-        // `once(live(ev))` waits in each (`Apply::reborn`). organic_firing.md rule 1
-        // starts a step's run with every value bottom, and the skill's seq.md says a
-        // step never completes on a value standing from an earlier run. Set `resident`
-        // to the phantom in this branch, for `~`, `~!` and the banked sample alike, and
-        // pin it beside `lang::seq::sample_bank_cleared_at_seq_rebirth` (that fixture
-        // with `v` present gives 2, not 1). probe:
-        // design/review-2026-11-16/repro/c-node-mod-sample-output-survives-step-rebirth.gx
-        // Also reported as (x-rerun-6-01), (x-engine-seq-errors-03). (c-node-mod-01)
         if self.slept.take() && ctx.event.born() {
+            self.resident = TagValue::phantom();
             match &mut self.banking {
                 Banking::Strict => (),
                 Banking::One { owed } => *owed = false,

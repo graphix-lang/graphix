@@ -3697,30 +3697,21 @@ impl CallSite {
         }
     }
 
-    // CR claude for claude: [bug/high] A static callee that has never been dispatched
-    // (`Callee::Static { first_update: true }`) is slept here when its arm sleeps. The
-    // event-source builtins set their wake bit unconditionally in `sleep`
-    // (`WatchApply`, net write/subscribe/publish/publish_rpc/list, the http server, db
-    // subscribe). Their first update therefore treats the arm's first entry as a wake:
-    // they attach over standing arguments, and `sys::fs::watch` fires at entry.
-    // design/async_sleep_outputs.md says an event source over standing arguments in a
-    // body entered after the first cycle starts nothing. An imaged callee is never
-    // slept, so a warm start decodes the body fresh and starts nothing: cold and warm
-    // diverge. `graphix-fuzz check` reports such a program EXCLUDED, so nothing
-    // compares them. Fix: skip `f.sleep` while the callee's first dispatch has not
-    // happened, as `Callee::Imaged` already does (or set the wake bit only where
-    // something was attached, as `AfterIdle::sleep` does), and pin the shape cold and
-    // warm. probe: design/review-2026-11-16/repro/x-image-watch-never-run-wake.gx
-    // (x-image-01)
     pub(crate) fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         // A recursive edge deselected by a shrink deletes its callee, so
-        // re-reaching this depth binds a fresh activation.
+        // re-reaching this depth binds a fresh activation. A static callee
+        // that has never been dispatched is not slept, matching an imaged
+        // callee that decodes fresh on first dispatch.
         if super::in_deselected_arm() && self.is_recursive_edge() {
             if let Some(mut f) = self.callee.take_apply() {
                 f.delete(ctx)
             }
-        } else if let Some(f) = self.callee.apply_mut() {
+        } else if !matches!(
+            self.callee,
+            Callee::Static { first_update: true, .. } | Callee::Prebound { .. }
+        ) && let Some(f) = self.callee.apply_mut()
+        {
             f.sleep(ctx)
         }
         self.fnode.sleep(ctx);

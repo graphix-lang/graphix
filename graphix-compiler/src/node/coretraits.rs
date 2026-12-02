@@ -215,7 +215,6 @@ pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<Arc<FnType>> {
 /// before each call.
 struct HookSite {
     call: SynthCall,
-    first: bool,
     /// The arena of the bind that built `call`: last, so the call goes
     /// before its cells do.
     _arena: crate::typ::tvar::ArenaRef,
@@ -323,7 +322,7 @@ fn build_site(ctx: &mut ExecCtx<'_>, m: Method, h: &Hook) -> Result<HookSite> {
     });
     ctx.apply_deferred();
     let (call, _arena) = call?;
-    Ok(HookSite { call, first: true, _arena })
+    Ok(HookSite { call, _arena })
 }
 
 /// What a dispatch found.
@@ -566,27 +565,14 @@ fn call_hook_over(
     for (id, v) in s.call.args.iter().zip(args.iter()) {
         ctx.deliver(*id, TagValue::fired(v.clone()), Notify::Walk);
     }
-    let first = std::mem::replace(&mut s.first, false);
     let site = &mut s.call.site;
-    let mut run = |ctx: &mut ExecCtx<'_>| {
+    let run = |ctx: &mut ExecCtx<'_>| {
         let tv = site.update(ctx);
         if tv.tag().is_bottom() { None } else { Some(tv.value_cloned()) }
     };
-    // a hook's first call is a body's entry: its arguments fire, its
-    // constants stand
-    // CR claude for claude: [bug/high] Only a hook site's first dispatch runs under
-    // `enter_body`; every later one runs in the spare event's ordinary view, and the
-    // site is walked at dispatches alone, so a fire of a variable the method captures
-    // in a cycle with no dispatch reaches none of its nodes. A part of the method that
-    // reads captures alone (`!strict` in `|a, b| !strict || a.0 == b.0`) rides the
-    // value of the last dispatch that saw it fire, a `Prune` statement of the body that
-    // reads no formal rides its resident, and the answer depends on how often the
-    // consumer dispatched: the node-walk answers true where the JIT answers false. Run
-    // every dispatch as a resume (`enter_body`), so standing reads recompute, and pin a
-    // method over a capture that changes between dispatches. probe:
-    // design/review-2026-11-16/repro/c-prune-wake-hook-stale-capture.gx (and
-    // c-prune-wake-hook-stale-capture-fuzz.gx: interp != jit) (c-prune-wake-03)
-    let r = if first { ctx.enter_body(run) } else { run(ctx) };
+    // each hook dispatch runs as a body entry/resume: its arguments fire,
+    // its constants stand, and standing captures recompute
+    let r = ctx.enter_body(run);
     return_site(ctx, loan);
     Hooked::Ran(r)
 }
@@ -616,9 +602,9 @@ fn warn_pair_bottom(t: CoreTrait, a: &GxAbstract, answer: impl std::fmt::Display
     );
 }
 
-/// Run the method `m` on a pair of one abstract type: `None` = no
-/// implementation, or a pair constructed at two instantiations, which
-/// takes the structural case.
+/// Run the method `m` on a pair of one abstract type instantiation
+/// (callers have already verified `id` and `params_key` match): `None` =
+/// no implementation.
 fn pair(
     ctx: &mut ExecCtx<'_>,
     m: Method,
@@ -626,19 +612,6 @@ fn pair(
     b: &GxAbstract,
 ) -> Option<Option<Value>> {
     let typ = a.typ();
-    // CR claude for claude: [bug/high] This compares the two values' types as written.
-    // A value cast or read at an alias-spelled instance (cast<W<I>>(c) with type I =
-    // i64; cast_abstract wraps it at the written params) and one built as W<i64>
-    // therefore take the structural case. ==, <, sort and map keys then ignore the
-    // type's Eq/Ord between them, although GxAbstract::eq/cmp have already found them
-    // one instantiation by params_key, and `W<i64> as _` admits the W<I> value. A map
-    // holding one such key mixes two orders, and map::get misses every present key.
-    // Both callers have already compared id and params_key, and key_bottoms passes one
-    // value twice, so drop the check. probe:
-    // design/review-2026-11-16/repro/t-rep-alias-params-bypass-eq-ord.gx (t-rep-01)
-    if b.typ() != typ {
-        return None;
-    }
     call_hook(ctx, m, &typ, &[as_value(a), as_value(b)]).ran()
 }
 
@@ -647,21 +620,11 @@ fn key_bottoms(ctx: &mut ExecCtx<'_>, m: Method, k: &GxAbstract) -> bool {
     matches!(pair(ctx, m, k, k), Some(None))
 }
 
-// CR claude for claude: [perf/low] This answers by the abstract id alone, so an `Eq`
-// impl for one instantiation (`impl Eq for W<i64>`) makes `GxAbstract::hash` take the
-// hook's answer for every other instantiation, where no impl applies and the answer is
-// none. Every `W<string>` then hashes alike while its equality is the payload's, and
-// `array::dedup` over them is quadratic: 8000 values take 9.5 s against 0.09 s without
-// the impl, and 30000 do not finish in 150 s. `dispatch_cmp_applies` asks `impl_for` of
-// the value's own type. `call_hook` already tells no implementation (`Hooked::None`)
-// from one that leaves `hash` out (`Hooked::Representation`): return that from the
-// `hash` hook and drop `eq_applies`. probe:
-// design/review-2026-11-16/repro/c-module-traits-eq-applies-by-id-dedup.sh
-// (c-module-traits-05)
 fn dispatch_eq_applies(state: *mut u8, a: &GxAbstract) -> bool {
     // SAFETY: with_hooks lent its context for this dispatch.
     let ctx = unsafe { lent(state) };
-    impls_on(&ctx.env, CoreTrait::Eq, a.id).next().is_some()
+    let typ = a.typ();
+    impl_for(&ctx.env, CoreTrait::Eq, &typ).is_some()
 }
 
 fn dispatch_cmp_applies(state: *mut u8, a: &GxAbstract) -> bool {
@@ -774,47 +737,57 @@ fn dispatch_from_value(state: *mut u8, target: &Type, v: &Value) -> Option<CastH
     call_hook(ctx, Method::FromValue, target, std::slice::from_ref(v)).cast()
 }
 
-/// Can a core-trait hook fire: is any core trait implemented?
-// CR claude for claude: [perf/medium] This answers true in every program, because
-// core's own `impl<'a> Cast for Transparent<'a> {}` registers a Cast impl. An empty
-// impl changes no Value operation: a method it leaves out uses the representation. So
-// Uniq::update never takes structural_eq's same-allocation shortcut and compares with
-// Value's PartialEq, a full walk. uniq over an unchanged array costs 342 ms per 1000
-// fires at 100k elements against 6.9 ms at 1k, while once over the same array stays at
-// 3.6 ms; a map or a tuple around the array is linear the same way. Every with_hooks
-// site also takes the loan, and every with_display_hooks site clones the Env, for
-// nothing. Count an impl only when it defines a method, and let uniq ask about Eq
-// alone. probe: design/review-2026-11-16/repro/x-rerun-5-uniq-hooks-always-live.sh
-// (x-rerun-5-02)
-// CR claude for claude: [perf/medium] This is true in every program: core's mod.gx
-// declares `impl<'a> Cast for Transparent<'a> {}`, so every env holds a Cast impl.
-// Every gate built on it is now constant. FusedKernel::update runs each kernel whose
-// meets_abstract is set under the value-hook loan, and par_loop::run never forks under
-// a loan. So a kernel loop that builds or reads an abstract value never forks: not
-// under Auto, not under GRAPHIX_PAR=force, and not under a #[parallel] the build
-// accepted. The book's gui/mandelbrot loop builds gui::Color values and now runs
-// serially. uniq's structural_eq same-allocation shortcut is never taken: about 680 us
-// a fire over a standing 200k-element array, where it was O(1). Count only impls that
-// run code: an impl implementing none of the hooked methods dispatches nothing, since
-// take_site answers Representation. Skip such impls here, and decide meets_abstract per
-// type the kernel meets. Pin a #[parallel] loop over such a type forking. probe:
-// design/review-2026-11-16/repro/x-rerun-2-abstract-kernel-never-forks.gx and
-// design/review-2026-11-16/repro/x-rerun-2-uniq-shortcut-dead.gx (x-rerun-2-01)
-pub fn hooks_live(env: &Env) -> bool {
-    [CoreTrait::Eq, CoreTrait::Ord, CoreTrait::Display, CoreTrait::Cast]
-        .into_iter()
-        .any(|t| env.impls.get(&t.id()).is_some_and(|l| !l.is_empty()))
+fn trait_hooks_live(env: &Env, t: CoreTrait) -> bool {
+    let Some(list) = env.impls.get(&t.id()) else { return false };
+    if list.is_empty() {
+        return false;
+    }
+    // An empty `impl Cast for T {}` still opts `T` into casting via its
+    // representation, so `to_value`/`from_value` must dispatch for it.
+    if matches!(t, CoreTrait::Cast) {
+        return true;
+    }
+    let has_default = env
+        .trait_def(t.id())
+        .is_some_and(|d| d.methods.iter().any(|m| m.default.is_some()));
+    has_default || list.iter().any(|im| !im.methods.is_empty())
 }
 
-/// Loan the context to the value seam for the duration of `f`: any
-/// `Value` comparison or print inside honors a core-trait
-/// implementation. `f` sees no context, so the loan is exclusive; a
-/// hook dispatches through the context over an event of the seam's
-/// own. Loans nest.
-pub fn with_hooks<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce() -> T) -> T {
-    if !hooks_live(&ctx.env) {
-        return f();
-    }
+/// Can any core-trait hook fire, including an empty `Cast` impl that
+/// opts an abstract type into casting through its representation?
+pub fn hooks_live(env: &Env) -> bool {
+    value_hooks_live(env) || cast_hooks_live(env)
+}
+
+/// Can any non-`Cast` core-trait hook (`Eq`, `Ord`, `Display`) run code?
+pub fn value_hooks_live(env: &Env) -> bool {
+    [CoreTrait::Eq, CoreTrait::Ord, CoreTrait::Display]
+        .into_iter()
+        .any(|t| trait_hooks_live(env, t))
+}
+
+/// Can an `Eq` hook run code?
+pub fn eq_hooks_live(env: &Env) -> bool {
+    trait_hooks_live(env, CoreTrait::Eq)
+}
+
+/// Can an `Ord` hook run code?
+pub fn ord_hooks_live(env: &Env) -> bool {
+    trait_hooks_live(env, CoreTrait::Ord)
+}
+
+/// Can a `Display` hook run code?
+pub fn display_hooks_live(env: &Env) -> bool {
+    trait_hooks_live(env, CoreTrait::Display)
+}
+
+/// Does any `Cast` implementation exist (including representation-only
+/// marker impls)?
+pub fn cast_hooks_live(env: &Env) -> bool {
+    trait_hooks_live(env, CoreTrait::Cast)
+}
+
+fn with_hooks_inner<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce() -> T) -> T {
     let handle = ValueHookDispatch {
         state: ctx as *mut ExecCtx<'_> as *mut u8,
         eq: dispatch_eq,
@@ -829,6 +802,28 @@ pub fn with_hooks<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce() -> T) -> T {
     abstract_value::with_value_hooks(&handle, f)
 }
 
+/// Loan the context to the value seam for the duration of `f`: any
+/// `Value` comparison, print, or `Cast` inside honors a core-trait
+/// implementation. `f` sees no context, so the loan is exclusive; a
+/// hook dispatches through the context over an event of the seam's
+/// own. Loans nest.
+pub fn with_hooks<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce() -> T) -> T {
+    if !hooks_live(&ctx.env) {
+        return f();
+    }
+    with_hooks_inner(ctx, f)
+}
+
+/// Like [`with_hooks`], for operations that only compare, hash, order,
+/// or display values and never invoke `Cast`. Skips the loan when only
+/// `Cast` implementations exist.
+pub fn with_value_hooks<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce() -> T) -> T {
+    if !value_hooks_live(&ctx.env) {
+        return f();
+    }
+    with_hooks_inner(ctx, f)
+}
+
 /// Render or convert under the loan: `f` reads through the `Env` it is
 /// given, the context's own when no hook can fire, else a snapshot
 /// (the maps are persistent, so a clone shares every node), so a hook
@@ -839,7 +834,21 @@ pub fn with_display_hooks<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce(&Env) -> T) -
         return f(&ctx.env);
     }
     let env = ctx.env.clone();
-    with_hooks(ctx, || f(&env))
+    with_hooks_inner(ctx, || f(&env))
+}
+
+/// Like [`with_display_hooks`], skipping the `Env` clone and loan when
+/// only `Cast` implementations exist (for operations that cannot invoke
+/// `Cast`).
+pub fn with_value_display_hooks<T>(
+    ctx: &mut ExecCtx<'_>,
+    f: impl FnOnce(&Env) -> T,
+) -> T {
+    if !value_hooks_live(&ctx.env) {
+        return f(&ctx.env);
+    }
+    let env = ctx.env.clone();
+    with_hooks_inner(ctx, || f(&env))
 }
 
 /// Refuse a value whose ordering reaches a reference, under the caller's hooks.

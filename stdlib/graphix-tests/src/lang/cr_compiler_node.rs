@@ -1,8 +1,21 @@
+use crate::TEST_REGISTER;
+use anyhow::Result;
+use arcstr::literal;
+use graphix_compiler::{
+    Apply, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue,
+    expr::ExprId, image::ImageBuf, node::coretraits, rt::GXEvent, typ::FnType,
+};
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, is, prints, refused},
+    testing::{FuseExpect, TestCtx, config, is, prints, refused},
 };
 use netidx::publisher::Value;
+use netidx_core::pack::PackError;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::mpsc;
 
 // A shared cell across nested call arguments cannot widen after an earlier argument
 // commits it to a narrower type.
@@ -243,4 +256,281 @@ run!(
     f(`A(7))
 }"#,
     is(Value::I64(8))
+);
+
+// Sample rebirth clears both its bank and its resident output so a later seq run
+// does not complete on a previous run's sampled value.
+
+run!(
+    sample_output_does_not_survive_seq_step_rebirth,
+    r#"{
+    let c = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let ev = select c { 2 => 10, _ => never() };
+    let go = select c { 1 => null, 5 => null, _ => never() };
+    let r = seq go { let s = live(ev) ~ 7; s };
+    let runs = 0;
+    runs <- r ~ runs + 1;
+    let out = select c { 9 => runs, _ => never() };
+    out
+}"#,
+    is(Value::I64(1))
+);
+
+run!(
+    strict_sample_and_callee_sample_do_not_survive_seq_step_rebirth,
+    r#"{
+    let c = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let ev = select c { 2 => 10, _ => never() };
+    let go = select c { 1 => null, 5 => null, _ => never() };
+    let w = |e: i64| (e ~! 7) + 1;
+    let r = seq go { w(live(ev)) };
+    let runs = 0;
+    runs <- r ~ runs + 1;
+    select c { 9 => runs, _ => never() }
+}"#,
+    is(Value::I64(1))
+);
+
+// `any` outside a woken arm stands bottom when the child its resident came from
+// moves quietly to bottom.
+
+run!(
+    any_outside_arm_stands_bottom_on_moved_bottom,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let opt: [i64, null] = 5;
+    opt <- select clk { 3 => null, _ => never() };
+    let sel = 0;
+    sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
+    let r = select sel { 0 => &(opt$ + 1), _ => &(opt$ + 100) };
+    let holder = once(r);
+    let x = any(*holder, never());
+    let seen = count(clk ~ x);
+    select clk { 9 => seen, _ => never() }
+}"#,
+    is(Value::I64(6))
+);
+
+// A static callee that has never been dispatched is not slept when an enclosing
+// arm sleeps.
+
+#[derive(Debug, Default, Clone)]
+struct SleepCounters {
+    sleeps_before_update: Arc<AtomicUsize>,
+    updates: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct WatchSleepProbe {
+    updated: bool,
+    resident: TagValue,
+}
+
+impl BuiltIn for WatchSleepProbe {
+    const NAME: &str = "test_watch_sleep_probe";
+    const EFFECT: Effect = Effect::Sync;
+
+    fn init(
+        _ctx: &mut CompileCtx,
+        _typ: &FnType,
+        _resolved: Option<&FnType>,
+        _scope: &Scope,
+        _from: &[Node],
+        _top_id: ExprId,
+    ) -> Result<Box<dyn Apply>> {
+        Ok(Box::new(Self { updated: false, resident: TagValue::phantom() }))
+    }
+
+    fn image_decode(
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
+        _buf: &mut &[u8],
+    ) -> Result<Box<dyn Apply>, PackError> {
+        Err(PackError::Application(graphix_compiler::image::NOT_QUIESCENT))
+    }
+}
+
+impl Apply for WatchSleepProbe {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        self.updated = true;
+        if let Some(c) = ctx.libstate.get::<SleepCounters>() {
+            c.updates.fetch_add(1, Ordering::Relaxed);
+        }
+        let tv = from[0].update(ctx).clone();
+        self.resident.set(tv)
+    }
+
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        if !self.updated
+            && let Some(c) = ctx.libstate.get::<SleepCounters>()
+        {
+            c.sleeps_before_update.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
+        Err(PackError::Application(graphix_compiler::image::NOT_QUIESCENT))
+    }
+}
+
+#[tokio::test]
+async fn never_dispatched_static_callee_is_not_slept() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(32);
+    let counters = SleepCounters::default();
+    let counters_reg = counters.clone();
+    let ctx = TestCtx::start(
+        config(tx, TEST_REGISTER, vec![], move |ctx| {
+            ctx.libstate.set(counters_reg.clone());
+            ctx.register_builtin::<WatchSleepProbe>().expect("register WatchSleepProbe");
+        })?
+        .flags(CFlag::BindBuiltins.into()),
+    )
+    .await?;
+    let src = literal!(
+        r#"{
+        let probe = |x: i64| -> i64 'test_watch_sleep_probe;
+        let f = |k: i64| probe(k);
+        let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let out = select n % 8 < 4 {
+            true => select n > 6 { true => f(n), false => never() },
+            false => never()
+        };
+        select n { 9 => out, _ => never() }
+    }"#
+    );
+    let _compiled = ctx.rt.compile(src).await?;
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(5));
+    tokio::pin!(deadline);
+    let mut got_done = false;
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            batch = rx.recv() => {
+                let Some(batch) = batch else { break };
+                for ev in batch.iter() {
+                    if let GXEvent::Updated(_, Value::I64(9)) = ev {
+                        got_done = true;
+                    }
+                }
+                if got_done {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_done, "program did not reach n = 9");
+    assert_eq!(
+        counters.sleeps_before_update.load(Ordering::Relaxed),
+        0,
+        "sleep() was called on a static callee before its first dispatch"
+    );
+    assert!(
+        counters.updates.load(Ordering::Relaxed) > 0,
+        "probe should have been dispatched once n > 6"
+    );
+    Ok(())
+}
+
+// Core-trait hook dispatch recomputes captures that changed between dispatches.
+
+run!(
+    core_trait_hook_sees_capture_changed_between_dispatches,
+    r#"{
+    type T = Abstract<i64>;
+    let n = array::iter([0, 1, 2, 3, 4]);
+    let strict = uniq(n >= 1);
+    impl Eq for T { let eq = |a, b| !strict || a.0 == b.0 };
+    let x = T(uniq(select n { 0 => 1, 1 => 1, _ => 2 }));
+    let y = T(5);
+    let h = x == y;
+    select n { 4 => (h, x == y), _ => never() }
+}"#,
+    prints("[false, false]")
+);
+
+// Alias-spelled abstract instantiations share Eq/Ord dispatch with canonical ones.
+
+run!(
+    alias_spelled_abstract_honors_eq_and_ord,
+    r#"{
+    type I = i64;
+    type W<'a> = Abstract<('a, i64)>;
+    impl<'a> Cast for W<'a> {};
+    impl<'a> Eq for W<'a> {
+        let eq = |a, b| false;
+        let hash = |a| 0
+    };
+    impl<'a> Ord for W<'a> {
+        let cmp = |a, b| select a.0.1 < b.0.1 {
+            true => `Greater,
+            false => select a.0.1 == b.0.1 { true => `Equal, false => `Less }
+        }
+    };
+    let b = W((0, 2));
+    let c: Any = W((0, 2));
+    let d: W<I> = cast<W<I>>(c)$;
+    let e: W<i64> = cast<W<i64>>(c)$;
+    let b2 = W((0, 3));
+    let m = map::insert(
+        map::insert(
+            map::insert(
+                map::insert({W((0, 1)) => "one"}, W((0, 3)), "three"),
+                d,
+                "two"
+            ),
+            W((0, 4)),
+            "four"
+        ),
+        W((0, 0)),
+        "zero"
+    );
+    (b == d, b == b, d < b2, e < b2, map::len(m), map::get(m, d), map::get(m, W((0, 1))), map::get(m, W((0, 3))))
+}"#,
+    prints(r#"[false, false, false, false, i64:5, "two", "one", "three"]"#)
+);
+
+// Empty `Cast` marker impls (such as core's `impl<'a> Cast for Transparent<'a> {}`)
+// keep `cast_hooks_live`/`hooks_live` true for casting while leaving
+// `value_hooks_live`, `eq_hooks_live`, `ord_hooks_live`, and `display_hooks_live` false.
+
+#[tokio::test]
+async fn empty_cast_impl_leaves_value_hooks_not_live() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(8);
+    let ctx = TestCtx::start(config(tx, TEST_REGISTER, vec![], |_| {})?).await?;
+    let env = ctx.rt.get_env().await?;
+    assert!(coretraits::cast_hooks_live(&env));
+    assert!(coretraits::hooks_live(&env));
+    assert!(
+        !coretraits::value_hooks_live(&env),
+        "empty Transparent Cast impl must not arm non-Cast value hooks"
+    );
+    assert!(!coretraits::eq_hooks_live(&env));
+    assert!(!coretraits::ord_hooks_live(&env));
+    assert!(!coretraits::display_hooks_live(&env));
+    let env = ctx
+        .rt
+        .compile(literal!(
+            "{ type T = Abstract<i64>; impl Display for T { let fmt = |x| \"x\" }; T(1) }"
+        ))
+        .await?
+        .env;
+    assert!(coretraits::value_hooks_live(&env));
+    assert!(coretraits::display_hooks_live(&env));
+    assert!(!coretraits::eq_hooks_live(&env));
+    assert!(!coretraits::ord_hooks_live(&env));
+    Ok(())
+}
+
+// An Eq impl on one abstract instantiation does not disable payload hashing
+// on other instantiations of the same abstract type.
+
+run!(
+    eq_impl_on_one_instantiation_does_not_affect_other_instantiation_hash,
+    r#"{
+    type W<'a> = Abstract<'a>;
+    impl Eq for W<i64> { let eq = |a, b| a.0 == b.0 };
+    let xs = array::init(4000, |i| W("s[i]"));
+    array::len(array::dedup(xs))
+}"#,
+    is(Value::I64(4000))
 );
