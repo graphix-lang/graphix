@@ -19,7 +19,7 @@ use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use futures::channel::mpsc;
 use graphix_compiler::BindId;
-use graphix_rt::{CallableId, GXExt, GXHandle};
+use graphix_rt::{CallableId, GXHandle};
 use log::warn;
 use netidx::{
     path::Path,
@@ -43,10 +43,10 @@ use std::{
     time::Instant,
 };
 
-fn grid_columns<X: GXExt>(
-    columns: &AIndexMap<ArcStr, ColumnState<X>>,
+fn grid_columns(
+    columns: &AIndexMap<ArcStr, ColumnState>,
     visible: (usize, usize),
-) -> impl Iterator<Item = (&ArcStr, &ColumnState<X>)> {
+) -> impl Iterator<Item = (&ArcStr, &ColumnState)> {
     const BUFFER: usize = 2;
     let start = visible.0.saturating_sub(BUFFER);
     let end = visible.1.saturating_add(BUFFER).min(columns.len());
@@ -283,7 +283,7 @@ impl SharedCellsInner {
     }
 }
 
-pub(super) struct SharedCells<X: GXExt> {
+pub(super) struct SharedCells {
     pub(super) inner: Mutex<SharedCellsInner>,
     /// Set by the dispatch task when a grid cell changes; polled by
     /// `before_view`.
@@ -292,11 +292,11 @@ pub(super) struct SharedCells<X: GXExt> {
     /// polled by `before_view`.
     pub(super) sort_col_dirty: AtomicBool,
     /// Runtime handle for firing `on_update` from the dispatch task.
-    pub(super) gx: GXHandle<X>,
+    pub(super) gx: GXHandle,
 }
 
-impl<X: GXExt> SharedCells<X> {
-    pub(super) fn new(gx: GXHandle<X>) -> Self {
+impl SharedCells {
+    pub(super) fn new(gx: GXHandle) -> Self {
         Self {
             inner: Mutex::new(SharedCellsInner::new()),
             dirty: AtomicBool::new(false),
@@ -310,12 +310,12 @@ impl<X: GXExt> SharedCells<X> {
 /// this widget. Holds the cells weakly and exits when the widget
 /// drops. `on_update` is called under the lock, so once the widget
 /// swaps the callable no call reaches the one it retires.
-pub(super) fn spawn_dispatch_task<X: GXExt>(
+pub(super) fn spawn_dispatch_task(
     rt: &tokio::runtime::Handle,
-    cells: &Arc<SharedCells<X>>,
+    cells: &Arc<SharedCells>,
     mut rx: mpsc::Receiver<GPooled<Vec<(SubId, Event)>>>,
 ) {
-    let cells: Weak<SharedCells<X>> = Arc::downgrade(cells);
+    let cells: Weak<SharedCells> = Arc::downgrade(cells);
     rt.spawn(async move {
         use futures::StreamExt;
         while let Some(mut batch) = rx.next().await {
@@ -378,8 +378,8 @@ pub(super) fn spawn_dispatch_task<X: GXExt>(
 /// Deliver `v` to the cell `role` shows in the grid: a point on its
 /// sparkline, then `on_update`, whose call refuses a value its `#value:
 /// Primitive` does not hold (a map).
-fn deliver_to_grid<X: GXExt>(
-    gx: &GXHandle<X>,
+fn deliver_to_grid(
+    gx: &GXHandle,
     sparklines: &mut AHashMap<(Path, ArcStr), GPooled<VecDeque<(Instant, f64)>>>,
     on_update: Option<CallableId>,
     role: &SubRole,
@@ -443,7 +443,7 @@ impl SortKey {
     }
 }
 
-impl<X: GXExt> DataTableW<X> {
+impl DataTableW {
     /// Parse the table ref value and rebuild the rows and columns in
     /// place; the subscriptions are reconciled after, by
     /// `update_subscriptions`. The view, the selection and an edit stay
@@ -485,7 +485,7 @@ impl<X: GXExt> DataTableW<X> {
             Value::String(s) => Some(Path::from(s)),
             _ => None,
         }));
-        let mut existing: LPooled<AHashMap<ArcStr, ColumnState<X>>> =
+        let mut existing: LPooled<AHashMap<ArcStr, ColumnState>> =
             self.columns.drain(..).collect();
         for spec in new_specs.drain(..) {
             let entry = match existing.remove(&spec.name) {
@@ -994,11 +994,10 @@ mod column_window_tests {
     use super::super::types::ColumnSpec;
     use super::*;
     use compact_str::format_compact;
-    use graphix_rt::NoExt;
 
     #[test]
     fn grid_columns_follow_the_horizontal_window() {
-        let columns: AIndexMap<_, ColumnState<NoExt>> = (0..500)
+        let columns: AIndexMap<_, ColumnState> = (0..500)
             .map(|i| {
                 let name: ArcStr = format_compact!("c{i}").as_str().into();
                 let spec = ColumnSpec {

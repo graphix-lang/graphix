@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
 use compact_str::CompactString;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{Callable, CallableId, GXExt, GXHandle, Ref, reconcile};
+use graphix_rt::{Callable, CallableId, GXHandle, Ref, reconcile};
 use graphix_types::stack::{StackGuarded, ensure_sufficient};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::local::LPooled;
@@ -132,7 +132,7 @@ impl MessageShell {
 
 /// Trait for GUI widgets. `handle_update` is synchronous; `view`
 /// builds an iced Element tree.
-pub trait GuiWidget<X: GXExt>: Send + 'static {
+pub trait GuiWidget: Send + 'static {
     /// Process a value update from graphix. Widgets that own child
     /// refs use `rt` to `block_on` recompilation of their subtree.
     /// Returns `true` if the widget changed and the window should redraw.
@@ -149,7 +149,7 @@ pub trait GuiWidget<X: GXExt>: Send + 'static {
     /// Visit each child widget, every group of them; `on_message`,
     /// `before_view` and the other defaults forward through it. Leaves
     /// have none (the default); containers override.
-    fn for_each_child_mut(&mut self, _f: &mut dyn FnMut(&mut GuiW<X>)) {}
+    fn for_each_child_mut(&mut self, _f: &mut dyn FnMut(&mut GuiW)) {}
 
     /// Dispatch a message to the widget. Returns `true` if a redraw
     /// is needed. Follow-up messages go through `shell`. The default
@@ -205,7 +205,7 @@ pub trait GuiWidget<X: GXExt>: Send + 'static {
 
 /// Ask the runtime to say when it is next idle, which judges a send
 /// [`Echoes::answered`] left waiting.
-pub(crate) fn ask_idle<X: GXExt>(gx: &GXHandle<X>) {
+pub(crate) fn ask_idle(gx: &GXHandle) {
     if let Err(e) = gx.notify_idle() {
         log::error!("could not ask for idle: {e:?}")
     }
@@ -213,10 +213,10 @@ pub(crate) fn ask_idle<X: GXExt>(gx: &GXHandle<X>) {
 
 /// A widget in a tree as deep as the program builds it: every walk into
 /// one runs with a guaranteed stack.
-pub struct GuiW<X: GXExt>(Box<dyn GuiWidget<X>>);
+pub struct GuiW(Box<dyn GuiWidget>);
 
-impl<X: GXExt> GuiW<X> {
-    pub(crate) fn new(w: impl GuiWidget<X>) -> Self {
+impl GuiW {
+    pub(crate) fn new(w: impl GuiWidget) -> Self {
         Self(Box::new(w))
     }
 
@@ -250,15 +250,15 @@ impl<X: GXExt> GuiW<X> {
     }
 }
 
-impl<X: GXExt> Deref for GuiW<X> {
-    type Target = dyn GuiWidget<X>;
+impl Deref for GuiW {
+    type Target = dyn GuiWidget;
 
     fn deref(&self) -> &Self::Target {
         &*self.0
     }
 }
 
-impl<X: GXExt> DerefMut for GuiW<X> {
+impl DerefMut for GuiW {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut *self.0
     }
@@ -277,19 +277,19 @@ pub enum WidgetOp {
 
 /// A child widget property: its ref and the widget its value compiled
 /// to.
-pub struct Child<X: GXExt> {
-    pub(crate) r: Ref<X>,
-    pub(crate) w: GuiW<X>,
+pub struct Child {
+    pub(crate) r: Ref,
+    pub(crate) w: GuiW,
 }
 
-impl<X: GXExt> Child<X> {
+impl Child {
     /// The child the widget value `v`'s field `name` refers to.
-    pub(crate) async fn field(gx: &GXHandle<X>, v: &Value, name: &str) -> Result<Self> {
+    pub(crate) async fn field(gx: &GXHandle, v: &Value, name: &str) -> Result<Self> {
         let r = gx.compile_field(v, name).await?;
         Self::compile(gx, r).await.with_context(|| format!("child {name}"))
     }
 
-    pub(crate) async fn compile(gx: &GXHandle<X>, r: Ref<X>) -> Result<Self> {
+    pub(crate) async fn compile(gx: &GXHandle, r: Ref) -> Result<Self> {
         let w = match r.last.as_ref() {
             None => GuiW::new(EmptyW),
             Some(v) => compile(gx.clone(), v.clone()).await?,
@@ -302,7 +302,7 @@ impl<X: GXExt> Child<X> {
     pub(crate) fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
@@ -318,29 +318,29 @@ impl<X: GXExt> Child<X> {
 
 /// What a `Children` list holds: compiled from an element of the list's
 /// value, and taking each update for what it compiled.
-pub(crate) trait Item<X: GXExt>: Sized + Send {
-    fn compile(gx: &GXHandle<X>, v: Value) -> impl Future<Output = Result<Self>> + Send;
+pub(crate) trait Item: Sized + Send {
+    fn compile(gx: &GXHandle, v: Value) -> impl Future<Output = Result<Self>> + Send;
 
     /// Take an update for this item or its descendants. Returns whether
     /// the window should redraw.
     fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
         v: &Value,
     ) -> Result<bool>;
 }
 
-impl<X: GXExt> Item<X> for GuiW<X> {
-    fn compile(gx: &GXHandle<X>, v: Value) -> impl Future<Output = Result<Self>> + Send {
+impl Item for GuiW {
+    fn compile(gx: &GXHandle, v: Value) -> impl Future<Output = Result<Self>> + Send {
         compile(gx.clone(), v)
     }
 
     fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        _gx: &GXHandle<X>,
+        _gx: &GXHandle,
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
@@ -367,16 +367,16 @@ impl Shape for Flat {
 
 /// A list property: its ref, and each item beside the value it compiled
 /// from, so a new list keeps the items it still holds.
-pub(crate) struct Children<X: GXExt, T = GuiW<X>, S = Flat> {
-    pub(crate) r: Ref<X>,
+pub(crate) struct Children<T = GuiW, S = Flat> {
+    pub(crate) r: Ref,
     pub(crate) ws: Vec<(Value, T)>,
     pub(crate) shape: S,
 }
 
-impl<X: GXExt, T: Item<X>, S: Shape> Children<X, T, S> {
+impl<T: Item, S: Shape> Children<T, S> {
     /// The list the widget value `v`'s field `name` refers to.
     pub(crate) fn field(
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         v: &Value,
         name: &str,
     ) -> impl Future<Output = Result<Self>> + Send {
@@ -387,8 +387,8 @@ impl<X: GXExt, T: Item<X>, S: Shape> Children<X, T, S> {
     }
 
     pub(crate) fn compile(
-        gx: &GXHandle<X>,
-        r: Ref<X>,
+        gx: &GXHandle,
+        r: Ref,
     ) -> impl Future<Output = Result<Self>> + Send {
         async move {
             let (vals, shape) = match r.last.as_ref() {
@@ -408,7 +408,7 @@ impl<X: GXExt, T: Item<X>, S: Shape> Children<X, T, S> {
     pub(crate) fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
@@ -555,10 +555,10 @@ impl<T: PartialEq> Echoes<T> {
 
     /// Send the call `msg` makes to `handler`, when it makes one whose
     /// argument `extract` reads, and hold what it sent until its echo.
-    pub(crate) fn on_call<X: GXExt>(
+    pub(crate) fn on_call(
         &mut self,
         msg: &Message,
-        handler: &Handler<X>,
+        handler: &Handler,
         shell: &mut MessageShell,
         extract: impl FnOnce(&Value) -> Option<T>,
     ) -> bool {
@@ -599,11 +599,11 @@ impl<T: PartialEq> Echoes<T> {
     /// yet asks for the runtime's idle, which judges it, and a changed
     /// handler retires the old one's sends. Returns whether what the
     /// control shows changed.
-    pub(crate) fn update<X: GXExt>(
+    pub(crate) fn update(
         &mut self,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
-        handler: &Handler<X>,
+        handler: &Handler,
     ) -> bool {
         if self.answered(id) {
             ask_idle(gx);
@@ -641,7 +641,7 @@ impl<T: PartialEq> Echoes<T> {
         rejected
     }
 
-    fn retain_handler<X: GXExt>(&mut self, handler: &Handler<X>) -> bool {
+    fn retain_handler(&mut self, handler: &Handler) -> bool {
         let answer = handler.f.as_ref().map(|f| f.answer);
         let mut changed = false;
         self.0.retain(|(id, v, _)| {
@@ -682,19 +682,19 @@ pub(crate) fn call_arg(msg: &Message, id: Option<CallableId>) -> Option<&Value> 
 
 /// A callback property: its ref and what it compiled to; null is no
 /// handler.
-pub(crate) struct Handler<X: GXExt> {
-    pub(crate) r: Ref<X>,
-    pub(crate) f: Option<Callable<X>>,
+pub(crate) struct Handler {
+    pub(crate) r: Ref,
+    pub(crate) f: Option<Callable>,
 }
 
-impl<X: GXExt> Handler<X> {
+impl Handler {
     /// The handler the widget value `v`'s field `name` refers to.
-    pub(crate) async fn field(gx: &GXHandle<X>, v: &Value, name: &str) -> Result<Self> {
+    pub(crate) async fn field(gx: &GXHandle, v: &Value, name: &str) -> Result<Self> {
         let r = gx.compile_field(v, name).await?;
         Self::compile(gx, r).await.with_context(|| format!("handler {name}"))
     }
 
-    pub(crate) async fn compile(gx: &GXHandle<X>, r: Ref<X>) -> Result<Self> {
+    pub(crate) async fn compile(gx: &GXHandle, r: Ref) -> Result<Self> {
         let mut f = None;
         if let Some(v) = r.last.as_ref() {
             gx.update_callable(&mut f, v).await?;
@@ -707,11 +707,11 @@ impl<X: GXExt> Handler<X> {
     pub(crate) fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
         v: &Value,
         changed: &mut bool,
-    ) -> Result<Option<Callable<X>>> {
+    ) -> Result<Option<Callable>> {
         if id != self.r.id {
             return Ok(None);
         }
@@ -739,12 +739,12 @@ pub struct DataTableSnapshot {
 }
 
 /// Future type for widget compilation (avoids infinite-size async fn).
-pub type CompileFut<X> = Pin<Box<dyn Future<Output = Result<GuiW<X>>> + Send + 'static>>;
+pub type CompileFut = Pin<Box<dyn Future<Output = Result<GuiW>> + Send + 'static>>;
 
 /// Empty widget placeholder.
 pub struct EmptyW;
 
-impl<X: GXExt> GuiWidget<X> for EmptyW {
+impl GuiWidget for EmptyW {
     fn handle_update(
         &mut self,
         _rt: &tokio::runtime::Handle,
@@ -773,17 +773,14 @@ macro_rules! flex_widget {
             }
         }
 
-        pub(crate) struct $name<X: GXExt> {
-            gx: GXHandle<X>,
-            p: $props<X>,
-            children: Children<X>,
+        pub(crate) struct $name {
+            gx: GXHandle,
+            p: $props,
+            children: Children,
         }
 
-        impl<X: GXExt> $name<X> {
-            pub(crate) async fn compile(
-                gx: GXHandle<X>,
-                source: Value,
-            ) -> Result<GuiW<X>> {
+        impl $name {
+            pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
                 let (p, children) = futures::try_join!(
                     $props::compile(&gx, &source),
                     Children::field(&gx, &source, "children"),
@@ -793,8 +790,8 @@ macro_rules! flex_widget {
             }
         }
 
-        impl<X: GXExt> GuiWidget<X> for $name<X> {
-            fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+        impl GuiWidget for $name {
+            fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
                 self.children.ws.iter_mut().for_each(|(_, w)| f(w))
             }
 
@@ -844,7 +841,7 @@ flex_widget!(ColumnW, ColumnProps, "column", HAlignV, halign, Column, align_x);
 
 /// Compile a widget value into a GuiW. Returns a boxed future to
 /// avoid infinite-size futures from recursive async calls.
-pub fn compile<X: GXExt>(gx: GXHandle<X>, source: Value) -> CompileFut<X> {
+pub fn compile(gx: GXHandle, source: Value) -> CompileFut {
     Box::pin(StackGuarded(async move {
         let Some((s, [v])) = rep::variant(&source) else {
             bail!("invalid gui widget {source}")

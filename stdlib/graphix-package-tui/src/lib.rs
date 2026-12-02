@@ -33,7 +33,7 @@ use graphix_package::{CustomDisplay, Ended, Stop};
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, EvalCachedAsync, ImageState, seam_tick,
 };
-use graphix_rt::{CompExp, GXExt, GXHandle, TRef, reconcile};
+use graphix_rt::{CompExp, GXHandle, TRef, reconcile};
 use graphix_types::stack::{StackGuarded, ensure_sufficient};
 use input_handler::{InputHandlerW, event_to_value};
 use layout::LayoutW;
@@ -61,7 +61,6 @@ use std::{
     fmt,
     future::Future,
     io,
-    marker::PhantomData,
     ops::ControlFlow,
     pin::{Pin, pin},
     sync::{
@@ -501,7 +500,7 @@ impl TuiW {
 
 type CompRes = Pin<Box<dyn Future<Output = Result<TuiW>> + Send + Sync + 'static>>;
 
-fn compile<X: GXExt>(gx: GXHandle<X>, source: Value) -> CompRes {
+fn compile(gx: GXHandle, source: Value) -> CompRes {
     Box::pin(StackGuarded(async move {
         let Some((s, [v])) = rep::variant(&source) else {
             bail!("invalid widget {source}")
@@ -549,13 +548,13 @@ impl TuiWidget for EmptyW {
 
 /// A widget the struct field `name` refers to, rebuilt when the
 /// reference changes.
-struct ChildW<X: GXExt> {
-    r: graphix_rt::Ref<X>,
+struct ChildW {
+    r: graphix_rt::Ref,
     w: TuiW,
 }
 
-impl<X: GXExt> ChildW<X> {
-    async fn compile(gx: &GXHandle<X>, v: &Value, name: &str) -> Result<Self> {
+impl ChildW {
+    async fn compile(gx: &GXHandle, v: &Value, name: &str) -> Result<Self> {
         let r = gx.compile_field(v, name).await?;
         let w = match r.last.clone() {
             Some(v) => compile(gx.clone(), v).await.context("child")?,
@@ -566,7 +565,7 @@ impl<X: GXExt> ChildW<X> {
 
     fn update<'a>(
         &'a mut self,
-        gx: &'a GXHandle<X>,
+        gx: &'a GXHandle,
         id: ExprId,
         v: &'a Value,
     ) -> Result<PendingUpdate<'a>> {
@@ -587,13 +586,13 @@ impl<X: GXExt> ChildW<X> {
 
 /// Where a widget tells the program the size its content draws in: the
 /// struct field `size`, written when the size changes.
-struct SizeReport<X: GXExt> {
-    r: Option<graphix_rt::Ref<X>>,
+struct SizeReport {
+    r: Option<graphix_rt::Ref>,
     last: Option<SizeV>,
 }
 
-impl<X: GXExt> SizeReport<X> {
-    async fn compile(gx: &GXHandle<X>, v: &Value) -> Result<Self> {
+impl SizeReport {
+    async fn compile(gx: &GXHandle, v: &Value) -> Result<Self> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         struct Fields {
@@ -610,7 +609,7 @@ impl<X: GXExt> SizeReport<X> {
     }
 
     /// Report to `size` from now on.
-    async fn retarget(&mut self, gx: &GXHandle<X>, size: Option<BindId>) -> Result<()> {
+    async fn retarget(&mut self, gx: &GXHandle, size: Option<BindId>) -> Result<()> {
         if self.r.as_ref().map(|r| r.bid) != size {
             self.r = match size {
                 Some(id) => Some(gx.compile_ref(id).await?),
@@ -881,13 +880,12 @@ impl<R: Rt> Apply<R> for Exit {
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
 }
 
-struct Tui<X: GXExt> {
+struct Tui {
     to: mpsc::Sender<ToTui>,
-    ph: PhantomData<X>,
 }
 
-impl<X: GXExt> Tui<X> {
-    fn start(gx: &GXHandle<X>, env: Env, root: CompExp<X>, stop: Stop) -> Self {
+impl Tui {
+    fn start(gx: &GXHandle, env: Env, root: CompExp, stop: Stop) -> Self {
         let gx = gx.clone();
         let (to_tx, to_rx) = mpsc::channel(3);
         task::spawn(async move {
@@ -914,7 +912,7 @@ impl<X: GXExt> Tui<X> {
                 control.finish(Err(e))
             }
         });
-        Self { to: to_tx, ph: PhantomData }
+        Self { to: to_tx }
     }
 
     async fn clear(&mut self) {
@@ -971,8 +969,8 @@ fn set_mouse_to(stdout: &mut impl io::Write, enable: bool) {
 
 /// The widget tree a display shows and the way the program's input
 /// reaches it; the display and the test harness drive it alike.
-pub(crate) struct Screen<X: GXExt> {
-    gx: GXHandle<X>,
+pub(crate) struct Screen {
+    gx: GXHandle,
     root_id: ExprId,
     root: TuiW,
     source: Option<Value>,
@@ -980,8 +978,8 @@ pub(crate) struct Screen<X: GXExt> {
     event: BindId,
 }
 
-impl<X: GXExt> Screen<X> {
-    pub(crate) fn new(gx: GXHandle<X>, env: &Env, root_id: ExprId) -> Result<Self> {
+impl Screen {
+    pub(crate) fn new(gx: GXHandle, env: &Env, root_id: ExprId) -> Result<Self> {
         Ok(Self {
             gx,
             root_id,
@@ -1236,10 +1234,10 @@ impl Drop for SuspendReceiver<'_> {
     }
 }
 
-async fn run<X: GXExt>(
-    gx: GXHandle<X>,
+async fn run(
+    gx: GXHandle,
     env: Env,
-    root_exp: CompExp<X>,
+    root_exp: CompExp,
     to_rx: mpsc::Receiver<ToTui>,
     control: &TuiControl,
 ) -> Result<()> {
@@ -1266,23 +1264,22 @@ fn terminal_connected() -> Result<()> {
 /// Draw and serve events until told to stop, leaving the terminal
 /// restored; the value is who to tell that it is. A frame is drawn once
 /// a cycle's updates are all in, never in the middle of one.
-async fn display<X: GXExt>(
-    gx: GXHandle<X>,
+async fn display(
+    gx: GXHandle,
     env: Env,
-    root_exp: CompExp<X>,
+    root_exp: CompExp,
     mut to_rx: mpsc::Receiver<ToTui>,
     control: &TuiControl,
     suspend_rx: &mut mpsc::UnboundedReceiver<Suspend>,
 ) -> Result<oneshot::Sender<()>> {
     let mut screen = Screen::new(gx.clone(), &env, root_exp.id)?;
-    let mut mouse_ref: TRef<X, BindId> =
+    let mut mouse_ref: TRef<BindId> =
         TRef::new(gx.compile_ref(get_id(&env, &["tui", "mouse"].into())?).await?)?;
-    let mut mouse: Option<TRef<X, bool>> = match mouse_ref.t {
+    let mut mouse: Option<TRef<bool>> = match mouse_ref.t {
         Some(id) => Some(TRef::new(gx.compile_ref(id).await?)?),
         None => None,
     };
-    let mouse_on =
-        |m: &Option<TRef<X, bool>>| m.as_ref().is_some_and(|m| m.t == Some(true));
+    let mouse_on = |m: &Option<TRef<bool>>| m.as_ref().is_some_and(|m| m.t == Some(true));
     let mut term = Term::Live(Live::take(mouse_on(&mouse))?);
     screen.resize(SizeV::from_terminal()?)?;
     let mut dirty = true;
@@ -1394,7 +1391,7 @@ async fn display<X: GXExt>(
 }
 
 #[async_trait]
-impl<X: GXExt> CustomDisplay<X> for Tui<X> {
+impl CustomDisplay for Tui {
     async fn clear(&mut self) {
         self.clear().await;
     }
@@ -1414,7 +1411,7 @@ graphix_derive::defpackage! {
     builtins => [Exit, SuspendB],
     is_custom => |gx, env, e| graphix_package::shows_as(env, e, &["tui", "Tui"], |t| t),
     init_custom => |gx, env, stop, e, _run_on_main| {
-        Ok(Box::new(Tui::<X>::start(gx, env.clone(), e, stop)))
+        Ok(Box::new(Tui::start(gx, env.clone(), e, stop)))
     },
     output_chosen => |gx, mine| {
         let tell = gx.with_ctx(move |ctx| {

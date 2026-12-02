@@ -3,7 +3,7 @@ use crate::types::{GridColumnsV, GridSizingV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -16,14 +16,14 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct GridW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    children: Children<X>,
+pub(crate) struct GridW {
+    gx: GXHandle,
+    p: Props,
+    children: Children,
 }
 
-impl<X: GXExt> GridW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl GridW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, children) = try_join!(
             Props::compile(&gx, &source),
             Children::field(&gx, &source, "children"),
@@ -33,8 +33,8 @@ impl<X: GXExt> GridW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for GridW<X> {
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+impl GuiWidget for GridW {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
         self.children.ws.iter_mut().for_each(|(_, w)| f(w))
     }
 

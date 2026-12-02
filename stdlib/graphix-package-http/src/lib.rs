@@ -827,7 +827,7 @@ graphix_derive::defpackage! {
         HttpDefaultClient,
         HttpServerAddr,
         http_request,
-        HttpServe as HttpServe<GXRt<X>>,
+        HttpServe as HttpServe<GXRt>,
     ],
 }
 

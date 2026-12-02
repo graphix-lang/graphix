@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -90,22 +90,22 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct TableW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    sel: Selection<X>,
+pub(super) struct TableW {
+    gx: GXHandle,
+    p: Props,
+    sel: Selection,
     /// The selected (row, column): what the selection ref that fired last
     /// says, null included. A render rewrites the state, so it is applied
     /// every frame.
     row: Option<usize>,
     column: Option<usize>,
-    rows: Vec<(Value, TRef<X, RowV>)>,
-    rows_ref: Ref<X>,
+    rows: Vec<(Value, TRef<RowV>)>,
+    rows_ref: Ref,
     state: TableState,
 }
 
-impl<X: GXExt> TableW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl TableW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("table")?;
         let sel = Selection::compile(&gx, &v).await.context("table")?;
         let rows_ref = gx.compile_field(&v, "rows").await?;
@@ -119,7 +119,7 @@ impl<X: GXExt> TableW<X> {
             rows_ref,
             state: TableState::default(),
         };
-        let index = |r: &TRef<X, Option<Index>>| r.t.flatten().map(|i| i.0);
+        let index = |r: &TRef<Option<Index>>| r.t.flatten().map(|i| i.0);
         t.column = index(&t.sel.selected_column);
         t.row = index(&t.sel.selected);
         if let Some(Some(c)) = t.sel.selected_cell.t {
@@ -142,7 +142,7 @@ impl<X: GXExt> TableW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for TableW<X> {
+impl TuiWidget for TableW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

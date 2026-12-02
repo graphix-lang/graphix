@@ -5,7 +5,7 @@ use super::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;
@@ -72,8 +72,8 @@ struct ChildV {
 
 /// A child widget, kept while its `Tui` value is: its constraint and
 /// size output are set in place.
-struct Slot<X: GXExt> {
-    size: SizeReport<X>,
+struct Slot {
+    size: SizeReport,
     constraint: Constraint,
     child: TuiW,
 }
@@ -90,16 +90,16 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct LayoutW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
+pub(super) struct LayoutW {
+    gx: GXHandle,
+    p: Props,
     /// Keyed on each child's `Tui` value.
-    children: Vec<(Value, Slot<X>)>,
-    children_ref: Ref<X>,
+    children: Vec<(Value, Slot)>,
+    children_ref: Ref,
 }
 
-impl<X: GXExt> LayoutW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl LayoutW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("layout")?;
         let children_ref = gx.compile_field(&v, "children").await?;
         let mut t = Self { gx, p, children: vec![], children_ref };
@@ -130,7 +130,7 @@ impl<X: GXExt> LayoutW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for LayoutW<X> {
+impl TuiWidget for LayoutW {
     async fn handle_event(&mut self, v: Value) -> Result<()> {
         let focused = self.p.focused.t.flatten().map_or(0, |i| i.0);
         let idx = focused.min(self.children.len().saturating_sub(1));

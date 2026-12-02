@@ -3,7 +3,6 @@ use super::{
     types::*,
 };
 use chrono::{DateTime, Utc};
-use graphix_rt::GXExt;
 
 /// An hour in ms: how far a single time-series point's range reaches.
 const HOUR_MS: f64 = 3_600_000.0;
@@ -34,10 +33,7 @@ impl Extent {
 
 /// The x (in ms for a time series) and y ranges of the 2D datasets of the
 /// one kind `time` says, padded.
-pub fn compute_ranges<X: GXExt>(
-    datasets: &[DatasetEntry<X>],
-    time: bool,
-) -> ((f64, f64), (f64, f64)) {
+pub fn compute_ranges(datasets: &[DatasetEntry], time: bool) -> ((f64, f64), (f64, f64)) {
     let (mut x, mut y) = (Extent::new(), Extent::new());
     for ds in datasets {
         match ds {
@@ -82,8 +78,8 @@ pub fn compute_ranges<X: GXExt>(
 }
 
 /// The x, y and z ranges of the 3D datasets, padded.
-pub fn compute_3d_ranges<X: GXExt>(
-    datasets: &[DatasetEntry<X>],
+pub fn compute_3d_ranges(
+    datasets: &[DatasetEntry],
 ) -> ((f64, f64), (f64, f64), (f64, f64)) {
     let (mut x, mut y, mut z) = (Extent::new(), Extent::new(), Extent::new());
     let mut add = |&(px, py, pz): &(f64, f64, f64)| {

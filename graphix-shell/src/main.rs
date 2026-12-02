@@ -11,7 +11,6 @@ use flexi_logger::{
 use graphix_compiler::{CFlag, DROPPED_TARGET, FAILURE_TARGET, expr::Load};
 use graphix_package::{GraphixPM, MainThreadHandle, PackageId, SourcePackage};
 use graphix_package_core::{NetConfig, NetTimeouts};
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use log::info;
 use netidx::{
@@ -478,7 +477,7 @@ fn tokio_main(
             .iter()
             .map(|s| SourcePackage::parse(s))
             .collect::<Result<_>>()?;
-        let mut shell = ShellBuilder::<NoExt>::default();
+        let mut shell = ShellBuilder::default();
         shell = shell.source_packages(source_packages);
         shell = shell.program_args(program_args);
         shell = shell.no_init(p.no_init);
@@ -643,9 +642,8 @@ fn start_logger(dir: Option<&std::path::Path>, default: &str) -> Result<LoggerHa
 
 fn main() -> Result<()> {
     Config::maybe_run_machine_local_resolver()?;
-    let standalone = graphix_shell::stdlib_packages::<NoExt>()
-        .iter()
-        .any(|p| p.main_program().is_some());
+    let standalone =
+        graphix_shell::stdlib_packages().iter().any(|p| p.main_program().is_some());
     let (p, file, program_args) = if standalone {
         // a standalone binary is its program: every argument is the program's
         let p = Params::parse_from(std::env::args_os().take(1));
@@ -725,7 +723,7 @@ fn main() -> Result<()> {
     }
     let code =
         tokio_handle.join().map_err(|_| anyhow::anyhow!("tokio thread panicked"))?;
-    for p in graphix_shell::stdlib_packages::<NoExt>() {
+    for p in graphix_shell::stdlib_packages() {
         p.shutdown()
     }
     if let Some(code) = code? {

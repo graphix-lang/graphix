@@ -870,7 +870,7 @@ impl NetState {
 mod test {
     use super::*;
     use graphix_compiler::ExecState;
-    use graphix_rt::{GXRt, NoExt};
+    use graphix_rt::GXRt;
 
     #[test]
     fn error_values_have_stable_context_text() {
@@ -880,7 +880,7 @@ mod test {
 
     #[tokio::test]
     async fn dropping_state_stops_idle_flusher() {
-        let mut ctx = GXRt::<NoExt>::new_state().unwrap();
+        let mut ctx = GXRt::new_state().unwrap();
         let state = NetState::get(&mut ctx.view());
         let pending = Arc::downgrade(&state.0.pending_publish_batch);
         drop(state);
@@ -900,11 +900,11 @@ mod test {
     /// abandons only its own calls.
     #[tokio::test]
     async fn an_answer_settles_only_its_own_call() {
-        let mut ctx = GXRt::<NoExt>::new_state().unwrap();
+        let mut ctx = GXRt::new_state().unwrap();
         let state = NetState::get(&mut ctx.view());
         let (site, other) = (BindId::new(), BindId::new());
         let id = RpcId::new();
-        let call = |ctx: &mut ExecState<GXRt<NoExt>>, site, id| {
+        let call = |ctx: &mut ExecState<GXRt>, site, id| {
             state.start_call(&mut ctx.view(), site, id, std::future::pending());
             state.0.rpc_calls.lock().by_id[&id].call.serial
         };
@@ -930,7 +930,7 @@ mod test {
     /// call the runtime has.
     #[tokio::test]
     async fn abandoning_visits_only_the_sites_calls() {
-        let mut ctx = GXRt::<NoExt>::new_state().unwrap();
+        let mut ctx = GXRt::new_state().unwrap();
         let state = NetState::get(&mut ctx.view());
         let site = BindId::new();
         for _ in 0..100 {
@@ -953,7 +953,7 @@ mod test {
     /// calls still in flight.
     #[tokio::test]
     async fn a_sites_list_follows_its_calls_out_of_order() {
-        let mut ctx = GXRt::<NoExt>::new_state().unwrap();
+        let mut ctx = GXRt::new_state().unwrap();
         let state = NetState::get(&mut ctx.view());
         let site = BindId::new();
         let ids: [RpcId; 5] = std::array::from_fn(|_| RpcId::new());
@@ -982,7 +982,7 @@ mod test {
     #[tokio::test]
     async fn obsolete_requests_release_their_futures() {
         for replace in [false, true] {
-            let mut ctx = GXRt::<NoExt>::new_state().unwrap();
+            let mut ctx = GXRt::new_state().unwrap();
             let state = NetState::get(&mut ctx.view());
             let id = BindId::new();
             let resource = Arc::new(());

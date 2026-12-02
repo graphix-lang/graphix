@@ -99,7 +99,6 @@ fn touch_phases_reach_the_widgets_at_logical_positions() {
 async fn assert_deferred_focus(context_menu: bool) -> Result<()> {
     use crate::widgets::{GuiWidget, IcedElement, Message, WidgetOp};
     use graphix_compiler::expr::ExprId;
-    use graphix_rt::NoExt;
     use iced_core::widget::Id;
     use netidx::publisher::Value;
 
@@ -109,7 +108,7 @@ async fn assert_deferred_focus(context_menu: bool) -> Result<()> {
         context_menu: bool,
     }
 
-    impl GuiWidget<NoExt> for FocusInput {
+    impl GuiWidget for FocusInput {
         fn handle_update(
             &mut self,
             _: &tokio::runtime::Handle,

@@ -6,7 +6,6 @@ mod common;
 use common::{Ran, graphix};
 use graphix_compiler::expr::{FilesResolver, Load};
 use graphix_package::MainThreadHandle;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use std::fs;
 
@@ -111,7 +110,7 @@ fn an_embedders_resolvers_restore_no_program() {
         "mod m;\nsys::exit(sys::time::after_idle(duration:10.ms, m::x))\n"
     );
     let run = |d: &std::path::Path| {
-        let shell = ShellBuilder::<NoExt>::default()
+        let shell = ShellBuilder::default()
             .cache(CacheMode::On)
             .module_resolvers(vec![FilesResolver::new(d.to_path_buf(), None)])
             .mode(Mode::Script(Load::Text(src.clone())))

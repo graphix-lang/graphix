@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::expr::ExprId;
 use graphix_package_core::testing::{self, Fixture, find_bind_id};
-use graphix_rt::{CallableId, GXEvent, GXHandle, NoExt};
+use graphix_rt::{CallableId, GXEvent, GXHandle};
 use iced_core::{Event, Point, Size, clipboard, keyboard, mouse, window};
 use iced_runtime::user_interface;
 use iced_wgpu::{
@@ -79,7 +79,7 @@ async fn gui_harness(widget_expr: &str) -> Result<GuiTestHarness> {
     GuiTestHarness::new(&widget_code(widget_expr)).await
 }
 
-const TEST_REGISTER: &[&dyn graphix_package::Package<NoExt>] = &[
+const TEST_REGISTER: &[&dyn graphix_package::Package] = &[
     &graphix_package_core::P,
     &graphix_package_array::P,
     &graphix_package_map::P,
@@ -92,8 +92,8 @@ const TEST_REGISTER: &[&dyn graphix_package::Package<NoExt>] = &[
 /// runtime, which only a multi-thread flavor permits, and there only
 /// inside `block_in_place`.
 fn update_widget(
-    root: &mut Child<NoExt>,
-    gx: &GXHandle<NoExt>,
+    root: &mut Child,
+    gx: &GXHandle,
     rt: &tokio::runtime::Handle,
     id: ExprId,
     v: &Value,
@@ -117,7 +117,7 @@ struct GuiTestHarness {
     viewport: Size,
     /// The program's `test::result`, rebuilt when it changes, as a
     /// window's content is.
-    root: Child<NoExt>,
+    root: Child,
     rt_handle: tokio::runtime::Handle,
     /// Built at the first frame.
     frame: cell::OnceCell<RefCell<Frame>>,
@@ -375,22 +375,22 @@ impl GuiTestHarness {
         self.root.w.data_table_snapshot().expect("widget is not a DataTableW")
     }
 
-    /// Downcast the root widget to `DataTableW<NoExt>`; panics if it is
+    /// Downcast the root widget to `DataTableW`; panics if it is
     /// not a data table.
-    fn dt(&self) -> &crate::widgets::data_table::DataTableW<NoExt> {
+    fn dt(&self) -> &crate::widgets::data_table::DataTableW {
         self.root
             .w
             .as_any()
-            .downcast_ref::<crate::widgets::data_table::DataTableW<NoExt>>()
+            .downcast_ref::<crate::widgets::data_table::DataTableW>()
             .expect("widget is not a DataTableW")
     }
 
-    /// Mutable downcast to `DataTableW<NoExt>`.
-    fn dt_mut(&mut self) -> &mut crate::widgets::data_table::DataTableW<NoExt> {
+    /// Mutable downcast to `DataTableW`.
+    fn dt_mut(&mut self) -> &mut crate::widgets::data_table::DataTableW {
         self.root
             .w
             .as_any_mut()
-            .downcast_mut::<crate::widgets::data_table::DataTableW<NoExt>>()
+            .downcast_mut::<crate::widgets::data_table::DataTableW>()
             .expect("widget is not a DataTableW")
     }
 

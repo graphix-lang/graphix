@@ -5,11 +5,10 @@
 
 use anyhow::Result;
 use graphix_compiler::expr::Load;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 
 async fn check(src: &str) -> Result<()> {
-    ShellBuilder::<NoExt>::default()
+    ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::Text(src.into())))
         .build()?

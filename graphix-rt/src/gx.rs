@@ -51,8 +51,8 @@ use tokio::{
 use triomphe::Arc;
 
 use crate::{
-    Callable, CallableId, CompExp, CompRes, GXConfig, GXEvent, GXExt, GXHandle, GXRt,
-    Ref, Settle, ToGX, TraceEvent, TraceSegment, rt::Via,
+    Callable, CallableId, CompExp, CompRes, GXConfig, GXEvent, GXHandle, GXRt, Ref,
+    Settle, ToGX, TraceEvent, TraceSegment, rt::Via,
 };
 
 static TRACE_EVENTS: std::sync::LazyLock<Pool<Vec<TraceEvent>>> =
@@ -227,14 +227,6 @@ async fn idle_grace(armed: bool) {
     }
 }
 
-/// The embedder's sources, which a held runtime does not poll.
-async fn sources_unless<X: GXExt>(ext: &mut X, held: bool) -> Result<()> {
-    match held {
-        true => future::pending().await,
-        false => ext.update_sources().await,
-    }
-}
-
 /// Room in the subscriber's channel, when `armed`.
 async fn reserve_or_never<T>(
     sub: &tmpsc::Sender<T>,
@@ -370,9 +362,9 @@ impl<N> Roots<N> {
 
 pub(crate) mod debug;
 
-pub(super) struct GX<X: GXExt> {
-    ctx: ExecState<GXRt<X>>,
-    nodes: Roots<Node<GXRt<X>>>,
+pub(super) struct GX {
+    ctx: ExecState<GXRt>,
+    nodes: Roots<Node<GXRt>>,
     callables: IntMap<CallableId, CallableInt>,
     /// Calls whose arguments have not landed, oldest first: a call is
     /// made in the cycle its first argument is delivered, which a write
@@ -413,7 +405,7 @@ pub(super) struct GX<X: GXExt> {
     debug: debug::Sessions,
 }
 
-impl<X: GXExt> GX<X> {
+impl GX {
     /// Drop the outgoing batch's `<-` targets from the static-resolution
     /// index: a later batch's call through one dispatches dynamically.
     fn prune_static_resolution(&mut self) {
@@ -434,7 +426,7 @@ impl<X: GXExt> GX<X> {
         self.ctx.fusion.stats()
     }
 
-    pub(super) async fn new(mut cfg: GXConfig<X>) -> Result<Self> {
+    pub(super) async fn new(mut cfg: GXConfig) -> Result<Self> {
         let st_new = Instant::now();
         cfg.resolvers.extend(crate::search_path(
             &cfg.resolver_factories,
@@ -555,7 +547,7 @@ impl<X: GXExt> GX<X> {
     }
 
     fn registration_image(&self) -> Result<Bytes> {
-        let nodes: Vec<(ExprId, &Node<GXRt<X>>)> = self.nodes.iter().collect();
+        let nodes: Vec<(ExprId, &Node<GXRt>)> = self.nodes.iter().collect();
         self.ctx
             .write_registration(
                 &nodes,
@@ -749,8 +741,8 @@ impl<X: GXExt> GX<X> {
         tasks: &mut Vec<(BindId, Value)>,
         sets: &mut Vec<EmbedderWrite>,
         custom_tasks: &mut Vec<(BindId, Box<dyn CustomBuiltinType>)>,
-        to_rt: &mut UnboundedReceiver<ToGX<X>>,
-        input: &mut Vec<ToGX<X>>,
+        to_rt: &mut UnboundedReceiver<ToGX>,
+        input: &mut Vec<ToGX>,
         aborted: &Notify,
         mut batch: GPooled<Vec<GXEvent>>,
     ) {
@@ -833,8 +825,8 @@ impl<X: GXExt> GX<X> {
         &mut self,
         mut batch: GPooled<Vec<GXEvent>>,
         sets: &mut Vec<EmbedderWrite>,
-        to_rt: &mut UnboundedReceiver<ToGX<X>>,
-        input: &mut Vec<ToGX<X>>,
+        to_rt: &mut UnboundedReceiver<ToGX>,
+        input: &mut Vec<ToGX>,
         aborted: &Notify,
     ) {
         let sub = self.sub.clone();
@@ -1055,7 +1047,7 @@ impl<X: GXExt> GX<X> {
     async fn process_input_batch(
         &mut self,
         sets: &mut Vec<EmbedderWrite>,
-        input: &mut Vec<ToGX<X>>,
+        input: &mut Vec<ToGX>,
         batch: &mut GPooled<Vec<GXEvent>>,
     ) {
         for m in input.drain(..) {
@@ -1191,7 +1183,7 @@ impl<X: GXExt> GX<X> {
 
     /// Record a [`TraceEvent::Compiled`] anchor for each expression of a
     /// successful `compile`/`load`; their init cycle is the next to run.
-    fn record_compiled(&mut self, r: &Result<CompRes<X>>) {
+    fn record_compiled(&mut self, r: &Result<CompRes>) {
         if let (Ok(cr), Some(tr)) = (r, self.trace.as_mut()) {
             for e in cr.exprs.iter() {
                 tr.record_compiled(self.ctx.rt.cycle, e.id);
@@ -1244,7 +1236,7 @@ impl<X: GXExt> GX<X> {
 
     /// Compile and install the statements of `text`, all or none: a
     /// failure leaves the session as it was.
-    async fn compile(&mut self, rt: GXHandle<X>, text: ArcStr) -> Result<CompRes<X>> {
+    async fn compile(&mut self, rt: GXHandle, text: ArcStr) -> Result<CompRes> {
         let load = self.ctx.env.block_types.next_load();
         let ori = Origin::new(None, Source::Unspecified, text).loaded(load);
         let exprs = expr::parser::parse(ori.clone())?;
@@ -1360,7 +1352,7 @@ impl<X: GXExt> GX<X> {
             Some(v) => std::sync::Arc::from(v),
             None => self.resolvers.clone(),
         };
-        let mut nodes: LPooled<Vec<Node<GXRt<X>>>> = LPooled::take();
+        let mut nodes: LPooled<Vec<Node<GXRt>>> = LPooled::take();
         let go = async {
             let st = Instant::now();
             // A package root is the body of `mod <package>`, recompiled
@@ -1489,7 +1481,7 @@ impl<X: GXExt> GX<X> {
         res
     }
 
-    async fn load(&mut self, rt: GXHandle<X>, source: &Load) -> Result<CompRes<X>> {
+    async fn load(&mut self, rt: GXHandle, source: &Load) -> Result<CompRes> {
         let load = self.ctx.env.block_types.next_load();
         let ProgramRoot { id, output, typ, .. } =
             self.load_program(source, None, load).await?;
@@ -1563,9 +1555,9 @@ impl<X: GXExt> GX<X> {
         Ok(ProgramRoot { id, output, typ, warnings: vec![] })
     }
 
-    fn compile_callable(&mut self, v: Value, rt: GXHandle<X>) -> Result<Callable<X>> {
+    fn compile_callable(&mut self, v: Value, rt: GXHandle) -> Result<Callable> {
         let lb = v
-            .downcast_ref::<LambdaDef<GXRt<X>>>()
+            .downcast_ref::<LambdaDef<GXRt>>()
             .ok_or_else(|| anyhow!("invalid lambda {v}"))?;
         let eid = ExprId::new();
         // the call's own instance: typing the argument references with the
@@ -1621,7 +1613,7 @@ impl<X: GXExt> GX<X> {
         Ok(Callable { expr: eid, answer, rt, env, id: cid, lambda: lb.id, typ: ftype })
     }
 
-    fn compile_ref(&mut self, rt: GXHandle<X>, id: BindId) -> Result<Ref<X>> {
+    fn compile_ref(&mut self, rt: GXHandle, id: BindId) -> Result<Ref> {
         let eid = ExprId::new();
         let typ = self
             .ctx
@@ -1748,10 +1740,10 @@ impl<X: GXExt> GX<X> {
     /// the embedder stops it.
     async fn run_exited(
         &mut self,
-        to_rt: &mut UnboundedReceiver<ToGX<X>>,
+        to_rt: &mut UnboundedReceiver<ToGX>,
         aborted: &Notify,
         sets: &mut Vec<EmbedderWrite>,
-        input: &mut Vec<ToGX<X>>,
+        input: &mut Vec<ToGX>,
     ) {
         while !self.ctx.control.interrupted() {
             sets.clear();
@@ -1813,7 +1805,7 @@ impl<X: GXExt> GX<X> {
     // /home/eric/ptmp/d69/xcr-review-12-01/a07/spin_clock.gx, pin_clock.gx.
     pub(super) async fn run(
         mut self,
-        to_rt: &mut tmpsc::UnboundedReceiver<ToGX<X>>,
+        to_rt: &mut tmpsc::UnboundedReceiver<ToGX>,
         aborted: &Notify,
     ) -> Result<()> {
         let mut tasks: Vec<(BindId, Value)> = vec![];
@@ -1949,12 +1941,6 @@ impl<X: GXExt> GX<X> {
                         break 'main Ok(())
                     }
                     peek!(watches, tasks, var_watches, custom_tasks);
-                },
-                r = sources_unless(&mut self.ctx.rt.ext, held) => {
-                    if let Err(e) = r {
-                        error!("failed to update custom event sources {e:?}")
-                    }
-                    peek!(watches, tasks, var_watches, custom_tasks, input);
                 },
             }
             // the grace confirms idleness only across two quiet passes in a row

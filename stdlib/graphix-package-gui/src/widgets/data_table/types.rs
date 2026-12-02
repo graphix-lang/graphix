@@ -8,7 +8,7 @@ use ahash::AHashMap;
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::{BindId, rep};
-use graphix_rt::{Callable, GXExt, Ref};
+use graphix_rt::{Callable, Ref};
 use indexmap::IndexSet;
 use log::warn;
 use netidx::{path::Path, publisher::Value};
@@ -441,13 +441,13 @@ impl Source {
 }
 
 /// A `source` column ref paired with its pre-parsed lookup cache.
-pub(super) struct SourceEntry<X: GXExt> {
-    pub(super) r: Ref<X>,
+pub(super) struct SourceEntry {
+    pub(super) r: Ref,
     pub(super) parsed: Source,
 }
 
-impl<X: GXExt> SourceEntry<X> {
-    pub(super) fn new(r: Ref<X>) -> Self {
+impl SourceEntry {
+    pub(super) fn new(r: Ref) -> Self {
         let parsed = Source::parse(r.last.as_ref());
         Self { r, parsed }
     }
@@ -459,22 +459,22 @@ impl<X: GXExt> SourceEntry<X> {
 
 /// Per-column state: the parsed spec plus the compiled callables and
 /// refs, filled in by `compile_column_refs`.
-pub(super) struct ColumnState<X: GXExt> {
+pub(super) struct ColumnState {
     pub(super) spec: ColumnSpec,
-    pub(super) callback: Option<Callable<X>>,
-    pub(super) source: Option<SourceEntry<X>>,
-    pub(super) width_ref: Option<Ref<X>>,
+    pub(super) callback: Option<Callable>,
+    pub(super) source: Option<SourceEntry>,
+    pub(super) width_ref: Option<Ref>,
     pub(super) ref_width: Option<f32>,
     // CR claude for claude: [structure/low] on_resize_ref plus on_resize is a Handler,
     // and compile_column_refs and handle_update's on_resize branch re-implement
     // Handler::compile and Handler::update by hand. Hold `on_resize:
-    // Option<Handler<X>>`, log a failed compile or update instead of propagating it,
+    // Option<Handler>`, log a failed compile or update instead of propagating it,
     // and delete the copies. Found by reading; not run. (gui-datatable-07)
-    pub(super) on_resize_ref: Option<Ref<X>>,
-    pub(super) on_resize: Option<Callable<X>>,
+    pub(super) on_resize_ref: Option<Ref>,
+    pub(super) on_resize: Option<Callable>,
 }
 
-impl<X: GXExt> ColumnState<X> {
+impl ColumnState {
     pub(super) fn new(spec: ColumnSpec) -> Self {
         Self {
             spec,

@@ -3,7 +3,7 @@ use crate::types::{ContentFitV, ImageSourceV, LengthV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, TRef};
+use graphix_rt::{GXHandle, TRef};
 use iced_core::{image, svg};
 use iced_widget as widget;
 use netidx::publisher::Value;
@@ -40,14 +40,14 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct ImageW<X: GXExt> {
-    p: Props<X>,
-    source: TRef<X, ImageSourceV>,
+pub(crate) struct ImageW {
+    p: Props,
+    source: TRef<ImageSourceV>,
     handle: Option<ImageHandle>,
 }
 
-impl<X: GXExt> ImageW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl ImageW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, src) =
             try_join!(Props::compile(&gx, &source), gx.compile_field(&source, "source"),)
                 .context("image")?;
@@ -57,7 +57,7 @@ impl<X: GXExt> ImageW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for ImageW<X> {
+impl GuiWidget for ImageW {
     fn handle_update(
         &mut self,
         _rt: &tokio::runtime::Handle,

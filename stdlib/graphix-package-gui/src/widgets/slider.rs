@@ -3,7 +3,7 @@ use crate::{theme::GraphixTheme, types::LengthV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{CallableId, GXExt, GXHandle};
+use graphix_rt::{CallableId, GXHandle};
 use iced_core::{
     Clipboard, Element, Event, Length, Rectangle, Shell, Size, Vector, Widget,
     keyboard::{self, Key, Modifiers, key::Named},
@@ -54,18 +54,15 @@ macro_rules! slider_widget {
             }
         }
 
-        pub(crate) struct $name<X: GXExt> {
-            gx: GXHandle<X>,
-            p: $props<X>,
-            on_change: Handler<X>,
-            on_release: Handler<X>,
+        pub(crate) struct $name {
+            gx: GXHandle,
+            p: $props,
+            on_change: Handler,
+            on_release: Handler,
         }
 
-        impl<X: GXExt> $name<X> {
-            pub(crate) async fn compile(
-                gx: GXHandle<X>,
-                source: Value,
-            ) -> Result<GuiW<X>> {
+        impl $name {
+            pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
                 let (p, on_change, on_release) = try_join!(
                     $props::compile(&gx, &source),
                     Handler::field(&gx, &source, "on_change"),
@@ -76,7 +73,7 @@ macro_rules! slider_widget {
             }
         }
 
-        impl<X: GXExt> GuiWidget<X> for $name<X> {
+        impl GuiWidget for $name {
             fn handle_update(
                 &mut self,
                 rt: &tokio::runtime::Handle,

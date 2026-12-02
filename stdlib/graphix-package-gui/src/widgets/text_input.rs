@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -21,17 +21,17 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct TextInputW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    on_input: Handler<X>,
-    on_submit: Handler<X>,
+pub(crate) struct TextInputW {
+    gx: GXHandle,
+    p: Props,
+    on_input: Handler,
+    on_submit: Handler,
     /// What on_input sent that the value has not echoed yet.
     echoes: Echoes<ArcStr>,
 }
 
-impl<X: GXExt> TextInputW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl TextInputW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, on_input, on_submit) = try_join!(
             Props::compile(&gx, &source),
             Handler::field(&gx, &source, "on_input"),
@@ -42,7 +42,7 @@ impl<X: GXExt> TextInputW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for TextInputW<X> {
+impl GuiWidget for TextInputW {
     fn handle_update(
         &mut self,
         rt: &tokio::runtime::Handle,

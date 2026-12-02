@@ -6,7 +6,7 @@ use super::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -97,15 +97,15 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct BlockW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    child: ChildW<X>,
-    size: SizeReport<X>,
+pub(super) struct BlockW {
+    gx: GXHandle,
+    p: Props,
+    child: ChildW,
+    size: SizeReport,
 }
 
-impl<X: GXExt> BlockW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl BlockW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("block")?;
         let child = ChildW::compile(&gx, &v, "child").await.context("block")?;
         let size = SizeReport::compile(&gx, &v).await?;
@@ -114,7 +114,7 @@ impl<X: GXExt> BlockW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for BlockW<X> {
+impl TuiWidget for BlockW {
     async fn handle_event(&mut self, v: Value) -> Result<()> {
         self.child.w.handle_event(v).await
     }

@@ -13,7 +13,7 @@ use graphix_compiler::{
 };
 use graphix_package::register_packages;
 use graphix_package_core::testing::renumbered;
-use graphix_rt::{GXRt, NoExt};
+use graphix_rt::GXRt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use poolshark::local::LPooled;
 use std::{
@@ -62,7 +62,7 @@ async fn examples_compile() -> Result<()> {
     files.extend(example_files(&root.join("bench"))?);
     let failures: Vec<String> = stream::iter(files)
         .map(|f| async move {
-            let r = ShellBuilder::<NoExt>::default()
+            let r = ShellBuilder::default()
                 .cache(CacheMode::Off)
                 // CR claude for claude: [test-gap/medium] The examples build without
                 // CFlag::WarningsAreErrors, so a warning the check prints still passes
@@ -204,7 +204,7 @@ fn book_fences(dir: &Path, fences: &mut Vec<Fence>) -> Result<()> {
 /// parse as one.
 async fn check(text: &str) -> Result<Result<()>> {
     parser::parse(Origin::unspecified(text))?;
-    Ok(ShellBuilder::<NoExt>::default()
+    Ok(ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::Text(text.into())))
         .build()
@@ -250,15 +250,15 @@ impl Claim {
 }
 
 struct Repl {
-    ctx: ExecState<GXRt<NoExt>>,
+    ctx: ExecState<GXRt>,
     scope: Scope,
-    nodes: LPooled<Vec<Node<GXRt<NoExt>>>>,
+    nodes: LPooled<Vec<Node<GXRt>>>,
 }
 
 impl Repl {
     async fn new() -> Result<Self> {
         let mut ctx = GXRt::new_state()?;
-        let packages = graphix_shell::stdlib_packages::<NoExt>();
+        let packages = graphix_shell::stdlib_packages();
         let (resolver, root) =
             register_packages(&mut ctx, packages.iter().map(|p| &**p))?;
         let resolvers = std::sync::Arc::from([resolver]);

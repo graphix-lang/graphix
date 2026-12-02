@@ -3,7 +3,7 @@ use crate::types::{HAlignV, LengthV, VAlignV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 use poolshark::local::LPooled;
@@ -16,9 +16,9 @@ graphix_rt::props! {
     }
 }
 
-struct CompiledColumn<X: GXExt> {
-    header: Child<X>,
-    p: ColumnProps<X>,
+struct CompiledColumn {
+    header: Child,
+    p: ColumnProps,
 }
 
 graphix_rt::props! {
@@ -47,29 +47,29 @@ impl Shape for RowEnds {
     }
 }
 
-type Rows<X> = Children<X, GuiW<X>, RowEnds>;
+type Rows = Children<GuiW, RowEnds>;
 
-impl<X: GXExt> Rows<X> {
+impl Rows {
     fn len(&self) -> usize {
         self.shape.0.len()
     }
 
-    fn row(&self, i: usize) -> &[(Value, GuiW<X>)] {
+    fn row(&self, i: usize) -> &[(Value, GuiW)] {
         let ends = &self.shape.0;
         let start = i.checked_sub(1).map_or(0, |j| ends[j]);
         &self.ws[start..ends[i]]
     }
 }
 
-pub(crate) struct TableW<X: GXExt> {
-    gx: GXHandle<X>,
-    columns: Children<X, CompiledColumn<X>>,
-    pub(crate) rows: Rows<X>,
-    p: Props<X>,
+pub(crate) struct TableW {
+    gx: GXHandle,
+    columns: Children<CompiledColumn>,
+    pub(crate) rows: Rows,
+    p: Props,
 }
 
-impl<X: GXExt> Item<X> for CompiledColumn<X> {
-    async fn compile(gx: &GXHandle<X>, item: Value) -> Result<Self> {
+impl Item for CompiledColumn {
+    async fn compile(gx: &GXHandle, item: Value) -> Result<Self> {
         let (header, p) = try_join!(
             Child::field(gx, &item, "header"),
             ColumnProps::compile(gx, &item),
@@ -81,7 +81,7 @@ impl<X: GXExt> Item<X> for CompiledColumn<X> {
     fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
@@ -90,8 +90,8 @@ impl<X: GXExt> Item<X> for CompiledColumn<X> {
     }
 }
 
-impl<X: GXExt> TableW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl TableW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (columns, rows, p) = try_join!(
             Children::field(&gx, &source, "columns"),
             async { Children::field(&gx, &source, "rows").await.context("table rows") },
@@ -102,7 +102,7 @@ impl<X: GXExt> TableW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for TableW<X> {
+impl GuiWidget for TableW {
     fn handle_update(
         &mut self,
         rt: &tokio::runtime::Handle,
@@ -120,7 +120,7 @@ impl<X: GXExt> GuiWidget<X> for TableW<X> {
         self
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
         self.columns.ws.iter_mut().for_each(|(_, c)| f(&mut c.header.w));
         self.rows.ws.iter_mut().for_each(|(_, cell)| f(cell))
     }

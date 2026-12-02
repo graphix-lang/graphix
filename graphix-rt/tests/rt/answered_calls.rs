@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::time::Duration;
@@ -14,9 +14,9 @@ type Batch = GPooled<Vec<GXEvent>>;
 /// The updates of `v` and of the call's answer, in the order they
 /// arrive, after one answered call of `h` with "a".
 async fn heard(code: &'static str) -> Result<Vec<&'static str>> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<Batch>(100);
-    let gx: GXHandle<NoExt> = GXConfig::builder(ctx, tx).build()?.start().await?;
+    let gx: GXHandle = GXConfig::builder(ctx, tx).build()?.start().await?;
     let m = gx.compile(arcstr::ArcStr::from(code)).await?;
     let vid = m.exprs.last().context("no result expression")?.id;
     tokio::time::sleep(Duration::from_millis(300)).await;

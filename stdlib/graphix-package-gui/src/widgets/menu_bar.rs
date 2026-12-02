@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, TRef};
+use graphix_rt::{GXHandle, TRef};
 use iced_core::Length;
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
@@ -20,13 +20,13 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) enum MenuItemKind<X: GXExt> {
-    Action { p: ActionProps<X>, on_click: Handler<X> },
+pub(crate) enum MenuItemKind {
+    Action { p: ActionProps, on_click: Handler },
     Divider,
 }
 
-impl<X: GXExt> Item<X> for MenuItemKind<X> {
-    async fn compile(gx: &GXHandle<X>, v: Value) -> Result<Self> {
+impl Item for MenuItemKind {
+    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         enum Repr {
@@ -49,7 +49,7 @@ impl<X: GXExt> Item<X> for MenuItemKind<X> {
     fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
@@ -62,7 +62,7 @@ impl<X: GXExt> Item<X> for MenuItemKind<X> {
     }
 }
 
-impl<X: GXExt> MenuItemKind<X> {
+impl MenuItemKind {
     fn desc(&self) -> MenuItemDesc<'_> {
         match self {
             Self::Action { p, on_click } => MenuItemDesc::Action {
@@ -77,21 +77,21 @@ impl<X: GXExt> MenuItemKind<X> {
 }
 
 /// A menu's items property.
-pub(crate) type MenuItems<X> = Children<X, MenuItemKind<X>>;
+pub(crate) type MenuItems = Children<MenuItemKind>;
 
-impl<X: GXExt> MenuItems<X> {
+impl MenuItems {
     pub(crate) fn descs(&self) -> Vec<MenuItemDesc<'_>> {
         self.ws.iter().map(|(_, i)| i.desc()).collect()
     }
 }
 
-struct CompiledMenuGroup<X: GXExt> {
-    label: TRef<X, ArcStr>,
-    items: MenuItems<X>,
+struct CompiledMenuGroup {
+    label: TRef<ArcStr>,
+    items: MenuItems,
 }
 
-impl<X: GXExt> Item<X> for CompiledMenuGroup<X> {
-    async fn compile(gx: &GXHandle<X>, v: Value) -> Result<Self> {
+impl Item for CompiledMenuGroup {
+    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
         let (items, label) =
             try_join!(gx.compile_field(&v, "items"), gx.compile_field(&v, "label"))
                 .context("menu group")?;
@@ -104,7 +104,7 @@ impl<X: GXExt> Item<X> for CompiledMenuGroup<X> {
     fn update(
         &mut self,
         rt: &tokio::runtime::Handle,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         id: ExprId,
         v: &Value,
     ) -> Result<bool> {
@@ -113,14 +113,14 @@ impl<X: GXExt> Item<X> for CompiledMenuGroup<X> {
     }
 }
 
-pub(crate) struct MenuBarW<X: GXExt> {
-    gx: GXHandle<X>,
-    menus: Children<X, CompiledMenuGroup<X>>,
-    width: TRef<X, LengthV>,
+pub(crate) struct MenuBarW {
+    gx: GXHandle,
+    menus: Children<CompiledMenuGroup>,
+    width: TRef<LengthV>,
 }
 
-impl<X: GXExt> MenuBarW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl MenuBarW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (menus, width) = try_join!(
             Children::field(&gx, &source, "menus"),
             gx.compile_field(&source, "width"),
@@ -134,7 +134,7 @@ impl<X: GXExt> MenuBarW<X> {
     }
 }
 
-impl<X: GXExt> super::GuiWidget<X> for MenuBarW<X> {
+impl super::GuiWidget for MenuBarW {
     fn handle_update(
         &mut self,
         rt: &tokio::runtime::Handle,

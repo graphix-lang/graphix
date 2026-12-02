@@ -431,10 +431,9 @@ async fn context_menu_renders() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn bad_text_sizes_are_refused() -> Result<()> {
     use crate::widgets::text::TextW;
-    use graphix_rt::NoExt;
 
     let retained_value = |h: &GuiTestHarness| {
-        let text = h.root.w.as_any().downcast_ref::<TextW<NoExt>>().expect("text");
+        let text = h.root.w.as_any().downcast_ref::<TextW>().expect("text");
         text.text_size().expect("explicit text size")
     };
     for (decls, widget, var, bad) in [
@@ -531,12 +530,12 @@ async fn a_refused_update_does_not_drop_the_rest_of_the_batch() -> Result<()> {
     use crate::widgets::{GuiWidget, IcedElement};
     use anyhow::bail;
     use graphix_compiler::expr::ExprId;
-    use graphix_rt::{GXEvent, NoExt};
+    use graphix_rt::GXEvent;
     use poolshark::global::GPooled;
     use tokio::sync::mpsc;
 
     struct Counter(usize);
-    impl GuiWidget<NoExt> for Counter {
+    impl GuiWidget for Counter {
         fn handle_update(
             &mut self,
             _: &tokio::runtime::Handle,

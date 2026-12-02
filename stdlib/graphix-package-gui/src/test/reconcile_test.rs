@@ -2,7 +2,7 @@ use super::GuiTestHarness;
 use crate::widgets::{Child, Children};
 use anyhow::Result;
 use graphix_package_core::testing::find_bind_id;
-use graphix_rt::{NoExt, Ref};
+use graphix_rt::Ref;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
 async fn fixture() -> Result<GuiTestHarness> {
@@ -22,7 +22,7 @@ async fn fixture() -> Result<GuiTestHarness> {
     .await
 }
 
-async fn named_ref(h: &GuiTestHarness, name: &str) -> Result<Ref<NoExt>> {
+async fn named_ref(h: &GuiTestHarness, name: &str) -> Result<Ref> {
     h.f.gx.compile_ref(find_bind_id(&h.f.compiled.env, name)?).await
 }
 
@@ -31,7 +31,7 @@ async fn children_survive_a_failed_recompile_and_retry() -> Result<()> {
     let mut h = fixture().await?;
     let source = named_ref(&h, "test::source").await?;
     let proposed = named_ref(&h, "test::proposed").await?.last.clone().unwrap();
-    let mut children: Children<NoExt> = Children::compile(&h.f.gx, source).await?;
+    let mut children: Children = Children::compile(&h.f.gx, source).await?;
     let (id, original) = (children.r.id, children.r.last.clone());
     let rt = tokio::runtime::Handle::current();
     for _ in 0..2 {
@@ -89,12 +89,7 @@ async fn a_changed_result_rebuilds_the_root() -> Result<()> {
     )
     .await?;
     let shapes = |h: &GuiTestHarness| {
-        h.root
-            .w
-            .as_any()
-            .downcast_ref::<CanvasW<NoExt>>()
-            .expect("a canvas")
-            .shape_count()
+        h.root.w.as_any().downcast_ref::<CanvasW>().expect("a canvas").shape_count()
     };
     assert_eq!(shapes(&h), Some(0));
     h.set_var("test::n", Value::I64(1))?;
@@ -118,9 +113,9 @@ async fn a_changed_cell_keeps_its_row_siblings() -> Result<()> {
     )
     .await?;
     let first = |h: &GuiTestHarness| {
-        let t = h.root.w.as_any().downcast_ref::<TableW<NoExt>>().expect("a table");
+        let t = h.root.w.as_any().downcast_ref::<TableW>().expect("a table");
         assert_eq!(t.rows.ws.len(), 2);
-        let a = t.rows.ws[0].1.as_any().downcast_ref::<TextW<NoExt>>().expect("text");
+        let a = t.rows.ws[0].1.as_any().downcast_ref::<TextW>().expect("text");
         a.content_ref()
     };
     let before = first(&h);
@@ -149,7 +144,7 @@ async fn a_thousand_widgets_receive_their_updates() -> Result<()> {
     let mut h = GuiTestHarness::new(&code).await?;
     let mut ids: LPooled<Vec<_>> = LPooled::take();
     h.root.w.for_each_child_mut(&mut |w| {
-        ids.push(w.as_any().downcast_ref::<TextW<NoExt>>().unwrap().content_ref());
+        ids.push(w.as_any().downcast_ref::<TextW>().unwrap().content_ref());
     });
     assert_eq!(ids.len(), 1000);
     let rt = tokio::runtime::Handle::current();
@@ -174,7 +169,7 @@ async fn a_thousand_widgets_receive_their_updates() -> Result<()> {
         let mut expected = values.iter();
         h.root.w.for_each_child_mut(&mut |w| {
             assert_eq!(
-                w.as_any().downcast_ref::<TextW<NoExt>>().unwrap().content(),
+                w.as_any().downcast_ref::<TextW>().unwrap().content(),
                 match expected.next().unwrap() {
                     Value::String(s) => Some(s.as_str()),
                     _ => unreachable!(),
@@ -189,7 +184,7 @@ async fn a_thousand_widgets_receive_their_updates() -> Result<()> {
     let mut index = 0;
     h.root.w.for_each_child_mut(&mut |w| {
         assert_eq!(
-            w.as_any().downcast_ref::<TextW<NoExt>>().unwrap().content(),
+            w.as_any().downcast_ref::<TextW>().unwrap().content(),
             Some(format_compact!("runtime-{index}").as_str())
         );
         index += 1;

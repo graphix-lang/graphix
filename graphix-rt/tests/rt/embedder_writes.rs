@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use arcstr::literal;
 use graphix_compiler::{BindId, Scope, expr::ModPath, rep};
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::Value;
 use poolshark::global::GPooled;
 use std::time::Duration;
@@ -17,9 +17,9 @@ fn st(a: i64, b: i64) -> Value {
 }
 
 async fn run(set_first: bool) -> Result<Vec<Value>> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<Batch>(100);
-    let gx: GXHandle<NoExt> = GXConfig::builder(ctx, tx).build()?.start().await?;
+    let gx: GXHandle = GXConfig::builder(ctx, tx).build()?.start().await?;
     let m = gx.compile(literal!("let s = {a: 1, b: 2}; let r = &mut s.a; s")).await?;
     let sid = m.exprs[2].id;
     tokio::time::sleep(Duration::from_millis(300)).await;

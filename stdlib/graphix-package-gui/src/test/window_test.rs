@@ -5,7 +5,6 @@ use crate::{
 };
 use anyhow::Result;
 use graphix_package_core::testing::{self, Fixture, find_bind_id};
-use graphix_rt::NoExt;
 use iced_core::Size;
 use netidx::publisher::Value;
 
@@ -27,10 +26,7 @@ let result = window(
 
 /// Deliver every update to `w` until the runtime is idle: what changed,
 /// and how many updates were the window's own properties.
-async fn drain(
-    f: &mut Fixture,
-    w: &mut ResolvedWindow<NoExt>,
-) -> Result<(Vec<Changed>, usize)> {
+async fn drain(f: &mut Fixture, w: &mut ResolvedWindow) -> Result<(Vec<Changed>, usize)> {
     let ids = [w.title.r.id, w.size.r.id, w.theme.r.id, w.icon.r.id];
     let (mut changes, mut delivered) = (Vec::new(), 0);
     testing::drain_idle(&f.gx, &mut f.rx, async |id, v: Value| {

@@ -8,7 +8,7 @@ use graphix_compiler::{
     Apply, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, ParMode, Rt, Scope,
     TagValue, expr::ExprId, image::ImageBuf, typ::FnType,
 };
-use graphix_rt::{GXConfig, GXEvent, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXRt};
 use netidx_core::pack::PackError;
 use netidx_value::Value;
 use parking_lot::Mutex;
@@ -65,7 +65,7 @@ const CYCLES: i64 = 2000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_pass_runs_on_one_thread() -> Result<()> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     ctx.control.set_par_mode(ParMode::Off);
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
     let flags = CFlag::BindBuiltins.into();

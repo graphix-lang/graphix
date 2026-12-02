@@ -7,12 +7,12 @@ use graphix_compiler::{
     expr::ExprId,
     prune::{BoundaryRef, Reader},
 };
-use graphix_rt::{GXRt, NoExt};
+use graphix_rt::GXRt;
 use netidx_value::Value;
 
 #[test]
 fn only_a_late_reader_is_passed_a_fire() {
-    let mut rt = GXRt::<NoExt>::new();
+    let mut rt = GXRt::new();
     let (root, id, cycle) = (ExprId::new(), BindId::new(), rt.cycle());
     let behind = BoundaryRef::new(None);
     let walk = BoundaryRef::new(None);
@@ -39,7 +39,7 @@ fn only_a_late_reader_is_passed_a_fire() {
 
 #[test]
 fn a_reader_inside_the_boundary_that_took_a_fire_is_not_passed_it() {
-    let mut rt = GXRt::<NoExt>::new();
+    let mut rt = GXRt::new();
     let (root, id, cycle) = (ExprId::new(), BindId::new(), rt.cycle());
     let outer = BoundaryRef::new(None);
     let took = BoundaryRef::new(Some(outer.clone()));

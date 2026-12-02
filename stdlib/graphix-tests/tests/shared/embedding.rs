@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use arcstr::{ArcStr, literal};
 use graphix_compiler::expr::{VfsEntry, VfsResolver};
 use graphix_package_core::testing::{self, PackageRef, TestCtx, find_bind_id};
-use graphix_rt::{GXEvent, GXHandle, NoExt};
+use graphix_rt::{GXEvent, GXHandle};
 use netidx::{path::Path, protocol::valarray::ValArray, publisher::Value};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -46,7 +46,7 @@ async fn runtime(
     .await
 }
 
-async fn compiles(gx: &GXHandle<NoExt>, text: &'static str) -> Result<()> {
+async fn compiles(gx: &GXHandle, text: &'static str) -> Result<()> {
     gx.compile(ArcStr::from(text)).await.map(|_| ()).with_context(|| format!("`{text}`"))
 }
 

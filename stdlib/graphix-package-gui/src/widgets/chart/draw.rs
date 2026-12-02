@@ -12,7 +12,6 @@ use super::{
 };
 use crate::widgets::Renderer;
 use arcstr::ArcStr;
-use graphix_rt::GXExt;
 use iced_core::mouse;
 use iced_widget::canvas as iced_canvas;
 use log::error;
@@ -196,9 +195,9 @@ fn annotate<'a, DB: DrawingBackend + 'a, E: IntoDynElement<'a, DB, BackendCoord>
 }
 
 /// Draw the series legend when a dataset has a label.
-fn draw_legend<'a, DB: DrawingBackend + 'a, CT: CoordTranslate, X: GXExt>(
+fn draw_legend<'a, DB: DrawingBackend + 'a, CT: CoordTranslate>(
     chart: &mut ChartContext<'a, DB, CT>,
-    w: &ChartW<X>,
+    w: &ChartW,
     cs: Option<&ChartStyleV>,
     label_sz: f64,
 ) {
@@ -357,9 +356,9 @@ where
 
 /// Draw the XY, candlestick and error-bar series of a 2D chart, each cut
 /// to `view` in data space; `to_x` maps a data x to the axis'.
-fn draw_xy<'a, DB, C, X>(
+fn draw_xy<'a, DB, C>(
     chart: &mut ChartContext<'a, DB, Cartesian2d<C, RangedCoordf64>>,
-    w: &ChartW<X>,
+    w: &ChartW,
     cs: Option<&ChartStyleV>,
     view: View,
     to_x: impl Fn(f64) -> C::ValueType,
@@ -367,7 +366,6 @@ fn draw_xy<'a, DB, C, X>(
     DB: DrawingBackend + 'a,
     C: Ranged,
     C::ValueType: Clone + 'static,
-    X: GXExt,
 {
     let at = |(x, y): (f64, f64)| (to_x(x), y);
     for (i, ds) in w.datasets.iter().enumerate() {
@@ -588,7 +586,7 @@ impl<C, DB: DrawingBackend> Drawable<DB> for ClippedErrorBar<C> {
 
 /// The y range a 2D chart takes when its view sets none: the program's,
 /// else `auto`.
-fn y_range<X: GXExt>(w: &ChartW<X>, view: &ViewState, auto: (f64, f64)) -> (f64, f64) {
+fn y_range(w: &ChartW, view: &ViewState, auto: (f64, f64)) -> (f64, f64) {
     view.y
         .and_then(checked_range)
         .or_else(|| user_range(w.drawn.y_range.t.as_ref()))
@@ -601,7 +599,7 @@ fn user_range(r: Option<&OptAxisRange>) -> Option<(f64, f64)> {
 }
 
 /// The axis descriptions the program set.
-fn axis_labels<X: GXExt>(w: &ChartW<X>) -> (Option<&str>, Option<&str>) {
+fn axis_labels(w: &ChartW) -> (Option<&str>, Option<&str>) {
     (label(&w.drawn.x_label.t), label(&w.drawn.y_label.t))
 }
 
@@ -617,9 +615,9 @@ fn label_size(cs: Option<&ChartStyleV>) -> f64 {
 }
 
 /// Draw a numeric or time-series chart through `view`.
-fn draw_xy_chart<DB: DrawingBackend, X: GXExt>(
+fn draw_xy_chart<DB: DrawingBackend>(
     builder: &mut ChartBuilder<'_, '_, DB>,
-    w: &ChartW<X>,
+    w: &ChartW,
     cs: Option<&ChartStyleV>,
     view: &ViewState,
 ) -> bool {
@@ -669,9 +667,9 @@ fn draw_xy_chart<DB: DrawingBackend, X: GXExt>(
     }
 }
 
-fn draw_xy_on<DB, R, X>(
+fn draw_xy_on<DB, R>(
     builder: &mut ChartBuilder<'_, '_, DB>,
-    w: &ChartW<X>,
+    w: &ChartW,
     cs: Option<&ChartStyleV>,
     view: View,
     x_range: R,
@@ -684,7 +682,6 @@ where
     R: AsRangedCoord,
     R::CoordDescType: ValueFormatter<R::Value>,
     R::Value: Clone + 'static,
-    X: GXExt,
 {
     let mut chart = match builder.build_cartesian_2d(x_range, view.y.0..view.y.1) {
         Ok(c) => c,
@@ -716,8 +713,8 @@ where
     true
 }
 
-impl<X: GXExt> iced_canvas::Program<crate::widgets::Message, crate::theme::GraphixTheme>
-    for ChartW<X>
+impl iced_canvas::Program<crate::widgets::Message, crate::theme::GraphixTheme>
+    for ChartW
 {
     type State = ChartState;
 
@@ -816,9 +813,9 @@ impl<X: GXExt> iced_canvas::Program<crate::widgets::Message, crate::theme::Graph
 }
 
 /// Draw a bar chart through `view`.
-fn draw_bar_chart<DB: DrawingBackend, X: GXExt>(
+fn draw_bar_chart<DB: DrawingBackend>(
     builder: &mut ChartBuilder<'_, '_, DB>,
-    w: &ChartW<X>,
+    w: &ChartW,
     cs: Option<&ChartStyleV>,
     view: &ViewState,
 ) -> bool {
@@ -905,9 +902,9 @@ fn draw_bar_chart<DB: DrawingBackend, X: GXExt>(
 }
 
 /// Draw a pie chart centred in `area`.
-fn draw_pie_chart<DB: DrawingBackend, X: GXExt>(
+fn draw_pie_chart<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
-    w: &ChartW<X>,
+    w: &ChartW,
     cs: Option<&ChartStyleV>,
 ) -> bool {
     let Some((_, pie_data, pie_style)) = first_pie(&w.datasets) else { return false };
@@ -960,9 +957,9 @@ fn draw_pie_chart<DB: DrawingBackend, X: GXExt>(
 }
 
 /// Draw a 3D chart turned and scaled by `view`.
-fn draw_3d_chart<DB: DrawingBackend, X: GXExt>(
+fn draw_3d_chart<DB: DrawingBackend>(
     builder: &mut ChartBuilder<'_, '_, DB>,
-    w: &ChartW<X>,
+    w: &ChartW,
     cs: Option<&ChartStyleV>,
     view: &ViewState,
 ) -> bool {
@@ -1198,7 +1195,6 @@ mod test {
 mod grouped_tests {
     use super::*;
     use graphix_package_core::testing::{Fixture, find_bind_id};
-    use graphix_rt::NoExt;
     use plotters_backend::{BackendColor, BackendStyle, BackendTextStyle};
     use poolshark::local::LPooled;
     use std::{cell::RefCell, convert::Infallible};
@@ -1267,7 +1263,7 @@ mod grouped_tests {
         .await?;
         let r = f.gx.compile_ref(find_bind_id(&f.compiled.env, "test::result")?).await?;
         let w = crate::widgets::compile(f.gx.clone(), r.last.clone().unwrap()).await?;
-        let w = w.as_any().downcast_ref::<ChartW<NoExt>>().unwrap();
+        let w = w.as_any().downcast_ref::<ChartW>().unwrap();
         let rects = RefCell::new(LPooled::take());
         let area = Recording(&rects).into_drawing_area();
         assert!(draw_bar_chart(

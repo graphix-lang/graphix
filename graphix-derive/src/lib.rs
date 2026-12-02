@@ -246,11 +246,10 @@ fn package_crate_ident(short: &str) -> syn::Ident {
     )
 }
 
-/// Generate the per-crate TEST_REGISTER (a const slice of `&dyn Package<NoExt>`
+/// Generate the per-crate TEST_REGISTER (a const slice of `&dyn Package`
 /// instances) from Cargo.toml deps, dev-dependencies included, and the
 /// crate itself, core first.
 fn test_harness(c: &Crate) -> TokenStream {
-    let p = private();
     let mut names: Vec<&str> = vec!["core"];
     names.extend(c.deps.iter().map(|d| d.name.as_str()).filter(|n| *n != "core"));
     if !names.contains(&c.name.as_str()) {
@@ -268,7 +267,7 @@ fn test_harness(c: &Crate) -> TokenStream {
         /// Package instances for all dependencies + this crate (for testing).
         #[cfg(test)]
         pub(crate) const TEST_REGISTER:
-            &[&dyn ::graphix_package::Package<#p::graphix_rt::NoExt>] = &[
+            &[&dyn ::graphix_package::Package] = &[
             #(#refs),*
         ];
     }
@@ -333,7 +332,7 @@ fn register_builtins(c: &Crate, builtins: &[BuiltinEntry]) -> Vec<TokenStream> {
         let reg_type = &entry.reg_type;
         quote! {
             {
-                let name: &str = <#reg_type as #p::graphix_compiler::BuiltIn<#p::graphix_rt::GXRt<X>>>::NAME;
+                let name: &str = <#reg_type as #p::graphix_compiler::BuiltIn<#p::graphix_rt::GXRt>>::NAME;
                 if name.contains(|c: char| c != '_' && !c.is_ascii_alphanumeric()) {
                     #p::anyhow::bail!("invalid builtin name {}, must contain only ascii alphanumeric and _", name)
                 }
@@ -403,34 +402,34 @@ fn custom(
             // The author's bodies keep their exact signatures; the trait's
             // `maybe_init_custom` orchestrates them.
             #[allow(unused)]
-            fn __is_custom<X: #p::graphix_rt::GXExt>(
-                gx: &#p::graphix_rt::GXHandle<X>,
+            fn __is_custom(
+                gx: &#p::graphix_rt::GXHandle,
                 env: &#p::graphix_compiler::env::Env,
-                e: &#p::graphix_rt::CompExp<X>,
+                e: &#p::graphix_rt::CompExp,
             ) -> bool {
                 #is
             }
 
             #[allow(unused)]
-            async fn __init_custom<X: #p::graphix_rt::GXExt>(
-                gx: &#p::graphix_rt::GXHandle<X>,
+            async fn __init_custom(
+                gx: &#p::graphix_rt::GXHandle,
                 env: &#p::graphix_compiler::env::Env,
                 stop: ::graphix_package::Stop,
-                e: #p::graphix_rt::CompExp<X>,
+                e: #p::graphix_rt::CompExp,
                 run_on_main: ::graphix_package::MainThreadHandle,
-            ) -> #p::anyhow::Result<Box<dyn ::graphix_package::CustomDisplay<X>>> {
+            ) -> #p::anyhow::Result<Box<dyn ::graphix_package::CustomDisplay>> {
                 #init
             }
         }
     };
     let body = quote! {
         Box::pin(async move {
-            if !P::__is_custom::<X>(gx, env, &e) {
+            if !P::__is_custom(gx, env, &e) {
                 return Ok(::graphix_package::CustomResult::NotCustom(e));
             }
             let (tx, rx) = #p::tokio::sync::oneshot::channel();
             let custom =
-                P::__init_custom::<X>(gx, env, tx, e, run_on_main.clone())
+                P::__init_custom(gx, env, tx, e, run_on_main.clone())
                     .await?;
             Ok(::graphix_package::CustomResult::Custom(
                 ::graphix_package::Cdc { stop: rx, custom },
@@ -467,7 +466,7 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         quote! {
             fn output_chosen<'a>(
                 &'a self,
-                gx: &'a #p::graphix_rt::GXHandle<X>,
+                gx: &'a #p::graphix_rt::GXHandle,
                 mine: bool,
             ) -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = ()> + 'a>> {
                 Box::pin(async move { #body })
@@ -479,7 +478,7 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let dep_registers = c.runtime().filter(|d| d.name != c.name).map(|d| {
         let crate_ident = package_crate_ident(&d.name);
         quote! {
-            ::graphix_package::Package::<X>::register(
+            ::graphix_package::Package::register(
                 &#crate_ident::P,
                 ctx,
                 modules,
@@ -494,10 +493,10 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
         #custom_helpers
 
-        impl<X: #p::graphix_rt::GXExt> ::graphix_package::Package<X> for P {
+        impl ::graphix_package::Package for P {
             fn register(
                 &self,
-                ctx: &mut #p::graphix_compiler::ExecState<#p::graphix_rt::GXRt<X>>,
+                ctx: &mut #p::graphix_compiler::ExecState<#p::graphix_rt::GXRt>,
                 modules: &mut #p::ahash::AHashMap<
                     #p::netidx_core::path::Path,
                     #p::graphix_compiler::expr::VfsEntry,
@@ -520,14 +519,14 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
             fn maybe_init_custom<'a>(
                 &'a self,
-                gx: &'a #p::graphix_rt::GXHandle<X>,
+                gx: &'a #p::graphix_rt::GXHandle,
                 env: &'a #p::graphix_compiler::env::Env,
-                e: #p::graphix_rt::CompExp<X>,
+                e: #p::graphix_rt::CompExp,
                 run_on_main: &'a ::graphix_package::MainThreadHandle,
             ) -> ::std::pin::Pin<
                 Box<
                     dyn ::std::future::Future<
-                        Output = #p::anyhow::Result<::graphix_package::CustomResult<X>>,
+                        Output = #p::anyhow::Result<::graphix_package::CustomResult>,
                     > + 'a,
                 >,
             > {
@@ -560,7 +559,7 @@ pub fn packages(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             let push = quote! {
                 v.push(
                     ::std::boxed::Box::new(#crate_ident::P)
-                        as ::std::boxed::Box<dyn ::graphix_package::Package<_>>,
+                        as ::std::boxed::Box<dyn ::graphix_package::Package>,
                 );
             };
             if *optional {
@@ -576,7 +575,7 @@ pub fn packages(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             const _: &[u8] =
                 include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
             let mut v: ::std::vec::Vec<
-                ::std::boxed::Box<dyn ::graphix_package::Package<_>>,
+                ::std::boxed::Box<dyn ::graphix_package::Package>,
             > = ::std::vec::Vec::new();
             #(#pushes)*
             v
@@ -585,10 +584,10 @@ pub fn packages(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     .into()
 }
 
-/// Build a `const`-compatible `&[&dyn Package<NoExt>]` from the calling crate's
+/// Build a `const`-compatible `&[&dyn Package]` from the calling crate's
 /// `graphix-package-*` dependencies (core first). Only for crates whose graphix
 /// deps are all non-optional: array elements cannot be `#[cfg]`-gated.
-/// Use as `const X: &[&dyn Package<NoExt>] = graphix_package::package_refs!();`.
+/// Use as `const X: &[&dyn Package] = graphix_package::package_refs!();`.
 #[proc_macro]
 pub fn package_refs(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let c = Crate::load();

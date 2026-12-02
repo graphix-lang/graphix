@@ -7,14 +7,14 @@ use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use graphix_compiler::{Scope, expr::ModPath};
 use graphix_rt::CompExp;
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-async fn runtime() -> Result<GXHandle<NoExt>> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+async fn runtime() -> Result<GXHandle> {
+    let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     GXConfig::builder(ctx, tx).build()?.start().await
@@ -22,7 +22,7 @@ async fn runtime() -> Result<GXHandle<NoExt>> {
 
 /// `step(i)` compiles something and drops it; the JIT's holdings settle.
 async fn settles<F: AsyncFnMut(i64) -> Result<()>>(
-    gx: &GXHandle<NoExt>,
+    gx: &GXHandle,
     mut step: F,
 ) -> Result<()> {
     let mut early = 0;
@@ -73,7 +73,7 @@ async fn dropped_callables_leave_nothing() -> Result<()> {
 /// The live program's next output, after `n` was set.
 async fn answer(
     rx: &mut mpsc::Receiver<GPooled<Vec<GXEvent>>>,
-    live: &CompExp<NoExt>,
+    live: &CompExp,
 ) -> Result<Value> {
     let found = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(mut batch) = rx.recv().await {
@@ -95,7 +95,7 @@ async fn answer(
 /// program's kernels move to a fresh one, and the old arena is freed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_kernels_leave_dead_generations() -> Result<()> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(1000);
     let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
     let program = gx

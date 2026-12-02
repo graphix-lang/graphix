@@ -5,16 +5,16 @@
 use anyhow::{Context, Result};
 use arcstr::literal;
 use graphix_compiler::{
-    Apply, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Rt, Scope, TagValue,
-    expr::ExprId, image::ImageBuf, typ::FnType,
+    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Rt, Scope,
+    TagValue, expr::ExprId, image::ImageBuf, typ::FnType,
 };
-use graphix_rt::{GXConfig, GXEvent, GXExt, GXHandle, GXRt};
+use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_core::pack::PackError;
 use poolshark::global::GPooled;
 use std::{
     panic,
     sync::{
-        Once,
+        Mutex, Once,
         atomic::{AtomicUsize, Ordering},
         mpsc as smpsc,
     },
@@ -42,23 +42,14 @@ fn count_runtime_panics() {
     })
 }
 
-/// An event source whose wait is a timer, and which says when the runtime
-/// that owns it has dropped it.
-#[derive(Debug, Default)]
-struct Probe {
-    dropped: Option<smpsc::Sender<()>>,
-}
-
-impl GXExt for Probe {
-    async fn update_sources(&mut self) -> Result<()> {
-        tokio::time::sleep(Duration::from_secs(3600)).await;
-        Ok(())
-    }
-}
+/// Stored in `ctx.libstate` to observe when the runtime that owns it drops.
+struct Probe(Mutex<Option<smpsc::Sender<()>>>);
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        if let Some(tx) = self.dropped.take() {
+        if let Ok(mut guard) = self.0.lock()
+            && let Some(tx) = guard.take()
+        {
             let _ = tx.send(());
         }
     }
@@ -115,11 +106,12 @@ impl<R: Rt> Apply<R> for Wedge {
     fn sleep(&mut self, _: &mut ExecCtx<'_, R>) {}
 }
 
-/// A runtime on `Probe`, and what says it was dropped.
-async fn start() -> Result<(GXHandle<Probe>, smpsc::Receiver<()>)> {
-    let mut ctx = GXRt::<Probe>::new_state()?;
+/// A runtime with an armed timer and a drop probe in `libstate`.
+async fn start() -> Result<(GXHandle, smpsc::Receiver<()>)> {
+    let mut ctx = GXRt::new_state()?;
     let (dropped, gone) = smpsc::channel();
-    ctx.rt.ext.dropped = Some(dropped);
+    ctx.libstate.set(Probe(Mutex::new(Some(dropped))));
+    ctx.rt.set_timer(BindId::new(), Duration::from_secs(3600));
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let flags = CFlag::BindBuiltins.into();
@@ -130,7 +122,7 @@ async fn start() -> Result<(GXHandle<Probe>, smpsc::Receiver<()>)> {
 }
 
 /// Wedge `gx` in a pass; returns once the pass is spinning.
-async fn wedge(gx: &GXHandle<Probe>) -> Result<()> {
+async fn wedge(gx: &GXHandle) -> Result<()> {
     let (tx, entered) = smpsc::channel();
     gx.with_ctx(move |ctx| {
         ctx.libstate.set(Entered(tx));

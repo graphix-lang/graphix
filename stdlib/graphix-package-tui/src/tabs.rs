@@ -5,7 +5,7 @@ use super::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::local::LPooled;
 use ratatui::{Frame, layout::Rect, widgets::Tabs};
@@ -21,17 +21,17 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct TabsW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
+pub(super) struct TabsW {
+    gx: GXHandle,
+    p: Props,
     titles: Vec<LineV>,
     tabs: Vec<(Value, TuiW)>,
-    tabs_ref: Ref<X>,
-    size: SizeReport<X>,
+    tabs_ref: Ref,
+    size: SizeReport,
 }
 
-impl<X: GXExt> TabsW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl TabsW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("tabs")?;
         let size = SizeReport::compile(&gx, &v).await?;
         let tabs_ref = gx.compile_field(&v, "tabs").await?;
@@ -63,7 +63,7 @@ impl<X: GXExt> TabsW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for TabsW<X> {
+impl TuiWidget for TabsW {
     async fn handle_event(&mut self, v: Value) -> Result<()> {
         let idx = self.selected();
         if let Some((_, child)) = self.tabs.get_mut(idx) {

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use arcstr::literal;
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::{
@@ -34,7 +34,7 @@ fn drain(mut rx: mpsc::Receiver<Batch>, out: mpsc::UnboundedSender<GXEvent>) {
 /// compiled while the subscriber is drained or, under `stall`, while a
 /// one-slot channel holds the last cycle's batch.
 async fn values(stall: bool) -> Result<(Option<Value>, Option<Value>, Option<Value>)> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, rx) = mpsc::channel::<Batch>(1);
     let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -84,14 +84,14 @@ async fn a_compile_in_the_send_loop_keeps_its_init() -> Result<()> {
 /// A runtime whose subscriber can stop taking batches, its events
 /// collected while it takes them.
 struct Rig {
-    gx: GXHandle<NoExt>,
+    gx: GXHandle,
     open: Arc<AtomicBool>,
     events: mpsc::UnboundedReceiver<GXEvent>,
 }
 
 impl Rig {
     async fn new() -> Result<Self> {
-        let ctx = GXRt::<NoExt>::new_state()?;
+        let ctx = GXRt::new_state()?;
         let (tx, mut rx) = mpsc::channel::<Batch>(1);
         let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
         let open = Arc::new(AtomicBool::new(true));
@@ -130,7 +130,7 @@ impl Rig {
         v
     }
 
-    async fn bind(&self, name: &str) -> Result<graphix_rt::Ref<NoExt>> {
+    async fn bind(&self, name: &str) -> Result<graphix_rt::Ref> {
         let env = self.gx.get_env().await?;
         self.gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from([name])).await
     }
@@ -191,7 +191,7 @@ async fn a_call_in_the_send_loop_lands_unprompted() -> Result<()> {
 /// the runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_owed_to_a_full_channel_arrives_when_it_drains() -> Result<()> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<Batch>(1);
     let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
     let _c = gx.compile(literal!("1")).await?;

@@ -44,7 +44,7 @@ use poolshark::global::GPooled;
 // Delete the import and those entries. Found by reading; not run. (rt-09)
 use serde_derive::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
-use std::{fmt, future, panic::AssertUnwindSafe, path::PathBuf, sync::Arc};
+use std::{fmt, panic::AssertUnwindSafe, path::PathBuf, sync::Arc};
 use tokio::{
     runtime::RuntimeFlavor,
     select,
@@ -78,54 +78,23 @@ impl fmt::Display for JitUnavailable {
 
 impl std::error::Error for JitUnavailable {}
 
-/// Trait to extend the event loop: `update_sources` polls the
-/// embedder's own async event sources between cycles. Packages deliver
-/// what they receive through variables the runtime watches
-/// (`Rt::watch_var`, `Rt::spawn_var`), which store it and wake its
-/// readers.
-// CR claude for eric: [structure/medium] `GXExt` has one implementor outside a test
-// (`NoExt`), its one method is called at one site (the run loop's select), and no
-// package in graphix or netidx uses it: packages deliver through `Rt::watch_var` and
-// `Rt::spawn_var`, as the comment above says. Its type parameter is carried by 290 `X:
-// GXExt` bounds in 67 files, by `Package<X>`, `CustomDisplay<X>`, `GXHandle<X>` and
-// `CompExp<X>`, and by the `Foo as Foo<GXRt<X>>` form of `defpackage!` that the book
-// has to teach. Delete the parameter; an embedder with its own event source spawns a
-// task that sets a ref. `Rt` likewise has one implementor, `GXRt`, behind 1113 `R: Rt`
-// bounds in 69 files; that seam keeps tokio out of the compiler, so it is a separate
-// and larger decision. Found by reading; not run. (a-packages-08)
-pub trait GXExt: Default + fmt::Debug + Send + Sync + 'static {
-    /// Update your custom event sources
-    ///
-    /// Your `update_sources` MUST be cancel safe.
-    fn update_sources(&mut self) -> impl Future<Output = Result<()>> + Send;
-}
-
-#[derive(Debug, Default)]
-pub struct NoExt;
-
-impl GXExt for NoExt {
-    async fn update_sources(&mut self) -> Result<()> {
-        future::pending().await
-    }
-}
-
 #[derive(Debug)]
-pub struct CompExp<X: GXExt> {
+pub struct CompExp {
     pub id: ExprId,
     pub typ: Type,
     pub output: bool,
-    rt: GXHandle<X>,
+    rt: GXHandle,
 }
 
-impl<X: GXExt> Drop for CompExp<X> {
+impl Drop for CompExp {
     fn drop(&mut self) {
         let _ = self.rt.0.tx.send(ToGX::Delete { id: self.id });
     }
 }
 
 #[derive(Debug)]
-pub struct CompRes<X: GXExt> {
-    pub exprs: SmallVec<[CompExp<X>; 1]>,
+pub struct CompRes {
+    pub exprs: SmallVec<[CompExp; 1]>,
     pub env: Env,
     /// The regions the runtime had fused when the compile ended, before a
     /// cycle ran what it compiled: a run-time bind fuses later.
@@ -141,22 +110,22 @@ pub struct CheckResult {
     pub ide: Ide,
 }
 
-pub struct Ref<X: GXExt> {
+pub struct Ref {
     pub id: ExprId,
     // the most recent value of the variable
     pub last: Option<Value>,
     pub bid: BindId,
     pub typ: Type,
-    rt: GXHandle<X>,
+    rt: GXHandle,
 }
 
-impl<X: GXExt> Drop for Ref<X> {
+impl Drop for Ref {
     fn drop(&mut self) {
         let _ = self.rt.0.tx.send(ToGX::Delete { id: self.id });
     }
 }
 
-impl<X: GXExt> Ref<X> {
+impl Ref {
     /// set the value of the ref `r <-`
     ///
     /// This will cause all nodes dependent on this id to update. This is the
@@ -222,13 +191,13 @@ pub fn field_id(v: &Value, name: &str) -> Result<BindId> {
 #[macro_export]
 macro_rules! props {
     ($vis:vis struct $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
-        $vis struct $name<X: $crate::GXExt> {
-            $(pub $field: $crate::TRef<X, $ty>,)*
+        $vis struct $name {
+            $(pub $field: $crate::TRef<$ty>,)*
         }
 
-        impl<X: $crate::GXExt> $name<X> {
+        impl $name {
             pub async fn compile(
-                gx: &$crate::GXHandle<X>,
+                gx: &$crate::GXHandle,
                 v: &$crate::__private::Value,
             ) -> $crate::__private::anyhow::Result<Self> {
                 use $crate::__private::anyhow::Context as _;
@@ -283,16 +252,16 @@ pub mod __private {
     pub use netidx_value::Value;
 }
 
-pub struct TRef<X: GXExt, T: FromValue> {
-    pub r: Ref<X>,
+pub struct TRef<T: FromValue> {
+    pub r: Ref,
     pub t: Option<T>,
 }
 
-impl<X: GXExt, T: FromValue> TRef<X, T> {
+impl<T: FromValue> TRef<T> {
     /// Create a new typed reference from `r`
     ///
     /// If conversion of `r` fails, return an error.
-    pub fn new(r: Ref<X>) -> Result<Self> {
+    pub fn new(r: Ref) -> Result<Self> {
         let t = r.last.clone().map(|v| v.cast_to()).transpose()?;
         Ok(TRef { r, t })
     }
@@ -324,7 +293,7 @@ impl<X: GXExt, T: FromValue> TRef<X, T> {
     }
 }
 
-impl<X: GXExt, T: Into<Value> + FromValue + Clone> TRef<X, T> {
+impl<T: Into<Value> + FromValue + Clone> TRef<T> {
     /// set the value of the tref `r <-`
     ///
     /// This will cause all nodes dependent on this id to update. This is the
@@ -358,8 +327,8 @@ fn check_args(typ: &FnType, env: &Env, args: &ValArray) -> Result<()> {
     Ok(())
 }
 
-pub struct Callable<X: GXExt> {
-    rt: GXHandle<X>,
+pub struct Callable {
+    rt: GXHandle,
     id: CallableId,
     lambda: LambdaId,
     env: Env,
@@ -369,13 +338,13 @@ pub struct Callable<X: GXExt> {
     pub answer: ExprId,
 }
 
-impl<X: GXExt> Drop for Callable<X> {
+impl Drop for Callable {
     fn drop(&mut self) {
         let _ = self.rt.0.tx.send(ToGX::DeleteCallable { id: self.id });
     }
 }
 
-impl<X: GXExt> Callable<X> {
+impl Callable {
     /// Get the id of this callable
     pub fn id(&self) -> CallableId {
         self.id
@@ -383,7 +352,7 @@ impl<X: GXExt> Callable<X> {
 
     /// Whether this call site was compiled for the lambda `v`
     pub fn is_for(&self, v: &Value) -> bool {
-        v.downcast_ref::<LambdaDef<GXRt<X>>>().is_some_and(|l| l.id == self.lambda)
+        v.downcast_ref::<LambdaDef<GXRt>>().is_some_and(|l| l.id == self.lambda)
     }
 
     /// Call the lambda with args
@@ -437,23 +406,23 @@ enum Settle {
     Sources,
 }
 
-enum ToGX<X: GXExt> {
+enum ToGX {
     GetEnv {
         res: oneshot::Sender<Env>,
     },
-    Debug(gx::debug::Op<X>),
+    Debug(gx::debug::Op),
     /// Run a closure with the runtime's ExecState; the bridge for
     /// handle-side consumers that need `ctx.libstate`.
     WithCtx {
-        f: Box<dyn FnOnce(&mut ExecState<GXRt<X>>) + Send>,
+        f: Box<dyn FnOnce(&mut ExecState<GXRt>) + Send>,
     },
     Delete {
         id: ExprId,
     },
     Load {
         path: Load,
-        rt: GXHandle<X>,
-        res: oneshot::Sender<Result<CompRes<X>>>,
+        rt: GXHandle,
+        res: oneshot::Sender<Result<CompRes>>,
     },
     Check {
         path: Load,
@@ -469,18 +438,18 @@ enum ToGX<X: GXExt> {
     },
     Compile {
         text: ArcStr,
-        rt: GXHandle<X>,
-        res: oneshot::Sender<Result<CompRes<X>>>,
+        rt: GXHandle,
+        res: oneshot::Sender<Result<CompRes>>,
     },
     CompileCallable {
         id: Value,
-        rt: GXHandle<X>,
-        res: oneshot::Sender<Result<Callable<X>>>,
+        rt: GXHandle,
+        res: oneshot::Sender<Result<Callable>>,
     },
     CompileRef {
         id: BindId,
-        rt: GXHandle<X>,
-        res: oneshot::Sender<Result<Ref<X>>>,
+        rt: GXHandle,
+        res: oneshot::Sender<Result<Ref>>,
     },
     Set {
         id: BindId,
@@ -625,8 +594,8 @@ pub struct EnvStats {
     pub restored: bool,
 }
 
-struct GXHandleInner<X: GXExt> {
-    tx: tmpsc::UnboundedSender<ToGX<X>>,
+struct GXHandleInner {
+    tx: tmpsc::UnboundedSender<ToGX>,
     /// The task that ends when the runtime has; `None` once a waiter has
     /// taken it. See [`GXHandle::ended`].
     task: Mutex<Option<JoinHandle<()>>>,
@@ -640,7 +609,7 @@ struct GXHandleInner<X: GXExt> {
     _gone: oneshot::Sender<()>,
 }
 
-impl<X: GXExt> Drop for GXHandleInner<X> {
+impl Drop for GXHandleInner {
     fn drop(&mut self) {
         // a pass still running stops at the flag, not at an await
         self.control.abort();
@@ -715,28 +684,28 @@ impl Drop for RuntimeThread {
 /// A handle to a running GX instance.
 ///
 /// Dropping the last handle shuts the runtime down.
-pub struct GXHandle<X: GXExt>(Arc<GXHandleInner<X>>);
+pub struct GXHandle(Arc<GXHandleInner>);
 
-impl<X: GXExt> fmt::Debug for GXHandle<X> {
+impl fmt::Debug for GXHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "GXHandle")
     }
 }
 
-impl<X: GXExt> Clone for GXHandle<X> {
+impl Clone for GXHandle {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<X: GXExt> GXHandle<X> {
+impl GXHandle {
     /// Run `f` with the runtime's `ExecState` on the runtime's thread and
     /// return its result; the accessor for handle-side consumers of
     /// `ctx.libstate`.
     pub async fn with_ctx<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&mut ExecState<GXRt<X>>) -> T + Send + 'static,
+        F: FnOnce(&mut ExecState<GXRt>) -> T + Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
         self.0
@@ -814,7 +783,7 @@ impl<X: GXExt> GXHandle<X> {
         }
     }
 
-    async fn exec<R, F: FnOnce(oneshot::Sender<R>) -> ToGX<X>>(&self, f: F) -> Result<R> {
+    async fn exec<R, F: FnOnce(oneshot::Sender<R>) -> ToGX>(&self, f: F) -> Result<R> {
         let (tx, rx) = oneshot::channel();
         self.0.tx.send(f(tx)).map_err(|_| self.stopped("runtime is dead"))?;
         Ok(rx.await.map_err(|_| self.stopped("runtime did not respond"))?)
@@ -928,7 +897,7 @@ impl<X: GXExt> GXHandle<X> {
     /// dropped their corresponding expressions will be deleted. Therefore, you
     /// can stop execution of the whole expression by dropping the returned
     /// `CompRes`.
-    pub async fn compile(&self, text: ArcStr) -> Result<CompRes<X>> {
+    pub async fn compile(&self, text: ArcStr) -> Result<CompRes> {
         Ok(self.exec(|tx| ToGX::Compile { text, res: tx, rt: self.clone() }).await??)
     }
 
@@ -938,7 +907,7 @@ impl<X: GXExt> GXHandle<X> {
     /// dropped their corresponding expressions will be
     /// deleted. Therefore, you can stop execution of the whole file
     /// by dropping the returned `CompRes`.
-    pub async fn load(&self, path: Load) -> Result<CompRes<X>> {
+    pub async fn load(&self, path: Load) -> Result<CompRes> {
         Ok(self.exec(|tx| ToGX::Load { path, res: tx, rt: self.clone() }).await??)
     }
 
@@ -975,7 +944,7 @@ impl<X: GXExt> GXHandle<X> {
     /// The program the runtime compiled or restored at construction
     /// (`GXConfig::program`), as `load` would have returned it; its
     /// compile error when it failed, `None` when none was configured.
-    pub async fn program(&self) -> Result<Option<CompRes<X>>> {
+    pub async fn program(&self) -> Result<Option<CompRes>> {
         let (root, env, fused) = self.exec(|res| ToGX::Program { res }).await?;
         match root {
             None => Ok(None),
@@ -1022,8 +991,7 @@ impl<X: GXExt> GXHandle<X> {
     /// nothing outstanding: no spawned or custom task, armed timer or
     /// live watch, so nothing but new input can start another cycle.
     /// Every update is already in the event stream. A program with a
-    /// standing source (a subscription, a server) never settles; an
-    /// extension's own sources (`GXExt::update_sources`) are not seen.
+    /// standing source (a subscription, a server) never settles.
     pub async fn wait_settled(&self) -> Result<()> {
         self.exec(|res| ToGX::WaitSettled { until: Settle::Sources, res }).await
     }
@@ -1068,7 +1036,7 @@ impl<X: GXExt> GXHandle<X> {
     ///
     /// This is how you call a lambda directly from rust. When the returned
     /// `Callable` is dropped the associated callsite will be delete.
-    pub async fn compile_callable(&self, id: Value) -> Result<Callable<X>> {
+    pub async fn compile_callable(&self, id: Value) -> Result<Callable> {
         Ok(self
             .exec(|tx| ToGX::CompileCallable { id, rt: self.clone(), res: tx })
             .await??)
@@ -1081,9 +1049,9 @@ impl<X: GXExt> GXHandle<X> {
     /// widget record arrives again and again unchanged.
     pub async fn update_callable(
         &self,
-        current: &mut Option<Callable<X>>,
+        current: &mut Option<Callable>,
         v: &Value,
-    ) -> Result<Option<Callable<X>>> {
+    ) -> Result<Option<Callable>> {
         match v {
             Value::Null => Ok(current.take()),
             v if current.as_ref().is_some_and(|c| c.is_for(v)) => Ok(None),
@@ -1094,7 +1062,7 @@ impl<X: GXExt> GXHandle<X> {
     /// Compile a ref to a bind id
     ///
     /// This will NOT return an error if the id isn't in the environment.
-    pub async fn compile_ref(&self, id: impl Into<BindId>) -> Result<Ref<X>> {
+    pub async fn compile_ref(&self, id: impl Into<BindId>) -> Result<Ref> {
         Ok(self
             .exec(|tx| ToGX::CompileRef { id: id.into(), res: tx, rt: self.clone() })
             .await??)
@@ -1102,7 +1070,7 @@ impl<X: GXExt> GXHandle<X> {
 
     /// Compile a ref to the bind id a widget value's struct holds in its
     /// field `name`.
-    pub async fn compile_field(&self, v: &Value, name: &str) -> Result<Ref<X>> {
+    pub async fn compile_field(&self, v: &Value, name: &str) -> Result<Ref> {
         self.compile_ref(field_id(v, name)?)
             .await
             .with_context(|| format!("field {name}"))
@@ -1116,7 +1084,7 @@ impl<X: GXExt> GXHandle<X> {
         env: &Env,
         scope: &Scope,
         name: &ModPath,
-    ) -> Result<Ref<X>> {
+    ) -> Result<Ref> {
         let id = env
             .lookup_bind(&scope.lexical, name)?
             .ok_or_else(|| anyhow!("no such value {name} in scope {}", scope.lexical))?
@@ -1240,7 +1208,7 @@ pub struct ProgramImage {
 
 #[derive(Builder)]
 #[builder(pattern = "owned")]
-pub struct GXConfig<X: GXExt> {
+pub struct GXConfig {
     /// See [`RegistrationImage`].
     #[builder(setter(strip_option), default)]
     registration: Option<RegistrationImage>,
@@ -1258,7 +1226,7 @@ pub struct GXConfig<X: GXExt> {
     #[builder(setter(strip_option), default)]
     trace: Option<(usize, u64)>,
     /// The execution context with any builtins already registered
-    ctx: ExecState<GXRt<X>>,
+    ctx: ExecState<GXRt>,
     /// The text of the root module
     #[builder(setter(strip_option), default)]
     root: Option<ArcStr>,
@@ -1289,12 +1257,12 @@ pub struct GXConfig<X: GXExt> {
     paused: bool,
 }
 
-impl<X: GXExt> GXConfig<X> {
+impl GXConfig {
     /// Create a new config
     pub fn builder(
-        ctx: ExecState<GXRt<X>>,
+        ctx: ExecState<GXRt>,
         sub: tmpsc::Sender<GPooled<Vec<GXEvent>>>,
-    ) -> GXConfigBuilder<X> {
+    ) -> GXConfigBuilder {
         GXConfigBuilder::default().ctx(ctx).sub(sub)
     }
 
@@ -1320,7 +1288,7 @@ impl<X: GXExt> GXConfig<X> {
     /// registered in `ctx`), or restores it from the registration image,
     /// then compiles `program` when one is given. With no root the
     /// runtime holds the language alone.
-    pub async fn start(self) -> Result<GXHandle<X>> {
+    pub async fn start(self) -> Result<GXHandle> {
         // The handle and the running `ExecState` share the control.
         let control = self.ctx.control.clone();
         if control.par_mode() == ParMode::Auto {

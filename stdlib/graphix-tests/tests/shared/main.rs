@@ -3,8 +3,7 @@
 //! (the global allocator or logger, an env var), measures the process or may
 //! abort it stays a target of its own beside this one.
 
-const TEST_REGISTER: &[&dyn graphix_package::Package<graphix_rt::NoExt>] =
-    graphix_package::package_refs!();
+const TEST_REGISTER: &[&dyn graphix_package::Package] = graphix_package::package_refs!();
 
 mod debugger;
 mod embedding;

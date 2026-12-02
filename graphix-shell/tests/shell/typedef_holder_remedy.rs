@@ -5,7 +5,6 @@
 
 use anyhow::Result;
 use graphix_compiler::expr::Load;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use std::fs;
 
@@ -15,7 +14,7 @@ async fn check(m: &str) -> Result<Option<String>> {
     fs::write(&main, "mod m;\n(m::f(1), m::f(\"s\"))\n")?;
     fs::write(dir.path().join("m.gx"), m)?;
     fs::write(dir.path().join("m.gxi"), "val f: fn(x: 'a) -> 'a;\n")?;
-    let checked = ShellBuilder::<NoExt>::default()
+    let checked = ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::File(main)))
         .build()?

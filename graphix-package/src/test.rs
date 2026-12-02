@@ -1304,7 +1304,7 @@ version = \"1.0.95\"
 
 mod source_package {
     use super::super::{SourcePackage, register_packages_with_source};
-    use graphix_rt::{GXRt, NoExt};
+    use graphix_rt::GXRt;
     use std::fs;
 
     #[test]
@@ -1405,7 +1405,7 @@ mod source_package {
             SourcePackage::parse(&format!("dup={}", a.display())).unwrap(),
             SourcePackage::parse(&format!("dup={}", b.display())).unwrap(),
         ];
-        let mut ctx = GXRt::<NoExt>::new_state().unwrap();
+        let mut ctx = GXRt::new_state().unwrap();
         let err =
             register_packages_with_source(&mut ctx, std::iter::empty(), &pkgs, None)
                 .err()

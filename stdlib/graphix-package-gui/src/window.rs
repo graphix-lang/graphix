@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, Ref, TRef};
+use graphix_rt::{GXHandle, Ref, TRef};
 use iced_core::{mouse, touch};
 use iced_runtime::user_interface::Cache;
 use netidx::publisher::Value;
@@ -26,19 +26,19 @@ pub enum Changed {
 }
 
 /// Resolved window state — all refs compiled but no OS window yet.
-pub struct ResolvedWindow<X: GXExt> {
-    pub gx: GXHandle<X>,
-    pub title: TRef<X, ArcStr>,
-    pub size: TRef<X, WindowSizeV>,
-    pub theme: TRef<X, ThemeV>,
-    pub icon: TRef<X, ImageSourceV>,
+pub struct ResolvedWindow {
+    pub gx: GXHandle,
+    pub title: TRef<ArcStr>,
+    pub size: TRef<WindowSizeV>,
+    pub theme: TRef<ThemeV>,
+    pub icon: TRef<ImageSourceV>,
     pub decoded_icon: Option<winit::window::Icon>,
-    pub content: Child<X>,
+    pub content: Child,
 }
 
-impl<X: GXExt> ResolvedWindow<X> {
+impl ResolvedWindow {
     /// Compile a window struct value into resolved refs without creating an OS window.
-    pub async fn compile(gx: GXHandle<X>, source: Value) -> Result<Self> {
+    pub async fn compile(gx: GXHandle, source: Value) -> Result<Self> {
         let (content, icon, size, theme, title) = try_join!(
             Child::field(&gx, &source, "content"),
             gx.compile_field(&source, "icon"),
@@ -100,10 +100,10 @@ impl<X: GXExt> ResolvedWindow<X> {
     /// TrackedWindow.
     pub fn into_tracked(
         self,
-        window_ref: Ref<X>,
+        window_ref: Ref,
         window: Arc<Window>,
         surface: WindowSurface,
-    ) -> TrackedWindow<X> {
+    ) -> TrackedWindow {
         TrackedWindow {
             window_ref,
             props: self,
@@ -124,7 +124,7 @@ impl<X: GXExt> ResolvedWindow<X> {
 }
 
 /// The icon `icon` names, or none when it names none or fails to decode.
-fn window_icon<X: GXExt>(icon: &TRef<X, ImageSourceV>) -> Option<winit::window::Icon> {
+fn window_icon(icon: &TRef<ImageSourceV>) -> Option<winit::window::Icon> {
     icon.t.as_ref().and_then(|s| match s.decode_icon() {
         Ok(i) => i,
         Err(e) => {
@@ -153,10 +153,10 @@ pub fn track_cursor(cursor: &mut mouse::Cursor, ev: &iced_core::Event) {
 }
 
 /// Per-window state tracking.
-pub struct TrackedWindow<X: GXExt> {
-    pub window_ref: Ref<X>,
+pub struct TrackedWindow {
+    pub window_ref: Ref,
     /// What the window's value says it is, replaced whole when it changes.
-    pub props: ResolvedWindow<X>,
+    pub props: ResolvedWindow,
     pub window: Arc<Window>,
     pub surface: WindowSurface,
     /// The interface's state between frames.
@@ -175,7 +175,7 @@ pub struct TrackedWindow<X: GXExt> {
     pub last_render: Instant,
 }
 
-impl<X: GXExt> TrackedWindow<X> {
+impl TrackedWindow {
     /// The runtime is idle: the widgets judge the sends they wait on.
     pub fn idle(&mut self) {
         self.needs_redraw |= self.props.content.w.idle();

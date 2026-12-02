@@ -4,14 +4,14 @@
 use anyhow::Result;
 use arcstr::literal;
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXRt};
 use poolshark::global::GPooled;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// The time to drop `n` refs to one variable, oldest first.
 async fn drop_refs(n: usize) -> Result<Duration> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let gx = GXConfig::builder(ctx, tx).build()?.start().await?;

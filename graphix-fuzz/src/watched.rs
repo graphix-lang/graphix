@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use compact_str::format_compact;
 use graphix_rt::{
-    GXHandle, NoExt,
+    GXHandle,
     debug::{
         Client, Debugger,
         proto::{Command, Outcome, Reply},
@@ -59,7 +59,7 @@ impl Watcher {
 /// cycle, watch every binding the program wrote, and let it run: each
 /// cycle then looks at every watch, tells the session what fired, and
 /// keeps its log, and the session prints each event for its client.
-pub(crate) async fn watch_all(rt: &GXHandle<NoExt>) -> Result<Watcher> {
+pub(crate) async fn watch_all(rt: &GXHandle) -> Result<Watcher> {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     let debugger = Debugger::new(rt.clone());
     let served = tokio::spawn(async move { debugger.serve(theirs).await });

@@ -6,7 +6,7 @@ use super::{
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;
@@ -203,15 +203,15 @@ impl LineData {
     }
 }
 
-struct DatasetW<X: GXExt> {
-    p: DatasetProps<X>,
-    data_ref: Ref<X>,
+struct DatasetW {
+    p: DatasetProps,
+    data_ref: Ref,
     data: Vec<(f64, f64)>,
     line: LineData,
 }
 
-impl<X: GXExt> DatasetW<X> {
-    async fn compile(gx: &GXHandle<X>, v: Value) -> Result<Self> {
+impl DatasetW {
+    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
         let p = DatasetProps::compile(gx, &v).await.context("dataset")?;
         let mut t = Self {
             p,
@@ -289,15 +289,15 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct ChartW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    datasets_ref: Ref<X>,
-    datasets: Vec<(Value, DatasetW<X>)>,
+pub(super) struct ChartW {
+    gx: GXHandle,
+    p: Props,
+    datasets_ref: Ref,
+    datasets: Vec<(Value, DatasetW)>,
 }
 
-impl<X: GXExt> ChartW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl ChartW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("chart")?;
         let datasets_ref = gx.compile_field(&v, "datasets").await?;
         let mut t = Self { gx, p, datasets_ref, datasets: vec![] };
@@ -314,7 +314,7 @@ impl<X: GXExt> ChartW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for ChartW<X> {
+impl TuiWidget for ChartW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,
@@ -454,8 +454,7 @@ mod tests {
         );
     }
 
-    async fn line_series()
-    -> Result<(graphix_package_core::testing::Fixture, DatasetW<graphix_rt::NoExt>)> {
+    async fn line_series() -> Result<(graphix_package_core::testing::Fixture, DatasetW)> {
         use graphix_package_core::testing::Fixture;
         let (f, value) = Fixture::new(
             "use tui::chart::dataset; let result = dataset(#graph_type: &`Line, #marker: &`Braille, &[(0.75, 9.6), (1.05, 30.0), (1.35, 9.6)])",

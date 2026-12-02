@@ -11,7 +11,7 @@ pub mod proto;
 pub use client::Client;
 
 use crate::{
-    CompExp, CompRes, GXExt, GXHandle, ToGX,
+    CompExp, CompRes, GXHandle, ToGX,
     gx::debug::{
         Fired, Fused, Held, Logged, Named, Op, Paused, State, Stop, Watching, Why,
         authored, held,
@@ -68,18 +68,18 @@ fn show_type(typ: &Type) -> CompactString {
 
 /// The debugger of one runtime. Cloning it is cheap; each connection it
 /// serves is a session of its own.
-pub struct Debugger<X: GXExt> {
-    gx: GXHandle<X>,
+pub struct Debugger {
+    gx: GXHandle,
     show: ShowType,
     /// What its sessions' evals bound and declared, held so it lives as
     /// long as the debugger: a later session reads what an earlier one
     /// bound.
-    kept: Arc<Mutex<Vec<CompExp<X>>>>,
+    kept: Arc<Mutex<Vec<CompExp>>>,
     /// What the embedder calls the program ([`Self::named`]).
     name: Option<ArcStr>,
 }
 
-impl<X: GXExt> Clone for Debugger<X> {
+impl Clone for Debugger {
     fn clone(&self) -> Self {
         Self {
             gx: self.gx.clone(),
@@ -90,8 +90,8 @@ impl<X: GXExt> Clone for Debugger<X> {
     }
 }
 
-impl<X: GXExt> Debugger<X> {
-    pub fn new(gx: GXHandle<X>) -> Self {
+impl Debugger {
+    pub fn new(gx: GXHandle) -> Self {
         Self { gx, show: show_type, kept: Arc::new(Mutex::new(Vec::new())), name: None }
     }
 
@@ -194,19 +194,19 @@ impl<X: GXExt> Debugger<X> {
 }
 
 /// A session the runtime knows of, detached when dropped.
-struct Attached<X: GXExt> {
-    gx: GXHandle<X>,
+struct Attached {
+    gx: GXHandle,
     id: SessionId,
 }
 
-impl<X: GXExt> Attached<X> {
-    fn op(&self, op: Op<X>) -> Result<()> {
+impl Attached {
+    fn op(&self, op: Op) -> Result<()> {
         let sent = self.gx.0.tx.send(ToGX::Debug(op));
         sent.map_err(|_| self.gx.stopped("runtime is dead"))
     }
 }
 
-impl<X: GXExt> Drop for Attached<X> {
+impl Drop for Attached {
     fn drop(&mut self) {
         let _ = self.op(Op::Detach { session: self.id });
     }
@@ -214,23 +214,23 @@ impl<X: GXExt> Drop for Attached<X> {
 
 /// The value an `eval` shows: its last expression, where that has one,
 /// and what its values print under. The next `eval` deletes it.
-struct Shown<X: GXExt> {
+struct Shown {
     eval: u64,
     env: Env,
-    expr: CompExp<X>,
+    expr: CompExp,
 }
 
-struct Session<X: GXExt, W> {
-    attached: Attached<X>,
+struct Session<W> {
+    attached: Attached,
     /// Where the runtime will tell this session things, until its first
     /// request, which attaches it.
     joining: Option<UnboundedSender<Fired>>,
     show: ShowType,
     out: W,
     events: UnboundedReceiver<Fired>,
-    shown: Option<Shown<X>>,
+    shown: Option<Shown>,
     /// What evals bound and declared ([`Debugger`]'s).
-    kept: Arc<Mutex<Vec<CompExp<X>>>>,
+    kept: Arc<Mutex<Vec<CompExp>>>,
     /// The evals and watches numbered so far.
     made: u64,
     /// The cycles and holds waited for so far.
@@ -418,7 +418,7 @@ fn source(s: &BindSource) -> proto::Source {
     }
 }
 
-impl<X: GXExt, W: AsyncWrite + Unpin> Session<X, W> {
+impl<W: AsyncWrite + Unpin> Session<W> {
     async fn send<T: Serialize>(&mut self, msg: &T) -> Result<()> {
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
@@ -732,7 +732,7 @@ impl<X: GXExt, W: AsyncWrite + Unpin> Session<X, W> {
         bail!("{}", msg.as_str())
     }
 
-    async fn compile(&mut self, text: ArcStr) -> Result<CompRes<X>> {
+    async fn compile(&mut self, text: ArcStr) -> Result<CompRes> {
         let gx = self.attached.gx.clone();
         let session = self.attached.id;
         gx.exec(|res| ToGX::Debug(Op::Eval { session, text, rt: gx.clone(), res }))

@@ -5,17 +5,17 @@ use super::{
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::Value;
 
-pub(crate) struct ContextMenuW<X: GXExt> {
-    gx: GXHandle<X>,
-    child: Child<X>,
-    items: MenuItems<X>,
+pub(crate) struct ContextMenuW {
+    gx: GXHandle,
+    child: Child,
+    items: MenuItems,
 }
 
-impl<X: GXExt> ContextMenuW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl ContextMenuW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (child, items) = try_join!(
             Child::field(&gx, &source, "child"),
             MenuItems::field(&gx, &source, "items"),
@@ -25,8 +25,8 @@ impl<X: GXExt> ContextMenuW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for ContextMenuW<X> {
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+impl GuiWidget for ContextMenuW {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
         f(&mut self.child.w);
     }
 

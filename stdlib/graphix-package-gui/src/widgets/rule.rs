@@ -1,7 +1,7 @@
 use super::{GuiW, GuiWidget, IcedElement};
 use anyhow::{Context, Result};
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget::rule;
 use netidx::publisher::Value;
 
@@ -11,17 +11,17 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct HorizontalRuleW<X: GXExt>(HorizontalProps<X>);
+pub(crate) struct HorizontalRuleW(HorizontalProps);
 
-impl<X: GXExt> HorizontalRuleW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl HorizontalRuleW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let p =
             HorizontalProps::compile(&gx, &source).await.context("horizontal_rule")?;
         Ok(GuiW::new(Self(p)))
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for HorizontalRuleW<X> {
+impl GuiWidget for HorizontalRuleW {
     fn handle_update(
         &mut self,
         _rt: &tokio::runtime::Handle,
@@ -42,16 +42,16 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct VerticalRuleW<X: GXExt>(VerticalProps<X>);
+pub(crate) struct VerticalRuleW(VerticalProps);
 
-impl<X: GXExt> VerticalRuleW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl VerticalRuleW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let p = VerticalProps::compile(&gx, &source).await.context("vertical_rule")?;
         Ok(GuiW::new(Self(p)))
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for VerticalRuleW<X> {
+impl GuiWidget for VerticalRuleW {
     fn handle_update(
         &mut self,
         _rt: &tokio::runtime::Handle,

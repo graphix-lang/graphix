@@ -32,7 +32,7 @@ use graphix_compiler::{
 };
 use graphix_package::Package;
 use graphix_package_core::testing::{TestCtx, TestState, config};
-use graphix_rt::{CompRes, GXConfigBuilder, GXEvent, NoExt, RegistrationImage};
+use graphix_rt::{CompRes, GXConfigBuilder, GXEvent, RegistrationImage};
 // CR claude for claude: [structure/low] The fuzzer depends on the networking `netidx`
 // crate only for these re-exports (here, schedule.rs, trace.rs); mutate.rs already uses
 // `netidx_value::Value`. Import `netidx_value::{Value, ValArray}` and drop `netidx`
@@ -49,7 +49,7 @@ use tokio::sync::{mpsc, oneshot};
 /// Every stdlib package, so generated programs can use the whole
 /// language surface. Mirrors `graphix-tests`'s `TEST_REGISTER` (which is
 /// `#[cfg(test)]`-gated and so not importable).
-pub const REGISTER: &[&dyn Package<NoExt>] = graphix_package::package_refs!();
+pub const REGISTER: &[&dyn Package] = graphix_package::package_refs!();
 
 pub use graphix_package_core::testing::Mode;
 
@@ -514,7 +514,7 @@ fn session_config(
     limits: Limits,
     sub: mpsc::Sender<poolshark::global::GPooled<Vec<GXEvent>>>,
     seed: impl FnOnce(&mut TestState),
-) -> anyhow::Result<GXConfigBuilder<NoExt>> {
+) -> anyhow::Result<GXConfigBuilder> {
     let resolver = VfsResolver::new(subj.table.clone());
     let cfg = config(sub, REGISTER, vec![resolver], move |ctx| {
         seed(ctx);
@@ -628,7 +628,7 @@ async fn compile_with_stats(code: &str, mode: Mode, timeout: Duration) -> Compil
 
 /// The program a runtime compiled or restored at construction, as a
 /// compile verdict.
-async fn program_result(ctx: &TestCtx) -> anyhow::Result<CompRes<NoExt>> {
+async fn program_result(ctx: &TestCtx) -> anyhow::Result<CompRes> {
     ctx.rt.program().await.and_then(|p| p.ok_or_else(|| anyhow::anyhow!("no program")))
 }
 
@@ -828,7 +828,7 @@ async fn drive_inner(
     // `sched.inputs()` and, on `Route::InLanguage`, `c.args()`, keyed by the owned
     // names, and run one loop over `sched.epochs` chained with `c.epochs`. Found by
     // reading; not run. (fuzz-lib-a-06)
-    let mut refs: AHashMap<&str, graphix_rt::Ref<NoExt>> = AHashMap::new();
+    let mut refs: AHashMap<&str, graphix_rt::Ref> = AHashMap::new();
     for (name, _) in sched.inputs() {
         let scope = input_scope(&compiled.env, &name);
         let path = graphix_compiler::expr::ModPath::from([name.as_str()]);
@@ -860,7 +860,7 @@ async fn drive_inner(
     if let Some(c) = spec {
         match route {
             Route::InLanguage => {
-                let mut arefs: AHashMap<String, graphix_rt::Ref<NoExt>> = AHashMap::new();
+                let mut arefs: AHashMap<String, graphix_rt::Ref> = AHashMap::new();
                 for (name, _) in c.args() {
                     let scope = input_scope(&compiled.env, &name);
                     let path = graphix_compiler::expr::ModPath::from([name.as_str()]);

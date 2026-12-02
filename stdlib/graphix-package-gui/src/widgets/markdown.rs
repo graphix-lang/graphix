@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -17,15 +17,15 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct MarkdownW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    on_link: Handler<X>,
+pub(crate) struct MarkdownW {
+    gx: GXHandle,
+    p: Props,
+    on_link: Handler,
     items: Vec<widget::markdown::Item>,
 }
 
-impl<X: GXExt> MarkdownW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl MarkdownW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, on_link) = try_join!(
             Props::compile(&gx, &source),
             Handler::field(&gx, &source, "on_link"),
@@ -36,8 +36,8 @@ impl<X: GXExt> MarkdownW<X> {
     }
 }
 
-impl<X: GXExt> MarkdownW<X> {
-    fn parse(p: &Props<X>) -> Vec<widget::markdown::Item> {
+impl MarkdownW {
+    fn parse(p: &Props) -> Vec<widget::markdown::Item> {
         match p.content.t.as_deref() {
             Some(s) => widget::markdown::parse(s).collect(),
             None => vec![],
@@ -45,7 +45,7 @@ impl<X: GXExt> MarkdownW<X> {
     }
 }
 
-impl<X: GXExt> super::GuiWidget<X> for MarkdownW<X> {
+impl super::GuiWidget for MarkdownW {
     fn handle_update(
         &mut self,
         rt: &tokio::runtime::Handle,

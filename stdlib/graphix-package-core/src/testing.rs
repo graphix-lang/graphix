@@ -11,7 +11,7 @@ use graphix_compiler::{
     typ::Type,
 };
 use graphix_rt::{
-    Callable, CompRes, GXConfig, GXConfigBuilder, GXEvent, GXHandle, GXRt, NoExt, Ref,
+    Callable, CompRes, GXConfig, GXConfigBuilder, GXEvent, GXHandle, GXRt, Ref,
     RegistrationImage,
 };
 use netidx::publisher::Value;
@@ -25,7 +25,7 @@ use tokio::{
 };
 
 pub struct TestCtx {
-    pub rt: GXHandle<NoExt>,
+    pub rt: GXHandle,
 }
 
 /// The fusion outcome a [`run!`] fixture asserts for its program,
@@ -92,7 +92,7 @@ pub fn check_fuse_expectation(observed: FuseObserved, expect: FuseExpect) {
 
 impl TestCtx {
     /// Start the runtime `cfg` configures ([`config`]).
-    pub async fn start(cfg: GXConfigBuilder<NoExt>) -> Result<Self> {
+    pub async fn start(cfg: GXConfigBuilder) -> Result<Self> {
         let st = std::time::Instant::now();
         let rt = cfg.build()?.start().await?;
         log::info!("runtime start time: {:?}", st.elapsed());
@@ -113,7 +113,7 @@ impl TestCtx {
 /// A package instance to register into a test context. (Packages are ZSTs, so
 /// `&'static dyn` references are free.) Test registries are built by the
 /// `graphix_package::package_refs!()` macro.
-pub type PackageRef = &'static dyn graphix_package::Package<NoExt>;
+pub type PackageRef = &'static dyn graphix_package::Package;
 
 /// A test runtime's configuration: `register`'s packages registered,
 /// `setup` run over the context, their root and `resolvers` (after the
@@ -126,7 +126,7 @@ pub fn config(
     register: &[PackageRef],
     resolvers: Vec<ResolverRef>,
     setup: impl FnOnce(&mut TestState),
-) -> Result<GXConfigBuilder<NoExt>> {
+) -> Result<GXConfigBuilder> {
     Ok(configure(sub, register, resolvers, setup)?.0)
 }
 
@@ -137,7 +137,7 @@ fn configure(
     register: &[PackageRef],
     resolvers: Vec<ResolverRef>,
     setup: impl FnOnce(&mut TestState),
-) -> Result<(GXConfigBuilder<NoExt>, ArcStr)> {
+) -> Result<(GXConfigBuilder, ArcStr)> {
     let _ = env_logger::try_init();
     // A fixture that recurses without end must abort instead of
     // eating the box; an explicit GRAPHIX_STACK_BUDGET still wins.
@@ -148,7 +148,7 @@ fn configure(
     // a process-internal netidx of its own, on demand: tests may reuse
     // paths.
     let st = std::time::Instant::now();
-    let mut ctx = GXRt::<NoExt>::new_state()?;
+    let mut ctx = GXRt::new_state()?;
     log::info!("context creation time: {:?}", st.elapsed());
     let st = std::time::Instant::now();
     let (modules, root) =
@@ -577,7 +577,7 @@ pub async fn run_tempdir_fixture(
 
 /// Compile `{ mod test; test::result }`, the expression a fixture's
 /// value is read from; it lives as long as the returned `CompRes`.
-pub async fn compile_result(ctx: &TestCtx) -> Result<CompRes<NoExt>> {
+pub async fn compile_result(ctx: &TestCtx) -> Result<CompRes> {
     ctx.rt.compile(arcstr::literal!("{ mod test; test::result }")).await
 }
 
@@ -628,11 +628,7 @@ pub async fn observed(ctx: &TestCtx, typ: &Type, v: Value) -> Result<Value> {
 }
 
 /// The next update of `id`, as [`data`].
-pub async fn next_update(
-    rt: &GXHandle<NoExt>,
-    rx: &mut Events,
-    id: ExprId,
-) -> Result<Value> {
+pub async fn next_update(rt: &GXHandle, rx: &mut Events, id: ExprId) -> Result<Value> {
     next_update_raw(rt, rx, id).await.map(data)
 }
 
@@ -641,7 +637,7 @@ pub async fn next_update(
 /// it; otherwise the wait lasts as long as the program's work does under
 /// the box's load, up to [`HANG_GUARD`].
 pub async fn next_update_raw(
-    rt: &GXHandle<NoExt>,
+    rt: &GXHandle,
     rx: &mut Events,
     id: ExprId,
 ) -> Result<Value> {
@@ -653,7 +649,7 @@ pub async fn next_update_raw(
 
 /// [`next_update_raw`], `None` where the runtime settles first.
 async fn next_update_or_settle(
-    rt: &GXHandle<NoExt>,
+    rt: &GXHandle,
     rx: &mut Events,
     id: ExprId,
 ) -> Result<Option<Value>> {
@@ -693,7 +689,7 @@ fn update_of(batch: &mut GPooled<Vec<GXEvent>>, id: ExprId) -> Option<Value> {
 
 /// Every update of `id` as `until` says, each wait as [`next_update`]'s.
 pub async fn updates_until(
-    rt: &GXHandle<NoExt>,
+    rt: &GXHandle,
     rx: &mut Events,
     id: ExprId,
     until: Collect,
@@ -725,7 +721,7 @@ enum Window {
 /// Every update of `id` until the runtime settles, or, with a `quiet`
 /// window, until it is idle and none arrives for the window.
 async fn updates_until_settled(
-    rt: &GXHandle<NoExt>,
+    rt: &GXHandle,
     rx: &mut Events,
     id: ExprId,
     quiet: Option<Duration>,
@@ -944,10 +940,10 @@ pub fn find_bind_id(env: &Env, name: &str) -> Result<BindId> {
 /// Compile the lambda bound to `name` into a callable. The `Ref` and the
 /// `Callable` keep it alive: the caller holds both while it uses the id.
 pub async fn compile_named_callable(
-    gx: &GXHandle<NoExt>,
+    gx: &GXHandle,
     env: &Env,
     name: &str,
-) -> Result<(Ref<NoExt>, Callable<NoExt>)> {
+) -> Result<(Ref, Callable)> {
     let bid = find_bind_id(env, name)?;
     let r = gx.compile_ref(bid).await.with_context(|| format!("compile_ref {name}"))?;
     let val = r.last.clone().with_context(|| format!("no value for {name}"))?;
@@ -959,19 +955,19 @@ pub async fn compile_named_callable(
 }
 
 /// The state a test's setup closure is handed before the runtime starts.
-pub type TestState = graphix_compiler::ExecState<GXRt<NoExt>>;
+pub type TestState = graphix_compiler::ExecState<GXRt>;
 
 /// What every widget harness holds beside its widget tree: the runtime, the
 /// program `/test.gx` compiled as `test::result`, its update channel, the
 /// variables the test watches and the callables it made, kept alive.
 pub struct Fixture {
     _ctx: TestCtx,
-    pub gx: GXHandle<NoExt>,
-    pub compiled: CompRes<NoExt>,
+    pub gx: GXHandle,
+    pub compiled: CompRes,
     pub rx: mpsc::Receiver<GPooled<Vec<GXEvent>>>,
     pub watches: Watches,
-    refs: Vec<Ref<NoExt>>,
-    callables: Vec<Callable<NoExt>>,
+    refs: Vec<Ref>,
+    callables: Vec<Callable>,
 }
 
 impl Fixture {
@@ -1046,7 +1042,7 @@ impl Fixture {
 /// their latest values.
 #[derive(Default)]
 pub struct Watches {
-    refs: Vec<graphix_rt::Ref<NoExt>>,
+    refs: Vec<graphix_rt::Ref>,
     values: nohash::IntMap<ExprId, Value>,
     names: ahash::AHashMap<String, ExprId>,
 }
@@ -1055,7 +1051,7 @@ impl Watches {
     /// Watch the module-qualified variable `name`; its value as it stands.
     pub async fn watch(
         &mut self,
-        gx: &graphix_rt::GXHandle<NoExt>,
+        gx: &graphix_rt::GXHandle,
         env: &Env,
         name: &str,
     ) -> Result<Value> {
@@ -1085,7 +1081,7 @@ impl Watches {
 /// with nothing left to deliver; answers whether `deliver` reported a
 /// change and when the last update came.
 pub async fn drain_idle(
-    gx: &graphix_rt::GXHandle<NoExt>,
+    gx: &graphix_rt::GXHandle,
     rx: &mut Events,
     mut deliver: impl AsyncFnMut(ExprId, Value) -> Result<bool>,
 ) -> Result<(bool, Option<Instant>)> {
@@ -1099,7 +1095,7 @@ pub async fn drain_idle(
 /// [`drain_idle`] handing `on_event` every event in order, a
 /// [`GXEvent::Idle`] included.
 pub async fn drain_events(
-    gx: &graphix_rt::GXHandle<NoExt>,
+    gx: &graphix_rt::GXHandle,
     rx: &mut Events,
     mut on_event: impl AsyncFnMut(GXEvent) -> Result<bool>,
 ) -> Result<(bool, Option<Instant>)> {

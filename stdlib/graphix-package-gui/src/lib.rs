@@ -10,10 +10,9 @@ use graphix_compiler::{
     typ::{Mutability, Type},
 };
 use graphix_package::{CustomDisplay, Stop};
-use graphix_rt::{CompExp, GXExt, GXHandle};
+use graphix_rt::{CompExp, GXHandle};
 use log::error;
 use netidx::publisher::Value;
-use std::marker::PhantomData;
 use tokio::sync::oneshot;
 use triomphe::Arc;
 use winit::{event_loop::EventLoopProxy, window::WindowId};
@@ -80,10 +79,9 @@ pub(crate) static REDRAW_WAKER: std::sync::OnceLock<RedrawWaker> =
 // end a later session. probe:
 // design/review-2026-11-16/repro/gui-core-sigterm-at-start-orphans-event-loop.sh
 // (gui-core-03)
-struct Gui<X: GXExt> {
+struct Gui {
     proxy: EventLoopProxy<ToGui>,
     done: oneshot::Receiver<()>,
-    ph: PhantomData<X>,
 }
 
 async fn wait_for_stop(rx: oneshot::Receiver<()>, done: &mut oneshot::Receiver<()>) {
@@ -113,11 +111,11 @@ mod shutdown_tests {
     }
 }
 
-impl<X: GXExt> Gui<X> {
+impl Gui {
     async fn start(
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         _env: Env,
-        root: CompExp<X>,
+        root: CompExp,
         stop: Stop,
         run_on_main: graphix_package::MainThreadHandle,
     ) -> Result<Self> {
@@ -132,7 +130,7 @@ impl<X: GXExt> Gui<X> {
             }))
             .context("a gui needs the main thread")?;
         let proxy = proxy_rx.await.context("the event loop did not start")??;
-        Ok(Self { proxy, done, ph: PhantomData })
+        Ok(Self { proxy, done })
     }
 
     fn update(&self, id: ExprId, v: Value) {
@@ -143,7 +141,7 @@ impl<X: GXExt> Gui<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> CustomDisplay<X> for Gui<X> {
+impl CustomDisplay for Gui {
     async fn clear(&mut self) {
         if !matches!(self.done.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return;
@@ -184,7 +182,7 @@ graphix_derive::defpackage! {
         })
     },
     init_custom => |gx, env, stop, e, run_on_main| {
-        Ok(Box::new(Gui::<X>::start(gx, env.clone(), e, stop, run_on_main).await?))
+        Ok(Box::new(Gui::start(gx, env.clone(), e, stop, run_on_main).await?))
     },
     shutdown => || clipboard::release(),
 }

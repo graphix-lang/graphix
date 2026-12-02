@@ -369,7 +369,7 @@ graphix_derive::defpackage! {
         array_zip,
         array_unzip,
         array_flatten,
-        Group as Group<GXRt<X>>,
+        Group as Group<GXRt>,
         Iter,
         IterQ,
         array_push_back,

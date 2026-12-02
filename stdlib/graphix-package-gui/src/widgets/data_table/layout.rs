@@ -13,12 +13,11 @@ use super::{
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
-use graphix_rt::GXExt;
 use netidx::{path::Path, protocol::valarray::ValArray, publisher::Value};
 use poolshark::local::LPooled;
 use std::collections::hash_map::Entry;
 
-impl<X: GXExt> DataTableW<X> {
+impl DataTableW {
     /// The rows drawn: from `first_row`, as many as reach into the body,
     /// the clipped last one included.
     pub(super) fn display_row_range(&self) -> (usize, usize) {

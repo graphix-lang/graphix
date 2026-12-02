@@ -18,7 +18,6 @@ use graphix_compiler::{
     },
 };
 use graphix_package::MainThreadHandle;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use poolshark::local::LPooled;
 use std::{
@@ -712,7 +711,7 @@ fn run_child(shape: &str, depth: usize, mode: &str) {
                     .expect("runtime");
                 rt.block_on(async {
                     let shell = |cache| {
-                        ShellBuilder::<NoExt>::default()
+                        ShellBuilder::default()
                             .cache(cache)
                             .enable_flags(match mode {
                                 "nofusion" => CFlag::FusionDisabled.into(),

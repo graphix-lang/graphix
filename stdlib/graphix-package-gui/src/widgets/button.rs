@@ -3,7 +3,7 @@ use crate::types::{LengthV, PaddingV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -16,15 +16,15 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct ButtonW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    on_press: Handler<X>,
-    child: Child<X>,
+pub(crate) struct ButtonW {
+    gx: GXHandle,
+    p: Props,
+    on_press: Handler,
+    child: Child,
 }
 
-impl<X: GXExt> ButtonW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl ButtonW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, on_press, child) = try_join!(
             Props::compile(&gx, &source),
             Handler::field(&gx, &source, "on_press"),
@@ -35,8 +35,8 @@ impl<X: GXExt> ButtonW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for ButtonW<X> {
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+impl GuiWidget for ButtonW {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
         f(&mut self.child.w);
     }
 

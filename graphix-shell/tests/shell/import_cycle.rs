@@ -3,7 +3,6 @@
 //! missing, not a stack overflow.
 
 use graphix_compiler::expr::Load;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use std::fs;
 
@@ -15,7 +14,7 @@ async fn two_files_importing_each_other() {
     fs::create_dir_all(&dir).expect("tempdir");
     fs::write(dir.join("a.gx"), "mod b;\nlet x = b::y").expect("write a.gx");
     fs::write(dir.join("b.gx"), "mod a;\nlet y = 1").expect("write b.gx");
-    let checked = ShellBuilder::<NoExt>::default()
+    let checked = ShellBuilder::default()
         .mode(Mode::Check(Load::File(dir.join("a.gx"))))
         .cache(CacheMode::Off)
         .build()
@@ -40,7 +39,7 @@ async fn a_directory_linked_into_itself() {
     std::os::unix::fs::symlink(".", dir.join("m")).expect("symlink");
     fs::write(dir.join("main.gx"), "mod m;\n1").expect("write main.gx");
     fs::write(dir.join("m.gx"), "mod m;\nlet a = 1").expect("write m.gx");
-    let checked = ShellBuilder::<NoExt>::default()
+    let checked = ShellBuilder::default()
         .mode(Mode::Check(Load::File(dir.join("main.gx"))))
         .cache(CacheMode::Off)
         .build()
@@ -66,7 +65,7 @@ async fn submodules_beside_a_non_utf8_path() {
     fs::write(dir.join("main.gx"), "mod a;\na::x").expect("write main.gx");
     fs::write(dir.join("a.gx"), "mod b;\nlet x = b::y").expect("write a.gx");
     fs::write(dir.join("a").join("b.gx"), "let y = 1").expect("write b.gx");
-    let checked = ShellBuilder::<NoExt>::default()
+    let checked = ShellBuilder::default()
         .mode(Mode::Check(Load::File(dir.join("main.gx"))))
         .cache(CacheMode::Off)
         .build()
@@ -85,7 +84,7 @@ async fn a_script_importing_itself() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("tempdir");
     fs::write(dir.join("main.gx"), "mod main;\n1").expect("write main.gx");
-    let checked = ShellBuilder::<NoExt>::default()
+    let checked = ShellBuilder::default()
         .mode(Mode::Check(Load::File(dir.join("main.gx"))))
         .cache(CacheMode::Off)
         .build()

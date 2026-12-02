@@ -3,7 +3,7 @@ use crate::types::{ColorV, Finite, LengthV, SizeV, TextSizeV};
 use anyhow::{Context, Result};
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_core::{Point, Rectangle, mouse};
 use netidx::{
     protocol::valarray::ValArray,
@@ -235,13 +235,13 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct CanvasW<X: GXExt> {
-    p: Props<X>,
+pub(crate) struct CanvasW {
+    p: Props,
     cache: iced_canvas::Cache<Renderer>,
     invalid_geometry: Cell<bool>,
 }
 
-impl<X: GXExt> CanvasW<X> {
+impl CanvasW {
     #[cfg(test)]
     pub(crate) fn shape_count(&self) -> Option<usize> {
         self.shapes().map(<[CanvasShape]>::len)
@@ -257,7 +257,7 @@ impl<X: GXExt> CanvasW<X> {
         self.p.shapes.t.as_ref().map(|shapes| shapes.0.as_slice())
     }
 
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let p = Props::compile(&gx, &source).await.context("canvas")?;
         Ok(GuiW::new(Self {
             p,
@@ -267,7 +267,7 @@ impl<X: GXExt> CanvasW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for CanvasW<X> {
+impl GuiWidget for CanvasW {
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -311,9 +311,7 @@ impl<X: GXExt> GuiWidget<X> for CanvasW<X> {
     }
 }
 
-impl<X: GXExt> iced_canvas::Program<super::Message, crate::theme::GraphixTheme>
-    for CanvasW<X>
-{
+impl iced_canvas::Program<super::Message, crate::theme::GraphixTheme> for CanvasW {
     type State = ();
 
     fn draw(

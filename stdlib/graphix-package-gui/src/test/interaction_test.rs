@@ -4,7 +4,6 @@ use super::{
 };
 use anyhow::Result;
 use compact_str::format_compact;
-use graphix_rt::NoExt;
 use iced_core::{Event, Point, Size, mouse};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -699,7 +698,7 @@ async fn stack_children_follow_rotation() -> Result<()> {
     let mut h = GuiTestHarness::new(&code).await?;
     let _ = h.watch("test::slides").await?;
     let order = |h: &mut GuiTestHarness| -> Vec<usize> {
-        let count = |w: &mut crate::widgets::GuiW<NoExt>| {
+        let count = |w: &mut crate::widgets::GuiW| {
             let mut n = 0;
             w.for_each_child_mut(&mut |_| n += 1);
             n

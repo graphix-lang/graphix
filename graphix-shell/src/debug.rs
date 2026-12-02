@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use graphix_rt::{
-    GXExt, GXHandle,
+    GXHandle,
     debug::{
         Client, Debugger,
         proto::{
@@ -96,7 +96,7 @@ pub fn socket_of(pid: u32) -> PathBuf {
 }
 
 /// The shell's debugger of `gx`, which says `program` of it.
-fn debugger<X: GXExt>(gx: &GXHandle<X>, program: Option<ArcStr>) -> Debugger<X> {
+fn debugger(gx: &GXHandle, program: Option<ArcStr>) -> Debugger {
     let debugger = Debugger::new(gx.clone()).with_types(graphix_lsp::display_type);
     match program {
         Some(name) => debugger.named(name),
@@ -121,8 +121,8 @@ impl Drop for Offered {
 /// Offer `gx`'s debugger at `path`: a unix socket the owner alone may
 /// open, in a directory made the owner's alone.
 #[cfg(unix)]
-pub(crate) fn offer<X: GXExt>(
-    gx: &GXHandle<X>,
+pub(crate) fn offer(
+    gx: &GXHandle,
     path: &Path,
     program: Option<ArcStr>,
 ) -> Result<Offered> {
@@ -173,8 +173,8 @@ pub(crate) fn offer<X: GXExt>(
 // target.
 /// Offer `gx`'s debugger on the named pipe `path`.
 #[cfg(windows)]
-pub(crate) fn offer<X: GXExt>(
-    gx: &GXHandle<X>,
+pub(crate) fn offer(
+    gx: &GXHandle,
     path: &Path,
     program: Option<ArcStr>,
 ) -> Result<Offered> {

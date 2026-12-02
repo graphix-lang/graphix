@@ -2,7 +2,7 @@ use super::{StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -68,15 +68,15 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct CalendarW<X: GXExt> {
-    p: Props<X>,
-    events_ref: Ref<X>,
+pub(super) struct CalendarW {
+    p: Props,
+    events_ref: Ref,
     events: CalendarEventStore,
     short: Buffer,
 }
 
-impl<X: GXExt> CalendarW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl CalendarW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("calendar")?;
         let events_ref = gx.compile_field(&v, "events").await?;
         let mut t = Self {
@@ -108,7 +108,7 @@ impl<X: GXExt> CalendarW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for CalendarW<X> {
+impl TuiWidget for CalendarW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

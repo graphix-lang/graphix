@@ -17,12 +17,12 @@ use graphix_compiler::{
         BufferOverrides, ExprId, PackageFilesResolver, ResolverRef, VfsEntry, VfsResolver,
     },
 };
-/// `packages!()` builds `Vec<Box<dyn Package<X>>>` (owned, feature-gated) and
-/// `package_refs!()` builds `&'static [&'static dyn Package<NoExt>]` (const),
+/// `packages!()` builds `Vec<Box<dyn Package>>` (owned, feature-gated) and
+/// `package_refs!()` builds `&'static [&'static dyn Package]` (const),
 /// both by scraping the calling crate's `Cargo.toml` for `graphix-package-*`
 /// deps. Re-exported here so callers use `graphix_package::packages!()`.
 pub use graphix_derive::{package_refs, packages};
-use graphix_rt::{CompExp, GXExt, GXHandle, GXRt};
+use graphix_rt::{CompExp, GXHandle, GXRt};
 use handlebars::Handlebars;
 pub use indexmap::IndexSet;
 
@@ -79,9 +79,9 @@ impl MainThreadHandle {
 /// is built for each question: its reference resolves in `env`, the
 /// runtime asking. A probe decides nothing about `e`'s type: a type
 /// still holding unbound variables is not a display.
-pub fn shows_as<X: GXExt>(
+pub fn shows_as(
     env: &Env,
-    e: &CompExp<X>,
+    e: &CompExp,
     path: &[&str],
     wrap: impl FnOnce(graphix_compiler::typ::Type) -> graphix_compiler::typ::Type,
 ) -> bool {
@@ -105,7 +105,7 @@ pub fn shows_as<X: GXExt>(
 
 /// Trait implemented by custom Graphix displays, e.g. TUIs, GUIs, etc.
 #[async_trait]
-pub trait CustomDisplay<X: GXExt>: Any {
+pub trait CustomDisplay: Any {
     /// Clear the custom display, freeing any used resources.
     ///
     /// This is called when the shell user has indicated that they
@@ -154,30 +154,30 @@ pub enum Ended {
 pub type Stop = oneshot::Sender<Result<Ended>>;
 
 /// A live custom display plus the channel the shell watches for it to stop.
-pub struct Cdc<X: GXExt> {
+pub struct Cdc {
     pub stop: oneshot::Receiver<Result<Ended>>,
-    pub custom: Box<dyn CustomDisplay<X>>,
+    pub custom: Box<dyn CustomDisplay>,
 }
 
 /// The result of `Package::maybe_init_custom`: the package either claimed the
 /// value and built a custom display (`Custom`), or passed it through
 /// (`NotCustom`, returning the value for the next package / normal display).
-pub enum CustomResult<X: GXExt> {
-    Custom(Cdc<X>),
-    NotCustom(CompExp<X>),
+pub enum CustomResult {
+    Custom(Cdc),
+    NotCustom(CompExp),
 }
 
 /// Trait implemented by Graphix packages, normally via `defpackage!`.
-/// Object-safe so packages can be collected as `Vec<Box<dyn Package<X>>>`
-/// or `&[&dyn Package<X>]` and driven uniformly.
-pub trait Package<X: GXExt>: Send + Sync {
+/// Object-safe so packages can be collected as `Vec<Box<dyn Package>>`
+/// or `&[&dyn Package]` and driven uniformly.
+pub trait Package: Send + Sync {
     /// Register this package's builtins and Graphix modules: modules by path in
     /// `modules`, the package itself by name in `root_mods`. Registration is
     /// idempotent (guarded by `root_mods`) and transitively registers the
     /// package's dependency packages.
     fn register(
         &self,
-        ctx: &mut ExecState<GXRt<X>>,
+        ctx: &mut ExecState<GXRt>,
         modules: &mut AHashMap<netidx_core::path::Path, VfsEntry>,
         root_mods: &mut IndexSet<ArcStr>,
     ) -> Result<()>;
@@ -189,11 +189,11 @@ pub trait Package<X: GXExt>: Send + Sync {
     /// display and always return `NotCustom`.
     fn maybe_init_custom<'a>(
         &'a self,
-        gx: &'a GXHandle<X>,
+        gx: &'a GXHandle,
         env: &'a Env,
-        e: CompExp<X>,
+        e: CompExp,
         run_on_main: &'a MainThreadHandle,
-    ) -> Pin<Box<dyn Future<Output = Result<CustomResult<X>>> + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<CustomResult>> + 'a>>;
 
     /// The package's main program source, if it has one and the `standalone`
     /// feature is enabled.
@@ -208,7 +208,7 @@ pub trait Package<X: GXExt>: Send + Sync {
     /// display does.
     fn output_chosen<'a>(
         &'a self,
-        _gx: &'a GXHandle<X>,
+        _gx: &'a GXHandle,
         _mine: bool,
     ) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
         Box::pin(async {})
@@ -371,9 +371,9 @@ fn mod_root_source<'a>(names: impl IntoIterator<Item = &'a ArcStr>) -> ArcStr {
 /// package replaces its VFS modules in place (retaining package-source status
 /// for files under its directory within its scope); any other source package
 /// is mounted as a pure-Graphix package with no builtin-binding authority.
-pub fn register_packages_with_source<'a, X: GXExt + 'a>(
-    ctx: &mut ExecState<GXRt<X>>,
-    packages: impl IntoIterator<Item = &'a dyn Package<X>>,
+pub fn register_packages_with_source<'a>(
+    ctx: &mut ExecState<GXRt>,
+    packages: impl IntoIterator<Item = &'a dyn Package>,
     source_packages: &[SourcePackage],
     overrides: Option<BufferOverrides>,
 ) -> Result<RegisteredPackages> {
@@ -424,9 +424,9 @@ pub fn register_packages_with_source<'a, X: GXExt + 'a>(
 /// and the root module source naming each (`mod <name>`; core needs no
 /// `use`, the compiler's core prelude makes its root items visible
 /// everywhere).
-pub fn register_packages<'a, X: GXExt + 'a>(
-    ctx: &mut ExecState<GXRt<X>>,
-    packages: impl IntoIterator<Item = &'a dyn Package<X>>,
+pub fn register_packages<'a>(
+    ctx: &mut ExecState<GXRt>,
+    packages: impl IntoIterator<Item = &'a dyn Package>,
 ) -> Result<(ResolverRef, ArcStr)> {
     let reg = register_packages_with_source(ctx, packages, &[], None)?;
     Ok((reg.vfs, reg.root))

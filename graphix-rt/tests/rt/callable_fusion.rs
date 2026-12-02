@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use arcstr::literal;
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pure_callable_fuses() -> Result<()> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
     let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
     let _m = gx.compile(literal!("let h = |x: i64| -> i64 x * 2 + 1")).await?;

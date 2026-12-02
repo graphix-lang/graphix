@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -27,7 +27,7 @@ graphix_rt::props! {
     }
 }
 
-impl<X: GXExt> BarProps<X> {
+impl BarProps {
     /// The bar, its label cut to `label_room` columns and its text value
     /// to `value_room` bytes: ratatui places what does not fit inside the
     /// bar by byte length.
@@ -49,13 +49,13 @@ impl<X: GXExt> BarProps<X> {
     }
 }
 
-struct BarGroupW<X: GXExt> {
+struct BarGroupW {
     label: Option<LineV>,
-    bars: Vec<(Value, BarProps<X>)>,
+    bars: Vec<(Value, BarProps)>,
 }
 
-impl<X: GXExt> BarGroupW<X> {
-    async fn compile(gx: &GXHandle<X>, v: Value) -> Result<Self> {
+impl BarGroupW {
+    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         struct Fields {
@@ -86,15 +86,15 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct BarChartW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    data_ref: Ref<X>,
-    data: Vec<(Value, BarGroupW<X>)>,
+pub(super) struct BarChartW {
+    gx: GXHandle,
+    p: Props,
+    data_ref: Ref,
+    data: Vec<(Value, BarGroupW)>,
 }
 
-impl<X: GXExt> BarChartW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl BarChartW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("bar_chart")?;
         let data_ref = gx.compile_field(&v, "data").await?;
         let mut t = Self { gx, p, data_ref, data: vec![] };
@@ -110,7 +110,7 @@ impl<X: GXExt> BarChartW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for BarChartW<X> {
+impl TuiWidget for BarChartW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,
@@ -130,7 +130,7 @@ impl<X: GXExt> TuiWidget for BarChartW<X> {
 
     fn draw(&mut self, frame: &mut Frame, rect: Rect) -> Result<()> {
         let p = &self.p;
-        let dim = |r: &crate::TRef<X, Option<Dim>>, default| {
+        let dim = |r: &crate::TRef<Option<Dim>>, default| {
             r.t.flatten().map_or(default, |d| d.0)
         };
         let (bar_width, bar_gap, group_gap) =
@@ -216,8 +216,8 @@ impl<X: GXExt> TuiWidget for BarChartW<X> {
     }
 }
 
-impl<X: GXExt> BarChartW<X> {
-    fn group<'a>(group: &'a BarGroupW<X>, bars: &[Bar<'a>]) -> BarGroup<'a> {
+impl BarChartW {
+    fn group<'a>(group: &'a BarGroupW, bars: &[Bar<'a>]) -> BarGroup<'a> {
         let g = BarGroup::default().bars(bars);
         match &group.label {
             Some(LineV(l)) => g.label(into_borrowed_line(l)),

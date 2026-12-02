@@ -2,7 +2,7 @@ use super::{SpanV, StyleV, TuiW, TuiWidget, validate::Ratio};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{Frame, layout::Rect, widgets::Gauge};
 
@@ -16,16 +16,16 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct GaugeW<X: GXExt>(Props<X>);
+pub(super) struct GaugeW(Props);
 
-impl<X: GXExt> GaugeW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl GaugeW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         Ok(TuiW::new(Self(Props::compile(&gx, &v).await.context("gauge")?)))
     }
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for GaugeW<X> {
+impl TuiWidget for GaugeW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

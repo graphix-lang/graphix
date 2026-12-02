@@ -3,7 +3,7 @@ use crate::types::TooltipPositionV;
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -14,15 +14,15 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct TooltipW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    child: Child<X>,
-    tip: Child<X>,
+pub(crate) struct TooltipW {
+    gx: GXHandle,
+    p: Props,
+    child: Child,
+    tip: Child,
 }
 
-impl<X: GXExt> TooltipW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl TooltipW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, child, tip) = try_join!(
             Props::compile(&gx, &source),
             Child::field(&gx, &source, "child"),
@@ -33,8 +33,8 @@ impl<X: GXExt> TooltipW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for TooltipW<X> {
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+impl GuiWidget for TooltipW {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
         f(&mut self.child.w);
         f(&mut self.tip.w);
     }

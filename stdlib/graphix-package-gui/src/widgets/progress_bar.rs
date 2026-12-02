@@ -2,7 +2,7 @@ use super::{GuiW, GuiWidget, IcedElement};
 use crate::types::LengthV;
 use anyhow::{Context, Result};
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -16,15 +16,15 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct ProgressBarW<X: GXExt>(Props<X>);
+pub(crate) struct ProgressBarW(Props);
 
-impl<X: GXExt> ProgressBarW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl ProgressBarW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         Ok(GuiW::new(Self(Props::compile(&gx, &source).await.context("progress_bar")?)))
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for ProgressBarW<X> {
+impl GuiWidget for ProgressBarW {
     fn handle_update(
         &mut self,
         _rt: &tokio::runtime::Handle,

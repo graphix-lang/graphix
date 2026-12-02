@@ -3,7 +3,6 @@ use anyhow::{Error, Result, bail};
 use crossterm::event::Event;
 use futures::{StreamExt, channel::mpsc};
 use graphix_package::Ended;
-use graphix_rt::GXExt;
 use reedline::{
     DefaultPrompt, DefaultPromptSegment, EditMode, Emacs, IdeMenu, KeyCode, KeyModifiers,
     MenuBuilder, PromptEditMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent,
@@ -146,9 +145,9 @@ impl InputReader {
         Self { go: Some(tx_go), recv }
     }
 
-    pub(super) async fn read_line<X: GXExt>(
+    pub(super) async fn read_line(
         &mut self,
-        output: &mut Output<X>,
+        output: &mut Output,
         env: &mut Option<Env>,
         script: bool,
     ) -> Result<Read> {

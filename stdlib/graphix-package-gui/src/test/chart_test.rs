@@ -6,13 +6,12 @@ use crate::{
     theme::GraphixTheme,
     widgets::chart::{ChartMode, ChartState, ChartW, PlotInfo},
 };
-use graphix_rt::NoExt;
 use iced_core::{Point, Rectangle, Size, mouse};
 use iced_widget::canvas::Program;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
-fn chart(h: &GuiTestHarness) -> &ChartW<NoExt> {
-    h.root.w.as_any().downcast_ref::<ChartW<NoExt>>().expect("a chart")
+fn chart(h: &GuiTestHarness) -> &ChartW {
+    h.root.w.as_any().downcast_ref::<ChartW>().expect("a chart")
 }
 
 /// Draw the chart through its program into `state` at `size`, returning

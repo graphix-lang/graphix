@@ -8,12 +8,12 @@ use super::{
 use crate::widgets::TableKeyAction;
 use arcstr::ArcStr;
 use compact_str::CompactString;
-use graphix_rt::{CallableId, GXExt};
+use graphix_rt::CallableId;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::local::LPooled;
 use std::time::Instant;
 
-impl<X: GXExt> DataTableW<X> {
+impl DataTableW {
     pub(super) fn fire_on_select(&self, row_idx: usize, col_name: &ArcStr) {
         if let (Some(cid), Some(row)) = (self.on_select.id(), self.row_paths.get(row_idx))
         {

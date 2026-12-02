@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -27,21 +27,21 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct ListW<X: GXExt> {
-    p: Props<X>,
+pub(super) struct ListW {
+    p: Props,
     /// ratatui's offset when no scroll is set, which follows the selection
     state: ListState,
 }
 
-impl<X: GXExt> ListW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl ListW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("list")?;
         Ok(TuiW::new(Self { p, state: ListState::default() }))
     }
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for ListW<X> {
+impl TuiWidget for ListW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

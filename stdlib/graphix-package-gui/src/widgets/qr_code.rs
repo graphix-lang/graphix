@@ -2,7 +2,7 @@ use super::{GuiW, IcedElement};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use log::error;
 use netidx::publisher::Value;
@@ -14,19 +14,19 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct QrCodeW<X: GXExt> {
-    p: Props<X>,
+pub(crate) struct QrCodeW {
+    p: Props,
     qr_data: Option<widget::qr_code::Data>,
 }
 
-impl<X: GXExt> QrCodeW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl QrCodeW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let p = Props::compile(&gx, &source).await.context("qr_code")?;
         let qr_data = Self::encode(&p);
         Ok(GuiW::new(Self { p, qr_data }))
     }
 
-    fn encode(p: &Props<X>) -> Option<widget::qr_code::Data> {
+    fn encode(p: &Props) -> Option<widget::qr_code::Data> {
         p.data.t.as_deref().and_then(|s| match widget::qr_code::Data::new(s) {
             Ok(d) => Some(d),
             Err(e) => {
@@ -55,7 +55,7 @@ impl<X: GXExt> QrCodeW<X> {
     }
 }
 
-impl<X: GXExt> super::GuiWidget<X> for QrCodeW<X> {
+impl super::GuiWidget for QrCodeW {
     fn handle_update(
         &mut self,
         _rt: &tokio::runtime::Handle,

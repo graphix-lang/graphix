@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -19,14 +19,14 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct PickListW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    on_select: Handler<X>,
+pub(crate) struct PickListW {
+    gx: GXHandle,
+    p: Props,
+    on_select: Handler,
 }
 
-impl<X: GXExt> PickListW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl PickListW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, on_select) = try_join!(
             Props::compile(&gx, &source),
             Handler::field(&gx, &source, "on_select"),
@@ -36,7 +36,7 @@ impl<X: GXExt> PickListW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for PickListW<X> {
+impl GuiWidget for PickListW {
     fn handle_update(
         &mut self,
         rt: &tokio::runtime::Handle,

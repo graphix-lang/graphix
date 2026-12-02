@@ -4542,9 +4542,9 @@ graphix_derive::defpackage! {
         core_bit_not,
         core_shl,
         core_shr,
-        Filter as Filter<GXRt<X>>,
+        Filter as Filter<GXRt>,
         Queue,
-        queuefn::QueueFn as queuefn::QueueFn<GXRt<X>>,
+        queuefn::QueueFn as queuefn::QueueFn<GXRt>,
         Hold,
         Range,
         Throttle,
@@ -4944,11 +4944,11 @@ mod structural_eq_test {
 mod order_check_test {
     use super::*;
     use graphix_compiler::{BindId, expr::parser::parse_fn_type, reference};
-    use graphix_rt::{GXRt, NoExt};
+    use graphix_rt::GXRt;
 
     #[tokio::test]
     async fn ordered_builtin_checks_only_unknown_types() -> Result<()> {
-        let mut state = GXRt::<NoExt>::new_state()?;
+        let mut state = GXRt::new_state()?;
         let sentinel = reference::reference(BindId::new(), None);
         let from = CachedVals::from_values([Some(sentinel.clone())]);
         let mut eval = OrderChecked::<__core_min_ev, 0, { usize::MAX }>::default();

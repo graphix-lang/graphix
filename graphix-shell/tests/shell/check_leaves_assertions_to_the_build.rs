@@ -6,7 +6,6 @@
 use anyhow::Result;
 use enumflags2::BitFlags;
 use graphix_compiler::{CFlag, expr::Load};
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 
 const FALSE_ASSERTION: &str = r#"
@@ -23,7 +22,7 @@ r
 "#;
 
 async fn check(program: &'static str, flags: BitFlags<CFlag>) -> Result<()> {
-    ShellBuilder::<NoExt>::default()
+    ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::Text(program.into())))
         .enable_flags(flags)

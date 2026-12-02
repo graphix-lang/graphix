@@ -4,7 +4,7 @@ use super::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -20,14 +20,14 @@ graphix_rt::props! {
     }
 }
 
-struct LayerW<X: GXExt> {
-    p: LayerProps<X>,
+struct LayerW {
+    p: LayerProps,
     child: TuiW,
-    size: SizeReport<X>,
+    size: SizeReport,
 }
 
-impl<X: GXExt> LayerW<X> {
-    async fn compile(gx: GXHandle<X>, v: Value) -> Result<Self> {
+impl LayerW {
+    async fn compile(gx: GXHandle, v: Value) -> Result<Self> {
         let p = LayerProps::compile(&gx, &v).await.context("layer")?;
         let size = SizeReport::compile(&gx, &v).await?;
         #[derive(FromValue)]
@@ -51,15 +51,15 @@ impl<X: GXExt> LayerW<X> {
     }
 }
 
-pub(super) struct OverlayW<X: GXExt> {
-    gx: GXHandle<X>,
+pub(super) struct OverlayW {
+    gx: GXHandle,
     base: TuiW,
-    layers: Vec<(Value, LayerW<X>)>,
-    layers_ref: Ref<X>,
+    layers: Vec<(Value, LayerW)>,
+    layers_ref: Ref,
 }
 
-impl<X: GXExt> OverlayW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl OverlayW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         struct Fields {
@@ -83,7 +83,7 @@ impl<X: GXExt> OverlayW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for OverlayW<X> {
+impl TuiWidget for OverlayW {
     async fn handle_event(&mut self, v: Value) -> Result<()> {
         match self.layers.last_mut() {
             Some((_, l)) => l.child.handle_event(v).await,

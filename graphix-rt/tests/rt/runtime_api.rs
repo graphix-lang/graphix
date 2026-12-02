@@ -15,7 +15,7 @@ use graphix_compiler::{
     rep,
     typ::FnType,
 };
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_core::{pack::PackError, path::Path};
 use netidx_value::Value;
 use poolshark::global::GPooled;
@@ -25,17 +25,15 @@ use tokio::{sync::mpsc, time::timeout};
 type Batch = GPooled<Vec<GXEvent>>;
 type Watch = futures::channel::mpsc::Sender<GPooled<Vec<(BindId, Value)>>>;
 
-async fn start(
-    flags: BitFlags<CFlag>,
-) -> Result<(GXHandle<NoExt>, mpsc::Receiver<Batch>)> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+async fn start(flags: BitFlags<CFlag>) -> Result<(GXHandle, mpsc::Receiver<Batch>)> {
+    let ctx = GXRt::new_state()?;
     let (tx, rx) = mpsc::channel::<Batch>(100);
     let gx = GXConfig::builder(ctx, tx).flags(flags).build()?.start().await?;
     Ok((gx, rx))
 }
 
 /// A runtime holding one watch of its own, and the watch's sender.
-async fn watched() -> Result<(GXHandle<NoExt>, Watch)> {
+async fn watched() -> Result<(GXHandle, Watch)> {
     let (gx, mut rx) = start(BitFlags::empty()).await?;
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let (wtx, wrx) = futures::channel::mpsc::channel(1);
@@ -104,7 +102,7 @@ async fn abort_answers_a_pending_settle() -> Result<()> {
 
 #[tokio::test]
 async fn a_use_is_not_an_output() -> Result<()> {
-    let ctx = GXRt::<NoExt>::new_state()?;
+    let ctx = GXRt::new_state()?;
     let (tx, _rx) = mpsc::channel::<Batch>(100);
     let vfs = [(Path::from("/m.gx"), VfsEntry::from(literal!("let x = 1")))];
     let gx = GXConfig::builder(ctx, tx)
@@ -200,7 +198,7 @@ async fn a_check_panicking_in_a_definition_leaves_none_open() -> Result<()> {
 /// What `id` produced, from the receiver's last drain until the runtime
 /// settles.
 async fn produced(
-    gx: &GXHandle<NoExt>,
+    gx: &GXHandle,
     rx: &mut mpsc::Receiver<Batch>,
     id: graphix_compiler::expr::ExprId,
 ) -> Vec<Value> {

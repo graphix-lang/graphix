@@ -7,19 +7,19 @@ use arcstr::literal;
 use compact_str::format_compact;
 use futures::try_join;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_core::keyboard;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
-pub(crate) struct KeyboardAreaW<X: GXExt> {
-    gx: GXHandle<X>,
-    child: Child<X>,
-    on_key_press: Handler<X>,
-    on_key_release: Handler<X>,
+pub(crate) struct KeyboardAreaW {
+    gx: GXHandle,
+    child: Child,
+    on_key_press: Handler,
+    on_key_release: Handler,
 }
 
-impl<X: GXExt> KeyboardAreaW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl KeyboardAreaW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (child, on_key_press, on_key_release) = try_join!(
             Child::field(&gx, &source, "child"),
             Handler::field(&gx, &source, "on_key_press"),
@@ -61,8 +61,8 @@ pub(crate) fn key_event_to_value(
     ])
 }
 
-impl<X: GXExt> GuiWidget<X> for KeyboardAreaW<X> {
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+impl GuiWidget for KeyboardAreaW {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
         f(&mut self.child.w);
     }
 

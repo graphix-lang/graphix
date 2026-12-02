@@ -15,7 +15,7 @@ use graphix_package_core::testing::{
 };
 use netidx::publisher::Value;
 use tokio::sync::mpsc;
-type Compiled = graphix_rt::CompRes<graphix_rt::NoExt>;
+type Compiled = graphix_rt::CompRes;
 
 /// Wait for `eid`'s next update satisfying `done`.
 async fn await_update(

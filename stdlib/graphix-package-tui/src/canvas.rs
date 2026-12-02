@@ -4,7 +4,7 @@ use super::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXExt, GXHandle, Ref, TRef};
+use graphix_rt::{GXHandle, Ref, TRef};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -169,15 +169,15 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct CanvasW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    shapes_ref: Ref<X>,
-    shapes: Vec<(Value, TRef<X, ShapeV>)>,
+pub(super) struct CanvasW {
+    gx: GXHandle,
+    p: Props,
+    shapes_ref: Ref,
+    shapes: Vec<(Value, TRef<ShapeV>)>,
 }
 
-impl<X: GXExt> CanvasW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl CanvasW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("canvas")?;
         let shapes_ref = gx.compile_field(&v, "shapes").await?;
         let mut t = Self { gx, p, shapes_ref, shapes: Vec::new() };
@@ -197,7 +197,7 @@ impl<X: GXExt> CanvasW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for CanvasW<X> {
+impl TuiWidget for CanvasW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

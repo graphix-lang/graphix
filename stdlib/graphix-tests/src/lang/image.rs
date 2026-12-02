@@ -17,7 +17,7 @@ use graphix_compiler::{
 use graphix_package_core::testing::{
     self, Mode, PackageRef, Root, TestCtx, config, fixture_runtime,
 };
-use graphix_rt::{CompRes, GXEvent, GXHandle, NoExt, RegistrationImage};
+use graphix_rt::{CompRes, GXEvent, GXHandle, RegistrationImage};
 use netidx::publisher::Value;
 use netidx_core::pack::Pack;
 use poolshark::global::GPooled;
@@ -202,7 +202,7 @@ async fn registration_timing() -> Result<()> {
 /// Every root value the runtime produces until it settles, in order;
 /// ids are relocated by the image, so the values are compared.
 async fn first_values(
-    rt: &GXHandle<NoExt>,
+    rt: &GXHandle,
     rx: &mut mpsc::Receiver<GPooled<Vec<GXEvent>>>,
 ) -> Result<Vec<Value>> {
     let mut out = Vec::new();
@@ -375,7 +375,7 @@ enum Run {
 
 /// What one session ran and kept.
 struct Session {
-    program: CompRes<NoExt>,
+    program: CompRes,
     values: Vec<Value>,
     /// The program image a cold run wrote.
     image: Option<Bytes>,
@@ -462,7 +462,7 @@ async fn session_with(
 /// each runtime's program and the root values it produced, in order.
 async fn cold_and_warm(
     program: &str,
-) -> Result<((CompRes<NoExt>, Vec<Value>), (CompRes<NoExt>, Vec<Value>))> {
+) -> Result<((CompRes, Vec<Value>), (CompRes, Vec<Value>))> {
     let Session { program: cold_program, values: cold_values, image, .. } =
         session(program, None, ParMode::from_env()).await?;
     let image = image.expect("the cold run wrote its image");
@@ -1439,8 +1439,8 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
 /// each carry their holds.
 #[tokio::test]
 async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> {
-    let cfg_with_f = |tx| -> Result<graphix_rt::GXConfigBuilder<NoExt>> {
-        let mut ctx = graphix_rt::GXRt::<NoExt>::new_state()?;
+    let cfg_with_f = |tx| -> Result<graphix_rt::GXConfigBuilder> {
+        let mut ctx = graphix_rt::GXRt::new_state()?;
         let (modules, root) =
             graphix_package::register_packages(&mut ctx, TEST_REGISTER.iter().copied())?;
         let root: ArcStr =

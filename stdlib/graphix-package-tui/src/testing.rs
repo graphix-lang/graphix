@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use graphix_package::Ended;
 use graphix_package_core::testing::{self, Fixture, PackageRef, TestState};
-use graphix_rt::{GXEvent, NoExt};
+use graphix_rt::GXEvent;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::global::GPooled;
 pub use ratatui::style::Color;
@@ -46,7 +46,7 @@ const DEFAULT_VIEWPORT: (u16, u16) = (40, 10);
 /// Test harness for a single TUI widget tree.
 pub struct TuiTestHarness {
     f: Fixture,
-    screen: Screen<NoExt>,
+    screen: Screen,
     /// A stop key was dispatched: the display would have stopped, why.
     stopped: Option<Ended>,
     terminal: Terminal<TestBackend>,

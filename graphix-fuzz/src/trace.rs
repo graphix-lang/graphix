@@ -16,7 +16,7 @@ use graphix_compiler::{
     node::lambda::{DefOrigin, LambdaDef},
     reference, rep,
 };
-use graphix_rt::{GXRt, NoExt, TraceEvent, TraceSegment};
+use graphix_rt::{GXRt, TraceEvent, TraceSegment};
 use netidx::publisher::Value;
 use std::fmt;
 
@@ -59,7 +59,7 @@ struct RunIds {
 fn is_handle(v: &Value) -> bool {
     matches!(v, Value::Abstract(_))
         && rep::marker_kind(v).is_none()
-        && v.downcast_ref::<LambdaDef<GXRt<NoExt>>>().is_none()
+        && v.downcast_ref::<LambdaDef<GXRt>>().is_none()
 }
 
 /// Fn values normalize to the lambda's printed source (`LambdaDef::src`)
@@ -161,17 +161,15 @@ fn rewrite(v: &Value, ids: &mut RunIds, naming: Naming) -> Value {
                     format_compact!("&handle{i}").as_str(),
                 )))
             }
-            Task::Visit(v) => {
-                out.push(match v.downcast_ref::<LambdaDef<GXRt<NoExt>>>() {
-                    Some(def) => match &def.origin {
-                        DefOrigin::Source { spec, .. } => {
-                            Value::String(ArcStr::from(spec.to_string()))
-                        }
-                        DefOrigin::Runtime => Value::String(literal!("<runtime>")),
-                    },
-                    None => v.clone(),
-                })
-            }
+            Task::Visit(v) => out.push(match v.downcast_ref::<LambdaDef<GXRt>>() {
+                Some(def) => match &def.origin {
+                    DefOrigin::Source { spec, .. } => {
+                        Value::String(ArcStr::from(spec.to_string()))
+                    }
+                    DefOrigin::Runtime => Value::String(literal!("<runtime>")),
+                },
+                None => v.clone(),
+            }),
             Task::BuildArray(n) => {
                 let arr: Value = Value::Array(out.drain(out.len() - n..).collect());
                 out.push(arr);

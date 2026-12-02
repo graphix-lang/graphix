@@ -2,7 +2,7 @@ use super::{AlignmentV, LinesV, StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{Frame, layout::Rect, style::Style, text::Text};
 use std::mem;
@@ -15,13 +15,13 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct TextW<X: GXExt> {
-    p: Props<X>,
+pub(super) struct TextW {
+    p: Props,
     text: Text<'static>,
 }
 
-impl<X: GXExt> TextW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, source: Value) -> Result<TuiW> {
+impl TextW {
+    pub(super) async fn compile(gx: GXHandle, source: Value) -> Result<TuiW> {
         let mut p = Props::compile(&gx, &source).await.context("text")?;
         let text = Text {
             alignment: p.alignment.t.and_then(|a| a.map(|a| a.0)),
@@ -33,7 +33,7 @@ impl<X: GXExt> TextW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for TextW<X> {
+impl TuiWidget for TextW {
     fn draw(&mut self, frame: &mut Frame, rect: Rect) -> Result<()> {
         frame.render_widget(&self.text, rect);
         Ok(())

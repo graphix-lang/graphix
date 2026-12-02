@@ -4,7 +4,7 @@
 // Discovered from this crate's [dependencies], which deliberately omit
 // bench/gui/tui.
 #[cfg(test)]
-pub(crate) const TEST_REGISTER: &[&dyn graphix_package::Package<graphix_rt::NoExt>] =
+pub(crate) const TEST_REGISTER: &[&dyn graphix_package::Package] =
     graphix_package::package_refs!();
 
 #[cfg(test)]

@@ -5,7 +5,6 @@
 
 use anyhow::Result;
 use graphix_compiler::expr::Load;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use std::fs;
 
@@ -18,7 +17,7 @@ async fn check(files: &[(&str, &str)]) -> Result<Option<String>> {
         }
         fs::write(path, text)?;
     }
-    let checked = ShellBuilder::<NoExt>::default()
+    let checked = ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::File(dir.path().join("main.gx"))))
         .build()?

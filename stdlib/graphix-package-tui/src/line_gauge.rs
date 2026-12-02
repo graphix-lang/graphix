@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{Frame, layout::Rect, widgets::LineGauge};
 
@@ -19,16 +19,16 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct LineGaugeW<X: GXExt>(Props<X>);
+pub(super) struct LineGaugeW(Props);
 
-impl<X: GXExt> LineGaugeW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl LineGaugeW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         Ok(TuiW::new(Self(Props::compile(&gx, &v).await.context("line_gauge")?)))
     }
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for LineGaugeW<X> {
+impl TuiWidget for LineGaugeW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

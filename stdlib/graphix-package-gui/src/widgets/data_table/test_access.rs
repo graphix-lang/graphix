@@ -6,12 +6,11 @@ use super::{
 };
 use arcstr::ArcStr;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXExt;
 use netidx::{path::Path, subscriber::SubId};
 use poolshark::{global::GPooled, local::LPooled};
 use std::time::Instant;
 
-impl<X: GXExt> DataTableW<X> {
+impl DataTableW {
     pub fn dt_visible_grid(&self) -> LPooled<Vec<LPooled<Vec<ArcStr>>>> {
         self.visible_grid()
     }

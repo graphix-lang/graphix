@@ -3,7 +3,7 @@ use crate::types::{ColorV, FontV, HAlignV, LengthV, TextSizeV, VAlignV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -20,9 +20,9 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct TextW<X: GXExt>(Props<X>);
+pub(crate) struct TextW(Props);
 
-impl<X: GXExt> TextW<X> {
+impl TextW {
     #[cfg(test)]
     pub(crate) fn text_size(&self) -> Option<f32> {
         self.0.size.t.flatten().map(|size| size.0)
@@ -39,12 +39,12 @@ impl<X: GXExt> TextW<X> {
         self.0.content.t.as_deref()
     }
 
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         Ok(GuiW::new(Self(Props::compile(&gx, &source).await.context("text")?)))
     }
 }
 
-impl<X: GXExt> super::GuiWidget<X> for TextW<X> {
+impl super::GuiWidget for TextW {
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
         self

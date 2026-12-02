@@ -3,7 +3,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use graphix_compiler::BindId;
-use graphix_rt::{GXExt, GXHandle, TRef};
+use graphix_rt::{GXHandle, TRef};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;
@@ -17,18 +17,18 @@ pub enum XYKind {
 }
 
 /// A compiled dataset with live reactive data refs.
-pub enum DatasetEntry<X: GXExt> {
-    XY { kind: XYKind, data: TRef<X, XYData>, style: SeriesStyleV },
-    Bar { data: TRef<X, BarData>, style: BarStyleV },
-    Candlestick { data: TRef<X, OHLCData>, style: CandlestickStyleV },
-    ErrorBar { data: TRef<X, EBData>, style: SeriesStyleV },
-    Pie { data: TRef<X, BarData>, style: PieStyleV },
-    Scatter3D { data: TRef<X, XYZData>, style: SeriesStyleV },
-    Line3D { data: TRef<X, XYZData>, style: SeriesStyleV },
-    Surface { data: TRef<X, SurfaceData>, style: SurfaceStyleV },
+pub enum DatasetEntry {
+    XY { kind: XYKind, data: TRef<XYData>, style: SeriesStyleV },
+    Bar { data: TRef<BarData>, style: BarStyleV },
+    Candlestick { data: TRef<OHLCData>, style: CandlestickStyleV },
+    ErrorBar { data: TRef<EBData>, style: SeriesStyleV },
+    Pie { data: TRef<BarData>, style: PieStyleV },
+    Scatter3D { data: TRef<XYZData>, style: SeriesStyleV },
+    Line3D { data: TRef<XYZData>, style: SeriesStyleV },
+    Surface { data: TRef<SurfaceData>, style: SurfaceStyleV },
 }
 
-impl<X: GXExt> DatasetEntry<X> {
+impl DatasetEntry {
     pub fn label(&self) -> Option<&str> {
         match self {
             Self::XY { style, .. }
@@ -83,19 +83,19 @@ enum DatasetMeta {
 }
 
 /// Compile dataset metadata into live entries with data refs.
-pub async fn compile_datasets<X: GXExt>(
-    gx: &GXHandle<X>,
+pub async fn compile_datasets(
+    gx: &GXHandle,
     v: Value,
-) -> Result<LPooled<Vec<DatasetEntry<X>>>> {
-    async fn data<X: GXExt, T: FromValue>(
-        gx: &GXHandle<X>,
+) -> Result<LPooled<Vec<DatasetEntry>>> {
+    async fn data<T: FromValue>(
+        gx: &GXHandle,
         id: BindId,
         what: &'static str,
-    ) -> Result<TRef<X, T>> {
+    ) -> Result<TRef<T>> {
         TRef::new(gx.compile_ref(id).await?).context(what)
     }
     let mut metas = v.cast_to::<LPooled<Vec<DatasetMeta>>>()?;
-    let mut entries: LPooled<Vec<DatasetEntry<X>>> = LPooled::take();
+    let mut entries: LPooled<Vec<DatasetEntry>> = LPooled::take();
     for meta in metas.drain(..) {
         let xy = |kind, data, style| DatasetEntry::XY { kind, data, style };
         entries.push(match meta {
@@ -157,8 +157,8 @@ pub enum ChartMode {
 impl ChartMode {
     /// The one mode every dataset with data asks for: `Empty` when none
     /// has data, and `Err` naming two that disagree.
-    pub fn of<X: GXExt>(
-        datasets: &[DatasetEntry<X>],
+    pub fn of(
+        datasets: &[DatasetEntry],
     ) -> std::result::Result<ChartMode, (ChartMode, ChartMode)> {
         let mut modes = datasets.iter().filter_map(|ds| ds.mode());
         let Some(first) = modes.next() else { return Ok(ChartMode::Empty) };
@@ -176,7 +176,7 @@ pub(super) struct BarSlots {
 }
 
 impl BarSlots {
-    pub fn rebuild<X: GXExt>(&mut self, datasets: &[DatasetEntry<X>]) {
+    pub fn rebuild(&mut self, datasets: &[DatasetEntry]) {
         self.categories.clear();
         self.series.clear();
         let mut index: LPooled<AHashMap<ArcStr, usize>> = LPooled::take();
@@ -206,15 +206,13 @@ impl BarSlots {
     }
 }
 
-pub(super) fn bar_series<X: GXExt>(
-    datasets: &[DatasetEntry<X>],
-) -> impl Iterator<Item = (usize, &DatasetEntry<X>)> + Clone {
+pub(super) fn bar_series(
+    datasets: &[DatasetEntry],
+) -> impl Iterator<Item = (usize, &DatasetEntry)> + Clone {
     datasets.iter().enumerate().filter(|(_, ds)| matches!(ds, DatasetEntry::Bar { .. }))
 }
 
-pub fn first_pie<X: GXExt>(
-    datasets: &[DatasetEntry<X>],
-) -> Option<(usize, &BarData, &PieStyleV)> {
+pub fn first_pie(datasets: &[DatasetEntry]) -> Option<(usize, &BarData, &PieStyleV)> {
     datasets.iter().enumerate().find_map(|(i, ds)| match ds {
         DatasetEntry::Pie { data, style } => data
             .t

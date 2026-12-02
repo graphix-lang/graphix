@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_core::text::editor::{Cursor, Position};
 use iced_widget::{self as widget, text_editor};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
@@ -24,17 +24,17 @@ graphix_rt::props! {
 
 /// Multi-line text editor widget, editable when it has an on_edit and is not
 /// disabled; otherwise it still scrolls, selects and copies.
-pub(crate) struct TextEditorW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    on_edit: Handler<X>,
+pub(crate) struct TextEditorW {
+    gx: GXHandle,
+    p: Props,
+    on_edit: Handler,
     editor: text_editor::Content,
     echoes: Echoes<ArcStr>,
     sync_content: bool,
 }
 
-impl<X: GXExt> TextEditorW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl TextEditorW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, on_edit) = try_join!(
             Props::compile(&gx, &source),
             Handler::field(&gx, &source, "on_edit"),
@@ -53,7 +53,7 @@ impl<X: GXExt> TextEditorW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for TextEditorW<X> {
+impl GuiWidget for TextEditorW {
     fn handle_update(
         &mut self,
         rt: &tokio::runtime::Handle,

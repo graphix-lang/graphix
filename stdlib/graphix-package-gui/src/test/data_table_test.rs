@@ -2462,7 +2462,7 @@ let result = table(&[table_column(&text(&"t"))], &[[dt]])
 "#
     );
     let mut h = GuiTestHarness::new(&table_code(&code)).await?;
-    fn order(w: &mut crate::widgets::GuiW<NoExt>) -> Option<Vec<String>> {
+    fn order(w: &mut crate::widgets::GuiW) -> Option<Vec<String>> {
         if let Some(s) = w.data_table_snapshot() {
             return Some(s.row_basenames);
         }

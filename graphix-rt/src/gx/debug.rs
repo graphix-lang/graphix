@@ -4,7 +4,7 @@
 //! (`crate::debug`) owns the wire.
 
 use super::{EmbedderWrite, GX, SETS};
-use crate::{CompRes, GXEvent, GXExt, GXHandle, GXRt, debug::SessionId};
+use crate::{CompRes, GXEvent, GXHandle, GXRt, debug::SessionId};
 use anyhow::Result;
 use arcstr::ArcStr;
 use compact_str::CompactString;
@@ -82,7 +82,7 @@ impl Named {
 }
 
 /// What a session asks of the runtime's thread.
-pub(crate) enum Op<X: GXExt> {
+pub(crate) enum Op {
     Attach {
         session: SessionId,
         events: UnboundedSender<Fired>,
@@ -96,8 +96,8 @@ pub(crate) enum Op<X: GXExt> {
     Eval {
         session: SessionId,
         text: ArcStr,
-        rt: GXHandle<X>,
-        res: oneshot::Sender<Result<CompRes<X>>>,
+        rt: GXHandle,
+        res: oneshot::Sender<Result<CompRes>>,
     },
     /// Send [`Fired::Cycled`] with `token` once the next cycle has run:
     /// after everything that cycle produced for the session, and after
@@ -285,7 +285,7 @@ pub(crate) struct Watching {
 
 /// `bind` as it stands; `None` where its type can no longer be read
 /// ([`Named::of`]).
-pub(crate) fn held<X: GXExt>(ctx: &ExecState<GXRt<X>>, bind: &Arc<Bind>) -> Option<Held> {
+pub(crate) fn held(ctx: &ExecState<GXRt>, bind: &Arc<Bind>) -> Option<Held> {
     let bind = Named::of(bind)?;
     let var = ctx.rt.var_of(bind.id());
     let entry = ctx.rt.store.get(&var.id());
@@ -449,8 +449,8 @@ pub(crate) fn authored(env: &Env, b: &Bind) -> bool {
     !is_lowered(&b.name) && !package.is_some_and(|p| env.package_roots.contains(p))
 }
 
-impl<X: GXExt> GX<X> {
-    pub(super) async fn debug_op(&mut self, op: Op<X>, sets: &mut Vec<EmbedderWrite>) {
+impl GX {
+    pub(super) async fn debug_op(&mut self, op: Op, sets: &mut Vec<EmbedderWrite>) {
         match op {
             Op::Attach { session, events } => {
                 let s = Session {

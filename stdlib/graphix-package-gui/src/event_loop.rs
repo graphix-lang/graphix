@@ -14,7 +14,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 use graphix_compiler::{BindId, FAILURE_TARGET};
 use graphix_package::{Ended, Stop};
-use graphix_rt::{CompExp, GXExt, GXHandle, Ref};
+use graphix_rt::{CompExp, GXHandle, Ref};
 use iced_core::{InputMethod, clipboard, mouse, window};
 use iced_runtime::user_interface;
 use iced_wgpu::wgpu;
@@ -108,21 +108,21 @@ fn mouse_interaction_to_cursor(interaction: mouse::Interaction) -> CursorIcon {
 }
 
 /// All GUI state, implementing winit's ApplicationHandler.
-struct GuiHandler<X: GXExt> {
-    gx: GXHandle<X>,
-    root_exp: CompExp<X>,
+struct GuiHandler {
+    gx: GXHandle,
+    root_exp: CompExp,
     gpu: Option<GpuState>,
     rt: tokio::runtime::Handle,
     stop: Option<Stop>,
     /// One per window open, its surface and interface state inside, in
     /// the order they opened.
-    windows: IndexMap<BindId, TrackedWindow<X>, BuildNoHashHasher<BindId>>,
+    windows: IndexMap<BindId, TrackedWindow, BuildNoHashHasher<BindId>>,
     win_to_bid: AHashMap<WindowId, BindId>,
     /// Windows the user closed: kept closed until the program drops them
     /// from its root array.
     closed: IntSet<BindId>,
     /// Windows in the root array whose value has not arrived yet.
-    pending: IntMap<BindId, Ref<X>>,
+    pending: IntMap<BindId, Ref>,
     clipboard: Clipboard,
     /// Proxy for the resize-burst render timer tasks.
     resize_proxy: EventLoopProxy<ToGui>,
@@ -222,8 +222,8 @@ mod tests {
     }
 }
 
-impl<X: GXExt> GuiHandler<X> {
-    fn window_mut(&mut self, id: WindowId) -> Option<&mut TrackedWindow<X>> {
+impl GuiHandler {
+    fn window_mut(&mut self, id: WindowId) -> Option<&mut TrackedWindow> {
         self.windows.get_mut(self.win_to_bid.get(&id)?)
     }
 
@@ -253,7 +253,7 @@ impl<X: GXExt> GuiHandler<X> {
         &mut self,
         event_loop: &ActiveEventLoop,
         bid: BindId,
-        wref: Ref<X>,
+        wref: Ref,
     ) -> Result<()> {
         let Some(window_value) = wref.last.clone() else {
             self.pending.insert(bid, wref);
@@ -442,7 +442,7 @@ impl<X: GXExt> GuiHandler<X> {
     }
 }
 
-impl<X: GXExt> ApplicationHandler<ToGui> for GuiHandler<X> {
+impl ApplicationHandler<ToGui> for GuiHandler {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::Wait);
     }
@@ -593,9 +593,9 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-pub(crate) fn run<X: GXExt>(
-    gx: GXHandle<X>,
-    root_exp: CompExp<X>,
+pub(crate) fn run(
+    gx: GXHandle,
+    root_exp: CompExp,
     proxy_tx: oneshot::Sender<Result<EventLoopProxy<ToGui>>>,
     stop: Stop,
     rt: tokio::runtime::Handle,

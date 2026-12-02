@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, Ref};
+use graphix_rt::{GXHandle, Ref};
 use iced_widget::canvas as iced_canvas;
 use interact::ViewState;
 use log::error;
@@ -50,14 +50,14 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct ChartW<X: GXExt> {
-    gx: GXHandle<X>,
-    datasets_ref: Ref<X>,
-    datasets: LPooled<Vec<DatasetEntry<X>>>,
+pub(crate) struct ChartW {
+    gx: GXHandle,
+    datasets_ref: Ref,
+    datasets: LPooled<Vec<DatasetEntry>>,
     bars: BarSlots,
     /// What the plot is drawn from: a change redraws it.
-    drawn: Drawn<X>,
-    size: Size<X>,
+    drawn: Drawn,
+    size: Size,
     /// Which chart a `ChartState`'s view was taken on.
     id: ChartId,
     /// The mode the data asks for, `Empty` when datasets disagree.
@@ -69,8 +69,8 @@ pub(crate) struct ChartW<X: GXExt> {
     cached_view: Cell<Option<ViewState>>,
 }
 
-impl<X: GXExt> ChartW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl ChartW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (datasets_ref, drawn, size) = try_join!(
             gx.compile_field(&source, "datasets"),
             Drawn::compile(&gx, &source),
@@ -114,12 +114,12 @@ impl<X: GXExt> ChartW<X> {
     }
 
     #[cfg(test)]
-    pub(crate) fn datasets_ref(&self) -> &Ref<X> {
+    pub(crate) fn datasets_ref(&self) -> &Ref {
         &self.datasets_ref
     }
 
     #[cfg(test)]
-    pub(crate) fn datasets(&self) -> &[DatasetEntry<X>] {
+    pub(crate) fn datasets(&self) -> &[DatasetEntry] {
         &self.datasets
     }
 
@@ -147,7 +147,7 @@ impl<X: GXExt> ChartW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for ChartW<X> {
+impl GuiWidget for ChartW {
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
         self

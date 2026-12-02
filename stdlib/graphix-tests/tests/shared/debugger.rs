@@ -8,7 +8,7 @@ use graphix_package_core::testing::{
     Events, Mode, TestCtx, fixture_runtime, next_update,
 };
 use graphix_rt::{
-    CompRes, GXEvent, NoExt,
+    CompRes, GXEvent,
     debug::{
         Client, Debugger,
         proto::{self, Binding, Command, Event, Outcome, Reply, Why},
@@ -22,8 +22,8 @@ use tokio::{io::DuplexStream, task::JoinHandle};
 struct Running {
     ctx: TestCtx,
     events: Events,
-    program: CompRes<NoExt>,
-    debugger: Debugger<NoExt>,
+    program: CompRes,
+    debugger: Debugger,
 }
 
 async fn run(program: &'static str, mode: Mode) -> Result<Running> {

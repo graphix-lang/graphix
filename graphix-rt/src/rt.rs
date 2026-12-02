@@ -1,4 +1,3 @@
-use crate::GXExt;
 use ahash::AHashMap;
 use chrono::prelude::*;
 use futures::{FutureExt, channel::mpsc, stream::SelectAll};
@@ -334,7 +333,7 @@ impl Readers {
 }
 
 #[derive(Debug)]
-pub struct GXRt<X: GXExt> {
+pub struct GXRt {
     /// The (production, cycle-stamp) of every bound variable's last
     /// delivery; the cross-cycle read is [`Rt::store`].
     pub(super) store: IntMap<BindId, (TagValue, u64)>,
@@ -372,10 +371,9 @@ pub struct GXRt<X: GXExt> {
     /// The readers registered through each binding in `aliases`, which
     /// become its own when its join goes.
     pub(super) alias_reads: IntMap<BindId, Readers>,
-    pub ext: X,
 }
 
-impl<X: GXExt> GXRt<X> {
+impl GXRt {
     /// The whole store.
     pub fn store(&self) -> &IntMap<BindId, (TagValue, u64)> {
         &self.store
@@ -433,7 +431,6 @@ impl<X: GXExt> GXRt<X> {
             late: Vec::new(),
             aliases: VarAliases::default(),
             alias_reads: IntMap::default(),
-            ext: X::default(),
             tasks,
             timers: IntMap::default(),
             custom_tasks,
@@ -445,13 +442,13 @@ impl<X: GXExt> GXRt<X> {
     }
 }
 
-impl<X: GXExt> Default for GXRt<X> {
+impl Default for GXRt {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<X: GXExt> Rt for GXRt<X> {
+impl Rt for GXRt {
     fn store_get(&self, var: Var) -> Option<&(TagValue, u64)> {
         self.store.get(&var.id())
     }
@@ -679,7 +676,6 @@ impl<X: GXExt> Rt for GXRt<X> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NoExt;
 
     fn reader() -> Reader {
         Reader { root: ExprId::new(), boundary: None, late: true, read: None }
@@ -689,7 +685,7 @@ mod tests {
         VarAliases::new(pairs.iter().copied().collect(), read_at)
     }
 
-    fn reads(rt: &GXRt<NoExt>, id: BindId) -> Vec<(Reader, u32)> {
+    fn reads(rt: &GXRt, id: BindId) -> Vec<(Reader, u32)> {
         rt.by_ref
             .get(&id)
             .into_iter()
@@ -700,7 +696,7 @@ mod tests {
 
     #[test]
     fn readers_follow_a_binding_out_of_its_variable() {
-        let mut rt = GXRt::<NoExt>::new();
+        let mut rt = GXRt::new();
         let (inner, outer) = (BindId::new(), BindId::new());
         let (through, direct) = (reader(), reader());
         rt.set_var_aliases(joined(&[(inner, outer)], 1));

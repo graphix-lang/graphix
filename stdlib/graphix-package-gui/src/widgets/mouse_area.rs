@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use futures::try_join;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{CallableId, GXExt, GXHandle};
+use graphix_rt::{CallableId, GXHandle};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -12,18 +12,18 @@ fn button_call(id: CallableId, tag: ArcStr) -> Message {
     Message::Call(id, ValArray::from_iter([rep::make_variant(tag, [])]))
 }
 
-pub(crate) struct MouseAreaW<X: GXExt> {
-    gx: GXHandle<X>,
-    child: Child<X>,
-    on_press: Handler<X>,
-    on_release: Handler<X>,
-    on_enter: Handler<X>,
-    on_exit: Handler<X>,
-    on_move: Handler<X>,
+pub(crate) struct MouseAreaW {
+    gx: GXHandle,
+    child: Child,
+    on_press: Handler,
+    on_release: Handler,
+    on_enter: Handler,
+    on_exit: Handler,
+    on_move: Handler,
 }
 
-impl<X: GXExt> MouseAreaW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl MouseAreaW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (child, on_press, on_release, on_enter, on_exit, on_move) = try_join!(
             Child::field(&gx, &source, "child"),
             Handler::field(&gx, &source, "on_press"),
@@ -45,8 +45,8 @@ impl<X: GXExt> MouseAreaW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for MouseAreaW<X> {
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW<X>)) {
+impl GuiWidget for MouseAreaW {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut GuiW)) {
         f(&mut self.child.w);
     }
 

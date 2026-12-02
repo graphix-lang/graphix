@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -75,16 +75,16 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct SparklineW<X: GXExt>(Props<X>);
+pub(super) struct SparklineW(Props);
 
-impl<X: GXExt> SparklineW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl SparklineW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         Ok(TuiW::new(Self(Props::compile(&gx, &v).await.context("sparkline")?)))
     }
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for SparklineW<X> {
+impl TuiWidget for SparklineW {
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

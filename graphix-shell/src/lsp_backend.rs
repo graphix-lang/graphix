@@ -12,7 +12,7 @@ use graphix_compiler::{
 };
 use graphix_lsp::{Checked, Connection, LspBackend};
 use graphix_package::{SourcePackage, register_packages_with_source};
-use graphix_rt::{CheckResult, GXConfig, GXEvent, GXHandle, GXRt, NoExt};
+use graphix_rt::{CheckResult, GXConfig, GXEvent, GXHandle, GXRt};
 use parking_lot::Mutex;
 use poolshark::global::GPooled;
 use std::{path::Path, sync::Arc as StdArc};
@@ -53,8 +53,8 @@ pub fn serve_with_packages(
 async fn build_backend(
     source_packages: Vec<SourcePackage>,
 ) -> Result<StdArc<dyn LspBackend>> {
-    let mut ctx = GXRt::<NoExt>::new_state().context("creating graphix context")?;
-    let packages = crate::stdlib_packages::<NoExt>();
+    let mut ctx = GXRt::new_state().context("creating graphix context")?;
+    let packages = crate::stdlib_packages();
     let buffer_overrides: BufferOverrides = Arc::new(Mutex::new(AHashMap::default()));
     let reg = register_packages_with_source(
         &mut ctx,
@@ -108,7 +108,7 @@ async fn drain(mut rx: mpsc::Receiver<GPooled<Vec<GXEvent>>>) {
 }
 
 struct ShellLspBackend {
-    gx: GXHandle<NoExt>,
+    gx: GXHandle,
     rt_handle: Handle,
     /// The stdlib, in scope for every project, ahead of a file's
     /// directory.

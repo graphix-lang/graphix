@@ -5,7 +5,7 @@ use super::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -25,16 +25,16 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct ParagraphW<X: GXExt>(Props<X>);
+pub(super) struct ParagraphW(Props);
 
-impl<X: GXExt> ParagraphW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, source: Value) -> Result<TuiW> {
+impl ParagraphW {
+    pub(super) async fn compile(gx: GXHandle, source: Value) -> Result<TuiW> {
         Ok(TuiW::new(Self(Props::compile(&gx, &source).await.context("paragraph")?)))
     }
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for ParagraphW<X> {
+impl TuiWidget for ParagraphW {
     fn draw(&mut self, frame: &mut Frame, rect: Rect) -> Result<()> {
         let p = &self.0;
         let mut lines = p.lines.t.as_ref().map(|l| &l.0[..]).unwrap_or(&[]);

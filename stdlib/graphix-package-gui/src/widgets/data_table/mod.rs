@@ -14,7 +14,7 @@ use arcstr::{ArcStr, literal};
 use compact_str::CompactString;
 use futures::channel::mpsc;
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXExt, GXHandle, Ref, TRef};
+use graphix_rt::{GXHandle, Ref, TRef};
 use indexmap::IndexMap;
 use log::warn;
 use netidx::{
@@ -85,25 +85,25 @@ pub(super) enum DisplayMode {
     Value,
 }
 
-pub(crate) struct DataTableW<X: GXExt> {
+pub(crate) struct DataTableW {
     /// What this table's messages are addressed to.
     id: TableId,
-    gx: GXHandle<X>,
+    gx: GXHandle,
     subscriber: Subscriber,
-    table_ref: Ref<X>,
-    show_row_name: TRef<X, bool>,
-    sort_by_ref: Ref<X>,
-    selection_ref: Ref<X>,
+    table_ref: Ref,
+    show_row_name: TRef<bool>,
+    sort_by_ref: Ref,
+    selection_ref: Ref,
     sort_by: LPooled<Vec<SortBy>>,
     /// Set of selected cell paths (`row_path` for the row-name column,
     /// `row_path/col_name` otherwise), controlled by graphix.
     selection: Selection,
-    on_activate: Handler<X>,
-    on_select: Handler<X>,
-    on_header_click: Handler<X>,
-    on_update: Handler<X>,
+    on_activate: Handler,
+    on_select: Handler,
+    on_header_click: Handler,
+    on_update: Handler,
     /// All columns in display order.
-    columns: AIndexMap<ArcStr, ColumnState<X>>,
+    columns: AIndexMap<ArcStr, ColumnState>,
     /// User-controlled widths, kept across column removal so a
     /// re-added column keeps its width. Locked because the render
     /// path has only `&self`.
@@ -120,7 +120,7 @@ pub(crate) struct DataTableW<X: GXExt> {
     subscription_columns: (usize, usize),
     subscription_window: SubscriptionWindow,
     subscriptions_changed: bool,
-    cells: Arc<SharedCells<X>>,
+    cells: Arc<SharedCells>,
     first_row: usize,
     first_col: usize,
     /// Layout metrics written by the `responsive` wrapper in `view()`.
@@ -142,7 +142,7 @@ pub(crate) struct DataTableW<X: GXExt> {
     update_tx: mpsc::Sender<GPooled<Vec<(SubId, Event)>>>,
 }
 
-impl<X: GXExt> DataTableW<X> {
+impl DataTableW {
     fn show_row_name(&self) -> bool {
         self.show_row_name.t.unwrap_or(true)
     }
@@ -155,7 +155,7 @@ impl<X: GXExt> DataTableW<X> {
         self.update_subscriptions();
     }
 
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         // Fields alphabetical: on_activate, on_header_click, on_select,
         // on_update, selection, show_row_name, sort_by, table
         #[derive(FromValue)]
@@ -267,7 +267,7 @@ impl<X: GXExt> DataTableW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for DataTableW<X> {
+impl GuiWidget for DataTableW {
     /// Apply work deferred from background tasks and layout (sort
     /// updates, viewport changes) before the next render.
     fn before_view(&mut self) -> bool {

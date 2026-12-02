@@ -10,7 +10,7 @@ use graphix_package_core::testing::{
     Events, Mode, TestCtx, compile_named_callable, compile_result, find_bind_id,
     fixture_runtime,
 };
-use graphix_rt::{Callable, CompRes, GXEvent, NoExt, Ref};
+use graphix_rt::{Callable, CompRes, GXEvent, Ref};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
 /// A program's runtime with its `result` compiled and the callables it
@@ -18,8 +18,8 @@ use netidx::{protocol::valarray::ValArray, publisher::Value};
 struct Fixture {
     ctx: TestCtx,
     rx: Events,
-    res: CompRes<NoExt>,
-    held: Vec<(&'static str, Ref<NoExt>, Callable<NoExt>)>,
+    res: CompRes,
+    held: Vec<(&'static str, Ref, Callable)>,
     last: Option<Value>,
 }
 

@@ -3,7 +3,7 @@
 //! waiting forever.
 
 use anyhow::Result;
-use graphix_rt::{GXConfig, GXEvent, GXRt, NoExt};
+use graphix_rt::{GXConfig, GXEvent, GXRt};
 use poolshark::global::GPooled;
 use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinSet};
@@ -16,7 +16,7 @@ const TRIALS: usize = 3000;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_racing_the_stop_is_answered() -> Result<()> {
     for trial in 0..TRIALS {
-        let ctx = GXRt::<NoExt>::new_state()?;
+        let ctx = GXRt::new_state()?;
         let (tx, mut rx) = mpsc::channel::<Batch>(100);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let gx = GXConfig::builder(ctx, tx).build()?.start().await?;

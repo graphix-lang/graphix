@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget::{self as widget, combo_box};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -21,18 +21,18 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct ComboBoxW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    on_select: Handler<X>,
+pub(crate) struct ComboBoxW {
+    gx: GXHandle,
+    p: Props,
+    on_select: Handler,
     state: combo_box::State<String>,
     /// What the user has typed since the last choice, which new options
     /// must not wipe.
     typed: String,
 }
 
-impl<X: GXExt> ComboBoxW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl ComboBoxW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         let (p, on_select) = try_join!(
             Props::compile(&gx, &source),
             Handler::field(&gx, &source, "on_select"),
@@ -44,8 +44,8 @@ impl<X: GXExt> ComboBoxW<X> {
     }
 }
 
-impl<X: GXExt> ComboBoxW<X> {
-    fn state(p: &Props<X>, typed: &String) -> combo_box::State<String> {
+impl ComboBoxW {
+    fn state(p: &Props, typed: &String) -> combo_box::State<String> {
         combo_box::State::with_selection(
             p.options.t.as_ref().map(|v| v.0.clone()).unwrap_or_default(),
             Some(typed),
@@ -53,7 +53,7 @@ impl<X: GXExt> ComboBoxW<X> {
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for ComboBoxW<X> {
+impl GuiWidget for ComboBoxW {
     fn handle_update(
         &mut self,
         rt: &tokio::runtime::Handle,

@@ -6,7 +6,7 @@ use crate::{
     theme::{GraphixTheme, with_view_theme},
     widgets::{GuiW, Message, Renderer, WidgetOp, menu_bar_widget::with_text_focus},
 };
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_core::{
     Event, Rectangle, Size,
     clipboard::Clipboard,
@@ -22,8 +22,8 @@ use std::{collections::VecDeque, time::Instant};
 /// Prepare and build the widgets under the window's theme, apply their operations,
 /// deliver input and redraw events, then draw. Published messages land in `messages`.
 /// Returns the redraw state, or `Outdated` when an update requires rebuilding.
-pub fn frame<X: GXExt>(
-    widget: &mut GuiW<X>,
+pub fn frame(
+    widget: &mut GuiW,
     viewport: Size,
     cache: &mut Cache,
     renderer: &mut Renderer,
@@ -100,8 +100,8 @@ impl Operation for TextFocused {
 /// `deliver`, which hands it to the widgets and queues what they publish
 /// in turn, and returns whether it sent the call itself. Otherwise a call
 /// goes to the runtime here.
-pub fn apply_messages<X: GXExt>(
-    gx: &GXHandle<X>,
+pub fn apply_messages(
+    gx: &GXHandle,
     messages: impl IntoIterator<Item = Message>,
     mut deliver: impl FnMut(&Message, &mut VecDeque<Message>) -> bool,
 ) {

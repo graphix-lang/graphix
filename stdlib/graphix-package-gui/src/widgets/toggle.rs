@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle, TRef};
+use graphix_rt::{GXHandle, TRef};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -23,20 +23,17 @@ graphix_rt::props! {
 /// label, `$text`.
 macro_rules! toggle_widget {
     ($name:ident, $label:literal, $state:ident, |$shown:ident, $text:ident| $new:expr) => {
-        pub(crate) struct $name<X: GXExt> {
-            gx: GXHandle<X>,
-            p: Props<X>,
-            $state: TRef<X, bool>,
-            on_toggle: Handler<X>,
+        pub(crate) struct $name {
+            gx: GXHandle,
+            p: Props,
+            $state: TRef<bool>,
+            on_toggle: Handler,
             /// What on_toggle sent that the state has not echoed yet.
             echoes: Echoes<bool>,
         }
 
-        impl<X: GXExt> $name<X> {
-            pub(crate) async fn compile(
-                gx: GXHandle<X>,
-                source: Value,
-            ) -> Result<GuiW<X>> {
+        impl $name {
+            pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
                 let (p, $state, on_toggle) = try_join!(
                     Props::compile(&gx, &source),
                     gx.compile_field(&source, stringify!($state)),
@@ -52,7 +49,7 @@ macro_rules! toggle_widget {
             }
         }
 
-        impl<X: GXExt> GuiWidget<X> for $name<X> {
+        impl GuiWidget for $name {
             fn handle_update(
                 &mut self,
                 rt: &tokio::runtime::Handle,

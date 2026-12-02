@@ -7,7 +7,7 @@ use crossterm::event::{
     ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{Callable, GXExt, GXHandle, Ref};
+use graphix_rt::{Callable, GXHandle, Ref};
 use log::{debug, error};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use netidx_derive::IntoValue;
@@ -346,12 +346,12 @@ graphix_rt::props! {
 
 /// Events go to the handler one at a time, each with the answer id its
 /// call replies under; the answer decides whether the child sees it.
-pub(super) struct InputHandlerW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    handle_ref: Ref<X>,
-    handle: Option<Callable<X>>,
-    child: ChildW<X>,
+pub(super) struct InputHandlerW {
+    gx: GXHandle,
+    p: Props,
+    handle_ref: Ref,
+    handle: Option<Callable>,
+    child: ChildW,
     // CR claude for eric: [bug/medium] Events waiting for the handler live in this
     // widget and are dropped with it. A key whose handler switches the tree (a select
     // over screens at the root, or a replaced child) has its answer held behind its
@@ -368,8 +368,8 @@ pub(super) struct InputHandlerW<X: GXExt> {
     in_flight: Option<(ExprId, Value)>,
 }
 
-impl<X: GXExt> InputHandlerW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl InputHandlerW {
+    pub(crate) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("input_handler")?;
         let child = ChildW::compile(&gx, &v, "child").await.context("input_handler")?;
         let handle_ref = gx.compile_field(&v, "handle").await?;
@@ -439,7 +439,7 @@ impl<X: GXExt> InputHandlerW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for InputHandlerW<X> {
+impl TuiWidget for InputHandlerW {
     async fn handle_event(&mut self, v: Value) -> Result<()> {
         if self.queued.len() < MAX_QUEUED {
             self.queued.push_back(v);

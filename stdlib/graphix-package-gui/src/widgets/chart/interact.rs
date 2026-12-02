@@ -9,7 +9,6 @@ use super::{
 };
 use crate::widgets::{ChartId, Renderer};
 use compact_str::{CompactString, format_compact};
-use graphix_rt::GXExt;
 use iced_core::{Point, Rectangle, mouse};
 use std::time::{Duration, Instant};
 
@@ -101,13 +100,13 @@ pub struct ViewState {
 impl ChartState {
     /// Whether this state's view and snap were taken on `chart` in its
     /// current mode.
-    pub(crate) fn owns<X: GXExt>(&self, chart: &ChartW<X>) -> bool {
+    pub(crate) fn owns(&self, chart: &ChartW) -> bool {
         self.owner == Some((chart.id, chart.mode))
     }
 
     /// The view to draw `chart` through: the state's, when it owns it,
     /// else the chart's own.
-    pub(crate) fn view_for<X: GXExt>(&self, chart: &ChartW<X>) -> ViewState {
+    pub(crate) fn view_for(&self, chart: &ChartW) -> ViewState {
         match self.owns(chart) {
             true => ViewState {
                 x: self.x_view,
@@ -129,9 +128,9 @@ impl ChartState {
     }
 
     /// Handle a mouse event. Returns an optional Action.
-    pub(crate) fn handle_event<X: GXExt>(
+    pub(crate) fn handle_event(
         &mut self,
-        chart: &ChartW<X>,
+        chart: &ChartW,
         event: &iced_core::event::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -249,9 +248,9 @@ impl ChartState {
     /// The tooltip to draw over `chart` for the cursor where it is now,
     /// against the plot as last drawn: none until this state has taken
     /// an event on the chart.
-    pub(crate) fn tooltip<X: GXExt>(
+    pub(crate) fn tooltip(
         &self,
-        chart: &ChartW<X>,
+        chart: &ChartW,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<SnapPoint> {
@@ -380,7 +379,7 @@ struct Hit {
 
 /// The data point nearest the cursor across the datasets the chart
 /// draws, in the plot as last drawn; none in a 3D chart.
-fn nearest<X: GXExt>(chart: &ChartW<X>, cursor: Point) -> Option<Hit> {
+fn nearest(chart: &ChartW, cursor: Point) -> Option<Hit> {
     let info = &chart.plot_info.get()?;
     if chart.mode == ChartMode::ThreeD || !info.rect.contains(cursor) {
         return None;
@@ -507,7 +506,7 @@ fn nearest<X: GXExt>(chart: &ChartW<X>, cursor: Point) -> Option<Hit> {
 // tooltip numbers with a significant-digit rule (TickFormat over the plot's ranges, or
 // `{}`'s shortest round-trip form). Update the chart_test.rs pins that hold the fixed
 // forms. Found by reading; not run. (gui-chart-03)
-fn describe<X: GXExt>(chart: &ChartW<X>, hit: Hit) -> Option<SnapPoint> {
+fn describe(chart: &ChartW, hit: Hit) -> Option<SnapPoint> {
     let ds = chart.datasets.get(hit.ds)?;
     let categories = chart.bar_categories();
     let series = || match ds.label() {

@@ -153,11 +153,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_completion_describes_a_binding_as_a_hover_does() -> anyhow::Result<()> {
         use super::BComplete;
-        use graphix_rt::{GXConfig, GXRt, NoExt};
+        use graphix_rt::{GXConfig, GXRt};
         use reedline::Completer;
         use tokio::sync::mpsc;
-        let mut ctx = GXRt::<NoExt>::new_state()?;
-        let packages = crate::stdlib_packages::<NoExt>();
+        let mut ctx = GXRt::new_state()?;
+        let packages = crate::stdlib_packages();
         let (vfs, root) =
             graphix_package::register_packages(&mut ctx, packages.iter().map(|p| &**p))?;
         let (tx, mut rx) = mpsc::channel(100);

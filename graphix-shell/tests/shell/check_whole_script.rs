@@ -3,7 +3,6 @@
 
 use anyhow::Result;
 use graphix_compiler::expr::Load;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 
 const WRITERS_BELOW: &str = r#"
@@ -15,7 +14,7 @@ y
 
 #[tokio::test(flavor = "multi_thread")]
 async fn check_types_a_top_level_let_by_its_writers() -> Result<()> {
-    ShellBuilder::<NoExt>::default()
+    ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::Text(WRITERS_BELOW.into())))
         .build()?

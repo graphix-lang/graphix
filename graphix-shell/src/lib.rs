@@ -23,7 +23,7 @@ use graphix_package::{
 };
 use graphix_package_core::{ProgramArgs, await_reaps};
 use graphix_rt::{
-    CompExp, GXConfig, GXEvent, GXExt, GXHandle, GXRt, ProgramImage, RegistrationImage,
+    CompExp, GXConfig, GXEvent, GXHandle, GXRt, ProgramImage, RegistrationImage,
 };
 use input::{InputReader, Read};
 use netidx::publisher::Value;
@@ -32,7 +32,6 @@ use reedline::Signal;
 use std::{
     future::Future,
     io::{self, IsTerminal, Write},
-    marker::PhantomData,
     ops::ControlFlow,
     pin::pin,
     time::Duration,
@@ -55,7 +54,7 @@ pub mod lsp_backend;
 /// shell's `Cargo.toml` — auto-discovered by `graphix_package::packages!()`.
 /// This is the default for `ShellBuilder::packages`; embedders append their own
 /// with `ShellBuilder::add_packages`.
-pub fn stdlib_packages<X: GXExt>() -> Vec<Box<dyn Package<X>>> {
+pub fn stdlib_packages() -> Vec<Box<dyn Package>> {
     graphix_package::packages!()
 }
 
@@ -101,20 +100,20 @@ fn argv0(source: &Load) -> Option<ArcStr> {
     }
 }
 
-enum Output<X: GXExt> {
+enum Output {
     None,
     EmptyScript,
-    Custom(Cdc<X>),
-    Text(CompExp<X>),
+    Custom(Cdc),
+    Text(CompExp),
 }
 
-impl<X: GXExt> Output<X> {
+impl Output {
     async fn from_expr(
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         env: &Env,
-        e: CompExp<X>,
+        e: CompExp,
         run_on_main: &MainThreadHandle,
-        packages: &[Box<dyn Package<X>>],
+        packages: &[Box<dyn Package>],
     ) -> Result<Self> {
         let mut e = e;
         for (i, pkg) in packages.iter().enumerate() {
@@ -132,11 +131,7 @@ impl<X: GXExt> Output<X> {
     }
 
     /// Tell every package whose display, if any, shows the output.
-    async fn chosen(
-        gx: &GXHandle<X>,
-        packages: &[Box<dyn Package<X>>],
-        by: Option<usize>,
-    ) {
+    async fn chosen(gx: &GXHandle, packages: &[Box<dyn Package>], by: Option<usize>) {
         for (i, pkg) in packages.iter().enumerate() {
             pkg.output_chosen(gx, by == Some(i)).await
         }
@@ -181,7 +176,7 @@ impl<X: GXExt> Output<X> {
     /// request: every batch of the cycles before it is in the stream.
     async fn process_sent(
         &mut self,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         from_gx: &mut mpsc::Receiver<GPooled<Vec<GXEvent>>>,
         env: &mut Env,
         newenv: &mut Option<Env>,
@@ -200,7 +195,7 @@ impl<X: GXExt> Output<X> {
     /// ended.
     async fn process_exited(
         &mut self,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         from_gx: &mut mpsc::Receiver<GPooled<Vec<GXEvent>>>,
         env: &mut Env,
         newenv: &mut Option<Env>,
@@ -239,7 +234,7 @@ impl<X: GXExt> Output<X> {
     // (shell-01)
     async fn process_ended(
         &mut self,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         from_gx: &mut mpsc::Receiver<GPooled<Vec<GXEvent>>>,
         exit: &mut Option<oneshot::Receiver<i32>>,
         env: &mut Env,
@@ -410,8 +405,8 @@ async fn busy<T>(
 /// the run ends: the key task holds a handle, so the runtime would
 /// outlive the run. `abort()` breaks a cycle still spinning before
 /// stopping the runtime; the tokio runtime's drop would block on it.
-struct Session<X: GXExt> {
-    gx: GXHandle<X>,
+struct Session {
+    gx: GXHandle,
     from_gx: mpsc::Receiver<GPooled<Vec<GXEvent>>>,
     /// Where `sys::exit` asks the shell to end; `None` once it asked or
     /// the runtime stopped.
@@ -423,7 +418,7 @@ struct Session<X: GXExt> {
     debug: Option<debug::Offered>,
 }
 
-impl<X: GXExt> Session<X> {
+impl Session {
     /// Whether the interrupt stopped the runtime.
     fn interrupted(&self) -> bool {
         self.gx.control().stopped_by() == Some(StopCause::Interrupt)
@@ -436,7 +431,7 @@ impl<X: GXExt> Session<X> {
     /// while that task is awaited. The two waits share the bound, so what
     /// is still blocked when it runs out (a read that never answers) is
     /// abandoned with the runtime.
-    async fn finish(&mut self, output: &mut Output<X>) {
+    async fn finish(&mut self, output: &mut Output) {
         self.gx.abort();
         self.keys.abort();
         output.clear().await;
@@ -446,7 +441,7 @@ impl<X: GXExt> Session<X> {
     }
 }
 
-impl<X: GXExt> Drop for Session<X> {
+impl Drop for Session {
     fn drop(&mut self) {
         self.gx.abort();
         self.keys.abort();
@@ -546,7 +541,7 @@ impl Mode {
 /// and each one a REPL's interrupt starts. The place to seed package
 /// libstate entries (the CLI seeds sys::net's `NetConfig` and
 /// `NetTimeouts` here); embedders can do whatever they need.
-pub type SetupContext<X> = Box<dyn FnMut(&mut ExecState<GXRt<X>>) + Send + 'static>;
+pub type SetupContext = Box<dyn FnMut(&mut ExecState<GXRt>) + Send + 'static>;
 
 /// What a run does with the session image cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -563,7 +558,7 @@ pub enum CacheMode {
 
 #[derive(Builder)]
 #[builder(pattern = "owned")]
-pub struct Shell<X: GXExt> {
+pub struct Shell {
     /// do not run the users init module
     #[builder(default = "false")]
     no_init: bool,
@@ -582,7 +577,7 @@ pub struct Shell<X: GXExt> {
     /// run against the freshly created context before compilation —
     /// see [`SetupContext`]
     #[builder(setter(strip_option), default)]
-    setup_context: Option<SetupContext<X>>,
+    setup_context: Option<SetupContext>,
     /// set the shell's mode
     #[builder(default = "Mode::Repl")]
     mode: Mode,
@@ -617,8 +612,8 @@ pub struct Shell<X: GXExt> {
     /// `main_program`, and (per displayed value) whether it has a custom
     /// display. Defaults to the built-in `stdlib_packages()`; replace with
     /// `packages` or extend with `add_packages`.
-    #[builder(setter(custom), default = "stdlib_packages::<X>()")]
-    packages: Vec<Box<dyn Package<X>>>,
+    #[builder(setter(custom), default = "stdlib_packages()")]
+    packages: Vec<Box<dyn Package>>,
     /// On-disk Graphix packages (`--package [NAME=]DIR`): pure-Graphix
     /// packages loaded after compiled packages, or overrides of compiled-in
     /// packages' Graphix source.
@@ -633,13 +628,11 @@ pub struct Shell<X: GXExt> {
     // field and the `expect`. `_phantom` is dead: `X` is already used by `packages` and
     // `setup_context`. Found by reading; not run. (shell-06)
     exit: Option<tokio::sync::oneshot::Receiver<i32>>,
-    #[builder(setter(skip), default)]
-    _phantom: PhantomData<X>,
 }
 
-impl<X: GXExt> ShellBuilder<X> {
+impl ShellBuilder {
     /// Replace the shell's package set entirely.
-    pub fn packages(mut self, packages: Vec<Box<dyn Package<X>>>) -> Self {
+    pub fn packages(mut self, packages: Vec<Box<dyn Package>>) -> Self {
         self.packages = Some(packages);
         self
     }
@@ -647,8 +640,8 @@ impl<X: GXExt> ShellBuilder<X> {
     /// Append packages onto the default stdlib set — e.g.
     /// `graphix_package::packages!()` for an embedder's own `graphix-package-*`
     /// dependencies.
-    pub fn add_packages(mut self, packages: Vec<Box<dyn Package<X>>>) -> Self {
-        self.packages.get_or_insert_with(stdlib_packages::<X>).extend(packages);
+    pub fn add_packages(mut self, packages: Vec<Box<dyn Package>>) -> Self {
+        self.packages.get_or_insert_with(stdlib_packages).extend(packages);
         self
     }
 }
@@ -660,11 +653,11 @@ struct PendingImages {
     program: Option<oneshot::Receiver<Result<ProgramImage>>>,
 }
 
-impl<X: GXExt> Shell<X> {
+impl Shell {
     async fn init(
         &mut self,
         sub: mpsc::Sender<GPooled<Vec<GXEvent>>>,
-    ) -> Result<GXHandle<X>> {
+    ) -> Result<GXHandle> {
         let (config, pending) = self.configure(sub)?;
         let handle = config.start().await.context("loading initial modules")?;
         self.store(pending).await?;
@@ -696,11 +689,11 @@ impl<X: GXExt> Shell<X> {
     fn configure(
         &mut self,
         sub: mpsc::Sender<GPooled<Vec<GXEvent>>>,
-    ) -> Result<(GXConfig<X>, Option<PendingImages>)> {
+    ) -> Result<(GXConfig, Option<PendingImages>)> {
         if let Mode::Script(Load::File(p)) | Mode::Check(Load::File(p)) = &mut self.mode {
             *p = p.canonicalize().with_context(|| p.display().to_string())?;
         }
-        let mut ctx = GXRt::<X>::new_state().context("creating graphix context")?;
+        let mut ctx = GXRt::new_state().context("creating graphix context")?;
         if let Some(setup) = &mut self.setup_context {
             setup(&mut ctx);
         }
@@ -885,10 +878,10 @@ impl<X: GXExt> Shell<X> {
 
     async fn load_env(
         &mut self,
-        gx: &GXHandle<X>,
+        gx: &GXHandle,
         newenv: &mut Option<Env>,
-        output: &mut Output<X>,
-        exprs: &mut Vec<CompExp<X>>,
+        output: &mut Output,
+        exprs: &mut Vec<CompExp>,
         run_on_main: &MainThreadHandle,
     ) -> Result<Env> {
         let env;
@@ -947,7 +940,7 @@ impl<X: GXExt> Shell<X> {
         Ok(env)
     }
 
-    async fn check_with(&self, gx: &GXHandle<X>) -> Result<()> {
+    async fn check_with(&self, gx: &GXHandle) -> Result<()> {
         let Mode::Check(source) = &self.mode else { bail!("check requires Mode::Check") };
         let initial_scope = match source {
             Load::File(p) => SourcePackage::scope_for_root(&self.source_packages, p)
@@ -1206,7 +1199,7 @@ impl<X: GXExt> Shell<X> {
     /// Start a runtime and the task that hears the keys the terminal sends
     /// as signals: it stops the runtime at the interrupt, and at Ctrl-C in
     /// a script, and tells `keys`.
-    async fn start(&mut self, keys: &mpsc::UnboundedSender<Key>) -> Result<Session<X>> {
+    async fn start(&mut self, keys: &mpsc::UnboundedSender<Key>) -> Result<Session> {
         // heard from before the runtime starts: a process that does not
         // catch the interrupt's SIGQUIT dies of it
         let mut signals = KeySignals::new()?;
@@ -1251,7 +1244,7 @@ mod test {
     #[tokio::test(flavor = "multi_thread")]
     async fn warm_refuses_a_netidx_script() {
         let net = Load::Netidx(netidx_core::path::Path::from("/apps/p.gx"));
-        let mut shell = ShellBuilder::<graphix_rt::NoExt>::default()
+        let mut shell = ShellBuilder::default()
             .mode(Mode::Script(net))
             .cache(CacheMode::Warm)
             .build()
@@ -1268,7 +1261,7 @@ mod test {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_script_file_is_configured_by_its_canonical_path() {
         let relative = std::path::PathBuf::from("Cargo.toml");
-        let mut shell = ShellBuilder::<graphix_rt::NoExt>::default()
+        let mut shell = ShellBuilder::default()
             .mode(Mode::Script(Load::File(relative.clone())))
             .cache(CacheMode::Off)
             .build()

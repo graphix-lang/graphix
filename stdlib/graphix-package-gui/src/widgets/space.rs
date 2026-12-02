@@ -2,7 +2,7 @@ use super::{GuiW, GuiWidget, IcedElement};
 use crate::types::LengthV;
 use anyhow::{Context, Result};
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -13,15 +13,15 @@ graphix_rt::props! {
     }
 }
 
-pub(crate) struct SpaceW<X: GXExt>(Props<X>);
+pub(crate) struct SpaceW(Props);
 
-impl<X: GXExt> SpaceW<X> {
-    pub(crate) async fn compile(gx: GXHandle<X>, source: Value) -> Result<GuiW<X>> {
+impl SpaceW {
+    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
         Ok(GuiW::new(Self(Props::compile(&gx, &source).await.context("space")?)))
     }
 }
 
-impl<X: GXExt> GuiWidget<X> for SpaceW<X> {
+impl GuiWidget for SpaceW {
     fn handle_update(
         &mut self,
         _rt: &tokio::runtime::Handle,

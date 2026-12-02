@@ -9,7 +9,6 @@ use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use graphix_compiler::expr::VfsResolver;
 use graphix_package_core::testing;
-use graphix_rt::NoExt;
 use netidx::{path::Path, publisher::Value};
 use tokio::sync::mpsc;
 
@@ -39,7 +38,7 @@ async fn wake_recompute_table() -> Result<()> {
         |_| {},
     )?)
     .await?;
-    let gx: graphix_rt::GXHandle<NoExt> = ctx.rt.clone();
+    let gx: graphix_rt::GXHandle = ctx.rt.clone();
     let compiled = gx.compile(arcstr::literal!("{ mod test; test::result }")).await?;
     let expr_id = compiled.exprs.last().context("no exprs")?.id;
     let cond = graphix_package_core::testing::find_bind_id(&compiled.env, "test::cond")?;

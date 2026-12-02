@@ -18,7 +18,6 @@ use crate::{
 use ahash::AHashMap;
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
-use graphix_rt::GXExt;
 use iced_core::keyboard::{Key, key::Named};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
@@ -173,7 +172,7 @@ impl<Message> widget::canvas::Program<Message, GraphixTheme, Renderer>
     }
 }
 
-impl<X: GXExt> DataTableW<X> {
+impl DataTableW {
     /// A message addressed to this table.
     fn msg(&self, m: TableMsg) -> Message {
         Message::Table(self.id, m)

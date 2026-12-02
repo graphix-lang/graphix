@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXExt, GXHandle};
+use graphix_rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -37,15 +37,15 @@ graphix_rt::props! {
     }
 }
 
-pub(super) struct ScrollbarW<X: GXExt> {
-    gx: GXHandle<X>,
-    p: Props<X>,
-    child: ChildW<X>,
-    size: SizeReport<X>,
+pub(super) struct ScrollbarW {
+    gx: GXHandle,
+    p: Props,
+    child: ChildW,
+    size: SizeReport,
 }
 
-impl<X: GXExt> ScrollbarW<X> {
-    pub(super) async fn compile(gx: GXHandle<X>, v: Value) -> Result<TuiW> {
+impl ScrollbarW {
+    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
         let p = Props::compile(&gx, &v).await.context("scrollbar")?;
         let child = ChildW::compile(&gx, &v, "child").await.context("scrollbar")?;
         let size = SizeReport::compile(&gx, &v).await?;
@@ -54,7 +54,7 @@ impl<X: GXExt> ScrollbarW<X> {
 }
 
 #[async_trait]
-impl<X: GXExt> TuiWidget for ScrollbarW<X> {
+impl TuiWidget for ScrollbarW {
     async fn handle_event(&mut self, v: Value) -> Result<()> {
         self.child.w.handle_event(v).await
     }
@@ -104,7 +104,7 @@ impl<X: GXExt> TuiWidget for ScrollbarW<X> {
         if let Some(s) = &p.track_symbol.t {
             bar = bar.track_symbol(s.as_deref());
         }
-        let n = |r: &crate::TRef<X, Option<ScrollCount>>| r.t.flatten().map(|i| i.0);
+        let n = |r: &crate::TRef<Option<ScrollCount>>| r.t.flatten().map(|i| i.0);
         let mut state = ScrollbarState::new(n(&p.content_length).unwrap_or(0))
             .position(n(&p.position).unwrap_or(0));
         if let Some(l) = n(&p.viewport_length) {

@@ -6,7 +6,6 @@
 use anyhow::Result;
 use graphix_compiler::expr::Load;
 use graphix_package::MainThreadHandle;
-use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use std::{fs, time::Duration};
 
@@ -15,8 +14,7 @@ async fn verdicts(gx: &str, gxi: &str) -> Result<[Option<String>; 2]> {
     let file = dir.path().join("prog.gx");
     fs::write(&file, gx)?;
     fs::write(dir.path().join("prog.gxi"), gxi)?;
-    let shell =
-        |mode| ShellBuilder::<NoExt>::default().cache(CacheMode::Off).mode(mode).build();
+    let shell = |mode| ShellBuilder::default().cache(CacheMode::Off).mode(mode).build();
     let check = shell(Mode::Check(Load::File(file.clone())))?.check().await;
     // a run still going is one the interface accepted
     let run =
@@ -33,7 +31,7 @@ async fn checked(gx: &str, gxi: &str) -> Result<()> {
     let file = dir.path().join("prog.gx");
     fs::write(&file, gx)?;
     fs::write(dir.path().join("prog.gxi"), gxi)?;
-    ShellBuilder::<NoExt>::default()
+    ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::File(file)))
         .build()?
@@ -188,7 +186,7 @@ async fn matching_interface_checks() -> Result<()> {
         dir.path().join("prog.gxi"),
         "type T = i64;\ntrait Sh { val sh: fn(self) -> string };\nimpl Sh for i64;\nval t: T;\n",
     )?;
-    ShellBuilder::<NoExt>::default()
+    ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::File(file)))
         .build()?
@@ -212,7 +210,7 @@ async fn a_scripts_own_type_is_not_its_interfaces() -> Result<()> {
         dir.path().join("prog.gxi"),
         "val f: fn(x: Result<i64, string>) -> i64;\n",
     )?;
-    ShellBuilder::<NoExt>::default()
+    ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::File(file)))
         .build()?

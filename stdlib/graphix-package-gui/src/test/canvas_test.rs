@@ -3,7 +3,6 @@ use crate::widgets::canvas::{CanvasShape, CanvasW, PathSegment, ShapeVec};
 use anyhow::Result;
 use arcstr::ArcStr;
 use compact_str::format_compact;
-use graphix_rt::NoExt;
 use netidx::publisher::{FromValue, Value};
 
 async fn canvas_harness(
@@ -15,13 +14,13 @@ async fn canvas_harness(
          let result = canvas(#width: &`Fill, #height: &`Fixed(200.0), &[{shapes_expr}])"
     );
     let h = GuiTestHarness::new(&code).await?;
-    let canvas = h.root.w.as_any().downcast_ref::<CanvasW<NoExt>>().expect("a canvas");
+    let canvas = h.root.w.as_any().downcast_ref::<CanvasW>().expect("a canvas");
     assert_eq!(canvas.shape_count(), Some(expected_count));
     Ok(h)
 }
 
 fn invalid_geometry(h: &GuiTestHarness) -> bool {
-    h.root.w.as_any().downcast_ref::<CanvasW<NoExt>>().unwrap().has_invalid_geometry()
+    h.root.w.as_any().downcast_ref::<CanvasW>().unwrap().has_invalid_geometry()
 }
 
 /// The side of the square frame the tests draw.
