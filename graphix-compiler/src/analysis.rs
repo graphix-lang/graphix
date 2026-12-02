@@ -2559,14 +2559,14 @@ fn plan_forks(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
             &local_summaries(children.iter(), graph, ctx, Detail::Ids, Sites::Statements),
             cx.sums(Detail::Ids),
         );
-        let plan = plan_runs(children, catches, &accesses, &mut |_, _| ());
+        let plan = plan_runs(children, catches, &accesses, &ctx.env, &mut |_, _| ());
         let _ = runs.planned.set(plan);
     }
     let mut kids: SmallVec<[&Node; 8]> = SmallVec::new();
     for (siblings, of) in graph.forks.iter() {
         kids.clear();
         of.collect(&mut kids);
-        siblings.decided_by_analysis(cx.independent(&kids));
+        siblings.decided_by_analysis(cx.independent(&kids, Sites::Statements));
     }
 }
 
@@ -2598,34 +2598,31 @@ impl<'g, 'a> ForkCx<'g, 'a> {
     }
 
     /// [`independent`] over the graph's summaries.
-    fn independent(&mut self, children: &[&'a Node]) -> Option<bool> {
+    fn independent(&mut self, children: &[&'a Node], sites: Sites) -> Option<bool> {
         if !two_work(children.iter().copied()) {
             return Some(true);
         }
+        let current = sites == Sites::Slots;
         let shallow: SmallVec<[Shallow; 8]> =
-            children.iter().map(|c| self.shallow_of(c)).collect();
+            children.iter().map(|c| self.shallow_of(c, current)).collect();
         shallow_verdict(&shallow).unwrap_or_else(|| {
             let (graph, ctx) = (self.graph, self.ctx);
-            let locals = local_summaries(
-                children.iter().copied(),
-                graph,
-                ctx,
-                Detail::Ids,
-                Sites::Statements,
-            );
+            let locals =
+                local_summaries(children.iter().copied(), graph, ctx, Detail::Ids, sites);
             ids_verdict(
-                children.iter().copied(),
+                children,
                 &with_callees(&locals, self.sums(Detail::Ids)),
                 &escaping(children.iter().copied()),
+                &ctx.env,
             )
         })
     }
 
     /// The [`Shallow`] facts of the subtree `n`, its callees included,
     /// each subtree's once.
-    fn shallow_of(&mut self, n: &'a Node) -> Shallow {
+    fn shallow_of(&mut self, n: &'a Node, current: bool) -> Shallow {
         let key = ptr::from_ref(n) as usize;
-        if let Some(s) = self.shallow.get(&key) {
+        if !current && let Some(s) = self.shallow.get(&key) {
             return *s;
         }
         let s = crate::stack::ensure_sufficient(|| {
@@ -2633,7 +2630,7 @@ impl<'g, 'a> ForkCx<'g, 'a> {
             let mut callees = SmallVec::new();
             own_access(
                 n,
-                None,
+                current.then_some(n),
                 self.graph,
                 self.ctx,
                 Detail::Flags,
@@ -2641,7 +2638,6 @@ impl<'g, 'a> ForkCx<'g, 'a> {
                 &mut callees,
             );
             let mut s = Shallow::of(&own);
-            s.makes_ref = matches!(n.view(), NodeView::ByRef(_));
             if !callees.is_empty() {
                 let sums = self.sums(Detail::Flags);
                 callees
@@ -2650,12 +2646,14 @@ impl<'g, 'a> ForkCx<'g, 'a> {
                     .for_each(|c| s.join(Shallow::of(c)));
             }
             access_children(n, &mut |c| {
-                let c = self.shallow_of(c);
+                let c = self.shallow_of(c, false);
                 s.join(c)
             });
             s
         });
-        self.shallow.insert(key, s);
+        if !current {
+            self.shallow.insert(key, s);
+        }
         s
     }
 }
@@ -2842,17 +2840,23 @@ fn lambda_captures(x: &Node, vars: &mut Vars, keep: &mut dyn FnMut(BindId) -> bo
 /// Whether a binding a call in `n` fires (a callee's formal, `let`,
 /// pattern bind or slot element) may reach a reader no name in `n`
 /// shows: a callee body, a collection's callback included, that makes a
-/// reference or a lambda, or a call with no static target, whose body no
-/// walk sees.
-fn hands_out_callee_binds(n: &Node) -> bool {
-    let opaque =
-        |cs: &CallSite| matches!(cs.resolved_apply(), None | Some(ApplyView::Opaque));
+/// reference or a lambda, a builtin handed a function, reference, or
+/// `Any`, or a call with no static target, whose body no walk sees.
+fn hands_out_callee_binds(n: &Node, env: &Env) -> bool {
+    let builtin_hands_out = |cs: &CallSite| {
+        cs.args.values().filter_map(|a| a.node.as_ref()).any(|a| a.typ().reaches_out(env))
+    };
+    let opaque_or_builtin = |cs: &CallSite| match cs.resolved_apply() {
+        None | Some(ApplyView::Opaque) => true,
+        Some(ApplyView::BuiltIn(_)) => builtin_hands_out(cs),
+        Some(ApplyView::Lambda(_)) => false,
+    };
     let makes_handles = |body: &Node| {
         let mut any = false;
         fusion::for_each_reachable_node(body, &mut |x| {
             any |= match x.view() {
                 NodeView::ByRef(_) | NodeView::Lambda(_) => true,
-                NodeView::CallSite(cs) => opaque(cs),
+                NodeView::CallSite(cs) => opaque_or_builtin(cs),
                 NodeView::Bind(_)
                 | NodeView::Block(_)
                 | NodeView::Module(_)
@@ -2927,43 +2931,30 @@ fn hands_out_callee_binds(n: &Node) -> bool {
                     makes_handles(g.body())
                         || g.inline_callback().is_some_and(|c| makes_handles(c.body()))
                 }
-                // CR claude for claude: [bug/medium] A builtin handed a function runs
-                // it, and that callback's body can make a reference or a lambda over
-                // its own lets as any callee's can. `(*r, filter(a, |x| { let y = x +
-                // 1; r <- once(&y); true }))` is planned independent and the forked run
-                // drops one of `*r`'s values; the same callback in a user function,
-                // `array::map`, `array::fold` or `opt::map` is found and agrees. Answer
-                // true for a builtin handed an argument of function type or a
-                // reference. probe:
-                // design/review-2026-11-16/repro/c-analysis-branch-fork-builtin-callback-ref.gx
-                // (c-analysis-branch-03)
-                Some(ApplyView::BuiltIn(_)) => false,
+                Some(ApplyView::BuiltIn(_)) => builtin_hands_out(cs),
                 None | Some(ApplyView::Opaque) => true,
             }
     });
     any
 }
 
-/// Where reads made earlier meet what `n`, publishing `publishing`, fires
-/// this cycle, which reaches them only next cycle: a variable they name,
-/// or through a reference or an unresolved call (`None`) one in
-/// `escaping` or one a call in `n` hands out.
+/// Where reads made earlier meet what a later sibling, publishing
+/// `publishing` and optionally handing out callee bindings (`hands_out`),
+/// fires this cycle, which reaches them only next cycle: a variable they
+/// name, or through a reference or an unresolved call (`None`) one in
+/// `escaping` or one a call hands out.
 fn read_before(
     reads: &Vars,
-    n: &Node,
     publishing: &Vars,
+    hands_out: bool,
     escaping: &Vars,
 ) -> Option<Option<BindId>> {
-    // CR claude for claude: [perf/low] This scans every id the run has read for each
-    // statement, where the statement publishes a handful: planning a run of n
-    // statements that each read a variable of their own costs n²/2 probes. A block of
-    // 32000 constants and 32000 lets over them spends 2.26 s in the Analysis phase
-    // (debug build) against 42 ms when every let reads one variable. Probe the smaller
-    // set, as `Vars::meeting` does: `publishing.ids.iter().find(|id|
-    // reads.ids.contains(id))`. probe:
-    // design/review-2026-11-16/repro/c-analysis-branch-plan-runs-quadratic.py
-    // (c-analysis-branch-08)
-    if let Some(id) = reads.ids.iter().find(|id| publishing.ids.contains(id)) {
+    let (small, large) = if reads.ids.len() <= publishing.ids.len() {
+        (&reads.ids, &publishing.ids)
+    } else {
+        (&publishing.ids, &reads.ids)
+    };
+    if let Some(id) = small.iter().find(|id| large.contains(id)) {
         return Some(Some(*id));
     }
     if !reads.unknown() {
@@ -2973,7 +2964,7 @@ fn read_before(
         true => !publishing.is_empty(),
         false => publishing.ids.iter().any(|id| escaping.ids.contains(id)),
     };
-    (reached || hands_out_callee_binds(n)).then_some(None)
+    (reached || hands_out).then_some(None)
 }
 
 /// Whether siblings forked at a fork point other than a block's (a
@@ -2994,26 +2985,9 @@ pub(crate) fn independent<'a>(
     if !two_work(children.clone()) {
         return Some(true);
     }
-    let graph = collect_static_graph_of(children.clone());
-    let flags = accesses(children.clone(), &graph, ctx, Detail::Flags, sites);
-    let shallow: SmallVec<[Shallow; 8]> = children
-        .clone()
-        .zip(flags.iter())
-        .map(|(c, a)| {
-            let mut s = Shallow::of(a);
-            fusion::for_each_node(c, &mut |x| {
-                s.makes_ref |= matches!(x.view(), NodeView::ByRef(_))
-            });
-            s
-        })
-        .collect();
-    shallow_verdict(&shallow).unwrap_or_else(|| {
-        ids_verdict(
-            children.clone(),
-            &accesses(children.clone(), &graph, ctx, Detail::Ids, sites),
-            &escaping(children),
-        )
-    })
+    let kids: SmallVec<[&'a Node; 8]> = children.collect();
+    let graph = collect_static_graph_of(kids.iter().copied());
+    ForkCx::new(&graph, ctx).independent(&kids, sites)
 }
 
 /// Whether two of `children` are more than a constant or a variable
@@ -3041,7 +3015,7 @@ impl Shallow {
             unknown_reads: s.reads.unknown(),
             ordered: s.ordered,
             unbound: s.unbound,
-            makes_ref: false,
+            makes_ref: s.makes_refs,
         }
     }
 
@@ -3070,54 +3044,82 @@ fn shallow_verdict(siblings: &[Shallow]) -> Option<Option<bool>> {
     })
 }
 
+/// Accumulators for one run of siblings (a block's run, or the siblings of
+/// another fork point), enforcing the independence rule in one place.
+#[derive(Default)]
+struct SiblingRun {
+    published: Vars,
+    reads: Vars,
+    made_refs: bool,
+    handed_out: bool,
+    ordered: bool,
+}
+
+impl SiblingRun {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Why a sibling cannot join this run, or `None` when it can.
+    fn breaks(
+        &self,
+        access: &Summary,
+        ordered: bool,
+        publishing: &Vars,
+        hands_out: bool,
+        escaping: &Vars,
+    ) -> Option<RunBreak> {
+        let met = match access.reads.meeting(&self.published) {
+            None if access.reads.unknown() && (self.made_refs || self.handed_out) => {
+                Some(None)
+            }
+            met => met,
+        };
+        if let Some(id) = met {
+            return Some(RunBreak::Reads(id));
+        }
+        if let Some(id) = read_before(&self.reads, publishing, hands_out, escaping) {
+            return Some(RunBreak::ReadBefore(id));
+        }
+        if ordered && self.ordered {
+            return Some(RunBreak::Ordered);
+        }
+        None
+    }
+
+    fn admit(
+        &mut self,
+        access: &Summary,
+        ordered: bool,
+        publishing: &Vars,
+        hands_out: bool,
+    ) {
+        self.published.union(publishing);
+        self.reads.union(&access.reads);
+        self.made_refs |= access.makes_refs;
+        self.handed_out |= hands_out;
+        self.ordered |= ordered;
+    }
+}
+
 /// The verdict on `children` from what each accesses.
-// CR claude for claude: [structure/medium] This loop and `plan_runs` each write out the
-// sibling rule (a read meeting what is published, `read_before`, an unknown read after
-// a reference was made, two ordered calls) over the same four accumulators,
-// `shallow_verdict` states a third, shorter form, and `independent` and
-// `ForkCx::independent` each derive `Shallow` their own way. Each gap in the rule has
-// to be closed in two places, and one closed in `read_before` alone left the other
-// direction open. Keep the accumulators in one struct with one `breaks(n, access,
-// escaping) -> Option<RunBreak>` and one `admit`, which `plan_runs` calls to cut runs
-// and this calls to answer dependent at the first break; give `ForkCx::independent` the
-// `Sites` and have `independent` build its graph and call it. Found by reading; not
-// run. (c-analysis-branch-07)
 fn ids_verdict<'a>(
-    children: impl Iterator<Item = &'a Node>,
+    children: &[&'a Node],
     accesses: &[Summary],
     escaping: &Vars,
+    env: &Env,
 ) -> Option<bool> {
-    let mut published = Vars::default();
-    let mut read = Vars::default();
-    let mut made_refs = false;
-    let mut ordered = false;
-    for (n, access) in children.zip(accesses.iter()) {
+    let any_unknown = accesses.iter().any(|a| a.reads.unknown());
+    let mut run = SiblingRun::default();
+    for (&n, access) in children.iter().zip(accesses.iter()) {
         let mut publishing = Vars::default();
         publishes(n, &mut publishing);
-        // CR claude for claude: [bug/high] An unknown read (a dynamic call, a `*r`)
-        // meets an earlier sibling only where that sibling publishes something by name
-        // or makes a reference. A sibling that publishes nothing itself (a
-        // zero-argument call, a select over one) but whose callee binds a let a lambda
-        // captures is passed: `(mk(), h(5))`, with `h` the closure `mk`'s instance
-        // made, forks, and the forked `h(5)` reads the instance's `y` of the cycle
-        // before, for good in `add(mk(), h(5))`. `read_before` closes the other
-        // direction with `hands_out_callee_binds`; this direction needs the same:
-        // remember whether a sibling already admitted hands out callee binds and break
-        // on an unknown read after one. `plan_runs` restates the rule and has the same
-        // gap (`{ mk(); h(5) }`). probe:
-        // design/review-2026-11-16/repro/c-analysis-branch-fork-callee-closure.gx
-        // (c-analysis-branch-01)
-        if access.reads.meeting(&published).is_some()
-            || read_before(&read, n, &publishing, escaping).is_some()
-            || (access.reads.unknown() && made_refs)
-            || (access.ordered && ordered)
+        let hands_out = any_unknown && hands_out_callee_binds(n, env);
+        if run.breaks(access, access.ordered, &publishing, hands_out, escaping).is_some()
         {
             return unbound_or_dependent(accesses.iter().any(|a| a.unbound));
         }
-        published.union(&publishing);
-        read.union(&access.reads);
-        made_refs |= access.makes_refs;
-        ordered |= access.ordered;
+        run.admit(access, access.ordered, &publishing, hands_out);
     }
     Some(true)
 }
@@ -3197,7 +3199,7 @@ pub(crate) fn plan_block_explained(
 ) -> Box<[(u32, u32)]> {
     let graph = collect_static_graph_of(children.iter());
     let accesses = accesses(children.iter(), &graph, ctx, Detail::Ids, Sites::Statements);
-    plan_runs(children, catches, &accesses, explain)
+    plan_runs(children, catches, &accesses, &ctx.env, explain)
 }
 
 /// The runs of `children` given what each accesses.
@@ -3205,15 +3207,14 @@ fn plan_runs(
     children: &[Node],
     catches: &[usize],
     accesses: &[Summary],
+    env: &Env,
     explain: &mut dyn FnMut(usize, RunBreak),
 ) -> Box<[(u32, u32)]> {
     let mut runs: LPooled<Vec<(u32, u32)>> = LPooled::take();
     let mut start: Option<usize> = None;
-    let mut published = Vars::default();
-    let mut run_reads = Vars::default();
     let escaping = escaping(children.iter());
-    let mut made_refs = false;
-    let mut run_ordered = false;
+    let any_unknown = accesses.iter().any(|a| a.reads.unknown());
+    let mut run = SiblingRun::default();
     let mut after_module = false;
     for (i, n) in children.iter().enumerate() {
         if catches.contains(&i) {
@@ -3221,33 +3222,26 @@ fn plan_runs(
                 runs.push((a as u32, i as u32));
                 explain(i, RunBreak::Catch);
             }
+            run.reset();
+            after_module = false;
             continue;
         }
-        let mut access = Summary::default();
-        access.union(&accesses[i]);
+        let access = &accesses[i];
         let module = matches!(
             n.spec().kind,
             ExprKind::Module { .. } | ExprKind::Trait(_) | ExprKind::Impl(_)
         );
-        access.ordered |=
-            matches!(n.view(), NodeView::SeqAbort(_) | NodeView::SeqMachine(_));
-        let met = match access.reads.meeting(&published) {
-            None if access.reads.unknown() && made_refs => Some(None),
-            met => met,
-        };
+        let ordered = access.ordered
+            || matches!(n.view(), NodeView::SeqAbort(_) | NodeView::SeqMachine(_));
         let mut publishing = Vars::default();
         publishes(n, &mut publishing);
-        let read_before = read_before(&run_reads, n, &publishing, &escaping);
-        let why = if module || after_module {
-            Some(RunBreak::Module)
-        } else if let Some(id) = met {
-            Some(RunBreak::Reads(id))
-        } else if let Some(id) = read_before {
-            Some(RunBreak::ReadBefore(id))
-        } else if access.ordered && run_ordered {
-            Some(RunBreak::Ordered)
-        } else {
+        let hands_out = any_unknown && hands_out_callee_binds(n, env);
+        let why = if start.is_none() {
             None
+        } else if module || after_module {
+            Some(RunBreak::Module)
+        } else {
+            run.breaks(access, ordered, &publishing, hands_out, &escaping)
         };
         let joins = start.is_some() && why.is_none();
         if !joins {
@@ -3255,15 +3249,9 @@ fn plan_runs(
                 runs.push((a as u32, i as u32));
                 explain(i, why.expect("a break has a reason"));
             }
-            published = Vars::default();
-            run_reads = Vars::default();
-            made_refs = false;
-            run_ordered = false;
+            run.reset();
         }
-        published.union(&publishing);
-        run_reads.union(&access.reads);
-        made_refs |= access.makes_refs;
-        run_ordered |= access.ordered;
+        run.admit(access, ordered, &publishing, hands_out);
         after_module = module;
     }
     if let Some(a) = start {
