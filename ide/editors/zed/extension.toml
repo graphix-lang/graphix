@@ -15,7 +15,7 @@ repository = "https://github.com/graphix-lang/graphix"
 # graphix-types' zed_grammar_rev_is_current fails when this rev's
 # parser.c or scanner.c differs from the checkout's, or when the rev
 # is not in the checkout's history.
-rev = "5ec0ba2b35d8199dbd7c143b1b84249a757f17da"
+rev = "b3e543db1c41d6cd6a8880f80c0537cc25cb1236"
 path = "ide/tree-sitter-graphix"
 
 [language_servers.graphix-lsp]
