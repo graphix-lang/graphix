@@ -1938,7 +1938,8 @@ fn build_region(
         return_type,
     ));
     let phase = profile::phase(Phase::Emit);
-    let result = ctx.fusion.emission().and_then(|mut em| {
+    let result = {
+        let mut em = ctx.fusion.emission()?;
         emit::compile_kernel_with_callees_direct(
             &mut em,
             &kernel,
@@ -1950,12 +1951,22 @@ fn build_region(
             &lambdas.loops,
             &ctx.env,
         )
-    });
+    };
     drop(phase);
     let wrapped = match result {
         Ok(w) => w,
-        Err(e) => {
-            ctx.fusion.emission()?.forget_attempt();
+        Err(err) => {
+            let e = match err {
+                emit::RegionError::Parent(e) => {
+                    // Fresh callees emitted cleanly; keep their cached signatures.
+                    ctx.fusion.emission()?.attempt();
+                    e
+                }
+                emit::RegionError::Callee(e) => {
+                    ctx.fusion.emission()?.forget_attempt();
+                    e
+                }
+            };
             log::trace!("fusion::try_fuse: region {source_id:?} doesn't fuse: {e:#}");
             for (spec, why) in lambdas.refused.iter() {
                 ctx.fusion.stats.record_failure(spec, why);

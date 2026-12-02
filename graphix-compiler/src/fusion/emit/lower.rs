@@ -170,6 +170,7 @@ pub(super) fn compile_into_function<'a>(
         helper_refs,
         chunks,
         outline_frame: Cell::new(None),
+        grow_slot: Cell::new(None),
         chunk: false,
         owned_floor: 0,
         in_flight_bufs: RefCell::new(Vec::new()),
@@ -570,6 +571,9 @@ pub(crate) struct LowerCtx<'a> {
     pub(super) chunks: &'a RefCell<Vec<ChunkFn>>,
     /// An outlined call joins every chunk before another reuses this frame.
     pub(super) outline_frame: Cell<Option<StackSlot>>,
+    /// Spill slot shared by every checked lambda call's `graphix_grow_stack`
+    /// path in this function, grown to the widest call's arity.
+    pub(super) grow_slot: Cell<Option<StackSlot>>,
     /// Emitting an outlined loop's chunk: the chain level its loop sizes
     /// is shared by forked chunks, sized before the fork, read-only here.
     pub(super) chunk: bool,
@@ -655,6 +659,28 @@ pub(crate) fn resolve_node_typ(ctx: &LowerCtx, t: &Type) -> Type {
 /// [`lowering::freeze_in_env`] through the region's env snapshot.
 pub(super) fn freeze_node_typ(ctx: &LowerCtx, t: &Type) -> Option<Type> {
     lowering::freeze_in_env(t, ctx.type_env)
+}
+
+/// Reuse a single 8-byte-aligned explicit stack slot held in `cell`,
+/// growing it to at least `size` bytes.
+pub(super) fn reuse_stack_slot(
+    b: &mut FunctionBuilder,
+    cell: &Cell<Option<StackSlot>>,
+    size: u32,
+) -> StackSlot {
+    match cell.get() {
+        Some(slot) => {
+            let record = &mut b.func.sized_stack_slots[slot];
+            record.size = record.size.max(size);
+            slot
+        }
+        None => {
+            let data = StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3);
+            let slot = b.create_sized_stack_slot(data);
+            cell.set(Some(slot));
+            slot
+        }
+    }
 }
 
 /// The runtime helpers a function body calls, each imported into the

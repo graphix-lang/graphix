@@ -1861,6 +1861,14 @@ struct CachedBody {
     _kernel: Arc<KernelSig>,
 }
 
+/// Why [`compile_kernel_with_callees_direct`] refused a region: either a
+/// callee failed (leaving no fresh callees cached) or all fresh callees
+/// emitted cleanly and stayed cached while the parent itself failed.
+pub(crate) enum RegionError {
+    Callee(anyhow::Error),
+    Parent(anyhow::Error),
+}
+
 /// Emit `kernel` and its callees by walking their Nodes' `emit_clif`,
 /// for the next link to compile. The parent emits from `root`; each
 /// callee emits from its `callee_bodies` entry with its own lambda and
@@ -1876,7 +1884,7 @@ pub(crate) fn compile_kernel_with_callees_direct(
     callee_bodies: &BTreeMap<KernelKey, CalleeBody<'_>>,
     loops: &Loops<'_>,
     type_env: &Env,
-) -> Result<WrappedKernel> {
+) -> std::result::Result<WrappedKernel, RegionError> {
     let loops: ErasedLoops = loops.iter().map(|(id, g)| (*id, *g as &dyn Any)).collect();
     let parent = NodeBodyEmitter { root, return_type: &kernel.return_type };
     let parent = BodySource {
@@ -1923,10 +1931,11 @@ fn compile_region(
     callees: &[(KernelKey, Arc<KernelSig>)],
     emitters: &AHashMap<KernelKey, BodySource>,
     meets_abstract: bool,
-) -> Result<WrappedKernel> {
+) -> std::result::Result<WrappedKernel, RegionError> {
     let mut build_profile = profile::phase(Phase::JitBuild);
     let mut fresh: SmallVec<[(KernelKey, Arc<KernelSig>); 8]> = SmallVec::new();
     let mark = em.pending.len();
+    let mut callees_done = None;
     let r = compile_region_inner(
         em,
         kernel,
@@ -1935,34 +1944,36 @@ fn compile_region(
         emitters,
         meets_abstract,
         &mut fresh,
+        &mut callees_done,
     );
-    // CR claude for claude: [perf/high] A refused region drops every callee body it
-    // emitted here, and build_region's forget_attempt drops its kernel signatures. A
-    // MAX_FRAME refusal is found only once the parent's body is emitted. So the retry
-    // that take_attempt/descend makes on each part rebuilds the whole callee closure,
-    // once per operand of a left-nested chain. On the 200-call probe program that is 5
-    // s and 606 MB to first output against 0.9 s at 180 calls; 240 calls take 14 s and
-    // 1.5 GB (417 MB serial: the nested fusion tasks hold their emissions until the
-    // joins); 300 take 37 s and 3.5 GB; the 400-module form is OOM-killed at 6 GB,
-    // where --no-fusion takes 2.6 s and 821 MB. When the refusal is the parent's own
-    // (its frame or its body), keep the fresh callee bodies and their cache records so
-    // a retry emits only its own parent. probe:
-    // design/review-2026-11-16/repro/x-perf-compile-capture-chain-defuse-cliff.py
-    // (x-perf-compile-02)
-    if r.is_err() {
-        profile::failed(&mut build_profile);
-        // A fresh entry of a failed region would hand out an id that no
-        // record answers.
-        em.pending.truncate(mark);
-        for (key, _) in fresh.iter() {
-            em.caches.by_kernel.remove(key);
+    match r {
+        Ok(w) => Ok(w),
+        Err(e) => {
+            profile::failed(&mut build_profile);
+            match callees_done {
+                Some(callee_mark) => {
+                    // Every fresh callee emitted cleanly; drop only any
+                    // partial parent emission so retries reuse the callees.
+                    em.pending.truncate(callee_mark);
+                    Err(RegionError::Parent(e))
+                }
+                None => {
+                    // A fresh entry of a failed callee would hand out an id
+                    // that no record answers.
+                    em.pending.truncate(mark);
+                    for (key, _) in fresh.iter() {
+                        em.caches.by_kernel.remove(key);
+                    }
+                    Err(RegionError::Callee(e))
+                }
+            }
         }
     }
-    r
 }
 
 /// `fresh` collects the cache entries the region declares, in
-/// declaration order.
+/// declaration order. `callees_done` is set to `em.pending.len()` once
+/// every fresh callee body has been emitted and cached.
 fn compile_region_inner(
     em: &mut Emission,
     kernel: &Arc<KernelSig>,
@@ -1971,6 +1982,7 @@ fn compile_region_inner(
     emitters: &AHashMap<KernelKey, BodySource>,
     meets_abstract: bool,
     fresh: &mut SmallVec<[(KernelKey, Arc<KernelSig>); 8]>,
+    callees_done: &mut Option<usize>,
 ) -> Result<WrappedKernel> {
     // Phase 1: declare every kernel in the closure. A callee body is
     // cached by its kernel; the parent is fresh per attempt and never
@@ -2068,6 +2080,7 @@ fn compile_region_inner(
             cached.site_layout = Some(emitted.site_layout);
         }
     }
+    *callees_done = Some(em.pending.len());
     let (emitted, pending) =
         emit_kernel_body(em, kernel, &funcids, parent, &callee_layouts)?;
     em.pending.push(pending);

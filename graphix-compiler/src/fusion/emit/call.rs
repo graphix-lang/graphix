@@ -839,22 +839,8 @@ fn emit_kernel_dispatch(
     cx.b.switch_to_block(grow_bl);
     cx.b.seal_block(grow_bl);
     let n = clif_args.len();
-    // CR claude for claude: [perf/high] Every checked call creates its own spill slot
-    // of 8*(args+2) bytes here, so a kernel's frame is the sum of its checked calls'
-    // arities, not the widest. Arity carries two words per transitive capture
-    // (external_reads), so a region summing 200 calls into capturing call chains gets a
-    // 329504-byte frame. It then passes MAX_FRAME and de-fuses whole, with no report
-    // unless #[native] asks; 180 such calls fuse. The slot is live only between the
-    // argument stores and the result loads around graphix_grow_stack, so one slot per
-    // function, sized to its widest checked call, serves every site. probe:
-    // design/review-2026-11-16/repro/x-perf-compile-grow-slot-per-site.py,
-    // design/review-2026-11-16/repro/x-perf-compile-capture-chain-defuse-cliff.py
-    // (x-perf-compile-01)
-    let slot = cx.b.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        (8 * (n + 2)) as u32,
-        3,
-    ));
+    let slot =
+        super::lower::reuse_stack_slot(cx.b, &cx.ctx.grow_slot, (8 * (n + 2)) as u32);
     let base = cx.b.ins().stack_addr(types::I64, slot, 0);
     for (i, v) in clif_args.iter().enumerate() {
         cx.b.ins().store(MemFlagsData::trusted(), *v, base, (8 * i) as i32);

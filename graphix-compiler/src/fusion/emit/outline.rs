@@ -28,8 +28,7 @@ use crate::{
 };
 use anyhow::Result;
 use cranelift_codegen::ir::{
-    FuncRef, Function, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
-    UserFuncName, Value as ClifValue, types,
+    FuncRef, Function, InstBuilder, MemFlagsData, UserFuncName, Value as ClifValue, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::FuncId;
@@ -167,19 +166,7 @@ fn handed<'e>(env: &'e JitEnv, facts: &'e LoopBody) -> impl Iterator<Item = &'e 
 
 fn stack_record(cx: &mut BodyCx, words: usize) -> (ClifValue, ClifValue) {
     let size = (8 * (words + OUT_WORDS)) as u32;
-    let slot = match cx.ctx.outline_frame.get() {
-        Some(slot) => {
-            let record = &mut cx.b.func.sized_stack_slots[slot];
-            record.size = record.size.max(size);
-            slot
-        }
-        None => {
-            let data = StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3);
-            let slot = cx.b.create_sized_stack_slot(data);
-            cx.ctx.outline_frame.set(Some(slot));
-            slot
-        }
-    };
+    let slot = super::lower::reuse_stack_slot(cx.b, &cx.ctx.outline_frame, size);
     let out = cx.b.ins().stack_addr(types::I64, slot, 0);
     let frame = cx.b.ins().stack_addr(types::I64, slot, word(OUT_WORDS));
     (frame, out)
@@ -294,6 +281,7 @@ fn emit_chunk(
         helper_refs: HelperRefs::new(p.helper_ids, &names),
         chunks: p.chunks,
         outline_frame: Cell::new(None),
+        grow_slot: Cell::new(None),
         chunk: true,
         owned_floor: env.mark(),
         in_flight_bufs: RefCell::new(Vec::new()),

@@ -295,3 +295,45 @@ run!(
     )));
     FuseExpect::Jit
 );
+
+run!(
+    capture_chain_fuses_with_shared_grow_slot,
+    {
+        let n = 200usize;
+        let mut src = LPooled::<String>::take();
+        src.push_str("{\nlet v0 = 0;\nlet f0 = |x: i64| -> i64 x + v0;\nlet g0 = |t: {a: i64, b: string}| -> i64 t.a + f0(1);\n");
+        for i in 1..n {
+            writeln!(src, "let v{i} = {i};").unwrap();
+            writeln!(src, "let f{i} = |x: i64| -> i64 x + v{i} + f{}(x);", i - 1).unwrap();
+            writeln!(src, "let g{i} = |t: {{a: i64, b: string}}| -> i64 t.a + f{i}(1);").unwrap();
+        }
+        src.push_str("#[native] (");
+        for i in 0..n {
+            if i > 0 {
+                src.push_str(" + ");
+            }
+            write!(src, "g{i}({{a: {i}, b: \"x\"}})").unwrap();
+        }
+        src.push_str(")\n}");
+        ArcStr::from(src.as_str())
+    },
+    // sum_{i=0}^{199} (i + (i+1) + i*(i+1)/2) = 199*200/2 + 200*201/2 + 199*200*201/6 = 19900 + 20100 + 1333300 = 1373300
+    is(Value::I64(1373300));
+    FuseExpect::Jit
+);
+
+run!(
+    parent_refusal_keeps_emitted_callees,
+    r#"{
+        let c1 = |x: i64| x + 10;
+        let c2 = |x: i64| c1(x) * 2;
+        let c3 = |x: i64| c2(x) + 1;
+        let a: Any = 5;
+        let bad = (c3(3), select a { i64 as n => n, _ => 0 });
+        (bad.0, bad.1, #[native] c3(4))
+    }"#,
+    is(Value::Array(netidx_value::ValArray::from_iter_exact(
+        [27, 5, 29].into_iter().map(Value::I64)
+    )));
+    FuseExpect::Jit
+);
