@@ -433,9 +433,10 @@ impl<F: ReadFormat> EvalCached for TypedRead<F> {
     fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         let unnamed = unnamed(from.get::<bool>(F::STRICT)?);
         let parsed = F::parse(F::args(from.value(F::INPUT)?, self.exact)?);
-        Some(coretraits::with_display_hooks(ctx, |env| {
+        let v = coretraits::with_display_hooks(ctx, |env| {
             F::read(&self.target, env, parsed, unnamed)
-        }))
+        });
+        (!ctx.interrupted()).then_some(v)
     }
 }
 

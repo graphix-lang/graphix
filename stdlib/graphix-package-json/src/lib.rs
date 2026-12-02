@@ -305,15 +305,22 @@ fn serialize_leaf<S: Serializer>(value: &Value, s: S) -> Result<S::Ok, S::Error>
         Value::String(st) => s.serialize_str(st),
         Value::Bytes(b) => s.collect_seq(b.iter()),
         Value::DateTime(dt) => s.serialize_str(&dt.to_rfc3339()),
-        // CR claude for claude: [bug/low] A duration is written as f64 seconds, which
-        // past ~104 days cannot hold its nanoseconds. duration:17280000.000000001s
-        // writes 17280000.0 and reads back as 200.d, so json::read does not read back
-        // what write_str wrote. Fix: write the exact seconds text (secs plus 9-digit
-        // nanos) as a serde_json::Number, and have TypedRead treat a duration position
-        // as exact so the read converts through Decimal, not f64. probe:
-        // design/review-2026-11-16/repro/small-pkgs-json-duration-precision.gx
-        // (small-pkgs-07)
-        Value::Duration(d) => s.serialize_f64(d.as_secs_f64()),
+        Value::Duration(d) => {
+            let secs = d.as_secs();
+            let nanos = d.subsec_nanos();
+            let text = if nanos == 0 {
+                format_compact!("{secs}.0")
+            } else {
+                let frac = format_compact!("{nanos:09}");
+                format_compact!("{secs}.{}", frac.trim_end_matches('0'))
+            };
+            match text.parse::<serde_json::Number>() {
+                Ok(n) => n.serialize(s),
+                Err(e) => {
+                    Err(S::Error::custom(format_args!("cannot write {d:?} as JSON: {e}")))
+                }
+            }
+        }
         Value::Array(_) | Value::Map(_) => {
             unreachable!("shape reads every array and map")
         }
@@ -596,5 +603,18 @@ mod test {
             _ => false,
         };
         graphix_package_core::testing::FuseExpect::Jit
+    );
+
+    graphix_package_core::run!(
+        duration_round_trips_exact_nanoseconds,
+        r#"{
+            let d = duration:17280000.000000001s;
+            let s = json::write_str(d)$;
+            let back: duration = json::read(s)$;
+            let whole = duration:2.s;
+            let back_whole: duration = json::read(json::write_str(whole)$)$;
+            (s, back == d, back_whole == whole)
+        }"#,
+        graphix_package_core::testing::prints(r#"["17280000.000000001", true, true]"#)
     );
 }

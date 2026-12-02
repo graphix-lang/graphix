@@ -207,7 +207,10 @@ impl Request {
         scope: &Scope,
         top_id: ExprId,
     ) -> Self {
-        let (relay, scope) = ErrorRelay::new(ctx, scope, top_id);
+        let (relay, scope) = match &function {
+            Ok(_) => ErrorRelay::new(ctx, scope, top_id),
+            Err(_) => ErrorRelay::new_runtime(ctx, scope, top_id),
+        };
         let call = match function {
             Ok(pid) => genn::Callback::through(ctx, &scope, ftyp, &["x"], pid, top_id),
             Err(f) => genn::Callback::of_value(ctx, &scope, ftyp, &["x"], f, top_id),
@@ -310,16 +313,6 @@ impl<Q: Reply> Handler<Q> {
             && let Some(function) = ctx.rt.store_value(&self.pid)
         {
             for (req, q) in self.pending.drain(..) {
-                // CR claude for claude: [test-gap/low] A request's `ErrorRelay` is made
-                // here, outside every compile task, so its bind's cell belongs to
-                // `TaskId::OUTSIDE`, and the instance's bind (`CallSite::prebind`, a
-                // task of its own) joins its raises into that cell: GRAPHIX_TASK_AUDIT
-                // prints a FOREIGN-WRITE for every request of a handler that raises.
-                // The write is harmless (the cell is the request's own) but it drowns
-                // the audit on any program that serves requests. Make the relay inside
-                // the task that binds the request's call. probe:
-                // design/review-2026-11-16/repro/x-parallel-task-audit-relay-foreign-write.gx
-                // (x-parallel-04)
                 let r = Request::new(
                     ctx,
                     Err(function.clone()),

@@ -149,6 +149,7 @@ pub(crate) fn decode_key(key_typ: Option<Typ>, mut data: &[u8]) -> Result<Value>
     if !data.is_empty() {
         bail!("undecodable key: {} trailing bytes", data.len())
     }
+    rep::validate_marked_data(&v).map_err(|e| anyhow!("undecodable key: {e}"))?;
     Ok(v)
 }
 
@@ -469,15 +470,6 @@ fn read_payload(t: Typ, data: &mut &[u8], depth: usize) -> Result<Value> {
             Value::Duration(Arc::new(Duration::new(secs, nanos)))
         }
         Typ::Error => Value::Error(ValError::new(read_tagged(data, depth + 1)?)),
-        // CR claude for claude: [structure/low] This decoder rebuilds composites by
-        // layout, which only rep.rs and list.rs may know. A run whose first element is
-        // the List marker becomes a list, any other run becomes an array kept with
-        // whatever marker it starts with, and Typ::Abstract below decodes a bare marker
-        // at any position. Values are read through rep::decode_marked_data, which
-        // admits markers only in well-formed composites, but keys from a damaged or
-        // imported tree skip that check. Factor decode_marked_data's validation walk
-        // into one rep function that both call, and run it over each decoded key. Found
-        // by reading; not run. (t-rep-06)
         Typ::Array => {
             let mut elts: LPooled<Vec<Value>> = LPooled::take();
             while take::<1>(data)?[0] != 0 {
@@ -774,6 +766,23 @@ mod test {
             let v = Value::Decimal(Arc::new(d));
             assert_eq!(decode_key(Some(Typ::Decimal), &typed(&v)).unwrap(), v);
         }
+    }
+
+    #[test]
+    fn malformed_marked_keys_are_refused() {
+        // Bare marker outside a composite.
+        assert!(decode_key(None, &key(&rep::marker(Kind::Tuple))).is_err());
+        // Marker buried inside an array.
+        let bad_array =
+            Value::Array(ValArray::from([Value::I64(1), rep::marker(Kind::Tuple)]));
+        assert!(decode_key(None, &key(&bad_array)).is_err());
+        // Malformed struct composite (field is not a `(string, v)` pair).
+        let bad_struct =
+            Value::Array(ValArray::from([rep::marker(Kind::Struct), Value::I64(1)]));
+        assert!(decode_key(None, &key(&bad_struct)).is_err());
+        // Malformed variant composite (missing tag string).
+        let bad_variant = Value::Array(ValArray::from([rep::marker(Kind::Variant)]));
+        assert!(decode_key(None, &key(&bad_variant)).is_err());
     }
 
     #[test]

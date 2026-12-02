@@ -1927,7 +1927,22 @@ mod command_tests {
         // in-place writes (ETXTBSY). Staging + rename replaces it cleanly.
         let mut child = if Path::new("/bin/sleep").is_file() {
             std::fs::copy("/bin/sleep", &dest).unwrap();
-            Some(std::process::Command::new(&dest).arg("30").spawn().unwrap())
+            // Concurrent tests in the same process may briefly hold a forked
+            // writable fd across exec, causing transient ETXTBSY on Linux.
+            let mut spawned = None;
+            for _ in 0..50 {
+                match std::process::Command::new(&dest).arg("30").spawn() {
+                    Ok(c) => {
+                        spawned = Some(c);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("spawning staged sleep binary failed: {e}"),
+                }
+            }
+            Some(spawned.expect("spawning staged sleep binary hit ETXTBSY after retries"))
         } else {
             None
         };
