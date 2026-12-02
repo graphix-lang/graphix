@@ -69,15 +69,21 @@ walks it (`fusion::for_each_node`):
   points to, which may be any variable, at the place it names this
   cycle;
 - a call reaches its instance (a static target, a resolved lambda, a
-  self-bind of the call graph); a builtin handed only functions whose
-  source writes nothing (a lambda literal, bare or sampled, or a
-  Graphix definition a binding resolves to, with no `<-`, call, `&`,
-  seq or module in it and a result that holds no function or reference) reads
-  `all` and writes nothing, since its callbacks bind at run time and
-  have no instance to follow yet; one handed a reference, an `Any` or
-  any other function reads and writes `all`, and one handed neither
-  touches nothing; any other call, and a dynamic module, read and
-  write `all`.
+  self-bind of the call graph); for a builtin (`builtin_access`), each
+  argument whose value can hold a reference or function, at a parameter
+  the builtin's signature types as one, as `Any` or by a bounded
+  variable, is summarized through its callback definition
+  (`summarize_def` / `DefWalker`) when it is a lambda literal (bare or
+  sampled) or an unwritten binding resolved to one whose result holds no
+  reference or function — walking the callback's defaults, source body
+  and statically resolved callees into the step's reads and writes
+  (turning opaque only where the callback itself reaches something
+  opaque, such as a seq, module, unknown callee or a core-trait hook
+  over an abstract or unknown argument); any other reaching argument (a
+  reference, an `Any`, a written function binding, a callback returning
+  a function or reference, or an unknown function) reads and writes
+  `all`, and a builtin handed no such argument touches nothing; any
+  other call, and a dynamic module, read and write `all`.
 
 An instance's summary is its body's joined with its callees', to a
 fixpoint over the instances the machines' calls reach
