@@ -14,30 +14,34 @@ use graphix_package_core::{FastMemo, Form, Shape, shape};
 use graphix_package_json::JsonView;
 use handlebars::{
     Context, Handlebars, Helper, HelperDef, HelperResult, Output, RenderContext,
-    RenderErrorReason, Renderable,
+    RenderErrorReason, Renderable, StringOutput,
     template::{Parameter, Template, TemplateElement},
 };
 use netidx_derive::IntoValue;
 use netidx_value::Value;
 use std::{
     cell::{Cell, RefCell},
-    iter, mem, slice,
+    iter, mem,
+    rc::Rc,
+    slice,
 };
 
-/// Register each entry of `partials`, a struct or a map of templates by
-/// name as its type `typ` says, or null.
-fn register_partials(
-    registry: &mut Handlebars<'static>,
-    block: &TemplateElement,
+type PartialList = Vec<(ArcStr, ArcStr)>;
+
+/// Resolve `partials` (a struct, map, or null) into `(name, text)` pairs
+/// before touching the template cache so no Graphix hook runs under the cache
+/// borrow.
+fn resolve_partials(
     env: &Env,
     typ: Option<&Type>,
     partials: &Value,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<PartialList, String> {
     if *partials == Value::Null {
-        return Ok(());
+        return Ok(Vec::new());
     }
     match shape(env, typ, partials, Form::Template).map_err(|e| format!("{e}"))?.0 {
         Shape::Object(entries, _) => {
+            let mut out = Vec::with_capacity(entries.len());
             for (name, tmpl, _) in entries.iter() {
                 let Value::String(tmpl) = tmpl else {
                     return Err(format!(
@@ -45,9 +49,9 @@ fn register_partials(
                         NakedPrefix(tmpl)
                     ));
                 };
-                register(registry, block, name.as_str(), tmpl)?;
+                out.push((name.clone(), tmpl.clone()));
             }
-            Ok(())
+            Ok(out)
         }
         Shape::Seq(_) | Shape::Pairs(_) | Shape::Leaf(_) => Err(format!(
             "partials must be a struct, map, or null, got {}",
@@ -56,8 +60,13 @@ fn register_partials(
     }
 }
 
+struct Compiled {
+    registry: Handlebars<'static>,
+    main: Template,
+}
+
 thread_local! {
-    static TEMPLATES: RefCell<FastMemo<(ArcStr, bool, Value, Option<Type>), Handlebars<'static>>> =
+    static TEMPLATES: RefCell<FastMemo<(ArcStr, bool, PartialList), Rc<Compiled>>> =
         RefCell::new(FastMemo::new(16));
 }
 
@@ -370,13 +379,11 @@ fn register(
     Ok(())
 }
 
-fn build_registry(
+fn build_compiled(
     strict: bool,
-    env: &Env,
-    ft: &FnType,
-    partials: &Value,
+    partials: &[(ArcStr, ArcStr)],
     template: &str,
-) -> Result<Handlebars<'static>> {
+) -> Result<Compiled> {
     let mut registry = Handlebars::new();
     registry.set_strict_mode(strict);
     let block =
@@ -384,21 +391,14 @@ fn build_registry(
             .elements
             .pop()
             .ok_or_else(|| anyhow!("the partial depth helper did not compile"))?;
-    let partials_type =
-        ft.args.get(crate::sig::hbs_render::index::partials).map(|a| &a.typ);
-    register_partials(&mut registry, &block, env, partials_type, partials)
-        // CR claude for claude: [bug/medium] The template is registered as "main" after
-        // the partials, so a partial the program names main is silently replaced by the
-        // template. {{> main}} then recurses into the template and fails with
-        // "templates nest more than 128 deep" instead of rendering the partial. Fix:
-        // render the main template directly (Renderable::render with Context::wraps and
-        // RenderContext::new) so it takes no partial name, or refuse a partial named
-        // after a reserved registry name with an error saying so. probe:
-        // design/review-2026-11-16/repro/small-pkgs-hbs-partial-main.gx (small-pkgs-02)
-        .and_then(|()| register(&mut registry, &block, "main", template))
-        .map_err(|e| anyhow!("{e}"))?;
+    for (name, text) in partials {
+        register(&mut registry, &block, name.as_str(), text.as_str())
+            .map_err(|e| anyhow!("{e}"))?;
+    }
+    let mut main = compile("main", template).map_err(|e| anyhow!("{e}"))?;
+    bound_nesting(&mut main, &block);
     registry.register_helper(DEPTH_HELPER, Box::new(RenderDepth));
-    Ok(registry)
+    Ok(Compiled { registry, main })
 }
 
 #[derive(Debug, IntoValue)]
@@ -451,36 +451,25 @@ fn hbs_render(
             ));
         }
     };
-    let partials_type = ft.args.get(a::partials).map(|a| a.typ.clone());
-    let key = (template.clone(), strict, partials.clone(), partials_type);
-    // CR claude for claude: [bug/medium] The memo lookup hashes and compares
-    // its key while borrow_mut holds TEMPLATES, and build_registry runs inside
-    // the same borrow. The key holds #partials, so an abstract value inside it
-    // runs its Eq hash and eq hooks there. Those hooks are Graphix code that
-    // may call the Stateless hbs::render, and the inner call panics with
-    // 'RefCell already borrowed', which kills the runtime. Fix: let no hook run
-    // under the borrow. Hash, compare and build outside it, for example by
-    // keeping Arc'd registries, or by falling back to an unmemoized build when
-    // try_borrow_mut fails. probe:
-    // design/review-2026-11-16/repro/x-panics-hbs-memo-reentry.gx (x-panics-02)
-    // CR claude for claude: [bug/medium] The TEMPLATES borrow is held across
-    // code that can run Graphix through the core-trait hooks: hashing and
-    // comparing a key holding an abstract partials value, and build_registry
-    // writing that value through its Cast::to_value (or formatting it for an
-    // error). If that code calls hbs::render, the nested borrow_mut panics with
-    // RefCell already borrowed and the runtime thread dies. --check accepts
-    // such a program. Fix: resolve the partials to (name, text) strings before
-    // touching the memo, key the memo on (template, strict, those strings), and
-    // store Rc<Handlebars> so the borrow ends before render. probe:
-    // design/review-2026-11-16/repro/small-pkgs-hbs-reentrant-panic.gx
-    // (small-pkgs-01)
-    TEMPLATES.with(|c| {
+    let partials_type = ft.args.get(a::partials).map(|a| &a.typ);
+    let resolved_partials = resolve_partials(env, partials_type, partials)
+        .map_err(|e| HbsError::HbsError(ArcStr::from(e)))?;
+    let key = (template.clone(), strict, resolved_partials);
+    let compiled = TEMPLATES.with(|c| {
         c.borrow_mut().with(
             &key,
-            || build_registry(strict, env, ft, partials, template),
-            |registry| Ok(ArcStr::from(registry.render("main", &json_data)?)),
-        )?
-    })
+            || build_compiled(strict, &key.2, template).map(Rc::new),
+            Rc::clone,
+        )
+    })?;
+    let ctx = Context::wraps(&json_data)?;
+    let mut rc = RenderContext::new(None);
+    let mut out = StringOutput::new();
+    compiled.main.render(&compiled.registry, &ctx, &mut rc, &mut out)?;
+    let rendered = out
+        .into_string()
+        .map_err(|e| HbsError::HbsError(format_compact!("{e}").as_str().into()))?;
+    Ok(ArcStr::from(rendered))
 }
 
 graphix_derive::defpackage! {
@@ -642,4 +631,47 @@ mod test {
             "{compiled} compiled, {refused} refused"
         );
     }
+
+    graphix_package_core::run!(
+        partial_named_main_renders_without_collision,
+        r#"hbs::render(#partials: {main: "from-main-{{x}}"}, "<{{> main}}>", {x: 42})$"#,
+        graphix_package_core::testing::is(Value::String(arcstr::literal!("<from-main-42>")));
+        graphix_package_core::testing::FuseExpect::None
+    );
+
+    graphix_package_core::run!(
+        reentrant_render_in_cast_hook_does_not_panic,
+        r#"{
+            type P = Abstract<{p: string}>;
+            impl Cast for P {
+                let to_value = |x| {
+                    let s = hbs::render("{{a}}", {a: x.0.p})$;
+                    {p: s}
+                }
+            };
+            hbs::render(#partials: P({p: "inner"}), "<{{> p}}>", {a: 1})$
+        }"#,
+        graphix_package_core::testing::is(Value::String(arcstr::literal!("<inner>")));
+        graphix_package_core::testing::FuseExpect::None
+    );
+
+    graphix_package_core::run!(
+        reentrant_render_in_eq_hash_hook_does_not_panic,
+        r#"{
+            type W = Abstract<i64>;
+            impl Cast for W {};
+            impl Eq for W {
+                let eq = |a, b| a.0 == b.0;
+                let hash = |w| hbs::render("inner", {a: w.0})
+            };
+            let warm = hbs::render("warm", {a: 1})$;
+            let r = hbs::render(#partials: {p: warm ~ W(1)}, "outer", {a: 1});
+            (warm, is_err(r))
+        }"#,
+        |v: Result<&Value>| matches!(
+            v,
+            Ok(Value::Array(a)) if matches!(&a[..], [Value::String(s), Value::Bool(true)] if &**s == "warm")
+        );
+        graphix_package_core::testing::FuseExpect::Jit
+    );
 }

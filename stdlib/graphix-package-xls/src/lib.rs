@@ -447,20 +447,12 @@ fn grid(mut cells: Cells) -> Result<ValArray, XlsError> {
     Ok(ValArray::from_iter_exact(out.drain(..)))
 }
 
-#[builtin]
+#[builtin(cancel_safe = false)]
 async fn xls_sheets(input: Bytes) -> Result<ValArray, XlsError> {
     task::spawn_blocking(move || parse_sheets(Cursor::new(input))).await?
 }
 
-// CR claude for claude: [bug/medium] This eval and XlsSheetsEv run their parse on
-// spawn_blocking but keep CANCEL_SAFE at its default, true, though the trait lists work
-// on a blocking thread as not cancel-safe. A sleep or delete drops the future while the
-// parse keeps running and holding memory, and the site starts its next parse at once.
-// An arm toggled during a 1.4 s parse held 3-5 parses at once (peak RSS ~970 MB against
-// ~290 MB for one). Fix: const CANCEL_SAFE: bool = false on both, so the next call
-// waits for the old parse (waits_on_old). probe:
-// design/review-2026-11-16/repro/small-pkgs-xls-blocking-cancel.sh (small-pkgs-05)
-#[builtin]
+#[builtin(cancel_safe = false)]
 async fn xls_read(input: Bytes, sheet: ArcStr) -> Result<ValArray, XlsError> {
     // a parse holds its thread for its whole length: not a runtime worker's
     task::spawn_blocking(move || parse_sheet(Cursor::new(input), &sheet)).await?

@@ -4,7 +4,7 @@
 )]
 use anyhow::{Context, Result, bail};
 use arcstr::{ArcStr, literal};
-use compact_str::format_compact;
+use compact_str::{CompactString, format_compact};
 use escaping::Escape;
 use graphix_compiler::{
     env::Env,
@@ -17,10 +17,11 @@ use graphix_derive::{builtin, defpackage};
 use graphix_package_core::{ErrorText, FastMemo, cast_target, spread};
 use netidx::{path::Path, subscriber::Value};
 use netidx_derive::{FromValue, IntoValue};
-use netidx_value::{Typ, ValArray};
+use netidx_value::{Num, Typ, ValArray};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::cell::RefCell;
+use triomphe::Arc;
 
 #[derive(Debug, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -449,6 +450,38 @@ fn str_find(pat: &str, s: &str) -> Value {
     }
 }
 
+fn exact_number(s: &str, f: f64) -> Value {
+    let trimmed = s.trim();
+    let clean: CompactString;
+    let text = match trimmed.contains('_') {
+        true => {
+            clean = trimmed.chars().filter(|&c| c != '_').collect();
+            clean.as_str()
+        }
+        false => trimmed,
+    };
+    let reads_back = |n: Num| {
+        Num::parse(&format_compact!("{f}")).is_some_and(|back| back.cmp(&n).is_eq())
+    };
+    match Num::parse(text) {
+        Some(Num::Int(n)) => {
+            if let Ok(i) = i64::try_from(n) {
+                Value::I64(i)
+            } else if let Ok(u) = u64::try_from(n) {
+                Value::U64(u)
+            } else if let Some(Num::Dec(d)) = Num::parse(&format_compact!("{text}.0"))
+                && !reads_back(Num::Dec(d))
+            {
+                Value::Decimal(Arc::new(d))
+            } else {
+                Value::F64(f)
+            }
+        }
+        Some(Num::Dec(d)) if !reads_back(Num::Dec(d)) => Value::Decimal(Arc::new(d)),
+        _ => Value::F64(f),
+    }
+}
+
 #[builtin(typed, cached)]
 fn str_parse(env: &Env, ft: &FnType, s: &ArcStr) -> Option<Value> {
     static TAG: ArcStr = literal!("ParseError");
@@ -457,37 +490,18 @@ fn str_parse(env: &Env, ft: &FnType, s: &ArcStr) -> Option<Value> {
         return Some(errf!(TAG, "parse requires a concrete type annotation"));
     };
     // a string prints as its text, and a number as text the cast reads
-    // CR claude for claude: [bug/medium] Only a target whose members are all numbers
-    // reads its text exactly. A union holding an exact number goes through
-    // parse_literal_value, which reads bare number text as an f64 literal. So [decimal,
-    // null] parses "12345678901234567890.123456789" (the print of such a value) as
-    // decimal:12345678901234567000.0, [decimal, string] does the same, and [u64, null]
-    // refuses "18446744073709551615" as "can't cast 18446744073709552000.0".
-    // cast<[decimal, null]> and json::read read the same text exactly. When
-    // parse_literal_value yields an unprefixed number literal and the target holds an
-    // exact number (Type::holds_exact_number, json's rule), cast the original text
-    // instead. probe: design/review-2026-11-16/repro/x-rerun-4-parse-nullable-number.gx
-    // (x-rerun-4-02)
     let parsed = match &typ {
         Type::Primitive(p) if *p == Typ::String => return Some(Value::String(s.clone())),
         Type::Primitive(p) if !p.is_empty() && p.iter().all(|t| t.is_number()) => None,
-        _ => parse_literal_value(s),
+        _ => parse_literal_value(s).map(|v| match v {
+            Value::F64(f) if !s.contains(':') && typ.holds_exact_number(env) => {
+                exact_number(s, f)
+            }
+            v => v,
+        }),
     };
     Some(match parsed {
-        // CR claude for claude: [bug/medium] The parsed literal is cast as writer's
-        // data (`cast_value`), so a union target reads an unmarked array as a tuple or
-        // a struct before an array member. But the literal is a program value: every
-        // tuple, struct, variant and list it spells is marked, so each unmarked array
-        // in it is an array literal. As a result, what Graphix prints does not read
-        // back. `x: [Array<i64>, (i64, i64)] = [1, 2]` prints `[1, 2]` and parses as
-        // `(1, 2)`. `[["x", 1]]` under `[Array<Array<[string, i64]>>, {x: i64}]` parses
-        // as `{x: 1}`. Fix: cast it with `cast_marked_value`, under which an unmarked
-        // array tries an array member first at every union position. A lone tuple or
-        // struct target still reads an array, so `str::parse::<(i64, i64)>("[1, 2]")`
-        // keeps working. probe:
-        // design/review-2026-11-16/repro/x-kind-markers-parse-print-roundtrip.gx
-        // (x-kind-markers-02)
-        Some(v) => match typ.cast_value(env, v) {
+        Some(v) => match typ.cast_marked_value(env, v) {
             Value::Error(e) => errf!(TAG, "{}", ErrorText(&e)),
             v => v,
         },
@@ -536,4 +550,40 @@ defpackage! {
         str_find,
         str_parse,
     ],
+}
+
+#[cfg(test)]
+mod test {
+    use graphix_package_core::{run, testing::prints};
+
+    run!(
+        parse_union_exact_numbers,
+        r#"{
+            let x: [decimal, null] = decimal:12345678901234567890.123456789;
+            let s = "[x]";
+            let back: Result<[decimal, null], `ParseError(string)> = str::parse(s);
+            let u: [u64, null] = u64:18446744073709551615;
+            let backu: Result<[u64, null], `ParseError(string)> = str::parse("[u]");
+            let backs: Result<[decimal, string], `ParseError(string)> = str::parse(s);
+            let bare: Result<decimal, `ParseError(string)> = str::parse(s);
+            (back$, backu$, backs$, bare$)
+        }"#,
+        prints(
+            "[decimal:12345678901234567890.123456789, u64:18446744073709551615, decimal:12345678901234567890.123456789, decimal:12345678901234567890.123456789]"
+        )
+    );
+
+    run!(
+        parse_unmarked_array_in_union,
+        r#"{
+            let x: [Array<i64>, (i64, i64)] = [1, 2];
+            let y: [Array<i64>, (i64, i64)] = str::parse("[x]")$;
+            let t: [Array<i64>, (i64, i64)] = str::parse("(1, 2)")$;
+            let x4: [Array<Array<[string, i64]>>, {x: i64}] = [["x", 1]];
+            let y4: [Array<Array<[string, i64]>>, {x: i64}] = str::parse("[x4]")$;
+            let lone: (i64, i64) = str::parse("\[1, 2\]")$;
+            (x == y, t == (1, 2), x4 == y4, lone == (1, 2))
+        }"#,
+        prints("[true, true, true, true]")
+    );
 }

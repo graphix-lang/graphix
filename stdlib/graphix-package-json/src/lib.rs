@@ -154,14 +154,10 @@ impl<'de> Visitor<'de> for JsonValue {
             // a number
             if pairs.is_empty() && &*k == NUMBER_TOKEN {
                 let n: CompactString = a.next_value()?;
+                if &*n == "-0" {
+                    return Ok(Value::F64(-0.0));
+                }
                 let n = n.parse::<serde_json::Number>().map_err(de::Error::custom)?;
-                // CR claude for claude: [bug/low] serde_json routes the text "-0" here,
-                // off its integer path, so that it can read as negative zero, but
-                // as_i64 parses it as the i64 0. An f64 target then reads JSON -0 as
-                // +0.0. Fix: read "-0" as F64(-0.0) before trying as_i64; integer
-                // targets already read F64(-0.0) as 0. probe:
-                // design/review-2026-11-16/repro/small-pkgs-json-negative-zero.gx
-                // (small-pkgs-06)
                 return match (n.as_i64(), n.as_u64()) {
                     (Some(i), _) => Ok(Value::I64(i)),
                     (None, Some(u)) => Ok(Value::U64(u)),
@@ -582,4 +578,23 @@ mod test {
         assert!(front::<false>(b"[1, 2", usize::MAX, true).is_err());
         assert!(front::<false>(b"[1, }", usize::MAX, false).is_err());
     }
+
+    graphix_package_core::run!(
+        negative_zero_preserves_sign_for_float_and_zero_for_int,
+        r#"{
+            let a: f64 = json::read("-0")$;
+            let b: f64 = json::read("-0.0")$;
+            let c: i64 = json::read("-0")$;
+            (a, b, c)
+        }"#,
+        |v: Result<&Value>| match v {
+            Ok(Value::Array(xs)) => matches!(
+                &xs[..],
+                [Value::F64(a), Value::F64(b), Value::I64(0)]
+                    if *a == 0.0 && a.is_sign_negative() && *b == 0.0 && b.is_sign_negative()
+            ),
+            _ => false,
+        };
+        graphix_package_core::testing::FuseExpect::Jit
+    );
 }

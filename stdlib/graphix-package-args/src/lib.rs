@@ -5,17 +5,15 @@
 use arcstr::ArcStr;
 use clap::error::ErrorKind;
 use compact_str::{CompactString, format_compact};
-use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue, effects::Effect, errf,
-    expr::ExprId, image::ImageBuf, typ::FnType,
-};
-use graphix_package_core::ProgramArgs;
+use graphix_compiler::{ExecCtx, effects::Effect, errf, rep};
+use graphix_package_core::{CachedArgs, CachedVals, EvalCached, ProgramArgs};
 use immutable_chunkmap::map::Map as CMap;
 use netidx::subscriber::Value;
-use netidx_core::pack::PackError;
 use netidx_derive::{FromValue, IntoValue};
 use netidx_value::ValArray;
 use poolshark::local::LPooled;
+
+const MAX_SUBCOMMAND_DEPTH: usize = 64;
 
 #[derive(FromValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -218,93 +216,59 @@ fn extract_matches(
     }
 }
 
-#[derive(Debug)]
-struct Parse {
-    out: TagValue,
-}
-
-impl Parse {
-    fn new() -> Self {
-        Parse { out: TagValue::phantom() }
+fn check_subcommand_depth(root: &Value) -> Result<(), CompactString> {
+    let mut stack: LPooled<Vec<(&Value, usize)>> = LPooled::take();
+    stack.push((root, 0));
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > MAX_SUBCOMMAND_DEPTH {
+            return Err(format_compact!(
+                "subcommands nest deeper than {MAX_SUBCOMMAND_DEPTH} levels"
+            ));
+        }
+        let Some(parts) = rep::read_struct(cur) else { continue };
+        for field in parts.elems() {
+            if let Some((name, val)) = rep::field(field)
+                && &**name == "subcommands"
+                && let Some(subs) = rep::array_elems(val)
+            {
+                let next = depth + 1;
+                stack.extend(subs.iter().map(|sub| (sub, next)));
+            }
+        }
     }
+    Ok(())
 }
 
-impl BuiltIn for Parse {
-    const EFFECT: Effect = Effect::Sync;
+#[derive(Debug, Default)]
+struct ParseEv;
+
+graphix_package_core::unit_image_state!(ParseEv);
+
+impl EvalCached for ParseEv {
+    const EFFECT: Effect = Effect::Stateless(None);
     const NAME: &str = crate::sig::args_parse::NAME;
 
-    fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx,
-        _typ: &'a FnType,
-        _resolved: Option<&'d FnType>,
-        _scope: &'b Scope,
-        _from: &'c [Node],
-        _top_id: ExprId,
-    ) -> anyhow::Result<Box<dyn Apply>> {
-        Ok(Box::new(Self::new()))
-    }
-
-    fn image_decode(
-        _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
-        _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply>, PackError> {
-        Ok(Box::new(Self::new()))
-    }
-}
-
-impl Apply for Parse {
-    fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
-        Ok(())
-    }
-
-    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        // CR claude for claude: [bug/medium] A spec that is not fired rides the last
-        // result, a bottom spec included. When the spec goes bottom, args::parse keeps
-        // delivering its old ParseResult as a stale value instead of bottom, against
-        // the rule that bottomness ORs over consumed productions (rand_pick checks
-        // is_bottom for this). A moved spec is likewise ignored. Fix: build args_parse
-        // on CachedArgs as an EvalCached whose eval reads ProgramArgs from
-        // ctx.libstate, so any_bottom and the wake rule apply; at least, bottom when
-        // from[0]'s tag is bottom. probe:
-        // design/review-2026-11-16/repro/small-pkgs-args-bottom-rides.gx
-        // (small-pkgs-03)
-        let Some(tv) = graphix_package_core::seam_tick(
-            from[crate::sig::args_parse::index::cmd].update(ctx),
-        ) else {
-            return self.out.ride();
-        };
-        let spec = tv.value_cloned();
-        // CR claude for claude: [bug/medium] args::parse aborts the process with a
-        // stack overflow on a command spec nested a few thousand subcommands deep. The
-        // derived `Command::from_value`, `check_level`, `build_clap_command` and
-        // `extract_matches` each recurse once per level with no `ensure_sufficient` and
-        // no depth bound, and clap walks the tree too. At 10000 levels
-        // `build_clap_command` overflows the runtime thread; at 100000 the derived
-        // decode overflows first (3000 pass). Fix: before this cast, measure the
-        // `subcommands` nesting of the value with an explicit stack and refuse a spec
-        // deeper than a small bound (64 is far past any real CLI) with an `ArgError`.
-        // That bounds every walk after it, clap's included. probe:
-        // design/review-2026-11-16/repro/x-stack-args-deep-subcommands.gx (x-stack-01)
-        let spec = match spec.cast_to::<Command>() {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
+        let spec = cached.value(crate::sig::args_parse::index::cmd)?;
+        if let Err(e) = check_subcommand_depth(spec) {
+            return Some(errf!("ArgError", "{e}"));
+        }
+        let spec = match spec.clone().cast_to::<Command>() {
             Ok(spec) => spec,
-            Err(e) => {
-                let v = errf!("ArgError", "{e}");
-                return self.out.set(TagValue::fired(v));
-            }
+            Err(e) => return Some(errf!("ArgError", "{e}")),
         };
         if let Err(e) = check_spec(&spec) {
-            return self.out.set(TagValue::fired(errf!("ArgError", "{e}")));
+            return Some(errf!("ArgError", "{e}"));
         }
         let cmd = build_clap_command(&spec);
 
         let pargs = ctx.libstate.get_or_default::<ProgramArgs>();
         // argv[0] is the script filename — clap consumes it as the binary name
-        let raw: Vec<&str> = pargs.0.iter().map(|s| s.as_str()).collect();
+        let raw: LPooled<Vec<&str>> = pargs.0.iter().map(|s| s.as_str()).collect();
 
-        let res = match cmd.try_get_matches_from(raw) {
+        let res = match cmd.try_get_matches_from(raw.iter().copied()) {
             Ok(matches) => {
-                let mut command_chain = Vec::new();
+                let mut command_chain: LPooled<Vec<Value>> = LPooled::take();
                 let mut values = CMap::new();
                 extract_matches(&matches, &spec, &mut command_chain, &mut values);
                 #[derive(IntoValue)]
@@ -323,16 +287,62 @@ impl Apply for Parse {
                 _ => errf!("ArgError", "{e}"),
             },
         };
-        self.out.set(TagValue::fired(res))
+        Some(res)
     }
-
-    fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {}
-
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
+
+type Parse = CachedArgs<ParseEv>;
 
 graphix_derive::defpackage! {
     builtins => [
         Parse,
     ],
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use arcstr::literal;
+    use graphix_package_core::run;
+
+    fn nested_command(depth: usize) -> Value {
+        let mk = |subs: ValArray| {
+            rep::structure([
+                (literal!("about"), Value::Null),
+                (literal!("args"), Value::Array(ValArray::from([]))),
+                (literal!("name"), Value::String(literal!("c"))),
+                (literal!("subcommands"), Value::Array(subs)),
+                (literal!("version"), Value::Null),
+            ])
+        };
+        let mut cur = mk(ValArray::from([]));
+        for _ in 0..depth {
+            cur = mk(ValArray::from([cur]));
+        }
+        cur
+    }
+
+    #[test]
+    fn subcommand_depth_bound() {
+        assert!(check_subcommand_depth(&nested_command(MAX_SUBCOMMAND_DEPTH)).is_ok());
+        assert!(
+            check_subcommand_depth(&nested_command(MAX_SUBCOMMAND_DEPTH + 1)).is_err()
+        );
+        // Deeply nested specs fail cleanly without stack overflow.
+        assert!(check_subcommand_depth(&nested_command(10_000)).is_err());
+    }
+
+    run!(
+        parse_bottoms_when_spec_goes_bottom,
+        r#"{
+            let n = 0;
+            n <- select n { 0 => 1, 1 => 2, _ => never() };
+            let c = select n { 0 => args::command(#name: "t", []), _ => never() };
+            let r = args::parse(c);
+            let hits = 0;
+            hits <- (n, is_err(r)) ~ hits + 1;
+            select n { 2 => hits, _ => never() }
+        }"#,
+        graphix_package_core::testing::is(Value::I64(1))
+    );
 }

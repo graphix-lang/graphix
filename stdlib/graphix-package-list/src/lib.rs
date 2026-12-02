@@ -5,8 +5,8 @@
 use ahash::AHashSet;
 use graphix_compiler::{
     node::list::{
-        Iter as ListIter, cons as make_cons, cons_all, from_iter as from_iter_back,
-        heads, is_list, is_nil, nil as make_nil, split as get_cons,
+        cons as make_cons, cons_all, from_iter as from_iter_back, heads, is_list, is_nil,
+        nil as make_nil, split as get_cons,
     },
     rep,
 };
@@ -57,30 +57,12 @@ fn list_is_empty(l: &Value) -> bool {
     is_nil(l)
 }
 
-// CR claude for claude: [perf/low] fc_nth and fc_drop clone every tail they pass, an
-// atomic refcount increment and decrement per cell, and repeat the same loop. Every
-// other walk in this file goes through ListIter, which clones each tail too.
-// graphix_types::list::heads walks by reference: nth is heads(&args[0]).nth(n as
-// usize).cloned(), drop is a borrowed walk that clones once at the end, and reverse,
-// take, to_array_rev, concat, flatten, sort, enumerate, zip and unzip can take
-// heads(list).cloned() in place of ListIter::new(list.clone()). Found by reading; not
-// run. (collections-str-03)
 #[builtin]
 fn list_nth(l: &Value, n: i64) -> Value {
     if n < 0 {
         return Value::Null;
     }
-    let mut cur = l.clone();
-    for _ in 0..n {
-        match get_cons(&cur) {
-            Some((_, tail)) => cur = tail.clone(),
-            None => return Value::Null,
-        }
-    }
-    match get_cons(&cur) {
-        Some((head, _)) => head.clone(),
-        None => Value::Null,
-    }
+    heads(l).nth(n as usize).cloned().unwrap_or(Value::Null)
 }
 
 #[builtin]
@@ -89,8 +71,8 @@ fn list_reverse(l: &Value) -> Option<Value> {
         return None;
     }
     let mut result = make_nil();
-    for v in ListIter::new(l.clone()) {
-        result = make_cons(v, result);
+    for v in heads(l) {
+        result = make_cons(v.clone(), result);
     }
     Some(result)
 }
@@ -101,7 +83,7 @@ fn list_take(l: &Value, n: i64) -> Option<Value> {
     if !is_list(l) {
         return None;
     }
-    Some(from_iter_back(ListIter::new(l.clone()).take(n)))
+    Some(from_iter_back(heads(l).take(n).cloned()))
 }
 
 #[builtin]
@@ -110,14 +92,14 @@ fn list_drop(l: &Value, n: i64) -> Option<Value> {
     if !is_list(l) {
         return None;
     }
-    let mut cur = l.clone();
+    let mut cur = l;
     for _ in 0..n {
-        match get_cons(&cur) {
-            Some((_, tail)) => cur = tail.clone(),
+        match get_cons(cur) {
+            Some((_, tail)) => cur = tail,
             None => return Some(make_nil()),
         }
     }
-    Some(cur)
+    Some(cur.clone())
 }
 
 #[builtin]
@@ -135,7 +117,7 @@ fn list_concat(l: &Value, args: &[Value]) -> Option<Value> {
     let mut buf: LPooled<Vec<Value>> = LPooled::take();
     let mut last = l;
     for next in args {
-        buf.extend(ListIter::new(last.clone()));
+        buf.extend(heads(last).cloned());
         last = next;
     }
     Some(cons_all(&mut buf, last.clone()))
@@ -146,8 +128,7 @@ fn list_flatten(l: &Value) -> Option<Value> {
     if !is_list(l) {
         return None;
     }
-    let mut buf: LPooled<Vec<Value>> =
-        ListIter::new(l.clone()).flat_map(ListIter::new).collect();
+    let mut buf: LPooled<Vec<Value>> = heads(l).flat_map(heads).cloned().collect();
     Some(cons_all(&mut buf, make_nil()))
 }
 
@@ -156,7 +137,7 @@ fn list_sort(dir: &Value, numeric: bool, l: &Value) -> Option<Value> {
     if !is_list(l) {
         return None;
     }
-    let mut sorted = sort_by_key(dir, numeric, ListIter::new(l.clone()), |v| v)?;
+    let mut sorted = sort_by_key(dir, numeric, heads(l).cloned(), |v| v)?;
     Some(cons_all(&mut sorted, make_nil()))
 }
 
@@ -181,9 +162,7 @@ fn list_enumerate(l: &Value) -> Option<Value> {
         return None;
     }
     Some(from_iter_back(
-        ListIter::new(l.clone())
-            .enumerate()
-            .map(|(i, v)| rep::tuple([Value::I64(i as i64), v])),
+        heads(l).enumerate().map(|(i, v)| rep::tuple([Value::I64(i as i64), v.clone()])),
     ))
 }
 
@@ -193,9 +172,7 @@ fn list_zip(l0: &Value, l1: &Value) -> Option<Value> {
         return None;
     }
     Some(from_iter_back(
-        ListIter::new(l0.clone())
-            .zip(ListIter::new(l1.clone()))
-            .map(|(v0, v1)| rep::tuple([v0, v1])),
+        heads(l0).zip(heads(l1)).map(|(v0, v1)| rep::tuple([v0.clone(), v1.clone()])),
     ))
 }
 
@@ -206,8 +183,8 @@ fn list_unzip(l: &Value) -> Option<Value> {
     }
     let mut t0: LPooled<Vec<Value>> = LPooled::take();
     let mut t1: LPooled<Vec<Value>> = LPooled::take();
-    for v in ListIter::new(l.clone()) {
-        if let Some([v0, v1]) = rep::tuple_elems(&v) {
+    for v in heads(l) {
+        if let Some([v0, v1]) = rep::tuple_elems(v) {
             t0.push(v0.clone());
             t1.push(v1.clone());
         }
