@@ -519,3 +519,66 @@ async fn held_returned_default_survives_warm_image() -> Result<()> {
     .await?;
     Ok(())
 }
+
+// Many collection slots reading a below-defined variable through a
+// later-bound closure promote LateFires to its map representation and
+// deliver every late update cleanly across cycles.
+const MANY_LATE_MAP_READERS_PROG: &str = r#"{
+  let n = 0;
+  n <- select n { x if x < 3 => x + 1, _ => never() };
+  let xs = array::init(32, |i| i);
+  let f: fn(x: i64) -> i64 = never();
+  let ys = array::map(xs, |x| f(x));
+  let k = n * 10;
+  f <- once(|x: i64| x + k);
+  array::fold(ys, 0, |acc, v| acc + v)
+}"#;
+
+// A multi-step seq that hands off through many steps in one cycle and
+// then waits across a cycle that delivers no pc queues many duplicate
+// late pc fires across its readers.
+const MANY_LATE_SEQ_WAIT_PROG: &str = r#"{
+  let tick = 0;
+  tick <- select tick { x if x < 2 => x + 1, _ => never() };
+  let r = seq let t = 0 {
+    let a0 = t + 1;
+    let a1 = a0 + 1;
+    let a2 = a1 + 1;
+    let a3 = a2 + 1;
+    let a4 = a3 + 1;
+    let a5 = a4 + 1;
+    let a6 = a5 + 1;
+    let a7 = a6 + 1;
+    let a8 = a7 + 1;
+    let a9 = a8 + 1;
+    let a10 = a9 + 1;
+    let a11 = a10 + 1;
+    let a12 = a11 + 1;
+    let a13 = a12 + 1;
+    let a14 = a13 + 1;
+    let a15 = a14 + 1;
+    until live(tick) == 2;
+    a15 + 100
+  };
+  r
+}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_late_readers_deliver_in_all_modes() -> Result<()> {
+    // sum(0..32) = 496; k takes values 0, 10, 20, 30 across cycles.
+    let base: i64 = (0..32).sum();
+    let want_map = vec![
+        Value::I64(base),
+        Value::I64(base + 32 * 10),
+        Value::I64(base + 32 * 20),
+        Value::I64(base + 32 * 30),
+    ];
+    for mode in Mode::ALL {
+        assert_eq!(run_delta(MANY_LATE_MAP_READERS_PROG, mode).await?.0, want_map);
+        assert_eq!(
+            run_delta(MANY_LATE_SEQ_WAIT_PROG, mode).await?.0,
+            vec![Value::I64(116)]
+        );
+    }
+    Ok(())
+}

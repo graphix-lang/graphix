@@ -5,10 +5,8 @@
 
 use super::{VarRead, read_var};
 use crate::{
-    BindId, Event, ExecCtx, Refs, TagValue, View,
-    branch::Prior,
-    env::Env,
-    prune::{BoundaryRef, Reader},
+    BindId, Event, ExecCtx, Refs, TagValue, View, branch::Prior, env::Env,
+    prune::BoundaryRef,
 };
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
@@ -652,7 +650,7 @@ impl TrackedFires {
             let Some(fires) = late.get(&ctx.event.variables.var(*id)) else {
                 continue;
             };
-            let inside = fires.iter().any(|(tv, r): &(TagValue, Reader)| {
+            let inside = fires.iter().any(|(r, tv)| {
                 tv.tag().triggers()
                     && r.root == root
                     && per_arm

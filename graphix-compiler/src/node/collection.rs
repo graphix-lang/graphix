@@ -994,11 +994,14 @@ fn external_activity(
             && ctx.event.variables.get(&id).is_none()
             && let Some(fires) = late.get(&ctx.event.variables.var_of(id).id())
         {
-            for (tv, r) in fires {
+            for (r, tv) in fires {
                 if r.root == top_id {
                     act.any = true;
                     act.late = true;
                     act.moved |= tv.tag().moved();
+                    if act.moved {
+                        break;
+                    }
                 }
             }
         }

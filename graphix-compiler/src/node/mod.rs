@@ -185,20 +185,7 @@ fn late_fire<'a>(
     if ctx.event.variables.get_var(var).is_some() {
         return None;
     }
-    // CR claude for claude: [perf/medium] A fire that N readers take late costs N^2 a
-    // cycle: this find scans every late fire of the variable for each reader that reads
-    // it, and GX::deliver_late dedups the same list with one scan per queued reader
-    // (`fires.iter().any`). A map of N slots whose callback reads a binding made below
-    // the map (through a function value or a reference written later) takes each fire
-    // of that binding late in all N slots: 18 such cycles cost 1.4 s at N=8000, 5.4 s
-    // at 16000 and 21 s at 32000 on the debug build, against 0.08, 0.2 and 0.6 s for
-    // the same map over a binding above it. Key a variable's late fires by reader
-    // (Reader is Hash + Eq; a small vector up to a few and a map past that, as rt.rs's
-    // Readers does), so the dedup and this lookup are one probe each. probe:
-    // design/review-2026-11-16/repro/x-prune-late-readers-quadratic.sh (x-prune-01)
-    let (tv, _) = fires.iter().find(|(_, r)| {
-        r.root == root && r.boundary == ctx.boundary && r.read.as_ref() == read
-    })?;
+    let tv = fires.get(root, ctx.boundary.as_ref(), read)?;
     if let crate::branch::RtView::Fork(f) = &ctx.rt {
         f.note_read(*id);
     }

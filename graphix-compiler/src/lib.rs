@@ -75,9 +75,9 @@ use smallvec::SmallVec;
 use std::{
     any::Any,
     cell::Cell,
-    collections::hash_map::Entry,
+    collections::hash_map::{self, Entry},
     fmt::Debug,
-    mem,
+    mem, slice,
     sync::{
         self, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -216,10 +216,124 @@ pub struct Event {
     pub(crate) learned: bool,
 }
 
+const FEW_LATE: usize = 8;
+
+/// The late fires queued for one variable in a cycle, keyed by reader so
+/// both deduplication and reader lookup stay constant-time past [`FEW_LATE`].
+#[derive(Debug, Clone)]
+pub enum LateFires {
+    Few(SmallVec<[(prune::Reader, TagValue); 1]>),
+    Many(AHashMap<prune::Reader, TagValue>),
+}
+
+impl Default for LateFires {
+    fn default() -> Self {
+        Self::Few(SmallVec::new())
+    }
+}
+
+pub enum LateFiresIter<'a> {
+    Few(slice::Iter<'a, (prune::Reader, TagValue)>),
+    Many(hash_map::Iter<'a, prune::Reader, TagValue>),
+}
+
+impl<'a> Iterator for LateFiresIter<'a> {
+    type Item = (&'a prune::Reader, &'a TagValue);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Few(it) => it.next().map(|(r, tv)| (r, tv)),
+            Self::Many(it) => it.next(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a LateFires {
+    type Item = (&'a prune::Reader, &'a TagValue);
+    type IntoIter = LateFiresIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl LateFires {
+    /// Record `tv` for `r` if `r` has no late fire yet, calling `on_new`
+    /// with the newly inserted reader.
+    pub(crate) fn insert_new(
+        &mut self,
+        r: prune::Reader,
+        tv: TagValue,
+        on_new: impl FnOnce(&prune::Reader),
+    ) {
+        debug_assert!(r.late);
+        match self {
+            Self::Few(few) => {
+                if few.iter().any(|(known, _)| *known == r) {
+                    return;
+                }
+                on_new(&r);
+                if few.len() < FEW_LATE {
+                    few.push((r, tv));
+                } else {
+                    let mut many: AHashMap<prune::Reader, TagValue> =
+                        AHashMap::with_capacity(few.len() + 1);
+                    many.extend(few.drain(..));
+                    many.insert(r, tv);
+                    *self = Self::Many(many);
+                }
+            }
+            Self::Many(many) => {
+                if let Entry::Vacant(v) = many.entry(r) {
+                    on_new(v.key());
+                    v.insert(tv);
+                }
+            }
+        }
+    }
+
+    /// The late fire queued for a reader at `(root, boundary, read)`.
+    #[inline]
+    pub fn get(
+        &self,
+        root: ExprId,
+        boundary: Option<&prune::BoundaryRef>,
+        read: Option<&prune::ReadStamp>,
+    ) -> Option<&TagValue> {
+        match self {
+            Self::Few(few) => few.iter().find_map(|(r, tv)| {
+                (r.root == root
+                    && r.boundary.as_ref() == boundary
+                    && r.read.as_ref() == read)
+                    .then_some(tv)
+            }),
+            Self::Many(many) => {
+                let key = prune::Reader {
+                    root,
+                    boundary: boundary.cloned(),
+                    late: true,
+                    read: read.cloned(),
+                };
+                many.get(&key)
+            }
+        }
+    }
+
+    /// Iterate over every `(reader, value)` late fire queued for this variable.
+    #[inline]
+    pub fn iter(&self) -> LateFiresIter<'_> {
+        match self {
+            Self::Few(few) => LateFiresIter::Few(few.iter()),
+            Self::Many(many) => LateFiresIter::Many(many.iter()),
+        }
+    }
+}
+
 /// Deliveries made a cycle late, each to its reader alone: a fire, or
 /// what a wake stood moved ([`Tag::moved`]), which a reader that woke
 /// with it takes as it stands.
-pub type Late = IntMap<BindId, SmallVec<[(TagValue, prune::Reader); 1]>>;
+pub type Late = IntMap<BindId, LateFires>;
 
 impl Event {
     pub fn new() -> Self {
@@ -4337,5 +4451,59 @@ mod static_callees_tests {
                 (gone, outer, n)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod late_fires_tests {
+    use super::*;
+    use crate::prune::{BoundaryRef, ReadStamp, Reader};
+
+    fn reader(
+        root: ExprId,
+        boundary: Option<BoundaryRef>,
+        read: Option<ReadStamp>,
+    ) -> Reader {
+        Reader { root, boundary, late: true, read }
+    }
+
+    #[test]
+    fn dedupes_first_wins_and_promotes_to_map() {
+        let root = ExprId::new();
+        let other = ExprId::new();
+        let mut fires = LateFires::default();
+        let mut seen = 0usize;
+        let readers: Vec<Reader> = (0..64)
+            .map(|i| {
+                let b = Some(BoundaryRef::new(None));
+                let stamp = (i % 2 == 0).then(ReadStamp::default);
+                reader(root, b, stamp)
+            })
+            .collect();
+
+        for (i, r) in readers.iter().enumerate() {
+            fires.insert_new(r.clone(), TagValue::fired(Value::I64(i as i64)), |_| {
+                seen += 1;
+            });
+            fires.insert_new(
+                r.clone(),
+                TagValue::fired(Value::I64((i + 1000) as i64)),
+                |_| seen += 1,
+            );
+            if i + 1 == FEW_LATE {
+                assert!(matches!(fires, LateFires::Few(_)));
+            } else if i + 1 == FEW_LATE + 1 {
+                assert!(matches!(fires, LateFires::Many(_)));
+            }
+        }
+        assert_eq!(seen, readers.len());
+        for (i, r) in readers.iter().enumerate() {
+            let got = fires
+                .get(r.root, r.boundary.as_ref(), r.read.as_ref())
+                .expect("queued fire");
+            assert_eq!(got.clone().value(), Value::I64(i as i64));
+        }
+        assert!(fires.get(other, None, None).is_none());
+        assert_eq!(fires.iter().count(), readers.len());
     }
 }

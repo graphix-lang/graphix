@@ -655,22 +655,11 @@ impl GX {
             if self.ctx.event.variables.contains_key(&id) {
                 continue;
             }
-            self.ctx.rt.updated.entry(r.root).or_insert(false);
-            r.mark(cycle);
             let fires = late.entry(id).or_default();
-            // CR claude for claude: [perf/low] The late-fire dedupe is a linear scan
-            // per entry, and late_fire's lookup is another linear find per read. The
-            // seq machine's same-cycle handoffs queue about 1.5*N^2 late pc fires over
-            // about 3N readers, so when the next cycle delivers no pc (the run waits on
-            // a step) this loop is O(N^3): a 400-step seq with a final 1 ms wait costs
-            // 129 ms per run against 15 ms without the wait. Fix: key Late by reader
-            // per variable (Reader is Hash and Eq) so the dedupe and late_fire are each
-            // one probe. probe:
-            // design/review-2026-11-16/repro/x-perf-runtime-late-dedupe-cubic.sh
-            // (x-perf-runtime-03)
-            if !fires.iter().any(|(_, known)| *known == r) {
-                fires.push((tv, r))
-            }
+            fires.insert_new(r, tv, |r| {
+                self.ctx.rt.updated.entry(r.root).or_insert(false);
+                r.mark(cycle);
+            });
         }
         if !late.is_empty() {
             self.ctx.event.late = Some(Arc::new(late));
