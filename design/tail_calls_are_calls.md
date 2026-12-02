@@ -32,8 +32,7 @@ only on tail loops that do not fuse.
 
 With fusion on: the stdlib
 has no `let rec`; the admin TUI's `pad`, the book's mandelbrot
-`iterate` and `native_array_ops.gx` fuse; `cons_list.gx`'s
-`filter_map_l` does not. Of the corpus's 56 tail-looping programs, 26
+`iterate` and `native_array_ops.gx` fuse. Of the corpus's 56 tail-looping programs, 26
 node-walked their loop with fusion on, for these reasons:
 
 | class | shape | corpus |

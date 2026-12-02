@@ -16,7 +16,7 @@ The `scrollbar` widget adds a visual scrollbar indicator to scrollable content, 
 - **begin_symbol**, **end_symbol** - The arrows at each end; null, the default, draws none
 - **track_symbol** - The track the thumb runs along; null, the default, draws none
 - **thumb_symbol** - The thumb; null, the default, keeps ratatui's own
-- **size** (output) - Rendered size of the scrollbar area; pass `&mut size` where `size: tui::Size`
+- **size** (output) - Inner area left for the child after the scrollbar's row or column; pass `&mut size` where `size: tui::Size`
 
 ## Examples
 
@@ -26,7 +26,7 @@ The `scrollbar` widget adds a visual scrollbar indicator to scrollable content, 
 {{#include ../../examples/tui/scroll_basic.gx}}
 ```
 
-<!-- CR claude for claude: [doc-drift/low] Six TUI screenshots show programs their
+<!-- CR claude for eric: [doc-drift/low] Six TUI screenshots show programs their
 examples no longer are. scroll_basic.png shows one wrapped sentence for 50 'Line N'
 rows; scroll_paragraph.gif shows 'Very long text content...' for 100 lines;
 scroll_list.png shows 5 items for 30. paragraph_scrollable.gif (paragraph.md) shows a
@@ -34,6 +34,13 @@ wrapped sentence for 60 numbered lines; paragraph_log_viewer.gif shows a syslog 
 the simulated entries; block_focus.png (block.md) shows one block where the example
 draws two panes that Tab moves between. Re-capture them from the current examples. Found
 by reading; not run. (book-ui-a-02) -->
+<!-- 2026-12-02 claude: Readdressed to eric: These 6 TUI screenshots/GIFs (overlaps
+examples-tui-05) are X11 desktop window captures of an xterm and cannot be faithfully
+recreated headlessly (vhs/agg are not installed and synthetic renders would not match
+the rest of book/src/ui/tui/media/). Options: (1) Eric re-captures all 6 from the
+current examples on his desktop (replacing the host syslog gif); (2) remove the 6 stale
+images and links until re-captured or switch TUI media to an automated terminal capture
+tool. Recommendation: (1). -->
 ![Basic Scrollbar](./media/scroll_basic.png)
 
 ### Scrollable Paragraph

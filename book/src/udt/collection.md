@@ -51,10 +51,11 @@ defaults:
 {{#include ../examples/collection/cons_list.gx}}
 ```
 
-The tail-recursive `fold_l` compiles to a native loop over the
-conses; the value-building recursions (`filter_map_l`, `append_l`)
-are an activation per element — see
-[Recursion](../functions/recursion.md). This shape is not a toy: the
+Under the JIT, the tail-recursive `fold_l` compiles to a native loop over
+the conses, and the value-building recursions (`filter_map_l`,
+`append_l`) compile to native recursive calls (a frame per element; only
+the node-walk keeps a retained activation per element, for `fold_l` too)
+— see [Recursion](../functions/recursion.md). This shape is not a toy: the
 same spelling over the built-in `List` — written with list patterns,
 `[<>]` and `[<x, rest..>]` — runs *faster* than the list fold
 intrinsic at 100k elements (the intrinsic pays a

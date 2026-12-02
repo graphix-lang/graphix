@@ -12,7 +12,8 @@ mod icon;
 // on a sine-wave pattern staggered per row. The Sparkline column
 // accumulates the history and draws a rolling chart.
 let tick = time::timer(duration:1.s, true);
-let t = cast<f64>(count(tick))$;
+let t = 0.;
+t <- tick ~ t + 1.;
 
 let cpu_1 = 50.0 + 40.0 * math::sin(t / 4.0);
 let cpu_2 = 50.0 + 30.0 * math::sin((t + 10.) / 5.0);

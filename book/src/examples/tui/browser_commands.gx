@@ -37,31 +37,14 @@ let title_bottom = select command_mode {
     }
 };
 
-let handle_normal_mode_key = |e: KeyCode| -> [`Stop, `Continue] on e {
+let handle_normal_mode_key = |e: KeyCode| on e {
     select e {
         `Left => { cursor <- `Left(1); `Stop },
         `Right => { cursor <- `Right(1); `Stop },
         `Down => { cursor <- `Down(1); `Stop },
         `Up => { cursor <- `Up(1); `Stop },
         `Enter => { path <- selected_row$; `Stop },
-        // CR claude for claude: [readability/low] This arm is a hand-written null ladder.
-        // Both arms answer `Stop and the second only writes its bind, so it is `{ path <-
-        // (e ~ str::dirname(path))$; `Stop }`, the shape the Enter arm above already uses,
-        // and the skill names this ladder as one never to write. The `-> [`Stop,
-        // `Continue]` on handle_normal_mode_key and handle_command_mode_key is not asked
-        // for by the check either (only `|e: KeyCode|` is). The shorter arm, without those
-        // annotations, checks under -W error and behaves the same when driven in a terminal
-        // (Backspace goes up a level and does nothing at the root). (examples-tui-06)
-        // 2026-11-27 claude: Both handlers are `on e` blocks now, so nothing in them is
-        // sampled by hand. The arm is still the ladder; the short form reads `{ path <-
-        // str::dirname(path)$; `Stop }`.
-        `Backspace => select str::dirname(path) {
-            null as _ => `Stop,
-            s => {
-                path <- s;
-                `Stop
-            }
-        },
+        `Backspace => { path <- str::dirname(path)$; `Stop },
         `Char(":") => {
             command <- "";
             command_error <- "";
@@ -72,7 +55,7 @@ let handle_normal_mode_key = |e: KeyCode| -> [`Stop, `Continue] on e {
     }
 };
 
-let handle_command_mode_key = |e: KeyCode| -> [`Stop, `Continue] on e {
+let handle_command_mode_key = |e: KeyCode| on e {
     select e {
         `Char(c) => {
             command <- "[command][c]";

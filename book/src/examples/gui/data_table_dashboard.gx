@@ -23,7 +23,9 @@ mod icon;
 // * Column sort driven by pick_list widgets in the controls row
 // * Selection echoed in the footer
 
-let t = cast<f64>(count(time::timer(duration:1.s, true)))$;
+let tick = time::timer(duration:1.s, true);
+let t = 0.;
+t <- tick ~ t + 1.;
 
 type State = [`Healthy, `Degraded, `Down];
 

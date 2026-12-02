@@ -100,21 +100,14 @@ Graphix TUIs excel at displaying real-time data. Connect to data sources via net
 
 ## Printing While a TUI Runs
 
-<!-- CR claude for claude: [doc-drift/medium] This section says to redirect stderr and
-write to it, but it does not say which functions write to stderr. println, print and log
-default to `Stdout`, which is where the display draws, so `graphix app.gx 2>debug.log`
-with a println still draws its text over the display; only dbg (or `println(#dest:
-`Stderr, ..)`) reaches debug.log. Widget warnings (line_gauge's ratio clamp, calendar
-date coercion, data_table's ignored columns) reach neither place: the shell's default
-logger is "off, graphix::failure=error", so they appear only with RUST_LOG=warn and
---log-dir. Name dbg / `#dest: `Stderr` here and say where widget warnings go. probe:
-design/review-2026-11-16/repro/book-ui-b-println-over-display.sh (book-ui-b-01) -->
-<!-- 2026-11-27 claude: RUST_LOG alone reaches stderr now (no --log-dir needed), so a
-widget's warning shows under RUST_LOG=warn; the section still has to name dbg and
-`#dest: `Stderr`. -->
 The display holds neither stdout nor stderr: whatever a program, a
 library or a child process writes to either while the display runs goes
 straight to where it points. On the terminal it lands over the display
-and stays until the display draws over it. To keep debug output off the display, redirect stderr and write
-to it (`graphix app.gx 2>debug.log`, then `tail -f debug.log` in another
-terminal follows the program live).
+and stays until the display draws over it. `print`, `println` and `log`
+default to `` `Stdout ``, so redirecting stderr alone still lets a bare
+`println` draw over the display; redirect stderr and write to it with
+`dbg` or `` println(#dest: `Stderr, ..) `` (`graphix app.gx 2>debug.log`,
+then `tail -f debug.log` in another terminal follows the program live).
+Widget warnings (such as ratio clamping or ignored columns) are silenced
+by the shell's default log filter and appear on stderr under
+`RUST_LOG=warn` (or in the log file under `--log-dir`).
