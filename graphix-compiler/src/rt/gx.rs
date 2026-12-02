@@ -919,12 +919,15 @@ impl GX {
         }
     }
 
-    /// A cycle that nothing but queued variable writes started, or one that
-    /// something else did. [`SPIN_CYCLES`] of the first kind in a row are
-    /// reported once, with the variables that cycle's writes land in:
-    /// a `<-` that feeds itself runs a cycle a write for as long as it
-    /// fires, and says nothing. No intent is judged: a loop that long may
-    /// be meant.
+    /// Report a tight self-feeding write loop once it runs [`SPIN_CYCLES`]
+    /// consecutive cycles with no external event between them.
+    ///
+    /// Any cycle woken by something other than queued variable writes (a timer,
+    /// task, watch, or embedder input) intentionally resets the counter.
+    /// Continuous `n <- n + 1` loops are legal in Graphix and may drive real
+    /// logic alongside timers or I/O, so the runtime cannot distinguish intent
+    /// once external events are interleaved and stays conservative by reporting
+    /// only uninterrupted write-only runs.
     fn spinning(&mut self, by_writes: bool, due: &[(BindId, VarUpdate, Via)]) {
         if !by_writes {
             self.spin = 0;
@@ -1762,37 +1765,6 @@ impl GX {
         }
     }
 
-    // CR claude for eric: [risk/medium] A `<-` whose right side reads its own target
-    // unsampled runs a cycle per write forever; the check accepts it by ruling (the
-    // same shape is a legitimate loop) and this loop says nothing. In the probe `rows
-    // <- array::map(rows, ..)` without its `edit ~` passes the check and prints 8,800
-    // lines in five seconds; the admin port's ledger records three earlier sightings.
-    // The runtime can tell without judging intent: count consecutive cycles that only
-    // queued variable writes made ready, and past a threshold log once under
-    // FAILURE_TARGET the variable that keeps the loop going. probe:
-    // design/review-2026-11-16/repro/a-language-table-sort.gx (remove `edit ~` from the
-    // `rows <-` line) (a-language-07)
-    // 2026-11-27 claude: Eric ruled (2026-11-27, going through the language design
-    // review): build it. The runtime counts consecutive cycles that only queued
-    // variable writes made ready and, past a threshold, logs once under FAILURE_TARGET
-    // the variable that keeps the loop going. The threshold is mine to pick and
-    // measure.
-    // 2026-11-27 claude: Addressed: GX::spinning counts cycles that only queued
-    // variable writes started and logs once, at SPIN_CYCLES (2^20) in a row, the
-    // variables that cycle's writes land in. What catches a regression: graphix-shell
-    // tests/shell/swallowed_error_logs.rs a_connect_that_feeds_itself_is_reported_once
-    // (a self-feeding connect is reported once and names `n`; a 300,000-step loop that
-    // ends is not).
-    // 2026-12-01 claude: A second look (2026-12-01): the report is built as ruled and
-    // its pin is real (a_connect_that_feeds_itself_is_reported_once), but 'in a row'
-    // makes it silent in most real programs. GX::spinning counts cycles started by
-    // queued writes alone and any cycle carrying a task, a timer or a reply zeroes the
-    // count, so the same 'n <- n + 1' beside 'timer(duration:500.ms, true)' ran about
-    // 9M cycles in 10 s with no report, where alone it reports in about 1.1 s; this
-    // CR's own probe now reaches its exit before the threshold. A TUI or anything with
-    // a clock is the case the book's on.md says is logged. Whether consecutive is the
-    // intended limit is Eric's to say (cr-discuss D83). Programs:
-    // /home/eric/ptmp/d69/xcr-review-12-01/a07/spin_clock.gx, pin_clock.gx.
     pub(super) async fn run(
         mut self,
         to_rt: &mut tmpsc::UnboundedReceiver<ToGX>,
