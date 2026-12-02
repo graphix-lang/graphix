@@ -25,6 +25,7 @@ use compact_str::format_compact;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::ops::ControlFlow;
 use triomphe::Arc;
 
 #[derive(Clone, Debug)]
@@ -58,42 +59,68 @@ pub enum Pat {
 impl Pat {
     /// Whether every value `other` admits, this pattern admits, whatever
     /// the scrutinee's type: its structure alone takes all of `other`'s.
-    fn covers(&self, other: &Pat) -> bool {
+    /// Slice (`Pat::Elems`) coverage runs only when `judged` so unannotated
+    /// polymorphic slice ladders stay allowed until a concrete scrutinee is
+    /// judged.
+    fn covers(&self, env: &Env, other: &Pat, judged: bool) -> bool {
         ensure_sufficient(|| match (self, other) {
-            (Pat::Whole(_, p), q) => p.covers(q),
-            (p, Pat::Whole(_, q)) => p.covers(q),
+            (Pat::Whole(_, p), q) => p.covers(env, q, judged),
+            (p, Pat::Whole(_, q)) => p.covers(env, q, judged),
             (Pat::Any(_), _) => true,
-            (Pat::Or(ps), q) if ps.iter().any(|p| p.covers(q)) => true,
-            (p, Pat::Or(qs)) => qs.iter().all(|q| p.covers(q)),
-            (Pat::Test(t, p), Pat::Test(u, q)) => t == u && p.covers(q),
+            (Pat::Or(ps), q) if ps.iter().any(|p| p.covers(env, q, judged)) => true,
+            (p, Pat::Or(qs)) => qs.iter().all(|q| p.covers(env, q, judged)),
+            (Pat::Test(t, p), Pat::Test(u, q)) => {
+                t.contains(env, u).unwrap_or(false) && p.covers(env, q, judged)
+            }
+            (Pat::Test(t, p), q) => {
+                (matches!(t, Type::Any)
+                    || q.admits()
+                        .is_some_and(|u| t.contains(env, &unsplit(&u)).unwrap_or(false)))
+                    && p.covers(env, q, judged)
+            }
+            (p, Pat::Test(_, q)) => p.covers(env, q, judged),
             (Pat::Lit(t, true), Pat::Lit(u, true)) => t == u,
             (Pat::Tuple(_, ps), Pat::Tuple(_, qs)) => {
-                ps.len() == qs.len() && ps.iter().zip(qs).all(|(p, q)| p.covers(q))
+                ps.len() == qs.len()
+                    && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
             }
             (Pat::Variant(_, a, ps), Pat::Variant(_, b, qs)) => {
                 a == b
                     && ps.len() == qs.len()
-                    && ps.iter().zip(qs).all(|(p, q)| p.covers(q))
+                    && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
             }
             (Pat::Struct(_, fs, exhaustive), Pat::Struct(_, gs, other_exhaustive)) => {
                 (!exhaustive || (*other_exhaustive && fs.len() == gs.len()))
                     && fs.iter().all(|(n, p)| {
-                        gs.iter().find(|(m, _)| m == n).is_some_and(|(_, q)| p.covers(q))
+                        gs.iter()
+                            .find(|(m, _)| m == n)
+                            .is_some_and(|(_, q)| p.covers(env, q, judged))
                     })
             }
-            (Pat::Abs(_, a, p), Pat::Abs(_, b, q)) => a == b && p.covers(q),
+            (
+                Pat::Elems { list: l1, elems: ps, open: o1, .. },
+                Pat::Elems { list: l2, elems: qs, open: o2, .. },
+            ) if judged && l1 == l2 => match (o1, o2) {
+                (None, None) => {
+                    ps.len() == qs.len()
+                        && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+                }
+                // `Pat::Elems` does not distinguish prefix from suffix runs, so an
+                // open slice covers another only when its elements all take anything.
+                (Some(_), _) => ps.len() <= qs.len() && ps.iter().all(|p| p.takes_all()),
+                (None, Some(_)) => false,
+            },
+            (Pat::Abs(_, a, p), Pat::Abs(_, b, q)) => a == b && p.covers(env, q, judged),
             _ => false,
         })
     }
 
-    /// The test of a pattern that takes every value passing it: one
-    /// written over a name or `_`.
-    fn whole_test(&self) -> Option<&Type> {
-        match self {
-            Pat::Whole(_, p) => p.whole_test(),
-            Pat::Test(t, p) if p.takes_all() => Some(t),
-            _ => None,
+    fn strip_whole(&self) -> &Pat {
+        let mut p = self;
+        while let Pat::Whole(_, inner) = p {
+            p = inner;
         }
+        p
     }
 
     fn takes_all(&self) -> bool {
@@ -575,6 +602,9 @@ pub(super) struct Select {
     /// that made the instance is.
     made: Option<super::Made>,
     pub(super) waiting: Vec<Type>,
+    /// Open cells of a non-empty residue that the select waits to have fixed
+    /// before reporting missing match cases.
+    residue_cells: SmallVec<[TVar; 4]>,
     /// What was passed down the arms.
     seen: Vec<Type>,
     /// The scrutinee: a part of it nothing decides at the definition (a
@@ -588,10 +618,636 @@ pub(super) struct Select {
 
 /// What one pattern makes of one type: the part it admits, what it
 /// leaves, and what its names are bound to.
+#[derive(Clone)]
 struct Routed {
     part: Type,
     rest: Type,
     binds: Vec<(TVar, Type)>,
+}
+
+/// Memo for recursive `route` calls over unions and or-patterns.
+struct RouteMemo {
+    /// Exact `Arc`-identity hits: keeping `Type` alive guarantees `node_addr`
+    /// is never reused for the duration of the call, so this is O(1) and safe
+    /// even when `Type` contains unbound `TVar`s.
+    by_addr: LPooled<AHashMap<(usize, bool, usize), (Type, Routed)>>,
+    /// Structural hits for small `TVar`-free types (catching distinct `Arc`s
+    /// of the same `Type::Ref` or small union).
+    by_closed: LPooled<AHashMap<(usize, bool, Type), Routed>>,
+    /// Structural hits for small types containing `TVar`s, compared by
+    /// `strictly_identical` (cell identity) so distinct unbound cells never collide.
+    by_open: LPooled<AHashMap<(usize, bool), SmallVec<[(Type, Routed); 2]>>>,
+}
+
+impl RouteMemo {
+    fn new() -> Self {
+        Self {
+            by_addr: LPooled::take(),
+            by_closed: LPooled::take(),
+            by_open: LPooled::take(),
+        }
+    }
+}
+
+enum SmallKind {
+    Closed,
+    Open,
+    TooLarge,
+}
+
+/// Classify `t` within a bounded node budget so memo hashing never walks a
+/// deep shared DAG and types holding any `TVar` never enter a `Type`-keyed map.
+fn small_kind(t: &Type) -> SmallKind {
+    fn go(t: &Type, budget: &mut usize, open: &mut bool) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        ensure_sufficient(|| match t {
+            Type::TVar(_) => {
+                *open = true;
+                true
+            }
+            Type::Fn(_) => false,
+            t => t
+                .try_for_each_child(&mut |c| {
+                    if go(c, budget, open) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                })
+                .is_continue(),
+        })
+    }
+    let mut budget = 64;
+    let mut open = false;
+    match go(t, &mut budget, &mut open) {
+        false => SmallKind::TooLarge,
+        true if open => SmallKind::Open,
+        true => SmallKind::Closed,
+    }
+}
+
+/// Merge bindings targeting the same cell into one union so repeated visits
+/// to a pattern over union members keep `binds` bounded by the pattern's variables.
+fn merge_binds(binds: Vec<(TVar, Type)>) -> Vec<(TVar, Type)> {
+    if binds.len() <= 1 {
+        return binds;
+    }
+    let mut index: LPooled<AHashMap<usize, usize>> = LPooled::take();
+    let mut grouped: LPooled<Vec<(TVar, SmallVec<[Type; 2]>)>> = LPooled::take();
+    for (v, t) in binds {
+        match index.get(&v.cell_addr()).copied() {
+            Some(idx) => grouped[idx].1.push(t),
+            None => {
+                let idx = grouped.len();
+                index.insert(v.cell_addr(), idx);
+                grouped.push((v, SmallVec::from_elem(t, 1)));
+            }
+        }
+    }
+    grouped
+        .drain(..)
+        .map(|(v, ts)| {
+            let t = match ts.len() {
+                1 => ts.into_iter().next().unwrap(),
+                _ => union_of(ts),
+            };
+            (v, t)
+        })
+        .collect()
+}
+
+/// Remaining scrutinee members during a select's arm walk, bucketed by head
+/// so each arm touches only the members it can match.
+struct Reach {
+    variants: LPooled<AHashMap<ArcStr, SmallVec<[Type; 1]>>>,
+    tuples: LPooled<AHashMap<usize, SmallVec<[Type; 1]>>>,
+    abstracts: LPooled<AHashMap<AbstractId, SmallVec<[Type; 1]>>>,
+    other: LPooled<Vec<Type>>,
+    wild: LPooled<Vec<Type>>,
+    count: usize,
+}
+
+enum PatTarget<'a> {
+    Any,
+    Variants(SmallVec<[&'a ArcStr; 2]>),
+    Tuple(usize),
+    Abs(AbstractId),
+    Other,
+    All,
+}
+
+fn is_marker_tag(tag: &ArcStr) -> bool {
+    tag.as_str() == WITHIN
+        || tag.as_str() == PAYLOAD
+        || tag.starts_with(LENGTHS)
+        || tag.starts_with(ELEMS)
+}
+
+fn pat_target(pat: &Pat) -> PatTarget<'_> {
+    match pat.strip_whole() {
+        Pat::Any(_) => PatTarget::Any,
+        Pat::Variant(_, tag, _) => PatTarget::Variants(SmallVec::from_elem(tag, 1)),
+        Pat::Tuple(_, ps) => PatTarget::Tuple(ps.len()),
+        Pat::Abs(_, id, _) => PatTarget::Abs(*id),
+        Pat::Struct(..) | Pat::Elems { .. } => PatTarget::Other,
+        Pat::Lit(lit, _) if matches!(lit, Type::Primitive(_)) => PatTarget::Other,
+        Pat::Or(ps) if !ps.is_empty() => {
+            let mut tags: SmallVec<[&ArcStr; 2]> = SmallVec::new();
+            for p in ps {
+                let Pat::Variant(_, tag, _) = p.strip_whole() else {
+                    return PatTarget::All;
+                };
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            PatTarget::Variants(tags)
+        }
+        Pat::Test(test, _) => match test {
+            Type::Variant(tag, ..) if !is_marker_tag(tag) => {
+                PatTarget::Variants(SmallVec::from_elem(tag, 1))
+            }
+            Type::Tuple(ts) => PatTarget::Tuple(ts.len()),
+            _ => PatTarget::All,
+        },
+        _ => PatTarget::All,
+    }
+}
+
+impl Reach {
+    fn from_type(t: Type) -> Self {
+        let mut r = Self {
+            variants: LPooled::take(),
+            tuples: LPooled::take(),
+            abstracts: LPooled::take(),
+            other: LPooled::take(),
+            wild: LPooled::take(),
+            count: 0,
+        };
+        r.push(t);
+        r
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn push(&mut self, t: Type) {
+        if nothing(&t) || empty(&t) {
+            return;
+        }
+        if let Type::Set(ms) = &t {
+            for m in ms.iter() {
+                self.push(m.clone());
+            }
+            return;
+        }
+        self.count += 1;
+        if within_left(&t).is_some() {
+            self.wild.push(t);
+        } else if let Some((whole, _)) = payload_left(&t) {
+            match whole {
+                Type::Abstract { id, .. } => {
+                    self.abstracts.entry(id).or_default().push(t);
+                }
+                _ => self.wild.push(t),
+            }
+        } else if lengths(&t).is_some() || elems_left(&t).is_some() {
+            self.other.push(t);
+        } else {
+            match &t {
+                Type::Variant(tag, ..) => {
+                    self.variants.entry(tag.clone()).or_default().push(t);
+                }
+                Type::Tuple(ts) => {
+                    self.tuples.entry(ts.len()).or_default().push(t);
+                }
+                Type::Abstract { id, .. } => {
+                    self.abstracts.entry(*id).or_default().push(t);
+                }
+                Type::Any
+                | Type::Bound(_)
+                | Type::TVar(_)
+                | Type::Ref(_)
+                | Type::App(..) => {
+                    self.wild.push(t);
+                }
+                _ => self.other.push(t),
+            }
+        }
+    }
+
+    fn collect_all(&self, out: &mut Vec<Type>) {
+        out.extend(self.variants.values().flat_map(|v| v.iter().cloned()));
+        out.extend(self.tuples.values().flat_map(|v| v.iter().cloned()));
+        out.extend(self.abstracts.values().flat_map(|v| v.iter().cloned()));
+        out.extend(self.other.iter().cloned());
+        out.extend(self.wild.iter().cloned());
+    }
+
+    fn drain_all(&mut self, out: &mut Vec<Type>) {
+        out.extend(self.variants.drain().flat_map(|(_, v)| v));
+        out.extend(self.tuples.drain().flat_map(|(_, v)| v));
+        out.extend(self.abstracts.drain().flat_map(|(_, v)| v));
+        out.extend(self.other.drain(..));
+        out.extend(self.wild.drain(..));
+        self.count = 0;
+    }
+
+    /// Collect (without removing) the members that `target` can touch.
+    fn peek_target(&self, target: &PatTarget<'_>, out: &mut Vec<Type>) {
+        match target {
+            PatTarget::Any | PatTarget::All => self.collect_all(out),
+            PatTarget::Variants(tags) => {
+                for tag in tags {
+                    if let Some(ms) = self.variants.get(*tag) {
+                        out.extend(ms.iter().cloned());
+                    }
+                }
+                out.extend(self.wild.iter().cloned());
+            }
+            PatTarget::Tuple(n) => {
+                if let Some(ms) = self.tuples.get(n) {
+                    out.extend(ms.iter().cloned());
+                }
+                out.extend(self.wild.iter().cloned());
+            }
+            PatTarget::Abs(id) => {
+                if let Some(ms) = self.abstracts.get(id) {
+                    out.extend(ms.iter().cloned());
+                }
+                out.extend(self.wild.iter().cloned());
+            }
+            PatTarget::Other => {
+                out.extend(self.other.iter().cloned());
+                out.extend(self.wild.iter().cloned());
+            }
+        }
+    }
+
+    /// Remove and return the members that `target` can touch.
+    fn take_target(&mut self, target: &PatTarget<'_>, out: &mut Vec<Type>) {
+        let take_wild = |wild: &mut Vec<Type>, count: &mut usize, out: &mut Vec<Type>| {
+            *count -= wild.len();
+            out.extend(wild.drain(..));
+        };
+        match target {
+            PatTarget::Any | PatTarget::All => self.drain_all(out),
+            PatTarget::Variants(tags) => {
+                for tag in tags {
+                    if let Some(ms) = self.variants.remove(*tag) {
+                        self.count -= ms.len();
+                        out.extend(ms);
+                    }
+                }
+                take_wild(&mut self.wild, &mut self.count, out);
+            }
+            PatTarget::Tuple(n) => {
+                if let Some(ms) = self.tuples.remove(n) {
+                    self.count -= ms.len();
+                    out.extend(ms);
+                }
+                take_wild(&mut self.wild, &mut self.count, out);
+            }
+            PatTarget::Abs(id) => {
+                if let Some(ms) = self.abstracts.remove(id) {
+                    self.count -= ms.len();
+                    out.extend(ms);
+                }
+                take_wild(&mut self.wild, &mut self.count, out);
+            }
+            PatTarget::Other => {
+                self.count -= self.other.len();
+                out.extend(self.other.drain(..));
+                take_wild(&mut self.wild, &mut self.count, out);
+            }
+        }
+    }
+
+    fn into_type(mut self) -> Type {
+        if self.count == 0 {
+            return Type::Bottom;
+        }
+        let mut all: LPooled<Vec<Type>> = LPooled::take();
+        self.drain_all(&mut all);
+        union_of(all.drain(..))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TypeHead {
+    Variant(ArcStr, usize),
+    Tuple(usize),
+    Struct,
+    Array,
+    List,
+    Map,
+    Error,
+    Abstract(AbstractId),
+    ByRef,
+    Fn,
+}
+
+fn type_head(t: &Type) -> Option<TypeHead> {
+    match t {
+        Type::Variant(tag, ts, _) => Some(TypeHead::Variant(tag.clone(), ts.len())),
+        Type::Tuple(ts) => Some(TypeHead::Tuple(ts.len())),
+        Type::Struct(_) => Some(TypeHead::Struct),
+        Type::Array(_) => Some(TypeHead::Array),
+        Type::List(_) => Some(TypeHead::List),
+        Type::Map(_) => Some(TypeHead::Map),
+        Type::Error(_) => Some(TypeHead::Error),
+        Type::Abstract { id, .. } => Some(TypeHead::Abstract(*id)),
+        Type::ByRef(..) => Some(TypeHead::ByRef),
+        Type::Fn(_) => Some(TypeHead::Fn),
+        _ => None,
+    }
+}
+
+/// Index of earlier unguarded arms for linear-time structural coverage checks.
+struct CoverIndex {
+    judged: bool,
+    has_unguarded: bool,
+    has_any: bool,
+    variants: LPooled<AHashMap<(ArcStr, usize), SmallVec<[usize; 2]>>>,
+    tuples: LPooled<AHashMap<usize, SmallVec<[usize; 2]>>>,
+    structs: LPooled<Vec<usize>>,
+    abstracts: LPooled<AHashMap<AbstractId, SmallVec<[usize; 2]>>>,
+    whole_lits: LPooled<Vec<usize>>,
+    elems_open_all: [Option<(usize, usize)>; 2],
+    elems_exact: LPooled<AHashMap<(bool, usize), SmallVec<[usize; 2]>>>,
+    tests_by_head: LPooled<AHashMap<TypeHead, SmallVec<[usize; 2]>>>,
+    tests_general: LPooled<Vec<usize>>,
+    all_tests: LPooled<Vec<usize>>,
+    ors: LPooled<Vec<usize>>,
+}
+
+impl CoverIndex {
+    fn new(judged: bool) -> Self {
+        Self {
+            judged,
+            has_unguarded: false,
+            has_any: false,
+            variants: LPooled::take(),
+            tuples: LPooled::take(),
+            structs: LPooled::take(),
+            abstracts: LPooled::take(),
+            whole_lits: LPooled::take(),
+            elems_open_all: [None, None],
+            elems_exact: LPooled::take(),
+            tests_by_head: LPooled::take(),
+            tests_general: LPooled::take(),
+            all_tests: LPooled::take(),
+            ors: LPooled::take(),
+        }
+    }
+
+    fn insert(&mut self, i: usize, pat: &Pat) {
+        self.has_unguarded = true;
+        match pat.strip_whole() {
+            Pat::Any(_) => self.has_any = true,
+            Pat::Or(ps) => {
+                if ps.iter().any(|p| p.takes_all()) {
+                    self.has_any = true;
+                } else {
+                    self.ors.push(i);
+                }
+            }
+            Pat::Test(t, _) => {
+                self.all_tests.push(i);
+                match type_head(t) {
+                    Some(h) => self.tests_by_head.entry(h).or_default().push(i),
+                    None => self.tests_general.push(i),
+                }
+            }
+            Pat::Lit(_, true) => self.whole_lits.push(i),
+            Pat::Lit(_, false) => (),
+            Pat::Variant(_, tag, ps) => {
+                self.variants.entry((tag.clone(), ps.len())).or_default().push(i);
+            }
+            Pat::Tuple(_, ps) => {
+                self.tuples.entry(ps.len()).or_default().push(i);
+            }
+            Pat::Struct(..) => self.structs.push(i),
+            Pat::Abs(_, id, _) => {
+                self.abstracts.entry(*id).or_default().push(i);
+            }
+            Pat::Elems { list, elems, open, .. } if self.judged => match open {
+                None => {
+                    self.elems_exact.entry((*list, elems.len())).or_default().push(i);
+                }
+                Some(_) if elems.iter().all(|p| p.takes_all()) => {
+                    let slot = &mut self.elems_open_all[*list as usize];
+                    if slot.is_none_or(|(min, _)| elems.len() < min) {
+                        *slot = Some((elems.len(), i));
+                    }
+                }
+                Some(_) => (),
+            },
+            Pat::Elems { .. } => (),
+            Pat::Whole(..) => unreachable!(),
+        }
+    }
+
+    fn any_covers(&self, env: &Env, arms: &[Arm], ids: &[usize], later: &Pat) -> bool {
+        ids.iter().any(|&i| arms[i].pat.covers(env, later, self.judged))
+    }
+
+    fn covered_by_nontest(&self, env: &Env, arms: &[Arm], q: &Pat, later: &Pat) -> bool {
+        match q.strip_whole() {
+            Pat::Any(_) => false,
+            Pat::Lit(_, true) => self.any_covers(env, arms, &self.whole_lits, later),
+            Pat::Lit(_, false) => false,
+            Pat::Variant(_, tag, ps) => self
+                .variants
+                .get(&(tag.clone(), ps.len()))
+                .is_some_and(|ids| self.any_covers(env, arms, ids, later)),
+            Pat::Tuple(_, ps) => self
+                .tuples
+                .get(&ps.len())
+                .is_some_and(|ids| self.any_covers(env, arms, ids, later)),
+            Pat::Struct(..) => self.any_covers(env, arms, &self.structs, later),
+            Pat::Abs(_, id, _) => self
+                .abstracts
+                .get(id)
+                .is_some_and(|ids| self.any_covers(env, arms, ids, later)),
+            Pat::Elems { list, elems, open, .. } if self.judged => {
+                if let Some((min, idx)) = self.elems_open_all[*list as usize]
+                    && min <= elems.len()
+                    && arms[idx].pat.covers(env, later, true)
+                {
+                    return true;
+                }
+                open.is_none()
+                    && self
+                        .elems_exact
+                        .get(&(*list, elems.len()))
+                        .is_some_and(|ids| self.any_covers(env, arms, ids, later))
+            }
+            Pat::Elems { .. } => false,
+            Pat::Test(_, inner) => self.covered_by_nontest(env, arms, inner, later),
+            Pat::Or(qs) => qs
+                .first()
+                .is_some_and(|first| self.covered_by_nontest(env, arms, first, later)),
+            Pat::Whole(..) => unreachable!(),
+        }
+    }
+
+    fn covered_by_tests(&self, env: &Env, arms: &[Arm], q: &Pat, later: &Pat) -> bool {
+        if self.any_covers(env, arms, &self.tests_general, later) {
+            return true;
+        }
+        let head = match q.strip_whole() {
+            Pat::Test(u, _) => match type_head(u) {
+                Some(h) => Some(h),
+                None => return self.any_covers(env, arms, &self.all_tests, later),
+            },
+            Pat::Variant(_, tag, ps) => Some(TypeHead::Variant(tag.clone(), ps.len())),
+            Pat::Tuple(_, ps) => Some(TypeHead::Tuple(ps.len())),
+            Pat::Struct(..) => Some(TypeHead::Struct),
+            Pat::Abs(_, id, _) => Some(TypeHead::Abstract(*id)),
+            Pat::Elems { list: false, .. } => Some(TypeHead::Array),
+            Pat::Elems { list: true, .. } => Some(TypeHead::List),
+            Pat::Lit(lit, _) => type_head(lit),
+            Pat::Or(qs) => {
+                return qs
+                    .first()
+                    .is_some_and(|first| self.covered_by_tests(env, arms, first, later));
+            }
+            Pat::Any(_) => None,
+            Pat::Whole(..) => unreachable!(),
+        };
+        head.and_then(|h| self.tests_by_head.get(&h))
+            .is_some_and(|ids| self.any_covers(env, arms, ids, later))
+    }
+
+    fn is_covered(&self, env: &Env, arms: &[Arm], later: &Pat) -> bool {
+        if self.has_any {
+            return true;
+        }
+        if self.any_covers(env, arms, &self.ors, later) {
+            return true;
+        }
+        let q = later.strip_whole();
+        if let Pat::Or(qs) = q
+            && qs.is_empty()
+        {
+            return self.has_unguarded;
+        }
+        self.covered_by_nontest(env, arms, q, later)
+            || self.covered_by_tests(env, arms, q, later)
+    }
+}
+
+/// Whether `t` reaches any core `ErrChain` through `Ref`, `App`, or `Abstract`
+/// representations; lets `select_chain_waits` return in one linear pass over
+/// `t` when no chain is present.
+fn has_errchain(env: &Env, t: &Type) -> Result<bool> {
+    struct Walk {
+        nodes: LPooled<AHashSet<usize>>,
+        keep: LPooled<Vec<Type>>,
+        refs_closed: LPooled<AHashSet<Type>>,
+        refs_open: LPooled<Vec<Type>>,
+        abs_ids: LPooled<AHashSet<AbstractId>>,
+    }
+    fn go(env: &Env, t: &Type, w: &mut Walk) -> Result<bool> {
+        ensure_sufficient(|| {
+            let t = shallow(t);
+            if chain_payload(env, &t).is_some() {
+                return Ok(true);
+            }
+            match &t {
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(body) => {
+                        w.keep.push(body.clone());
+                        go(env, &body, w)
+                    }
+                    None => Ok(false),
+                },
+                Type::Ref(_) => {
+                    if let Some(a) = node_addr(&t)
+                        && !w.nodes.insert(a)
+                    {
+                        return Ok(false);
+                    }
+                    match small_kind(&t) {
+                        SmallKind::Closed => {
+                            if !w.refs_closed.insert(t.clone()) {
+                                return Ok(false);
+                            }
+                        }
+                        SmallKind::Open | SmallKind::TooLarge => {
+                            if w.refs_open.iter().any(|s| strictly_identical(s, &t)) {
+                                return Ok(false);
+                            }
+                            w.refs_open.push(t.clone());
+                        }
+                    }
+                    match t.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
+                        Some(body) => {
+                            w.keep.push(body.clone());
+                            go(env, &body, w)
+                        }
+                        None => Ok(false),
+                    }
+                }
+                Type::Abstract { id, params } => {
+                    if let Some(a) = node_addr(&t)
+                        && !w.nodes.insert(a)
+                    {
+                        return Ok(false);
+                    }
+                    for p in params.iter() {
+                        if go(env, p, w)? {
+                            return Ok(true);
+                        }
+                    }
+                    if !w.abs_ids.insert(*id) {
+                        return Ok(false);
+                    }
+                    match rep(env, id, params) {
+                        Some(body) => {
+                            w.keep.push(body.clone());
+                            go(env, &body, w)
+                        }
+                        None => Ok(false),
+                    }
+                }
+                Type::Fn(_) => Ok(false),
+                t => {
+                    if let Some(a) = node_addr(t)
+                        && !w.nodes.insert(a)
+                    {
+                        return Ok(false);
+                    }
+                    let mut res = Ok(false);
+                    let _ = t.try_for_each_child::<()>(&mut |c| match go(env, c, w) {
+                        Ok(true) => {
+                            res = Ok(true);
+                            ControlFlow::Break(())
+                        }
+                        Ok(false) => ControlFlow::Continue(()),
+                        Err(e) => {
+                            res = Err(e);
+                            ControlFlow::Break(())
+                        }
+                    });
+                    res
+                }
+            }
+        })
+    }
+    let mut w = Walk {
+        nodes: LPooled::take(),
+        keep: LPooled::take(),
+        refs_closed: LPooled::take(),
+        refs_open: LPooled::take(),
+        abs_ids: LPooled::take(),
+    };
+    go(env, t, &mut w)
 }
 
 /// Whether two lists of an abstract type's parameters are the same
@@ -621,25 +1277,39 @@ fn same_params(env: &Env, id: &AbstractId, ps: &[Type], qs: &[Type]) -> Option<b
 /// The open cells of `t` a pattern could look into: every one but those
 /// of a function's type, which no pattern looks into.
 fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
-    let mut each =
-        |ts: &mut dyn Iterator<Item = &Type>| ts.for_each(|t| undecided(t, out));
-    match t {
-        Type::TVar(tv) if tv.is_rigid() => (),
-        Type::TVar(tv) => {
-            if !out.iter().any(|u| u.same_cell(tv)) {
-                out.push(tv.clone())
+    fn go(t: &Type, seen: &mut AHashSet<usize>, out: &mut SmallVec<[TVar; 4]>) {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                if let Some(b) = tv.binding() {
+                    if seen.insert(tv.cell_addr()) {
+                        go(&b, seen, out);
+                    }
+                } else if !tv.is_rigid()
+                    && seen.insert(tv.cell_addr())
+                    && !out.iter().any(|u| u.same_cell(tv))
+                {
+                    out.push(tv.clone())
+                }
             }
-        }
-        Type::Array(t) | Type::List(t) | Type::Error(t) | Type::ByRef(_, t) => {
-            each(&mut std::iter::once(&**t))
-        }
-        Type::Map(m) => each(&mut [&m.key, &m.value].into_iter()),
-        Type::Tuple(ts) | Type::Variant(_, ts, _) | Type::Set(ts) => each(&mut ts.iter()),
-        Type::Abstract { params, .. } => each(&mut params.iter()),
-        Type::Ref(r) => each(&mut r.params.iter()),
-        Type::Struct(fs) => each(&mut fs.iter().map(|(_, t, _)| t)),
-        _ => (),
+            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+            Type::Array(t) | Type::List(t) | Type::Error(t) | Type::ByRef(_, t) => {
+                go(t, seen, out)
+            }
+            Type::Map(m) => {
+                go(&m.key, seen, out);
+                go(&m.value, seen, out);
+            }
+            Type::Tuple(ts) | Type::Variant(_, ts, _) | Type::Set(ts) => {
+                ts.iter().for_each(|t| go(t, seen, out))
+            }
+            Type::Abstract { params, .. } => params.iter().for_each(|t| go(t, seen, out)),
+            Type::Ref(r) => r.params.iter().for_each(|t| go(t, seen, out)),
+            Type::Struct(fs) => fs.iter().for_each(|(_, t, _)| go(t, seen, out)),
+            _ => (),
+        })
     }
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    go(t, &mut seen, out);
 }
 
 /// Whether a tag `t` holds, of a variant or of one inside a tuple or a
@@ -731,6 +1401,7 @@ impl Solving {
             instance: false,
             made,
             waiting: vec![],
+            residue_cells: SmallVec::new(),
             seen: vec![],
             scrutinees: vec![],
             written: None,
@@ -1085,8 +1756,17 @@ impl Solving {
             },
             (Type::Error(_), p) if has(p, Typ::Error) => Type::Bottom,
             (Type::Array(_), p) if has(p, Typ::Array) => Type::Bottom,
+            (Type::Map(_), p) if has(p, Typ::Map) => Type::Bottom,
             (Type::Array(x), Type::Array(y)) | (Type::List(x), Type::List(y))
                 if nothing(&self.less(env, test, x, y)) =>
+            {
+                Type::Bottom
+            }
+            (Type::Map(x), Type::Map(y))
+                if nothing(&self.expand(env, &x.key))
+                    || nothing(&self.expand(env, &x.value))
+                    || (nothing(&self.less(env, test, &x.key, &y.key))
+                        && nothing(&self.less(env, test, &x.value, &y.value))) =>
             {
                 Type::Bottom
             }
@@ -1126,20 +1806,98 @@ impl Solving {
         }
     }
 
-    fn route(&self, env: &Env, pat: &Pat, t: &Type) -> Routed {
+    fn route_memo(
+        &self,
+        env: &Env,
+        pat: &Pat,
+        t: &Type,
+        memo: Option<&mut RouteMemo>,
+    ) -> Routed {
         ensure_sufficient(|| {
             let captured = pat.captures() as u32;
             self.captures.set(self.captures.get() + captured);
-            let r = self.route_in(env, pat, t);
+            let r = match memo {
+                None => self.route_in(env, pat, t, None),
+                Some(memo) => {
+                    let pat_ptr = pat as *const Pat as usize;
+                    let cap = self.captures.get() > 0;
+                    let addr = node_addr(t);
+                    if let Some(a) = addr
+                        && let Some((_, hit)) = memo.by_addr.get(&(pat_ptr, cap, a))
+                    {
+                        hit.clone()
+                    } else {
+                        let kind = small_kind(t);
+                        let cached = match kind {
+                            SmallKind::Closed => {
+                                memo.by_closed.get(&(pat_ptr, cap, t.clone())).cloned()
+                            }
+                            SmallKind::Open => {
+                                memo.by_open.get(&(pat_ptr, cap)).and_then(|bucket| {
+                                    bucket
+                                        .iter()
+                                        .find(|(k, _)| strictly_identical(k, t))
+                                        .map(|(_, hit)| hit.clone())
+                                })
+                            }
+                            SmallKind::TooLarge => None,
+                        };
+                        match cached {
+                            Some(hit) => {
+                                if let Some(a) = addr {
+                                    memo.by_addr.insert(
+                                        (pat_ptr, cap, a),
+                                        (t.clone(), hit.clone()),
+                                    );
+                                }
+                                hit
+                            }
+                            None => {
+                                let r = self.route_in(env, pat, t, Some(memo));
+                                if let Some(a) = addr {
+                                    memo.by_addr.insert(
+                                        (pat_ptr, cap, a),
+                                        (t.clone(), r.clone()),
+                                    );
+                                }
+                                match kind {
+                                    SmallKind::Closed => {
+                                        memo.by_closed
+                                            .insert((pat_ptr, cap, t.clone()), r.clone());
+                                    }
+                                    SmallKind::Open => {
+                                        let bucket = memo
+                                            .by_open
+                                            .entry((pat_ptr, cap))
+                                            .or_default();
+                                        if bucket.len() < 16 {
+                                            bucket.push((t.clone(), r.clone()));
+                                        }
+                                    }
+                                    SmallKind::TooLarge => (),
+                                }
+                                r
+                            }
+                        }
+                    }
+                }
+            };
             self.captures.set(self.captures.get() - captured);
             r
         })
     }
 
-    fn route_in(&self, env: &Env, pat: &Pat, t: &Type) -> Routed {
+    fn route_in(
+        &self,
+        env: &Env,
+        pat: &Pat,
+        t: &Type,
+        mut memo: Option<&mut RouteMemo>,
+    ) -> Routed {
+        let orig_ref = matches!(t, Type::Ref(_)).then_some(t);
         let t = self.expand(env, t);
         if let Pat::Whole(v, p) = pat {
-            let mut r = self.route(env, p, &t);
+            let mut r = self.route_memo(env, p, orig_ref.unwrap_or(&t), memo);
             if !nothing(&r.part) {
                 r.binds.push((v.clone(), r.part.clone()))
             }
@@ -1153,7 +1911,7 @@ impl Solving {
             _ => None,
         });
         if let (Some((var, left)), false) = (within, matches!(pat, Pat::Any(_))) {
-            let mut r = self.route(env, pat, &left);
+            let mut r = self.route_memo(env, pat, &left, memo);
             // a variable that holds no error gives a pattern none
             let no_error = matches!(&var, Type::TVar(v)
                 if v.cell_above().contains(&Type::Bound(Bound::NoError)));
@@ -1189,18 +1947,35 @@ impl Solving {
                     l.iter().filter_map(|im| im.target.fill_hole(arg)).collect::<Vec<_>>()
                 })
                 .collect();
-            let r = self.route(env, pat, &split(&union_of(members)));
+            let r = self.route_memo(env, pat, &split(&union_of(members)), memo);
             return Routed { rest: t.clone(), ..r };
         }
         if let Type::Set(ms) = &t {
-            let (mut parts, mut rests, mut binds) = (vec![], vec![], vec![]);
+            let mut local = (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
+            let mut active = match memo {
+                Some(m) => Some(m),
+                None => local.as_mut(),
+            };
+            let mut parts: LPooled<Vec<Type>> = LPooled::take();
+            let mut rests: LPooled<Vec<Type>> = LPooled::take();
+            let mut binds = vec![];
+            let mut all_whole = orig_ref.is_some() && !ms.is_empty();
             for m in ms.iter() {
-                let r = self.route(env, pat, m);
+                let r = self.route_memo(env, pat, m, active.as_deref_mut());
+                all_whole &= !empty(m) && !nothing(&r.part) && nothing(&r.rest);
                 parts.push(r.part);
                 rests.push(r.rest);
                 binds.extend(r.binds)
             }
-            return Routed { part: union_of(parts), rest: union_of(rests), binds };
+            let part = match (all_whole, orig_ref) {
+                (true, Some(orig)) => orig.clone(),
+                _ => union_of(parts.drain(..)),
+            };
+            return Routed {
+                part,
+                rest: union_of(rests.drain(..)),
+                binds: merge_binds(binds),
+            };
         }
         let named = |v: &Option<TVar>, part: &Type, mut binds: Vec<(TVar, Type)>| {
             if let Some(v) = v {
@@ -1214,10 +1989,14 @@ impl Solving {
         let product = |all: &Option<TVar>,
                        ps: &[&Pat],
                        xs: &[Type],
+                       mut memo: Option<&mut RouteMemo>,
                        wrap: &dyn Fn(Vec<Type>) -> Type| {
-            let rs: Vec<Routed> =
-                ps.iter().zip(xs).map(|(p, x)| self.route(env, p, x)).collect();
-            let mut rests = vec![];
+            let rs: SmallVec<[Routed; 4]> = ps
+                .iter()
+                .zip(xs)
+                .map(|(p, x)| self.route_memo(env, p, x, memo.as_deref_mut()))
+                .collect();
+            let mut rests: LPooled<Vec<Type>> = LPooled::take();
             for (i, r) in rs.iter().enumerate() {
                 if !nothing(&r.rest) {
                     let mut ts: Vec<Type> =
@@ -1237,7 +2016,7 @@ impl Solving {
                     Routed {
                         binds: named(all, &part, binds),
                         part,
-                        rest: union_of(rests),
+                        rest: union_of(rests.drain(..)),
                     }
                 }
             }
@@ -1252,7 +2031,8 @@ impl Solving {
             },
             (Pat::Test(test, p), _) => {
                 let test = split(test);
-                let r = self.route(env, p, &self.by_test(env, &t, &test, true));
+                let r =
+                    self.route_memo(env, p, &self.by_test(env, &t, &test, true), memo);
                 let rest =
                     union_of([self.by_test(env, &t, &test, false), r.rest.clone()]);
                 Routed { rest, ..r }
@@ -1272,7 +2052,8 @@ impl Solving {
                 Some(made) => {
                     let params: Arc<[Type]> = Arc::from_iter(made.widest());
                     let whole = Type::Abstract { id: *id, params };
-                    let r = self.route(env, p, &split(&made.at_any_instance(env)));
+                    let r =
+                        self.route_memo(env, p, &split(&made.at_any_instance(env)), memo);
                     match nothing(&r.part) {
                         true => none(),
                         false => Routed {
@@ -1296,7 +2077,7 @@ impl Solving {
                     })
                     && matches!(&whole, Type::Abstract { id: have, .. } if have == id) =>
             {
-                let r = self.route(env, p, &payload);
+                let r = self.route_memo(env, p, &payload, memo);
                 match nothing(&r.part) {
                     true => none(),
                     false => Routed {
@@ -1313,14 +2094,25 @@ impl Solving {
                 }
             }
             (Pat::Or(ps), _) => {
-                let (mut reach, mut parts, mut binds) = (t.clone(), vec![], vec![]);
+                let mut local = (memo.is_none() && ps.len() > 1).then(RouteMemo::new);
+                let mut active = match memo {
+                    Some(m) => Some(m),
+                    None => local.as_mut(),
+                };
+                let mut reach = t.clone();
+                let mut parts: LPooled<Vec<Type>> = LPooled::take();
+                let mut binds = vec![];
                 for p in ps {
-                    let r = self.route(env, p, &reach);
+                    let r = self.route_memo(env, p, &reach, active.as_deref_mut());
                     parts.push(r.part);
                     binds.extend(r.binds);
                     reach = r.rest
                 }
-                Routed { part: union_of(parts), rest: reach, binds }
+                Routed {
+                    part: union_of(parts.drain(..)),
+                    rest: reach,
+                    binds: merge_binds(binds),
+                }
             }
             // the arrays of one length the arms before left: a pattern
             // of that length, or a shorter one with a run, takes them as
@@ -1338,7 +2130,7 @@ impl Solving {
                 }
                 let mut ps = ps.clone();
                 ps.resize(n, Pat::Any(None));
-                let r = self.route(env, &Pat::Tuple(None, ps), &tuples);
+                let r = self.route_memo(env, &Pat::Tuple(None, ps), &tuples, None);
                 if nothing(&r.part) {
                     return none();
                 }
@@ -1366,8 +2158,10 @@ impl Solving {
                 };
                 let n = elems.len();
                 let gone = n >= from || (run.is_none() && n < 64 && taken >> n & 1 == 1);
-                let rs: Vec<Routed> =
-                    elems.iter().map(|p| self.route(env, p, &e)).collect();
+                let rs: SmallVec<[Routed; 4]> = elems
+                    .iter()
+                    .map(|p| self.route_memo(env, p, &e, memo.as_deref_mut()))
+                    .collect();
                 if gone || rs.iter().any(|r| nothing(&r.part)) {
                     return none();
                 }
@@ -1388,7 +2182,7 @@ impl Solving {
                         let each =
                             Type::Tuple(Arc::from_iter((0..n).map(|_| (*e).clone())));
                         let tuple = Pat::Tuple(None, elems.clone());
-                        let rest = self.route(env, &tuple, &each).rest;
+                        let rest = self.route_memo(env, &tuple, &each, None).rest;
                         union_of([
                             left(&array, taken | 1 << n, from),
                             self::elems(&array, n, rest),
@@ -1403,40 +2197,47 @@ impl Solving {
             }
             (Pat::Elems { list, .. }, Type::Any) => {
                 let e = Arc::new(Type::Any);
-                let r = self.route(
+                let r = self.route_memo(
                     env,
                     pat,
                     &if *list { Type::List(e) } else { Type::Array(e) },
+                    memo,
                 );
                 Routed { rest: Type::Any, ..r }
             }
             (_, _) if lengths(&t).is_some() && !matches!(pat, Pat::Or(_)) => {
-                self.route(env, pat, &plain(t.clone()))
+                self.route_memo(env, pat, &plain(t.clone()), memo)
             }
             (Pat::Tuple(all, ps), Type::Tuple(xs)) if ps.len() == xs.len() => {
-                product(all, &ps.iter().collect::<Vec<_>>(), xs, &|ts| {
+                product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), xs, memo, &|ts| {
                     Type::Tuple(Arc::from(ts))
                 })
             }
             (Pat::Tuple(all, ps), Type::Any) => {
-                let r =
-                    product(all, &ps.iter().collect::<Vec<_>>(), &any(ps.len()), &|ts| {
-                        Type::Tuple(Arc::from(ts))
-                    });
+                let r = product(
+                    all,
+                    &ps.iter().collect::<SmallVec<[_; 4]>>(),
+                    &any(ps.len()),
+                    memo,
+                    &|ts| Type::Tuple(Arc::from(ts)),
+                );
                 Routed { rest: Type::Any, ..r }
             }
             (Pat::Variant(all, name, ps), Type::Variant(have, xs, at))
                 if name == have && ps.len() == xs.len() =>
             {
-                product(all, &ps.iter().collect::<Vec<_>>(), xs, &|ts| {
+                product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), xs, memo, &|ts| {
                     Type::Variant(name.clone(), Arc::from(ts), *at)
                 })
             }
             (Pat::Variant(all, name, ps), Type::Any) => {
-                let r =
-                    product(all, &ps.iter().collect::<Vec<_>>(), &any(ps.len()), &|ts| {
-                        tag(name, ts)
-                    });
+                let r = product(
+                    all,
+                    &ps.iter().collect::<SmallVec<[_; 4]>>(),
+                    &any(ps.len()),
+                    memo,
+                    &|ts| tag(name, ts),
+                );
                 Routed { rest: Type::Any, ..r }
             }
             (Pat::Struct(all, fs, exhaustive), Type::Struct(xs))
@@ -1444,14 +2245,15 @@ impl Solving {
                     && (!exhaustive || fs.len() == xs.len()) =>
             {
                 let ignore = Pat::Any(None);
-                let ps: Vec<&Pat> = xs
+                let ps: SmallVec<[&Pat; 4]> = xs
                     .iter()
                     .map(|(n, ..)| {
                         fs.iter().find(|(m, _)| m == n).map(|(_, p)| p).unwrap_or(&ignore)
                     })
                     .collect();
-                let ts: Vec<Type> = xs.iter().map(|(_, t, _)| t.clone()).collect();
-                product(all, &ps, &ts, &|ts| {
+                let ts: SmallVec<[Type; 4]> =
+                    xs.iter().map(|(_, t, _)| t.clone()).collect();
+                product(all, &ps, &ts, memo, &|ts| {
                     let fields = xs.iter().zip(ts);
                     Type::Struct(Arc::from_iter(
                         fields.map(|(x, t)| (x.0.clone(), t, x.2)),
@@ -1461,8 +2263,8 @@ impl Solving {
             // a pattern naming every field takes the structs of those
             // fields, whatever their types
             (Pat::Struct(all, fs, true), Type::Any) => {
-                let ps: Vec<&Pat> = fs.iter().map(|(_, p)| p).collect();
-                let r = product(all, &ps, &any(fs.len()), &|ts| {
+                let ps: SmallVec<[&Pat; 4]> = fs.iter().map(|(_, p)| p).collect();
+                let r = product(all, &ps, &any(fs.len()), memo, &|ts| {
                     Type::Struct(Arc::from_iter(
                         fs.iter()
                             .zip(ts)
@@ -1478,8 +2280,8 @@ impl Solving {
     /// A pattern that leaves fields out reads the fields it names by one
     /// struct's layout: the struct members of what reaches the `i`th arm
     /// of select `id`, its `part`, all have the same fields.
-    fn one_layout(&self, id: usize, i: usize, part: &Type) -> Result<()> {
-        let part = unsplit(part);
+    fn one_layout(&self, env: &Env, id: usize, i: usize, part: &Type) -> Result<()> {
+        let part = self.expand(env, &unsplit(part));
         let Type::Set(ms) = &part else { return Ok(()) };
         let names = |m: &Type| match m {
             Type::Struct(fs) => {
@@ -1524,19 +2326,6 @@ impl Solving {
             }
         })
     }
-
-    // CR claude for claude: [bug/medium] In a function that declares a type variable, a
-    // test of a Map does not admit a Map member whose value is that variable: `{ let h
-    // = |c: [Map<string, 'a>, Array<'a>]| -> i64 select c { Array<_> as a =>
-    // array::len(a), Map<string, _> as m => map::len(m) }; h([1]) }` is refused,
-    // "missing match cases: nothing matches Map<string, 'a>", and so it is with the
-    // test written `Map<_, _>` and with the key `Any`. The same select over [List<'a>,
-    // Array<'a>] with `List<_> as l` checks, and over a Map of a written element type
-    // (`[Map<Any, string>, Array<string>, List<string>]`) it checks and runs. The
-    // check itself says to write `_` for a declared variable in a test, so nothing the
-    // author can write covers the member. Found 11-30 while trying a union of the three
-    // core collections as a parameter type; which of this function and `admitted`
-    // drops the Map was not looked for. (select-map-tvar-01)
 
     /// A member of `whole` no value has (a product with a part nothing
     /// reaches) is routed down no arm, so what the arms' tests admit judges
@@ -1832,6 +2621,9 @@ impl Solving {
             })
         }
 
+        if !has_errchain(env, whole)? {
+            return Ok(false);
+        }
         let mut seen: LPooled<AHashSet<Type>> = LPooled::take();
         if check_top(env, whole, &mut seen)? {
             return Ok(true);
@@ -1844,6 +2636,75 @@ impl Solving {
             }
         }
         Ok(false)
+    }
+
+    /// Route one arm's pattern `pat` against the matching buckets of `reach`,
+    /// returning the admitted part and bindings, and updating `reach` when
+    /// `!guarded`.
+    fn route_reach(
+        &self,
+        env: &Env,
+        pat: &Pat,
+        guarded: bool,
+        reach: &mut Reach,
+    ) -> (Type, Vec<(TVar, Type)>) {
+        if reach.is_empty() {
+            return (Type::Bottom, vec![]);
+        }
+        let target = pat_target(pat);
+        let mut touched: LPooled<Vec<Type>> = LPooled::take();
+        if guarded {
+            reach.peek_target(&target, &mut touched);
+        } else {
+            reach.take_target(&target, &mut touched);
+        }
+        if touched.is_empty() {
+            return (Type::Bottom, vec![]);
+        }
+        if matches!(target, PatTarget::Any) {
+            let mut wholes: SmallVec<[TVar; 2]> = SmallVec::new();
+            let mut inner = pat;
+            while let Pat::Whole(v, p) = inner {
+                wholes.push(v.clone());
+                inner = p;
+            }
+            let Pat::Any(bound) = inner else { unreachable!() };
+            let mut parts: LPooled<Vec<Type>> = LPooled::take();
+            for m in touched.drain(..) {
+                let m = match &m {
+                    Type::Ref(_) | Type::TVar(_) => self.expand(env, &m),
+                    _ => m,
+                };
+                if !nothing(&m) {
+                    parts.push(m);
+                }
+            }
+            let part = union_of(parts.drain(..));
+            let mut binds = vec![];
+            if !nothing(&part) {
+                if let Some(v) = bound {
+                    binds.push((v.clone(), part.clone()));
+                }
+                for v in wholes.into_iter().rev() {
+                    binds.push((v, part.clone()));
+                }
+            }
+            return (part, binds);
+        }
+        let mut local = (touched.len() > 1).then(RouteMemo::new);
+        let mut parts: LPooled<Vec<Type>> = LPooled::take();
+        let mut binds = vec![];
+        for m in touched.drain(..) {
+            let r = self.route_memo(env, pat, &m, local.as_mut());
+            if !nothing(&r.part) {
+                parts.push(r.part);
+            }
+            if !guarded {
+                reach.push(r.rest);
+            }
+            binds.extend(r.binds);
+        }
+        (union_of(parts.drain(..)), merge_binds(binds))
     }
 
     /// [`Self::select_route`], with `arm` the arm being routed when it
@@ -1866,103 +2727,121 @@ impl Solving {
             return Ok(());
         }
         self.select_shape(env, id, &whole)?;
-        let mut reach = self.expand(env, &split(&whole));
-        if nothing(&reach) {
+        let initial = self.expand(env, &split(&whole));
+        if nothing(&initial) {
             return Ok(());
         }
-        let reached = unsplit(&reach);
-        let (mut binds, mut hits) = (vec![], vec![]);
-        for (i, arm) in self.selects[id].template.clone().arms.iter().enumerate() {
+        let reached = unsplit(&initial);
+        let mut reach = Reach::from_type(initial);
+        let mut binds: LPooled<Vec<(TVar, Type, usize)>> = LPooled::take();
+        let mut hits: LPooled<Vec<usize>> = LPooled::take();
+        let template = self.selects[id].template.clone();
+        for (i, arm) in template.arms.iter().enumerate() {
+            if reach.is_empty() {
+                break;
+            }
             *arm_at = Some(i);
             // a run-time test can't tell apart two types with one run-time
             // form: every reference has one
             if let Some(test) = arm.pat.written_test() {
-                let reached = unsplit(&reach);
-                if test.ref_over_any(env, &reached) {
-                    bail!(
-                        "this pattern can't tell what the reference in {test} refers to \
-                         where the scrutinee may hold Any: every reference has one \
-                         runtime form ({})",
-                        self.selects[id].template.at
-                    )
-                }
-                // a declared variable in a member the test does not hold whole
-                // may be another type of the test's form, which the test takes
-                // for its own unless it holds every type of that form; decided
-                // members of one form are each taken, and the bind holds them all
-                let members = match &reached {
-                    Type::Set(ms) => ms.iter().cloned().collect(),
-                    t => SmallVec::<[Type; 4]>::from_iter([t.clone()]),
-                };
-                let unknown =
-                    |t: &Type| matches!(t, Type::TVar(v) if v.open_cell().is_some());
-                let holds_its_form = |t: &Type| {
-                    let widest = t.cow_children(&mut |_| Some(Type::Any));
-                    widest.is_none_or(|w| t.contains(env, &w).unwrap_or(false))
-                };
-                for m in members.iter() {
-                    if !test.contains(env, m).unwrap_or(false)
-                        && let Some(c) = test.rep_collision_open(env, m)
-                        && let Indiscernible::Pair(a, b) = &c
-                        && let Some(told) = match (unknown(a), unknown(b)) {
-                            (false, true) => Some(a),
-                            (true, false) => Some(b),
-                            _ => None,
+                let mut touched: LPooled<Vec<Type>> = LPooled::take();
+                reach.peek_target(&pat_target(&arm.pat), &mut touched);
+                if !touched.is_empty() {
+                    let reached = unsplit(&union_of(touched.drain(..)));
+                    if test.ref_over_any(env, &reached) {
+                        bail!(
+                            "this pattern can't tell what the reference in {test} \
+                             refers to where the scrutinee may hold Any: every \
+                             reference has one runtime form ({})",
+                            template.at
+                        )
+                    }
+                    // a declared variable in a member the test does not hold whole
+                    // may be another type of the test's form, which the test takes
+                    // for its own unless it holds every type of that form; decided
+                    // members of one form are each taken, and the bind holds them all
+                    let members = match &reached {
+                        Type::Set(ms) => ms.iter().cloned().collect(),
+                        t => SmallVec::<[Type; 4]>::from_iter([t.clone()]),
+                    };
+                    let unknown =
+                        |t: &Type| matches!(t, Type::TVar(v) if v.open_cell().is_some());
+                    let holds_its_form = |t: &Type| {
+                        let widest = t.cow_children(&mut |_| Some(Type::Any));
+                        widest.is_none_or(|w| t.contains(env, &w).unwrap_or(false))
+                    };
+                    for m in members.iter() {
+                        if !test.contains(env, m).unwrap_or(false)
+                            && let Some(c) = test.rep_collision_open(env, m)
+                            && let Indiscernible::Pair(a, b) = &c
+                            && let Some(told) = match (unknown(a), unknown(b)) {
+                                (false, true) => Some(a),
+                                (true, false) => Some(b),
+                                _ => None,
+                            }
+                            && !holds_its_form(told)
+                        {
+                            let untold = c.untold("this pattern");
+                            bail!("{untold} ({})", template.at)
                         }
-                        && !holds_its_form(told)
-                    {
-                        let untold = c.untold("this pattern");
-                        bail!("{untold} ({})", self.selects[id].template.at)
                     }
                 }
             }
-            let r = self.route(env, &arm.pat, &reach);
+            let (part, arm_binds) =
+                self.route_reach(env, &arm.pat, arm.guarded, &mut reach);
             if let Pat::Struct(_, _, false) = &arm.pat {
-                self.one_layout(id, i, &r.part)?
+                self.one_layout(env, id, i, &part)?
             }
-            if !nothing(&r.part) {
+            if !nothing(&part) {
                 hits.push(i);
-                binds.extend(r.binds.into_iter().map(|(v, t)| (v, t, i)))
-            }
-            if !arm.guarded {
-                reach = r.rest
+                binds.extend(arm_binds.into_iter().map(|(v, t)| (v, t, i)))
             }
         }
         *arm_at = None;
-        // CR claude for claude: [bug/low] A residue that holds an open cell is refused
-        // here before the cell is fixed, so a select is judged differently with a part
-        // bound first: `select (1, never()) { (1, b) => 1 }` checks (a type no value
-        // has is routed down no arm) and `let p = never(); select (1, p) { (1, b) =>
-        // 1 }` is refused "missing match cases: nothing matches (i64, '_N)". The arm
-        // only names the part `p` is, so `looked` does not wait for it, and `p` is
-        // fixed at bottom at the input's end. Either wait on the open cells of a
-        // residue no arm took and report it once they are fixed (`select_waiting`
-        // fixes only the cells arms look into, so the select must keep the residue's
-        // own), or route a part nothing reaches by its shape in both forms. Found
-        // while triaging soak nov26b, not by it. probe: `graphix --check` on the two
-        // programs. (select-residue-open-part-01)
-        if !nothing(&reach) {
+        let rem = reach.into_type();
+        if !nothing(&rem) {
+            let mut open: SmallVec<[TVar; 4]> = SmallVec::new();
+            undecided(&rem, &mut open);
+            if !open.is_empty() {
+                let mut whole_open: SmallVec<[TVar; 4]> = SmallVec::new();
+                undecided(&whole, &mut whole_open);
+                open.retain(|v| whole_open.iter().any(|w| w.same_cell(v)));
+            }
+            if !open.is_empty() {
+                let s = &mut self.selects[id];
+                for v in open {
+                    if !s.residue_cells.iter().any(|r| r.same_cell(&v)) {
+                        s.residue_cells.push(v);
+                    }
+                }
+                s.waiting.push(t.clone());
+                return Ok(());
+            }
             bail!(
                 "missing match cases: nothing matches {} ({})",
-                unsplit(&reach),
-                self.selects[id].template.at
+                unsplit(&rem),
+                template.at
             )
         }
         self.selects[id].routed = true;
         self.selects[id].seen.push(reached.clone());
-        hits.into_iter().for_each(|i| self.selects[id].hit[i] = true);
+        hits.drain(..).for_each(|i| self.selects[id].hit[i] = true);
         // a name takes every part routed to it, as one type; a refusal of it
         // is the first arm's that binds it
-        let mut names: Vec<(TVar, Vec<Type>, usize)> = vec![];
-        for (v, t, i) in binds {
-            match names.iter_mut().find(|(n, ..)| n.same_cell(&v)) {
-                Some((_, ts, _)) => ts.push(t),
-                None => names.push((v, vec![t], i)),
+        let mut name_idx: LPooled<AHashMap<usize, usize>> = LPooled::take();
+        let mut names: LPooled<Vec<(TVar, SmallVec<[Type; 2]>, usize)>> = LPooled::take();
+        for (v, t, i) in binds.drain(..) {
+            match name_idx.get(&v.cell_addr()).copied() {
+                Some(idx) => names[idx].1.push(t),
+                None => {
+                    let idx = names.len();
+                    name_idx.insert(v.cell_addr(), idx);
+                    names.push((v, SmallVec::from_elem(t, 1), i));
+                }
             }
         }
         // a written test takes every value of its runtime form, a member it
         // does not hold included, which its bind then cannot hold
-        let template = self.selects[id].template.clone();
         let by_form = |i: usize| {
             let test = template.arms[i].pat.written_test()?;
             let members = match &reached {
@@ -1975,7 +2854,7 @@ impl Solving {
             })?;
             Some(anyhow!("{} ({})", taken.untold("this pattern"), template.at))
         };
-        for (v, ts, i) in names {
+        for (v, ts, i) in names.drain(..) {
             *arm_at = Some(i);
             let t = self.absorbed(env, &unsplit(&union_of(ts)));
             self.constrain(env, &t, &Type::TVar(v))
@@ -2005,14 +2884,26 @@ impl Solving {
         union_of(kept)
     }
 
-    /// The undecided cells of `t` the arms of the select `id` look into.
+    /// The undecided cells of `t` the arms of the select `id` look into, plus
+    /// any open residue cells recorded for this select that appear in `t`.
     pub(super) fn looked(&self, env: &Env, id: usize, t: &Type) -> SmallVec<[TVar; 4]> {
         let mut out = SmallVec::new();
-        self.selects[id]
-            .template
-            .arms
-            .iter()
-            .for_each(|a| looked(env, &a.pat, t, &mut out));
+        if !t.has_free_in_data() {
+            return out;
+        }
+        let select = &self.selects[id];
+        select.template.arms.iter().for_each(|a| looked(env, &a.pat, t, &mut out));
+        if !select.residue_cells.is_empty() {
+            let mut all = SmallVec::new();
+            undecided(t, &mut all);
+            for v in all {
+                if select.residue_cells.iter().any(|r| r.same_cell(&v))
+                    && !out.iter().any(|u| u.same_cell(&v))
+                {
+                    out.push(v);
+                }
+            }
+        }
         out
     }
 
@@ -2051,8 +2942,14 @@ impl Solving {
                 match stuck {
                     true => self.selects[id].waiting.push(t),
                     false => {
+                        let before_waiting = self.selects[id].waiting.len();
+                        let before_residue = self.selects[id].residue_cells.len();
                         self.select_route(env, id, &t)?;
-                        progress = true
+                        if self.selects[id].waiting.len() == before_waiting
+                            || self.selects[id].residue_cells.len() > before_residue
+                        {
+                            progress = true
+                        }
                     }
                 }
             }
@@ -2070,10 +2967,11 @@ impl Solving {
         };
         // an arm an earlier one takes whole by its structure is dead
         // whatever the scrutinee turns out to be
-        for s in self.selects.iter().filter(|s| !judged(s)) {
+        for s in self.selects.iter().filter(|s| !judged(s) && !s.instance) {
             let arms = &s.template.arms;
+            let mut index = CoverIndex::new(false);
             for (j, later) in arms.iter().enumerate() {
-                if arms[..j].iter().any(|a| !a.guarded && a.pat.covers(&later.pat)) {
+                if index.is_covered(env, arms, &later.pat) {
                     return Err(s.at_arm(
                         Some(j),
                         anyhow!(
@@ -2083,6 +2981,9 @@ impl Solving {
                             s.template.at
                         ),
                     ));
+                }
+                if !later.guarded {
+                    index.insert(j, &later.pat);
                 }
             }
         }
@@ -2101,39 +3002,45 @@ impl Solving {
                 if judged(s) && super::cells_in(&t).is_empty() {
                     continue;
                 }
-                let mut reach = self.expand(env, &split(&t));
-                if nothing(&reach) {
+                let initial = self.expand(env, &split(&t));
+                if nothing(&initial) {
                     continue;
                 }
                 met = true;
+                let has_open = !judged(s) && t.has_free_in_data();
                 stands.push(t);
+                let mut reach = Reach::from_type(initial);
                 for (i, arm) in arms.iter().enumerate() {
-                    let r = self.route(env, &arm.pat, &reach);
+                    if reach.is_empty() {
+                        break;
+                    }
                     // a pattern that looks into a part nothing decided may
                     // take what an instance makes of it
                     let mut open: SmallVec<[TVar; 4]> = SmallVec::new();
-                    if !judged(s) {
-                        looked(env, &arm.pat, &unsplit(&reach), &mut open)
+                    if has_open {
+                        let mut touched: LPooled<Vec<Type>> = LPooled::take();
+                        reach.peek_target(&pat_target(&arm.pat), &mut touched);
+                        for m in touched.drain(..) {
+                            looked(env, &arm.pat, &unsplit(&m), &mut open);
+                        }
                     }
-                    hit[i] |= !nothing(&r.part) || !open.is_empty();
-                    if !arm.guarded {
-                        reach = r.rest
-                    }
+                    let (part, _) =
+                        self.route_reach(env, &arm.pat, arm.guarded, &mut reach);
+                    hit[i] |= !nothing(&part) || !open.is_empty();
                 }
             }
             if !met {
                 continue;
             }
-            // a test an earlier arm's test holds whole passes no value
-            // that arm left
-            for i in 0..arms.len() {
-                let Some(t) = arms[i].pat.written_test() else { continue };
-                let held = |a: &Arm| {
-                    let u = a.pat.whole_test();
-                    !a.guarded && u.is_some_and(|u| u.contains(env, t).unwrap_or(false))
-                };
-                if arms[..i].iter().any(held) {
-                    hit[i] = false
+            // an arm an earlier unguarded arm takes whole by its test or
+            // structure receives no value that arm left
+            let mut index = CoverIndex::new(judged(s));
+            for (i, arm) in arms.iter().enumerate() {
+                if index.is_covered(env, arms, &arm.pat) {
+                    hit[i] = false;
+                }
+                if !arm.guarded {
+                    index.insert(i, &arm.pat);
                 }
             }
             if let Some(i) = hit.iter().position(|h| !h) {
@@ -2198,5 +3105,507 @@ impl Solving {
     /// Have the select `id` wait on `t`.
     pub(super) fn select_wait(&mut self, id: usize, t: Type) {
         self.selects[id].waiting.push(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arm, FALSE, Pat, Solving, TRUE, Use};
+    use crate::{
+        LambdaId,
+        env::Env,
+        typ::{
+            TVar, Type,
+            cast::tests::{parsed, typed},
+            tvar::{AtLevel, Level},
+        },
+    };
+    use ahash::AHashMap;
+    use arcstr::ArcStr;
+    use compact_str::format_compact;
+    use std::time::Instant;
+    use triomphe::Arc;
+
+    fn var(name: &str) -> (TVar, Type) {
+        let _at = AtLevel::enter(Level::TOP);
+        let tv = TVar::empty_named(ArcStr::from(name));
+        (tv.clone(), Type::TVar(tv))
+    }
+
+    fn var_at(name: &str, depth: u32) -> (TVar, Type) {
+        let _at = AtLevel::enter(Level::Def { depth, owner: LambdaId::new() });
+        let tv = TVar::empty_named(ArcStr::from(name));
+        (tv.clone(), Type::TVar(tv))
+    }
+
+    fn over(env: &Env, t: &str, vars: &[(&str, &Type)]) -> Type {
+        let known = vars.iter().map(|(n, t)| (ArcStr::from(*n), (*t).clone()));
+        parsed(env, t).replace_tvars(&AHashMap::from_iter(known))
+    }
+
+    fn shown(ts: &[Type]) -> Vec<String> {
+        ts.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn map_test_covers_map_holding_declared_tvar() {
+        let (env, _) = typed(&[], "null");
+        for (scrut_spec, map_test_spec, expected_map) in [
+            ("[Map<string, 'a>, Array<'a>]", "Map<string, 'u>", "Map<string, 'a>"),
+            ("[Map<string, 'a>, Array<'a>]", "Map<'k, 'v>", "Map<string, 'a>"),
+            ("[Map<Any, 'a>, Array<'a>]", "Map<Any, 'v>", "Map<Any, 'a>"),
+        ] {
+            let mut s = Solving::default();
+            let (a_decl, ta) = var_at("a", 1);
+            let _gate = a_decl.open_rigid();
+            let (arr_bind, _) = var_at("arr", 1);
+            let (map_bind, _) = var_at("m", 1);
+            let (_, tu) = var_at("u", 1);
+            let (_, tk) = var_at("k", 1);
+            let (_, tv) = var_at("v", 1);
+            let arr_pat = s
+                .tested(
+                    &env,
+                    &over(&env, "Array<'u>", &[("u", &tu)]),
+                    Pat::Any(Some(arr_bind.clone())),
+                    TVar::default(),
+                )
+                .unwrap();
+            let map_pat = s
+                .tested(
+                    &env,
+                    &over(&env, map_test_spec, &[("u", &tu), ("k", &tk), ("v", &tv)]),
+                    Pat::Any(Some(map_bind.clone())),
+                    TVar::default(),
+                )
+                .unwrap();
+            let id = s.select(
+                vec![
+                    Arm { pat: arr_pat, guarded: false },
+                    Arm { pat: map_pat, guarded: false },
+                ],
+                ArcStr::from("here"),
+            );
+            let scrut = over(&env, scrut_spec, &[("a", &ta)]);
+            assert!(
+                s.watch(&env, &scrut, Use::Select(id)).is_ok(),
+                "expected {map_test_spec} to cover {scrut_spec}"
+            );
+            assert_eq!(shown(&arr_bind.cell_lower()), ["Array<'a>"]);
+            assert_eq!(shown(&map_bind.cell_lower()), [expected_map]);
+            assert!(s.finish(&env).is_ok());
+        }
+
+        // A mismatched key type or concrete value type over an unbounded declared
+        // variable must still be refused.
+        for bad_test in ["Map<i64, 'u>", "Map<string, i64>"] {
+            let mut s = Solving::default();
+            let (a_decl, ta) = var_at("a", 1);
+            let _gate = a_decl.open_rigid();
+            let (_, tu) = var_at("u", 1);
+            let arr_pat = s
+                .tested(
+                    &env,
+                    &over(&env, "Array<'u>", &[("u", &tu)]),
+                    Pat::Any(None),
+                    TVar::default(),
+                )
+                .unwrap();
+            let map_pat = s
+                .tested(
+                    &env,
+                    &over(&env, bad_test, &[("u", &tu)]),
+                    Pat::Any(None),
+                    TVar::default(),
+                )
+                .unwrap();
+            let id = s.select(
+                vec![
+                    Arm { pat: arr_pat, guarded: false },
+                    Arm { pat: map_pat, guarded: false },
+                ],
+                ArcStr::from("here"),
+            );
+            let scrut = over(&env, "[Map<string, 'a>, Array<'a>]", &[("a", &ta)]);
+            let err = s.watch(&env, &scrut, Use::Select(id)).unwrap_err();
+            assert!(
+                err.to_string().contains("missing match cases"),
+                "expected missing match cases for {bad_test}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn residue_with_open_cell_waits_for_fixing_before_refusal() {
+        let (env, _) = typed(&[], "null");
+        let tuple_arm = |lit: &str| {
+            let (b, _) = var("b");
+            Arm {
+                pat: Pat::Tuple(
+                    None,
+                    vec![Pat::Lit(parsed(&env, lit), false), Pat::Any(Some(b))],
+                ),
+                guarded: false,
+            }
+        };
+
+        // `let p = never(); select (1, p) { (1, b) => 1 }` agrees with `(1, never())`.
+        let mut s = Solving::default();
+        let (p, tp) = var("p");
+        s.track(&p);
+        let id = s.select(vec![tuple_arm("i64")], ArcStr::from("here"));
+        let scrut = over(&env, "(i64, 'p)", &[("p", &tp)]);
+        assert!(s.watch(&env, &scrut, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert_eq!(p.binding(), Some(Type::Bottom));
+
+        // When `p` receives `i64`, the residue is refused with the fixed type.
+        let mut s = Solving::default();
+        let (p, tp) = var("p");
+        s.track(&p);
+        let id = s.select(vec![tuple_arm("i64")], ArcStr::from("here"));
+        let scrut = over(&env, "(i64, 'p)", &[("p", &tp)]);
+        assert!(s.watch(&env, &scrut, Use::Select(id)).is_ok());
+        assert!(s.constrain(&env, &parsed(&env, "i64"), &tp).is_ok());
+        let err = s.finish(&env).unwrap_err().to_string();
+        assert!(
+            err.contains("missing match cases: nothing matches (i64, i64)"),
+            "unexpected error: {err}"
+        );
+
+        // When `p` is fixed to bottom but the first component mismatches the arm's shape,
+        // `select_shape` still refuses.
+        let mut s = Solving::default();
+        let (p, tp) = var("p");
+        s.track(&p);
+        let id = s.select(vec![tuple_arm("string")], ArcStr::from("here"));
+        let scrut = over(&env, "(i64, 'p)", &[("p", &tp)]);
+        assert!(s.watch(&env, &scrut, Use::Select(id)).is_ok());
+        let err = s.finish(&env).unwrap_err().to_string();
+        assert!(err.contains("missing match cases"), "unexpected error: {err}");
+
+        // A rigid variable in the residue is refused immediately without waiting.
+        let mut s = Solving::default();
+        let (a, ta) = var_at("a", 1);
+        let _gate = a.open_rigid();
+        let id = s.select(vec![tuple_arm("i64")], ArcStr::from("here"));
+        let scrut = over(&env, "(i64, 'a)", &[("a", &ta)]);
+        let err = s.watch(&env, &scrut, Use::Select(id)).unwrap_err().to_string();
+        assert!(err.contains("missing match cases"), "unexpected error: {err}");
+
+        // A quantified cell in a residue never spins in `select_waiting`.
+        let mut s = Solving::default();
+        let (q, tq) = var_at("q", 1);
+        q.generalize();
+        let id = s.select(vec![tuple_arm("i64")], ArcStr::from("here"));
+        let scrut = over(&env, "(i64, 'q)", &[("q", &tq)]);
+        assert!(s.watch(&env, &scrut, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+    }
+
+    #[test]
+    fn dead_arms_checks_structural_covers_on_judged_selects() {
+        let (env, _) = typed(&[], "null");
+
+        // `Array<i64> as [a, ..]` followed by `Array<i64> as [b, ..]` over
+        // `Array<[i64, bool]>` is refused even though `reach` still holds the union.
+        let mut s = Solving::default();
+        let (a, _) = var("a");
+        let (b, _) = var("b");
+        let arms = vec![
+            Arm {
+                pat: Pat::Test(
+                    parsed(&env, "Array<i64>"),
+                    Box::new(Pat::Elems {
+                        all: None,
+                        list: false,
+                        elems: vec![Pat::Any(Some(a))],
+                        open: Some(None),
+                    }),
+                ),
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Test(
+                    parsed(&env, "Array<i64>"),
+                    Box::new(Pat::Elems {
+                        all: None,
+                        list: false,
+                        elems: vec![Pat::Any(Some(b))],
+                        open: Some(None),
+                    }),
+                ),
+                guarded: false,
+            },
+            Arm { pat: Pat::Any(None), guarded: false },
+        ];
+        let id = s.select(arms, ArcStr::from("here"));
+        assert!(
+            s.watch(&env, &parsed(&env, "Array<[i64, bool]>"), Use::Select(id)).is_ok()
+        );
+        let err = s.finish(&env).unwrap_err().to_string();
+        assert!(err.contains("will never match"), "unexpected error: {err}");
+
+        // `[a, ..]` covers `[a, b]` on a judged select.
+        let mut s = Solving::default();
+        let arms = vec![
+            Arm {
+                pat: Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Any(None)],
+                    open: Some(None),
+                },
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Any(None), Pat::Any(None)],
+                    open: None,
+                },
+                guarded: false,
+            },
+            Arm { pat: Pat::Any(None), guarded: false },
+        ];
+        let id = s.select(arms, ArcStr::from("here"));
+        assert!(s.watch(&env, &parsed(&env, "Array<i64>"), Use::Select(id)).is_ok());
+        let err = s.finish(&env).unwrap_err().to_string();
+        assert!(err.contains("will never match"), "unexpected error: {err}");
+
+        // `bool as true` followed by `true` (and reverse) are both refused.
+        for reverse in [false, true] {
+            let mut s = Solving::default();
+            let plain = Arm { pat: Pat::Variant(None, TRUE, vec![]), guarded: false };
+            let tested = Arm {
+                pat: Pat::Test(
+                    parsed(&env, "bool"),
+                    Box::new(Pat::Variant(None, TRUE, vec![])),
+                ),
+                guarded: false,
+            };
+            let rest = Arm { pat: Pat::Variant(None, FALSE, vec![]), guarded: false };
+            let arms = if reverse {
+                vec![plain, tested, rest]
+            } else {
+                vec![tested, plain, rest]
+            };
+            let id = s.select(arms, ArcStr::from("here"));
+            assert!(s.watch(&env, &parsed(&env, "bool"), Use::Select(id)).is_ok());
+            let err = s.finish(&env).unwrap_err().to_string();
+            assert!(err.contains("will never match"), "unexpected error: {err}");
+        }
+
+        // Open slice with non-wildcard element does not cover another open slice
+        // (`[1, ..]` vs `[.., 1]` share `Pat::Elems`), and distinct non-null
+        // literals remain accepted.
+        let mut s = Solving::default();
+        let arms = vec![
+            Arm {
+                pat: Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Lit(parsed(&env, "i64"), false)],
+                    open: Some(None),
+                },
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Lit(parsed(&env, "i64"), false)],
+                    open: Some(None),
+                },
+                guarded: false,
+            },
+            Arm { pat: Pat::Any(None), guarded: false },
+        ];
+        let id = s.select(arms, ArcStr::from("here"));
+        assert!(s.watch(&env, &parsed(&env, "Array<i64>"), Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+    }
+
+    #[test]
+    fn many_arms_scale_linearly_for_variants_and_literals() {
+        let (env, _) = typed(&[], "null");
+        let n = 600usize;
+
+        // 600-tag variant union with one arm per tag.
+        let members: Vec<Type> = (0..n)
+            .map(|i| {
+                let tag = format_compact!("`V{i}");
+                Type::Variant(
+                    ArcStr::from(tag.as_str()),
+                    Arc::from_iter([parsed(&env, "i64")]),
+                    Default::default(),
+                )
+            })
+            .collect();
+        let scrut = Type::flatten_set(members);
+        let arms: Vec<Arm> = (0..n)
+            .map(|i| {
+                let tag = format_compact!("`V{i}");
+                let (x, _) = var("x");
+                let (w, _) = var("w");
+                Arm {
+                    pat: Pat::Whole(
+                        w,
+                        Box::new(Pat::Variant(
+                            None,
+                            ArcStr::from(tag.as_str()),
+                            vec![Pat::Any(Some(x))],
+                        )),
+                    ),
+                    guarded: false,
+                }
+            })
+            .collect();
+        let start = Instant::now();
+        let mut s = Solving::default();
+        let id = s.select(arms, ArcStr::from("here"));
+        assert!(s.watch(&env, &scrut, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert!(
+            start.elapsed().as_secs_f64() < 2.0,
+            "600-variant select took {:?}",
+            start.elapsed()
+        );
+
+        // 1000 literal arms plus catch-all.
+        let m = 1000usize;
+        let i64_ty = parsed(&env, "i64");
+        let mut arms: Vec<Arm> = (0..m)
+            .map(|_| {
+                let (w, _) = var("w");
+                Arm {
+                    pat: Pat::Whole(w, Box::new(Pat::Lit(i64_ty.clone(), false))),
+                    guarded: false,
+                }
+            })
+            .collect();
+        arms.push(Arm { pat: Pat::Any(None), guarded: false });
+        let start = Instant::now();
+        let mut s = Solving::default();
+        let id = s.select(arms, ArcStr::from("here"));
+        assert!(s.watch(&env, &i64_ty, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert!(
+            start.elapsed().as_secs_f64() < 2.0,
+            "1000-literal select took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn nested_tuple_over_recursive_union_routes_linearly() {
+        let nested_pat = |depth: usize, leaf: TVar| -> Pat {
+            let mut p = Pat::Any(Some(leaf));
+            for _ in 0..depth {
+                p = Pat::Tuple(None, vec![p, Pat::Any(None)]);
+            }
+            p
+        };
+
+        // Recursive union with two tuple members at every level: D=22 must be fast.
+        let (env, _) = typed(&[("T", "[(T, i64), ([T, null], string), null]")], "null");
+        let mut s = Solving::default();
+        let (v, _) = var("v");
+        let (w, _) = var("w");
+        let arms = vec![
+            Arm { pat: nested_pat(22, v.clone()), guarded: true },
+            Arm { pat: nested_pat(22, w.clone()), guarded: false },
+            Arm { pat: Pat::Any(None), guarded: false },
+        ];
+        let start = Instant::now();
+        let id = s.select(arms, ArcStr::from("here"));
+        assert!(s.watch(&env, &parsed(&env, "T"), Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert!(!v.cell_lower().is_empty());
+        assert!(!w.cell_lower().is_empty());
+        assert!(
+            start.elapsed().as_secs_f64() < 2.0,
+            "D=22 recursive union select took {:?}",
+            start.elapsed()
+        );
+
+        // Mutually recursive unions at D=22.
+        let (env, _) = typed(
+            &[("T", "[(T, i64), (U, string)]"), ("U", "[(T, bool), (U, f64)]")],
+            "null",
+        );
+        let mut s = Solving::default();
+        let (v, _) = var("v");
+        let start = Instant::now();
+        let id = s.select(
+            vec![Arm { pat: nested_pat(22, v.clone()), guarded: false }],
+            ArcStr::from("here"),
+        );
+        assert!(s.watch(&env, &parsed(&env, "T"), Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert!(!v.cell_lower().is_empty());
+        assert!(
+            start.elapsed().as_secs_f64() < 2.0,
+            "D=22 mutually recursive select took {:?}",
+            start.elapsed()
+        );
+
+        // Generic recursive union over a rigid type variable at D=20.
+        let (env, _) =
+            typed(&[("T<'a>", "[(T<'a>, i64), ([T<'a>, null], string), null]")], "null");
+        let mut s = Solving::default();
+        let (a_decl, ta) = var_at("a", 1);
+        let _gate = a_decl.open_rigid();
+        let (v, _) = var_at("v", 1);
+        let start = Instant::now();
+        let id = s.select(
+            vec![
+                Arm { pat: nested_pat(20, v.clone()), guarded: false },
+                Arm { pat: Pat::Any(None), guarded: false },
+            ],
+            ArcStr::from("here"),
+        );
+        let scrut = over(&env, "T<'a>", &[("a", &ta)]);
+        assert!(s.watch(&env, &scrut, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert!(!v.cell_lower().is_empty());
+        assert!(
+            start.elapsed().as_secs_f64() < 2.0,
+            "D=20 generic recursive select took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn route_memo_keeps_distinct_unbound_tvars_apart() {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (a, ta) = var_at("a", 1);
+        let (b, tb) = var_at("b", 1);
+        let _ga = a.open_rigid();
+        let _gb = b.open_rigid();
+        let (elem, _) = var_at("elem", 1);
+        let arms = vec![
+            Arm {
+                pat: Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Any(Some(elem.clone()))],
+                    open: None,
+                },
+                guarded: false,
+            },
+            Arm { pat: Pat::Any(None), guarded: false },
+        ];
+        let id = s.select(arms, ArcStr::from("here"));
+        let scrut = over(&env, "[Array<'a>, Array<'b>]", &[("a", &ta), ("b", &tb)]);
+        assert!(s.watch(&env, &scrut, Use::Select(id)).is_ok());
+        let bound = shown(&elem.cell_lower()).join(",");
+        assert!(
+            bound.contains("'a") && bound.contains("'b"),
+            "expected both 'a and 'b in elem binding, got {bound}"
+        );
+        assert!(s.finish(&env).is_ok());
     }
 }
