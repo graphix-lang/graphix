@@ -1444,13 +1444,6 @@ impl Pack for LambdaDef {
 /// through [`ApplyView::Lambda`].
 #[derive(Debug)]
 pub struct GXLambda {
-    /// wake catch-up: set by `sleep()`, taken by the next update
-    // CR claude for claude: [readability/low] The comment above calls this bit "wake
-    // catch-up", a mechanism that no longer exists: all the bit does is make the
-    // dispatch after a wake stand the formals' quiet productions (`QuietAtRoot::Stand`
-    // in `update`), which `WakeBit`'s own doc already says. The same line sits on the
-    // `slept` field of twelve other nodes (node/op.rs, array.rs, map.rs, data.rs).
-    // Delete them. Found by reading; not run. (c-lambda-07)
     slept: WakeBit,
     id: LambdaId,
     instance_id: LambdaInstanceId,

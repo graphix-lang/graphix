@@ -41,14 +41,6 @@ pub(super) fn check_index(env: &Env, i: &Node) -> Result<()> {
 
 #[derive(Debug)]
 pub struct ArrayRef {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
-    // CR claude for claude: [readability/low] The doc above names a mechanism the tree
-    // no longer has: wake catch-up went with bind-driven bodies, and what this bit does
-    // is make the first update after a sleep recompute instead of riding the resident
-    // (`dense_gate!`). Thirteen `slept` fields in node/array.rs, data.rs, map.rs, op.rs
-    // and lambda.rs carry the same line. Delete the comments, since the type and the
-    // macro say it, or write what the bit does. Found by reading; not run.
-    // (a-compiler-10)
     slept: WakeBit,
     pub source: Node,
     pub i: Node,
@@ -249,7 +241,6 @@ impl Update for ArrayRef {
 
 #[derive(Debug)]
 pub struct ArraySlice {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub source: Node,
     pub start: Option<Node>,
@@ -473,7 +464,6 @@ pub type ListLit = SeqLit<ListKind>;
 /// An array or list literal, `[a, b]` or `[<a, b>]`.
 #[derive(Debug)]
 pub struct SeqLit<K: SeqKind> {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,

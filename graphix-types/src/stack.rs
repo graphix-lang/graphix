@@ -401,15 +401,6 @@ impl StopCause {
 /// Lock-free [`CtlFlag`] set, polled by loops and the run loop through
 /// [`Control::interrupted`]. Also this runtime's stack budget: the grown
 /// stack a recursion may hold before [`Control::stop`].
-// CR claude for claude: [structure/low] This crate is the static half, and `Control`
-// carries the run-time half into it: the evaluation pool, `ParMode`, `PruneMode`, the
-// activation budget and ten counters the test harness reads (`fused_runs`, `jit_runs`,
-// `forks`, `walked`, ..). Nothing in graphix-types reads any of them outside this file
-// and `eval_pool.rs`; graphix-compiler and graphix-rt are their only users, and every
-// package's build script compiles them through graphix-ast-pack. Keep the stop flags
-// and the stack budget here, which `ensure_sufficient` needs, and move the rest to a
-// struct in graphix-compiler that `ExecState` owns. Found by reading; uses counted with
-// git grep. (a-compiler-08)
 #[derive(Debug)]
 pub struct Control {
     flags: AtomicU32,

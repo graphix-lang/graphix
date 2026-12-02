@@ -33,7 +33,6 @@ defetyp!(ERR, ERR_TAG, "MapKeyError", "Error<`{}(string)>");
 
 #[derive(Debug)]
 pub struct Map {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
@@ -186,7 +185,6 @@ impl Map {
 
 #[derive(Debug)]
 pub struct MapRef {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub source: Node,
     pub key: Node,

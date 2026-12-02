@@ -89,16 +89,8 @@ macro_rules! gathered {
 }
 pub(super) use {composite_plumbing, gathered};
 
-// CR claude for claude: [readability/low] The `slept` fields' doc line "wake catch-up:
-// set by sleep(), taken by dense_gate!" names a mechanism that was deleted (a wake is a
-// resume and fires nothing). The bit only makes the first update after a sleep
-// recompute, which WakeBit's own doc already says. The same line is on 13 fields:
-// Struct, StructWith, Tuple, Variant and Construct here; Map and MapRef in map.rs;
-// ArrayRef, ArraySlice and SeqLit in array.rs; two in op.rs and one in lambda.rs.
-// Delete them. Found by reading; not run. Also reported as (x-dup-09). (c-data-map-03)
 #[derive(Debug)]
 pub struct Struct {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
@@ -239,7 +231,6 @@ impl Replace {
 
 #[derive(Debug)]
 pub struct StructWith {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
@@ -542,7 +533,6 @@ impl Update for StructRef {
 
 #[derive(Debug)]
 pub struct Tuple {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
@@ -617,7 +607,6 @@ impl Update for Tuple {
 
 #[derive(Debug)]
 pub struct Variant {
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
@@ -719,7 +708,6 @@ pub struct Construct {
     /// construction: what every value minted here carries.
     params: Option<Arc<[Type]>>,
     resident: TagValue,
-    /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
 }
 

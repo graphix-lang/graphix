@@ -577,6 +577,33 @@ async fn cases_fences_judge_each_line() -> Result<()> {
     Ok(())
 }
 
+/// Every `graphix,cases` fence in `design/*.md` holds against the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn design_cases_check() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../design");
+    let mut fences = vec![];
+    book_fences(&root, &mut fences)?;
+    fences.retain(|f| matches!(Claim::of(&f.tag), Claim::Cases));
+    assert!(
+        fences.len() >= 9,
+        "design docs look wrong: only {} cases fences",
+        fences.len()
+    );
+    let failures: Vec<String> = stream::iter(fences.iter())
+        .map(|f| case_failures(f))
+        .buffer_unordered(8)
+        .filter_map(|r| async move { r })
+        .collect()
+        .await;
+    assert!(
+        failures.is_empty(),
+        "{} design cases fence(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
 /// Every claim the graphix-lang skill makes in a fence holds: the skill's
 /// text is the test's only input, so the two cannot drift.
 #[tokio::test(flavor = "multi_thread")]

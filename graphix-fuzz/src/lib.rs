@@ -24,12 +24,15 @@ use ahash::AHashMap;
 use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
-use graphix_compiler::rt::{CompRes, GXConfigBuilder, GXEvent, RegistrationImage};
+use graphix_compiler::rt::{
+    CompRes, GXConfigBuilder, GXEvent, RegistrationImage, TraceEvent, TraceSegment,
+};
 use graphix_compiler::{
-    FusionStats, ParMode, Scope,
+    FusionStats, ParMode, PrintFlag, Scope,
     env::Env,
-    expr::{Expr, Origin, VfsEntry, VfsResolver, parser},
-    typ::Naked,
+    expr::{Expr, ExprId, Origin, VfsEntry, VfsResolver, parser},
+    format_with_flags,
+    typ::{Naked, Type},
 };
 use graphix_package::Package;
 use graphix_package_core::testing::{TestCtx, TestState, config};
@@ -106,6 +109,9 @@ pub enum Outcome {
     /// Accepted by the check alone ([`check_only`]): only the check side
     /// of a [`Pair::Check`] holds it.
     Checked,
+    /// A traced value of the last expression failed `Type::is_a` against
+    /// that expression's static type: a type soundness bug.
+    TypeViolation(String),
 }
 
 /// `o` for a person: values by their Display, at most 2048 bytes (a
@@ -180,6 +186,7 @@ impl fmt::Display for Rendered<'_> {
             }
             Outcome::Timeout(c) => write!(f, "Timeout({c:?})"),
             Outcome::Checked => f.write_str("Checked"),
+            Outcome::TypeViolation(e) => write!(f, "TypeViolation({e})"),
         }
     }
 }
@@ -280,6 +287,7 @@ impl Outcome {
             // counter drift); RuntimeErr messages are mode-dependent
             (CompileErr(a), CompileErr(b)) => normalize_diag(a) == normalize_diag(b),
             (RuntimeErr(_), RuntimeErr(_)) => true,
+            (TypeViolation(_), TypeViolation(_)) => true,
             // a node-walk budget beside a JIT deadline is settled by
             // `Oracle::settle`, which knows the engines
             (Timeout(a), Timeout(b)) => a.agrees_with(*b),
@@ -322,6 +330,7 @@ impl Outcome {
             Outcome::RuntimeErr(_) => 2,
             Outcome::Timeout(_) => 3,
             Outcome::Checked => 4,
+            Outcome::TypeViolation(_) => 5,
         }
     }
 }
@@ -717,14 +726,6 @@ async fn drive(
 // design/review-2026-11-16/repro/fuzz-lib-a-standing-reply-contained.gx (fuzz-lib-a-01)
 const REPLY_WAIT: Duration = Duration::from_secs(10);
 
-// CR claude for claude: [test-gap/medium] `run!` holds every fixture's value to its
-// static type (`testing::observed` calls `Type::is_a`), but this drive compares traces
-// between modes only, so a generated program whose value is not of its checked type
-// agrees in every mode and is filed as AGREE. A type lie is caught here only when it
-// crashes. Check each traced value of the program's last expression against that
-// expression's type in the first mode driven, and report a miss as its own verdict
-// class. It costs one `is_a` per traced value and gives the soundness direction to the
-// lane that generates the most programs. Found by reading; not run. (a-compiler-03)
 async fn drive_inner(
     ctx: &TestCtx,
     rx: &mut mpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>,
@@ -815,7 +816,8 @@ async fn drive_inner(
     );
     // dropping it deletes the program's node
     let compiled = &compiled;
-    let eid = compiled.exprs.last().expect("compile returned no exprs").id;
+    let last = compiled.exprs.last().expect("compile returned no exprs");
+    let eid = last.id;
     let mut segs = Vec::with_capacity(1 + sched.epochs.len());
     segs.push(wait_settled!());
     // Every input's ref is created up front and each epoch's injections
@@ -967,6 +969,9 @@ async fn drive_inner(
             }
         }
     }
+    if let Some(err) = check_traced_types(&segs, eid, &last.typ, &compiled.env) {
+        return Outcome::TypeViolation(err);
+    }
     let mut trace = trace::Trace::from_segments(&segs, eid);
     // Every tier that compares (FinalValues as a per-epoch set). The
     // runtime runs on past a capped trace, so the capture stops at the last
@@ -992,6 +997,33 @@ async fn drive_inner(
         trace.stdout = lines;
     }
     Outcome::Trace(trace)
+}
+
+/// Check every raw traced value of `eid` against its static type `typ`
+/// before trace normalization rewrites run identities and callables.
+fn check_traced_types(
+    segs: &[TraceSegment],
+    eid: ExprId,
+    typ: &Type,
+    env: &Env,
+) -> Option<String> {
+    for (epoch, seg) in segs.iter().enumerate() {
+        let anchor = trace::Epoch::anchor(seg).unwrap_or(0);
+        for ev in seg.events.iter() {
+            if let TraceEvent::Updated { cycle, id, value } = ev
+                && *id == eid
+                && !typ.is_a(env, value)
+            {
+                let offset = cycle.saturating_sub(anchor);
+                let ty = format_with_flags(PrintFlag::DerefTVars, || typ.to_string());
+                return Some(format!(
+                    "epoch {epoch} offset {offset}: value {} is not of its type {ty}",
+                    Naked(value),
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// The reserved metamorphic-twin poison tag: a generated twin program
@@ -1794,6 +1826,10 @@ pub enum Pair {
     /// answered twice differently, a determinism bug in the engine or a
     /// normalization gap in the oracle.
     Rerun(Mode),
+    /// A traced value of the last expression failed `Type::is_a` against
+    /// its checked type: detected within a run (`reference` and `tested`
+    /// both hold it), catching soundness bugs both engines agree on.
+    TypeSoundness,
 }
 
 /// The label of one session run, for a finding's outcome fields.
@@ -1832,6 +1868,10 @@ impl Divergence {
                 "twin invariant violated (a program's own check failed: equivalent \
                      write routes diverged, or a seqq lost a request — a single-run \
                      finding, no cross-run comparison)"
+            }
+            (Pair::TypeSoundness, _) => {
+                "type soundness bug (a traced value is not of the last expression's \
+                     static type — a single-run finding)"
             }
             (Pair::Rejected, _) => {
                 "corpus pin rejected by both engines without `// expect: reject` \
@@ -2022,14 +2062,26 @@ async fn judged(
             return (Some(d), unsure());
         }
         match o.settle(pair).await {
-            Settled::Agree => (),
-            Settled::Drop => dropped = true,
+            Settled::Agree => {
+                if let Some(d) = o.type_violation() {
+                    return (Some(d), unsure());
+                }
+            }
+            Settled::Drop => {
+                if let Some(d) = o.type_violation() {
+                    return (Some(d), unsure());
+                }
+                dropped = true;
+            }
             Settled::Diverge(pair, reference, tested) => {
                 let d =
                     Divergence { code: code.to_string(), reference, tested, tier, pair };
                 return (Some(d), unsure());
             }
         }
+    }
+    if let Some(d) = o.type_violation() {
+        return (Some(d), unsure());
     }
     if let Some(d) = o.twin().await {
         return (Some(d), unsure());
@@ -2132,7 +2184,7 @@ impl Pair {
             Pair::Engine => ("interp", "jit"),
             Pair::EngineDispatch => ("interp/dispatch", "jit/dispatch"),
             Pair::Route => ("in-language", "dispatch"),
-            Pair::Twin => ("trace", "trace"),
+            Pair::Twin | Pair::TypeSoundness => ("trace", "trace"),
             Pair::Rejected | Pair::Accepted => ("interp", "jit"),
             Pair::Check => ("check", "build"),
             Pair::Prune => (mode_label(Mode::Unpruned), mode_label(Mode::Interp)),
@@ -2179,6 +2231,7 @@ impl Pair {
                 (session(m, r, Session::Cold), session(m, r, Session::Warm))
             }
             Pair::Twin
+            | Pair::TypeSoundness
             | Pair::Rejected
             | Pair::Accepted
             | Pair::Check
@@ -2518,6 +2571,21 @@ impl<'a> Oracle<'a> {
             tested: jit.clone(),
             tier: self.tier,
             pair: Pair::Check,
+        })
+    }
+
+    /// A traced value that failed `Type::is_a` against the last
+    /// expression's static type is a single-run soundness finding,
+    /// checked across every tier (even Excluded).
+    fn type_violation(&self) -> Option<Divergence> {
+        let (_, o) =
+            self.runs.iter().find(|(_, o)| matches!(o, Outcome::TypeViolation(_)))?;
+        Some(Divergence {
+            code: self.code.to_string(),
+            reference: o.clone(),
+            tested: o.clone(),
+            tier: self.tier,
+            pair: Pair::TypeSoundness,
         })
     }
 
@@ -2865,8 +2933,10 @@ async fn first_pass(
         return BatchVerdict::Other;
     }
     let suspect = |o: &Outcome| {
-        matches!(o, Outcome::Timeout(_) | Outcome::RuntimeErr(_))
-            || (tier != OracleTier::Excluded && twin_violation(o))
+        matches!(
+            o,
+            Outcome::Timeout(_) | Outcome::RuntimeErr(_) | Outcome::TypeViolation(_)
+        ) || (tier != OracleTier::Excluded && twin_violation(o))
     };
     for &pair in &pairs {
         o.make_group(&pairs, pair).await;
@@ -9076,5 +9146,54 @@ mod fusecheck_test {
                 "stale manifest row: gone (trace) — bless to drop",
             ]
         );
+    }
+
+    #[test]
+    fn type_violation_oracle_catches_ill_typed_trace() {
+        let env = Env::default();
+        let eid = ExprId::new();
+        let other = ExprId::new();
+        let int = Type::Primitive(netidx::publisher::Typ::I64.into());
+        let segs = [TraceSegment {
+            events: poolshark::global::GPooled::orphan(vec![
+                TraceEvent::Updated {
+                    cycle: 1,
+                    id: other,
+                    value: Value::String(ArcStr::from("ignored")),
+                },
+                TraceEvent::Updated { cycle: 1, id: eid, value: Value::I64(42) },
+            ]),
+            end_cycle: 1,
+            capped_events: false,
+            capped_cycles: false,
+        }];
+        assert_eq!(check_traced_types(&segs, eid, &int, &env), None);
+
+        let bad_segs = [TraceSegment {
+            events: poolshark::global::GPooled::orphan(vec![TraceEvent::Updated {
+                cycle: 3,
+                id: eid,
+                value: Value::String(ArcStr::from("oops")),
+            }]),
+            end_cycle: 3,
+            capped_events: false,
+            capped_cycles: false,
+        }];
+        let err = check_traced_types(&bad_segs, eid, &int, &env)
+            .expect("string must fail i64 is_a");
+        assert!(err.contains("epoch 0 offset 0"), "{err}");
+        assert!(err.contains("i64"), "{err}");
+
+        let tv = Outcome::TypeViolation(err);
+        let tr = Outcome::single(Value::I64(42));
+        assert!(!tr.agrees_at(&tv, Strength::Kind));
+        assert!(tv.agrees_at(&tv, Strength::Exact));
+
+        let mut oracle =
+            Oracle::new("test", OracleTier::Excluded, Duration::from_secs(1), None);
+        let (ra, rb) = Pair::Engine.runs().unwrap();
+        oracle.runs.extend([(ra, tv.clone()), (rb, tv)]);
+        let div = oracle.type_violation().expect("excluded tier still flags soundness");
+        assert_eq!(div.pair, Pair::TypeSoundness);
     }
 }

@@ -254,19 +254,6 @@ pub(crate) fn inject(ctx: &mut ExecCtx<'_>, id: BindId, injected: &mut Injected)
 /// the current standing value. A select gives each guard a consumer slot
 /// in the same tracker. The scrutinee and pattern binds (of any enclosing
 /// select) are not delivered by it. Survives sleep.
-// CR claude for eric: [structure/medium] Bind-driven bodies deleted fire memory from
-// arms, guards, slots and activations; this tracker keeps it for the seq world: a fire
-// bit per input per consumer, a clock per consumer, `learned` and `carried` sets, held
-// by the machine, by a select compiled in a step's own text and by an absent bound
-// call. The language now has two answers to what an entered body is owed for the fires
-// it missed: a step is owed them once, a select arm nothing, and which one a select
-// gets depends on whether it is written in the step or in a function the step calls
-// (`CFlag::SeqStep`, which a lambda drops). A step already reads its inputs through an
-// entry snapshot; what the tracker still serves is `live(e)`, a nested seq's trigger
-// and inputs learned while running. Rule whether those three are worth 795 lines and
-// the second rule: giving them the body rule (owed nothing, read live from entry)
-// deletes `TrackedFires`, `CatchUp` and `Event::learned`. Found by reading; not run.
-// (a-compiler-06)
 #[derive(Debug, Default)]
 pub(crate) struct TrackedFires {
     /// Per arm: the body's free refs. Refreshed at each deselect, when

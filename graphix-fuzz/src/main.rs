@@ -633,7 +633,12 @@ async fn main() -> Result<ExitCode> {
                     Ok(out) => out,
                     Err(e) => Outcome::RuntimeErr(format!("worker panicked: {e}")),
                 };
-                if !matches!(out, Outcome::CompileErr(_) | Outcome::RuntimeErr(_)) {
+                if !matches!(
+                    out,
+                    Outcome::CompileErr(_)
+                        | Outcome::RuntimeErr(_)
+                        | Outcome::TypeViolation(_)
+                ) {
                     ok[i] = true;
                 }
                 match out {
@@ -643,6 +648,11 @@ async fn main() -> Result<ExitCode> {
                     Outcome::RuntimeErr(e) => {
                         *rejects
                             .entry(reject_key(&format!("RUNTIME: {}", first_line(&e))))
+                            .or_default() += 1
+                    }
+                    Outcome::TypeViolation(e) => {
+                        *rejects
+                            .entry(reject_key(&format!("TYPE: {}", first_line(&e))))
                             .or_default() += 1
                     }
                     Outcome::Timeout(_) => {
@@ -729,7 +739,9 @@ async fn main() -> Result<ExitCode> {
                     "reject"
                 }
                 Outcome::Timeout(_) => "timeout",
-                Outcome::Trace(_) | Outcome::RuntimeErr(_) => "ran",
+                Outcome::Trace(_)
+                | Outcome::RuntimeErr(_)
+                | Outcome::TypeViolation(_) => "ran",
                 Outcome::Checked => unreachable!("a run never answers Checked"),
             };
             finish_child(&args, verdict)?;

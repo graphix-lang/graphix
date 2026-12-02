@@ -179,11 +179,15 @@ node that calls a function in a later cycle builds the call under the
 
 **Nodes** implement `Update` (regular nodes) or `Apply` (function
 applications called by `CallSite`). `Update` requires `update`,
-`delete`, `typecheck0/1`, `refs`, `sleep` (unselected arms pause), plus
-`emit_clif`/`fuse` for fusion. When writing a node: store the spec
-(`Arc<Expr>`) for errors, track bind ids with `Refs`, call
-`ctx.set_var()` for variable writes. `wrap!(node, result)` adds
-expression context to errors; `err!`/`errf!` build error values.
+`for_each_child`, `for_each_child_mut`, `typ`, `spec` and `view`;
+`delete`, `unregister`, `typecheck0`/`typecheck0_instance`/`typecheck1`,
+`refs` and `sleep` default to recursing into the children (override for
+state of your own), `emit_clif` defaults to node-walking, and `fuse`
+defaults to not recursing at all (containers that want fusion below them
+override it). When writing a node: store the spec (`Arc<Expr>`) for
+errors, track bind ids with `Refs`, call `ctx.set_var()` for variable
+writes. `wrap!(node, result)` adds expression context to errors;
+`err!`/`errf!` build error values.
 
 **Compiling never reaches the runtime.** Compile, the checks, fusion and
 `BuiltIn::init` take a `CompileCtx`; what they would ask of the runtime

@@ -67,14 +67,6 @@ macro_rules! binary_node {
             pub lhs: Node,
             pub rhs: Node,
             resident: TagValue,
-            /// wake catch-up: set by `sleep()`, taken by the next update
-            // CR claude for claude: [doc-drift/low] The doc above, "wake catch-up: set
-            // by `sleep()`, taken by the next update", names the catch-up that
-            // bind-driven bodies deleted. WakeBit's own doc says what the bit does now:
-            // the first update after a sleep recomputes from the present world. Delete
-            // this doc and its twins: Unary's `slept` in this file, and the `slept`
-            // fields in array.rs, map.rs, data.rs and lambda.rs. Found by reading; not
-            // run. (c-error-op-05)
             slept: WakeBit,
             pub(crate) fork: crate::cost::ForkSite,
             $(
@@ -428,7 +420,6 @@ pub struct Unary {
     pub typ: Type,
     pub n: Node,
     resident: TagValue,
-    /// wake catch-up: set by `sleep()`, taken by the next update
     slept: WakeBit,
 }
 

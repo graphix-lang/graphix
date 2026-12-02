@@ -1,18 +1,3 @@
-<!-- CR claude for eric: [readability/medium] This file is the type checker's rule book
-and the document changed most since the last review (391 commits). It is 37,450 words in
-113 paragraphs: the longest paragraph is 3,445 words, the median sentence 42, and 195
-sentences run past 60 words, one to 833. A rule cannot be found in it and no sentence is
-tied to the pin that fails when it stops being true; `architecture.md` and `builtins.md`
-have the same shape. The skill already has the remedy: a `graphix,cases` fence, one
-program a line, which `examples_compile.rs` checks. Give each section its model in a
-page, then its rules as a table of rule, enforcing function and a cases line, and let
-the gate read design/*.md as it reads the skill. probe:
-design/review-2026-11-16/repro/a-compiler-doc-stats.py (a-compiler-09) -->
-<!-- 2026-11-23 claude: this file is rewritten for the check by bounds in the shape
-proposed here: the model in a page, then the rules as tables of rule, enforcing function
-and a case line (`python3 tools/mdcases.py`-style: every line was run through `graphix
---check` on the day). What remains of the CR: `architecture.md` and `builtins.md` keep
-their shape, and the gate does not read design/*.md yet. -->
 # The type check: bounds
 
 The checker solves by bounds. This is the model and the rules as built; the skill
