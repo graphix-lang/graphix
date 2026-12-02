@@ -833,6 +833,19 @@ const BILLION: u64 = 1_000_000_000;
 const HANG: Duration = Duration::from_secs(600);
 
 /// `graphix --check` of `program` finishes, accepted, within `budget`
+/// instructions, returning the instructions retired.
+#[cfg(target_os = "linux")]
+fn checks_within_counted(program: &str, budget: u64) -> u64 {
+    let (out, done) = exits_within_counted(
+        &["--check", "--no-cache"],
+        &[("program.gx", program)],
+        budget,
+    );
+    assert!(out.status.success(), "--check failed: {}", out.status);
+    done
+}
+
+/// `graphix --check` of `program` finishes, accepted, within `budget`
 /// instructions.
 #[cfg(target_os = "linux")]
 fn checks_within(program: &str, budget: u64) {
@@ -850,6 +863,15 @@ fn completes_within(args: &[&str], program: &str, budget: u64) {
 /// together, with its stderr; one that passes the budget is killed.
 #[cfg(target_os = "linux")]
 fn exits_within(args: &[&str], files: &[(&str, &str)], budget: u64) -> Output {
+    exits_within_counted(args, files, budget).0
+}
+
+#[cfg(target_os = "linux")]
+fn exits_within_counted(
+    args: &[&str],
+    files: &[(&str, &str)],
+    budget: u64,
+) -> (Output, u64) {
     let dir = tempfile::tempdir().expect("a dir for the program");
     for (name, text) in files {
         fs::write(dir.path().join(name), text).expect("write the program");
@@ -877,7 +899,7 @@ fn exits_within(args: &[&str], files: &[(&str, &str)], budget: u64) -> Output {
     let done = work.read();
     eprintln!("{args:?}: {:.1}G instructions of {:.1}G", gi(done), gi(budget));
     assert!(done <= budget, "{}", over(done));
-    out
+    (out, done)
 }
 
 /// `n` instructions in billions.
@@ -886,26 +908,29 @@ fn gi(n: u64) -> f64 {
     n as f64 / BILLION as f64
 }
 
-/// Nested `try` blocks, each a lexical scope, check in time quadratic
-/// in their depth: a name's lookup consults its module's root once per
-/// scope chain, not once per level.
+/// Nested `try` blocks check in time linear in their depth: doubling depth
+/// from 496 to 993 adds at most ~2x the work above an empty program.
 #[test]
 #[cfg(target_os = "linux")]
-// CR claude for claude: [perf/low] Nested `try` builds in near-cubic time, not the
-// quadratic the doc above says. --check at depths 248, 496, 700 and 993 costs 0.16,
-// 0.74, 1.91 and 5.32 s above an empty program (debug build): x4.6 and then x7.2 per
-// doubling. GRAPHIX_PROFILE puts it all in BuildGraph. A flat run of 1000 trys, nested
-// blocks and nested catches all stay cheap, so the cost is in how the try lowering
-// (`seq::desugar`, `Machine::lower_try`) and the compile of its machine handle nesting.
-// The 250 G budget, by far the loosest in the file, is what lets it pass. Profile the
-// 993-deep case's BuildGraph to find the walk repeated per enclosing level and make it
-// once per try. Pin the growth between two depths instead of one absolute budget. The
-// doc's first three lines describe `flattype`, the next test's subject: move them
-// there. probe:
-// design/review-2026-11-16/repro/tests-shell-compiler-a-nested-try-check-cubic.sh
-// (tests-shell-compiler-a-04)
 fn nested_trys_check_in_time() {
-    checks_within(&program("trywith", 993), 250 * BILLION)
+    let base = checks_within_counted("0\n", 4 * BILLION);
+    let half = checks_within_counted(&program("trywith", 496), 8 * BILLION);
+    let full = checks_within_counted(&program("trywith", 993), 12 * BILLION);
+    let d_half = half.saturating_sub(base).max(1);
+    let d_full = full.saturating_sub(base);
+    let ratio = d_full as f64 / d_half as f64;
+    eprintln!(
+        "trywith: base {:.2}G, 496 {:.2}G (+{:.2}G), 993 {:.2}G (+{:.2}G), ratio {ratio:.2}x",
+        gi(base),
+        gi(half),
+        gi(d_half),
+        gi(full),
+        gi(d_full),
+    );
+    assert!(
+        ratio < 3.0,
+        "trywith 496 -> 993 grew by {ratio:.2}x (expected linear, < 3.0x)"
+    );
 }
 
 /// A type as deep as the program is long checks in time linear in the

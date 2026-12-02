@@ -1063,117 +1063,11 @@ fn mentions(code: &str, marker: &str) -> bool {
     })
 }
 
-/// `code`'s code lines, string literals blanked: a comment or a string
-/// that merely names an API is no use of it. Trailing comments on code
-/// lines stay (over-matching is the safe direction).
+/// `code` with every comment and string literal's text blanked, so a
+/// marker in a comment or text is not a call; what a string interpolates
+/// is code and stays.
 fn code_only(code: &str) -> String {
-    let mut stripped = String::with_capacity(code.len());
-    for l in code.lines() {
-        if !l.trim_start().starts_with("//") {
-            stripped.push_str(l);
-            stripped.push('\n');
-        }
-    }
-    without_strings(&stripped)
-}
-
-/// `code` with every string literal's text blanked, so a marker in text
-/// is not a call; what a string interpolates is code and stays. The
-/// contexts are the parser's (`state.rs::unclosed_at_end`).
-// CR claude for claude: [bug/medium] This is a second copy of the parser's
-// string-context machine (`parser/state.rs::unclosed_at_end`), without its `//` rule,
-// and `code_only` drops only whole-line comments. A `"` in a trailing comment opens a
-// string here that blanks the code after it, up to the next quote. `oracle_tier` then
-// misses a `rand::`, `sys::time` or `<-` written there: the program is compared and
-// reported as an engine nondeterminism DIVERGENCE, or it lands in the wrong tier. Fix:
-// one scanner in graphix-types (the context stack, comments skipped) that
-// `unclosed_at_end` and this function both call; the whole-line filter in `code_only`
-// then goes. probe: design/review-2026-11-16/repro/x-dup-fuzz-comment-quote.gx
-// (x-dup-01)
-fn without_strings(code: &str) -> String {
-    enum Ctx {
-        Str,
-        Raw(usize),
-        Template,
-        Interp,
-        Bracket,
-    }
-    let b = code.as_bytes();
-    let mut out = b.to_vec();
-    let mut stack: Vec<Ctx> = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let ahead = |k: usize| b.get(i + k).copied();
-        let mut advance = 1;
-        let text = match stack.last() {
-            Some(Ctx::Str) => match b[i] {
-                b'\\' => {
-                    advance = 2;
-                    true
-                }
-                b'[' => {
-                    stack.push(Ctx::Interp);
-                    false
-                }
-                b'"' => {
-                    stack.pop();
-                    false
-                }
-                _ => true,
-            },
-            Some(Ctx::Raw(n)) => {
-                let n = *n;
-                if b[i] == b'"' && (1..=n).all(|k| ahead(k) == Some(b'#')) {
-                    stack.pop();
-                    advance = 1 + n;
-                    false
-                } else {
-                    true
-                }
-            }
-            Some(Ctx::Template) => match b[i] {
-                b'\\' if ahead(1) == Some(b'[') => {
-                    stack.push(Ctx::Interp);
-                    advance = 2;
-                    false
-                }
-                b'"' if ahead(1) == Some(b'"') && ahead(2) == Some(b'"') => {
-                    stack.pop();
-                    advance = 3;
-                    false
-                }
-                _ => true,
-            },
-            Some(Ctx::Interp | Ctx::Bracket) | None => {
-                match b[i] {
-                    b'"' if ahead(1) == Some(b'"') && ahead(2) == Some(b'"') => {
-                        stack.push(Ctx::Template);
-                        advance = 3;
-                    }
-                    b'"' => stack.push(Ctx::Str),
-                    b'r' if matches!(ahead(1), Some(b'"' | b'#')) => {
-                        let n = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-                        if ahead(1 + n) == Some(b'"') {
-                            stack.push(Ctx::Raw(n));
-                            advance = 2 + n;
-                        }
-                    }
-                    b'[' => stack.push(Ctx::Bracket),
-                    b']' => {
-                        stack.pop();
-                    }
-                    _ => (),
-                }
-                false
-            }
-        };
-        let end = (i + advance).min(b.len());
-        if text {
-            out[i..end].fill(b' ');
-        }
-        i = end;
-    }
-    String::from_utf8(out).expect("ASCII replaced ASCII and whole UTF-8 runs")
+    graphix_compiler::expr::parser::blank_strings_and_comments(code)
 }
 
 /// A program's code lines with the pure time arithmetic, which reads no
@@ -8822,6 +8716,10 @@ mod trace_probes {
         assert_eq!(oracle_tier(ranged), OracleTier::Excluded);
         let queued = "{ let qf = queuefn(#clock: 1, |x: i64| x); qf(json::read(b)$) }";
         assert_eq!(oracle_tier(queued), OracleTier::Excluded);
+        let comment_quote =
+            "let a = 1; // a \"quote\nrand::rand(#start: 0, #end: 10, #clock: a)";
+        assert_eq!(oracle_tier(comment_quote), OracleTier::Excluded);
+        assert_eq!(oracle_tier("let a = 1; // rand::rand()\na"), OracleTier::Exact);
     }
 
     /// A session pair's labels name its mode, route and session, the
