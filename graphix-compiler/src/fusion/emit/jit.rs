@@ -303,6 +303,23 @@ impl Recorded {
     }
 }
 
+/// An [`Emission`]'s compiled kernel bodies and thunks, keyed by the
+/// [`FuncId`]s that emission's [`Names`] minted. Shared with an
+/// [`InFlight`] batch compiling for that emission and dropped when a
+/// throwaway emission ends.
+#[derive(Clone)]
+pub(crate) struct Records(Arc<Mutex<BTreeMap<FuncId, Recorded>>>);
+
+impl Records {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(BTreeMap::new())))
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+}
+
 /// What emission and linking share and never change: the ISA and the
 /// runtime helpers' ids, declared first in every root [`Names`].
 pub(crate) struct EmitShared {
@@ -1033,6 +1050,9 @@ pub(crate) struct Emission {
     shared: Arc<EmitShared>,
     names: Names,
     caches: Caches,
+    /// Compiled records of bodies and thunks named in `names`; `None` on
+    /// a forked task, which joins into its parent before linking.
+    records: Option<Records>,
     /// What the regions emitted since the last link, in emission order:
     /// a body after its callees, a wrapper after its region's bodies.
     pending: Vec<Pending>,
@@ -1050,6 +1070,7 @@ impl Emission {
             shared,
             names,
             caches,
+            records: Some(Records::new()),
             pending: Vec::new(),
             builder_ctx: FunctionBuilderContext::new(),
             attempt_kernels: Vec::new(),
@@ -1061,8 +1082,10 @@ impl Emission {
         self.pending.iter().filter(|p| matches!(p.of, PendingOf::Wrapper { .. })).count()
     }
 
-    pub(crate) fn take_pending(&mut self) -> Vec<Pending> {
-        std::mem::take(&mut self.pending)
+    pub(crate) fn take_pending(&mut self) -> (Vec<Pending>, Records) {
+        let records =
+            self.records.as_ref().expect("only a root or local emission links").clone();
+        (std::mem::take(&mut self.pending), records)
     }
 
     pub(crate) fn kernel(
@@ -1112,6 +1135,7 @@ impl Emission {
             shared: self.shared.clone(),
             names,
             caches,
+            records: None,
             pending: Vec::new(),
             builder_ctx: FunctionBuilderContext::new(),
             attempt_kernels: Vec::new(),
@@ -1126,6 +1150,7 @@ impl Emission {
             shared: _,
             names,
             caches,
+            records: _,
             pending,
             builder_ctx: _,
             attempt_kernels: _,
@@ -1237,15 +1262,16 @@ impl Emission {
         }
     }
 
-    /// The cached bodies, kernel signatures and names held.
+    /// The cached bodies, kernel signatures, records and names held.
     pub(crate) fn retained(&self) -> usize {
         let Caches { by_kernel, kernels, .. } = &self.caches;
-        by_kernel.len() + kernels.len() + self.names.funcs.len()
+        let records = self.records.as_ref().map_or(0, Records::len);
+        by_kernel.len() + kernels.len() + self.names.funcs.len() + records
     }
 
-    /// Forget the kernels of the definitions in `dead` and their bodies,
-    /// pushing the bodies' and thunks' ids to `funcs`. A cached body
-    /// that calls one keeps its code in its record tree.
+    /// Forget the kernels of the definitions in `dead`, their bodies and
+    /// their records. A cached body that calls one keeps its code in its
+    /// record tree.
     // CR claude for claude: [bug/medium] A kernel cached under a live definition's id
     // is never forgotten when the callee its instance resolved has since been deleted.
     // `kernels.retain` tests only the key's own `LambdaId`, and the callee's id is only
@@ -1257,37 +1283,41 @@ impl Emission {
     // set, together with its body as for the key's own id. probe:
     // design/review-2026-11-16/repro/x-leaks-repl-hof-kernels.sh,
     // x-leaks-registry-counts.rs (hof_calls) (x-leaks-05)
-    pub(crate) fn forget(&mut self, dead: &[LambdaId], funcs: &mut Vec<FuncId>) {
+    pub(crate) fn forget(&mut self, dead: &[LambdaId]) {
         self.thaw();
         debug_assert!(
             self.caches.base.is_none(),
             "forgetting while a fork holds a layer"
         );
         let caches = &mut self.caches;
-        let mut kernels: LPooled<AHashSet<KernelKey>> = LPooled::take();
-        caches.kernels.retain(|(id, ..), info| {
-            // CR claude for claude: [perf/low] `dead` is a slice that
-            // FusionCtx::forget_def appends to on every deleted lambda and that only
-            // FusionCtx::link drains. A rebind that reuses its BoundKey's kernels, or a
-            // slot that reuses its prototype's table, never links, so a long-running
-            // program grows it without bound, and the next link pays dead.contains per
-            // cached kernel (O(kernels x dead)). Collect it into an
-            // LPooled<AHashSet<LambdaId>> here, and drain it at a cycle's start
-            // (FusionCtx::relocate_kernels running em.forget and jit.forget when
-            // nothing is in flight). Found by reading; not run. (f-jit-04)
-            let gone = dead.contains(id);
-            if gone {
-                kernels.insert(kernel_abi::kernel_key(&info.kernel));
-            }
-            !gone
-        });
-        caches.by_kernel.retain(|key, body| {
-            let gone = kernels.contains(key);
-            if gone {
-                funcs.extend([body.func_id, body.thunk_id]);
-            }
-            !gone
-        });
+        if !dead.is_empty() {
+            let mut kernels: LPooled<AHashSet<KernelKey>> = LPooled::take();
+            caches.kernels.retain(|(id, ..), info| {
+                // CR claude for claude: [perf/low] `dead` is a slice that
+                // FusionCtx::forget_def appends to on every deleted lambda and that only
+                // FusionCtx::link drains. A rebind that reuses its BoundKey's kernels, or a
+                // slot that reuses its prototype's table, never links, so a long-running
+                // program grows it without bound, and the next link pays dead.contains per
+                // cached kernel (O(kernels x dead)). Collect it into an
+                // LPooled<AHashSet<LambdaId>> here, and drain it at a cycle's start
+                // (FusionCtx::relocate_kernels running em.forget and jit.forget when
+                // nothing is in flight). Found by reading; not run. (f-jit-04)
+                let gone = dead.contains(id);
+                if gone {
+                    kernels.insert(kernel_abi::kernel_key(&info.kernel));
+                }
+                !gone
+            });
+            let mut records = self.records.as_ref().map(|r| r.0.lock());
+            caches.by_kernel.retain(|key, body| {
+                let gone = kernels.contains(key);
+                if gone && let Some(records) = records.as_mut() {
+                    records.remove(&body.func_id);
+                    records.remove(&body.thunk_id);
+                }
+                !gone
+            });
+        }
         // only a cached body or its thunk is named after its link
         let named: LPooled<AHashSet<u32>> = caches
             .by_kernel
@@ -1356,22 +1386,6 @@ pub struct Jit {
     retired: usize,
     /// The arena a fresh generation reserves first.
     arena: usize,
-    /// Every compiled kernel body and spill thunk, by its id in [`Names`]; a
-    /// caller's relocations name callees through it.
-    // CR claude for claude: [bug/critical] These records are keyed by FuncId, but
-    // FuncIds are numbered per Emission. fusion::fuse_instance gives a NonEmitting
-    // context (a forked branch binding a dynamic call at run time, or a compile_each
-    // prebind task) a fresh local Emission whose Names restart at the helper table's
-    // end. Its link then inserts and removes records at ids the root emission's cached
-    // lambda bodies still name, so a later root compile that calls a cached kernel
-    // installs the forked bind's body in its place. Under GRAPHIX_PAR=force a REPL
-    // session computes cube(4)+1 where it wrote sq(4)+1, and segfaults when the two
-    // signatures differ. Scope the id-to-record map to the emission that numbered it
-    // (keep it in Emission, dropped with a local one, and pass it to install_compiled
-    // and Jit::forget). Pin it with a bind in a forked branch followed by a root
-    // compile. probe: design/review-2026-11-16/repro/f-jit-emission-id-collision.sh
-    // (f-jit-01)
-    records: BTreeMap<FuncId, Recorded>,
     /// The batch compiling while emission goes on; it installs before
     /// any later batch.
     in_flight: Option<InFlight>,
@@ -1389,6 +1403,7 @@ pub struct Jit {
 /// A batch whose functions compile on threads of their own.
 struct InFlight {
     pending: Vec<Pending>,
+    records: Records,
     compiled: std::thread::JoinHandle<Vec<Result<Compiled>>>,
 }
 
@@ -1409,7 +1424,6 @@ impl Jit {
             generation,
             retired: 0,
             arena,
-            records: BTreeMap::new(),
             in_flight: None,
             restored: Vec::new(),
             entries: Vec::new(),
@@ -1432,20 +1446,20 @@ impl Jit {
     /// and install its regions, giving each its entry. Its regions are
     /// spliced and emission accepted them, so a failure is a JIT bug that
     /// no graph could run past: it panics.
-    pub(crate) fn link(&mut self, mut pending: Vec<Pending>) {
+    pub(crate) fn link(&mut self, mut pending: Vec<Pending>, records: Records) {
         let _profile = profile::phase(Phase::Link);
         self.finish_in_flight();
         if pending.is_empty() {
             return;
         }
         let compiled = backend_all(&*self.shared.isa, take_functions(&mut pending));
-        self.install_or_panic(pending, compiled)
+        self.install_or_panic(pending, compiled, &records)
     }
 
     /// Start compiling everything emitted since the last link on threads
     /// of its own, while emission goes on; it installs at the next link
     /// or batch, so no region of it has its entry before then.
-    pub(crate) fn link_batch(&mut self, mut pending: Vec<Pending>) {
+    pub(crate) fn link_batch(&mut self, mut pending: Vec<Pending>, records: Records) {
         let _profile = profile::phase(Phase::Link);
         self.finish_in_flight();
         if pending.is_empty() {
@@ -1462,21 +1476,21 @@ impl Jit {
         match compiled {
             Ok(compiled) => {
                 tx.send(work).expect("the batch thread waits for its work");
-                self.in_flight = Some(InFlight { pending, compiled })
+                self.in_flight = Some(InFlight { pending, records, compiled })
             }
             Err(_) => {
                 let compiled = backend_all(&*self.shared.isa, work);
-                self.install_or_panic(pending, compiled)
+                self.install_or_panic(pending, compiled, &records)
             }
         }
     }
 
     fn finish_in_flight(&mut self) {
-        let Some(InFlight { pending, compiled }) = self.in_flight.take() else {
+        let Some(InFlight { pending, records, compiled }) = self.in_flight.take() else {
             return;
         };
         match compiled.join() {
-            Ok(compiled) => self.install_or_panic(pending, compiled),
+            Ok(compiled) => self.install_or_panic(pending, compiled, &records),
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
@@ -1485,8 +1499,10 @@ impl Jit {
         &mut self,
         pending: Vec<Pending>,
         compiled: Vec<Result<Compiled>>,
+        records: &Records,
     ) {
-        if let Err(e) = self.install_compiled(pending, compiled) {
+        let mut records = records.0.lock();
+        if let Err(e) = self.install_compiled(pending, compiled, &mut records) {
             panic!("the JIT could not link emitted code: {e:#}")
         }
     }
@@ -1495,6 +1511,7 @@ impl Jit {
         &mut self,
         pending: Vec<Pending>,
         compiled: Vec<Result<Compiled>>,
+        records: &mut BTreeMap<FuncId, Recorded>,
     ) -> Result<()> {
         let mut compiled = compiled.into_iter();
         let mut next = || compiled.next().expect("one result per function");
@@ -1523,7 +1540,7 @@ impl Jit {
                             tid,
                             &[],
                             &chunk.consts,
-                            &self.records,
+                            records,
                             &mut callees,
                         )?;
                         chunk_records.push(Arc::new(BodyRecord {
@@ -1550,7 +1567,7 @@ impl Jit {
                         tid,
                         &chunk_ids,
                         &consts,
-                        &self.records,
+                        records,
                         &mut callees,
                     )?;
                     let thunk = match thunk {
@@ -1593,11 +1610,20 @@ impl Jit {
                     });
                     match tid {
                         Some(tid) => {
-                            self.records.insert(tid, Recorded::Thunk(record.clone()));
+                            let prev =
+                                records.insert(tid, Recorded::Thunk(record.clone()));
+                            if prev.is_some() {
+                                bail!(
+                                    "duplicate thunk FuncId {tid:?} in emission records"
+                                );
+                            }
                         }
                         None => parents.push(p.id),
                     }
-                    self.records.insert(p.id, Recorded::Body(record));
+                    let prev = records.insert(p.id, Recorded::Body(record));
+                    if prev.is_some() {
+                        bail!("duplicate body FuncId {:?} in emission records", p.id);
+                    }
                 }
                 PendingOf::Wrapper { entry } => {
                     let relocs = self.shared.record_relocs(
@@ -1606,7 +1632,7 @@ impl Jit {
                         None,
                         &[],
                         &[],
-                        &self.records,
+                        records,
                         &mut callees,
                     )?;
                     let record = Arc::new(BodyRecord {
@@ -1625,7 +1651,7 @@ impl Jit {
             }
         }
         for id in parents.drain(..) {
-            self.records.remove(&id);
+            records.remove(&id);
         }
         let wrappers: LPooled<Vec<Arc<BodyRecord>>> =
             regions.iter().map(|(w, _)| w.clone()).collect();
@@ -1677,17 +1703,13 @@ impl Jit {
         }
     }
 
-    /// The records held, by id and by the current generation.
+    /// The records held by the current generation.
     pub(crate) fn retained(&self) -> usize {
-        self.records.len() + self.generation.as_ref().map_or(0, |g| g.loaded.len())
+        self.generation.as_ref().map_or(0, |g| g.loaded.len())
     }
 
-    /// Forget the records of `funcs`, bodies and thunks no cache hands
-    /// out any more, and drop the code no kernel reaches.
-    pub(crate) fn forget(&mut self, funcs: &[FuncId]) {
-        for id in funcs {
-            self.records.remove(id);
-        }
+    /// Drop the code no kernel or emission record reaches.
+    pub(crate) fn sweep(&mut self) {
         if let Some(g) = &mut self.generation {
             g.sweep();
             self.relocate |= g.mostly_dead();

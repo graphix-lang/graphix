@@ -1,8 +1,18 @@
+use anyhow::Result;
+use arcstr::{ArcStr, literal};
+use compact_str::format_compact;
+use graphix_compiler::{ParMode, expr::Load, rt::RegistrationImage};
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, is},
+    testing::{
+        Collect, FuseExpect, Mode, TestCtx, config, fixture_runtime, is, next_update,
+        updates_until,
+    },
 };
 use netidx_value::Value;
+use poolshark::local::LPooled;
+use std::fmt::Write;
+use tokio::sync::{mpsc, oneshot};
 
 run!(
     tail_rebind_wildcard_formal_capture_name,
@@ -33,3 +43,160 @@ run!(
     is(Value::I64(100));
     FuseExpect::Jit
 );
+
+#[tokio::test]
+async fn forked_bind_emission_ids_do_not_collide() -> Result<()> {
+    for mode in Mode::ALL {
+        // Same-signature collision: root caches `sq`, forked bind compiles `cube`,
+        // later root compile calls `sq` and must not land in `cube`.
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let _d0 = ctx.rt.compile(literal!("let sq = |x: i64| x * x + 1")).await?;
+        let _d1 = ctx.rt.compile(literal!("let cube = |x: i64| x * x * x")).await?;
+        let r0 = ctx.rt.compile(literal!("once(sq(5) + 1)")).await?;
+        let v0 = next_update(&ctx.rt, &mut rx, r0.exprs[0].id).await?;
+        assert_eq!(v0, Value::I64(27), "{mode:?}");
+        let _d2 = ctx
+            .rt
+            .compile(literal!(
+                "let g = |p: i64| { let u = once(cube(p) + 2); let v = once(cube(p) + 3); u + v }"
+            ))
+            .await?;
+        let _d3 = ctx.rt.compile(literal!("let h = |p: i64| p")).await?;
+        let _d4 = ctx.rt.compile(literal!("let x = 1")).await?;
+        let _d5 = ctx.rt.compile(literal!("let f = select x { 1 => g, _ => h }")).await?;
+        let r1 = ctx.rt.compile(literal!("(f(2), 0)")).await?;
+        let v1 = next_update(&ctx.rt, &mut rx, r1.exprs[0].id).await?;
+        assert_eq!(format_compact!("{v1}"), "[i64:21, i64:0]", "{mode:?}");
+        let r2 = ctx.rt.compile(literal!("once(sq(4) + 1)")).await?;
+        let v2 = next_update(&ctx.rt, &mut rx, r2.exprs[0].id).await?;
+        assert_eq!(v2, Value::I64(18), "{mode:?}");
+        ctx.shutdown().await;
+
+        // Mismatched-ABI collision: forked bind compiles an Array-taking callee at the
+        // FuncId where root cached `sq(i64)`.
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let _d0 = ctx.rt.compile(literal!("let sq = |x: i64| x * x + 1")).await?;
+        let _d1 = ctx
+            .rt
+            .compile(literal!("let alen = |a: Array<i64>| array::len(a) + 1"))
+            .await?;
+        let r0 = ctx.rt.compile(literal!("once(sq(5) + 1)")).await?;
+        let v0 = next_update(&ctx.rt, &mut rx, r0.exprs[0].id).await?;
+        assert_eq!(v0, Value::I64(27), "{mode:?}");
+        let _d2 = ctx
+            .rt
+            .compile(literal!(
+                "let g = |p: i64| { let u = once(alen([p, p]) + 2); let v = once(alen([p]) + 3); u + v }"
+            ))
+            .await?;
+        let _d3 = ctx.rt.compile(literal!("let h = |p: i64| p")).await?;
+        let _d4 = ctx.rt.compile(literal!("let x = 1")).await?;
+        let _d5 = ctx.rt.compile(literal!("let f = select x { 1 => g, _ => h }")).await?;
+        let r1 = ctx.rt.compile(literal!("(f(2), 0)")).await?;
+        let v1 = next_update(&ctx.rt, &mut rx, r1.exprs[0].id).await?;
+        assert_eq!(format_compact!("{v1}"), "[i64:10, i64:0]", "{mode:?}");
+        let r2 = ctx.rt.compile(literal!("once(sq(4) + 1)")).await?;
+        let v2 = next_update(&ctx.rt, &mut rx, r2.exprs[0].id).await?;
+        assert_eq!(v2, Value::I64(18), "{mode:?}");
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_image_par_dynamic_module_in_collection() -> Result<()> {
+    let program = r#"
+        let n = 0;
+        select n { k if k < 12 => n <- k + 1, _ => never() };
+        let app = |x: i64| x + 8;
+        let xs = select n % 4 { 0 => [1, 2, 3], 1 => [], 2 => [4, 5], _ => [4, 5, 6] };
+        let r = array::map(xs, |i| {
+            let st = mod foo dynamic {
+                sig { use super::app; val f: fn(x: i64) -> i64 };
+                source "let f = |y| app(y) + [i]"
+            };
+            foo::f(10)
+        });
+        (n, r)
+    "#;
+    // Cold run writes the fused program image.
+    let (tx, mut rx) = mpsc::channel(16);
+    let (reg_tx, _reg_rx) = oneshot::channel();
+    let (prog_tx, prog_rx) = oneshot::channel();
+    let cfg = config(tx, crate::TEST_REGISTER, vec![], |ctx| {
+        ctx.control.set_par_mode(ParMode::Force);
+    })?
+    .program(Load::Text(program.into()))
+    .registration(RegistrationImage::save(reg_tx))
+    .program_image(prog_tx);
+    let ctx = TestCtx::start(cfg).await?;
+    let image = prog_rx.await??.image;
+    let compiled = ctx.rt.program().await?.expect("program compiled");
+    let cold = updates_until(
+        &ctx.rt,
+        &mut rx,
+        compiled.exprs.last().unwrap().id,
+        Collect::Settled,
+    )
+    .await?;
+    ctx.shutdown().await;
+
+    // Warm run restores the image and mixes forked collection binds with a later root compile
+    // calling the same outer function `app`.
+    let (tx, mut rx) = mpsc::channel(16);
+    let cfg = config(tx, crate::TEST_REGISTER, vec![], |ctx| {
+        ctx.control.set_par_mode(ParMode::Force);
+    })?
+    .registration(RegistrationImage::load(image));
+    let ctx = TestCtx::start(cfg).await?;
+    assert!(ctx.rt.env_stats().await?.restored, "warm run must restore image");
+    let compiled = ctx.rt.program().await?.expect("program restored");
+    let warm = updates_until(
+        &ctx.rt,
+        &mut rx,
+        compiled.exprs.last().unwrap().id,
+        Collect::Settled,
+    )
+    .await?;
+    assert_eq!(warm, cold);
+    assert_eq!(
+        format_compact!("{}", warm.last().unwrap()),
+        "[i64:12, [i64:19, i64:20, i64:21]]"
+    );
+    let root_call = ctx.rt.compile(literal!("once(app(10) + 1)")).await?;
+    let root_val = next_update(&ctx.rt, &mut rx, root_call.exprs[0].id).await?;
+    assert_eq!(root_val, Value::I64(19));
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_bind_exact_link_batch_regions() -> Result<()> {
+    let mut src = LPooled::<String>::take();
+    src.push_str("{\nlet sq = |x: i64| x * x + 1;\nlet g = |p: i64| {\n");
+    for i in 0..255 {
+        writeln!(src, "  let a{i} = once(sq(p) + {i});").unwrap();
+    }
+    src.push_str("  a0");
+    for i in 1..255 {
+        write!(src, " + a{i}").unwrap();
+    }
+    src.push_str(
+        "\n};\nlet h = |p: i64| p;\nlet x = 1;\nlet f = select x { 1 => g, _ => h };\nf(2)\n}",
+    );
+    let src = ArcStr::from(src.as_str());
+    for mode in Mode::ALL {
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let res = ctx.rt.compile(src.clone()).await?;
+        let val = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+        assert_eq!(val, Value::I64(33660), "{mode:?}");
+        if !mode.node_walk() {
+            assert_eq!(ctx.rt.fusion_stats().await?.fused, 256, "{mode:?}");
+        }
+        ctx.shutdown().await;
+    }
+    Ok(())
+}

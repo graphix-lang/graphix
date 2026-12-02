@@ -437,6 +437,10 @@ enum JitSlot {
 
 enum EmissionSlot {
     Root(Option<emit::Emission>),
+    /// A throwaway emission for a run-time bind in a non-emitting task:
+    /// its records live with it and drop after its link, and its link
+    /// leaves `dead` for the task's join to hand back to the root.
+    Local(Option<emit::Emission>),
     Task(emit::Emission),
     NonEmitting,
 }
@@ -444,7 +448,7 @@ enum EmissionSlot {
 impl EmissionSlot {
     fn as_ref(&self) -> Option<&emit::Emission> {
         match self {
-            Self::Root(em) => em.as_ref(),
+            Self::Root(em) | Self::Local(em) => em.as_ref(),
             Self::Task(em) => Some(em),
             Self::NonEmitting => None,
         }
@@ -452,7 +456,7 @@ impl EmissionSlot {
 
     fn as_mut(&mut self) -> Option<&mut emit::Emission> {
         match self {
-            Self::Root(em) => em.as_mut(),
+            Self::Root(em) | Self::Local(em) => em.as_mut(),
             Self::Task(em) => Some(em),
             Self::NonEmitting => None,
         }
@@ -556,7 +560,9 @@ impl FusionCtx {
                 .expect("a fusion task's parent emits")
                 .join(task),
             EmissionSlot::NonEmitting => (),
-            EmissionSlot::Root(_) => panic!("a root emission cannot join as a task"),
+            EmissionSlot::Root(_) | EmissionSlot::Local(_) => {
+                panic!("a root or local emission cannot join as a task")
+            }
         }
     }
 
@@ -637,8 +643,12 @@ impl FusionCtx {
     ) -> anyhow::Result<MappedMutexGuard<'_, emit::Emission>> {
         let mut em = self.emission.lock();
         match &mut *em {
-            EmissionSlot::Root(root @ None) => *root = Some(self.jit()?.emission()),
-            EmissionSlot::Root(Some(_)) | EmissionSlot::Task(_) => (),
+            EmissionSlot::Root(slot @ None) | EmissionSlot::Local(slot @ None) => {
+                *slot = Some(self.jit()?.emission())
+            }
+            EmissionSlot::Root(Some(_))
+            | EmissionSlot::Local(Some(_))
+            | EmissionSlot::Task(_) => (),
             EmissionSlot::NonEmitting => {
                 anyhow::bail!("a non-emitting compile task cannot emit")
             }
@@ -661,28 +671,41 @@ impl FusionCtx {
     /// fusion task's count for nothing, it does not link.
     pub(crate) fn unlinked(&self) -> usize {
         match &*self.emission.lock() {
-            EmissionSlot::Root(Some(em)) => em.unlinked(),
+            EmissionSlot::Root(Some(em)) | EmissionSlot::Local(Some(em)) => em.unlinked(),
             EmissionSlot::Root(None)
+            | EmissionSlot::Local(None)
             | EmissionSlot::Task(_)
             | EmissionSlot::NonEmitting => 0,
         }
     }
 
     /// Compile and install every region fused since the last link; a
-    /// region's kernel has its entry from here on. Then forget what the
-    /// definitions deleted since can no longer call, and the code no
-    /// kernel reaches.
+    /// region's kernel has its entry from here on. For a root context,
+    /// also forget what the definitions deleted since can no longer call
+    /// and sweep code no kernel reaches.
     pub(crate) fn link(&mut self) {
         self.with_jit(emit::Jit::link);
-        let EmissionSlot::Root(Some(em)) = self.emission.get_mut() else {
-            return self.dead.clear();
-        };
-        let mut jit = self.jit.lock();
-        let JitSlot::Built(jit) = &mut *jit else { return };
-        let mut funcs: LPooled<Vec<cranelift_module::FuncId>> = LPooled::take();
-        em.forget(&self.dead, &mut funcs);
-        self.dead.clear();
-        jit.forget(&funcs);
+        match self.emission.get_mut() {
+            EmissionSlot::Root(Some(em)) => {
+                em.forget(&self.dead);
+                self.dead.clear();
+                let mut jit = self.jit.lock();
+                if let JitSlot::Built(jit) = &mut *jit {
+                    jit.sweep();
+                }
+            }
+            EmissionSlot::Root(None) => {
+                self.dead.clear();
+                let mut jit = self.jit.lock();
+                if let JitSlot::Built(jit) = &mut *jit {
+                    jit.sweep();
+                }
+            }
+            EmissionSlot::Local(_) => (),
+            EmissionSlot::Task(_) | EmissionSlot::NonEmitting => {
+                panic!("only a root or local context links")
+            }
+        }
     }
 
     /// Of the failures a run-time bind recorded from `mark` on, keep those
@@ -782,18 +805,24 @@ impl FusionCtx {
         self.with_jit(emit::Jit::link_batch)
     }
 
-    fn with_jit(&mut self, f: impl FnOnce(&mut emit::Jit, Vec<emit::Pending>)) {
-        let pending = match self.emission.get_mut() {
-            EmissionSlot::Root(Some(em)) => em.take_pending(),
-            EmissionSlot::Root(None) => Vec::new(),
+    fn with_jit(
+        &mut self,
+        f: impl FnOnce(&mut emit::Jit, Vec<emit::Pending>, emit::Records),
+    ) {
+        let work = match self.emission.get_mut() {
+            EmissionSlot::Root(Some(em)) | EmissionSlot::Local(Some(em)) => {
+                Some(em.take_pending())
+            }
+            EmissionSlot::Root(None) | EmissionSlot::Local(None) => None,
             EmissionSlot::Task(_) | EmissionSlot::NonEmitting => {
-                panic!("only a root context links")
+                panic!("only a root or local context links")
             }
         };
+        let Some((pending, records)) = work else { return };
         let mut jit = self.jit.lock();
         let JitSlot::Built(jit) = &mut *jit else { return };
         let retired = jit.retired();
-        f(jit, pending);
+        f(jit, pending, records);
         self.stats.jit_generations += jit.retired() - retired;
     }
 
@@ -1672,20 +1701,6 @@ fn calls_a_function(node: &Node) -> bool {
 /// at its [`BoundKey`]. An instance whose walk fused nothing is walked
 /// again only when `asserted`: an assertion the bind reaches is checked
 /// by the walk.
-// CR claude for claude: [bug/critical] A dynamic module declared in a collection
-// callback, whose loaded body calls a function of the program, segfaults on a warm
-// image start under forked evaluation: the region fused here for the loaded function
-// calls what should be the outside function's kernel and lands in a function that reads
-// its first argument as a pointer (rdi = 2, the init word; the argument sits in r8). In
-// the crashing runs GRAPHIX_DBG_KERNELS shows the callee's kernel built once per slot
-// in the cycle after every earlier caller was deleted, and the next region defined
-// reuses it without building. Seen with GRAPHIX_PAR=auto and GRAPHIX_PAR_T up to 400,
-// the fuzzer's JitPar session pair; not with --no-cache, GRAPHIX_PAR=off or force, or
-// the calibrated threshold on this small program. Find whether the region links a
-// callee the eviction swept or one another branch's emission defined, and make a link
-// to a callee that is not installed a panic. probe:
-// design/review-2026-11-16/repro/x-dyn-modules-warm-par-segv.sh (and
-// x-dyn-modules-warm-par-segv-fuzz.gx under graphix-fuzz check) (x-dyn-modules-01)
 pub(crate) fn fuse_instance(
     ctx: &mut CompileCtx,
     top_id: ExprId,
@@ -1706,26 +1721,9 @@ pub(crate) fn fuse_instance(
         Some(None) | None => (),
     }
     ctx.env.seed_typedef_refs();
-    // CR claude for claude: [bug/critical] A non-emitting compile task (a forked
-    // branch's bind, a slot's prebind) gets a fresh root emission here, and
-    // `Jit::emission` numbers its functions from the helper table's next id, the id the
-    // context's own emission started at. `Jit::records` is keyed by that id alone, so
-    // this task's link replaces the records of kernel bodies the context's emission
-    // still hands out from its cache, and removes one where the task's region parent
-    // takes the id. A later region that calls such a cached kernel links against
-    // another function's code: under GRAPHIX_PAR=force `g(a) + 2` answers with the
-    // kernel of `f` (18 for 1007), and where the two differ in ABI the process dies of
-    // SIGSEGV. The same link also forgets the task's `dead` list against the temporary
-    // emission and clears it, so the context's emission never forgets those
-    // definitions. Build a throwaway emission's records in a map of its own in
-    // `Jit::install_compiled` (nothing names them after its link) and leave `dead` for
-    // the join; pin a forced-fork bind followed by a root bind that calls a cached
-    // kernel. probe:
-    // design/review-2026-11-16/repro/f-mod-lowering-local-emission-ids.sh (and the
-    // script form, f-mod-lowering-local-emission-ids.gx) (f-mod-lowering-01)
     let local = matches!(*ctx.fusion.emission.lock(), EmissionSlot::NonEmitting);
     if local {
-        *ctx.fusion.emission.get_mut() = EmissionSlot::Root(None);
+        *ctx.fusion.emission.get_mut() = EmissionSlot::Local(None);
     }
     let top = ctx.fusion.top_id.replace(top_id);
     // CR claude for claude: [perf/low] The bound instance is walked as a prototype
@@ -1742,16 +1740,10 @@ pub(crate) fn fuse_instance(
     // (f-mod-lowering-04)
     let result = TypeMemo::scope(|| share::fuse_prototype(ctx, |ctx| apply.fuse(ctx)));
     ctx.fusion.top_id = top;
-    // CR claude for claude: [bug/high] unlinked() counts only pending wrappers. When
-    // this bind's last region brings them to LINK_BATCH, link_batch moves them all into
-    // the in-flight batch, unlinked() is 0, and this link is skipped. The batch never
-    // installs, and the instance's kernels hit the assert in WrappedKernel::fn_ptr ('a
-    // kernel runs after its fusion pass links') in the same cycle; any multiple of 256
-    // regions in one bind does it. Call ctx.fusion.link() unconditionally here, since
-    // Jit::link finishes the in-flight batch and returns early on an empty pending.
-    // Alternatively, make FusionCtx::unlinked count the in-flight batch. probe:
-    // design/review-2026-11-16/repro/f-jit-runtime-bind-batch-unlinked.gx (f-jit-02)
-    if ctx.fusion.unlinked() > 0 {
+    if matches!(
+        *ctx.fusion.emission.get_mut(),
+        EmissionSlot::Root(Some(_)) | EmissionSlot::Local(Some(_))
+    ) {
         ctx.fusion.link();
     }
     if local {
@@ -2157,5 +2149,21 @@ mod tests {
             root.join(fork);
         }
         assert!(root.dead.is_empty(), "{} dead definitions kept", root.dead.len());
+    }
+
+    #[test]
+    fn local_emission_link_preserves_dead_definitions_for_join() {
+        let mut root = FusionCtx::new();
+        let _ = root.emission().expect("root emission builds");
+        let mut fork = root.fork();
+        let dead = LambdaId::new();
+        fork.forget_def(dead);
+        *fork.emission.get_mut() = EmissionSlot::Local(None);
+        let _ = fork.emission().expect("local emission builds");
+        fork.link();
+        *fork.emission.get_mut() = EmissionSlot::NonEmitting;
+        assert_eq!(fork.dead, [dead]);
+        root.join(fork);
+        assert_eq!(root.dead, [dead]);
     }
 }
