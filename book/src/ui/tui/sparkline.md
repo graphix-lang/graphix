@@ -51,7 +51,7 @@ simulated CPU value over netidx, so you can run it without any
 external publisher. Drop the `publish` call and point the subscribe at
 a real path to chart live data instead — for example, the output of:
 
-```
+```bash
 top -b | \
 grep --line-buffered Cpu | \
 awk '{ printf("/local/metrics/cpu|f64|%s\n", 100 - $8); fflush() }' | \

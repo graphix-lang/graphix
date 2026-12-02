@@ -22,7 +22,7 @@ graphix
 
 You'll see a prompt that looks like this:
 
-```
+```text
 Welcome to the graphix shell
 Press ctrl-c to get the prompt back, ctrl-\ to reset the session, ctrl-d to exit, and tab for help
 〉
@@ -30,7 +30,7 @@ Press ctrl-c to get the prompt back, ctrl-\ to reset the session, ctrl-d to exit
 
 The REPL evaluates expressions and shows you both the type and the value. The output format is:
 
-```
+```text
 -: Type
 value
 ```

@@ -148,7 +148,7 @@ Drop the file on your `load-path` and require it:
 
 To install the tree-sitter grammar:
 
-```
+```text
 M-x graphix-ts-mode-install-grammar
 ```
 

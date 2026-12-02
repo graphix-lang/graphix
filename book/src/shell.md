@@ -248,7 +248,7 @@ graphix /home/user/myproject/src/main.gx
 This automatically adds `/home/user/myproject/src` to the module path. Any `.gx` files in that directory can be loaded as modules.
 
 For example, if you have:
-```
+```text
 /home/user/myproject/src/
   main.gx
   utils.gx
@@ -270,7 +270,7 @@ The shell will find `utils.gx` and `math.gx` because they're in the same directo
 When you run a local directory, the shell looks for `main.gx` in that directory and executes it. The directory is also added to the module search path.
 
 For example, with this structure:
-```
+```text
 /home/user/myproject/src/
   main.gx
   utils.gx
@@ -360,7 +360,7 @@ Understanding module resolution makes it straightforward to structure larger pro
 
 For small to medium projects, keep all `.gx` files in a single directory:
 
-```
+```text
 myproject/
   main.gx
   ui.gx
@@ -379,7 +379,7 @@ The module resolution will automatically find the other `.gx` files in `myprojec
 
 For larger projects, use directory hierarchies:
 
-```
+```text
 myproject/
   main.gx
   ui/
@@ -419,7 +419,7 @@ To share code across multiple projects, use the init directory or `GRAPHIX_MODPA
 
 Place shared modules in your platform's init directory (e.g., `~/.local/share/graphix` on Linux):
 
-```
+```text
 ~/.local/share/graphix/
   common.gx
   mylib.gx

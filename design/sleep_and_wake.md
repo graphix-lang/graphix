@@ -76,8 +76,9 @@ bottom is no write. A kernel holds no such binding (`strict_fusion.md`). Pins:
   state. A configuration memo (`FastMemo`) survives
   sleep: it is a pure function of the config argument.
 - **Restart builtins and queues keep their state** across a sleep (`once`, `take`, `skip`, `uniq`,
-  `hold`, `count`). `queue` and `iterq` take back what they sent but had not received (`InFlight`) and
-  send it again from the wake. `filter` keeps its pending value.
+  `hold`, `count`). `queue`, `iterq` and `array::group` take back what they sent through `set_var`
+  and had not received (`InFlight` / `GroupInFlight`), and send or re-feed it from the wake. `filter`
+  keeps its pending value.
 - **Rebirth is a seq step's.** `Apply::reborn` (a no-op by default) starts a builtin's state afresh; a
   call site calls it before an update that follows its sleep under a born view
   (`CallSite::update_call`), which only a seq step's next run is. `BuiltInLambda` forwards it.

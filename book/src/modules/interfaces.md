@@ -259,7 +259,7 @@ or a setter function.
 For module hierarchies, each level can have its own interface. Here's an example
 structure:
 
-```
+```text
 mylib/
   mod.gx      # Root implementation
   mod.gxi     # Root interface

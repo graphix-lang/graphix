@@ -19,7 +19,7 @@ println("the struct s is [s]")
 
 will print
 
-```
+```text
 the struct s is {bar: 42, foo: "I am foo"}
 ```
 

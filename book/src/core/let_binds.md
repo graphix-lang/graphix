@@ -10,7 +10,7 @@ let x = 2 + 2 + x;
 let y = x + 1
 ```
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 
@@ -40,7 +40,7 @@ let x: [i64, null] = 1;
 let y: string = x;
 ```
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 

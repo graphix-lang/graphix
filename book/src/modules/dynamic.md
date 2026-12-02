@@ -37,7 +37,7 @@ select status {
 
 running this we get,
 
-```
+```text
 $ graphix test.gx
 2
 ```

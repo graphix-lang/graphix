@@ -17,7 +17,7 @@ optionally the interface at `/libs/graphix/strops.gxi`.
 
 Here is a simple example,
 
-```
+```text
 $ ls
 m.gx  test.gx
 ```
@@ -38,7 +38,7 @@ let hello = "hello world"
 
 running this we get,
 
-```
+```text
 $ graphix test.gx
 "hello world"
 ```
@@ -51,7 +51,7 @@ Graphix init directory. The syntax is a comma separated list of paths. Paths
 that start with `netidx:` are netidx paths, otherwise file paths are expected. The comma separator can be escaped with `\`.
 For example,
 
-```
+```bash
 GRAPHIX_MODPATH=netidx:/foo,/home/user/graphix-modules,/very/str\,ange/path
 ```
 
@@ -84,7 +84,7 @@ on. You can use this to load commonly used utilities in the repl automatically.
 We can publish the same code as the files example in netidx and use it in
 Graphix directly. First lets publish it,
 
-```
+```text
 $ printf \
   "/local/graphix/test.gx|string|%s\n/local/graphix/m.gx|string|%s" \
   "$(tr \n ' ' <test.gx)" "$(tr \n ' ' <m.gx)" \
@@ -95,7 +95,7 @@ Graphix doesn't care about whitespaces like newline, so we can just translate
 them to spaces to avoid confusing the command line publisher. Lets see if we
 published successfully.
 
-```
+```text
 $ netidx subscriber /local/graphix/test.gx
 /local/graphix/test.gx|string|"mod m;  m::hello"
 ```
@@ -103,7 +103,7 @@ $ netidx subscriber /local/graphix/test.gx
 Looks good, now lets run the code. We need to add to the resolve path to tell
 the Graphix shell where it should look for modules.
 
-```
+```text
 $ GRAPHIX_MODPATH=netidx:/local/graphix graphix netidx:/local/graphix/test.gx
 "hello world"
 ```
@@ -115,7 +115,7 @@ create a directory `m` and in it a file called `mod.gx` and a file called `n.gx`
 Optionally, you can add interface files (`mod.gxi`, `n.gxi`) to define the public
 API of each module.
 
-```
+```text
 $ find .
 .
 ./m
@@ -145,7 +145,7 @@ let hello = "hello world"
 
 if we run the program we get,
 
-```
+```text
 $ graphix test.gx
 "hello world"
 ```
@@ -155,7 +155,7 @@ $ graphix test.gx
 Module hierarchies in netidx work the same as in the file system. To replicate
 the above example we'd publish,
 
-```
+```text
 /lib/graphix/test.gx     <- the contents of test.gx
 /lib/graphix/m/mod.gx    <- the contents of m/mod.gx
 /lib/graphix/m/mod.gxi   <- the contents of m/mod.gxi (optional)

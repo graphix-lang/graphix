@@ -152,7 +152,7 @@ produce an `ArithError`. The compiler knows both, and if you were to omit one of
 them, then the example would not compile.
 Suppose we remove the pattern for ArrayIndexError, we would get,
 
-```
+```text
 Error: in file test.gx
 
 Caused by:

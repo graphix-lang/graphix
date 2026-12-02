@@ -4,19 +4,19 @@
 
 Create a new package with:
 
-```
+```bash
 graphix package create mylib
 ```
 
 Or specify a directory:
 
-```
+```bash
 graphix package create mylib --dir ~/projects
 ```
 
 This creates a `graphix-package-mylib` directory with the following structure:
 
-```
+```text
 graphix-package-mylib/
   Cargo.toml
   README.md
@@ -762,7 +762,7 @@ since a call to it does not fuse.
 
 Packages are published to crates.io like any other Rust crate:
 
-```
+```bash
 cd graphix-package-mylib
 cargo publish
 ```

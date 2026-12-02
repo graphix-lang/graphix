@@ -29,7 +29,7 @@ mechanism, except it is ... somewhat less ugly to look at.
 
 From your package directory:
 
-```
+```bash
 cd graphix-package-mylib
 graphix package build-standalone
 ```

@@ -81,7 +81,7 @@ len(a)
 
 and when we run this we get,
 
-```
+```text
 $ graphix test.gx
 5
 ```
@@ -97,7 +97,7 @@ len(a)
 
 this results in,
 
-```
+```text
 $ graphix test.gx
 4
 ```
@@ -139,7 +139,7 @@ len(a)
 
 This will output
 
-```
+```text
 $ graphix test.gx
 5
 3
@@ -192,7 +192,7 @@ Now suppose we have published
 
 This program will always return "baz2"
 
-```
+```text
 $ graphix text.gx
 "baz2"
 ```
@@ -226,7 +226,7 @@ f(path)
 
 This will sequence the subscriptions and result in,
 
-```
+```text
 $ test.gx
 "baz0"
 "baz1"
@@ -267,7 +267,7 @@ does, which entering the arm does not make it do.
 
 Now we can see our very verbose and inefficient `len` is now correct
 
-```
+```text
 $ graphix cycle_iter.gx
 5
 3

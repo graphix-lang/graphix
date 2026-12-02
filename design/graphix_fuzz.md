@@ -606,7 +606,8 @@ whole corpus through `check` in-process; the corpus is embedded in the
 binary, so a campaign's gate (`soak.sh` runs `regress` once before it
 launches the soak, which then skips its own: `GRAPHIX_FUZZ_GATED`)
 carries the count of pins it verified. The gate then runs `gen-check 200
-1`, which fails below a 95% compile rate (`GEN_CHECK_FLOOR`): a generator
+1` and `gen-check --reactive 200 1`, each failing below a 95% compile
+rate (`GEN_CHECK_FLOOR`): a generator
 template that turned ill-typed wastes subjects no finding reports, and a
 campaign's progress lines count the subjects both builds refused.
 `regress` also compiles every pin once more in JIT mode, compile only,

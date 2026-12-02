@@ -15,7 +15,7 @@ represent paths data can take through the program. A simple expression like,
 
 will compile to a graph like
 
-```
+```text
          
 const(2) ──> + <── const(2)
          
@@ -32,7 +32,7 @@ x * 10
 
 compiles to a graph like
 
-```
+```text
                                   const(10)
                                       │
                                       │
@@ -49,7 +49,7 @@ printed again (the shell prints a program's value each time it
 changes). If the published value of "/foo" is initially 10, and
 then the value of "/foo" changes to 5 then the program will print.
 
-```
+```text
 100
 50
 ```

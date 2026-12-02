@@ -95,7 +95,7 @@ println("[v]")
 
 Running this program will output,
 
-```
+```text
 $ graphix test.gx
 0
 1

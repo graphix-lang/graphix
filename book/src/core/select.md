@@ -3,7 +3,7 @@
 Select lets us create a graph node with multiple possible output paths that
 will choose one path for each value based on a set of conditions. Kind of like,
 
-```
+```text
                      ┌─────────────────────> if foo > 0 => ...
                      │
                      │
@@ -149,7 +149,7 @@ This program will print 42, 15, 7 and then wait. The compiler will check that
 you have handled all the possible cases. If we remove the null case from this
 select we will get a compile error.
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 
@@ -178,7 +178,7 @@ select x {
 Here we've added an `f64` match case, but the argument type can never contain an
 `f64` so we will get a compile error.
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 
@@ -211,7 +211,7 @@ select x {
 This will fail with a missing match case because the `i64` pattern is guarded
 and no unguarded pattern exists that matches `i64`.
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 
@@ -286,7 +286,7 @@ select a {
 
 This program will print,
 
-```
+```text
 $ graphix test.gx
 `Ok((1, 2, [3, 4]))
 `Short([1])
@@ -393,7 +393,7 @@ let rec sum = |l: List<i64>, acc: i64| -> i64 select l {
 sum([<1, 2, 3, 4>], 0)
 ```
 
-```
+```text
 $ graphix test.gx
 10
 ```
@@ -443,7 +443,7 @@ select a {
 
 does some 2d bounds checking, and will output
 
-```
+```text
 $ graphix test.gx
 `VWall
 `HWall
@@ -467,7 +467,7 @@ select a {
 }
 ```
 
-```
+```text
 $ graphix test.gx
 `VWall
 `HWall
@@ -528,7 +528,7 @@ let f = |x| select (x, 0) { (`J, _) => 1, (`M, _) => 2 };
 f(`K)
 ```
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 
@@ -575,7 +575,7 @@ select v {
 
 produces
 
-```
+```text
 $ graphix test.gx
 "it's bare, no argument"
 "it has an arg 42"
@@ -598,7 +598,7 @@ select v {
 
 yields
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 
@@ -625,7 +625,7 @@ select (0, 5) {
 }
 ```
 
-```
+```text
 $ graphix or.gx
 5
 ```
@@ -712,7 +712,7 @@ select a {
 
 produces
 
-```
+```text
 $ graphix test.gx
 5
 ```

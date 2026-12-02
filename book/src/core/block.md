@@ -27,7 +27,7 @@ outside the block scope. Blocks are valid anywhere an expression is
 valid, and they are just expressions. They will become very important
 when we introduce lambda expressions.
 
-```
+```text
 $ graphix test.gx
 Error: in file test.gx
 

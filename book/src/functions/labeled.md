@@ -64,7 +64,7 @@ f(g, 42)
 
 outputs
 
-```
+```text
 $ graphix test.gx
 84
 ```

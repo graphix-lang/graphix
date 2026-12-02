@@ -61,10 +61,11 @@ first cycle, it starts nothing until one fires
   A third state, absent without bottom, would show the state through the
   wake; it would be a new tag in the bottom algebra and the JIT's discs,
   which nothing has needed.
-- **State** (the restart builtins, `queue`, `iterq`, `queuefn`,
+- **State** (the restart builtins, `queue`, `iterq`, `array::group`, `queuefn`,
   `filter`, `hold`):
-  kept. A queue takes back what it sent through its reply variable and
-  had not received (`InFlight`), and sends it again from the wake.
+  kept. `queue`, `iterq`, and `array::group` take back what they sent
+  through their reply or argument variable and had not received
+  (`InFlight` / `GroupInFlight`), and send or re-feed it from the wake.
 
 A builtin starts afresh only where it is born again: `Apply::reborn`,
 which a call site runs before an update that follows its sleep under a
@@ -82,7 +83,7 @@ then hold no answer: the last one was the last run's.
 | `after_idle` | cancels a pending wait; clears its output | resumes a pending wait |
 | `throttle` | pauses the pending emission (its timer starts again at the next update); keeps the held value and the window the last emission opened; clears the output | — |
 | `range`, `iter` | remints the delivery ID (the stream in flight is aborted); clears the output | — |
-| `queue`, `iterq` | takes back sent-undelivered values; keeps contents and credits | sends again |
+| `queue`, `iterq`, `array::group` | takes back sent-undelivered values (or in-flight `set_var` element); keeps contents, credits, and group state | sends or feeds again |
 | `queuefn` | keeps the queue and its credit; a sleeping wrapper site's calls keep their place, released at its wake | — |
 | `once`, `take`, `skip`, `uniq`, `hold`, `count`, `filter` | nothing | — |
 | net subscribe, list/list_table, publish, publish_rpc, `write` | detaches; clears the output | re-attaches over standing args (`write` writes only on a value fire) |

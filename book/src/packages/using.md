@@ -30,7 +30,7 @@ The standard library packages (`core`, `str`, `array`, `map`, `re`, `rand`,
 
 Search crates.io for packages matching a query:
 
-```
+```bash
 graphix package search http
 ```
 
@@ -41,20 +41,20 @@ package name, version, and description.
 
 Install a package from crates.io:
 
-```
+```bash
 graphix package add mypackage
 ```
 
 Install with a Cargo version requirement (a bare version means `^1.2.0`; prefix with `=` to pin an exact release):
 
-```
+```bash
 graphix package add mypackage@1.2.0
 graphix package add mypackage@=1.2.0
 ```
 
 Install from a local path (useful during development):
 
-```
+```bash
 graphix package add mypackage --path /home/user/mypackage
 ```
 
@@ -63,7 +63,7 @@ graphix package add mypackage --path /home/user/mypackage
 If your organization uses a private Cargo registry instead of crates.io, use
 the `--skip-crates-io-check` flag to bypass the crates.io validation:
 
-```
+```bash
 graphix package add mypackage@1.0.0 --skip-crates-io-check
 ```
 
@@ -73,7 +73,7 @@ mechanism.
 
 ## Removing Packages
 
-```
+```bash
 graphix package remove mypackage
 ```
 
@@ -90,7 +90,7 @@ dependency). This is by design -- Cargo manages the dependency graph.
 
 ## Listing Installed Packages
 
-```
+```bash
 graphix package list
 ```
 
@@ -101,7 +101,7 @@ third-party packages with their versions or paths.
 
 If you manually edit the packages file, you can trigger a rebuild:
 
-```
+```bash
 graphix package rebuild
 ```
 
@@ -123,7 +123,7 @@ delete `Cargo.lock` and run `graphix package rebuild`.)
 
 To update graphix and your packages to their latest versions:
 
-```
+```bash
 graphix package update
 ```
 

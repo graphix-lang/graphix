@@ -119,7 +119,7 @@ map(list, |x| x * 2)
 
 will not compile — the import is local to the block:
 
-```
+```text
 $ graphix test.gx
 Error: in file "test.gx"
 
@@ -161,7 +161,7 @@ let list = {
 
 prints
 
-```
+```text
 $ graphix test.gx
 ([2, 4, 6, 8, 10], "hello you called map!")
 ```

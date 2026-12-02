@@ -291,7 +291,7 @@ nothing at all, and each call's `'e` is whatever its `f` throws.
 We can see a more practical example in the type of `array::map` (this
 implementation of which I will not repeat here), which is,
 
-```
+```graphix,ignore
 fn(a: Array<'a>, f: fn(x: 'a) -> 'b throws 'e) -> Array<'b> throws 'e
 ```
 
@@ -311,7 +311,7 @@ let f = |x, y| x + y
 
 The shell prints its type as
 
-```
+```text
 fn<'a: Number + Singleton>(x: 'a, y: 'a) -> 'a
 ```
 
