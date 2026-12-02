@@ -194,12 +194,15 @@ impl<'a> Completer<'a> {
         };
         let mut fields = fields_of(&bind.typ);
         for name in rest {
-            let field = fields.iter().flat_map(|f| f.iter()).find(|(n, _, _)| n == name);
+            let field = fields
+                .iter()
+                .flat_map(|f| f.iter())
+                .find(|(n, _, _)| n.as_str() == name.as_str());
             fields = field.and_then(|(_, typ, _)| fields_of(typ));
         }
         let fields = fields.iter().flat_map(|f| f.iter());
         fields
-            .filter(|(name, _, _)| name.starts_with(&typed.path))
+            .filter(|(name, _, _)| name.starts_with(typed.path.as_str()))
             .map(|(name, typ, _)| CompletionItem {
                 label: name.to_string(),
                 kind: Some(CompletionItemKind::FIELD),
@@ -246,7 +249,7 @@ impl<'a> Completer<'a> {
         };
         let mut items = vec![];
         let mut seen: AHashSet<&str> = AHashSet::default();
-        let prefix: Vec<&str> = at.prefix.iter().map(|s| s.as_str()).collect();
+        let prefix: LPooled<Vec<&str>> = at.prefix.iter().map(|s| s.as_str()).collect();
         let module = match self.env.use_anchor(&self.scope, &prefix) {
             Ok(Some(anchor)) => anchor.path(),
             Ok(None) => {
@@ -262,7 +265,7 @@ impl<'a> Completer<'a> {
                 names.dedup();
                 let names = names.iter().filter(|n| !n.contains("::"));
                 items.extend(names.map(|n| item(n, CompletionItemKind::MODULE, None)));
-                items.retain(|i| i.label.starts_with(&at.partial));
+                items.retain(|i| i.label.starts_with(at.partial.as_str()));
                 return items;
             }
             Err(_) => return vec![],
@@ -308,7 +311,7 @@ impl<'a> Completer<'a> {
         if at.in_group {
             items.push(item("self", CompletionItemKind::KEYWORD, None));
         }
-        items.retain(|i| i.label.starts_with(&at.partial));
+        items.retain(|i| i.label.starts_with(at.partial.as_str()));
         items.sort_by(|a, b| a.label.cmp(&b.label));
         items
     }
@@ -319,7 +322,7 @@ impl<'a> Completer<'a> {
         let mut items = vec![];
         let mut seen: AHashSet<CompactString> = AHashSet::default();
         if !typed.path.contains("::") {
-            for b in self.locals().filter(|b| b.name.starts_with(&typed.path)) {
+            for b in self.locals().filter(|b| b.name.starts_with(typed.path.as_str())) {
                 if seen.insert(b.name.clone()) {
                     items.push(self.bind_item(&b.name, b));
                 }

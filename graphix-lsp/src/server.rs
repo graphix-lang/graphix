@@ -9,31 +9,60 @@ use crate::{
 };
 use anyhow::Result;
 use log::info;
-use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use lsp_server::{
+    Connection, ErrorCode, Message, Notification, Request, RequestId, Response,
+};
 use lsp_types::{
     CompletionOptions, CompletionParams, CompletionResponse, DidChangeTextDocumentParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentSymbolParams,
-    DocumentSymbolResponse, GotoDefinitionParams, GotoDefinitionResponse, HoverParams,
-    HoverProviderCapability, InitializeParams, InitializeResult, OneOf,
-    PositionEncodingKind, PublishDiagnosticsParams, ReferenceParams, SaveOptions,
-    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    DidChangeWatchedFilesParams, DidChangeWatchedFilesRegistrationOptions,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentSymbolParams, DocumentSymbolResponse, FileSystemWatcher, GlobPattern,
+    GotoDefinitionParams, GotoDefinitionResponse, HoverParams, HoverProviderCapability,
+    InitializeParams, InitializeResult, OneOf, PositionEncodingKind,
+    PublishDiagnosticsParams, ReferenceParams, Registration, RegistrationParams,
+    SaveOptions, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
     TextDocumentSyncOptions, Uri, WorkspaceSymbolParams,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{path::PathBuf, sync::Arc};
 
-/// Prefer UTF-32 when the client supports it: our cursor logic counts
-/// `char`s, and UTF-16 (the LSP default) diverges on non-BMP characters.
-// CR claude for claude: [readability/low] The doc above says UTF-16 'diverges on
-// non-BMP characters', but every position is translated at the boundary (`LineIndex`,
-// `ServerState::decode`/`encode`), and UTF-16 answers are correct with non-BMP
-// characters on the line. Fix: keep only why UTF-32 is preferred (its columns are char
-// columns, so a conversion is a count). Probe: hover, definition and diagnostics over a
-// line holding two U+1D49C characters returned correct UTF-16 and UTF-32 columns.
-// (lsp-09)
+/// Prefer UTF-32 when the client supports it: its columns are char columns, so
+/// position conversion is a count.
 fn select_position_encoding(init: &InitializeParams) -> Option<PositionEncodingKind> {
     let offered = init.capabilities.general.as_ref()?.position_encodings.as_ref()?;
     offered.iter().find(|e| **e == PositionEncodingKind::UTF32).cloned()
+}
+
+fn offers_dynamic_file_watch(init: &InitializeParams) -> bool {
+    init.capabilities
+        .workspace
+        .as_ref()
+        .and_then(|w| w.did_change_watched_files)
+        .and_then(|d| d.dynamic_registration)
+        .unwrap_or(false)
+}
+
+fn register_file_watcher(connection: &Connection) -> Result<()> {
+    let options = DidChangeWatchedFilesRegistrationOptions {
+        watchers: vec![FileSystemWatcher {
+            glob_pattern: GlobPattern::String("**/*.{gx,gxi}".into()),
+            kind: None,
+        }],
+    };
+    let params = RegistrationParams {
+        registrations: vec![Registration {
+            id: "graphix-watch-files".into(),
+            method: "workspace/didChangeWatchedFiles".into(),
+            register_options: Some(serde_json::to_value(options)?),
+        }],
+    };
+    let req = Request::new(
+        RequestId::from("graphix-watch-files".to_string()),
+        "client/registerCapability".into(),
+        params,
+    );
+    connection.sender.send(Message::Request(req))?;
+    Ok(())
 }
 
 fn server_capabilities(
@@ -99,6 +128,9 @@ where
             server_info: None,
         })?,
     )?;
+    if offers_dynamic_file_watch(&init) {
+        register_file_watcher(&connection)?;
+    }
     let completion =
         init.capabilities.text_document.as_ref().and_then(|td| {
             td.completion.as_ref()?.completion_item.as_ref()?.snippet_support
@@ -269,11 +301,147 @@ fn handle_notification(state: &mut ServerState, not: Notification) -> Diagnostic
                 return state.close_document(&p.text_document.uri);
             }
         }
-        // the disk changed, through the editor or anything else
-        "textDocument/didSave" | "workspace/didChangeWatchedFiles" => {
+        "textDocument/didSave" => {
+            if let Some(p) = params::<DidSaveTextDocumentParams>(not) {
+                return state.saved_document(&p.text_document.uri);
+            }
+            return state.saved();
+        }
+        "workspace/didChangeWatchedFiles" => {
+            if let Some(p) = params::<DidChangeWatchedFilesParams>(not) {
+                return state.watched_files_changed(&p.changes);
+            }
             return state.saved();
         }
         method => info!("unhandled notification: {method}"),
     }
     vec![]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graphix_types::{env::Env, expr::BufferOverrides};
+    use lsp_types::{
+        ClientCapabilities, DidChangeWatchedFilesClientCapabilities, InitializedParams,
+        WorkspaceClientCapabilities,
+    };
+    use std::path::Path;
+
+    struct DummyBackend;
+
+    impl LspBackend for DummyBackend {
+        fn env(&self) -> Env {
+            Env::default()
+        }
+
+        fn typecheck_project(
+            &self,
+            _root: &Path,
+            _package: Option<arcstr::ArcStr>,
+        ) -> Result<crate::Checked> {
+            Ok(crate::Checked { env: Env::default(), ide: Default::default() })
+        }
+
+        fn buffer_overrides(&self) -> BufferOverrides {
+            BufferOverrides::default()
+        }
+    }
+
+    fn run_handshake(dynamic_watch: bool) -> Vec<Message> {
+        let (client, server) = Connection::memory();
+        let handle =
+            std::thread::spawn(move || serve(server, |_| Ok(Arc::new(DummyBackend))));
+        let params = InitializeParams {
+            capabilities: ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
+                    did_change_watched_files: Some(
+                        DidChangeWatchedFilesClientCapabilities {
+                            dynamic_registration: Some(dynamic_watch),
+                            ..Default::default()
+                        },
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        client
+            .sender
+            .send(Message::Request(Request::new(
+                RequestId::from(1),
+                "initialize".into(),
+                params,
+            )))
+            .unwrap();
+        let mut received = Vec::new();
+        received.push(client.receiver.recv().unwrap());
+        client
+            .sender
+            .send(Message::Notification(Notification::new(
+                "initialized".into(),
+                InitializedParams {},
+            )))
+            .unwrap();
+        if dynamic_watch {
+            let msg = client.receiver.recv().unwrap();
+            if let Message::Request(ref req) = msg {
+                client
+                    .sender
+                    .send(Message::Response(Response::new_ok(req.id.clone(), ())))
+                    .unwrap();
+            }
+            received.push(msg);
+        }
+        client
+            .sender
+            .send(Message::Request(Request::new(
+                RequestId::from(2),
+                "shutdown".into(),
+                (),
+            )))
+            .unwrap();
+        received.push(client.receiver.recv().unwrap());
+        client
+            .sender
+            .send(Message::Notification(Notification::new("exit".into(), ())))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+        received
+    }
+
+    #[test]
+    fn dynamic_file_watcher_is_registered_only_when_offered() {
+        let with_watch = run_handshake(true);
+        let reg = with_watch
+            .iter()
+            .find_map(|m| match m {
+                Message::Request(r) if r.method == "client/registerCapability" => Some(r),
+                _ => None,
+            })
+            .expect("expected client/registerCapability request");
+        let params: RegistrationParams =
+            serde_json::from_value(reg.params.clone()).unwrap();
+        assert_eq!(params.registrations.len(), 1);
+        assert_eq!(params.registrations[0].method, "workspace/didChangeWatchedFiles");
+        let opts: DidChangeWatchedFilesRegistrationOptions = serde_json::from_value(
+            params.registrations[0].register_options.clone().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(opts.watchers.len(), 1);
+        assert_eq!(
+            opts.watchers[0].glob_pattern,
+            GlobPattern::String("**/*.{gx,gxi}".into())
+        );
+
+        let without_watch = run_handshake(false);
+        assert!(
+            !without_watch.iter().any(|m| matches!(
+                m,
+                Message::Request(r) if r.method == "client/registerCapability"
+            )),
+            "unexpected registration when client did not offer dynamicRegistration"
+        );
+    }
 }

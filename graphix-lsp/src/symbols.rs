@@ -7,7 +7,6 @@ use crate::{
     state::ServerState,
     text::zero_based,
     uri::{path_to_uri, uri_to_path},
-    workspace::{FileKind, summarize},
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
@@ -19,10 +18,7 @@ use graphix_types::{
 use lsp_types::{
     DocumentSymbol, Location, Position, Range, SymbolInformation, SymbolKind, Uri,
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::PathBuf;
 
 #[derive(Debug)]
 pub(crate) struct Symbol {
@@ -63,42 +59,34 @@ pub(crate) fn of_sig(sig: &graphix_types::expr::Sig) -> Vec<Symbol> {
 
 /// The top-level declarations of a parsed `.gx`.
 pub(crate) fn of_exprs(exprs: &[graphix_types::expr::Expr]) -> Vec<Symbol> {
-    let item = |e: &graphix_types::expr::Expr| {
+    let mut out = Vec::new();
+    for e in exprs {
         let end = e.end.get();
         match &e.kind {
             ExprKind::Bind(b) => match (&b.pattern, &b.value.kind) {
                 (StructurePattern::Bind(name), ExprKind::Lambda(_)) => {
-                    Some(sym(name, SymbolKind::FUNCTION, e.pos, end))
+                    out.push(sym(name, SymbolKind::FUNCTION, e.pos, end))
                 }
                 (StructurePattern::Bind(name), _) => {
-                    Some(sym(name, SymbolKind::VARIABLE, e.pos, end))
+                    out.push(sym(name, SymbolKind::VARIABLE, e.pos, end))
                 }
-                // CR claude for claude: [bug/low] A top-level `let` whose pattern is
-                // not a bare name (`let (lo, hi) = ..`, `let {x, y} = ..`) yields no
-                // symbol, so its names are missing from the outline and from
-                // workspace/symbol. Fix: emit a VARIABLE symbol for each name
-                // `StructurePattern::with_bound_names` gives, at that name's position.
-                // probe: design/review-2026-11-16/repro/lsp-destructured-symbols.py
-                // (lsp-05)
-                (_, _) => None,
+                (pat, _) => pat.with_bound_names(&mut |name| {
+                    out.push(sym(name, SymbolKind::VARIABLE, e.pos, end))
+                }),
             },
             ExprKind::TypeDef(td) => {
-                Some(sym(&td.name, SymbolKind::TYPE_PARAMETER, e.pos, end))
+                out.push(sym(&td.name, SymbolKind::TYPE_PARAMETER, e.pos, end))
             }
             ExprKind::Module { name, .. } => {
-                Some(sym(name, SymbolKind::MODULE, e.pos, end))
+                out.push(sym(name, SymbolKind::MODULE, e.pos, end))
             }
-            ExprKind::Trait(t) => Some(sym(&t.name, SymbolKind::INTERFACE, e.pos, end)),
-            _ => None,
+            ExprKind::Trait(t) => {
+                out.push(sym(&t.name, SymbolKind::INTERFACE, e.pos, end))
+            }
+            _ => (),
         }
-    };
-    exprs.iter().filter_map(item).collect()
-}
-
-/// The top-level declarations of an open buffer, a program unless it is
-/// an interface; none when it does not parse.
-fn declared(path: &Path, text: ArcStr) -> Arc<[Symbol]> {
-    summarize(path, FileKind::of(path).unwrap_or(FileKind::Gx), text).1
+    }
+    out
 }
 
 impl ServerState {
@@ -125,8 +113,7 @@ impl ServerState {
         let typ = |s: &Symbol| {
             binds.get(&(s.at, s.name.as_str())).map(|t| display_type(t).to_string())
         };
-        let symbols = declared(&file, doc.text.clone());
-        symbols
+        doc.symbols
             .iter()
             .map(|s| {
                 let selection_range = self.name_range(&lines, s);
@@ -173,11 +160,7 @@ impl ServerState {
             // an open buffer is parsed; every other file's symbols are the
             // scan's
             let (uri, text, symbols) = match self.documents.get(path) {
-                Some(doc) => {
-                    let text = doc.text.clone();
-                    let symbols = declared(path, text.clone());
-                    (doc.uri.clone(), text, symbols)
-                }
+                Some(doc) => (doc.uri.clone(), doc.text.clone(), doc.symbols.clone()),
                 None => {
                     let Some(wf) = self.workspace.files.get(path) else { continue };
                     let Some(uri) = path_to_uri(path) else { continue };
@@ -204,5 +187,44 @@ impl ServerState {
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graphix_types::expr::{Origin, Source, parser};
+
+    #[test]
+    fn destructured_top_level_lets_yield_variable_symbols_at_each_name() {
+        let src = "\
+let (lo, hi) = (1, 2);
+let { x, y } = { x: 3, y: 4 };
+let [head, tail..] = [1, 2, 3];
+let all@ (a, b) = (5, 6);
+let f = |n| n + 1;
+";
+        let ori = Origin::new(None, Source::File(PathBuf::from("test.gx")), src.into());
+        let exprs = parser::parse(ori).unwrap();
+        let syms = of_exprs(&exprs);
+        let got: Vec<(&str, SymbolKind, i32, i32)> = syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.at.line, s.at.column))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("lo", SymbolKind::VARIABLE, 1, 6),
+                ("hi", SymbolKind::VARIABLE, 1, 10),
+                ("x", SymbolKind::VARIABLE, 2, 7),
+                ("y", SymbolKind::VARIABLE, 2, 10),
+                ("tail", SymbolKind::VARIABLE, 3, 12),
+                ("head", SymbolKind::VARIABLE, 3, 6),
+                ("all", SymbolKind::VARIABLE, 4, 5),
+                ("a", SymbolKind::VARIABLE, 4, 11),
+                ("b", SymbolKind::VARIABLE, 4, 14),
+                ("f", SymbolKind::FUNCTION, 5, 5),
+            ]
+        );
     }
 }

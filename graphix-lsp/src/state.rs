@@ -9,18 +9,25 @@
 use crate::{
     diagnostics::{error_leaf_message, error_location},
     position::{LineIndex, LineIndexes, PositionEncoding},
+    symbols::Symbol,
     text::{extent, zero_based},
     uri::{path_to_uri, uri_to_path},
-    workspace::{WorkspaceModel, detect_package_scope, scan},
+    workspace::{
+        FileKind, WorkspaceFile, WorkspaceModel, build_projects, detect_package_scope,
+        load_file_fresh, scan_files, summarize,
+    },
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use graphix_types::{
     env::Env,
-    expr::{BufferOverrides, Origin, Source, parser},
+    expr::{BufferOverrides, MODULE_LAYOUTS, Origin, Source, parser},
     ide::Ide,
 };
-use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Uri};
+use lsp_types::{
+    Diagnostic, DiagnosticSeverity, FileChangeType, FileEvent, Position, Range, Uri,
+};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,6 +39,8 @@ pub struct Document {
     pub uri: Uri,
     pub version: i32,
     pub text: ArcStr,
+    pub(crate) mod_decls: Vec<ArcStr>,
+    pub(crate) symbols: Arc<[Symbol]>,
 }
 
 /// A successful check of one root: the environment it left and every
@@ -93,6 +102,10 @@ pub struct ServerState {
     pub(crate) documents: AHashMap<PathBuf, Document>,
     backend: Arc<dyn LspBackend>,
     workspace_roots: Vec<PathBuf>,
+    /// Parent directories scanned on demand when `workspace_roots` is empty.
+    ad_hoc_roots: AHashSet<PathBuf>,
+    /// Files known from disk scans and incremental file notifications.
+    disk_files: AHashMap<PathBuf, WorkspaceFile>,
     pub(crate) workspace: WorkspaceModel,
     /// Every root an open document is checked under.
     roots: AHashMap<PathBuf, Root>,
@@ -113,12 +126,17 @@ impl ServerState {
         snippet_support: bool,
         position_encoding: PositionEncoding,
     ) -> Self {
+        let disk_files =
+            scan_files(&workspace_roots, &AHashMap::default(), &AHashSet::default());
+        let workspace = build_projects(disk_files.clone(), &disk_files);
         Self {
             base_env: backend.env(),
             documents: AHashMap::default(),
             backend,
-            workspace: scan(&workspace_roots, &WorkspaceModel::default()),
             workspace_roots,
+            ad_hoc_roots: AHashSet::default(),
+            disk_files,
+            workspace,
             roots: AHashMap::default(),
             published: AHashMap::default(),
             dirty: AHashSet::default(),
@@ -145,19 +163,6 @@ impl ServerState {
     /// The roots a file is checked under: every project containing it,
     /// else the file itself. An interface is checked with its
     /// implementation, and is a root of its own only before it has one.
-    // CR claude for claude: [bug/medium] The roots of a file come only from the disk
-    // scan's file_to_projects, so an open buffer's `mod` declarations, and a buffer not
-    // yet saved, never place a module in its project. A new unsaved module, or any
-    // module opened with no workspace folder, is checked as a script on its own:
-    // `super::` is refused and hover/definition answer nothing, while the open parent's
-    // check reads the same buffer and accepts it. And when an unsaved root buffer adds
-    // `mod b;`, edits to b.gx never dirty that root, so its diagnostics and hovers stay
-    // stale until a save. Fix: overlay open documents on the project graph (summarize
-    // each buffer in place of the disk file, add documents not on disk, rebuild when a
-    // buffer's `mod` declarations change), and with no workspace folder scan each open
-    // document's directory. probe:
-    // design/review-2026-11-16/repro/x-lsp-probe-new-module-is-a-script.py
-    // (x-lsp-probe-01)
     fn roots_of(&self, path: &Path) -> Vec<PathBuf> {
         if path.extension().is_some_and(|e| e == "gxi") {
             let gx = path.with_extension("gx");
@@ -174,75 +179,264 @@ impl ServerState {
         }
     }
 
+    /// Rebuild `self.workspace` by overlaying open document buffers on top of
+    /// `self.disk_files`, returning the previous model.
+    fn rebuild_workspace(&mut self) -> WorkspaceModel {
+        let mut files = self.disk_files.clone();
+        for (path, doc) in &self.documents {
+            if let Some(kind) = FileKind::of(path) {
+                files.insert(
+                    path.clone(),
+                    WorkspaceFile {
+                        path: path.clone(),
+                        kind,
+                        mod_decls: doc.mod_decls.clone(),
+                        text: doc.text.clone(),
+                        symbols: doc.symbols.clone(),
+                        modified: None,
+                    },
+                );
+            }
+        }
+        let workspace = build_projects(files, &self.disk_files);
+        std::mem::replace(&mut self.workspace, workspace)
+    }
+
+    fn scan_roots(&self) -> Vec<PathBuf> {
+        if !self.workspace_roots.is_empty() {
+            self.workspace_roots.clone()
+        } else {
+            self.ad_hoc_roots.iter().cloned().collect()
+        }
+    }
+
+    fn project_files<'w>(
+        w: &'w WorkspaceModel,
+        root: &Path,
+    ) -> Option<&'w AHashSet<PathBuf>> {
+        w.projects.iter().find(|p| p.root == root).map(|p| &p.files)
+    }
+
+    /// Dirty every live root that has never been checked, is not in any
+    /// project, or whose project file set changed relative to `old`.
+    fn dirty_changed_projects(&mut self, old: &WorkspaceModel) {
+        let stale: Vec<PathBuf> = self
+            .live()
+            .into_iter()
+            .filter(|root| {
+                let (before, after) = (
+                    Self::project_files(old, root),
+                    Self::project_files(&self.workspace, root),
+                );
+                !self.roots.contains_key(root) || after.is_none() || before != after
+            })
+            .collect();
+        self.dirty.extend(stale);
+    }
+
+    /// Whether any `mod name;` declared by `path` resolves to a file that now
+    /// exists on disk outside `self.workspace.files` (e.g. a newly created
+    /// symlink or file).
+    fn has_newly_resolvable_mod(&self, path: &Path, mod_decls: &[ArcStr]) -> bool {
+        if mod_decls.is_empty() {
+            return false;
+        }
+        let parent = path.parent();
+        let stem_dir = path
+            .file_stem()
+            .filter(|s| *s != "mod")
+            .and_then(|s| parent.map(|p| p.join(s)));
+        for name in mod_decls {
+            for dir in parent.into_iter().chain(stem_dir.as_deref()) {
+                for (imp, _) in MODULE_LAYOUTS {
+                    let candidate = dir.join(format_compact!("{name}{imp}").as_str());
+                    if !self.workspace.files.contains_key(&candidate)
+                        && candidate.is_file()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Every root an open document is checked under.
     fn live(&self) -> AHashSet<PathBuf> {
         self.documents.keys().flat_map(|p| self.roots_of(p)).collect()
     }
 
-    /// Open or change a document: its roots are checked again, and the
-    /// roots it moved another file off are retired.
+    /// Open or change a document: overlay its buffer on the project graph,
+    /// mark its roots dirty, and retire any roots no open document needs.
     pub fn set_document(&mut self, uri: Uri, text: String, version: i32) -> Diagnostics {
         self.last_active = Some(uri.clone());
         let Some(path) = uri_to_path(&uri) else { return vec![] };
         let text = ArcStr::from(text);
         self.backend.buffer_overrides().lock().insert(path.clone(), text.clone());
-        self.dirty.extend(self.roots_of(&path));
-        self.documents.insert(path, Document { uri, version, text });
-        self.retire()
-    }
-
-    /// Stop tracking a document: the roots it kept are checked again or,
-    /// when nothing open needs them, retired.
-    pub fn close_document(&mut self, uri: &Uri) -> Diagnostics {
-        let Some(path) = uri_to_path(uri) else { return vec![] };
-        self.documents.remove(&path);
-        self.backend.buffer_overrides().lock().remove(&path);
-        let live = self.live();
-        for root in self.roots_of(&path) {
-            if live.contains(&root) {
-                self.dirty.insert(root);
+        let kind = FileKind::of(&path).unwrap_or(FileKind::Gx);
+        let (mod_decls, symbols) =
+            std::panic::catch_unwind(|| summarize(&path, kind, text.clone()))
+                .unwrap_or_default();
+        let mut graph_changed = false;
+        if self.workspace_roots.is_empty()
+            && let Some(parent) = path.parent()
+            && self.ad_hoc_roots.insert(parent.to_path_buf())
+        {
+            let found = scan_files(
+                &[parent.to_path_buf()],
+                &self.disk_files,
+                &AHashSet::default(),
+            );
+            self.disk_files.extend(found);
+            graph_changed = true;
+        }
+        if FileKind::of(&path).is_some() {
+            let prev = self.workspace.files.get(&path);
+            if prev.is_none_or(|wf| wf.mod_decls != mod_decls) {
+                graph_changed = true;
             }
         }
+        let old_roots = self.roots_of(&path);
+        self.documents.insert(
+            path.clone(),
+            Document {
+                uri,
+                version,
+                text: text.clone(),
+                mod_decls,
+                symbols: symbols.clone(),
+            },
+        );
+        if graph_changed {
+            let old = self.rebuild_workspace();
+            self.dirty_changed_projects(&old);
+        } else if let Some(wf) = self.workspace.files.get_mut(&path) {
+            wf.text = text;
+            wf.symbols = symbols;
+        }
+        self.dirty.extend(old_roots);
+        self.dirty.extend(self.roots_of(&path));
         self.retire()
     }
 
-    /// Disk changed: the project graph may have, and a root reads what
-    /// changed unless the file is open (a check reads its buffer). A root
-    /// whose project gained or lost a file, or holds a file changed on
-    /// disk, is checked again; one in no project reads what the scan does
-    /// not see, so it always is. A root that stopped being one is retired.
-    // CR claude for claude: [risk/low] The server never registers a file watcher (no
-    // client/registerCapability for workspace/didChangeWatchedFiles), so only the VS
-    // Code extension, which watches on its own, reports disk changes. In Neovim, Helix
-    // or Zed, a module changed on disk outside the editor stays unchecked until some
-    // save. That save then pays a full rescan of every workspace root: measured with
-    // /home/eric/proj as the root, 3.5-4.3 s per save during which nothing is answered.
-    // Fix: register `**/*.{gx,gxi}` when the client offers dynamicRegistration, and
-    // make this incremental: re-summarize only the changed paths, and walk only for
-    // creations and deletions. probe:
-    // design/review-2026-11-16/repro/x-lsp-probe-no-file-watch.py (x-lsp-probe-06)
+    /// Stop tracking a document: remove its overlay, mark live roots that
+    /// depended on it dirty, and retire any roots nothing open needs.
+    pub fn close_document(&mut self, uri: &Uri) -> Diagnostics {
+        let Some(path) = uri_to_path(uri) else { return vec![] };
+        let old_roots = self.roots_of(&path);
+        let closed = self.documents.remove(&path);
+        self.backend.buffer_overrides().lock().remove(&path);
+        let graph_changed = match (&closed, self.disk_files.get(&path)) {
+            (Some(doc), Some(disk)) => doc.mod_decls != disk.mod_decls,
+            (Some(_), None) => FileKind::of(&path).is_some(),
+            (None, _) => false,
+        };
+        if graph_changed {
+            let old = self.rebuild_workspace();
+            self.dirty_changed_projects(&old);
+        } else if let Some(disk) = self.disk_files.get(&path)
+            && let Some(wf) = self.workspace.files.get_mut(&path)
+        {
+            *wf = disk.clone();
+        }
+        self.dirty.extend(old_roots);
+        self.dirty.extend(self.roots_of(&path));
+        self.retire()
+    }
+
+    /// One document was saved to disk: re-summarize only that path without
+    /// walking the workspace.
+    pub fn saved_document(&mut self, uri: &Uri) -> Diagnostics {
+        self.watched_files_changed(&[FileEvent {
+            uri: uri.clone(),
+            typ: FileChangeType::CHANGED,
+        }])
+    }
+
+    /// Files changed on disk: `CHANGED` events re-summarize only the named
+    /// paths; `CREATED` or `DELETED` events walk the workspace roots (reusing
+    /// unchanged cached files) to pick up new or removed modules.
+    pub fn watched_files_changed(&mut self, changes: &[FileEvent]) -> Diagnostics {
+        if changes.is_empty() {
+            return vec![];
+        }
+        let needs_walk = changes.iter().any(|ev| {
+            ev.typ != FileChangeType::CHANGED
+                || uri_to_path(&ev.uri).is_none_or(|p| FileKind::of(&p).is_none())
+        });
+        if needs_walk {
+            let explicit: AHashSet<PathBuf> =
+                changes.iter().filter_map(|ev| uri_to_path(&ev.uri)).collect();
+            return self.rescan_disk(&explicit);
+        }
+        let mut graph_changed = false;
+        let mut changed_non_open: Vec<PathBuf> = Vec::new();
+        for ev in changes {
+            let Some(path) = uri_to_path(&ev.uri) else { continue };
+            let Some(kind) = FileKind::of(&path) else { continue };
+            let open = self.documents.contains_key(&path);
+            match load_file_fresh(&path, kind) {
+                None => {
+                    if self.disk_files.remove(&path).is_some() {
+                        graph_changed = true;
+                    }
+                    if !open {
+                        changed_non_open.push(path);
+                    }
+                }
+                Some(wf) => {
+                    if self.has_newly_resolvable_mod(&path, &wf.mod_decls) {
+                        graph_changed = true;
+                    }
+                    let prev = self.disk_files.insert(path.clone(), wf.clone());
+                    if !open {
+                        if prev.is_none_or(|p| p.mod_decls != wf.mod_decls) {
+                            graph_changed = true;
+                        } else if let Some(entry) = self.workspace.files.get_mut(&path) {
+                            *entry = wf;
+                        }
+                        changed_non_open.push(path);
+                    }
+                }
+            }
+        }
+        if graph_changed {
+            let old = self.rebuild_workspace();
+            self.dirty_changed_projects(&old);
+        }
+        for path in changed_non_open {
+            self.dirty.extend(self.roots_of(&path));
+        }
+        self.retire()
+    }
+
+    /// Full disk rescan over the workspace roots (used on creations/deletions
+    /// or when no specific path is known).
     pub fn saved(&mut self) -> Diagnostics {
-        let workspace = scan(&self.workspace_roots, &self.workspace);
-        let old = std::mem::replace(&mut self.workspace, workspace);
-        let new = &self.workspace;
+        self.rescan_disk(&AHashSet::default())
+    }
+
+    fn rescan_disk(&mut self, force: &AHashSet<PathBuf>) -> Diagnostics {
+        let roots = self.scan_roots();
+        let new_disk = scan_files(&roots, &self.disk_files, force);
+        let old_disk = std::mem::replace(&mut self.disk_files, new_disk);
+        let old = self.rebuild_workspace();
         let changed = |p: &PathBuf| {
             !self.documents.contains_key(p)
-                && match (old.files.get(p), new.files.get(p)) {
-                    (Some(a), Some(b)) => a.modified != b.modified,
-                    (a, b) => a.is_some() != b.is_some(),
-                }
+                && (force.contains(p)
+                    || match (old_disk.get(p), self.disk_files.get(p)) {
+                        (Some(a), Some(b)) => a.modified != b.modified,
+                        (a, b) => a.is_some() != b.is_some(),
+                    })
         };
-        fn files<'w>(
-            w: &'w WorkspaceModel,
-            root: &Path,
-        ) -> Option<&'w AHashSet<PathBuf>> {
-            w.projects.iter().find(|p| p.root == root).map(|p| &p.files)
-        }
         let stale: Vec<PathBuf> = self
             .live()
             .into_iter()
             .filter(|root| {
-                let (before, after) = (files(&old, root), files(new, root));
+                let (before, after) = (
+                    Self::project_files(&old, root),
+                    Self::project_files(&self.workspace, root),
+                );
                 !self.roots.contains_key(root)
                     || after.is_none()
                     || before != after
@@ -484,5 +678,160 @@ impl ServerState {
     /// position.
     pub(crate) fn encode(&self, lines: &LineIndex, at: Position) -> Position {
         lines.position(at.line, at.character as usize, self.position_encoding)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uri::path_to_uri;
+    use std::sync::Mutex;
+
+    struct FakeBackend {
+        overrides: BufferOverrides,
+        checked: Mutex<Vec<PathBuf>>,
+    }
+
+    impl FakeBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                overrides: BufferOverrides::default(),
+                checked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take_checked(&self) -> Vec<PathBuf> {
+            std::mem::take(&mut *self.checked.lock().unwrap())
+        }
+    }
+
+    impl LspBackend for FakeBackend {
+        fn env(&self) -> Env {
+            Env::default()
+        }
+
+        fn typecheck_project(
+            &self,
+            root: &Path,
+            _package: Option<ArcStr>,
+        ) -> anyhow::Result<Checked> {
+            self.checked.lock().unwrap().push(root.to_path_buf());
+            Ok(Checked { env: Env::default(), ide: Ide::default() })
+        }
+
+        fn buffer_overrides(&self) -> BufferOverrides {
+            self.overrides.clone()
+        }
+    }
+
+    fn write(p: &Path, s: &str) {
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, s).unwrap();
+    }
+
+    #[test]
+    fn unsaved_module_and_unsaved_mod_decl_join_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let main_p = root.join("main.gx");
+        let b_p = root.join("b.gx");
+        write(&main_p, "let x = 1;\nx\n");
+
+        let backend = FakeBackend::new();
+        let mut state = ServerState::new(
+            backend.clone(),
+            vec![root.to_path_buf()],
+            false,
+            PositionEncoding::Utf16,
+        );
+        let main_uri = path_to_uri(&main_p).unwrap();
+        let b_uri = path_to_uri(&b_p).unwrap();
+
+        state.set_document(main_uri.clone(), "let x = 1;\nmod b;\nb::y\n".into(), 1);
+        state.flush();
+        assert_eq!(backend.take_checked(), vec![main_p.clone()]);
+
+        // Opening an unsaved module referenced by main.gx places it under main.gx,
+        // never as a standalone script root.
+        state.set_document(b_uri.clone(), "use super::x;\nlet y = x + 1;\n".into(), 1);
+        assert_eq!(state.roots_of(&b_p), vec![main_p.clone()]);
+        state.flush();
+        assert_eq!(backend.take_checked(), vec![main_p.clone()]);
+
+        // Editing b.gx dirties main.gx even though main.gx was never saved.
+        state.set_document(b_uri, "use super::x;\nlet y = x + 2;\n".into(), 2);
+        state.flush();
+        assert_eq!(backend.take_checked(), vec![main_p]);
+    }
+
+    #[test]
+    fn opening_a_module_with_no_workspace_folder_scans_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let main_p = root.join("main.gx");
+        let helper_p = root.join("helper.gx");
+        write(&main_p, "let cfg = 1;\nmod helper;\nhelper::h\n");
+        write(&helper_p, "use super::cfg;\nlet h = cfg + 1;\n");
+
+        let backend = FakeBackend::new();
+        let mut state =
+            ServerState::new(backend.clone(), vec![], false, PositionEncoding::Utf16);
+        let helper_uri = path_to_uri(&helper_p).unwrap();
+        state.set_document(helper_uri, "use super::cfg;\nlet h = cfg + 1;\n".into(), 1);
+        assert_eq!(state.roots_of(&helper_p), vec![main_p.clone()]);
+        state.flush();
+        assert_eq!(backend.take_checked(), vec![main_p]);
+    }
+
+    #[test]
+    fn changed_event_is_incremental_and_creation_rescans() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let main_p = root.join("main.gx");
+        let util_p = root.join("util.gx");
+        let extra_p = root.join("extra.gx");
+        write(&main_p, "mod util;\nutil::v\n");
+        write(&util_p, "let v = 1;\n");
+
+        let backend = FakeBackend::new();
+        let mut state = ServerState::new(
+            backend.clone(),
+            vec![root.to_path_buf()],
+            false,
+            PositionEncoding::Utf16,
+        );
+        let main_uri = path_to_uri(&main_p).unwrap();
+        let util_uri = path_to_uri(&util_p).unwrap();
+        state.set_document(main_uri.clone(), "mod util;\nutil::v\n".into(), 1);
+        state.flush();
+        backend.take_checked();
+
+        // A CHANGED event on an unopen dependency dirties its root without
+        // walking the workspace (so an unannounced extra.gx on disk is not added).
+        write(&extra_p, "let e = 1;\n");
+        write(&util_p, "let v = 2;\n");
+        state.watched_files_changed(&[FileEvent {
+            uri: util_uri,
+            typ: FileChangeType::CHANGED,
+        }]);
+        assert!(!state.workspace.files.contains_key(&extra_p));
+        state.flush();
+        assert_eq!(backend.take_checked(), vec![main_p.clone()]);
+
+        // A didSave on an open file does not recheck it or walk the workspace.
+        state.saved_document(&main_uri);
+        assert!(!state.workspace.files.contains_key(&extra_p));
+        state.flush();
+        assert!(backend.take_checked().is_empty());
+
+        // A CREATED event walks the workspace and discovers extra.gx.
+        let extra_uri = path_to_uri(&extra_p).unwrap();
+        state.watched_files_changed(&[FileEvent {
+            uri: extra_uri,
+            typ: FileChangeType::CREATED,
+        }]);
+        assert!(state.workspace.files.contains_key(&extra_p));
     }
 }

@@ -1,4 +1,5 @@
 use arcstr::ArcStr;
+use compact_str::CompactString;
 use graphix_compiler::{env::Env, expr::ModPath, typ::Type};
 use graphix_lsp::{display_type, text};
 use log::debug;
@@ -8,8 +9,8 @@ use reedline::{Completer, Span, Suggestion};
 
 #[derive(Debug)]
 enum CompletionContext {
-    Bind(Span, String),
-    ArgLbl { span: Span, function: String, arg: String },
+    Bind(Span, CompactString),
+    ArgLbl { span: Span, function: CompactString, arg: CompactString },
 }
 
 impl CompletionContext {

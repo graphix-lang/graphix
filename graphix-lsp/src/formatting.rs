@@ -36,22 +36,14 @@ pub fn handle(
     state: &ServerState,
     params: DocumentFormattingParams,
 ) -> Result<Option<Vec<TextEdit>>> {
-    let uri = &params.text_document.uri;
-    let Some(doc) = state.document(uri) else {
+    let Some(path) = uri_to_path(&params.text_document.uri) else {
         return Ok(None);
     };
-    // CR claude for claude: [dead/low] `state.document(uri)` already required
-    // uri_to_path(uri) to be Some, so the SourceKind::Program default and the `None =>
-    // FormatConfig::default()` arm below are dead, and they suggest pathless documents
-    // are formatted when they are not. Resolve the path first, look the document up by
-    // it, and call SourceKind::of_path and FormatConfig::for_file on it directly. Found
-    // by reading; not run. (x-lsp-probe-08)
-    let path = uri_to_path(uri);
-    let kind = path.as_deref().map_or(SourceKind::Program, SourceKind::of_path);
-    let cfg = match path.as_deref() {
-        Some(file) => FormatConfig::for_file(file)?,
-        None => FormatConfig::default(),
+    let Some(doc) = state.documents.get(&path) else {
+        return Ok(None);
     };
+    let kind = SourceKind::of_path(&path);
+    let cfg = FormatConfig::for_file(&path)?;
     match edits(kind, &doc.text, &cfg, state.position_encoding) {
         Ok(edits) => Ok(Some(edits)),
         Err(e) if e.is::<Refused>() => Err(e),

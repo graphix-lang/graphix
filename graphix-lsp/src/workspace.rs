@@ -6,9 +6,11 @@
 use crate::symbols::{self, Symbol};
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use graphix_types::expr::{
     Expr, ExprKind, MODULE_LAYOUTS, ModuleKind, Origin, SigKind, Source, parser,
 };
+use poolshark::local::LPooled;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -68,19 +70,11 @@ pub struct WorkspaceModel {
     pub file_to_projects: AHashMap<PathBuf, Vec<usize>>,
 }
 
-// CR claude for claude: [bug/low] The scan skips any directory with one of these names
-// (or starting with `.`) at every depth, and `resolve_mod` only finds files the scan
-// saw. So a module of that name (`mod target;` resolving to `target/mod.gx`) is in no
-// project. Opening its file checks it as a lone script, which reports '`super` goes
-// above the package root' and answers no hover, though `graphix --check` accepts the
-// program. Fix: let `resolve_mod` find a module the scan skipped by reading and
-// summarizing it on demand, as `scan` does, so a skip only keeps a directory's files
-// from being roots. probe: design/review-2026-11-16/repro/lsp-skipped-module-dir.py
-// (lsp-06)
 const SKIP_DIRS: &[&str] = &["target", "node_modules", "vendor"];
 
-/// A directory below a root that holds no modules: a build or vendor
-/// tree, or any dot-directory.
+/// A directory below a root that is not walked for project roots: a build
+/// or vendor tree, or any dot-directory. A `mod` declaration that names one
+/// still resolves its module on demand.
 fn skipped(e: &walkdir::DirEntry) -> bool {
     e.depth() > 0
         && e.file_type().is_dir()
@@ -89,11 +83,59 @@ fn skipped(e: &walkdir::DirEntry) -> bool {
             .is_some_and(|s| s.starts_with('.') || SKIP_DIRS.contains(&s))
 }
 
-/// Walk each root and collect the project graph. A file unchanged since
-/// `known` saw it is not parsed again. Per-file errors are recorded as
-/// empty `mod_decls` so a partially broken workspace still yields a
-/// graph.
-pub fn scan(roots: &[PathBuf], known: &WorkspaceModel) -> WorkspaceModel {
+fn summarize_file(
+    path: PathBuf,
+    kind: FileKind,
+    text: ArcStr,
+    modified: Option<SystemTime>,
+) -> WorkspaceFile {
+    // a file the summary cannot read has neither, never the end of the scan
+    let summary = std::panic::catch_unwind(|| summarize(&path, kind, text.clone()));
+    let (mod_decls, symbols) = summary.unwrap_or_default();
+    WorkspaceFile { path, kind, mod_decls, text, symbols, modified }
+}
+
+/// Read and summarize `path` from disk unconditionally, ignoring any cached
+/// mtime. Returns `None` when `path` is not an existing regular file.
+pub(crate) fn load_file_fresh(path: &Path, kind: FileKind) -> Option<WorkspaceFile> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    let text = std::fs::read_to_string(path).map(ArcStr::from).unwrap_or_default();
+    Some(summarize_file(path.to_path_buf(), kind, text, modified))
+}
+
+/// Load `path` from disk, reusing `known` when the mtime matches.
+fn load_file(
+    path: &Path,
+    kind: FileKind,
+    known: &AHashMap<PathBuf, WorkspaceFile>,
+) -> Option<WorkspaceFile> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    if let Some(f) = known.get(path)
+        && modified.is_some()
+        && f.modified == modified
+    {
+        return Some(f.clone());
+    }
+    let text = std::fs::read_to_string(path).map(ArcStr::from).unwrap_or_default();
+    Some(summarize_file(path.to_path_buf(), kind, text, modified))
+}
+
+/// Walk each root and collect every `.gx`/`.gxi` file under non-skipped
+/// directories. Files whose mtime matches `known` (and not listed in `force`)
+/// are reused without re-parsing.
+pub(crate) fn scan_files(
+    roots: &[PathBuf],
+    known: &AHashMap<PathBuf, WorkspaceFile>,
+    force: &AHashSet<PathBuf>,
+) -> AHashMap<PathBuf, WorkspaceFile> {
     let mut files: AHashMap<PathBuf, WorkspaceFile> = AHashMap::default();
     for root in roots {
         let walk = WalkDir::new(root).follow_links(true).into_iter();
@@ -106,31 +148,34 @@ pub fn scan(roots: &[PathBuf], known: &WorkspaceModel) -> WorkspaceModel {
             let Ok(meta) = entry.metadata() else { continue };
             let path = entry.path().to_path_buf();
             let modified = meta.modified().ok();
-            let file = match known.files.get(&path) {
-                Some(f) if modified.is_some() && f.modified == modified => f.clone(),
+            let file = match known.get(&path) {
+                Some(f)
+                    if !force.contains(&path)
+                        && modified.is_some()
+                        && f.modified == modified =>
+                {
+                    f.clone()
+                }
                 Some(_) | None => {
                     let text = std::fs::read_to_string(&path)
                         .map(ArcStr::from)
                         .unwrap_or_default();
-                    // a file the summary cannot read has neither, never
-                    // the end of the scan
-                    let summary =
-                        std::panic::catch_unwind(|| summarize(&path, kind, text.clone()));
-                    let (mod_decls, symbols) = summary.unwrap_or_default();
-                    WorkspaceFile {
-                        path: path.clone(),
-                        kind,
-                        mod_decls,
-                        text,
-                        symbols,
-                        modified,
-                    }
+                    summarize_file(path.clone(), kind, text, modified)
                 }
             };
             files.insert(path, file);
         }
     }
-    build_projects(files)
+    files
+}
+
+/// Walk each root and collect the project graph. A file unchanged since
+/// `known` saw it is not parsed again. Per-file errors are recorded as
+/// empty `mod_decls` so a partially broken workspace still yields a
+/// graph.
+pub fn scan(roots: &[PathBuf], known: &WorkspaceModel) -> WorkspaceModel {
+    let files = scan_files(roots, &known.files, &AHashSet::default());
+    build_projects(files, &known.files)
 }
 
 /// A file's `mod` declarations and top-level symbols, from one parse;
@@ -181,16 +226,25 @@ fn file_mods(e: &Expr, out: &mut Vec<ArcStr>) {
 }
 
 /// Compute the reachable file set for every potential project root
-/// (every `.gx` file), mark files imported by any project, and
-/// declare project roots as the unimported `.gx` files.
-fn build_projects(files: AHashMap<PathBuf, WorkspaceFile>) -> WorkspaceModel {
-    // Reachable sets for every .gx file as if it were a project root.
+/// (every `.gx` file in `files`), loading skipped-directory modules on
+/// demand, mark files imported by any project, and declare project roots
+/// as the unimported `.gx` files.
+pub(crate) fn build_projects(
+    mut files: AHashMap<PathBuf, WorkspaceFile>,
+    known: &AHashMap<PathBuf, WorkspaceFile>,
+) -> WorkspaceModel {
+    // Only files present before on-demand resolution are root candidates;
+    // modules loaded on demand from skipped directories stay under their
+    // importing root.
+    let candidates: Vec<PathBuf> = files
+        .iter()
+        .filter(|(_, wf)| wf.kind == FileKind::Gx)
+        .map(|(p, _)| p.clone())
+        .collect();
     let mut reachable: AHashMap<PathBuf, AHashSet<PathBuf>> = AHashMap::default();
-    for (path, wf) in &files {
-        if wf.kind == FileKind::Gxi {
-            continue;
-        }
-        reachable.insert(path.clone(), bfs_from_root(path, &files));
+    for path in candidates {
+        let reached = bfs_from_root(&path, &mut files, known);
+        reachable.insert(path, reached);
     }
     // A root's `mod`s resolve beside it and a module's under its own name,
     // so which files are roots depends on the roots. From every file a
@@ -242,7 +296,8 @@ fn build_projects(files: AHashMap<PathBuf, WorkspaceFile>) -> WorkspaceModel {
 /// `<base>/<rel>/foo.gx` (or `.gxi`, or `<base>/<rel>/foo/mod.gx`).
 fn bfs_from_root(
     root: &Path,
-    files: &AHashMap<PathBuf, WorkspaceFile>,
+    files: &mut AHashMap<PathBuf, WorkspaceFile>,
+    known: &AHashMap<PathBuf, WorkspaceFile>,
 ) -> AHashSet<PathBuf> {
     let base = root.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let mut out: AHashSet<PathBuf> = AHashSet::default();
@@ -251,25 +306,33 @@ fn bfs_from_root(
         if !out.insert(file.clone()) {
             continue;
         }
-        // Pull in the file's `.gxi`/`.gx` sibling.
-        if let Some(wf) = files.get(&file) {
-            let sibling = match wf.kind {
-                FileKind::Gx => file.with_extension("gxi"),
-                FileKind::Gxi => file.with_extension("gx"),
+        // Pull in the file's `.gxi`/`.gx` sibling, loading it on demand if
+        // its directory was skipped during the scan.
+        if let Some(kind) = files.get(&file).map(|wf| wf.kind) {
+            let (sibling, sib_kind) = match kind {
+                FileKind::Gx => (file.with_extension("gxi"), FileKind::Gxi),
+                FileKind::Gxi => (file.with_extension("gx"), FileKind::Gx),
             };
             if files.contains_key(&sibling) {
+                out.insert(sibling);
+            } else if let Some(wf) = load_file(&sibling, sib_kind, known) {
+                files.insert(sibling.clone(), wf);
                 out.insert(sibling);
             }
         }
         // Resolve every external `mod foo` from the .gx or its .gxi sibling.
-        let to_walk = [&file, &file.with_extension("gxi"), &file.with_extension("gx")];
-        for f in to_walk {
-            let Some(wf) = files.get(f) else { continue };
-            for name in &wf.mod_decls {
-                if let Some(target) = resolve_mod(&base, &rel, name, files) {
-                    let new_rel = rel.join(name.as_str());
-                    stack.push((target, new_rel));
-                }
+        let gxi = file.with_extension("gxi");
+        let gx = file.with_extension("gx");
+        let mut decls: LPooled<Vec<ArcStr>> = LPooled::take();
+        for f in [&file, &gxi, &gx] {
+            if let Some(wf) = files.get(f) {
+                decls.extend(wf.mod_decls.iter().cloned());
+            }
+        }
+        for name in decls.iter() {
+            if let Some(target) = resolve_mod(&base, &rel, name, files, known) {
+                let new_rel = rel.join(name.as_str());
+                stack.push((target, new_rel));
             }
         }
     }
@@ -306,18 +369,27 @@ pub fn detect_package_scope(root: &Path) -> Option<ArcStr> {
 
 /// Resolve `mod name` declared at scope `<rel>` from project base
 /// `<base>` to its implementation, laid out as the resolver lays modules
-/// out (`MODULE_LAYOUTS`); its interface is the file beside it.
+/// out (`MODULE_LAYOUTS`); its interface is the file beside it. Modules
+/// inside skipped directories are loaded and summarized on demand.
 fn resolve_mod(
     base: &Path,
     rel: &Path,
     name: &str,
-    files: &AHashMap<PathBuf, WorkspaceFile>,
+    files: &mut AHashMap<PathBuf, WorkspaceFile>,
+    known: &AHashMap<PathBuf, WorkspaceFile>,
 ) -> Option<PathBuf> {
     let dir = base.join(rel);
-    MODULE_LAYOUTS
-        .iter()
-        .map(|(imp, _)| dir.join(format!("{name}{imp}")))
-        .find(|c| files.contains_key(c))
+    for (imp, _) in MODULE_LAYOUTS {
+        let candidate = dir.join(format_compact!("{name}{imp}").as_str());
+        if files.contains_key(&candidate) {
+            return Some(candidate);
+        }
+        if let Some(wf) = load_file(&candidate, FileKind::Gx, known) {
+            files.insert(candidate.clone(), wf);
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -500,5 +572,25 @@ mod tests {
             .expect("main is a root");
         assert!(main.files.contains(&root.join("api.gx")));
         assert!(main.files.contains(&root.join("api.gxi")));
+    }
+
+    #[test]
+    fn a_module_in_a_skipped_directory_is_in_its_project() {
+        let dir = make_dir();
+        let root = dir.path();
+        write(&root.join("main.gx"), "mod target;\ntarget::v\n");
+        write(&root.join("target").join("mod.gxi"), "val v: i64;\n");
+        write(&root.join("target").join("mod.gx"), "mod inner;\nlet v = inner::x;\n");
+        write(&root.join("target").join("inner.gx"), "let x = 1;\n");
+        write(&root.join("target").join("unrelated.gx"), "1\n");
+        let m = scan(&[root.to_path_buf()], &WorkspaceModel::default());
+        let roots: Vec<_> = m.projects.iter().map(|p| &p.root).collect();
+        assert_eq!(roots, [&root.join("main.gx")]);
+        let files = &m.projects[0].files;
+        assert!(files.contains(&root.join("target").join("mod.gx")));
+        assert!(files.contains(&root.join("target").join("mod.gxi")));
+        assert!(files.contains(&root.join("target").join("inner.gx")));
+        assert!(!files.contains(&root.join("target").join("unrelated.gx")));
+        assert!(!m.files.contains_key(&root.join("target").join("unrelated.gx")));
     }
 }

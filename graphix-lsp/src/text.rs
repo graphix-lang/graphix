@@ -1,6 +1,7 @@
 //! Source text around a position. Columns are char counts here; the
 //! LSP encoding is translated at the boundary (`crate::position`).
 
+use compact_str::CompactString;
 use graphix_types::{SourcePosition, expr::parser::lines};
 use lsp_types::Position;
 use poolshark::local::LPooled;
@@ -69,14 +70,7 @@ fn path_start(chars: &[char], mut start: usize) -> usize {
 }
 
 /// The identifier the cursor is on (`map` in `array::map`).
-// CR claude for claude: [style/low] The cursor helpers return names as `String` and
-// paths as `Vec<String>`: `ident_at`, `Typed`, `UsePath`, `call_context`, and the
-// `Query::ident` built from this. They allocate per request (and per REPL keystroke)
-// for names almost always under 24 bytes that never cross the LSP API as such. Fix: use
-// `CompactString` for the names and `LPooled<Vec<CompactString>>` for `receiver` and
-// `prefix`, converting only where a `CompletionItem` label wants a `String`. Found by
-// reading; not run. (lsp-08)
-pub(crate) fn ident_at(text: &str, cursor: Position) -> Option<String> {
+pub(crate) fn ident_at(text: &str, cursor: Position) -> Option<CompactString> {
     let chars = line_chars(text, cursor.line)?;
     let col = (cursor.character as usize).min(chars.len());
     let (mut start, mut end) = (col, col);
@@ -116,18 +110,18 @@ pub(crate) fn extent(text: &str, start: Position) -> Position {
 /// What is being typed at the cursor.
 pub struct Typed {
     /// The path left of the cursor (`array::ma`, `array::`, or empty).
-    pub path: String,
+    pub path: CompactString,
     /// The field chain the path hangs off (`["p", "inner"]` for
     /// `p.inner.na`), empty when it hangs off nothing.
-    pub receiver: Vec<String>,
+    pub receiver: LPooled<Vec<CompactString>>,
 }
 
 pub fn typed_before(text: &str, cursor: Position) -> Option<Typed> {
     let chars = line_chars(text, cursor.line)?;
     let col = (cursor.character as usize).min(chars.len());
     let start = path_start(&chars, col);
-    let path: String = chars[start..col].iter().collect();
-    let mut receiver = Vec::new();
+    let path: CompactString = chars[start..col].iter().collect();
+    let mut receiver: LPooled<Vec<CompactString>> = LPooled::take();
     let mut at = start;
     while at > 0 && chars[at - 1] == '.' {
         let end = at - 1;
@@ -138,9 +132,10 @@ pub fn typed_before(text: &str, cursor: Position) -> Option<Typed> {
         if begin == end {
             break;
         }
-        receiver.insert(0, chars[begin..end].iter().collect());
+        receiver.push(chars[begin..end].iter().collect());
         at = begin;
     }
+    receiver.reverse();
     Some(Typed { path, receiver })
 }
 
@@ -149,9 +144,9 @@ pub fn typed_before(text: &str, cursor: Position) -> Option<Typed> {
 pub(crate) struct UsePath {
     /// The module path the cursor is under (`["super", "ceremony"]`
     /// inside `use super::{a, ceremony::{ .. }}`).
-    pub prefix: Vec<String>,
+    pub prefix: LPooled<Vec<CompactString>>,
     /// The name being typed, possibly empty.
-    pub partial: String,
+    pub partial: CompactString,
     /// The name is an item of a `{ .. }` group, where `self` is one.
     pub in_group: bool,
 }
@@ -166,9 +161,9 @@ pub(crate) fn use_path(text: &str, cursor: Position) -> Option<UsePath> {
         let bounded = !statement[..*i].chars().next_back().is_some_and(is_id_char);
         bounded && statement[i + 3..].starts_with(char::is_whitespace)
     })?;
-    let mut groups: Vec<Vec<String>> = vec![];
-    let mut path: Vec<String> = vec![];
-    let mut partial = String::new();
+    let mut groups: LPooled<Vec<LPooled<Vec<CompactString>>>> = LPooled::take();
+    let mut path: LPooled<Vec<CompactString>> = LPooled::take();
+    let mut partial = CompactString::default();
     let mut chars = statement[at + 3..].chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -176,7 +171,9 @@ pub(crate) fn use_path(text: &str, cursor: Position) -> Option<UsePath> {
             ':' if chars.next_if_eq(&':').is_some() => {
                 path.push(std::mem::take(&mut partial))
             }
-            '{' if partial.is_empty() => groups.push(std::mem::take(&mut path)),
+            '{' if partial.is_empty() => {
+                groups.push(std::mem::replace(&mut path, LPooled::take()))
+            }
             ',' => {
                 path.clear();
                 partial.clear();
@@ -200,14 +197,18 @@ pub(crate) fn use_path(text: &str, cursor: Position) -> Option<UsePath> {
         }
     }
     let in_group = !groups.is_empty() && path.is_empty();
-    let prefix = groups.into_iter().flatten().chain(path).collect();
+    let mut prefix: LPooled<Vec<CompactString>> = LPooled::take();
+    for mut g in groups.drain(..) {
+        prefix.extend(g.drain(..));
+    }
+    prefix.extend(path.drain(..));
     Some(UsePath { prefix, partial, in_group })
 }
 
 /// The callee path (`foo`, `array::map`) if the cursor is inside an open
 /// `(`'s argument list; `None` inside `[`/`{` or past a statement
 /// boundary. String literals are not parsed.
-pub fn call_context(text: &str, cursor: Position) -> Option<String> {
+pub fn call_context(text: &str, cursor: Position) -> Option<CompactString> {
     let mut chars: LPooled<Vec<char>> = LPooled::take();
     chars.extend(text_before(text, cursor).chars());
     let mut depth = 0i32;
@@ -265,8 +266,8 @@ mod tests {
         assert_eq!(ident_at(text, at(0, 22)).as_deref(), Some("array"));
         let t = typed_before(text, at(0, 18)).unwrap();
         assert_eq!(
-            (t.path.as_str(), t.receiver),
-            ("na", vec!["p".into(), "inner".into()])
+            (t.path.as_str(), t.receiver.as_slice()),
+            ("na", &[CompactString::from("p"), CompactString::from("inner")][..])
         );
         let t = typed_before(text, at(0, 28)).unwrap();
         assert_eq!((t.path.as_str(), t.receiver.len()), ("array::", 0));
@@ -292,7 +293,8 @@ mod tests {
         let path = |text: &str| {
             let line = text.lines().count() as u32 - 1;
             let col = text.lines().last().unwrap().chars().count() as u32;
-            use_path(text, at(line, col)).map(|u| (u.prefix.join("::"), u.partial))
+            use_path(text, at(line, col))
+                .map(|u| (u.prefix.join("::"), u.partial.to_string()))
         };
         let in_group = |text: &str| {
             let col = text.chars().count() as u32;

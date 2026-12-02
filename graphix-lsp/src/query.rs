@@ -43,7 +43,7 @@ pub(crate) struct Query<'a> {
     checked: &'a Checked,
     file: &'a Path,
     cursor: Position,
-    ident: String,
+    ident: CompactString,
     /// The lines of each text a location is read in.
     texts: RefCell<LineIndexes>,
 }
@@ -93,7 +93,9 @@ pub(crate) fn display_holding(typ: &Type, held: &[TVar]) -> CompactString {
     })
 }
 
-/// A typedef as its declaration reads: `type Pair<'a: Bound> = body`.
+/// A typedef as its declaration reads: `type Pair<'a: Bound> = body`,
+/// `type Counter = Abstract<i64>` when its representation is visible, or
+/// `type Counter = Abstract<..>` when it is hidden.
 pub(crate) fn typedef_decl(name: &str, td: &TypeDef) -> CompactString {
     let mut decl = format_compact!("type {name}");
     for (i, (tv, bound)) in td.params().iter().enumerate() {
@@ -106,13 +108,15 @@ pub(crate) fn typedef_decl(name: &str, td: &TypeDef) -> CompactString {
     if !td.params().is_empty() {
         decl.push('>');
     }
-    // CR claude for claude: [bug/low] An abstract typedef's body prints as its own
-    // name, so hover on `type Counter = Abstract<i64>` reads `type Counter = Counter`,
-    // both in its defining module and outside it. A `use` completion's detail prints
-    // the same thing. Fix: print the body from `TypeDef::rep` as `Abstract<rep>` where
-    // it is present, and as a form that says the representation is hidden where it is
-    // not. probe: design/review-2026-11-16/repro/lsp-abstract-type-hover.py (lsp-04)
-    let _ = write!(decl, " = {}", td.typ());
+    match (td.typ(), &td.rep) {
+        (Type::Abstract { .. }, Some(rep)) => {
+            let _ = write!(decl, " = Abstract<{rep}>");
+        }
+        (Type::Abstract { .. }, None) => decl.push_str(" = Abstract<..>"),
+        (typ, _) => {
+            let _ = write!(decl, " = {typ}");
+        }
+    }
     decl
 }
 
@@ -261,7 +265,7 @@ impl<'a> Query<'a> {
             let i = segs.iter().position(|(at, len)| covers(*at, *len, self.cursor))?;
             let written = format_compact!("{name}");
             let seg = written.split("::").nth(i)?;
-            (seg == self.ident).then(|| (written.clone(), segs.len() - 1 - i))
+            (seg == self.ident.as_str()).then(|| (written.clone(), segs.len() - 1 - i))
         };
         // a segment before the last names the module of its prefix
         for r in ide.references.iter() {
@@ -271,7 +275,7 @@ impl<'a> Query<'a> {
                 }
                 let scope = &self.bind(r.bind_id)?.scope;
                 let module = self.prefix_module(&r.name, after, &r.scope, scope)?;
-                return Some((Target::Module(module), (&*self.ident).into()));
+                return Some((Target::Module(module), self.ident.clone()));
             }
         }
         for t in ide.type_refs.iter() {
@@ -297,20 +301,22 @@ impl<'a> Query<'a> {
                 }
                 let module =
                     self.prefix_module(&t.name, after, &t.scope, &t.canonical_scope)?;
-                return Some((Target::Module(module), (&*self.ident).into()));
+                return Some((Target::Module(module), self.ident.clone()));
             }
         }
         let here = |at: Position| covers(at, self.ident.chars().count(), self.cursor);
         for m in ide.module_references.iter().filter(|m| in_file(&m.ori, self.file)) {
             if m.segments.is_none() {
-                if basename(&m.name) == self.ident && here(zero_based(m.pos)) {
-                    let written = (&*self.ident).into();
-                    return Some((Target::Module(m.canonical.clone()), written));
+                if basename(&m.name) == self.ident.as_str() && here(zero_based(m.pos)) {
+                    return Some((
+                        Target::Module(m.canonical.clone()),
+                        self.ident.clone(),
+                    ));
                 }
                 continue;
             }
             for (seg, at, canonical) in Self::use_segments(m) {
-                if seg == self.ident && here(at) {
+                if seg == self.ident.as_str() && here(at) {
                     return self.named(&canonical).map(|t| (t, seg.into()));
                 }
             }
@@ -325,7 +331,7 @@ impl<'a> Query<'a> {
         }
         // a trait is the module its methods are in
         for (_, defs) in &env.lexical.traits {
-            if let Some(id) = defs.get(&*self.ident)
+            if let Some(id) = defs.get(self.ident.as_str())
                 && let Some(def) = env.trait_def(*id)
                 && in_file(&def.ori, self.file)
                 && here(zero_based(def.pos))
@@ -349,12 +355,14 @@ impl<'a> Query<'a> {
         // probe: design/review-2026-11-16/repro/x-lsp-probe-interface-type-unlinked.py
         // (x-lsp-probe-02)
         for (scope, defs) in &env.lexical.typedefs {
-            if let Some(td) = defs.get(&*self.ident)
+            if let Some(td) = defs.get(self.ident.as_str())
                 && in_file(td.ori(), self.file)
                 && here(zero_based(td.pos()))
             {
-                let name: CompactString = (&*self.ident).into();
-                return Some((Target::Type(scope.clone(), name.clone()), name));
+                return Some((
+                    Target::Type(scope.clone(), self.ident.clone()),
+                    self.ident.clone(),
+                ));
             }
         }
         None
@@ -365,7 +373,7 @@ impl<'a> Query<'a> {
         let fields = self.checked.ide.field_refs.iter();
         let mut here = fields.filter(|f| {
             in_file(&f.ori, self.file)
-                && f.name == self.ident
+                && f.name.as_str() == self.ident.as_str()
                 && covers(zero_based(f.pos), self.ident.chars().count(), self.cursor)
         });
         let f = here.next()?;
@@ -558,5 +566,87 @@ impl ServerState {
             Some(q) => q.references(include_declaration),
             None => vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graphix_types::{
+        env::Env,
+        expr::{TypeDefBody, parser},
+        typ::Type,
+    };
+    use triomphe::Arc;
+
+    #[test]
+    fn typedef_decl_prints_abstract_representations_and_hidden_form() {
+        let mut env = Env::default();
+        let scope = ModPath::root();
+        let ori = Arc::new(Origin::default());
+        let i64_ty = parser::parse_type("i64").unwrap();
+        env.deftype(
+            &scope,
+            "Counter",
+            Arc::from_iter([]),
+            &TypeDefBody::Abstract(Some(i64_ty.clone())),
+            true,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            ori.clone(),
+        )
+        .unwrap();
+        env.deftype(
+            &scope,
+            "Handle",
+            Arc::from_iter([]),
+            &TypeDefBody::Abstract(None),
+            true,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            ori.clone(),
+        )
+        .unwrap();
+        let param = TVar::empty_named(arcstr::literal!("a"));
+        env.deftype(
+            &scope,
+            "Boxed",
+            Arc::from_iter([(param.clone(), None)]),
+            &TypeDefBody::Abstract(Some(Type::TVar(param))),
+            true,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            ori.clone(),
+        )
+        .unwrap();
+        env.deftype(
+            &scope,
+            "Num",
+            Arc::from_iter([]),
+            &TypeDefBody::Alias(i64_ty),
+            true,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            ori,
+        )
+        .unwrap();
+        let defs = env.lexical.typedefs.get(&scope).unwrap();
+        assert_eq!(
+            typedef_decl("Counter", defs.get("Counter").unwrap()),
+            "type Counter = Abstract<i64>"
+        );
+        assert_eq!(
+            typedef_decl("Handle", defs.get("Handle").unwrap()),
+            "type Handle = Abstract<..>"
+        );
+        assert_eq!(
+            typedef_decl("Boxed", defs.get("Boxed").unwrap()),
+            "type Boxed<'a> = Abstract<'a>"
+        );
+        assert_eq!(typedef_decl("Num", defs.get("Num").unwrap()), "type Num = i64");
     }
 }
