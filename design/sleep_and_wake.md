@@ -1,5 +1,8 @@
 # Sleep and wake
 
+Status: built.
+Pins: `lang::async_restart`, `lang::dense_deltas`, `lang::seqq`, `lang::seq_abort`, `lib_tests::db`, `lib_tests::net` (see Pins below).
+
 Sleep is pause, not reset, and a wake is a resume, never a rebirth. What a body reads and what fires in
 it when it resumes is `bind_driven_bodies.md`; this is what sleep and wake do to state.
 

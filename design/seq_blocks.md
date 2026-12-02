@@ -6,12 +6,7 @@ Status: built 2026-09-07 (straight-line, `until`, `try … with`, `seqq`;
 `flush(..)` and the reset on sleep built 2026-09-19; the machine node,
 steps decided by dependency summaries, built 2026-09-24
 (`dependency_summaries.md`).
-<!-- CR claude for claude: [doc-drift/low] The pin list leaves out
-stdlib/graphix-tests/src/lang/seq_snapshot.rs, which pins §5's entry-snapshot rule
-(entry_snapshot_and_live, a_callee_reads_live, a_fixed_until_warns,
-a_write_through_a_reference_reads_it_at_entry). Add seq_snapshot to the brace list.
-Found by reading; not run. (tests-seq-09) -->
-Pins: `stdlib/graphix-tests/src/lang/{seq,seq_calls,seq_try,seq_errors,seqq,seq_shadow,seq_abort,seq_let,seq_steps,seq_lowering}.rs`,
+Pins: `stdlib/graphix-tests/src/lang/{seq,seq_calls,seq_try,seq_errors,seqq,seq_shadow,seq_abort,seq_let,seq_steps,seq_lowering,seq_snapshot}.rs`,
 `graphix-fuzz/src/generate/reactive.rs` (`ceremony`, the differential lane's seq/seqq programs),
 `lib_tests/bottom.rs` (`strict_sample`, `strict_bottom`),
 `graphix-types/src/expr/parser/test.rs` (`seq_parses`, `try_with_parses`),

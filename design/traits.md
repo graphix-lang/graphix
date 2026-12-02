@@ -292,19 +292,13 @@ operators on both engines (the JIT's `graphix_value_eq` calls
 construction, wherever the value sits, `Any` included. `==`/`!=` on
 abstracts fuse with no lowering at all.
 
-<!-- CR claude for claude: [doc-drift/low] §6 names code that is gone or named
-otherwise. The loan is `coretraits::with_hooks`, over
-`abstract_value::with_value_hooks`. No `DYN_DISPATCH_HANDLE` exists in either repo. The
-registry is keyed `(Method, AbstractId)` (`CoreHookSites::sites`), not `(trait,
-AbstractId)`. The rules in brief end with the io traits over five stream types where §8
-and `stream_kinds!` have nine. Found by reading; not run. (c-module-traits-08) -->
 **The loan.** `GxAbstract::{eq, cmp, Debug}` run at arbitrary depth
 inside operations that cannot take a context. The frame that HOLDS
-`&mut ExecCtx`/`&mut Event` and is about to run a comparing or printing
-operation loans them into the thread-local as a type-erased handle for
-that operation's duration (`coretraits::with_value_hooks`, the
-`DYN_DISPATCH_HANDLE` pattern — per-holder reborrow, save/restore so
-loans nest). Armed sites: the six comparison operators, the
+`&mut ExecCtx` and is about to run a comparing or printing operation
+loans it into the thread-local as a type-erased handle for that
+operation's duration (`coretraits::with_hooks`, over
+`abstract_value::with_value_hooks` — per-holder reborrow, save/restore
+so loans nest). Armed sites: the six comparison operators, the
 `CachedArgs` family (min/max/all/sort/the map builtins), `uniq`, the
 map literal and `m{key}` nodes, `FusedKernel::update`'s invocation, string
 interpolation, and the print family. No loan — another thread, a
@@ -313,8 +307,8 @@ structural case: publisher dedup, the wire and the REPL's handle-side
 echo stay structural, the conservative answer for representation
 machinery.
 
-**The dispatch.** A per-context registry (`ExecCtx.core_hook_sites`,
-keyed `(trait, AbstractId)`) holds hook CALL SITES — a `genn::apply` of
+**The dispatch.** A per-context registry (`CoreHookSites::sites`,
+keyed `(Method, AbstractId)`) holds hook CALL SITES — a `genn::apply` of
 the impl's method binding over synthesized argument bindings, delivered
 through `event.variables` like a collection slot's callback; resolved
 per (trait, tag, instantiation) on first sight (`SiteEntry::by_type`),
@@ -897,7 +891,7 @@ through `an_interface_signature_holds_the_element_of_its_trait_parameter`).
   (`'c<'c#elem>`), as a trait-typed parameter (`c: Collection`) is, and
   an interface's bounds pair with the implementation's through the
   matched types, whichever form each side writes. The io traits `Read`/`Lines`/
-  `Write`/`Close`/`Seek`/`Socket` over five stream types. `trait Sub:
+  `Write`/`Close`/`Seek`/`Socket` over twelve stream types. `trait Sub:
   Base` makes what holds `Sub` hold `Base`, and an impl of `Sub` stand on
   one of `Base`; a trait with no method over a constructor trait is one;
   `c: Collection<string>` writes the element; `#[sealed]` leaves a trait

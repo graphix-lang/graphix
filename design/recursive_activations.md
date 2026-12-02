@@ -224,7 +224,7 @@ stands stale (`bind_driven_bodies.md`). No callee is kept across a
 shrink, pure or not. Pins:
 `lang::functions::rec_shrink_deletes_unreached_depths`,
 `rec_pure_depth_swing_answers_each_cycle`,
-`rec_reborn_depth_reads_its_capture`.
+`rec_regrown_depth_reads_its_capture_as_it_stands`.
 
 Rejected: retaining shrunk activations (the initial call; revisited
 for the semantics reason above). Rejected: an iterative slot-vector

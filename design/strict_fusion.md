@@ -141,20 +141,16 @@ hole. A configuration a fast fn compiles from its args — a regex, an
 escape table, a template registry — lives in a bounded thread-local
 `FastMemo` keyed by the configuring values: a cache, never state (a
 miss rebuilds from the key; one memo per thread serves every site; it
-clears whole when full). The per-instance memos this replaced were the
+evicts an entry when full). The per-instance memos this replaced were the
 reason those builtins could not be declared stateless, and they carried
 a partial production (a bad pattern erred before the subject arrived)
 that was an accident of the code shape.
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph puts `window` in the stateful
-family that has no fast call, but `array::window` is a `fast_builtin!` (`fc_window`) and
-fuses. The paragraph above says a `FastMemo` clears whole when full, but
-`FastMemo::with` evicts one entry. Restate both as built. Found by reading; not run.
-(x-builtin-effects-06) -->
-Fast calls cover core, array, map, list, str, sys::time and sys paths,
+Fast calls cover core, array (including `array::window`), map, list,
+str, sys::time and sys paths,
 except the cached data operations above. Other exclusions are opt's
 short-circuits and `filter_err`, which hold their last answer, the stateful family (`count`/`uniq`/`once`/`take`/`skip`/
-`hold`/`window`/`group`), the lambda-taking HOFs, effects, and the
+`hold`/`group`), the lambda-taking HOFs, effects, and the
 json/toml/pack readers (async by design). The pure aggregates (`min`/
 `max`/`mean`/`and`/`or`) and the pure option builtins
 have fast calls.

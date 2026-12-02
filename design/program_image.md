@@ -119,69 +119,21 @@ for deployment pipelines that want the first run fast too.
 Package validation stays where it is: a package's type errors surface
 when its tests run and at its first use, exactly as today.
 
-<!-- CR claude for claude: [doc-drift/low] Step 1 is a plan, not the design as built.
-The built registration image restores the whole session; nothing parses and compiles the
-package top level on a hit or aliases stored schemes onto fresh cells, and the section's
-file:line references point at unrelated code. The doc also narrates history ('The
-earlier scheme rebuilt builtins ...', 'Earlier versions wrote a definition at its first
-occurrence ...', 'The first version renumbered IDs densely ...'). Fix: delete Step 1 and
-Step 2, keeping one sentence on why kernels travel inside the program image, and delete
-the history parentheticals. Found by reading; not run. (x-image-03) -->
-## Step 1: cache the definition gate
-
-At registration every let-bound lambda in every package is checked
-once as a definition: `Lambda::typecheck0` builds faux arguments,
-compiles the body from source through `def.init`, typechecks it and
-deletes it (`graphix-compiler/src/node/lambda.rs:1199`, `:1233`).
-That is 339 bodies and about 64 ms of the 90 ms registration.
-
-The gate produces three things: validation; the definition's scheme,
-its signature's cells as the body bound them (`unbind_vacuous_tvars`
-reopens only a vacuous ⊥, `node/lambda.rs`); and the builtin check applies
-retained for per-site `typecheck1` (`node/callsite.rs:120`). Only the
-scheme facts are data the runtime needs afterward, and the builtin
-checks are cheap and stay.
-
-The entry is every definition's post-gate scheme, keyed within the
-entry by a stable definition identity (the lambda literal's preorder
-index in its packed module; `ExprId`s are fresh per decode). On a hit, registration parses and compiles the package top
-level as today, and where the gate would run it decodes the stored
-scheme, aliases its variables by name onto the fresh scheme's cells
-with the mechanism definition creation already uses (`lambda.rs:976`),
-and applies the constraints. Nested gates are skipped the same way.
-
-The pin: register the stdlib cold and warm and compare every
-definition's resolved scheme. The gate's other side effects look
-inert (`TypeRef` cells are write-once, nested defs and `bind_to_lambda`
-entries die with the deleted body); the comparison is what proves it.
-
-Expected: registration from about 90 ms to about 35 ms.
-
-## Step 2: dropped
-
-Kernels travel inside the program image as the bytes and relocations
-the cold run produced, keyed within the image by the in-process kernel
-key, so the program image needs no CLIF determinism and no second
-cache. A content-keyed kernel cache would only speed up the cold run
-after an edit and share kernels across programs; if that matters
-later it is additive, and deterministic CLIF (two processes emitting
-one region byte for byte) becomes its prerequisite then.
-
 ## Built: the registration image
 
-The first slice of step 3 (the compiled program), keyed and stored as the cache rule above
-says. The image is the session after the package root modules compiled
-and before any cycle: the environment (`image/env.rs`), every lambda
-definition as data (`image/defs.rs`: body, lexical snapshot, scope,
-scheme, analysis facts, its check's table; `init` is rebuilt by
-`make_init`, a builtin's check `Apply` on first use), the context's tables, the root nodes and
-the root scope (`image/registration.rs`). Ids relocate through
-`image_id!`; expressions keep their ids and origins; type variables
-keep their two-level sharing; handlers of the dynamic scope, module
-paths, origins and type-reference resolution cells are shared
-objects. A definition's or a module's snapshot carries only the four
-lexical fields, the only ones `Env::swap_lexical` exchanges, which keeps
-the stdlib test image at 1.2 MB where the whole env made it 7.5 MB.
+Keyed and stored as the cache rule above says. The image is the session
+after the package root modules compiled and before any cycle: the
+environment (`image/env.rs`), every lambda definition as data
+(`image/defs.rs`: body, lexical snapshot, scope, scheme, analysis facts,
+its check's table; `init` is rebuilt by `make_init`, a builtin's check
+`Apply` on first use), the context's tables, the root nodes and the root
+scope (`image/registration.rs`). Ids relocate through `image_id!`;
+expressions keep their ids and origins; type variables keep their
+two-level sharing; handlers of the dynamic scope, module paths, origins
+and type-reference resolution cells are shared objects. A definition's
+or a module's snapshot carries the five persisted `Lexical` fields
+(`binds`, `modules`, `typedefs`, `traits`, `block_names`), keeping the
+stdlib test image compact compared to the whole env.
 
 A definition's check table (`node::lambda::DefTable`, what its
 instances substitute) is an object, and a restored definition keeps
@@ -264,9 +216,7 @@ bind id the builtin registered with `ctx.rt.ref_var` is re-registered
 at decode; a generated node goes through the node codec; state that
 exists only once a cycle ran (a prepared async argument, a live
 handle, a runtime-built definition) refuses the write with
-`NOT_QUIESCENT`. The earlier scheme rebuilt builtins by replaying
-their typecheck passes and failed when the replay's tvar cells were
-not the cold pass's (sep12a, 11 findings). A `?`'s
+`NOT_QUIESCENT`. A `?`'s
 handler and a catch's own handler are the scope codec's shared
 objects. Dynamic modules' runtime environment and
 `DefOrigin::Runtime` definitions stay outside the image.
@@ -325,11 +275,8 @@ decode buffer is a slice of the mapped image). An occurrence costs its
 reference, a function of its ordinal alone, in any length query of the
 encode, whatever was measured or written before it, which is what lets
 a derived `Pack` frame an image object by its measured length. The
-writer makes one pass: nothing is measured ahead of the encode. (Earlier versions wrote a definition at its first
-occurrence: an offset-sized reference over-counted, and an ordinal
-reference beside inline definitions could not tell a frame's sibling
-fields from a repeated measurement.) With that, any part of the image
-decodes in any order.
+writer makes one pass: nothing is measured ahead of the encode.
+With that, any part of the image decodes in any order.
 
 A program image writes instance bodies to a heap after the eager part
 and records an instance table at the end (the header carries both
@@ -401,19 +348,13 @@ The first cycle now decodes 7,200 expression definitions (from
 cells (from 41,800). What remains is spread: object table lookups and
 clones, the runtime's per-reference bookkeeping (6%), path lookups,
 the lexical environments and the builtin replay, none above 10%.
-<!-- CR claude for claude: [doc-drift/low] shell-05 remainder: this sentence still says
-compile-time warnings print cold only. The entry carries them and a warm start replays
-them, as this file says above (ProgramRoot::warnings), and both runs of the old repro
-print two warnings. Drop the clause, or the whole measurement sentence, which is
-history. probe: design/review-2026-10-26/repro/x-image-warm-replays-warnings.sh
-(x-rerun-6-04) -->
-The corpus differential ran clean (490 programs; the only differences
-are compile-time warnings, which print cold only, and programs that
-run until the timeout).
 
 ## Built: the program image, slice (d): kernels
 
-The cold run produces what the warm run loads. Every function the JIT
+Kernels travel inside the program image as the bytes and relocations
+the cold run produced, keyed within the image by the in-process kernel
+key, so the program image needs no CLIF determinism and no second
+cache. The cold run produces what the warm run loads. Every function the JIT
 defines (a kernel body, its spill thunk, a region's wrapper) is
 compiled to bytes and relocations and installed through
 `define_function_bytes`, cold and warm alike; the bytes stay on an
@@ -535,10 +476,7 @@ With two, a runtime's reserved span is its one block and its minted span
 holds only IDs minted meanwhile. An ID outside its spans, or a block
 that would take the reserved allocator into the minted region, fails
 the read. This is one add per ID during a pass that touches every ID
-anyway. (The first version renumbered IDs densely in first-seen order
-and then sorted them so maps keyed by IDs kept their order, which cost
-a second measure pass over the whole image so every ID was measured at
-its final width: 40% of the write.)
+anyway.
 
 The compiler's ids are `image_id!` (`graphix-types/src/ids.rs`),
 `atomic_id!` plus the reserve-block API decode uses. Every persisted
@@ -555,20 +493,17 @@ bindings actually captured.
 
 ### Env: maps packed with their sharing
 
-<!-- CR claude for claude: [doc-drift/low] Stale: `Lexical` has nine fields. An image
-writes five (`binds`, `modules`, `typedefs`, `traits`, `block_names`:
-`image::lexical_encode`), refuses a snapshot holding `body` or `kept`, and drops `input`
-and `open`. `Env::swap_lexical` exchanges the whole `Lexical`, so the registration
-section's "only the four lexical fields, the only ones `Env::swap_lexical` exchanges" is
-wrong too. `Env` has no `lsp_mode` (its configuration is `ide`), and `kept_traits`,
-`kept_impls`, `unsettled`, `hidden_impls` and `recorded` never travel either. Fix: say
-what travels and why the rest may not: a load and a kept impl exist only after a cycle,
-and a restored view has no input or open statement list (`ScopeNames::held_by` lets such
-a view read what it finds). Found by reading; not run. (t-image-03) -->
-Only four `Env` fields are lexical: `binds`, `modules`, `typedefs`,
-`traits`. Everything else is global and is written once, as the final
-tables, except the IDE sink and `lsp_mode`, which are the runtime's
-configuration and never travel.
+`Lexical` has nine fields, and `Env::swap_lexical` exchanges the whole
+`Lexical`. An image writes five (`binds`, `modules`, `typedefs`,
+`traits`, `block_names`: `image::lexical_encode`), refuses a snapshot
+holding a non-empty `load` or `kept` (a dynamic module load or a kept
+impl exists only after a cycle), and drops `input` and `open` (a
+restored view has no active input or open statement list;
+`ScopeNames::held_by` lets such a view read what it finds). Everything
+else on `Env` is global and is written once as the final tables, except
+runtime configuration and transient compile/load state that never
+travel: `ide`, `kept_traits`, `kept_impls`, `unsettled`, `hidden_impls`,
+and `recorded`.
 
 A definition's `def_env` is a persistent snapshot sharing all but a
 root path with its neighbours, so the image packs the maps with their
@@ -644,7 +579,7 @@ out of the refusal while the new source compiles
 counted once), and count again when the guard drops, which a load that
 fails leaves running.
 
-The image carries holds, never the index (registration format 104).
+The image carries holds, never the index.
 A `CallSite` writes the bindings it holds, an alias `Bind` its one, a
 `FusedKernel` its `(binding, call)` pairs; each holds them again at
 decode. An instance body the image decodes lazily is held for by the
@@ -667,13 +602,11 @@ a_write_through_an_interface_reaches_the_bodys_call,
 a_write_through_an_interface_reaches_the_bodys_alias,
 a_body_write_reaches_a_later_load_through_its_interface,
 a_write_through_an_interface_reaches_a_later_load,
-a_body_write_keeps_a_generic_interface_generic,
-a_write_through_a_generic_interface_keeps_the_body_generic,
-a_load_cannot_narrow_a_written_generic_interface,
 a_reload_may_write_what_an_old_instance_calls,
 a_body_write_reaches_a_call_through_its_interface_in_an_instance,
 a_write_through_an_interface_outlasts_its_arms_sleep,
 a_write_through_an_interface_outlasts_a_sleep_in_an_instance}`,
+`lang::interfaces::generic_val_over_a_written_let_refused`,
 `lang::image::{a_restored_static_call_holds_its_callee_while_it_lives,
 a_restored_interface_pair_calls_what_was_written}`.
 

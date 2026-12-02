@@ -1,5 +1,8 @@
 # Bind-driven bodies
 
+Status: built.
+Pins: `lang::select`, `lang::wake_outside`, `lang::collection`, `lang::functions`, `lang::delivery`, `lang::prune`, `lang::image`, `graphix-shell/tests/shell/wake_outside_roots.rs`, `stdlib/graphix-tests/tests/fusion_diagnostics.rs` (see §6).
+
 How a select arm, a guard, a collection slot and a function activation are driven. Sleep itself (state
 survives, async calls are aborted, a wake restarts nothing) is `sleep_and_wake.md`; the seq machine is
 `seq_blocks.md`.

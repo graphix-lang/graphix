@@ -177,7 +177,7 @@ find over a walked collection takes its slot off the cursor
 answers. The fused find_map takes a callback of any value type: one that
 never answers null takes the first slot. Both engines build a map
 result in `node::collection::entries_to_map`. The enabling
-ABI rule: a recursive type freezes to an OPAQUE LEAF (`freeze_for_abi_d`
+ABI rule: a recursive type freezes to an OPAQUE LEAF (`kernel_abi::freeze_for_abi`
 returns the matched, cell-filled outer ref instead of refusing), so a
 List crosses kernel boundaries as a two-word Value. Fold accumulators
 may be Value-shaped too (`FoldAcc::Value`): an owned two-word loop slot

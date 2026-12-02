@@ -4,7 +4,7 @@ Status: built.
 Pins: `stdlib/graphix-tests/src/lib_tests/core.rs` `queuefn_delta_per_cycle`, `queuefn_trigger_arg`,
 `queuefn_trigger_before_fn`, `queuefn_sleeping_site_keeps_its_calls`, `queuefn_birth_fire_is_no_credit`,
 `queuefn_wake_releases_one_call_a_cycle`, `queuefn_count_follows_a_moving_place`;
-`tests/queue_credits.rs` `queuefn_banks_idle_permits`
+`tests/shared/queue_credits.rs` `queuefn_banks_idle_permits`
 
 Lives in `graphix-package-core::queuefn`; the builtin is
 `core_queuefn`, bound in core's `mod.gx`.
