@@ -39,26 +39,12 @@ pub(crate) fn with_text_focus<R>(focused: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// A key a focused text widget owns: its copy, cut, paste, undo and
-/// select-all.
+/// A key a focused text widget owns: its copy, cut, paste and select-all.
 fn owned_by_text(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
     let keyboard::Key::Character(c) = key else { return false };
     let mut chars = c.chars().map(|c| c.to_ascii_lowercase());
     modifiers.command()
-        && matches!(
-            (chars.next(), chars.next()),
-            // CR claude for claude: [bug/medium] 'z' is claimed for a focused text
-            // widget, but iced 0.14's TextInput and TextEditor bind only c, x, v and a
-            // under the command modifier and have no undo. So while any text widget has
-            // the focus, a menu action with the shortcut Ctrl+Z (or Ctrl+Shift+Z, which
-            // lowercases to 'z') never fires, and nothing else takes the key: an app's
-            // Undo and Redo are dead exactly while the user types. Fix: own 'c' | 'v' |
-            // 'x' | 'a' only, drop undo from the doc comment above and Z from
-            // book/src/ui/gui/menu.md, and add a Ctrl+Z item that must fire while
-            // focused to a_focused_text_widget_owns_its_editing_keys. Found by reading;
-            // not run. (gui-widgets-b-02)
-            (Some('c' | 'v' | 'x' | 'z' | 'a'), None)
-        )
+        && matches!((chars.next(), chars.next()), (Some('c' | 'v' | 'x' | 'a'), None))
 }
 
 /// The enabled action matching either character form and the exact
@@ -111,6 +97,34 @@ pub(crate) struct MenuOverlay<'a, 'b> {
     pub items: &'b [MenuItemDesc<'a>],
     pub position: Point,
     pub open: &'b mut bool,
+}
+
+fn plain_quad(bounds: Rectangle) -> renderer::Quad {
+    renderer::Quad {
+        bounds,
+        border: Default::default(),
+        shadow: Default::default(),
+        snap: true,
+    }
+}
+
+fn menu_text(
+    content: &str,
+    bounds: Size,
+    size: iced_core::Pixels,
+    align_x: alignment::Horizontal,
+) -> iced_core::Text<String> {
+    iced_core::Text {
+        content: content.into(),
+        bounds,
+        size,
+        line_height: iced_core::text::LineHeight::default(),
+        font: iced_core::Font::DEFAULT,
+        align_x: align_x.into(),
+        align_y: alignment::Vertical::Center,
+        shaping: iced_core::text::Shaping::Advanced,
+        wrapping: iced_core::text::Wrapping::None,
+    }
 }
 
 const ITEM_PADDING: Padding = Padding { top: 6.0, right: 20.0, bottom: 6.0, left: 20.0 };
@@ -176,15 +190,6 @@ impl overlay::Overlay<Message, GraphixTheme, Renderer> for MenuOverlay<'_, '_> {
         }
     }
 
-    // CR claude for claude: [structure/low] This draw and OwnedMenuBar's repeat three
-    // constructions: four default-border renderer::Quad literals, three nine-field
-    // iced_core::Text literals that differ only in content, bounds and horizontal
-    // alignment, and five Color::from_rgba(c.r, c.g, c.b, a) copies of a palette
-    // colour. A change to the menu text style must be made three times. Fix: `Color {
-    // a: .., ..c }` for the alpha copies, and two private fns in this file, one
-    // building the default quad from its bounds and one building the label Text from
-    // content, bounds, size and alignment. Found by reading; not run.
-    // (gui-widgets-b-05)
     fn draw(
         &self,
         renderer: &mut Renderer,
@@ -197,12 +202,7 @@ impl overlay::Overlay<Message, GraphixTheme, Renderer> for MenuOverlay<'_, '_> {
         let bounds = layout.bounds();
         <Renderer as renderer::Renderer>::fill_quad(
             renderer,
-            renderer::Quad {
-                bounds: Rectangle { x: bounds.x + 2.0, y: bounds.y + 2.0, ..bounds },
-                border: Default::default(),
-                shadow: Default::default(),
-                snap: true,
-            },
+            plain_quad(Rectangle { x: bounds.x + 2.0, y: bounds.y + 2.0, ..bounds }),
             iced_core::Color::from_rgba(0.0, 0.0, 0.0, 0.3),
         );
         <Renderer as renderer::Renderer>::fill_quad(
@@ -228,27 +228,12 @@ impl overlay::Overlay<Message, GraphixTheme, Renderer> for MenuOverlay<'_, '_> {
                     if is_hovered {
                         <Renderer as renderer::Renderer>::fill_quad(
                             renderer,
-                            renderer::Quad {
-                                bounds: item_bounds,
-                                border: Default::default(),
-                                shadow: Default::default(),
-                                snap: true,
-                            },
-                            iced_core::Color::from_rgba(
-                                palette.primary.r,
-                                palette.primary.g,
-                                palette.primary.b,
-                                0.25,
-                            ),
+                            plain_quad(item_bounds),
+                            iced_core::Color { a: 0.25, ..palette.primary },
                         );
                     }
                     let text_color = if *disabled {
-                        iced_core::Color::from_rgba(
-                            palette.text.r,
-                            palette.text.g,
-                            palette.text.b,
-                            0.4,
-                        )
+                        iced_core::Color { a: 0.4, ..palette.text }
                     } else {
                         palette.text
                     };
@@ -258,17 +243,12 @@ impl overlay::Overlay<Message, GraphixTheme, Renderer> for MenuOverlay<'_, '_> {
                     );
                     <Renderer as iced_core::text::Renderer>::fill_text(
                         renderer,
-                        iced_core::Text {
-                            content: (*label).into(),
-                            bounds: text_bounds,
-                            size: text_size,
-                            line_height: iced_core::text::LineHeight::default(),
-                            font: iced_core::Font::DEFAULT,
-                            align_x: alignment::Horizontal::Left.into(),
-                            align_y: alignment::Vertical::Center,
-                            shaping: iced_core::text::Shaping::Advanced,
-                            wrapping: iced_core::text::Wrapping::None,
-                        },
+                        menu_text(
+                            label,
+                            text_bounds,
+                            text_size,
+                            alignment::Horizontal::Left,
+                        ),
                         Point::new(
                             item_bounds.x + ITEM_PADDING.left,
                             item_bounds.center_y(),
@@ -277,25 +257,16 @@ impl overlay::Overlay<Message, GraphixTheme, Renderer> for MenuOverlay<'_, '_> {
                         item_bounds,
                     );
                     if let Some(sc) = shortcut {
-                        let dimmed = iced_core::Color::from_rgba(
-                            text_color.r,
-                            text_color.g,
-                            text_color.b,
-                            text_color.a * 0.5,
-                        );
+                        let dimmed =
+                            iced_core::Color { a: text_color.a * 0.5, ..text_color };
                         <Renderer as iced_core::text::Renderer>::fill_text(
                             renderer,
-                            iced_core::Text {
-                                content: sc.display.as_str().into(),
-                                bounds: text_bounds,
-                                size: text_size,
-                                line_height: iced_core::text::LineHeight::default(),
-                                font: iced_core::Font::DEFAULT,
-                                align_x: alignment::Horizontal::Right.into(),
-                                align_y: alignment::Vertical::Center,
-                                shaping: iced_core::text::Shaping::Advanced,
-                                wrapping: iced_core::text::Wrapping::None,
-                            },
+                            menu_text(
+                                sc.display.as_str(),
+                                text_bounds,
+                                text_size,
+                                alignment::Horizontal::Right,
+                            ),
                             Point::new(
                                 item_bounds.x + item_bounds.width - ITEM_PADDING.right,
                                 item_bounds.center_y(),
@@ -307,25 +278,15 @@ impl overlay::Overlay<Message, GraphixTheme, Renderer> for MenuOverlay<'_, '_> {
                 }
                 MenuItemDesc::Divider => {
                     let y = item_bounds.center_y();
-                    let divider_color = iced_core::Color::from_rgba(
-                        palette.text.r,
-                        palette.text.g,
-                        palette.text.b,
-                        0.15,
-                    );
+                    let divider_color = iced_core::Color { a: 0.15, ..palette.text };
                     <Renderer as renderer::Renderer>::fill_quad(
                         renderer,
-                        renderer::Quad {
-                            bounds: Rectangle {
-                                x: item_bounds.x + 8.0,
-                                y: y - 0.5,
-                                width: item_bounds.width - 16.0,
-                                height: 1.0,
-                            },
-                            border: Default::default(),
-                            shadow: Default::default(),
-                            snap: true,
-                        },
+                        plain_quad(Rectangle {
+                            x: item_bounds.x + 8.0,
+                            y: y - 0.5,
+                            width: item_bounds.width - 16.0,
+                            height: 1.0,
+                        }),
                         divider_color,
                     );
                 }
@@ -471,12 +432,7 @@ impl Widget<Message, GraphixTheme, Renderer> for OwnedMenuBar<'_> {
         );
         <Renderer as renderer::Renderer>::fill_quad(
             renderer,
-            renderer::Quad {
-                bounds: layout.bounds(),
-                border: Default::default(),
-                shadow: Default::default(),
-                snap: true,
-            },
+            plain_quad(layout.bounds()),
             bar_bg,
         );
         let text_size = <Renderer as iced_core::text::Renderer>::default_size(renderer);
@@ -487,36 +443,24 @@ impl Widget<Message, GraphixTheme, Renderer> for OwnedMenuBar<'_> {
             let is_open = state.open_menu == Some(i);
             let is_hovered = cursor.is_over(bounds);
             if is_open || is_hovered {
-                let highlight = iced_core::Color::from_rgba(
-                    palette.primary.r,
-                    palette.primary.g,
-                    palette.primary.b,
-                    if is_open { 0.3 } else { 0.15 },
-                );
+                let highlight = iced_core::Color {
+                    a: if is_open { 0.3 } else { 0.15 },
+                    ..palette.primary
+                };
                 <Renderer as renderer::Renderer>::fill_quad(
                     renderer,
-                    renderer::Quad {
-                        bounds,
-                        border: Default::default(),
-                        shadow: Default::default(),
-                        snap: true,
-                    },
+                    plain_quad(bounds),
                     highlight,
                 );
             }
             <Renderer as iced_core::text::Renderer>::fill_text(
                 renderer,
-                iced_core::Text {
-                    content: menu.label.into(),
-                    bounds: Size::new(bounds.width, bounds.height),
-                    size: text_size,
-                    line_height: iced_core::text::LineHeight::default(),
-                    font: iced_core::Font::DEFAULT,
-                    align_x: alignment::Horizontal::Center.into(),
-                    align_y: alignment::Vertical::Center,
-                    shaping: iced_core::text::Shaping::Advanced,
-                    wrapping: iced_core::text::Wrapping::None,
-                },
+                menu_text(
+                    menu.label,
+                    Size::new(bounds.width, bounds.height),
+                    text_size,
+                    alignment::Horizontal::Center,
+                ),
                 bounds.center(),
                 palette.text,
                 bounds,
@@ -612,17 +556,14 @@ impl Widget<Message, GraphixTheme, Renderer> for OwnedMenuBar<'_> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, GraphixTheme, Renderer>> {
         let state = tree.state.downcast_mut::<State>();
-        // CR claude for claude: [bug/low] When the menus property shrinks below the
-        // open index, `descs.get(idx)?` returns no overlay but leaves open_menu and
-        // menu_visible set. When the menus come back, the dropdown is drawn open again
-        // with no click, and stays until the next press. The context menu closes when
-        // its items go away (OwnedContextMenu::overlay clears `state.open`, pinned by
-        // a_context_menu_without_items_closes); the bar needs the same: clear open_menu
-        // and menu_visible when the index is out of range, and add the matching pin.
-        // Found by reading; not run. (gui-widgets-b-03)
         let idx = state.open_menu?;
-        let menu = self.descs.get(idx)?;
-        let label = layout.children().nth(idx)?.bounds();
+        let (Some(menu), Some(child)) = (self.descs.get(idx), layout.children().nth(idx))
+        else {
+            state.open_menu = None;
+            state.menu_visible = false;
+            return None;
+        };
+        let label = child.bounds();
         let position = Point::new(label.x, label.y + label.height) + translation;
         Some(overlay::Element::new(Box::new(MenuOverlay {
             items: &menu.items,

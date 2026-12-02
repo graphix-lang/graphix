@@ -291,49 +291,80 @@ let items = select n { 1 => [text(&"one")], _ => [text(&"one"), text(&"two")] }"
     .await
 }
 
-// CR claude for claude: [test-gap/low] image_renders, svg_renders, grid_renders,
-// grid_with_params, markdown_renders and markdown_with_params assert nothing. render()
-// runs a frame without presenting it, so an image is never even decoded (and /dev/null
-// decodes to nothing). ImageW::view drawing a Space for every source, ImageHandle::of
-// taking an .svg path as raster, GridW ignoring #columns, or MarkdownW mapping every
-// link to Message::Nop would all pass. Probe pixels from screenshot as canvas_test
-// does: a solid-colour Rgba image and an inline Svg rect at the widget's centre, a
-// two-column grid of coloured containers. Also click a markdown link and assert
-// on_link's Call carries the URL. Found by reading; not run. (gui-widgets-a-04)
+fn assert_pixel(px: &[u8], width: u32, x: u32, y: u32, rgb: [u8; 3]) {
+    let at = &px[((y * width + x) * 4) as usize..][..3];
+    let near = at.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 8);
+    assert!(near, "pixel ({x}, {y}) is {at:?}, not {rgb:?}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn image_renders() -> Result<()> {
-    let mut h = harness(r#"image(&"/dev/null")"#).await?;
-    h.render();
+    let mut h = harness(
+        r#"image(#width: &`Fixed(100.0), #height: &`Fixed(100.0),
+                 &`Rgba({ width: u32:1, height: u32:1, pixels: bytes:/wAA/w== }))"#,
+    )
+    .await?;
+    let px = h.screenshot(100, 100);
+    assert_pixel(&px, 100, 50, 50, [255, 0, 0]);
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn svg_renders() -> Result<()> {
-    let mut h = harness(r#"image(&`Svg("<svg></svg>"))"#).await?;
-    h.render();
+    let mut h = harness(
+        r##"image(#width: &`Fixed(100.0), #height: &`Fixed(100.0),
+                  &`Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" fill=\"#00ff00\"/></svg>"))"##,
+    )
+    .await?;
+    let px = h.screenshot(100, 100);
+    assert_pixel(&px, 100, 50, 50, [0, 255, 0]);
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn grid_renders() -> Result<()> {
-    let mut h =
-        harness(r#"grid(#columns: &`Fixed(2), &[text(&"A"), text(&"B")])"#).await?;
-    h.render();
+    let mut h = harness(
+        r##"grid(
+            #columns: &`Fixed(2),
+            #width: &200.0,
+            #height: &`EvenlyDistribute(`Fixed(100.0)),
+            &[
+                image(#width: &`Fill, #height: &`Fill,
+                      &`Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" fill=\"#ff0000\"/></svg>")),
+                image(#width: &`Fill, #height: &`Fill,
+                      &`Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" fill=\"#0000ff\"/></svg>"))
+            ])"##,
+    )
+    .await?;
+    let px = h.screenshot(200, 100);
+    assert_pixel(&px, 200, 50, 50, [255, 0, 0]);
+    assert_pixel(&px, 200, 150, 50, [0, 0, 255]);
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn grid_with_params() -> Result<()> {
     let mut h = harness(
-        "grid(\
-            #columns: &`Fluid(100.0),\
-            #spacing: &10.0,\
-            #width: &400.0,\
-            #height: &`AspectRatio(0.5),\
-            &[text(&\"One\"), text(&\"Two\"), text(&\"Three\")])",
+        r##"grid(
+            #columns: &`Fluid(100.0),
+            #spacing: &10.0,
+            #width: &200.0,
+            #height: &`AspectRatio(1.0),
+            &[
+                image(#width: &`Fill, #height: &`Fill, #content_fit: &`Fill,
+                      &`Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" fill=\"#ff0000\"/></svg>")),
+                image(#width: &`Fill, #height: &`Fill, #content_fit: &`Fill,
+                      &`Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" fill=\"#00ff00\"/></svg>")),
+                image(#width: &`Fill, #height: &`Fill, #content_fit: &`Fill,
+                      &`Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" fill=\"#0000ff\"/></svg>"))
+            ])"##,
     )
     .await?;
-    h.render();
+    let px = h.screenshot(220, 220);
+    assert_pixel(&px, 220, 40, 40, [255, 0, 0]);
+    assert_pixel(&px, 220, 100, 40, [0, 0, 0]);
+    assert_pixel(&px, 220, 150, 40, [0, 255, 0]);
+    assert_pixel(&px, 220, 40, 150, [0, 0, 255]);
     Ok(())
 }
 
@@ -354,21 +385,34 @@ async fn qr_code_with_cell_size() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn markdown_renders() -> Result<()> {
     let mut h = harness(r##"markdown(&"# Hello\n**bold**")"##).await?;
-    h.render();
+    let px = h.screenshot(200, 100);
+    assert!(
+        px.chunks_exact(4).any(|p| p[0] > 16 || p[1] > 16 || p[2] > 16),
+        "markdown must draw visible text pixels"
+    );
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn markdown_with_params() -> Result<()> {
-    let mut h = harness(
-        "markdown(\
-            #on_link: |url| println(url),\
-            #text_size: &18.0,\
-            #spacing: &10.0,\
-            &\"Some *markdown* text\")",
-    )
-    .await?;
-    h.render();
+    use iced_core::{Point, Size};
+    let code = format!(
+        "{IMPORTS};\n\
+         let opened = \"\";\n\
+         let result = markdown(\
+             #on_link: |url| opened <- url,\
+             #text_size: &18.0,\
+             #spacing: &10.0,\
+             &\"\\[Click Here\\](https://example.com)\")"
+    );
+    let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 80.0)).await?;
+    h.watch("test::opened").await?;
+    let msgs = h.click(Point::new(20.0, 10.0));
+    super::expect_call_with_args(&msgs, |a| {
+        a.first() == Some(&Value::from("https://example.com"))
+    });
+    h.dispatch_calls(&msgs).await?;
+    assert_eq!(h.get_watched("test::opened"), Some(&Value::from("https://example.com")));
     Ok(())
 }
 
@@ -575,15 +619,7 @@ async fn a_refused_update_does_not_drop_the_rest_of_the_batch() -> Result<()> {
 
 /// A widget tree as deep as the program builds it compiles, and every
 /// walk of it runs on a stack of its own, even from a thread with little
-/// of one (x-stack-02).
-// CR claude for claude: [style/low] The docs of a_deep_widget_tree_compiles_and_walks
-// and a_deep_widget_tree_draws end with "(x-stack-02)", and interaction_test's
-// a_two_hop_echo_keeps_the_edit ends with "(gui-widgets-b-03)". These name past bugs,
-// which the comment rule forbids. The ids also identify nothing: x-stack-02 is a
-// GxAbstract recursion in REVIEW-2026-10-05, a quadratic occurs check in 10-19 and this
-// GUI depth crash in 10-26, and gui-widgets-b-03 names four different findings across
-// the four reviews. Delete the parentheticals; the commit messages already carry the
-// ids. Found by reading; not run. (tests-gui-b-01)
+/// of one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_deep_widget_tree_compiles_and_walks() -> Result<()> {
     use crate::widgets::{Message, MessageShell};
@@ -615,7 +651,7 @@ async fn a_deep_widget_tree_compiles_and_walks() -> Result<()> {
 }
 
 /// A window's frame of a 300-deep container chain, iced's layout, update
-/// and draw included, runs on a stack the event loop's size (x-stack-02).
+/// and draw included, runs on a stack the event loop's size.
 #[test]
 fn a_deep_widget_tree_draws() -> Result<()> {
     let code = format!(

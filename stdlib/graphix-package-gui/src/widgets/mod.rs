@@ -85,12 +85,6 @@ pub enum TableMsg {
     CellEditInput(CompactString),
     /// Cell edit submitted (Enter pressed).
     CellEditSubmit,
-    /// Cell edit cancelled (Escape or click elsewhere).
-    // CR claude for claude: [dead/low] No code in either repo builds this variant:
-    // Escape comes as TableMsg::Key(TableKeyAction::Escape), and a click elsewhere as
-    // CellClick. Delete it and its arm in DataTableW::on_message. Found by reading;
-    // checked with grep. (gui-datatable-09)
-    CellEditCancel,
     /// Column resize drag started (column name).
     ColumnResizeStart(ArcStr),
     /// Cursor moved while a column resize drag might be active

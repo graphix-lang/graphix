@@ -3,8 +3,10 @@ use crate::types::{FontV, LengthV, PaddingV, TextSizeV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXHandle, TRef},
+};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -16,7 +18,6 @@ graphix_compiler::rt::props! {
         padding: PaddingV,
         placeholder: ArcStr,
         size: Option<TextSizeV>,
-        value: ArcStr,
         width: LengthV,
     }
 }
@@ -24,6 +25,7 @@ graphix_compiler::rt::props! {
 pub(crate) struct TextInputW {
     gx: GXHandle,
     p: Props,
+    value: TRef<ArcStr>,
     on_input: Handler,
     on_submit: Handler,
     /// What on_input sent that the value has not echoed yet.
@@ -32,13 +34,15 @@ pub(crate) struct TextInputW {
 
 impl TextInputW {
     pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, on_input, on_submit) = try_join!(
+        let (p, value, on_input, on_submit) = try_join!(
             Props::compile(&gx, &source),
+            gx.compile_field(&source, "value"),
             Handler::field(&gx, &source, "on_input"),
             Handler::field(&gx, &source, "on_submit"),
         )
         .context("text_input")?;
-        Ok(GuiW::new(Self { gx, p, on_input, on_submit, echoes: Echoes::new() }))
+        let value = TRef::new(value).context("text_input value")?;
+        Ok(GuiW::new(Self { gx, p, value, on_input, on_submit, echoes: Echoes::new() }))
     }
 }
 
@@ -50,10 +54,11 @@ impl GuiWidget for TextInputW {
         v: &Value,
     ) -> Result<bool> {
         let mut changed = self.p.update(id, v).context("text_input")?;
-        if id == self.p.value.r.id
-            && let Some(value) = &self.p.value.t
+        if let Some(value) =
+            self.value.update_changed(id, v).context("text_input value")?
         {
             self.echoes.delivered(value);
+            changed = true;
         }
         self.on_input
             .update(rt, &self.gx, id, v, &mut changed)
@@ -69,7 +74,7 @@ impl GuiWidget for TextInputW {
     }
 
     fn view(&self) -> IcedElement<'_> {
-        let val = self.echoes.shown(self.p.value.t.as_ref()).map_or("", |v| v.as_str());
+        let val = self.echoes.shown(self.value.t.as_ref()).map_or("", |v| v.as_str());
         let placeholder = self.p.placeholder.t.as_deref().unwrap_or("");
         let mut ti = widget::TextInput::new(placeholder, val);
         if !self.p.disabled.t.unwrap_or(false) {

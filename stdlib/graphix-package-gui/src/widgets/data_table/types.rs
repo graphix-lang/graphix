@@ -457,6 +457,13 @@ impl SourceEntry {
     }
 }
 
+/// Sanitize a program-supplied column width: finite and positive, clamped
+/// to at least [`MIN_COL_WIDTH`].
+pub(super) fn parse_ref_width(v: &Value) -> Option<f32> {
+    let w = v.clone().cast_to::<f64>().ok()? as f32;
+    (w.is_finite() && w > 0.0).then(|| w.max(super::MIN_COL_WIDTH))
+}
+
 /// Per-column state: the parsed spec plus the compiled callables and
 /// refs, filled in by `compile_column_refs`.
 pub(super) struct ColumnState {
@@ -465,13 +472,7 @@ pub(super) struct ColumnState {
     pub(super) source: Option<SourceEntry>,
     pub(super) width_ref: Option<Ref>,
     pub(super) ref_width: Option<f32>,
-    // CR claude for claude: [structure/low] on_resize_ref plus on_resize is a Handler,
-    // and compile_column_refs and handle_update's on_resize branch re-implement
-    // Handler::compile and Handler::update by hand. Hold `on_resize:
-    // Option<Handler>`, log a failed compile or update instead of propagating it,
-    // and delete the copies. Found by reading; not run. (gui-datatable-07)
-    pub(super) on_resize_ref: Option<Ref>,
-    pub(super) on_resize: Option<Callable>,
+    pub(super) on_resize: Option<crate::widgets::Handler>,
 }
 
 impl ColumnState {
@@ -482,7 +483,6 @@ impl ColumnState {
             source: None,
             width_ref: None,
             ref_width: None,
-            on_resize_ref: None,
             on_resize: None,
         }
     }

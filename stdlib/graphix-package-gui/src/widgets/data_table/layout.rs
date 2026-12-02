@@ -117,6 +117,14 @@ impl DataTableW {
         (0..ci).map(|i| self.data_col_width(i)).sum()
     }
 
+    /// Fallback value for `(col_name, row_name)` from the column's source.
+    fn fallback(&self, col_name: &str, row_name: &str) -> Option<&Value> {
+        self.columns
+            .get(col_name)
+            .and_then(|c| c.source.as_ref())
+            .and_then(|e| e.parsed.lookup(row_name))
+    }
+
     /// The displayed cell text, using a held subscription lock.
     pub(super) fn cell_text(
         &self,
@@ -132,10 +140,7 @@ impl DataTableW {
         match self.mode {
             DisplayMode::Value => ArcStr::new(),
             DisplayMode::Table => self
-                .columns
-                .get(col)
-                .and_then(|c| c.source.as_ref())
-                .and_then(|e| e.parsed.lookup(row_basename(row)))
+                .fallback(col, row_basename(row))
                 .map(format_value)
                 .unwrap_or_default(),
         }
@@ -147,11 +152,7 @@ impl DataTableW {
         col_name: &str,
         row_name: &str,
     ) -> Option<f64> {
-        self.columns
-            .get(col_name)
-            .and_then(|c| c.source.as_ref())
-            .and_then(|e| e.parsed.lookup(row_name))
-            .and_then(value_to_f64)
+        self.fallback(col_name, row_name).and_then(value_to_f64)
     }
 
     /// Current raw `Value` for a cell: the live subscription value,
@@ -164,24 +165,15 @@ impl DataTableW {
         self.raw_cell_value(&self.cells.inner.lock(), row_path, col_name).cloned()
     }
 
-    // CR claude for claude: [structure/low] This function, cell_text and
-    // default_value_f64_for each spell out the same chain: columns.get, then source,
-    // then parsed.lookup of the basename. Give DataTableW one `fallback(col, row_name)
-    // -> Option<&Value>` and build the three on it, so the shown text, the sort key and
-    // the sparkline seed cannot drift apart. Found by reading; not run.
-    // (gui-datatable-08)
     pub(super) fn raw_cell_value<'a>(
         &'a self,
         inner: &'a SharedCellsInner,
         row_path: &Path,
         col_name: &ArcStr,
     ) -> Option<&'a Value> {
-        inner.live_value(row_path, col_name).or_else(|| {
-            self.columns
-                .get(col_name)
-                .and_then(|c| c.source.as_ref())
-                .and_then(|e| e.parsed.lookup(row_basename(row_path)))
-        })
+        inner
+            .live_value(row_path, col_name)
+            .or_else(|| self.fallback(col_name, row_basename(row_path)))
     }
 
     /// The column's set width: its width ref's, which the program owns,
@@ -275,17 +267,6 @@ impl DataTableW {
 
     /// Auto-fit every column to its widest content over all rows, each
     /// resized as a drag resizes it (`user_resize`).
-    // CR claude for claude: [bug/medium] The auto-fit changes the widths of columns
-    // left of first_col but leaves the scroll overlay at its old absolute offset. The
-    // content width changes, iced re-notifies that offset, and handle_scroll's
-    // col_at_offset maps it to a different first_col, so the view jumps. A width-ref
-    // change in handle_update does the same, and so does a table update that changes
-    // row_height() (adding a toggle column at row 1000 moves the view to row 733). Fix:
-    // set scroll_dirty at the end of this function, in the width-ref branch and in
-    // apply_table_sync, so take_ops re-syncs the overlay to (first_row, first_col)
-    // first. Found by reading; not run (needs a display). Witness, which `graphix
-    // --check` passes: design/review-2026-11-16/repro/gui-datatable-autofit-jumps.gx
-    // (gui-datatable-03)
     pub(super) fn auto_fit_all_columns(&mut self) {
         let mut fits: LPooled<Vec<(ArcStr, f32)>> = LPooled::take();
         {
@@ -325,6 +306,7 @@ impl DataTableW {
                 let _ = self.gx.call(f, ValArray::from_iter([Value::F64(w)]));
             }
         }
+        self.scroll_dirty = true;
     }
 
     pub(super) fn col_type_for(&self, col_name: &str) -> &ColumnType {

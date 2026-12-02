@@ -39,12 +39,7 @@ impl DataTableW {
         cols
     }
 
-    pub(crate) fn handle_table_key(&mut self, action: &TableKeyAction) -> bool {
-        let n_rows = self.row_paths.len();
-        let cols = self.navigable_columns();
-        if n_rows == 0 || cols.is_empty() {
-            return false;
-        }
+    fn selected_cell(&self, cols: &[ArcStr]) -> (usize, usize, usize) {
         let first_data_col = match cols.first() {
             Some(c) if c == &ROW_NAME_KEY => 1.min(cols.len() - 1),
             _ => 0,
@@ -54,23 +49,32 @@ impl DataTableW {
             .cells()
             .find_map(|(row, col)| cols.iter().position(|c| c == col).map(|ci| (row, ci)))
             .unwrap_or((0, first_data_col));
+        (cur_row, cur_col, first_data_col)
+    }
+
+    pub(super) fn can_edit_selected(&self) -> bool {
+        let cols = self.navigable_columns();
+        if self.row_paths.is_empty() || cols.is_empty() {
+            return false;
+        }
+        let (_, cur_col, _) = self.selected_cell(&cols);
+        self.columns.get(&cols[cur_col]).is_some_and(|c| {
+            matches!(c.spec.typ, ColumnType::Text) && c.callback.is_some()
+        })
+    }
+
+    pub(crate) fn handle_table_key(&mut self, action: &TableKeyAction) -> bool {
+        let n_rows = self.row_paths.len();
+        let cols = self.navigable_columns();
+        if n_rows == 0 || cols.is_empty() {
+            return false;
+        }
+        let (cur_row, cur_col, first_data_col) = self.selected_cell(&cols);
         match action {
             TableKeyAction::Up
             | TableKeyAction::Down
             | TableKeyAction::Left
             | TableKeyAction::Right => {
-                // CR claude for claude: [bug/medium] When the selected cell is the
-                // row-name cell, `cur_col.max(first_data_col)` has already moved the
-                // cursor onto the first data column, and the Right arm then adds one
-                // more. So ArrowRight from a selected row path selects "r0/c1" instead
-                // of "r0/c0", and with a single data column it moves to the next row. A
-                // row path is selected whenever a table without #on_activate gets a
-                // click on the name column. Fix: an arm `TableKeyAction::Right if
-                // cur_col < first_data_col => ()` before the other Right arms, plus a
-                // pin for one and for two data columns. Found by reading; not run
-                // (needs a display). Witness, which `graphix --check` passes:
-                // design/review-2026-11-16/repro/gui-datatable-right-from-name.gx Also
-                // reported as (book-ui-b-02). (gui-datatable-01)
                 let (mut r, mut c) = (cur_row, cur_col.max(first_data_col));
                 match action {
                     TableKeyAction::Up => r = r.saturating_sub(1),
@@ -80,6 +84,7 @@ impl DataTableW {
                         r -= 1;
                         c = cols.len() - 1;
                     }
+                    TableKeyAction::Right if cur_col < first_data_col => (),
                     TableKeyAction::Right if c + 1 < cols.len() => c += 1,
                     TableKeyAction::Right if r + 1 < n_rows => {
                         r += 1;
@@ -242,8 +247,10 @@ impl DataTableW {
     /// its `on_resize` is asked too. Returns that call.
     pub(super) fn user_resize(&self, name: ArcStr, w: f32) -> Option<(CallableId, f64)> {
         let col = self.columns.get(&name);
-        let on_resize =
-            col.and_then(|c| c.on_resize.as_ref()).map(|c| (c.id(), w as f64));
+        let on_resize = col
+            .and_then(|c| c.on_resize.as_ref())
+            .and_then(|h| h.id())
+            .map(|id| (id, w as f64));
         if col.is_none_or(|c| c.ref_width.is_none()) {
             self.user_widths.lock().insert(name, w);
         }

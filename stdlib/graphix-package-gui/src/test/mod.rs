@@ -421,17 +421,10 @@ impl GuiTestHarness {
         let _ = self.process_events(&[Event::Window(window::Event::Resized(viewport))]);
     }
 
-    // CR claude for claude: [readability/low] `view` lays out a frame and then builds a
-    // second `IcedElement` that every caller (34 of them) throws away, so its name and
-    // return type mislead. `render` and `process_events(&[])` already lay out a frame.
-    // Make it `fn layout(&mut self)` that runs `process_events(&[])` and returns
-    // nothing, or have the callers call `process_events(&[])`. Found by reading; not
-    // run. (tests-gui-a-09)
-    fn view(&mut self) -> crate::widgets::IcedElement<'_> {
-        // A `responsive`-wrapped widget fills its size-dependent state
-        // during layout, not in `view()`, so lay out once first.
+    /// Lay out one frame with no input so size-dependent state (such as
+    /// `responsive` wrappers and cached column widths) is populated.
+    fn layout(&mut self) {
         let _ = self.process_events(&[]);
-        self.root.w.view()
     }
 
     /// One frame per event, as input that arrives frames apart: the
@@ -475,21 +468,16 @@ impl GuiTestHarness {
         self.process_events(&[named_key(named)])
     }
 
-    /// Ctrl and a letter, the modifiers delivered first as the event loop
-    /// does.
-    // CR claude for claude: [risk/low] Ctrl stays held after this helper: it sends
-    // `ModifiersChanged(CTRL)` but never `ModifiersChanged(empty)`, and iced's
-    // text_input takes its modifiers only from that event. Every later key in the same
-    // harness reaches a text input as a Ctrl chord: a `type_text("a")` after a
-    // `press_ctrl` selects all instead of typing. The event loop forwards the release.
-    // Append
-    // `Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty()))`
-    // after the press. Found by reading; not run. (tests-gui-a-06)
+    /// Ctrl and a letter, with the press and release modifier transitions
+    /// delivered around it as the event loop does.
     fn press_ctrl(&mut self, c: &str) -> Vec<Message> {
         let ctrl = keyboard::Modifiers::CTRL;
         self.process_events(&[
             Event::Keyboard(keyboard::Event::ModifiersChanged(ctrl)),
             key_press(keyboard::Key::Character(c.into()), ctrl, None),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            )),
         ])
     }
 
@@ -677,32 +665,32 @@ impl clipboard::Clipboard for TestClipboard {
     }
 }
 
-// CR claude for claude: [structure/low] `expect_call` is `expect_call_with_args(msgs,
-// |_| true)` written out again, and `f64_arg` scans `msgs` twice: once in
-// `expect_call`, then again for the arguments. Keep one function that asserts exactly
-// one matching `Call` and returns its id and arguments, and build `expect_call`,
-// `expect_call_with_args` and `f64_arg` on it. Found by reading; not run.
-// (tests-gui-a-10)
+fn expect_one_call<'a>(
+    msgs: &'a [Message],
+    pred: impl Fn(&ValArray) -> bool,
+) -> (CallableId, &'a ValArray) {
+    let mut found: Option<(CallableId, &'a ValArray)> = None;
+    let mut count = 0usize;
+    for m in msgs {
+        if let Message::Call(id, args) = m
+            && pred(args)
+        {
+            found = Some((*id, args));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1, "expected exactly one matching Call message, got {count}");
+    found.unwrap()
+}
+
 fn expect_call(msgs: &[Message]) -> CallableId {
-    let calls: Vec<_> = msgs
-        .iter()
-        .filter_map(|m| match m {
-            Message::Call(id, _) => Some(*id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls.len(), 1, "expected exactly one Call message, got {}", calls.len());
-    calls[0]
+    expect_one_call(msgs, |_| true).0
 }
 
 /// The f64 first argument of the one Call in `msgs`.
 fn f64_arg(msgs: &[Message]) -> f64 {
-    expect_call(msgs);
-    let arg = msgs.iter().find_map(|m| match m {
-        Message::Call(_, args) => args.first(),
-        _ => None,
-    });
-    match arg {
+    let (_, args) = expect_one_call(msgs, |_| true);
+    match args.first() {
         Some(Value::F64(v)) => *v,
         v => panic!("not an f64: {v:?}"),
     }
@@ -712,13 +700,5 @@ fn expect_call_with_args(
     msgs: &[Message],
     pred: impl Fn(&ValArray) -> bool,
 ) -> CallableId {
-    let calls: Vec<_> = msgs
-        .iter()
-        .filter_map(|m| match m {
-            Message::Call(id, args) if pred(args) => Some(*id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls.len(), 1, "expected exactly one Call matching the predicate");
-    calls[0]
+    expect_one_call(msgs, pred).0
 }

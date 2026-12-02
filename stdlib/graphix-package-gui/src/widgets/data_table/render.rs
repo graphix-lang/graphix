@@ -346,7 +346,10 @@ impl DataTableW {
                 None => base.into(),
             };
             let is_fixed = entry
-                .map(|c| c.ref_width.is_some() && c.on_resize.is_none())
+                .map(|c| {
+                    c.ref_width.is_some()
+                        && c.on_resize.as_ref().and_then(|h| h.id()).is_none()
+                })
                 .unwrap_or(false);
             let plain_text: IcedElement<'_> =
                 widget::text(header_text.as_str().to_owned())
@@ -507,6 +510,8 @@ impl DataTableW {
     /// for Escape, which cancels the edit.
     fn wrap_keyboard<'a>(&'a self, content: IcedElement<'a>) -> IcedElement<'a> {
         let editing = self.editing.is_some();
+        let has_activate = self.on_activate.id().is_some();
+        let can_edit = !editing && self.can_edit_selected();
         KeyboardArea::new(content)
             .keys_first()
             .on_pointer(
@@ -515,26 +520,14 @@ impl DataTableW {
             )
             .on_key_press(move |key, _, _, _| {
                 let action = match key {
-                    // CR claude for claude: [bug/medium] Escape is mapped, and so
-                    // captured through keys_first, even when no edit is open, where
-                    // handle_table_key does nothing with it. Enter is captured with no
-                    // #on_activate, and Space on a cell that is not editable, so an
-                    // enclosing keyboard_area's Escape or Enter shortcut is dead while
-                    // the table has focus, which it has after any click on it. Return
-                    // None for Escape when `!editing` and for Enter when on_activate is
-                    // None, and pin it with an outer keyboard_area test. Found by
-                    // reading; not run (needs a display). Witness, which `graphix
-                    // --check` passes:
-                    // design/review-2026-11-16/repro/gui-datatable-escape-swallowed.gx
-                    // Also reported as (book-ui-b-04). (gui-datatable-04)
-                    Key::Named(Named::Escape) => TableKeyAction::Escape,
+                    Key::Named(Named::Escape) if editing => TableKeyAction::Escape,
                     _ if editing => return None,
                     Key::Named(Named::ArrowUp) => TableKeyAction::Up,
                     Key::Named(Named::ArrowDown) => TableKeyAction::Down,
                     Key::Named(Named::ArrowLeft) => TableKeyAction::Left,
                     Key::Named(Named::ArrowRight) => TableKeyAction::Right,
-                    Key::Named(Named::Enter) => TableKeyAction::Enter,
-                    Key::Named(Named::Space) => TableKeyAction::Space,
+                    Key::Named(Named::Enter) if has_activate => TableKeyAction::Enter,
+                    Key::Named(Named::Space) if can_edit => TableKeyAction::Space,
                     _ => return None,
                 };
                 Some(self.msg(TableMsg::Key(action)))

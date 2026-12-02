@@ -57,7 +57,7 @@ macro_rules! toggle_widget {
                 v: &Value,
             ) -> Result<bool> {
                 let mut changed = self.p.update(id, v).context($label)?;
-                if let Some(s) = self.$state.update(id, v).context(concat!(
+                if let Some(s) = self.$state.update_changed(id, v).context(concat!(
                     $label,
                     " ",
                     stringify!($state)

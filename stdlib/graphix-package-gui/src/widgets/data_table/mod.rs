@@ -41,7 +41,10 @@ mod types;
 mod test_access;
 
 use subscriptions::{SharedCells, SubscriptionWindow, spawn_dispatch_task};
-use types::{ColumnState, ResizeDrag, Selection, SortBy, parse_selection, parse_sort_by};
+use types::{
+    ColumnState, ResizeDrag, Selection, SortBy, parse_ref_width, parse_selection,
+    parse_sort_by,
+};
 
 #[cfg(test)]
 pub(crate) use types::{decimate_sparkline, truncate_to_width};
@@ -303,37 +306,27 @@ impl GuiWidget for DataTableW {
         let mut changed = false;
         let mut needs_resolve = false;
         let mut reconcile = false;
+        let mut width_changed = false;
         let mut fired: Option<ArcStr> = None;
-        // CR claude for claude: [bug/medium] The table, sort_by and selection refs act
-        // on every delivery, including unchanged ones. A place reference such as
-        // `&app.sel` redelivers at every write of `app` (see TRef::update_changed). So
-        // an unrelated write re-runs apply_table_sync, a full reconcile and two sorts
-        // over every row, and an unchanged selection calls ensure_selection_visible,
-        // which scrolls the view back to the selection while the user is scrolled away.
-        // Child::update, Children::update and chart already skip a value equal to
-        // `last`. Do the same for these three refs, or use TRef::update_changed. Found
-        // by reading; not run (needs a display). Witness, which `graphix --check`
-        // passes:
-        // design/review-2026-11-16/repro/gui-datatable-unchanged-selection-yank.gx
-        // (gui-datatable-02)
-        if id == self.table_ref.id {
+        if id == self.table_ref.id && self.table_ref.last.as_ref() != Some(v) {
             self.table_ref.last = Some(v.clone());
             needs_resolve = true;
         }
-        if id == self.sort_by_ref.id {
+        if id == self.sort_by_ref.id && self.sort_by_ref.last.as_ref() != Some(v) {
             self.sort_by_ref.last = Some(v.clone());
             self.sort_by = parse_sort_by(v);
             self.subscriptions_changed = true;
             reconcile = true;
         }
-        if id == self.selection_ref.id {
+        if id == self.selection_ref.id && self.selection_ref.last.as_ref() != Some(v) {
             self.selection_ref.last = Some(v.clone());
             self.selection = parse_selection(v);
             self.selection.reindex(&self.row_indices, self.mode, &self.columns);
             self.ensure_selection_visible();
             changed = true;
         }
-        changed |= self.show_row_name.update(id, v).context("show_row_name")?.is_some();
+        changed |=
+            self.show_row_name.update_changed(id, v).context("show_row_name")?.is_some();
         self.on_activate
             .update(rt, &self.gx, id, v, &mut changed)
             .context("on_activate")?;
@@ -366,29 +359,23 @@ impl GuiWidget for DataTableW {
                 && r.id == id
             {
                 r.last = Some(v.clone());
-                // CR claude for claude: [risk/low] The program's width is taken as is.
-                // A NaN makes every offset after its column NaN, so col_at_offset
-                // returns the last column and any Scroll leaves only the last column
-                // shown. A negative width makes offsets decrease. Drags are clamped to
-                // MIN_COL_WIDTH and history_seconds is sanitized, but this value is
-                // not. Filter it to finite and positive, clamp it to MIN_COL_WIDTH, and
-                // share the conversion with compile_column_refs, which duplicates this
-                // line. Found by reading; not run. (gui-datatable-06)
-                c.ref_width = v.clone().cast_to::<f64>().ok().map(|w| w as f32);
-                changed = true;
-            }
-            if let Some(r) = c.on_resize_ref.as_mut()
-                && r.id == id
-            {
-                r.last = Some(v.clone());
-                let had = c.on_resize.is_some();
-                if let Err(e) = rt.block_on(self.gx.update_callable(&mut c.on_resize, v))
-                {
-                    warn!("data_table column {}: on_resize: {e:#}", c.spec.name);
-                    c.on_resize = None;
+                let next = parse_ref_width(v);
+                if c.ref_width != next {
+                    c.ref_width = next;
+                    width_changed = true;
+                    changed = true;
                 }
-                changed |= had != c.on_resize.is_some();
             }
+            if let Some(h) = c.on_resize.as_mut()
+                && let Err(e) = h.update(rt, &self.gx, id, v, &mut changed)
+            {
+                warn!("data_table column {}: on_resize: {e:#}", c.spec.name);
+                changed |= h.f.take().is_some();
+                h.r.last = Some(v.clone());
+            }
+        }
+        if width_changed {
+            self.scroll_dirty = true;
         }
         if needs_resolve {
             let pending = self.apply_table_sync();
@@ -473,7 +460,6 @@ impl GuiWidget for DataTableW {
             TableMsg::CellEdit(row, col) => self.handle_cell_edit(*row, col.clone()),
             TableMsg::CellEditInput(text) => self.handle_cell_edit_input(text.clone()),
             TableMsg::CellEditSubmit => self.handle_cell_edit_submit(),
-            TableMsg::CellEditCancel => self.handle_cell_edit_cancel(),
             TableMsg::Key(action) => self.handle_table_key(action),
             TableMsg::Scroll(v, h, vp_w, vp_h) => {
                 self.handle_scroll(*v, *h, *vp_w, *vp_h)

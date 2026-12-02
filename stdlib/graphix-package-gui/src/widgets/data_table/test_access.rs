@@ -22,7 +22,7 @@ impl DataTableW {
 
     /// The id of the column's `on_resize` ref, if it has one.
     pub fn dt_on_resize_ref(&self, col: &str) -> Option<ExprId> {
-        self.columns.get(col).and_then(|c| c.on_resize_ref.as_ref()).map(|r| r.id)
+        self.columns.get(col).and_then(|c| c.on_resize.as_ref()).map(|h| h.r.id)
     }
 
     /// The viewport metrics from the most recent layout.

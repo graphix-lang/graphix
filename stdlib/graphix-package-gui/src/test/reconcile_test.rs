@@ -130,7 +130,7 @@ async fn a_thousand_widgets_receive_their_updates() -> Result<()> {
     use crate::widgets::text::TextW;
     use compact_str::format_compact;
     use poolshark::local::LPooled;
-    use std::{fmt::Write, time::Instant};
+    use std::fmt::Write;
 
     let mut code: LPooled<String> = LPooled::take();
     code.push_str("use gui::{text::text, column::column}; let value = \"before\"; let result = column(&[");
@@ -148,37 +148,22 @@ async fn a_thousand_widgets_receive_their_updates() -> Result<()> {
     });
     assert_eq!(ids.len(), 1000);
     let rt = tokio::runtime::Handle::current();
-    // CR claude for claude: [dead/low] The ten rounds of 1000 updates through 1000
-    // widgets exist only to time them. The median goes to eprintln and nothing asserts
-    // it, so nine rounds and `times` are dead work in every gate run, and a superlinear
-    // regression would still pass. Keep one round and the runtime round for the
-    // correctness claim, and move the timing to a bench if the cost matters. Found by
-    // reading; not run. (tests-gui-b-05)
-    let mut times: LPooled<Vec<_>> = LPooled::take();
-    for value in
-        ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
-    {
-        let values: LPooled<Vec<_>> = (0..ids.len())
-            .map(|i| Value::String(format_compact!("{value}-{i}").as_str().into()))
-            .collect();
-        let start = Instant::now();
-        for (id, value) in ids.iter().zip(values.iter()) {
-            assert!(super::update_widget(&mut h.root, &h.f.gx, &rt, *id, value)?);
-        }
-        times.push(start.elapsed());
-        let mut expected = values.iter();
-        h.root.w.for_each_child_mut(&mut |w| {
-            assert_eq!(
-                w.as_any().downcast_ref::<TextW>().unwrap().content(),
-                match expected.next().unwrap() {
-                    Value::String(s) => Some(s.as_str()),
-                    _ => unreachable!(),
-                }
-            );
-        });
+    let values: LPooled<Vec<_>> = (0..ids.len())
+        .map(|i| Value::String(format_compact!("one-{i}").as_str().into()))
+        .collect();
+    for (id, value) in ids.iter().zip(values.iter()) {
+        assert!(super::update_widget(&mut h.root, &h.f.gx, &rt, *id, value)?);
     }
-    times.sort_unstable();
-    eprintln!("1000 updates through 1000 widgets: median {:?}", times[5]);
+    let mut expected = values.iter();
+    h.root.w.for_each_child_mut(&mut |w| {
+        assert_eq!(
+            w.as_any().downcast_ref::<TextW>().unwrap().content(),
+            match expected.next().unwrap() {
+                Value::String(s) => Some(s.as_str()),
+                _ => unreachable!(),
+            }
+        );
+    });
     h.set_var("test::value", Value::String(arcstr::literal!("runtime")))?;
     h.drain().await?;
     let mut index = 0;

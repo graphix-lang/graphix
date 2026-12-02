@@ -15,18 +15,39 @@ fn table_code(code: &str) -> CompactString {
     )
 }
 
-/// Harness drained until the snapshot is steady.
+fn rows_iter(prefix: &str, indices: impl IntoIterator<Item = usize>) -> LPooled<String> {
+    let mut out: LPooled<String> = LPooled::take();
+    for (k, i) in indices.into_iter().enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        write!(out, "\"{prefix}r{i}\"").unwrap();
+    }
+    out
+}
+
+fn rows(prefix: &str, n: usize) -> LPooled<String> {
+    rows_iter(prefix, 0..n)
+}
+
+fn publishes(
+    prefix: &str,
+    n: usize,
+    col: &str,
+    value: impl Fn(usize) -> i64,
+) -> LPooled<String> {
+    let mut out: LPooled<String> = LPooled::take();
+    for i in 0..n {
+        writeln!(out, "sys::net::publish(\"{prefix}r{i}/{col}\", v64:{});", value(i))
+            .unwrap();
+    }
+    out
+}
+
+/// Harness drained to idle.
 async fn dt(code: &str) -> Result<GuiTestHarness> {
     let mut h = GuiTestHarness::new(&table_code(code)).await?;
-    let mut prev = h.dt_snapshot();
-    for _ in 0..20 {
-        h.drain().await?;
-        let cur = h.dt_snapshot();
-        if cur == prev {
-            break;
-        }
-        prev = cur;
-    }
+    h.drain().await?;
     Ok(h)
 }
 
@@ -260,7 +281,7 @@ let result = data_table(
     .await?;
     let _ = h.watch("test::clicked_col").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "c1").expect("c1 visible");
     let p = iced_core::Point::new(bounds.x + 15.0, 10.0);
     let msgs = h.click(p);
@@ -312,7 +333,7 @@ let result = data_table(
     )
     .await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "c1").expect("c1 visible");
     let click = iced_core::Point::new(bounds.x + 15.0, 10.0);
 
@@ -320,7 +341,7 @@ let result = data_table(
     let msgs = h.click(click);
     h.dispatch_calls(&msgs).await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     assert_eq!(
         h.dt().dt_sort_indicator("c1").as_deref(),
         Some(" ▲"),
@@ -331,7 +352,7 @@ let result = data_table(
     let msgs = h.click(click);
     h.dispatch_calls(&msgs).await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     assert_eq!(
         h.dt().dt_sort_indicator("c1").as_deref(),
         Some(" ▼"),
@@ -342,7 +363,7 @@ let result = data_table(
     let msgs = h.click(click);
     h.dispatch_calls(&msgs).await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     assert_eq!(
         h.dt().dt_sort_indicator("c1"),
         None,
@@ -542,34 +563,15 @@ let result = data_table(
 /// in the window, which starts as the first 80 rows of 120.
 #[tokio::test(flavor = "current_thread")]
 async fn sort_subscribes_newly_visible_rows() -> Result<()> {
+    let p = "/local/dt_sub_resort/";
     let n_rows: usize = 120;
-    // CR claude for claude: [structure/low] This publish/row-list loop is written again
-    // in `scrolling_moves_the_subscription_window`,
-    // `a_resort_delivers_the_cells_it_shows` and
-    // `sort_by_change_resorts_offscreen_rows`, each with a different string type
-    // (`String` + `format!`, `LPooled<String>` + `write!`).
-    // `table_update_keeps_view_and_edit`, `keyboard_scroll_moves_the_overlay` and
-    // `multiple_selections_use_program_order` rebuild the bare `"r{i}"` list too. Write
-    // one `fn rows(prefix, n) -> LPooled<String>` and one `fn publishes(prefix, n, col,
-    // value: impl Fn(usize) -> i64)` and use them in all of these. Found by reading;
-    // not run. (tests-gui-a-07)
-    let mut publishes = String::new();
-    let mut rows = String::new();
-    for i in 0..n_rows {
-        publishes.push_str(&format!(
-            "sys::net::publish(\"/local/dt_sub_resort/r{i}/cpu\", v64:{i});\n\
-             sys::net::publish(\"/local/dt_sub_resort/r{i}/mem\", v64:{});\n",
-            i * 10
-        ));
-        if i > 0 {
-            rows.push_str(", ");
-        }
-        rows.push_str(&format!("\"/local/dt_sub_resort/r{i}\""));
-    }
+    let cpu = publishes(p, n_rows, "cpu", |i| i as i64);
+    let mem = publishes(p, n_rows, "mem", |i| (i * 10) as i64);
+    let rows = rows(p, n_rows);
     let code = format!(
         r#"
 
-{publishes}
+{cpu}{mem}
 let tbl = {{ rows: [{rows}], columns: ["cpu", "mem"] }};
 let result = data_table(
     #sort_by: &[{{ column: "cpu", direction: `Descending }}],
@@ -609,27 +611,20 @@ let result = data_table(
 /// window and drops those that leave it, both ways.
 #[tokio::test(flavor = "current_thread")]
 async fn scrolling_moves_the_subscription_window() -> Result<()> {
-    let p = "/local/dt_scroll_window";
+    let p = "/local/dt_scroll_window/";
     let n_rows: usize = 300;
-    let mut publishes: LPooled<String> = LPooled::take();
-    let mut rows: LPooled<String> = LPooled::take();
-    for i in 0..n_rows {
-        writeln!(publishes, "sys::net::publish(\"{p}/r{i}/c0\", v64:{i});").unwrap();
-        if i > 0 {
-            rows.push_str(", ");
-        }
-        write!(rows, "\"{p}/r{i}\"").unwrap();
-    }
+    let pubs = publishes(p, n_rows, "c0", |i| i as i64);
+    let rows = rows(p, n_rows);
     let code = format!(
         r#"
 
-{publishes}
+{pubs}
 let tbl = {{ rows: [{rows}], columns: ["c0"] }};
 let result = data_table(#table: &tbl)
 "#
     );
     let mut h = dt(&code).await?;
-    let window_is_live = |h: &GuiTestHarness| {
+    let window_is_live = |h: &mut GuiTestHarness| {
         let (s, e) = h.dt().dt_subscription_rows();
         let grid = h.dt_snapshot().grid;
         h.dt().dt_subscription_count() == e - s
@@ -638,17 +633,17 @@ let result = data_table(#table: &tbl)
                 row[0] == live.as_deref().unwrap_or("")
             })
     };
-    settle(&mut h, "the first window", window_is_live).await?;
+    h.wait_until(window_is_live, "the first window").await?;
     // a layout that changes the rows in view, then a scroll that does not
     h.render();
     h.dt_mut().handle_scroll(0.0, 0.0, 800.0, 600.0);
-    settle(&mut h, "the window of the laid out view", window_is_live).await?;
+    h.wait_until(window_is_live, "the window of the laid out view").await?;
     h.dt_mut().handle_scroll(0.0, 200.0 * 22.0, 800.0, 600.0);
     assert_eq!(h.dt().dt_first_cell().0, 200);
-    settle(&mut h, "the window around row 200", window_is_live).await?;
+    h.wait_until(window_is_live, "the window around row 200").await?;
     assert_eq!(h.dt().dt_subscription_rows().0, 150);
     h.dt_mut().handle_scroll(0.0, 0.0, 800.0, 600.0);
-    settle(&mut h, "the window back at the top", window_is_live).await?;
+    h.wait_until(window_is_live, "the window back at the top").await?;
     assert_eq!(h.dt().dt_subscription_rows().0, 0);
     Ok(())
 }
@@ -659,22 +654,14 @@ let result = data_table(#table: &tbl)
 /// is ascending.
 #[tokio::test(flavor = "current_thread")]
 async fn a_resort_delivers_the_cells_it_shows() -> Result<()> {
+    let p = "/local/dt_role/";
     let n_rows: usize = 120;
-    let mut publishes = String::new();
-    let mut rows = String::new();
-    for i in 0..n_rows {
-        publishes.push_str(&format!(
-            "sys::net::publish(\"/local/dt_role/r{i}/cpu\", v64:{i});\n"
-        ));
-        if i > 0 {
-            rows.push_str(", ");
-        }
-        rows.push_str(&format!("\"/local/dt_role/r{}\"", n_rows - 1 - i));
-    }
+    let pubs = publishes(p, n_rows, "cpu", |i| i as i64);
+    let rows = rows_iter(p, (0..n_rows).rev());
     let code = format!(
         r#"
 
-{publishes}
+{pubs}
 let tbl = {{ rows: [{rows}], columns: ["cpu"] }};
 let flip = 0;
 let sort: Array<SortBy> = [{{ column: "cpu", direction: `Descending }}];
@@ -696,20 +683,15 @@ let result = data_table(
     let mut h = dt(&code).await?;
     let _ = h.watch("test::heard").await?;
     h.wait_until(
-        |h| h.dt_snapshot().row_basenames.first().map(|s| s.as_str()) == Some("r119"),
-        "the descending sort",
+        |h| {
+            let snap = h.dt_snapshot();
+            snap.row_basenames.first().map(|s| s.as_str()) == Some("r119")
+                && snap.grid.last().is_some_and(|r| r == &["0"])
+        },
+        "the descending sort and r0's sort value",
     )
     .await?;
     h.drain().await?;
-    // CR claude for claude: [test-gap/low] This check usually proves nothing. The rows
-    // are listed in descending order, so the wait for "the descending sort" is met by
-    // the table's own order before any cpu value arrives. `heard` is false here because
-    // r0's value has not come yet, not because an off-screen sort-only cell stays out
-    // of on_update: a dispatch task that called on_update from the SortMarker role
-    // would pass whenever r0's value lands after this line. First wait for r0's sort
-    // value, e.g. until `dt_snapshot().grid.last()` is `["0"]` (the sort column is
-    // subscribed in every row, so the cell shows it). Found by reading; not run.
-    // (tests-gui-a-02)
     assert_eq!(h.get_watched("test::heard"), Some(&Value::Bool(false)), "r0 off-screen");
     h.set_var("test::flip", Value::I64(1))?;
     h.wait_until(
@@ -726,27 +708,16 @@ let result = data_table(
 /// makes every ordering distinct).
 #[tokio::test(flavor = "current_thread")]
 async fn sort_by_change_resorts_offscreen_rows() -> Result<()> {
+    let p = "/local/dt_sort_chg/";
     let n_rows: usize = 100;
     let beta_of = |i: usize| (i * 7 + 13) % n_rows;
-    let mut publishes = String::new();
-    let mut rows = String::new();
-    for i in 0..n_rows {
-        publishes.push_str(&format!(
-            "sys::net::publish(\"/local/dt_sort_chg/r{i}/alpha\", v64:{i});\n"
-        ));
-        publishes.push_str(&format!(
-            "sys::net::publish(\"/local/dt_sort_chg/r{i}/beta\", v64:{});\n",
-            beta_of(i)
-        ));
-        if i > 0 {
-            rows.push_str(", ");
-        }
-        rows.push_str(&format!("\"/local/dt_sort_chg/r{i}\""));
-    }
+    let alpha = publishes(p, n_rows, "alpha", |i| i as i64);
+    let beta = publishes(p, n_rows, "beta", |i| beta_of(i) as i64);
+    let rows = rows(p, n_rows);
     let code = format!(
         r#"
 
-{publishes}
+{alpha}{beta}
 let sort_col = "alpha";
 let sort_dir: SortDirection = `Ascending;
 let sort_by: Array<SortBy> = [{{ column: sort_col, direction: sort_dir }}];
@@ -949,7 +920,7 @@ let result = data_table(
     .await?;
     let _ = h.watch("test::log").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     let p = iced_core::Point::new(bounds.x + 15.0, bounds.center().y);
     let msgs = h.click(p);
@@ -995,7 +966,7 @@ let result = data_table(
     .await?;
     let _ = h.watch("test::log").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     let open_msgs = h.click(bounds.center());
     assert!(
@@ -1048,7 +1019,7 @@ let result = data_table(
     .await?;
     let _ = h.watch("test::log").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     // The cell is a Row [−, label, +]; scanning from the right, the
     // first Call is the + button.
@@ -1105,7 +1076,7 @@ let result = data_table(#table: &tbl)
     )
     .await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     let mut edits = Vec::new();
     for offset in (2..=90).step_by(2) {
@@ -1147,7 +1118,7 @@ let result = data_table(
     .await?;
     let _ = h.watch("test::log").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     let p = iced_core::Point::new(bounds.x + 15.0, bounds.center().y);
     let msgs = h.click(p);
@@ -1302,36 +1273,21 @@ let result = data_table(
         ValArray::from_iter([Value::String(arcstr::literal!("r0")), Value::I64(5)]),
     )
     .await?;
-    for _ in 0..5 {
-        h.drain().await?;
-        if h.dt_snapshot().grid[r0][sum_col] == "5" {
-            break;
-        }
-    }
+    h.drain().await?;
     assert_eq!(h.dt_snapshot().grid[r0][sum_col], "5", "first update");
     h.call_callback(
         push_id,
         ValArray::from_iter([Value::String(arcstr::literal!("r0")), Value::I64(9)]),
     )
     .await?;
-    for _ in 0..5 {
-        h.drain().await?;
-        if h.dt_snapshot().grid[r0][sum_col] == "9" {
-            break;
-        }
-    }
+    h.drain().await?;
     assert_eq!(h.dt_snapshot().grid[r0][sum_col], "9", "second update");
     h.call_callback(
         push_id,
         ValArray::from_iter([Value::String(arcstr::literal!("r1")), Value::I64(3)]),
     )
     .await?;
-    for _ in 0..5 {
-        h.drain().await?;
-        if h.dt_snapshot().grid[r1][sum_col] == "3" {
-            break;
-        }
-    }
+    h.drain().await?;
     assert_eq!(h.dt_snapshot().grid[r0][sum_col], "9", "r0 preserved");
     assert_eq!(h.dt_snapshot().grid[r1][sum_col], "3", "r1 update");
     // Several pushes between drains must land the latest value.
@@ -1341,12 +1297,7 @@ let result = data_table(
             ValArray::from_iter([Value::String(arcstr::literal!("r0")), Value::I64(v)]),
         )?;
     }
-    for _ in 0..10 {
-        h.drain().await?;
-        if h.dt_snapshot().grid[r0][sum_col] == "40" {
-            break;
-        }
-    }
+    h.drain().await?;
     assert_eq!(h.dt_snapshot().grid[r0][sum_col], "40", "rapid updates");
     Ok(())
 }
@@ -1389,7 +1340,7 @@ let result = data_table(
         GuiTestHarness::with_viewport(&table_code(code), Size::new(600.0, 200.0)).await?;
     let _ = h.watch("test::log").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let b = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     let handle = Point::new(b.x + b.width - 7.5, 14.0);
     h.drag_live(handle, Point::new(handle.x + 80.0, 14.0), 4).await?;
@@ -1515,7 +1466,7 @@ let result = data_table(
     let _ = h.watch("test::selected").await?;
     let _ = h.watch("test::activated").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     // A click focuses the KeyboardArea.
     let msgs = h.click(iced_core::Point::new(100.0, 40.0));
     h.dispatch_calls(&msgs).await?;
@@ -1590,7 +1541,7 @@ let result = data_table(
 )
 "#;
     let mut h = dt(code).await?;
-    let _ = h.view();
+    h.layout();
     assert_eq!(h.dt().dt_user_width("c0"), None);
     h.dt_mut().handle_column_resize_start(literal!("c0"));
     h.dt_mut().handle_column_resize_start(literal!("c0"));
@@ -1614,7 +1565,7 @@ let result = data_table(#table: &tbl)
 "#;
     let mut h = dt(code).await?;
     let _ = h.watch("test::log").await?;
-    let _ = h.view();
+    h.layout();
     h.dt_mut().handle_column_resize_start(literal!("c0"));
     h.dt_mut().handle_column_resize_start(literal!("c0"));
     let w = h.dt().dt_user_width("c0").expect("auto-fit writes user_widths");
@@ -1633,7 +1584,7 @@ let tbl = { rows: ["r0"], columns: ["c0", "c1"] };
 let result = data_table(#table: &tbl)
 "#;
     let mut h = dt(code).await?;
-    let _ = h.view();
+    h.layout();
     h.dt_mut().handle_column_resize_start(literal!("c0"));
     h.dt_mut().handle_column_resize_start(literal!("c1"));
     assert_eq!(h.dt().dt_user_width("c0"), None);
@@ -1656,10 +1607,8 @@ let result = data_table(#table: &tbl)
     use iced_core::Size;
     let mut h =
         GuiTestHarness::with_viewport(&table_code(code), Size::new(800.0, 400.0)).await?;
-    for _ in 0..20 {
-        h.drain().await?;
-    }
-    let _ = h.view();
+    h.drain().await?;
+    h.layout();
     let (w0, h0, rows0) = h.dt().dt_viewport_metrics();
     assert!((w0 - 800.0).abs() < 0.5, "initial viewport_width ~800, got {w0}");
     assert!((h0 - 400.0).abs() < 0.5, "initial viewport_height ~400, got {h0}");
@@ -1766,7 +1715,7 @@ let result = data_table(
     .await?;
     let _ = h.watch("test::pressed_val").await?;
     h.drain().await?;
-    let _ = h.view();
+    h.layout();
     let bounds = h.dt().dt_cell_bounds(0, "go").expect("go col visible");
     let p = iced_core::Point::new(bounds.x + 15.0, bounds.center().y);
     let msgs = h.click(p);
@@ -1820,37 +1769,9 @@ let result = data_table(
         snap.grid[0][ghost_i], "from-default",
         "virtual column must use its default, not a coincident publication",
     );
-    // CR claude for claude: [test-gap/low] A 100 ms wall-clock sleep stands in for the
-    // fact under test. Whether the virtual column subscribes is decided synchronously
-    // in `update_subscriptions` (`grid_columns` skips a column whose source is not
-    // `Netidx`), so assert it directly: `dt_subscribed_rows("ghost")` is empty and
-    // `dt_subscription_count()` is 1. Then delete the sleep, the drain and the second
-    // snapshot. Found by reading; not run. (tests-gui-a-03)
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    h.drain().await?;
-    let snap = h.dt_snapshot();
-    assert_eq!(
-        snap.grid[0][ghost_i], "from-default",
-        "virtual column default must persist — no late subscription override",
-    );
+    assert!(h.dt().dt_subscribed_rows("ghost").is_empty());
+    assert_eq!(h.dt().dt_subscription_count(), 1);
     Ok(())
-}
-
-/// Drain until `pred` holds of the table, or fail with `why`.
-// CR claude for claude: [structure/low] `settle` is `wait_until` with its arguments
-// swapped and the predicate behind `&`: a layer that adds nothing. The counted loops
-// `for _ in 0..N { h.drain() }` in `dt`, `a_connected_map_source_shows_every_update`,
-// `viewport_metrics_update_on_resize`, `stored_sort_column_subscribes_nothing` and
-// `selection_scrolls_to_its_exact_row` retry a `drain` that already waits for the
-// runtime to go idle, and a count waits for nothing outside it. Call `wait_until`
-// everywhere (or one `drain` where the effect stays inside the runtime), and delete
-// `settle` and the counted loops. Found by reading; not run. (tests-gui-a-08)
-async fn settle(
-    h: &mut GuiTestHarness,
-    why: &str,
-    mut pred: impl FnMut(&GuiTestHarness) -> bool,
-) -> Result<()> {
-    h.wait_until(|h| pred(h), why).await
 }
 
 /// A table whose one column `k` holds the stored values `vals` per row.
@@ -1919,9 +1840,10 @@ let result = data_table(#sort_by: &sort_by, #table: &tbl)
     let mut h = dt(&code).await?;
     assert_eq!(h.dt_snapshot().row_basenames, ["r1", "r0", "r2"]);
     h.set_var("test::sort_by", Value::Array(ValArray::from_iter([])))?;
-    settle(&mut h, "the table's order", |h| {
-        h.dt_snapshot().row_basenames == ["r0", "r1", "r2"]
-    })
+    h.wait_until(
+        |h| h.dt_snapshot().row_basenames == ["r0", "r1", "r2"],
+        "the table's order",
+    )
     .await
 }
 
@@ -1946,10 +1868,8 @@ let result = data_table(
 "#
     );
     let mut h = dt(&code).await?;
-    for _ in 0..10 {
-        h.drain().await?;
-        h.before_view();
-    }
+    h.drain().await?;
+    h.before_view();
     let snap = h.dt_snapshot();
     assert_eq!(snap.row_basenames, ["r1", "r2", "r0"]);
     assert_eq!(snap.grid, [["a"], ["b"], ["c"]]);
@@ -1988,25 +1908,26 @@ let result = data_table(#table: &tbl)
     let _ = h.watch("test::got2").await?;
     assert_eq!(h.dt().dt_subscription_count(), 3);
     h.set_var("test::phase", Value::I64(1))?;
-    settle(&mut h, "the fourth row", |h| h.dt_snapshot().row_basenames.len() == 4)
-        .await?;
+    h.wait_until(|h| h.dt_snapshot().row_basenames.len() == 4, "the fourth row").await?;
     assert_eq!(h.dt().dt_subscription_count(), 4, "c1 is stored: c0 of four rows");
     h.dt_mut().handle_cell_edit(0, "c1".into());
     h.dt_mut().handle_cell_edit_input("v1".into());
     h.dt_mut().handle_cell_edit_submit();
-    settle(&mut h, "e1's commit", |h| {
-        h.get_watched("test::got1") == Some(&Value::String("v1".into()))
-    })
+    h.wait_until(
+        |h| h.get_watched("test::got1") == Some(&Value::String("v1".into())),
+        "e1's commit",
+    )
     .await?;
     h.set_var("test::phase", Value::I64(2))?;
-    settle(&mut h, "two rows", |h| h.dt_snapshot().row_basenames.len() == 2).await?;
+    h.wait_until(|h| h.dt_snapshot().row_basenames.len() == 2, "two rows").await?;
     assert_eq!(h.dt().dt_subscription_count(), 2, "the removed rows' subscriptions drop");
     h.dt_mut().handle_cell_edit(0, "c1".into());
     h.dt_mut().handle_cell_edit_input("v2".into());
     h.dt_mut().handle_cell_edit_submit();
-    settle(&mut h, "e2's commit", |h| {
-        h.get_watched("test::got2") == Some(&Value::String("v2".into()))
-    })
+    h.wait_until(
+        |h| h.get_watched("test::got2") == Some(&Value::String("v2".into())),
+        "e2's commit",
+    )
     .await?;
     assert_eq!(h.get_watched("test::got1"), Some(&Value::String("v1".into())));
     Ok(())
@@ -2016,8 +1937,6 @@ let result = data_table(#table: &tbl)
 /// its cell exists.
 #[tokio::test(flavor = "multi_thread")]
 async fn table_update_keeps_view_and_edit() -> Result<()> {
-    let rows =
-        |n: usize| (0..n).map(|i| format!("\"r{i}\"")).collect::<Vec<_>>().join(", ");
     let code = format!(
         r#"
 
@@ -2030,15 +1949,15 @@ let tbl = select phase {{
 }};
 let result = data_table(#table: &tbl)
 "#,
-        r100 = rows(100),
-        r101 = rows(101),
+        r100 = rows("", 100),
+        r101 = rows("", 101),
     );
     let mut h = dt(&code).await?;
     h.dt_mut().handle_scroll(0.0, 220.0, 400.0, 300.0);
     assert_eq!(h.dt().dt_first_cell().0, 10);
     h.dt_mut().handle_cell_edit(12, "c0".into());
     h.set_var("test::phase", Value::I64(1))?;
-    settle(&mut h, "the new row", |h| h.dt_snapshot().row_basenames.len() == 101).await?;
+    h.wait_until(|h| h.dt_snapshot().row_basenames.len() == 101, "the new row").await?;
     assert_eq!(h.dt().dt_first_cell().0, 10);
     assert_eq!(h.dt().dt_editing(), Some(("r12".into(), "c0".into())));
     Ok(())
@@ -2049,7 +1968,7 @@ let result = data_table(#table: &tbl)
 #[tokio::test(flavor = "current_thread")]
 async fn keyboard_scroll_moves_the_overlay() -> Result<()> {
     use iced_core::keyboard::key::Named;
-    let rows = (0..100).map(|i| format!("\"r{i}\"")).collect::<Vec<_>>().join(", ");
+    let rows = rows("", 100);
     let code = format!(
         r#"
 
@@ -2065,7 +1984,7 @@ let result = data_table(
     let mut h =
         GuiTestHarness::with_viewport(&table_code(&code), Size::new(400.0, 300.0))
             .await?;
-    let _ = h.view();
+    h.layout();
     let b = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     h.live(&left_click(Point::new(b.x + 10.0, b.y + 10.0))).await?;
     for _ in 0..40 {
@@ -2094,7 +2013,7 @@ let result = data_table(#table: &tbl)
 "#;
     let mut h =
         GuiTestHarness::with_viewport(&table_code(code), Size::new(600.0, 200.0)).await?;
-    let _ = h.view();
+    h.layout();
     let b = h.dt().dt_cell_bounds(0, "c0").expect("c0 visible");
     let handle = Point::new(b.x + b.width - 7.5, 14.0);
     h.drag_live(handle, Point::new(-50.0, 14.0), 4).await?;
@@ -2134,28 +2053,23 @@ let result = data_table(#table: &tbl)
     let mut h =
         GuiTestHarness::with_viewport(&table_code(&code), Size::new(400.0, 200.0))
             .await?;
-    settle(&mut h, "the live value", |h| {
-        h.dt().dt_sparkline_values("live", "load").unwrap_or_default().contains(&1.0)
-    })
+    h.wait_until(
+        |h| h.dt().dt_sparkline_values("live", "load").unwrap_or_default().contains(&1.0),
+        "the live value",
+    )
     .await?;
     assert_eq!(h.dt().dt_sparkline_count(), 2);
     h.set_var("test::phase", Value::I64(1))?;
-    settle(&mut h, "one row", |h| h.dt_snapshot().row_basenames.len() == 1).await?;
+    h.wait_until(|h| h.dt_snapshot().row_basenames.len() == 1, "one row").await?;
     assert_eq!(h.dt().dt_sparkline_count(), 1, "the removed row's history goes");
     let live = h.dt().dt_sparkline_values("live", "load").unwrap_or_default();
     assert!(!live.contains(&5.0), "no fallback in a live row: {live:?}");
-    // CR claude for claude: [test-gap/low] This aging check cannot fail. The live row's
-    // history holds one point (its single published 1.0), and `age_sparkline` always
-    // keeps the last point before the window, so `dt_sparkline_len == Some(1)` holds
-    // whether or not `compute_sparkline_bounds` ages histories at a frame: deleting
-    // that `age_sparkline` call still passes. Push a second point first
-    // (`dt_push_sparkline("live", "load", Instant::now(), 2.0)`, assert `Some(2)`),
-    // then restamp, lay out, and assert that one point is left and that it is 2.0.
-    // Found by reading; not run. (tests-gui-a-01)
+    h.dt().dt_push_sparkline("live", "load", std::time::Instant::now(), 2.0);
+    assert_eq!(h.dt().dt_sparkline_len("live", "load"), Some(2));
     let old = std::time::Instant::now() - std::time::Duration::from_secs(120);
     h.dt().dt_restamp_sparklines(old);
-    let _ = h.view();
-    assert_eq!(h.dt().dt_sparkline_len("live", "load"), Some(1));
+    h.layout();
+    assert_eq!(h.dt().dt_sparkline_values("live", "load"), Some(vec![2.0]));
     Ok(())
 }
 
@@ -2212,13 +2126,11 @@ let result = data_table(#selection: &sel, #table: &tbl)
         ))
     };
     h.set_var("test::sel", sel(&["/l/t/a/b/c0"]))?;
-    settle(&mut h, "the scroll to /l/t/a/b", |h| h.dt().dt_first_cell().0 == 21).await?;
+    h.wait_until(|h| h.dt().dt_first_cell().0 == 21, "the scroll to /l/t/a/b").await?;
     for k in 1..9 {
         let other = format!("/l/t/x{k}/c0");
         h.set_var("test::sel", sel(&[&other, "/l/t/a/b/c0"]))?;
-        for _ in 0..3 {
-            h.drain().await?;
-        }
+        h.drain().await?;
         let first = h.dt().dt_first_cell().0;
         assert_eq!(first, 21, "a visible selected cell keeps the view (with {other})");
     }
@@ -2313,9 +2225,9 @@ let result = data_table(#selection: &sel, #table: &tbl)
     let mut h =
         GuiTestHarness::with_viewport(&table_code(&code), Size::new(800.0, 200.0))
             .await?;
-    let _ = h.view();
+    h.layout();
     h.dt_mut().handle_table_key(&crate::widgets::TableKeyAction::Right);
-    let _ = h.view();
+    h.layout();
     let b = h.dt().dt_cell_bounds(0, "c10").expect("c10 drawn");
     assert!(b.x + b.width <= 800.0, "c10 at {}..{}", b.x, b.x + b.width);
     let narrow: Vec<String> = (0..10).map(|n| col(n, 40.0)).collect();
@@ -2323,15 +2235,16 @@ let result = data_table(#selection: &sel, #table: &tbl)
         r#"
 
 let tbl = {{ rows: ["r0"], columns: [{}] }};
-let result = data_table(#table: &tbl)
+let result = data_table(#show_row_name: &false, #table: &tbl)
 "#,
         narrow.join(", ")
     );
     let mut h =
         GuiTestHarness::with_viewport(&table_code(&code), Size::new(800.0, 200.0))
             .await?;
-    let _ = h.view();
-    assert!(h.dt().dt_cell_bounds(0, "c9").is_some(), "the tenth 40 px column");
+    h.layout();
+    assert_eq!(h.dt().dt_ref_width("c0"), Some(80.0), "widths below minimum clamp");
+    assert!(h.dt().dt_cell_bounds(0, "c9").is_some(), "ten 80 px columns fit in 800 px");
     Ok(())
 }
 
@@ -2371,11 +2284,11 @@ let result = data_table(#table: &tbl)
     let (cb, nw) = h.dt_mut().handle_mouse_move_resize(400.0).expect("on_resize");
     h.dt_mut().handle_column_resize_end();
     h.call_callback(cb, ValArray::from_iter([Value::F64(nw)])).await?;
-    settle(&mut h, "the clamped width", |h| h.dt().dt_ref_width("c0") == Some(150.0))
+    h.wait_until(|h| h.dt().dt_ref_width("c0") == Some(150.0), "the clamped width")
         .await?;
     assert_eq!(h.dt().dt_user_width("c0"), None);
     h.set_var("test::w", Value::F64(90.0))?;
-    settle(&mut h, "the reset", |h| h.dt().dt_ref_width("c0") == Some(90.0)).await
+    h.wait_until(|h| h.dt().dt_ref_width("c0") == Some(90.0), "the reset").await
 }
 
 /// A pinned column's resize handle comes and goes with its `on_resize`,
@@ -2658,7 +2571,7 @@ async fn clicking_another_cell_cancels_text_edit() -> Result<()> {
     h.live(&left_click(Point::new(10.0, 14.0))).await?;
     h.live(&[named_key(Named::Space)]).await?;
     assert_eq!(h.dt().dt_editing(), Some(("r0".into(), "a".into())));
-    h.view();
+    h.layout();
     let target = h.dt().dt_cell_bounds(0, "b").unwrap().center();
     h.live(&left_click(target)).await?;
     assert_eq!(h.dt().dt_editing(), None);
@@ -2669,27 +2582,26 @@ async fn clicking_another_cell_cancels_text_edit() -> Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn multiple_selections_use_program_order() -> Result<()> {
-    let rows: LPooled<Vec<CompactString>> =
-        (0..100).map(|i| format_compact!("\"r{i}\"")).collect();
+    let rows = rows("", 100);
     let code = format_compact!(
         r#"
 let sel: Array<string> = [];
-let tbl = {{ rows: [{}], columns: [text_column(#name: "c", #source: &"x")] }};
+let tbl = {{ rows: [{rows}], columns: [text_column(#name: "c", #source: &"x")] }};
 let result = data_table(#table: &tbl, #selection: &sel,
     #on_select: |#path: string| sel <- [path])
-"#,
-        rows.join(", ")
+"#
     );
     let mut h = dt(&code).await?;
     h.set_var(
         "test::sel",
         Value::Array(ValArray::from_iter([Value::from("r90/c"), Value::from("r70/c")])),
     )?;
-    settle(&mut h, "first selection in view", |h| h.dt().dt_first_cell().0 == 61).await?;
+    h.wait_until(|h| h.dt().dt_first_cell().0 == 61, "first selection in view").await?;
     h.dt_mut().handle_table_key(&TableKeyAction::Down);
-    settle(&mut h, "navigation from first selection", |h| {
-        h.dt_snapshot().selection == ["r91/c"]
-    })
+    h.wait_until(
+        |h| h.dt_snapshot().selection == ["r91/c"],
+        "navigation from first selection",
+    )
     .await?;
     Ok(())
 }
@@ -2737,5 +2649,198 @@ async fn horizontal_subscription_window_follows_scroll_and_resize() -> Result<()
     assert_eq!(h.dt().dt_subscribed_rows("c250"), [Some(0)]);
     h.dt_mut().handle_scroll(25000.0, 0.0, 500.0, 200.0);
     assert_eq!(h.dt().dt_subscription_count(), 9);
+    Ok(())
+}
+
+/// Pressing Right from the row-name column lands on the first data column
+/// whether the table has one data column or several.
+#[tokio::test(flavor = "current_thread")]
+async fn arrow_right_from_row_name_lands_on_first_data_column() -> Result<()> {
+    let code_two = r#"
+let sel = ["r0"];
+let tbl = { rows: ["r0", "r1"], columns: ["c0", "c1"] };
+let result = data_table(
+    #selection: &sel,
+    #on_select: |#path: string| sel <- [path],
+    #table: &tbl
+)
+"#;
+    let mut h = dt(code_two).await?;
+    h.dt_mut().handle_table_key(&TableKeyAction::Right);
+    h.drain().await?;
+    assert_eq!(h.dt_snapshot().selection, ["r0/c0"]);
+
+    let code_one = r#"
+let sel = ["r0"];
+let tbl = { rows: ["r0", "r1"], columns: ["c0"] };
+let result = data_table(
+    #selection: &sel,
+    #on_select: |#path: string| sel <- [path],
+    #table: &tbl
+)
+"#;
+    let mut h = dt(code_one).await?;
+    h.dt_mut().handle_table_key(&TableKeyAction::Right);
+    h.drain().await?;
+    assert_eq!(h.dt_snapshot().selection, ["r0/c0"]);
+    Ok(())
+}
+
+/// An unchanged selection redelivered by a place reference leaves the scroll
+/// position alone.
+#[tokio::test(flavor = "current_thread")]
+async fn unchanged_selection_redelivery_preserves_scroll() -> Result<()> {
+    let rows = rows("", 100);
+    let code = format!(
+        r#"
+let tick = 0;
+let app = {{ sel: ["r0/c0"], other: 0 }};
+app <- tick ~ {{ sel: app.sel, other: tick }};
+let tbl = {{ rows: [{rows}], columns: ["c0"] }};
+let result = data_table(#selection: &app.sel, #table: &tbl)
+"#
+    );
+    let mut h = dt(&code).await?;
+    h.dt_mut().handle_scroll(0.0, 50.0 * 22.0, 400.0, 300.0);
+    assert_eq!(h.dt().dt_first_cell().0, 50);
+    h.set_var("test::tick", Value::I64(1))?;
+    h.drain().await?;
+    assert_eq!(h.dt().dt_first_cell().0, 50);
+    Ok(())
+}
+
+/// Auto-fit, width-ref updates, and table updates that change row height all
+/// schedule a scroll-overlay sync so the overlay matches the logical view.
+#[tokio::test(flavor = "multi_thread")]
+async fn width_and_table_changes_sync_the_scroll_overlay() -> Result<()> {
+    use crate::widgets::WidgetOp;
+    let rows = rows("", 60);
+    let code = format!(
+        r#"
+let w0 = 100.0;
+let phase = 0;
+let base_cols = [
+    text_column(#name: "c0", #source: &"short", #width: &w0),
+    text_column(#name: "c1", #source: &"a much wider column cell value"),
+    text_column(#name: "c2", #source: &"x"),
+    text_column(#name: "c3", #source: &"x")
+];
+let cols_with_toggle = [
+    text_column(#name: "c0", #source: &"short", #width: &w0),
+    text_column(#name: "c1", #source: &"a much wider column cell value"),
+    gui::data_table::toggle_column(#name: "flag", #source: &"false")
+];
+let tbl = select phase {{
+    0 => {{ rows: [{rows}], columns: base_cols }},
+    _ => {{ rows: [{rows}], columns: cols_with_toggle }}
+}};
+let result = data_table(#show_row_name: &false, #table: &tbl)
+"#
+    );
+    let mut h = dt(&code).await?;
+    let mut ops = Vec::new();
+    h.root.w.take_ops(&mut ops);
+    ops.clear();
+
+    // Auto-fit sets scroll_dirty.
+    h.dt_mut().handle_scroll(200.0, 0.0, 300.0, 200.0);
+    h.dt_mut().handle_column_resize_start(literal!("c1"));
+    h.dt_mut().handle_column_resize_start(literal!("c1"));
+    h.root.w.take_ops(&mut ops);
+    assert!(
+        ops.iter().any(|op| matches!(op, WidgetOp::ScrollTo(_, _))),
+        "auto-fit must schedule ScrollTo"
+    );
+    ops.clear();
+
+    // Width-ref change sets scroll_dirty.
+    h.set_var("test::w0", Value::F64(180.0))?;
+    h.drain().await?;
+    h.root.w.take_ops(&mut ops);
+    assert!(
+        ops.iter().any(|op| matches!(op, WidgetOp::ScrollTo(_, _))),
+        "width ref change must schedule ScrollTo"
+    );
+    ops.clear();
+
+    // Adding a control column changes row_height() and schedules ScrollTo at the new y.
+    h.dt_mut().handle_scroll(0.0, 20.0 * 22.0, 300.0, 200.0);
+    assert_eq!(h.dt().dt_first_cell().0, 20);
+    h.set_var("test::phase", Value::I64(1))?;
+    h.wait_until(|h| h.dt_snapshot().col_names.len() == 3, "toggle column added").await?;
+    h.root.w.take_ops(&mut ops);
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            WidgetOp::ScrollTo(_, off) if off.y == Some(20.0 * 30.0)
+        )),
+        "row-height change must reschedule ScrollTo for row 20 at 30px height"
+    );
+    Ok(())
+}
+
+/// Escape without an open edit, Enter without an activation handler, and Space
+/// on a read-only cell pass through to an enclosing keyboard area.
+#[tokio::test(flavor = "current_thread")]
+async fn unhandled_table_keys_reach_enclosing_keyboard_area() -> Result<()> {
+    use iced_core::keyboard::key::Named;
+    let code = r#"
+use gui::keyboard_area::{KeyEvent, keyboard_area};
+let keys: Array<string> = [];
+let sel: Array<string> = [];
+let tbl = { rows: ["r0"], columns: [text_column(#name: "c0", #source: &"x")] };
+let result = keyboard_area(
+    #on_key_press: |e: KeyEvent| keys <- e ~ array::push(keys, e.key),
+    &data_table(
+        #selection: &sel,
+        #on_select: |#path: string| sel <- [path],
+        #table: &tbl
+    )
+)
+"#;
+    let mut h =
+        GuiTestHarness::with_viewport(&table_code(code), Size::new(400.0, 200.0)).await?;
+    let _ = h.watch("test::keys").await?;
+    let _ = h.process_events(&[]);
+    h.live(&left_click(Point::new(150.0, 38.0))).await?;
+    h.drain().await?;
+    for k in [Named::Escape, Named::Enter, Named::Space] {
+        h.live(&[named_key(k)]).await?;
+        h.drain().await?;
+    }
+    assert_eq!(
+        h.get_watched("test::keys"),
+        Some(&Value::Array(ValArray::from_iter([
+            Value::from("Escape"),
+            Value::from("Enter"),
+            Value::from("Space"),
+        ])))
+    );
+    Ok(())
+}
+
+/// Program-supplied column widths reject non-finite or non-positive values and
+/// clamp positive widths below the minimum.
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_ref_widths_are_ignored_and_narrow_widths_clamp() -> Result<()> {
+    let code = r#"
+let w: [f64, null] = 100.0;
+let tbl = { rows: ["r0"], columns: [
+    text_column(#name: "c0", #source: &"x", #width: &w),
+    text_column(#name: "c1", #source: &"x")
+] };
+let result = data_table(#show_row_name: &false, #table: &tbl)
+"#;
+    let mut h = dt(code).await?;
+    assert_eq!(h.dt().dt_ref_width("c0"), Some(100.0));
+    h.set_var("test::w", Value::F64(20.0))?;
+    h.drain().await?;
+    assert_eq!(h.dt().dt_ref_width("c0"), Some(80.0));
+    for bad in [0.0, -50.0, f64::NAN, f64::INFINITY] {
+        h.set_var("test::w", Value::F64(bad))?;
+        h.drain().await?;
+        assert_eq!(h.dt().dt_ref_width("c0"), None, "width {bad} must be ignored");
+        assert_eq!(h.dt().col_at_offset_for_test(0.0), 0);
+    }
     Ok(())
 }

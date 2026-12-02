@@ -7,11 +7,11 @@
 //! what is drawn.
 
 use super::{
-    AIndexMap, DataTableW, DisplayMode, ROW_NAME_KEY, VALUE_COL_KEY,
+    AIndexMap, DataTableW, DisplayMode, Handler, ROW_NAME_KEY, VALUE_COL_KEY,
     types::{
         ColumnState, ColumnType, SortDirection, SourceEntry, cell_path, format_value,
-        numeric_key, parse_selection, parse_table_columns, push_sparkline_point,
-        row_basename, value_to_f64,
+        numeric_key, parse_ref_width, parse_selection, parse_table_columns,
+        push_sparkline_point, row_basename, value_to_f64,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -190,14 +190,7 @@ impl SharedCellsInner {
     /// wants, subscribe what is missing, then drop the subscriptions left
     /// playing no role. One whose role changes (a cell's history window, a
     /// shown cell becoming a sort key) stays live meanwhile, so its new
-    /// role takes the value it holds: one made again for its path while the
-    /// dropped one's subscribe is still in flight hears its events under
-    /// the dropped one's id (UPSTREAM.md).
-    // CR claude for claude: [style/low] The doc's last clause, about a re-made
-    // subscription hearing its events under the dropped one's id, describes the netidx
-    // bug fixed in c0c47111, which ../netidx contains; UPSTREAM.md records it as fixed.
-    // Cut the comment after "so its new role takes the value it holds." Found by
-    // reading; checked the netidx history. (gui-datatable-10)
+    /// role takes the value it holds.
     fn reconcile(
         &mut self,
         previous: &SubscriptionWindow,
@@ -502,7 +495,6 @@ impl DataTableW {
                         prev.ref_width = None;
                     }
                     if prev.spec.on_resize_bid != spec.on_resize_bid {
-                        prev.on_resize_ref = None;
                         prev.on_resize = None;
                     }
                     prev.spec = spec;
@@ -521,7 +513,7 @@ impl DataTableW {
             let needs = (c.callback.is_none() && c.spec.callback_value.is_some())
                 || (c.source.is_none() && c.spec.source_bid.is_some())
                 || (c.width_ref.is_none() && c.spec.width_bid.is_some())
-                || (c.on_resize_ref.is_none() && c.spec.on_resize_bid.is_some());
+                || (c.on_resize.is_none() && c.spec.on_resize_bid.is_some());
             if needs {
                 pending.push(name.clone());
             }
@@ -538,12 +530,9 @@ impl DataTableW {
         {
             self.editing = None;
         }
-        let first = (self.first_row, self.first_col);
         self.first_row = self.first_row.min(self.row_paths.len().saturating_sub(1));
         self.first_col = self.first_col.min(self.total_data_cols().saturating_sub(1));
-        if first != (self.first_row, self.first_col) {
-            self.scroll_dirty = true;
-        }
+        self.scroll_dirty = true;
         self.cells.sort_col_dirty.store(false, Ordering::Relaxed);
         self.cells.dirty.store(false, Ordering::Relaxed);
         pending
@@ -570,7 +559,7 @@ impl DataTableW {
         let bid = |missing: bool, bid: Option<BindId>| bid.filter(|_| missing);
         let source = bid(c.source.is_none(), spec.source_bid);
         let width = bid(c.width_ref.is_none(), spec.width_bid);
-        let on_resize = bid(c.on_resize_ref.is_none(), spec.on_resize_bid);
+        let on_resize = bid(c.on_resize.is_none(), spec.on_resize_bid);
         let gx = self.gx.clone();
         let fail = |what: &str, e: anyhow::Error| {
             warn!("data_table column {name}: {what}: {e:#}");
@@ -591,11 +580,7 @@ impl DataTableW {
             match gx.compile_ref(bid).await {
                 Ok(r) => {
                     let c = &mut self.columns[name];
-                    c.ref_width = r
-                        .last
-                        .as_ref()
-                        .and_then(|v| v.clone().cast_to::<f64>().ok())
-                        .map(|w| w as f32);
+                    c.ref_width = r.last.as_ref().and_then(parse_ref_width);
                     c.width_ref = Some(r);
                 }
                 Err(e) => fail("width", e),
@@ -603,17 +588,10 @@ impl DataTableW {
         }
         if let Some(bid) = on_resize {
             match gx.compile_ref(bid).await {
-                Ok(r) => {
-                    let mut f = None;
-                    if let Some(v) = r.last.as_ref()
-                        && let Err(e) = gx.update_callable(&mut f, v).await
-                    {
-                        fail("on_resize", e)
-                    }
-                    let c = &mut self.columns[name];
-                    c.on_resize = f;
-                    c.on_resize_ref = Some(r);
-                }
+                Ok(r) => match Handler::compile(&gx, r).await {
+                    Ok(h) => self.columns[name].on_resize = Some(h),
+                    Err(e) => fail("on_resize", e),
+                },
                 Err(e) => fail("on_resize", e),
             }
         }

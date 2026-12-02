@@ -66,7 +66,7 @@ async fn table_cell_count_mismatch_lays_out() -> Result<()> {
     for case in cases {
         let code = format_compact!("{IMPORTS};\nlet result = table(&{case})");
         let mut h = GuiTestHarness::new(&code).await?;
-        let _ = h.view();
+        h.layout();
         let _ = h.click(WIDGET_HIT);
         h.resize(Size::new(40.0, 20.0));
     }
@@ -81,7 +81,7 @@ async fn checkbox_click_no_panic() -> Result<()> {
          let result = checkbox(#label: &\"Toggle me\", checked)"
     );
     let mut h = GuiTestHarness::new(&code).await?;
-    let _ = h.view();
+    h.layout();
     let _ = h.click(WIDGET_HIT);
     Ok(())
 }
@@ -122,7 +122,7 @@ async fn toggler_click_no_panic() -> Result<()> {
          let result = toggler(#label: &\"Dark mode\", toggled)"
     );
     let mut h = GuiTestHarness::new(&code).await?;
-    let _ = h.view();
+    h.layout();
     let _ = h.click(WIDGET_HIT);
     Ok(())
 }
@@ -157,46 +157,37 @@ async fn slider_drag_no_panic() -> Result<()> {
     Ok(())
 }
 
-// CR claude for claude: [structure/low] slider_on_change_produces_call,
-// slider_on_release_produces_call and their two vertical_slider copies are one body
-// that varies only the widget, viewport, hit point and handler. The mouse_area
-// press/release tests, and likewise the enter/move tests, are identical but for the
-// handler name. The (kind, size, hit) slider table is spelled out four times further
-// down, and the copies in continuous_slider_keys_and_wheel_move_one_percent and
-// stepped_slider_keys_wheel_and_drags_share_one_lattice are identical. Fold each family
-// into one test that loops over a table, with one const for the 400-pixel slider
-// layouts. Found by reading; not run. (tests-gui-b-02)
-#[tokio::test(flavor = "current_thread")]
-async fn slider_on_change_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let changed = false;\n\
-         let result = slider(#min: &0.0, #max: &100.0, \
-             #on_change: |v| changed <- v ~ true, &50.0)"
-    );
-    let mut h = GuiTestHarness::with_viewport(&code, Size::new(200.0, 22.0)).await?;
-    let initial = h.watch("test::changed").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.click(Point::new(150.0, 10.0));
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::changed"), Some(&Value::Bool(true)));
-    Ok(())
-}
+const SLIDER_LAYOUTS: [(&str, Size, Point); 2] = [
+    ("slider", Size::new(400.0, 22.0), Point::new(149.3, 10.0)),
+    ("vertical_slider", Size::new(22.0, 400.0), Point::new(10.0, 250.7)),
+];
 
 #[tokio::test(flavor = "current_thread")]
-async fn slider_on_release_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let released = false;\n\
-         let result = slider(#min: &0.0, #max: &100.0, \
-             #on_release: |click| released <- click ~ true, &50.0)"
-    );
-    let mut h = GuiTestHarness::with_viewport(&code, Size::new(200.0, 22.0)).await?;
-    let initial = h.watch("test::released").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.click(Point::new(150.0, 10.0));
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::released"), Some(&Value::Bool(true)));
+async fn slider_handlers_produce_calls() -> Result<()> {
+    for (widget, size, hit) in [
+        ("slider", Size::new(200.0, 22.0), Point::new(150.0, 10.0)),
+        ("vertical_slider", Size::new(22.0, 200.0), Point::new(10.0, 50.0)),
+    ] {
+        for handler in ["on_change", "on_release"] {
+            let code = format_compact!(
+                "{IMPORTS};\n\
+                 let fired = false;\n\
+                 let result = {widget}(\
+                     #min: &0.0, #max: &100.0, \
+                     #{handler}: |v| fired <- v ~ true, &50.0)"
+            );
+            let mut h = GuiTestHarness::with_viewport(&code, size).await?;
+            let initial = h.watch("test::fired").await?;
+            assert_eq!(initial, Value::Bool(false), "{widget} {handler} initial");
+            let msgs = h.click(hit);
+            h.dispatch_calls(&msgs).await?;
+            assert_eq!(
+                h.get_watched("test::fired"),
+                Some(&Value::Bool(true)),
+                "{widget} {handler} fired"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -209,41 +200,6 @@ async fn vertical_slider_click_no_panic() -> Result<()> {
     );
     let mut h = GuiTestHarness::with_viewport(&code, Size::new(22.0, 200.0)).await?;
     let _ = h.click(Point::new(10.0, 50.0));
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn vertical_slider_on_change_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let changed = false;\n\
-         let result = vertical_slider(\
-             #min: &0.0, #max: &100.0, #on_change: |v| changed <- v ~ true, &50.0)"
-    );
-    let mut h = GuiTestHarness::with_viewport(&code, Size::new(22.0, 200.0)).await?;
-    let initial = h.watch("test::changed").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.click(Point::new(10.0, 50.0));
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::changed"), Some(&Value::Bool(true)));
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn vertical_slider_on_release_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let released = false;\n\
-         let result = vertical_slider(\
-             #min: &0.0, #max: &100.0, \
-             #on_release: |click| released <- click ~ true, &50.0)"
-    );
-    let mut h = GuiTestHarness::with_viewport(&code, Size::new(22.0, 200.0)).await?;
-    let initial = h.watch("test::released").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.click(Point::new(10.0, 50.0));
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::released"), Some(&Value::Bool(true)));
     Ok(())
 }
 
@@ -309,7 +265,7 @@ async fn radio_click_no_panic() -> Result<()> {
          let result = radio(#label: &\"Option A\", #selected: sel, &\"option_a\")"
     );
     let mut h = GuiTestHarness::new(&code).await?;
-    let _ = h.view();
+    h.layout();
     let _ = h.click(WIDGET_HIT);
     Ok(())
 }
@@ -357,7 +313,7 @@ async fn pick_list_basic() -> Result<()> {
             &[\"Red\", \"Green\", \"Blue\"])",
     )
     .await?;
-    let _ = h.view();
+    h.layout();
     let _ = h.click(WIDGET_HIT);
     Ok(())
 }
@@ -386,38 +342,26 @@ async fn pick_list_on_select_produces_call() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn mouse_area_press_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let pressed = false;\n\
-         let result = mouse_area(\
-             #on_press: |click| pressed <- click ~ true, \
-             &text(&\"Click zone\"))"
-    );
-    let mut h = GuiTestHarness::new(&code).await?;
-    let initial = h.watch("test::pressed").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.click(WIDGET_HIT);
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::pressed"), Some(&Value::Bool(true)));
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn mouse_area_release_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let released = false;\n\
-         let result = mouse_area(\
-             #on_release: |click| released <- click ~ true, \
-             &text(&\"Click zone\"))"
-    );
-    let mut h = GuiTestHarness::new(&code).await?;
-    let initial = h.watch("test::released").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.click(WIDGET_HIT);
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::released"), Some(&Value::Bool(true)));
+async fn mouse_area_click_handlers_produce_calls() -> Result<()> {
+    for handler in ["on_press", "on_release"] {
+        let code = format_compact!(
+            "{IMPORTS};\n\
+             let fired = false;\n\
+             let result = mouse_area(\
+                 #{handler}: |click| fired <- click ~ true, \
+                 &text(&\"Click zone\"))"
+        );
+        let mut h = GuiTestHarness::new(&code).await?;
+        let initial = h.watch("test::fired").await?;
+        assert_eq!(initial, Value::Bool(false), "{handler} initial");
+        let msgs = h.click(WIDGET_HIT);
+        h.dispatch_calls(&msgs).await?;
+        assert_eq!(
+            h.get_watched("test::fired"),
+            Some(&Value::Bool(true)),
+            "{handler} fired"
+        );
+    }
     Ok(())
 }
 
@@ -462,7 +406,7 @@ async fn combo_box_on_select_produces_call() -> Result<()> {
     let mut h = GuiTestHarness::with_viewport(code, Size::new(300.0, 200.0)).await?;
     assert_eq!(h.watch("test::selected").await?, Value::from("Alpha"));
     assert_eq!(h.watch("test::calls").await?, Value::I64(0));
-    let _ = h.view();
+    h.layout();
     let _ = h.click(WIDGET_HIT);
     let _ = h.type_text("Gam");
     let msgs = h.press_key(iced_core::keyboard::key::Named::Enter);
@@ -499,20 +443,26 @@ async fn scrollable_on_scroll_produces_call() -> Result<()> {
 // handler can reach, since `expect_call` cannot tell the slots apart.
 
 #[tokio::test(flavor = "current_thread")]
-async fn mouse_area_on_enter_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let entered = false;\n\
-         let result = mouse_area(\
-             #on_enter: |click| entered <- click ~ true, \
-             &text(&\"Zone\"))"
-    );
-    let mut h = GuiTestHarness::new(&code).await?;
-    let initial = h.watch("test::entered").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.move_cursor(WIDGET_HIT);
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::entered"), Some(&Value::Bool(true)));
+async fn mouse_area_hover_handlers_produce_calls() -> Result<()> {
+    for handler in ["on_enter", "on_move"] {
+        let code = format_compact!(
+            "{IMPORTS};\n\
+             let fired = false;\n\
+             let result = mouse_area(\
+                 #{handler}: |ev| fired <- ev ~ true, \
+                 &text(&\"Zone\"))"
+        );
+        let mut h = GuiTestHarness::new(&code).await?;
+        let initial = h.watch("test::fired").await?;
+        assert_eq!(initial, Value::Bool(false), "{handler} initial");
+        let msgs = h.move_cursor(WIDGET_HIT);
+        h.dispatch_calls(&msgs).await?;
+        assert_eq!(
+            h.get_watched("test::fired"),
+            Some(&Value::Bool(true)),
+            "{handler} fired"
+        );
+    }
     Ok(())
 }
 
@@ -532,24 +482,6 @@ async fn mouse_area_on_exit_produces_call() -> Result<()> {
     let msgs = h.move_cursor(Point::new(999.0, 999.0));
     h.dispatch_calls(&msgs).await?;
     assert_eq!(h.get_watched("test::exited"), Some(&Value::Bool(true)));
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn mouse_area_on_move_produces_call() -> Result<()> {
-    let code = format!(
-        "{IMPORTS};\n\
-         let moved = false;\n\
-         let result = mouse_area(\
-             #on_move: |pos| moved <- pos ~ true, \
-             &text(&\"Zone\"))"
-    );
-    let mut h = GuiTestHarness::new(&code).await?;
-    let initial = h.watch("test::moved").await?;
-    assert_eq!(initial, Value::Bool(false));
-    let msgs = h.move_cursor(WIDGET_HIT);
-    h.dispatch_calls(&msgs).await?;
-    assert_eq!(h.get_watched("test::moved"), Some(&Value::Bool(true)));
     Ok(())
 }
 
@@ -755,7 +687,7 @@ async fn mouse_area_exits_when_the_cursor_leaves_the_window() -> Result<()> {
 /// Open the dropdown at `WIDGET_HIT` and click down its list until a row
 /// chooses `option`; the messages of that click.
 fn pick(h: &mut GuiTestHarness, option: &str) -> Vec<super::Message> {
-    let _ = h.view();
+    h.layout();
     for y in (24..160).step_by(4) {
         let _ = h.click(WIDGET_HIT);
         let msgs = h.click(Point::new(WIDGET_HIT.x, y as f32));
@@ -778,7 +710,7 @@ async fn combo_box_keeps_typing_across_equal_options() -> Result<()> {
          let result = combo_box(#on_select: |s| null, #placeholder: &\"Pick\", &opts)"
     );
     let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 200.0)).await?;
-    let _ = h.view();
+    h.layout();
     let _ = h.click(WIDGET_HIT);
     let _ = h.type_text("ban");
     let opts =
@@ -801,7 +733,7 @@ async fn combo_box_keeps_typing_across_new_options() -> Result<()> {
          let result = combo_box(#on_select: |s| null, #placeholder: &\"Pick\", &opts)"
     );
     let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 200.0)).await?;
-    let _ = h.view();
+    h.layout();
     let _ = h.click(WIDGET_HIT);
     let typed = h.type_text("ban");
     h.apply(&typed);
@@ -988,7 +920,7 @@ async fn an_open_menu_takes_presses_over_it() -> Result<()> {
 }
 
 fn right_click(h: &mut GuiTestHarness, at: Point) {
-    let _ = h.view();
+    h.layout();
     let _ = h.move_cursor(at);
     let _ = h.process_events(&[Event::Mouse(mouse::Event::ButtonPressed(
         mouse::Button::Right,
@@ -1062,9 +994,9 @@ async fn text_input_keeps_focus_across_resize() -> Result<()> {
     Ok(())
 }
 
-/// A focused text widget owns its copy, cut, paste, undo and select-all
-/// keys; the menu bar takes them only while no text widget has the focus,
-/// and its other shortcuts always.
+/// A focused text widget owns its copy, cut, paste and select-all keys;
+/// the menu bar takes them only while no text widget has the focus, and
+/// takes other shortcuts (including Ctrl+Z) even while focused.
 #[tokio::test(flavor = "current_thread")]
 async fn a_focused_text_widget_owns_its_editing_keys() -> Result<()> {
     for input in ["text_input", "text_editor"] {
@@ -1072,16 +1004,18 @@ async fn a_focused_text_widget_owns_its_editing_keys() -> Result<()> {
             "{IMPORTS};\n\
              let copies = 0;\n\
              let saves = 0;\n\
+             let undos = 0;\n\
              let item = |k: string, n: &mut i64| menu::action(\
                  #on_click: |c| *n <- c ~ *n + 1, \
                  #shortcut: &menu::shortcut(#ctrl: true, k)$, &k);\n\
              let result = column(&[\
-                 menu::bar(&[menu::menu(&\"Edit\", &[item(\"c\", &mut copies), item(\"s\", &mut saves)])]), \
+                 menu::bar(&[menu::menu(&\"Edit\", &[item(\"c\", &mut copies), item(\"s\", &mut saves), item(\"z\", &mut undos)])]), \
                  {input}(&\"text\")])"
         );
         let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 200.0)).await?;
         h.watch("test::copies").await?;
         h.watch("test::saves").await?;
+        h.watch("test::undos").await?;
         let msgs = h.press_ctrl("c");
         h.dispatch_calls(&msgs).await?;
         assert_eq!(
@@ -1100,6 +1034,9 @@ async fn a_focused_text_widget_owns_its_editing_keys() -> Result<()> {
         let msgs = h.press_ctrl("s");
         h.dispatch_calls(&msgs).await?;
         assert_eq!(h.get_watched("test::saves"), Some(&Value::I64(1)), "{input} save");
+        let msgs = h.press_ctrl("z");
+        h.dispatch_calls(&msgs).await?;
+        assert_eq!(h.get_watched("test::undos"), Some(&Value::I64(1)), "{input} undo");
     }
     Ok(())
 }
@@ -1376,7 +1313,7 @@ async fn rejected_text_edit(kind: &str, handler: &str) -> Result<()> {
 
 /// A handler whose echo takes two hops (`|s| edit <- s` with `doc <-
 /// edit`) answers before its echo comes: the edit stands until the runtime
-/// is idle, so a key typed in between builds on it (gui-widgets-b-03).
+/// is idle, so a key typed in between builds on it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_two_hop_echo_keeps_the_edit() -> Result<()> {
     let code = format_compact!(
@@ -1427,10 +1364,7 @@ async fn rejected_text_editor_returns_to_the_program_value() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn continuous_slider_keys_and_wheel_move_one_percent() -> Result<()> {
     use iced_core::keyboard::{self, key::Named};
-    for (name, size, hit) in [
-        ("slider", Size::new(400.0, 22.0), Point::new(149.3, 10.0)),
-        ("vertical_slider", Size::new(22.0, 400.0), Point::new(10.0, 250.7)),
-    ] {
+    for (name, size, hit) in SLIDER_LAYOUTS {
         let code = format_compact!(
             "{IMPORTS}; let result = {name}(#min: &0.0, #max: &100.0, #on_change: |v| null, &50.0)"
         );
@@ -1456,10 +1390,7 @@ async fn continuous_slider_keys_and_wheel_move_one_percent() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn stepped_slider_keys_wheel_and_drags_share_one_lattice() -> Result<()> {
     use iced_core::keyboard::{self, key::Named};
-    for (name, size, hit) in [
-        ("slider", Size::new(400.0, 22.0), Point::new(149.3, 10.0)),
-        ("vertical_slider", Size::new(22.0, 400.0), Point::new(10.0, 250.7)),
-    ] {
+    for (name, size, hit) in SLIDER_LAYOUTS {
         let code = format_compact!(
             "{IMPORTS}; let result = {name}(#min: &0.5, #max: &10.5, #step: &1.0, #on_change: |v| null, &5.5)"
         );
@@ -1509,5 +1440,119 @@ async fn continuous_slider_extreme_range_clicks_stay_inside() -> Result<()> {
             "{name}: {value}"
         );
     }
+    Ok(())
+}
+
+/// A menu bar closes its open dropdown when the menus shrink below the open
+/// index, so restoring the menus does not reopen it without a click.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_menu_bar_closes_when_its_menus_shrink() -> Result<()> {
+    let code = format_compact!(
+        "{IMPORTS};\n\
+         let two = true;\n\
+         let file = menu::menu(&\"File\", &[menu::action(#on_click: |c| c, &\"New\")]);\n\
+         let edit = menu::menu(&\"Edit\", &[menu::action(#on_click: |c| c, &\"Cut\")]);\n\
+         let menus = select two {{ true => [file, edit], false => [file] }};\n\
+         let result = menu::bar(&menus)"
+    );
+    let mut h = GuiTestHarness::with_viewport(&code, Size::new(400.0, 300.0)).await?;
+    // Open the second menu ("Edit").
+    let _ = h.click(Point::new(65.0, 15.0));
+    for has_two in [false, true] {
+        h.set_var("test::two", Value::Bool(has_two))?;
+        h.drain().await?;
+        h.layout();
+    }
+    let msgs = h.click(Point::new(65.0, 48.0));
+    assert!(!msgs.iter().any(|m| matches!(m, super::Message::Call(..))), "{msgs:?}");
+    Ok(())
+}
+
+/// Unrelated updates to a struct holding a text widget's place reference do
+/// not discard an in-flight edit or clamp the editor's cursor back.
+#[tokio::test(flavor = "current_thread")]
+async fn place_redelivery_keeps_pending_text_edit() -> Result<()> {
+    for (widget, handler) in [("text_editor", "on_edit"), ("text_input", "on_input")] {
+        let code = format_compact!(
+            "{IMPORTS};\n\
+             let doc = {{ text: \"\", n: 0 }};\n\
+             let bump = |x: i64| doc <- x ~ {{ text: doc.text, n: x }};\n\
+             let edit: string = never();\n\
+             doc <- edit ~ {{ text: edit, n: doc.n }};\n\
+             let result = {widget}(#{handler}: |s| edit <- s, &doc.text)"
+        );
+        let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 100.0)).await?;
+        h.watch("test::doc").await?;
+        let bump_id = h.compile_named_callable("test::bump").await?;
+        h.click(WIDGET_HIT);
+        let msgs = h.process_events(&[char_key("a")]);
+        h.f.gx.call(bump_id, ValArray::from_iter([Value::I64(1)]))?;
+        h.apply(&msgs);
+        // Deliver the cycle from `bump` that re-delivers `&doc.text` as "".
+        while !h.deliver_batch().await? {}
+        let msgs = h.process_events(&[char_key("b")]);
+        h.dispatch_calls(&msgs).await?;
+        let text = match h.get_watched("test::doc") {
+            Some(Value::Array(a)) => a.iter().find_map(|kv| match kv {
+                Value::Array(pair) if pair.first() == Some(&Value::from("text")) => {
+                    pair.get(1).cloned()
+                }
+                _ => None,
+            }),
+            other => panic!("{widget}: unexpected doc {other:?}"),
+        };
+        assert_eq!(text, Some(Value::from("ab")), "{widget}");
+    }
+    Ok(())
+}
+
+/// Dragging a data_table column resize handle inside a horizontally scrolled
+/// scrollable sizes the column by the cursor delta rather than the scroll offset.
+#[tokio::test(flavor = "current_thread")]
+async fn a_scrolled_table_column_resize_drag_uses_cursor_coordinates() -> Result<()> {
+    let code = format_compact!(
+        "{IMPORTS};\n\
+         use gui::data_table::{{data_table, text_column}};\n\
+         let sx = 0.0;\n\
+         let resized = 0.0;\n\
+         let tbl = {{ rows: [\"r0\"], columns: [\
+             text_column(#name: \"c0\", #source: &\"a\", #width: &120.0, #on_resize: |w| resized <- w),\
+             text_column(#name: \"c1\", #source: &\"b\", #width: &240.0)\
+         ] }};\n\
+         let result = scrollable(\
+             #direction: &`Horizontal,\
+             #on_scroll: |pos| sx <- pos.x,\
+             #width: &`Fixed(200.0),\
+             #height: &`Fixed(120.0),\
+             &container(\
+                 #width: &`Fixed(400.0),\
+                 #height: &`Fixed(120.0),\
+                 &data_table(#show_row_name: &false, #table: &tbl)))"
+    );
+    let mut h = GuiTestHarness::with_viewport(&code, Size::new(200.0, 120.0)).await?;
+    h.watch("test::sx").await?;
+    h.watch("test::resized").await?;
+    h.layout();
+    h.live(&[
+        Event::Mouse(mouse::Event::CursorMoved { position: Point::new(100.0, 60.0) }),
+        Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: -50.0, y: 0.0 },
+        }),
+    ])
+    .await?;
+    let sx = match h.get_watched("test::sx") {
+        Some(Value::F64(x)) if *x > 10.0 => *x as f32,
+        other => panic!("expected positive horizontal scroll offset, got {other:?}"),
+    };
+    let handle_x = 112.5 - sx;
+    h.drag_live(Point::new(handle_x, 14.0), Point::new(handle_x + 20.0, 14.0), 4).await?;
+    let resized = match h.get_watched("test::resized") {
+        Some(Value::F64(w)) => *w,
+        other => panic!("expected resized f64 width, got {other:?}"),
+    };
+    assert!(
+        (resized - 140.0).abs() < 2.0,
+        "expected ~140.0 after +20px drag (sx={sx}), got {resized}"
+    );
     Ok(())
 }
