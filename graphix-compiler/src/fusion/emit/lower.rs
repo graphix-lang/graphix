@@ -809,7 +809,8 @@ mod tests {
                 b.switch_to_block(entry);
                 b.seal_block(entry);
                 let word = b.ins().iconst(types::I64, 1);
-                let _ = refs.call(&mut b, "graphix_value_add", &[word; 5][..count]);
+                let _ =
+                    refs.call(&mut b, "graphix_value_checked_add", &[word; 5][..count]);
             });
             assert!(result.is_err(), "accepted {count} argument words");
         }
@@ -845,7 +846,11 @@ mod tests {
         let disc = b.ins().iconst(types::I64, netidx_value::Typ::I64 as i64);
         let payload = b.ins().iconst(types::I64, 1);
         for _ in 0..1000 {
-            refs.call(&mut b, "graphix_value_add", &[disc, payload, disc, payload])?;
+            refs.call(
+                &mut b,
+                "graphix_value_checked_add",
+                &[disc, payload, disc, payload],
+            )?;
         }
         b.ins().return_(&[]);
         b.finalize(super::super::jit::host_isa()?.frontend_config());

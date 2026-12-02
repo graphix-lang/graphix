@@ -1006,6 +1006,8 @@ pub trait BuiltIn {
     const ORDERED: bool = false;
     /// Argument whose ordering needs a value walk when its type can hold references.
     const ORDER_ARG: Option<usize> = None;
+    /// Argument whose equality compares references by target when its type can hold references.
+    const EQ_ARG: Option<usize> = None;
     /// The kinds its Rust side was built to read and to answer, where
     /// its package's build recorded them (`crate::sig::<name>::BUILT`): a
     /// binding of it under kinds they do not read is refused
@@ -1243,36 +1245,6 @@ fn native_residue<'a, 'n>(
 /// The log target of a running program's failures: an error nothing
 /// handles, a hot operator's failure, a definition assertion a run-time
 /// bind breaks. An embedder shows or routes them through its logger.
-// CR claude for claude: [structure/medium] Which failures an author hears of depends on
-// the engine and on two flags. In a default run of the probe a division by zero inside
-// a function, a `$` that drops an index error and a seq stalled on that `$` print
-// nothing; `--no-fusion` reports the division alone, and the dropped errors reach only
-// a log file when RUST_LOG=warn and --log-dir are both given. A kernel already guards a
-// zero divisor, so its cold path can report under this target as the node-walk's
-// `report_failure!` does, and the shell can honour RUST_LOG on stderr when no --log-dir
-// is given. probe: design/review-2026-11-16/repro/a-language-silent-failures.gx
-// (a-language-06)
-// 2026-11-27 claude: Built (Eric 2026-11-27: "clearly we should fix all the items in
-// category 1"): a kernel reports a failed integer division from the cold path of its
-// guard, in the node-walk's words (fusion::emit::nodes::report_int_div); the shell
-// honours RUST_LOG with no --log-dir, on stderr; an error a `$` drops has its own
-// target (DROPPED_TARGET) that the shell shows by default, each report once. The probe
-// now prints its two dropped index errors and its division by zero in a default run of
-// either engine. A regression fails graphix-shell/tests/shell/swallowed_error_logs.rs
-// (a_failed_division_is_reported_by_both_engines,
-// reports_reach_stderr_without_a_log_directory).
-// 2026-12-01 claude: A second look (2026-12-01): the probe's three failures are
-// reported once by both engines and both pins are real, but the engines still differ
-// for a numeric type with no register form. A failed division or remainder over v32,
-// v64, z32, z64 or decimal goes through emit_value_arith_node to graphix_value_div /
-// graphix_value_rem, and value_arith (fusion/emit_helpers.rs) turns the failure into a
-// fresh bottom with no report, where the node-walk reports it (node/op.rs). 'v64:7 /
-// zv', 'decimal:7.0 / zd' and 'z64:7 % zz' print nothing fused (under #[native] too)
-// and one line each with --no-fusion: /home/eric/ptmp/d69/xcr-review-12-01/vdiv.gx. The
-// division pin covers i64 and u32 only, and design/debugging.md says more than is true
-// ('Both engines report an integer division's failure in the same words'). Left: report
-// from value_arith with the site, as report_int_div has it, and pin a varint and a
-// decimal.
 pub const FAILURE_TARGET: &str = "graphix::failure";
 
 /// The log target of an error a `$` dropped: a warning that names the
@@ -1402,6 +1374,7 @@ struct BuiltinEntry {
     effect: Effect,
     ordered: bool,
     order_arg: Option<usize>,
+    eq_arg: Option<usize>,
     built: Option<arg::Built>,
 }
 
@@ -1996,6 +1969,7 @@ impl CompileCtx {
                     effect: T::EFFECT,
                     ordered: T::ORDERED,
                     order_arg: T::ORDER_ARG,
+                    eq_arg: T::EQ_ARG,
                     built: T::BUILT,
                 });
             }
@@ -2060,6 +2034,10 @@ impl CompileCtx {
 
     pub(crate) fn builtin_order_arg(&self, name: &str) -> Option<usize> {
         self.registry.builtins.get(name).and_then(|b| b.order_arg)
+    }
+
+    pub(crate) fn builtin_eq_arg(&self, name: &str) -> Option<usize> {
+        self.registry.builtins.get(name).and_then(|b| b.eq_arg)
     }
 
     /// Wrap a `LambdaDef` into a first-class function `Value` and
@@ -2230,6 +2208,7 @@ impl<'a> ExecCtx<'a> {
         t.map_refs(&self.env, v, &mut |r| match node::bind::ref_cell(r) {
             Some(cell) => {
                 let (root, path) = node::bind::ref_target(self, cell);
+                let root = self.rt.var_of(root).id();
                 let steps = path.iter().map(|s| match s {
                     Step::Index(i) => Value::I64(*i),
                     Step::Field(f) => Value::String(f.clone()),

@@ -366,6 +366,14 @@ fn try_register_builtin_call_from_callsite(
             reason: format_compact!("`{path}` orders values holding Any"),
         });
     }
+    if let Some(arg) = ctx.builtin_eq_arg(info.name.as_str())
+        && fn_type.args.get(arg).is_some_and(|a| a.typ.compares_refs(&ctx.env))
+    {
+        return Some(FusionBlocker {
+            spec: apply_expr.clone(),
+            reason: format_compact!("`{path}` compares values holding references"),
+        });
+    }
     let mut call_positional: SmallVec<[usize; 8]> = SmallVec::new();
     let mut call_labeled: LPooled<ahash::AHashMap<&str, usize>> = LPooled::take();
     for (call_idx, (label, _)) in a.args.iter().enumerate() {

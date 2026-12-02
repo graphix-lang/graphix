@@ -31,6 +31,7 @@ use crate::{
     rep,
     typ::{IsAFlags, PlainScalar, Type},
 };
+use compact_str::format_compact;
 use netidx_value::{ValArray, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -845,11 +846,31 @@ fn list_walk(v: &Value, j: usize) -> Option<&Value> {
 }
 
 /// `l op r` over operands with no register form, borrowed: unchecked, a
-/// failure is bottom as the node-walk's; checked, the catchable
+/// failure reports under [`crate::FAILURE_TARGET`] on a fired operand
+/// (matching `node/op.rs`) and bottoms; checked, it returns the catchable
 /// `ArithError` value.
-fn value_arith(op: ArithOp, checked: bool, l: &TagValue, r: &TagValue) -> TagValue {
+fn value_arith(
+    op: ArithOp,
+    checked: bool,
+    l: &TagValue,
+    r: &TagValue,
+    site: Option<&arcstr::ArcStr>,
+) -> TagValue {
+    if l.is_bottom() || r.is_bottom() {
+        return TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM);
+    }
     match l.with_value(|a| r.with_value(|b| arith(op, checked, a.clone(), b.clone()))) {
-        Value::Error(_) if !checked => TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM),
+        Value::Error(e) if !checked => {
+            if l.tag().join(r.tag()).triggers()
+                && let Some(site) = site
+            {
+                report_failure!(&format_compact!(
+                    "arith error {site} {}",
+                    crate::typ::Naked(&e)
+                ));
+            }
+            TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
+        }
         v => TagValue::fired(v),
     }
 }
@@ -955,44 +976,64 @@ fn graphix_inferred_type_matches(v: ManuallyDrop<TagValue>, typ: *const Type) ->
     }))
 }
 
-fn graphix_value_add(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Add, false, &l, &r)
+fn graphix_value_add(
+    l: ManuallyDrop<TagValue>,
+    r: ManuallyDrop<TagValue>,
+    site: *const arcstr::ArcStr,
+) -> TagValue {
+    value_arith(ArithOp::Add, false, &l, &r, Some(unsafe { &*site }))
 }
 
-fn graphix_value_sub(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Sub, false, &l, &r)
+fn graphix_value_sub(
+    l: ManuallyDrop<TagValue>,
+    r: ManuallyDrop<TagValue>,
+    site: *const arcstr::ArcStr,
+) -> TagValue {
+    value_arith(ArithOp::Sub, false, &l, &r, Some(unsafe { &*site }))
 }
 
-fn graphix_value_mul(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Mul, false, &l, &r)
+fn graphix_value_mul(
+    l: ManuallyDrop<TagValue>,
+    r: ManuallyDrop<TagValue>,
+    site: *const arcstr::ArcStr,
+) -> TagValue {
+    value_arith(ArithOp::Mul, false, &l, &r, Some(unsafe { &*site }))
 }
 
-fn graphix_value_div(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Div, false, &l, &r)
+fn graphix_value_div(
+    l: ManuallyDrop<TagValue>,
+    r: ManuallyDrop<TagValue>,
+    site: *const arcstr::ArcStr,
+) -> TagValue {
+    value_arith(ArithOp::Div, false, &l, &r, Some(unsafe { &*site }))
 }
 
-fn graphix_value_rem(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Mod, false, &l, &r)
+fn graphix_value_rem(
+    l: ManuallyDrop<TagValue>,
+    r: ManuallyDrop<TagValue>,
+    site: *const arcstr::ArcStr,
+) -> TagValue {
+    value_arith(ArithOp::Mod, false, &l, &r, Some(unsafe { &*site }))
 }
 
 fn graphix_value_checked_add(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Add, true, &l, &r)
+    value_arith(ArithOp::Add, true, &l, &r, None)
 }
 
 fn graphix_value_checked_sub(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Sub, true, &l, &r)
+    value_arith(ArithOp::Sub, true, &l, &r, None)
 }
 
 fn graphix_value_checked_mul(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Mul, true, &l, &r)
+    value_arith(ArithOp::Mul, true, &l, &r, None)
 }
 
 fn graphix_value_checked_div(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Div, true, &l, &r)
+    value_arith(ArithOp::Div, true, &l, &r, None)
 }
 
 fn graphix_value_checked_rem(l: ManuallyDrop<TagValue>, r: ManuallyDrop<TagValue>) -> TagValue {
-    value_arith(ArithOp::Mod, true, &l, &r)
+    value_arith(ArithOp::Mod, true, &l, &r, None)
 }
 
 /// `l` against `r` in the total order of values: -1, 0 or 1. Borrows
@@ -2798,10 +2839,22 @@ mod tests {
 
     #[test]
     fn value_arithmetic_borrows_operands() {
+        let site = arcstr::literal!("test:1:1");
         let input = TagValue::fired("decimal:1.5".parse().unwrap());
-        let result = value_arith(ArithOp::Add, false, &input, &input);
+        let result = value_arith(ArithOp::Add, false, &input, &input, Some(&site));
         assert_eq!(result.value_cloned(), "decimal:3.0".parse::<Value>().unwrap());
         assert_eq!(input.value_cloned(), "decimal:1.5".parse::<Value>().unwrap());
+        // Failed varint/decimal division bottoms unchecked and returns ArithError checked.
+        let v7 = TagValue::fired(Value::V64(7));
+        let v0 = TagValue::fired(Value::V64(0));
+        assert!(value_arith(ArithOp::Div, false, &v7, &v0, Some(&site)).is_bottom());
+        assert!(matches!(
+            value_arith(ArithOp::Div, true, &v7, &v0, None).value_cloned(),
+            Value::Error(_)
+        ));
+        let d7 = TagValue::fired("decimal:7.0".parse().unwrap());
+        let d0 = TagValue::fired("decimal:0.0".parse().unwrap());
+        assert!(value_arith(ArithOp::Div, false, &d7, &d0, Some(&site)).is_bottom());
     }
 
     /// A builder dropped with a large capacity leaves none of it behind

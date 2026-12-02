@@ -286,7 +286,7 @@ pub(crate) fn emit_arith_node(
     rhs: &Node,
 ) -> Result<CompiledExpr> {
     if cx.node_kind(lhs.typ()) == Some(AbiKind::Value) {
-        return emit_value_arith_node(cx, op, false, lhs, rhs);
+        return emit_value_arith_node(cx, op, false, Some(spec), lhs, rhs);
     }
     let lcv = lhs.emit_clif(cx)?;
     let rcv = rhs.emit_clif(cx)?;
@@ -503,7 +503,7 @@ pub(crate) fn emit_checked_arith_node(
             let disc = propagate_flags(cx.b, base, &[lcv.disc, rcv.disc]);
             Ok(CompiledExpr::new(disc, scalar_to_payload_i64(cx.b, p, value)))
         }
-        _ => emit_value_arith_node(cx, op, true, lhs, rhs),
+        _ => emit_value_arith_node(cx, op, true, None, lhs, rhs),
     }
 }
 
@@ -631,6 +631,7 @@ fn emit_value_arith_node(
     cx: &mut BodyCx,
     op: ArithOp,
     checked: bool,
+    spec: Option<&Expr>,
     lhs: &Node,
     rhs: &Node,
 ) -> Result<CompiledExpr> {
@@ -647,8 +648,18 @@ fn emit_value_arith_node(
         (ArithOp::Div, true) => "graphix_value_checked_div",
         (ArithOp::Mod, true) => "graphix_value_checked_rem",
     };
-    let call =
-        cx.call_helper(helper, &[l.cv.disc, l.cv.payload, r.cv.disc, r.cv.payload])?;
+    let call = match spec {
+        Some(spec) => {
+            let site = cx.interned_str(&crate::node::error::diagnostic_site(spec))?;
+            cx.call_helper(
+                helper,
+                &[l.cv.disc, l.cv.payload, r.cv.disc, r.cv.payload, site],
+            )?
+        }
+        None => {
+            cx.call_helper(helper, &[l.cv.disc, l.cv.payload, r.cv.disc, r.cv.payload])?
+        }
+    };
     let (rdisc, rpay) = (call[0], call[1]);
     drop_operands(cx, &[l, r])?;
     let disc = propagate_flags(cx.b, rdisc, &[l.cv.disc, r.cv.disc]);

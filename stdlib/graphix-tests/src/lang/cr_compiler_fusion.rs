@@ -200,3 +200,21 @@ async fn runtime_bind_exact_link_batch_regions() -> Result<()> {
     }
     Ok(())
 }
+
+run!(
+    value_arith_div_rem_zero_bottoms_native,
+    r#"{
+        let zv = v64:0;
+        let zz = z64:0;
+        let zd = decimal:0.0;
+        let f = |a: v64, b: z64, c: decimal| -> i64 {
+            let _ = v64:7 / a;
+            let _ = z64:7 % b;
+            let _ = decimal:7.0 / c;
+            42
+        };
+        #[native] f(zv, zz, zd)
+    }"#,
+    is(Value::I64(42));
+    FuseExpect::Jit
+);

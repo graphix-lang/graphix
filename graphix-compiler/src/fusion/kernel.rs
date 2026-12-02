@@ -353,6 +353,9 @@ impl Update for FusedKernel {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        if ctx.control.interrupted() {
+            return self.resident.ride();
+        }
         let woke = self.slept.take();
         // born again (a seq step's next run): its interior memory starts
         // afresh, as a call site's builtins are reborn
@@ -369,6 +372,9 @@ impl Update for FusedKernel {
         // three passes over polled on every invocation. The gate then follows
         // Tag::join's rules by construction. Found by reading; not run. (f-kernel-05)
         let (_, mut polled) = crate::node::gather(ctx, &mut self.feeders, &mut self.fork);
+        if ctx.control.interrupted() {
+            return self.resident.ride();
+        }
         // CR claude for eric: [perf/medium] A kernel runs whole when any feeder fires,
         // so a collection loop over an argument that did not fire is recomputed
         // whenever a sibling argument does; the node-walk's MapQ rides it. `f(mode, a)`
@@ -486,11 +492,12 @@ impl Update for FusedKernel {
             true => crate::node::coretraits::with_display_hooks(ctx, run),
             false => run(&ctx.env),
         };
-        // a panicked run raises nothing and performs nothing, as the
-        // node-walk unwinding at the panicking call would not
+        // a panicked or stopped run raises nothing and performs nothing, as the
+        // node-walk unwinding at the panicking or interrupted call would not
         let emit_helpers::RunReport { aborted: pending, panic, reached, made } =
             locals.report();
-        if panic.is_some() {
+        let stopped = pending || ctx.control.interrupted();
+        if panic.is_some() || stopped {
             deferred.raises.clear();
             deferred.io.clear();
         }
@@ -531,7 +538,7 @@ impl Update for FusedKernel {
         if let Some(generation) = shrink_gen {
             // what was live plus what this run made; an aborted run only adds
             let live = self.tree_size + made;
-            if pending || panic.is_some() {
+            if stopped || panic.is_some() {
                 self.tree_size = live;
             } else {
                 if reached < live {
@@ -568,8 +575,11 @@ impl Update for FusedKernel {
             }
             std::panic::resume_unwind(p)
         }
-        if pending {
-            // The out slot is a sentinel, not a Value.
+        if stopped {
+            if !pending {
+                // SAFETY: a non-pending run wrote a real Value's words into `out`.
+                drop(unsafe { TagValue::from_raw(out[0], out[1]) });
+            }
             if crate::dbgenv::graphix_dbg_invoke() {
                 eprintln!("KERNEL RESULT {} PENDING", self.kernel.fn_name);
             }
