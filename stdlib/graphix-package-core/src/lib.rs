@@ -1885,11 +1885,7 @@ impl CachedVals {
     }
 
     pub fn clear(&mut self) {
-        // Assign rather than `slice::fill`: `netidx_value::Value::clone_from`
-        // bitwise-copies `Copy` sources without dropping a heap `*self`.
-        for v in self.values.iter_mut() {
-            *v = Value::Null;
-        }
+        self.values.fill(Value::Null);
         self.tags.fill((Tag::FIRED, false));
         self.evaluated = Evaluated(false);
     }

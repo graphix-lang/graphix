@@ -299,28 +299,6 @@ the state of a fix, and Graphix's side.
   payload as `i64` and range-check it
   (`stdlib/graphix-package-gui/src/types.rs`). Not reported.
 
-## netidx-value (ours): `Value::clone_from` overwrites without dropping `*self`
-
-- **Bug.** `Clone::clone_from` (`netidx-value/src/lib.rs:275`) runs
-  `ptr::copy_nonoverlapping(source, self, 1)` whenever `source.is_copy()`,
-  without checking whether `*self` is `Copy` or dropping `*self` first.
-  Any caller that uses `clone_from` to overwrite a heap-owning `Value`
-  (`String`, `Bytes`, `Array`, `Map`, `Abstract`, etc.) with a `Copy`
-  variant (such as `[Value]::fill(Value::Null)` or `Vec::clone_from`)
-  leaks `*self` and skips its `Drop` impl.
-- **Repro.** Calling `[Value::Abstract(a)].fill(Value::Null)` leaves `a`'s
-  refcount unchanged; in Graphix, `CachedVals::clear()` using
-  `self.values.fill(Value::Null)` leaked `TreeValue`/`DbValue` handles on
-  `ToGX::Delete`, causing `exit_teardown::a_db_write_before_sys_exit_reaches_the_disk`
-  to lose writes when sled never dropped and flushed.
-- **Upstream fix.** Drop `*self` before `copy_nonoverlapping` when
-  `!self.is_copy()`, or guard the fast path on `self.is_copy() &&
-  source.is_copy()` and assign `*self = source.clone()` otherwise.
-- **Graphix's side.** Worked around in `CachedVals::clear()`
-  (`stdlib/graphix-package-core/src/lib.rs`) by looping `*v = Value::Null`
-  instead of `self.values.fill(Value::Null)`. Pin:
-  `order_check_test::cached_vals_clear_drops_heap_values`. Not reported.
-
 ## iced_core 0.14: flex layout sums FillPortion weights in a u16
 
 - **Bug.** `iced_core::layout::flex` adds a row's or column's
