@@ -147,11 +147,16 @@ both judge no intent:
   finds ignore a parameter on purpose (a collection callback that
   ignores its element, a function a seq step calls with a unit). Pins:
   `lang::select::undriven_write_warning`, `undriven_effect_warning`.
-- **A program that spins is reported once** (`GX::spinning`, CR
-  `a-language-07`): the runtime counts cycles that nothing but queued
-  variable writes started, and at 2^20 in a row logs under
-  `FAILURE_TARGET` the variables that cycle's writes land in. A loop
-  that ends sooner says nothing. Pin: `swallowed_error_logs.rs`,
+- **A program that spins is reported once** (`GX::spinning`): the
+  runtime counts consecutive cycles that nothing but queued variable
+  writes started, and at 2^20 in a row logs under `FAILURE_TARGET` the
+  variables that cycle's writes land in. Any cycle carrying another
+  event (a timer, task, reply, or I/O) resets the counter: this is
+  intentional. Continuous `n <- n + 1` loops are legal and can drive
+  real logic alongside timers or I/O, so once external events are
+  interleaved the runtime cannot distinguish an accidental self-loop
+  from intended work without judging intent. A loop that ends sooner
+  says nothing. Pin: `swallowed_error_logs.rs`,
   `a_connect_that_feeds_itself_is_reported_once`.
 
 ## How the fuzzer reaches it

@@ -20,8 +20,9 @@ as it can, and `menu_sel <- 0` is a constant, which acts once and never
 again.
 
 The check warns of a function that writes or performs an effect and
-reads none of its parameters, and a program that spins this way logs it
-once, but neither catches a single missing sample among several.
+reads none of its parameters, and a program that spins this way with no
+other events waking the runtime logs it once, but neither catches a
+single missing sample among several.
 
 An `on` block states the clock once for everything in it:
 
