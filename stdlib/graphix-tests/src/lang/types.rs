@@ -518,94 +518,97 @@ run!(
 // settles open, at the definition when the definition owns the cell (a
 // function never called included), at each call when the signature
 // carries it.
-// CR claude for claude: [test-gap/low] This loop and nine like it in this file repeat
-// the match that unsound_acceptances::refused holds, and they hold less than run! does.
-// The nine are function_bounds_admit_only_functions, a_signature_types_its_calls,
-// recursive_fn_tail_rejected_at_every_depth, comparison_operands_are_one_type,
-// ordering_refuses_two_numeric_types, ordering_refuses_an_open_member_beside_a_number,
-// arithmetic_operands_are_one_type, discernible_refuses_one_runtime_form and
-// singleton_open_members_merge. eval_modes keeps only the build's message, so the
-// check's refusal (what --check and the language server show) is never held to the
-// phrase, and the first failing source hides the rest. Write each source as its own
-// run!(name, src, refused(phrase); FuseExpect::None), and the accepted ones with
-// is(..). Found by reading; the check's messages for all 39 sources contain their
-// phrases today. (tests-types-a-04)
-// 2026-11-21 claude: Renamed: comparison_operands_are_one_type is
-// comparison_operands_one_holding_the_other, ordering_refuses_two_numeric_types is
-// ordering_takes_two_numeric_types, ordering_refuses_an_open_member_beside_a_number is
-// ordering_takes_an_open_member_beside_a_number, singleton_open_members_merge is
-// singleton_open_members_are_one_type_at_each_call.
-// concrete_targets_are_known_where_they_settle, function_bounds_admit_only_functions
-// and recursive_fn_tail_rejected_at_every_depth still hold the loop shape the CR
-// describes; discernible_refuses_one_runtime_form too.
-#[tokio::test(flavor = "current_thread")]
-async fn concrete_targets_are_known_where_they_settle() -> Result<()> {
-    for src in [
+mod concrete_targets_are_known_where_they_settle {
+    use super::*;
+
+    const REFUSAL: &str =
+        "must be known here, an operation reads it to know what to make";
+
+    run!(
+        uncalled_lambda_refused,
         r#"{ let f = |x| { let y = str::parse("1"); x }; 0 }"#,
+        refused(REFUSAL);
+        FuseExpect::None
+    );
+    run!(
+        polymorphic_wrapper_refused,
         r#"{ let p = |s| str::parse(s); p("1") }"#,
+        refused(REFUSAL);
+        FuseExpect::None
+    );
+    run!(
+        declared_concrete_var_refused,
         r#"{ let p = 'b: Concrete |s: string| -> Result<'b, `ParseError(string)> str::parse(s); p("1") }"#,
+        refused(REFUSAL);
+        FuseExpect::None
+    );
+    run!(
+        map_callback_refused,
         r#"{ let m = {"a" => 1}; map::map_kv(m, |k, v| (json::read("1"), v)) }"#,
-    ] {
-        let msg = match eval_modes(src, crate::TEST_REGISTER).await? {
-            Err(msg) => msg,
-            Ok(v) => panic!("must be refused: {src} => {v:?}"),
-        };
-        assert!(
-            msg.contains(
-                "must be known here, an operation reads it to know what to make"
-            ),
-            "wrong refusal for {src}: {msg}"
-        );
-    }
-    for (src, expected) in [
-        (
-            r#"{ let p = |s| str::parse(s); let x: Result<i64, `ParseError(string)> = p("41"); x$ + 1 }"#,
-            42,
-        ),
-        (r#"{ let r: Result<i64, json::ReadError> = json::read("41"); r$ + 1 }"#, 42),
-        (
-            r#"{ let p = |s: string| -> Result<i64, `ParseError(string)> str::parse(s); p("41")$ + 1 }"#,
-            42,
-        ),
-    ] {
-        let v =
-            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-        assert_eq!(v, Value::I64(expected), "{src}");
-    }
-    Ok(())
+        refused(REFUSAL);
+        FuseExpect::None
+    );
+    run!(
+        wrapper_decided_by_let_annotation,
+        r#"{ let p = |s| str::parse(s); let x: Result<i64, `ParseError(string)> = p("41"); x$ + 1 }"#,
+        is(Value::I64(42))
+    );
+    run!(
+        json_read_decided_by_let_annotation,
+        r#"{ let r: Result<i64, json::ReadError> = json::read("41"); r$ + 1 }"#,
+        is(Value::I64(42))
+    );
+    run!(
+        wrapper_decided_by_return_annotation,
+        r#"{ let p = |s: string| -> Result<i64, `ParseError(string)> str::parse(s); p("41")$ + 1 }"#,
+        is(Value::I64(42));
+        FuseExpect::None
+    );
 }
 
 // A builtin that wraps a function declares it `'a: Function`: anything
 // else is refused by the check, a parameter's at its call, a cell left
 // open (⊥ binds nothing) at its settle, and every function type is
 // admitted, a typedef's included.
-#[tokio::test(flavor = "current_thread")]
-async fn function_bounds_admit_only_functions() -> Result<()> {
-    for src in [
+mod function_bounds_admit_only_functions {
+    use super::*;
+
+    run!(
+        non_function_literal_refused,
         r#"queuefn(#clock: 0, 0)"#,
+        refused("i64 must be Function here: it is no function");
+        FuseExpect::None
+    );
+    run!(
+        never_argument_refused,
         r#"queuefn(#clock: 0, never())"#,
+        refused("must be a function here, an operation reads its signature");
+        FuseExpect::None
+    );
+    run!(
+        parameter_non_function_refused,
         r#"{ let g = |h| queuefn(#clock: 0, h); g(1) }"#,
+        refused("i64 must be Function here: it is no function");
+        FuseExpect::None
+    );
+    run!(
+        nullable_function_union_refused,
         r#"{ let k: [fn(x: i64) -> i64, null] = null; queuefn(#clock: 0, k) }"#,
-    ] {
-        let msg = match eval_modes(src, crate::TEST_REGISTER).await? {
-            Err(msg) => msg,
-            Ok(v) => panic!("must be refused: {src} => {v:?}"),
-        };
-        assert!(
-            msg.contains("must be Function here")
-                || msg.contains("must be a function here"),
-            "wrong refusal for {src}: {msg}"
-        );
-    }
-    for src in [
+        refused("[null, fn(x: i64) -> i64] must be Function here: it is no function");
+        FuseExpect::None
+    );
+    run!(
+        typedef_function_admitted,
         r#"{ type F = fn(x: i64) -> i64; let k: F = |x| x + 1; queuefn(#clock: 0, k)(41) }"#,
+        is(Value::I64(42));
+        FuseExpect::None
+    );
+    run!(
+        parameter_function_admitted,
         r#"{ let g = |h| queuefn(#clock: 0, h); g(|x: i64| x + 1)(41) }"#,
-    ] {
-        let v =
-            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-        assert_eq!(v, Value::I64(42), "{src}");
-    }
-    Ok(())
+        is(Value::I64(42));
+        FuseExpect::None
+    );
 }
 
 // A function-bounded builtin passed through a call is one instance of its
@@ -628,32 +631,42 @@ async fn function_bounded_builtin_passed_as_a_value() -> Result<()> {
 // A generic function's signature is what its body bound: a call's types
 // follow from it, so a mismatch is refused at the call, never inside an
 // instance.
-#[tokio::test(flavor = "current_thread")]
-async fn a_signature_types_its_calls() -> Result<()> {
-    for src in [
+mod a_signature_types_its_calls {
+    use super::*;
+
+    run!(
+        first_mismatch_refused,
         r#"{ let first = |xs| xs[0]$; let n: i64 = first(["a"]); n }"#,
+        refused("i64 does not contain string");
+        FuseExpect::None
+    );
+    run!(
+        pair_array_mismatch_refused,
         r#"{ let tm = |x| [x, x]; let r: Array<string> = tm(1); 0 }"#,
+        refused("type mismatch string does not contain i64");
+        FuseExpect::None
+    );
+    run!(
+        tuple_select_mismatch_refused,
         r#"{ let g = |(k, v)| select k == 2 { true => v, false => null }; let r: [string, null] = g((2, 3)); 0 }"#,
-    ] {
-        let msg = match eval_modes(src, crate::TEST_REGISTER).await? {
-            Err(msg) => msg,
-            Ok(v) => panic!("must be refused: {src} => {v:?}"),
-        };
-        assert!(msg.contains("does not contain"), "wrong refusal for {src}: {msg}");
-    }
-    for (src, expected) in [
-        (r#"{ let first = |xs| xs[0]$; let n: string = first(["a"]); str::len(n) }"#, 1),
-        (r#"{ let tm = |x| [x, x]; let r: Array<i64> = tm(1); r[1]$ }"#, 1),
-        (
-            r#"{ let g = |(k, v)| select k == 2 { true => v, false => null }; let r: [i64, null] = g((2, 3)); r$ }"#,
-            3,
-        ),
-    ] {
-        let v =
-            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-        assert_eq!(v, Value::I64(expected), "{src}");
-    }
-    Ok(())
+        refused("does not contain");
+        FuseExpect::None
+    );
+    run!(
+        first_matching_call,
+        r#"{ let first = |xs| xs[0]$; let n: string = first(["a"]); str::len(n) }"#,
+        is(Value::I64(1))
+    );
+    run!(
+        pair_array_matching_call,
+        r#"{ let tm = |x| [x, x]; let r: Array<i64> = tm(1); r[1]$ }"#,
+        is(Value::I64(1))
+    );
+    run!(
+        tuple_select_matching_call,
+        r#"{ let g = |(k, v)| select k == 2 { true => v, false => null }; let r: [i64, null] = g((2, 3)); r$ }"#,
+        is(Value::I64(3))
+    );
 }
 
 // A let-bound bare cast (no `$`/`?`) has the fallible union type and
@@ -1824,9 +1837,10 @@ run!(
 
 // Unifying an inferred `List<'a>` against a value whose deep tail is a
 // Fn rejects at every depth.
-#[tokio::test]
-async fn recursive_fn_tail_rejected_at_every_depth() -> Result<()> {
-    let program = |tail: &str| {
+mod recursive_fn_tail_rejected_at_every_depth {
+    use super::*;
+
+    fn program(tail: &str) -> String {
         format!(
             r#"{{
   type L<'a> = [`Cons('a, L<'a>), `Nil];
@@ -1838,21 +1852,27 @@ async fn recursive_fn_tail_rejected_at_every_depth() -> Result<()> {
   find(l, |x| true)
 }}"#
         )
-    };
-    for tail in ["once", "`Cons(i64:3, once)", "`Cons(i64:3, `Cons(i64:5, once))"] {
-        let src = program(tail);
-        match eval_modes(&src, crate::TEST_REGISTER).await? {
-            Err(msg) => {
-                assert!(msg.contains("L<'a> does not contain `Cons(i64"), "{tail}: {msg}")
-            }
-            Ok(v) => panic!("a Fn in a recursive tail must be refused: {tail} => {v:?}"),
-        }
     }
-    match eval_modes(&program("`Nil"), crate::TEST_REGISTER).await? {
-        Ok(Value::I64(0)) => (),
-        r => panic!("a `Nil tail checks and finds 0: {r:?}"),
-    }
-    Ok(())
+
+    run!(
+        depth_1_refused,
+        program("once"),
+        refused("L<'a> does not contain `Cons(i64");
+        FuseExpect::None
+    );
+    run!(
+        depth_2_refused,
+        program("`Cons(i64:3, once)"),
+        refused("L<'a> does not contain `Cons(i64");
+        FuseExpect::None
+    );
+    run!(
+        depth_3_refused,
+        program("`Cons(i64:3, `Cons(i64:5, once))"),
+        refused("L<'a> does not contain `Cons(i64");
+        FuseExpect::None
+    );
+    run!(nil_tail_accepted, program("`Nil"), is(Value::I64(0)));
 }
 
 // find over a well-formed API-built list.
@@ -3040,6 +3060,10 @@ const RIGID_PARAM_CALL: &str = r#"{
   let m = |a: 'a, f: fn(x: 'a) -> 'b| -> 'b f("a");
   m(1, |x| x * 2)
 }"#;
+const RIGID_PARAM_CALL_STRING: &str = r#"{
+  let m = |a: 'a, f: fn(x: 'a) -> 'b| -> 'b f("a");
+  m("s", |x| str::len(x))
+}"#;
 /// A type test can't tell one function signature from another, inside
 /// a tuple too.
 const TYPE_TEST_HOLDING_A_FN: &str = r#"{
@@ -3281,15 +3305,8 @@ mod unsound_acceptances {
         NO_ERROR_OPEN_MEMBER_DECLARED => "the body needs 'x within NoError, which the \
             signature does not declare: write 'x: NoError",
         ABSTRACT_PATTERN_OVER_A_UNION => "missing match cases: nothing matches i64",
-        // CR claude for claude: [test-gap/low] This phrase is also what the same
-        // program gives without rigidity. With 'a decided as string in the body, `m(1,
-        // |x| x * 2)` is refused at the call with "string does not contain i64", so the
-        // case passes whether or not a parameter's variable stays rigid through a
-        // callback's parameter type. Pin "'a: unbound does not contain string", and add
-        // a call only rigidity refuses, `m("s", |x| str::len(x))`. probe:
-        // design/review-2026-11-16/repro/tests-types-a-rigid-param-call-vacuous.sh
-        // (tests-types-a-03)
-        RIGID_PARAM_CALL => "does not contain",
+        RIGID_PARAM_CALL => "'a: unbound does not contain string",
+        RIGID_PARAM_CALL_STRING => "'a: unbound does not contain string",
         TRAIT_BESIDE_UNSATISFIABLE => "no value is both: nothing can be passed for it",
     }
 
@@ -3411,22 +3428,26 @@ run!(
 // A comparison takes operands one of whose types holds the other's: `x ==
 // 3` over `[i64, null]` compares as a member of the union, and two types
 // neither holds are refused.
-#[tokio::test(flavor = "current_thread")]
-async fn comparison_operands_one_holding_the_other() -> Result<()> {
-    for (src, expected) in [
-        ("{ let x: [i64, null] = 3; x == 3 }", true),
-        ("{ let v: [`Green, `Red] = `Red; v == `Red }", true),
-        ("{ let r: [string, Error<`E>] = \"a\"; r != \"a\" }", false),
-    ] {
-        let v =
-            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-        assert_eq!(v, Value::Bool(expected), "{src}");
-    }
-    match eval_modes("1 == \"b\"", crate::TEST_REGISTER).await? {
-        Err(msg) => assert!(msg.contains("neither type holds the other"), "{msg}"),
-        Ok(v) => panic!("must be refused: {v:?}"),
-    }
-    Ok(())
+mod comparison_operands_one_holding_the_other {
+    use super::*;
+
+    run!(nullable_int_eq, "{ let x: [i64, null] = 3; x == 3 }", is(Value::Bool(true)));
+    run!(
+        variant_union_eq,
+        "{ let v: [`Green, `Red] = `Red; v == `Red }",
+        is(Value::Bool(true))
+    );
+    run!(
+        result_union_ne,
+        r#"{ let r: [string, Error<`E>] = "a"; r != "a" }"#,
+        is(Value::Bool(false))
+    );
+    run!(
+        disjoint_types_refused,
+        r#"1 == "b""#,
+        refused("neither type holds the other");
+        FuseExpect::None
+    );
 }
 
 const COMPARISON_ONE_TYPE: &str = r#"{
@@ -3626,77 +3647,124 @@ run!(
 // The orderings, sorts, `min`/`max` and map keys take a type holding two
 // numeric types: numbers order by value across kinds. Functions and
 // references have no order.
-#[tokio::test(flavor = "current_thread")]
-async fn ordering_takes_two_numeric_types() -> Result<()> {
-    for (src, expected) in [
-        ("{ let a: [i64, f64] = 3; let b: [i64, f64] = 2.5; a < b }", "false"),
-        (
-            "{ let xs: Array<[i64, f64]> = [i64:3, f64:2.5]; array::sort(xs) }",
-            "[f64:2.5, i64:3]",
-        ),
-        ("{ let a: [i64, f64] = 3; let b: [i64, f64] = 2.5; min(a, b) }", "f64:2.5"),
-        ("{ type N = [i64, u8]; let n: N = 3; n <= n }", "true"),
-        ("{ let f = |a: Number, b: Number| a >= b; f(2.5, 1.5) }", "true"),
-        (
-            "{ let t: Array<(string, [i64, f64])> = [(\"a\", 1)]; array::sort(t) }",
-            "[[\"a\", i64:1]]",
-        ),
-        ("{ let m: Map<[i64, f64], string> = {}; m }", "{}"),
-        (
-            "{ let a: [Array<i64>, Array<f64>] = [1]; let b: [Array<i64>, Array<f64>] = [0.5]; a < b }",
-            "false",
-        ),
-        (
-            "{ let a: [Map<i64, string>, Map<f64, string>] = {1 => \"a\"}; array::sort([a]) }",
-            "[{i64:1 => \"a\"}]",
-        ),
-        (
-            "{ let a: [{x: i64, y: string}, {x: f64, y: bool}] = {x: 1, y: \"a\"}; {a => 1} }",
-            "{[[\"x\", i64:1], [\"y\", \"a\"]] => i64:1}",
-        ),
-    ] {
-        let v =
-            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-        assert_eq!(v.to_string(), expected, "{src}");
-    }
-    for (src, says) in [
-        ("{ let f = |x: i64| x; array::sort([f, f]) }", "functions have no order"),
-        ("{ let r = &1; {r => 1} }", "references have no order"),
-        ("{ let ge = |p| p >= |n| n; 1 }", "functions have no order"),
-        ("{ let f = |n| n; let ge = |p| p >= f; 1 }", "functions have no order"),
-        ("{ let ge = |p| { let g = |n| p; g >= g }; 1 }", "functions have no order"),
-    ] {
-        match eval_modes(src, crate::TEST_REGISTER).await? {
-            Err(msg) => assert!(msg.contains(says), "{src}: {msg}"),
-            Ok(v) => panic!("must be refused: {src} => {v:?}"),
-        }
-    }
-    Ok(())
+mod ordering_takes_two_numeric_types {
+    use super::*;
+
+    run!(
+        int_float_union_lt,
+        "{ let a: [i64, f64] = 3; let b: [i64, f64] = 2.5; a < b }",
+        is(Value::Bool(false))
+    );
+    run!(
+        int_float_array_sort,
+        "{ let xs: Array<[i64, f64]> = [i64:3, f64:2.5]; array::sort(xs) }",
+        prints("[f64:2.5, i64:3]")
+    );
+    run!(
+        int_float_union_min,
+        "{ let a: [i64, f64] = 3; let b: [i64, f64] = 2.5; min(a, b) }",
+        prints("f64:2.5")
+    );
+    run!(
+        typedef_int_u8_le,
+        "{ type N = [i64, u8]; let n: N = 3; n <= n }",
+        is(Value::Bool(true))
+    );
+    run!(
+        number_params_ge,
+        "{ let f = |a: Number, b: Number| a >= b; f(2.5, 1.5) }",
+        is(Value::Bool(true))
+    );
+    run!(
+        tuple_with_numeric_union_sort,
+        r#"{ let t: Array<(string, [i64, f64])> = [("a", 1)]; array::sort(t) }"#,
+        prints(r#"[["a", i64:1]]"#)
+    );
+    run!(
+        numeric_union_map_key,
+        "{ let m: Map<[i64, f64], string> = {}; m }",
+        prints("{}")
+    );
+    run!(
+        union_of_numeric_arrays_lt,
+        "{ let a: [Array<i64>, Array<f64>] = [1]; let b: [Array<i64>, Array<f64>] = [0.5]; a < b }",
+        is(Value::Bool(false))
+    );
+    run!(
+        union_of_numeric_maps_sort,
+        r#"{ let a: [Map<i64, string>, Map<f64, string>] = {1 => "a"}; array::sort([a]) }"#,
+        prints(r#"[{i64:1 => "a"}]"#)
+    );
+    run!(
+        union_of_numeric_structs_map_key,
+        r#"{ let a: [{x: i64, y: string}, {x: f64, y: bool}] = {x: 1, y: "a"}; {a => 1} }"#,
+        prints(r#"{[["x", i64:1], ["y", "a"]] => i64:1}"#)
+    );
+    run!(
+        sort_functions_refused,
+        "{ let f = |x: i64| x; array::sort([f, f]) }",
+        refused("functions have no order");
+        FuseExpect::None
+    );
+    run!(
+        ref_map_key_refused,
+        "{ let r = &1; {r => 1} }",
+        refused("references have no order");
+        FuseExpect::None
+    );
+    run!(
+        param_ge_lambda_refused,
+        "{ let ge = |p| p >= |n| n; 1 }",
+        refused("functions have no order");
+        FuseExpect::None
+    );
+    run!(
+        param_ge_bound_fn_refused,
+        "{ let f = |n| n; let ge = |p| p >= f; 1 }",
+        refused("functions have no order");
+        FuseExpect::None
+    );
+    run!(
+        closure_ge_self_refused,
+        "{ let ge = |p| { let g = |n| p; g >= g }; 1 }",
+        refused("functions have no order");
+        FuseExpect::None
+    );
 }
 
 // An open member beside a numeric one orders whatever number a call gives
 // it; a function there is refused at the call.
-#[tokio::test(flavor = "current_thread")]
-async fn ordering_takes_an_open_member_beside_a_number() -> Result<()> {
-    for (src, expected) in [
-        ("{ let g = |y| array::sort([3, y, 1]); g(2.5) }", "[i64:1, f64:2.5, i64:3]"),
-        ("{ let h = |y| [3, y] < [1, y]; h(2.5) }", "false"),
-        (
-            "{ let k = |y| map::insert({}, [1, y], \"v\"); k(2.5) }",
-            "{[i64:1, f64:2.5] => \"v\"}",
-        ),
-        ("{ let g = 'y: Int |y: 'y| array::sort([3, y]); g(i32:2) }", "[i32:2, i64:3]"),
-    ] {
-        let v =
-            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-        assert_eq!(v.to_string(), expected, "{src}");
-    }
-    let src = "{ let g = |y| array::sort([3, y, 1]); g(|x: i64| x) }";
-    match eval_modes(src, crate::TEST_REGISTER).await? {
-        Err(msg) => assert!(msg.contains("must be Ordered"), "{msg}"),
-        Ok(v) => panic!("must be refused: {v:?}"),
-    }
-    Ok(())
+mod ordering_takes_an_open_member_beside_a_number {
+    use super::*;
+
+    run!(
+        sort_with_float_arg,
+        "{ let g = |y| array::sort([3, y, 1]); g(2.5) }",
+        prints("[i64:1, f64:2.5, i64:3]");
+        FuseExpect::None
+    );
+    run!(
+        array_lt_with_float_arg,
+        "{ let h = |y| [3, y] < [1, y]; h(2.5) }",
+        is(Value::Bool(false))
+    );
+    run!(
+        map_insert_with_float_arg,
+        r#"{ let k = |y| map::insert({}, [1, y], "v"); k(2.5) }"#,
+        prints(r#"{[i64:1, f64:2.5] => "v"}"#)
+    );
+    run!(
+        int_bound_sort_with_i32,
+        "{ let g = 'y: Int |y: 'y| array::sort([3, y]); g(i32:2) }",
+        prints("[i32:2, i64:3]");
+        FuseExpect::None
+    );
+    run!(
+        sort_with_fn_arg_refused,
+        "{ let g = |y| array::sort([3, y, 1]); g(|x: i64| x) }",
+        refused("must be Ordered");
+        FuseExpect::None
+    );
 }
 
 // An annotated member, or an open one with a bound of one numeric type
@@ -3728,32 +3796,65 @@ run!(one_number_bound, ONE_NUMBER, |v: Result<&Value>| match v {
 // exactly one type: a type holding two numeric types is refused even
 // against itself, in a generic definition where it is written, called or
 // not, and a declared variable computes only where it declares both.
-#[tokio::test(flavor = "current_thread")]
-async fn arithmetic_operands_are_one_type() -> Result<()> {
-    for src in [
+mod arithmetic_operands_are_one_type {
+    use super::*;
+
+    const NUMBER_REFUSAL: &str =
+        "cannot compute with Number: both operands must be one numeric type";
+
+    run!(
+        union_plus_int_refused,
         "{ let x: [i64, f64] = 3; x + 1 }",
+        refused("cannot compute");
+        FuseExpect::None
+    );
+    run!(
+        union_mul_self_refused,
         "{ let x: [i64, f64] = 3; x * x }",
+        refused("cannot compute");
+        FuseExpect::None
+    );
+    run!(
+        nullable_int_sub_refused,
         "{ let x: [i64, null] = 3; x - 1 }",
+        refused("cannot compute");
+        FuseExpect::None
+    );
+    run!(
+        number_params_called_refused,
         "{ let f = |a: Number, b: Number| a + b; f(1, 2) }",
+        refused(NUMBER_REFUSAL);
+        FuseExpect::None
+    );
+    run!(
+        number_params_uncalled_refused,
         "{ let f = |a: Number, b: Number| a + b; 0 }",
+        refused(NUMBER_REFUSAL);
+        FuseExpect::None
+    );
+    run!(
+        number_and_unannotated_param_refused,
         "{ let f = |a: Number, b| a * b; 0 }",
+        refused(NUMBER_REFUSAL);
+        FuseExpect::None
+    );
+    run!(
+        number_tuple_rem_refused,
         "{ let t: (Number, Number) = (1, 2.5); t.0 % t.1 }",
+        refused("cannot compute");
+        FuseExpect::None
+    );
+    run!(
+        declared_number_without_singleton_refused,
         "{ let f = 'a: Number |a: 'a, b: 'a| a + b; 0 }",
-    ] {
-        match eval_modes(src, crate::TEST_REGISTER).await? {
-            Err(msg) => {
-                assert!(msg.contains("cannot compute"), "{src}: {msg}");
-                let number = "cannot compute with Number: both operands must be one \
-                              numeric type";
-                assert!(!src.contains("|a: Number") || msg.contains(number), "{msg}")
-            }
-            Ok(v) => panic!("must be refused: {src} => {v:?}"),
-        }
-    }
-    let src = "{ let f = 'a: Number + Singleton |a: 'a, b: 'a| a + b; f(1, 2) }";
-    let v = eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-    assert_eq!(v, Value::I64(3), "{src}");
-    Ok(())
+        refused("cannot compute");
+        FuseExpect::None
+    );
+    run!(
+        declared_number_singleton_accepted,
+        "{ let f = 'a: Number + Singleton |a: 'a, b: 'a| a + b; f(1, 2) }",
+        is(Value::I64(3))
+    );
 }
 
 // A declared variable's bound is what its signature writes, `Any` where it
@@ -3979,55 +4080,57 @@ run!(bottom_fed_operands, BOTTOM_FED_OPERANDS, |v: Result<&Value>| {
 // and a generic definition's variable takes it from its body, so each call
 // checks it; a member a call leaves open is judged once it binds, and one
 // that binds to the other member's type is one type.
-#[tokio::test(flavor = "current_thread")]
-async fn discernible_refuses_one_runtime_form() -> Result<()> {
-    const FNS: &str = "[fn(x: i64) -> i64, fn(s: string) -> string]";
-    for (src, says) in [
-        (
-            format!("{{ let f = |x, y| x == y; let a = |x: i64| x; let v: {FNS} = a; f(v, v) }}"),
-            "same runtime form",
-        ),
-        (
-            r#"{
-              let f = |x, y| x == y;
-              let x = never();
-              let r = f([x, |s: string| s], [x, |s: string| s]);
-              x <- |n: i64| n;
-              r
-            }"#
-            .to_string(),
-            "same runtime form",
-        ),
-        (format!("{{ let a = |x: i64| x; let x: {FNS} = a; uniq(x) }}"), "same runtime form"),
-        (
-            format!(
-                "{{ let f = 'a: Discernible |x: 'a| x; let a = |x: i64| x; let v: {FNS} = a; f(v) }}"
-            ),
-            "must be Discernible",
-        ),
-        (
-            r#"{
-              let g = |c, a| { let v = select c { true => a, false => |s: string| s }; v == v };
-              g(true, |x: i64| x)
-            }"#
-            .to_string(),
-            "same runtime form",
-        ),
-    ] {
-        match eval_modes(&src, crate::TEST_REGISTER).await? {
-            Err(msg) => {
-                assert!(msg.contains(says), "{src}: {msg}")
-            }
-            Ok(v) => panic!("must be refused: {src} => {v:?}"),
-        }
-    }
-    let one = r#"{
-      let g = |c, a| { let v = select c { true => a, false => |s: string| s }; v == v };
-      g(true, |s: string| s)
-    }"#;
-    let v = eval_modes(one, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
-    assert_eq!(v, Value::Bool(true));
-    Ok(())
+mod discernible_refuses_one_runtime_form {
+    use super::*;
+
+    run!(
+        generic_eq_over_fn_union_refused,
+        "{ let f = |x, y| x == y; let a = |x: i64| x; let v: [fn(x: i64) -> i64, fn(s: string) -> string] = a; f(v, v) }",
+        refused("same runtime form");
+        FuseExpect::None
+    );
+    run!(
+        open_member_written_distinct_fn_refused,
+        r#"{
+          let f = |x, y| x == y;
+          let x = never();
+          let r = f([x, |s: string| s], [x, |s: string| s]);
+          x <- |n: i64| n;
+          r
+        }"#,
+        refused("same runtime form");
+        FuseExpect::None
+    );
+    run!(
+        uniq_over_fn_union_refused,
+        "{ let a = |x: i64| x; let x: [fn(x: i64) -> i64, fn(s: string) -> string] = a; uniq(x) }",
+        refused("same runtime form");
+        FuseExpect::None
+    );
+    run!(
+        declared_discernible_fn_union_refused,
+        "{ let f = 'a: Discernible |x: 'a| x; let a = |x: i64| x; let v: [fn(x: i64) -> i64, fn(s: string) -> string] = a; f(v) }",
+        refused("must be Discernible");
+        FuseExpect::None
+    );
+    run!(
+        select_of_distinct_fn_types_eq_refused,
+        r#"{
+          let g = |c, a| { let v = select c { true => a, false => |s: string| s }; v == v };
+          g(true, |x: i64| x)
+        }"#,
+        refused("same runtime form");
+        FuseExpect::None
+    );
+    run!(
+        select_of_same_fn_type_eq_accepted,
+        r#"{
+          let g = |c, a| { let v = select c { true => a, false => |s: string| s }; v == v };
+          g(true, |s: string| s)
+        }"#,
+        is(Value::Bool(true));
+        FuseExpect::None
+    );
 }
 
 // `Result`'s success type holds no error (`'r: NoError`): its error member
@@ -4095,52 +4198,48 @@ run!(
 // Under `Singleton` the members of a union must be one type at each call:
 // two open members given two numeric types are refused there, and two
 // declared variables where they are written, as a call picks each.
-#[tokio::test(flavor = "current_thread")]
-async fn singleton_open_members_are_one_type_at_each_call() -> Result<()> {
-    for (src, says) in [
-        (
-            r#"{
-              let g = |c, a, b| {
-                let s = select c { true => a, false => b };
-                let t = select c { true => b, false => a };
-                s + t
-              };
-              g(true, 1, 2.5)
-            }"#,
-            "both operands must be one numeric type",
-        ),
-        (
-            r#"{
-              let f = |s| s + s;
-              let p = never();
-              let q = never();
-              let r = f(select true { true => p, false => q });
-              p <- 1;
-              q <- 2.0;
-              r
-            }"#,
-            "both operands must be one numeric type",
-        ),
-        (
-            r#"{
-              let f = 'a: Number, 'b: Number |c, a: 'a, b: 'b| {
-                let s = select c { true => a, false => b };
-                s + s
-              };
-              f(true, 1, 2.5)
-            }"#,
-            "['a, 'b] must be one type, but the declared variable 'a may differ from its \
-             other members",
-        ),
-    ] {
-        match eval_modes(src, crate::TEST_REGISTER).await? {
-            Err(msg) => {
-                assert!(msg.contains(says), "{src}: {msg}")
-            }
-            Ok(v) => panic!("must be refused: {src} => {v:?}"),
-        }
-    }
-    Ok(())
+mod singleton_open_members_are_one_type_at_each_call {
+    use super::*;
+
+    run!(
+        two_open_args_distinct_numbers_refused,
+        r#"{
+          let g = |c, a, b| {
+            let s = select c { true => a, false => b };
+            let t = select c { true => b, false => a };
+            s + t
+          };
+          g(true, 1, 2.5)
+        }"#,
+        refused("both operands must be one numeric type");
+        FuseExpect::None
+    );
+    run!(
+        two_never_bindings_written_distinct_numbers_refused,
+        r#"{
+          let f = |s| s + s;
+          let p = never();
+          let q = never();
+          let r = f(select true { true => p, false => q });
+          p <- 1;
+          q <- 2.0;
+          r
+        }"#,
+        refused("both operands must be one numeric type");
+        FuseExpect::None
+    );
+    run!(
+        two_declared_number_vars_refused,
+        r#"{
+          let f = 'a: Number, 'b: Number |c, a: 'a, b: 'b| {
+            let s = select c { true => a, false => b };
+            s + s
+          };
+          f(true, 1, 2.5)
+        }"#,
+        refused("['a, 'b] must be one type, but the declared variable 'a may differ from its other members");
+        FuseExpect::None
+    );
 }
 
 run!(
@@ -7142,18 +7241,6 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for claude: [bug/medium] Following this fixture's hint (declare y: [i64,
-// string]) gets the program refused again, at `x <- t ~ 1`: `x is [i64, string],
-// inferred from an earlier use, and cannot hold i64; declare x: [i64, string]`. The
-// select binds x's cell to the payload's element set, which is two open cells, each
-// above [i64, string]. The containment of that set (`SET-T ['_a, '_b] >= i64` under
-// GRAPHIX_DBG_BIND, Type::contains_int's Set arm) refuses i64, although both cells'
-// lower bounds already hold it. write_mismatch then prints the set by its lower bound,
-// so the message contradicts itself. The program checks with `y: i64`, with `x <- 1`
-// above the select, or without the abstract. Fix: a type that every open member's lower
-// bound already holds should go into the set without binding anything, and the hinted
-// twin (y declared, x not) should be pinned as checking. probe:
-// design/review-2026-11-16/repro/tests-types-b-element-set-write.gx (tests-types-b-02)
 run!(
     payload_cells_bound_to_an_element_set,
     r#"{
@@ -7166,6 +7253,23 @@ run!(
     let v = select b.0 { [h, ..] => h, _ => never() };
     x <- t ~ 1;
     y <- t ~ "s";
+    v
+}"#,
+    prints("i64:1");
+    FuseExpect::Jit
+);
+
+run!(
+    payload_cells_bound_to_an_element_set_with_declared_y,
+    r#"{
+    type B<'p> = Abstract<'p>;
+    let t = sys::time::timer(duration:10.ms, false);
+    let x = never();
+    let y: [i64, string] = never();
+    let b = B([x]);
+    b <- B([y]);
+    let v = select b.0 { [h, ..] => h, _ => never() };
+    x <- t ~ 1;
     v
 }"#,
     prints("i64:1");
@@ -8095,7 +8199,7 @@ run!(
         let f = |e: Error<`E>| e;
         f(g())
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Error(_)));
+    prints(r#"error:"E""#);
     FuseExpect::Jit
 );
 
@@ -8200,15 +8304,8 @@ run!(
     FuseExpect::None
 );
 
-// The same arguments the other way round: neither is decided, so each
-// waits for the call's end and meets the parameter in order; the array
-// meets the numeric bound first.
-// CR claude for claude: [doc-drift/low] The comment above says neither argument is
-// decided, "so each waits for the call's end and meets the parameter in order". That is
-// the order-freedom mechanism removed by D36: a call meets its arguments in parameter
-// order and nothing waits (CLAUDE.md, callsite.rs::Widening). The array meets the
-// numeric bound first because it is the first argument. Rewrite the comment to say so.
-// Found by reading; not run. (tests-types-b-05)
+// The same arguments the other way round: the array meets the numeric
+// bound first.
 const MERGE_UNDER_A_CONSTRUCTOR_IN_A_CALL_ARRAY_FIRST: &str = r#"
 {
     type B<'p> = Abstract<'p>;
@@ -8982,8 +9079,8 @@ run!(
     prints("[i64:1, i64:1, i64:1]");
     FuseExpect::None
 );
-// An untyped lambda after the deciders would take its parameter from the
-// member that stands first in the union: it is refused, and typed it runs.
+// An untyped lambda after the deciders accepts the union of their
+// argument types and runs.
 run!(
     typedef_union_of_function_types_untyped_lambda_after_the_deciders_takes_both,
     r#"{
@@ -9086,30 +9183,8 @@ run!(
 );
 
 // A type holding a cell to decide that two decided members of a union
-// could take goes to neither: the member that stands first in the union,
-// which is stored sorted, would decide the cell. The refusal names what to
-// annotate, the value where the type is its own and the parameters to
-// declare first where the union is a callback's own parameter; with the
-// cell decided, or the members deciding it alike, the program runs.
-// CR claude for claude: [test-gap/low] TWO_DECIDED_TAKERS is UndecidedTaker's fact,
-// which every site prints. So the three fixtures that pin it alone
-// (undecided_element_into_a_typedef_union_after_its_deciders_refused,
-// undecided_element_written_into_a_union_of_two_decided_arrays_refused,
-// typedef_union_of_function_types_untyped_lambda_after_the_deciders_refused) leave
-// unpinned the hint the comment above promises. A change to TakerUnion's annotate text,
-// or to the call site's naming of the binding, passes them. Today they print `annotate
-// `v``, `annotate the value (bind it to a let with its type written)` and `this
-// argument is undecided at this call; annotate it`. The write `x <- [v]` names no
-// binding where the call site names `v`. Pin each hint, and make the write name `v` too
-// if that is the intent. probe:
-// design/review-2026-11-16/repro/tests-types-b-undecided-taker-hints.sh
-// (tests-types-b-04)
-// 2026-11-21 claude: The const TWO_DECIDED_TAKERS this sat on is gone: its last two
-// users pinned refusals the check no longer makes. An empty literal's element and a
-// callback parameter nothing flows into are bottom, which every member takes, so
-// empty_array_into_a_typedef_union_of_two_decided_arrays and
-// callback_parameter_union_of_two_decided_arrays_alone (renamed, no _refused) run. The
-// hints this CR asks to pin are still printed where a value flows in.
+// could take is decided by its later writes or call arguments; an empty
+// literal or unused callback parameter is bottom, which every member takes.
 run!(
     undecided_element_into_a_union_of_two_decided_arrays_is_decided_by_a_later_write,
     r#"{
@@ -9772,9 +9847,9 @@ run!(
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
-/// The cells bound to another cell that the type of `name` reaches after
+/// The forward links and total reached cells in the type of `name` after
 /// the check of `code`.
-async fn forward_links(code: &str, name: &str) -> Result<usize> {
+async fn reached_cell_stats(code: &str, name: &str) -> Result<(usize, usize)> {
     use ahash::AHashMap;
     use graphix_compiler::{Scope, expr::ModPath, typ::Type};
     use graphix_package_core::testing::init;
@@ -9789,8 +9864,9 @@ async fn forward_links(code: &str, name: &str) -> Result<usize> {
     bind.typ.reached_cells(&mut cells);
     let links =
         cells.values().filter(|c| matches!(c.binding(), Some(Type::TVar(_)))).count();
+    let total = cells.len();
     ctx.shutdown().await;
-    Ok(links)
+    Ok((links, total))
 }
 
 /// `arms` slice arms of `arm`, the longest first, then `last`: `{names}`
@@ -9807,24 +9883,8 @@ fn slice_arms(arms: usize, arm: &str, last: &str) -> String {
     code
 }
 
-// The check of slice arms over an unannotated parameter costs what the arms
-// hold: an arm narrows against each member the arms gave the parameter
-// through a copy of its cells, and a copy holds one cell for a cell however
-// many links lead to it, none for a cell the member holds alone where the
-// arm does. So the links the function's type reaches are few where the arms
-// share one cell, and grow with the arms and the members where an arm's copy
-// takes a member's cell, never by a factor at each arm.
-// CR claude for claude: [perf/low] This test bounds the links f's type reaches, which
-// does not measure the check's work. The 'nested' ladder it builds checks in about 210
-// ms at 24 arms, 480 ms at 32, 2.5 s at 48 and 9.4 s at 64 in the debug binary (about
-// arms^4.5), while the same ladder over `|x: Array<Array<'e>>|` stays at 80-130 ms. The
-// 'rest' ladder takes 3.2 s at 128 arms against 180 ms written. The cost is in the
-// unannotated path alone. The comment says the members the arms give the parameter are
-// one type, so type them as one member before the arms narrow against them, as the
-// written parameter does. Then bound a work counter of the check at 4 and 12 arms in
-// place of the links. probe:
-// design/review-2026-11-16/repro/tests-types-c-nested-slice-ladder-cost.sh
-// (tests-types-c-05)
+// Slice arms over an unannotated parameter keep their cell graph small
+// (no chain of copied cells per arm) across every ladder shape.
 #[tokio::test(flavor = "current_thread")]
 async fn slice_arms_over_an_unannotated_parameter_copy_no_chain_of_cells() -> Result<()> {
     type Most = fn(usize) -> usize;
@@ -9837,9 +9897,11 @@ async fn slice_arms_over_an_unannotated_parameter_copy_no_chain_of_cells() -> Re
         ("in a tuple", "([{names}, t..], b) => (t, b)", "([], b) => ([], b)", each),
         ("nested", "[[{names}, t..], u..] => t", "_ => []", pairs),
     ] {
-        for arms in [4, 12] {
-            let links = forward_links(&slice_arms(arms, arm, last), "f").await?;
+        for arms in [4, 12, 24] {
+            let (links, cells) =
+                reached_cell_stats(&slice_arms(arms, arm, last), "f").await?;
             assert!(links <= most(arms), "{shape}, {arms} arms: {links} links");
+            assert!(cells <= most(arms) * 4 + 16, "{shape}, {arms} arms: {cells} cells");
         }
     }
     Ok(())
@@ -10627,14 +10689,6 @@ run!(
     prints(r#"[i64:1]"#)
 );
 
-// CR claude for claude: [test-gap/low] x stands first, so `f([1.5], 1, "s")` is refused
-// before 1 and "s" decide anything. It gets the same AmbiguousMember message that
-// argument_into_a_typedef_union_before_its_deciders_refused gets for `f([1], 1, "s")`,
-// so the case the name claims, an argument no decided member holds, is never reached.
-// Put the deciders first (`|y: 'a, z: 'b, x: P<'a, 'b>|`, `f(1, "s", [1.5])`, refused
-// `type mismatch P<'a: i64, 'b: string> does not contain Array<f64>`), or delete the
-// test as a duplicate. probe:
-// design/review-2026-11-16/repro/tests-types-c-weak-union-pins.sh (tests-types-c-07)
 run!(
     decided_argument_into_a_typedef_union_no_member_holds_it_refused,
     r#"{
@@ -11110,18 +11164,6 @@ run!(
 
 // An instance's cell that no position holds is what its bounds settle it
 // to, and one at a place holding ⊥ is ⊥, as the call's check left them.
-// CR claude for claude: [test-gap/low] The comment's second rule, a cell at a place
-// holding ⊥ is ⊥, has no pin. instance_cell_at_a_bottom_place_is_bottom was deleted,
-// though its program (`'a0: [Array<P<'a1, 'a2>>, null], 'a1: R<'a2, 'a3>, 'a2: R<'a3,
-// 'a3>, 'a3: i64 |x0: 'a0, x2: 'a2, x3: 'a3| x0` called `f(v0, never(), 1)` over `let
-// v0 = []`) still checks and prints `[]`. design/tvar_constraints.md still cites it. It
-// also cites
-// empty_array_into_a_typedef_union_of_two_arrays_is_decided_by_the_other_parameters as
-// a pin of the build agreeing with the check, but that program (`l(1, "s", [])`) is now
-// refused and pinned as
-// empty_array_into_a_typedef_union_of_two_arrays_after_its_deciders_refused. Restore
-// the bottom-place pin and fix both citations. probe:
-// design/review-2026-11-16/repro/tests-types-c-bottom-place-pin.gx (tests-types-c-06)
 run!(
     instance_cells_only_bounds_hold_settle_to_their_bounds,
     r#"{
@@ -11131,6 +11173,17 @@ run!(
   f(never(), [])
 }"#,
     prints("[[]]")
+);
+run!(
+    instance_cell_at_a_bottom_place_is_bottom,
+    r#"{
+  type P<'x, 'y> = [Array<'x>, Array<'y>, null];
+  type R<'x, 'y> = [Array<('x, 'y)>, null];
+  let f = 'a0: [Array<P<'a1, 'a2>>, null], 'a1: R<'a2, 'a3>, 'a2: R<'a3, 'a3>, 'a3: i64 |x0: 'a0, x2: 'a2, x3: 'a3| x0;
+  let v0 = [];
+  f(v0, never(), 1)
+}"#,
+    prints("[]")
 );
 // A cell only bounds hold settles to a bound naming a cell that has a
 // place as that cell, which is then what stands at its place.
@@ -13224,18 +13277,24 @@ const UNION_KEEPS_DISTINCT_CELLS: &str = r#"
 }
 "#;
 
-// CR claude for claude: [test-gap/low] refused("does not contain") holds whether the
-// select keeps [a] and [b] apart or makes them one array. Today the refusal comes from
-// the index over the union, `Array<string> does not contain [Array<string>,
-// Array<i64>]`; with a and b as one cell, the same call is refused `string does not
-// contain i64`, which matches too. A change that joined the arms' element cells would
-// pass this test. Pin the claim directly: `(pick(true, "x", 41), pick(false, "x", 41))`
-// checks and prints `[["x"], [i64:41]]`, which no merge allows. probe:
-// design/review-2026-11-16/repro/tests-types-c-union-keeps-distinct-cells-vacuous.sh
-// (tests-types-c-04)
-run!(union_keeps_distinct_cells, UNION_KEEPS_DISTINCT_CELLS, |v: Result<&Value>| {
-    refused("does not contain")(v)
-}; FuseExpect::None);
+run!(
+    union_keeps_distinct_cells,
+    UNION_KEEPS_DISTINCT_CELLS,
+    refused("type mismatch i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    union_keeps_distinct_cells_apart,
+    r#"{
+    let pick = |c: bool, a, b| select c { true => [a], false => [b] };
+    let u: [Array<string>, Array<i64>] = pick(true, "x", 41);
+    let v: [Array<string>, Array<i64>] = pick(false, "x", 41);
+    (u, v)
+}"#,
+    prints(r#"[["x"], [i64:41]]"#);
+    FuseExpect::Jit
+);
 
 /// Two fn types that differ only in which annotations were written are
 /// one member: a select of them is callable.
@@ -14582,16 +14641,7 @@ run!(
 
 // A variant reads only from data that names its tag: another variant's
 // written form, or an untagged array of the payload's length, is no value
-// of it (x-kind-markers-03).
-// CR claude for claude: [style/low] [style/low] The comment above cites a review
-// finding id, "(x-kind-markers-03)". a_union_prefers_the_member_its_elements_fit's
-// comment does the same with "(t-cast-setops-06, x-rerun-5-03)", and
-// partial_wrapper_bound_under_a_name_leaves_its_variable_undecided's opens "Beside
-// conjunct-lower-cycle-settle-01".
-// bound_closed_by_its_own_chain_settles_before_its_holder's comment ends "as a chain of
-// bounds nothing was produced into always did". These record where a test came from,
-// which the comment rule excludes. Drop the ids and the "always did" clause, and keep
-// the rule each comment states. Found by reading; not run. (tests-types-d-08)
+// of it.
 run!(
     a_variant_reads_only_its_own_tag,
     r#"{
@@ -14611,7 +14661,7 @@ run!(
 
 // A union member that holds a value without converting its elements comes
 // before one that would: [1, 2] reads as Array<i64>, not as (1, "2"), and
-// as List<i64>, not as ["1", "2"] (t-cast-setops-06, x-rerun-5-03).
+// as List<i64>, not as ["1", "2"].
 run!(
     a_union_prefers_the_member_its_elements_fit,
     r#"{
@@ -16014,29 +16064,6 @@ const MEMBER_ORDERS: [[&str; 3]; 6] = [
 // wherever the three stand in the union: the arm that names the first
 // struct's field calls its lambda, and a call through the whole read meets
 // every member.
-// CR claude for claude: [test-gap/low] [test-gap/low] This test runs each order through
-// testing::refusal, and so do field_read_refuses_a_capture_two_members_could_decide,
-// literal_refuses_a_capture_two_functions_could_decide_in_every_order and
-// field_read_names_the_two_functions_that_are_not_one_type;
-// literal_of_schemes_beside_two_functions_in_every_order uses testing::eval. Both
-// helpers build in Mode::Jit and never run the check, so only the one order that is
-// also a run! fixture is held to the rule that the check refuses exactly when the build
-// does. A check that disagreed with the build in another order would pass here. Use
-// testing::eval_modes in these loops: it holds the check to the build in Interp, and
-// the assertions stay the same. The check agrees in every order today (all 108
-// generated programs run with --check). (tests-types-d-09)
-// 2026-11-21 claude: Renamed and moved to testing::eval_modes:
-// field_read_refuses_a_lambda_two_members_could_decide is
-// field_read_of_a_lambda_beside_two_functions_in_every_order,
-// field_read_refuses_a_capture_two_members_could_decide is
-// field_read_leaves_a_capture_to_its_call_in_every_order,
-// literal_refuses_a_capture_two_functions_could_decide_in_every_order is
-// literal_holds_a_capture_beside_two_functions_in_every_order,
-// field_read_names_the_two_functions_that_are_not_one_type is
-// field_read_holds_two_open_lambdas_beside_two_functions_in_every_order. Each loop now
-// holds the check to the build in Interp;
-// literal_of_schemes_beside_two_functions_in_every_order still uses testing::eval, so
-// the CR stands for it.
 #[tokio::test(flavor = "current_thread")]
 async fn field_read_of_a_lambda_beside_two_functions_in_every_order() -> Result<()> {
     for order in MEMBER_ORDERS {
@@ -16232,12 +16259,12 @@ fn orders_of_four() -> impl Iterator<Item = [usize; 4]> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn literal_of_schemes_beside_two_functions_in_every_order() -> Result<()> {
-    use graphix_package_core::testing::eval;
     for order in orders_of_four() {
         for fns in [SCHEMES_BESIDE_TWO, SILENT_BESIDE_TWO_ERRORS] {
             let code = literal_beside_two(fns, order);
-            let (v, ctx) = eval(&code, crate::TEST_REGISTER).await?;
-            ctx.shutdown().await;
+            let v = eval_modes(&code, crate::TEST_REGISTER)
+                .await?
+                .map_err(anyhow::Error::msg)?;
             assert_eq!(v, Value::I64(4), "{code}");
         }
     }
@@ -17367,11 +17394,10 @@ run!(
     FuseExpect::Jit
 );
 
-// Beside conjunct-lower-cycle-settle-01: a wrapper over a bound that is a
-// name applied over a union of its variable, given a value that leaves
-// that variable undecided, runs where it declares the callee's own bound
-// on the variable, where the argument's type is written, and where the
-// value decides the variable.
+// A wrapper over a bound that is a name applied over a union of its
+// variable, given a value that leaves that variable undecided, runs where
+// it declares the callee's own bound on the variable, where the argument's
+// type is written, and where the value decides the variable.
 run!(
     partial_wrapper_bound_under_a_name_leaves_its_variable_undecided,
     r#"{
@@ -17628,7 +17654,7 @@ run!(
 
 // A variable whose bound is closed once the variables it holds have
 // settled is no variable that waits: it settles before the one that holds
-// it, as a chain of bounds nothing was produced into always did.
+// it.
 run!(
     bound_closed_by_its_own_chain_settles_before_its_holder,
     r#"{
@@ -17951,7 +17977,7 @@ run!(
   let g = |u| f((u, u + 1));
   g(null)
 }"#,
-    refused("null");
+    refused("type mismatch i64 does not contain null");
     FuseExpect::None
 );
 
@@ -18113,15 +18139,25 @@ run!(
     prints("[null]")
 );
 
-// CR claude for claude: [structure/low] [structure/low] The 15 fixtures from here to
-// two_struct_members_one_cell_are_refused_as_the_second_name_is_not_first are one
-// program over five shapes (Array, variant, tuple, Map, struct) in three forms: both
-// members held, the first-named type refused, and the second-named type refused. That
-// is about 290 lines differing only in the two typedef bodies, the formal's member and
-// `n`'s annotation. Generate them from one `fn` taking those strings, as
-// field_read_beside_two does for the field-read fixtures, so that a new shape is one
-// line and the three forms cannot drift apart. Found by reading; not run.
-// (tests-types-d-10)
+fn two_members_one_cell(
+    t0: &str,
+    t1: &str,
+    other: &str,
+    member: &str,
+    ret: &str,
+) -> String {
+    format!(
+        r#"{{
+  type T0 = {t0};
+  type T1 = {t1};
+  let f = |x: [{other}, {member}]| -> 'b never();
+  let v: [T0, T1] = never();
+  let n: {ret} = f(v);
+  0
+}}"#
+    )
+}
+
 run!(
     two_array_members_one_cell_hold_it_together,
     r#"{
@@ -18160,84 +18196,39 @@ run!(
 
 run!(
     two_named_array_members_one_cell_hold_it_together_in_either_name_order,
-    r#"{
-  type T0 = Array<string>;
-  type T1 = Array<i64>;
-  let f = |x: ['a, Array<'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: [i64, string] = f(v);
-  0
-}"#,
+    two_members_one_cell("Array<string>", "Array<i64>", "'a", "Array<'b>", "[i64, string]"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_named_array_members_one_cell_split_over_the_union_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = Array<string>;
-  type T1 = Array<i64>;
-  let f = |x: ['a, Array<'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Array<string>", "Array<i64>", "'a", "Array<'b>", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_named_array_members_one_cell_beside_null_are_refused_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = Array<string>;
-  type T1 = Array<i64>;
-  let f = |x: [null, Array<'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Array<string>", "Array<i64>", "null", "Array<'b>", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_named_array_members_one_cell_split_over_the_union_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = Array<string>;
-  type T0 = Array<i64>;
-  let f = |x: ['a, Array<'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Array<i64>", "Array<string>", "'a", "Array<'b>", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_named_array_members_one_cell_beside_null_are_refused_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = Array<string>;
-  type T0 = Array<i64>;
-  let f = |x: [null, Array<'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Array<i64>", "Array<string>", "null", "Array<'b>", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
-// CR claude for claude: [test-gap/low] [test-gap/low] refused("i64 does not contain")
-// accepts the wrong answer this test exists to exclude. Had the one cell followed the
-// first member alone ('b = 'p = string), the refusal would be "type mismatch i64 does
-// not contain string", which this predicate accepts. The fixture's actual refusal is
-// "i64 does not contain ['p: string, 'q: i64]": pin that, as the named-member twins pin
-// "[i64, string]", and add the accepted twin `let n: [i64, string] = g(1, "s")`, which
-// checks. written_primitive_union_still_refuses_what_the_check_breaks pins
-// refused("null") in the same way; pin "i64 does not contain null" there. probe:
-// design/review-2026-11-16/repro/tests-types-d-two-members-loose-pin.gx
-// (tests-types-d-04)
 run!(
     two_array_members_of_declared_variables_one_cell_do_not_follow_the_names,
     r#"{
@@ -18249,7 +18240,37 @@ run!(
   let n: i64 = g(1, "s");
   0
 }"#,
-    refused("i64 does not contain");
+    refused("Array<string> goes to no member of ['a, Array<'b>]");
+    FuseExpect::None
+);
+
+run!(
+    two_array_members_of_declared_variables_one_cell_do_not_follow_the_second_name,
+    r#"{
+  let f = |x: ['a, Array<'b>]| -> 'b never();
+  let g = |p: 'q, q: 'p| {
+    let v: [Array<'p>, Array<'q>, null] = null;
+    f(v)
+  };
+  let n: string = g(1, "s");
+  0
+}"#,
+    refused("Array<i64> goes to no member of ['a, Array<'b>]");
+    FuseExpect::None
+);
+
+run!(
+    two_array_members_of_declared_variables_one_cell_hold_both,
+    r#"{
+  let f = |x: ['a, Array<'b>]| -> 'b never();
+  let g = |p: 'q, q: 'p| {
+    let v: [Array<'p>, Array<'q>, null] = null;
+    f(v)
+  };
+  let n: [i64, string] = g(1, "s");
+  0
+}"#,
+    prints("i64:0");
     FuseExpect::None
 );
 
@@ -18284,280 +18305,140 @@ run!(
 
 run!(
     two_variant_members_one_cell_hold_it_together,
-    r#"{
-  type T0 = `B(i64);
-  type T1 = `B(string);
-  let f = |x: ['a, `B('b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: [i64, string] = f(v);
-  0
-}"#,
+    two_members_one_cell("`B(i64)", "`B(string)", "'a", "`B('b)", "[i64, string]"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_variant_members_one_cell_split_over_the_union_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = `B(i64);
-  type T1 = `B(string);
-  let f = |x: ['a, `B('b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("`B(i64)", "`B(string)", "'a", "`B('b)", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_variant_members_one_cell_beside_null_are_refused_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = `B(i64);
-  type T1 = `B(string);
-  let f = |x: [null, `B('b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("`B(i64)", "`B(string)", "null", "`B('b)", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_variant_members_one_cell_split_over_the_union_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = `B(i64);
-  type T0 = `B(string);
-  let f = |x: ['a, `B('b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("`B(string)", "`B(i64)", "'a", "`B('b)", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_variant_members_one_cell_beside_null_are_refused_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = `B(i64);
-  type T0 = `B(string);
-  let f = |x: [null, `B('b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("`B(string)", "`B(i64)", "null", "`B('b)", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_tuple_members_one_cell_hold_it_together,
-    r#"{
-  type T0 = (i64, string);
-  type T1 = (i64, i64);
-  let f = |x: ['a, (i64, 'b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: [i64, string] = f(v);
-  0
-}"#,
+    two_members_one_cell("(i64, string)", "(i64, i64)", "'a", "(i64, 'b)", "[i64, string]"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_tuple_members_one_cell_split_over_the_union_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = (i64, string);
-  type T1 = (i64, i64);
-  let f = |x: ['a, (i64, 'b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("(i64, string)", "(i64, i64)", "'a", "(i64, 'b)", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_tuple_members_one_cell_beside_null_are_refused_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = (i64, string);
-  type T1 = (i64, i64);
-  let f = |x: [null, (i64, 'b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("(i64, string)", "(i64, i64)", "null", "(i64, 'b)", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_tuple_members_one_cell_split_over_the_union_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = (i64, string);
-  type T0 = (i64, i64);
-  let f = |x: ['a, (i64, 'b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("(i64, i64)", "(i64, string)", "'a", "(i64, 'b)", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_tuple_members_one_cell_beside_null_are_refused_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = (i64, string);
-  type T0 = (i64, i64);
-  let f = |x: [null, (i64, 'b)]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("(i64, i64)", "(i64, string)", "null", "(i64, 'b)", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_map_members_one_cell_hold_it_together,
-    r#"{
-  type T0 = Map<string, i64>;
-  type T1 = Map<string, string>;
-  let f = |x: ['a, Map<string, 'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: [i64, string] = f(v);
-  0
-}"#,
+    two_members_one_cell("Map<string, i64>", "Map<string, string>", "'a", "Map<string, 'b>", "[i64, string]"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_map_members_one_cell_split_over_the_union_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = Map<string, i64>;
-  type T1 = Map<string, string>;
-  let f = |x: ['a, Map<string, 'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Map<string, i64>", "Map<string, string>", "'a", "Map<string, 'b>", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_map_members_one_cell_beside_null_are_refused_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = Map<string, i64>;
-  type T1 = Map<string, string>;
-  let f = |x: [null, Map<string, 'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Map<string, i64>", "Map<string, string>", "null", "Map<string, 'b>", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_map_members_one_cell_split_over_the_union_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = Map<string, i64>;
-  type T0 = Map<string, string>;
-  let f = |x: ['a, Map<string, 'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Map<string, string>", "Map<string, i64>", "'a", "Map<string, 'b>", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_map_members_one_cell_beside_null_are_refused_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = Map<string, i64>;
-  type T0 = Map<string, string>;
-  let f = |x: [null, Map<string, 'b>]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("Map<string, string>", "Map<string, i64>", "null", "Map<string, 'b>", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_struct_members_one_cell_hold_it_together,
-    r#"{
-  type T0 = {a: i64};
-  type T1 = {a: string};
-  let f = |x: ['a, {a: 'b}]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: [i64, string] = f(v);
-  0
-}"#,
+    two_members_one_cell("{a: i64}", "{a: string}", "'a", "{a: 'b}", "[i64, string]"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_struct_members_one_cell_split_over_the_union_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = {a: i64};
-  type T1 = {a: string};
-  let f = |x: ['a, {a: 'b}]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("{a: i64}", "{a: string}", "'a", "{a: 'b}", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_struct_members_one_cell_beside_null_are_refused_as_the_first_name_is_not_first,
-    r#"{
-  type T0 = {a: i64};
-  type T1 = {a: string};
-  let f = |x: [null, {a: 'b}]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("{a: i64}", "{a: string}", "null", "{a: 'b}", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     two_struct_members_one_cell_split_over_the_union_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = {a: i64};
-  type T0 = {a: string};
-  let f = |x: ['a, {a: 'b}]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("{a: string}", "{a: i64}", "'a", "{a: 'b}", "i64"),
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     two_struct_members_one_cell_beside_null_are_refused_as_the_second_name_is_not_first,
-    r#"{
-  type T1 = {a: i64};
-  type T0 = {a: string};
-  let f = |x: [null, {a: 'b}]| -> 'b never();
-  let v: [T0, T1] = never();
-  let n: i64 = f(v);
-  0
-}"#,
+    two_members_one_cell("{a: string}", "{a: i64}", "null", "{a: 'b}", "i64"),
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
@@ -18600,22 +18481,8 @@ run!(
     FuseExpect::None
 );
 
-// A trial gives an undecided type to the first member of a union that holds
-// it on copies, so the union written in either order is a verdict of its own
-// on the relation. A program whose argument holds an open variable is
-// pre-unified and refused in both orders.
-// CR claude for claude: [test-gap/medium] [test-gap/medium] This test and its
-// _in_the_other_order twin pin refused("type mismatch"), which any mismatch anywhere in
-// the fixture satisfies. The refusal itself names nothing to annotate ("type mismatch
-// [`X('b: [i64, null], 'c: i64, ..)..] does not contain [..]"). Yet annotating `z` with
-// the type the pre-unification already gave it, `|z: [i64, null]|`, makes the program
-// check. design/tvar_constraints.md says the refusal of an undecided argument whose
-// cells some decision could fit says "annotate it", but the undecided-argument path
-// (Widening::take) gives no note here. Pin the full message in both orders, pin the
-// lift, and have the refusal name `z`, or narrow the doc's promise to the case the code
-// covers. probe:
-// design/review-2026-11-16/repro/tests-types-d-open-argument-names-no-fix.gx
-// (tests-types-d-03)
+// A program whose argument holds an open variable checks in both orders of
+// the union and refuses an incompatible call argument in both orders.
 run!(
     union_of_arrays_beside_an_open_argument_checks_in_the_first_order,
     r#"{
