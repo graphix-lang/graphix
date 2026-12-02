@@ -699,16 +699,16 @@ impl LoopFrame {
                 cx.b.ins().uextend(types::I64, new)
             }
         };
-        let init = cx.born_flag();
+        let born = cx.born_flag();
         let standing = {
-            let born = cx.b.ins().icmp_imm_s(IntCC::NotEqual, init, 0);
+            let born = cx.b.ins().icmp_imm_s(IntCC::NotEqual, born, 0);
             let no_wake = cx.b.ins().icmp_imm_s(IntCC::Equal, cx.ctx.wake_flag, 0);
             let genuine = cx.b.ins().band(born, no_wake);
             let clear = cx.b.ins().iconst(types::I64, !STALE);
             let keep = cx.b.ins().iconst(types::I64, -1);
             cx.b.ins().select(genuine, clear, keep)
         };
-        cx.env.slot = Some(SlotView { born: init, new, standing, mark: cx.env.mark() });
+        cx.env.slot = Some(SlotView { new, standing, mark: cx.env.mark() });
         let r = bind(cx, self.i).and_then(|bound| {
             emit_interrupt_check_every(cx.b, cx.env, cx.ctx, self.i)?;
             Ok((bound, body(cx)?))

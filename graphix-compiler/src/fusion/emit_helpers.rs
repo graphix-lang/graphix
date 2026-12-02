@@ -21,7 +21,7 @@ use crate::{
         ActivationLayout, KEY_FREE, KEY_LIVE, KEY_SPENT, KEY_STRIDE, SiteLeaf,
     },
     node::{
-        array::{array_index, array_slice, value_index},
+        array::{array_index, array_slice, index_i64, value_index},
         collection::{self, Flavor},
         error::{QopSite, report_failure, report_ignored, unhandled_msg},
         list,
@@ -62,7 +62,7 @@ const _: () = {
     );
 };
 
-pub use crate::tval::TagValue;
+pub(crate) use crate::tval::TagValue;
 
 /// One register slot of a helper's wire signature. The C ABI has the
 /// CALLER extend sub-register integers, so `emit/lower.rs` applies the u/s
@@ -159,15 +159,6 @@ impl_pair_arg! {
     ManuallyDrop<TagValue> => |w: *const [u64; 2]| {
         ManuallyDrop::new(unsafe { std::ptr::read(w.cast::<TagValue>()) })
     };
-    ChildBlock => |w: *const [u64; 2]| unsafe { std::ptr::read(w.cast::<ChildBlock>()) };
-}
-
-/// A self-call's per-activation block and whether it was just made: a
-/// fresh activation, born with the init view.
-#[repr(C)]
-pub struct ChildBlock {
-    block: *mut u64,
-    fresh: u64,
 }
 
 impl<T> HelperArg for *mut T {
@@ -207,9 +198,9 @@ macro_rules! jit_helper_ret {
 }
 
 /// One helper's `unsafe extern "C"` definition: each parameter crosses
-/// as its [`HelperArg::Wire`], and a pair return (`-> TagValue`,
-/// `-> ChildBlock`) through a trailing out-pointer. Every helper is
-/// unsafe to call: the wire forms carry pointers its body reads.
+/// as its [`HelperArg::Wire`], and a pair return (`-> TagValue`) through
+/// a trailing out-pointer. Every helper is unsafe to call: the wire forms
+/// carry pointers its body reads.
 macro_rules! jit_helper_fn {
     ([$($attr:meta)*] $name:ident ($($p:ident: $t:ty),*) [pair $ret:ty] $body:block) => {
         $(#[$attr])*
@@ -224,12 +215,12 @@ macro_rules! jit_helper_fn {
     ([$($attr:meta)*] $name:ident ($($p:ident: $t:ty),*) [$($ret:ty)?] $body:block) => {
         $(#[$attr])*
         pub(crate) unsafe extern "C" fn $name($($p: <$t as HelperArg>::Wire),*) $(-> $ret)? {
-            // a pair return is spelled `-> TagValue` or `-> ChildBlock`, the
-            // out-pointer arm: by value, its words would never be written
+            // a pair return is spelled `-> TagValue`, the out-pointer arm:
+            // by value, its words would never be written
             $(const {
                 assert!(
                     !matches!(<$ret as HelperRet>::ABI, [AbiTy::Pair]),
-                    "a pair return must be written -> TagValue or -> ChildBlock"
+                    "a pair return must be written -> TagValue"
                 )
             };)?
             // SAFETY: the call site passes each parameter's wire form
@@ -240,7 +231,7 @@ macro_rules! jit_helper_fn {
 }
 
 /// Declare JIT helpers: each entry is an ordinary `fn`. Emits the
-/// `pub unsafe extern "C"` definitions plus a `$registry()` function
+/// `pub(crate) unsafe extern "C"` definitions plus a `$registry()` function
 /// pushing one [`HelperSpec`] per helper.
 macro_rules! jit_helpers {
     (@parse [$registry:ident] [$({ $name:ident; ($($t:ty),*); ($($ret:ty)?) })*]) => {
@@ -261,15 +252,6 @@ macro_rules! jit_helpers {
         jit_helper_fn!([$($attr)*] $name ($($p: $t),*) [pair TagValue] $body);
         jit_helpers!(@parse [$registry]
             [$($acc)* { $name; ($($t),*); (TagValue) }] $($rest)*);
-    };
-    (@parse [$registry:ident] [$($acc:tt)*]
-        $(#[$attr:meta])*
-        fn $name:ident($($p:ident: $t:ty),* $(,)?) -> ChildBlock $body:block
-        $($rest:tt)*
-    ) => {
-        jit_helper_fn!([$($attr)*] $name ($($p: $t),*) [pair ChildBlock] $body);
-        jit_helpers!(@parse [$registry]
-            [$($acc)* { $name; ($($t),*); (ChildBlock) }] $($rest)*);
     };
     (@parse [$registry:ident] [$($acc:tt)*]
         $(#[$attr:meta])*
@@ -1926,7 +1908,11 @@ pub(crate) static EMPTY_ARR: std::sync::LazyLock<ValArray> =
 ///
 /// SAFETY: `word` is 0 or the sole owner of a chain the kernel's state
 /// words describe; it is not read again.
-pub unsafe fn free_slot_chain(word: u64, own_levels: u64, leaf: Option<&SiteLeaf>) {
+pub(crate) unsafe fn free_slot_chain(
+    word: u64,
+    own_levels: u64,
+    leaf: Option<&SiteLeaf>,
+) {
     if word == 0 {
         return;
     }
@@ -1948,7 +1934,7 @@ pub unsafe fn free_slot_chain(word: u64, own_levels: u64, leaf: Option<&SiteLeaf
 ///
 /// SAFETY: `root` is 0 or the sole owner of a tree laid out by `layout`;
 /// it is not read again.
-pub unsafe fn free_self_block_tree(root: u64, layout: &ActivationLayout) -> u64 {
+pub(crate) unsafe fn free_self_block_tree(root: u64, layout: &ActivationLayout) -> u64 {
     let mut freed = 0u64;
     let mut work: LPooled<Vec<(u64, &ActivationLayout)>> = LPooled::take();
     work.push((root, layout));
@@ -2039,7 +2025,7 @@ thread_local! {
 /// freed.
 ///
 /// SAFETY: `*root` is 0 or the owner of a tree laid out by `layout`.
-pub unsafe fn reclaim_self_block_tree(
+pub(crate) unsafe fn reclaim_self_block_tree(
     root: *mut u64,
     layout: &ActivationLayout,
     generation: u64,
@@ -2097,7 +2083,7 @@ pub unsafe fn reclaim_self_block_tree(
 ///
 /// SAFETY: `word` addresses a chain word laid out as `own_levels` and
 /// `leaf` describe.
-pub unsafe fn reclaim_slot_chain(
+pub(crate) unsafe fn reclaim_slot_chain(
     word: *mut u64,
     own_levels: u64,
     leaf: Option<&SiteLeaf>,
@@ -2371,6 +2357,33 @@ unsafe fn sized_table(
     unchanged.then(|| v.as_ptr() as *mut u64)
 }
 
+/// Resize a boxed per-slot `Vec<u64>` owned by `*word` to `len` with
+/// prefix retention, invoking `free_tail` on dropped slots when
+/// `source_present != 0`. With a tainted source (`source_present == 0`)
+/// the table only grows, zero-filled, so in-loop accesses stay in bounds.
+unsafe fn resize_slot_table(
+    word: *mut u64,
+    len: usize,
+    source_present: u64,
+    free_tail: impl FnOnce(&[u64]),
+) -> *mut u64 {
+    if let Some(table) = unsafe { sized_table(word, len, source_present) } {
+        return table;
+    }
+    let word = unsafe { &mut *word };
+    if *word == 0 {
+        *word = Box::into_raw(Box::new(Vec::<u64>::new())) as u64;
+    }
+    let v = unsafe { &mut *(*word as *mut Vec<u64>) };
+    if source_present != 0 && len < v.len() {
+        free_tail(&v[len..]);
+        v.truncate(len)
+    } else if len > v.len() {
+        v.resize(len, 0)
+    }
+    v.as_mut_ptr()
+}
+
 jit_helpers! { registry = elem_helpers;
 
 fn graphix_valarray_len(bits: u64) -> usize {
@@ -2389,6 +2402,12 @@ fn graphix_valarray_subslice(bits: u64, start: usize, back: usize) -> u64 {
     va_bits(r)
 }
 
+/// Widen an integer index or slice bound (`z32`/`z64`/`v32`/`v64` or an
+/// integer union) to `i64` via the shared [`index_i64`].
+fn graphix_value_index_i64(v: ManuallyDrop<TagValue>) -> i64 {
+    v.with_value(index_i64).unwrap_or(i64::MAX)
+}
+
 /// Source-level `arr[idx]` via the shared [`array_index`]: the element
 /// or the index error; negative `idx` counts from the end.
 fn graphix_valarray_index(bits: u64, idx: i64) -> TagValue {
@@ -2398,9 +2417,7 @@ fn graphix_valarray_index(bits: u64, idx: i64) -> TagValue {
 /// Resize a scaffold loop's per-slot state table (a boxed `Vec<u64>`
 /// owned by `*word`, one word per slot, 0 = no prior observation) to
 /// `len` with prefix retention; truncation frees the dropped slots'
-/// subtrees (`own_levels`, `leaf` as in [`free_slot_chain`]). With a
-/// tainted source (`source_present == 0`) the table only grows,
-/// zero-filled, so in-loop accesses up to `len` stay in bounds.
+/// subtrees (`own_levels`, `leaf` as in [`free_slot_chain`]).
 fn graphix_slot_state_table(
     word: *mut u64,
     len: u64,
@@ -2408,27 +2425,16 @@ fn graphix_slot_state_table(
     own_levels: u64,
     leaf: *const SiteLeaf,
 ) -> *mut u64 {
-    let len = len as usize;
-    if let Some(table) = unsafe { sized_table(word, len, source_present) } {
-        return table;
-    }
     let leaf = unsafe { leaf.as_ref() };
-    let word = unsafe { &mut *word };
-    if *word == 0 {
-        *word = Box::into_raw(Box::new(Vec::<u64>::new())) as u64;
-    }
-    let v = unsafe { &mut *(*word as *mut Vec<u64>) };
-    if source_present != 0 && len < v.len() {
-        if own_levels > 0 {
-            for e in v[len..].iter() {
-                unsafe { free_slot_chain(*e, own_levels - 1, leaf) };
+    unsafe {
+        resize_slot_table(word, len as usize, source_present, |tail| {
+            if own_levels > 0 {
+                for e in tail {
+                    free_slot_chain(*e, own_levels - 1, leaf);
+                }
             }
-        }
-        v.truncate(len)
-    } else if len > v.len() {
-        v.resize(len, 0)
+        })
     }
-    v.as_mut_ptr()
 }
 
 /// [`graphix_slot_state_table`] for the level a forked chunk shares with
@@ -2452,14 +2458,13 @@ fn graphix_slot_state_table_shared(
 fn graphix_site_child_block(
     word: *mut u64,
     desc: *const AtomicU64,
-) -> ChildBlock {
+) -> *mut u64 {
     let words = unsafe { (*desc).load(Relaxed) } as usize;
     if words == 0 {
-        return ChildBlock { block: std::ptr::null_mut(), fresh: 0 };
+        return std::ptr::null_mut();
     }
     let word = unsafe { &mut *word };
-    let fresh = *word == 0;
-    if fresh {
+    if *word == 0 {
         // Index `words`, past the emitted layout, holds the generation stamp.
         *word = Box::into_raw(Box::new(vec![0u64; words + 1])) as u64;
         crate::stack::record_self_blocks(1);
@@ -2468,17 +2473,7 @@ fn graphix_site_child_block(
     let v = unsafe { &mut *(*word as *mut Vec<u64>) };
     v[words] = SELF_BLOCK_GEN.get();
     SELF_BLOCK_REACHED.set(SELF_BLOCK_REACHED.get() + 1);
-    // CR claude for claude: [dead/low] The `fresh` word returned here has no reader.
-    // emit_site_block's only caller, the lambda call emission in emit/call.rs, discards
-    // it, because bind-driven bodies made a self-call's fresh block no longer an entry.
-    // ChildBlock exists only to carry that word, and it keeps a second pair type alive
-    // in the helper ABI: its impl_pair_arg entry (no helper takes one), the `->
-    // ChildBlock` arm of jit_helpers!, and the Option<ClifValue> second result of
-    // emit_site_block. Return the block pointer as one word (`-> *mut u64`), delete
-    // ChildBlock and those three pieces, and drop ChildBlock from
-    // design/helper_abi_portability.md. Its doc comment ('born with the init view')
-    // also describes a rule that is gone. Found by reading; not run. (f-helpers-02)
-    ChildBlock { block: v.as_mut_ptr(), fresh: fresh as u64 }
+    v.as_mut_ptr()
 }
 
 /// [`graphix_slot_state_table`] for a chain leaf of per-slot call-site
@@ -2492,28 +2487,9 @@ fn graphix_slot_state_blocks(
 ) -> *mut u64 {
     let leaf_ref = unsafe { &*leaf };
     let len = (slots as usize) * (leaf_ref.stride as usize);
-    // CR claude for claude: [structure/low] graphix_slot_state_blocks repeats
-    // graphix_slot_state_table's body: the sized_table fast path, the lazy
-    // Box<Vec<u64>>, truncate-with-free on a present source, and zero-fill growth. Only
-    // the length and what frees a dropped tail differ. Give both one private resize
-    // function that takes the word, the length, source_present and the tail's free
-    // (free_slot_chain per entry, or free_blocks), so the retention rule the per-slot
-    // state depends on is written once. Found by reading; not run. (f-helpers-04)
-    if let Some(table) = unsafe { sized_table(word, len, source_present) } {
-        return table;
+    unsafe {
+        resize_slot_table(word, len, source_present, |tail| free_blocks(tail, leaf_ref))
     }
-    let word = unsafe { &mut *word };
-    if *word == 0 {
-        *word = Box::into_raw(Box::new(Vec::<u64>::new())) as u64;
-    }
-    let v = unsafe { &mut *(*word as *mut Vec<u64>) };
-    if source_present != 0 && len < v.len() {
-        unsafe { free_blocks(&v[len..], leaf_ref) };
-        v.truncate(len)
-    } else if len > v.len() {
-        v.resize(len, 0)
-    }
-    v.as_mut_ptr()
 }
 
 /// `arr[idx]` as owned ValArray bits.
@@ -2691,7 +2667,7 @@ thread_local! {
     /// Sticky abort flag: set on a whole-kernel abort path, reset by
     /// `FusedKernel::update` before each wrapper call and read after; set
     /// means the result is the abort sentinel.
-    pub static KERNEL_ABORT: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static KERNEL_ABORT: Cell<bool> = const { Cell::new(false) };
 
     /// A panic a fast fn or a value hook raised inside the running
     /// kernel, which `FusedKernel::update` resumes after the run.
@@ -2699,19 +2675,7 @@ thread_local! {
 
     /// The invoking kernel's type environment, loaned for one wrapper
     /// call ([`with_kernel_env`]); null when no kernel is in flight.
-    // CR claude for claude: [risk/low] KERNEL_ENV and KERNEL_ABORT are `pub` statics in
-    // the public fusion::emit_helpers module. So are free_slot_chain,
-    // free_self_block_tree, reclaim_self_block_tree, reclaim_slot_chain, ChildBlock,
-    // record_fusion_invocation and the TagValue re-export, and nothing outside this
-    // crate uses any of them (only kernel_running is read, by graphix-package-core).
-    // KERNEL_ENV is a raw pointer that kernel_env() dereferences and par_loop hands to
-    // workers. A builtin in another crate can store any pointer in it with safe code (a
-    // FastFn runs mid-kernel), and the next env-reading helper is then UB. Make all of
-    // these pub(crate). Found by reading; not run. (f-helpers-05)
-    // 2026-11-30 claude: kernel_running is deleted with its only readers, core's sum,
-    // product and divide (Eric, D66, 2026-11-30): nothing outside this crate reads any
-    // of the items named here now.
-    pub static KERNEL_ENV: Cell<*const crate::env::Env> =
+    pub(crate) static KERNEL_ENV: Cell<*const crate::env::Env> =
         const { Cell::new(std::ptr::null()) };
 
     /// The invocation's deferred work, drained after the wrapper returns
@@ -2829,7 +2793,7 @@ pub(crate) unsafe fn value_bufs_finalize(bufs: impl Iterator<Item = u64>) -> u64
 /// Count a fused kernel run against the running runtime once a kernel
 /// commits to running.
 #[cfg(debug_assertions)]
-pub fn record_fusion_invocation() {
+pub(crate) fn record_fusion_invocation() {
     crate::stack::record_invocation(false)
 }
 

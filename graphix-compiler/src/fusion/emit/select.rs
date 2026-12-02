@@ -146,6 +146,7 @@ fn read_scrut_elem(
     let helper_name = match read {
         ElementRead::ArrayIndex => valarray_get_helper(prim),
         ElementRead::StructField => struct_get_helper(prim),
+        ElementRead::Abstract => unreachable!("abstract read has no element index"),
     };
     Ok(cx.call_helper(helper_name, &[ptr, idx_v])?[0])
 }
@@ -731,6 +732,9 @@ impl LeafAt {
             let helper = match read {
                 ElementRead::ArrayIndex => "graphix_valarray_get_array_borrowed",
                 ElementRead::StructField => "graphix_struct_get_array_borrowed",
+                ElementRead::Abstract => {
+                    unreachable!("abstract read has no element index")
+                }
             };
             return Ok((cx.call_helper(helper, &[ptr, idx_v])?[0], None));
         }
@@ -912,6 +916,7 @@ fn value_leaf_words(
     let helper = match read {
         ElementRead::ArrayIndex => "graphix_valarray_get_value_borrowed",
         ElementRead::StructField => "graphix_struct_get_value_borrowed",
+        ElementRead::Abstract => unreachable!("abstract read has no element index"),
     };
     let call = cx.call_helper(helper, &[ptr, idx_v])?;
     Ok((call[0], call[1]))

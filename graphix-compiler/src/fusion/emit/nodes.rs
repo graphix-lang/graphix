@@ -1,13 +1,9 @@
-//! Per-node value emitters: constants, refs, scalar operators,
-//! casts, connect, string interpolation, and the composite
-//! producers/accessors (tuple/struct/variant/array/map).
+//! Per-node value emitters: constants, refs, scalar and checked
+//! arithmetic, boolean and comparison operators, casts, string
+//! interpolation, abstract construction and payload reads, `never` and
+//! bottom placeholders, and composite producers/accessors/slices/reads
+//! (tuple/struct/variant/array/list/map).
 
-// CR claude for claude: [doc-drift/low] The module doc lists "connect" among this
-// file's emitters, but nothing here emits a connect (a connect node-walks under strict
-// fusion). It also leaves out what the file does hold: checked arithmetic, abstract
-// construction and payload reads, slices, map reads, `never` and the bottom
-// placeholders. Rewrite the list from the file's functions. Found by reading; not run.
-// (f-nodes-scalar-06)
 use crate::{
     BindId, Node, NodeView,
     expr::{Expr, ExprId},
@@ -24,7 +20,7 @@ use arcstr::ArcStr;
 use cranelift_codegen::ir::{
     BlockArg, InstBuilder, Value as ClifValue, condcodes::IntCC, types,
 };
-use netidx_value::Value;
+use netidx_value::{Num, Typ, Value};
 use smallvec::{SmallVec, smallvec};
 
 use super::{
@@ -44,9 +40,10 @@ use super::{
     lower::{freeze_node_typ, resolve_node_typ},
     scaffold::{self, ArraySrc, Parts},
     scalar::{
-        ElementRead, abstract_read_helper, cast_u64_to_prim, compile_bin, compile_cast,
-        compile_cmp, compile_const, compile_element_read, kind_disc, prim_to_clif,
-        scalar_to_payload_i64, string_buf_push_helper, widen_to_i64, zero_const,
+        ElementRead, cast_u64_to_prim, compile_bin, compile_cast, compile_cmp,
+        compile_const, compile_element_read, element_read_helper, kind_disc,
+        prim_to_clif, scalar_to_payload_i64, string_buf_push_helper, widen_to_i64,
+        zero_const,
     },
 };
 
@@ -63,20 +60,12 @@ pub(crate) fn emit_const_node(
     value: &Value,
     typ: &Type,
 ) -> Result<CompiledExpr> {
-    // A constant fires at init only and is never tainted.
-    // CR claude for claude: [doc-drift/low] This comment, `producer_disc`'s and
-    // `emit_variant_new_node`'s say a constant "fires at init only", and the local is
-    // named `init`. The gate is `born_flag`, though: a constant fires where it is born,
-    // and in a loop body that includes each new slot's first iteration
-    // (`BodyCx::born_flag`). CLAUDE.md now rules there is no init rule. Rename the
-    // local to `born` here and in `producer_disc`, and say "fires where it is born" in
-    // the three docs, as `const_stale_gate` does. Found by reading; not run.
-    // (f-nodes-scalar-01)
-    let init = cx.born_flag();
+    // A constant fires where it is born and is never tainted.
+    let born = cx.born_flag();
     match kernel_abi::abi_kind(typ) {
         Some(AbiKind::Scalar(prim)) => {
             let disc = scalar_disc(cx.b, prim);
-            let disc = const_stale_gate(cx.b, init, disc);
+            let disc = const_stale_gate(cx.b, born, disc);
             Ok(CompiledExpr::new(disc, compile_const(cx.b, value, prim)?))
         }
         Some(AbiKind::String) => {
@@ -90,19 +79,19 @@ pub(crate) fn emit_const_node(
             let call = cx.call_helper("graphix_arcstr_clone_from_static", &[ptr])?;
             let payload = call[0];
             let disc = cx.b.ins().iconst(types::I64, value_disc::STRING);
-            let disc = const_stale_gate(cx.b, init, disc);
+            let disc = const_stale_gate(cx.b, born, disc);
             Ok(CompiledExpr::new(disc, payload))
         }
         Some(AbiKind::Value) => {
             let ptr = cx.interned_value(value)?;
             let call = cx.call_helper("graphix_value_clone_from_static", &[ptr])?;
             let (r0, r1) = (call[0], call[1]);
-            let disc = const_stale_gate(cx.b, init, r0);
+            let disc = const_stale_gate(cx.b, born, r0);
             Ok(CompiledExpr::new(disc, r1))
         }
         Some(AbiKind::Null) => {
             let disc = cx.b.ins().iconst(types::I64, value_disc::NULL);
-            let disc = const_stale_gate(cx.b, init, disc);
+            let disc = const_stale_gate(cx.b, born, disc);
             let payload = cx.b.ins().iconst(types::I64, 0);
             Ok(CompiledExpr::new(disc, payload))
         }
@@ -125,19 +114,7 @@ pub(crate) fn emit_map_new_node(
         let typ = kernel_abi::freeze_for_abi(typ).unwrap_or_else(kernel_abi::map_type);
         return emit_const_node(cx, &v, &typ);
     }
-    // CR claude for claude: [structure/low] These seven lines (capacity,
-    // `open_value_buf`, push every entry, `close_buf`) are `emit_fields_into_buf`
-    // followed by `close_buf`, which `emit_list_new_node` already calls.
-    // `emit_seq_new_node` repeats the same loop with a marker pushed first. Call
-    // `emit_fields_into_buf` here, and give it an `Option<rep::Kind>` marker (counted
-    // in the capacity) so `emit_seq_new_node` uses it too. Found by reading; not run.
-    // (f-nodes-scalar-04)
-    let cap = cx.b.ins().iconst(types::I64, entries.len() as i64);
-    let buf = open_value_buf(cx, cap)?;
-    let mut discs: SmallVec<[ClifValue; 8]> = SmallVec::new();
-    for e in entries {
-        discs.push(emit_push_field_node(cx, buf, e)?);
-    }
+    let (buf, discs) = emit_fields_into_buf(cx, None, entries)?;
     close_buf(cx);
     let check =
         entries.chunks_exact(2).any(|kv| kv[0].typ().orders_refs(cx.ctx.type_env));
@@ -302,7 +279,7 @@ pub(crate) fn emit_arith_node(
     let base = scalar_disc(cx.b, prim);
     let disc = propagate_flags(cx.b, base, &[lcv.disc, rcv.disc]);
     let int_div = matches!(op, ArithOp::Div | ArithOp::Mod) && prim.is_integer();
-    let (value, disc) = if int_div && node_int_div_may_bottom(lhs, rhs) {
+    let (value, disc) = if int_div && node_int_div_may_bottom(lhs, rhs, prim) {
         let (value, bad, zero) = emit_int_div(cx, op, prim, l, r)?;
         report_int_div(cx, op, spec, disc, bad, zero)?;
         (value, taint_if(cx.b, disc, bad))
@@ -470,17 +447,10 @@ fn drop_operands(cx: &mut BodyCx, ops: &[ValueOperand]) -> Result<()> {
 /// a Value: the scalar, or the catchable `ArithError` (Nullable wire
 /// shape) — never bottom. Over one integer prim the success path is
 /// inline, and a failure builds its error through
-/// `graphix_value_checked_<op>`, the node-walk's `Value::checked_*`
+/// `graphix_value_checked_<op>`, the node-walk's `node::op::arith`
 /// core; over one float prim it is the unchecked operation, since float
 /// arithmetic follows IEEE and never fails; any other operands take
 /// that helper every time, borrowed.
-// CR claude for claude: [doc-drift/low] The doc says a failure builds its error through
-// `graphix_value_checked_<op>`, "the node-walk's `Value::checked_*` core". The helpers
-// call `node::op::arith` (through `value_arith`), whose integer path is `int_arith`
-// with its own messages and `x % -1` = 0. netidx's `Value::checked_*` is only `arith`'s
-// fallback for shapes that neither `int_arith` nor `decimal_checked` take. A reader
-// checking parity against `Value::checked_*` checks the wrong function. Name
-// `node::op::arith` as the shared core. Found by reading; not run. (f-nodes-scalar-02)
 pub(crate) fn emit_checked_arith_node(
     cx: &mut BodyCx,
     op: ArithOp,
@@ -1026,14 +996,19 @@ fn emit_push_field_node(
     Ok(cv.disc)
 }
 
-/// Emit `fields` into a fresh registered value buf; returns the buf
-/// and the fields' discs.
+/// Emit `fields` (preceded by `marker` when given) into a fresh
+/// registered value buf; returns the buf and the fields' discs.
 fn emit_fields_into_buf(
     cx: &mut BodyCx,
+    marker: Option<rep::Kind>,
     fields: &[Node],
 ) -> Result<(ClifValue, SmallVec<[ClifValue; 8]>)> {
-    let cap = cx.b.ins().iconst(types::I64, fields.len() as i64);
+    let cap =
+        cx.b.ins().iconst(types::I64, (fields.len() + marker.is_some() as usize) as i64);
     let buf = open_value_buf(cx, cap)?;
+    if let Some(kind) = marker {
+        push_marker(cx, buf, kind)?;
+    }
     let mut field_discs: SmallVec<[ClifValue; 8]> = SmallVec::new();
     for f in fields {
         field_discs.push(emit_push_field_node(cx, buf, f)?);
@@ -1042,15 +1017,15 @@ fn emit_fields_into_buf(
 }
 
 /// A producer's disc: fires iff any field fired; zero fields is a
-/// constant and fires at init only.
+/// constant and fires where it is born.
 fn producer_disc(
     cx: &mut BodyCx,
     base: ClifValue,
     field_discs: &[ClifValue],
 ) -> ClifValue {
     if field_discs.is_empty() {
-        let init = cx.born_flag();
-        const_stale_gate(cx.b, init, base)
+        let born = cx.born_flag();
+        const_stale_gate(cx.b, born, base)
     } else {
         propagate_flags(cx.b, base, field_discs)
     }
@@ -1062,7 +1037,7 @@ pub(crate) fn emit_list_new_node(
     cx: &mut BodyCx,
     fields: &[Node],
 ) -> Result<CompiledExpr> {
-    let (buf, field_discs) = emit_fields_into_buf(cx, fields)?;
+    let (buf, field_discs) = emit_fields_into_buf(cx, None, fields)?;
     close_buf(cx);
     let call = cx.call_helper("graphix_list_finalize", &[buf])?;
     let (base, payload) = (call[0], call[1]);
@@ -1089,16 +1064,7 @@ pub(crate) fn emit_seq_new_node(
     kind: Option<rep::Kind>,
     fields: &[Node],
 ) -> Result<CompiledExpr> {
-    let cap =
-        cx.b.ins().iconst(types::I64, (fields.len() + kind.is_some() as usize) as i64);
-    let buf = open_value_buf(cx, cap)?;
-    if let Some(kind) = kind {
-        push_marker(cx, buf, kind)?;
-    }
-    let mut field_discs: SmallVec<[ClifValue; 8]> = SmallVec::new();
-    for f in fields {
-        field_discs.push(emit_push_field_node(cx, buf, f)?);
-    }
+    let (buf, field_discs) = emit_fields_into_buf(cx, kind, fields)?;
     let payload = finalize_valarray(cx, buf)?;
     let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
     let disc = producer_disc(cx, base, &field_discs);
@@ -1241,7 +1207,7 @@ pub(crate) fn emit_struct_with_node(
 }
 
 /// Variant constructor: `[marker, tag, p0, ...]`. With no payload it is
-/// a constant and fires at init only; else iff any payload fired.
+/// a constant and fires where it is born; else iff any payload fired.
 pub(crate) fn emit_variant_new_node(
     cx: &mut BodyCx,
     tag: &ArcStr,
@@ -1477,7 +1443,7 @@ pub(crate) fn emit_abstract_ref_node(
     let rep = freeze_node_typ(cx.ctx, rep).ok_or_else(|| {
         anyhow!("emit_clif: abstract payload type {rep} doesn't freeze")
     })?;
-    let helper = abstract_read_helper(&rep)?;
+    let helper = element_read_helper(&rep, ElementRead::Abstract)?;
     let src = node_composite_source(source);
     let cv = source.emit_clif(cx)?;
     let rv = emit_taint_guarded_read(cx, cv.disc, &rep, |cx| {
@@ -1554,6 +1520,36 @@ pub(crate) fn emit_field_ref_node(
     Ok(CompiledExpr::new(disc, result.payload))
 }
 
+fn is_integer_type(t: &Type) -> bool {
+    match t {
+        Type::Primitive(flags) => !flags.is_empty() && Typ::integer().contains(*flags),
+        Type::Set(ms) => !ms.is_empty() && ms.iter().all(is_integer_type),
+        _ => false,
+    }
+}
+
+/// Emit an array index or slice bound widened to `i64`, returning
+/// `(idx_i64, disc)`. Scalar integer prims widen inline; varints and
+/// integer unions widen through `graphix_value_index_i64`.
+fn emit_index_i64(
+    cx: &mut BodyCx,
+    idx: &Node,
+    what: &str,
+) -> Result<(ClifValue, ClifValue)> {
+    if let Some(p) = kernel_abi::scalar_prim(idx.typ()).filter(|p| p.is_integer()) {
+        let cv = idx.emit_clif(cx)?;
+        return Ok((widen_to_i64(cx.b, cv.payload, p)?, cv.disc));
+    }
+    if !freeze_node_typ(cx.ctx, idx.typ()).is_some_and(|t| is_integer_type(&t)) {
+        return Err(anyhow!("emit_clif: {what} of non-integer type {}", idx.typ()));
+    }
+    let v = emit_value_operand_node(cx, idx)?;
+    let idx_i64 =
+        cx.call_helper("graphix_value_index_i64", &[v.cv.disc, v.cv.payload])?[0];
+    drop_operands(cx, &[v])?;
+    Ok((idx_i64, v.cv.disc))
+}
+
 /// `a[i]` / `bytes[i]`: always `Nullable<elem>` (out-of-bounds is the
 /// `ArrayIndexError` Value) via the bounds-checked helpers the
 /// node-walk shares.
@@ -1562,51 +1558,35 @@ pub(crate) fn emit_array_ref_node(
     source: &Node,
     idx: &Node,
 ) -> Result<CompiledExpr> {
-    // CR claude for claude: [perf/low] A z32/z64/v32/v64 index has no PrimType, so this
-    // refuses it as 'index of non-integer type z64', and emit_array_slice_node refuses
-    // a varint slice bound the same way. The check admits every Typ::integer() index
-    // (array::check_index), the node-walk widens it (array::index_i64), and z64
-    // arithmetic fuses. So `|i: z64| #[native] (a[i], a[i..])` is refused by the build
-    // although the check accepts it. Widen a varint index to i64 here as index_i64 does
-    // (z signed, v unsigned and saturating), or at least name the varint type in the
-    // refusal. probe:
-    // design/review-2026-11-16/repro/c-collection-varint-index-defuses.gx
-    // (c-collection-02)
-    let idx_prim = kernel_abi::scalar_prim(idx.typ())
-        .filter(|p| p.is_integer())
-        .ok_or_else(|| anyhow!("emit_clif: index of non-integer type {}", idx.typ()))?;
     if cx.node_kind(source.typ()) == Some(AbiKind::Array) {
         // Unforced: the helper is bounds-checked (safe on a placeholder)
         // and the source's taint folds into the result below.
         let arr = emit_accessor_source_node(cx, source, AbiKind::Array)?;
         let (arr_ptr, src_disc) = (arr.ptr, arr.disc);
         arr.hold(cx);
-        let idx_cv = idx.emit_clif(cx);
+        let idx_res = emit_index_i64(cx, idx, "index");
         if arr.ownership == CompositeSource::Owned {
             cx.release();
         }
-        let idx_cv = idx_cv?;
-        let idx_i64 = widen_to_i64(cx.b, idx_cv.payload, idx_prim)?;
+        let (idx_i64, idx_disc) = idx_res?;
         let call = cx.call_helper("graphix_valarray_index", &[arr_ptr, idx_i64])?;
-        let r = call;
-        let (rdisc, rpay) = (r[0], r[1]);
+        let (rdisc, rpay) = (call[0], call[1]);
         arr.drop(cx)?;
         // Fires iff the array or the index fired.
-        let disc = propagate_flags(cx.b, rdisc, &[src_disc, idx_cv.disc]);
+        let disc = propagate_flags(cx.b, rdisc, &[src_disc, idx_disc]);
         return Ok(CompiledExpr::new(disc, rpay));
     }
     if lowering::is_bytes(source.typ()) {
         let b = emit_value_operand_node(cx, source)?;
         let bcv = b.cv;
-        let idx_cv = with_held(cx, b, |cx| idx.emit_clif(cx))?;
-        // The helper takes an i64; a narrow payload fails cranelift's verifier.
-        let idx_i64 = widen_to_i64(cx.b, idx_cv.payload, idx_prim)?;
+        let (idx_i64, idx_disc) =
+            with_held(cx, b, |cx| emit_index_i64(cx, idx, "index"))?;
         let call =
             cx.call_helper("graphix_bytes_index", &[bcv.disc, bcv.payload, idx_i64])?;
         let (rdisc, rpay) = (call[0], call[1]);
         drop_operands(cx, &[b])?;
         // Fires iff the bytes or the index fired.
-        let disc = propagate_flags(cx.b, rdisc, &[bcv.disc, idx_cv.disc]);
+        let disc = propagate_flags(cx.b, rdisc, &[bcv.disc, idx_disc]);
         return Ok(CompiledExpr::new(disc, rpay));
     }
     Err(anyhow!(
@@ -1672,19 +1652,10 @@ pub(crate) fn emit_array_slice_node(
         match n {
             None => Ok(cx.b.ins().iconst(types::I64, 0)),
             Some(n) => {
-                let Some(p) = kernel_abi::scalar_prim(n.typ()).filter(|p| p.is_integer())
-                else {
-                    return Err(anyhow!(
-                        "emit_clif: slice bound of non-integer type {}",
-                        n.typ()
-                    ));
-                };
                 *flags |= flag;
-                let cv = n.emit_clif(cx)?;
-                taint.push(cv.disc);
-                // The helper takes an i64; a narrow payload fails
-                // cranelift's verifier.
-                widen_to_i64(cx.b, cv.payload, p)
+                let (v, disc) = emit_index_i64(cx, n, "slice bound")?;
+                taint.push(disc);
+                Ok(v)
             }
         }
     };
@@ -1698,8 +1669,7 @@ pub(crate) fn emit_array_slice_node(
         "graphix_array_slice",
         &[scv.disc, scv.payload, start_v, end_v, flags_v],
     )?;
-    let r = call;
-    let (rdisc, rpay) = (r[0], r[1]);
+    let (rdisc, rpay) = (call[0], call[1]);
     drop_operands(cx, &[src])?;
     // Fires iff the source or any present bound fired.
     let disc = propagate_flags(cx.b, rdisc, &taint_discs);
@@ -1709,63 +1679,24 @@ pub(crate) fn emit_array_slice_node(
 /// Whether an integer `/` or `%` needs its divisor guarded: false only
 /// when the divisor is a constant that provably cannot be zero or meet
 /// a MIN dividend as -1. Sees through `ExplicitParens`.
-// CR claude for claude: [structure/low] `value_is_zero`, `value_is_neg_one` and
-// `value_is_int_min` are three per-variant matchers, and the last re-states the table
-// `PrimType::signed_int_min` already holds. Read the constant once as an integer
-// (`netidx_value::Num::of`, keeping `Num::Int`) and pass in the `prim` that
-// `emit_arith_node` already has. Then decide: no constant or 0 is guarded, -1 is
-// guarded unless the dividend is a constant other than `prim.signed_int_min()`, and
-// anything else is not. The three helpers go. Found by reading; not run.
-// (f-nodes-scalar-03)
-fn node_int_div_may_bottom(lhs: &Node, rhs: &Node) -> bool {
-    fn const_value<'a>(n: &'a Node) -> Option<&'a Value> {
+fn node_int_div_may_bottom(lhs: &Node, rhs: &Node, prim: PrimType) -> bool {
+    fn const_int(n: &Node) -> Option<i128> {
         match n.view() {
-            NodeView::Constant(c) => Some(&c.value),
-            NodeView::ExplicitParens(p) => const_value(&p.n),
+            NodeView::Constant(c) => match Num::of(&c.value) {
+                Some(Num::Int(i)) => Some(i),
+                _ => None,
+            },
+            NodeView::ExplicitParens(p) => const_int(&p.n),
             _ => None,
         }
     }
-    let Some(rv) = const_value(rhs) else {
-        return true;
-    };
-    if value_is_zero(rv) {
-        return true;
-    }
-    if !value_is_neg_one(rv) {
-        return false;
-    }
-    // Divisor -1: only a MIN dividend bottoms; a non-constant dividend is
-    // conservatively unsafe.
-    match const_value(lhs) {
-        Some(lv) => value_is_int_min(lv),
-        None => true,
-    }
-}
-
-fn value_is_zero(v: &Value) -> bool {
-    matches!(
-        v,
-        Value::I8(0)
-            | Value::I16(0)
-            | Value::I32(0)
-            | Value::I64(0)
-            | Value::U8(0)
-            | Value::U16(0)
-            | Value::U32(0)
-            | Value::U64(0)
-    )
-}
-
-fn value_is_neg_one(v: &Value) -> bool {
-    matches!(v, Value::I8(-1) | Value::I16(-1) | Value::I32(-1) | Value::I64(-1))
-}
-
-fn value_is_int_min(v: &Value) -> bool {
-    match v {
-        Value::I8(x) => *x == i8::MIN,
-        Value::I16(x) => *x == i16::MIN,
-        Value::I32(x) => *x == i32::MIN,
-        Value::I64(x) => *x == i64::MIN,
-        _ => false,
+    match const_int(rhs) {
+        None | Some(0) => true,
+        Some(-1) => match (prim.signed_int_min(), const_int(lhs)) {
+            (Some(min), Some(lv)) => lv == i128::from(min),
+            (Some(_), None) => true,
+            (None, _) => false,
+        },
+        Some(_) => false,
     }
 }

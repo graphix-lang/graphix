@@ -447,7 +447,7 @@ fn emit_site_block(
     info: &LambdaCallInfo,
     is_self: bool,
     site: ExprId,
-) -> Result<(ClifValue, Option<ClifValue>)> {
+) -> Result<ClifValue> {
     let key = kernel_abi::kernel_key(&info.kernel);
     let layout = match cx.callee_site_layout(key) {
         // No recorded layout means the callee is still being emitted: a
@@ -486,12 +486,11 @@ fn emit_site_block(
             // layout is not final while we are still emitting into it.
             let desc = cx.const_ptr(KernelConst::SiteBlockWords)?;
             let call = cx.call_helper("graphix_site_child_block", &[word, desc])?;
-            let rs = call;
-            return Ok((rs[0], Some(rs[1])));
+            return Ok(call[0]);
         }
         Some(l) => l.clone(),
     };
-    claim_callee_block(cx, &layout, site).map(|block| (block, None))
+    claim_callee_block(cx, &layout, site)
 }
 
 /// A static callee's block, carved out of this body's memory: in a loop,
@@ -590,15 +589,7 @@ pub(super) fn callee_table(
 /// The leaf table of `stride` words a slot that `leaf_rt` describes,
 /// reached from the anchor `claim` through the enclosing loops `dirs`,
 /// sized for the innermost loop `leaf`; and its truncate record.
-// CR claude for claude: [structure/low] body.rs writes this function's table-leaf path
-// twice more. BodyCx::emit_slot_chain plus the StateSite::Loop arm of
-// claim_slot_tables, which builds the same TruncRec by hand, is chain_leaf with stride
-// 1 and no SiteLeaf; emit_slot_truncates repeats the Table/Blocks leaf ensure below.
-// Fix: the Loop arm calls `chain_leaf(self, 1, None, self.claim_anchor(n_dirs, None),
-// &enclosing, (len, src_disc))` and emit_slot_chain goes; one function ensures a leaf
-// from a TruncLeaf, called here and by emit_slot_truncates. Found by reading; not run.
-// (f-call-flow-03)
-fn chain_leaf(
+pub(super) fn chain_leaf(
     cx: &mut BodyCx,
     stride: u32,
     leaf_rt: Option<triomphe::Arc<kernel_abi::SiteLeaf>>,
@@ -616,40 +607,59 @@ fn chain_leaf(
         },
     };
     let (llen, ldisc) = leaf;
-    let emit_chain = |cx: &mut BodyCx, word_addr: ClifValue| -> Result<ClifValue> {
-        let leaf_ptr = match &leaf_rt {
-            None => cx.b.ins().iconst(types::I64, 0),
-            Some(l) => cx.const_ptr(KernelConst::SiteLeaf(l.clone()))?,
-        };
-        let word_addr = cx.emit_dir_walk(word_addr, dirs, n_dirs, leaf_ptr)?;
-        let lvalid = emit_untainted_i64(cx.b, ldisc);
-        Ok(match &leaf_rt {
-            // the leaf a chunk's own loop sizes is shared by the chunks
-            _ if n_dirs == 0 && cx.ctx.chunk => {
-                let stride = cx.b.ins().iconst(types::I64, stride as i64);
-                let words = cx.b.ins().imul(llen, stride);
-                cx.call_helper(
-                    "graphix_slot_state_table_shared",
-                    &[word_addr, words, lvalid],
-                )?[0]
-            }
-            None => {
-                let stride = cx.b.ins().iconst(types::I64, stride as i64);
-                let words = cx.b.ins().imul(llen, stride);
-                let own0 = cx.b.ins().iconst(types::I64, 0);
-                cx.call_helper(
-                    "graphix_slot_state_table",
-                    &[word_addr, words, lvalid, own0, leaf_ptr],
-                )?[0]
-            }
-            Some(_) => cx.call_helper(
-                "graphix_slot_state_blocks",
-                &[word_addr, llen, lvalid, leaf_ptr],
-            )?[0],
-        })
+    let leaf_ptr = match &leaf_rt {
+        None => cx.b.ins().iconst(types::I64, 0),
+        Some(l) => cx.const_ptr(KernelConst::SiteLeaf(l.clone()))?,
     };
-    let table = emit_chain(cx, anchor.0)?;
+    let word_addr = cx.emit_dir_walk(anchor.0, dirs, n_dirs, leaf_ptr)?;
+    let lvalid = emit_untainted_i64(cx.b, ldisc);
+    let table = ensure_leaf(
+        cx,
+        word_addr,
+        llen,
+        lvalid,
+        &rec.leaf,
+        leaf_ptr,
+        n_dirs == 0 && cx.ctx.chunk,
+    )?;
     Ok((table, rec))
+}
+
+/// Ensure the leaf table described by `leaf` at `word` for `len` slots
+/// (`valid` nonzero when the loop's source is untainted). When `shared` is
+/// set, the table was sized before a chunk fork and is read-only here.
+pub(super) fn ensure_leaf(
+    cx: &mut BodyCx,
+    word: ClifValue,
+    len: ClifValue,
+    valid: ClifValue,
+    leaf: &TruncLeaf,
+    leaf_ptr: ClifValue,
+    shared: bool,
+) -> Result<ClifValue> {
+    if shared {
+        let stride = match leaf {
+            TruncLeaf::Table { stride } => *stride,
+            TruncLeaf::Blocks(l) => l.stride,
+        };
+        let words = cx.b.ins().imul_imm_s(len, stride as i64);
+        return Ok(
+            cx.call_helper("graphix_slot_state_table_shared", &[word, words, valid])?[0]
+        );
+    }
+    Ok(match leaf {
+        TruncLeaf::Table { stride } => {
+            let words = cx.b.ins().imul_imm_s(len, *stride as i64);
+            let own0 = cx.b.ins().iconst(types::I64, 0);
+            cx.call_helper(
+                "graphix_slot_state_table",
+                &[word, words, valid, own0, leaf_ptr],
+            )?[0]
+        }
+        TruncLeaf::Blocks(_) => {
+            cx.call_helper("graphix_slot_state_blocks", &[word, len, valid, leaf_ptr])?[0]
+        }
+    })
 }
 
 fn callee_results(
@@ -881,16 +891,7 @@ pub(crate) fn emit_lambda_call_node(
     let mut clif_args: SmallVec<[ClifValue; 24]> =
         SmallVec::with_capacity(slot_cvs.len() * 2 + 3);
     let context = emit_callee_context_word(cx);
-    // CR claude for claude: [dead/low] emit_site_block returns the child block's
-    // `fresh` flag, and this, its only caller, discards it: a fresh activation stopped
-    // being born when a first call became an entry. graphix_site_child_block still
-    // computes the flag and returns it through ChildBlock, a pair return that has no
-    // other use, with its own arm in jit_helpers!, its own decoder, and a doc that
-    // still says a fresh activation is born with the init view. Fix: return the block
-    // pointer as one word from graphix_site_child_block and a bare ClifValue from
-    // emit_site_block, and delete ChildBlock with its macro arm and decoder. Found by
-    // reading; not run. (f-call-flow-02)
-    let (site_block, _) = emit_site_block(cx, info, is_self, cs.spec().id)?;
+    let site_block = emit_site_block(cx, info, is_self, cs.spec().id)?;
     clif_args.push(context);
     clif_args.push(cx.state_ptr());
     clif_args.push(site_block);

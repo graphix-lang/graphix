@@ -318,27 +318,11 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     }
 
     /// Nonzero where the run is born (`I64`), constants firing: the
-    /// `event.born()` bit of wire slot 0 ([`kernel_abi::CTX_WIRE_SLOTS`]),
-    /// or in a loop body that or the slot's first iteration, as a new slot
-    /// is a new instance.
-    // CR claude for claude: [doc-drift/low] The doc above says the flag is set in a
-    // slot's first iteration, but `LoopFrame::run` gives every slot the enclosing run's
-    // flag, and design/bind_driven_bodies.md says a loop slot's first iteration is not
-    // a birth. Drop the clause: a loop body reads the enclosing run's flag. The stale
-    // clause describes exactly the new-slot fire `deliver_acc_to_new_slot` still makes
-    // (see the CR on FoldQ's fresh-slot seed). Found by reading; not run.
-    // (tests-select-a-04)
-    // CR claude for claude: [doc-drift/low] SlotView::born is always the enclosing
-    // view's born flag: LoopFrame::run takes it from born_flag() before installing the
-    // slot view, so at every depth it equals ctx.born_flag and this map_or is a no-op.
-    // The doc above, and SlotView::born's, still say a new slot is born, which
-    // bind-driven bodies retired; a reader trusting them misreads
-    // emit_callee_context_word and the builtin call's genuine-init stale mask. Fix:
-    // delete SlotView::born, return ctx.born_flag here, and say in both docs that a
-    // slot runs under the enclosing view (SlotView::new marks a new slot). Found by
-    // reading; not run. Also reported as (f-scaffold-body-02). (f-call-flow-04)
+    /// `event.born()` bit of wire slot 0 ([`kernel_abi::CTX_WIRE_SLOTS`]).
+    /// A loop body reads the enclosing run's flag (`SlotView::new` marks a
+    /// new slot).
     pub fn born_flag(&self) -> ClifValue {
-        self.env.slot.map_or(self.ctx.born_flag, |s| s.born)
+        self.ctx.born_flag
     }
 
     /// The disc of a read of the local at `index`.
@@ -562,13 +546,16 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
         for site in sites {
             match *site {
                 StateSite::Loop(_) => {
-                    let (anchor, word) = self.claim_anchor(n_dirs as u32, None);
-                    pending.push(TruncRec {
-                        anchor,
-                        n_dirs: n_dirs as u32,
-                        leaf: TruncLeaf::Table { stride: 1 },
-                    });
-                    let base = self.emit_slot_chain(word.0, &enclosing, len, src_disc)?;
+                    let claim = self.claim_anchor(n_dirs as u32, None);
+                    let (base, rec) = super::call::chain_leaf(
+                        self,
+                        1,
+                        None,
+                        claim,
+                        &enclosing,
+                        (len, src_disc),
+                    )?;
+                    pending.push(rec);
                     tables.push(SlotTable { site: *site, base });
                 }
                 StateSite::Call(id) => {
@@ -628,28 +615,6 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
             word = self.b.ins().iadd(dir, o);
         }
         Ok(word)
-    }
-
-    /// Emit the owning-table chain from `word_addr` (an anchor word's
-    /// address) through one directory level per enclosing frame down
-    /// to this loop's LEAF table (sized `len`, resize gated
-    /// by `src_disc`'s taint). Returns the leaf table base.
-    fn emit_slot_chain(
-        &mut self,
-        word_addr: ClifValue,
-        enclosing: &[(ClifValue, ClifValue, Variable)],
-        len: ClifValue,
-        src_disc: ClifValue,
-    ) -> Result<ClifValue> {
-        let no_leaf = self.b.ins().iconst(types::I64, 0);
-        let word = self.emit_dir_walk(word_addr, enclosing, enclosing.len(), no_leaf)?;
-        let valid = emit_untainted_i64(self.b, src_disc);
-        let own0 = self.b.ins().iconst(types::I64, 0);
-        let call = self.call_helper(
-            "graphix_slot_state_table",
-            &[word, len, valid, own0, no_leaf],
-        )?;
-        Ok(call[0])
     }
 
     /// Pop the frame [`open_slot_tables`](Self::open_slot_tables)
@@ -742,22 +707,9 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
                         &[word, len, valid, own, leaf_ptr],
                     )?;
                 } else {
-                    match r.leaf {
-                        TruncLeaf::Table { stride } => {
-                            let words = cx.b.ins().imul_imm_s(len, stride as i64);
-                            let own0 = cx.b.ins().iconst(types::I64, 0);
-                            cx.call_helper(
-                                "graphix_slot_state_table",
-                                &[word, words, valid, own0, leaf_ptr],
-                            )?;
-                        }
-                        TruncLeaf::Blocks(_) => {
-                            cx.call_helper(
-                                "graphix_slot_state_blocks",
-                                &[word, len, valid, leaf_ptr],
-                            )?;
-                        }
-                    }
+                    super::call::ensure_leaf(
+                        cx, word, len, valid, &r.leaf, leaf_ptr, false,
+                    )?;
                 }
             }
         }

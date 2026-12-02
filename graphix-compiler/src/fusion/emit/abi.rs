@@ -401,12 +401,10 @@ pub(crate) struct JitEnv {
     pub(super) unpacked: SmallVec<[(BindId, SmallVec<[BindId; 4]>, usize); 1]>,
 }
 
-/// How a loop slot's body reads what stands.
+/// How a loop slot's body reads what stands. A slot runs under the
+/// enclosing view; [`Self::new`] marks a new slot.
 #[derive(Clone, Copy)]
 pub(super) struct SlotView {
-    /// Whether the slot is born (`BodyCx::born_flag`): the enclosing
-    /// view's, or a new slot's.
-    pub(super) born: ClifValue,
     /// 1 in a new slot, else 0.
     pub(super) new: ClifValue,
     /// ANDed into the disc of a read of a local bound before the loop:

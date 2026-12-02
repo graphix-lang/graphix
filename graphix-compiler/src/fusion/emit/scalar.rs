@@ -68,34 +68,6 @@ pub(super) fn cursor_get_helper(p: PrimType) -> &'static str {
     CURSOR_GET[p as usize]
 }
 
-/// The helper that reads a Graphix-minted abstract value's payload
-/// (`.0`) at the representation's shape.
-// CR claude for claude: [structure/low] `abstract_read_helper` and
-// `element_read_helper` are one dispatch written twice over three helper families: a
-// scalar to its family member, a string to `_arcstr`, an array/tuple/struct to
-// `_array`, the value shapes to `_value`, the rest refused. Add an `Abstract` variant
-// to `ElementRead`, pick the family's names by the variant in `element_read_helper`,
-// and delete this function. `emit_abstract_ref_node` then calls
-// `element_read_helper(&rep, ElementRead::Abstract)`. Found by reading; not run.
-// (f-nodes-scalar-05)
-pub(super) fn abstract_read_helper(rep: &Type) -> Result<&'static str> {
-    Ok(match kernel_abi::abi_kind(rep) {
-        Some(AbiKind::Scalar(p)) => ABSTRACT_GET[p as usize],
-        Some(AbiKind::String) => "graphix_abstract_get_arcstr",
-        Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => {
-            "graphix_abstract_get_array"
-        }
-        Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null) => {
-            "graphix_abstract_get_value"
-        }
-        other => {
-            return Err(anyhow!(
-                "emit_clif: abstract payload of shape {other:?} — not representable"
-            ));
-        }
-    })
-}
-
 /// The `graphix_struct_get_<T>` helper for a struct field [`PrimType`].
 pub(super) fn struct_get_helper(p: PrimType) -> &'static str {
     STRUCT_GET[p as usize]
@@ -109,6 +81,9 @@ pub(super) enum ElementRead {
     /// The `struct_get_*` family, which reads the value of a
     /// `[name, value]` pair.
     StructField,
+    /// The `abstract_get_*` family, which unwraps a Graphix-minted
+    /// abstract value's payload (`.0`).
+    Abstract,
 }
 
 /// An element [`Type`]'s read helper by ABI kind, in the `read` family.
@@ -116,35 +91,32 @@ pub(super) fn element_read_helper(
     elem: &Type,
     read: ElementRead,
 ) -> Result<&'static str> {
-    let struct_access = matches!(read, ElementRead::StructField);
+    let (scalars, arcstr, array, value) = match read {
+        ElementRead::ArrayIndex => (
+            &VALARRAY_GET,
+            "graphix_valarray_get_arcstr",
+            "graphix_valarray_get_array",
+            "graphix_valarray_get_value",
+        ),
+        ElementRead::StructField => (
+            &STRUCT_GET,
+            "graphix_struct_get_arcstr",
+            "graphix_struct_get_array",
+            "graphix_struct_get_value",
+        ),
+        ElementRead::Abstract => (
+            &ABSTRACT_GET,
+            "graphix_abstract_get_arcstr",
+            "graphix_abstract_get_array",
+            "graphix_abstract_get_value",
+        ),
+    };
     Ok(match kernel_abi::abi_kind(elem) {
-        Some(AbiKind::Scalar(p)) => {
-            if struct_access {
-                struct_get_helper(p)
-            } else {
-                valarray_get_helper(p)
-            }
-        }
-        Some(AbiKind::String) => {
-            if struct_access {
-                "graphix_struct_get_arcstr"
-            } else {
-                "graphix_valarray_get_arcstr"
-            }
-        }
-        Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => {
-            if struct_access {
-                "graphix_struct_get_array"
-            } else {
-                "graphix_valarray_get_array"
-            }
-        }
+        Some(AbiKind::Scalar(p)) => scalars[p as usize],
+        Some(AbiKind::String) => arcstr,
+        Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => array,
         Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null) => {
-            if struct_access {
-                "graphix_struct_get_value"
-            } else {
-                "graphix_valarray_get_value"
-            }
+            value
         }
         Some(AbiKind::Unit) | None => {
             return Err(anyhow!(

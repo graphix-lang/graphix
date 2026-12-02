@@ -6,7 +6,7 @@ use graphix_package_core::{
     run,
     testing::{
         Collect, FuseExpect, Mode, TestCtx, config, fixture_runtime, is, next_update,
-        updates_until,
+        prints, updates_until,
     },
 };
 use netidx_value::Value;
@@ -634,3 +634,18 @@ async fn native_region_collision_names_colliding_site() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    varint_index_and_slice_fuse_native,
+    r#"{
+        let a = [10, 20, 30];
+        let b = bytes:aGVsbG8=;
+        let fz = |i: z64| #[native] (a[i]$, a[i..]$);
+        let fv = |i: v64| #[native] (is_err(a[i]), is_err(a[..i]));
+        let fz32 = |i: z32| #[native] b[i]$;
+        let fv32 = |i: v32| #[native] a[i..v32:2]$;
+        (fz(z64:-2), fv(v64:18446744073709551615), fz32(z32:1), fv32(v32:0))
+    }"#,
+    prints("[[i64:20, [i64:20, i64:30]], [true, true], u8:101, [i64:10, i64:20]]");
+    FuseExpect::Jit
+);
