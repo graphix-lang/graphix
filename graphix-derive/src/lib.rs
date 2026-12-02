@@ -184,7 +184,37 @@ impl syn::parse::Parse for DefPackage {
     }
 }
 
+/// Lowercase Graphix keywords and reserved bindings that cannot name a module.
+/// Uppercase reserved words are already rejected by `[a-z][_a-z0-9]*`.
+const RESERVED_MODULE_NAMES: &[&str] = &[
+    "mod", "let", "select", "type", "fn", "cast", "never", "if", "use", "rec", "catch",
+    "try", "pub", "trait", "impl", "seq", "seqq", "until", "live", "mut", "on", "fresh",
+    "await", "true", "false", "null", "bytes", "any", "self", "super", "package",
+    "abort",
+];
+
+fn validate_module_name(name: &str) -> std::result::Result<(), String> {
+    let valid = name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|ch| ch == '_' || ch.is_ascii_lowercase() || ch.is_ascii_digit());
+    if !valid {
+        return Err(format!(
+            "invalid graphix package module name '{name}': must match [a-z][_a-z0-9]*"
+        ));
+    }
+    if RESERVED_MODULE_NAMES.contains(&name) {
+        return Err(format!(
+            "invalid graphix package module name '{name}': reserved word"
+        ));
+    }
+    Ok(())
+}
+
 fn check_invariants(c: &Crate) {
+    if let Err(msg) = validate_module_name(&c.name) {
+        panic!("{msg}");
+    }
     let src = c.root.join("src");
     let bins = c
         .doc
@@ -205,6 +235,12 @@ fn check_invariants(c: &Crate) {
     }
     if !c.graphix_src().is_dir() {
         panic!("graphix projects must have a src/graphix directory")
+    }
+    if c.graphix_src().join("main.gxi").exists() {
+        panic!(
+            "graphix packages may not have a src/graphix/main.gxi; standalone binaries \
+             embed main.gx without an interface — put shared types in mod.gxi"
+        )
     }
     if c.name != "core" && !c.runtime().any(|d| d.name == "core") {
         panic!("graphix packages must depend on graphix-package-core")
@@ -282,17 +318,6 @@ fn graphix_files() -> Vec<TokenStream> {
     }]
 }
 
-// CR claude for claude: [bug/low] When main.gx runs as a file, a package's
-// `src/graphix/main.gxi` is its interface, and a type declared there is in scope in the
-// body. The standalone build embeds `main.gx` alone: `main_program` returns its text,
-// `Shell::configure` loads it as `Load::Text`, and `GX::load_exprs` gives a text no
-// sig. So a main.gx that relies on its interface fails with "undefined type" only in
-// the standalone binary. graphix_ast_pack::emit skips main.gx but packs main.gxi into
-// the package's VFS as an interface with no module. Either carry the interface with the
-// program (emit skips main.gxi too, and main_program hands both texts to the shell), or
-// refuse a main.gxi in check_invariants. probe:
-// design/review-2026-11-16/repro/shell-standalone-main-gxi.sh (the standalone half is
-// simulated by running main.gx without its .gxi) (shell-03)
 fn main_program_impl(c: &Crate) -> TokenStream {
     let main = c.graphix_src().join("main.gx");
     if main.exists() {
@@ -599,6 +624,43 @@ pub fn package_refs(_input: proc_macro::TokenStream) -> proc_macro::TokenStream 
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir()
+                .join(format!("graphix-derive-{tag}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn minimal_crate(root: PathBuf, name: &str) -> Crate {
+        std::fs::create_dir_all(root.join("src/graphix")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        std::fs::write(root.join("build.rs"), "").unwrap();
+        let doc = "[package]\nname = \"graphix-package-ok\"\n\
+                   [build-dependencies]\ngraphix-ast-pack = \"0.1\"\n"
+            .parse()
+            .unwrap();
+        Crate {
+            root,
+            name: name.into(),
+            deps: vec![Dep { name: "core".into(), optional: false, dev: false }],
+            doc,
+        }
+    }
 
     /// The main program is read from the package's own `src/graphix`,
     /// wherever in the crate `defpackage!` is invoked.
@@ -619,6 +681,41 @@ mod test {
         let main = main.to_str().unwrap();
         let want = quote!(include_str!(#main)).to_string();
         assert!(got.contains(&want), "{got}");
+    }
+
+    #[test]
+    fn validate_module_name_accepts_and_refuses() {
+        for ok in ["core", "sys", "netidx_admin", "foo2", "a_b_3"] {
+            assert!(validate_module_name(ok).is_ok(), "{ok} should be valid");
+        }
+        for bad in ["", "2d", "_priv", "Foo", "my-pkg", "select", "on", "null", "mod"] {
+            assert!(validate_module_name(bad).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "main.gxi")]
+    fn check_invariants_refuses_main_gxi() {
+        let dir = TempDir::new("main-gxi");
+        let c = minimal_crate(dir.0.clone(), "ok");
+        std::fs::write(c.graphix_src().join("main.gxi"), "type T = i64;\n").unwrap();
+        check_invariants(&c);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid graphix package module name")]
+    fn check_invariants_refuses_unparseable_module_name() {
+        let dir = TempDir::new("bad-name");
+        let c = minimal_crate(dir.0.clone(), "2d");
+        check_invariants(&c);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved word")]
+    fn check_invariants_refuses_reserved_module_name() {
+        let dir = TempDir::new("reserved-name");
+        let c = minimal_crate(dir.0.clone(), "select");
+        check_invariants(&c);
     }
 }
 

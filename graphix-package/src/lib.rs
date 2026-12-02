@@ -451,6 +451,25 @@ static SKEL: Skel = Skel {
     readme_md: include_str!("skel/README.md"),
 };
 
+/// Check that `short` (the name after `graphix-package-`) can be a Graphix
+/// module name and, when `!allow_stdlib`, does not shadow a stdlib package.
+fn validate_package_name(short: &str, allow_stdlib: bool) -> Result<()> {
+    let valid = short.starts_with(|c: char| c.is_ascii_lowercase())
+        && short
+            .chars()
+            .all(|c| c == '-' || c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !valid {
+        bail!("invalid package name, name must match graphix-package-[a-z][-a-z0-9]*")
+    }
+    if graphix_compiler::expr::parser::is_reserved_binding(&short.replace('-', "_")) {
+        bail!("invalid package name, {short} is a reserved word")
+    }
+    if !allow_stdlib && is_stdlib_package(short) {
+        bail!("invalid package name, {short} is a stdlib package")
+    }
+    Ok(())
+}
+
 /// Create a new graphix package
 ///
 /// The package will be created in a new directory named
@@ -463,31 +482,7 @@ pub async fn create_package(base: &Path, name: &str) -> Result<()> {
     // the short name becomes the Graphix module name and, `-` read as `_`,
     // the prefix of every builtin's name
     let short = name.strip_prefix("graphix-package-").unwrap_or("");
-    // CR claude for claude: [risk/medium] This rule ([a-z][-a-z0-9]*, no reserved word,
-    // no stdlib name) is the only check that a package's short name can be a Graphix
-    // module name, and only create_package applies it. defpackage! takes the name from
-    // CARGO_CRATE_NAME unchecked, and add_packages accepts any name. So an external
-    // crate named graphix-package-2d or graphix-package-select builds and registers,
-    // and register_packages then writes `mod 2d` / `mod select` into the root module
-    // source, which does not parse: the shell cannot start a program until the package
-    // is removed. Fix: move the check into one function that create_package and
-    // add_packages both call, and make defpackage! refuse such a name at compile time
-    // (every package passes through it). probe:
-    // design/review-2026-11-16/repro/package-unparseable-name.sh shows the parser
-    // refusing those root lines; the rest is by reading. (package-03)
-    let valid = short.starts_with(|c: char| c.is_ascii_lowercase())
-        && short
-            .chars()
-            .all(|c| c == '-' || c.is_ascii_lowercase() || c.is_ascii_digit());
-    if !valid {
-        bail!("invalid package name, name must match graphix-package-[a-z][-a-z0-9]*")
-    }
-    if graphix_compiler::expr::parser::is_reserved_binding(&short.replace('-', "_")) {
-        bail!("invalid package name, {short} is a reserved word")
-    }
-    if is_stdlib_package(short) {
-        bail!("invalid package name, {short} is a stdlib package")
-    }
+    validate_package_name(short, false)?;
     let full_path = base.join(name);
     if fs::metadata(&full_path).await.is_ok() {
         bail!("package {name} already exists")
@@ -515,15 +510,11 @@ fn graphix_data_dir() -> Result<PathBuf> {
     graphix_compiler::rt::data_dir().ok_or_else(|| anyhow!("can't find your data dir"))
 }
 
-/// The target directory the builds of the source the package manager
-/// unpacks share, outside the build directory each unpack wipes, so a
-/// build compiles only what changed.
-fn shared_target_dir() -> Result<PathBuf> {
-    Ok(graphix_data_dir()?.join("target"))
-}
-
-fn packages_toml_path() -> Result<PathBuf> {
-    Ok(graphix_data_dir()?.join("packages.toml"))
+/// Whether a non-`core` stdlib package is installed or explicitly removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdlibState {
+    Installed,
+    Removed,
 }
 
 /// The user-facing stdlib packages that seed a fresh packages.toml and
@@ -563,33 +554,63 @@ impl std::fmt::Display for PackageEntry {
 
 /// The in-memory model of packages.toml (format v2).
 ///
-/// Stdlib packages track the shell version and are recorded by name only,
-/// split into the set the user wants (`stdlib_installed`) and the set they
-/// explicitly declined or removed (`stdlib_removed`). Third-party packages
-/// live in `external`, keyed by short-name, still carrying a version or path.
+/// Stdlib packages track the shell version and are recorded by name in a
+/// single map (`Installed` or `Removed`), with `core` implied as always
+/// installed and never stored. Third-party packages live in `external`,
+/// keyed by short-name, carrying a version or path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-// CR claude for claude: [structure/low] Two sets that must stay disjoint, with core
-// always in one of them. That holds only because enforce_invariants runs "after every
-// load/mutation" (five call sites) and because add_packages, remove_packages and
-// reinstall maintain it by hand; a new mutation path that forgets either writes a name
-// into both lists, which parse_v2 silently reads as installed. One map from name to an
-// Installed/Removed state, with core implied rather than stored, makes both invariants
-// unrepresentable and deletes enforce_invariants. build_plan, compute_update_plan's
-// "neither installed nor removed" test and list read it directly. Found by reading; not
-// run. (package-08)
 pub struct Packages {
-    stdlib_installed: BTreeSet<CompactString>,
-    stdlib_removed: BTreeSet<CompactString>,
+    stdlib: BTreeMap<CompactString, StdlibState>,
     external: BTreeMap<CompactString, PackageEntry>,
 }
 
 impl Packages {
-    /// `core` is mandatory and can never be removed; a name can't be both
-    /// installed and removed (installed wins). Call after every load/mutation.
-    fn enforce_invariants(&mut self) {
-        self.stdlib_installed.insert("core".to_compact_string());
-        let Self { stdlib_installed, stdlib_removed, external: _ } = self;
-        stdlib_removed.retain(|n| !stdlib_installed.contains(n));
+    /// Mark a stdlib package as installed. Returns `true` if it was not
+    /// already installed. `core` is always installed.
+    fn install_stdlib(&mut self, name: impl Into<CompactString>) -> bool {
+        let name = name.into();
+        if name == "core" {
+            return false;
+        }
+        self.stdlib.insert(name, StdlibState::Installed) != Some(StdlibState::Installed)
+    }
+
+    /// Mark a stdlib package as removed. `core` can never be removed.
+    fn remove_stdlib(&mut self, name: impl Into<CompactString>) -> bool {
+        let name = name.into();
+        if name == "core" {
+            return false;
+        }
+        self.stdlib.insert(name, StdlibState::Removed) != Some(StdlibState::Removed)
+    }
+
+    fn is_stdlib_installed(&self, name: &str) -> bool {
+        name == "core" || self.stdlib.get(name) == Some(&StdlibState::Installed)
+    }
+
+    #[cfg(test)]
+    fn is_stdlib_removed(&self, name: &str) -> bool {
+        self.stdlib.get(name) == Some(&StdlibState::Removed)
+    }
+
+    fn is_stdlib_tracked(&self, name: &str) -> bool {
+        name == "core" || self.stdlib.contains_key(name)
+    }
+
+    /// All installed stdlib packages, including `core`, sorted by name.
+    fn stdlib_installed_set(&self) -> BTreeSet<CompactString> {
+        let mut out: BTreeSet<CompactString> = self
+            .stdlib
+            .iter()
+            .filter_map(|(n, s)| (*s == StdlibState::Installed).then(|| n.clone()))
+            .collect();
+        out.insert("core".to_compact_string());
+        out
+    }
+
+    /// All explicitly removed stdlib packages, sorted by name.
+    fn stdlib_removed(&self) -> impl Iterator<Item = &CompactString> {
+        self.stdlib.iter().filter_map(|(n, s)| (*s == StdlibState::Removed).then_some(n))
     }
 
     /// Derive the inputs to a shell build: the stdlib Cargo feature list
@@ -597,10 +618,9 @@ impl Packages {
     /// external packages (compiled as regular deps).
     fn build_plan(&self) -> BuildPlan {
         let features = self
-            .stdlib_installed
+            .stdlib
             .iter()
-            .filter(|n| n.as_str() != "core")
-            .cloned()
+            .filter_map(|(n, s)| (*s == StdlibState::Installed).then(|| n.clone()))
             .collect();
         BuildPlan { features, external: self.external.clone() }
     }
@@ -680,11 +700,15 @@ fn parse_v2(doc: &toml::Value) -> Result<Packages> {
         }
     };
     let mut p = Packages {
-        stdlib_installed: read_names("installed")?,
-        stdlib_removed: read_names("removed")?,
+        stdlib: BTreeMap::new(),
         external: parse_external_table(doc.get("packages"))?,
     };
-    p.enforce_invariants();
+    for name in read_names("removed")? {
+        p.remove_stdlib(name);
+    }
+    for name in read_names("installed")? {
+        p.install_stdlib(name);
+    }
     Ok(p)
 }
 
@@ -694,15 +718,14 @@ fn migrate_old(doc: &toml::Value) -> Result<Packages> {
         .get("packages")
         .and_then(|v| v.as_table())
         .ok_or_else(|| anyhow!("packages.toml missing [packages] table"))?;
-    let mut stdlib_installed = BTreeSet::new();
-    let mut external = BTreeMap::new();
+    let mut p = Packages::default();
     for (k, v) in tbl {
         if let Some((_, replacement)) = LEGACY_REMAP.iter().find(|(old, _)| old == k) {
             eprintln!(
                 "warning: package '{k}' is now part of '{replacement}'; installing \
                  '{replacement}' (use {replacement}::{k} instead of {k})"
             );
-            stdlib_installed.insert(replacement.to_compact_string());
+            p.install_stdlib(*replacement);
             continue;
         }
         if is_stdlib_package(k) {
@@ -712,26 +735,29 @@ fn migrate_old(doc: &toml::Value) -> Result<Packages> {
                      stdlib now tracks the shell version, dropping the override"
                 );
             }
-            stdlib_installed.insert(k.as_str().into());
+            p.install_stdlib(k.as_str());
         } else {
-            external.insert(k.as_str().into(), parse_entry(k, v)?);
+            p.external.insert(k.as_str().into(), parse_entry(k, v)?);
         }
     }
     // the old file was written from its era's defaults, so a name it lacks
     // is untracked, never removed: reconcile announces it, update offers it
-    let mut p = Packages { stdlib_installed, stdlib_removed: BTreeSet::new(), external };
-    p.enforce_invariants();
     Ok(p)
 }
 
 /// Serialize a `Packages` to the v2 on-disk format.
 fn to_toml_string(p: &Packages) -> Result<String> {
-    let to_arr = |s: &BTreeSet<CompactString>| -> toml::Value {
-        toml::Value::Array(s.iter().map(|n| toml::Value::String(n.to_string())).collect())
-    };
+    let to_arr = |names: Vec<toml::Value>| toml::Value::Array(names);
     let mut stdlib = toml::value::Table::new();
-    stdlib.insert("installed".to_string(), to_arr(&p.stdlib_installed));
-    stdlib.insert("removed".to_string(), to_arr(&p.stdlib_removed));
+    let installed: Vec<toml::Value> = p
+        .stdlib_installed_set()
+        .into_iter()
+        .map(|n| toml::Value::String(n.to_string()))
+        .collect();
+    let removed: Vec<toml::Value> =
+        p.stdlib_removed().map(|n| toml::Value::String(n.to_string())).collect();
+    stdlib.insert("installed".to_string(), to_arr(installed));
+    stdlib.insert("removed".to_string(), to_arr(removed));
     let mut pkgs = toml::value::Table::new();
     for (k, entry) in &p.external {
         match entry {
@@ -754,36 +780,36 @@ fn to_toml_string(p: &Packages) -> Result<String> {
     Ok(toml::to_string_pretty(&toml::Value::Table(doc))?)
 }
 
-/// The record, migrated from an old format or the defaults when there is
-/// none. A migrated record is written back when the package lock is free;
-/// a command holding it writes the record itself.
-async fn read_packages() -> Result<Packages> {
-    let path = packages_toml_path()?;
+/// The record in `data_dir`, migrated from an old format or the defaults
+/// when there is none. A migrated record is written back when the package
+/// lock is free; a command holding it writes the record itself.
+async fn read_packages_in(data_dir: &Path) -> Result<Packages> {
+    let path = data_dir.join("packages.toml");
     match fs::read_to_string(&path).await {
         Ok(contents) => {
             let (p, migrated) = parse_packages(&contents)?;
             if migrated
-                && let Ok(mut lock) = GraphixPM::lock_file()
+                && let Ok(mut lock) = lock_file_in(data_dir)
                 && let Ok(_guard) = lock.try_write()
             {
-                write_packages(&p).await?;
+                write_packages_in(data_dir, &p).await?;
             }
             Ok(p)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut p = Packages::default();
-            p.stdlib_installed =
-                DEFAULT_PACKAGES.iter().map(|n| n.to_compact_string()).collect();
-            p.enforce_invariants();
+            for name in DEFAULT_PACKAGES {
+                p.install_stdlib(*name);
+            }
             Ok(p)
         }
         Err(e) => Err(e.into()),
     }
 }
 
-/// Write the packages.toml file
-async fn write_packages(p: &Packages) -> Result<()> {
-    let path = packages_toml_path()?;
+/// Write `packages.toml` in `data_dir`.
+async fn write_packages_in(data_dir: &Path, p: &Packages) -> Result<()> {
+    let path = data_dir.join("packages.toml");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).await?;
     }
@@ -792,6 +818,51 @@ async fn write_packages(p: &Packages) -> Result<()> {
     fs::write(&tmp, to_toml_string(p)?).await?;
     fs::rename(&tmp, &path).await?;
     Ok(())
+}
+
+async fn list_packages_in(data_dir: &Path) -> Result<()> {
+    let packages = read_packages_in(data_dir).await?;
+    // core is always installed
+    println!("stdlib packages:");
+    for name in packages.stdlib_installed_set() {
+        println!("  {name}");
+    }
+    let removed: Vec<&CompactString> = packages.stdlib_removed().collect();
+    if !removed.is_empty() {
+        println!("removed stdlib packages:");
+        for name in removed {
+            println!("  {name}");
+        }
+    }
+    if !packages.external.is_empty() {
+        println!("external packages:");
+        for (name, entry) in &packages.external {
+            println!("  {name}: {entry}");
+        }
+    }
+    Ok(())
+}
+
+/// List installed packages without requiring a Rust toolchain or `GraphixPM`.
+pub async fn list_packages() -> Result<()> {
+    list_packages_in(&graphix_data_dir()?).await
+}
+
+/// Open the lock file for `data_dir`.
+/// Call `.write()` on the returned lock to acquire exclusive access.
+fn lock_file_in(data_dir: &Path) -> Result<fd_lock::RwLock<std::fs::File>> {
+    let lock_path = data_dir.join("graphix.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .context("opening lock file")?;
+    Ok(fd_lock::RwLock::new(file))
 }
 
 /// The `[package].version` in a `Cargo.toml`, if present.
@@ -1078,16 +1149,17 @@ async fn reconcile(source_dir: &Path, packages: &mut Packages) -> Result<()> {
     let content = source_manifest(source_dir).await?;
     let shipped = stdlib_packages_in_cargo_toml(&content)?;
     let gone: Vec<CompactString> = packages
-        .stdlib_installed
+        .stdlib
         .iter()
-        .filter(|n| *n != "core" && !shipped.contains(*n))
-        .cloned()
+        .filter_map(|(n, s)| {
+            (*s == StdlibState::Installed && !shipped.contains(n)).then(|| n.clone())
+        })
         .collect();
     for name in gone {
         println!("warning: {name} is no longer part of graphix; dropping it");
-        packages.stdlib_installed.remove(&name);
+        packages.stdlib.remove(&name);
     }
-    packages.stdlib_removed.retain(|n| shipped.contains(n));
+    packages.stdlib.retain(|n, s| *s != StdlibState::Removed || shipped.contains(n));
     let shadowed: Vec<CompactString> =
         packages.external.keys().filter(|n| shipped.contains(*n)).cloned().collect();
     for name in shadowed {
@@ -1097,9 +1169,7 @@ async fn reconcile(source_dir: &Path, packages: &mut Packages) -> Result<()> {
         packages.external.remove(&name);
     }
     for name in shipped.iter().filter(|n| {
-        DEFAULT_PACKAGES.contains(&n.as_str())
-            && !packages.stdlib_installed.contains(*n)
-            && !packages.stdlib_removed.contains(*n)
+        DEFAULT_PACKAGES.contains(&n.as_str()) && !packages.is_stdlib_tracked(n)
     }) {
         println!(
             "note: stdlib package {name} is not installed; `graphix package add {name}` adds it"
@@ -1118,8 +1188,11 @@ fn reinstall_dependencies(
     packages: &mut Packages,
     edges: &BTreeMap<CompactString, BTreeSet<CompactString>>,
 ) -> Vec<CompactString> {
-    reinstall(packages, |installed, r| {
-        installed.iter().any(|p| feature_depends_on(p, r, edges))
+    reinstall(packages, |pkgs, r| {
+        pkgs.stdlib
+            .iter()
+            .filter_map(|(n, s)| (*s == StdlibState::Installed).then_some(n.as_str()))
+            .any(|p| feature_depends_on(p, r, edges))
     })
 }
 
@@ -1137,14 +1210,12 @@ fn reinstall_registered(
 /// back to it. The names moved.
 fn reinstall(
     packages: &mut Packages,
-    needed: impl Fn(&BTreeSet<CompactString>, &str) -> bool,
+    needed: impl Fn(&Packages, &str) -> bool,
 ) -> Vec<CompactString> {
-    let Packages { stdlib_installed, stdlib_removed, external: _ } = packages;
     let needed: Vec<CompactString> =
-        stdlib_removed.iter().filter(|r| needed(stdlib_installed, r)).cloned().collect();
+        packages.stdlib_removed().filter(|r| needed(packages, r)).cloned().collect();
     for name in &needed {
-        stdlib_removed.remove(name);
-        stdlib_installed.insert(name.clone());
+        packages.install_stdlib(name.clone());
     }
     needed
 }
@@ -1655,10 +1726,7 @@ fn compute_update_plan(
         latest: latest_shell.to_compact_string(),
         new_stdlib: stdlib_set_from_source
             .iter()
-            .filter(|n| {
-                !packages.stdlib_installed.contains(*n)
-                    && !packages.stdlib_removed.contains(*n)
-            })
+            .filter(|n| !packages.is_stdlib_tracked(n))
             .cloned()
             .collect(),
     });
@@ -1692,11 +1760,9 @@ fn apply_selection(
         Some(bump) if sel.shell => {
             for name in &bump.new_stdlib {
                 if sel.new_stdlib.contains(name) {
-                    packages.stdlib_removed.remove(name);
-                    packages.stdlib_installed.insert(name.clone());
+                    packages.install_stdlib(name.clone());
                 } else {
-                    packages.stdlib_installed.remove(name);
-                    packages.stdlib_removed.insert(name.clone());
+                    packages.remove_stdlib(name.clone());
                 }
             }
             bump.latest.clone()
@@ -1708,7 +1774,6 @@ fn apply_selection(
             packages.external.insert(name.clone(), PackageEntry::Version(new.clone()));
         }
     }
-    packages.enforce_invariants();
     build_version
 }
 
@@ -1966,54 +2031,97 @@ fn backup_stamp(name: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(stamp, BACKUP_STAMP).ok()
 }
 
+/// Copy `built` to a sibling `.{name}.new` beside `dest`, optionally move
+/// `dest` aside to `backup`, then rename the staged copy into `dest`.
+async fn stage_and_replace(
+    built: &Path,
+    dest: &Path,
+    backup: Option<&Path>,
+) -> Result<()> {
+    let name = dest.file_name().ok_or_else(|| anyhow!("destination has no name"))?;
+    let staged =
+        dest.with_file_name(format_compact!(".{}.new", name.to_string_lossy()).as_str());
+    if let Err(e) = fs::copy(built, &staged).await {
+        let _ = fs::remove_file(&staged).await;
+        return Err(e).with_context(|| {
+            format_compact!("copying {} to {}", built.display(), staged.display())
+        });
+    }
+    if let Some(backup) = backup
+        && let Err(e) = fs::rename(dest, backup).await
+    {
+        let _ = fs::remove_file(&staged).await;
+        return Err(e)
+            .with_context(|| format_compact!("moving {} aside", dest.display()));
+    }
+    if let Err(e) = fs::rename(&staged, dest).await {
+        if let Some(backup) = backup {
+            let _ = fs::rename(backup, dest).await;
+        }
+        let _ = fs::remove_file(&staged).await;
+        return Err(e).with_context(|| {
+            format_compact!("moving {} to {}", staged.display(), dest.display())
+        });
+    }
+    Ok(())
+}
+
 /// The Graphix package manager
-// CR claude for claude: [test-gap/medium] No test pins what these commands promise
-// (book, design/stdlib_notes.md): a cascade refused on a non-terminal without --yes,
-// the manifest and lockfile put back after remove_packages' cascade probe,
-// packages.toml untouched when the build fails, update building against the source the
-// selection chose, build_standalone without an override. The tests reach only
-// install_from_source and build_standalone with an override, because every command
-// re-derives the data dir (graphix_data_dir in packages_toml_path, lock_file,
-// unpack_source, prepare_source) and the cargo home (cargo_home, from the environment),
-// so a test cannot point them at a temp dir. Fix: hold data_dir and cargo_home in
-// GraphixPM, as target_dir already is. With cargo (already a field) set to a stub
-// script that answers metadata and reports a built binary, these commands run
-// in-process against temp dirs without building. update also needs its crates.io
-// answers passed in. Found by reading; the commands ran against such a stub in
-// design/review-2026-11-16/repro/package-standalone-target-exe.sh. (package-05)
 pub struct GraphixPM {
     cratesio: AsyncClient,
-    cargo: PathBuf,
+    /// `cargo` binary, looked up lazily when metadata or a build runs if `None`.
+    cargo: Option<PathBuf>,
     /// The running shell's version, the source a rebuild starts from.
     version: CompactString,
-    /// The running shell's executable, which a rebuild replaces.
-    exe: PathBuf,
-    /// Graphix data directory holding `packages.toml` and `Cargo.lock`.
+    /// The running shell's executable, looked up lazily when replaced if `None`.
+    exe: Option<PathBuf>,
+    /// Graphix data directory holding `packages.toml`, `Cargo.lock`, and `build/`.
     data_dir: PathBuf,
-    /// Where the unpacked source builds ([`shared_target_dir`]).
+    /// Cargo home holding the local registry cache, looked up lazily if `None`.
+    cargo_home: Option<PathBuf>,
+    /// Where the unpacked source builds (`data_dir/target` by default).
     target_dir: PathBuf,
 }
 
 impl GraphixPM {
     /// A package manager for the running shell, of version `version`.
     pub async fn new(version: &str) -> Result<Self> {
-        // CR claude for claude: [bug/low] GraphixPM::new looks cargo up (and the exe
-        // and the target dir) for every package command. So `graphix package list`,
-        // which only reads packages.toml, and `search`, which only queries crates.io,
-        // fail with "can't find the cargo command" on a machine without a Rust
-        // toolchain. Fix: make list a function of the record alone (it uses no
-        // GraphixPM field), and look cargo up where it is run (shell_metadata,
-        // cargo_build). probe:
-        // design/review-2026-11-16/repro/package-list-needs-cargo.sh (package-06)
-        let cargo = which::which("cargo").context("can't find the cargo command")?;
         let cratesio = AsyncClient::new(
             "Graphix Package Manager <eestokes@pm.me>",
             Duration::from_secs(1),
         )?;
-        let exe = std::env::current_exe().context("locating the running graphix")?;
         let data_dir = graphix_data_dir()?;
-        let target_dir = shared_target_dir()?;
-        Ok(Self { cratesio, cargo, version: version.into(), exe, data_dir, target_dir })
+        let target_dir = data_dir.join("target");
+        Ok(Self {
+            cratesio,
+            cargo: None,
+            version: version.into(),
+            exe: None,
+            data_dir,
+            cargo_home: None,
+            target_dir,
+        })
+    }
+
+    fn cargo_bin(&self) -> Result<PathBuf> {
+        match &self.cargo {
+            Some(p) => Ok(p.clone()),
+            None => which::which("cargo").context("can't find the cargo command"),
+        }
+    }
+
+    fn exe_path(&self) -> Result<PathBuf> {
+        match &self.exe {
+            Some(p) => Ok(p.clone()),
+            None => std::env::current_exe().context("locating the running graphix"),
+        }
+    }
+
+    fn cargo_home_dir(&self) -> Result<PathBuf> {
+        match &self.cargo_home {
+            Some(p) => Ok(p.clone()),
+            None => cargo_home(),
+        }
     }
 
     fn packages_lock_path(&self) -> PathBuf {
@@ -2021,7 +2129,8 @@ impl GraphixPM {
     }
 
     fn check_rebuild_exe(&self) -> Result<()> {
-        let exe = self.exe.canonicalize().context("resolving the running executable")?;
+        let exe = self.exe_path()?;
+        let exe = exe.canonicalize().context("resolving the running executable")?;
         for dir in exe.ancestors().skip(1) {
             for marker in [".rustc_info.json", ".cargo-lock"] {
                 if dir.join(marker).try_exists().with_context(|| {
@@ -2035,23 +2144,6 @@ impl GraphixPM {
             }
         }
         Ok(())
-    }
-
-    /// Open the lock file for the graphix data directory.
-    /// Call `.write()` on the returned lock to acquire exclusive access.
-    fn lock_file() -> Result<fd_lock::RwLock<std::fs::File>> {
-        let lock_path = graphix_data_dir()?.join("graphix.lock");
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .context("opening lock file")?;
-        Ok(fd_lock::RwLock::new(file))
     }
 
     /// Hold the package lock for the life of the guard, saying so when
@@ -2070,14 +2162,13 @@ impl GraphixPM {
     /// local cargo registry cache first, falls back to downloading
     /// from crates.io.
     async fn unpack_source(&self, version: &str) -> Result<PathBuf> {
-        let graphix_data_dir = graphix_data_dir()?;
         let local = async {
-            extract_local_source(&cargo_home()?, &graphix_data_dir, version).await
+            extract_local_source(&self.cargo_home_dir()?, &self.data_dir, version).await
         };
         match local.await {
             Ok(p) => Ok(p),
             Err(local) => {
-                match download_source(&self.cratesio, &graphix_data_dir, version).await {
+                match download_source(&self.cratesio, &self.data_dir, version).await {
                     Ok(p) => Ok(p),
                     Err(dl) => {
                         bail!("could not find our source local: {local}, dl: {dl}")
@@ -2090,22 +2181,8 @@ impl GraphixPM {
     /// Delete the scratch build dir and unpack a fresh graphix-shell source
     /// tree for `version`.
     async fn prepare_source(&self, version: &str) -> Result<PathBuf> {
-        // CR claude for claude: [bug/medium] prepare_source runs check_rebuild_exe, the
-        // guard against replacing a cargo build output. But build_standalone also
-        // unpacks through prepare_source, and it never replaces the running exe. So
-        // `graphix package build-standalone` run from a graphix under a target dir
-        // (`cargo run`, target/release/graphix) fails before unpacking with "cannot
-        // replace ... before rebuilding packages", while the same binary elsewhere
-        // builds the package. Fix: move the check out of prepare_source into the
-        // callers that go on to replace the exe (rebuild, the stdlib branch of
-        // remove_packages, update); replace_exe keeps its own. The only
-        // build_standalone test passes a source override, so prepare_source's path is
-        // never run: add a test of build_standalone(None) from an exe under a
-        // target-dir marker. probe:
-        // design/review-2026-11-16/repro/package-standalone-target-exe.sh (package-01)
-        self.check_rebuild_exe()?;
         println!("Unpacking graphix-shell source...");
-        let build_dir = graphix_data_dir()?.join("build");
+        let build_dir = self.data_dir.join("build");
         if fs::metadata(&build_dir).await.is_ok() {
             fs::remove_dir_all(&build_dir).await?;
         }
@@ -2123,7 +2200,6 @@ impl GraphixPM {
         packages: &mut Packages,
     ) -> Result<()> {
         reconcile(source_dir, packages).await?;
-        packages.enforce_invariants();
         let saved_lock = self.packages_lock_path();
         seed_lockfile(&saved_lock, source_dir).await?;
         println!("Updating Cargo.toml...");
@@ -2158,7 +2234,8 @@ impl GraphixPM {
         if plan.external.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let metadata = shell_metadata(&self.cargo, source_dir, &plan.features).await?;
+        let cargo = self.cargo_bin()?;
+        let metadata = shell_metadata(&cargo, source_dir, &plan.features).await?;
         refuse_foreign_graphix_package(&metadata, &plan.external)?;
         registered_by_external(&metadata, &plan.external)
     }
@@ -2169,35 +2246,13 @@ impl GraphixPM {
     /// beside the old first, so the exe path only ever changes by rename.
     async fn replace_exe(&self, built: &Path) -> Result<()> {
         self.check_rebuild_exe()?;
+        let exe = self.exe_path()?;
         let date = Local::now().format(BACKUP_STAMP);
-        let ext =
-            self.exe.extension().map(|e| format_compact!(".{}", e.to_string_lossy()));
-        let backup = self.exe.with_file_name(
+        let ext = exe.extension().map(|e| format_compact!(".{}", e.to_string_lossy()));
+        let backup = exe.with_file_name(
             format_compact!("{BACKUP_PREFIX}{date}{}", ext.unwrap_or_default()).as_str(),
         );
-        let name = self.exe.file_name().ok_or_else(|| anyhow!("the exe has no name"))?;
-        let staged = self
-            .exe
-            .with_file_name(format_compact!(".{}.new", name.to_string_lossy()).as_str());
-        if let Err(e) = fs::copy(built, &staged).await {
-            let _ = fs::remove_file(&staged).await;
-            return Err(e).with_context(|| {
-                format_compact!("copying {} to {}", built.display(), staged.display())
-            });
-        }
-        if let Err(e) = fs::rename(&self.exe, &backup).await {
-            let _ = fs::remove_file(&staged).await;
-            return Err(e)
-                .with_context(|| format_compact!("moving {} aside", self.exe.display()));
-        }
-        if let Err(e) = fs::rename(&staged, &self.exe).await {
-            let _ = fs::rename(&backup, &self.exe).await;
-            let _ = fs::remove_file(&staged).await;
-            return Err(e).with_context(|| {
-                format_compact!("moving {} to {}", staged.display(), self.exe.display())
-            });
-        }
-        Ok(())
+        stage_and_replace(built, &exe, Some(&backup)).await
     }
 
     /// `cargo build --release` of the shell in `source_dir` with `features`
@@ -2209,7 +2264,8 @@ impl GraphixPM {
         features: &[CompactString],
         target_dir: &Path,
     ) -> Result<PathBuf> {
-        let mut cmd = Command::new(&self.cargo);
+        let cargo = self.cargo_bin()?;
+        let mut cmd = Command::new(&cargo);
         cmd.arg("build")
             .arg("--release")
             .arg("--target-dir")
@@ -2242,6 +2298,7 @@ impl GraphixPM {
 
     /// Rebuild the graphix binary with the given package set
     async fn rebuild(&self, packages: &mut Packages, version: &str) -> Result<()> {
+        self.check_rebuild_exe()?;
         let source_dir = self.prepare_source(version).await?;
         self.install_from_source(&source_dir, packages).await
     }
@@ -2257,7 +2314,8 @@ impl GraphixPM {
     // wanted is your call. Found by reading; the directory listing is the observation.
     // (package-07)
     async fn cleanup_old_binaries(&self) {
-        let Some(bin_dir) = self.exe.parent() else { return };
+        let Ok(exe) = self.exe_path() else { return };
+        let Some(bin_dir) = exe.parent() else { return };
         let Ok(mut entries) = fs::read_dir(bin_dir).await else { return };
         let week_ago = Local::now().naive_local() - chrono::Duration::days(7);
         while let Ok(Some(entry)) = entries.next_entry().await {
@@ -2302,9 +2360,9 @@ impl GraphixPM {
         packages: &[PackageId],
         skip_crates_io_check: bool,
     ) -> Result<()> {
-        let mut lock = Self::lock_file()?;
+        let mut lock = lock_file_in(&self.data_dir)?;
         let _guard = Self::hold(&mut lock)?;
-        let mut installed = read_packages().await?;
+        let mut installed = read_packages_in(&self.data_dir).await?;
         let mut changed = false;
         for pkg in packages {
             let name = pkg.name();
@@ -2316,8 +2374,7 @@ impl GraphixPM {
                          from the workspace"
                     )
                 }
-                installed.stdlib_removed.remove(name);
-                if installed.stdlib_installed.insert(name.to_compact_string()) {
+                if installed.install_stdlib(name) {
                     println!("Adding stdlib package {name}");
                     changed = true;
                 } else {
@@ -2325,6 +2382,7 @@ impl GraphixPM {
                 }
                 continue;
             }
+            validate_package_name(name, false)?;
             let entry = if let Some(path) = pkg.path() {
                 let path = path
                     .canonicalize()
@@ -2368,7 +2426,7 @@ impl GraphixPM {
         }
         if changed {
             self.rebuild(&mut installed, &self.version).await?;
-            write_packages(&installed).await?;
+            write_packages_in(&self.data_dir, &installed).await?;
         } else {
             println!("No changes needed.");
         }
@@ -2384,9 +2442,19 @@ impl GraphixPM {
         packages: &[PackageId],
         assume_yes: bool,
     ) -> Result<()> {
-        let mut lock = Self::lock_file()?;
+        self.remove_packages_with(packages, assume_yes, std::io::stdin().is_terminal())
+            .await
+    }
+
+    async fn remove_packages_with(
+        &self,
+        packages: &[PackageId],
+        assume_yes: bool,
+        is_terminal: bool,
+    ) -> Result<()> {
+        let mut lock = lock_file_in(&self.data_dir)?;
         let _guard = Self::hold(&mut lock)?;
-        let mut installed = read_packages().await?;
+        let mut installed = read_packages_in(&self.data_dir).await?;
         let version = &self.version;
         // the whole removal, decided against the set installed now
         let mut stdlib: BTreeSet<CompactString> = BTreeSet::new();
@@ -2395,9 +2463,8 @@ impl GraphixPM {
             let name = pkg.name();
             if name == "core" {
                 eprintln!("Cannot remove the core package");
-            } else if is_stdlib_package(name) || installed.stdlib_installed.contains(name)
-            {
-                if installed.stdlib_installed.contains(name) {
+            } else if is_stdlib_package(name) || installed.is_stdlib_installed(name) {
+                if installed.is_stdlib_installed(name) {
                     stdlib.insert(name.to_compact_string());
                 } else {
                     println!("{name} is already removed");
@@ -2414,7 +2481,8 @@ impl GraphixPM {
         let (prepared, cascade) = match stdlib.is_empty() {
             true => (None, BTreeSet::new()),
             false => {
-                let source = self.prepare_source(&version).await?;
+                self.check_rebuild_exe()?;
+                let source = self.prepare_source(version).await?;
                 seed_lockfile(&self.packages_lock_path(), &source).await?;
                 let cargo = fs::read_to_string(source.join("Cargo.toml")).await?;
                 let edges = feature_edges(&cargo)?;
@@ -2426,7 +2494,7 @@ impl GraphixPM {
                 saved.put_back().await?;
                 let cascade = removal_cascade(
                     &stdlib,
-                    &installed.stdlib_installed,
+                    &installed.stdlib_installed_set(),
                     &edges,
                     &registered?,
                 )?;
@@ -2440,7 +2508,7 @@ impl GraphixPM {
                 list.join(", ")
             );
             if !assume_yes {
-                if !std::io::stdin().is_terminal() {
+                if !is_terminal {
                     bail!(
                         "stdin is not a terminal; re-run with --yes to remove the dependents too"
                     );
@@ -2455,8 +2523,7 @@ impl GraphixPM {
             return Ok(());
         }
         for name in stdlib.iter().chain(cascade.iter()) {
-            installed.stdlib_installed.remove(name);
-            installed.stdlib_removed.insert(name.clone());
+            installed.remove_stdlib(name.clone());
             println!("Removing stdlib package {name}");
         }
         for name in external {
@@ -2465,9 +2532,9 @@ impl GraphixPM {
         }
         match &prepared {
             Some(source) => self.install_from_source(source, &mut installed).await?,
-            None => self.rebuild(&mut installed, &version).await?,
+            None => self.rebuild(&mut installed, version).await?,
         }
-        write_packages(&installed).await
+        write_packages_in(&self.data_dir, &installed).await
     }
 
     /// Search crates.io for graphix packages
@@ -2495,34 +2562,16 @@ impl GraphixPM {
 
     /// Rebuild the graphix binary from the current packages.toml
     pub async fn do_rebuild(&self) -> Result<()> {
-        let mut lock = Self::lock_file()?;
+        let mut lock = lock_file_in(&self.data_dir)?;
         let _guard = Self::hold(&mut lock)?;
-        let mut packages = read_packages().await?;
+        let mut packages = read_packages_in(&self.data_dir).await?;
         self.rebuild(&mut packages, &self.version).await?;
-        write_packages(&packages).await
+        write_packages_in(&self.data_dir, &packages).await
     }
 
     /// List installed packages
     pub async fn list(&self) -> Result<()> {
-        let packages = read_packages().await?;
-        // core is always installed
-        println!("stdlib packages:");
-        for name in &packages.stdlib_installed {
-            println!("  {name}");
-        }
-        if !packages.stdlib_removed.is_empty() {
-            println!("removed stdlib packages:");
-            for name in &packages.stdlib_removed {
-                println!("  {name}");
-            }
-        }
-        if !packages.external.is_empty() {
-            println!("external packages:");
-            for (name, entry) in &packages.external {
-                println!("  {name}: {entry}");
-            }
-        }
-        Ok(())
+        list_packages_in(&self.data_dir).await
     }
 
     /// Build a standalone graphix binary from a local package directory.
@@ -2560,7 +2609,8 @@ impl GraphixPM {
                  shell cannot carry both"
             )
         }
-        let mut lock = Self::lock_file()?;
+        validate_package_name(short_name, false)?;
+        let mut lock = lock_file_in(&self.data_dir)?;
         let _guard = Self::hold(&mut lock)?;
         let source_dir = match source_override {
             Some(dir) => dir
@@ -2603,16 +2653,7 @@ impl GraphixPM {
         let built = built?;
         let bin_name = format!("{short_name}{}", std::env::consts::EXE_SUFFIX);
         let dest = package_dir.join(&bin_name);
-        // CR claude for claude: [bug/low] This copy writes the new binary over the old
-        // one in place. On Linux it fails with ETXTBSY ("Text file busy") while the
-        // package's previous standalone binary is running, and it fails only after the
-        // full release build. replace_exe already avoids this for the shell: it copies
-        // to a staged sibling, then renames over the exe. Give build_standalone the
-        // same staging (without the backup), through one helper both call. probe:
-        // design/review-2026-11-16/repro/package-standalone-busy-binary.py (package-04)
-        fs::copy(&built, &dest).await.with_context(|| {
-            format!("copying {} to {}", built.display(), dest.display())
-        })?;
+        stage_and_replace(&built, &dest, None).await?;
         println!("Done! Binary written to {}", dest.display());
         Ok(())
     }
@@ -2646,33 +2687,13 @@ impl GraphixPM {
     /// with the user (unless `assume_yes`), then rebuild against the chosen
     /// shell version with the chosen package set.
     pub async fn update(&self, assume_yes: bool) -> Result<()> {
-        let mut lock = Self::lock_file()?;
+        let mut lock = lock_file_in(&self.data_dir)?;
         let _guard = Self::hold(&mut lock)?;
-        let current = &self.version;
         let latest = self
             .latest_version("graphix-shell")
             .await
             .context("checking crates.io for the latest graphix-shell")?;
-        let mut packages = read_packages().await?;
-        // New stdlib packages only ship with a shell bump, so only unpack the
-        // latest source to enumerate them when a bump is available.
-        let shell_bump = version_gt(&latest, &current);
-        let answerable = assume_yes || std::io::stdin().is_terminal();
-        let unanswerable = || {
-            anyhow!(
-                "stdin is not a terminal; re-run with --yes to apply all available changes"
-            )
-        };
-        if shell_bump && !answerable {
-            return Err(unanswerable());
-        }
-        let (latest_src, stdlib_latest) = if shell_bump {
-            let s = self.prepare_source(&latest).await?;
-            let set = stdlib_packages_in_source(&s).await?;
-            (Some(s), set)
-        } else {
-            (None, BTreeSet::new())
-        };
+        let mut packages = read_packages_in(&self.data_dir).await?;
         // Check each external (crates.io versioned) package for an update. A
         // single failing crate must not abort the whole update.
         let mut external_latest = BTreeMap::new();
@@ -2688,14 +2709,63 @@ impl GraphixPM {
                 }
             }
         }
+        let choice = if assume_yes {
+            UpdateChoice::AssumeYes
+        } else {
+            UpdateChoice::Interactive { is_terminal: std::io::stdin().is_terminal() }
+        };
+        self.apply_update(&latest, &external_latest, &mut packages, choice).await
+    }
+
+    #[cfg(test)]
+    async fn update_with(
+        &self,
+        latest: &str,
+        external_latest: &BTreeMap<CompactString, CompactString>,
+        choice: UpdateChoice,
+    ) -> Result<()> {
+        let mut lock = lock_file_in(&self.data_dir)?;
+        let _guard = Self::hold(&mut lock)?;
+        let mut packages = read_packages_in(&self.data_dir).await?;
+        self.apply_update(latest, external_latest, &mut packages, choice).await
+    }
+
+    async fn apply_update(
+        &self,
+        latest: &str,
+        external_latest: &BTreeMap<CompactString, CompactString>,
+        packages: &mut Packages,
+        choice: UpdateChoice,
+    ) -> Result<()> {
+        let current = &self.version;
+        // New stdlib packages only ship with a shell bump, so only unpack the
+        // latest source to enumerate them when a bump is available.
+        let shell_bump = version_gt(latest, current);
+        let answerable = choice.is_answerable();
+        let unanswerable = || {
+            anyhow!(
+                "stdin is not a terminal; re-run with --yes to apply all available changes"
+            )
+        };
+        if shell_bump && !answerable {
+            return Err(unanswerable());
+        }
+        let (latest_src, stdlib_latest) = if shell_bump {
+            self.check_rebuild_exe()?;
+            let s = self.prepare_source(latest).await?;
+            let set = stdlib_packages_in_source(&s).await?;
+            (Some(s), set)
+        } else {
+            (None, BTreeSet::new())
+        };
         let external_locked =
             read_locked_external(&self.packages_lock_path(), current).await;
         let plan = compute_update_plan(
-            &current,
-            &latest,
+            current,
+            latest,
             &stdlib_latest,
-            &packages,
-            &external_latest,
+            packages,
+            external_latest,
             &external_locked,
         );
         if plan.is_empty() {
@@ -2704,13 +2774,17 @@ impl GraphixPM {
         }
         let items = plan_items(&plan);
         present(&items);
-        let outcome = if assume_yes {
-            println!("applying all changes (--yes)");
-            Outcome::Apply(Selection::all(&plan))
-        } else if !answerable {
+        if !answerable {
             return Err(unanswerable());
-        } else {
-            prompt_y_e_n(&items).await?
+        }
+        let outcome = match choice {
+            UpdateChoice::AssumeYes => {
+                println!("applying all changes (--yes)");
+                Outcome::Apply(Selection::all(&plan))
+            }
+            UpdateChoice::Interactive { .. } => prompt_y_e_n(&items).await?,
+            #[cfg(test)]
+            UpdateChoice::Fixed(choose) => choose(&plan),
         };
         let sel = match outcome {
             Outcome::Cancel => {
@@ -2719,7 +2793,8 @@ impl GraphixPM {
             }
             Outcome::Apply(sel) => sel,
         };
-        let build_version = apply_selection(&current, &plan, &sel, &mut packages);
+        let build_version = apply_selection(current, &plan, &sel, packages);
+        self.check_rebuild_exe()?;
         // Reuse the latest source if we're building against it; otherwise the
         // shell bump was declined and we must build against the current source.
         let build_src = match latest_src {
@@ -2728,8 +2803,28 @@ impl GraphixPM {
         };
         // Build before writing: a failed build leaves packages.toml
         // untouched and the user re-runs to the same choices.
-        self.install_from_source(&build_src, &mut packages).await?;
-        write_packages(&packages).await?;
+        self.install_from_source(&build_src, packages).await?;
+        write_packages_in(&self.data_dir, packages).await?;
         Ok(())
+    }
+}
+
+enum UpdateChoice {
+    AssumeYes,
+    Interactive {
+        is_terminal: bool,
+    },
+    #[cfg(test)]
+    Fixed(Box<dyn FnOnce(&UpdatePlan) -> Outcome + Send>),
+}
+
+impl UpdateChoice {
+    fn is_answerable(&self) -> bool {
+        match self {
+            Self::AssumeYes => true,
+            Self::Interactive { is_terminal } => *is_terminal,
+            #[cfg(test)]
+            Self::Fixed(_) => true,
+        }
     }
 }

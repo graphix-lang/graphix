@@ -199,7 +199,7 @@ async fn a_cargo_output_cannot_be_replaced() {
         std::fs::write(bin.join(".cargo-lock"), "").unwrap();
         let exe = bin.join("graphix");
         std::fs::write(&exe, "old").unwrap();
-        pm.exe = exe.clone();
+        pm.exe = Some(exe.clone());
         let error = pm.replace_exe(&built).await.unwrap_err();
         assert!(error.to_string().contains("Cargo target directory"), "{error:#}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
@@ -220,7 +220,7 @@ async fn a_target_root_marker_protects_nested_executables() {
     let built = tmp.path().join("built");
     std::fs::write(&built, "new").unwrap();
     let mut pm = super::GraphixPM::new("0.0.0").await.unwrap();
-    pm.exe = exe.clone();
+    pm.exe = Some(exe.clone());
     let error = pm.replace_exe(&built).await.unwrap_err();
     assert!(error.to_string().contains("Cargo target directory"), "{error:#}");
     assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
@@ -240,7 +240,7 @@ async fn a_replaced_exe_is_kept_as_a_backup() {
     let built = tmp.path().join("built");
     std::fs::write(&built, "new").unwrap();
     let mut pm = super::GraphixPM::new("0.0.0").await.unwrap();
-    pm.exe = exe.clone();
+    pm.exe = Some(exe.clone());
     pm.replace_exe(&built).await.unwrap();
     assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
     let others: Vec<_> = std::fs::read_dir(&bin)
@@ -516,23 +516,22 @@ async fn install_from_source_replaces_the_exe() {
     let exe = bin.join(format!("graphix{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&exe, "old").unwrap();
     let mut pm = super::GraphixPM::new(env!("CARGO_PKG_VERSION")).await.unwrap();
-    pm.exe = exe.clone();
+    pm.exe = Some(exe.clone());
     pm.data_dir = tmp.path().join("data");
     pm.target_dir = tmp.path().join("target");
-    let mut packages = super::Packages {
-        stdlib_installed: ["core", "str"].into_iter().map(Into::into).collect(),
-        stdlib_removed: ["array"].into_iter().map(Into::into).collect(),
-        external: [("testpkg".into(), super::PackageEntry::Path(pkg_dir.clone()))]
-            .into_iter()
-            .collect(),
-    };
+    let mut packages = super::Packages::default();
+    packages.install_stdlib("str");
+    packages.remove_stdlib("array");
+    packages
+        .external
+        .insert("testpkg".into(), super::PackageEntry::Path(pkg_dir.clone()));
     pm.install_from_source(&source_dir, &mut packages).await.expect("install");
     assert!(pm.packages_lock_path().is_file(), "resolved Cargo.lock was not saved");
     assert_eq!(
-        packages.stdlib_installed,
+        packages.stdlib_installed_set(),
         ["array", "core", "str"].into_iter().map(Into::into).collect()
     );
-    assert!(packages.stdlib_removed.is_empty());
+    assert_eq!(packages.stdlib_removed().count(), 0);
     let backups: Vec<_> = std::fs::read_dir(&bin)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -761,6 +760,25 @@ mod pure {
         assert!(super::super::backup_stamp("graphix").is_none());
     }
 
+    fn pkgs_with(
+        installed: &[&str],
+        removed: &[&str],
+        external: BTreeMap<CompactString, PackageEntry>,
+    ) -> Packages {
+        let mut p = Packages { stdlib: BTreeMap::new(), external };
+        for n in removed {
+            p.remove_stdlib(*n);
+        }
+        for n in installed {
+            p.install_stdlib(*n);
+        }
+        p
+    }
+
+    fn removed_set(p: &Packages) -> BTreeSet<CompactString> {
+        p.stdlib_removed().cloned().collect()
+    }
+
     #[test]
     fn migrate_all_default_stdlib() {
         let mut toml = String::from("[packages]\n");
@@ -768,8 +786,8 @@ mod pure {
             toml.push_str(&format!("{name} = \"0.4.0\"\n"));
         }
         let p = parse(&toml);
-        assert_eq!(p.stdlib_installed, sset(DEFAULT_PACKAGES));
-        assert!(p.stdlib_removed.is_empty());
+        assert_eq!(p.stdlib_installed_set(), sset(DEFAULT_PACKAGES));
+        assert!(removed_set(&p).is_empty());
         assert!(p.external.is_empty());
     }
 
@@ -777,11 +795,11 @@ mod pure {
     fn migrate_missing_stdlib_is_untracked() {
         let toml = "[packages]\ncore = \"0.4.0\"\narray = \"0.4.0\"\nfoo = \"1.0.0\"\n";
         let p = parse(toml);
-        assert!(p.stdlib_installed.contains("core"));
-        assert!(p.stdlib_installed.contains("array"));
-        assert!(!p.stdlib_installed.contains("gui"));
+        assert!(p.is_stdlib_installed("core"));
+        assert!(p.is_stdlib_installed("array"));
+        assert!(!p.is_stdlib_installed("gui"));
         // stdlib names absent from the old file are neither installed nor removed
-        assert!(p.stdlib_removed.is_empty());
+        assert!(removed_set(&p).is_empty());
         // unknown names are preserved as external
         assert_eq!(p.external.get("foo"), Some(&ver("1.0.0")));
     }
@@ -795,11 +813,11 @@ mod pure {
                     mywidgets = \"1.0.0\"\n";
         let p = parse(toml);
         // dead names dropped, sys installed in their place
-        assert!(p.stdlib_installed.contains("sys"));
+        assert!(p.is_stdlib_installed("sys"));
         assert!(!p.external.contains_key("fs"));
         assert!(!p.external.contains_key("net"));
         assert!(!p.external.contains_key("time"));
-        assert!(!p.stdlib_removed.contains("sys"));
+        assert!(!p.is_stdlib_removed("sys"));
         // a real third-party package is still preserved
         assert_eq!(p.external.get("mywidgets"), Some(&ver("1.0.0")));
     }
@@ -809,7 +827,7 @@ mod pure {
         let toml = "[packages]\ncore = \"0.4.0\"\ngui = { path = \"/local/gui\" }\n";
         let p = parse(toml);
         // stdlib path override is dropped; treated as a plain installed stdlib
-        assert!(p.stdlib_installed.contains("gui"));
+        assert!(p.is_stdlib_installed("gui"));
         assert!(!p.external.contains_key("gui"));
     }
 
@@ -822,31 +840,30 @@ mod pure {
         assert!(e.to_string().contains("relative"), "{e}");
         // an old file's stdlib override is dropped whatever it names
         let p = parse("[packages]\ncore = \"0.4.0\"\ngui = { path = \"../gui\" }\n");
-        assert!(p.stdlib_installed.contains("gui"));
+        assert!(p.is_stdlib_installed("gui"));
     }
 
     #[test]
     fn core_cannot_be_removed() {
-        let mut p = Packages {
-            stdlib_installed: BTreeSet::new(),
-            stdlib_removed: sset(&["core"]),
-            external: BTreeMap::new(),
-        };
-        p.enforce_invariants();
-        assert!(p.stdlib_installed.contains("core"));
-        assert!(!p.stdlib_removed.contains("core"));
+        let mut p = Packages::default();
+        assert!(!p.remove_stdlib("core"));
+        assert!(p.is_stdlib_installed("core"));
+        assert!(!p.is_stdlib_removed("core"));
+        let p = parse("[stdlib]\ninstalled = []\nremoved = [\"core\"]\n");
+        assert!(p.is_stdlib_installed("core"));
+        assert!(!p.is_stdlib_removed("core"));
     }
 
     #[test]
     fn roundtrip_v2() {
-        let p = Packages {
-            stdlib_installed: sset(&["array", "core"]),
-            stdlib_removed: sset(&["gui"]),
-            external: ext(&[
+        let p = pkgs_with(
+            &["array", "core"],
+            &["gui"],
+            ext(&[
                 ("widgets", ver("1.2.3")),
                 ("local", PackageEntry::Path(std::env::temp_dir().join("local"))),
             ]),
-        };
+        );
         let s = to_toml_string(&p).unwrap();
         assert!(s.contains("[stdlib]"));
         // already v2 -> parsed without migration
@@ -855,11 +872,7 @@ mod pure {
 
     #[test]
     fn roundtrip_empty_removed() {
-        let p = Packages {
-            stdlib_installed: sset(&["core"]),
-            stdlib_removed: BTreeSet::new(),
-            external: BTreeMap::new(),
-        };
+        let p = pkgs_with(&["core"], &[], BTreeMap::new());
         let s = to_toml_string(&p).unwrap();
         assert!(s.contains("removed"));
         assert_eq!(parse(&s), p);
@@ -896,11 +909,7 @@ anyhow = \"1\"\n";
 
     #[test]
     fn plan_empty_when_nothing_changed() {
-        let pkgs = Packages {
-            stdlib_installed: sset(&["core", "array"]),
-            stdlib_removed: BTreeSet::new(),
-            external: BTreeMap::new(),
-        };
+        let pkgs = pkgs_with(&["core", "array"], &[], BTreeMap::new());
         let plan = compute_update_plan(
             "0.9.0",
             "0.9.0",
@@ -914,14 +923,14 @@ anyhow = \"1\"\n";
 
     #[test]
     fn plan_detects_shell_new_and_external() {
-        let pkgs = Packages {
-            stdlib_installed: sset(&["core"]),
-            stdlib_removed: sset(&["xls"]),
-            external: ext(&[
+        let pkgs = pkgs_with(
+            &["core"],
+            &["xls"],
+            ext(&[
                 ("widgets", ver("1.2.0")),
                 ("local", PackageEntry::Path(PathBuf::from("/x"))),
             ]),
-        };
+        );
         // math is new; xls is already removed
         let src = sset(&["core", "math", "xls"]);
         let mut latest = BTreeMap::new();
@@ -949,11 +958,7 @@ anyhow = \"1\"\n";
 
     #[test]
     fn apply_accept_all_with_bump() {
-        let mut pkgs = Packages {
-            stdlib_installed: sset(&["core"]),
-            stdlib_removed: BTreeSet::new(),
-            external: ext(&[("widgets", ver("1.2.0"))]),
-        };
+        let mut pkgs = pkgs_with(&["core"], &[], ext(&[("widgets", ver("1.2.0"))]));
         let plan = UpdatePlan {
             shell: Some(ShellBump {
                 current: "0.9.0".to_compact_string(),
@@ -974,18 +979,14 @@ anyhow = \"1\"\n";
         };
         let bv = apply_selection("0.9.0", &plan, &sel, &mut pkgs);
         assert_eq!(bv, "0.10.0");
-        assert!(pkgs.stdlib_installed.contains("math"));
-        assert!(pkgs.stdlib_removed.contains("time"));
+        assert!(pkgs.is_stdlib_installed("math"));
+        assert!(pkgs.is_stdlib_removed("time"));
         assert_eq!(pkgs.external.get("widgets"), Some(&ver("1.5.0")));
     }
 
     #[test]
     fn apply_shell_declined_keeps_new_pending() {
-        let mut pkgs = Packages {
-            stdlib_installed: sset(&["core"]),
-            stdlib_removed: BTreeSet::new(),
-            external: ext(&[("widgets", ver("1.2.0"))]),
-        };
+        let mut pkgs = pkgs_with(&["core"], &[], ext(&[("widgets", ver("1.2.0"))]));
         let plan = UpdatePlan {
             shell: Some(ShellBump {
                 current: "0.9.0".to_compact_string(),
@@ -1006,8 +1007,7 @@ anyhow = \"1\"\n";
         let bv = apply_selection("0.9.0", &plan, &sel, &mut pkgs);
         assert_eq!(bv, "0.9.0");
         // new stdlib stays pending (neither installed nor removed)
-        assert!(!pkgs.stdlib_installed.contains("math"));
-        assert!(!pkgs.stdlib_removed.contains("math"));
+        assert!(!pkgs.is_stdlib_tracked("math"));
         // external update still applied
         assert_eq!(pkgs.external.get("widgets"), Some(&ver("1.5.0")));
     }
@@ -1074,13 +1074,13 @@ anyhow = \"1\"\n";
 
     #[test]
     fn build_plan_features_exclude_core_sorted() {
-        let pkgs = Packages {
-            stdlib_installed: sset(&["core", "str", "json", "sys"]),
-            external: ext(&[("widgets", ver("1.0.0"))]),
-            ..Default::default()
-        };
+        let pkgs = pkgs_with(
+            &["core", "str", "json", "sys"],
+            &[],
+            ext(&[("widgets", ver("1.0.0"))]),
+        );
         let plan = pkgs.build_plan();
-        // sorted (from a BTreeSet), core excluded (always compiled, not a feature)
+        // sorted (from a BTreeMap), core excluded (always compiled, not a feature)
         assert_eq!(plan.features, ["json", "str", "sys"].map(String::from).to_vec());
         assert_eq!(plan.external, ext(&[("widgets", ver("1.0.0"))]));
     }
@@ -1119,17 +1119,20 @@ krb5_iov = [\"graphix-package-sys?/krb5_iov\", \"graphix-package-http?/krb5_iov\
     #[test]
     fn an_added_package_reinstalls_what_it_depends_on() {
         let edges = feature_edges(FEATURES_TOML).unwrap();
-        let mut pkgs = Packages {
-            stdlib_installed: sset(&["core", "str", "tui", "array"]),
-            stdlib_removed: sset(&["sys", "json", "hbs"]),
-            ..Default::default()
-        };
+        let mut pkgs = pkgs_with(
+            &["core", "str", "tui", "array"],
+            &["sys", "json", "hbs"],
+            BTreeMap::new(),
+        );
         assert_eq!(
             reinstall_dependencies(&mut pkgs, &edges),
             vec![CompactString::from("sys")]
         );
-        assert_eq!(pkgs.stdlib_installed, sset(&["core", "str", "tui", "array", "sys"]));
-        assert_eq!(pkgs.stdlib_removed, sset(&["json", "hbs"]));
+        assert_eq!(
+            pkgs.stdlib_installed_set(),
+            sset(&["core", "str", "tui", "array", "sys"])
+        );
+        assert_eq!(removed_set(&pkgs), sset(&["json", "hbs"]));
     }
 
     /// An external package `foo` whose own dependencies reach str and,
@@ -1172,17 +1175,14 @@ krb5_iov = [\"graphix-package-sys?/krb5_iov\", \"graphix-package-http?/krb5_iov\
             BTreeMap::from([("foo".into(), PackageEntry::Version("0.1".into()))]);
         let reached = registered_by_external(&metadata, &external).unwrap();
         assert_eq!(reached, sset(&["foo", "str", "array", "core"]));
-        let mut pkgs = Packages {
-            stdlib_installed: sset(&["core", "tui"]),
-            stdlib_removed: sset(&["str", "array", "json", "sqlite"]),
-            external,
-        };
+        let mut pkgs =
+            pkgs_with(&["core", "tui"], &["str", "array", "json", "sqlite"], external);
         assert_eq!(
             reinstall_registered(&mut pkgs, &reached),
             vec![CompactString::from("array"), CompactString::from("str")]
         );
-        assert_eq!(pkgs.stdlib_installed, sset(&["core", "tui", "str", "array"]));
-        assert_eq!(pkgs.stdlib_removed, sset(&["json", "sqlite"]));
+        assert_eq!(pkgs.stdlib_installed_set(), sset(&["core", "tui", "str", "array"]));
+        assert_eq!(removed_set(&pkgs), sset(&["json", "sqlite"]));
     }
 
     /// The shell is built with graphix-package 0.9; foo reaches 0.8
@@ -1687,5 +1687,432 @@ mod lockfile {
         fs::write(&bad_lock, "not valid toml [[[").unwrap();
         assert!(!seed_lockfile(&bad_lock, &src4).await.unwrap());
         assert_eq!(fs::read_to_string(src4.join("Cargo.lock")).unwrap(), shipped);
+    }
+}
+
+#[cfg(unix)]
+mod command_tests {
+    use super::super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_cached_shell(
+        cargo_home: &Path,
+        version: &str,
+        extra_stdlib: &[&str],
+        shipped_lock: Option<&str>,
+    ) -> PathBuf {
+        let dir = cargo_home
+            .join("registry/src/index")
+            .join(format!("graphix-shell-{version}"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut features = String::from(
+            "[features]\n\
+             default = [\"all\"]\n\
+             all = [\"str\", \"sys\", \"json\"]\n\
+             str = [\"dep:graphix-package-str\"]\n\
+             sys = [\"dep:graphix-package-sys\"]\n\
+             json = [\"dep:graphix-package-json\", \"sys\"]\n",
+        );
+        let mut deps = format!(
+            "[dependencies]\n\
+             graphix-package = \"{version}\"\n\
+             graphix-package-core = \"{version}\"\n\
+             graphix-package-str = {{ version = \"{version}\", optional = true }}\n\
+             graphix-package-sys = {{ version = \"{version}\", optional = true }}\n\
+             graphix-package-json = {{ version = \"{version}\", optional = true }}\n"
+        );
+        for extra in extra_stdlib {
+            features.push_str(&format!("{extra} = [\"dep:graphix-package-{extra}\"]\n"));
+            deps.push_str(&format!(
+                "graphix-package-{extra} = {{ version = \"{version}\", optional = true }}\n"
+            ));
+        }
+        let manifest = format!(
+            "[package]\n\
+             name = \"graphix-shell\"\n\
+             version = \"{version}\"\n\
+             edition = \"2024\"\n\n\
+             {features}\n\
+             {deps}"
+        );
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        if let Some(lock) = shipped_lock {
+            std::fs::write(dir.join("Cargo.lock"), lock).unwrap();
+        }
+        dir
+    }
+
+    fn write_stub_cargo(
+        dir: &Path,
+        metadata_json: &str,
+        built_bin: &Path,
+        fail_build: bool,
+        mutate_lock_on_metadata: bool,
+    ) -> PathBuf {
+        let meta_file = dir.join("stub-meta.json");
+        std::fs::write(&meta_file, metadata_json).unwrap();
+        let script = dir.join("stub-cargo");
+        let built = built_bin.display();
+        let meta = meta_file.display();
+        let mutate = if mutate_lock_on_metadata {
+            "printf '# mutated-by-metadata\\n' >> Cargo.lock\n"
+        } else {
+            ""
+        };
+        let build_body = if fail_build {
+            "exit 1\n".to_string()
+        } else {
+            format!(
+                "ver=$(sed -n 's/^version = \"\\([^\"]*\\)\"/\\1/p' Cargo.toml | head -n1)\n\
+                 printf 'built-version:%s\\n' \"$ver\" > \"{built}\"\n\
+                 printf '{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"graphix\",\"kind\":[\"bin\"]}},\"executable\":\"{built}\"}}\\n'\n\
+                 exit 0\n"
+            )
+        };
+        let body = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               metadata)\n\
+                 {mutate}\
+                 cat \"{meta}\"\n\
+                 exit 0\n\
+                 ;;\n\
+               build)\n\
+                 {build_body}\
+                 ;;\n\
+               *)\n\
+                 exit 2\n\
+                 ;;\n\
+             esac\n"
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        script
+    }
+
+    fn make_pm(
+        tmp: &Path,
+        version: &str,
+        exe: PathBuf,
+        cargo: PathBuf,
+        cargo_home: PathBuf,
+    ) -> GraphixPM {
+        let cratesio = AsyncClient::new(
+            "Graphix Package Tests <eestokes@pm.me>",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        GraphixPM {
+            cratesio,
+            cargo: Some(cargo),
+            version: version.into(),
+            exe: Some(exe),
+            data_dir: tmp.join("data"),
+            cargo_home: Some(cargo_home),
+            target_dir: tmp.join("target"),
+        }
+    }
+
+    fn simple_metadata(shell_ver: &str, external_crates: &[&str]) -> String {
+        let mut pkgs = vec![
+            serde_json::json!({"id": "shell", "name": "graphix-shell", "version": shell_ver}),
+            serde_json::json!({"id": "gp", "name": "graphix-package", "version": shell_ver}),
+        ];
+        let mut root_deps =
+            vec![serde_json::json!({"pkg": "gp", "dep_kinds": [{"kind": null}]})];
+        let mut nodes = vec![serde_json::json!({"id": "gp", "deps": []})];
+        for name in external_crates {
+            let id = format!("ext-{name}");
+            pkgs.push(serde_json::json!({
+                "id": id,
+                "name": format!("graphix-package-{name}"),
+                "version": "1.0.0"
+            }));
+            root_deps.push(serde_json::json!({"pkg": id, "dep_kinds": [{"kind": null}]}));
+            nodes.push(serde_json::json!({
+                "id": id,
+                "deps": [{"pkg": "gp", "dep_kinds": [{"kind": null}]}]
+            }));
+        }
+        nodes.insert(0, serde_json::json!({"id": "shell", "deps": root_deps}));
+        serde_json::json!({
+            "packages": pkgs,
+            "resolve": { "root": "shell", "nodes": nodes }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn list_and_new_do_not_require_cargo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let mut pkgs = Packages::default();
+        pkgs.install_stdlib("str");
+        pkgs.remove_stdlib("gui");
+        write_packages_in(&data_dir, &pkgs).await.unwrap();
+        // list_packages_in reads the record directly with no GraphixPM or cargo lookup
+        list_packages_in(&data_dir).await.unwrap();
+        // GraphixPM::new defers cargo/exe/cargo_home lookups until a build needs them
+        let mut pm = GraphixPM::new("0.9.0").await.unwrap();
+        assert!(pm.cargo.is_none());
+        assert!(pm.exe.is_none());
+        assert!(pm.cargo_home.is_none());
+        pm.data_dir = data_dir;
+        pm.list().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_packages_refuses_unnameable_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pm = make_pm(
+            tmp.path(),
+            "0.9.0",
+            tmp.path().join("bin/graphix"),
+            tmp.path().join("missing-cargo"),
+            tmp.path().join("cargo-home"),
+        );
+        for (name, why) in
+            [("2d", "must match"), ("select", "reserved word"), ("Foo", "must match")]
+        {
+            let err = pm
+                .add_packages(&[PackageId::new(name, Some("0.1.0"))], true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(why), "{name}: {err}");
+        }
+        assert!(!pm.data_dir.join("packages.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn build_standalone_without_override_from_target_dir_and_over_running_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        write_cached_shell(&cargo_home, "0.9.0", &[], None);
+
+        // Place pm.exe inside a Cargo target directory marker: build_standalone
+        // never replaces the running shell and must succeed without an override.
+        let target_marker_dir = tmp.path().join("ws-target/debug");
+        std::fs::create_dir_all(&target_marker_dir).unwrap();
+        std::fs::write(tmp.path().join("ws-target/.rustc_info.json"), "{}").unwrap();
+        let exe = target_marker_dir.join("graphix");
+        std::fs::write(&exe, "shell-exe").unwrap();
+
+        let pkg_dir = tmp.path().join("graphix-package-mytool");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("Cargo.toml"),
+            "[package]\nname = \"graphix-package-mytool\"\nversion = \"0.1.0\"\n\
+             [dependencies]\ngraphix-package-core = \"0.9.0\"\n",
+        )
+        .unwrap();
+
+        let built_bin = tmp.path().join("stub-built");
+        let stub = write_stub_cargo(
+            tmp.path(),
+            &simple_metadata("0.9.0", &["mytool"]),
+            &built_bin,
+            false,
+            false,
+        );
+        let pm = make_pm(tmp.path(), "0.9.0", exe, stub, cargo_home);
+
+        pm.build_standalone(&pkg_dir, None).await.unwrap();
+        let dest = pkg_dir.join(format!("mytool{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "built-version:0.9.0\n");
+        assert!(!pkg_dir.join(".mytool.new").exists());
+
+        // On Linux, executing an ELF binary holds its inode busy against
+        // in-place writes (ETXTBSY). Staging + rename replaces it cleanly.
+        let mut child = if Path::new("/bin/sleep").is_file() {
+            std::fs::copy("/bin/sleep", &dest).unwrap();
+            Some(std::process::Command::new(&dest).arg("30").spawn().unwrap())
+        } else {
+            None
+        };
+        let second = pm.build_standalone(&pkg_dir, None).await;
+        if let Some(ref mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        second.unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "built-version:0.9.0\n");
+        assert!(!pkg_dir.join(".mytool.new").exists());
+    }
+
+    #[tokio::test]
+    async fn remove_packages_refuses_cascade_on_non_terminal_and_restores_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let shipped_lock =
+            "version = 4\n\n[[package]]\nname = \"graphix-shell\"\nversion = \"0.9.0\"\n";
+        write_cached_shell(&cargo_home, "0.9.0", &[], Some(shipped_lock));
+
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("graphix");
+        std::fs::write(&exe, "old-shell").unwrap();
+
+        let built_bin = tmp.path().join("stub-built");
+        let stub = write_stub_cargo(
+            tmp.path(),
+            &simple_metadata("0.9.0", &["extpkg"]),
+            &built_bin,
+            false,
+            true,
+        );
+        let pm = make_pm(tmp.path(), "0.9.0", exe.clone(), stub, cargo_home);
+
+        let mut pkgs = Packages::default();
+        pkgs.install_stdlib("sys");
+        pkgs.install_stdlib("json");
+        pkgs.install_stdlib("str");
+        pkgs.external.insert("extpkg".into(), PackageEntry::Version("1.0.0".into()));
+        write_packages_in(&pm.data_dir, &pkgs).await.unwrap();
+        let before_toml =
+            std::fs::read_to_string(pm.data_dir.join("packages.toml")).unwrap();
+
+        // Removing `sys` cascades to `json`; without --yes on a non-terminal it refuses.
+        let err = pm
+            .remove_packages_with(&[PackageId::new("sys", None)], false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--yes"), "{err}");
+
+        // The probe restored the unpacked source's Cargo.toml and Cargo.lock, and
+        // left packages.toml and the running exe untouched.
+        let unpacked = pm.data_dir.join("build/graphix-shell-0.9.0");
+        let unpacked_toml = std::fs::read_to_string(unpacked.join("Cargo.toml")).unwrap();
+        assert!(!unpacked_toml.contains("graphix-package-extpkg"), "{unpacked_toml}");
+        assert_eq!(
+            std::fs::read_to_string(unpacked.join("Cargo.lock")).unwrap(),
+            shipped_lock
+        );
+        assert_eq!(
+            std::fs::read_to_string(pm.data_dir.join("packages.toml")).unwrap(),
+            before_toml
+        );
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old-shell");
+
+        // With --yes, both `sys` and its dependent `json` are removed.
+        pm.remove_packages_with(&[PackageId::new("sys", None)], true, false)
+            .await
+            .unwrap();
+        let after = read_packages_in(&pm.data_dir).await.unwrap();
+        assert!(after.is_stdlib_removed("sys"));
+        assert!(after.is_stdlib_removed("json"));
+        assert!(after.is_stdlib_installed("str"));
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "built-version:0.9.0\n");
+    }
+
+    #[tokio::test]
+    async fn failed_build_leaves_packages_toml_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        write_cached_shell(&cargo_home, "0.9.0", &[], None);
+
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("graphix");
+        std::fs::write(&exe, "old-shell").unwrap();
+
+        let built_bin = tmp.path().join("stub-built");
+        let stub = write_stub_cargo(
+            tmp.path(),
+            &simple_metadata("0.9.0", &["newpkg"]),
+            &built_bin,
+            true,
+            false,
+        );
+        let pm = make_pm(tmp.path(), "0.9.0", exe.clone(), stub, cargo_home);
+
+        let mut initial = Packages::default();
+        initial.install_stdlib("str");
+        write_packages_in(&pm.data_dir, &initial).await.unwrap();
+        let before = std::fs::read_to_string(pm.data_dir.join("packages.toml")).unwrap();
+
+        let err = pm
+            .add_packages(&[PackageId::new("newpkg", Some("1.0.0"))], true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cargo build"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(pm.data_dir.join("packages.toml")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old-shell");
+    }
+
+    #[tokio::test]
+    async fn update_builds_against_selected_shell_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        write_cached_shell(&cargo_home, "0.9.0", &[], None);
+        write_cached_shell(&cargo_home, "0.10.0", &["newmod"], None);
+
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("graphix");
+        std::fs::write(&exe, "old-shell").unwrap();
+
+        let built_bin = tmp.path().join("stub-built");
+        let stub = write_stub_cargo(
+            tmp.path(),
+            &simple_metadata("0.9.0", &["extpkg"]),
+            &built_bin,
+            false,
+            false,
+        );
+        let pm = make_pm(tmp.path(), "0.9.0", exe.clone(), stub, cargo_home);
+
+        let mut initial = Packages::default();
+        initial.install_stdlib("str");
+        initial.install_stdlib("sys");
+        initial.install_stdlib("json");
+        initial.external.insert("extpkg".into(), PackageEntry::Version("1.0.0".into()));
+        write_packages_in(&pm.data_dir, &initial).await.unwrap();
+
+        // 1. Decline the shell bump, accept only the external package update:
+        //    update must rebuild against 0.9.0 (NOT the 0.10.0 unpacked to scan stdlib).
+        let ext_latest =
+            BTreeMap::from([("extpkg".to_compact_string(), "2.0.0".to_compact_string())]);
+        pm.update_with(
+            "0.10.0",
+            &ext_latest,
+            UpdateChoice::Fixed(Box::new(|_plan| {
+                Outcome::Apply(Selection {
+                    shell: false,
+                    new_stdlib: BTreeSet::new(),
+                    external: BTreeSet::from(["extpkg".to_compact_string()]),
+                })
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "built-version:0.9.0\n");
+        let after_ext = read_packages_in(&pm.data_dir).await.unwrap();
+        assert_eq!(
+            after_ext.external.get("extpkg"),
+            Some(&PackageEntry::Version("2.0.0".into()))
+        );
+        assert!(!after_ext.is_stdlib_tracked("newmod"));
+
+        // 2. Accept the shell bump and new stdlib package:
+        //    update builds against 0.10.0 and installs `newmod`.
+        let stub2 = write_stub_cargo(
+            tmp.path(),
+            &simple_metadata("0.10.0", &["extpkg"]),
+            &built_bin,
+            false,
+            false,
+        );
+        let pm2 = GraphixPM { cargo: Some(stub2), ..pm };
+        pm2.update_with("0.10.0", &BTreeMap::new(), UpdateChoice::AssumeYes)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "built-version:0.10.0\n");
+        let after_bump = read_packages_in(&pm2.data_dir).await.unwrap();
+        assert!(after_bump.is_stdlib_installed("newmod"));
     }
 }
