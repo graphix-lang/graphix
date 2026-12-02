@@ -2563,7 +2563,6 @@ dependencies = [
  "graphix-package-toml",
  "graphix-package-xls",
  "libc",
- "netidx",
  "netidx-core",
  "netidx-value",
  "parking_lot 0.12.5",
