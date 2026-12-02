@@ -417,20 +417,28 @@ the state of a fix, and Graphix's side.
   waits for every send that passed the open check, so each request is
   dropped and its caller answered with the stop.
 
-## wl-clipboard-rs 0.9.3 (through arboard 3.7.0): a paste waits on the owner with no timeout
+## wl-clipboard-rs 0.9.5 (through arboard 3.7.0): a paste waits on the owner with no timeout
 
 - **Bug.** Under Wayland's data-control protocol, arboard reads the clipboard
   through wl-clipboard-rs, which reads the owner's pipe with `read_to_end` and
-  no deadline. An owner that neither writes nor closes the pipe blocks the
-  read for good. arboard's X11 path gives up after 4 s.
-- **Repro.** Not run; found by reading (review r9 of gui-core-02). A client
-  that offers text and never answers the transfer would show it.
+  no deadline. An owner that neither writes nor closes the pipe (for instance
+  a frozen client) blocks the read for good. arboard's X11 path gives up after
+  4 s per format (up to 6 formats).
+- **Repro.** `design/review-2026-11-16/repro/gui-core-clipboard-lock-wedges-exit.sh`
+  under headless `kwin_wayland --virtual`: a clipboard-owning process stopped
+  with `SIGSTOP` leaves a reading `tokio-rt-worker` blocked in `anon_pipe_read`.
 - **Upstream fix.** A deadline on the read in wl-clipboard-rs, or arboard
   bounding its Wayland read as it bounds the X11 one.
-- **Graphix's side.** Not worked around: no such owner has been seen. If one
-  turns up, a paste in the GUI blocks the window's thread while it holds the
-  process's one clipboard (`gui::clipboard`), and a `gui::clipboard` builtin's
-  call never answers.
+- **Graphix's side.** Mitigated so a blocked read cannot wedge other clipboard
+  operations or shutdown: `stdlib/graphix-package-gui/src/clipboard.rs`
+  (`with_keep_alive`) keeps the static `CLIPBOARD` only as an X11 keep-alive
+  handle and runs each operation on its own `arboard::Clipboard::new()`
+  outside the mutex. Concurrent writes, other reads, and `clipboard::release()`
+  at process exit proceed without waiting on a stuck reader (pin:
+  `clipboard_test::clipboard_op_does_not_hold_keep_alive_lock`). The upstream
+  hang itself is not worked around: a `gui::clipboard::read_*` call against a
+  frozen Wayland owner never answers, and a paste on the GUI window's thread
+  still blocks that thread. Not reported.
 
 ## netidx-core 0.32: `Path::dirnames` walked forward drops a one-level path's own name
 
