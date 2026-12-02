@@ -745,12 +745,6 @@ impl GX {
         out
     }
 
-    // CR claude for claude: [test-gap/low] No test reaches `again`. A `let` cannot read
-    // itself (`let rec x: i64 = x + 1` is refused), so a cycle of reads would have to
-    // pass through a name a lowering made, which `written_reads` splices in, and no
-    // program was found that makes one. Either find the program and pin it, or prove
-    // the reads of lets acyclic and replace the `above` set with the depth bound
-    // alone. Found by reading; not run. (debugger-03)
     /// Why `id` stands as it does: its source and what that reads, each
     /// read with no value followed to its own source.
     fn why(

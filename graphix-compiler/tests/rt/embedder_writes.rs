@@ -7,7 +7,6 @@ use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{BindId, Scope, expr::ModPath, rep};
 use netidx_value::Value;
 use poolshark::global::GPooled;
-use std::time::Duration;
 use tokio::sync::mpsc;
 
 type Batch = GPooled<Vec<GXEvent>>;
@@ -22,12 +21,12 @@ async fn run(set_first: bool) -> Result<Vec<Value>> {
     let gx: GXHandle = GXConfig::builder(ctx, tx).build()?.start().await?;
     let m = gx.compile(literal!("let s = {a: 1, b: 2}; let r = &mut s.a; s")).await?;
     let sid = m.exprs[2].id;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    gx.wait_idle().await?;
     let env = gx.get_env().await?;
     let s = gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["s"])).await?;
     let r = gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["r"])).await?;
     let cell = r.last.clone().context("r has no value")?.cast_to::<BindId>()?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    gx.wait_idle().await?;
     while rx.try_recv().is_ok() {}
     if set_first {
         gx.set(s.bid, st(10, 20))?;
@@ -36,7 +35,7 @@ async fn run(set_first: bool) -> Result<Vec<Value>> {
         gx.set_deref(cell, Value::I64(5))?;
         gx.set(s.bid, st(10, 20))?;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    gx.wait_idle().await?;
     let mut vs = vec![];
     while let Ok(mut b) = rx.try_recv() {
         for e in b.drain(..) {
