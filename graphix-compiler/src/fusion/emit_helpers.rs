@@ -1158,7 +1158,7 @@ fn graphix_list_match(v: ManuallyDrop<TagValue>, k: usize, exact: u8) -> u8 {
             if exact != 0 {
                 list::is_nil(cur) as u8
             } else {
-                1
+                (list::is_nil(cur) || list::split(cur).is_some()) as u8
             }
         }
     });
@@ -2566,6 +2566,42 @@ fn graphix_struct_get_value(bits: u64, sorted_idx: usize) -> TagValue {
     TagValue::fired(
         struct_field(unsafe { va_ref(&bits) }, sorted_idx).cloned().unwrap_or(Value::Null),
     )
+}
+
+/// Copy the struct `bits`, replacing every field whose name appears in
+/// `pairs_buf` (`[name0, val0, ...]`, consumed). Returns the empty array
+/// when `bits` is an empty tainted placeholder.
+fn graphix_struct_with_entries(
+    bits: u64,
+    pairs_buf: *mut LPooled<Vec<Value>>,
+) -> u64 {
+    let mut repls: LPooled<Vec<(arcstr::ArcStr, Value)>> = LPooled::take();
+    {
+        let mut pairs = unsafe { (*pairs_buf).drain(..) };
+        while let (Some(k), Some(v)) = (pairs.next(), pairs.next()) {
+            if let Value::String(name) = k {
+                repls.push((name, v));
+            }
+        }
+    }
+    unsafe { buf_give(pairs_buf) };
+    let src = unsafe { va_ref(&bits) };
+    if src.len() <= rep::STRUCT_BASE {
+        return va_bits(EMPTY_ARR.clone());
+    }
+    let out = ValArray::from_iter_exact(src.iter().enumerate().map(|(i, slot)| {
+        if i < rep::STRUCT_BASE {
+            return slot.clone();
+        }
+        if let Some((name, _)) = rep::field(slot)
+            && let Some(pos) = repls.iter().position(|(rn, _)| rn == name)
+        {
+            let (rn, rv) = repls.swap_remove(pos);
+            return rep::make_field(rn, rv);
+        }
+        slot.clone()
+    }));
+    va_bits(out)
 }
 
 }

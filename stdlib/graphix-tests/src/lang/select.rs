@@ -4286,7 +4286,7 @@ run!(guard_beyond_sixty_four_arms, guard_beyond_sixty_four_arms(), |v: Result<
     &Value,
 >| {
     matches!(v, Ok(Value::I64(0)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // An arm input that went bottom while its arm slept is bottom at the
 // wake: the inner select sets its resident bottom instead of riding 7.

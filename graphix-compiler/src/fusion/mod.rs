@@ -2047,15 +2047,12 @@ fn build_region(
     drop(phase);
     if let Some(spec) = lambdas.collided {
         ctx.fusion.emission()?.forget_attempt();
-        // CR claude for claude: [bug/medium] The collision is recorded against the
-        // colliding call site, which sits in a callee's body. native_residue looks only
-        // at nodes under its target, so `#[native]` on the region reports "the
-        // node-walk computes `(array::map(xs, g), array::map(ys, g))`" and names no
-        // blocker (graphix-fuzz run shows the real reason). Also record the failure
-        // against the region root (`node.spec()`), naming the colliding site in the
-        // reason. The refused id the feeder retry reads can stay as it is. probe:
-        // design/review-2026-11-16/repro/tests-fusion-two-instances-region-refused.sh
-        // (tests-fusion-04)
+        if node.spec().id != spec.id {
+            let reason = format_compact!(
+                "two instances in one region call `{spec}`'s lambda apart"
+            );
+            ctx.fusion.record_failure(node.spec(), &reason);
+        }
         return refuse(
             ctx,
             spec,

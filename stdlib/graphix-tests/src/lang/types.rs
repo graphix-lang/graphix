@@ -16646,7 +16646,7 @@ run!(
   (f(true, {x: 1, z: 5}, {a: 7, x: 2}), f(false, {x: 1, z: 5}, {a: 7, x: 2}))
 }"#,
     prints("[[[\"x\", i64:9], [\"z\", i64:5]], [[\"a\", i64:7], [\"x\", i64:9]]]");
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 run!(

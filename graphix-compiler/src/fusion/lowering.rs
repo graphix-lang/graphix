@@ -17,7 +17,9 @@ use crate::{
             try_freeze_for_abi_normalized,
         },
     },
-    node::{bind::Bind, callsite::CallSite, lambda::GXLambda},
+    node::{
+        bind::Bind, callsite::CallSite, lambda::GXLambda, pattern::StructPatternNode,
+    },
     profile::{self, Phase},
     typ::{Brief, FnArgKind, FnArgType, FnType, Type, TypeRef},
 };
@@ -584,26 +586,115 @@ pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
     Some(Value::Map(map))
 }
 
-/// Whether a value of an abstract type, or of `Any`, can pass through a
-/// kernel built from `n`, its callees included: a core-trait impl may
-/// run on it.
-// CR claude for claude: [perf/medium] This is true for any node whose type holds an
-// abstract, so FusedKernel::update runs every such kernel under with_display_hooks.
-// core's `impl<'a> Cast for Transparent<'a>` makes coretraits::hooks_live true in every
-// program, so each run clones the Env and takes the value-hook loan, and par_loop::run
-// then runs every loop in order. A kernel that only carries an abstract value (a map
-// over `(Tok, i64)` reading the i64) never forks, even under GRAPHIX_PAR=force, though
-// nothing in it can reach a core-trait impl. Ask instead whether a node dispatches
-// through a hook: an equality, ordering, hash (map key), print or cast, or a builtin
-// fast call, over a type holding an abstract or Any. Then pin that a kernel carrying an
-// abstract value forks. probe:
-// design/review-2026-11-16/repro/f-kernel-abstract-blocks-fork.sh (f-kernel-01)
+/// Whether a kernel built from `n`, its callees included, has any node
+/// that can dispatch through a core-trait value hook (equality, ordering,
+/// map key hashing/ordering, print, cast, or a builtin call) over a type
+/// holding an abstract type or `Any`. Carrying an abstract value without
+/// dispatching a hook through it does not need the hook loan.
 pub(crate) fn meets_abstract(n: &Node, env: &Env) -> bool {
     let mut meets = false;
     fusion::for_each_reachable_node(n, &mut |x| {
-        meets = meets || x.typ().holds_abstract(env)
+        if meets {
+            return;
+        }
+        meets = match x.view() {
+            NodeView::Eq(e) => {
+                e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
+            }
+            NodeView::Ne(e) => {
+                e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
+            }
+            NodeView::Lt(e) => {
+                e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
+            }
+            NodeView::Gt(e) => {
+                e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
+            }
+            NodeView::Lte(e) => {
+                e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
+            }
+            NodeView::Gte(e) => {
+                e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
+            }
+            NodeView::Map(m) => {
+                m.n.chunks_exact(2).any(|kv| kv[0].typ().holds_abstract(env))
+            }
+            NodeView::MapRef(m) => {
+                m.key.typ().holds_abstract(env)
+                    || map_key_holds_abstract(m.source.typ(), env)
+            }
+            NodeView::MapQ(_) => map_key_holds_abstract(x.typ(), env),
+            NodeView::TypeCast(tc) => {
+                tc.n.typ().holds_abstract(env) || tc.target.holds_abstract(env)
+            }
+            NodeView::StringInterpolate(si) => {
+                si.args.iter().any(|a| a.typ().holds_abstract(env))
+            }
+            NodeView::Select(sel) => {
+                sel.arg.node.typ().holds_abstract(env)
+                    && sel
+                        .arms
+                        .iter()
+                        .any(|(p, _)| pattern_has_literal(&p.structure_predicate))
+            }
+            NodeView::CallSite(cs) => {
+                if matches!(cs.resolved_apply(), Some(ApplyView::Lambda(_))) {
+                    false
+                } else {
+                    let mut hit = cs.typ().holds_abstract(env);
+                    if !hit {
+                        each_arg_node(cs, &mut |a| {
+                            hit |= a.typ().holds_abstract(env);
+                        });
+                    }
+                    hit
+                }
+            }
+            _ => false,
+        };
     });
     meets
+}
+
+fn pattern_has_literal(pat: &StructPatternNode) -> bool {
+    crate::stack::ensure_sufficient(|| match pat {
+        StructPatternNode::Literal { .. } => true,
+        StructPatternNode::Ignore | StructPatternNode::Bind(_) => false,
+        StructPatternNode::Slice { binds, .. }
+        | StructPatternNode::Variant { binds, .. } => {
+            binds.iter().any(pattern_has_literal)
+        }
+        StructPatternNode::SlicePrefix { prefix, .. } => {
+            prefix.iter().any(pattern_has_literal)
+        }
+        StructPatternNode::SliceSuffix { suffix, .. } => {
+            suffix.iter().any(pattern_has_literal)
+        }
+        StructPatternNode::Struct { binds, .. } => {
+            binds.iter().any(|(_, _, sub)| pattern_has_literal(sub))
+        }
+        StructPatternNode::Abstract { bind, .. } => pattern_has_literal(bind),
+        StructPatternNode::Or { alts } => alts.iter().any(pattern_has_literal),
+    })
+}
+
+fn map_key_holds_abstract(typ: &Type, env: &Env) -> bool {
+    fn walk(t: &Type, env: &Env, seen: &mut ahash::AHashSet<(ModPath, ModPath)>) -> bool {
+        crate::stack::ensure_sufficient(|| {
+            t.with_deref(|r| match r {
+                Some(Type::Map(m)) => m.key.holds_abstract(env),
+                Some(Type::Any) => true,
+                Some(Type::Set(ms)) => ms.iter().any(|m| walk(m, env, seen)),
+                Some(Type::Ref(tr)) => {
+                    seen.insert((tr.scope.clone(), tr.name.clone()))
+                        && t.lookup_ref_peek(env)
+                            .is_ok_and(|inner| walk(&inner, env, seen))
+                }
+                _ => false,
+            })
+        })
+    }
+    walk(typ, env, &mut LPooled::take())
 }
 
 /// Expand named types to their definitions through composites so

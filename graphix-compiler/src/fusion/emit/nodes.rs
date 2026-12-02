@@ -1155,60 +1155,85 @@ pub(crate) fn emit_struct_new_node(
 
 /// `{ source with f: v, ... }`: a new struct copying the source's sorted
 /// pairs, reading unchanged fields from the source and emitting each
-/// replacement. `Replace.index` is the field's sorted position. The bufs
-/// and an owned source are registered for pending-exit cleanup so a
+/// replacement. `Replace.index` is the field's sorted position when the
+/// source is one struct shape; over a union of structs (whose field sets
+/// may differ), `graphix_struct_with_entries` replaces by field name. The
+/// bufs and an owned source are registered for pending-exit cleanup so a
 /// may-bottom replacement does not leak them.
 pub(crate) fn emit_struct_with_node(
     cx: &mut BodyCx,
     source: &Node,
     replace: &[crate::node::data::Replace],
 ) -> Result<CompiledExpr> {
-    // Cloned out of the deref before emitting (lock discipline).
-    let fields: poolshark::local::LPooled<Vec<(ArcStr, Type)>> =
-        resolve_node_typ(cx.ctx, source.typ()).with_deref(|t| match t {
-            Some(Type::Struct(flds)) => {
-                Ok(flds.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect())
+    let frozen = freeze_node_typ(cx.ctx, source.typ()).ok_or_else(|| {
+        anyhow!("emit_clif: struct-with source {} doesn't freeze", source.typ())
+    })?;
+    let single_fields: Option<poolshark::local::LPooled<Vec<(ArcStr, Type)>>> =
+        match &frozen {
+            Type::Struct(flds) if replace.iter().all(|r| r.index.is_some()) => {
+                Some(flds.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect())
             }
-            _ => Err(anyhow!("emit_clif: struct-with source isn't a struct")),
-        })?;
-    if let Some(r) = replace.iter().find(|r| r.index.is_none()) {
-        bail!("emit_clif: struct-with field {} has no place in the source", r.name)
-    }
+            Type::Struct(_) => None,
+            t if all_union_members(t, |m| matches!(m, Type::Struct(_))) => None,
+            _ => bail!("emit_clif: struct-with source isn't a struct"),
+        };
     let arr = emit_accessor_source_node(cx, source, AbiKind::Struct)?;
     let (arr_ptr, src_disc) = (arr.ptr, arr.disc);
     // A tainted source does not abort: the reads below are guarded and
     // its taint folds into the result. An owned source is held so a
     // bottom-abort before the finalize frees it.
     arr.hold(cx);
-    let cap = cx.b.ins().iconst(types::I64, fields.len() as i64 + 1);
-    let outer = open_value_buf(cx, cap)?;
-    push_marker(cx, outer, rep::Kind::Struct)?;
     // Fires iff the source or any replacement fired.
     let mut field_discs: SmallVec<[ClifValue; 8]> = smallvec![src_disc];
-    // a field's `[name, value]` pair is an unmarked array
-    let pair = Type::Array(triomphe::Arc::new(Type::Any));
-    for (i, (name, _)) in fields.iter().enumerate() {
-        match replace.iter().find(|r| r.index == Some(i)) {
-            Some(r) => {
-                let disc = push_struct_pair(cx, outer, name, |cx, pair| {
-                    emit_push_field_node(cx, pair, &r.n)
-                })?;
-                field_discs.push(disc);
+    let payload = match single_fields {
+        Some(fields) => {
+            let cap = cx.b.ins().iconst(types::I64, fields.len() as i64 + 1);
+            let outer = open_value_buf(cx, cap)?;
+            push_marker(cx, outer, rep::Kind::Struct)?;
+            // a field's `[name, value]` pair is an unmarked array
+            let pair = Type::Array(triomphe::Arc::new(Type::Any));
+            for (i, (name, _)) in fields.iter().enumerate() {
+                match replace.iter().find(|r| r.index == Some(i)) {
+                    Some(r) => {
+                        let disc = push_struct_pair(cx, outer, name, |cx, pair| {
+                            emit_push_field_node(cx, pair, &r.n)
+                        })?;
+                        field_discs.push(disc);
+                    }
+                    // a kept field's `[name, value]` pair is the source's, shared
+                    None => {
+                        let idx =
+                            cx.b.ins()
+                                .iconst(types::I64, (crate::rep::STRUCT_BASE + i) as i64);
+                        // Guarded: a tainted source's placeholder has no fields.
+                        let cv = emit_taint_guarded_read(cx, src_disc, &pair, |cx| {
+                            let read = ElementRead::ArrayIndex;
+                            compile_element_read(cx.b, arr_ptr, idx, &pair, read, cx.ctx)
+                        })?;
+                        scaffold::push_field(
+                            cx,
+                            outer,
+                            cv,
+                            &pair,
+                            CompositeSource::Owned,
+                        )?;
+                    }
+                }
             }
-            // a kept field's `[name, value]` pair is the source's, shared
-            None => {
-                let idx =
-                    cx.b.ins().iconst(types::I64, (crate::rep::STRUCT_BASE + i) as i64);
-                // Guarded: a tainted source's placeholder has no fields.
-                let cv = emit_taint_guarded_read(cx, src_disc, &pair, |cx| {
-                    let read = ElementRead::ArrayIndex;
-                    compile_element_read(cx.b, arr_ptr, idx, &pair, read, cx.ctx)
-                })?;
-                scaffold::push_field(cx, outer, cv, &pair, CompositeSource::Owned)?;
-            }
+            finalize_valarray(cx, outer)?
         }
-    }
-    let payload = finalize_valarray(cx, outer)?;
+        None => {
+            let cap = cx.b.ins().iconst(types::I64, (replace.len() * 2) as i64);
+            let pairs_buf = open_value_buf(cx, cap)?;
+            for r in replace {
+                let name_ptr = cx.interned_str(&r.name)?;
+                cx.call_helper("graphix_value_buf_push_arcstr", &[pairs_buf, name_ptr])?;
+                field_discs.push(emit_push_field_node(cx, pairs_buf, &r.n)?);
+            }
+            close_buf(cx);
+            cx.call_helper("graphix_struct_with_entries", &[arr_ptr, pairs_buf])?[0]
+        }
+    };
     arr.drop_held(cx)?;
     let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
     let disc = propagate_flags(cx.b, base, &field_discs);
@@ -1237,37 +1262,35 @@ pub(crate) fn emit_variant_new_node(
     Ok(CompiledExpr::new(disc, bits))
 }
 
+fn all_union_members(t: &Type, mut pred: impl FnMut(&Type) -> bool) -> bool {
+    match t {
+        Type::Set(ms) if !ms.is_empty() => ms.iter().all(|m| pred(m)),
+        _ => false,
+    }
+}
+
 fn emit_accessor_source_node(
     cx: &mut BodyCx,
     source: &Node,
     want: AbiKind,
 ) -> Result<ArraySrc> {
-    // CR claude for claude: [perf/medium] A field read or functional update over a
-    // union of same-shape tuples, structs or errors never fuses. This check refuses any
-    // source that is not a bare Tuple/Struct, and emit_struct_with_node refuses a union
-    // outright. So `#[native] t.0` over `[(i64, `V(i64)), (i64, `W)]` is refused, and
-    // so are `s.a` and `{s with a: 7}` over a struct union and `e.0` over an Error
-    // union, while the node-walk answers each. Eric favoured reading such fields
-    // (cr-discuss #27), noting that a struct field's index can differ between members.
-    // Fix: accept a union source whose members all hold the read position at one index
-    // (always for a tuple's `.N` and an Error's `.0`; for a struct field only when its
-    // sorted index agrees in every member), read it from the union's encoded value, and
-    // otherwise keep a refusal that names the misaligned members. probe:
-    // design/review-2026-11-16/repro/x-rerun-3-union-field-native.sh (x-rerun-3-03)
-    // CR claude for claude: [perf/medium] A field read, a tuple index and a struct-with
-    // over a union of one-shape composites never fuse: this check wants a Struct/Tuple
-    // ABI kind and a union has neither. A let or parameter destructure over one fails
-    // the same way in the select emitter ('not lowerable'). The single-arm select the
-    // checker treats them as (`select v { (x, y) => .. }`, `T as {a, ..}`) fuses.
-    // Ordinary code hits it: `array::map(xs, |x| x.n)` over `[{act: `A, n: 1}, {act:
-    // `B, n: 2}]`, and `r.d.name` where a select joins `{d: Dom}` with `{d: {name:
-    // "y"}}`, which the checker keeps as a two-member union. Each node-walks its whole
-    // enclosing region. Lower these accessors through the select's member dispatch,
-    // reading at each member's sorted index, then flip the union_field_*
-    // FuseExpect::None pins in tuples_structs.rs. probe:
-    // design/review-2026-11-16/repro/tests-lang-rest-b-union-accessor-defuse.sh
-    // (tests-lang-rest-b-01)
-    if cx.node_kind(source.typ()) != Some(want) {
+    if cx.node_kind(source.typ()) == Some(want) {
+        let ownership = node_composite_source(source);
+        let cv = source.emit_clif(cx)?;
+        return Ok(ArraySrc {
+            ptr: cv.payload,
+            ownership,
+            disc: cv.disc,
+            parts: Parts::Array,
+        });
+    }
+    let is_same_shape_union =
+        freeze_node_typ(cx.ctx, source.typ()).is_some_and(|t| match want {
+            AbiKind::Tuple => all_union_members(&t, |m| matches!(m, Type::Tuple(_))),
+            AbiKind::Struct => all_union_members(&t, |m| matches!(m, Type::Struct(_))),
+            _ => false,
+        });
+    if !is_same_shape_union {
         return Err(anyhow!(
             "emit_clif: accessor source of type {} isn't {want:?}",
             source.typ()
@@ -1275,7 +1298,36 @@ fn emit_accessor_source_node(
     }
     let ownership = node_composite_source(source);
     let cv = source.emit_clif(cx)?;
-    Ok(ArraySrc { ptr: cv.payload, ownership, disc: cv.disc, parts: Parts::Array })
+    let tainted = is_tainted(cx.b, cv.disc);
+    let read_bl = cx.b.create_block();
+    let skip_bl = cx.b.create_block();
+    let merge = cx.b.create_block();
+    cx.b.append_block_param(merge, types::I64);
+    cx.b.ins().brif(tainted, skip_bl, &[], read_bl, &[]);
+    cx.b.switch_to_block(read_bl);
+    cx.b.seal_block(read_bl);
+    let helper = match ownership {
+        CompositeSource::Owned => "graphix_value_into_array",
+        CompositeSource::Borrowed => "graphix_value_into_array_borrowed",
+    };
+    let arr_ptr = cx.call_helper(helper, &[cv.disc, cv.payload])?[0];
+    cx.b.ins().jump(merge, &[BlockArg::Value(arr_ptr)]);
+    cx.b.switch_to_block(skip_bl);
+    cx.b.seal_block(skip_bl);
+    if ownership == CompositeSource::Owned {
+        cx.call_helper("graphix_value_drop", &[cv.disc, cv.payload])?;
+    }
+    let empty = cx.call_helper("graphix_valarray_empty", &[])?[0];
+    cx.b.ins().jump(merge, &[BlockArg::Value(empty)]);
+    cx.b.switch_to_block(merge);
+    cx.b.seal_block(merge);
+    let ptr = cx.b.block_params(merge)[0];
+    Ok(ArraySrc {
+        ptr,
+        ownership: CompositeSource::Owned,
+        disc: cv.disc,
+        parts: Parts::Array,
+    })
 }
 
 /// A shape-safe, owned, tainted bottom of `elem`'s ABI kind for a
@@ -1476,6 +1528,18 @@ pub(crate) fn emit_field_ref_node(
         && let Some(field) = cx.env.unpacked_field(r.id, idx)
     {
         return emit_ref_node(cx, source.spec(), field, elem_typ);
+    }
+    // `.0` over an Error or Abstract (or a union of them) unwraps its payload
+    if matches!(of, FieldOf::Tuple)
+        && idx == 0
+        && freeze_node_typ(cx.ctx, source.typ()).is_some_and(|t| {
+            matches!(t, Type::Error(_) | Type::Abstract { .. })
+                || all_union_members(&t, |m| {
+                    matches!(m, Type::Error(_) | Type::Abstract { .. })
+                })
+        })
+    {
+        return emit_abstract_ref_node(cx, source, elem_typ);
     }
     let elem_typ = freeze_node_typ(cx.ctx, elem_typ)
         .ok_or_else(|| anyhow!("emit_clif: field type {elem_typ} doesn't freeze"))?;

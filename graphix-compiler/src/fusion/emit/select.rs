@@ -1885,6 +1885,33 @@ fn mask_unmatched(
 /// the rest bind is the k-th tail, shared; `whole` is the `@` bind of
 /// the list where it was read. Each head's own pattern is a leaf, its
 /// type the value's own where `typed` ([`emit_leaf_cond`]'s `exact`).
+/// The `List<T>` type of a list pattern over `scrut_typ` (a bare `List` or
+/// a union holding one or more `List` members), and whether `scrut_typ` is
+/// that bare `List` alone.
+fn list_pattern_type(cx: &BodyCx, scrut_typ: &Type) -> Result<(Type, bool)> {
+    if scrut_typ.with_deref(|t| matches!(t, Some(Type::List(_)))) {
+        return Ok((scrut_typ.clone(), true));
+    }
+    let env = cx.ctx.type_env;
+    let mut members: SmallVec<[Type; 8]> = SmallVec::new();
+    union_members(env, scrut_typ, &mut members)?;
+    let mut elems: SmallVec<[Type; 2]> = SmallVec::new();
+    for m in members.iter() {
+        let frozen = freeze_node_typ(cx.ctx, m).ok_or_else(|| {
+            anyhow!("emit_clif: list pattern over non-list {scrut_typ}")
+        })?;
+        match &frozen {
+            Type::Any => bail!("emit_clif: list pattern over {scrut_typ} not lowerable"),
+            Type::List(et) => elems.push((**et).clone()),
+            _ => (),
+        }
+    }
+    if elems.is_empty() {
+        bail!("emit_clif: list pattern over non-list {scrut_typ}");
+    }
+    Ok((Type::List(Arc::new(union_of(elems))), false))
+}
+
 fn emit_list_pattern_cond(
     cx: &mut BodyCx,
     pat: &StructPatternNode,
@@ -2041,24 +2068,7 @@ fn install_arm_binds(
                 let args = [list.0, list.1, j];
                 let (d, p) = match *kind {
                     LocalKind::Scalar(p) => {
-                        // CR claude for claude: [bug/medium] A scalar list-head bind is
-                        // read with graphix_list_get_value, an owned clone of whatever
-                        // the head holds, and only its payload word is kept: nothing
-                        // drops the clone. In the chain the head is a scalar whenever
-                        // the arm matched. A guarded arm whose guard is not
-                        // pure-of-binds, though, installs its binds in the prologue
-                        // over every value, so `` `A([<h, ..>]) if h / 2 > 0 `` clones
-                        // and leaks the string head of every `` `B(List<string>) ``
-                        // value that reaches the select. Fused peak RSS goes from 76 MB
-                        // to 159 MB between 20k and 400k evaluations, while i64 heads
-                        // stay flat. Read the head borrowed as LeafAt::words does
-                        // (graphix_list_head_borrowed, payload cast to the prim) or add
-                        // a typed scalar list-head helper family like VALARRAY_GET. Add
-                        // a leakcheck witness with a guarded list arm over another
-                        // variant's string list. probe:
-                        // design/review-2026-11-16/repro/f-select-list-head-scalar-leak.sh
-                        // (f-select-01)
-                        let call = cx.call_helper("graphix_list_get_value", &args)?;
+                        let call = cx.call_helper("graphix_list_head_borrowed", &args)?;
                         let raw = call[1];
                         (scalar_disc(cx.b, p), cast_u64_to_prim(cx.b, raw, p))
                     }
@@ -2416,16 +2426,6 @@ fn emit_structure_cond(
                 binds,
             )?)
         }
-        // CR claude for claude: [perf/medium] A list pattern over an option of a list
-        // goes straight to emit_list_pattern_cond with the scrutinee's own type, which
-        // must be a bare List. So `[<h, t..>]` over [List<i64>, null] refuses "list
-        // pattern over non-list [null, List<i64>]" and the whole select node-walks,
-        // while `[h, t..]` over [Array<i64>, null] fuses through emit_member_cond.
-        // Unwrap here as emit_member_cond does: test the discriminant for the array
-        // form (a null's placeholder reads as the empty list) and pass
-        // kernel_abi::nullable_inner's list type. probe:
-        // design/review-2026-11-16/repro/x-rerun-4-list-over-option-defuses.gx
-        // (x-rerun-4-03)
         p @ (StructPatternNode::Slice { kind: SliceKind::List, .. }
         | StructPatternNode::SlicePrefix { list: true, .. }) => {
             if has_tcond {
@@ -2438,22 +2438,13 @@ fn emit_structure_cond(
                 bail!("emit_clif: list pattern over a non-value scrutinee {scrut_typ}")
             };
             let whole = |id| SelectArmBind::Value { id, kind: LocalKind::Value };
-            // CR claude for claude: [perf/low] The list pattern reads its element type
-            // from scrut_typ, so over an option or a result of a list (`[List<i64>,
-            // null]`) emit_list_pattern_cond bails 'list pattern over non-list' and the
-            // select de-fuses. `[h, ..]` over `[Array<i64>, null]` fuses through
-            // emit_member_cond. Take the element type from the List member of the
-            // scrutinee that the arm's predicate (pred_typ) names, with typed only when
-            // the scrutinee is that list alone. graphix_list_match already returns 0
-            // for a value that is not a list. probe:
-            // design/review-2026-11-16/repro/f-select-optional-list-defuses.gx
-            // (f-select-04)
+            let (list_typ, typed) = list_pattern_type(cx, scrut_typ)?;
             Some(emit_list_pattern_cond(
                 cx,
                 p,
                 (disc, payload),
-                scrut_typ,
-                true,
+                &list_typ,
+                typed,
                 whole,
                 binds,
             )?)

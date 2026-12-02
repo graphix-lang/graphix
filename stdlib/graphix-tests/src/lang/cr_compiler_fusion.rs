@@ -437,3 +437,200 @@ async fn dynamic_module_reload_does_not_grow_bound_kernels() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    union_accessors_and_struct_with_native,
+    r#"{
+        type T = [(i64, `V(i64)), (i64, `W)];
+        type T2 = [(i64, i64), (i64, i64, i64)];
+        type S = [{a: i64, b: `V(i64)}, {a: i64, b: `W}];
+        type S2 = [{a: i64, z: i64}, {z: i64}];
+        type E = [Error<`A(i64)>, Error<`B(string)>];
+        type Dom = {name: string};
+        let ft = |t: T| -> i64 #[native] t.0;
+        let ft2 = |t: T2| -> i64 #[native] (t.1 + 1);
+        let fs = |s: S| -> i64 #[native] s.a;
+        let fw = |s: S| -> S #[native] {s with a: 7};
+        let fw2 = |s: S2| -> S2 #[native] {s with z: 10};
+        let fe = |e: E| -> [`A(i64), `B(string)] #[native] e.0;
+        let xs = [{act: `A, n: 1}, {act: `B, n: 2}];
+        let o: [i64, null] = null;
+        let a: {d: Dom} = {d: {name: "x"}};
+        let b = {d: {name: "y"}};
+        let r = select o { null as _ => b, _ => a };
+        let w1 = fw({a: 1, b: `V(2)});
+        let w2 = fw2({z: 3});
+        let w3 = fw2({a: 4, z: 3});
+        let e1 = fe(error(`A(5)));
+        let e2 = fe(error(`B("hi")));
+        #[native] (
+            ft((11, `V(1))),
+            ft((12, `W)),
+            ft2((1, 20)),
+            ft2((1, 30, 40)),
+            fs({a: 4, b: `W}),
+            w1.a,
+            select w2 { {a, z} => a + z, {z} => z },
+            select w3 { {a, z} => a + z, {z} => z },
+            select e1 { `A(n) => n, `B(_) => 0 },
+            select e2 { `A(_) => 0, `B(s) => str::len(s) },
+            array::fold(array::map(xs, |x| x.n), 0, |acc, v| acc + v),
+            str::len(r.d.name)
+        )
+    }"#,
+    is(Value::Array(netidx_value::ValArray::from_iter_exact(
+        [11, 12, 21, 31, 4, 7, 10, 14, 5, 2, 3, 1].into_iter().map(Value::I64)
+    )));
+    FuseExpect::Jit
+);
+
+run!(
+    guarded_list_head_scalar_over_string_variant_native,
+    r#"{
+        type V = [`A(List<i64>), `B(List<string>)];
+        let f = |v: V| -> i64 #[native] select v {
+            `A([<h, ..>]) if h / 2 > 0 => h,
+            `B([<s, ..>]) => str::len(s),
+            _ => 0
+        };
+        #[native] (
+            f(`A([<6, 2>])),
+            f(`A([<1, 2>])),
+            f(`B([<"hello", "world">]))
+        )
+    }"#,
+    is(Value::Array(netidx_value::ValArray::from_iter_exact(
+        [6, 0, 5].into_iter().map(Value::I64)
+    )));
+    FuseExpect::Jit
+);
+
+run!(
+    list_pattern_over_option_and_union_native,
+    r#"{
+        let f = |v: [List<i64>, null]| -> i64 #[native] select v {
+            [<h, t..>] => h + list::len(t),
+            [<>] => 10,
+            null => 20
+        };
+        let g = |v: [List<i64>, Error<string>]| -> i64 #[native] select v {
+            [<h, t..>] => h + list::len(t),
+            [<>] => 10,
+            error as _ => 99
+        };
+        let h = |v: [List<i64>, Array<i64>]| -> i64 #[native] select v {
+            [<x, t..>] => x + list::len(t),
+            [<>] => 0,
+            [a, ..] => a,
+            [] => 0
+        };
+        #[native] (
+            f([<5, 6, 7>]),
+            f([<>]),
+            f(null),
+            g([<1, 2>]),
+            g(error("bad")),
+            h([<1, 2, 3>]),
+            h([42, 43])
+        )
+    }"#,
+    is(Value::Array(netidx_value::ValArray::from_iter_exact(
+        [7, 10, 20, 2, 99, 3, 42].into_iter().map(Value::I64)
+    )));
+    FuseExpect::Jit
+);
+
+#[tokio::test]
+async fn standing_bottom_input_does_not_rerun_kernel() -> Result<()> {
+    async fn run_with_k(k_init: &str) -> Result<u64> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let ctx =
+            TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+        ctx.rt.control().reset_invocations();
+        let src = ArcStr::from(
+            format_compact!(
+                r#"{{
+                    let f = |arr: Array<i64>, k: i64| -> i64 {{
+                        let s = array::fold(arr, 0, |acc, x| acc + x);
+                        select s > 0 {{ true => s, false => k }}
+                    }};
+                    let n = 0;
+                    select n {{ x if x < 20 => n <- x + 1, _ => never() }};
+                    let k: i64 = {k_init};
+                    let arr = array::init(64, |i| i);
+                    (#[native] f(arr, k), n)
+                }}"#
+            )
+            .as_str(),
+        );
+        let res = ctx.rt.compile(src).await?;
+        let vals =
+            updates_until(&ctx.rt, &mut rx, res.exprs[0].id, Collect::Settled).await?;
+        assert_eq!(format_compact!("{}", vals.last().unwrap()), "[i64:2016, i64:20]");
+        let (_, jit_entries) = ctx.rt.control().invocations();
+        ctx.shutdown().await;
+        Ok(jit_entries)
+    }
+    let with_bottom = run_with_k("never()").await?;
+    let with_value = run_with_k("3").await?;
+    assert_eq!(
+        with_bottom, with_value,
+        "standing bottom input caused extra kernel runs: bottom={with_bottom} value={with_value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn kernel_carrying_abstract_without_hook_forks() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    ctx.rt.control().set_par_mode(ParMode::Force);
+    let before = ctx.rt.control().forks();
+    let res = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                type Tok = Abstract<i64>;
+                let heavy = |x: i64| array::fold(array::init(20, |i| i), x, |acc, i| (acc * 31 + i) % 1000003);
+                let rows = array::init(200, |i| (Tok(i), i));
+                let f = |rows: Array<(Tok, i64)>| array::map(rows, |r| heavy(r.1));
+                #[native] array::fold(f(rows), 0, |a, b| (a + b) % 1000007)
+            }"#
+        ))
+        .await?;
+    let val = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+    assert_eq!(val, Value::I64(241861));
+    let forks = ctx.rt.control().forks() - before;
+    assert!(
+        forks > 0,
+        "kernel merely carrying an abstract value did not fork under ParMode::Force"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_region_collision_names_colliding_site() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(16);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let res = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let h = |x| x + x;
+                let g = |x| h(x) * x;
+                let xs: Array<i64> = [1, 2, 0];
+                let ys: Array<f64> = [1.5, 2.5, 0.0];
+                #[native] (array::map(xs, g), array::map(ys, g))
+            }"#
+        ))
+        .await;
+    let err =
+        format_compact!("{:#}", res.expect_err("region collision must refuse #[native]"));
+    assert!(
+        err.contains("two instances in one region call"),
+        "expected collision reason in #[native] refusal, got: {err}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}

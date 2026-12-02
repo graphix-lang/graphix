@@ -34,6 +34,7 @@ use anyhow::Result;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::Value;
 use poolshark::local::LPooled;
+use smallvec::{SmallVec, smallvec};
 use std::sync::LazyLock;
 use triomphe::Arc;
 
@@ -58,20 +59,21 @@ pub struct FusedKernel {
     /// in the JIT's `by_kernel` cache.
     kernel: Arc<KernelSig>,
     jit: WrappedKernel,
-    /// Per-instance state words (wire slot 1): prev-length words. Zero means "no previous observation"; consumers store
-    /// `value + 1`.
-    // CR claude for claude: [readability/low] The doc says these are prev-length words,
-    // with zero meaning no previous observation. The buffer also holds the root body's
-    // slot-chain anchor words (jit.slot_table_words), its activation-tree roots
-    // (jit.state_self_blocks) and the site blocks carved for its callees, which
-    // free_state frees and update's reclaim walks. Zero means 'none' only for the
-    // prev-length words. Say what the buffer holds and which words free_state owns.
-    // Found by reading; not run. (f-kernel-06)
+    /// Per-instance state words (wire slot 1): prev-length words (zero
+    /// means no previous observation; consumers store `value + 1`), the
+    /// root body's slot-chain anchor words (`jit.slot_table_words`), its
+    /// activation-tree roots (`jit.state_self_blocks`), and the site
+    /// blocks carved for its callees. `free_state` owns and frees the
+    /// slot-chain anchors and activation-tree roots; `update` reclaims
+    /// unreachable blocks from both.
     state: Box<[u64]>,
-    /// The last result; ridden when no feeder fired. Bottom feeders may
-    /// belong to untaken branches, so only running the kernel decides
-    /// output validity.
+    /// The last result; ridden when no feeder fired or moved and the set
+    /// of bottom inputs is unchanged since the run that made it.
     resident: TagValue,
+    /// Bitset of feeders whose input stood bottom on the last completed
+    /// run, and whether any run has completed yet since creation/rebirth.
+    bottom_mask: SmallVec<[u64; 1]>,
+    ran: bool,
     /// `self_gen` is stamped into every activation block reached by an
     /// invocation; blocks left unstamped are freed afterwards. The walk
     /// runs only when the reach count falls below the live blocks:
@@ -129,6 +131,7 @@ impl FusedKernel {
     ) -> Node {
         debug_assert_eq!(feeders.len(), kernel.params.len(), "one feeder per param");
         let state = vec![0u64; jit.state_words].into_boxed_slice();
+        let bottom_mask = smallvec![0u64; feeders.len().div_ceil(64)];
         Node::new(Self {
             spec,
             typ: KernelType::new(&typ),
@@ -140,6 +143,8 @@ impl FusedKernel {
             jit,
             state,
             resident: TagValue::phantom(),
+            bottom_mask,
+            ran: false,
             self_gen: 0,
             tree_size: 0,
             redirects: Box::default(),
@@ -217,7 +222,8 @@ impl FusedKernel {
     /// Nothing ran yet: every word the image does not carry is initial.
     fn quiescent(&self) -> bool {
         let mut slept = self.slept;
-        self.state.iter().all(|w| *w == 0)
+        !self.ran
+            && self.state.iter().all(|w| *w == 0)
             && !slept.take()
             && self.self_gen == 0
             && self.tree_size == 0
@@ -363,15 +369,12 @@ impl Update for FusedKernel {
             crate::stack::with_control(&ctx.control, || self.free_state());
             self.state.fill(0);
             self.tree_size = 0;
+            self.bottom_mask.fill(0);
+            self.ran = false;
         }
         // the feeders are a fork point, as a call's arguments are
-        // CR claude for claude: [readability/low] gather already returns the join of
-        // the feeders' tags, and the three any_* scans below re-derive it: any_updated
-        // is tag.triggers(), any_bottom is tag.is_bottom(), and any_updated ||
-        // any_moved is tag.triggers() || tag.moved(). Use the returned tag and drop the
-        // three passes over polled on every invocation. The gate then follows
-        // Tag::join's rules by construction. Found by reading; not run. (f-kernel-05)
-        let (_, mut polled) = crate::node::gather(ctx, &mut self.feeders, &mut self.fork);
+        let (tag, mut polled) =
+            crate::node::gather(ctx, &mut self.feeders, &mut self.fork);
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
@@ -387,9 +390,8 @@ impl Update for FusedKernel {
         // strict_fusion.md and the #[native] chapter. probe:
         // design/review-2026-11-16/repro/x-perf-runtime-kernel-reruns-standing-loop.sh
         // (x-perf-runtime-04)
-        let any_updated = polled.iter().any(|tv| tv.tag().triggers());
-        let any_bottom = polled.iter().any(|tv| tv.tag().is_bottom());
-        let any_moved = polled.iter().any(|tv| tv.tag().moved());
+        let any_updated = tag.triggers();
+        let any_moved = tag.moved();
         if crate::dbgenv::gxdbg_kpoll() {
             eprintln!(
                 "KPOLL {} init={} any_updated={any_updated} tags={:?} present={:?}",
@@ -399,25 +401,15 @@ impl Update for FusedKernel {
                 polled.iter().map(|tv| !tv.is_bottom()).collect::<Vec<_>>(),
             );
         }
-        // CR claude for claude: [perf/medium] The kernel re-runs its whole body at
-        // every visit while any input stands bottom or its last result was bottom, even
-        // when no input fired. In the probe, f(arr, k) with k never arriving runs its
-        // 2M-element fold on every tick of an unrelated counter in the same statement:
-        // 31 invocations, 28 with fired=[false, false], and the counter reaches 29.
-        // With `let k: i64 = 3` there are 2 invocations and the counter reaches 92. A
-        // quiet bottom needs a re-run only when the set of bottom inputs changed since
-        // the run that made the resident. Keep that set beside `resident`, and ride the
-        // resident when nothing triggered or moved, the set is unchanged, and this is
-        // neither an init nor a wake. probe:
-        // design/review-2026-11-16/repro/x-rerun-5-kernel-standing-bottom-reruns.gx
-        // (x-rerun-5-03)
-        if !(any_updated
-            || any_bottom
-            || any_moved
-            || ctx.event.init()
-            || woke
-            || self.resident.tag().is_bottom())
-        {
+        let mut next_bottoms: SmallVec<[u64; 1]> =
+            smallvec![0u64; self.bottom_mask.len()];
+        for (i, tv) in polled.iter().enumerate() {
+            if tv.tag().is_bottom() {
+                next_bottoms[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        let bottom_changed = !self.ran || next_bottoms != self.bottom_mask;
+        if !(any_updated || any_moved || ctx.event.init() || woke || bottom_changed) {
             return self.resident.ride();
         }
         if crate::dbgenv::graphix_dbg_invoke() {
@@ -574,6 +566,10 @@ impl Update for FusedKernel {
                 drop(unsafe { TagValue::from_raw(out[0], out[1]) });
             }
             std::panic::resume_unwind(p)
+        }
+        if !ctx.control.interrupted() {
+            self.bottom_mask = next_bottoms;
+            self.ran = true;
         }
         if stopped {
             if !pending {

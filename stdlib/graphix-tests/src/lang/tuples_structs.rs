@@ -1047,7 +1047,7 @@ let f = |s: [{a: i64, b: i64}, {a: i64, c: i64}]| s.a;
 [f({a: 1, b: 2}), f({a: 3, c: 4})]
 }
 "#,
-    prints("[i64:1, i64:3]"); FuseExpect::None
+    prints("[i64:1, i64:3]"); FuseExpect::Jit
 );
 
 run!(
@@ -1080,7 +1080,7 @@ let f = |t: [(i64, i64), (i64, i64, i64)]| t.1;
 [f((1, 2)), f((3, 4, 5))]
 }
 "#,
-    prints("[i64:2, i64:4]"); FuseExpect::None
+    prints("[i64:2, i64:4]"); FuseExpect::Jit
 );
 
 run!(
@@ -1113,7 +1113,7 @@ let f = |s: [{a: i64, z: i64}, {z: i64}]| {s with z: 10};
 [f({a: 1, z: 2}).z, f({z: 3}).z]
 }
 "#,
-    prints("[i64:10, i64:10]"); FuseExpect::None
+    prints("[i64:10, i64:10]"); FuseExpect::Jit
 );
 
 // A pattern over a literal names each part, one a block gives among them.
