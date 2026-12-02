@@ -124,7 +124,7 @@ impl TuiWidget for BlockW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("block")?;
+        self.p.update_changed(id, v).context("block")?;
         self.child.update(&self.gx, id, v)
     }
 

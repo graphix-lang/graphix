@@ -36,23 +36,26 @@ impl TabsW {
         let size = SizeReport::compile(&gx, &v).await?;
         let tabs_ref = gx.compile_field(&v, "tabs").await?;
         let mut t = Self { gx, p, titles: vec![], tabs: vec![], tabs_ref, size };
-        if let Some(v) = t.tabs_ref.last.take() {
+        if let Some(v) = t.tabs_ref.last.clone() {
             t.set_tabs(v).await?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_tabs(&mut self, v: Value) -> Result<()> {
+        self.tabs_ref.last = None;
         let mut sources: LPooled<Vec<Value>> = LPooled::take();
         self.titles.clear();
-        for tab in v.cast_to::<ValArray>()?.iter() {
+        for tab in v.clone().cast_to::<ValArray>()?.iter() {
             let Some([title, source]) = rep::tuple_elems(tab) else {
                 bail!("invalid tab {tab}")
             };
             self.titles.push(title.clone().cast_to()?);
             sources.push(source.clone());
         }
-        reconcile(&mut self.tabs, sources, |v| compile(self.gx.clone(), v)).await
+        reconcile(&mut self.tabs, sources, |v| compile(self.gx.clone(), v)).await?;
+        self.tabs_ref.last = Some(v);
+        Ok(())
     }
 
     /// The tab shown: `selected`, at most the last tab.
@@ -77,8 +80,11 @@ impl TuiWidget for TabsW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("tabs")?;
+        self.p.update_changed(id, v).context("tabs")?;
         if self.tabs_ref.id == id {
+            if self.tabs_ref.last.as_ref() == Some(v) {
+                return Ok(None);
+            }
             return Ok(Some(Box::pin(self.set_tabs(v.clone()))));
         }
         update_children(self.tabs.iter_mut().map(|(_, c)| c), id, v)

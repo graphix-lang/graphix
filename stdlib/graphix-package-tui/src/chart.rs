@@ -219,7 +219,7 @@ impl DatasetW {
             data: vec![],
             line: LineData::default(),
         };
-        if let Some(v) = t.data_ref.last.take() {
+        if let Some(v) = t.data_ref.last.clone() {
             t.set_data(&v)?;
         }
         Ok(t)
@@ -241,9 +241,11 @@ impl DatasetW {
     }
 
     fn update(&mut self, id: ExprId, v: &Value) -> Result<()> {
-        self.p.update(id, v).context("dataset")?;
-        if id == self.data_ref.id {
+        self.p.update_changed(id, v).context("dataset")?;
+        if id == self.data_ref.id && self.data_ref.last.as_ref() != Some(v) {
+            self.data_ref.last = None;
             self.set_data(v)?;
+            self.data_ref.last = Some(v.clone());
         }
         Ok(())
     }
@@ -301,15 +303,20 @@ impl ChartW {
         let p = Props::compile(&gx, &v).await.context("chart")?;
         let datasets_ref = gx.compile_field(&v, "datasets").await?;
         let mut t = Self { gx, p, datasets_ref, datasets: vec![] };
-        if let Some(v) = t.datasets_ref.last.take() {
+        if let Some(v) = t.datasets_ref.last.clone() {
             t.set_datasets(v).await?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_datasets(&mut self, v: Value) -> Result<()> {
-        reconcile(&mut self.datasets, v.cast_to()?, |d| DatasetW::compile(&self.gx, d))
-            .await
+        self.datasets_ref.last = None;
+        reconcile(&mut self.datasets, v.clone().cast_to()?, |d| {
+            DatasetW::compile(&self.gx, d)
+        })
+        .await?;
+        self.datasets_ref.last = Some(v);
+        Ok(())
     }
 }
 
@@ -320,8 +327,11 @@ impl TuiWidget for ChartW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("chart")?;
+        self.p.update_changed(id, v).context("chart")?;
         if self.datasets_ref.id == id {
+            if self.datasets_ref.last.as_ref() == Some(v) {
+                return Ok(None);
+            }
             return Ok(Some(Box::pin(self.set_datasets(v.clone()))));
         }
         for (_, d) in &mut self.datasets {
@@ -572,5 +582,43 @@ mod tests {
         assert_eq!(buffer[(0, 9)].symbol(), "f");
         Chart::default().x_axis(axis.build(2, rect.width)).render(rect, &mut buffer);
         assert_eq!(buffer[(79, 9)].symbol(), "z");
+    }
+
+    #[tokio::test]
+    async fn unchanged_dataset_and_datasets_deliveries_skip_work() -> Result<()> {
+        use crate::testing::DEFAULT_REGISTER;
+        use graphix_package_core::testing::Fixture;
+        let (_f, mut series) = line_series().await?;
+        let id = series.data_ref.id;
+        let same = series.data_ref.last.clone().unwrap();
+        assert_eq!(series.data.len(), 3);
+        series.data.clear();
+        series.update(id, &same)?;
+        assert!(series.data.is_empty());
+        let empty = Value::Array(netidx::protocol::valarray::ValArray::default());
+        series.update(id, &empty)?;
+        series.update(id, &same)?;
+        assert_eq!(series.data.len(), 3);
+
+        let (f, value) = Fixture::new(
+            r#"use tui::chart::{chart, dataset};
+let ds = [dataset(&[(0.0, 1.0)])];
+let result = chart(&ds)"#,
+            DEFAULT_REGISTER,
+            |_| {},
+        )
+        .await?;
+        let (_, [inner]) = graphix_compiler::rep::variant(&value).unwrap() else {
+            unreachable!()
+        };
+        let p = Props::compile(&f.gx, inner).await?;
+        let datasets_ref = f.gx.compile_field(inner, "datasets").await?;
+        let mut w = ChartW { gx: f.gx.clone(), p, datasets_ref, datasets: vec![] };
+        let same_ds = w.datasets_ref.last.clone().unwrap();
+        w.set_datasets(same_ds.clone()).await?;
+        let ds_id = w.datasets_ref.id;
+        assert!(w.handle_update(ds_id, &same_ds)?.is_none());
+        assert!(w.handle_update(ds_id, &empty)?.is_some());
+        Ok(())
     }
 }

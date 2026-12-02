@@ -32,7 +32,7 @@ use crate::{Screen, SizeV, TuiControl};
 /// The register `new`/`with_viewport` use: this crate's runtime deps +
 /// itself. A program needing more (map, a package under test) passes
 /// its own via `with_register`.
-const DEFAULT_REGISTER: &[PackageRef] = &[
+pub(crate) const DEFAULT_REGISTER: &[PackageRef] = &[
     &graphix_package_core::P,
     &graphix_package_array::P,
     &graphix_package_str::P,

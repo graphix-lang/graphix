@@ -181,18 +181,21 @@ impl CanvasW {
         let p = Props::compile(&gx, &v).await.context("canvas")?;
         let shapes_ref = gx.compile_field(&v, "shapes").await?;
         let mut t = Self { gx, p, shapes_ref, shapes: Vec::new() };
-        if let Some(v) = t.shapes_ref.last.take() {
+        if let Some(v) = t.shapes_ref.last.clone() {
             t.set_shapes(v).await?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_shapes(&mut self, v: Value) -> Result<()> {
-        reconcile(&mut self.shapes, v.cast_to()?, |id| {
+        self.shapes_ref.last = None;
+        reconcile(&mut self.shapes, v.clone().cast_to()?, |id| {
             let gx = self.gx.clone();
             async move { TRef::new(gx.compile_ref(id.cast_to::<BindId>()?).await?) }
         })
-        .await
+        .await?;
+        self.shapes_ref.last = Some(v);
+        Ok(())
     }
 }
 
@@ -203,12 +206,15 @@ impl TuiWidget for CanvasW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("canvas")?;
+        self.p.update_changed(id, v).context("canvas")?;
         if self.shapes_ref.id == id {
+            if self.shapes_ref.last.as_ref() == Some(v) {
+                return Ok(None);
+            }
             return Ok(Some(Box::pin(self.set_shapes(v.clone()))));
         }
         for (_, s) in &mut self.shapes {
-            s.update(id, v).context("canvas shape")?;
+            s.update_changed(id, v).context("canvas shape")?;
         }
         Ok(None)
     }
@@ -328,5 +334,33 @@ mod tests {
         assert!(!circle(-1e308, 1e308).finite());
         assert!(rectangle(0.0, 1.0).finite());
         assert!(!rectangle(1e308, 1e308).finite());
+    }
+
+    #[tokio::test]
+    async fn unchanged_shapes_delivery_skips_reconcile() -> Result<()> {
+        use crate::testing::DEFAULT_REGISTER;
+        use graphix_package_core::testing::Fixture;
+        let (f, value) = Fixture::new(
+            r#"use tui::canvas::canvas;
+let s = `Circle({ color: `Red, radius: 1.0, x: 2.0, y: 2.0 });
+let shapes = [&s];
+let result = canvas(#x_bounds: &{ min: 0.0, max: 10.0 }, #y_bounds: &{ min: 0.0, max: 10.0 }, &shapes)"#,
+            DEFAULT_REGISTER,
+            |_| {},
+        )
+        .await?;
+        let (_, [inner]) = graphix_compiler::rep::variant(&value).unwrap() else {
+            unreachable!()
+        };
+        let p = Props::compile(&f.gx, inner).await?;
+        let shapes_ref = f.gx.compile_field(inner, "shapes").await?;
+        let mut w = CanvasW { gx: f.gx.clone(), p, shapes_ref, shapes: Vec::new() };
+        let same = w.shapes_ref.last.clone().unwrap();
+        w.set_shapes(same.clone()).await?;
+        let id = w.shapes_ref.id;
+        assert!(w.handle_update(id, &same)?.is_none());
+        let empty = Value::Array(netidx::protocol::valarray::ValArray::default());
+        assert!(w.handle_update(id, &empty)?.is_some());
+        Ok(())
     }
 }

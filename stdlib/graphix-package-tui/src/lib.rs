@@ -1331,7 +1331,7 @@ async fn display(
                         }
                         mouse = Some(next);
                     } else if let Some(m) = &mut mouse
-                        && let Ok(Some(v)) = m.update(id, &v)
+                        && let Ok(Some(v)) = m.update_changed(id, &v)
                         && let Term::Live(_) = term
                     {
                         set_mouse(*v)

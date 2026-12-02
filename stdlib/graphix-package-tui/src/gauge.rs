@@ -31,7 +31,7 @@ impl TuiWidget for GaugeW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.0.update(id, v).context("gauge")?;
+        self.0.update_changed(id, v).context("gauge")?;
         Ok(None)
     }
 

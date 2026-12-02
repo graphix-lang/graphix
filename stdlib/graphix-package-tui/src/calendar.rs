@@ -85,24 +85,25 @@ impl CalendarW {
             events: CalendarEventStore::default(),
             short: Buffer::default(),
         };
-        if let Some(v) = t.events_ref.last.take() {
+        if let Some(v) = t.events_ref.last.clone() {
             t.set_events(&v)?;
         }
         Ok(TuiW::new(t))
     }
 
     fn set_events(&mut self, v: &Value) -> Result<()> {
-        self.events = CalendarEventStore::default();
+        let mut events = CalendarEventStore::default();
         match v {
-            Value::Null => return Ok(()),
+            Value::Null => (),
             Value::Array(a) => {
                 for ev in a {
                     let EventV { date, style } = ev.clone().cast_to::<EventV>()?;
-                    self.events.add(date.0, style.0);
+                    events.add(date.0, style.0);
                 }
             }
             v => bail!("invalid calendar events {}", graphix_compiler::typ::Naked(&v)),
         }
+        self.events = events;
         Ok(())
     }
 }
@@ -114,9 +115,10 @@ impl TuiWidget for CalendarW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("calendar")?;
-        if self.events_ref.id == id {
+        self.p.update_changed(id, v).context("calendar")?;
+        if self.events_ref.id == id && self.events_ref.last.as_ref() != Some(v) {
             self.set_events(v)?;
+            self.events_ref.last = Some(v.clone());
         }
         Ok(None)
     }
@@ -186,5 +188,43 @@ mod tests {
         assert_eq!(coerce_date(20000, 6, 15), (date(9998, Month::June, 15), true));
         assert_eq!(coerce_date(9999, 12, 31), (date(9998, Month::December, 31), true));
         assert_eq!(coerce_date(-20000, 1, 1), (date(-9998, Month::January, 1), true));
+    }
+
+    #[tokio::test]
+    async fn unchanged_events_delivery_skips_rebuild() -> anyhow::Result<()> {
+        use super::*;
+        use crate::testing::DEFAULT_REGISTER;
+        use graphix_package_core::testing::Fixture;
+        let (f, value) = Fixture::new(
+            r#"use tui::{calendar::calendar, style};
+let d = { year: 2024, month: 2, day: 15 };
+let evs = [{ date: d, style: style(#fg: `Red) }];
+let result = calendar(#events: &evs, &d)"#,
+            DEFAULT_REGISTER,
+            |_| {},
+        )
+        .await?;
+        let (_, [inner]) = graphix_compiler::rep::variant(&value).unwrap() else {
+            unreachable!()
+        };
+        let p = Props::compile(&f.gx, inner).await?;
+        let events_ref = f.gx.compile_field(inner, "events").await?;
+        let mut w = CalendarW {
+            p,
+            events_ref,
+            events: CalendarEventStore::default(),
+            short: Buffer::default(),
+        };
+        let same = w.events_ref.last.clone().unwrap();
+        w.set_events(&same)?;
+        assert_eq!(w.events.0.len(), 1);
+        w.events = CalendarEventStore::default();
+        let id = w.events_ref.id;
+        w.handle_update(id, &same)?;
+        assert!(w.events.0.is_empty());
+        w.handle_update(id, &Value::Null)?;
+        w.handle_update(id, &same)?;
+        assert_eq!(w.events.0.len(), 1);
+        Ok(())
     }
 }

@@ -90,7 +90,7 @@ impl TuiWidget for SparklineW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.0.update(id, v).context("sparkline")?;
+        self.0.update_changed(id, v).context("sparkline")?;
         Ok(None)
     }
 

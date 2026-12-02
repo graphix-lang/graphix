@@ -70,15 +70,20 @@ impl OverlayW {
         let layers_ref =
             gx.compile_field(&v, "layers").await.context("compiling layers ref")?;
         let mut t = Self { gx, base, layers: vec![], layers_ref };
-        if let Some(v) = t.layers_ref.last.take() {
+        if let Some(v) = t.layers_ref.last.clone() {
             t.set_layers(v).await?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_layers(&mut self, v: Value) -> Result<()> {
-        reconcile(&mut self.layers, v.cast_to()?, |v| LayerW::compile(self.gx.clone(), v))
-            .await
+        self.layers_ref.last = None;
+        reconcile(&mut self.layers, v.clone().cast_to()?, |v| {
+            LayerW::compile(self.gx.clone(), v)
+        })
+        .await?;
+        self.layers_ref.last = Some(v);
+        Ok(())
     }
 }
 
@@ -97,10 +102,13 @@ impl TuiWidget for OverlayW {
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
         if self.layers_ref.id == id {
+            if self.layers_ref.last.as_ref() == Some(v) {
+                return Ok(None);
+            }
             return Ok(Some(Box::pin(self.set_layers(v.clone()))));
         }
         for (_, l) in &mut self.layers {
-            l.p.update(id, v).context("layer")?;
+            l.p.update_changed(id, v).context("layer")?;
         }
         update_children(
             std::iter::once(&mut self.base)

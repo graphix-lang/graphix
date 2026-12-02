@@ -103,14 +103,15 @@ impl LayoutW {
         let p = Props::compile(&gx, &v).await.context("layout")?;
         let children_ref = gx.compile_field(&v, "children").await?;
         let mut t = Self { gx, p, children: vec![], children_ref };
-        if let Some(v) = t.children_ref.last.take() {
+        if let Some(v) = t.children_ref.last.clone() {
             t.set_children(v).await?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_children(&mut self, v: Value) -> Result<()> {
-        let children: LPooled<Vec<ChildV>> = v.cast_to()?;
+        self.children_ref.last = None;
+        let children: LPooled<Vec<ChildV>> = v.clone().cast_to()?;
         let gx = &self.gx;
         let tuis = children.iter().map(|c| c.child.clone()).collect();
         reconcile(&mut self.children, tuis, |v| async move {
@@ -125,6 +126,7 @@ impl LayoutW {
         for ((_, slot), c) in self.children.iter_mut().zip(children.iter()) {
             slot.size.retarget(gx, c.size).await?;
         }
+        self.children_ref.last = Some(v);
         Ok(())
     }
 }
@@ -145,8 +147,11 @@ impl TuiWidget for LayoutW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("layout")?;
+        self.p.update_changed(id, v).context("layout")?;
         if self.children_ref.id == id {
+            if self.children_ref.last.as_ref() == Some(v) {
+                return Ok(None);
+            }
             return Ok(Some(Box::pin(self.set_children(v.clone()))));
         }
         update_children(self.children.iter_mut().map(|(_, c)| &mut c.child), id, v)

@@ -64,7 +64,7 @@ impl TuiWidget for ScrollbarW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("scrollbar")?;
+        self.p.update_changed(id, v).context("scrollbar")?;
         self.child.update(&self.gx, id, v)
     }
 

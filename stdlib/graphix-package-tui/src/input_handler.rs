@@ -382,7 +382,7 @@ impl InputHandlerW {
             queued: VecDeque::new(),
             in_flight: None,
         };
-        if let Some(v) = t.handle_ref.last.take() {
+        if let Some(v) = t.handle_ref.last.clone() {
             t.set_handle(v).await?
         }
         Ok(TuiW::new(t))
@@ -420,7 +420,9 @@ impl InputHandlerW {
     }
 
     async fn set_handle(&mut self, v: Value) -> Result<()> {
+        self.handle_ref.last = None;
         self.gx.update_callable(&mut self.handle, &v).await?;
+        self.handle_ref.last = Some(v);
         self.send_to_handler()
     }
 
@@ -454,7 +456,7 @@ impl TuiWidget for InputHandlerW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        if self.p.enabled.update(id, v).context("enabled")?.is_some() {
+        if self.p.enabled.update_changed(id, v).context("enabled")?.is_some() {
             return Ok(Some(Box::pin(async move {
                 self.send_next().await?;
                 finish_update(self.child.update(&self.gx, id, v)?).await
@@ -470,6 +472,9 @@ impl TuiWidget for InputHandlerW {
             })));
         }
         if id == self.handle_ref.id {
+            if self.handle_ref.last.as_ref() == Some(v) {
+                return Ok(None);
+            }
             return Ok(Some(Box::pin(async move {
                 self.set_handle(v.clone()).await?;
                 finish_update(self.child.update(&self.gx, id, v)?).await

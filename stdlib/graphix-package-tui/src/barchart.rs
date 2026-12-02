@@ -115,14 +115,20 @@ impl BarChartW {
         let p = Props::compile(&gx, &v).await.context("bar_chart")?;
         let data_ref = gx.compile_field(&v, "data").await?;
         let mut t = Self { gx, p, data_ref, data: vec![] };
-        if let Some(v) = t.data_ref.last.take() {
+        if let Some(v) = t.data_ref.last.clone() {
             t.set_data(v).await?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_data(&mut self, v: Value) -> Result<()> {
-        reconcile(&mut self.data, v.cast_to()?, |g| BarGroupW::compile(&self.gx, g)).await
+        self.data_ref.last = None;
+        reconcile(&mut self.data, v.clone().cast_to()?, |g| {
+            BarGroupW::compile(&self.gx, g)
+        })
+        .await?;
+        self.data_ref.last = Some(v);
+        Ok(())
     }
 }
 
@@ -133,13 +139,16 @@ impl TuiWidget for BarChartW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.p.update(id, v).context("bar_chart")?;
+        self.p.update_changed(id, v).context("bar_chart")?;
         if self.data_ref.id == id {
+            if self.data_ref.last.as_ref() == Some(v) {
+                return Ok(None);
+            }
             return Ok(Some(Box::pin(self.set_data(v.clone()))));
         }
         for (_, g) in self.data.iter_mut() {
             for (_, b) in &mut g.bars {
-                b.update(id, v).context("bar")?;
+                b.update_changed(id, v).context("bar")?;
             }
         }
         Ok(None)
@@ -234,5 +243,38 @@ impl BarChartW {
             Some(LineV(l)) => g.label(into_borrowed_line(l)),
             None => g,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::DEFAULT_REGISTER;
+    use graphix_package_core::testing::Fixture;
+
+    #[tokio::test]
+    async fn unchanged_data_delivery_skips_reconcile() -> Result<()> {
+        let (f, value) = Fixture::new(
+            r#"use tui::barchart::{bar, bar_chart, bar_group};
+let g = bar_group([bar(&1)]);
+let data = [g];
+let result = bar_chart(&data)"#,
+            DEFAULT_REGISTER,
+            |_| {},
+        )
+        .await?;
+        let (_, [inner]) = graphix_compiler::rep::variant(&value).unwrap() else {
+            unreachable!()
+        };
+        let p = Props::compile(&f.gx, inner).await?;
+        let data_ref = f.gx.compile_field(inner, "data").await?;
+        let mut w = BarChartW { gx: f.gx.clone(), p, data_ref, data: vec![] };
+        let same = w.data_ref.last.clone().unwrap();
+        w.set_data(same.clone()).await?;
+        let id = w.data_ref.id;
+        assert!(w.handle_update(id, &same)?.is_none());
+        let empty = Value::Array(netidx::protocol::valarray::ValArray::default());
+        assert!(w.handle_update(id, &empty)?.is_some());
+        Ok(())
     }
 }

@@ -45,13 +45,13 @@ impl TuiWidget for TextW {
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
         let Self { p, text } = self;
-        if let Some(a) = p.alignment.update(id, v).context("text alignment")? {
+        if let Some(a) = p.alignment.update_changed(id, v).context("text alignment")? {
             text.alignment = a.map(|a| a.0);
         }
-        if let Some(l) = p.lines.update(id, v).context("text lines")? {
+        if let Some(l) = p.lines.update_changed(id, v).context("text lines")? {
             text.lines = mem::take(&mut l.0);
         }
-        if let Some(s) = p.style.update(id, v).context("text style")? {
+        if let Some(s) = p.style.update_changed(id, v).context("text style")? {
             text.style = s.0;
         }
         Ok(None)
