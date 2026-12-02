@@ -1916,3 +1916,159 @@ async fn interrupted_cycle_performs_no_later_writes() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+// Writing a rigid quantifier value to a narrower outer binding suggests an escape-safe
+// annotation (`Any` or a writable bound) rather than naming the rigid parameter.
+
+run!(
+    rigid_write_mismatch_suggests_any_not_quantifier,
+    r#"{
+    let y: i64 = 0;
+    let f = 'a: Any |x: 'a| -> 'a { y <- x; x };
+    f(1)
+}"#,
+    refused("declare y: Any where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    rigid_write_mismatch_any_twin_runs,
+    r#"{
+    let y: Any = 0;
+    let f = 'a: Any |x: 'a| -> 'a { y <- x; x };
+    let r = f(1);
+    select y { 0 => never(), v => (r, v) }
+}"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::None
+);
+
+run!(
+    rigid_write_mismatch_bounded_suggests_writable_bound,
+    r#"{
+    let y: i64 = 0;
+    let f = 'a: [i64, string] |x: 'a| -> 'a { y <- x; x };
+    f(1)
+}"#,
+    refused("declare y: [i64, string] where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    rigid_write_mismatch_bounded_twin_runs,
+    r#"{
+    let y: [i64, string] = 0;
+    let f = 'a: [i64, string] |x: 'a| -> 'a { y <- x; x };
+    let r = f("ok");
+    select y { 0 => never(), v => (r, v) }
+}"#,
+    prints(r#"["ok", "ok"]"#)
+);
+
+// Writing a decided abstract application to another application of the same abstract
+// suggests the union of the two applications rather than an invariant parameter union.
+
+run!(
+    decided_abstract_write_mismatch_suggests_union_of_apps,
+    r#"{
+    type B<'p> = Abstract<'p>;
+    let b: B<i64> = B(1);
+    let c: B<string> = B("s");
+    b <- c;
+    0
+}"#,
+    refused("declare b: [B<i64>, B<string>] where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    decided_abstract_write_mismatch_declared_union_runs,
+    r#"{
+    type B<'p> = Abstract<'p>;
+    let b: [B<i64>, B<string>] = B(1);
+    let c: B<string> = B("s");
+    b <- c;
+    select b { B<string> as B(s) => s, B<i64> as _ => never() }
+}"#,
+    is(Value::String(literal!("s")))
+);
+
+// Consumer-decided writes do not recommend a broken wider declaration.
+
+#[tokio::test(flavor = "current_thread")]
+async fn consumer_decided_write_refusal_offers_no_broken_declaration() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| ())?).await?;
+    for src in [
+        literal!(
+            "{ let f = 'a: &mut [i64, null] |v: 'a| v; let z = never(); let r = f(&mut z); z <- \"hello\"; *r }"
+        ),
+        literal!(
+            "{ let f = 'a: [(i64, i64), (string, string)] |v: 'a| v; let z = never(); let r = f((z, 1)); z <- 2.5; r }"
+        ),
+        literal!("{ let x = never(); let y = x + 1; x <- \"s\"; y }"),
+    ] {
+        let err = format!("{:#}", ctx.rt.compile(src).await.unwrap_err());
+        assert!(
+            !err.contains("declare z:") && !err.contains("declare x:"),
+            "unexpected broken declaration hint: {err}"
+        );
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+// A recursive Cast::from_value stops cleanly at the activation budget without unwinding
+// quadratic error chains.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recursive_cast_from_value_stops_at_activation_budget() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::{HANG_GUARD, TestCtx, config};
+
+    let (tx, _rx) = mpsc::channel(16);
+    let ctx = TestCtx::start(
+        config(tx, &TEST_REGISTER, vec![], |_| {})?.flags(CFlag::FusionDisabled.into()),
+    )
+    .await?;
+    let base = ctx.rt.control().live_activations();
+    ctx.rt.control().set_activation_budget(base + 300);
+    let src = ArcStr::from(
+        r#"{
+            type T = Abstract<i64>;
+            impl Cast for T { let from_value = |v| cast<T>(v) };
+            cast<T>(1)
+        }"#,
+    );
+    let _compiled = ctx.rt.compile(src).await?;
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
+    while !ctx.rt.budget_aborted() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        ctx.rt.budget_aborted(),
+        "recursive Cast::from_value was not stopped by activation budget"
+    );
+    drop(_compiled);
+    ctx.shutdown().await;
+    Ok(())
+}
+
+// A refusal inside an impl method omits the redundant position-less bare origin frame.
+
+#[tokio::test(flavor = "current_thread")]
+async fn impl_method_refusal_omits_redundant_bare_origin_frame() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(16);
+    let ctx = TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| ())?).await?;
+    let src = literal!(
+        "{ trait T { val m: fn(self, x: string) -> string }; \
+           impl T for i64 { let m = |s, x: self| x }; \
+           T::m(1, \"q\") }"
+    );
+    let err = ctx.rt.compile(src).await.unwrap_err();
+    let bare_origins =
+        err.chain().filter(|c| c.to_string().starts_with("in expr ")).count();
+    assert_eq!(bare_origins, 1, "unexpected redundant Origin frame in chain: {err:?}");
+    ctx.shutdown().await;
+    Ok(())
+}

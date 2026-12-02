@@ -1,0 +1,408 @@
+//! Pre-compile walk over a block's statements to find the `let` bindings
+//! written by a `<-` or `&mut` in the block, so those bindings are never
+//! generalized regardless of statement order.
+
+use crate::{
+    expr::{self, Expr, ExprId, ExprKind, ModPath, ModuleKind},
+    typ::Mutability,
+};
+use ahash::{AHashMap, AHashSet};
+use compact_str::CompactString;
+use netidx_core::path::Path;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+#[cfg(test)]
+use std::cell::Cell;
+use std::mem;
+
+/// The lets among a block's statements that a `<-` or a `&mut` in the
+/// block writes, lambda bodies included, each as its statement's id and
+/// the written name: a write names the nearest binding of the name
+/// before it (its own let, for a `let rec`). A `self::` path, and a
+/// `package::` path through the block's own module path, name the
+/// block's lets where the block is its module's top (`top`, that path
+/// below the package root). Such a let is never generalized, whatever
+/// the order of its uses and writers. Outside a lambda body, a write
+/// under a nested block's glob is left to the resolver: it compiles
+/// before the binding's check, which then holds a binding it reaches to
+/// one instance ([`crate::CompileCtx::mark_connect_target`]).
+fn written_lets(
+    exprs: &[&Expr],
+    top: Option<CompactString>,
+) -> LPooled<AHashSet<(ExprId, CompactString)>> {
+    let mut w = Writes::new(top);
+    w.statements(exprs.iter().copied());
+    mem::take(&mut w.written)
+}
+
+/// [`written_lets`] of a block whose statements are `exprs`, read before
+/// its compile.
+pub(super) fn written_ahead(
+    exprs: &[Expr],
+) -> LPooled<AHashSet<(ExprId, CompactString)>> {
+    let exprs: SmallVec<[&Expr; 32]> = exprs.iter().collect();
+    written_lets(&exprs, None)
+}
+
+/// Per block being compiled, innermost last, the lets something in it
+/// writes ([`written_lets`]).
+#[derive(Default)]
+pub(crate) struct BlockWrites {
+    blocks: Vec<LPooled<AHashSet<(ExprId, CompactString)>>>,
+}
+
+impl BlockWrites {
+    /// A block's compile starts: walk its statements.
+    pub(crate) fn enter(&mut self, exprs: &[&Expr], top: Option<CompactString>) {
+        self.blocks.push(written_lets(exprs, top))
+    }
+
+    /// The innermost block's compile ended.
+    pub(crate) fn exit(&mut self) {
+        self.blocks.pop();
+    }
+
+    /// The lets the innermost block being compiled writes.
+    pub(crate) fn innermost(&self) -> Option<&AHashSet<(ExprId, CompactString)>> {
+        self.blocks.last().map(|w| &**w)
+    }
+
+    /// A compile task's copy: the blocks around it.
+    pub(crate) fn fork(&self) -> Self {
+        Self { blocks: self.blocks.clone() }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+    }
+}
+
+struct Writes {
+    /// The path below the package root of the module whose top block is
+    /// walked, `None` for any nested block.
+    top: Option<CompactString>,
+    /// The walked statements' binding of each name at the walk's position:
+    /// `Some(id)` for a `let`, `None` for a shadowing import.
+    declared: LPooled<AHashMap<CompactString, Option<ExprId>>>,
+    /// Number of active inner bindings shadowing each name.
+    shadow: LPooled<AHashMap<CompactString, usize>>,
+    /// The names bound into `shadow`, in order, so a scope's end takes
+    /// back what it bound.
+    shadowed: LPooled<Vec<CompactString>>,
+    /// The block walk's written lets.
+    written: LPooled<AHashSet<(ExprId, CompactString)>>,
+    /// The globs of the nested blocks around the walk's position.
+    nested_globs: usize,
+    /// The lambda bodies around the walk's position: a write in one
+    /// compiles after the checks of the lets it may name.
+    lambdas: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WRITES_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A statement a writes walk visits, counted under test.
+#[inline(always)]
+fn writes_step() {
+    #[cfg(test)]
+    WRITES_STEPS.with(|n| n.set(n.get() + 1));
+}
+
+impl Writes {
+    fn new(top: Option<CompactString>) -> Self {
+        Self {
+            top,
+            declared: LPooled::take(),
+            shadow: LPooled::take(),
+            shadowed: LPooled::take(),
+            written: LPooled::take(),
+            nested_globs: 0,
+            lambdas: 0,
+        }
+    }
+
+    fn statements<'e>(&mut self, exprs: impl Iterator<Item = &'e Expr>) {
+        for e in exprs {
+            writes_step();
+            match &e.kind {
+                ExprKind::Bind(b) if b.rec => {
+                    self.declare(e.id, &b.pattern);
+                    self.expr(&b.value)
+                }
+                ExprKind::Bind(b) => {
+                    self.expr(&b.value);
+                    self.declare(e.id, &b.pattern)
+                }
+                ExprKind::Use { names, .. } => {
+                    for item in names.iter() {
+                        if let Some(local) = item.bound_name() {
+                            self.declared.insert(local.into(), None);
+                        }
+                    }
+                }
+                _ => self.expr(e),
+            }
+        }
+    }
+
+    fn declare(&mut self, id: ExprId, p: &expr::StructurePattern) {
+        p.with_names(&mut |n| {
+            self.declared.insert(n.as_str().into(), Some(id));
+        });
+    }
+
+    fn matches_top(&self, mid: &[&str]) -> bool {
+        let Some(top) = &self.top else { return false };
+        if mid.is_empty() {
+            return top.is_empty();
+        }
+        let mut parts = Path::parts(top.as_str());
+        mid.iter().all(|p| parts.next() == Some(*p)) && parts.next().is_none()
+    }
+
+    fn target(&mut self, name: &ModPath) {
+        let parts: SmallVec<[&str; 4]> = Path::parts(&**name).collect();
+        match &parts[..] {
+            [n] => self.write(n, false),
+            ["self", n] if self.top.is_some() => self.write(n, true),
+            ["package", mid @ .., n] if self.matches_top(mid) => self.write(n, true),
+            _ => (),
+        }
+    }
+
+    /// A write to `n` as it is named here: the nearest binding of `n`, or,
+    /// `top`, the walked statements' own (a `self::` or own `package::` path).
+    fn write(&mut self, n: &str, top: bool) {
+        if !top && self.shadow.get(n).is_some_and(|c| *c > 0) {
+            return;
+        }
+        // a glob may provide `n`: the resolver names what this write
+        // reaches before the binding's check
+        if !top && self.nested_globs > 0 && self.lambdas == 0 {
+            return;
+        }
+        if let Some(Some(id)) = self.declared.get(n) {
+            self.written.insert((*id, n.into()));
+        }
+    }
+
+    fn nearer(&mut self, n: CompactString) {
+        *self.shadow.entry(n.clone()).or_insert(0) += 1;
+        self.shadowed.push(n)
+    }
+
+    fn bound(&mut self, p: &expr::StructurePattern) {
+        p.with_names(&mut |n| self.nearer(n.as_str().into()));
+    }
+
+    fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
+        let (len, globs) = (self.shadowed.len(), self.nested_globs);
+        f(self);
+        self.nested_globs = globs;
+        for n in self.shadowed.drain(len..) {
+            if let Some(c) = self.shadow.get_mut(&n) {
+                *c -= 1;
+            }
+        }
+    }
+
+    fn block(&mut self, exprs: &[Expr]) {
+        self.scoped(|w| {
+            for e in exprs {
+                writes_step();
+                match &e.kind {
+                    ExprKind::Use { names, .. } => {
+                        for item in names.iter() {
+                            match item.bound_name() {
+                                None => w.nested_globs += 1,
+                                Some(local) => w.nearer(local.into()),
+                            }
+                        }
+                    }
+                    ExprKind::Bind(b) => {
+                        w.expr(e);
+                        w.bound(&b.pattern)
+                    }
+                    _ => w.expr(e),
+                }
+            }
+        })
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        crate::stack::ensure_sufficient(|| match &e.kind {
+            ExprKind::Connect { name, value, deref, .. } => {
+                if !deref {
+                    self.target(name)
+                }
+                self.expr(value)
+            }
+            ExprKind::ByRef(Mutability::Mut, inner) => {
+                let root = match inner.unparen().place() {
+                    Some((root, _)) => root,
+                    None => inner.unparen(),
+                };
+                if let ExprKind::Ref { name } = &root.unparen().kind {
+                    self.target(name)
+                }
+                self.expr(inner)
+            }
+            ExprKind::Bind(b) if b.rec => self.scoped(|w| {
+                w.bound(&b.pattern);
+                w.expr(&b.value)
+            }),
+            ExprKind::Lambda(l) => self.scoped(|w| {
+                w.lambdas += 1;
+                l.args.iter().for_each(|a| w.bound(&a.pattern));
+                e.for_each_child(&mut |c| w.expr(c));
+                w.lambdas -= 1
+            }),
+            ExprKind::Block { exprs } => self.block(exprs),
+            ExprKind::Select(s) => {
+                self.expr(&s.arg);
+                for (p, body) in s.arms.iter() {
+                    self.scoped(|w| {
+                        w.bound(&p.structure_predicate);
+                        if let Some(g) = &p.guard {
+                            w.expr(g)
+                        }
+                        w.expr(body)
+                    })
+                }
+            }
+            ExprKind::Catch(c) => self.scoped(|w| {
+                w.nearer(c.bind.name.as_str().into());
+                w.expr(&c.handler)
+            }),
+            ExprKind::TryWith(t) => {
+                self.block(&t.body);
+                self.scoped(|w| {
+                    w.nearer(t.bind.name.as_str().into());
+                    w.block(&t.handler)
+                })
+            }
+            ExprKind::Seq(sq) => {
+                if let Some(a) = &sq.abort {
+                    self.expr(a)
+                }
+                if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                    self.expr(f)
+                }
+                self.scoped(|w| {
+                    match &sq.trigger {
+                        Some(expr::SeqTrigger::Bind(b)) => {
+                            w.expr(&b.value);
+                            w.bound(&b.pattern)
+                        }
+                        Some(expr::SeqTrigger::Expr(t)) => w.expr(t),
+                        None => (),
+                    }
+                    w.block(&sq.body)
+                })
+            }
+            ExprKind::Module { value, .. } => {
+                if let ModuleKind::Dynamic { source, .. } = &**value {
+                    self.expr(source)
+                }
+            }
+            _ => e.for_each_child(&mut |c| self.expr(c)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{BlockWrites, WRITES_STEPS};
+    use crate::expr::{Expr, ExprKind, ModuleKind, Origin, Source, parser};
+    use arcstr::ArcStr;
+    use triomphe::Arc;
+
+    fn parse(text: &str) -> Arc<[Expr]> {
+        let ori = Origin::new(None, Source::Unspecified, ArcStr::from(text));
+        parser::parse(ori).expect("parses")
+    }
+
+    /// A chain of `d` modules, each holding a let, the next module and a
+    /// let reading it, as files would: the outermost block's statements.
+    fn nested(d: usize) -> Arc<[Expr]> {
+        let mut body = parse(&format!("let x = {d};\nlet y = x"));
+        for k in (0..d).rev() {
+            let stmts = parse(&format!(
+                "let x = {k};\nmod m{};\nlet y = m{}::y + x",
+                k + 1,
+                k + 1
+            ));
+            body = Arc::from_iter(stmts.iter().map(|e| match &e.kind {
+                ExprKind::Module { name, .. } => {
+                    let value = ModuleKind::Resolved {
+                        exprs: body.clone(),
+                        sig: None,
+                        from_interface: false,
+                    };
+                    let mut m =
+                        ExprKind::Module { name: name.clone(), value: Arc::new(value) }
+                            .to_expr(e.pos);
+                    m.id = e.id;
+                    m
+                }
+                _ => e.clone(),
+            }));
+        }
+        body
+    }
+
+    /// The statements the writes walks visit compiling `top` and each
+    /// module in it, block inside block, as `compile_block_children`
+    /// enters and exits them (`nested`), or each block on its own.
+    fn compile_steps(top: &Arc<[Expr]>, nested: bool) -> usize {
+        let mut written = BlockWrites::default();
+        WRITES_STEPS.with(|n| n.set(0));
+        let mut block = top.clone();
+        let mut depth = 0;
+        loop {
+            let exprs: Vec<&Expr> = block.iter().collect();
+            written.enter(&exprs, None);
+            if nested {
+                depth += 1
+            } else {
+                written.exit()
+            }
+            let inner = block.iter().find_map(|e| match &e.kind {
+                ExprKind::Module { value, .. } => match &**value {
+                    ModuleKind::Resolved { exprs, .. } => Some(exprs.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            match inner {
+                Some(exprs) => block = exprs,
+                None => break,
+            }
+        }
+        for _ in 0..depth {
+            written.exit()
+        }
+        assert!(written.is_empty());
+        WRITES_STEPS.with(|n| n.get())
+    }
+
+    // A chain of d modules, each with a let before its `mod`, visits each
+    // module's own statements once: cross-module writes are refused, so a
+    // block's walk never descends into static child modules.
+    #[test]
+    fn nested_modules_walk_linear() {
+        for d in [100, 400] {
+            let top = nested(d);
+            for nested in [true, false] {
+                let steps = compile_steps(&top, nested);
+                assert!(steps <= 4 * (d + 1), "{d} (nested={nested}): {steps}");
+            }
+        }
+    }
+}
