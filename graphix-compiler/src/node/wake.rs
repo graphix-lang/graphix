@@ -19,6 +19,21 @@ use triomphe::Arc;
 
 thread_local! {
     static STOPPED: Cell<Option<u64>> = const { Cell::new(None) };
+    static EXTERNAL_REFS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` collecting only each subtree's free external refs, letting
+/// bound `CallSite`s answer from their cached callee-ref sets.
+pub(crate) fn with_external_refs<T>(f: impl FnOnce() -> T) -> T {
+    let _restore = crate::Restore::replace(&EXTERNAL_REFS, true);
+    f()
+}
+
+/// Whether the active `Refs` walk reads only external (`refed - bound`)
+/// refs and may reuse a `CallSite`'s cached callee refs.
+#[inline]
+pub(crate) fn external_refs() -> bool {
+    EXTERNAL_REFS.get()
 }
 
 /// Run `sleep`, the sleep of a body that stopped running in `cycle`: an
@@ -40,55 +55,54 @@ pub(crate) fn stopped(ctx: &ExecCtx<'_>) -> u64 {
 /// fire of one written from `unseen` on, while the evaluating arm slept,
 /// unless the innermost enclosing select that tracks it has no fire bit
 /// for it.
-// CR claude for claude: [structure/low] A scope is one of three things, a tracker's, a
-// fresh frame's or a body's, written as two bools beside tracker fields the other two
-// leave empty: `fresh && body` is representable, `owes` tests `body` in two places, and
-// `in_body` and `FreshFrame::open` allocate two empty `Arc<IntSet>`s and a `Mutex`
-// nothing reads, once for every body evaluated under a step and every call a step
-// issues. Make the kind an enum (`Tracker { tracked, pending, taken }`, `Fresh`,
-// `Body`) beside `unseen` and `outer`. Found by reading; not run. (c-prune-wake-05)
+#[derive(Debug)]
+enum CatchUpKind {
+    Tracker {
+        /// The inputs the arms of this scope's select read.
+        tracked: Arc<IntSet<BindId>>,
+        /// Their fires no arm evaluation has read.
+        pending: Arc<IntSet<BindId>>,
+        /// The pending fires this evaluation was owed: it read them, so it
+        /// consumes their bits when it ends.
+        taken: Mutex<IntSet<BindId>>,
+    },
+    /// A call issued as a fresh frame ([`FreshFrame`]): every input that
+    /// stands is owed, unless a select inside it tracks the input.
+    Fresh,
+    /// The scope of a body (a select's arm or guard, a paused
+    /// collection's slots, an absent call's instance): it owes nothing.
+    Body,
+}
+
 #[derive(Debug)]
 pub(crate) struct CatchUp {
     /// The first cycle whose writes the evaluating arm did not see.
     unseen: u64,
-    /// The inputs the arms of this scope's select read.
-    tracked: Arc<IntSet<BindId>>,
-    /// Their fires no arm evaluation has read.
-    pending: Arc<IntSet<BindId>>,
-    /// The pending fires this evaluation was owed: it read them, so it
-    /// consumes their bits when it ends.
-    taken: Mutex<IntSet<BindId>>,
+    kind: CatchUpKind,
     outer: Option<Arc<CatchUp>>,
-    /// A call issued as a fresh frame ([`FreshFrame`]): every input that
-    /// stands is owed, unless a select inside it tracks the input.
-    fresh: bool,
-    /// The scope of a body (a select's arm or guard, a paused
-    /// collection's slots, an absent call's instance): it owes nothing.
-    body: bool,
 }
 
 impl CatchUp {
     /// Whether a fire of `id` no reader saw is this evaluation's: by the
     /// bit of the innermost select that tracks `id`, which it takes.
     fn owes(&self, id: &BindId) -> bool {
-        if self.body {
+        if matches!(self.kind, CatchUpKind::Body) {
             return false;
         }
         let mut scope = Some(self);
         while let Some(s) = scope {
-            if s.body {
-                scope = s.outer.as_deref();
-                continue;
-            }
-            if s.tracked.contains(id) {
-                let owed = s.pending.contains(id);
-                if owed {
-                    s.taken.lock().insert(*id);
+            match &s.kind {
+                CatchUpKind::Body => (),
+                CatchUpKind::Tracker { tracked, pending, taken } => {
+                    if tracked.contains(id) {
+                        let owed = pending.contains(id);
+                        if owed {
+                            taken.lock().insert(*id);
+                        }
+                        return owed;
+                    }
                 }
-                return owed;
-            }
-            if s.fresh {
-                return true;
+                CatchUpKind::Fresh => return true,
             }
             scope = s.outer.as_deref();
         }
@@ -108,12 +122,8 @@ pub(crate) fn in_body<T>(
     };
     let scope = CatchUp {
         unseen: outer.unseen,
-        tracked: Arc::default(),
-        pending: Arc::default(),
-        taken: Mutex::default(),
+        kind: CatchUpKind::Body,
         outer: Some(outer.clone()),
-        fresh: false,
-        body: true,
     };
     ctx.catch_up = Some(Arc::new(scope));
     let r = f(ctx);
@@ -133,15 +143,8 @@ pub(crate) struct FreshFrame {
 impl FreshFrame {
     /// Open the frame around the update of the call `fill` collects.
     pub(crate) fn open(ctx: &mut ExecCtx<'_>, fill: impl FnOnce(&mut Refs)) -> Self {
-        let scope = CatchUp {
-            unseen: 0,
-            tracked: Arc::default(),
-            pending: Arc::default(),
-            taken: Mutex::default(),
-            outer: ctx.catch_up.clone(),
-            fresh: true,
-            body: false,
-        };
+        let scope =
+            CatchUp { unseen: 0, kind: CatchUpKind::Fresh, outer: ctx.catch_up.clone() };
         let outer = mem::replace(&mut ctx.catch_up, Some(Arc::new(scope)));
         let injected = deliver_owed(ctx, fill);
         Self { outer, injected }
@@ -158,7 +161,7 @@ impl FreshFrame {
 pub(crate) fn in_fresh_frame(ctx: &ExecCtx<'_>) -> bool {
     let mut scope = ctx.catch_up.as_deref();
     while let Some(s) = scope {
-        if s.fresh {
+        if matches!(s.kind, CatchUpKind::Fresh) {
             return true;
         }
         scope = s.outer.as_deref();
@@ -221,7 +224,7 @@ pub(crate) fn deliver_owed(
         return injected;
     }
     let mut r = Refs::default();
-    fill(&mut r);
+    with_external_refs(|| fill(&mut r));
     for id in r.refed.difference(&r.bound) {
         if owed(ctx, id) {
             inject(ctx, *id, &mut injected);
@@ -285,7 +288,7 @@ pub(crate) struct TrackedFires {
 }
 
 /// What [`TrackedFires::open`] put aside, for [`TrackedFires::ran`].
-pub(crate) struct Opened {
+struct Opened {
     scope: Option<Option<Arc<CatchUp>>>,
     learned: bool,
 }
@@ -460,7 +463,7 @@ impl TrackedFires {
         };
         for i in 0..n {
             let mut r = Refs::default();
-            fill(i, &mut r);
+            with_external_refs(|| fill(i, &mut r));
             Self::arm_refs(env, &r, &mut t.per_arm[i], &mut t.consumes[i]);
         }
         for id in t.per_arm.iter().flatten() {
@@ -478,6 +481,7 @@ impl TrackedFires {
         &mut self,
         ctx: &ExecCtx<'_>,
         i: usize,
+        slept: bool,
         fill: impl FnOnce(&mut Refs),
     ) {
         let Self { per_arm, consumes, all, pending, carried, clock, learned, .. } = self;
@@ -487,7 +491,11 @@ impl TrackedFires {
         };
         clock[i].fell_asleep(ctx.rt.cycle());
         let mut r = Refs::default();
-        fill(&mut r);
+        if slept {
+            with_external_refs(|| fill(&mut r));
+        } else {
+            fill(&mut r);
+        }
         let old = mem::take(&mut per_arm[i]);
         Self::arm_refs(&ctx.env, &r, &mut per_arm[i], &mut consumes[i]);
         for id in per_arm[i].iter() {
@@ -534,7 +542,7 @@ impl TrackedFires {
     /// learns it read as it stood, so a fire of it from before stays
     /// owed, and one delivered this cycle it read; an input it reads no
     /// more is not its own from this cycle on.
-    pub(crate) fn evaluated(
+    fn evaluated(
         &mut self,
         ctx: &ExecCtx<'_>,
         i: usize,
@@ -565,20 +573,8 @@ impl TrackedFires {
         if !changed {
             return;
         }
-        // CR claude for claude: [perf/medium] A recursion whose call sits in a seq step
-        // costs time cubic in its depth: 50 levels 0.44 s, 100 1.6 s, 200 13.5 s (debug
-        // build). The same recursion without the seq runs 100000 deep in 2.9 s. Each
-        // level binds a fresh call. `CallSite` sets `Event::learned`,
-        // `TrackedFires::ran` leaves it set for every enclosing tracked arm and seq
-        // step, and each of them then re-collects `Refs::default()` here over its whole
-        // subtree, every deeper instance included: O(depth) walks of O(depth) nodes per
-        // level. gdb samples of the runtime thread all sit in these walks. Fix: collect
-        // with `Refs::stopping_at_callees` and take each callee instance's refs from a
-        // set its `CallSite` keeps, recomputed only when that call binds, so a bind
-        // costs O(depth) rather than O(depth²). probe:
-        // design/review-2026-11-16/repro/x-stack-seq-recursion-cubic.gx (x-stack-02)
         let mut r = Refs::default();
-        fill(&mut r);
+        with_external_refs(|| fill(&mut r));
         Self::arm_refs(&ctx.env, &r, &mut inputs, &mut consumed);
         let Self { per_arm, all, pending, carried, learned, .. } = self;
         let learned = &mut learned[i];
@@ -673,9 +669,56 @@ impl TrackedFires {
         }
     }
 
+    /// Run `update` under arm `i`'s catch-up scope, without delivering
+    /// tracked fires (a select guard, which reads only its pattern binds).
+    pub(crate) fn in_scope<T>(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        i: usize,
+        update: impl FnOnce(&mut ExecCtx<'_>) -> T,
+    ) -> T {
+        let scope = self.open(ctx, i);
+        let r = update(ctx);
+        self.ran(ctx, i, scope);
+        r
+    }
+
+    /// Deliver arm `i`'s pending fires, run `update` under its catch-up
+    /// scope, close the scope and restore the deliveries; returns the
+    /// result and whether the evaluation changed what the arm reads.
+    pub(crate) fn run<T>(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        i: usize,
+        update: impl FnOnce(&mut ExecCtx<'_>) -> T,
+    ) -> (T, bool) {
+        let injected = self.deliver(ctx, i);
+        let scope = self.open(ctx, i);
+        let r = update(ctx);
+        let changed = self.ran(ctx, i, scope);
+        Self::restore(ctx.event, injected);
+        (r, changed)
+    }
+
+    /// Evaluate arm `i` (`target`) with its catch-up deliveries and scope,
+    /// restore the event, and refresh what the arm reads when its first
+    /// run or a bind changed it.
+    pub(crate) fn evaluate<S: ?Sized, T>(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        i: usize,
+        target: &mut S,
+        update: impl FnOnce(&mut ExecCtx<'_>, &mut S) -> T,
+        refs: impl Fn(&S, &mut Refs),
+    ) -> T {
+        let (r, changed) = self.run(ctx, i, |ctx| update(ctx, target));
+        self.evaluated(ctx, i, changed, |r| refs(target, r));
+        r
+    }
+
     /// Arm `i` runs: under a wake or step view, open the catch-up scope
     /// for what it learns as it runs; what to put back, for [`Self::ran`].
-    pub(crate) fn open(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Opened {
+    fn open(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Opened {
         let learned = mem::take(&mut ctx.event.learned);
         if !ctx.event.init() {
             return Opened { scope: None, learned };
@@ -687,12 +730,12 @@ impl TrackedFires {
         };
         let scope = CatchUp {
             unseen,
-            tracked: self.all.keys.clone(),
-            pending: self.pending.clone(),
-            taken: Mutex::default(),
+            kind: CatchUpKind::Tracker {
+                tracked: self.all.keys.clone(),
+                pending: self.pending.clone(),
+                taken: Mutex::default(),
+            },
             outer: ctx.catch_up.clone(),
-            fresh: false,
-            body: false,
         };
         let scope = Some(mem::replace(&mut ctx.catch_up, Some(Arc::new(scope))));
         Opened { scope, learned }
@@ -701,18 +744,16 @@ impl TrackedFires {
     /// Arm `i` ran this cycle: close the scope [`Self::open`] opened.
     /// Whether the evaluation changed what the arm reads
     /// ([`Event::learned`]).
-    pub(crate) fn ran(
-        &mut self,
-        ctx: &mut ExecCtx<'_>,
-        i: usize,
-        opened: Opened,
-    ) -> bool {
+    fn ran(&mut self, ctx: &mut ExecCtx<'_>, i: usize, opened: Opened) -> bool {
         let changed = ctx.event.learned;
         ctx.event.learned |= opened.learned;
         if let Some(outer) = opened.scope
             && let Some(scope) = mem::replace(&mut ctx.catch_up, outer)
         {
-            let taken = mem::take(&mut *scope.taken.lock());
+            let taken = match &scope.kind {
+                CatchUpKind::Tracker { taken, .. } => mem::take(&mut *taken.lock()),
+                CatchUpKind::Fresh | CatchUpKind::Body => IntSet::default(),
+            };
             drop(scope);
             if !taken.is_empty() {
                 let pending = Arc::make_mut(&mut self.pending);
@@ -748,13 +789,24 @@ impl TrackedFires {
     pub(crate) fn enter(&mut self, i: usize) {
         let Some(set) = self.per_arm.get(i) else { return };
         let Self { carried, pending, .. } = self;
-        carried.retain(|id| {
-            let read = set.contains(id);
-            if read {
-                Arc::make_mut(pending).insert(*id);
+        if carried.is_empty() || set.is_empty() {
+            return;
+        }
+        if set.len() <= carried.len() {
+            for id in set.iter() {
+                if carried.remove(id) {
+                    Arc::make_mut(pending).insert(*id);
+                }
             }
-            !read
-        });
+        } else {
+            carried.retain(|id| {
+                let read = set.contains(id);
+                if read {
+                    Arc::make_mut(pending).insert(*id);
+                }
+                !read
+            });
+        }
     }
 
     /// Consume the bits arm `i` reads, injecting one catch-up FIRED
@@ -763,7 +815,7 @@ impl TrackedFires {
     /// [`Self::restore`]; a bottomed or vanished input spends its bit
     /// and injects nothing. An input the arm learned as it ran spends
     /// its bit where it fires this cycle, and is delivered nothing.
-    pub(crate) fn deliver(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
+    fn deliver(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
         let mut injected = Injected::new();
         if self.pending.is_empty() {
             return injected;

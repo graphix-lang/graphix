@@ -3,8 +3,8 @@
 //! label, or, when the analysis found that it reads nothing the steps
 //! before it left pending (`Step::same_cycle`), in the cycle its
 //! predecessor completes. A passed step sleeps; entering one is its
-//! birth for the run (`View::Step`) with `Select`'s catch-up, so for
-//! sleep and wake the machine is a select whose arms are its steps.
+//! birth for the run (`View::Step`) with [`TrackedFires`] catch-up, so
+//! for sleep and wake the machine is a select whose arms are its steps.
 
 use super::{
     compile_block_children, compiler::compile, evaluation_order, typecheck_in_order,
@@ -177,15 +177,6 @@ impl SeqMachine {
         })
     }
 
-    // CR claude for claude: [perf/low] One run of a seq whose N steps share a cycle
-    // costs O(N^2): 400/800/1600/3200 steps take 18/74/292/1190 ms, while the same
-    // chain of lets in a plain block takes under a millisecond. PAR and PRUNE off
-    // change nothing. c-prune-wake-05's per-step input count no longer matters; the
-    // step count does. The cause is not pinned here. The per-step work that grows with
-    // N is this loop's transition: ctx.deliver of the pc, which every step reads, and
-    // TrackedFires' enter, deliver, open, ran and deselect for each step. Fix: profile
-    // a 3200-step run and make a transition cost O(the step's own inputs). probe:
-    // design/review-2026-11-16/repro/x-rerun-1-seq-steps-quadratic.sh (x-rerun-1-04)
     fn update_serial(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let Self {
             spec: _,
@@ -249,6 +240,7 @@ impl SeqMachine {
             None => (),
         }
         let mut evaluated: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut handoff_pc: Option<Value> = None;
         while let Some(k) = *current {
             evaluated.push(k);
             if !evaluate(ctx, tracked, k, &mut steps[k], entered) {
@@ -265,24 +257,19 @@ impl SeqMachine {
                 ctx.rt.set_var(*pc_id, at);
                 break;
             }
-            // CR claude for claude: [perf/medium] A seq run costs O(steps^2). Each
-            // same-cycle handoff delivers pc through store_fire, which walks every
-            // reader of pc (about three per step, registered while the steps sleep),
-            // marks each one, and queues a late fire for every reader in a step already
-            // run this cycle and now deselected; notify_set walks them again. Each
-            // entered step also runs TrackedFires::enter, whose carried.retain scans
-            // every carried let fire (the N chained lets of the last run). A chain of
-            // 400 lets takes 15.4 ms per run and 1600 takes 281 ms, in about 3 cycles.
-            // Fix: write a same-cycle handoff's pc without the reader scan, since the
-            // entered step runs under View::Step and no Prune skips there, then deliver
-            // the last pc once with the scan for readers outside the machine
-            // (#seqidle); make enter walk per_arm[i] and take each input from carried.
-            // probe:
-            // design/review-2026-11-16/repro/x-perf-runtime-seq-steps-quadratic.sh Also
-            // reported as (x-stack-03). (x-perf-runtime-02)
-            ctx.deliver(*pc_id, TagValue::fired(at), Notify::Roots);
+            // The next step runs under `View::Step`, where no `Prune` skips,
+            // so write `pc` directly and notify external readers once after
+            // the loop.
+            let tv = TagValue::fired(at.clone());
+            ctx.rt.store_put(*pc_id, Some((tv.clone(), ctx.rt.cycle())));
+            ctx.event.variables.insert(*pc_id, tv);
+            handoff_pc = Some(at);
             *current = Some(n);
             entered = true;
+        }
+        if let Some(at) = handoff_pc {
+            let took = ctx.boundary.clone();
+            ctx.deliver_took(*pc_id, TagValue::fired(at), Notify::Roots, took.as_ref());
         }
         tracked.observe_except(ctx, &evaluated, Some(&*lets));
         TagValue::phantom_ref()
@@ -419,7 +406,7 @@ fn deselect(
             n.sleep(ctx)
         }
     });
-    tracked.deselect(ctx, j, |r| step.refs(r));
+    tracked.deselect(ctx, j, true, |r| step.refs(r));
 }
 
 /// Update step `k`, under the step view when it is being `entered` (a
@@ -437,25 +424,30 @@ fn evaluate(
         if entered {
             tracked.enter(k)
         }
-        let injected = tracked.deliver(ctx, k);
-        let scope = tracked.open(ctx, k);
-        let mut done = false;
-        for i in evaluation_order(step.nodes.len(), &step.catches) {
-            if i > step.value && !done {
-                continue;
-            }
-            step.nodes[i].update(ctx);
-            if i == step.value {
-                done = ctx.event.variables.get(&step.value_id).is_some_and(|tv| {
-                    tv.is_fired()
-                        && (!step.until || tv.value_cloned() == Value::Bool(true))
-                });
-            }
-        }
-        let changed = tracked.ran(ctx, k, scope);
-        TrackedFires::restore(ctx.event, injected);
-        tracked.evaluated(ctx, k, changed, |r| step.refs(r));
-        done
+        tracked.evaluate(
+            ctx,
+            k,
+            step,
+            |ctx, step| {
+                let mut done = false;
+                for i in evaluation_order(step.nodes.len(), &step.catches) {
+                    if i > step.value && !done {
+                        continue;
+                    }
+                    step.nodes[i].update(ctx);
+                    if i == step.value {
+                        done =
+                            ctx.event.variables.get(&step.value_id).is_some_and(|tv| {
+                                tv.is_fired()
+                                    && (!step.until
+                                        || tv.value_cloned() == Value::Bool(true))
+                            });
+                    }
+                }
+                done
+            },
+            Step::refs,
+        )
     })
 }
 

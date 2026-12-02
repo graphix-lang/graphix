@@ -1531,6 +1531,10 @@ pub struct CallSite {
     /// the site's function, a read of it, took: the check fixes it, and
     /// the static instance is built at it.
     copies: Option<TArc<AHashMap<usize, TVar>>>,
+    /// Cached sorted external (`refed - bound`) refs of a bound lambda
+    /// callee, populated lazily during `wake` ref walks and cleared when
+    /// the callee binds, sleeps in a deselected arm, or learns new refs.
+    callee_refs: OnceLock<Box<[BindId]>>,
     /// The arena of the run-time bind that built `callee`'s instance:
     /// last, so the instance goes before its cells do.
     bound_arena: Option<crate::typ::tvar::ArenaRef>,
@@ -1628,8 +1632,14 @@ impl CallSite {
             decoded: false,
             fork: ForkSite::default(),
             static_holds: SmallVec::new(),
+            callee_refs: OnceLock::new(),
             bound_arena: None,
         }
+    }
+
+    fn set_callee(&mut self, callee: Callee) {
+        self.callee = callee;
+        self.callee_refs.take();
     }
 
     /// Whether this is a `fresh` block's call.
@@ -1858,6 +1868,7 @@ impl CallSite {
                 ctx.discard_reader(watch.load.reload_var(), watch.reader);
             }
         }
+        self.callee_refs.take();
         if let Some(apply) = self.callee.take_apply() {
             ctx.discard_apply(apply);
         }
@@ -2191,14 +2202,14 @@ impl CallSite {
                 else {
                     unreachable!("a built callee is bound")
                 };
-                self.callee = Callee::Prebound { def: fv, apply }
+                self.set_callee(Callee::Prebound { def: fv, apply })
             }
             Err(e) => {
                 let msg =
                     format_compact!("{}: binding the callee failed: {e:#}", self.spec);
                 super::error::report_failure!(&msg);
                 self.clear_prepared_bind(ctx);
-                self.callee = Callee::Failed(fv);
+                self.set_callee(Callee::Failed(fv));
             }
         }
     }
@@ -2308,7 +2319,7 @@ impl CallSite {
         if restored_def {
             ctx.lambda_defs.insert(f.id, fv.clone());
         }
-        self.callee = Callee::DynamicBound { def: fv, apply };
+        self.set_callee(Callee::DynamicBound { def: fv, apply });
         // The lazy-bound body postdates the program-wide typecheck1 and
         // analysis passes: resolve its call sites and analyze it here.
         let identity = self.fn_arg_identity(ctx);
@@ -2344,7 +2355,7 @@ impl CallSite {
                     mem::replace(&mut self.callee, Callee::DynamicUnbound)
                 {
                     ctx.discard_apply(apply);
-                    self.callee = Callee::Failed(def);
+                    self.set_callee(Callee::Failed(def));
                 }
                 return Err(e.context(format!(
                     "a run-time bind at {} did not elaborate",
@@ -2496,7 +2507,7 @@ impl CallSite {
                 ftype: TArc::new(instance_ftype.clone()),
             });
         }
-        self.callee = Callee::to_static(apply, true);
+        self.set_callee(Callee::to_static(apply, true));
         // a static bind's defaults run from its first update
         for arg in self.args.values_mut() {
             if arg.stage == ArgStage::Compiled {
@@ -2801,7 +2812,7 @@ impl CallSite {
         {
             warn!("decoding the instance of {}: {e:#}; resolving it afresh", self.spec);
             self.release_held(ctx);
-            self.callee = Callee::DynamicUnbound;
+            self.set_callee(Callee::DynamicUnbound);
         }
         // a first bind reads every quiet production; a bound site's rebind
         // finds its arguments' standing values in the store, which its
@@ -2853,7 +2864,6 @@ impl CallSite {
         } else {
             fnode_value.is_some_and(|v| self.rebind(ctx, v, &mut set, renew))
         };
-        ctx.event.learned |= bound;
         // a fresh bind's quiet arguments stand: a formal fires when its
         // argument does, and an omitted default is a constant
         if bound {
@@ -2897,6 +2907,7 @@ impl CallSite {
         let decoded = mem::take(&mut self.decoded);
         let absent = self.absent.take();
         let returned = absent.is_some();
+        let prev_learned = mem::take(&mut ctx.event.learned);
         let res = match self.callee.apply_mut() {
             None => None,
             Some(f) if !bound => {
@@ -2938,6 +2949,25 @@ impl CallSite {
                 Some(tv)
             }
         };
+        let inner_learned = ctx.event.learned;
+        if bound {
+            self.callee_refs.take();
+            ctx.event.learned = true;
+        } else if inner_learned {
+            let old = self.callee_refs.take();
+            let unchanged = match (old, self.callee.apply()) {
+                (Some(prev), Some(fun)) if matches!(fun.view(), ApplyView::Lambda(_)) => {
+                    let fresh = collect_callee_refs(fun);
+                    let same = *fresh == *prev;
+                    let _ = self.callee_refs.set(fresh);
+                    same
+                }
+                _ => false,
+            };
+            ctx.event.learned = if unchanged { prev_learned } else { true };
+        } else {
+            ctx.event.learned = prev_learned;
+        }
         if decoded && let Some(f) = self.callee.apply_mut() {
             f.for_each_body_mut(&mut |n| Self::hold_imaged(ctx, n));
             ctx.apply_deferred();
@@ -2995,7 +3025,7 @@ impl CallSite {
             self.clear_prepared_bind(ctx);
             ctx.apply_deferred();
             self.absent = None;
-            self.callee = Callee::DynamicUnbound;
+            self.set_callee(Callee::DynamicUnbound);
         } else if let Some(f) = self.callee.apply_mut() {
             let absent = self.absent.get_or_insert_with(|| {
                 Box::new(Absent {
@@ -3048,7 +3078,7 @@ impl CallSite {
                 else {
                     unreachable!("matched above")
                 };
-                self.callee = Callee::DynamicBound { def, apply };
+                self.set_callee(Callee::DynamicBound { def, apply });
                 self.prime_bound(ctx, set);
                 return true;
             }
@@ -3066,7 +3096,7 @@ impl CallSite {
                 let msg =
                     format_compact!("{}: binding the callee failed: {e:#}", self.spec);
                 super::error::report_failure!(&msg);
-                self.callee = Callee::Failed(v);
+                self.set_callee(Callee::Failed(v));
                 false
             }
         }
@@ -3262,7 +3292,7 @@ impl CallSite {
         else {
             unreachable!()
         };
-        self.callee = Callee::to_static(apply, first_update);
+        self.set_callee(Callee::to_static(apply, first_update));
         Ok(())
     }
 
@@ -3637,6 +3667,7 @@ impl CallSite {
             }
         }
         self.release_held(ctx);
+        self.callee_refs.take();
         if let Some(mut f) = self.callee.take_apply() {
             f.delete(ctx)
         }
@@ -3658,6 +3689,9 @@ impl CallSite {
         // re-reaching this depth binds a fresh activation. A static callee
         // that has never been dispatched is not slept, matching an imaged
         // callee that decodes fresh on first dispatch.
+        if super::in_deselected_arm() {
+            self.callee_refs.take();
+        }
         if super::in_deselected_arm() && self.is_recursive_edge() {
             if let Some(mut f) = self.callee.take_apply() {
                 f.delete(ctx)
@@ -4005,6 +4039,16 @@ impl CallSite {
                     (ApplyView::Lambda(g), Some(callees)) => {
                         callees.push(g.instance_id())
                     }
+                    (ApplyView::Lambda(_), None)
+                        if super::wake::external_refs()
+                            && refs.seek.is_none()
+                            && refs.static_holds.is_none()
+                            && refs.holders.is_none() =>
+                    {
+                        let free =
+                            self.callee_refs.get_or_init(|| collect_callee_refs(fun));
+                        refs.refed.extend(free.iter().copied());
+                    }
                     _ => {
                         refs.enter_call(&self.spec);
                         fun.refs(refs);
@@ -4245,17 +4289,23 @@ impl Absent {
         for id in missed {
             super::wake::inject(ctx, id, &mut injected);
         }
-        let r = ctx.under(view, |ctx| {
-            let caught_up = captured.deliver(ctx, 0);
-            let scope = captured.open(ctx, 0);
-            let r = update(ctx);
-            captured.ran(ctx, 0, scope);
-            TrackedFires::restore(ctx.event, caught_up);
-            r
-        });
+        let r = ctx.under(view, |ctx| captured.run(ctx, 0, update).0);
         TrackedFires::restore(ctx.event, injected);
         r
     }
+}
+
+/// Collect `fun`'s sorted free external (`refed - bound`) refs, reusing
+/// inner `CallSite`s' cached sets via [`super::wake::with_external_refs`].
+fn collect_callee_refs(fun: &dyn Apply) -> Box<[BindId]> {
+    super::wake::with_external_refs(|| {
+        let mut inner = Refs::default();
+        fun.refs(&mut inner);
+        let mut ids: LPooled<Vec<BindId>> =
+            inner.refed.difference(&inner.bound).copied().collect();
+        ids.sort_unstable();
+        ids.as_slice().into()
+    })
 }
 
 /// Which quiet productions an update pass keeps for a bind to read.

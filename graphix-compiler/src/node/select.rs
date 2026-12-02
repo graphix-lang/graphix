@@ -240,14 +240,6 @@ impl EmissionPlanes {
 
 /// Evaluate the taken arm. Only a select of the seq machine's world
 /// delivers anything to it.
-// CR claude for claude: [structure/low] The tracker's bracket around one evaluation
-// (`deliver`, `open`, the update, `ran`, `restore`, `evaluated`) is written out here,
-// in seq_machine.rs's `evaluate` and in callsite.rs's `wake` over an absent call's
-// captures, and a guard's run in `Select::update` opens and closes without the rest. A
-// copy that drops `restore` leaves catch-up fires in the event for the rest of the
-// cycle, and nothing but reading the copies shows they agree. Make it one method of
-// `TrackedFires` that takes the consumer, its refs and the update as a closure and
-// returns the update's result. Found by reading; not run. (c-select-seq-06)
 fn evaluate_arm(
     tracked: &mut Option<TrackedFires>,
     arm: &mut (PatternNode, Node),
@@ -271,15 +263,17 @@ fn evaluate_tracked_arm(
     i: usize,
     ctx: &mut ExecCtx<'_>,
 ) -> (Tag, Option<Value>) {
-    let injected = tracked.deliver(ctx, i);
-    let scope = tracked.open(ctx, i);
-    let tv = arm.1.update(ctx);
-    let t = tv.tag();
-    let r = (t, if t.is_bottom() { None } else { Some(tv.value_cloned()) });
-    let changed = tracked.ran(ctx, i, scope);
-    TrackedFires::restore(ctx.event, injected);
-    tracked.evaluated(ctx, i, changed, |r| arm_refs(arm, r));
-    r
+    tracked.evaluate(
+        ctx,
+        i,
+        arm,
+        |ctx, arm| {
+            let tv = arm.1.update(ctx);
+            let t = tv.tag();
+            (t, if t.is_bottom() { None } else { Some(tv.value_cloned()) })
+        },
+        arm_refs,
+    )
 }
 
 impl Select {
@@ -748,7 +742,7 @@ fn deselect(
         super::deselecting_arm(true, || arm.1.sleep(ctx))
     }
     let Some(tracked) = tracked else { return };
-    tracked.deselect(ctx, j, |r| arm_refs(arm, r));
+    tracked.deselect(ctx, j, sleep, |r| arm_refs(arm, r));
     tracked.observe(ctx);
     tracked
         .observe_late(ctx, |i, b| i == j && BoundaryRef::held_by(arm_boundary(arm), b));
@@ -970,12 +964,7 @@ impl Update for Select {
             let saved = pat.bind_tentative(ctx, v, arg_prod, held);
             let mut run = |ctx: &mut ExecCtx<'_>| match tracked {
                 None => wake::in_body(ctx, |ctx| pat.update(ctx)),
-                Some(tracked) => {
-                    let scope = tracked.open(ctx, consumer);
-                    let t = pat.update(ctx);
-                    tracked.ran(ctx, consumer, scope);
-                    t
-                }
+                Some(tracked) => tracked.in_scope(ctx, consumer, |ctx| pat.update(ctx)),
             };
             let t = if ran { run(ctx) } else { ctx.enter_body(run) };
             if let Some(t) = t {

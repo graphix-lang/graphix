@@ -1710,3 +1710,81 @@ run!(
     refused("does not contain");
     FuseExpect::None
 );
+
+// A recursive call inside a seq step evaluates cleanly without quadratic ref re-walks.
+
+run!(
+    recursive_seq_call_evaluates_deeply,
+    r#"{
+    let rec f = |n: i64| -> i64 seq {
+        select n { 0 => 0, m => f(m - 1) + 1 }
+    };
+    f(80)
+}"#,
+    is(Value::I64(80))
+);
+
+// When a callee inside a tracked seq step rebinds to capture a new external variable,
+// the enclosing tracker learns that variable and delivers its updates across runs.
+
+run!(
+    seq_step_learns_new_external_ref_when_callee_rebinds,
+    r#"{
+    let c = 0;
+    c <- select c { n if n < 10 => n + 1, _ => never() };
+    let z = 10;
+    let k = |x: i64| x + 1;
+    let h = |x: i64| x + z;
+    let f = k;
+    let wrap = |v: i64| f(v);
+    f <- select c { 2 => h, _ => never() };
+    z <- select c { 5 => 100, _ => never() };
+    let go = select c { 0 | 3 | 6 => c, _ => never() };
+    let r = seq go {
+        wrap(1)
+    };
+    array::group(r, |n, _| n == 3)
+}"#,
+    prints("[i64:2, i64:11, i64:101]")
+);
+
+// Repeated runs of a same-cycle seq with chained lets notify #seqidle and carry let fires.
+
+run!(
+    chained_same_cycle_seq_runs_repeatedly_with_carried_lets,
+    r#"{
+    let i = 0;
+    let r = seq let t = i {
+        let a0 = t + 1;
+        let a1 = a0 + 1;
+        let a2 = a1 + 1;
+        let a3 = a2 + 1;
+        let a4 = a3 + 1;
+        a4
+    };
+    i <- r ~ select i { x if x < 5 => x + 1, _ => never() };
+    array::group(r, |n, _| n == 6)
+}"#,
+    prints("[i64:5, i64:6, i64:7, i64:8, i64:9, i64:10]")
+);
+
+// A same-cycle handoff that stops at an await step notifies #seqidle without queueing a
+// spurious late fire of pc for the waiting step.
+
+run!(
+    same_cycle_seq_handoff_before_await_does_not_double_fire,
+    r#"{
+    let trig = array::iter([1, 2, 3]);
+    let ticks = 10;
+    ticks <- select ticks { n if n < 200 => n + 10, _ => never() };
+    let r = seqq trig {
+        let a = trig + 1;
+        let b = a * 2;
+        let c = b + 3;
+        let w = await(ticks);
+        c + w
+    };
+    array::group(r, |n, _| n == 3)
+}"#,
+    prints("[i64:57, i64:109, i64:161]")
+);
