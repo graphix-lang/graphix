@@ -354,6 +354,10 @@ impl GenType {
         }
     }
 
+    pub(super) fn func(params: Vec<GenType>, ret: GenType) -> GenType {
+        GenType::Fn { labels: Vec::new(), params, ret: Box::new(ret) }
+    }
+
     pub(super) fn is_numeric(&self) -> bool {
         matches!(self, GenType::Num(_))
     }

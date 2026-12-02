@@ -145,6 +145,16 @@ pub(crate) fn holds_synthetic(body: &str) -> bool {
 /// Returns the probes and the count of candidates dropped because
 /// their printed form failed to re-parse.
 pub fn probes(body: &str, cap: usize) -> (Vec<TmProbe>, usize) {
+    probes_with_types(body, cap, None)
+}
+
+/// Like [`probes`], with the base program's checked [`crate::mustreject::TypeMap`]
+/// when available so `stmt-permute` also treats open-return calls as open cells.
+pub(crate) fn probes_with_types(
+    body: &str,
+    cap: usize,
+    types: Option<&crate::mustreject::TypeMap>,
+) -> (Vec<TmProbe>, usize) {
     let mut out: Vec<TmProbe> = Vec::new();
     let mut noparse = 0usize;
     // A transform that rebuilds its target from the kind loses the target's
@@ -273,19 +283,10 @@ pub fn probes(body: &str, cap: usize) -> (Vec<TmProbe>, usize) {
             push(&mut out, &mut noparse, TmKind::LetExtract, gi, &cand);
         }
     }
-    // a let over ⊥ (or an empty collection) is a cell its first reader
-    // decides, so two of its readers do not commute
-    // CR claude for claude: [bug/low] open_lets judges a let open by `open_value` alone
-    // (never(), a connect, a let, an empty literal). It misses a let over a call whose
-    // declared return no argument decides, which `mustreject::open_init` knows through
-    // `TypeMap::open_return`. So stmt-permute swaps two annotated readers of `let v =
-    // str::parse("1")$` (or `list::nil(null)`), the first of which decides `v`, and
-    // files the refusal as a flip. Fix: check the base with types before the transforms
-    // (must_reject does that check anyway) and let open_lets ask `open_init`, so one
-    // judgment of an open let serves both lanes. probe:
-    // design/review-2026-11-16/repro/fuzz-mutate-permute-open-return.gx
-    // (fuzz-mutate-06)
-    let open = open_lets(&stmts);
+    // a let over ⊥ (or an empty collection, or an open-return call when types
+    // are known) is a cell its first reader decides, so two of its readers do
+    // not commute
+    let open = open_lets(&stmts, types);
 
     // let-inline: substitute a single-use, unannotated, non-shadowed
     // `let x = e` into its one later use; not what may be a generic function
@@ -817,15 +818,23 @@ fn stmt_names(e: &Expr) -> StmtNames {
 /// Each open name and the cells of open lets it reaches.
 pub(crate) type Open = HashMap<String, HashSet<String>>;
 
-/// Each unannotated let over an [`open_value`] among `stmts`, with its
+/// Each unannotated let over an open initializer among `stmts`, with its
 /// cell, and every let reading one with the cells it reaches (a lambda
 /// capturing it, an alias): their first reader decides them.
-pub(crate) fn open_lets(stmts: &[Expr]) -> Open {
+pub(crate) fn open_lets(
+    stmts: &[Expr],
+    types: Option<&crate::mustreject::TypeMap>,
+) -> Open {
     let mut open: Open = HashMap::new();
-    for st in stmts {
+    for (si, st) in stmts.iter().enumerate() {
         let ExprKind::Bind(b) = &st.kind else { continue };
         let mut cells = cells_of(&open, &stmt_names(st).refs);
-        if b.typ.is_none() && open_value(&b.value) {
+        let is_open = b.typ.is_none()
+            && match types {
+                Some(t) => crate::mustreject::open_init(t, stmts, si, &b.value),
+                None => open_value(&b.value),
+            };
+        if is_open {
             b.pattern.with_names(&mut |n| {
                 cells.insert(n.to_string());
             });

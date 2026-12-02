@@ -4126,7 +4126,6 @@ pub async fn typemorph_subject(
     let (sched, body) = schedule::Schedule::parse(code)?;
     let (cspec, body) = callable::CallSpec::parse(&body)?;
     let (body, files) = files::split(&body)?;
-    let (probes, noparse) = typemorph::probes(body, cap);
     let compose = |body_text: &str| {
         let t = sched.render(&files::render(body_text, &files));
         match &cspec {
@@ -4141,15 +4140,23 @@ pub async fn typemorph_subject(
         TmCheck::Done(Ok(_)) => TmVerdict::Accept,
         TmCheck::Done(Err(e)) => TmVerdict::Reject(tm_error_head(&format!("{e:?}"))),
     };
-    let base = accept(tm_check(&ctx, &compose(body), false, per_check).await);
+    let checked = tm_check(&ctx, &compose(body), true, per_check).await;
+    let (base, checked) = match checked {
+        TmCheck::Done(Ok(c)) => (TmVerdict::Accept, Some(c)),
+        other => (accept(other), None),
+    };
+    // Keep `checked` alive while `types` is borrowed: its arena owns the cells.
+    let types = checked
+        .as_ref()
+        .map(|c| mustreject::TypeMap::new(&c.ide.expr_types, &c.env, "test"));
+    let (probes, noparse) = typemorph::probes_with_types(body, cap, types.as_ref());
     let mut results = Vec::new();
     let mut rejects = Vec::new();
     let mut hung = match base {
         TmVerdict::Hung => Some(("base".to_string(), body.to_string())),
         _ => None,
     };
-    if base == TmVerdict::Accept {
-        let mut types: Option<Option<mustreject::TypeMap>> = None;
+    if let (TmVerdict::Accept, Some(types)) = (&base, types.as_ref()) {
         for p in &probes {
             let mut verdict =
                 accept(tm_check(&ctx, &compose(&p.body), false, per_check).await);
@@ -4159,25 +4166,8 @@ pub async fn typemorph_subject(
             if p.kind == typemorph::TmKind::LetExtract
                 && let TmVerdict::Reject(_) = verdict
             {
-                let types = match &mut types {
-                    Some(t) => t,
-                    None => types.insert(
-                        match tm_check(&ctx, &compose(body), true, per_check).await {
-                            TmCheck::Done(Ok(c)) => Some(mustreject::TypeMap::new(
-                                &c.ide.expr_types,
-                                &c.env,
-                                "test",
-                            )),
-                            TmCheck::Hung => {
-                                hung = Some(("base".to_string(), body.to_string()));
-                                None
-                            }
-                            _ => None,
-                        },
-                    ),
-                };
-                let typed = types.as_ref().and_then(|t| {
-                    typemorph::extract_typed(body, p.site, |l| t.of(l).first().cloned())
+                let typed = typemorph::extract_typed(body, p.site, |l| {
+                    types.of(l).first().cloned()
                 });
                 if let Some(typed) = typed {
                     match tm_check(&ctx, &compose(&typed), false, per_check).await {
@@ -4196,7 +4186,7 @@ pub async fn typemorph_subject(
             let modules: Vec<&str> =
                 files.iter().filter_map(|(n, _)| n.strip_suffix(".gx")).collect();
             (rejects, hung) =
-                must_reject(&ctx, body, &modules, &compose, per_check, cap).await;
+                must_reject(&ctx, body, types, &modules, &compose, per_check, cap).await;
         }
     }
     let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
@@ -4237,6 +4227,7 @@ async fn tm_runtime() -> Result<TestCtx, String> {
 async fn must_reject(
     ctx: &TestCtx,
     body: &str,
+    types: &mustreject::TypeMap,
     modules: &[&str],
     compose: &impl Fn(&str) -> String,
     per_check: Duration,
@@ -4244,12 +4235,7 @@ async fn must_reject(
 ) -> (Vec<Probed<Option<String>>>, Option<(String, String)>) {
     use graphix_compiler::expr::{ErrorSite, ParserContext};
     let mut out = Vec::new();
-    let TmCheck::Done(Ok(checked)) = tm_check(ctx, &compose(body), true, per_check).await
-    else {
-        return (out, None);
-    };
-    let types = mustreject::TypeMap::new(&checked.ide.expr_types, &checked.env, "test");
-    for p in mustreject::probes(body, &types, modules, cap) {
+    for p in mustreject::probes(body, types, modules, cap) {
         let verdict = match tm_check(ctx, &compose(&p.body), false, per_check).await {
             TmCheck::Unparsed(_) => continue,
             TmCheck::Hung => return (out, Some((p.id(), p.body))),
@@ -7139,6 +7125,8 @@ mod tests {
             "{ let z = never(); let v = z; let b: i64 = z; let a: [i64, string] = v; (a, b) }",
             "{ let z = never(); let f = |x: i64| z; let v = { let q: i64 = f(1); q }; \
              let a: [i64, string] = f(2); let b = v; (a, b) }",
+            "{ let v = str::parse(\"1\")$; let a: i64 = v; let b: [i64, string] = v; (a, b) }",
+            "{ let v = list::nil(null); let a: List<i64> = v; let b: [List<i64>, string] = v; (a, b) }",
         ] {
             let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
             assert!(rep.base == TmVerdict::Accept, "{prog}");
@@ -7147,6 +7135,30 @@ mod tests {
                 flips.is_empty(),
                 "{prog}: {:?}",
                 flips.iter().map(|f| &f.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Must-reject families follow aliases/holders for RefWrite, LabelDefault
+    /// and MonoReuse, skip shadowed bindings in open_init, and skip open-arg
+    /// calls in MonoReuse so no valid refusal is filed as MISPLACED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn must_reject_alias_and_shadowing_sites_stay_placed() {
+        let per = Duration::from_secs(60);
+        for prog in [
+            "{ let x = i64:1; let r = &mut x; let p = r; let f = |u: &mut i64| *u; let y = f(p); *r <- i64:2; y }",
+            "{ let x = i64:1; let n = never(); let v = select n { x => x }; let r = n + i64:1; (v, r) }",
+            "{ let f = |#a = i64:1, x: i64| a + x; let h = |g: fn(x: i64) -> i64| g(i64:2); let s = { g: f }; let p = s.g(i64:2); h(f) + p }",
+            "{ let f = |x| x; let n = never(); let a = f(n); let b = f(\"s\"); let c = n + i64:1; (a, b, c) }",
+            "{ let f = |x| x; let s = { g: f }; let a = f(i64:1); let b = s.g(\"s\"); (a, b) }",
+        ] {
+            let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
+            assert!(rep.base == TmVerdict::Accept, "{prog}");
+            let flips = tm_flips(&rep.render());
+            assert!(
+                flips.is_empty(),
+                "{prog}: {:?}",
+                flips.iter().map(|f| (&f.id, &f.head)).collect::<Vec<_>>()
             );
         }
     }

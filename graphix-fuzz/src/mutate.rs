@@ -89,20 +89,6 @@ pub(crate) fn top_statements<'a>(
         .collect()
 }
 
-/// Total number of nodes (preorder), so a target index can be chosen.
-// CR claude for claude: [structure/low] count recomputes a subtree's size, which
-// `sizes` gives for every node in one walk. statements_at calls it once per block
-// statement, re-walking each statement (and each nested block's statements again:
-// O(n·depth)), and node_count, its only other caller, is used by one test. Fix: delete
-// count and node_count, have `statements` compute `sizes(e)` once and step `idx +=
-// sizes[idx]`, and have the test use `preorder(&e).len()`. Found by reading; not run.
-// (fuzz-mutate-08)
-fn count(e: &Expr) -> usize {
-    let mut n = 1;
-    e.for_each_child(&mut |c| n += count(c));
-    n
-}
-
 /// Rebuild `e` with the node at preorder index `target` replaced by
 /// `repl`. `ctr` threads the running preorder index.
 fn replace_at(e: &Expr, target: usize, ctr: &mut usize, repl: &Expr) -> Expr {
@@ -268,18 +254,40 @@ fn try_strip_annotation(e: &Expr, rng: &mut Rng) -> Option<ExprKind> {
     }
 }
 
+/// Wrap a value-position expression in a definition position (labeled
+/// default called without the label, function body, or nested lambda) so
+/// check-vs-build covers instantiation from a definition's table.
+fn try_wrap_position(e: &Expr, rng: &mut Rng) -> Option<ExprKind> {
+    if matches!(
+        e.kind,
+        ExprKind::Bind(_)
+            | ExprKind::Connect { .. }
+            | ExprKind::Use { .. }
+            | ExprKind::Module { .. }
+            | ExprKind::TypeDef(_)
+            | ExprKind::Trait(_)
+            | ExprKind::Impl(_)
+            | ExprKind::Catch(_)
+            | ExprKind::NoOp
+    ) {
+        return None;
+    }
+    let body = e.to_string();
+    let wrapped = match rng.below(3) {
+        0 if rng.below(2) == 0 => {
+            format!("{{ let tm_f = |#tm_d = ({body}), tm_x: i64| tm_x; tm_f(i64:0) }}")
+        }
+        0 => format!("{{ let tm_f = |#tm_d = ({body}), tm_x: i64| tm_d; tm_f(i64:0) }}"),
+        1 => format!("{{ let tm_f = |tm_x: i64| ({body}); tm_f(i64:0) }}"),
+        _ => format!(
+            "{{ let tm_f = |tm_a: i64| {{ let tm_g = |tm_b: i64| ({body}); tm_g(i64:0) }}; tm_f(i64:0) }}"
+        ),
+    };
+    parse(&wrapped).map(|p| p.kind.clone())
+}
+
 /// Apply one random mutation to `prog`, drawing transplant donors from
 /// `donor_nodes` (a flat preorder pool of subtrees from the seed corpus).
-// CR claude for claude: [test-gap/medium] No mutation moves a program into another
-// position, and `run!` compares the check with the build for a fixture only as written,
-// so 'what the check accepts, the build builds' is unpinned where an instance is typed
-// from a definition's table. Wrapping each of the 5,988 raw-string fixtures of
-// stdlib/graphix-tests as `|#d = { .. }, x: i64| x` called without `#d` gives 17
-// programs the check accepts and the build refuses (attribute assertions aside), as a
-// function's body 4; the fixtures as written give none. Add the wrappers as mutations
-// with that rule (labeled default, function body, nested lambda), or as an extra pass
-// of `run!`'s interp mode. probe:
-// design/review-2026-11-16/repro/x-check-build-wrapper-sweep.py (x-check-build-07)
 pub fn mutate_once(prog: &Expr, donor_nodes: &[Expr], rng: &mut Rng) -> Expr {
     let nodes = preorder(prog);
     let total = nodes.len();
@@ -291,7 +299,7 @@ pub fn mutate_once(prog: &Expr, donor_nodes: &[Expr], rng: &mut Rng) -> Expr {
             1 => try_perturb_literal(node, rng),
             2 => try_shadow_rename(node, rng),
             3 => try_strip_annotation(node, rng),
-            _ => None,
+            _ => try_wrap_position(node, rng),
         };
         if let Some(k) = kind {
             let repl = Expr::new(k, node.pos);
@@ -520,11 +528,6 @@ pub fn render_items(e: &Expr) -> String {
     }
 }
 
-/// Total node count (preorder), so a reduction target can be chosen.
-pub fn node_count(e: &Expr) -> usize {
-    count(e)
-}
-
 /// Preorder subtree sizes: `sizes(e)[i]` is the node count rooted at
 /// preorder index `i`, so `i..i + sizes[i]` is that node's extent. The
 /// reducer needs it to tell INDEPENDENT targets apart — two reductions
@@ -578,25 +581,31 @@ pub fn reductions_all(prog: &Expr) -> Vec<Vec<Expr>> {
 /// Drops are keyed by the STATEMENT's preorder index, not the block's,
 /// so a whole round of them composes: statements are disjoint.
 pub fn statements(e: &Expr) -> Vec<(usize, usize, usize)> {
+    let sz = sizes(e);
     let mut out = Vec::new();
     let mut ctr = 0;
-    statements_at(e, &mut ctr, &mut out);
+    statements_at(e, &sz, &mut ctr, &mut out);
     out
 }
 
-fn statements_at(e: &Expr, ctr: &mut usize, out: &mut Vec<(usize, usize, usize)>) {
+fn statements_at(
+    e: &Expr,
+    sz: &[usize],
+    ctr: &mut usize,
+    out: &mut Vec<(usize, usize, usize)>,
+) {
     let here = *ctr;
     *ctr += 1;
     if let ExprKind::Block { exprs } = &e.kind
         && exprs.len() >= 2
     {
         let mut idx = here + 1;
-        for (pos, c) in exprs.iter().enumerate() {
+        for pos in 0..exprs.len() {
             out.push((here, pos, idx));
-            idx += count(c);
+            idx += sz[idx];
         }
     }
-    e.for_each_child(&mut |c| statements_at(c, ctr, out));
+    e.for_each_child(&mut |c| statements_at(c, sz, ctr, out));
 }
 
 /// Drop the statement at `pos` from the block at preorder index `at`.
@@ -677,6 +686,29 @@ mod test {
     #[test]
     fn reductions_cover_every_node() {
         let e = parse(PROG).unwrap();
-        assert_eq!(reductions_all(&e).len(), node_count(&e));
+        assert_eq!(reductions_all(&e).len(), preorder(&e).len());
+    }
+
+    #[test]
+    fn wrap_position_produces_parseable_definition_wrappers() {
+        let e = parse(PROG).unwrap();
+        let mut rng = Rng::new(7);
+        let mut seen = [false; 3];
+        for _ in 0..64 {
+            let kind = try_wrap_position(&e, &mut rng).expect("value expr wraps");
+            let text = Expr::new(kind, e.pos).to_string();
+            assert!(parse(&text).is_some(), "wrapper failed to reparse: {text}");
+            if text.contains("#tm_d") {
+                seen[0] = true;
+            } else if text.contains("tm_b") {
+                seen[2] = true;
+            } else if text.contains("tm_x") {
+                seen[1] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "missing wrapper kind: {seen:?}");
+        let bind = parse_items("let x = i64:1; x").unwrap();
+        let ExprKind::Block { exprs } = &bind.kind else { panic!() };
+        assert!(try_wrap_position(&exprs[0], &mut rng).is_none());
     }
 }

@@ -526,24 +526,14 @@ fn references(root: &Expr, types: &TypeMap, cap: usize, out: &mut Vec<RejectProb
             let shared =
                 ExprKind::ByRef(Mutability::Shared, x.clone()).to_expr(b.value.pos);
             let cand = rebind(None, shared);
-            // a use of `r` before the write may need it writable too
-            // CR claude for claude: [bug/low] The sites of `&mut x` made `&x` are the
-            // write and the statements before it that name `r`, but an alias carries
-            // the read-only reference too. In `let p = r; let y = f(p)`, with `f`
-            // taking `&mut i64`, the refusal "&mut i64 does not contain &i64" lands at
-            // `f(p)` and is filed as MISPLACED. The generator puts its `&mut`
-            // references in tuples. Fix: follow the lets built from `r` up to the
-            // write, as `affected_stmts` does for retype. probe:
-            // design/review-2026-11-16/repro/fuzz-mutate-ref-write-alias.gx
-            // (fuzz-mutate-05)
-            let uses = (0..w).filter(|&k| {
-                later[k].fold(false, &mut |m, n| {
-                    m || matches!(&n.kind, ExprKind::Ref { name } if name.to_string() == *r.name)
-                })
-            });
-            let sites: Vec<usize> = uses.chain([w]).collect();
+            // a use of `r` or an alias built from it before the write may need it writable too
+            let mut sites = affected_stmts(&stmts[..=si + 1 + w], si, &r.name);
+            sites.retain(|&k| k > si);
+            if !sites.contains(&(si + 1 + w)) {
+                sites.push(si + 1 + w);
+            }
             out.extend(finish(Family::RefWrite, si, &cand, |back, _| {
-                sites.iter().map(|k| nth_stmt(back, si + 1 + k).and_then(span)).collect()
+                sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
             }));
             writes += 1;
         }
@@ -713,21 +703,8 @@ fn disjoint_literal(t: &Type) -> Option<Expr> {
     Some(ExprKind::Constant(v).to_expr_nopos())
 }
 
-/// Whether a type has no cell anywhere, so it cannot bend to a widened
-/// argument.
 /// Whether `t` is a set of primitives or names a class of them (`Number`,
 /// `Int`, ..): a bound only those primitives meet.
-// CR claude for claude: [readability/low] The first two lines of this doc ("Whether a
-// type has no cell anywhere, so it cannot bend to a widened argument.") describe a
-// deleted function, not primitive_class: delete them. The module doc's family list also
-// stops at 11, while this file builds 13 (rigid-pattern), 14 (undecided-part) and 15
-// (variable-union). Found by reading; not run. (fuzz-mutate-07)
-// 2026-11-19 claude: Family 15 (variable-union) is deleted with its rule (Eric ruled
-// 11-19: drop the variable-union rule); the list now stops at 14.
-// 2026-11-22 claude: Families 13 (rigid-pattern) and 14 (undecided-part) are deleted
-// with their rules (patterns inside a declared variable were cut 11-17; a part nothing
-// decides is bottom at a check's end): the module doc's list, ending at 11, is now the
-// whole list. The stale first two doc lines above primitive_class still stand.
 fn primitive_class(t: &Type) -> bool {
     const CLASSES: [&str; 6] = ["Number", "Real", "Float", "Int", "Uint", "Sint"];
     match t {
@@ -794,6 +771,44 @@ fn holds(t: &Type, p: &impl Fn(&Type) -> bool) -> bool {
     })
 }
 
+enum OpenScope<'a> {
+    Block(&'a [Expr], usize),
+    Names(Vec<CompactString>),
+}
+
+/// Resolve `r` to the binding in force across `scopes`: returns `Some((depth, j, bind))`
+/// when it names a plain `let` in `scopes[depth]` (a `Block`), or `None` when shadowed
+/// by an inner pattern/non-simple bind or unbound in `scopes`.
+fn resolve_let<'a>(
+    scopes: &[OpenScope<'a>],
+    r: &Expr,
+) -> Option<(usize, usize, &'a BindExpr)> {
+    let ExprKind::Ref { name } = &typemorph::unparen(r).kind else { return None };
+    let name = name.to_string();
+    for (depth, scope) in scopes.iter().enumerate().rev() {
+        match scope {
+            OpenScope::Names(ns) => {
+                if ns.iter().any(|n| n.as_str() == name) {
+                    return None;
+                }
+            }
+            OpenScope::Block(blk, idx) => {
+                for (j, s) in blk[..(*idx).min(blk.len())].iter().enumerate().rev() {
+                    if let ExprKind::Bind(d) = &s.kind
+                        && matches!(&d.pattern, StructurePattern::Bind(n) if *n.name == name)
+                    {
+                        return Some((depth, j, &**d));
+                    }
+                    if typemorph::binds_after(s, &name) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Whether `value`, the initializer of a statement at `si` in `block`, is
 /// over ⊥: its type a cell its uses decide, so a writer or an annotation
 /// decides it rather than being refused. A call's return is decided by
@@ -806,82 +821,112 @@ fn holds(t: &Type, p: &impl Fn(&Type) -> bool) -> bool {
 /// expression; an operator, a negation, a `$`/`?` or a read of a part
 /// is open through an operand that is, a constructor through a part, and
 /// a `$`/`?` also over a value that is only an error.
-fn open_init(types: &TypeMap, block: &[Expr], si: usize, value: &Expr) -> bool {
+pub(crate) fn open_init(
+    types: &TypeMap,
+    block: &[Expr],
+    si: usize,
+    value: &Expr,
+) -> bool {
+    let mut scopes = vec![OpenScope::Block(block, si)];
+    open_init_in(types, &mut scopes, value)
+}
+
+fn open_init_in<'a>(
+    types: &TypeMap,
+    scopes: &mut Vec<OpenScope<'a>>,
+    value: &'a Expr,
+) -> bool {
     if typemorph::open_value(value) {
         return true;
     }
-    let open = |e: &Expr| open_init(types, block, si, e);
     match &typemorph::unparen(value).kind {
         ExprKind::Apply(ap) => {
             types.open_return(&ap.function)
                 || payload_read(&ap.function)
-                || ap.args.iter().any(|(_, a)| open(a))
-                || earlier_let(block, si, &ap.function).is_some_and(|(j, d)| {
+                || ap.args.iter().any(|(_, a)| open_init_in(types, scopes, a))
+                || resolve_let(scopes, &ap.function).is_some_and(|(depth, j, d)| {
+                    let OpenScope::Block(blk, _) = scopes[depth] else { unreachable!() };
                     match &typemorph::unparen(&d.value).kind {
                         ExprKind::Lambda(l) => {
                             l.rtype.is_none()
                                 && (matches!(&l.body, LambdaBody::Expr(b)
                                     if open_body(types, d, b))
                                     || matches!(&d.pattern, StructurePattern::Bind(n)
-                                        if typemorph::open_lets(&block[..=j])
+                                        if typemorph::open_lets(&blk[..=j], Some(types))
                                             .contains_key(n.name.as_str())))
                         }
                         _ => false,
                     }
                 })
         }
-        // CR claude for claude: [bug/medium] earlier_let finds the last top-level `let`
-        // of a name before the statement, whatever binds that name in between (a select
-        // arm, a lambda parameter, an inner let), so open_init judges the wrong
-        // binding. Over `let x = 1; let n = never(); let v = select n { x => x }` it
-        // calls `v` decided, retype adds `v <- "tm"`, which decides `n`, and the
-        // refusal at `n + 1` is filed as MISPLACED. With an annotated top-level `x`,
-        // variant-widen widens an arm bind over `n` and is refused by the
-        // undecided-part rule, which is filed as WRONG REFUSAL. Generated programs
-        // reuse top-level names as arm binds (`bool as v20` beside `let v20`). Fix:
-        // resolve the name through the binding in force at the reference
-        // (`typemorph::for_each_reached` tracks it), and fall back to `types.cell` when
-        // that binding is not the top-level let. probe:
-        // design/review-2026-11-16/repro/fuzz-mutate-open-init-shadowed-name.sh
-        // (fuzz-mutate-02)
-        // 2026-11-22 claude: The undecided-part rule this names is gone (a part nothing
-        // decides is bottom at a check's end), so the WRONG REFUSAL half no longer
-        // arises; the MISPLACED half (earlier_let judging the wrong binding) stands.
-        ExprKind::Ref { .. } => match earlier_let(block, si, value) {
-            Some((j, d)) => d.typ.is_none() && open_init(types, block, j, &d.value),
+        ExprKind::Ref { .. } => match resolve_let(scopes, value) {
+            Some((depth, j, d)) => {
+                if d.typ.is_some() {
+                    return false;
+                }
+                let OpenScope::Block(blk, _) = scopes[depth] else { unreachable!() };
+                let mut inner: Vec<OpenScope<'a>> = scopes[..depth]
+                    .iter()
+                    .map(|s| match s {
+                        OpenScope::Block(b, i) => OpenScope::Block(b, *i),
+                        OpenScope::Names(ns) => OpenScope::Names(ns.clone()),
+                    })
+                    .collect();
+                inner.push(OpenScope::Block(blk, j));
+                open_init_in(types, &mut inner, &d.value)
+            }
             None => types.cell(value),
         },
         ExprKind::Block { exprs } => {
-            exprs.last().is_some_and(|l| open_init(types, exprs, exprs.len() - 1, l))
+            let Some(last) = exprs.last() else { return false };
+            scopes.push(OpenScope::Block(exprs, exprs.len() - 1));
+            let res = open_init_in(types, scopes, last);
+            scopes.pop();
+            res
         }
         ExprKind::Constant(_)
         | ExprKind::Lambda(_)
         | ExprKind::TypeCast { .. }
         | ExprKind::StringInterpolate { .. }
         | ExprKind::Not { .. } => false,
-        ExprKind::BinOp { op, rhs, .. } if sample(*op) => open(rhs),
+        ExprKind::BinOp { op, rhs, .. } if sample(*op) => {
+            open_init_in(types, scopes, rhs)
+        }
         ExprKind::BinOp { op, lhs, rhs } if arith_or_compare(*op) && !comparison(*op) => {
-            open(lhs) || open(rhs)
+            open_init_in(types, scopes, lhs) || open_init_in(types, scopes, rhs)
         }
         // a comparison or a logical operator is a bool
         ExprKind::BinOp { .. } => false,
         // a value that is only what the operator takes off is ⊥
         ExprKind::OrNever(x) | ExprKind::Qop { arg: x, .. } => {
-            open(x) || !types.of(x).first().is_some_and(succeeds)
+            open_init_in(types, scopes, x) || !types.of(x).first().is_some_and(succeeds)
         }
         ExprKind::Neg(x)
         | ExprKind::StructRef { source: x, .. }
         | ExprKind::TupleRef { source: x, .. }
         | ExprKind::ArrayRef { source: x, .. }
         | ExprKind::ArraySlice { source: x, .. }
-        | ExprKind::MapRef { source: x, .. } => open(x),
+        | ExprKind::MapRef { source: x, .. } => open_init_in(types, scopes, x),
         ExprKind::Array { args }
         | ExprKind::List { args }
         | ExprKind::Tuple { args }
-        | ExprKind::Variant { args, .. } => args.iter().any(open),
-        ExprKind::Struct(st) => st.args.iter().any(|(_, a)| open(a)),
+        | ExprKind::Variant { args, .. } => {
+            args.iter().any(|a| open_init_in(types, scopes, a))
+        }
+        ExprKind::Struct(st) => {
+            st.args.iter().any(|(_, a)| open_init_in(types, scopes, a))
+        }
         ExprKind::Select(se) => {
-            !se.arms.is_empty() && se.arms.iter().all(|(_, b)| open(b))
+            !se.arms.is_empty()
+                && se.arms.iter().all(|(p, b)| {
+                    let mut bound = Vec::new();
+                    p.structure_predicate
+                        .with_names(&mut |n| bound.push(n.as_str().into()));
+                    scopes.push(OpenScope::Names(bound));
+                    let res = open_init_in(types, scopes, b);
+                    scopes.pop();
+                    res
+                })
         }
         _ => types.cell(value),
     }
@@ -1438,6 +1483,7 @@ fn labels_default(
     cap: usize,
     out: &mut Vec<RejectProbe>,
 ) {
+    let ExprKind::Block { exprs: block } = &root.kind else { return };
     let stmts = mutate::top_statements(root, sizes);
     let mut taken = 0usize;
     for k in spread(stmts.len()) {
@@ -1451,7 +1497,7 @@ fn labels_default(
         else {
             continue;
         };
-        let (_, refs, names) = forwarded_uses(&stmts, si, f);
+        let (_, refs, _) = forwarded_uses(&stmts, si, f);
         // a value use of `f` as an argument, and the parameter it meets
         let expected = pre.iter().enumerate().find_map(|(i, n)| {
             let ExprKind::Apply(ap) = &n.kind else { return None };
@@ -1498,19 +1544,7 @@ fn labels_default(
         }))
         .to_expr_nopos();
         let cand = mutate::replace(root, at + 1, &lambda);
-        // CR claude for claude: [bug/low] The right sites are the definition and the
-        // statements naming `f` or a plain alias, but a struct or array holding `f`
-        // carries the now-required label too. `let s = {g: f}; let p = s.g(2)` is
-        // refused "missing required argument a" at `s.g(2)`, which is filed as
-        // MISPLACED. Fix: take the sites from `affected_stmts` over the root block's
-        // statements, which follows the lets built from `f` and what reads them, as
-        // retype and widen-hop already do. probe:
-        // design/review-2026-11-16/repro/fuzz-mutate-label-default-holder.gx
-        // (fuzz-mutate-04)
-        let mut sites = vec![si];
-        sites.extend(stmts.iter().skip(si + 1).filter(|(_, _, st)| {
-            st.fold(false, &mut |m, n| m || matches!(&n.kind, ExprKind::Ref { name } if names.contains(&name.to_string().as_str())))
-        }).map(|(k, _, _)| *k));
+        let sites = affected_stmts(block, si, &f.name);
         out.extend(finish(Family::LabelDefault, at, &cand, |back, _| {
             sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
         }));
@@ -1901,6 +1935,7 @@ fn mono_reuse(
     cap: usize,
     out: &mut Vec<RejectProbe>,
 ) {
+    let ExprKind::Block { exprs: block } = &root.kind else { return };
     let sizes = mutate::sizes(root);
     let stmts = mutate::top_statements(root, &sizes);
     let mut taken = 0usize;
@@ -1961,6 +1996,17 @@ fn mono_reuse(
         let uses: Vec<(Type, usize)> = values
             .iter()
             .filter_map(|(r, j)| {
+                // a call holding an open cell (`f(n)` over `let n = never()`,
+                // `array::map(xs, f)` over `let xs = []`) gives that cell the
+                // instance's type, so the refusal can land at a later reader
+                let enclosing_open = (0..*r).any(|i| {
+                    i + sizes[i] > *r
+                        && matches!(&pre[i].kind, ExprKind::Apply(ap)
+                            if ap.args.iter().any(|(_, a)| open_init(types, block, *j, a)))
+                });
+                if enclosing_open {
+                    return None;
+                }
                 let first = match calls.iter().find(|c| *c + 1 == *r) {
                     None => types.of(&pre[*r]).first().and_then(first_param)?,
                     Some(_) if !open_param => return None,
@@ -1985,9 +2031,11 @@ fn mono_reuse(
         }
         let firsts: Vec<(Typ, usize)> =
             uses.iter().filter_map(|(t, j)| Some((primitive(t)?, *j))).collect();
-        let Some(((ta, _), (_, jb))) = firsts.iter().enumerate().find_map(|(n, a)| {
-            firsts[n + 1..].iter().find(|b| b.0 != a.0).map(|b| (a, b))
-        }) else {
+        let Some((ta, _)) = firsts
+            .iter()
+            .enumerate()
+            .find_map(|(n, a)| firsts[n + 1..].iter().find(|b| b.0 != a.0).map(|_| a))
+        else {
             continue;
         };
         let bind = |name: &str, value: Expr| {
@@ -2032,32 +2080,9 @@ fn mono_reuse(
         }
         .to_expr_nopos();
         let cand = mutate::replace(root, at + 1, &wrapped);
-        let jb = *jb;
-        // every value use shares the wrapped binding's cells, so the
-        // checker refuses at whichever reached use conflicts first
-        let mut sites = vec![si];
-        // CR claude for claude: [bug/medium] mono_reuse's right sites (the definition,
-        // and the statements naming `f` or a plain alias up to the second use) miss two
-        // ways the one instance reaches past a use of `f`. A use whose call holds a
-        // cell its uses decide (`f(n)` over `let n = never()`, `array::map(xs, f)` over
-        // `let xs = []`) gives that cell the instance's type, so the refusal lands at
-        // the cell's later reader. A holder (`let s = {g: f}`, `let s = [f]`) shares
-        // the instance, so `s.g("str")` refuses before the second use. Both are filed
-        // as MISPLACED. Fix: skip a use whose call has an argument `open_init` calls
-        // open, as `shared_var` does, and take the sites from `affected_stmts(block,
-        // si, f)`, which follows the lets built from `f`. probe:
-        // design/review-2026-11-16/repro/fuzz-mutate-mono-reuse-sites.sh
-        // (fuzz-mutate-01)
-        // 2026-11-24 claude: Soak nov24b's twenty mono-reuse flips (MISPLACED 'a value
-        // here is used as v32 and as i64', one LEAK) were not these two ways: the let
-        // around the family's block generalized the written binding again (bind.rs
-        // look-ahead, fixed with pin
-        // lang::quantified::a_written_local_a_block_gives_is_one_instance). With that
-        // fixed all twenty replay clean under the sites as they stand; the two ways
-        // this CR names are not re-tested here.
-        sites.extend(values.iter().map(|(_, j)| *j).filter(|j| *j <= jb));
-        sites.sort_unstable();
-        sites.dedup();
+        // every value use or holder built from `f` shares the wrapped binding's
+        // cells, so the checker refuses at whichever reached use conflicts first
+        let sites = affected_stmts(block, si, &f.name);
         let probe = finish(Family::MonoReuse, at, &cand, |back, _| {
             sites.iter().map(|j| nth_stmt(back, *j).and_then(span)).collect()
         });

@@ -256,11 +256,7 @@ pub(super) fn gen_module(
                 ret.render()
             ));
         }
-        let fty = GenType::Fn {
-            labels: Vec::new(),
-            params: params.clone(),
-            ret: Box::new(ret.clone()),
-        };
+        let fty = GenType::func(params.clone(), ret.clone());
         if chance(rng, 0.15) {
             gxi.push_str("/// generated\n");
         }
@@ -272,288 +268,11 @@ pub(super) fn gen_module(
     // concrete def in the impl, constructor + accessor registered as main
     // vocabulary over `GenType::Abstract`, so T values flow first-class.
     // In the bare-module variant `m<i>::T` is a public newtype.
-    let mut stmts = Vec::new();
-    // CR claude for claude: [structure/low] gen_module is about 545 lines, and this
-    // section repeats one registration about fifteen times:
-    // `ctx.push(format!("{mname}::.."), GenType::Fn { labels: Vec::new(), params:
-    // vec![..], ret: Box::new(..) })`, eight lines each, for Tr::tv, via, both, tsum,
-    // vi/va/vaa, teq, teqa, tmap, tshow, csize, mk, un, mkb and unb. A local `reg(ctx,
-    // name, params, ret)` closure makes each one a single line. Moving this
-    // abstract-type section into its own function that takes `&mut gx` and `&mut gxi`
-    // and returns its statements leaves gen_module with the konst, the helper, the
-    // publics and the imports. Found by reading; not run. (fuzz-gen-b-05)
-    if chance(rng, cfg.p_abstract) {
-        let concrete = match rng.below(3) {
-            0 => I64,
-            1 => GenType::Tuple(vec![I64, I64]),
-            _ => GenType::Array(Box::new(I64)),
-        };
-        // the nominal faces: the constructor `T(..)`, the payload `.0`,
-        // the pattern `T(p)`
-        let (mk_body, un_body) = match &concrete {
-            GenType::Num(NumTy::I64) => ("T(x)".to_string(), "t.0".to_string()),
-            GenType::Tuple(_) => {
-                ("T((x, x + i64:1))".to_string(), "{ let T((a, _)) = t; a }".to_string())
-            }
-            _ => ("T([x, x])".to_string(), "t.0[0]$".to_string()),
-        };
-        gxi.push_str("type T;\nval mk: fn(x: i64) -> T;\nval un: fn(t: T) -> i64;\n");
-        gx.push_str(&format!(
-            "type T = Abstract<{}>;\nlet mk = |x: i64| -> T {mk_body};\nlet un = |t: T| -> i64 {un_body};\n",
-            concrete.render()
-        ));
-        let aty = GenType::Abstract { module: mname.clone(), boxed: false };
-        // A trait over T: declared in the interface (with a default the
-        // impl may override), implemented for T, and a bounded generic
-        // `via`. Both enter the main vocabulary as T -> i64 fns.
-        if chance(rng, 0.6) {
-            let override_default = chance(rng, 0.5);
-            let decl = "trait Tr { val tv: fn(self) -> i64; val tw: fn(self) -> i64 = |s| tv(s) + i64:1 };\n";
-            let tw = if override_default {
-                format!("; let tw = |t| {un_body} * i64:2")
-            } else {
-                String::new()
-            };
-            let imp = format!("impl Tr for T {{ let tv = |t| {un_body}{tw} }};\n");
-            let via = "'a: Tr |x: 'a| Tr::tw(x);\n";
-            if has_gxi {
-                gxi.push_str(decl);
-                gxi.push_str("impl Tr for T;\nval via: fn<'a: Tr>(x: 'a) -> i64;\n");
-                gx.push_str(&imp);
-                gx.push_str(&format!("let via = {via}"));
-            } else {
-                gx.push_str(decl);
-                gx.push_str(&format!("let via = {via}"));
-                gx.push_str(&imp);
-            }
-            ctx.push(
-                format!("{mname}::Tr::tv"),
-                GenType::Fn {
-                    labels: Vec::new(),
-                    params: vec![aty.clone()],
-                    ret: Box::new(I64),
-                },
-            );
-            ctx.push(
-                format!("{mname}::via"),
-                GenType::Fn {
-                    labels: Vec::new(),
-                    params: vec![aty.clone()],
-                    ret: Box::new(I64),
-                },
-            );
-            stats.trait_call = true;
-            // union dispatch: a second abstract implementing the same
-            // trait, and a fn whose self is the union of the two
-            if chance(rng, 0.5) {
-                let decl = "type T2;\nval mk2: fn(x: i64) -> T2;\nimpl Tr for T2;\nval both: fn(v: [T, T2]) -> i64;\n";
-                let body = "type T2 = Abstract<i64>;\nlet mk2 = |x: i64| -> T2 T2(x);\nimpl Tr for T2 { let tv = |t| t.0 };\nlet both = |v: [T, T2]| -> i64 Tr::tv(v);\n";
-                if has_gxi {
-                    gxi.push_str(decl);
-                }
-                gx.push_str(body);
-                // `both` is callable with either member; register at T and
-                // seed one T2-routed call as a statement
-                ctx.push(
-                    format!("{mname}::both"),
-                    GenType::Fn {
-                        labels: Vec::new(),
-                        params: vec![aty.clone()],
-                        ret: Box::new(I64),
-                    },
-                );
-                let arg = exprs::gen_typed(ctx, rng, &I64, 1);
-                let w = ctx.fresh();
-                stmts.push(format!("let {w} = {mname}::both({mname}::mk2({arg}))"));
-                ctx.push(w, I64);
-                stats.trait_union = true;
-            }
-            // a trait-bounded HOF over Array<'a: Tr>
-            if chance(rng, 0.5) {
-                let decl = "val tsum: fn<'a: Tr>(xs: Array<'a>) -> i64;\n";
-                let body = "let tsum = 'a: Tr |xs: Array<'a>| -> i64 array::fold(xs, i64:0, |acc, x| acc + Tr::tv(x));\n";
-                if has_gxi {
-                    gxi.push_str(decl);
-                }
-                gx.push_str(body);
-                ctx.push(
-                    format!("{mname}::tsum"),
-                    GenType::Fn {
-                        labels: Vec::new(),
-                        params: vec![GenType::Array(Box::new(aty.clone()))],
-                        ret: Box::new(I64),
-                    },
-                );
-                stats.bounded_hof = true;
-            }
-            // impls beyond the module's abstracts: a primitive, and a
-            // constructor generic over its element that dispatches again
-            // per element; `via` reaches each at its own type
-            if chance(rng, 0.5) {
-                if has_gxi {
-                    gxi.push_str(
-                        "impl Tr for i64;\nimpl<'a: Tr> Tr for Array<'a>;\n\
-                         val vi: fn(x: i64) -> i64;\nval va: fn(x: Array<i64>) -> i64;\n\
-                         val vaa: fn(x: Array<Array<i64>>) -> i64;\n",
-                    );
-                }
-                gx.push_str(
-                    "impl Tr for i64 { let tv = |x| x * i64:2 };\n\
-                     impl<'a: Tr> Tr for Array<'a> { let tv = |xs| \
-                     array::fold(xs, i64:0, |acc, x| acc + Tr::tv(x)) };\n\
-                     let vi = |x: i64| -> i64 via(x);\n\
-                     let va = |x: Array<i64>| -> i64 via(x);\n\
-                     let vaa = |x: Array<Array<i64>>| -> i64 via(x);\n",
-                );
-                let arr = |t: GenType| GenType::Array(Box::new(t));
-                for (f, p) in [("vi", I64), ("va", arr(I64)), ("vaa", arr(arr(I64)))] {
-                    let fty = GenType::Fn {
-                        labels: Vec::new(),
-                        params: vec![p],
-                        ret: Box::new(I64),
-                    };
-                    ctx.push(format!("{mname}::{f}"), fty);
-                }
-                // one nested dispatch seeded as a statement
-                let (a, b) = (
-                    exprs::gen_typed(ctx, rng, &I64, 1),
-                    exprs::gen_typed(ctx, rng, &I64, 1),
-                );
-                let w = ctx.fresh();
-                stmts.push(format!("let {w} = {mname}::vaa([[{a}], [{b}, {a}]])"));
-                ctx.push(w, I64);
-                stats.generic_impl = true;
-            }
-        }
-        // The core traits: an `Eq` whose answer differs from the
-        // structural one (payload parity), an `Ord` to match, and a
-        // `Display` with its own spelling, reached bare, in arrays, in
-        // maps and in interpolation.
-        if chance(rng, 0.5) {
-            let decls = "impl Eq for T;\nimpl Ord for T;\nimpl Display for T;\nval teq: fn(a: T, b: T) -> bool;\nval teqa: fn(a: T, b: T) -> bool;\nval tshow: fn(t: T) -> string;\nval tmap: fn(a: T, b: T) -> i64;\n";
-            let impls = "impl Eq for T { let eq = |a, b| un(a) % i64:2 == un(b) % i64:2 };\nimpl Ord for T { let cmp = |a, b| select (un(a) % i64:2, un(b) % i64:2) { (x, y) if x < y => `Less, (x, y) if x > y => `Greater, _ => `Equal } };\nimpl Display for T { let fmt = |t| \"T<[un(t)]>\" };\n";
-            let fns = "let teq = |a: T, b: T| -> bool a == b && (a <= b || a > b);\nlet teqa = |a: T, b: T| -> bool [a, a] == [b, a];\nlet tshow = |t: T| -> string \"[t]|[(t, i64:1)]\";\nlet tmap = |a: T, b: T| -> i64 { let m = {a => i64:1, b => i64:2}; map::len(m) + map::len(map::insert(m, a, i64:3)) };\n";
-            if has_gxi {
-                gxi.push_str(decls);
-            }
-            gx.push_str(impls);
-            gx.push_str(fns);
-            let f2 = GenType::Fn {
-                labels: Vec::new(),
-                params: vec![aty.clone(), aty.clone()],
-                ret: Box::new(GenType::Bool),
-            };
-            ctx.push(format!("{mname}::teq"), f2.clone());
-            ctx.push(format!("{mname}::teqa"), f2);
-            ctx.push(
-                format!("{mname}::tmap"),
-                GenType::Fn {
-                    labels: Vec::new(),
-                    params: vec![aty.clone(), aty.clone()],
-                    ret: Box::new(I64),
-                },
-            );
-            ctx.push(
-                format!("{mname}::tshow"),
-                GenType::Fn {
-                    labels: Vec::new(),
-                    params: vec![aty.clone()],
-                    ret: Box::new(GenType::Str),
-                },
-            );
-            stats.core_trait = true;
-        }
-        // a Collection-generic fn (`|c: Collection|`), registered at
-        // several constructor types so call sites dispatch across them
-        if chance(rng, 0.5) {
-            let decl = "val csize: fn(c: Collection) -> i64;\n";
-            let body = "let csize = |c: Collection| Collection::fold(c, i64:0, |acc, x| acc + i64:1);\n";
-            if has_gxi {
-                gxi.push_str(decl);
-            }
-            gx.push_str(body);
-            for pty in [
-                GenType::Array(Box::new(I64)),
-                types::str_map(I64),
-                GenType::Array(Box::new(GenType::Str)),
-            ] {
-                ctx.push(
-                    format!("{mname}::csize"),
-                    GenType::Fn {
-                        labels: Vec::new(),
-                        params: vec![pty],
-                        ret: Box::new(I64),
-                    },
-                );
-            }
-            stats.collection_generic = true;
-        }
-        ctx.push(
-            format!("{mname}::mk"),
-            GenType::Fn {
-                labels: Vec::new(),
-                params: vec![I64],
-                ret: Box::new(aty.clone()),
-            },
-        );
-        ctx.push(
-            format!("{mname}::un"),
-            GenType::Fn {
-                labels: Vec::new(),
-                params: vec![aty.clone()],
-                ret: Box::new(I64),
-            },
-        );
-        // a parameterized abstract `B<'a>`, entering the vocabulary at
-        // `B<i64>`: its parameter is invariant, whatever its rep does
-        if chance(rng, 0.5) {
-            if has_gxi {
-                gxi.push_str(
-                    "type B<'a>;\nval mkb: fn(x: 'a) -> B<'a>;\nval unb: fn(b: B<'a>) -> 'a;\n",
-                );
-            }
-            gx.push_str(
-                "type B<'a> = Abstract<'a>;\nlet mkb = |x| B(x);\nlet unb = |b: B<'a>| b.0;\n",
-            );
-            let bty = GenType::Abstract { module: mname.clone(), boxed: true };
-            ctx.push(
-                format!("{mname}::mkb"),
-                GenType::Fn {
-                    labels: Vec::new(),
-                    params: vec![I64],
-                    ret: Box::new(bty.clone()),
-                },
-            );
-            ctx.push(
-                format!("{mname}::unb"),
-                GenType::Fn {
-                    labels: Vec::new(),
-                    params: vec![bty.clone()],
-                    ret: Box::new(I64),
-                },
-            );
-            let arg = exprs::gen_typed(ctx, rng, &I64, 1);
-            let v = ctx.fresh();
-            stmts.push(format!("let {v} = {mname}::mkb({arg})"));
-            ctx.push(v, bty);
-            stats.abstract_param = true;
-        }
-        // seed one T-typed binding; production and consumption are
-        // organic vocabulary from here
-        let arg = exprs::gen_typed(ctx, rng, &I64, 1);
-        let v = ctx.fresh();
-        stmts.push(format!("let {v} = {mname}::mk({arg})"));
-        ctx.push(v, aty.clone());
-        // sometimes store T in a composite so accessors read it back out
-        if chance(rng, 0.5) {
-            let t_expr = exprs::gen_typed(ctx, rng, &aty, 1);
-            let n_expr = exprs::gen_typed(ctx, rng, &I64, 1);
-            let v2 = ctx.fresh();
-            stmts.push(format!("let {v2} = ({t_expr}, {n_expr})"));
-            ctx.push(v2, GenType::Tuple(vec![aty, I64]));
-        }
-        stats.abstract_value = true;
-    }
+    let mut stmts = if chance(rng, cfg.p_abstract) {
+        gen_abstract_section(ctx, rng, stats, &mname, has_gxi, &mut gx, &mut gxi)
+    } else {
+        Vec::new()
+    };
     // Register the public lambdas in main under their absolute paths,
     // road prefixes stripped.
     let plain = |fty: &GenType| {
@@ -746,7 +465,7 @@ pub(super) fn gen_dynamic_module(
             sigp.join(", "),
             ret.render()
         ));
-        let fty = GenType::Fn { labels: Vec::new(), params, ret: Box::new(ret) };
+        let fty = GenType::func(params, ret);
         sig.push_str(&format!("val {fname}: {}; ", fty.render()));
         public.push((fname, fty));
     }
@@ -792,6 +511,184 @@ pub(super) fn gen_dynamic_module(
             ctx.push_foreign(alias, fty);
         }
     }
+    stmts
+}
+
+/// Optional abstract type `T` (plus optional traits, core traits,
+/// `Collection`-generic helper and parameterized `B<'a>`) appended to a
+/// generated module's `.gx`/`.gxi` sources, returning the seeded main-scope
+/// statements.
+fn gen_abstract_section(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+    mname: &str,
+    has_gxi: bool,
+    gx: &mut String,
+    gxi: &mut String,
+) -> Vec<String> {
+    let mut stmts = Vec::new();
+    let reg = |ctx: &mut GenCtx, name: &str, params: Vec<GenType>, ret: GenType| {
+        ctx.push(format!("{mname}::{name}"), GenType::func(params, ret));
+    };
+    let concrete = match rng.below(3) {
+        0 => I64,
+        1 => GenType::Tuple(vec![I64, I64]),
+        _ => GenType::Array(Box::new(I64)),
+    };
+    let (mk_body, un_body) = match &concrete {
+        GenType::Num(NumTy::I64) => ("T(x)".to_string(), "t.0".to_string()),
+        GenType::Tuple(_) => {
+            ("T((x, x + i64:1))".to_string(), "{ let T((a, _)) = t; a }".to_string())
+        }
+        _ => ("T([x, x])".to_string(), "t.0[0]$".to_string()),
+    };
+    gxi.push_str("type T;\nval mk: fn(x: i64) -> T;\nval un: fn(t: T) -> i64;\n");
+    gx.push_str(&format!(
+        "type T = Abstract<{}>;\nlet mk = |x: i64| -> T {mk_body};\nlet un = |t: T| -> i64 {un_body};\n",
+        concrete.render()
+    ));
+    let aty = GenType::Abstract { module: mname.to_string(), boxed: false };
+    if chance(rng, 0.6) {
+        let override_default = chance(rng, 0.5);
+        let decl = "trait Tr { val tv: fn(self) -> i64; val tw: fn(self) -> i64 = |s| tv(s) + i64:1 };\n";
+        let tw = if override_default {
+            format!("; let tw = |t| {un_body} * i64:2")
+        } else {
+            String::new()
+        };
+        let imp = format!("impl Tr for T {{ let tv = |t| {un_body}{tw} }};\n");
+        let via = "'a: Tr |x: 'a| Tr::tw(x);\n";
+        if has_gxi {
+            gxi.push_str(decl);
+            gxi.push_str("impl Tr for T;\nval via: fn<'a: Tr>(x: 'a) -> i64;\n");
+            gx.push_str(&imp);
+            gx.push_str(&format!("let via = {via}"));
+        } else {
+            gx.push_str(decl);
+            gx.push_str(&format!("let via = {via}"));
+            gx.push_str(&imp);
+        }
+        reg(ctx, "Tr::tv", vec![aty.clone()], I64);
+        reg(ctx, "via", vec![aty.clone()], I64);
+        stats.trait_call = true;
+        if chance(rng, 0.5) {
+            let decl = "type T2;\nval mk2: fn(x: i64) -> T2;\nimpl Tr for T2;\nval both: fn(v: [T, T2]) -> i64;\n";
+            let body = "type T2 = Abstract<i64>;\nlet mk2 = |x: i64| -> T2 T2(x);\nimpl Tr for T2 { let tv = |t| t.0 };\nlet both = |v: [T, T2]| -> i64 Tr::tv(v);\n";
+            if has_gxi {
+                gxi.push_str(decl);
+            }
+            gx.push_str(body);
+            reg(ctx, "both", vec![aty.clone()], I64);
+            let arg = exprs::gen_typed(ctx, rng, &I64, 1);
+            let w = ctx.fresh();
+            stmts.push(format!("let {w} = {mname}::both({mname}::mk2({arg}))"));
+            ctx.push(w, I64);
+            stats.trait_union = true;
+        }
+        if chance(rng, 0.5) {
+            let decl = "val tsum: fn<'a: Tr>(xs: Array<'a>) -> i64;\n";
+            let body = "let tsum = 'a: Tr |xs: Array<'a>| -> i64 array::fold(xs, i64:0, |acc, x| acc + Tr::tv(x));\n";
+            if has_gxi {
+                gxi.push_str(decl);
+            }
+            gx.push_str(body);
+            reg(ctx, "tsum", vec![GenType::Array(Box::new(aty.clone()))], I64);
+            stats.bounded_hof = true;
+        }
+        if chance(rng, 0.5) {
+            if has_gxi {
+                gxi.push_str(
+                    "impl Tr for i64;\nimpl<'a: Tr> Tr for Array<'a>;\n\
+                     val vi: fn(x: i64) -> i64;\nval va: fn(x: Array<i64>) -> i64;\n\
+                     val vaa: fn(x: Array<Array<i64>>) -> i64;\n",
+                );
+            }
+            gx.push_str(
+                "impl Tr for i64 { let tv = |x| x * i64:2 };\n\
+                 impl<'a: Tr> Tr for Array<'a> { let tv = |xs| \
+                 array::fold(xs, i64:0, |acc, x| acc + Tr::tv(x)) };\n\
+                 let vi = |x: i64| -> i64 via(x);\n\
+                 let va = |x: Array<i64>| -> i64 via(x);\n\
+                 let vaa = |x: Array<Array<i64>>| -> i64 via(x);\n",
+            );
+            let arr = |t: GenType| GenType::Array(Box::new(t));
+            for (f, p) in [("vi", I64), ("va", arr(I64)), ("vaa", arr(arr(I64)))] {
+                reg(ctx, f, vec![p], I64);
+            }
+            let (a, b) = (
+                exprs::gen_typed(ctx, rng, &I64, 1),
+                exprs::gen_typed(ctx, rng, &I64, 1),
+            );
+            let w = ctx.fresh();
+            stmts.push(format!("let {w} = {mname}::vaa([[{a}], [{b}, {a}]])"));
+            ctx.push(w, I64);
+            stats.generic_impl = true;
+        }
+    }
+    if chance(rng, 0.5) {
+        let decls = "impl Eq for T;\nimpl Ord for T;\nimpl Display for T;\nval teq: fn(a: T, b: T) -> bool;\nval teqa: fn(a: T, b: T) -> bool;\nval tshow: fn(t: T) -> string;\nval tmap: fn(a: T, b: T) -> i64;\n";
+        let impls = "impl Eq for T { let eq = |a, b| un(a) % i64:2 == un(b) % i64:2 };\nimpl Ord for T { let cmp = |a, b| select (un(a) % i64:2, un(b) % i64:2) { (x, y) if x < y => `Less, (x, y) if x > y => `Greater, _ => `Equal } };\nimpl Display for T { let fmt = |t| \"T<[un(t)]>\" };\n";
+        let fns = "let teq = |a: T, b: T| -> bool a == b && (a <= b || a > b);\nlet teqa = |a: T, b: T| -> bool [a, a] == [b, a];\nlet tshow = |t: T| -> string \"[t]|[(t, i64:1)]\";\nlet tmap = |a: T, b: T| -> i64 { let m = {a => i64:1, b => i64:2}; map::len(m) + map::len(map::insert(m, a, i64:3)) };\n";
+        if has_gxi {
+            gxi.push_str(decls);
+        }
+        gx.push_str(impls);
+        gx.push_str(fns);
+        reg(ctx, "teq", vec![aty.clone(), aty.clone()], GenType::Bool);
+        reg(ctx, "teqa", vec![aty.clone(), aty.clone()], GenType::Bool);
+        reg(ctx, "tmap", vec![aty.clone(), aty.clone()], I64);
+        reg(ctx, "tshow", vec![aty.clone()], GenType::Str);
+        stats.core_trait = true;
+    }
+    if chance(rng, 0.5) {
+        let decl = "val csize: fn(c: Collection) -> i64;\n";
+        let body = "let csize = |c: Collection| Collection::fold(c, i64:0, |acc, x| acc + i64:1);\n";
+        if has_gxi {
+            gxi.push_str(decl);
+        }
+        gx.push_str(body);
+        for pty in [
+            GenType::Array(Box::new(I64)),
+            types::str_map(I64),
+            GenType::Array(Box::new(GenType::Str)),
+        ] {
+            reg(ctx, "csize", vec![pty], I64);
+        }
+        stats.collection_generic = true;
+    }
+    reg(ctx, "mk", vec![I64], aty.clone());
+    reg(ctx, "un", vec![aty.clone()], I64);
+    if chance(rng, 0.5) {
+        if has_gxi {
+            gxi.push_str(
+                "type B<'a>;\nval mkb: fn(x: 'a) -> B<'a>;\nval unb: fn(b: B<'a>) -> 'a;\n",
+            );
+        }
+        gx.push_str(
+            "type B<'a> = Abstract<'a>;\nlet mkb = |x| B(x);\nlet unb = |b: B<'a>| b.0;\n",
+        );
+        let bty = GenType::Abstract { module: mname.to_string(), boxed: true };
+        reg(ctx, "mkb", vec![I64], bty.clone());
+        reg(ctx, "unb", vec![bty.clone()], I64);
+        let arg = exprs::gen_typed(ctx, rng, &I64, 1);
+        let v = ctx.fresh();
+        stmts.push(format!("let {v} = {mname}::mkb({arg})"));
+        ctx.push(v, bty);
+        stats.abstract_param = true;
+    }
+    let arg = exprs::gen_typed(ctx, rng, &I64, 1);
+    let v = ctx.fresh();
+    stmts.push(format!("let {v} = {mname}::mk({arg})"));
+    ctx.push(v, aty.clone());
+    if chance(rng, 0.5) {
+        let t_expr = exprs::gen_typed(ctx, rng, &aty, 1);
+        let n_expr = exprs::gen_typed(ctx, rng, &I64, 1);
+        let v2 = ctx.fresh();
+        stmts.push(format!("let {v2} = ({t_expr}, {n_expr})"));
+        ctx.push(v2, GenType::Tuple(vec![aty, I64]));
+    }
+    stats.abstract_value = true;
     stmts
 }
 

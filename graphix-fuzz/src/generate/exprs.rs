@@ -273,7 +273,7 @@ fn callback_parts(
     body: impl FnOnce(&GenCtx, &mut Rng) -> String,
 ) -> HofParts {
     let src = gen_pinned(ctx, rng, src_ty, d);
-    let mut inner = ctx.clone();
+    let mut inner = ctx.for_callback();
     let binder = callback_binder(&mut inner, rng, d_ty, &[]);
     let body = body(&inner, rng);
     HofParts { src, binder, body }
@@ -372,7 +372,7 @@ fn fold_params(
     acc_ty: &GenType,
     d_ty: &GenType,
 ) -> (GenCtx, String) {
-    let mut inner = ctx.clone();
+    let mut inner = ctx.for_callback();
     let acc = inner.name_avoiding(rng, |_, _| false);
     inner.push(acc.clone(), acc_ty.clone());
     let binder = callback_binder(&mut inner, rng, d_ty, &[acc.clone()]);
@@ -467,7 +467,7 @@ fn try_hof(ctx: &GenCtx, rng: &mut Rng, ty: &GenType, depth: usize) -> Option<St
                 } else {
                     (1 + rng.below(4)).to_string()
                 };
-                let mut inner = ctx.clone();
+                let mut inner = ctx.for_callback();
                 let binder = callback_binder(&mut inner, rng, &I64, &[]);
                 let body = gen_typed(&inner, rng, e, d.min(2));
                 Some(format!("array::init({n}, |{binder}| {body})"))
@@ -799,22 +799,11 @@ pub(super) fn gen_typed(
         GenType::Struct(fields) => {
             // functional update over a visible same-shaped struct, or a
             // fresh literal
-            // CR claude for claude: [test-gap/medium] This update arm, and
-            // try_accessor's slice and list-tail arms, need a visible binding of
-            // exactly the requested composite type. Every value-let draws its type
-            // independently from random_type, so such a binding almost never exists. In
-            // `gen 6000 1`, `{ v with f: .. }` appears 0 times, an array slice 9 times
-            // and the list tail ladder 5 times, so functional update is untested by the
-            // generator. Fix in gen_slots' value-let arm: part of the time, take `ty`
-            // from a visible non-function binding's type. Pin the replaced field where
-            // it could narrow, as gen_pinned does. probe:
-            // design/review-2026-11-16/repro/fuzz-gen-a-composite-consumers-unreached.sh
-            // (fuzz-gen-a-02)
             let sources = ctx.vars_of(ty);
             if !sources.is_empty() && rng.below(3) == 0 {
                 let src = sources[rng.below(sources.len())];
                 let (f, ft) = &fields[rng.below(fields.len())];
-                let v = gen_typed(ctx, rng, ft, d);
+                let v = gen_pinned(ctx, rng, ft, d);
                 format!("{{ {src} with {f}: {v} }}")
             } else {
                 let parts: Vec<_> = fields
@@ -909,7 +898,7 @@ fn try_map_builtin(
                 GenType::Map { key: Box::new(key.clone()), val: Box::new(elem.clone()) };
             let m = gen_typed(ctx, rng, &mty, d);
             let init = gen_typed(ctx, rng, t, d);
-            let mut inner = ctx.clone();
+            let mut inner = ctx.for_callback();
             let acc = inner.name_avoiding(rng, |_, _| false);
             inner.push(acc.clone(), t.clone());
             let entry = entry_binders(&mut inner, rng, &key, &elem, &[acc.clone()]);
@@ -931,13 +920,13 @@ fn try_map_builtin(
                 }
                 2 => Some(format!("map::filter_kv({m}, |key, _| key != {k})")),
                 3 => {
-                    let mut inner = ctx.clone();
+                    let mut inner = ctx.for_callback();
                     let binder = entry_binders(&mut inner, rng, key, e, &[]);
                     let body = gen_typed(&inner, rng, &kv, d);
                     Some(format!("map::map_kv({m}, |{binder}| {body})"))
                 }
                 4 => {
-                    let mut inner = ctx.clone();
+                    let mut inner = ctx.for_callback();
                     let binder = entry_binders(&mut inner, rng, key, e, &[]);
                     let body = keep_body(&inner, rng, &kv, false, d);
                     Some(format!("map::filter_map_kv({m}, |{binder}| {body})"))

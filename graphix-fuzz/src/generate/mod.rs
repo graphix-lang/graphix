@@ -299,15 +299,6 @@ pub(crate) struct GenCtx {
     collision_pool: Vec<String>,
     next: usize,
     /// Inside a seq body, where a `catch` is refused.
-    // CR claude for claude: [test-gap/low] Every scope cloned from a seq step's ctx
-    // copies this flag: callback_parts, fold_params, try_hof's init arm,
-    // try_map_builtin's callbacks. So consume_fallible never emits a catch inside a
-    // callback or lambda body generated in a step. Only a catch in the step's own text
-    // is refused; one in a callback or a called function checks and runs. The
-    // callee-catch-under-a-seq-run combination therefore gets no generated coverage.
-    // Clear no_catch on those cloned scopes. probe:
-    // design/review-2026-11-16/repro/fuzz-gen-a-seq-callback-catch.gx (the shape runs
-    // and agrees) (fuzz-gen-a-04)
     no_catch: bool,
     /// The program round-trips data through the codecs (`GenCfg::p_codecs`).
     codecs: bool,
@@ -326,6 +317,21 @@ impl GenCtx {
             no_catch: false,
             codecs: false,
         }
+    }
+
+    /// Clone `self` for a nested callback or lambda body, where `catch` is
+    /// allowed even if the enclosing expression is a seq step.
+    fn for_callback(&self) -> Self {
+        let mut inner = self.clone();
+        inner.no_catch = false;
+        inner
+    }
+
+    fn names_function(&self, name: &str) -> bool {
+        matches!(
+            self.visible_entry(name),
+            Some(Entry::Val(GenType::Fn { .. }) | Entry::Poly { .. })
+        )
     }
 
     fn fresh(&mut self) -> String {
@@ -575,28 +581,7 @@ fn gen_slots(
             stmts.push(gen_subprogram_stmt(ctx, rng, cfg, stats));
         } else if !ctx.codecs && chance(rng, cfg.p_ref) {
             stmts.extend(funcs::gen_ref_stmts(ctx, rng, cfg, stats));
-        // CR claude for claude: [bug/low] A codecs program is meant to draw no `<-`
-        // template, so that its async codec readers keep the FinalValues comparison.
-        // The ref and catch arms are gated on `!ctx.codecs`, but this arm is not.
-        // gen_queuefn_siblings writes a `t <- select t {..}` credit counter and a
-        // `queuefn(` call (a fire-count-sensitive builtin), and next to a
-        // json/toml/pack reader they make oracle_tier classify the whole program
-        // Excluded, so none of its values is compared. That breaks the rule stated in
-        // this module's doc and in GenCfg::p_codecs. Gate this arm on `!ctx.codecs`
-        // like the others. probe:
-        // design/review-2026-11-16/repro/fuzz-gen-b-codecs-queuefn-excluded.gx
-        // (fuzz-gen-b-03)
-        // CR claude for claude: [bug/low] A codec program can draw this arm. The
-        // queuefn template writes a `<-` and calls `queuefn(`, so oracle_tier makes the
-        // program Excluded and compares none of its values. That breaks this module's
-        // stated invariant: codec round trips or `<-` templates, never both. In `gen
-        // 6000 1`, 33 of the 205 codec programs are Excluded this way. Gate it as the
-        // ref and catch arms are: `!ctx.codecs && chance(rng, cfg.p_queuefn)`. Also,
-        // only about a third of the programs with ctx.codecs set ever emit a codec read
-        // (205 of ~600), yet all of them give up the ref and catch templates. probe:
-        // design/review-2026-11-16/repro/fuzz-gen-a-codec-queuefn-excluded.gx
-        // (fuzz-gen-a-01)
-        } else if chance(rng, cfg.p_queuefn) {
+        } else if !ctx.codecs && chance(rng, cfg.p_queuefn) {
             stmts.extend(funcs::gen_queuefn_siblings(ctx, rng));
         } else if chance(rng, cfg.p_union) {
             stmts.extend(funcs::gen_union_flow(ctx, rng, cfg, stats));
@@ -628,7 +613,23 @@ fn gen_slots(
             let ty = if variant {
                 types::random_variant(rng, 1)
             } else {
-                types::random_type(rng, cfg.type_depth)
+                let reusable: Vec<GenType> = ctx
+                    .visible_values()
+                    .into_iter()
+                    .filter_map(|(_, t)| match t {
+                        GenType::Struct(_)
+                        | GenType::Array(_)
+                        | GenType::List(_)
+                        | GenType::Tuple(_)
+                        | GenType::Map { .. } => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !reusable.is_empty() && rng.below(3) == 0 {
+                    reusable[rng.below(reusable.len())].clone()
+                } else {
+                    types::random_type(rng, cfg.type_depth)
+                }
             };
             let val = patterns::maybe_select(ctx, rng, &ty, 3)
                 .unwrap_or_else(|| exprs::gen_typed(ctx, rng, &ty, 3));
@@ -953,5 +954,37 @@ mod test {
         assert_eq!(ctx.vars_of(&I64), vec!["v1"]);
         assert_eq!(ctx.vars_of(&GenType::Bool), vec!["v0"]);
         assert_eq!(ctx.visible_names(), vec!["v0", "v1"]);
+    }
+
+    #[test]
+    fn codecs_programs_are_never_excluded_and_functional_update_fires() {
+        let mut rng = Rng::new(42);
+        let mut codecs_seen = 0usize;
+        let mut with_seen = 0usize;
+        for _ in 0..1000 {
+            let prog = gen_program(&mut rng);
+            let is_codec = prog.contains("json::read")
+                || prog.contains("toml::read")
+                || prog.contains("pack::read");
+            if is_codec {
+                codecs_seen += 1;
+                assert!(
+                    !prog.contains("queuefn("),
+                    "codec program drew queuefn template: {prog}"
+                );
+                if !prog.contains("sys::time") {
+                    assert_ne!(
+                        crate::oracle_tier(&prog),
+                        crate::OracleTier::Excluded,
+                        "codec program classified Excluded: {prog}"
+                    );
+                }
+            }
+            if prog.contains(" with ") {
+                with_seen += 1;
+            }
+        }
+        assert!(codecs_seen > 0, "expected codec programs in 1000 samples");
+        assert!(with_seen > 0, "expected struct functional updates in 1000 samples");
     }
 }

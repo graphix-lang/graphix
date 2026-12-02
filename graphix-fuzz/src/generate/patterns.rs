@@ -274,13 +274,6 @@ pub(super) fn maybe_select(
     } else {
         (exprs::gen_typed(ctx, rng, &I64, d), I64)
     };
-    // CR claude for claude: [dead/low] `arms` is always empty past this point: the only
-    // pushes are in the list-ladder branch, which returns. Passing it on to
-    // array_ladder and general_select suggests a caller can seed arms, and
-    // general_select returns an Option it always fills. Build the Vec inside each of
-    // the three users, drop the parameter, and return a String from general_select.
-    // Found by reading; not run. (fuzz-gen-b-06)
-    let mut arms: Vec<String> = Vec::new();
     if rng.below(16) == 0 {
         return Some(or_pair_select(ctx, rng, ty, d));
     }
@@ -302,6 +295,7 @@ pub(super) fn maybe_select(
     // list ladder mode: `[<>]` + `[<h, t..>]` cover every length, no wildcard
     if let GenType::List(e) = &scrut_ty {
         if rng.below(2) == 0 {
+            let mut arms: Vec<String> = Vec::new();
             for _ in 0..rng.below(2) {
                 let (a, _) = gen_arm(ctx, rng, &scrut_ty, ty, d, false, true);
                 arms.push(a);
@@ -322,7 +316,7 @@ pub(super) fn maybe_select(
     if let GenType::Array(e) = &scrut_ty
         && rng.below(2) == 0
     {
-        return Some(array_ladder(ctx, rng, &scrut, &scrut_ty, e, ty, d, arms));
+        return Some(array_ladder(ctx, rng, &scrut, &scrut_ty, e, ty, d));
     }
     if let GenType::Union(members) = &scrut_ty
         && rng.below(4) != 0
@@ -336,7 +330,7 @@ pub(super) fn maybe_select(
     }
     // general mode: guarded arms first, then ≤1 unguarded refutable,
     // then the irrefutable final
-    general_select(ctx, rng, scrut, scrut_ty, ty, d, arms)
+    Some(general_select(ctx, rng, scrut, scrut_ty, ty, d))
 }
 
 /// A select over a pair of one integer type built for a bound or-arm:
@@ -377,9 +371,8 @@ fn array_ladder(
     elt: &GenType,
     ty: &GenType,
     d: usize,
-    mut arms: Vec<String>,
 ) -> String {
-    arms.push(format!("[] => {}", exprs::gen_typed(ctx, rng, ty, d)));
+    let mut arms = vec![format!("[] => {}", exprs::gen_typed(ctx, rng, ty, d))];
     // each arm's binds, element or rest, in pattern order
     let shapes: &[&[bool]] = match rng.below(3) {
         0 => &[&[false, true]],
@@ -537,8 +530,8 @@ fn general_select(
     scrut_ty: GenType,
     ty: &GenType,
     d: usize,
-    mut arms: Vec<String>,
-) -> Option<String> {
+) -> String {
+    let mut arms: Vec<String> = Vec::new();
     for _ in 0..rng.below(3) {
         let (a, _) = gen_arm(ctx, rng, &scrut_ty, ty, d, false, true);
         arms.push(a);
@@ -572,5 +565,5 @@ fn general_select(
     }
     let (fin, _) = gen_arm(ctx, rng, &scrut_ty, ty, d, true, false);
     arms.push(fin);
-    Some(format!("select {scrut} {{ {} }}", arms.join(", ")))
+    format!("select {scrut} {{ {} }}", arms.join(", "))
 }

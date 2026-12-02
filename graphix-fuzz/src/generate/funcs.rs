@@ -99,10 +99,7 @@ pub(super) fn gen_typed_lambda(
         .collect();
     let labels: Vec<Label> = labeled.into_iter().map(|(l, _)| l).collect();
     let name = ctx.name_for_bind(rng, cfg);
-    if matches!(
-        ctx.visible_entry(&name),
-        Some(super::Entry::Val(GenType::Fn { .. }) | super::Entry::Poly { .. })
-    ) {
+    if ctx.names_function(&name) {
         stats.lambda_rebind = true;
     }
     let mut stmts =
@@ -162,21 +159,8 @@ pub(super) fn gen_union_flow(
     inner.push(q.clone(), u.clone());
     let read = super::patterns::union_select(&inner, rng, &q, members, &I64, 2);
     stmts.push(format!("let {g} = |{q}: {t}| -> i64 {read}"));
-    // CR claude for claude: [style/low] This closure is a local copy of a constructor
-    // generate/ lacks. `GenType::Fn { labels: Vec::new(), params, ret: Box::new(ret) }`
-    // is written out 19 times (4 here, 15 in modules.rs), and
-    // gen_shadowed_lambda_template builds the same `fn(T) -> T` value three times. Add
-    // `GenType::func(params, ret)` in types.rs, use it everywhere, and build the
-    // template's type once. The lambda-rebind `matches!` in gen_typed_lambda and
-    // gen_poly_lambda is also duplicated; a `GenCtx::names_function` method serves
-    // both. Found by reading; not run. (fuzz-gen-a-05)
-    let fn_ty = |params: Vec<GenType>, ret: GenType| GenType::Fn {
-        labels: Vec::new(),
-        params,
-        ret: Box::new(ret),
-    };
-    ctx.push(f.clone(), fn_ty(vec![u.clone(), I64], u.clone()));
-    ctx.push(g.clone(), fn_ty(vec![u.clone()], I64));
+    ctx.push(f.clone(), GenType::func(vec![u.clone(), I64], u.clone()));
+    ctx.push(g.clone(), GenType::func(vec![u.clone()], I64));
     let n = exprs::gen_typed(ctx, rng, &I64, 1);
     let (w, r) = (ctx.fresh(), ctx.fresh());
     stmts.push(format!("let {w}: {t} = {f}({v}, {n})"));
@@ -295,10 +279,7 @@ pub(super) fn gen_poly_lambda(
     let names = param_names_excluding(ctx, rng, cfg, arity, &[]);
     let body = poly_body(rng, &names);
     let name = ctx.name_for_bind(rng, cfg);
-    if matches!(
-        ctx.visible_entry(&name),
-        Some(super::Entry::Val(GenType::Fn { .. }) | super::Entry::Poly { .. })
-    ) {
+    if ctx.names_function(&name) {
         stats.lambda_rebind = true;
     }
     let sig: Vec<_> = names.iter().map(|n| format!("{n}: 'a")).collect();
@@ -384,6 +365,7 @@ pub(super) fn gen_shadowed_lambda_template(
     stats.lambda_rebind = true;
     let ty = types::numeric_type(rng);
     let t = ty.render();
+    let fty = GenType::func(vec![ty.clone()], ty.clone());
     let f = ctx.name_for_bind(rng, cfg);
     let mut stmts = Vec::new();
     let p0 = ctx.fresh();
@@ -392,14 +374,7 @@ pub(super) fn gen_shadowed_lambda_template(
         ["+", "-", "*"][rng.below(3)],
         types::literal(rng, &ty)
     ));
-    ctx.push(
-        f.clone(),
-        GenType::Fn {
-            labels: Vec::new(),
-            params: vec![ty.clone()],
-            ret: Box::new(ty.clone()),
-        },
-    );
+    ctx.push(f.clone(), fty.clone());
     let g = ctx.fresh();
     let p1 = ctx.fresh();
     stmts.push(format!(
@@ -407,14 +382,7 @@ pub(super) fn gen_shadowed_lambda_template(
         ["+", "*"][rng.below(2)],
         types::literal(rng, &ty)
     ));
-    ctx.push(
-        g.clone(),
-        GenType::Fn {
-            labels: Vec::new(),
-            params: vec![ty.clone()],
-            ret: Box::new(ty.clone()),
-        },
-    );
+    ctx.push(g.clone(), fty.clone());
     if rng.below(2) == 0 {
         let p2 = ctx.fresh();
         stmts.push(format!(
@@ -422,14 +390,7 @@ pub(super) fn gen_shadowed_lambda_template(
             ["-", "*"][rng.below(2)],
             types::literal(rng, &ty)
         ));
-        ctx.push(
-            f,
-            GenType::Fn {
-                labels: Vec::new(),
-                params: vec![ty.clone()],
-                ret: Box::new(ty.clone()),
-            },
-        );
+        ctx.push(f, fty);
     } else {
         stmts.push(format!("let {f} = {}", types::literal(rng, &ty)));
         ctx.push(f, ty.clone());
