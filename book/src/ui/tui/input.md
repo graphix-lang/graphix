@@ -66,9 +66,10 @@ arm reads `sel` as it is at the key and writes once.
 
 A handler that wants mouse, paste, resize or a release selects on the
 `Event` itself. A modal one that lets nothing through wraps the call
-and answers every event, which means sampling the answer on the event
-(a bare `` `Stop `` is a constant: it never fires, so the handler would
-answer no event):
+and answers every event by sampling the answer on the event (a bare
+constant never fires, so it answers no event: an unanswered event stops
+at this handler anyway, so `e ~` is explicit for `` `Stop `` and
+essential for `` `Continue ``):
 
 ```graphix,fragment
 let modal = |e: Event| { on_press(e, keys); e ~ `Stop };

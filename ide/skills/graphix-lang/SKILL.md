@@ -117,18 +117,16 @@ event that says the work is done (`sys::exit(written ~ 0)`).
   every cycle (the accidental counter, 100% CPU). Write
   `known <- ev ~ upsert(known, x)`, or clock the work: `on ev { known <-
   upsert(known, x) }`. The legitimate counter is `x <- clock ~ x + 1`.
-<!-- CR claude for claude: [doc-drift/medium] This rule says what fires inside an arm
-but not what the select itself yields. The select's result fires at every fire of its
-scrutinee (and of a consulted guard), carrying the taken arm's current value. That
-includes a constant arm entered after the first cycle and a re-match of the same arm
-(design/organic_firing.md, ruled deltas 1 and 3). Read alone, 'its constants never fire'
-suggests `select n { 3 => "entered", _ => "start" }` never shows "entered" and fires
-only once. Nothing here warns that `select enabled { true => data, _ => never() }`
-re-delivers data at every `enabled` fire. Add a bullet: the result fires per scrutinee
-fire with the arm's value, so the connect written outside (`screen <- select ev { `Esc
-=> `Menu, _ => never() }`) writes at every `Esc; wrap the scrutinee in `uniq` when only
-changes should count. probe:
-design/review-2026-11-16/repro/lang-skill-select-result-fires.gx (lang-skill-02) -->
+- **A select's own result fires at every fire of its scrutinee (or a
+  consulted guard), carrying the taken arm's current value.** That
+  includes a constant arm entered after the first cycle and a re-match
+  of the same arm: `select n { 3 => "entered", _ => "start" }` yields
+  `"entered"` when `n` becomes 3, and writing the connect outside
+  (`screen <- select ev { `Esc => `Menu, _ => never() }`) writes at
+  every `` `Esc ``. By the same rule, `select enabled { true => data,
+  _ => never() }` re-delivers `data` at every fire of `enabled`; wrap
+  the scrutinee in `uniq` (`select uniq(enabled) { .. }`) when only
+  changes should count.
 - **Entering a select arm is not an event, and neither is waking one.**
   Nothing fires in an arm but its pattern binds, when the scrutinee fires,
   and the captures that fire while the arm runs. Its constants never fire,
@@ -385,23 +383,12 @@ ok {"a" => 1}
 * *? / /? % %?     + +? - -?     < > <= >=     == !=     &&     ||     ~ ~!
 ```
 
-<!-- CR claude for claude: [doc-drift/low] The clause 'Inside fused code a guard whose
-operand does not read its arm's binds also reports where its pattern does not admit the
-value' is stale. emit_select_arms runs a guard only where the scrutinee is present and
-its arm's pattern admits the value, as activation_state.md says. A fused `1 if (10 /?
-d)? > 0` does not report at x = 2, d = 0, exactly as the node-walk does not. Drop the
-clause, and keep the native-tail-depth one only if it still holds. probe:
-design/review-2026-11-16/repro/f-select-fused-guard-report-doc.gx (f-select-07) -->
 Unchecked `+ - *` wrap; integer `/` by zero and `MIN / -1` bottom, and
 `x % -1` is 0 (both engines report the failure on stderr, once); checked
 (`+?` …) returns `[T, Error<`ArithError(string)>]`. `$` and a
 handler-less `?` report fired error operands. A guard reports wherever its
 arm's pattern admits the value, whichever arm takes it; a constant error in
-an arm entered after the program's first cycle never reports. Inside fused
-code a guard whose operand does not read its arm's binds also reports
-where its pattern does not admit the value, and native tail depths may
-share one report. Use `--no-fusion` to inspect
-the node-walk's diagnostics.
+an arm entered after the program's first cycle never reports.
 `&&`/`||` are strict
 (`false && ⊥ = ⊥`). A comparison takes two operands where one's type
 holds the other's: `x == 3` over `x: [i64, null]` and `` v == `Red ``
@@ -914,15 +901,12 @@ no "will never match" { catch(e) select e { `NotFound(s) => 1, _ => 2 }; error(`
 ok { catch(e) select e.0.error { `NotFound(s) => 1 }; error(`NotFound("m"))? }
 ```
 
-<!-- CR claude for claude: [doc-drift/medium] The skill never says which catch a `?`
-inside a function reaches. It is the catch around the function's CALL, along the call
-chain (design/catch.md), never the one around its definition. 'Raise to the nearest
-catch' and 'installs a handler for the rest of its block' read as lexical. A handler
-written around a lambda's definition hears nothing, and reading its binder's fields is
-then refused with 'expected tuple not _'. Add: a function's raises go to the catches
-around where it is called, and a callback's to those around the code that calls it.
-probe: design/review-2026-11-16/repro/lang-skill-catch-call-chain.gx (lang-skill-04) -->
 `catch` is not control flow: the handler is a reactive expression.
+A function's `?` raises to the nearest `catch` along the call chain —
+the catches around where it is called, never those around where it is
+defined (and a callback's raises go to the catches around the code that
+calls it); a handler written around a lambda's definition hears nothing
+from calls outside it.
 Read its binder to drive it on errors: `catch(e) failed <- e ~ true`.
 A handler that never reads its binder acts only when the program starts,
 before any error, and the checker warns. Connect the handler to state you read. A second
@@ -940,7 +924,7 @@ one-token spelling of `select x { error as _ => never(), v => v }` and
 of `{ catch(e) never(); x? }` — never write either of those. A dropped
 error is reported on stderr with its site, once (`ignored error in ..`;
 in the log file under `--log-dir`; `RUST_LOG=off,graphix::dropped=off`
-silences it); the fusion limits in Operators above apply. When a program
+silences it). When a program
 does nothing, read those lines first. Use `$` when the failure is an expected
 non-event (a missing optional file); use `catch` when something must
 be told.
@@ -1105,16 +1089,11 @@ away the element it had in hand. Build the final row there:
 - Primitive type names are legal binding and field names; control
   keywords and literal words are not (`{type: v}` written explicitly);
   `bytes` is field-only.
-<!-- CR claude for claude: [doc-drift/low] The example is wrong for `null`. `let null =
-1` parses as a literal pattern and the check refuses it with 'match error i64 can't be
-matched by null', and `|null| 1` is refused as a refutable lambda argument. The parser's
-'is a reserved word' note appears only for the reserved words that are not literals
-(`any`, `self`, `bytes`, `Array` ...), never for construct keywords (parser::KEYWORDS).
-Use `any` or `self` as the example, and say that `null`, `true` and `false` in a binding
-position read as refutable literal patterns. probe:
-design/review-2026-11-16/repro/lang-skill-reserved-word-null.sh (lang-skill-07) -->
-- Reserved words in a name position are reported by the parser ("`null`
-  is a reserved word"); parse errors point at the furthest point reached.
+- Reserved non-literal words (`any`, `self`, `bytes`, …) in a name
+  position are reported by the parser ("`any` is a reserved word");
+  `null`, `true`, and `false` in a binding position read as refutable
+  literal patterns instead. Parse errors point at the furthest point
+  reached.
 - `use` imports a NAME, never a module's contents: `use sys::net` gives
   `net::subscribe`, not `subscribe`.
 - Slice patterns bind `[init.., x]` (all but last, last); List patterns

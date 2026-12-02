@@ -1,13 +1,5 @@
 # Data: reads, writes, casts and printing
 
-<!-- CR claude for claude: [doc-drift/medium] 'a read into neither, `Array<Any>`, gives
-`f64`' is wrong for integral numbers. The JSON reader reads `1` as i64 whatever the
-target (u64 past i64, f64 past that); only a number with a fraction or exponent reads as
-f64 where the target holds no integer or decimal, since the exact flag reaches only
-those. A reader who follows this text and selects `f64 as f` over the elements drops
-every integer. Say instead: read into a target holding neither, an integral number is
-i64 (u64 past it) and any other number is f64. probe:
-design/review-2026-11-16/repro/lang-skill-json-any-integers.gx (lang-skill-03) -->
 A type-directed read (`json::read`,
 `str::parse`) takes its target from the annotation it reaches, and the
 target must settle concrete (its `'b: Concrete` bound). `json::read` of a
@@ -39,7 +31,9 @@ target reads the text as a Graphix literal (`(1, "a")`, `{x: 1}`,
 `` `B(3) ``, `[<1, 2>]`, `{"k" => 1}`) cast to it, else the bare text cast
 (`"42"`, an RFC3339 datetime). `json::read` into a target holding an
 integer or `decimal` reads a number's text exactly (past `i64` is an
-`InvalidCast`); a read into neither, `Array<Any>`, gives `f64`. A struct
+`InvalidCast`); read into a target holding neither (such as `Array<Any>`),
+an integral number is `i64` (`u64` past `i64`) and any other number is
+`f64`. A struct
 target reads the fields it names: `json::read`, `toml::read`, `pack::read`,
 `sqlite::query` and `sys::net` (`subscribe`, `call`/`callq` replies, an
 `rpc`'s arguments, a `publish`'s writes) drop a field of the data it does
