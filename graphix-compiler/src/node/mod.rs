@@ -1103,6 +1103,9 @@ impl Runs {
         if !Self::forks(ctx, last) {
             let mut res = None;
             for i in evaluation_order(last, catches) {
+                if ctx.control.interrupted() {
+                    return None;
+                }
                 let tv = children[i].update(ctx);
                 if i + 1 == last {
                     res = Some(tv.clone());
@@ -1120,6 +1123,9 @@ impl Runs {
         });
         let mut res: Option<TagValue> = None;
         for (a, b, site) in sites.iter_mut() {
+            if ctx.control.interrupted() {
+                return None;
+            }
             let (a, b) = (*a, *b);
             let tv = update_run(ctx, &mut children[a as usize..b as usize], site);
             if b as usize == last {
@@ -1127,6 +1133,9 @@ impl Runs {
             }
         }
         for &c in catches.iter().rev() {
+            if ctx.control.interrupted() {
+                return None;
+            }
             children[c].update(ctx);
         }
         res
@@ -2249,10 +2258,13 @@ impl Update for Block {
             && self.lets.is_none()
             && !Runs::forks(ctx, self.children.len())
         {
-            let res = self
-                .children
-                .iter_mut()
-                .fold(TagValue::phantom_ref(), |_, n| n.update(ctx));
+            let mut res = TagValue::phantom_ref();
+            for n in &mut self.children {
+                if ctx.control.interrupted() {
+                    return TagValue::phantom_ref();
+                }
+                res = n.update(ctx);
+            }
             return if self.module { TagValue::phantom_ref() } else { res };
         }
         let res = self.runs.update(ctx, &mut self.children, &self.catches);
@@ -2589,6 +2601,9 @@ impl Update for Connect {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // only a fired RHS writes
         let tv = self.node.update(ctx);
+        if ctx.control.interrupted() {
+            return TagValue::phantom_ref();
+        }
         if tv.is_fired() {
             ctx.rt.set_var(self.id, tv.value_cloned())
         }
@@ -3277,6 +3292,9 @@ impl Update for ConnectDeref {
         let woke = self.slept.take();
         let written = {
             let tv = self.rhs.update(ctx);
+            if ctx.control.interrupted() {
+                return TagValue::phantom_ref();
+            }
             let t = tv.tag();
             (t.is_fired() && !t.is_bottom()).then(|| tv.value_cloned())
         };

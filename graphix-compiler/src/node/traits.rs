@@ -1185,6 +1185,7 @@ pub(crate) fn impl_head(
         .map(|(tv, tc)| {
             let tc = tc.scope_refs_named(scope, &mut known);
             tc.check_bound(env)?;
+            super::lambda::record_trait_ref(env, &tc);
             Ok((tv, tc))
         })
         .collect::<Result<_>>()?;

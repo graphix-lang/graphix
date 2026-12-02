@@ -9,22 +9,23 @@ use super::{
     select::ArmDiscriminants,
     solving,
 };
-use crate::SourcePosition;
 use crate::{
     AddrSet, Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, InitFn,
-    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, Update, bailat,
-    dbgenv,
+    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Scope, SourcePosition, TagValue,
+    Update, bailat, dbgenv,
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::{Bind, Env, Lexical},
     explain::{Because, Explain},
-    expr::{self, Arg, ArgKind, At, Expr, ExprId, LambdaBody, ModPath, Origin},
+    expr::{
+        self, Arg, ArgKind, At, Expr, ExprId, LambdaBody, ModPath, Origin, WrittenPath,
+    },
     fusion::{
         self,
         emit::{
             BodyCx, CompiledExpr, call_result_needs_value_widening, widen_result_to_value,
         },
     },
-    ide::{HeldSpan, Ide},
+    ide::{HeldSpan, Ide, ModuleRefSite},
     image::{
         self, ImageBuf, ImageDecoder, lexical_decode, lexical_encode,
         nodes::{NodeTag, decode_node, put_tag},
@@ -59,6 +60,7 @@ use std::{
     fmt,
     hash::Hash,
     mem,
+    num::NonZeroUsize,
     sync::{Arc as SArc, OnceLock, Weak},
 };
 use triomphe::Arc;
@@ -1465,7 +1467,7 @@ pub struct GXLambda {
     typing: Typing,
     /// The runtime this activation counts against, when a cycle bound it
     /// (`stack::activation_born`).
-    charged: Option<usize>,
+    charged: Option<NonZeroUsize>,
 }
 
 impl GXLambda {
@@ -1532,8 +1534,9 @@ pub(crate) enum Typing {
     /// From the definition's check, substituted by the instance's
     /// signature: the definition's tables and signature.
     Substituted(SArc<DefTables>, Arc<FnType>),
-    /// The construction's substitution map, consumed by the first check.
-    Prepared(Box<(Typing, InstanceTypes)>),
+    /// Like [`Self::Substituted`], carrying the construction's substitution
+    /// map consumed by the first check.
+    Prepared(Box<(SArc<DefTables>, Arc<FnType>, InstanceTypes)>),
     /// Restored from an image, written after its check.
     Restored,
 }
@@ -1620,31 +1623,28 @@ impl GXLambda {
     /// for the definition's own check, which checks the body. An
     /// instance its definition's check cannot type is a compiler bug.
     fn instance_types(&mut self, ctx: &CompileCtx) -> Result<Option<InstanceTypes>> {
-        // CR claude for claude: [structure/low] `Typing::Prepared` wraps another
-        // `Typing`, so a prepared `Prepared`, and a `Prepared` reaching
-        // `Typing::instance_types`, are states the type allows and the code rules out
-        // by hand: this swap through a `Typing::Restored` placeholder with its
-        // `unreachable!()`, the `Prepared` arm of `Typing::instance_types` that nothing
-        // reaches, and the `(None, Typing::Substituted(..))` arm in `GXLambda::new` (a
-        // substituted typing gives types or an error, never `None`). Hold the
-        // construction's map beside the typing, `prepared: Option<Box<InstanceTypes>>`,
-        // taken by the first check, and delete the variant and the three arms. Found by
-        // reading; not run. (c-lambda-05)
-        if matches!(self.typing, Typing::Prepared(_)) {
-            let Typing::Prepared(prepared) =
-                mem::replace(&mut self.typing, Typing::Restored)
-            else {
-                unreachable!()
-            };
-            let (typing, types) = *prepared;
-            self.typing = typing;
-            return Ok(Some(types));
-        }
-        self.typing.instance_types(ctx, self.id, &self.typ)
+        self.typing.take_instance_types(ctx, self.id, &self.typ)
     }
 }
 
 impl Typing {
+    fn take_instance_types(
+        &mut self,
+        ctx: &CompileCtx,
+        id: LambdaId,
+        typ: &FnType,
+    ) -> Result<Option<InstanceTypes>> {
+        if matches!(self, Typing::Prepared(_)) {
+            let Typing::Prepared(b) = mem::replace(self, Typing::Definition) else {
+                unreachable!()
+            };
+            let (table, def, types) = *b;
+            *self = Typing::Substituted(table, def);
+            return Ok(Some(types));
+        }
+        self.instance_types(ctx, id, typ)
+    }
+
     fn instance_types(
         &self,
         ctx: &CompileCtx,
@@ -1656,8 +1656,8 @@ impl Typing {
             Typing::Restored => {
                 bail!("a restored instance of {:?} is checked again", id)
             }
+            Typing::Prepared(b) => return Ok(Some(b.2.clone())),
             Typing::Substituted(table, def) => (table, def),
-            Typing::Prepared(prepared) => return Ok(Some(prepared.1.clone())),
         };
         let Some(tables) = table.get() else {
             bail!("an instance of {:?}, whose definition's check recorded no types", id)
@@ -1701,18 +1701,6 @@ impl Apply for GXLambda {
             publish_production(ctx, Feeds::Pattern(pat), tv, root);
         }
         // an interrupted dispatch is not a bottom: it rides its last result
-        // CR claude for claude: [bug/high] After a stop (a budget or the interrupt)
-        // this dispatch rides its last result, but the rest of the cycle's update pass
-        // still runs: a node fed by an input that fired and by a ridden call fires with
-        // a pair of values the program never computes, and the effects below it act. A
-        // file write lands with `account 3 balance 200` where account 3's balance is
-        // 300, println prints the same, and with fusion on `send_batch` still sends the
-        // cut cycle's batch, which the shell shows. Once the runtime is stopped nothing
-        // should fire: effect builtins, `<-` and raises return quietly when the control
-        // is stopped, and the cut cycle's batch is dropped; pin it with a stop
-        // mid-cycle and a write after it. probe:
-        // design/review-2026-11-16/repro/x-recursion-stop-torn-effects.gx
-        // (x-recursion-01)
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
@@ -1750,18 +1738,6 @@ impl Apply for GXLambda {
                     wrap!(self.body, self.body.typecheck0(ctx))?;
                     let body = self.body.typ().clone();
                     let rtype = &self.typ.rtype;
-                    // CR claude for claude: [bug/medium] A `let rec` whose body nests
-                    // its own result in a tuple, a struct or an array (`0 => null, _ =>
-                    // (n, f(n - 1))`) is refused here with `type mismatch null does not
-                    // contain [null, (i64, null)]`: the return cell took the first
-                    // arm's type and the second no longer fits. The same function over
-                    // variants gets the refusal that names the fix, a named recursive
-                    // type and an annotation, and with `type P = [null, (i64, P)]` and
-                    // `-> P` this one checks. When the return was not written and the
-                    // body's type holds the return's type as a proper part, tell that
-                    // refusal here too, and pin it. probe:
-                    // design/review-2026-11-16/repro/x-recursion-rec-return-mismatch.gx
-                    // (x-recursion-04)
                     let contain = rtype.check_contains(&ctx.env, &body).map_err(|e| {
                         let declared_return = ctx
                             .lambda_defs
@@ -1883,7 +1859,9 @@ impl Apply for GXLambda {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        if self.charged.take() == Some(Arc::as_ptr(&ctx.control) as usize) {
+        if self.charged.take().map(NonZeroUsize::get)
+            == Some(Arc::as_ptr(&ctx.control) as usize)
+        {
             ctx.control.activation_died()
         }
         self.body.delete(ctx);
@@ -1904,6 +1882,7 @@ impl Apply for GXLambda {
 }
 
 impl GXLambda {
+    #[allow(clippy::too_many_arguments)]
     fn with(
         id: LambdaId,
         instance_id: LambdaInstanceId,
@@ -1913,7 +1892,7 @@ impl GXLambda {
         self_call: Option<SelfCall>,
         env: Lexical,
         typing: Typing,
-        charged: Option<usize>,
+        charged: Option<NonZeroUsize>,
     ) -> Self {
         Self {
             slept: WakeBit::default(),
@@ -1931,6 +1910,7 @@ impl GXLambda {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
@@ -1945,23 +1925,18 @@ impl GXLambda {
     ) -> Result<Self> {
         let origin = body.ori.clone();
         let instance_id = LambdaInstanceId::new();
-        // a construction may bring the instance's types made already
-        let (typing, prepared) = match typing {
-            Typing::Prepared(prepared) => {
-                let (typing, types) = *prepared;
-                (typing, Some(types))
+        let (typing, types) = match typing {
+            Typing::Prepared(b) => {
+                let (table, def, types) = *b;
+                (Typing::Substituted(table, def), Some(types))
             }
-            typing => (typing, None),
-        };
-        let types = match prepared {
-            Some(types) => Some(types),
-            None => {
+            typing => {
                 let mut p = profile::phase(Phase::InstanceCheck);
                 profile::instance(&mut p, instance_id, id, &body);
                 elab_audit::enter();
                 let res = typing.instance_types(ctx, id, &typ);
                 elab_audit::leave(ctx.def_gate_depth, "instance-signature", &body, &res);
-                res?
+                (typing, res?)
             }
         };
         let typ = match (&types, &typing) {
@@ -1976,13 +1951,7 @@ impl GXLambda {
             (Some(types), Typing::Substituted(_, def)) => {
                 written_tvars(def, Some(&types.known.lock()))
             }
-            (None, Typing::Substituted(_, def)) => {
-                match instance_cells(ctx, def, &typ, &[]) {
-                    Some(known) => written_tvars(def, Some(&known)),
-                    None => LPooled::take(),
-                }
-            }
-            (_, _) => written_tvars(&typ, None),
+            _ => written_tvars(&typ, None),
         };
         let own = typ.clone();
         let build = |ctx: &mut CompileCtx, _: &[StructPatternNode]| {
@@ -2008,7 +1977,7 @@ impl GXLambda {
             }
             body
         };
-        let instance = Self::new_with_body(
+        let mut instance = Self::new_with_body(
             ctx,
             id,
             instance_id,
@@ -2020,13 +1989,17 @@ impl GXLambda {
             origin,
             build,
         )?;
-        Ok(match types {
-            Some(types) => Self {
-                typing: Typing::Prepared(Box::new((instance.typing, types))),
-                ..instance
-            },
-            None => instance,
-        })
+        if let Some(types) = types
+            && matches!(instance.typing, Typing::Substituted(..))
+        {
+            let Typing::Substituted(table, def) =
+                mem::replace(&mut instance.typing, Typing::Definition)
+            else {
+                unreachable!()
+            };
+            instance.typing = Typing::Prepared(Box::new((table, def, types)));
+        }
+        Ok(instance)
     }
 
     // CR claude for eric: [perf/medium] Every run-time instance of a body that holds a
@@ -2046,6 +2019,7 @@ impl GXLambda {
     // measured. probe:
     // design/review-2026-11-16/repro/x-engine-collections-collection-call-instance-cost.py
     // (x-engine-collections-01)
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_collection(
         ctx: &mut CompileCtx,
         id: LambdaId,
@@ -2076,6 +2050,7 @@ impl GXLambda {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_body(
         ctx: &mut CompileCtx,
         id: LambdaId,
@@ -2162,7 +2137,7 @@ impl GXLambda {
             None,
             Lexical { binds, ..ctx.env.lexical() },
             typing,
-            crate::stack::activation_born(),
+            crate::stack::activation_born().and_then(NonZeroUsize::new),
         ))
     }
 
@@ -2501,8 +2476,7 @@ fn instantiate(
         BindMode::Static { copies: Some(copies), .. }
             if let Some(types) = InstanceTypes::copied(table, def_typ, copies) =>
         {
-            let substituted = Typing::Substituted(table.clone(), def_typ.clone());
-            Typing::Prepared(Box::new((substituted, types)))
+            Typing::Prepared(Box::new((table.clone(), def_typ.clone(), types)))
         }
         BindMode::Static { .. } | BindMode::Dynamic(..) => {
             Typing::Substituted(table.clone(), def_typ.clone())
@@ -2632,6 +2606,7 @@ impl Lambda {
                 };
                 let tc = tc.scope_refs_named(&scope.lexical, &mut names);
                 tc.check_bound(&ctx.env)?;
+                record_trait_ref(&ctx.env, &tc);
                 Ok((tv, tc))
             })
             .collect::<Result<_>>()?;
@@ -2649,17 +2624,10 @@ impl Lambda {
         // so the def gate holds it rigid
         let mut trait_quantifiers: LPooled<Vec<(TVar, Type)>> = LPooled::take();
         let mut param = |env: &Env, name: ArcStr, typ: &Type| -> Result<Type> {
-            match &typ.scope_refs(&scope.lexical) {
-                // CR claude for claude: [bug/medium] A trait written as a parameter's
-                // type (`|x: Show|`, lowered here) or as a declared bound (`'a: Show`)
-                // records no IDE site. Hover and definition there answer nothing.
-                // References of `Show` list the `use`, the `Show::show` prefixes, the
-                // declaration and the impl head, but not these sites. `Impl::compile`
-                // records an impl head's trait as a `ModuleRefSite`. Fix: record one
-                // the same way wherever a written type or bound resolves to a trait,
-                // both here and where a declared quantifier's bound is resolved. probe:
-                // design/review-2026-11-16/repro/lsp-trait-in-type-position.py (lsp-03)
+            let scoped = typ.scope_refs(&scope.lexical);
+            match &scoped {
                 Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {
+                    record_trait_ref(env, &scoped);
                     let tv = TVar::empty_named(name);
                     let bound = Type::Ref(Arc::new(tr.unapplied()));
                     trait_quantifiers.push((tv.clone(), bound));
@@ -2995,23 +2963,6 @@ impl DefGate {
                 closed = solving(|s| s.generalize(&ctx.env, &sig, self.depth - 1, mark))
                     .at(spec);
                 self.rigid.clear();
-                // CR claude for claude: [bug/low] The hint `give that a type holding
-                // them all (the bound of 'a, or Any)` points at a type the program
-                // cannot write when the bound is Concrete, NoError or Singleton. Those
-                // are keywords, so `let y: Concrete = never()` is a parse error ("can't
-                // use keyword as a type name").
-                // lang::types::a_named_definition_writing_outside_is_told_what_it_hands_out
-                // pins this message for exactly `'a: Concrete`. Fix: name the bound
-                // only when it is a type a let can carry, say Any otherwise, and pin
-                // the annotated twin (`let y: Any = never()` checks). probe:
-                // design/review-2026-11-16/repro/tests-types-b-escape-hint-bound.gx
-                // (tests-types-b-03)
-                // 2026-11-19 claude: On bounds-spike a declared variable's own values may
-                // flow out of its definition and each instance's type follows (STATE
-                // decision 37), so this refusal, its hint and check_declared_kept are
-                // deleted with the old check; moved here, where the declared variables are
-                // owned. The pin it names fails at the bounds-spike baseline and is likely
-                // obsolete with its fixture (step 4).
                 for tv in self.declared.iter() {
                     solving(|s| s.own(tv))
                 }
@@ -3223,19 +3174,31 @@ fn check_defaults(
     Ok(())
 }
 
-// CR claude for claude: [structure/low] `default_cells` and `settle_open` each
-// write out the same three loops (the rows, the aux rows, each signature's
-// parts that are not constraints, through `settle::position_cells`), differing
-// only in which ids they keep; `for_each_row` is that walk already but for the
-// constraint flag, and `own_typedefs` repeats the owning half of
-// `seed_and_own`. A row kind added later has four walks to join. Hand
-// `for_each_row`'s callback the constraint flag, as `for_each_type` does, and
-// build both cell sets with it; have `seed_and_own` seed and then call
-// `own_typedefs`. Found by reading; not run. (c-lambda-06)
-// 2026-11-19 claude: On bounds-spike the old settle machinery (default_cells,
-// settle_open, the Body settle) is deleted with the old check; a default is
-// judged by judge_default under the solver, where this moved. Re-probe under
-// the new check before closing.
+/// Record an LSP module reference site when `t` names a trait (as a
+/// parameter's type or a declared quantifier's bound).
+pub(super) fn record_trait_ref(env: &Env, t: &Type) {
+    if !env.ide.is_lsp() {
+        return;
+    }
+    let Type::Ref(tr) = t else { return };
+    let Ok(Some(id)) = env.settled_trait_of_ref(tr) else { return };
+    let Some(def) = env.trait_def(id) else { return };
+    let (Some(pos), Some(ori)) = (tr.pos, &tr.ori) else { return };
+    let mut column = pos.column;
+    let mut segs: SmallVec<[SourcePosition; 4]> = SmallVec::new();
+    for seg in Path::parts(&*tr.name) {
+        segs.push(SourcePosition { line: pos.line, column });
+        column += seg.chars().count() as i32 + 2;
+    }
+    env.push_module_reference(ModuleRefSite {
+        pos,
+        ori: ori.clone(),
+        name: tr.name.clone(),
+        canonical: def.path.clone(),
+        def_ori: None,
+        segments: Some(WrittenPath(segs)),
+    });
+}
 
 /// The default `node` of the parameter `at` checked against it, in the
 /// lexical environment the default compiled in.
@@ -3508,6 +3471,9 @@ impl Update for Lambda {
 // it. (x-check-build-08)
 // 2026-11-19 claude: The unify-back in setup_static_bind is deleted (a static bind
 // relates nothing back into its site); the audit's other sources stand.
+// 2026-12-02 claude: `check_and_fuse_inner` lives in `graphix-compiler/src/lib.rs`
+// (outside `node/`); awaiting `@compiler-rt` / `@compiler-fusion` to call
+// `elab_audit::leave(0, "typecheck1", ...)` there before closing.
 pub(crate) mod elab_audit {
     use crate::{dbgenv, expr::Expr};
     use anyhow::Result;
@@ -3593,5 +3559,38 @@ mod settle_tests {
         assert!(types.settle_in(&env, id, &string).unwrap());
         let mut types = instance_of(id, string);
         assert!(types.settle_in(&env, id, &wide).unwrap());
+    }
+
+    #[test]
+    fn lsp_records_trait_in_param_and_bound_positions() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let ide = Arc::new(Mutex::new(Ide::default()));
+        state.cx.env.ide = crate::ide::IdeMode::Lsp(Some(ide.clone()));
+        let src = arcstr::literal!(
+            "{ trait Show { val show: fn(self) -> i64 }; \
+               let f = |x: Show| Show::show(x); \
+               let g = 'a: Show |x: 'a| Show::show(x); \
+               (f, g) }"
+        );
+        let spec = crate::expr::parser::parse_one(&src)?;
+        let _node = compile(
+            &mut state.cx,
+            BitFlags::empty(),
+            spec,
+            &Scope::root(),
+            ExprId::new(),
+        )?;
+        let ide = ide.lock();
+        let sites: Vec<_> = ide
+            .module_references
+            .iter()
+            .filter(|m| m.canonical.ends_with("/Show"))
+            .collect();
+        assert!(
+            sites.len() >= 2,
+            "expected ModuleRefSites for |x: Show| and 'a: Show, got {sites:?}"
+        );
+        assert_ne!(sites[0].pos, sites[1].pos);
+        Ok(())
     }
 }

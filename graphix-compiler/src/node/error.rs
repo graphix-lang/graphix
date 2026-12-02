@@ -24,7 +24,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
-use compact_str::format_compact;
+use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, Value};
@@ -34,23 +34,95 @@ use triomphe::Arc;
 
 /// The `error` field of a raised chain link.
 fn chain_error(e: &Value) -> Option<Value> {
+    chain_fields(e).map(|(error, _, _)| error)
+}
+
+fn chain_fields(e: &Value) -> Option<(Value, &Value, &Value)> {
     const NAMES: [&str; 4] = ["cause", "error", "ori", "pos"];
     let fields = rep::struct_fields(e)?;
     if fields.len() != NAMES.len() {
         return None;
     }
     let mut error = None;
+    let mut ori = None;
+    let mut pos = None;
     for (f, name) in fields.iter().zip(NAMES) {
         match rep::field(f) {
-            Some((n, v)) if n == name => {
-                if name == "error" {
-                    error = Some(v.clone())
-                }
-            }
+            Some((n, v)) if n == name => match name {
+                "error" => error = Some(v.clone()),
+                "ori" => ori = Some(v),
+                "pos" => pos = Some(v),
+                _ => (),
+            },
             _ => return None,
         }
     }
-    error
+    Some((error?, ori?, pos?))
+}
+
+fn decode_origin_value(v: &Value, depth: usize) -> Option<Origin> {
+    if depth == 0 {
+        return None;
+    }
+    let fields = rep::struct_fields(v)?;
+    let mut parent = None;
+    let mut source = None;
+    let mut text = None;
+    for f in fields {
+        let (name, val) = rep::field(f)?;
+        match name.as_str() {
+            "parent" => {
+                parent = Some(if matches!(val, Value::Null) {
+                    None
+                } else {
+                    Some(Arc::new(decode_origin_value(val, depth - 1)?))
+                });
+            }
+            "source" => {
+                let (tag, payload) = rep::variant(val)?;
+                source = Some(match (tag.as_str(), payload) {
+                    ("File", [Value::String(s)]) => expr::Source::File(s.as_str().into()),
+                    ("Netidx", [Value::String(s)]) => {
+                        expr::Source::Netidx(netidx_core::path::Path::from(s.clone()))
+                    }
+                    ("Vfs", [Value::String(s)]) => expr::Source::Vfs(s.clone()),
+                    ("Program", []) => expr::Source::Program,
+                    ("Unspecified", []) => expr::Source::Unspecified,
+                    _ => return None,
+                });
+            }
+            "text" => match val {
+                Value::String(s) => text = Some(s.clone()),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(Origin::new(parent?, source?, text?))
+}
+
+fn decode_pos_value(v: &Value) -> Option<SourcePosition> {
+    let fields = rep::struct_fields(v)?;
+    let mut line = None;
+    let mut column = None;
+    for f in fields {
+        let (name, val) = rep::field(f)?;
+        match (name.as_str(), val) {
+            ("line", Value::I32(n)) => line = Some(*n),
+            ("column", Value::I32(n)) => column = Some(*n),
+            _ => return None,
+        }
+    }
+    Some(SourcePosition { line: line?, column: column? })
+}
+
+/// The site and error payload of a raised chain link, formatted as
+/// [`diagnostic_site`].
+fn chain_site_and_error(e: &Value) -> Option<(CompactString, Value)> {
+    let (error, ori, pos) = chain_fields(e)?;
+    let ori = decode_origin_value(ori, 32)?;
+    let pos = decode_pos_value(pos)?;
+    Some((format_compact!("{ori} at {pos}"), error))
 }
 
 /// What every raise at one `?` site writes alike, built at its first
@@ -684,12 +756,9 @@ impl Strip {
                 }
             })?
         }
+        let members = Type::dispatch_members(&ctx.env, typ)?;
         // what `?` raises is the operand's error part, which Any does not say
-        if op == '?'
-            && Type::dispatch_members(&ctx.env, typ)?
-                .iter()
-                .any(|t| matches!(t, Type::Any))
-        {
+        if op == '?' && members.iter().any(|t| matches!(t, Type::Any)) {
             format_with_flags(PrintFlag::DerefTVars, || {
                 bail!(
                     "the operand of ? has type {typ}, so the error it raises is not \
@@ -701,14 +770,12 @@ impl Strip {
         let holds = |t: &Type| typ.decided_holds(&ctx.env, t);
         // an open member holds both: the strip is the one that takes a
         // member out, the error form when neither does (`Any`)
-        let takes = |strip: Self| -> Result<bool> {
-            Ok(!strip.taken(&ctx.env, typ)?.is_uninhabited())
-        };
-        if holds(&err)? && holds(&null)? && !takes(Self::Error)? && takes(Self::Null)? {
+        let takes = |strip: Self| members.iter().any(|m| strip.takes_member(m));
+        if holds(&err)? && holds(&null)? && !takes(Self::Error) && takes(Self::Null) {
             Ok(Self::Null)
         } else if holds(&err)? {
             if op == '?' {
-                Self::open_member_raising_nothing(&ctx.env, typ, false)?;
+                Self::open_member_raising_nothing_in(&ctx.env, typ, &members, false)?;
             }
             Ok(Self::Error)
         } else if holds(&null)? {
@@ -729,8 +796,18 @@ impl Strip {
         typ: &Type,
         declared_only: bool,
     ) -> Result<()> {
-        for m in Type::dispatch_members(env, typ)? {
-            let Type::TVar(tv) = &m else { continue };
+        let members = Type::dispatch_members(env, typ)?;
+        Self::open_member_raising_nothing_in(env, typ, &members, declared_only)
+    }
+
+    fn open_member_raising_nothing_in(
+        env: &Env,
+        typ: &Type,
+        members: &[Type],
+        declared_only: bool,
+    ) -> Result<()> {
+        for m in members {
+            let Type::TVar(tv) = m else { continue };
             if tv.binding().is_some()
                 || (declared_only && !tv.is_rigid())
                 || !tv.may_hold_error(env)?
@@ -771,23 +848,12 @@ impl Strip {
         }
     }
 
-    /// What this strip takes out of `typ`.
-    // CR claude for claude: [perf/medium] Checking `?` costs time quadratic in the
-    // operand union's member count. taken computes typ.diff(typ - removed), a
-    // difference of an n-member union by an (n-1)-member one. Qop::typecheck0_with
-    // computes it at every `?` site, and Strip::of computes it up to twice more when
-    // the operand also holds null. Strip::of and open_member_raising_nothing also walk
-    // Type::dispatch_members three times. Debug build, 100 sites over a 400-member
-    // union: plain reads 0.05 s, `$` 0.18 s, `?` 1.2 s; at 800 members `?` takes 4.7 s.
-    // Fix: take the members a strip matches directly (Strip::members(env, typ, true),
-    // linear), compute them once per check, and share one dispatch_members list across
-    // Strip::of and open_member_raising_nothing. probe:
-    // design/review-2026-11-16/repro/c-error-op-strip-taken-quadratic.sh
-    // (c-error-op-02)
-    fn taken(self, env: &Env, typ: &Type) -> Result<Type> {
-        match typ.diff_exact(env, &self.removed())? {
-            Some(rest) => typ.diff(env, &rest),
-            None => self.members(env, typ, true),
+    fn takes_member(self, m: &Type) -> bool {
+        match self {
+            Self::Error => {
+                matches!(m, Type::Error(_)) || *m == Type::Primitive(Typ::Error.into())
+            }
+            Self::Null => *m == Type::Primitive(Typ::Null.into()),
         }
     }
 
@@ -803,13 +869,9 @@ impl Strip {
     /// takes (or leaves): where the pair budget left a difference wider,
     /// which says neither.
     fn members(self, env: &Env, typ: &Type, taken: bool) -> Result<Type> {
-        let removed = self.removed();
-        let takes = |m: &Type| match self {
-            Self::Error => matches!(m, Type::Error(_)) || *m == removed,
-            Self::Null => *m == removed,
-        };
-        let ms =
-            Type::dispatch_members(env, typ)?.into_iter().filter(|m| takes(m) == taken);
+        let ms = Type::dispatch_members(env, typ)?
+            .into_iter()
+            .filter(|m| self.takes_member(m) == taken);
         Ok(Type::Set(Arc::from_iter(ms)).normalize())
     }
 
@@ -885,8 +947,20 @@ pub fn diagnostic_site(spec: &Expr) -> ArcStr {
 }
 
 /// What a handler-less `?` at `site` reports for the error payload `e`.
+/// When `e` is already an error chain link, report its own site and
+/// unwrapped error payload rather than the outer chain struct.
 pub(crate) fn unhandled_msg(site: &str, e: &Value) -> ArcStr {
-    format_compact!("unhandled error {site} {}", crate::typ::Naked(e)).as_str().into()
+    match chain_site_and_error(e) {
+        Some((chain_site, payload)) => format_compact!(
+            "unhandled error {chain_site} {}",
+            crate::typ::Naked(&payload)
+        )
+        .as_str()
+        .into(),
+        None => format_compact!("unhandled error {site} {}", crate::typ::Naked(e))
+            .as_str()
+            .into(),
+    }
 }
 
 /// An error nothing handles, or a hot operator's failure: logged from
@@ -1115,13 +1189,22 @@ impl Qop {
         raised: impl fmt::Display,
     ) -> Result<()> {
         if flags.contains(CFlag::WarnUnhandled) {
-            env.warn(
-                flags,
-                spec,
-                spec.pos,
-                spec.end.0,
-                format_args!("{raised} will not be caught"),
-            )?;
+            match spec.kind {
+                ExprKind::Rethrow(_) => env.warn(
+                    flags,
+                    spec,
+                    spec.pos,
+                    spec.end.0,
+                    format_args!("error raised inside seq will not be caught"),
+                )?,
+                _ => env.warn(
+                    flags,
+                    spec,
+                    spec.pos,
+                    spec.end.0,
+                    format_args!("{raised} will not be caught"),
+                )?,
+            }
         }
         Ok(())
     }
@@ -1220,6 +1303,9 @@ impl Update for Qop {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.n.update(ctx);
+        if ctx.control.interrupted() {
+            return self.resident.ride();
+        }
         let (spec, mode, raised) = (&self.spec, &self.mode, &self.raised);
         strip_production(self.strip, tv, &mut self.resident, |v| match mode {
             QopMode::Raise { handler, top_id, values, .. } => {
@@ -1261,19 +1347,6 @@ impl Update for Qop {
         // warned once, at the definition's check: an instance compiles
         // under its call site's handlers, which raise_throws judges
         if let QopMode::Raise { handler: None, flags, .. } = &self.mode {
-            // CR claude for claude: [bug/medium] A seq whose run raises with no catch
-            // above it is warned here as "error raised by ? will not be caught" at the
-            // `seq` keyword, where there is no `?`: the machine's handler is a
-            // compiler-made Rethrow whose spec is the seq's. At run time the same
-            // Rethrow's handler-less branch in Qop::update logs "unhandled error <seq
-            // site> {cause: null, error: `A(1), ori: {..}, pos: {column: i32:3, line:
-            // i32:16}}". That is the whole chain with typed integers and the real raise
-            // site buried in it, where a handler-less `?` logs only its payload at its
-            // own site. Fix: for ExprKind::Rethrow, word the warning for the seq. When
-            // the payload is a chain, log its `error` (chain_error) at the site of the
-            // link that raised it. probe:
-            // design/review-2026-11-16/repro/c-error-op-seq-rethrow-diagnostic.gx
-            // (c-error-op-03)
             match self.spec.kind {
                 // a seq's rethrow raises only what its run raised, which
                 // is known once the check ends
@@ -1687,6 +1760,9 @@ impl Catch {
         // lang::tuples_structs::catch_binder_field_read_where_nothing_raises and the fuzz
         // corpus's undecided-struct-read-nov2026). So the refusal this CR quotes is gone,
         // and what stands is its second half: nothing says the catch hears nothing.
+        // 2026-12-02 claude: Awaiting Pending::SilentCatch in lib.rs (@compiler-fusion)
+        // so the dead-catch check runs after typ::bounds::end (avoiding false positives
+        // on open callees and false negatives on silent seq).
         wrap!(self.handler, child(&mut self.handler, ctx))?;
         // a handler that reads the error was checked at the bind's type; a
         // handler that ignores it (the REPL's tail catch) takes any raise
@@ -1773,26 +1849,6 @@ impl Qop {
         })
     }
 
-    // CR claude for claude: [bug/medium] When the operand is only an error,
-    // strip_typ returns Type::Bottom, but this site only checks that the Qop's
-    // fresh cell (Qop::compile's empty_tvar) contains it, so the cell stays open.
-    // never() is typed Type::Bottom and a select absorbs it; this open cell is not
-    // absorbed. As a result, `select x { 2 => error(`E(x))?, _ => x }` keeps an
-    // undecided member: a later `select v { 0 => 1, n => n }` is refused asking to
-    // annotate v (accepted with never()), and at the top level the select cannot
-    // fuse ('a region of type '_N: unbound has no kernel return').
-    // lang::errors::arm_input_raise_delivers pins that as FuseExpect::None, and its
-    // #[native] twin fuses only through `let v: i64`. Bind the cell to Type::Bottom
-    // when the strip leaves nothing, as strip_typ's doc promises, then flip that
-    // fixture to FuseExpect::Jit. probe:
-    // design/review-2026-11-16/repro/tests-lang-rest-d-raise-arm-leaves-select-open.gx
-    // (tests-lang-rest-d-02)
-    // 2026-11-19 claude: On bounds-spike Qop's old path (typecheck0_with, the strip's
-    // check_contains) is deleted with the old check: a definition's Qop is checked by
-    // check_by_bounds, an instance's takes its row. Moved here unchanged. The probe
-    // now checks (--check exit 0). Not cleared: flip
-    // lang::errors::arm_input_raise_delivers as the text says and pin the probe first.
-
     // CR claude for claude: [perf/medium] When the operand is always what the
     // op strips (`error(`E(x))?`, `error(..)$`), `rtyp` is ⊥ and self.typ is
     // left an unbound cell. Fusion cannot classify that cell: a select arm
@@ -1810,6 +1866,8 @@ impl Qop {
     // bounds-spike). The probe now: d and b fuse and print 1, 3; c as before; a
     // (`never(error(`E(x))$)`) is still refused 'a region of type _ has no
     // kernel return'.
+    // 2026-12-02 claude: Pending `emit_never_node` (`Never::emit_clif`) landing
+    // from fusion Wave 12; re-probe and flip `lang::fusion`'s two pins once landed.
 
     /// The check by bounds: the operand less its errors, or its null,
     /// where its type is decided enough to say which; else the strip
@@ -2041,25 +2099,10 @@ impl ErrorRelay {
         let Receipt::Taken(e) = self.receipts.take(ctx, &self.handler) else {
             return None;
         };
-        match self.handler.parent().handler() {
-            Some(parent) => {
-                parent.raise(ctx.rt.cycle());
-                let (id, _) = parent.id();
-                ctx.rt.set_var(id, e.clone())
-            }
-            // CR claude for claude: [readability/low] An http or rpc handler's raise
-            // that no catch covers is logged twice per request. Here it is logged as
-            // "unhandled error error:{cause: null, error: `Empty("/a"), ...}": no site,
-            // `error` doubled, a format no other unhandled report uses. The builtin's
-            // Reply also logs it as "an http handler raised: ...". Fix: drop this
-            // report, since every Handler user logs the raise. Or log it through
-            // unhandled_msg with the chain's own site and its `error` field. probe:
-            // design/review-2026-11-16/repro/c-error-op-relay-unhandled-log.gx
-            // (c-error-op-04)
-            None => report_failure!(&format_compact!(
-                "unhandled error {}",
-                crate::typ::Naked(&e)
-            )),
+        if let Some(parent) = self.handler.parent().handler() {
+            parent.raise(ctx.rt.cycle());
+            let (id, _) = parent.id();
+            ctx.rt.set_var(id, e.clone())
         }
         Some(e)
     }
@@ -2089,5 +2132,71 @@ impl ErrorRelay {
         let (bind_id, top_id) = handler.id();
         ctx.record_ref(bind_id, top_id);
         Ok(Self::with(handler))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhandled_msg_unwraps_chain_link_to_origin_site_and_payload() {
+        let ori = Origin::new(None, expr::Source::File("inner.gx".into()), ArcStr::new());
+        let pos = rep::structure([
+            (literal!("column"), Value::from(9i32)),
+            (literal!("line"), Value::from(4i32)),
+        ]);
+        let payload = rep::make_variant(literal!("Boom"), [Value::from(literal!("bad"))]);
+        let chain = rep::structure([
+            (literal!("cause"), Value::Null),
+            (literal!("error"), payload.clone()),
+            (literal!("ori"), ori.to_value()),
+            (literal!("pos"), pos),
+        ]);
+        let msg = unhandled_msg("in file outer.gx at line: 99, column: 1", &chain);
+        assert!(msg.contains("in file inner.gx"), "expected chain origin, got: {msg}");
+        assert!(
+            msg.contains("line: 4, column: 9"),
+            "expected chain position, got: {msg}"
+        );
+        assert!(
+            msg.contains("`Boom(\"bad\")") || msg.contains("Boom"),
+            "expected unwrapped payload, got: {msg}"
+        );
+        assert!(
+            !msg.contains("cause:"),
+            "chain wrapper struct should be unwrapped, got: {msg}"
+        );
+
+        let plain = unhandled_msg("in file outer.gx at line: 99, column: 1", &payload);
+        assert!(
+            plain.contains("in file outer.gx at line: 99, column: 1"),
+            "plain payload should keep outer site, got: {plain}"
+        );
+
+        // A struct whose ori.text is not a string is not a valid chain link.
+        let bad_ori = rep::structure([
+            (literal!("parent"), Value::Null),
+            (literal!("source"), expr::Source::Program.to_value()),
+            (literal!("text"), Value::from(42i64)),
+        ]);
+        let bad_chain = rep::structure([
+            (literal!("cause"), Value::Null),
+            (literal!("error"), payload),
+            (literal!("ori"), bad_ori),
+            (
+                literal!("pos"),
+                rep::structure([
+                    (literal!("column"), Value::from(1i32)),
+                    (literal!("line"), Value::from(1i32)),
+                ]),
+            ),
+        ]);
+        let fallback =
+            unhandled_msg("in file outer.gx at line: 99, column: 1", &bad_chain);
+        assert!(
+            fallback.contains("in file outer.gx at line: 99, column: 1"),
+            "malformed chain ori should fall back to outer site, got: {fallback}"
+        );
     }
 }

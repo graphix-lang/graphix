@@ -1788,3 +1788,131 @@ run!(
 }"#,
     prints("[i64:57, i64:109, i64:161]")
 );
+
+// A select arm that only raises leaves the select's type decided by the other arms.
+
+run!(
+    raise_arm_leaves_select_decided,
+    r#"{
+    let x = array::iter([1, 2, 3, 4]);
+    let seen: Array<i64> = [];
+    let v = {
+        catch(e) seen <- e ~ array::push(seen, 1);
+        select x { 2 => error(`E(x))?, _ => x }
+    };
+    let r = select v { 0 => 1, n => n };
+    array::group(r, |n, _| n == 3)
+}"#,
+    prints("[i64:1, i64:3, i64:4]")
+);
+
+// Uncaught error raised inside seq warns when WarnUnhandled is enabled.
+
+#[tokio::test(flavor = "current_thread")]
+async fn uncaught_seq_raise_warns() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(100);
+    let flags = CFlag::WarnUnhandled | CFlag::WarningsAreErrors;
+    let ctx =
+        TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| ())?.flags(flags)).await?;
+    let src = literal!("{ let x = 0; seq x { let r = error(`Boom)?; r } }");
+    let err = format!("{:#}", ctx.rt.compile(src).await.unwrap_err());
+    assert!(
+        err.contains("error raised inside seq will not be caught"),
+        "expected seq unhandled warning, got: {err}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+// A recursive function whose body nests its own return type gets the infinite-type refusal,
+// while an annotated named recursive type checks and evaluates.
+
+run!(
+    rec_fn_nesting_return_in_tuple_refused_as_infinite_type,
+    r#"{
+    let rec f = |n| select n { 0 => null, _ => (n, f(n - 1)) };
+    f(3)
+}"#,
+    refused("declare a named recursive type");
+    FuseExpect::None
+);
+
+run!(
+    rec_fn_nesting_return_in_struct_refused_as_infinite_type,
+    r#"{
+    let rec f = |n| select n { 0 => null, _ => {v: n, next: f(n - 1)} };
+    f(3)
+}"#,
+    refused("declare a named recursive type");
+    FuseExpect::None
+);
+
+run!(
+    rec_fn_nesting_return_in_array_refused_as_infinite_type,
+    r#"{
+    let rec f = |n| select n { 0 => null, _ => [f(n - 1)] };
+    f(3)
+}"#,
+    refused("declare a named recursive type");
+    FuseExpect::None
+);
+
+run!(
+    rec_fn_nesting_return_annotated_recursive_type_runs,
+    r#"{
+    type P = [null, (i64, P)];
+    let rec f = |n: i64| -> P select n { 0 => null, _ => (n, f(n - 1)) };
+    f(3)
+}"#,
+    prints("[i64:3, [i64:2, [i64:1, null]]]")
+);
+
+// After a mid-cycle activation budget stop, later writes in the cut cycle do not run.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_cycle_performs_no_later_writes() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::{HANG_GUARD, TestCtx, config};
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let flags = CFlag::FusionDisabled.into();
+    let ctx =
+        TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| {})?.flags(flags)).await?;
+    let base = ctx.rt.control().live_activations();
+    ctx.rt.control().set_activation_budget(base + 150);
+    let src = ArcStr::from(
+        r#"{
+            let rec f = |n: i64| -> i64 select n { 0 => 0, _ => 1 + f(n - 1) };
+            let i = array::iter([1, 2, 3]);
+            let d = select i { 3 => 100000, _ => 5 };
+            let last = 0;
+            let big = f(d);
+            last <- i;
+            (i, big, last)
+        }"#,
+    );
+    let compiled = ctx.rt.compile(src).await?;
+    let id = compiled.exprs.last().unwrap().id;
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
+    while !ctx.rt.budget_aborted() && tokio::time::Instant::now() < deadline {
+        while let Ok(batch) = rx.try_recv() {
+            for e in batch.iter() {
+                if let graphix_compiler::rt::GXEvent::Updated(eid, v) = e
+                    && *eid == id
+                {
+                    seen.push(v.to_string());
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(ctx.rt.budget_aborted(), "expected activation budget abort");
+    assert!(
+        !seen.iter().any(|s| s.contains("i64:3")),
+        "cut cycle should not have produced or written cycle-3 state: {seen:?}"
+    );
+    drop(compiled);
+    ctx.shutdown().await;
+    Ok(())
+}

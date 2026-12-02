@@ -2910,6 +2910,7 @@ impl CallSite {
         let prev_learned = mem::take(&mut ctx.event.learned);
         let res = match self.callee.apply_mut() {
             None => None,
+            Some(_) if ctx.control.interrupted() => None,
             Some(f) if !bound => {
                 let arg_refs = &mut self.arg_refs;
                 match absent {
@@ -2982,6 +2983,9 @@ impl CallSite {
         for id in set.drain(..) {
             ctx.event.variables.remove(&id);
         }
+        if ctx.control.interrupted() {
+            return self.resident.ride();
+        }
         // a call born again with its step is written no function: the one
         // it holds is born with it, and its body says what fires
         let written = !static_callee && fnode_tag.is_fired() && (bound || !reborn);
@@ -3053,6 +3057,9 @@ impl CallSite {
         }
         for id in set.drain(..) {
             ctx.event.variables.remove(&id);
+        }
+        if ctx.control.interrupted() {
+            return self.resident.ride();
         }
         self.resident.set_bottom(fnode_tag.triggers() || arg_fired)
     }
