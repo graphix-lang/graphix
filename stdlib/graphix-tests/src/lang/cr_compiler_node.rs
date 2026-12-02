@@ -1323,3 +1323,153 @@ async fn redeclared_constructor_trait_impl_with_kept_impl_succeeds() -> Result<(
     ctx.shutdown().await;
     Ok(())
 }
+
+// A guard's tentative bind does not deliver late fires to readers above the select
+// or trigger readers in an earlier root when the guard rejects the arm.
+
+run!(
+    tentative_guard_bind_does_not_leak_late_above_select,
+    r#"{
+    let i = 0;
+    i <- filter(i + 1, |v| v < 7);
+    let x = select i { 1 => 10, 2 => 3, 3 => 4, 4 => 20, _ => 0 };
+    let f: fn(a: i64) -> i64 = |a: i64| -> i64 a;
+    let out = f(0);
+    let log: Array<i64> = [];
+    log <- out ~ array::push(log, out);
+    let s = select x {
+        n if n > 5 => {
+            f <- (n ~ (|a: i64| -> i64 n + a));
+            n
+        },
+        _ => -1
+    };
+    select i { 6 => (s, out, log), _ => never() }
+}"#,
+    prints("[i64:-1, i64:20, [i64:0, i64:10, i64:20]]")
+);
+
+run!(
+    tentative_guard_bind_count_matches_taken_only_above_select,
+    r#"{
+    let step = array::iter([0, 1, 2, 3, 4]);
+    let v = select step { 0 => 20, 1 => 5, 2 => 6, 3 => 30, _ => 7 };
+    let f: fn() -> i64 = never();
+    let r = f();
+    let c = count(r);
+    let s = select v {
+        n if n > 10 => { f <- n ~ (|| n); n },
+        m => m
+    };
+    select step { 4 => (r, c, s), _ => never() }
+}"#,
+    prints("[i64:30, i64:2, i64:7]")
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tentative_guard_bind_does_not_fire_earlier_root() -> Result<()> {
+    use arcstr::literal;
+    use graphix_package_core::testing::{Mode, fixture_runtime, next_update};
+
+    for mode in [Mode::Interp, Mode::Jit] {
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let r1 = ctx
+            .rt
+            .compile(literal!(
+                "let f: fn() -> i64 = never(); let r = f(); let c = count(r); let done = false; select done { true => (r, c), false => never() }"
+            ))
+            .await?;
+        let out_id = r1.exprs.last().unwrap().id;
+        let _r2 = ctx
+            .rt
+            .compile(literal!(
+                "{ let step = array::iter([0, 1, 2, 3, 4]); let v = select step { 0 => 20, 1 => 5, 2 => 6, 3 => 30, _ => 7 }; let s = select v { n if n > 10 => { f <- n ~ (|| n); n }, m => m }; done <- select step { 4 => true, _ => never() }; s }"
+            ))
+            .await?;
+        let v = next_update(&ctx.rt, &mut rx, out_id).await?;
+        assert_eq!(v.to_string(), "[i64:30, i64:2]");
+        drop(_r2);
+        drop(r1);
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+// Partial struct patterns check and evaluate over decided type variables.
+
+run!(
+    partial_struct_pattern_over_decided_cell,
+    r#"{
+    type W<'a> = Abstract<'a>;
+    let xs = [{a: 1, b: 2}, {a: 3, b: 4}];
+    let m = {"k" => {a: 5, b: 6}};
+    let id = |x| x;
+    let s = id({a: 7, b: 8});
+    let ps = [(1, s)];
+    let w = W({a: 9, b: 10});
+    (
+        array::map(xs, |{a, ..}| a),
+        array::map(xs, |x| { let {a, ..} = x; a }),
+        map::map(m, |{a, ..}| a),
+        map::map_kv(m, |k, {a, ..}| (k, a)),
+        array::map(ps, |(n, {a, ..})| a),
+        select w { W<{a: i64, b: i64}> as W({a, ..}) => a }
+    )
+}"#,
+    prints(
+        "[[i64:1, i64:3], [i64:1, i64:3], {\"k\" => i64:5}, {\"k\" => i64:5}, [i64:7], i64:9]"
+    )
+);
+
+// Tuple and struct constructor patterns cover unions whose every member matches the shape.
+
+run!(
+    constructor_pattern_covers_written_union,
+    r#"{
+    let f1 = |v: [(i64, i64), (string, string)]| {
+        let (a, b): [(i64, i64), (string, string)] = v;
+        "[a][b]"
+    };
+    let f2 = |(a, b): [(i64, i64), (string, string)]| "[a][b]";
+    let f3 = |{a, b: _}: [{a: i64, b: i64}, {a: string, b: string}]| "[a]";
+    let xs: Array<[(i64, i64), (string, string)]> = [(1, 2), ("x", "y")];
+    let v: ([(i64, i64), (string, string)], bool) = ((3, 4), true);
+    let ((a, b), c) = v;
+    let ps: Array<([(i64, i64), (string, string)], bool)> = [((5, 6), false)];
+    (
+        f1((1, 2)),
+        f2(("a", "b")),
+        f3({a: 7, b: 8}),
+        array::map(xs, |(p, q)| "[p][q]"),
+        "[a][b][c]",
+        array::map(ps, |((p, q), r)| "[p][q][r]")
+    )
+}"#,
+    prints(r#"["12", "ab", "7", ["12", "xy"], "34true", ["56false"]]"#)
+);
+
+// Distinct unbound type variables in union members keep both cells during pattern typing.
+
+run!(
+    pattern_memo_preserves_distinct_unbound_tvars,
+    r#"{
+    let pick = |a: 'a, b: 'b, flag: bool| {
+        let p: [(Array<'a>, i64), (Array<'b>, i64)] = select flag {
+            true => ([a], 0),
+            false => ([b], 1)
+        };
+        select p { ([x], _) => x, _ => a }
+    };
+    let r1 = select pick(1, "hi", true) {
+        i64 as n => n + 10,
+        string as s => str::len(s)
+    };
+    let r2 = select pick(1, "hi", false) {
+        i64 as n => n + 10,
+        string as s => str::len(s)
+    };
+    (r1, r2)
+}"#,
+    prints("[i64:11, i64:2]")
+);

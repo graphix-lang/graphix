@@ -1,24 +1,19 @@
-// CR claude for claude: [style/low] Three `use crate::` statements stand where one
-// grouped statement is the convention (genn.rs has two), and
-// `crate::stack::ensure_sufficient` is written out at each of its 31 uses, `crate::Tag`
-// twice though `Tag` is imported, `crate::expr::union_members_with` once though it is
-// imported. Group the `use`s and import `stack::ensure_sufficient`. Found by reading;
-// not run. (c-pattern-10)
-use crate::SourcePosition;
-use crate::image::ImageBuf;
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Notify, PrintFlag, Scope, Tag, TagValue,
+    BindId, CFlag, CompileCtx, ExecCtx, Notify, PrintFlag, Scope, SourcePosition, Tag,
+    TagValue, abstract_value,
     env::{ChangesLater, Env, scope_kind},
     expr::{
         AbstractOf, Apart, ExprId, ManyMembers, Name, Origin, Pattern, StructurePattern,
         WrittenAt, union_members, union_members_with,
     },
     format_with_flags,
+    image::{ImageBuf, count_decode},
     node::{Held, Holders, compiler, list, prune::Prune, solving},
     prune::BoundaryRef,
     rep,
+    stack::ensure_sufficient,
     typ::{
-        AbstractId, IsAFlags, ShallowScrutinee, TVar, Type,
+        AbstractId, IsAFlags, ShallowScrutinee, TVar, Type, TypeRef,
         bounds::{Arm, FALSE, Pat, TRUE, Use, unsplit},
         tvar::{AtLevel, Level},
     },
@@ -298,7 +293,7 @@ fn union_of(mut parts: SmallVec<[Type; 4]>) -> Option<Type> {
 /// of such: an open cell, `Any` or ⊥, alone or in a union, may yet hold a
 /// value of any shape.
 fn decided_head(env: &Env, typ: &Type) -> bool {
-    crate::stack::ensure_sufficient(|| match &expand(env, typ) {
+    ensure_sufficient(|| match &expand(env, typ) {
         Some(Type::Set(ts)) => ts.iter().all(|t| decided_head(env, t)),
         Some(
             Type::Primitive(_)
@@ -333,10 +328,19 @@ fn struct_fields(env: &Env, typ: &Type) -> Option<Arc<[(ArcStr, Type, WrittenAt)
 /// narrows the arm: a capture (`name@`, a slice's rest), which stands
 /// over a whole position, or a name or-alternatives share, which is the
 /// union of theirs. Any other plain bind is its position's own cell.
+#[derive(Clone)]
 pub(super) struct Leaf {
     pub(super) id: BindId,
     pub(super) typ: Type,
     pub(super) fresh: bool,
+}
+
+#[derive(Default)]
+struct PatMemo {
+    footprints: Option<LPooled<AHashMap<(usize, Type, bool), Option<Type>>>>,
+    admits: Option<LPooled<AHashMap<(usize, Type, bool), bool>>>,
+    leaves: Option<LPooled<AHashMap<(usize, Type, bool, bool), SmallVec<[Leaf; 4]>>>>,
+    may_admit: Option<LPooled<AHashMap<(usize, Type), bool>>>,
 }
 
 /// `leaves` gathered over several members or alternatives, each name
@@ -810,7 +814,7 @@ fn abstract_parts_held(
             .map(|(p, t)| abstract_parts_held(env, ids, p, t))
             .collect()
     };
-    crate::stack::ensure_sufficient(|| match (pat, t) {
+    ensure_sufficient(|| match (pat, t) {
         (P::Abstract { .. }, Type::Set(_) | Type::Ref(_)) => {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
             if union_members(env, t, &mut members).is_err() {
@@ -866,7 +870,7 @@ fn is_abstract(env: &Env, t: &Type) -> bool {
 /// one is left, which no test can write.
 fn slices_written(env: &Env, pat: &StructurePattern, t: &Type) -> Option<Type> {
     fn holds_app(t: &Type) -> bool {
-        crate::stack::ensure_sufficient(|| match t {
+        ensure_sufficient(|| match t {
             Type::App(..) => true,
             t => {
                 let mut found = false;
@@ -883,7 +887,7 @@ fn slices_written(env: &Env, pat: &StructurePattern, t: &Type) -> Option<Type> {
 /// annotation widens.
 fn in_abstract_param(env: &Env, t: &Type, tv: &TVar) -> bool {
     fn holds(t: &Type, tv: &TVar) -> bool {
-        crate::stack::ensure_sufficient(|| match t.deref_cloned() {
+        ensure_sufficient(|| match t.deref_cloned() {
             None => is_alone(t, tv),
             Some(t) => {
                 let mut found = false;
@@ -892,7 +896,7 @@ fn in_abstract_param(env: &Env, t: &Type, tv: &TVar) -> bool {
             }
         })
     }
-    crate::stack::ensure_sufficient(|| {
+    ensure_sufficient(|| {
         let t = match t {
             Type::Ref(_) => match t.lookup_ref_probe(env) {
                 Some((_, a @ Type::Abstract { .. })) => Some(a),
@@ -918,7 +922,7 @@ fn in_abstract_param(env: &Env, t: &Type, tv: &TVar) -> bool {
 /// rigid with one typed bound written as that bound, whose values a test
 /// over a value of it meets.
 fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
-    crate::stack::ensure_sufficient(|| {
+    ensure_sufficient(|| {
         t.written_form(&mut |tv| {
             let c = tv.open_cell().filter(|c| c.is_rigid())?;
             match &c.typed_bounds(env)[..] {
@@ -929,7 +933,7 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
     })
 }
 
-// CR claude for claude: [readability/low] The refusal prints `ptyp`, the checker's
+// CR claude for eric: [readability/low] The refusal prints `ptyp`, the checker's
 // predicate for the pattern, whose cells nothing bound when the fit failed: `let (a, b)
 // = x` over `[(i64, i64), null]` says "('_8190: unbound, '_8191: unbound) matches only
 // part of [null, (i64, i64)]", and a refused abstract pattern "(W, '_8187: unbound)".
@@ -939,8 +943,16 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
 // let's pattern is a one-arm select (destructure). Its refusal over [(i64, i64), null]
 // now reads 'type mismatch (Any, Any) does not contain [null, (i64, i64)]': no cell
 // ids, but still not the pattern as written.
+// 2026-12-02 claude: Readdressed to eric: the cell-id leak (`'_NNNN: unbound`) is gone
+// under bounds, and `destructure` deliberately routes `let` patterns through one-arm
+// `select` whose `"type mismatch"` / `"missing match cases"` wording is pinned across
+// `graphix-tests` (`tuples_structs.rs`, `functions.rs`, `types.rs`) and
+// `graphix-fuzz/outcome.manifest`. Needs design call: keep unified one-arm select
+// wording, or thread the written `StructurePattern` into `destructure` / `bounds::select`
+// and re-pin those diagnostics + `outcome.manifest`. Recommendation: thread written
+// pattern text into `destructure` so `let` refusals name the pattern and `let`.
 
-// CR claude for claude: [readability/low] `let (a, b) = p` over `(i64, i64,
+// CR claude for eric: [readability/low] `let (a, b) = p` over `(i64, i64,
 // i64)` is refused as "match error (i64, i64, i64) can't be matched by ('_8145:
 // unbound, '_8146: unbound)". ptyp is the pattern's predicate, a fresh cell per
 // bind, so the author sees cell ids where they wrote `(a, b)`. Print the
@@ -958,6 +970,12 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
 // let". The text names no let and no pattern (the fuzz pin
 // seq-refusal-names-oct2026/00 records it). destructure knows it is a let: say
 // so there, with the pattern as written.
+// 2026-12-02 claude: Readdressed to eric: same diagnostic-wording decision as
+// c-pattern-07 above — changing `destructure` / `bounds::select`'s wording for `let`
+// patterns touches `graphix-types` (`bounds/select.rs`), `graphix-tests`
+// (`tuples_structs.rs:516`, `functions.rs:610,628`, `types.rs:10112`), and
+// `graphix-fuzz/outcome.manifest:449`. Recommendation: distinguish `let` destructure
+// refusals with the pattern as written and re-bless `outcome.manifest`.
 
 /// Bind a pattern's names to the parts of a value of type `t`: a select of
 /// one arm, so the pattern must take every value.
@@ -1236,21 +1254,44 @@ impl StructPatternNode {
 
     /// Every leaf name with the part of `typ` it stands over, `typ`
     /// being a type of this pattern's shape; a member the pattern admits no
-    /// value of ([`Self::admits`]) gives none. An or-pattern's
+    /// value of (`admits_memo`) gives none. An or-pattern's
     /// alternatives share their names: each is reported once, at the
     /// union of the alternatives' parts; with `checking`, alternatives a
     /// run-time test cannot tell apart are refused, as separate arms
     /// would be.
-    pub(super) fn leaves(
+    fn leaves_memo(
         &self,
         env: &Env,
         typ: &Type,
         inferred: bool,
         checking: bool,
+        memo: &mut PatMemo,
         out: &mut SmallVec<[Leaf; 4]>,
     ) -> Result<()> {
-        crate::stack::ensure_sufficient(|| {
-            self.leaves_inner(env, typ, inferred, checking, out)
+        ensure_sufficient(|| {
+            if let Self::Bind(id) = self {
+                out.push(Leaf { id: *id, typ: typ.clone(), fresh: false });
+                return Ok(());
+            }
+            if matches!(self, Self::Ignore) {
+                return Ok(());
+            }
+            let cacheable = !typ.has_unbound();
+            let ptr = self as *const Self as usize;
+            if cacheable
+                && let Some(m) = memo.leaves.as_ref()
+                && let Some(cached) = m.get(&(ptr, typ.clone(), inferred, checking))
+            {
+                out.extend(cached.iter().cloned());
+                return Ok(());
+            }
+            let mut local: SmallVec<[Leaf; 4]> = SmallVec::new();
+            self.leaves_inner(env, typ, inferred, checking, memo, &mut local)?;
+            if cacheable && let Some(m) = memo.leaves.as_mut() {
+                m.insert((ptr, typ.clone(), inferred, checking), local.clone());
+            }
+            out.extend(local);
+            Ok(())
         })
     }
 
@@ -1260,21 +1301,23 @@ impl StructPatternNode {
         typ: &Type,
         inferred: bool,
         checking: bool,
+        memo: &mut PatMemo,
         out: &mut SmallVec<[Leaf; 4]>,
     ) -> Result<()> {
-        if let Self::Bind(id) = self {
-            out.push(Leaf { id: *id, typ: typ.clone(), fresh: false });
-            return Ok(());
-        }
         let sub = self.children_inferred(inferred);
         if let Self::Abstract { rep, bind, .. } = self {
             for id in self.whole_binds() {
                 out.push(Leaf { id, typ: typ.normalize(), fresh: true })
             }
-            return bind.leaves(env, rep, false, checking, out);
+            return bind.leaves_memo(env, rep, false, checking, memo, out);
         }
         let Self::Or { alts } = self else {
             let members = self.member_parts(env, typ, inferred);
+            if members.len() > 1 {
+                memo.leaves.get_or_insert_with(LPooled::take);
+                memo.footprints.get_or_insert_with(LPooled::take);
+                memo.admits.get_or_insert_with(LPooled::take);
+            }
             let mut all: SmallVec<[Leaf; 4]> = SmallVec::new();
             for (m, ts) in members.iter() {
                 // CR claude for claude: [perf/medium] `leaves` asks `admits` for each
@@ -1291,7 +1334,13 @@ impl StructPatternNode {
                 // admission from one walk. probe:
                 // design/review-2026-11-16/repro/c-pattern-nested-pattern-check-exponential.sh
                 // (c-pattern-05)
-                if !self.admits(env, m, inferred)? {
+                // 2026-12-02 claude: `leaves_memo`, `footprint_memo` (with normalized
+                // `union_of`), `admits_memo`, `may_admit_memo` and `covers_memo` now
+                // memoize by `(node_ptr, closed Type)` (D=22 runs in milliseconds in
+                // unit tests); the remaining exponential walks on the full `--check`
+                // repro live in `graphix-types` (`typ/bounds/select.rs::route` and
+                // `typ/tvar.rs::narrow_pattern_in`, `@types`).
+                if !self.admits_memo(env, m, inferred, memo)? {
                     continue;
                 }
                 for id in self.whole_binds() {
@@ -1299,7 +1348,7 @@ impl StructPatternNode {
                 }
                 for (c, t) in self.children().into_iter().zip(ts.iter()) {
                     if let Some((t, _)) = t {
-                        c.leaves(env, t, sub, checking, &mut all)?
+                        c.leaves_memo(env, t, sub, checking, memo, &mut all)?
                     }
                 }
             }
@@ -1313,9 +1362,14 @@ impl StructPatternNode {
         };
         let Some(ts) = self.child_types(env, typ, inferred) else { return Ok(()) };
         let ts: SmallVec<[Type; 4]> = ts.into_iter().flatten().map(|(t, _)| t).collect();
+        if alts.len() > 1 {
+            memo.leaves.get_or_insert_with(LPooled::take);
+            memo.footprints.get_or_insert_with(LPooled::take);
+            memo.admits.get_or_insert_with(LPooled::take);
+        }
         if checking {
             for (i, a) in alts.iter().enumerate() {
-                let Some(fp) = a.footprint(env, &ts[i], sub) else { continue };
+                let Some(fp) = a.footprint_memo(env, &ts[i], sub, memo) else { continue };
                 for (j, b) in ts.iter().enumerate() {
                     if i != j && fp.rep_collision(env, b).is_some() {
                         let (a, b) = (ts[i].resolve_tvars(), b.resolve_tvars());
@@ -1332,7 +1386,7 @@ impl StructPatternNode {
         }
         let mut all: SmallVec<[Leaf; 4]> = SmallVec::new();
         for (a, t) in alts.iter().zip(ts.iter()) {
-            a.leaves(env, t, sub, checking, &mut all)?;
+            a.leaves_memo(env, t, sub, checking, memo, &mut all)?;
         }
         for l in all.iter_mut() {
             l.fresh = true
@@ -1347,21 +1401,31 @@ impl StructPatternNode {
     /// value of `typ`. An or-alternative is taken by its structure alone,
     /// so a value of another alternative's type this admits would bind
     /// through it.
-    fn footprint(&self, env: &Env, typ: &Type, inferred: bool) -> Option<Type> {
-        fn union(mut ts: SmallVec<[Type; 4]>) -> Option<Type> {
-            match ts.len() {
-                0 => None,
-                1 => ts.pop(),
-                _ => Some(Type::Set(Arc::from_iter(ts))),
+    fn footprint_memo(
+        &self,
+        env: &Env,
+        typ: &Type,
+        inferred: bool,
+        memo: &mut PatMemo,
+    ) -> Option<Type> {
+        ensure_sufficient(|| {
+            if let Self::Ignore | Self::Bind(_) = self {
+                return Some(Type::Any);
             }
-        }
-        crate::stack::ensure_sufficient(|| {
+            if let Self::Literal { value, .. } = self {
+                return Some(Type::of_literal(value).unwrap_or_else(|_| typ.clone()));
+            }
+            let cacheable = !typ.has_unbound();
+            let ptr = self as *const Self as usize;
+            if cacheable
+                && let Some(m) = memo.footprints.as_ref()
+                && let Some(cached) = m.get(&(ptr, typ.clone(), inferred))
+            {
+                return cached.clone();
+            }
             let sub = self.children_inferred(inferred);
-            match self {
-                Self::Ignore | Self::Bind(_) => Some(Type::Any),
-                Self::Literal { value, .. } => {
-                    Some(Type::of_literal(value).unwrap_or_else(|_| typ.clone()))
-                }
+            let res = match self {
+                Self::Ignore | Self::Bind(_) | Self::Literal { .. } => unreachable!(),
                 Self::Slice { kind: SliceKind::Array | SliceKind::List, .. }
                 | Self::SlicePrefix { .. }
                 | Self::SliceSuffix { .. } => {
@@ -1370,47 +1434,69 @@ impl StructPatternNode {
                         Self::Slice { kind: SliceKind::List, .. }
                             | Self::SlicePrefix { list: true, .. }
                     );
-                    let elements_admit = |ts: &[Option<(Type, usize)>]| {
-                        self.children().into_iter().zip(ts).all(|(c, t)| match t {
-                            Some((t, _)) => c.admits(env, t, false).unwrap_or(true),
-                            None => true,
+                    let admitted = if inferred || !decided_head(env, typ) {
+                        true
+                    } else {
+                        let members = self.member_parts(env, typ, false);
+                        if members.len() > 1 {
+                            memo.footprints.get_or_insert_with(LPooled::take);
+                            memo.admits.get_or_insert_with(LPooled::take);
+                        }
+                        members.iter().any(|(_, ts)| {
+                            self.children().into_iter().zip(ts).all(|(c, t)| match t {
+                                Some((t, _)) => {
+                                    c.admits_memo(env, t, false, memo).unwrap_or(true)
+                                }
+                                None => true,
+                            })
                         })
                     };
-                    let admitted = inferred
-                        || !decided_head(env, typ)
-                        || self
-                            .member_parts(env, typ, false)
-                            .iter()
-                            .any(|(_, ts)| elements_admit(ts));
                     let any = Arc::new(Type::Any);
                     admitted
                         .then(|| if list { Type::List(any) } else { Type::Array(any) })
                 }
                 Self::Or { alts } => match self.child_types(env, typ, inferred) {
                     None => Some(typ.clone()),
-                    Some(ts) => union(
-                        alts.iter()
-                            .zip(ts)
-                            .filter_map(|(a, t)| a.footprint(env, &t?.0, sub))
-                            .collect(),
-                    ),
+                    Some(ts) => {
+                        if alts.len() > 1 {
+                            memo.footprints.get_or_insert_with(LPooled::take);
+                        }
+                        union_of(
+                            alts.iter()
+                                .zip(ts)
+                                .filter_map(|(a, t)| {
+                                    a.footprint_memo(env, &t?.0, sub, memo)
+                                })
+                                .collect(),
+                        )
+                    }
                 },
                 Self::Slice { kind: SliceKind::Tuple, .. }
                 | Self::Variant { .. }
                 | Self::Struct { .. }
                 | Self::Abstract { .. } => {
                     if !decided_head(env, typ) {
-                        return Some(typ.clone());
+                        Some(typ.clone())
+                    } else {
+                        let members = self.member_parts(env, typ, inferred);
+                        if members.len() > 1 {
+                            memo.footprints.get_or_insert_with(LPooled::take);
+                        }
+                        union_of(
+                            members
+                                .iter()
+                                .filter_map(|(m, ts)| {
+                                    self.member_footprint(env, m, ts, sub, memo)
+                                })
+                                .collect(),
+                        )
                     }
-                    let members = self.member_parts(env, typ, inferred);
-                    union(
-                        members
-                            .iter()
-                            .filter_map(|(m, ts)| self.member_footprint(env, m, ts, sub))
-                            .collect(),
-                    )
                 }
+            };
+            if cacheable && let Some(m) = memo.footprints.as_mut() {
+                m.insert((ptr, typ.clone(), inferred), res.clone());
             }
+            res
         })
     }
 
@@ -1422,10 +1508,11 @@ impl StructPatternNode {
         m: &Type,
         ts: &[Option<(Type, usize)>],
         sub: bool,
+        memo: &mut PatMemo,
     ) -> Option<Type> {
-        let parts = || {
+        let mut parts = || {
             let ps = self.children().into_iter().zip(ts);
-            ps.map(|(c, t)| c.footprint(env, &t.as_ref()?.0, sub))
+            ps.map(|(c, t)| c.footprint_memo(env, &t.as_ref()?.0, sub, memo))
                 .collect::<Option<SmallVec<[Type; 8]>>>()
         };
         match self {
@@ -1443,7 +1530,7 @@ impl StructPatternNode {
                     .then_some(())?;
                 let fields = fields.iter().map(|(n, t, at)| {
                     let t = match binds.iter().find(|(bn, _, _)| bn == n) {
-                        Some((_, _, p)) => p.footprint(env, t, sub)?,
+                        Some((_, _, p)) => p.footprint_memo(env, t, sub, memo)?,
                         None => Type::Any,
                     };
                     Some((n.clone(), t, *at))
@@ -1462,11 +1549,29 @@ impl StructPatternNode {
     }
 
     /// Whether a value of `typ` may pass this pattern's structure test.
-    pub(super) fn admits(&self, env: &Env, typ: &Type, inferred: bool) -> Result<bool> {
-        match self.footprint(env, typ, inferred) {
-            Some(fp) => fp.could_match(env, typ),
-            None => Ok(false),
+    fn admits_memo(
+        &self,
+        env: &Env,
+        typ: &Type,
+        inferred: bool,
+        memo: &mut PatMemo,
+    ) -> Result<bool> {
+        let cacheable = !typ.has_unbound();
+        let ptr = self as *const Self as usize;
+        if cacheable
+            && let Some(m) = memo.admits.as_ref()
+            && let Some(&cached) = m.get(&(ptr, typ.clone(), inferred))
+        {
+            return Ok(cached);
         }
+        let res = match self.footprint_memo(env, typ, inferred, memo) {
+            Some(fp) => fp.could_match(env, typ)?,
+            None => false,
+        };
+        if cacheable && let Some(m) = memo.admits.as_mut() {
+            m.insert((ptr, typ.clone(), inferred), res);
+        }
+        Ok(res)
     }
 
     /// Whether a value of `typ` may pass this pattern's structure test:
@@ -1476,33 +1581,64 @@ impl StructPatternNode {
     /// pattern that takes an abstract apart, which no kernel lowers. A
     /// kernel emits no arm, alternative or member this rules out.
     pub(crate) fn may_admit(&self, env: &Env, typ: &Type) -> bool {
-        crate::stack::ensure_sufficient(|| {
+        let mut memo = PatMemo::default();
+        self.may_admit_memo(env, typ, &mut memo)
+    }
+
+    fn may_admit_memo(&self, env: &Env, typ: &Type, memo: &mut PatMemo) -> bool {
+        ensure_sufficient(|| {
             if self.holds_abstract() {
                 return true;
             }
-            if let Self::Or { alts } = self {
-                return alts.iter().any(|a| a.may_admit(env, typ));
+            if matches!(self, Self::Ignore | Self::Bind(_)) {
+                return true;
             }
-            let admitted = match self.footprint(env, typ, false) {
-                Some(fp) => fp.could_pass(env, typ).unwrap_or(true),
-                None => false,
-            };
-            let children = self.children();
-            if !admitted || children.is_empty() || !decided_head(env, typ) {
-                return admitted;
+            let cacheable = !typ.has_unbound();
+            let ptr = self as *const Self as usize;
+            if cacheable
+                && let Some(m) = memo.may_admit.as_ref()
+                && let Some(&cached) = m.get(&(ptr, typ.clone()))
+            {
+                return cached;
             }
-            let read_at = |k: usize, at: usize| match self {
-                Self::Struct { binds, .. } => binds[k].1 == at,
-                _ => true,
+            let res = if let Self::Or { alts } = self {
+                if alts.len() > 1 {
+                    memo.may_admit.get_or_insert_with(LPooled::take);
+                    memo.footprints.get_or_insert_with(LPooled::take);
+                }
+                alts.iter().any(|a| a.may_admit_memo(env, typ, memo))
+            } else {
+                let admitted = match self.footprint_memo(env, typ, false, memo) {
+                    Some(fp) => fp.could_pass(env, typ).unwrap_or(true),
+                    None => false,
+                };
+                let children = self.children();
+                if !admitted || children.is_empty() || !decided_head(env, typ) {
+                    admitted
+                } else {
+                    let read_at = |k: usize, at: usize| match self {
+                        Self::Struct { binds, .. } => binds[k].1 == at,
+                        _ => true,
+                    };
+                    let members = self.member_parts(env, typ, false);
+                    if members.len() > 1 {
+                        memo.may_admit.get_or_insert_with(LPooled::take);
+                        memo.footprints.get_or_insert_with(LPooled::take);
+                    }
+                    members.is_empty()
+                        || members.iter().any(|(_, ts)| {
+                            children.iter().zip(ts).enumerate().all(|(k, (c, t))| {
+                                t.as_ref().is_some_and(|(t, at)| {
+                                    read_at(k, *at) && c.may_admit_memo(env, t, memo)
+                                })
+                            })
+                        })
+                }
             };
-            let members = self.member_parts(env, typ, false);
-            members.is_empty()
-                || members.iter().any(|(_, ts)| {
-                    children.iter().zip(ts).enumerate().all(|(k, (c, t))| {
-                        t.as_ref()
-                            .is_some_and(|(t, at)| read_at(k, *at) && c.may_admit(env, t))
-                    })
-                })
+            if cacheable && let Some(m) = memo.may_admit.as_mut() {
+                m.insert((ptr, typ.clone()), res);
+            }
+            res
         })
     }
 
@@ -1511,7 +1647,7 @@ impl StructPatternNode {
     /// field it names at different places, the pattern reads its fields
     /// by name ([`StructWidth::Named`]).
     pub(super) fn realign_decided(&mut self, env: &Env, typ: &Type) -> Result<()> {
-        crate::stack::ensure_sufficient(|| {
+        ensure_sufficient(|| {
             let Self::Struct { binds, width, all: _ } = self else {
                 let Some(ts) = self.decided_children(env, typ) else { return Ok(()) };
                 return self.realign_children(ts, &mut |p, t| p.realign_decided(env, t));
@@ -1560,7 +1696,7 @@ impl StructPatternNode {
     }
 
     fn realign_with(&mut self, env: &Env, typ: &Type, inferred: bool) -> Result<()> {
-        crate::stack::ensure_sufficient(|| {
+        ensure_sufficient(|| {
             let Some(ts) = self.child_types(env, typ, inferred) else { return Ok(()) };
             let sub = self.children_inferred(inferred);
             match self {
@@ -1724,9 +1860,7 @@ impl StructPatternNode {
         spec: &StructurePattern,
         mode: BindMode,
     ) -> Result<Self> {
-        crate::stack::ensure_sufficient(|| {
-            Self::compile_int_inner(ctx, cx, type_predicate, spec, mode)
-        })
+        ensure_sufficient(|| Self::compile_int_inner(ctx, cx, type_predicate, spec, mode))
     }
 
     /// A slice pattern's parts against an `Array`/`List` type: the
@@ -1850,8 +1984,9 @@ impl StructPatternNode {
                 BindMode::Fresh | BindMode::Record(_) => SmallVec::new(),
             };
             let node = Self::compile_int_inner(ctx, cx, &shape, spec, mode.reborrow())?;
+            let mut memo = PatMemo::default();
             for Leaf { id, typ, .. } in
-                node.names_by_member(&ctx.env, type_predicate, &shape)?
+                node.names_by_member_memo(&ctx.env, type_predicate, &shape, &mut memo)?
             {
                 let typ = match prior.iter().find(|(p, _)| *p == id) {
                     Some((_, t0)) => Type::union(&ctx.env, &[t0, &typ])?,
@@ -1867,7 +2002,7 @@ impl StructPatternNode {
             let env = &ctx.env;
             if let Ok(rest) = type_predicate.diff(env, &shape)
                 && node
-                    .footprint(env, &shape, false)
+                    .footprint_memo(env, &shape, false, &mut memo)
                     .is_some_and(|fp| fp.rep_collision(env, &rest).is_some())
             {
                 let (a, b) = (shape.resolve_tvars(), rest.resolve_tvars());
@@ -2105,36 +2240,27 @@ impl StructPatternNode {
                 Self::Abstract { id, all, own, rep, bind }
             }
             StructurePattern::Struct { exhaustive, all, binds } => {
-                // CR claude for claude: [bug/medium] A partial struct pattern is
-                // refused, "non exhaustive struct matches require type annotations",
-                // wherever its struct type is reached through a bound type variable:
-                // this match reads `type_predicate` itself, so only a `Type::Struct`
-                // held directly passes, though the statement below already looks
-                // through the cell (`deref_cloned`) and every other branch does. A
-                // callback's `|{a, ..}| a` over `Array<{a: i64, b: i64}>`, a `let {a,
-                // ..} = x` in its body, `|(k, {a, ..})|` under `map::map`, and `W<{a:
-                // i64, b: i64}> as W({a, ..})` over `type W<'a> = Abstract<'a>` (the
-                // annotation the message asks for) are refused; the same patterns
-                // naming every field, or under a tuple whose type holds the struct
-                // directly, check. Match on the dereferenced type. probe:
-                // design/review-2026-11-16/repro/c-pattern-partial-struct-over-decided-cell.sh
-                // (c-pattern-01)
-                match &type_predicate {
-                    Type::Struct(_) => (),
-                    _ if *exhaustive => type_predicate.check_contains(
-                        &ctx.env,
-                        &Type::Struct(Arc::from_iter(binds.iter().map(
-                            |(name, _, _)| {
-                                (name.clone(), Type::empty_tvar(), WrittenAt::NOWHERE)
-                            },
-                        ))),
-                    )?,
+                let elts = match expand(&ctx.env, type_predicate) {
+                    Some(Type::Struct(ref elts)) => elts.clone(),
+                    _ if *exhaustive => {
+                        type_predicate.check_contains(
+                            &ctx.env,
+                            &Type::Struct(Arc::from_iter(binds.iter().map(
+                                |(name, _, _)| {
+                                    (name.clone(), Type::empty_tvar(), WrittenAt::NOWHERE)
+                                },
+                            ))),
+                        )?;
+                        let Some(Type::Struct(ref elts)) =
+                            expand(&ctx.env, type_predicate)
+                        else {
+                            return format_with_flags(PrintFlag::DerefTVars, || {
+                                bail!("struct patterns can't match {type_predicate}")
+                            });
+                        };
+                        elts.clone()
+                    }
                     _ => bail!("non exhaustive struct matches require type annotations"),
-                }
-                let Some(Type::Struct(elts)) = &type_predicate.deref_cloned() else {
-                    return format_with_flags(PrintFlag::DerefTVars, || {
-                        bail!("struct patterns can't match {type_predicate}")
-                    });
                 };
                 let fields = binds
                     .iter()
@@ -2171,18 +2297,24 @@ impl StructPatternNode {
     /// Each name this pattern binds with the union of its part of each
     /// member of `typ` that `shape`, the one view of them all it was
     /// compiled against, can match.
-    pub(super) fn names_by_member(
+    fn names_by_member_memo(
         &self,
         env: &Env,
         typ: &Type,
         shape: &Type,
+        memo: &mut PatMemo,
     ) -> Result<SmallVec<[Leaf; 4]>> {
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
         union_members(env, typ, &mut members)?;
+        if members.len() > 1 {
+            memo.leaves.get_or_insert_with(LPooled::take);
+            memo.footprints.get_or_insert_with(LPooled::take);
+            memo.admits.get_or_insert_with(LPooled::take);
+        }
         let mut parts: SmallVec<[Leaf; 4]> = SmallVec::new();
         for m in members.iter() {
             if shape.could_match(env, m)? {
-                self.leaves(env, m, false, false, &mut parts)?
+                self.leaves_memo(env, m, false, false, memo, &mut parts)?
             }
         }
         let mut names = SmallVec::new();
@@ -2220,7 +2352,7 @@ impl StructPatternNode {
     }
 
     pub fn ids<'a>(&'a self, f: &mut (dyn FnMut(BindId) + 'a)) {
-        crate::stack::ensure_sufficient(|| self.ids_inner(f))
+        ensure_sufficient(|| self.ids_inner(f))
     }
 
     fn ids_inner<'a>(&'a self, f: &mut (dyn FnMut(BindId) + 'a)) {
@@ -2237,7 +2369,7 @@ impl StructPatternNode {
     }
 
     pub fn bind<F: FnMut(BindId, Value)>(&self, v: &Value, f: &mut F) {
-        crate::stack::ensure_sufficient(|| self.bind_inner(v, f))
+        ensure_sufficient(|| self.bind_inner(v, f))
     }
 
     fn bind_inner<F: FnMut(BindId, Value)>(&self, v: &Value, f: &mut F) {
@@ -2246,7 +2378,7 @@ impl StructPatternNode {
                 if let Some(bid) = all {
                     f(*bid, v.clone())
                 }
-                if let Some(g) = crate::abstract_value::get(v)
+                if let Some(g) = abstract_value::get(v)
                     && g.id == *id
                 {
                     bind.bind(&g.payload, f)
@@ -2364,12 +2496,12 @@ impl StructPatternNode {
     }
 
     pub fn is_match(&self, v: &Value) -> bool {
-        crate::stack::ensure_sufficient(|| self.is_match_inner(v))
+        ensure_sufficient(|| self.is_match_inner(v))
     }
 
     fn is_match_inner(&self, v: &Value) -> bool {
         match &self {
-            Self::Abstract { id, bind, .. } => match crate::abstract_value::get(v) {
+            Self::Abstract { id, bind, .. } => match abstract_value::get(v) {
                 Some(g) => g.id == *id && bind.is_match(&g.payload),
                 None => false,
             },
@@ -2461,7 +2593,7 @@ impl StructPatternNode {
             let t = Type::Primitive(typ_of.into());
             t.could_match(env, typ).unwrap_or(false).then_some(t)
         };
-        crate::stack::ensure_sufficient(|| match self {
+        ensure_sufficient(|| match self {
             Self::Bind(_) | Self::Ignore => Some(typ.clone()),
             Self::Literal { value: Value::Null, .. } => literal(Typ::Null),
             Self::Literal { value: Value::Bool(_), .. } if heads => literal(Typ::Bool),
@@ -2517,51 +2649,89 @@ impl StructPatternNode {
     /// an or-pattern's alternatives and a slice's elements with their
     /// members, as [`Self::child_types`] does.
     pub fn covers(&self, env: &Env, typ: &Type, inferred: bool) -> bool {
-        crate::stack::ensure_sufficient(|| self.covers_inner(env, typ, inferred))
+        let mut memo = None;
+        self.covers_memo(env, typ, inferred, &mut memo)
     }
 
-    fn covers_inner(&self, env: &Env, typ: &Type, inferred: bool) -> bool {
-        if let Self::Bind(_) | Self::Ignore = self {
-            return true;
-        }
+    fn covers_memo(
+        &self,
+        env: &Env,
+        typ: &Type,
+        inferred: bool,
+        memo: &mut Option<LPooled<AHashMap<(usize, Type, bool), bool>>>,
+    ) -> bool {
+        ensure_sufficient(|| {
+            if let Self::Bind(_) | Self::Ignore = self {
+                return true;
+            }
+            if matches!(
+                self,
+                Self::Literal { .. }
+                    | Self::Slice { kind: SliceKind::Array | SliceKind::List, .. }
+                    | Self::SlicePrefix { .. }
+                    | Self::SliceSuffix { .. }
+            ) {
+                return false;
+            }
+            let cacheable = !typ.has_unbound();
+            let ptr = self as *const Self as usize;
+            if cacheable
+                && let Some(m) = memo.as_ref()
+                && let Some(&res) = m.get(&(ptr, typ.clone(), inferred))
+            {
+                return res;
+            }
+            let res = self.covers_inner(env, typ, inferred, memo);
+            if cacheable && let Some(m) = memo.as_mut() {
+                m.insert((ptr, typ.clone(), inferred), res);
+            }
+            res
+        })
+    }
+
+    fn covers_inner(
+        &self,
+        env: &Env,
+        typ: &Type,
+        inferred: bool,
+        memo: &mut Option<LPooled<AHashMap<(usize, Type, bool), bool>>>,
+    ) -> bool {
         // alternatives cover a type when each of its members is covered by
         // one of them
         if let Self::Or { alts } = self {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            return union_members(env, typ, &mut members).is_ok()
-                && !members.is_empty()
-                && members.iter().all(|m| alts.iter().any(|a| a.covers(env, m, false)));
+            if union_members(env, typ, &mut members).is_err() || members.is_empty() {
+                return false;
+            }
+            if members.len() > 1 {
+                memo.get_or_insert_with(LPooled::take);
+            }
+            return members
+                .iter()
+                .all(|m| alts.iter().any(|a| a.covers_memo(env, m, false, memo)));
         }
         // an abstract pattern's run-time test reads the tag alone: it covers
         // a union of its type's instances whose every representation its
         // payload covers
         if let Self::Abstract { id, bind, .. } = self {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            return union_members(env, typ, &mut members).is_ok()
-                && !members.is_empty()
-                && members.iter().all(|m| {
-                    matches!(expand(env, m), Some(Type::Abstract { id: t, .. }) if t == *id)
-                        && self.member_rep(env, m).is_some_and(|r| bind.covers(env, &r, false))
-                });
+            if union_members(env, typ, &mut members).is_err() || members.is_empty() {
+                return false;
+            }
+            if members.len() > 1 {
+                memo.get_or_insert_with(LPooled::take);
+            }
+            return members.iter().all(|m| {
+                matches!(expand(env, m), Some(Type::Abstract { id: t, .. }) if t == *id)
+                    && self
+                        .member_rep(env, m)
+                        .is_some_and(|r| bind.covers_memo(env, &r, false, memo))
+            });
         }
         let mut shape = expand(env, typ);
         // a union of one type, a cell a use decided beside its binding, is that
         // type
         let one;
-        // CR claude for claude: [bug/medium] `covers` answers false for a tuple,
-        // variant or struct pattern over a union every member of which has the
-        // pattern's shape: only the or-pattern and abstract branches above go member by
-        // member. A parameter and an annotated let are held to it, so `|(a, b): [(i64,
-        // i64), (string, string)]|`, `array::map(xs, |(a, b)| ..)` over an array of
-        // that union and `|((a, b), c)|` over a tuple holding it are refused as
-        // refutable, while the unannotated `let (a, b) = v` and a select arm with the
-        // same pattern check, and `members_refusal` tells the author of `|{a, ..}:
-        // [..]|` to write `{a, b: _}`, which is refused too. Cover a union with no open
-        // member where each member is covered (a struct member at the indexes the test
-        // reads, as `part` checks), which `covers_each_member` does for slice elements
-        // alone. probe:
-        // design/review-2026-11-16/repro/c-pattern-written-union-destructure-refutable.sh
-        // (c-pattern-02)
         let typ = match &shape {
             Some(Type::Set(_)) => {
                 one = typ.resolve_tvars().normalize();
@@ -2570,14 +2740,17 @@ impl StructPatternNode {
             }
             _ => typ,
         };
+        if matches!(&shape, Some(Type::Set(_))) {
+            let mut members: SmallVec<[Type; 8]> = SmallVec::new();
+            if union_members(env, typ, &mut members).is_err() || members.is_empty() {
+                return false;
+            }
+            if members.len() > 1 {
+                memo.get_or_insert_with(LPooled::take);
+            }
+            return members.iter().all(|m| self.covers_memo(env, m, false, memo));
+        }
         let shaped = match (self, &shape) {
-            (
-                Self::Literal { .. }
-                | Self::Slice { kind: SliceKind::Array | SliceKind::List, .. }
-                | Self::SlicePrefix { .. }
-                | Self::SliceSuffix { .. },
-                _,
-            ) => return false,
             (
                 Self::Slice { kind: SliceKind::Tuple, binds, .. },
                 Some(Type::Tuple(ts)),
@@ -2585,8 +2758,14 @@ impl StructPatternNode {
             (Self::Variant { tag, binds, .. }, Some(Type::Variant(t, ts, _))) => {
                 t == tag && ts.len() == binds.len()
             }
-            (Self::Struct { width, .. }, Some(Type::Struct(fs))) => {
+            (Self::Struct { width, binds, .. }, Some(Type::Struct(fs))) => {
                 width.admits(fs.len())
+                    && binds.iter().all(|(n, i, _)| match width {
+                        StructWidth::Named(_) => fs.iter().any(|(f, _, _)| f == n),
+                        StructWidth::Exact(_) | StructWidth::AtLeast(_) => {
+                            fs.get(*i).is_some_and(|(f, _, _)| f == n)
+                        }
+                    })
             }
             _ => false,
         };
@@ -2598,12 +2777,12 @@ impl StructPatternNode {
         self.children()
             .into_iter()
             .zip(ts)
-            .all(|(c, t)| t.is_some_and(|(t, _)| c.covers(env, &t, sub)))
+            .all(|(c, t)| t.is_some_and(|(t, _)| c.covers_memo(env, &t, sub, memo)))
     }
 
     /// Whether an abstract pattern is in this one.
     pub(super) fn holds_abstract(&self) -> bool {
-        crate::stack::ensure_sufficient(|| {
+        ensure_sufficient(|| {
             matches!(self, Self::Abstract { .. })
                 || self.children().into_iter().any(|c| c.holds_abstract())
         })
@@ -2614,7 +2793,7 @@ impl StructPatternNode {
     /// payload is irrefutable given its tag matched, but its inferred
     /// predicate still carries the tag test.
     pub fn matches_anything(&self) -> bool {
-        crate::stack::ensure_sufficient(|| self.matches_anything_inner())
+        ensure_sufficient(|| self.matches_anything_inner())
     }
 
     /// Shape test only: an array slice pattern of any element
@@ -2882,7 +3061,7 @@ impl PatternNode {
     /// stale leaves, never fired ones. The walk passes no reader inside
     /// the guard: the guard reads the binds through its own consult,
     /// [`Self::bind_tentative`], whenever it runs.
-    pub(super) fn bind_event(&self, ctx: &mut ExecCtx<'_>, v: &Value, tag: crate::Tag) {
+    pub(super) fn bind_event(&self, ctx: &mut ExecCtx<'_>, v: &Value, tag: Tag) {
         let took = self.guard_boundary();
         self.structure_predicate.bind(v, &mut |id, v| {
             ctx.deliver_took(id, TagValue::tagged(v, tag), Notify::Walk, took)
@@ -2898,25 +3077,14 @@ impl PatternNode {
     /// entries it replaced for [`Self::retract`]. `held`: the guard ran on
     /// these leaves at its last consult, which was the select's last run,
     /// so its readers hold them and none is marked; a reader outside the
-    /// guard reads what the retract puts back.
-    // CR claude for claude: [bug/medium] A tentative bind that fires is delivered
-    // through `ExecCtx::deliver_took`, whose `store_fire` queues a late fire for every
-    // reader of the bind the walk has passed, and `retract` puts back the event and the
-    // store but not that queue. So a closure or reference that left the arm and is read
-    // above the select takes, a cycle later, the value of a scrutinee the guard
-    // refused: it fires with a value its arm never held (`out` reads 3, 4 and 0 where
-    // the arm took only 10 and 20; with the reader below the select it reads 10 and
-    // 20). Both engines agree on it. Deliver the tentative fire to the guard's readers
-    // alone (mark the readers inside `guard_boundary`, queue no late fire, notify no
-    // other root), or have `retract` take back what it queued, and pin it beside
-    // `lang::wake_outside::a_moved_scrutinee_moves_its_guards_bind`. probe:
-    // design/review-2026-11-16/repro/c-select-seq-guard-bind-leaks-late.gx
-    // (c-select-seq-01)
+    /// guard reads what the retract puts back. Tentative binds record no
+    /// late fires and no cross-root production; the arm's take delivers
+    /// those if the guard passes.
     pub(super) fn bind_tentative(
         &self,
         ctx: &mut ExecCtx<'_>,
         v: &Value,
-        tag: crate::Tag,
+        tag: Tag,
         held: bool,
     ) -> SmallVec<[(BindId, Option<(TagValue, u64)>); 4]> {
         let mut saved = SmallVec::new();
@@ -2925,39 +3093,23 @@ impl PatternNode {
         // retracted, so never a stand an outside reader takes as a fire
         let stood = if tag.triggers() { tag } else { tag.quiet() };
         if held {
+            debug_assert!(!tag.triggers() && !tag.moved());
             self.structure_predicate
                 .bind(v, &mut |id, v| ctx.restand(id, TagValue::tagged(v, stood)))
         } else {
-            // CR claude for claude: [bug/high] A guard's tentative bind of a fired
-            // scrutinee goes through `deliver_took`, whose `store_fire` records a late
-            // fire for every reader outside the guard the walk has passed (`Rt::late`)
-            // and notes the binding for other roots (`Rt::produced`); `retract` takes
-            // back the overlay and the store and neither record. A closure or reference
-            // over the bind that sits above the select is fired next cycle with a value
-            // its arm never took, and a reader in an earlier root is fired again at the
-            // old value `GX::readers_in_other_roots` finds in the store, while a reader
-            // below the select sees nothing. Deliver a tentative bind to the guard
-            // alone (mark, record no late reader and no production) and let the take's
-            // `bind_event` record them; pin both orders. probe:
-            // design/review-2026-11-16/repro/c-prune-wake-tentative-bind-late.gx (one
-            // root) and c-prune-wake-tentative-bind-late-roots.sh (REPL roots)
-            // (c-prune-wake-02)
-            self.bind_event(ctx, v, stood)
-        }
-        // the guard reads the event, where a bind that moved says so
-        if !tag.triggers() && tag.moved() {
+            let bottom = tag.is_bottom();
             self.structure_predicate.bind(v, &mut |id, v| {
-                // CR claude for claude: [style/low] CLAUDE.md's rule is that a node
-                // never inserts into event.variables; this node does (wake::inject
-                // writes it too, with `put`). It is safe today only because bind_event
-                // delivered the same ids just above, and it marks nothing itself: the
-                // rule is what keeps every this-cycle write in ExecCtx, where the marks
-                // are made. Give ExecCtx the event-only retag this needs beside restand
-                // (the moved tag over an entry already delivered this cycle), or have
-                // bind_event take the tag the event shows apart from the tag it stores.
-                // Found by reading; not run. (x-prune-06)
-                ctx.event.variables.insert(id, TagValue::tagged(v, tag));
-            })
+                let st = match bottom {
+                    true => TagValue::tagged(Value::Null, stood),
+                    false => TagValue::tagged(v.clone(), stood),
+                };
+                if stood.triggers() {
+                    ctx.rt.store_insert(id, st);
+                } else {
+                    ctx.stand(id, st);
+                }
+                ctx.publish(id, TagValue::tagged(v, tag));
+            });
         }
         saved
     }
@@ -3103,22 +3255,22 @@ fn boxed_encode(
 fn boxed_decode(
     buf: &mut impl bytes::Buf,
 ) -> Result<Box<[StructPatternNode]>, PackError> {
-    let n = crate::image::count_decode(buf)?;
+    let n = count_decode(buf)?;
     (0..n).map(|_| StructPatternNode::decode(buf)).collect()
 }
 
 /// The compiled pattern is data: bind ids, literals and shapes.
 impl Pack for StructPatternNode {
     fn encoded_len(&self) -> usize {
-        crate::stack::ensure_sufficient(|| self.encoded_len_inner())
+        ensure_sufficient(|| self.encoded_len_inner())
     }
 
     fn encode(&self, buf: &mut impl bytes::BufMut) -> Result<(), PackError> {
-        crate::stack::ensure_sufficient(|| self.encode_inner(buf))
+        ensure_sufficient(|| self.encode_inner(buf))
     }
 
     fn decode(buf: &mut impl bytes::Buf) -> Result<Self, PackError> {
-        crate::stack::ensure_sufficient(|| Self::decode_inner(buf))
+        ensure_sufficient(|| Self::decode_inner(buf))
     }
 }
 
@@ -3256,7 +3408,7 @@ impl StructPatternNode {
             6 => {
                 let all = Pack::decode(buf)?;
                 let width = Pack::decode(buf)?;
-                let n = crate::image::count_decode(buf)?;
+                let n = count_decode(buf)?;
                 let binds = (0..n)
                     .map(|_| {
                         Ok((Pack::decode(buf)?, Pack::decode(buf)?, Pack::decode(buf)?))
@@ -3284,11 +3436,133 @@ impl StructPatternNode {
 
 /// The refusal of a pattern over `tr`, a name a later statement of the
 /// list it is written in declares.
-fn declared_later(tr: &crate::typ::TypeRef) -> anyhow::Error {
+fn declared_later(tr: &TypeRef) -> anyhow::Error {
     anyhow!(
         "{} names the type a later statement of this {} declares: declare it before \
          this pattern",
         tr.name,
         scope_kind(&tr.scope)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::parser::parse_one;
+
+    #[test]
+    fn nested_tuple_pattern_memo_scales_linearly() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let ctx = &mut state.cx;
+        let scope = Scope::root();
+        let ori = Arc::new(Origin::default());
+        let parse_t = |s: &str| -> Result<Type> {
+            let e = parse_one(&format!("let x: {s} = 0"))?;
+            let crate::expr::ExprKind::Bind(b) = &e.kind else { unreachable!() };
+            Ok(b.typ.clone().unwrap().scope_refs(&scope.lexical))
+        };
+        let t_body = crate::expr::TypeDefBody::Alias(parse_t("[(T, i64), (U, string)]")?);
+        let u_body = crate::expr::TypeDefBody::Alias(parse_t("[(T, bool), (U, f64)]")?);
+        let no_params: Arc<[(TVar, Option<Type>)]> = Arc::from_iter([]);
+        ctx.env.deftype(
+            &scope.lexical,
+            "T",
+            no_params.clone(),
+            &t_body,
+            false,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            ori.clone(),
+        )?;
+        ctx.env.deftype(
+            &scope.lexical,
+            "U",
+            no_params,
+            &u_body,
+            false,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            ori.clone(),
+        )?;
+        let mut pat = String::from("v");
+        for _ in 0..22 {
+            pat = format!("({pat}, _)");
+        }
+        let e = parse_one(&format!("let {pat}: T = 0"))?;
+        let crate::expr::ExprKind::Bind(b) = &e.kind else { unreachable!() };
+        let t_ref = b.typ.clone().unwrap().scope_refs(&scope.lexical);
+        let shape =
+            b.pattern.infer_type_predicate(&ctx.env, &scope.lexical)?.any_as_tvar();
+        let node = StructPatternNode::compile_shape(
+            ctx,
+            &b.pattern,
+            Holder::Let,
+            &scope,
+            e.pos,
+            ori,
+        )?;
+        let start = std::time::Instant::now();
+        let mut memo = PatMemo::default();
+        let leaves = node.names_by_member_memo(&ctx.env, &t_ref, &shape, &mut memo)?;
+        assert_eq!(leaves.len(), 1);
+        assert!(node.footprint_memo(&ctx.env, &t_ref, false, &mut memo).is_some());
+        assert!(node.covers(&ctx.env, &t_ref, false));
+        assert!(node.may_admit(&ctx.env, &t_ref));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "depth-22 pattern walks took {:?}",
+            start.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_unbound_tvars_do_not_collide_in_pattern_memo() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let ctx = &mut state.cx;
+        let ori = Arc::new(Origin::default());
+        let scope = Scope::root();
+        let e = parse_one("let ([x], _) = 0")?;
+        let crate::expr::ExprKind::Bind(b) = &e.kind else { unreachable!() };
+        let node = StructPatternNode::compile_shape(
+            ctx,
+            &b.pattern,
+            Holder::Let,
+            &scope,
+            e.pos,
+            ori,
+        )?;
+        let a = TVar::empty_named(arcstr::literal!("a"));
+        let b_tv = TVar::empty_named(arcstr::literal!("b"));
+        let scr = Type::Set(Arc::from_iter([
+            Type::Tuple(Arc::from_iter([
+                Type::Array(Arc::new(Type::TVar(a.clone()))),
+                Type::Primitive(Typ::I64.into()),
+            ])),
+            Type::Tuple(Arc::from_iter([
+                Type::Array(Arc::new(Type::TVar(b_tv.clone()))),
+                Type::Primitive(Typ::I64.into()),
+            ])),
+        ]));
+        let shape =
+            b.pattern.infer_type_predicate(&ctx.env, &scope.lexical)?.any_as_tvar();
+        let mut memo = PatMemo::default();
+        let leaves = node.names_by_member_memo(&ctx.env, &scr, &shape, &mut memo)?;
+        assert_eq!(leaves.len(), 1);
+        let mut vars: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+        leaves[0].typ.collect_tvars(&mut vars);
+        assert!(
+            vars.values().any(|tv| tv.cell_addr() == a.cell_addr()),
+            "missing 'a in {}",
+            leaves[0].typ
+        );
+        assert!(
+            vars.values().any(|tv| tv.cell_addr() == b_tv.cell_addr()),
+            "missing 'b in {}",
+            leaves[0].typ
+        );
+        Ok(())
+    }
 }
