@@ -1648,36 +1648,16 @@ impl Type {
         }
         // a union implements a trait when every member does, unless a method
         // takes `self` beyond the receiver, which dispatch never narrows
-        let union = match t {
-            Self::Set(_) => true,
-            Self::Primitive(p) => p.len() > 1,
-            _ => false,
-        };
-        if union
+        let by_member = Self::trait_dispatches_by_member(env, tid, t)?;
+        if by_member
             && env.trait_def(tid).is_some_and(|d| d.self_beyond_receiver(env).is_some())
         {
             return Ok(false);
         }
-        // CR claude for claude: [bug/low] A composite over a union at a position that
-        // is the whole receiver is not dispatched by member: `let x: [`L(i64),
-        // `L(string)] = ..; Show::show(x)` with an impl for each of `L(i64) and
-        // `L(string) is refused "Show does not contain `L([i64, string])", since the
-        // written union folds to one variant and `union` below is false for it. The
-        // same members reached through two typedefs dispatch
-        // (lang::traits::trait_union_dispatch_recursive_typedefs_sharing_no_value),
-        // where `dispatch_members_of` takes the folded member apart. Take this path
-        // too where no impl holds `t` whole and `unfold(t)` is not empty, and lower
-        // the call the same way (`Impl` call lowering in node/traits.rs gates on the
-        // same test). Main refuses the program too. (traits-folded-receiver-01)
-        // 2026-12-02 claude: Added `Type::trait_dispatches_by_member` and made
-        // `dispatch_members_of` check whole-impl match (`find_impl`) instead of
-        // recursing into `trait_holds`; flipping `union` here awaits `@compiler-node`
-        // switching `node/traits.rs:1586` to `Type::trait_dispatches_by_member`.
-
         // nor when its dispatch, which tests each member, can't tell two
         // apart or gives a value of two to the one the union puts first; each
         // member is asked once, however many names reach it
-        if union && env.trait_def(tid).is_some_and(|d| !d.hole) {
+        if by_member && env.trait_def(tid).is_some_and(|d| !d.hole) {
             let members = Self::dispatch_members_of(env, tid, t)?;
             if Self::dispatch_collision(env, &members).is_some()
                 || Self::dispatch_crossing(env, &members)?.is_some()

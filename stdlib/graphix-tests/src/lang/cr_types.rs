@@ -1225,3 +1225,41 @@ async fn repl_written_instance_settled_at_bound_names_binding() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    folded_variant_union_receiver_dispatches_by_member,
+    r#"{
+        trait Score { val score: fn(self) -> i64 };
+        impl Score for `L(i64) { let score = |`L(n)| n + 10 };
+        impl Score for `L(string) { let score = |`L(s)| str::len(s) };
+        let f = |x: [`L(i64), `L(string)]| -> i64 Score::score(x);
+        (f(`L(5)), f(`L("abc")))
+    }"#,
+    prints("[i64:15, i64:3]");
+    FuseExpect::Jit
+);
+
+run!(
+    folded_variant_union_receiver_missing_member_refused,
+    r#"{
+        trait Score { val score: fn(self) -> i64 };
+        impl Score for `L(i64) { let score = |`L(n)| n + 10 };
+        let f = |x: [`L(i64), `L(string)]| -> i64 Score::score(x);
+        f(`L(5))
+    }"#,
+    refused("Score does not contain `L([i64, string])");
+    FuseExpect::None
+);
+
+run!(
+    folded_variant_union_receiver_self_beyond_receiver_refused,
+    r#"{
+        trait Same { val same: fn(self, other: self) -> bool };
+        impl Same for `L(i64) { let same = |`L(a), `L(b)| a == b };
+        impl Same for `L(string) { let same = |`L(a), `L(b)| a == b };
+        let f = |x: [`L(i64), `L(string)], y: [`L(i64), `L(string)]| -> bool Same::same(x, y);
+        f(`L(1), `L("a"))
+    }"#,
+    refused("Same does not contain `L([i64, string])");
+    FuseExpect::None
+);

@@ -3017,12 +3017,6 @@ impl Env {
         })
     }
 
-    /// Whether the abstract type `id` crosses data: it has a `Cast`
-    /// implementation.
-    pub fn casts(&self, id: AbstractId) -> bool {
-        self.implements(CoreTrait::Cast, id)
-    }
-
     /// Whether the abstract type `id` at `params` has a `Cast`
     /// implementation. While `params` holds an open cell, admits if any
     /// `Cast` impl on `id` overlaps it.
@@ -3038,12 +3032,6 @@ impl Env {
         })
     }
 
-    /// Whether the abstract type `id` is written as its representation:
-    /// its `Cast` implementation leaves `to_value` out.
-    pub fn written_as_representation(&self, id: AbstractId) -> bool {
-        self.cast_leaves_out(id, "to_value")
-    }
-
     /// Whether the abstract type `id` at `params` is written as its
     /// representation: its matching `Cast` implementation leaves `to_value`
     /// out.
@@ -3054,12 +3042,6 @@ impl Env {
     ) -> bool {
         self.cast_impl_for(id, params)
             .is_some_and(|im| !im.methods.contains_key("to_value"))
-    }
-
-    /// Whether the abstract type `id` is read as its representation: its
-    /// `Cast` implementation leaves `from_value` out.
-    pub fn read_as_representation(&self, id: AbstractId) -> bool {
-        self.cast_leaves_out(id, "from_value")
     }
 
     /// Whether the abstract type `id` at `params` is read as its
@@ -3081,30 +3063,6 @@ impl Env {
     ) -> Option<Arc<ImplDef>> {
         let t = Type::Abstract { id, params: params.clone() };
         self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten()
-    }
-
-    // CR claude for claude: [bug/medium] This answers for an abstract id if any impl of
-    // it leaves the method out, and `casts` if any impl exists, while the hook that
-    // runs is found by instantiation. An `impl Cast for Box<Inner> {}` beside `impl
-    // Cast for Box<Array<Inner>>` with its own `from_value` makes json write the
-    // second's inner values wrapped, a form its `from_value` refuses, so the round trip
-    // fails; and an impl for `Box<i64>` lets a write, cast or read of `Box<string>`
-    // past the check to fail at run time. Ask by the type, finding the impl as
-    // `coretraits::impl_for` does. probe:
-    // design/review-2026-11-16/repro/x-traits-abstract-cast-facts-by-id.gx and
-    // x-traits-abstract-cast-impl-by-id-not-instantiation.gx (x-traits-abstract-07)
-    // 2026-12-02 claude: Added `casts_type`, `written_as_representation_type`, and
-    // `read_as_representation_type` and migrated `graphix-types` callers (`cast.rs`,
-    // `textdata.rs`); delete the by-id helpers and close this CR once
-    // `stdlib/graphix-package-core/src/lib.rs` switches `form_inside` to
-    // `read_as_representation_type(g.id, &g.params)`.
-    fn cast_leaves_out(&self, id: AbstractId, method: &str) -> bool {
-        self.impls_of(CoreTrait::Cast.id()).is_some_and(|l| {
-            l.iter().any(|im| {
-                self.head_abstract(&im.target) == Some(id)
-                    && !im.methods.contains_key(method)
-            })
-        })
     }
 
     /// The abstract type an impl head names, through its typedef: two
