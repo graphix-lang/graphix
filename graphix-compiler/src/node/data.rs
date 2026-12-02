@@ -523,6 +523,10 @@ impl Update for StructRef {
     // with FuseExpect::Jit. probe:
     // design/review-2026-11-16/repro/c-data-map-union-field-read-never-fuses.gx Also
     // reported as (x-kind-markers-06). (c-data-map-02)
+    // 2026-12-02 claude: TupleRef::emit_clif now routes unions of Error/Abstract to
+    // emit_abstract_ref_node so e.0 over an error union fuses. Struct/tuple field reads
+    // and struct-with over unions depend on emit_field_ref_node and
+    // emit_struct_with_node in graphix-compiler/src/fusion/emit/nodes.rs.
     fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
         let sorted_idx = self
             .sorted_field_idx
@@ -859,7 +863,7 @@ pub(crate) fn struct_field_types(
         Some((i, (_, t, _))) => Ok((i, t.clone())),
         None => bail!("in struct, unknown field {name}"),
     };
-    if let Some(members) = union_of(ctx, source, |t| match t {
+    if let Some(members) = union_of(&ctx.env, source, |t| match t {
         Type::Struct(flds) => Some(flds.clone()),
         _ => None,
     })? {
@@ -888,41 +892,46 @@ fn field_place(ctx: &CompileCtx, source: &Type, name: &ArcStr) -> Result<Option<
 }
 
 /// The members of `t`, a union once expanded, each expanded (an open cell
-/// through its one bound, as [`deref_typ!`] reads one) and taken apart by
-/// `part`, when every one of them is that.
+/// through its one bound, as [`deref_typ!`] reads one; a nested union
+/// flattened) and taken apart by `part`, when every one of them is that.
 fn union_of<T>(
-    ctx: &CompileCtx,
+    env: &crate::env::Env,
     t: &Type,
     part: impl Fn(&Type) -> Option<T>,
 ) -> Result<Option<LPooled<Vec<T>>>> {
     let expand = |t: &Type| -> Result<Option<Type>> {
-        let mut t = t.with_deref(|t| t.cloned());
-        while let Some(r @ Type::Ref(_)) = &t {
-            t = Some(r.lookup_ref(&ctx.env)?);
+        let mut cur = t.clone();
+        loop {
+            match cur.with_deref(|t| t.cloned()) {
+                Some(r @ Type::Ref(_)) => cur = r.lookup_ref(env)?,
+                Some(t) => return Ok(Some(t)),
+                None => {
+                    let mut b = one_bound(&cur);
+                    while let Some(rt @ Type::Ref(_)) = &b
+                        && !rt.is_trait_ref(env)
+                    {
+                        b = Some(rt.lookup_ref(env)?);
+                    }
+                    return Ok(match b {
+                        Some(s @ Type::Set(_)) => Some(s),
+                        other => read_bound(env, other)?,
+                    });
+                }
+            }
         }
-        Ok(t)
     };
     let set = expand(t)?;
-    let Some(Type::Set(members)) = &set else { return Ok(None) };
+    let Some(Type::Set(ref members)) = set else { return Ok(None) };
     let mut out: LPooled<Vec<T>> = LPooled::take();
-    for m in members.iter() {
-        let m = match expand(m)? {
-            Some(m) => Some(m),
-            None => read_bound(&ctx.env, one_bound(m))?,
-        };
-        // CR claude for claude: [bug/medium] A member that expands to a union (a
-        // generic call's union held inside another call's union) makes union_of answer
-        // None. The field read then falls to deref_typ!, which refuses the normalized
-        // union. With `pick = |a, b| select 1 { 1 => a, _ => b }; let w = pick((3, 4),
-        // (5, 6)); let v = pick((1, 2), w);`, `v.0` is refused "expected tuple not
-        // (i64, i64)", and the struct form "expected struct not { x: i64 }". The REPL,
-        // which settles `v` between inputs, accepts the same statements and prints 2.
-        // Flatten such a member's members here, and let deref_typ! deref a bound TVar
-        // that normalize leaves instead of refusing it. probe:
-        // design/review-2026-11-16/repro/tests-fusion-field-read-nested-union.gx
-        // (tests-fusion-01)
-        match m.as_ref().and_then(&part) {
-            Some(p) => out.push(p),
+    let mut work: LPooled<Vec<Type>> = members.iter().rev().cloned().collect();
+    while let Some(m) = work.pop() {
+        match expand(&m)? {
+            Some(Type::Set(ref inner)) => work.extend(inner.iter().rev().cloned()),
+            Some(Type::Bottom) => (),
+            Some(m) => match part(&m) {
+                Some(p) => out.push(p),
+                None => return Ok(None),
+            },
             None => return Ok(None),
         }
     }
@@ -1039,12 +1048,30 @@ impl Update for TupleRef {
     }
 
     fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
-        // an abstract's payload and an error's read alike
-        let payload_source =
-            crate::fusion::emit::resolve_node_typ(cx.ctx, self.source.typ()).with_deref(
-                |t| matches!(t, Some(Type::Abstract { .. } | Type::Error(_))),
-            );
-        if payload_source {
+        // an abstract's payload and an error's read alike, including a union of them
+        fn is_payload_source(t: &Type) -> bool {
+            crate::stack::ensure_sufficient(|| {
+                t.with_deref(|t| match t {
+                    Some(Type::Abstract { .. } | Type::Error(_)) => true,
+                    Some(Type::Set(ms)) => {
+                        let mut any = false;
+                        for m in ms.iter() {
+                            if m.with_deref(|t| matches!(t, Some(Type::Bottom))) {
+                                continue;
+                            }
+                            if !is_payload_source(m) {
+                                return false;
+                            }
+                            any = true;
+                        }
+                        any
+                    }
+                    _ => false,
+                })
+            })
+        }
+        let resolved = crate::fusion::emit::resolve_node_typ(cx.ctx, self.source.typ());
+        if is_payload_source(&resolved) {
             emit_abstract_ref_node(cx, &self.source, &self.typ)
         } else {
             emit_field_ref_node(cx, &self.source, self.field, &self.typ, FieldOf::Tuple)
@@ -1052,13 +1079,25 @@ impl Update for TupleRef {
     }
 }
 
-// CR claude for claude: [structure/low] Struct, Tuple and Variant each carry the same
-// typecheck0_with: check the children, then hold each child to its own entry of `typ`.
-// Each is guarded by a length check (Variant also checks its tag) and a `BUG:` arm that
-// cannot fire, since compile builds `typ` from these very children and nothing
-// reassigns it. Keep one loop, a free fn over (typs, nodes) the three call with their
-// part types, and drop the length, tag and BUG checks. Found by reading; not run.
-// (c-data-map-04)
+fn typecheck_parts<'a>(
+    ctx: &mut CompileCtx,
+    child: &mut super::Child<'_>,
+    check: bool,
+    nodes: &mut [Node],
+    typs: impl Iterator<Item = &'a Type>,
+) -> Result<()> {
+    for n in nodes.iter_mut() {
+        wrap!(n, child(n, ctx))?
+    }
+    if !check {
+        return Ok(());
+    }
+    for (t, n) in typs.zip(nodes.iter()) {
+        wrap!(n, t.check_contains(&ctx.env, n.typ()))?
+    }
+    Ok(())
+}
+
 impl Struct {
     fn typecheck0_with(
         &mut self,
@@ -1066,28 +1105,8 @@ impl Struct {
         child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
-        for n in self.n.iter_mut() {
-            wrap!(n, child(n, ctx))?
-        }
-        if !check {
-            return Ok(());
-        }
-        match &self.typ {
-            Type::Struct(typs) => {
-                if self.n.len() != typs.len() {
-                    bail!(
-                        "struct length mismatch {} fields expected vs {}",
-                        typs.len(),
-                        self.n.len()
-                    )
-                }
-                for ((_, t, _), n) in typs.iter().zip(self.n.iter()) {
-                    wrap!(n, t.check_contains(&ctx.env, &n.typ()))?
-                }
-            }
-            _ => bail!("BUG: expected a struct rtype"),
-        }
-        Ok(())
+        let Type::Struct(typs) = &self.typ else { unreachable!("Struct::typ") };
+        typecheck_parts(ctx, child, check, &mut self.n, typs.iter().map(|(_, t, _)| t))
     }
 }
 
@@ -1155,24 +1174,8 @@ impl Tuple {
         child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
-        for n in self.n.iter_mut() {
-            wrap!(n, child(n, ctx))?
-        }
-        if !check {
-            return Ok(());
-        }
-        match &self.typ {
-            Type::Tuple(typs) => {
-                if self.n.len() != typs.len() {
-                    bail!("tuple arity mismatch {} vs {}", self.n.len(), typs.len())
-                }
-                for (t, n) in typs.iter().zip(self.n.iter()) {
-                    wrap!(n, t.check_contains(&ctx.env, &n.typ()))?
-                }
-            }
-            _ => bail!("BUG: unexpected tuple rtype"),
-        }
-        Ok(())
+        let Type::Tuple(typs) = &self.typ else { unreachable!("Tuple::typ") };
+        typecheck_parts(ctx, child, check, &mut self.n, typs.iter())
     }
 }
 
@@ -1183,27 +1186,8 @@ impl Variant {
         child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
-        for n in self.n.iter_mut() {
-            wrap!(n, child(n, ctx))?
-        }
-        if !check {
-            return Ok(());
-        }
-        match &self.typ {
-            Type::Variant(ttag, typs, _) => {
-                if ttag != &self.tag {
-                    bail!("expected {ttag} not {}", self.tag)
-                }
-                if self.n.len() != typs.len() {
-                    bail!("arity mismatch {} vs {}", self.n.len(), typs.len())
-                }
-                for (t, n) in typs.iter().zip(self.n.iter()) {
-                    wrap!(n, t.check_contains(&ctx.env, &n.typ()))?
-                }
-            }
-            _ => bail!("BUG: unexpected variant rtype"),
-        }
-        Ok(())
+        let Type::Variant(_, typs, _) = &self.typ else { unreachable!("Variant::typ") };
+        typecheck_parts(ctx, child, check, &mut self.n, typs.iter())
     }
 }
 

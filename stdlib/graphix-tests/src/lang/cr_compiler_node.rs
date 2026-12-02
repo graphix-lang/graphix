@@ -990,3 +990,42 @@ run!(
 }"#,
     is(Value::Bool(true))
 );
+
+// Struct field reads and updates flatten nested unions and union aliases.
+
+run!(
+    nested_union_alias_struct_field_read_and_update,
+    r#"{
+    type AB = [{a: i64, b: i64}, {a: i64, c: i64}];
+    let v: [AB, {a: i64, d: i64}] = {a: 1, b: 2};
+    let w = {v with a: 9};
+    (v.a, w.a)
+}"#,
+    prints("[i64:1, i64:9]")
+);
+
+run!(
+    nested_generic_call_tuple_and_struct_field_read,
+    r#"{
+    let pick = |a, b| select 1 { 1 => a, _ => b };
+    let wt = pick((3, 4), (5, 6));
+    let vt = pick((1, 2), wt);
+    let ws = pick({x: 3, a: 1}, {x: 5, b: 2});
+    let vs = pick({x: 1, c: 3}, ws);
+    (vt.0 + 1, vs.x + 1)
+}"#,
+    prints("[i64:2, i64:2]")
+);
+
+// Payload read `.0` over a union of errors fuses natively.
+
+run!(
+    error_union_payload_read_fuses,
+    r#"{
+    let f = |e: [Error<`A(i64)>, Error<`B(i64)>]| #[native] (e.0);
+    let e: [Error<`A(i64)>, Error<`B(i64)>] = error(`A(7));
+    f(e)
+}"#,
+    prints(r#"["A", i64:7]"#);
+    FuseExpect::Jit
+);

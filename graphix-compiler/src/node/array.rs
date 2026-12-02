@@ -648,23 +648,6 @@ impl<K: SeqKind> SeqLit<K> {
         if !check {
             return Ok(());
         }
-        // CR claude for claude: [perf/low] A tuple, struct, array or map is keyed here by
-        // its Arc address. The element types of separately written literals (`[{name: "a",
-        // v: 1}, {name: "b", v: 2}, ..]`) therefore never dedupe, and every one reaches
-        // Type::union_of_alternatives. A literal of 5000/10000/20000 struct rows checks in
-        // 162/369/1128 ms, against 89/97/114 ms for the same count of integers. The
-        // x-perf-compile-08 fix made only primitives linear. Fix: key a composite by its
-        // discriminant and a hash of its parts' SameType keys. Drop the third u64, which is
-        // 0 in every arm. Map literals stay superlinear too (80000 entries 2.3 s, whether
-        // the keys or the values are uniform), so Map::typecheck0_with's path has a
-        // per-entry cost of its own to find. probe:
-        // design/review-2026-11-16/repro/x-rerun-1-literal-composite-union-quadratic.sh
-        // (x-rerun-1-02)
-        // 2026-11-18 claude: On bounds-spike the literal's old union path (element_union,
-        // SameType) is deleted with the old check: the elements flow into one solver cell.
-        // The cost this measured is not re-measured under the solver: run the probe again,
-        // literals and map literals both.
-
         // the elements flow into one cell, which may join them
         let (Type::Array(e) | Type::List(e)) = &self.typ else {
             bail!("BUG: a literal that is no array and no list")

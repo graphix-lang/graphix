@@ -85,22 +85,7 @@ pub fn apply_value(
     typ: &Arc<FnType>,
     top_id: ExprId,
 ) -> Result<Node> {
-    apply_constant(f, NOP.clone(), scope, args, typ, top_id)
-}
-
-/// [`apply_value`], the function reporting `spec` as its source.
-// CR claude for claude: [dead/low] `apply_constant` has one caller, `apply_value`,
-// which passes `NOP` for `spec`: the function and its parameter are a layer nothing
-// uses. Fold it into `apply_value`. Found by reading; not run. (c-pattern-09)
-pub(crate) fn apply_constant(
-    f: Value,
-    spec: Arc<Expr>,
-    scope: Scope,
-    args: SmallVec<[Node; 2]>,
-    typ: &Arc<FnType>,
-    top_id: ExprId,
-) -> Result<Node> {
-    let fnode = Constant::new(f, Type::Fn(typ.clone()), spec);
+    let fnode = Constant::new(f, Type::Fn(typ.clone()), NOP.clone());
     apply(fnode, scope, args, typ, top_id)
 }
 
