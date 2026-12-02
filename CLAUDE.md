@@ -84,8 +84,8 @@ cargo test                               # the same tests, one binary at a time
 cargo test -p graphix-tests              # one crate while iterating
 cargo xtest --features slow-tests        # the release gate
 cargo run --bin graphix -- file.gx       # run
-cargo run --bin graphix -- --check file.gx     # compile + typecheck only
-cargo run --bin graphix -- --expand file.gx    # check + print each seq's lowered machine
+cargo run --bin graphix -- --check file.gx     # parse + typecheck only (no elaboration/fusion; use --expand for build-only refusals)
+cargo run --bin graphix -- --expand file.gx    # build (elaborate + fuse + #[native]/#[parallel]/def attrs) and print seq machines
 cargo run --bin graphix -- fmt file.gx         # format in place (--check, --stdout; stdin when no file)
 cargo run --bin graphix -- --debug file.gx     # run, offering the debugger on a socket
 cargo run --bin graphix -- debug -c 'why x'    # ask it: one command a run, each building on the last

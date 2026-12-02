@@ -37,10 +37,10 @@ can trust as written. A claim about what the check does goes in one.
 ## Running and checking
 
 ```sh
-graphix --check prog.gx                   # parse + typecheck only
+graphix --check prog.gx                   # parse + typecheck only (no elaboration/fusion; use --expand for build-only refusals)
 graphix prog.gx                           # run
 graphix --package [NAME=]DIR prog.gx      # mount a pure-Graphix package or override a compiled package's .gx
-graphix --expand prog.gx                  # check, and print every seq's lowered machine
+graphix --expand prog.gx                  # build (elaborate + fuse + #[native]/#[parallel]/def attrs) and print every seq's lowered machine
 graphix --no-fusion prog.gx               # node-walk only
 graphix fmt prog.gx                       # format in place (--check, --stdout)
 graphix debug --run prog.gx -c 'why x'    # run it, ask why x has no value, stop it

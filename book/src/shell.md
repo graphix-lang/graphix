@@ -85,7 +85,7 @@ handle the reactive graph's ongoing updates.
 
 ### Check Mode
 
-Check mode compiles a program but doesn't execute it:
+Check mode parses and typechecks a program without building or executing it:
 
 ```bash
 graphix --check ./myprogram
