@@ -625,7 +625,7 @@ trace	tval-union-blind-print-jul2026/03_never_arm_orphan_member.gx
 trace	tvar-alias-sever-jul2026/00_fn_elem_find.gx
 trace	tvar-alias-sever-jul2026/01_string_elem_map.gx
 reject	N: cannot compare (iN, iN) with iN: neither type holds the other, so the two are never equal	tvar-alias-sever-jul2026/02_acceptance_hole_rejects.gx
-trace	tvar-lock-jul2026/01_constraint_eq_self_deadlock.gx
+reject	N: the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes	tvar-lock-jul2026/01_constraint_eq_self_deadlock.gx
 trace	twochannel-jul2026/late_init_priming.gx
 trace	twochannel-jul2026/p10_const_callee_body.gx
 trace	twochannel-jul2026/p11_letrec_group.gx

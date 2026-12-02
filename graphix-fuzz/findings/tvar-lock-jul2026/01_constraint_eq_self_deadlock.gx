@@ -1,3 +1,4 @@
+// expect: reject
 // ROOT-CAUSED + FIXED (2026-07-23): NOT a lost wake — a same-thread
 // RwLock SELF-DEADLOCK in the tvar constraint machinery.
 // TCell::add_constraint's dedup runs a full structural Type::eq, and
