@@ -6,7 +6,7 @@
 
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, eval, refusal, refused},
+    testing::{FuseExpect, eval, refusal, refusal_build_only, refused},
 };
 use netidx::subscriber::Value;
 
@@ -25,7 +25,9 @@ async fn native_fusable_ok() {
 // `#[native]` on a bare lambda literal is an error.
 #[tokio::test]
 async fn native_on_lambda_literal_is_error() {
-    let e = refusal("#[native]\n|x: i64| x + i64:1", crate::TEST_REGISTER).await.unwrap();
+    let e = refusal_build_only("#[native]\n|x: i64| x + i64:1", crate::TEST_REGISTER)
+        .await
+        .unwrap();
     assert!(e.contains("not a function"), "{e}");
 }
 
@@ -42,7 +44,7 @@ async fn native_on_lambda_literal_is_error() {
 // design/review-2026-11-16/repro/tests-lib-b-a-native-placement-check.sh
 // (tests-lib-b-a-12)
 async fn native_on_lambda_binding_is_error() {
-    let e = refusal(
+    let e = refusal_build_only(
         "{ #[native]\nlet f = |x: i64| x + i64:1; f(i64:2) }",
         crate::TEST_REGISTER,
     )
@@ -54,7 +56,9 @@ async fn native_on_lambda_binding_is_error() {
 // `#[native]` on an async computation (`throttle`) is an error.
 #[tokio::test]
 async fn native_on_unfusable_is_error() {
-    let e = refusal("#[native]\nthrottle(i64:5)", crate::TEST_REGISTER).await.unwrap();
+    let e = refusal_build_only("#[native]\nthrottle(i64:5)", crate::TEST_REGISTER)
+        .await
+        .unwrap();
     assert!(e.contains("did not fully fuse"), "{e}");
 }
 
@@ -62,7 +66,7 @@ async fn native_on_unfusable_is_error() {
 // is under the annotation, so `#[native]` refuses it and names why.
 #[tokio::test]
 async fn native_call_fed_by_node_walk_is_error() {
-    let e = refusal(
+    let e = refusal_build_only(
         "{ let f = |x: i64| -> i64 x + 1; #[native] f(throttle(i64:5)) }",
         crate::TEST_REGISTER,
     )
@@ -75,7 +79,7 @@ async fn native_call_fed_by_node_walk_is_error() {
 // (a sample) is named as residue.
 #[tokio::test]
 async fn native_call_fed_by_a_sample_names_it() {
-    let e = refusal(
+    let e = refusal_build_only(
         "{ let t = 1; let f = |x: i64| -> i64 x + 1; #[native] f(t ~ 10) }",
         crate::TEST_REGISTER,
     )
@@ -156,7 +160,7 @@ async fn native_connect_in_callback_is_error() {
                 last.v }";
     // A connect is an effect and refuses emission, so `#[native]` on
     // this callback is a compile error.
-    let e = refusal(prog, crate::TEST_REGISTER).await.unwrap();
+    let e = refusal_build_only(prog, crate::TEST_REGISTER).await.unwrap();
     assert!(e.contains("connect is an effect"), "{e}");
 }
 
@@ -245,7 +249,7 @@ async fn native_over_cached_builtins_is_error() {
             "{ let m = |p: string| { let r = #[native] re::is_match(#pat: p, \"x\"); r }; m(\"x\") }",
         ),
     ] {
-        let e = refusal(code, crate::TEST_REGISTER).await.unwrap();
+        let e = refusal_build_only(code, crate::TEST_REGISTER).await.unwrap();
         assert!(
             e.contains(&format!("builtin `{name}` has no fast-call entry")),
             "{name}: {e}"
