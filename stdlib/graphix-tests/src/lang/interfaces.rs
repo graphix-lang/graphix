@@ -3051,7 +3051,7 @@ run!(
 // another is written after it, and the first's annotation lifts the refusal.
 run!(
     val_struct_names_the_holder_written_first,
-    refused_renumbered("val c is declared { a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b } but implemented { a: fn(x: '_0: unbound) -> i64, b: fn(x: '_1: unbound within '_2: unbound within '_2_1: unbound & '_3: unbound) -> '_3: unbound }: where the signature declares 'b, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'b, or declare the signature at one type"),
+    refused_renumbered("val c is declared { a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b } but implemented { a: fn(x: '_0: unbound) -> i64, b: fn(x: '_1: unbound within '_2: unbound within '_3: unbound & '_4: unbound) -> '_4: unbound }: where the signature declares 'b, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'b, or declare the signature at one type"),
     "/test.gx" => "mod m; let result = (m::c.b(1), m::c.b(\"s\"))",
     "/test/m.gxi" => "val c: {a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b}",
     "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let c = {a: |x| array::len(r), b: |x| { q <- [x]; x }}"

@@ -12,7 +12,7 @@ use crate::{
         setops::{strictly_identical, union_identical},
         tvar::{
             ArenaRef, Cycle, Declared, Fresh, HeldQuantifiers, RigidGate, Toward,
-            current_arena, cycle_toward, settled_cause_note,
+            UndeclaredBound, current_arena, cycle_toward, settled_cause_note,
         },
     },
 };
@@ -396,7 +396,7 @@ pub struct TypeMismatch {
     /// [`unmet_bound_note`] of the two sides.
     unmet: Option<CompactString>,
     /// [`undeclared_bound_note`] of the two sides.
-    undeclared: Option<CompactString>,
+    undeclared: Option<UndeclaredBound>,
     held: HeldQuantifiers,
 }
 
@@ -405,49 +405,47 @@ impl std::fmt::Display for TypeMismatch {
         if self.infinite {
             return write!(f, "{InfiniteType}");
         }
-        format_with_flags(PrintFlag::DerefTVars | PrintFlag::ReplacePrims, || {
-            if let Some((passed, takes)) =
-                positional_arity(&self.expected).zip(positional_arity(&self.actual))
-                && passed != takes
-            {
-                let s = |n: usize| if n == 1 { "" } else { "s" };
-                write!(
-                    f,
-                    "a function taking {takes} argument{} where {passed} argument{} are \
-                     passed: ",
-                    s(takes),
-                    s(passed)
-                )?;
-            }
-            let (expected, actual) = self.held.printing(|| {
-                (
-                    format_compact!("{}", Brief(&self.expected)),
-                    format_compact!("{}", Brief(&self.actual)),
-                )
-            });
-            write!(f, "type mismatch {expected} does not contain {actual}")?;
-            if self.kept_bare {
-                write!(f, ": a [`Keep(T), null] keeps v as `Keep(v)")?;
-            }
-            // sides that print alike name two definitions of one name
-            if expected == actual
-                && let Some((name, p0, p1)) = &self.apart
-            {
-                write!(
-                    f,
-                    ": the two {name} are different definitions, at {p0} and {p1}"
-                )?;
-            }
-            if let Some(note) = &self.settled {
-                write!(f, ": {note}")?;
-            }
-            if let Some(note) = &self.unmet {
-                write!(f, ": {note}")?;
-            }
-            if let Some(note) = &self.undeclared {
-                write!(f, ": {note}")?;
-            }
-            Ok(())
+        self.held.printing(|| {
+            format_with_flags(PrintFlag::DerefTVars | PrintFlag::ReplacePrims, || {
+                if let Some((passed, takes)) =
+                    positional_arity(&self.expected).zip(positional_arity(&self.actual))
+                    && passed != takes
+                {
+                    let s = |n: usize| if n == 1 { "" } else { "s" };
+                    write!(
+                        f,
+                        "a function taking {takes} argument{} where {passed} argument{} \
+                         are passed: ",
+                        s(takes),
+                        s(passed)
+                    )?;
+                }
+                let expected = format_compact!("{}", Brief(&self.expected));
+                let actual = format_compact!("{}", Brief(&self.actual));
+                write!(f, "type mismatch {expected} does not contain {actual}")?;
+                if self.kept_bare {
+                    write!(f, ": a [`Keep(T), null] keeps v as `Keep(v)")?;
+                }
+                // sides that print alike name two definitions of one name
+                if expected == actual
+                    && let Some((name, p0, p1)) = &self.apart
+                {
+                    write!(
+                        f,
+                        ": the two {name} are different definitions, at {p0} and {p1}"
+                    )?;
+                }
+                if let Some(note) = &self.settled {
+                    write!(f, ": {note}")?;
+                }
+                if let Some(note) = &self.unmet {
+                    write!(f, ": {note}")?;
+                }
+                if let Some(note) = &self.undeclared {
+                    write!(f, ": {note}")?;
+                }
+                Ok(())
+            })
         })
     }
 }
@@ -493,10 +491,15 @@ fn unmet_bound_note(env: &Env, types: &[&Type]) -> Option<CompactString> {
 
 /// The note a refusal ends with where `t`, a variable of a definition being
 /// checked, is used as the type `s`, which its bound does not give.
-fn used_beyond_its_bound(env: &Env, s: &Type, t: &Type) -> Option<CompactString> {
+fn used_beyond_its_bound(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBound> {
     match t {
-        Type::TVar(tv) if tv.is_rigid() && tv.declared_here() && !s.has_unbound() => {
-            Some(tv.undeclared_bound(env, &[s]))
+        Type::TVar(tv)
+            if tv.is_rigid()
+                && tv.declared_here()
+                && !s.has_unbound()
+                && !s.reaches_cell(tv.stands_for()) =>
+        {
+            Some(UndeclaredBound::new(tv, env, &[s]))
         }
         _ => None,
     }
@@ -505,14 +508,14 @@ fn used_beyond_its_bound(env: &Env, s: &Type, t: &Type) -> Option<CompactString>
 /// The note a refusal ends with where a variable of a definition being
 /// checked meets an open cell whose bound the variable's own does not imply:
 /// the body needs more of it than its signature declares.
-fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<CompactString> {
+fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBound> {
     type Seen = AHashSet<(usize, usize)>;
     fn unmet(
         env: &Env,
         declared: &TVar,
         open: &TVar,
         seen: &mut Seen,
-    ) -> Option<CompactString> {
+    ) -> Option<UndeclaredBound> {
         if !declared.is_rigid() || open.is_rigid() {
             return None;
         }
@@ -526,15 +529,17 @@ fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<CompactString>
                 })
             })
             .or_else(|| {
+                let target = declared.stands_for();
                 let cons = open.cell_above();
                 let needs: SmallVec<[&Type; 2]> = cons
                     .iter()
                     .filter(|c| {
                         !(holds_cell(env, c, open.cell_addr())
+                            || c.reaches_cell(target)
                             || declared.conjunct_implies(env, c).unwrap_or(true))
                     })
                     .collect();
-                (!needs.is_empty()).then(|| declared.undeclared_bound(env, &needs))
+                (!needs.is_empty()).then(|| UndeclaredBound::new(declared, env, &needs))
             })
     }
     fn go(
@@ -542,7 +547,7 @@ fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<CompactString>
         s: &Type,
         t: &Type,
         seen: &mut Seen,
-        found: &mut Option<CompactString>,
+        found: &mut Option<UndeclaredBound>,
     ) -> bool {
         ensure_sufficient(|| {
             if let (Some(a), Some(b)) = (node_addr(s), node_addr(t))
@@ -873,7 +878,7 @@ impl TypeMismatch {
         expected: &Type,
         actual: &Type,
         settled: Option<CompactString>,
-        undeclared: Option<CompactString>,
+        undeclared: Option<UndeclaredBound>,
     ) -> anyhow::Error {
         anyhow::Error::new(TypeMismatch {
             expected: expected.clone(),
@@ -2162,7 +2167,7 @@ mod tests {
             };
             let t = Type::Set(Arc::from_iter([member(), member()]));
             let flags = PrintFlag::DerefTVars | PrintFlag::ReplacePrims;
-            let want = "[(i64, '_7: unbound), (i64, '_7_1: unbound)]";
+            let want = "[(i64, '_1: unbound), (i64, '_2: unbound)]";
             assert_eq!(format_with_flags(flags, || format!("{t}")), want);
             assert_eq!(format_compact!("{}", Brief(&t)), want);
         }
@@ -2234,7 +2239,7 @@ mod tests {
         let apart = pair(named("_7")(), named("_8")());
         assert_eq!(
             member_prints(&apart).2,
-            format!("[({inner}, '_7: unbound), ({inner}, '_8: unbound)]")
+            format!("[({inner}, '_1: unbound), ({inner}, '_2: unbound)]")
         );
         let bound = TVar::empty_named(literal!("_9"));
         bound.bind(prim(Typ::I64));
@@ -2296,8 +2301,8 @@ mod tests {
         let t = pair(x.clone(), prim(Typ::I64));
         let u = pair(x.renamed(literal!("z")), c());
         let s = Type::Set(Arc::from_iter([k, t, u]));
-        let want = "[('_6: unbound, '_7: unbound), ('_6: unbound, i64), \
-                    ('_6: unbound, '_7_1: unbound)]";
+        let want = "[('_1: unbound, '_2: unbound), ('_1: unbound, i64), \
+                    ('_1: unbound, '_3: unbound)]";
         assert_eq!(member_prints(&s), (3, 3, String::from(want)));
     }
 
