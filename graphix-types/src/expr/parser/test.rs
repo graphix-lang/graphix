@@ -33,11 +33,11 @@ fn tref(name: &str) -> Type {
 }
 
 fn parse_doc(s: &str) -> anyhow::Result<Doc> {
-    parse_all(s, text_origin(s), false, doc_comment)
+    parse_all(s, text_origin(s), false, false, doc_comment)
 }
 
 fn parse_structure_pattern(s: &str) -> anyhow::Result<StructurePattern> {
-    parse_all(s, text_origin(s), false, patternexp::structure_pattern)
+    parse_all(s, text_origin(s), false, false, patternexp::structure_pattern)
 }
 
 #[test]
@@ -192,50 +192,36 @@ fn a_value_literal_failure_says_what_was_expected() {
     }
 }
 
-// An integer literal out of its type's range is told by its note, and
-// written with spaces around its `:` by the value parser's refusal.
+// An integer literal out of its type's range is told by its note, whether or
+// not spaces sit around its `:`.
 #[test]
 fn an_out_of_range_integer_literal_names_its_range() {
-    let msg = parse_program("let a = u8:256;\na");
-    assert!(
-        msg.contains(
-            "Parse error at line: 1, column: 15\n\
+    for (src, line, col) in [
+        ("let a = u8:256;\na", 1, 15),
+        ("let a = u8: 256;\na", 1, 16),
+        ("let a = u8:\n256;\na", 2, 4),
+    ] {
+        let msg = parse_program(src);
+        let head = format!(
+            "Parse error at line: {line}, column: {col}\n\
              the parser could not continue past this point\n"
-        ),
-        "{msg}"
-    );
-    assert!(msg.contains("note: at line: 1, column: 9: `256` is out of the range of u8"));
+        );
+        assert!(msg.contains(&head), "{src}: {msg}");
+        assert!(
+            msg.contains("note: at line: 1, column: 9: `256` is out of the range of u8"),
+            "{src}: {msg}"
+        );
+    }
     let msg = parse_program("let s = [1, u8:300]");
     assert!(msg.contains("note: at line: 1, column: 13: `300` is out"), "{msg}");
-    // CR claude for claude: [bug/low] These cases assert that an out-of-range typed
-    // integer with whitespace after its colon gets no range note. `u8: 255` is a
-    // literal, yet `u8: 256` says the value parser's 'invalid unsigned integer', where
-    // `u8:256` names the range. int_range_note stopped reading the spaces because its
-    // note fell on a struct field (`{u8: 300`). State::note_literal_reason
-    // (Said::Literal) now suppresses a note wherever another reading parsed the
-    // literal's text, which is what keeps `{u8:300` clean. Read whitespace around the
-    // colon in int_range_note again, take its span from its start to the end it
-    // reached, and expect the range note here for `u8: 256`. probe:
-    // design/review-2026-11-16/repro/tests-parser-spaced-int-range.sh (tests-parser-04)
-    for (src, at) in [("let a = u8: 256;\na", 16), ("let a = u8:\n256;\na", 4)] {
-        let msg = parse_program(src);
-        let line = if at == 4 { 2 } else { 1 };
-        let said = format!(
-            "Parse error at line: {line}, column: {at}\ninvalid unsigned integer\n"
-        );
-        assert!(msg.contains(&said), "{src}: {msg}");
-        assert!(!msg.contains("note:"), "{src}: {msg}");
-    }
 }
 
 // A value literal's failure is said only where no other reading of the
 // text failed at its point: a struct's first field named like a literal's
-// prefix is a field there, so the report says what it says without the
-// literal, as do two literals that fail at one point saying different
-// things.
+// prefix is a field there, so the report says what the struct expected and
+// never the literal's error.
 #[test]
 fn a_value_literal_failure_is_said_only_where_it_alone_failed() {
-    let generic = "the parser could not continue past this point\n";
     let unclosed = |line, col| {
         format!("note: at line: {line}, column: {col}: this `{{` is not closed")
     };
@@ -253,7 +239,10 @@ fn a_value_literal_failure_is_said_only_where_it_alone_failed() {
     ] {
         let msg = parse_program(src);
         let body = msg.split_once('\n').map(|(_, b)| b).unwrap_or("");
-        assert!(body.starts_with(generic), "{src}: {msg}");
+        assert!(body.starts_with("Unexpected "), "{src}: {msg}");
+        assert!(!msg.contains("out of the range"), "{src}: {msg}");
+        assert!(!msg.contains("invalid unsigned integer"), "{src}: {msg}");
+        assert!(!msg.contains("base64"), "{src}: {msg}");
         match note {
             Some(note) => assert!(msg.contains(&note), "{src}: {msg}"),
             None => assert!(!msg.contains("note:"), "{src}: {msg}"),
@@ -293,25 +282,25 @@ fn a_value_literal_failure_is_said_in_a_pattern_and_an_index() {
 fn a_word_short_of_a_literal_is_a_name() {
     let keyword = "can't use keyword as a function or variable name\n";
     for (src, at) in [
-        ("let bytes = 1;", "line: 1, column: 10"),
-        ("let x = 1;\nlet a = select x { bytes => 1, _ => 0 };", "line: 2, column: 25"),
-        ("let bytes: i64 = 1;", "line: 1, column: 10"),
-        ("let bytes: Array<u8> = [u8:1];", "line: 1, column: 10"),
-        ("let f = |bytes: bytes| bytes;", "line: 1, column: 15"),
-        ("let f = |bytes: i64| 1;", "line: 1, column: 15"),
+        ("let bytes = 1;", "line: 1, column: 5"),
+        ("let x = 1;\nlet a = select x { bytes => 1, _ => 0 };", "line: 2, column: 20"),
+        ("let bytes: i64 = 1;", "line: 1, column: 5"),
+        ("let bytes: Array<u8> = [u8:1];", "line: 1, column: 5"),
+        ("let f = |bytes: bytes| bytes;", "line: 1, column: 10"),
+        ("let f = |bytes: i64| 1;", "line: 1, column: 10"),
         (
             "let x = 1;\nlet a = select x { bytes: n => 1, _ => 0 };",
-            "line: 2, column: 25",
+            "line: 2, column: 20",
         ),
         (
             "let x = 1;\nlet a = select x { (bytes: n, 1) => 1, _ => 0 };",
-            "line: 2, column: 26",
+            "line: 2, column: 21",
         ),
         (
             "let x = [1];\nlet a = select x { [bytes: n] => 1, _ => 0 };",
-            "line: 2, column: 26",
+            "line: 2, column: 21",
         ),
-        ("let x = (1, 2);\nlet (bytes: n, m) = x;", "line: 2, column: 11"),
+        ("let x = (1, 2);\nlet (bytes: n, m) = x;", "line: 2, column: 6"),
     ] {
         let msg = parse_program(src);
         assert!(msg.contains(&format!("Parse error at {at}\n{keyword}")), "{src}: {msg}");
@@ -331,21 +320,19 @@ fn a_word_short_of_a_literal_is_a_name() {
     }
 }
 
-// A value literal read where a struct literal's or a functional update's
-// field `name:` was read is that field's name: its failure is not said
-// there, at the point the report stands at all the same. Anywhere else, an
-// array's, a tuple's or a call's item included, spaced or tight, it is.
+// A value literal prefix written as a struct literal's first field name is a
+// field there, so the report gives the field expression's own error rather
+// than the value literal's. Anywhere else, an array's, a tuple's or a call's
+// item included, spaced or tight, the value literal's error is said.
 #[test]
 fn a_struct_field_name_is_no_literal() {
-    let generic = "the parser could not continue past this point\n";
     for (src, col) in [
-        ("let s = {datetime: \"\\u{41}\\q\", b: 1};", 28),
-        ("let s = {error: \"\\u{41}\\u{d800}\"};", 32),
+        ("let s = {datetime: \"\\u{41}\\q\", b: 1};", 22),
+        ("let s = {error: \"\\u{41}\\u{d800}\"};", 19),
     ] {
         let msg = parse_program(src);
-        let line = src.matches('\n').count() + 1;
-        let head = format!("Parse error at line: {line}, column: {col}\n");
-        assert!(msg.contains(&format!("{head}{generic}")), "{src}: {msg}");
+        let head = format!("Parse error at line: 1, column: {col}\nUnexpected `u`\n");
+        assert!(msg.contains(&head), "{src}: {msg}");
     }
     let escapes = "Expected `n`, `r`, `t`, `0`, `u{`, `\\` or `\"`\n";
     for (src, said) in [
@@ -357,9 +344,9 @@ fn a_struct_field_name_is_no_literal() {
         ("let x = 1;\nlet y = f(1, bytes: x);", "base64 decode failed\n"),
         ("let y = f(duration: 5);", "Expected `.` or `e`\n"),
         ("let x = 1;\nlet y = [u8: x];", "Expected a digit\n"),
-        ("let a = [u8: 300];", "invalid unsigned integer\n"),
-        ("let a = [1, u8: 300];", "invalid unsigned integer\n"),
-        ("let a = (u8: 300, 1);", "invalid unsigned integer\n"),
+        ("let a = [u8: 300];", "`300` is out of the range of u8"),
+        ("let a = [1, u8: 300];", "`300` is out of the range of u8"),
+        ("let a = (u8: 300, 1);", "`300` is out of the range of u8"),
         ("let a = (error: \"\\q\", 1);", escapes),
         ("let y = f(error: \"\\q\");", escapes),
         ("let a = [duration: 5.xs];", "Expected a duration unit"),
@@ -1232,7 +1219,7 @@ select foo(b) {
 #[test]
 fn pattern0() {
     let s = r#"i64 as a if a < 10"#;
-    let p = parse_all(s, text_origin(s), false, patternexp::pattern).unwrap();
+    let p = parse_all(s, text_origin(s), false, false, patternexp::pattern).unwrap();
     assert_eq!(p.type_predicate, Some(Type::Primitive(Typ::I64.into())));
     assert!(
         matches!(&p.structure_predicate, StructurePattern::Bind(n) if &*n.name == "a")
@@ -1832,12 +1819,8 @@ fn nested_parens() {
     assert_eq!(e, parse_one("((((1))))").unwrap());
 }
 
-/// Forty levels of each nest that once parsed its inside twice per level:
-/// in linear time they return at once, doubling they would never return.
-// CR claude for claude: [style/low] The doc comment above narrates history ('that once
-// parsed its inside twice per level'). Say what the test asserts instead: forty levels
-// of each nest parse in time linear in depth, and a parse that read each level's inside
-// twice would not return. Found by reading; not run. (tests-parser-05)
+/// Forty levels of each nest parse in time linear in depth; a parse that
+/// read each level's inside twice would not return.
 #[test]
 fn nests_parse_once_per_level() {
     let nest = |open: &str, inner: &str, close: &str| {
@@ -2269,9 +2252,10 @@ fn reserved_word_as_a_name_is_named() {
     let msg = parse_program("let x = 1;\nlet any = 2");
     assert!(msg.contains("`any` is a reserved word"), "{msg}");
     assert!(msg.contains("line: 2, column: 5"), "{msg}");
-    // A construct keyword's refusal as a name earns no note.
+    // A construct keyword in a binding position is also named at the word.
     let msg = parse_program("let x = { let mod = 1; mod }");
-    assert!(!msg.contains("reserved word"), "{msg}");
+    assert!(msg.contains("`mod` is a reserved word"), "{msg}");
+    assert!(msg.contains("line: 1, column: 15"), "{msg}");
     let msg = parse_program("let x = 1;\nlet self = 2");
     assert!(msg.contains("`self` is a reserved word"), "{msg}");
     let msg = parse_program("let y = 1;\nlet z = (1 +");
@@ -2345,14 +2329,18 @@ fn separator_notes_only_where_an_item_follows() {
     assert!(note("f({ a;").is_some_and(|n| n.ends_with(unclosed)));
     assert_eq!(note("{ a;)"), None);
     assert_eq!(note("let m = {\"a\": 1};\nm"), None);
-    for (src, col, why) in [
-        ("let r = { a: 2, b c };\nr", 19, sep),
-        ("let r = { a: 2, type };\nr", 17, "a reserved word field needs the explicit"),
-    ] {
-        let msg = parse_program(src);
-        assert!(msg.contains(&format!("line: 1, column: {col}\n")), "{src}: {msg}");
-        assert!(note(src).is_some_and(|n| n.contains(why)), "{src}: {msg}");
-    }
+    let msg = parse_program("let r = { a: 2, b c };\nr");
+    assert!(msg.contains("line: 1, column: 19\n"), "{msg}");
+    assert!(note("let r = { a: 2, b c };\nr").is_some_and(|n| n.contains(sep)), "{msg}");
+    let msg = parse_program("let r = { a: 2, type };\nr");
+    assert!(
+        msg.contains(
+            "Parse error at line: 1, column: 17\n\
+             a reserved word field needs the explicit `name: value` form\n"
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("note:"), "{msg}");
     let msg = parse_program("let r = { let x = 1 +; x };\nr");
     assert!(!msg.contains("reserved word"), "{msg}");
     assert_eq!(note("let f = |x: i64 -> i64 x;\nf"), None);
@@ -2647,22 +2635,37 @@ fn a_list_of_one_or_more_refuses_none() {
     assert!(parse_one("use a::{}").is_err());
 }
 
+fn assert_leads_once(msg: &str, why: &str, src: &str) {
+    let body = msg.split_once('\n').map(|(_, b)| b).unwrap_or("");
+    assert!(body.starts_with(why), "{src}: {msg}");
+    assert_eq!(msg.matches(why).count(), 1, "{src}: {msg}");
+}
+
 #[test]
 fn a_refusal_says_why() {
-    let msg = parse_program("let s = {x: 1, x: 2}");
-    assert!(msg.contains("struct fields must be unique"), "{msg}");
-    for body in ["{}", "{ }", "{\n}"] {
-        let msg = parse_program(&format!("let r = seq t {body}"));
-        assert!(msg.contains("at least one step"), "{body}: {msg}");
+    let cases = [
+        ("let s = {x: 1, x: 2}", "struct fields must be unique"),
+        ("let r = seq t {}", "a seq block must contain at least one step"),
+        ("let r = seq t { }", "a seq block must contain at least one step"),
+        ("let r = seq t {\n}", "a seq block must contain at least one step"),
+        (
+            "let r = seq t; flush(t); abort(t) { x }",
+            "a seq head is `[trigger][; abort(..)][; flush(..)]`",
+        ),
+        (
+            "let r = seq t; flush(t) { x }",
+            "flush empties a queue, and a seq has none: write seqq, or abort(..)",
+        ),
+        (
+            "let r = seq let rec x = t { x }",
+            "a seq trigger cannot be rec: it has no self to recurse on",
+        ),
+        ("let s = { f(x) }", "a block must contain at least 2 expressions"),
+    ];
+    for (src, why) in cases {
+        let msg = parse_program(src);
+        assert_leads_once(&msg, why, src);
     }
-    let msg = parse_program("let r = seq t; flush(t); abort(t) { x }");
-    assert!(msg.contains("a seq head is"), "{msg}");
-    let msg = parse_program("let r = seq t; flush(t) { x }");
-    assert!(msg.contains("a seq has none"), "{msg}");
-    let msg = parse_program("let r = seq let rec x = t { x }");
-    assert!(msg.contains("cannot be rec"), "{msg}");
-    let msg = parse_program("let s = { f(x) }");
-    assert!(msg.contains("at least 2 expressions"), "{msg}");
 }
 
 #[test]
@@ -2896,7 +2899,7 @@ fn a_dynamic_module_with_a_sandbox_is_refused() {
 fn a_one_element_tuple_is_refused() {
     for src in ["(1,)", "let t: (i64,) = (1, 2)", "let (x,) = t"] {
         let msg = format!("{:#}", parse_one(src).unwrap_err());
-        assert!(msg.contains("tuples must have at least 2 elements"), "{src}: {msg}");
+        assert_leads_once(&msg, "tuples must have at least 2 elements", src);
     }
     assert!(matches!(parse_one("(1)").unwrap().kind, ExprKind::ExplicitParens(_)));
     assert!(matches!(parse_one("(1, 2,)").unwrap().kind, ExprKind::Tuple { .. }));
@@ -2910,7 +2913,7 @@ fn a_fn_type_names_each_argument_once() {
         "let f = |g: fn(a: i64, #a: string) -> string| 1",
     ] {
         let msg = format!("{:#}", parse_one(src).unwrap_err());
-        assert!(msg.contains("arguments must have unique names"), "{src}: {msg}");
+        assert_leads_once(&msg, "arguments must have unique names", src);
     }
     parse_one("let f = |g: fn(#a: i64, b: string) -> string| 1").unwrap();
 }
@@ -3492,7 +3495,7 @@ fn source_error_does_not_expect_printed_data() {
         message,
         r####"at line: 1, column: 9 in module /test: Parse error at line: 1, column: 9
 Unexpected `;`
-Expected #[, mod, pub, use, catch, try, until, type, trait, impl, let, `&`, `|`, `'`, `*`, package, self, super, `!`, `r`, [<, `[`, select, seqq, seq, on, fresh, ```, cast, never, live, await, any, """, `"`, `{`, `(`, `-`, a value or duration:
+Expected #[, mod, pub, use, catch, try, until, type, trait, impl, let, `&`, `|`, `'`, `*`, package, self, super, a name, `!`, a raw string, [<, `[`, select, seqq, seq, on, fresh, '`', cast, never, live, await, any, """, `"`, `{`, `(`, `-`, a value or a type name
 
     let x = ;
             ^"####
@@ -3544,7 +3547,7 @@ fn a_report_is_never_empty() {
 
 /// Knots a quick parse of `text`'s statements enters, parsed or not.
 fn knots(text: &str) -> usize {
-    let mut i = Input::new(text, Mode::Quick, false);
+    let mut i = Input::new(text, Mode::Quick, false, false);
     let _ = statements(&mut i, &|i| i.eof());
     i.g.knots
 }
@@ -3740,7 +3743,7 @@ const STRING_PATTERNS: [(&str, &str); 2] =
 #[test]
 fn string_patterns_after_a_probe_parse_once() {
     let data_knots = |text: &str| {
-        let mut i = Input::new(text, Mode::Quick, true);
+        let mut i = Input::new(text, Mode::Quick, true, false);
         let _ = expr(&mut i);
         i.g.knots
     };
@@ -3996,4 +3999,182 @@ fn written_union_members_are_one_by_variable_name() {
     ] {
         assert_eq!(members(src), n, "{src}")
     }
+}
+
+#[test]
+fn expected_separator_is_independent_of_space_and_length() {
+    for src in ["let a = [1", "let a = [1 ", "let a = [1, 2"] {
+        let msg = parse_program(src);
+        assert!(msg.contains("`,` or `]`"), "{src}: {msg}");
+    }
+    for src in ["let x = 1)", "let x = 1 )"] {
+        let msg = parse_program(src);
+        assert!(msg.contains("`;` or end of input"), "{src}: {msg}");
+    }
+}
+
+#[test]
+fn misplaced_labeled_argument_is_reported_at_its_hash() {
+    let why = lambdaexp::LABELED_FIRST;
+    for (src, col) in [
+        ("let r = g(1, #a: 2);\nr", 14),
+        ("let f = |x, #a = 1| x;\nf", 13),
+        ("let f: fn(x: i64, #a: i64) -> i64 = g;\nf", 19),
+    ] {
+        let msg = parse_program(src);
+        assert!(
+            msg.contains(&format!("Parse error at line: 1, column: {col}\n{why}\n")),
+            "{src}: {msg}"
+        );
+        assert_eq!(msg.matches(why).count(), 1, "{src}: {msg}");
+    }
+}
+
+#[test]
+fn committed_constructs_report_what_was_expected() {
+    let generic = "the parser could not continue past this point";
+    for (src, unexp) in [
+        ("let s = {a: (1 + }; s", Some("Unexpected `}`")),
+        ("let x = {a: {a: 1 +}}", Some("Unexpected `}`")),
+        ("let x = 1; x <- (1 + ; x", Some("Unexpected `;`")),
+        ("let x = 1; x <- f(1,, 2); x", Some("Unexpected `,`")),
+        ("let s = \"a [1 + ] b\"; s", None),
+        ("let f = |x| -> Array<i64 [x]; f(1)", Some("Unexpected `[`")),
+        ("let t = 1; let s = seq (t + ) { 1 }; s", Some("Unexpected `)`")),
+    ] {
+        let msg = parse_program(src);
+        assert!(!msg.contains(generic), "{src}: {msg}");
+        if let Some(unexp) = unexp {
+            assert!(msg.contains(unexp), "{src}: {msg}");
+        }
+        assert!(msg.contains("Expected "), "{src}: {msg}");
+    }
+    let splice = parse_program("let s = \"a [1 + ] b\"; s");
+    assert!(splice.contains("write `\\[`"), "{splice}");
+}
+
+#[test]
+fn failed_literals_do_not_leak_unrelated_diagnostics() {
+    let msg = parse_program("let x = 5ms;\nx");
+    assert!(msg.contains("Unexpected `m`\n"), "{msg}");
+    assert!(!msg.contains("integer literal"), "{msg}");
+    assert!(!msg.contains("Expected .."), "{msg}");
+    let msg = parse_program("let x = 99999999999999999999;\nx");
+    assert!(!msg.contains("expected int"), "{msg}");
+    assert!(!msg.contains("Unexpected integer literal"), "{msg}");
+    let msg = parse_program("let x = [1, 2];\nx[99999999999999999999]");
+    assert!(!msg.contains("expected int"), "{msg}");
+}
+
+#[test]
+fn template_escapes_report_after_backslash() {
+    let msg = parse_program("let s = \"\"\"a\\qb\"\"\";\ns");
+    assert!(
+        msg.contains("Parse error at line: 1, column: 14\nUnexpected `q`\n"),
+        "{msg}"
+    );
+    assert!(msg.contains("`[`"), "{msg}");
+    let msg = parse_program("let s = \"\"\"a\\]b\"\"\";\ns");
+    assert!(msg.contains("Parse error at line: 1, column: 14\nExpected "), "{msg}");
+    assert!(msg.contains("`\\]` is not an escape in a \"\"\"template\"\"\""), "{msg}");
+}
+
+#[test]
+fn construct_keywords_in_binding_positions_are_noted_at_the_word() {
+    for (src, col, kw) in [
+        ("let f = |abort| 1; 2", 10, "abort"),
+        ("let f = |type| 1; 2", 10, "type"),
+        ("let (a, select) = (1, 2); a", 9, "select"),
+        ("let f = |a| a; f(#type: 1)", 19, "type"),
+    ] {
+        let msg = parse_program(src);
+        assert!(
+            msg.contains(&format!("Parse error at line: 1, column: {col}\n")),
+            "{src}: {msg}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "note: at line: 1, column: {col}: `{kw}` is a reserved word and cannot be used as a name"
+            )),
+            "{src}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn disallowed_doc_comment_names_sig_or_file_kind() {
+    let in_sig = "`///` is a doc comment, legal only above an interface item or a trait method; use `//` here";
+    let in_gx = "`///` is a doc comment, legal only in a .gxi interface file; a .gx file comments with `//`";
+    for src in ["type S = {\n  /// field\n  a: i64\n}", "use m::{\n  /// item\n  a\n}"] {
+        let msg = format!("{:#}", parse_sig(Origin::unspecified(src)).unwrap_err());
+        assert!(msg.contains(in_sig), "{src}: {msg}");
+        assert!(!msg.contains(".gx file"), "{src}: {msg}");
+    }
+    let dyn_src = "mod m dynamic {\n  sig {\n    type S = {\n      /// field\n      a: i64\n    }\n  };\n  source \"let x = 1\"\n}";
+    let msg = parse_program(dyn_src);
+    assert!(msg.contains(in_sig), "{msg}");
+    assert!(!msg.contains(".gx file"), "{msg}");
+    let gx_src = "let a = [\n  /// elem\n  1\n]";
+    let msg = parse_program(gx_src);
+    assert!(msg.contains(in_gx), "{msg}");
+}
+
+#[test]
+fn dynamic_module_without_sandbox_does_not_expect_sandbox() {
+    let msg = parse_program("mod m dynamic {\n  source \"let x = 1\"\n}");
+    assert!(msg.contains("Expected sig"), "{msg}");
+    assert!(!msg.contains("sandbox"), "{msg}");
+}
+
+#[test]
+fn bare_self_in_use_path_is_refused() {
+    for src in ["use self", "use m::self", "use m::{a::self}"] {
+        let msg = parse_program(src);
+        assert_leads_once(&msg, "`self` outside a use group", src);
+    }
+    let msg = parse_program("use {self}");
+    assert_leads_once(
+        &msg,
+        "`self` in a use group needs a path before `{..}`",
+        "use {self}",
+    );
+    assert!(parse_one("use m::{self, a}").is_ok());
+}
+
+#[test]
+fn trait_method_accepts_comment_after_attribute() {
+    let e = parse_one(
+        "trait Show {\n  #[pure]\n  // above show\n  val show: fn(self) -> string\n}",
+    )
+    .unwrap();
+    let ExprKind::Trait(t) = &e.kind else { panic!("{e:?}") };
+    assert_eq!(t.methods[0].attrs.len(), 1);
+    assert_eq!(&*t.methods[0].attrs[0].name, "pure");
+    assert_eq!(texts(t.methods[0].comments.lines()), [literal!(" above show")]);
+}
+
+#[test]
+fn blank_strings_and_comments_blanks_only_literals_and_comments() {
+    // Plain strings with escapes and interpolations keep code inside `[..]`.
+    assert_eq!(
+        blank_strings_and_comments(r#"let s = "hi \"[x + 1]\""; s"#),
+        r#"let s = "     [x + 1]  "; s"#
+    );
+    // Raw strings blank everything between quotes (preserving delimiters).
+    assert_eq!(
+        blank_strings_and_comments(r##"let r = r#"a " [x] // b"#; r"##),
+        r##"let r = r#"            "#; r"##
+    );
+    // Template strings blank text and escapes (`\\`, `\"`), keep `\[expr]` code and newlines.
+    assert_eq!(
+        blank_strings_and_comments("let t = \"\"\"a\\\\b\n\\[x + 1]\"\"\""),
+        "let t = \"\"\"    \n\\[x + 1]\"\"\""
+    );
+    // `//` comments are blanked up to line break, preserving `\n` and `\r\n`, ignoring quotes inside.
+    assert_eq!(
+        blank_strings_and_comments("let a = 1; // \"unclosed\r\nlet b = 2 // end"),
+        "let a = 1;             \r\nlet b = 2       "
+    );
+    // An identifier ending in `r` before a string is not a raw string opener.
+    assert_eq!(blank_strings_and_comments("let r = bar(\"x\");"), "let r = bar(\" \");");
 }

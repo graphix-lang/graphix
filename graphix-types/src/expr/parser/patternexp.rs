@@ -1,5 +1,6 @@
 use super::{
-    ONE_TUPLE, choice, duration_unit_note, expr, finite, fldname, fname_noting, ident,
+    NoteReserved, ONE_TUPLE, choice, duration_unit_note, expr, finite, fldname,
+    fname_noting, ident,
     input::{Input, R},
     int_range_note,
     interpolateexp::interpolated,
@@ -229,7 +230,7 @@ fn literal_pattern(i: &mut Input) -> R<StructurePattern> {
 fn all_pattern(i: &mut Input) -> R<Name> {
     // a probe at every pattern: a reserved word here is a literal's
     let pos = i.pos();
-    let n = fname_noting(i, false)?;
+    let n = fname_noting(i, NoteReserved::Never)?;
     i.sptoken('@')?;
     i.spaces();
     Ok(Name::written(n, pos))

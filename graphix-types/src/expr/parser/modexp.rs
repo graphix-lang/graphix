@@ -67,7 +67,10 @@ fn sig(i: &mut Input) -> R<Sig> {
     i.spaces();
     i.token('{')?;
     let start = i.mark();
-    let (mut items, below) = decl_items(i, &sig_item, &|i| i.token('}').map(drop), true)?;
+    let prev = std::mem::replace(&mut i.in_sig, true);
+    let r = decl_items(i, &sig_item, &|i| i.token('}').map(drop), true);
+    i.in_sig = prev;
+    let (mut items, below) = r?;
     if items.is_empty() {
         return Err(i.refuse_from(
             start,
@@ -87,15 +90,10 @@ fn dynamic_module(i: &mut Input) -> R<ModuleKind> {
     i.sptoken('{')?;
     i.spaces();
     let start = i.mark();
-    // CR claude for claude: [readability/low] This probe for the retired `sandbox`
-    // statement records `sandbox` among the tokens the parser expected. So a dynamic
-    // module with no sig, or with `source` written first, is refused "Expected sandbox
-    // or sig", naming a statement the language no longer has. Forget what the failed
-    // probe said (Input::hold before it, Input::drop_since after), or test for the word
-    // only after `sig` fails, so the error expects `sig` alone. probe:
-    // design/review-2026-11-16/repro/book-modules-udt-parser-expects-sandbox.gx
-    // (book-modules-udt-16)
-    if i.attempt(|i| i.word_space("sandbox")).is_ok() {
+    if i.rest()
+        .strip_prefix("sandbox")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
         return Err(i.refuse_from(
             start,
             start.pos,
@@ -153,8 +151,14 @@ fn one(seg: Option<Name>, rename: Option<Name>) -> UsePaths {
 fn use_group(i: &mut Input) -> R<UsePaths> {
     let start = i.mark();
     i.token('{')?;
-    let mut groups =
-        commented(i, &use_tree, ',', COMMA_WHY, &|i| i.token('}').map(drop), false)?;
+    let mut groups = commented(
+        i,
+        &|i| use_tree(i, true),
+        ',',
+        COMMA_WHY,
+        &|i| i.token('}').map(drop),
+        false,
+    )?;
     i.sptoken('}')?;
     let mut paths = UsePaths(LPooled::take());
     for (_, group) in groups.slots.drain(..) {
@@ -171,13 +175,13 @@ fn use_group(i: &mut Input) -> R<UsePaths> {
     Ok(paths)
 }
 
-fn use_path(i: &mut Input) -> R<UsePaths> {
+fn use_path(i: &mut Input, in_group: bool) -> R<UsePaths> {
     let start = i.mark();
     let seg = use_segment(i)?;
     let tail = i.optional(|i| {
         i.attempt(|i| {
             i.spstring("::")?;
-            use_tree(i)
+            use_tree(i, false)
         })
     })?;
     let rename = i.optional(|i| {
@@ -197,16 +201,10 @@ fn use_path(i: &mut Input) -> R<UsePaths> {
             end,
             "`as` renames a single imported name, not a group",
         )),
-        // CR claude for claude: [bug/low] This takes a final `self` as the module
-        // wherever it stands. `use m::self` checks as `use m`, and fmt rewrites it that
-        // way, though module_system.md gives `self` that meaning only in a group.
-        // Meanwhile `use {self}`, which is in a group, is refused with "`self` outside
-        // a use group". Accept a bare `self` only as a group item (use_group can pass
-        // that down to use_tree) and refuse it after `::`. Word the empty-path refusal
-        // as a group with no path for `self` to name. probe:
-        // design/review-2026-11-16/repro/x-rerun-5-use-self-outside-group.sh
-        // (x-rerun-5-07)
-        (None, rename) if seg.as_str() == "self" => Ok(one(None, rename)),
+        (None, rename) if seg.as_str() == "self" => match in_group {
+            true => Ok(one(None, rename)),
+            false => Err(i.refuse_from(start, seg.at.0, "`self` outside a use group")),
+        },
         (None, rename) => Ok(one(Some(seg), rename)),
         (Some(mut paths), None) => {
             for path in paths.0.iter_mut() {
@@ -220,7 +218,7 @@ fn use_path(i: &mut Input) -> R<UsePaths> {
     }
 }
 
-fn use_tree(i: &mut Input) -> R<UsePaths> {
+fn use_tree(i: &mut Input, in_group: bool) -> R<UsePaths> {
     i.knot(|i| {
         let mut comments = leading_comments(i, false)?;
         let mut paths = choice!(
@@ -231,7 +229,7 @@ fn use_tree(i: &mut Input) -> R<UsePaths> {
                 i.token('*')?;
                 Ok(one(Some(Name::written(literal!("*"), pos)), None))
             },
-            use_path
+            |i| use_path(i, in_group)
         )?;
         for c in comments.drain(..) {
             paths.comment(UseCommentKind::Above, c);
@@ -244,7 +242,7 @@ fn use_tree(i: &mut Input) -> R<UsePaths> {
 /// enforcing the positional rules, and assemble [`UseItem`]s.
 fn use_items(i: &mut Input) -> R<Arc<[UseItem]>> {
     let start = i.mark();
-    let mut paths = use_tree(i)?;
+    let mut paths = use_tree(i, false)?;
     let end = i.pos();
     for UsePath { segments: segs, rename, .. } in paths.0.iter_mut() {
         segs.reverse();
@@ -297,7 +295,7 @@ pub(super) fn use_module(i: &mut Input) -> R<Expr> {
 /// message, or None if legal.
 fn check_use_item(segs: &[Name]) -> Option<&'static str> {
     if segs.is_empty() {
-        return Some("`self` outside a use group");
+        return Some("`self` in a use group needs a path before `{..}`");
     }
     let lead = match segs[0].as_str() {
         "self" | "package" => 1,

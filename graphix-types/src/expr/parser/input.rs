@@ -1,6 +1,5 @@
 use super::state::{Effects, Info, Labels, Mode, State};
 use crate::{AddrMap, AddrSet, SourcePosition, expr::Expr, stack::ensure_sufficient};
-use compact_str::CompactString;
 use netidx_value::parser::{Expected, Failure};
 use poolshark::local::LPooled;
 
@@ -78,6 +77,8 @@ pub(super) struct Input<'a> {
     at: Mark,
     /// Printed data (`NaN`, a printed datetime) reads as a literal.
     pub(super) printed_data: bool,
+    /// Parsing a `.gxi` interface or a dynamic module's `sig { .. }`.
+    pub(super) in_sig: bool,
     pub(super) g: State,
     /// Lookaheads and probes in progress, whose expressions what follows
     /// them may read again.
@@ -101,7 +102,7 @@ macro_rules! choice {
                 let tried = inp.hold();
                 match inp.alt(&mut best, $alt) {
                     Ok(Some(v)) => {
-                        inp.drop_since(held);
+                        inp.drop_choice(held, tried);
                         break 'choice Ok(v);
                     }
                     Ok(None) => (),
@@ -118,11 +119,17 @@ macro_rules! choice {
 pub(super) use choice;
 
 impl<'a> Input<'a> {
-    pub(super) fn new(text: &'a str, mode: Mode, printed_data: bool) -> Self {
+    pub(super) fn new(
+        text: &'a str,
+        mode: Mode,
+        printed_data: bool,
+        in_sig: bool,
+    ) -> Self {
         Self {
             text,
             at: Mark::start(),
             printed_data,
+            in_sig,
             g: State::new(mode),
             speculating: 0,
             memo: LPooled::take(),
@@ -209,29 +216,35 @@ impl<'a> Input<'a> {
         }
     }
 
-    /// Forget what failures said since `held`: a parse that went on past
-    /// where it started absorbed them.
-    // CR claude for claude: [bug/low] Whether a list's separator is named as expected
-    // depends on whitespace and on the list's length. `[1` says "Expected `,` or `]`",
-    // but `[1 ` and `[1, 2` say "Expected `]`". `let x = 1)` says "Expected `;` or end
-    // of input", but `let x = 1 )` says "Expected end of input". Cause: this keeps a
-    // failed alternative's labels only when the alternative started at the reported
-    // offset. The separator's `sptoken`, like a binop's `attempt(spaces; ..)`, skips
-    // the whitespace inside its attempt, so its failure stands at that offset while its
-    // start does not. `Input::many` also forgets the stopping iteration once the run
-    // has read anything. Fix: decide by where the failure stood (`Fail::at`) rather
-    // than where the alternative started, drop `many`'s rule for a failure at the
-    // reported offset, and pin these pairs. probe:
-    // design/review-2026-11-16/repro/t-parser-a-expected-depends-on-space.sh
-    // (t-parser-a-05)
-    pub(super) fn drop_since(&mut self, held: Option<Held>) {
+    /// Forget what failures said since `held` unless the point of interest
+    /// `at_off` is the reported offset.
+    pub(super) fn drop_unless(&mut self, held: Option<Held>, at_off: usize) {
         if let Some(h) = held
-            && self.g.mode != Mode::Labels(h.start)
+            && self.g.mode != Mode::Labels(at_off)
         {
             let l = &mut self.g.labels;
             l.unexpected.truncate(h.unexpected);
             l.expected.truncate(h.expected);
             l.messages.truncate(h.messages);
+        }
+    }
+
+    /// Reconcile labels when a `choice!` alternative succeeds: if it consumed
+    /// input, drop earlier alternatives' labels and keep the winner's only at
+    /// the current offset; if it consumed nothing, keep earlier labels at the
+    /// reported offset.
+    pub(super) fn drop_choice(&mut self, held: Option<Held>, tried: Option<Held>) {
+        if let Some(h) = held
+            && self.at.off != h.start
+        {
+            if self.g.mode == Mode::Labels(self.at.off) {
+                self.drop_between(held, tried);
+            } else {
+                let l = &mut self.g.labels;
+                l.unexpected.truncate(h.unexpected);
+                l.expected.truncate(h.expected);
+                l.messages.truncate(h.messages);
+            }
         }
     }
 
@@ -287,22 +300,9 @@ impl<'a> Input<'a> {
     }
 
     /// A refusal here of what was read up to `pos`, saying why.
-    // CR claude for claude: [bug/low] This notes the reason and also labels the failure
-    // with it, so State::report prints the reason as the headline and again as a note
-    // at the same point. The summary an editor shows repeats it too. Affected: a
-    // one-tuple, a list pattern's suffix, flush in a seq, a duplicate fn-type argument,
-    // a block of one expression. refuse_from fails at its start and reports at the
-    // furthest point, so its headline is the generic 'could not continue' and the
-    // reason is only a note (struct fields unique, labeled before positional). Only a
-    // type list's refusal leads with its reason and says it once, and only
-    // a_refused_type_list_leads_with_its_reason pins that. a_refusal_says_why,
-    // a_one_element_tuple_is_refused and a_fn_type_names_each_argument_once check
-    // msg.contains(why), which both shapes pass. Make State::report lead with a
-    // refusal's reason for both helpers and drop a note that repeats the headline. Then
-    // assert the reason once under its header in those tests. probe:
-    // design/review-2026-11-16/repro/tests-parser-reason-twice.sh (tests-parser-02)
     pub(super) fn refuse(&mut self, pos: SourcePosition, why: &'static str) -> Fail {
-        self.g.note_reason(pos, None, || CompactString::const_new(why));
+        self.g.note_furthest(self.at.pos);
+        self.g.note_read(pos, self.at.pos, why);
         self.because(why)
     }
 
@@ -313,14 +313,9 @@ impl<'a> Input<'a> {
         pos: SourcePosition,
         why: &'static str,
     ) -> Fail {
-        self.g.note_reason(pos, None, || CompactString::const_new(why));
-        self.because_at(start, why)
-    }
-
-    /// A refusal of something read before the input's point, at `pos`.
-    pub(super) fn refuse_read(&mut self, pos: SourcePosition, why: &'static str) -> Fail {
+        self.g.note_furthest(self.at.pos);
         self.g.note_read(pos, self.at.pos, why);
-        self.because(why)
+        self.because_at(start, why)
     }
 
     pub(super) fn token(&mut self, c: char) -> R<char> {
@@ -472,11 +467,11 @@ impl<'a> Input<'a> {
         let held = self.hold();
         match f(self) {
             Ok(v) => {
-                self.drop_since(held);
+                self.drop_unless(held, self.at.off);
                 Ok(Some(v))
             }
             Err(e) if !e.fatal && !self.moved(&m) => {
-                self.drop_since(held);
+                self.drop_unless(held, e.at.off);
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -510,19 +505,10 @@ impl<'a> Input<'a> {
         mut f: impl FnMut(&mut Self) -> R<T>,
         mut each: impl FnMut(T),
     ) -> R<()> {
-        let start = self.at.off;
         loop {
-            let held = self.hold();
             match self.optional(&mut f)? {
                 Some(v) => each(v),
-                None => {
-                    // what stopped a run that read something is no
-                    // alternative to what follows it
-                    if self.at.off != start {
-                        self.drop_between(held, self.hold())
-                    }
-                    return Ok(());
-                }
+                None => return Ok(()),
             }
         }
     }
@@ -533,7 +519,7 @@ impl<'a> Input<'a> {
         let held = self.hold();
         let r = self.speculate(f);
         if r.is_ok() {
-            self.drop_since(held)
+            self.drop_unless(held, m.off)
         }
         if r.as_ref().is_ok() || r.as_ref().is_err_and(|e| !e.fatal) {
             self.at = m

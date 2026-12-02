@@ -1,13 +1,12 @@
 use super::{
-    COMMA_WHY, Commentable,
+    COMMA_WHY, Commentable, NoteReserved,
     arithexp::mutability,
-    choice, comma_items, commented, decorate, expr, fname,
+    choice, comma_items, commented, decorate, expr, fname_noting,
     input::{Input, R},
     keyword, leading_comments, leading_decorations, name,
     patternexp::structure_pattern,
     sep_by_tok,
-    typexp::flatten_bounds,
-    typexp::{tvar_bound, typ},
+    typexp::{flatten_bounds, tvar_bound, typ},
 };
 use crate::{
     SourcePosition,
@@ -20,29 +19,30 @@ use arcstr::{ArcStr, literal};
 use poolshark::local::LPooled;
 use triomphe::Arc;
 
-fn applyarg(i: &mut Input) -> R<(Option<ArcStr>, Expr)> {
+fn applyarg(i: &mut Input) -> R<(Option<(ArcStr, SourcePosition)>, Expr)> {
     let leading = leading_decorations(i)?;
     let (label, e) = choice!(
         i,
         // `#name` alone passes the variable of that name
         // `#[` is an attribute on a positional argument
         |i| {
+            let hash_pos = i.pos();
             i.attempt(|i| {
                 i.token('#')?;
                 i.not_followed_by(|i| i.token('['))
             })?;
             let pos = i.pos();
-            let name = fname(i)?;
+            let name = fname_noting(i, NoteReserved::All)?;
             let end = i.pos();
             i.spaces();
             match i.optional(|i| {
                 i.token(':')?;
                 expr(i)
             })? {
-                Some(e) => Ok((Some(name), e)),
+                Some(e) => Ok((Some((name, hash_pos)), e)),
                 None => {
                     let e = ExprKind::Ref { name: [name.clone()].into() };
-                    Ok((Some(name), e.to_expr(pos).ending(end)))
+                    Ok((Some((name, hash_pos)), e.to_expr(pos).ending(end)))
                 }
             }
         },
@@ -57,13 +57,15 @@ pub(super) fn apply_args(i: &mut Input) -> R<LPooled<Vec<(Option<ArcStr>, Expr)>
     let start = i.mark();
     i.token('(')?;
     i.spaces();
-    let (args, _) = comma_items(i, &applyarg, &|i| i.token(')').map(drop), true)?;
+    let (mut args, _) = comma_items(i, &applyarg, &|i| i.token(')').map(drop), true)?;
     i.sptoken(')')?;
-    let end = i.pos();
-    match labeled_first(args.iter().map(|(l, _)| l.is_some())) {
-        true => Ok(args),
-        false => Err(i.refuse_from(start, end, LABELED_FIRST)),
+    if let Some(at) = misplaced_labeled(args.iter().map(|(l, e)| match l {
+        Some((_, pos)) => (true, *pos),
+        None => (false, e.pos),
+    })) {
+        return Err(i.refuse_from(start, at, LABELED_FIRST));
     }
+    Ok(args.drain(..).map(|(l, e)| (l.map(|(n, _)| n), e)).collect())
 }
 
 fn lambda_arg(i: &mut Input) -> R<Arg> {
@@ -145,10 +147,12 @@ fn lambda_args(i: &mut Input) -> R<LambdaArgs> {
         vargs = Some(arg.constraint);
         vargs_comments = arg.comments;
     }
-    match labeled_first(args.iter().map(|a| a.kind.is_labeled())) {
-        true => Ok((args, vargs, vargs_comments, Comments::of(listed.below.drain(..)))),
-        false => Err(i.refuse_from(start, end, LABELED_FIRST)),
+    if let Some(at) =
+        misplaced_labeled(args.iter().map(|a| (a.kind.is_labeled(), a.pos.0)))
+    {
+        return Err(i.refuse_from(start, at, LABELED_FIRST));
     }
+    Ok((args, vargs, vargs_comments, Comments::of(listed.below.drain(..))))
 }
 
 /// `'name`, a builtin: a type variable heading a lambda is bounded
@@ -156,7 +160,7 @@ fn lambda_args(i: &mut Input) -> R<LambdaArgs> {
 fn builtin_name(i: &mut Input) -> R<ArcStr> {
     i.attempt(|i| {
         i.token('\'')?;
-        let name = fname(i)?;
+        let name = fname_noting(i, NoteReserved::All)?;
         i.not_followed_by(|i| i.sptoken(':'))?;
         Ok(name)
     })
@@ -175,18 +179,16 @@ pub(super) fn lambda(i: &mut Input) -> R<Expr> {
     let (mut args, vargs, vargs_comments, below) = lambda_args(i)?;
     i.sptoken('|')?;
     let rtype = i.optional(|i| {
-        i.attempt(|i| {
-            i.spstring("->")?;
-            typ(i)
-        })
+        i.attempt(|i| i.spstring("->"))?;
+        typ(i)
     })?;
     let throws = i.optional(|i| {
         i.attempt(|i| {
             i.spaces1()?;
             i.word_space("throws")?;
-            i.spaces();
-            typ(i)
-        })
+            Ok(i.spaces())
+        })?;
+        typ(i)
     })?;
     i.spaces();
     let body = choice!(i, |i| builtin_name(i).map(LambdaBody::Builtin), |i| expr(i)
@@ -239,23 +241,19 @@ pub(super) fn any_lambda(i: &mut Input) -> R<Expr> {
     choice!(i, byref_lambda, lambda)
 }
 
-/// Whether every labeled item stands before every positional one.
-// CR claude for claude: [test-gap/low] This rule's refusal has no pin at any of its
-// three sites (apply_args, the lambda formals, typexp's fn type): no test or refused
-// fence holds LABELED_FIRST's text, so deleting any of the checks passes the gate. None
-// of the sites reports at the labeled item that follows a positional one. A call's
-// caret stands on its `)` with the note a column past it, a lambda's on its closing
-// `|`, and a fn type's after its return type. Refuse from the first labeled item after
-// a positional one, leading with LABELED_FIRST, and pin the three forms in
-// parser/test.rs with that item's column. probe:
-// design/review-2026-11-16/repro/tests-parser-labeled-first.sh (tests-parser-03)
-pub(super) fn labeled_first(labeled: impl IntoIterator<Item = bool>) -> bool {
+/// The position of the first labeled item that follows a positional one,
+/// if any.
+pub(super) fn misplaced_labeled(
+    items: impl IntoIterator<Item = (bool, SourcePosition)>,
+) -> Option<SourcePosition> {
     let mut positional = false;
-    labeled.into_iter().all(|labeled| {
-        let ok = !(labeled && positional);
+    for (labeled, pos) in items {
+        if labeled && positional {
+            return Some(pos);
+        }
         positional |= !labeled;
-        ok
-    })
+    }
+    None
 }
 
 pub(super) const LABELED_FIRST: &str = "labeled arguments come before positional ones";

@@ -39,7 +39,7 @@ pub(super) fn idx(i: &mut Input) -> R<Value> {
     i.take_while1(|c| c.is_ascii_digit())?;
     match i.since(&m).parse::<i64>() {
         Ok(n) => Ok(Value::I64(n)),
-        Err(_) => Err(i.because("expected int")),
+        Err(_) => Err(i.fail()),
     }
 }
 

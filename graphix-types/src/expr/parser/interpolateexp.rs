@@ -79,28 +79,23 @@ fn spliced(i: &mut Input, e: Expr, end: SourcePosition) -> R<Intp> {
 }
 
 fn interp_part(i: &mut Input) -> R<Intp> {
-    i.attempt(|i| {
-        i.token('[')?;
-        let e = expr(i)?;
+    let pos = i.pos();
+    i.token('[')?;
+    let r = expr(i).and_then(|e| {
         let end = i.pos();
         i.sptoken(']')?;
         spliced(i, e, end)
-    })
-}
-
-// A `[` that opens no well-formed `[expr]` ends the string parse; the note
-// names the escape.
-fn bracket_note(i: &mut Input) -> R<Intp> {
-    let pos = i.pos();
-    i.token('[')?;
-    i.g.note_reason(pos, None, || {
-        CompactString::const_new(
-            "`[` opens an interpolated expression inside a string; write \
-             `\\[` for a literal bracket (or a \"\"\"template\"\"\", where \
-             brackets are plain text)",
-        )
     });
-    Err(i.unexpected("string interpolation"))
+    if r.is_err() {
+        i.g.note_reason(pos, None, || {
+            CompactString::const_new(
+                "`[` opens an interpolated expression inside a string; write \
+                 `\\[` for a literal bracket (or a \"\"\"template\"\"\", where \
+                 brackets are plain text)",
+            )
+        });
+    }
+    r
 }
 
 fn chunk_part(i: &mut Input) -> R<Intp> {
@@ -130,29 +125,28 @@ fn triple_run(i: &mut Input) -> R<Intp> {
     Ok(Intp::Lit(pos, i.pos(), CompactString::from(s)))
 }
 
-// CR claude for claude: [bug/low] A bad escape in a template is reported at its `\` as
-// "Unexpected `\` / Expected \"\"\"" (`"""a\qb"""`, `"""a\]b"""`). A quoted string
-// reports the char after the `\` and lists the escapes it could be. Cause: the
-// `attempt` around the `\` and its char rolls the failure back to the `\`, the run
-// ends, and only the closer is expected. Fix: read the `\` outside the attempt, so the
-// failure stands at the escape char with the escapes listed (`splice_part` already
-// takes `\[` first), and add a note that `\]` is no escape in a template. probe:
-// design/review-2026-11-16/repro/t-parser-a-template-escape.sh (t-parser-a-03)
 fn triple_escape(i: &mut Input) -> R<Intp> {
     const ESCAPES: [(char, char); 6] =
         [('n', '\n'), ('r', '\r'), ('t', '\t'), ('0', '\0'), ('"', '"'), ('\\', '\\')];
     let pos = i.pos();
-    let c = i.attempt(|i| {
-        i.token('\\')?;
-        let mut best = None;
-        for (t, c) in ESCAPES {
-            if i.alt(&mut best, |i| i.token(t))?.is_some() {
-                return Ok(c);
-            }
+    i.token('\\')?;
+    let esc_pos = i.pos();
+    if i.peek() == Some(']') {
+        i.g.note_reason(esc_pos, Some(1), || {
+            CompactString::const_new(
+                "`\\]` is not an escape in a \"\"\"template\"\"\" (brackets are plain text)",
+            )
+        });
+    }
+    let mut best = None;
+    for (t, c) in ESCAPES {
+        if i.alt(&mut best, |i| i.token(t))?.is_some() {
+            return Ok(Intp::Lit(pos, i.pos(), CompactString::from_iter([c])));
         }
-        Err(best.unwrap())
-    })?;
-    Ok(Intp::Lit(pos, i.pos(), CompactString::from_iter([c])))
+    }
+    // `\[` is taken by `splice_part` ahead of us; list `[` among the valid escapes too
+    let _ = i.alt(&mut best, |i| i.token('['));
+    Err(best.unwrap())
 }
 
 fn triple_quote(i: &mut Input) -> R<Intp> {
@@ -181,7 +175,7 @@ fn single(i: &mut Input) -> R<Expr> {
     let pos = i.pos();
     i.token('"')?;
     let mut toks: LPooled<Vec<Intp>> = LPooled::take();
-    i.many(|i| choice!(i, interp_part, chunk_part, bracket_note), |t| toks.push(t))?;
+    i.many(|i| choice!(i, interp_part, chunk_part), |t| toks.push(t))?;
     i.token('"')?;
     Ok(finish(pos, toks))
 }

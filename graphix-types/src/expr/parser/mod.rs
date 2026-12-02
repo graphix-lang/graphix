@@ -35,10 +35,13 @@ mod typexp;
 #[cfg(test)]
 mod test;
 
-pub use state::{DEFAULT_MAX_NESTING, ParseFailure, max_nesting, set_max_nesting};
+pub use state::{
+    DEFAULT_MAX_NESTING, ParseFailure, blank_strings_and_comments, max_nesting,
+    set_max_nesting,
+};
 
 use input::{Input, Mark, R, choice};
-use state::Mode;
+use state::{Info, Mode};
 
 /// A list item's parser.
 type Item<'t, O> = &'t dyn Fn(&mut Input) -> R<O>;
@@ -165,7 +168,7 @@ fn comment_line(i: &mut Input, docs: bool) -> R<(ArcStr, bool)> {
             }
             true if docs => return Err(i.unexpected("doc comment")),
             true => {
-                note_doc_in_gx(i, m.pos);
+                note_doc_disallowed(i, m.pos);
                 return Err(i.unexpected("doc comment"));
             }
             false => (),
@@ -189,7 +192,7 @@ fn leading_comments(i: &mut Input, docs: bool) -> R<LPooled<Vec<Comment>>> {
 fn attribute(i: &mut Input) -> R<Attr> {
     i.attempt(|i| i.string("#["))?;
     i.spaces();
-    let name = fname(i)?;
+    let name = fname_noting(i, NoteReserved::All)?;
     i.spaces();
     let args = i.optional(|i| {
         i.token('(')?;
@@ -283,23 +286,21 @@ fn doc_comment(i: &mut Input) -> R<Doc> {
 }
 
 /// An identifier: a first char by case, then letters, digits and `_`.
-// CR claude for claude: [readability/low] Where an expression is expected, the Expected
-// list never names a name, the commonest thing that stands there, because this fails
-// through `take_while1`'s `mismatch`, which expects nothing. The list also names `r`
-// (the first char `raw_string` reads, as if `r` alone were a token), shows a variant's
-// backtick as ``` (`Info::Token`'s "`{c}`" around a backtick), and names `package`,
-// `self` and `super`. `let x = 1 + ;` lists "... `!`, `r`, [<, ..., seq, ```, cast,
-// ..., package, self or super". Fix: expect "a name" here ("a type name" with `cap`),
-// have `raw_string` check its opener quietly or expect "a raw string", and render a
-// backtick token so it reads as one. Re-bless
-// `source_error_does_not_expect_printed_data`. probe:
-// design/review-2026-11-16/repro/t-parser-a-expected-list-names.sh (t-parser-a-06)
 fn ident_str<'a>(i: &mut Input<'a>, cap: bool) -> R<&'a str> {
     let m = i.mark();
-    i.take_while1(|c| match cap {
+    let initial = |c: char| match cap {
         true => c.is_uppercase(),
         false => is_value_initial(c),
-    })?;
+    };
+    match i.peek() {
+        Some(c) if initial(c) => {
+            i.bump();
+        }
+        _ => {
+            let what = if cap { "a type name" } else { "a name" };
+            return Err(i.expect(Info::text(what)));
+        }
+    }
     i.take_while(|c| c.is_alphanumeric() || c == '_');
     Ok(i.since(&m))
 }
@@ -308,43 +309,45 @@ fn ident(i: &mut Input, cap: bool) -> R<ArcStr> {
     ident_str(i, cap).map(ArcStr::from)
 }
 
-fn fname(i: &mut Input) -> R<ArcStr> {
-    fname_noting(i, true)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteReserved {
+    /// Never note a reserved word (type path segments, `name@` probe).
+    Never,
+    /// Note non-construct reserved words only (value paths, where a construct
+    /// keyword may legitimately begin a construct).
+    NonConstruct,
+    /// Note every reserved word (binding positions).
+    All,
 }
 
-/// [`fname`]; a refused reserved word is noted only when `note`, since a
-/// type path's segment is never a binding and a pattern head probes one.
-// CR claude for claude: [bug/low] A construct keyword written as a binding name
-// (`|type| 1`, `let (a, select) = ..`, `f(#type: 1)`) is refused with the caret one
-// past the word, often as "Unexpected `|`" or "Unexpected `)`", and no note names the
-// word. A non-construct word (`|abort|`) gets "`abort` is a reserved word" at the word,
-// but its caret is past the word too. Cause: the refusal is `because` at the input's
-// point after `ident_str`, and the note skips `Keyword::Construct` for every caller,
-// binding positions included, where no construct can start. Fix: refuse at the word's
-// start (`because_at` its mark), and note the word whatever its kind when the caller is
-// a binding position (`name`, the parameter and labeled-argument sites). probe:
-// design/review-2026-11-16/repro/t-parser-a-construct-keyword-binding.sh
-// (t-parser-a-04)
-fn fname_noting(i: &mut Input, note: bool) -> R<ArcStr> {
-    let pos = i.pos();
+fn fname(i: &mut Input) -> R<ArcStr> {
+    fname_noting(i, NoteReserved::NonConstruct)
+}
+
+/// [`fname`]; `note` controls which refused reserved words record a note.
+fn fname_noting(i: &mut Input, note: NoteReserved) -> R<ArcStr> {
+    let start = i.mark();
     let s = ident_str(i, false)?;
     if !is_reserved_binding(s) {
         return Ok(ArcStr::from(s));
     }
-    // Probing a statement's first token as a name is ordinary parsing;
-    // only words that never begin a construct earn a note.
-    if note && KEYWORDS.get(s) != Some(&Keyword::Construct) {
-        i.g.note_reason(pos, Some(s.chars().count()), || {
+    let should_note = match note {
+        NoteReserved::Never => false,
+        NoteReserved::NonConstruct => KEYWORDS.get(s) != Some(&Keyword::Construct),
+        NoteReserved::All => true,
+    };
+    if should_note {
+        i.g.note_reason(start.pos, Some(s.chars().count()), || {
             format_compact!("`{s}` is a reserved word and cannot be used as a name")
         });
     }
-    Err(i.because("can't use keyword as a function or variable name"))
+    Err(i.because_at(start, "can't use keyword as a function or variable name"))
 }
 
 /// A binding name and where it stands.
 fn name(i: &mut Input) -> R<Name> {
     let pos = i.pos();
-    fname(i).map(|n| Name::written(n, pos))
+    fname_noting(i, NoteReserved::All).map(|n| Name::written(n, pos))
 }
 
 fn spname(i: &mut Input) -> R<Name> {
@@ -465,20 +468,18 @@ fn separator_eol(i: &mut Input, sep: char, why: &'static str) -> R<Option<EolCom
 }
 
 /// Note why a `///` is refused where no doc can stand.
-// CR claude for claude: [readability/medium] This note assumes the file is a .gx, but
-// comment_line reaches it inside a .gxi too: a `///` above a type definition's struct
-// field or a use-group item in a .gxi is told "legal only in a .gxi interface file; a
-// .gx file comments with `//`". Say where a doc may stand (above an interface item or a
-// trait method; a field or an import takes `//`), or pass parse_sig's mode so the .gx
-// wording is used only in a .gx. probe:
-// design/review-2026-11-16/repro/t-parser-b-doc-in-gxi-field.sh (t-parser-b-03)
-fn note_doc_in_gx(i: &mut Input, pos: SourcePosition) {
-    i.g.note_reason(pos, None, || {
-        CompactString::const_new(
+fn note_doc_disallowed(i: &mut Input, pos: SourcePosition) {
+    let msg = match i.in_sig {
+        true => {
+            "`///` is a doc comment, legal only above an interface item or a trait \
+             method; use `//` here"
+        }
+        false => {
             "`///` is a doc comment, legal only in a .gxi interface file; a .gx file \
-             comments with `//`",
-        )
-    })
+             comments with `//`"
+        }
+    };
+    i.g.note_reason(pos, None, || CompactString::const_new(msg))
 }
 
 /// A `//` comment ending a line after code, its text kept verbatim. One
@@ -491,7 +492,7 @@ fn eol_comment(i: &mut Input) -> R<Option<EolComment>> {
             let m = i.mark();
             match comment_open(i)? {
                 true => {
-                    note_doc_in_gx(i, m.pos);
+                    note_doc_disallowed(i, m.pos);
                     Err(i.unexpected("doc comment"))
                 }
                 false if i.starts_line_at(&m) => Err(i.unexpected("comment")),
@@ -717,11 +718,14 @@ fn letbind(i: &mut Input) -> R<Expr> {
 }
 
 fn connect(i: &mut Input) -> R<Expr> {
-    let pos = i.pos();
-    let deref = i.optional(|i| i.token('*'))?.is_some();
-    i.spaces();
-    let at = i.pos();
-    let name = connect_target(i)?;
+    let (pos, deref, at, name) = i.attempt(|i| {
+        let pos = i.pos();
+        let deref = i.optional(|i| i.token('*'))?.is_some();
+        i.spaces();
+        let at = i.pos();
+        let name = connect_target(i)?;
+        Ok((pos, deref, at, name))
+    })?;
     let e = expr(i)?;
     Ok(ExprKind::Connect { name, at: WrittenAt(at), value: Arc::new(e), deref }
         .to_expr(pos))
@@ -812,17 +816,6 @@ fn printed_scalar(i: &mut Input) -> R<Value> {
     Ok(v)
 }
 
-// CR claude for claude: [bug/low] The diagnostic arms here say things where they do not
-// apply. After an in-range integer the report reads "Unexpected integer literal"
-// (`int_range_note` always fails with `unexpected`) and "Expected .." (the slice-bound
-// arm's `look_ahead(string(".."))`). So `let x = 5ms;` says "Unexpected `m` /
-// Unexpected integer literal / Expected ..", where `5.0ms` says "Unexpected `m`". An
-// out-of-range integer adds `arrayexp::idx`'s "expected int". Every expression position
-// lists "duration:" next to "a value" (the `string` in `duration_unit_note`). Fix: make
-// the arms quiet where they have nothing to say. Test `..` and `duration:` with
-// `rest().starts_with`. Fail `idx`'s overflow and an in-range `int_range_note` with
-// `fail()`, keeping the range note. probe:
-// design/review-2026-11-16/repro/t-parser-a-literal-arm-labels.sh (t-parser-a-02)
 fn literal(i: &mut Input) -> R<Expr> {
     choice!(
         i,
@@ -831,7 +824,9 @@ fn literal(i: &mut Input) -> R<Expr> {
         |i| i.attempt(|i| {
             let pos = i.pos();
             let v = arrayexp::idx(i)?;
-            i.look_ahead(|i| i.string(".."))?;
+            if !i.rest().starts_with("..") {
+                return Err(i.fail());
+            }
             Ok(ExprKind::Constant(v).to_expr(pos))
         }),
         |i| i.attempt(|i| {
@@ -876,31 +871,42 @@ const INT_TYPES: [(&str, fn(&str) -> bool); 12] = [
 /// its type's range names the type, since the value parser fails without
 /// a reason.
 fn int_range_note<O>(i: &mut Input) -> R<O> {
-    let pos = i.pos();
-    let typ = i.optional(|i| {
-        i.attempt(|i| {
-            let t = i.take_while1(|c| c.is_ascii_alphanumeric())?;
-            let Some(typ) = INT_TYPES.iter().find(|(n, _)| *n == t) else {
-                return Err(i.mismatch());
-            };
-            i.token(':')?;
-            Ok(typ)
-        })
-    })?;
-    let m = i.mark();
-    i.optional(|i| i.token('-'))?;
-    i.take_while1(|c| c.is_ascii_digit())?;
-    let int = i.since(&m);
-    i.not_followed_by(|i| i.token('.'))?;
-    let (name, fits) = typ.unwrap_or(&INT_TYPES[0]);
-    if !fits(int) {
-        let len = typ.map_or(0, |(t, _)| t.len() + 1) + int.len();
-        let end = i.pos();
-        i.g.note_literal_reason(pos, end, Some(len), || {
-            format_compact!("`{int}` is out of the range of {name}")
-        });
-    }
-    Err(i.unexpected("integer literal"))
+    let start = i.mark();
+    i.g.quiet += 1;
+    let r = (|| -> R<()> {
+        let typ = i.optional(|i| {
+            i.attempt(|i| {
+                let t = i.take_while1(|c| c.is_ascii_alphanumeric())?;
+                let Some(typ) = INT_TYPES.iter().find(|(n, _)| *n == t) else {
+                    return Err(i.fail());
+                };
+                i.spaces();
+                i.token(':')?;
+                i.spaces();
+                Ok(typ)
+            })
+        })?;
+        let m = i.mark();
+        i.optional(|i| i.token('-'))?;
+        i.take_while1(|c| c.is_ascii_digit())?;
+        let int = i.since(&m);
+        i.not_followed_by(|i| i.token('.'))?;
+        let (name, fits) = typ.unwrap_or(&INT_TYPES[0]);
+        if !fits(int) {
+            let len = i.since(&start).chars().count();
+            let end = i.pos();
+            i.g.note_literal_reason(start.pos, end, Some(len), || {
+                format_compact!("`{int}` is out of the range of {name}")
+            });
+        }
+        Ok(())
+    })();
+    let e = match r {
+        Ok(()) => i.fail(),
+        Err(e) => e,
+    };
+    i.g.quiet -= 1;
+    Err(e)
 }
 
 /// `v`, unless it is a float literal out of its type's range, which
@@ -933,33 +939,47 @@ fn finite(i: &mut Input, start: Mark, v: Value) -> R<Value> {
 /// read as the value parser reads it, an exponent (`e`, `-`, digits)
 /// included.
 fn duration_unit_note<O>(i: &mut Input) -> R<O> {
-    i.attempt(|i| i.string("duration:"))?;
-    let start = i.pos();
-    let m = i.mark();
-    i.take_while1(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '+')?;
-    i.optional(|i| {
-        i.attempt(|i| {
-            i.token('e')?;
-            i.optional(|i| i.token('-'))?;
-            i.take_while1(|c| c.is_ascii_digit())
-        })
-    })?;
-    let n = i.since(&m);
-    let pos = i.pos();
-    let unit = i.take_while1(char::is_alphabetic)?;
-    if duration_of("0", unit).is_none() {
-        i.g.note_reason(pos, None, || {
-            format_compact!(
-                "`{unit}` is not a duration unit; the units are ns, us (or µs), \
-                 ms, s, m, h, d, M and y (`duration:30.m`)"
-            )
-        });
-    } else if n.parse::<f64>().is_ok() && duration_of(n, unit).is_none() {
-        i.g.note_reason(start, Some(n.len() + unit.len()), || {
-            format_compact!("`{n}{unit}` is negative or longer than the longest duration")
-        });
+    if !i.rest().starts_with("duration:") {
+        return Err(i.fail());
     }
-    Err(i.unexpected("duration literal"))
+    i.g.quiet += 1;
+    let r = (|| -> R<()> {
+        i.string("duration:")?;
+        let start = i.pos();
+        let m = i.mark();
+        i.take_while1(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '+')?;
+        i.optional(|i| {
+            i.attempt(|i| {
+                i.token('e')?;
+                i.optional(|i| i.token('-'))?;
+                i.take_while1(|c| c.is_ascii_digit())
+            })
+        })?;
+        let n = i.since(&m);
+        let pos = i.pos();
+        let unit = i.take_while1(char::is_alphabetic)?;
+        if duration_of("0", unit).is_none() {
+            i.g.note_reason(pos, None, || {
+                format_compact!(
+                    "`{unit}` is not a duration unit; the units are ns, us (or µs), \
+                     ms, s, m, h, d, M and y (`duration:30.m`)"
+                )
+            });
+        } else if n.parse::<f64>().is_ok() && duration_of(n, unit).is_none() {
+            i.g.note_reason(start, Some(n.len() + unit.len()), || {
+                format_compact!(
+                    "`{n}{unit}` is negative or longer than the longest duration"
+                )
+            });
+        }
+        Ok(())
+    })();
+    let e = match r {
+        Ok(()) => i.fail(),
+        Err(e) => e,
+    };
+    i.g.quiet -= 1;
+    Err(e)
 }
 
 /// A value path: `x`, `m::x`, `Trait::m` (an uppercase interior
@@ -999,12 +1019,19 @@ fn reference(i: &mut Input) -> R<Expr> {
 /// `"` followed by the opener's hash count.
 fn raw_string(i: &mut Input) -> R<Expr> {
     let pos = i.pos();
-    let n = i.attempt(|i| {
-        i.token('r')?;
-        let n = i.take_while(|c| c == '#').len();
-        i.token('"')?;
-        Ok(n)
-    })?;
+    let rest = i.rest();
+    let Some(after_r) = rest.strip_prefix('r') else {
+        return Err(i.expect(Info::text("a raw string")));
+    };
+    let n = after_r.bytes().take_while(|b| *b == b'#').count();
+    if !after_r.as_bytes().get(n).is_some_and(|b| *b == b'"') {
+        return Err(i.expect(Info::text("a raw string")));
+    }
+    i.bump();
+    for _ in 0..n {
+        i.bump();
+    }
+    i.bump();
     let m = i.mark();
     while let Some(c) = i.peek() {
         if c == '"' && n <= i.rest()[1..].bytes().take_while(|b| *b == b'#').count() {
@@ -1058,34 +1085,44 @@ fn seq_clause(i: &mut Input, name: &'static str, first: bool) -> R<Arc<Expr>> {
     Ok(Arc::new(e))
 }
 
+/// Whether a seq trigger starts here (not EOF, `{`, `abort(`, or `flush(`).
+fn seq_trigger_ahead(i: &mut Input) -> R<()> {
+    i.look_ahead(|i| {
+        i.attempt(|i| {
+            i.spaces();
+            if i.peek().is_none() {
+                return Err(i.fail());
+            }
+            i.not_followed_by(|i| i.token('{'))?;
+            i.not_followed_by(|i| {
+                i.attempt(|i| {
+                    choice!(i, |i| i.string("abort"), |i| i.string("flush"))?;
+                    i.sptoken('(')
+                })
+            })
+        })
+    })
+}
+
 /// A seq's trigger: an operator expression, bare (a `{` ahead is the
 /// body), or `let pattern = ` one.
 fn seq_trigger(i: &mut Input) -> R<SeqTrigger> {
-    i.attempt(|i| {
-        i.spaces();
-        i.not_followed_by(|i| i.token('{'))?;
-        i.not_followed_by(|i| {
-            i.attempt(|i| {
-                choice!(i, |i| i.string("abort"), |i| i.string("flush"))?;
-                i.sptoken('(')
-            })
-        })?;
-        choice!(
-            i,
-            |i| {
-                let b = letbind_with(i, |i| arithexp::arith(i, false))?;
-                let pos = i.pos();
-                match b.rec {
-                    true => Err(i.refuse(
-                        pos,
-                        "a seq trigger cannot be rec: it has no self to recurse on",
-                    )),
-                    false => Ok(SeqTrigger::Bind(Arc::new(b))),
-                }
-            },
-            |i| arithexp::arith(i, false).map(|e| SeqTrigger::Expr(Arc::new(e)))
-        )
-    })
+    seq_trigger_ahead(i)?;
+    choice!(
+        i,
+        |i| {
+            let b = letbind_with(i, |i| arithexp::arith(i, false))?;
+            let pos = i.pos();
+            match b.rec {
+                true => Err(i.refuse(
+                    pos,
+                    "a seq trigger cannot be rec: it has no self to recurse on",
+                )),
+                false => Ok(SeqTrigger::Bind(Arc::new(b))),
+            }
+        },
+        |i| arithexp::arith(i, false).map(|e| SeqTrigger::Expr(Arc::new(e)))
+    )
 }
 
 /// The head of a seq, in order: `[trigger][; abort(e)][; flush(e)]`.
@@ -1093,6 +1130,7 @@ fn seq_head(
     i: &mut Input,
     queued: bool,
 ) -> R<(SeqKind, Option<SeqTrigger>, Option<Arc<Expr>>)> {
+    i.spaces();
     let trigger = i.optional(seq_trigger)?;
     let first = trigger.is_none();
     let abort = i.optional(|i| seq_clause(i, "abort", first))?;
@@ -1115,6 +1153,7 @@ fn seq_head(
 
 /// The head of an on block: the event that clocks it, with no clauses.
 fn on_head(i: &mut Input) -> R<(SeqKind, Option<SeqTrigger>, Option<Arc<Expr>>)> {
+    i.spaces();
     let at = i.pos();
     match i.optional(seq_trigger)? {
         Some(clock) => Ok((SeqKind::On, Some(clock), None)),
@@ -1129,6 +1168,7 @@ fn on_head(i: &mut Input) -> R<(SeqKind, Option<SeqTrigger>, Option<Arc<Expr>>)>
 /// The head of a fresh block: the event it starts over at, with no
 /// clauses.
 fn fresh_head(i: &mut Input) -> R<(SeqKind, Option<SeqTrigger>, Option<Arc<Expr>>)> {
+    i.spaces();
     let at = i.pos();
     match i.optional(seq_trigger)? {
         Some(event) => Ok((SeqKind::Fresh, Some(event), None)),
@@ -1227,10 +1267,7 @@ fn struct_field(i: &mut Input) -> R<(ArcStr, Expr)> {
         None if is_reserved_binding(&name) => {
             const WHY: &str =
                 "a reserved word field needs the explicit `name: value` form";
-            let span = Some(name.chars().count());
-            i.g.note_reason(pos, span, || CompactString::const_new(WHY));
-            i.g.note_furthest(pos);
-            return Err(i.because(WHY));
+            return Err(i.refuse_from(start, pos, WHY));
         }
         None => {
             let name = ModPath::from([name.clone()]);
@@ -1255,11 +1292,14 @@ fn struct_fields(i: &mut Input) -> R<LPooled<Vec<(ArcStr, Expr)>>> {
 }
 
 /// A struct literal's start: its first field's name and what may follow
-/// a field's name.
-fn struct_head(i: &mut Input) -> R<()> {
+/// a field's name. Returns whether the brace is unambiguously a struct
+/// (true), or could also be a block/map starting with a typed literal
+/// like `{ duration:1.0s; 42 }` (false).
+fn struct_head(i: &mut Input) -> R<bool> {
     i.token('{')?;
     leading_decorations(i)?;
-    ident_str(i, false)?;
+    let rest_from_name = i.rest();
+    let name = ident_str(i, false)?;
     i.spaces();
     i.many(
         |i| {
@@ -1271,7 +1311,22 @@ fn struct_head(i: &mut Input) -> R<()> {
         },
         drop,
     )?;
-    i.satisfy(|c| matches!(c, ':' | ',' | '}')).map(drop)
+    let sep = i.satisfy(|c| matches!(c, ':' | ',' | '}'))?;
+    match sep {
+        ':' => {
+            i.not_followed_by(|i| i.token(':'))?;
+            let maybe_typed_lit = match value_parser::value(rest_from_name) {
+                Ok((_, used)) => {
+                    let after = rest_from_name[used..].trim_start();
+                    !after.is_empty() && !after.starts_with([',', '}', ')'])
+                }
+                Err(_) => false,
+            };
+            Ok(!maybe_typed_lit)
+        }
+        '}' if is_reserved_binding(name) => Err(i.fail()),
+        _ => Ok(true),
+    }
 }
 
 fn structure(i: &mut Input) -> R<Expr> {
@@ -1343,10 +1398,10 @@ fn with_source(e: &Expr) -> Option<Expr> {
 fn brace(i: &mut Input) -> R<Expr> {
     choice!(
         i,
-        |i| i.attempt(|i| {
-            i.look_ahead(struct_head)?;
-            structure(i)
-        }),
+        |i| {
+            let committed = i.attempt(|i| i.look_ahead(struct_head))?;
+            if committed { structure(i) } else { i.attempt(structure) }
+        },
         |i| {
             let pos = i.pos();
             i.token('{')?;
@@ -1538,26 +1593,7 @@ fn expr_knot(i: &mut Input) -> R<Expr> {
                 lambdaexp::lambda_ahead(i)?;
                 lambdaexp::any_lambda(i)
             },
-            // CR claude for claude: [bug/medium] A syntax error inside a struct
-            // literal's field, a connect's right side, a seq trigger, a single-quoted
-            // string's splice or a lambda's return type is reported only as "the parser
-            // could not continue past this point", which is also the summary the editor
-            // shows. The same error elsewhere says "Unexpected `;`" and lists what was
-            // expected. Examples: `{a: (1 + }`, `x <- f(1,, 2)`, `"a [1 + ] b"`, `seq
-            // (t + ) { 1 }`, an unclosed `{a: 1`. Each of these is parsed inside an
-            // `attempt` that spans its whole body: this one, `brace`'s struct
-            // alternative, `seq_trigger`, `interp_part` and `lambda`'s `->`. The
-            // failure rolls back, a later alternative fails at an earlier point, and
-            // `parse_all` runs no labels pass because the returned failure is not the
-            // furthest point. Fix: commit once the construct is known. Attempt only
-            // `connect_target` (through `<-`). Let `struct_head` refuse `::` and drop
-            // the attempt around `structure`. Read the splice after its `[` without an
-            // attempt, noting the escape hint at the `[`. Attempt only the `->` of a
-            // return type. Guard `seq_trigger` with a lookahead instead of an attempt.
-            // probe:
-            // design/review-2026-11-16/repro/t-parser-a-wide-attempt-diagnostics.sh
-            // (t-parser-a-01)
-            |i| i.attempt(connect),
+            connect,
             |i| arithexp::arith(i, true)
         )?;
         let end = i.pos();
@@ -1567,11 +1603,13 @@ fn expr_knot(i: &mut Input) -> R<Expr> {
 
 /// Run `p` over all of `text`, trailing whitespace allowed: first for the
 /// parse alone, and only when that fails again for the report, against
-/// `ori()`. `printed` reads printed data as literals.
+/// `ori()`. `printed` reads printed data as literals; `in_sig` marks a
+/// `.gxi` interface parse.
 fn parse_all<T>(
     text: &str,
     ori: impl FnOnce() -> Arc<Origin>,
     printed: bool,
+    in_sig: bool,
     p: impl Fn(&mut Input) -> R<T>,
 ) -> anyhow::Result<T> {
     let text = text.strip_prefix(BOM).unwrap_or(text);
@@ -1579,7 +1617,7 @@ fn parse_all<T>(
     let text = crlf_as_lf(text, &mut lf);
     let _profile = profile::phase(Phase::Parse);
     let run = |mode| {
-        let mut i = Input::new(text, mode, printed);
+        let mut i = Input::new(text, mode, printed, in_sig);
         let r = p(&mut i).and_then(|v| {
             i.spaces();
             i.eof()?;
@@ -1608,8 +1646,13 @@ fn parse_all<T>(
 pub fn parse(ori: Origin) -> anyhow::Result<Arc<[Expr]>> {
     let ori = Arc::new(ori);
     let _scope = OriginScope::enter(ori.clone());
-    let mut r =
-        parse_all(&ori.text, || ori.clone(), false, |i| statements(i, &|i| i.eof()))?;
+    let mut r = parse_all(
+        &ori.text,
+        || ori.clone(),
+        false,
+        false,
+        |i| statements(i, &|i| i.eof()),
+    )?;
     Ok(Arc::from_iter(r.drain(..)))
 }
 
@@ -1627,6 +1670,7 @@ pub fn parse_sig(ori: Origin) -> anyhow::Result<Sig> {
         &ori.text,
         || ori.clone(),
         false,
+        true,
         |i| decl_items(i, &modexp::sig_item, &end, true),
     )?;
     Ok(Sig { toplevel: true, items: Arc::from_iter(r.drain(..)), below })
@@ -1634,27 +1678,27 @@ pub fn parse_sig(ori: Origin) -> anyhow::Result<Sig> {
 
 /// Parse one and only one expression.
 pub fn parse_one(s: &str) -> anyhow::Result<Expr> {
-    parse_all(s, text_origin(s), false, expr)
+    parse_all(s, text_origin(s), false, false, expr)
 }
 
 /// Read printed data through the expression grammar, without evaluating names
 /// or applications. Nonfinite float names are data only within this read.
 pub fn parse_literal_value(s: &str) -> Option<Value> {
-    parse_all(s, text_origin(s), true, expr).ok().and_then(|e| e.literal_value())
+    parse_all(s, text_origin(s), true, false, expr).ok().and_then(|e| e.literal_value())
 }
 
 /// Parse one fntype expression
 pub fn parse_fn_type(s: &str) -> anyhow::Result<FnType> {
-    parse_all(s, text_origin(s), false, typexp::fntype)
+    parse_all(s, text_origin(s), false, false, typexp::fntype)
 }
 
 /// Parse one type expression
 pub fn parse_type(s: &str) -> anyhow::Result<Type> {
-    parse_all(s, text_origin(s), false, typexp::typ)
+    parse_all(s, text_origin(s), false, false, typexp::typ)
 }
 
 pub(super) fn parse_path(s: &str) -> anyhow::Result<ModPath> {
-    parse_all(s, text_origin(s), false, modpath)
+    parse_all(s, text_origin(s), false, false, modpath)
 }
 
 pub const GRAPHIX_MUST_ESC: [char; 4] = ['"', '\\', '[', ']'];
@@ -1688,34 +1732,12 @@ static KEYWORDS: LazyLock<AHashMap<&str, Keyword>> = LazyLock::new(|| {
         "catch", "try", "pub", "trait", "impl", "seq", "seqq", "until", "live", "mut",
         "on", "fresh", "await",
     ];
-    // the compiler-known type and bound names among them: a user type of
-    // one of those names would be unnameable, or silently the builtin
+    // the compiler-known type names among them (bound names come from
+    // `typexp::BOUNDS`): a user type of one of those names would be
+    // unnameable, or silently the builtin
     let reserved = [
-        "true",
-        "false",
-        "null",
-        "bytes",
-        "Array",
-        "Map",
-        "List",
-        "any",
-        "Any",
-        "self",
-        "super",
-        "package",
-        "abort",
-        "Error",
-        "Abstract",
-        "Concrete",
-        "Data",
-        "Function",
-        "Singleton",
-        "OneNumber",
-        "NoError",
-        "Discernible",
-        "Ordered",
-        "JsonData",
-        "TomlData",
+        "true", "false", "null", "bytes", "Array", "Map", "List", "any", "Any", "self",
+        "super", "package", "abort", "Error", "Abstract",
     ];
     let typ = [
         "i8", "u8", "i16", "u16", "i32", "u32", "v32", "z32", "i64", "u64", "v64", "z64",
@@ -1725,6 +1747,7 @@ static KEYWORDS: LazyLock<AHashMap<&str, Keyword>> = LazyLock::new(|| {
         .map(|w| (w, Construct))
         .into_iter()
         .chain(reserved.map(|w| (w, Reserved)))
+        .chain(typexp::BOUNDS.iter().map(|(w, _)| (*w, Reserved)))
         .chain(typ.map(|w| (w, Type)))
         .collect()
 });

@@ -36,6 +36,7 @@ impl Info {
 impl fmt::Display for Info {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Info::Token('`') => f.write_str("'`'"),
             Info::Token(c) => write!(f, "`{c}`"),
             Info::Text(s) => f.write_str(s),
         }
@@ -162,10 +163,13 @@ impl Reason {
     fn explains(&self, failure: SourcePosition, parsed: Option<SourcePosition>) -> bool {
         match self.said {
             Said::Before(f) if f == failure => return true,
-            Said::Literal(end) if parsed.is_some_and(|p| key(p) >= key(end)) => {
-                return false;
+            Said::Literal(end) => {
+                if parsed.is_some_and(|p| key(p) >= key(end)) {
+                    return false;
+                }
+                return key(self.pos) <= key(failure) && key(failure) <= key(end);
             }
-            Said::Here | Said::Before(_) | Said::Literal(_) => (),
+            Said::Here | Said::Before(_) => (),
         }
         failure.line == self.pos.line
             && match self.span {
@@ -471,7 +475,7 @@ impl State {
 
     /// Record a failure at `pos`.
     pub(super) fn note_failed(&mut self, pos: SourcePosition) {
-        if self.diag() {
+        if self.diag() && self.quiet == 0 {
             self.failed = later(self.failed, pos)
         }
     }
@@ -487,7 +491,14 @@ impl State {
             return (at, false);
         }
         let furthest = self.furthest.unwrap_or(err);
-        let pos = if key(furthest) > key(err) { furthest } else { err };
+        let mut pos = if key(furthest) > key(err) { furthest } else { err };
+        if pos != err
+            && self.reason.as_ref().is_some_and(|r| {
+                r.span.is_some() && r.pos == err && r.explains(pos, self.furthest_ok)
+            })
+        {
+            pos = err;
+        }
         let read = self.reason.as_ref().is_some_and(|r| r.read_before(pos));
         (pos, pos == err && !read)
     }
@@ -562,6 +573,7 @@ impl State {
             None => self.reason.clone().filter(|r| r.explains(pos, self.furthest_ok)),
         };
         let note = match reason {
+            Some(r) if r.pos == pos && summary.trim() == r.reason.as_str() => None,
             Some(r) => Some((r.pos, r.reason)),
             None => unclosed_at_end(text, pos)
                 .map(|(c, at)| (at, format_compact!("this `{c}` is not closed"))),
@@ -596,20 +608,22 @@ impl State {
             Some(None) => s.push_str("Unexpected end of input\n"),
             None => (),
         }
-        for u in unique(&labels.unexpected) {
-            writeln!(s, "Unexpected {u}").unwrap();
-        }
-        let n = unique(&labels.expected).count();
-        for (i, e) in unique(&labels.expected).enumerate() {
-            let sep = match i {
-                0 => "Expected",
-                _ if i + 1 < n => ",",
-                _ => " or",
-            };
-            write!(s, "{sep} {e}").unwrap();
-        }
-        if n > 0 {
-            s.push('\n');
+        if !(explained && !labels.messages.is_empty()) {
+            for u in unique(&labels.unexpected) {
+                writeln!(s, "Unexpected {u}").unwrap();
+            }
+            let n = unique(&labels.expected).count();
+            for (i, e) in unique(&labels.expected).enumerate() {
+                let sep = match i {
+                    0 => "Expected",
+                    _ if i + 1 < n => ",",
+                    _ => " or",
+                };
+                write!(s, "{sep} {e}").unwrap();
+            }
+            if n > 0 {
+                s.push('\n');
+            }
         }
         for m in unique(&labels.messages) {
             writeln!(s, "{m}").unwrap();
@@ -655,86 +669,106 @@ impl std::fmt::Display for ParseFailure {
     }
 }
 
-/// Where `pos` is the end of `text`, the innermost bracket left open and
-/// where it opens. Comments and string contents are skipped, the
-/// expressions a string interpolates are not.
-fn unclosed_at_end(text: &str, pos: SourcePosition) -> Option<(char, SourcePosition)> {
-    #[derive(Clone, Copy)]
-    enum Ctx {
-        /// A bracket open in code.
-        Open(char, SourcePosition),
-        /// A string; `raw` holds the `#`s of a raw one, none for a plain one.
-        Str { raw: Option<usize> },
-        /// A `"""` template.
-        Template,
-        /// An interpolation, open until its `]`.
-        Interp,
-    }
-    let mut stack: LPooled<Vec<Ctx>> = LPooled::take();
+#[derive(Clone, Copy)]
+enum ScanCtx {
+    /// A bracket open in code.
+    Open(char, SourcePosition),
+    /// A string; `raw` holds the `#`s of a raw one, none for a plain one.
+    Str { raw: Option<usize> },
+    /// A `"""` template.
+    Template,
+    /// An interpolation, open until its `]`.
+    Interp,
+}
+
+/// Walk `text` with the lexer's string, comment and interpolation context
+/// stack, calling `on_blank(start_byte, end_byte)` for every span of string
+/// contents or `//` comment text. Returns the ending mark and any unclosed
+/// contexts on the stack.
+fn scan_code_contexts(
+    text: &str,
+    mut on_blank: impl FnMut(usize, usize),
+) -> (Mark, LPooled<Vec<ScanCtx>>) {
+    let mut stack: LPooled<Vec<ScanCtx>> = LPooled::take();
     let mut at = Mark::start();
-    let mut chars: LPooled<Vec<char>> = LPooled::take();
-    chars.extend(text.chars());
+    let mut chars: LPooled<Vec<(usize, char)>> = LPooled::take();
+    chars.extend(text.char_indices());
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
+        let (byte_start, c) = chars[i];
         let here = at.pos;
-        let ahead = |k: usize| chars.get(i + k).copied();
+        let ahead = |k: usize| chars.get(i + k).map(|(_, ch)| *ch);
         let mut advance = 1;
+        let mut blank = false;
         match stack.last().copied() {
-            Some(Ctx::Str { raw: None }) => match c {
-                '\\' => advance = 2,
-                '[' => stack.push(Ctx::Interp),
+            Some(ScanCtx::Str { raw: None }) => match c {
+                '\\' => {
+                    advance = 2;
+                    blank = true;
+                }
+                '[' => stack.push(ScanCtx::Interp),
                 '"' => {
                     stack.pop();
                 }
-                _ => (),
+                _ => blank = true,
             },
-            Some(Ctx::Str { raw: Some(n) }) => {
+            Some(ScanCtx::Str { raw: Some(n) }) => {
                 if c == '"' && (1..=n).all(|k| ahead(k) == Some('#')) {
                     stack.pop();
                     advance = 1 + n;
+                } else {
+                    blank = true;
                 }
             }
-            Some(Ctx::Template) => match c {
+            Some(ScanCtx::Template) => match c {
                 '\\' if ahead(1) == Some('[') => {
-                    stack.push(Ctx::Interp);
+                    stack.push(ScanCtx::Interp);
                     advance = 2;
+                }
+                '\\' => {
+                    advance = 2;
+                    blank = true;
                 }
                 '"' if ahead(1) == Some('"') && ahead(2) == Some('"') => {
                     stack.pop();
                     advance = 3;
                 }
-                _ => (),
+                _ => blank = true,
             },
             _ => match c {
                 '/' if ahead(1) == Some('/') => {
                     while i + advance < chars.len()
-                        && !matches!(chars[i + advance], '\r' | '\n')
+                        && !matches!(chars[i + advance].1, '\r' | '\n')
                     {
                         advance += 1;
                     }
+                    blank = true;
                 }
                 '"' if ahead(1) == Some('"') && ahead(2) == Some('"') => {
-                    stack.push(Ctx::Template);
+                    stack.push(ScanCtx::Template);
                     advance = 3;
                 }
-                '"' => stack.push(Ctx::Str { raw: None }),
-                'r' if matches!(ahead(1), Some('"' | '#')) => {
+                '"' => stack.push(ScanCtx::Str { raw: None }),
+                'r' if matches!(ahead(1), Some('"' | '#'))
+                    && (i == 0
+                        || (!chars[i - 1].1.is_alphanumeric()
+                            && chars[i - 1].1 != '_')) =>
+                {
                     let mut n = 0;
                     while ahead(1 + n) == Some('#') {
                         n += 1;
                     }
                     if ahead(1 + n) == Some('"') {
-                        stack.push(Ctx::Str { raw: Some(n) });
+                        stack.push(ScanCtx::Str { raw: Some(n) });
                         advance = 2 + n;
                     }
                 }
-                '(' | '[' | '{' => stack.push(Ctx::Open(c, here)),
+                '(' | '[' | '{' => stack.push(ScanCtx::Open(c, here)),
                 ')' | ']' | '}' => match stack.last() {
-                    Some(Ctx::Interp) if c == ']' => {
+                    Some(ScanCtx::Interp) if c == ']' => {
                         stack.pop();
                     }
-                    Some(Ctx::Open(..)) => {
+                    Some(ScanCtx::Open(..)) => {
                         stack.pop();
                     }
                     _ => (),
@@ -742,18 +776,44 @@ fn unclosed_at_end(text: &str, pos: SourcePosition) -> Option<(char, SourcePosit
                 _ => (),
             },
         }
-        for k in 0..advance {
-            if let Some(c) = chars.get(i + k) {
-                at.step(*c);
+        let end_idx = (i + advance).min(chars.len());
+        let byte_end = chars.get(end_idx).map_or(text.len(), |(b, _)| *b);
+        if blank {
+            on_blank(byte_start, byte_end);
+        }
+        for k in i..end_idx {
+            at.step(chars[k].1);
+        }
+        i = end_idx;
+    }
+    (at, stack)
+}
+
+/// `s` with every string literal's text and every `//` comment blanked to
+/// spaces (preserving line breaks), while string interpolations remain as
+/// code.
+pub fn blank_strings_and_comments(s: &str) -> String {
+    let mut out = s.as_bytes().to_vec();
+    scan_code_contexts(s, |start, end| {
+        for b in &mut out[start..end] {
+            if !matches!(*b, b'\r' | b'\n') {
+                *b = b' ';
             }
         }
-        i += advance;
-    }
+    });
+    String::from_utf8(out).expect("blanks only whole UTF-8 chars to ASCII spaces")
+}
+
+/// Where `pos` is the end of `text`, the innermost bracket left open and
+/// where it opens. Comments and string contents are skipped, the
+/// expressions a string interpolates are not.
+fn unclosed_at_end(text: &str, pos: SourcePosition) -> Option<(char, SourcePosition)> {
+    let (at, stack) = scan_code_contexts(text, |_, _| ());
     if at.pos != pos {
         return None;
     }
     stack.iter().rev().find_map(|c| match c {
-        Ctx::Open(c, at) => Some((*c, *at)),
+        ScanCtx::Open(c, at) => Some((*c, *at)),
         _ => None,
     })
 }

@@ -1,10 +1,10 @@
 use super::{
-    COMMA_WHY, Commentable, Listed, ONE_TUPLE, angles,
+    COMMA_WHY, Commentable, Listed, NoteReserved, ONE_TUPLE, angles,
     arithexp::mutability,
-    choice, commented, distinct, fldname, fname, fname_noting, ident_str,
+    choice, commented, distinct, fldname, fname_noting, ident_str,
     input::{Input, R},
     keyword,
-    lambdaexp::{LABELED_FIRST, labeled_first},
+    lambdaexp::{LABELED_FIRST, misplaced_labeled},
     leading_comments, not_prefix, path_root, path_segments, sep_by_tok, sep_by1_tok,
     sep_by1_tok_trailing, sort_unique, typname,
 };
@@ -20,7 +20,7 @@ use crate::{
     },
 };
 use arcstr::{ArcStr, literal};
-use compact_str::{CompactString, format_compact};
+use compact_str::format_compact;
 use netidx_core::utils::Either;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
@@ -33,7 +33,7 @@ pub(super) fn typath(i: &mut Input) -> R<(ModPath, WrittenPath)> {
     // a type path is written as a value path is: no space inside it
     let mut parts = path_segments(i, |i| {
         let pos = i.pos();
-        let n = choice!(i, |i| fname_noting(i, false), typname)?;
+        let n = choice!(i, |i| fname_noting(i, NoteReserved::Never), typname)?;
         Ok(Name::written(n, pos))
     })?;
     let capitalized =
@@ -55,27 +55,24 @@ fn typeprim(i: &mut Input) -> R<Typ> {
     }
 }
 
+/// The built-in bound predicate names and their [`Bound`] values.
+/// Also chained into [`super::KEYWORDS`] so user types cannot shadow them.
+pub(super) const BOUNDS: [(&str, Bound); 10] = [
+    ("Concrete", Bound::Concrete),
+    ("Data", Bound::Data),
+    ("Function", Bound::Function),
+    ("Singleton", Bound::Singleton),
+    ("OneNumber", Bound::OneNumber),
+    ("NoError", Bound::NoError),
+    ("Discernible", Bound::Discernible),
+    ("Ordered", Bound::Ordered),
+    ("JsonData", Bound::JsonData),
+    ("TomlData", Bound::TomlData),
+];
+
 /// The predicates a bound may name, by keyword.
-// CR claude for claude: [structure/low] These ten bound names are also hand-listed in
-// parser/mod.rs's KEYWORDS reserved array, whose comment says why they must be
-// reserved. A bound added here and not there makes a user type of that name nameable
-// everywhere except a bound, where it silently means the builtin. Keep one `const
-// BOUNDS: [(&str, Bound); N]` here, read by predicate() and chained into KEYWORDS.
-// Found by reading; not run. (t-parser-b-07)
 fn predicate(word: &str) -> Option<Type> {
-    Some(match word {
-        "Concrete" => Type::Bound(Bound::Concrete),
-        "Data" => Type::Bound(Bound::Data),
-        "Function" => Type::Bound(Bound::Function),
-        "Singleton" => Type::Bound(Bound::Singleton),
-        "OneNumber" => Type::Bound(Bound::OneNumber),
-        "NoError" => Type::Bound(Bound::NoError),
-        "Discernible" => Type::Bound(Bound::Discernible),
-        "Ordered" => Type::Bound(Bound::Ordered),
-        "JsonData" => Type::Bound(Bound::JsonData),
-        "TomlData" => Type::Bound(Bound::TomlData),
-        _ => return None,
-    })
+    BOUNDS.iter().find_map(|(name, b)| (*name == word).then_some(Type::Bound(*b)))
 }
 
 /// A type variable's bound: one type, or a `+`-joined conjunction of
@@ -139,8 +136,7 @@ fn fnconstraints(i: &mut Input, nest: &ParseDepth) -> R<LPooled<Vec<(TVar, Type)
     i.spaces();
     if nest.nested() && i.peek() == Some('<') {
         let at = i.pos();
-        i.g.note_reason(at, None, || CompactString::const_new(QUANTIFIED_FN));
-        return Err(i.because(QUANTIFIED_FN));
+        return Err(i.refuse(at, QUANTIFIED_FN));
     }
     Ok(match i.optional(|i| angle_list(i, &tvar_bound))? {
         Some(mut cs) => flatten_bounds(cs.drain(..)),
@@ -155,7 +151,7 @@ const DEFAULT_TYPE: &str = "only a label a call may leave out (`?#d: T = D`) wri
 fn fnlabeled(i: &mut Input) -> R<FnArgType> {
     let optional =
         choice!(i, |i| i.string("?#").map(|_| true), |i| i.string("#").map(|_| false))?;
-    let name = fname(i)?;
+    let name = fname_noting(i, NoteReserved::All)?;
     i.sptoken(':')?;
     let typ = typ(i)?;
     // `?#d: T = D`: what a call that leaves the label out passes is a D
@@ -164,10 +160,7 @@ fn fnlabeled(i: &mut Input) -> R<FnArgType> {
         let at = i.pos();
         match optional {
             true => crate::expr::parser::typexp::typ(i),
-            false => {
-                i.g.note_reason(at, None, || CompactString::const_new(DEFAULT_TYPE));
-                Err(i.because(DEFAULT_TYPE))
-            }
+            false => Err(i.refuse(at, DEFAULT_TYPE)),
         }
     })?;
     let default = optional.then(|| match written {
@@ -196,7 +189,7 @@ fn fnpositional(i: &mut Input) -> R<FnArgType> {
             })
         },
         |i| {
-            let name = fname(i)?;
+            let name = fname_noting(i, NoteReserved::All)?;
             i.sptoken(':')?;
             let typ = typ(i)?;
             Ok(FnArgType { kind: FnArgKind::Positional { name: Some(name.into()) }, typ })
@@ -204,9 +197,10 @@ fn fnpositional(i: &mut Input) -> R<FnArgType> {
     )
 }
 
-fn fnarg(i: &mut Input) -> R<Either<FnArgType, Type>> {
+fn fnarg(i: &mut Input) -> R<(SourcePosition, Either<FnArgType, Type>)> {
     i.spaces();
-    choice!(
+    let pos = i.pos();
+    let arg = choice!(
         i,
         |i| {
             i.string("@args:")?;
@@ -214,10 +208,11 @@ fn fnarg(i: &mut Input) -> R<Either<FnArgType, Type>> {
         },
         |i| fnlabeled(i).map(Either::Left),
         |i| fnpositional(i).map(Either::Left)
-    )
+    )?;
+    Ok((pos, arg))
 }
 
-fn fnargs(i: &mut Input) -> R<LPooled<Vec<Either<FnArgType, Type>>>> {
+fn fnargs(i: &mut Input) -> R<LPooled<Vec<(SourcePosition, Either<FnArgType, Type>)>>> {
     i.spaces();
     i.token('(')?;
     let args = sep_by_tok(i, &fnarg, &|i| i.attempt(|i| i.sptoken(')')).map(drop))?;
@@ -249,27 +244,31 @@ fn fnshared(i: &mut Input) -> R<Arc<FnType>> {
     let end = i.pos();
     let vargs = match args.pop() {
         None => None,
-        Some(Either::Right(t)) => Some(t),
-        Some(Either::Left(t)) => {
-            args.push(Either::Left(t));
+        Some((_, Either::Right(t))) => Some(t),
+        Some((pos, Either::Left(t))) => {
+            args.push((pos, Either::Left(t)));
             None
         }
     };
-    if !args.iter().all(|a| a.is_left()) {
+    if !args.iter().all(|(_, a)| a.is_left()) {
         return Err(i.because("vargs must appear once at the end of the args"));
     }
-    let args = Arc::from_iter(args.drain(..).map(|t| match t {
+    if !distinct(args.iter().filter_map(|(_, a)| match a {
+        Either::Left(a) => a.name(),
+        Either::Right(_) => None,
+    })) {
+        return Err(i.refuse(end, "arguments must have unique names"));
+    }
+    if let Some(at) = misplaced_labeled(args.iter().filter_map(|(pos, a)| match a {
+        Either::Left(a) => Some((a.is_labeled(), *pos)),
+        Either::Right(_) => None,
+    })) {
+        return Err(i.refuse(at, LABELED_FIRST));
+    }
+    let args = Arc::from_iter(args.drain(..).map(|(_, t)| match t {
         Either::Left(t) => t,
         Either::Right(_) => unreachable!(),
     }));
-    if !distinct(args.iter().filter_map(|a| a.name())) {
-        const UNIQUE: &str = "arguments must have unique names";
-        i.g.note_reason(end, None, || CompactString::const_new(UNIQUE));
-        return Err(i.because(UNIQUE));
-    }
-    if !labeled_first(args.iter().map(|a| a.is_labeled())) {
-        return Err(i.because(LABELED_FIRST));
-    }
     let explicit_throws = throws.is_some();
     let throws = throws.unwrap_or(Type::Bottom);
     let ft = FnType { args, vargs, rtype, throws, explicit_throws, ..Default::default() };
@@ -292,13 +291,13 @@ fn fnshared(i: &mut Input) -> R<Arc<FnType>> {
 /// A type variable written in a type ([`written_name`]).
 pub(super) fn tvar(i: &mut Input) -> R<TVar> {
     i.token('\'')?;
-    fname(i).map(written_name)
+    fname_noting(i, NoteReserved::All).map(written_name)
 }
 
 /// A type variable a signature declares ([`declared_name`]).
 fn declared_tvar(i: &mut Input) -> R<TVar> {
     i.token('\'')?;
-    fname(i).map(declared_name)
+    fname_noting(i, NoteReserved::All).map(declared_name)
 }
 
 fn varianttyp(i: &mut Input) -> R<Type> {
@@ -319,17 +318,13 @@ fn varianttyp(i: &mut Input) -> R<Type> {
 
 /// A refusal of what was read at a position, or what was parsed.
 fn parsed(i: &mut Input, r: Result<Noted, (SourcePosition, &'static str)>) -> R<Noted> {
-    r.map_err(|(pos, why)| i.refuse_read(pos, why))
+    r.map_err(|(pos, why)| i.refuse(pos, why))
 }
 
-/// `{ name: T, .. }`, each field's type read by `field`; in a type
-/// definition (`noted`) each field takes comments as a list's item does.
-// CR claude for claude: [structure/low] `field` and `noted` must agree (plain_typ with
-// false, noted_typ with true), and every caller pairs them by hand. uniontyp has the
-// same pair. Take `noted` alone and choose the item parser from it inside both
-// functions, so a mismatched pair cannot be written. Found by reading; not run.
-// (t-parser-b-08)
-fn structtyp(i: &mut Input, field: fn(&mut Input) -> R<Noted>, noted: bool) -> R<Noted> {
+/// `{ name: T, .. }`; in a type definition (`noted`) each field takes
+/// comments as a list's item does.
+fn structtyp(i: &mut Input, noted: bool) -> R<Noted> {
+    let field = if noted { noted_typ } else { plain_typ };
     let item = |i: &mut Input| {
         let first = i.look_ahead(|i| {
             i.spaces();
@@ -350,10 +345,10 @@ fn structtyp(i: &mut Input, field: fn(&mut Input) -> R<Noted>, noted: bool) -> R
     parsed(i, struct_fields(listed, end, noted))
 }
 
-/// `[T, ..]`, each member read by `member`; in a type definition
-/// (`noted`) each variant and named type takes comments as a list's item
-/// does.
-fn uniontyp(i: &mut Input, member: fn(&mut Input) -> R<Noted>, noted: bool) -> R<Noted> {
+/// `[T, ..]`; in a type definition (`noted`) each variant and named type
+/// takes comments as a list's item does.
+fn uniontyp(i: &mut Input, noted: bool) -> R<Noted> {
+    let member = if noted { noted_typ } else { plain_typ };
     let item = |i: &mut Input| {
         let first = i.look_ahead(|i| {
             i.spaces();
@@ -422,9 +417,9 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
                 typ(i).map(|t| Type::ByRef(m, Arc::new(t)))
             },
             |i| i.token('_').map(|_| Type::Bottom),
-            |i| uniontyp(i, plain_typ, false).map(|(t, _)| t),
+            |i| uniontyp(i, false).map(|(t, _)| t),
             tupletyp,
-            |i| structtyp(i, plain_typ, false).map(|(t, _)| t),
+            |i| structtyp(i, false).map(|(t, _)| t),
             varianttyp,
             |i| fnshared(i).map(Type::Fn),
             |i| applied(i, "Array").map(|t| Type::Array(Arc::new(t))),
@@ -485,12 +480,7 @@ fn plain_typ(i: &mut Input) -> R<Noted> {
 fn noted_typ(i: &mut Input) -> R<Noted> {
     i.knot(|i| {
         i.spaces();
-        choice!(
-            i,
-            |i| structtyp(i, noted_typ, true),
-            |i| uniontyp(i, noted_typ, true),
-            plain_typ
-        )
+        choice!(i, |i| structtyp(i, true), |i| uniontyp(i, true), plain_typ)
     })
 }
 
