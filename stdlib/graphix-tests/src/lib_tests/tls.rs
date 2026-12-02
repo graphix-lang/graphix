@@ -46,15 +46,6 @@ run!(socket_union_dispatch, { let cd = crate::lib_tests::cert_dir(); format!(r#"
 
 // A client that never speaks connects first; the handshakes run at once,
 // so client 2's completes while the silent one is still pending.
-// CR claude for claude: [test-gap/low] This test and `tls_stream_before_cert` order
-// their two events by a 200 ms timer racing the other side's async work: here `silent`
-// must connect before `c2`, there both streams must arrive before the certificates.
-// Under the gate's load the race can go the other way (and `timer ~ addr` pays at
-// `addr`'s arrival, issuing both connects in one cycle), and the test then passes
-// without exercising what it is for. Derive each order from the earlier event:
-// `sys::tcp::connect(silent ~ addr)` here; in `tls_stream_before_cert`, gate `cert` and
-// `ca` on a binding written from the accepted streams (`go <- (server_tcp, client_tcp)
-// ~ true`) instead of `late`. Found by reading; not run. (tests-lib-b-a-04)
 run!(tls_accept_silent_client, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
@@ -65,7 +56,7 @@ run!(tls_accept_silent_client, { let cd = crate::lib_tests::cert_dir(); format!(
     }})?;
     let addr = sys::tcp::server_addr(srv);
     let silent = sys::tcp::connect(addr)?;
-    let c2 = sys::tcp::connect(sys::time::timer(duration:200.ms, false) ~ addr)?;
+    let c2 = sys::tcp::connect(silent ~ addr)?;
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", c2)?;
     client ~ true
 }}"#) }, |v: Result<&Value>| {
@@ -95,14 +86,15 @@ run!(tls_config_update_no_rehandshake, { let cd = crate::lib_tests::cert_dir(); 
 // The streams arrive before the certificates: each handshake starts when
 // its site first holds everything, not only at the stream's own fire.
 run!(tls_stream_before_cert, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
-    let late = sys::time::timer(duration:200.ms, false);
-    let cert = late ~ sys::fs::read_all_bin("{cd}/server.pem")$;
+    let go = never();
+    let cert = go ~ sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
-    let ca = late ~ sys::fs::read_all_bin("{cd}/ca.pem")$;
+    let ca = go ~ sys::fs::read_all_bin("{cd}/ca.pem")$;
     let server_tcp: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server_tcp <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
+    go <- (server_tcp, client_tcp) ~ true;
     let server = sys::tls::accept(#cert: cert, #key: key, server_tcp)?;
     let client = sys::tls::connect(#ca_cert: ca, "127.0.0.1", client_tcp)?;
     (server, client) ~ true
@@ -111,7 +103,7 @@ run!(tls_stream_before_cert, { let cd = crate::lib_tests::cert_dir(); format!(r#
 }; FuseExpect::Jit);
 
 // A #ca_cert holding no certificate is refused, never an empty trust
-// store every handshake then fails against (x-security-07).
+// store every handshake then fails against.
 run!(tls_connect_refuses_a_ca_without_certificate, r#"{
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| c ~ never())?;
     let client_tcp = sys::tcp::connect(sys::tcp::server_addr(srv))?;

@@ -27,12 +27,8 @@ const FILTER_ERR: &str = r#"
 }
 "#;
 
-// `filter_err` answers the error among the elements and nothing for the
-// rest (x-builtin-effects-06).
-run!(filter_err, FILTER_ERR, |v: Result<&Value>| match v {
-    Ok(Value::Error(_)) => true,
-    _ => false,
-}; FuseExpect::Jit);
+// `filter_err` answers the error among the elements and nothing for the rest.
+run!(filter_err, FILTER_ERR, prints(r#"error:"foo""#); FuseExpect::Jit);
 
 const ERROR: &str = r#"
   error("foo")
@@ -49,10 +45,7 @@ const ERROR: &str = r#"
 // lang/functions.rs); cast_of_a_collection_param (length only, lang/lists.rs); and the
 // two len()==1 bound fixtures in lang/interfaces.rs. Found by reading (a scan of every
 // run! predicate); not run. (core-aux-05)
-run!(error, ERROR, |v: Result<&Value>| match v {
-    Ok(Value::Error(_)) => true,
-    _ => false,
-}; FuseExpect::Jit);
+run!(error, ERROR, prints(r#"error:"foo""#); FuseExpect::Jit);
 
 const ONCE: &str = r#"
 {
@@ -515,13 +508,6 @@ run!(
 
 // Per-cycle delta semantics: a pop sets only the queued arg, so an x
 // queued without a tick emits nothing. Total emits: 2.
-// CR claude for claude: [risk/low] `done` is a 200 ms wall-clock timer, so the count it
-// reads is whatever the queue finished by then. Under load a slow run reads 1 (a
-// flake), and an emission later than 200 ms is never seen. HOLD_MULTIPLE_VALUES has the
-// same shape: a 0.5 s timer clock racing array::iter's three elements. Derive each read
-// from the work: `sys::time::after_idle(duration: 50.ms, out) ~ count` here, and an
-// after_idle over the iterated value as the hold's clock. Found by reading; not run.
-// (tests-lib-a-04)
 const QUEUEFN_DELTA_PER_CYCLE: &str = r#"
 {
   let feedback: Any = never();
@@ -535,8 +521,7 @@ const QUEUEFN_DELTA_PER_CYCLE: &str = r#"
   feedback <- out;
   let count = 0;
   count <- out ~ count + 1;
-  let done: Any = sys::time::timer(duration:200.ms, false);
-  done ~ count
+  sys::time::after_idle(duration: 50.ms, out) ~ count
 }
 "#;
 
@@ -710,10 +695,11 @@ run!(hold_no_trigger, HOLD_NO_TRIGGER, is(Value::I64(0)); FuseExpect::None);
 
 const HOLD_MULTIPLE_VALUES: &str = r#"
 {
-  let clock = sys::time::timer(duration:500.ms, false) ~ 1;
   let values = [100, 200, 300];
+  let v = array::iter(values);
+  let clock = sys::time::after_idle(duration: 50.ms, v) ~ 1;
   // Only the last value should be held when clock fires
-  hold(#clock, array::iter(values))
+  hold(#clock, v)
 }
 "#;
 
@@ -852,7 +838,7 @@ run!(queuefn_bottom_argument, r#"{
 
 // A sleeping site's queued calls keep their place: a release skips them
 // while the site sleeps, and the credits banked meanwhile release them at
-// its wake (core-aux-02).
+// its wake.
 run!(queuefn_sleeping_site_keeps_its_calls, r#"{
     let c = 0;
     c <- select c { n if n < 12 => n + 1, _ => never() };
@@ -868,8 +854,7 @@ run!(queuefn_sleeping_site_keeps_its_calls, r#"{
 }"#, prints("[i64:1, i64:10, i64:2, i64:3]"); FuseExpect::Jit);
 
 // A trigger's fire born with the queuefn is no credit: one call is
-// released per later tick, each seeing the write the one before made
-// (queuefn-stale-read-01).
+// released per later tick, each seeing the write the one before made.
 run!(queuefn_birth_fire_is_no_credit, r#"{
     let clk = 0;
     clk <- select clk { k if k < 6 => (k ~ clk) + 1, _ => never() };
@@ -883,7 +868,7 @@ run!(queuefn_birth_fire_is_no_credit, r#"{
 
 // A site's wake releases the calls its banked credit pays one a cycle, so
 // each call's fired arguments reach f alone, and a call it makes in the
-// wake cycle lands after them (core-aux-01, x-async-io-03).
+// wake cycle lands after them.
 run!(queuefn_wake_releases_one_call_a_cycle, r#"{
     let c = 0;
     c <- select c { n if n < 12 => n + 1, _ => never() };
@@ -935,7 +920,7 @@ run!(opt_hofs_answer_every_input, r#"{
 
 // A queuefn whose arm sleeps keeps its queue and its credit: the calls
 // made after the first wait for a trigger that never fires, before the
-// sleep and after the wake (core-aux-01, x-builtin-effects-03).
+// sleep and after the wake.
 run!(queuefn_sleep_is_a_pause, r#"{
     let c = 0;
     c <- select c { n if n < 8 => n + 1, _ => never() };

@@ -103,64 +103,20 @@ run!(f32_add_inexact, F32_ADD_INEXACT, |v: Result<&Value>| {
     matches!(v, Ok(Value::F32(f)) if *f == 0.1_f32 + 0.2)
 });
 
-// Checked-arithmetic overflow detection.
-
-// CR claude for claude: [structure/low] These i64 `is_err` fixtures
-// (`checked_add/sub/mul_overflow_errs`, `checked_div_zero_errs`,
-// `checked_min_div_neg_one_errs`, `checked_no_overflow_ok`) and `CHECKED_FLOAT_IEEE`
-// below repeat pins in `lang::errors`. `checked_failures_name_their_cause` pins each of
-// these failures with its exact `ArithError` cause, where `is_err` accepts any error,
-// and `lang::errors::checked_float_follows_ieee` (same name) covers the float cases in
-// every mode. Delete the copies here (or move the u8 cases into
-// `checked_failures_name_their_cause`); each is four gate tests. Found by reading; not
-// run. (tests-lib-b-a-09)
-const CHECKED_ADD_OVERFLOW: &str = "is_err(i64:9223372036854775807 +? i64:1)";
-run!(checked_add_overflow_errs, CHECKED_ADD_OVERFLOW, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
-
-const CHECKED_SUB_UNDERFLOW: &str = "is_err(i64:-9223372036854775808 -? i64:1)";
-run!(checked_sub_underflow_errs, CHECKED_SUB_UNDERFLOW, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
-
-const CHECKED_MUL_OVERFLOW: &str = "is_err(i64:9223372036854775807 *? i64:2)";
-run!(checked_mul_overflow_errs, CHECKED_MUL_OVERFLOW, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
-
-const CHECKED_U8_OVERFLOW: &str = "is_err(u8:200 +? u8:100)";
-run!(checked_u8_overflow_errs, CHECKED_U8_OVERFLOW, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
-
-const CHECKED_U8_UNDERFLOW: &str = "is_err(u8:0 -? u8:1)";
-run!(checked_u8_underflow_errs, CHECKED_U8_UNDERFLOW, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
-
-const CHECKED_DIV_ZERO: &str = "is_err(i64:10 /? i64:0)";
-run!(checked_div_zero_errs, CHECKED_DIV_ZERO, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
-
-// No overflow: the checked op returns the bare value, not an error.
-const CHECKED_NO_OVERFLOW: &str = "i64:5 +? i64:3";
-run!(checked_no_overflow_ok, CHECKED_NO_OVERFLOW, |v: Result<&Value>| {
-    matches!(v, Ok(Value::I64(8)))
-}; FuseExpect::Jit);
-
-// Checked arithmetic over floats follows IEEE and never fails: inf and
-// NaN, never an ArithError, fused and not.
-const CHECKED_FLOAT_IEEE: &str = r#"{
-    let f = |a: f64, b: f64| (a /? b, b /? b, (a *? f64:1e308)$ *? f64:10.0, a %? b, (a +? f64:1e308)$ +? f64:1e308);
-    let g = |a: f32, b: f32| (a /? b, (a *? f32:3e38)$ *? f32:10.0, a %? b);
-    (#[native] f(1.0, 0.0), #[native] g(f32:1.0, f32:0.0), f64:1.0 /? f64:0.0, f32:1.0 %? f32:0.0)
-}"#;
+// Checked u8 overflow and underflow name their ArithError causes.
+const CHECKED_U8_OVERFLOW: &str = "u8:200 +? u8:100";
 run!(
-    checked_float_follows_ieee,
-    CHECKED_FLOAT_IEEE,
-    prints("[[f64:inf, f64:NaN, f64:inf, f64:NaN, f64:inf], [f32:inf, f32:inf, f32:NaN], f64:inf, f32:NaN]");
+    checked_u8_overflow_errs,
+    CHECKED_U8_OVERFLOW,
+    prints(r#"error:["ArithError", "attempt to add with overflow"]"#);
+    FuseExpect::Jit
+);
+
+const CHECKED_U8_UNDERFLOW: &str = "u8:0 -? u8:1";
+run!(
+    checked_u8_underflow_errs,
+    CHECKED_U8_UNDERFLOW,
+    prints(r#"error:["ArithError", "attempt to subtract with overflow"]"#);
     FuseExpect::Jit
 );
 
@@ -170,22 +126,21 @@ run!(unchecked_overflow_wraps, UNCHECKED_OVERFLOW_WRAPS, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(i)) if *i == i64::MIN)
 });
 
-// Integer div/rem by zero and MIN/-1 bottom without crashing; a valid
-// division still fuses.
-const CHECKED_MIN_DIV_NEG_ONE: &str = "is_err(i64:-9223372036854775808 /? i64:-1)";
-run!(checked_min_div_neg_one_errs, CHECKED_MIN_DIV_NEG_ONE, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Bool(true)))
-});
+// Unchecked i64 MIN / -1 bottoms without crashing, both fused and unfused.
+const MIN_DIV_NEG_ONE_BOTTOMS: &str = r#"{
+    let d = |a: i64, b: i64| a / b;
+    (
+        any(#[native] d(i64:-9223372036854775808, i64:-1), i64:7),
+        any(d(i64:-9223372036854775808, i64:-1), i64:7)
+    )
+}"#;
+run!(
+    min_div_neg_one_bottoms,
+    MIN_DIV_NEG_ONE_BOTTOMS,
+    prints("[i64:7, i64:7]");
+    FuseExpect::Jit
+);
 
-// CR claude for claude: [test-gap/low] The comment above says integer div/rem by zero
-// and `MIN / -1` bottom, but this fixture puts the quotient in an untaken arm, so it
-// answers 99 whatever `MIN / -1` gives (bottom, MIN by wrapping, or anything else). It
-// pins only that the division does not crash. No fixture pins unchecked i64 `MIN / -1`
-// as bottom; the narrow widths are pinned in
-// `lang::fusion_review::narrow_min_div_minus_one_is_bottom`. Add `any(#[native]
-// d(i64:-9223372036854775808, i64:-1), i64:7)` over `d = |a: i64, b: i64| a / b`, and
-// the same unfused, expecting 7 (both engines give it today). Found by reading; not
-// run. (tests-lib-b-a-05)
 const MIN_DIV_NEG_ONE_SINK: &str =
     "{ let v = i64:-9223372036854775808 / i64:-1; select i64:5 { 2 => v, _ => i64:99 } }";
 run!(min_div_neg_one_sink, MIN_DIV_NEG_ONE_SINK, |v: Result<&Value>| {

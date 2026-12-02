@@ -5206,7 +5206,6 @@ run!(
 // type at once before the `mod`.
 const IMPORTED_CYCLE: &str = "use super::N; type Option<'a> = N<Array<'a>>";
 const IMPORTED_OPTION: &str = "type Option<'a> = ['a, string]";
-const GROWS_N: &str = "recursive type N grows its parameter 'a as it recurses";
 const GROWS_OPTION: &str = "recursive type Option grows its parameter 'a as it recurses";
 const NO_VALUE: &str =
     "recursive type T refers back to itself through unions and aliases alone";
