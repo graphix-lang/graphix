@@ -498,11 +498,6 @@ impl GXRt {
         self.store.insert(var.id(), (tv, self.cycle));
     }
 
-    pub fn store_insert_standing(&mut self, var: Var, tv: TagValue) {
-        let stamp = crate::branch::standing_stamp(self.store_get(var), self.cycle());
-        self.store_put(var, Some((tv, stamp)))
-    }
-
     pub fn store_remove(&mut self, var: Var) {
         self.store.remove(&var.id());
     }

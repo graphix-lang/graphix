@@ -120,12 +120,14 @@ pub fn fix_calibration(t: u64) {
 }
 
 /// The workers of the pool the calibration measures, at most.
-// CR claude for claude: [doc-drift/low] design/parallel_eval.md §5 (As built) says the
-// threshold is measured against a pool with 'as many workers as a runtime's'. calibrate
-// builds at most this many (two), fewer when eval_threads() is lower. The doc is stale:
-// say the calibration pool has at most CALIBRATION_WORKERS workers. Found by reading;
-// not run. (c-cost-misc-04)
 const CALIBRATION_WORKERS: usize = 2;
+
+/// Whether `Auto` may fork onto a pool of `workers` workers: fewer than
+/// two leaves nothing to steal work, so a fork only pays overhead.
+#[inline]
+fn auto_can_fork(workers: usize) -> bool {
+    workers >= 2
+}
 
 /// The latency, in ticks, from handing an idle evaluation pool a job to
 /// the job starting: the cost a fork pays when its right side is
@@ -413,22 +415,6 @@ impl ForkSite {
 
     /// What this update does with the site's `n` children.
     #[inline]
-    // CR claude for claude: [perf/medium] Under Auto a pool of one worker still forks.
-    // On a one-CPU host (an affinity mask, a container, or GRAPHIX_EVAL_THREADS=1),
-    // eval_threads() is 1, and saturated() is false at the top level because no part is
-    // live yet. So this site, SlotSite's sites and kernel LoopSites all fork.
-    // branch::on_pool hands the fork to the single worker through EvalPool::install and
-    // parks, and the parts run one after another, each paying the install hop, branch
-    // views and the merge. ForkSite and LoopSite never judge their own forks
-    // (SlotSite::forked does), so they never back off. Result: the default mode is
-    // 25-35% slower than GRAPHIX_PAR=off on one CPU (fused loops: 0.28 s vs 0.37 s with
-    // 4002 forked kernel loops; node-walk block: 1.37 s vs 1.70 s). Fix: under Auto,
-    // plan in order when ctx.control.eval_workers() < 2 (which covers eval_unavailable
-    // too) in ForkSite::plan, SlotSite::plan and ProbePlan::of (give it the worker
-    // count; par_loop::run has loan.control), and leave Force as is. One shared gate
-    // for the three keeps them from drifting. Pin it with a one-worker Auto run that
-    // forks nothing. probe:
-    // design/review-2026-11-16/repro/c-cost-misc-one-worker-forks.sh (c-cost-misc-01)
     pub fn plan(&mut self, ctx: &ExecCtx<'_>, n: usize) -> Plan<'_> {
         match ctx.fork_mode() {
             ParMode::Off => Plan::Serial,
@@ -436,6 +422,7 @@ impl ForkSite {
                 Plan::Serial
             }
             ParMode::Force => Plan::Fork(Splits::Halves),
+            ParMode::Auto if !auto_can_fork(ctx.control.eval_workers()) => Plan::Serial,
             ParMode::Auto => self.plan_auto(n),
         }
     }
@@ -744,6 +731,9 @@ impl SlotSite {
                 SlotPlan::Serial
             }
             ParMode::Force => SlotPlan::Fork { grain: forced_grain(ctx.fork.forced, n) },
+            ParMode::Auto if !auto_can_fork(ctx.control.eval_workers()) => {
+                SlotPlan::Serial
+            }
             ParMode::Auto => self.plan_auto(n),
         }
     }
@@ -930,7 +920,12 @@ impl ProbePlan {
             ParMode::Off => Self::Serial,
             _ if n < 2 => Self::Serial,
             ParMode::Force => Self::Fork { grain: forced_grain(forced, n) },
-            ParMode::Auto if calibration().is_none() => Self::Serial,
+            ParMode::Auto
+                if !auto_can_fork(crate::branch::eval_workers())
+                    || calibration().is_none() =>
+            {
+                Self::Serial
+            }
             ParMode::Auto => Self::Probe,
         }
     }
@@ -1619,6 +1614,55 @@ mod tests {
             ])
             .env(CHILD, "1")
             .env_remove("GRAPHIX_PAR_T")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Under `Auto`, a single-worker pool plans serial at every fork site,
+    /// slot site, and probe plan, while `Force` still forks.
+    #[test]
+    fn one_worker_auto_never_forks() {
+        const CHILD: &str = "GRAPHIX_COST_ONE_WORKER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            fix_calibration(1);
+            let mut state = crate::rt::GXRt::new_state().expect("new_state");
+            assert_eq!(state.control.eval_workers(), 1);
+            let control = state.control.clone();
+            let mut fork_site = ForkSite::default();
+            fork_site.1.decided_by_analysis(Some(true));
+            let mut slot_site = SlotSite::default();
+            slot_site.siblings.decided_by_analysis(Some(true));
+            crate::with_control(&control, || {
+                state.control.set_par_mode(ParMode::Auto);
+                assert!(matches!(fork_site.plan(&state.view(), 4), Plan::Serial));
+                assert!(matches!(slot_site.plan(&state.view(), 8), SlotPlan::Serial));
+                assert!(matches!(
+                    ProbePlan::of(ParMode::Auto, 16, None),
+                    ProbePlan::Serial
+                ));
+                state.control.set_par_mode(ParMode::Force);
+                assert!(matches!(fork_site.plan(&state.view(), 4), Plan::Fork(_)));
+                assert!(matches!(
+                    slot_site.plan(&state.view(), 8),
+                    SlotPlan::Fork { .. }
+                ));
+                assert!(matches!(
+                    ProbePlan::of(ParMode::Force, 16, None),
+                    ProbePlan::Fork { .. }
+                ));
+            });
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cost::tests::one_worker_auto_never_forks",
+                "--nocapture",
+                "--include-ignored",
+            ])
+            .env(CHILD, "1")
+            .env("GRAPHIX_EVAL_THREADS", "1")
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

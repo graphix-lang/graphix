@@ -995,7 +995,10 @@ fn node_facts(
             OwnTargets::Bound(local) if !local(c.id) => LambdaFacts::EVENT,
             OwnTargets::Bound(_) | OwnTargets::All => LambdaFacts::STATEFUL,
         },
-        NodeView::ConnectDeref(_) => LambdaFacts::STATEFUL,
+        NodeView::ConnectDeref(_) => match own {
+            OwnTargets::Bound(_) => LambdaFacts::STATEFUL.join(LambdaFacts::EVENT),
+            OwnTargets::All => LambdaFacts::STATEFUL,
+        },
         // a body's raise goes to its caller's handler, which only a call knows
         NodeView::Qop(q) => match own {
             _ if !q.raises() => LambdaFacts::PURE,
@@ -3489,11 +3492,7 @@ fn slots_fork(m: &MapQBase, ctx: &CompileCtx) -> bool {
 /// a `let`'s value) needs a run of two statements, and the error names
 /// why its first break was made; anything else needs a fork point with
 /// two children that are more than a constant or a variable read.
-pub(crate) fn check_parallel(
-    spec: &crate::expr::Expr,
-    node: &Node,
-    ctx: &CompileCtx,
-) -> Result<()> {
+pub(crate) fn check_parallel(spec: &Expr, node: &Node, ctx: &CompileCtx) -> Result<()> {
     let mut target = node;
     loop {
         target = match target.view() {
@@ -3519,13 +3518,11 @@ pub(crate) fn check_parallel(
                 "#[parallel] has nothing to run in parallel: one statement"
             )
         };
-        let reason: compact_str::CompactString = match why {
+        let reason: CompactString = match why {
             RunBreak::Reads(Some(id)) => {
                 let name = ctx.env.by_id.get(&id).map(|b| b.name.clone());
                 let name = name.as_deref().unwrap_or("a variable");
-                compact_str::format_compact!(
-                    "reads `{name}`, which an earlier statement publishes"
-                )
+                format_compact!("reads `{name}`, which an earlier statement publishes")
             }
             RunBreak::Reads(None) => {
                 "reads through a reference or a call the compiler cannot resolve".into()
@@ -3533,9 +3530,7 @@ pub(crate) fn check_parallel(
             RunBreak::ReadBefore(Some(id)) => {
                 let name = ctx.env.by_id.get(&id).map(|b| b.name.clone());
                 let name = name.as_deref().unwrap_or("a variable");
-                compact_str::format_compact!(
-                    "publishes `{name}`, which an earlier statement reads"
-                )
+                format_compact!("publishes `{name}`, which an earlier statement reads")
             }
             RunBreak::ReadBefore(None) => "publishes what an earlier statement may read \
                  through a reference or a call the compiler cannot resolve"

@@ -4,14 +4,15 @@ use crate::expr::ExprId;
 use std::{
     fmt,
     hash::{Hash, Hasher},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use triomphe::Arc;
 
 /// A subtree a cycle may skip: a statement, an instance body or a select
 /// arm. Marked in a cycle when something its subtree reads is delivered;
-/// a mark reaches every enclosing boundary, so a clean boundary has no
-/// dirty boundary inside it.
+/// a mark reaches every enclosing boundary unless a dormant boundary stops
+/// the climb, so a clean boundary has no dirty non-dormant boundary inside
+/// it.
 pub struct Boundary {
     parent: Option<BoundaryRef>,
     /// An ancestor further up: the skew-binary jump pointers of Myers'
@@ -26,6 +27,9 @@ pub struct Boundary {
     /// reaches a boundary only inside its parent, so the boundaries a
     /// cycle visited are closed upward.
     visited: AtomicU64,
+    /// Whether this boundary is dormant (e.g. an untaken tracker-less body
+    /// select arm): `mark` stamps it and stops climbing.
+    dormant: AtomicBool,
 }
 
 /// A chain of parents is as long as a recursion is deep, so the last owner
@@ -75,11 +79,18 @@ impl BoundaryRef {
             depth,
             stamp: AtomicU64::new(u64::MAX),
             visited: AtomicU64::new(u64::MAX),
+            dormant: AtomicBool::new(false),
         }))
     }
 
+    /// Mark this boundary dormant (or active): a dormant boundary still
+    /// records its own stamp on `mark`, but stops climbing to its parent.
+    pub fn set_dormant(&self, dormant: bool) {
+        self.0.dormant.store(dormant, Relaxed);
+    }
+
     /// Mark this boundary and its ancestors in `cycle`, up to the first one
-    /// already marked.
+    /// already marked or marked dormant.
     // CR claude for claude: [perf/medium] A reader in a select arm that is not the
     // running one (never taken, or deselected) marks every boundary up to the root on
     // each fire, so the select's statement or slot body is walked although a body
@@ -100,6 +111,9 @@ impl BoundaryRef {
                 break;
             }
             b.0.stamp.store(cycle, Relaxed);
+            if b.0.dormant.load(Relaxed) {
+                break;
+            }
             match &b.0.parent {
                 Some(p) => b = p,
                 None => break,
@@ -435,5 +449,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dormant_boundary_stops_mark_climb() {
+        let root = BoundaryRef::new(None);
+        let arm = BoundaryRef::new(Some(root.clone()));
+        let inner = BoundaryRef::new(Some(arm.clone()));
+        arm.set_dormant(true);
+        inner.mark(1);
+        assert!(inner.marked(1));
+        assert!(arm.marked(1));
+        assert!(!root.marked(1));
+        arm.set_dormant(false);
+        inner.mark(2);
+        assert!(inner.marked(2));
+        assert!(arm.marked(2));
+        assert!(root.marked(2));
     }
 }

@@ -12,6 +12,7 @@ use crate::{
     expr::{Expr, ExprId},
     node::{
         callsite::CallNode,
+        coretraits::{self, BranchSites, CoreHookSites},
         place::{Path, RefPath},
     },
     prune::{BoundaryRef, Reader},
@@ -20,10 +21,13 @@ use crate::{
 use futures::channel::mpsc;
 use graphix_types::{
     eval_pool::EvalPool,
-    stack::{Control, eval_threads, with_control, with_current_control},
+    stack::{
+        Control, ParMode, PruneMode, eval_threads, with_control, with_current_control,
+    },
 };
 use netidx_value::Value;
 use nohash::{IntMap, IntSet};
+use parking_lot::Mutex;
 use poolshark::{global::GPooled, local::LPooled};
 use smallvec::SmallVec;
 use std::{
@@ -440,12 +444,15 @@ pub struct ForkRt {
     parent: *const RtView<'static>,
     cycle: u64,
     /// Under `GRAPHIX_PAR_AUDIT`, every variable this branch read.
-    reads: Option<parking_lot::Mutex<IntSet<BindId>>>,
+    reads: Option<Mutex<IntSet<BindId>>>,
     store: IntMap<BindId, Option<(TagValue, u64)>>,
     ref_paths: IntMap<BindId, Option<RefPath>>,
     /// The readers this branch registered, which the runtime learns only
     /// at the merge: a delivery this cycle marks them too.
     readers: IntMap<BindId, SmallVec<[Reader; 1]>>,
+    /// The writes this branch queued, per canonical variable id, so
+    /// [`RtView::waiting_writes`] reads them without touching `log`.
+    queued_writes: IntMap<BindId, usize>,
     log: Vec<RtOp>,
     aliases: VarAliases,
     /// The bindings that left their variables in this branch
@@ -453,23 +460,14 @@ pub struct ForkRt {
     left: SmallVec<[BindId; 2]>,
     /// The core-trait hook sites this branch ran, returned to the parent
     /// by [`merge_in_order`] once it holds their readers.
-    pub(crate) hook_sites: crate::node::coretraits::BranchSites,
+    pub(crate) hook_sites: BranchSites,
 }
 
 // SAFETY: `parent` is only read, and only while the parent is suspended
 // in the join that forked this branch. Its children read a `ForkRt`
-// through `&` (the store and reference-path deltas, the cycle); the log
-// is only reached through `&mut`.
-// CR claude for claude: [risk/low] The comment above says a child reads only the store
-// and reference-path deltas and the cycle through `&`, and that the log is reached only
-// through `&mut`. `RtView::waiting_writes` walks every parent's `log` through `&`, and
-// `RtView::each_reader` their `readers`, from whichever threads the children run on;
-// `RtOp` holds futures that are not `Sync`, so the `Sync` impl below is what lets that
-// compile, and `shared_across_branches` cannot fail for it. It is sound today because
-// the walk matches only an op's kind and id. Count a branch's queued writes per
-// variable in a map of its own, which `waiting_writes` reads (a lookup per layer, and
-// it then counts patches as the runtime does), and list here what a child does read.
-// Found by reading; not run. (c-analysis-branch-09)
+// through `&` (`store`, `ref_paths`, `readers`, `queued_writes`,
+// `aliases`, and `cycle`); `reads` is a `Mutex`, and `log`, `left`, and
+// `hook_sites` are only reached through `&mut`.
 unsafe impl Send for ForkRt {}
 unsafe impl Sync for ForkRt {}
 
@@ -482,12 +480,17 @@ impl ForkRt {
         }
     }
 
+    fn note_write(&mut self, id: BindId) {
+        *self.queued_writes.entry(self.aliases.var(id)).or_default() += 1;
+    }
+
     /// Make this branch's delivery of `v` to `id`, which an earlier
     /// sibling delivered first, a write queued before everything this
     /// branch did, as serial evaluation queues it: the store keeps what
     /// the earlier sibling delivered.
     pub(crate) fn queue_first(&mut self, id: BindId, v: Value) {
         self.store.remove(&id);
+        self.note_write(id);
         self.log.insert(0, RtOp::SetVar(id, v));
     }
 
@@ -503,10 +506,11 @@ impl ForkRt {
             parent: parent as *const RtView<'_> as *const RtView<'static>,
             cycle: parent.cycle(),
             reads: crate::dbgenv::graphix_par_audit()
-                .then(|| parking_lot::Mutex::new(IntSet::default())),
+                .then(|| Mutex::new(IntSet::default())),
             store: IntMap::default(),
             ref_paths: IntMap::default(),
             readers: IntMap::default(),
+            queued_writes: IntMap::default(),
             log: Vec::new(),
             aliases: parent.var_aliases().clone(),
             left: SmallVec::new(),
@@ -581,6 +585,12 @@ impl<'a> RtView<'a> {
             Self::Root(r) => r.set_var_aliases(aliases),
             Self::Fork(f) => {
                 f.aliases.absorb(&aliases);
+                if !f.queued_writes.is_empty() {
+                    let prev = mem::take(&mut f.queued_writes);
+                    for (id, count) in prev {
+                        *f.queued_writes.entry(f.aliases.var(id)).or_default() += count;
+                    }
+                }
                 f.log.push(RtOp::SetAliases(aliases))
             }
         }
@@ -625,7 +635,7 @@ impl<'a> RtView<'a> {
         self.each_reader(var, &mut |r| r.mark(cycle))
     }
 
-    /// Whether `b` was marked this cycle, or is held dirty.
+    /// Whether `b` was marked this cycle.
     pub fn dirty(&self, b: &BoundaryRef) -> bool {
         b.marked(self.cycle())
     }
@@ -640,11 +650,7 @@ impl<'a> RtView<'a> {
             match view {
                 RtView::Root(r) => return n + r.waiting_writes(id),
                 RtView::Fork(f) => {
-                    n += f
-                        .log
-                        .iter()
-                        .filter(|op| matches!(op, RtOp::SetVar(i, _) if f.aliases.var(*i) == *id))
-                        .count();
+                    n += f.queued_writes.get(id).copied().unwrap_or(0);
                     view = f.parent();
                 }
             }
@@ -653,10 +659,16 @@ impl<'a> RtView<'a> {
 
     #[inline]
     pub fn set_var(&mut self, id: BindId, value: Value) {
+        if let Self::Fork(f) = self {
+            f.note_write(id);
+        }
         logged!(self, set_var(id, value), RtOp::SetVar(id, value))
     }
 
     pub fn set_level(&mut self, id: BindId, value: Value) {
+        if let Self::Fork(f) = self {
+            f.note_write(id);
+        }
         logged!(self, set_level(id, value), RtOp::SetLevel(id, value))
     }
 
@@ -667,10 +679,16 @@ impl<'a> RtView<'a> {
         value: Value,
         w: Option<Arc<Expr>>,
     ) {
+        if let Self::Fork(f) = self {
+            f.note_write(id);
+        }
         logged!(self, patch_var(id, path, value, w), RtOp::PatchVar(id, path, value, w))
     }
 
     pub fn patch_level(&mut self, id: BindId, path: Path, value: Value) {
+        if let Self::Fork(f) = self {
+            f.note_write(id);
+        }
         logged!(self, patch_level(id, path, value), RtOp::PatchLevel(id, path, value))
     }
 
@@ -813,17 +831,6 @@ impl<'a> RtView<'a> {
         elsewhere
     }
 
-    /// See [`crate::rt::GXRt::store_insert_standing`].
-    // CR claude for claude: [dead/low] No caller: every standing insert goes through
-    // `store_insert_standing_var` or `store_restand_var`. The trait default this names,
-    // `Rt::store_insert_standing`, has none either, and unlike `store_restand_var` it
-    // does not carry a moved mark over, so a caller reaching for it would drop one.
-    // Delete both. Found by reading (a grep of this workspace and netidx's admin
-    // package); not run. (c-analysis-branch-10)
-    pub fn store_insert_standing(&mut self, id: BindId, tv: TagValue) {
-        self.store_insert_standing_var(self.var_of(id), tv)
-    }
-
     pub fn store_insert_standing_var(&mut self, var: Var, tv: TagValue) {
         self.store_restand_var(var, tv);
         self.mark_readers_var(var)
@@ -882,6 +889,11 @@ impl<'a> RtView<'a> {
 
     /// See [`crate::rt::GXRt::forget_writes`].
     pub fn forget_writes(&mut self, id: BindId) {
+        if let Self::Fork(f) = self
+            && f.aliases.var(id) == id
+        {
+            f.queued_writes.remove(&id);
+        }
         logged!(self, forget_writes(id), RtOp::ForgetWrites(id))
     }
 
@@ -947,6 +959,7 @@ impl<'a> RtView<'a> {
             store,
             ref_paths,
             readers,
+            queued_writes,
             log,
             aliases,
             left,
@@ -966,6 +979,9 @@ impl<'a> RtView<'a> {
                 f.ref_paths.extend(ref_paths);
                 for (id, rs) in readers {
                     f.readers.entry(id).or_default().extend(rs);
+                }
+                for (id, count) in queued_writes {
+                    *f.queued_writes.entry(f.aliases.var(id)).or_default() += count;
                 }
                 f.log.extend(log);
             }
@@ -1461,23 +1477,16 @@ impl Branch {
 }
 
 /// What every branch of one fork shares with the view it forked from.
-// CR claude for claude: [style/low] This file spells out `parking_lot::Mutex` and
-// `crate::node::coretraits::..` three times each, `graphix_types::stack::{ParMode,
-// PruneMode}` beside an import of that module, and `triomphe::Arc` though `Arc` is
-// imported; `analysis::check_parallel` does the same with `compact_str::CompactString`,
-// `format_compact!` and `crate::expr::Expr`, all imported at the top of that file.
-// Import each once in the grouped `use` and write the short name. Found by reading; not
-// run. (c-analysis-branch-13)
 struct Shared<'a> {
     image_decoder: &'a std::sync::OnceLock<crate::image::SharedDecoder>,
     libstate: &'a crate::LibState,
-    core_hook_sites: &'a parking_lot::Mutex<crate::node::coretraits::CoreHookSites>,
+    core_hook_sites: &'a Mutex<CoreHookSites>,
     fork_depth: u8,
-    par: graphix_types::stack::ParMode,
+    par: ParMode,
     fork: ForkFlags,
     boundary: Option<BoundaryRef>,
-    prune: graphix_types::stack::PruneMode,
-    catch_up: Option<triomphe::Arc<crate::node::wake::CatchUp>>,
+    prune: PruneMode,
+    catch_up: Option<Arc<crate::node::wake::CatchUp>>,
 }
 
 impl<'a> Shared<'a> {
@@ -1518,23 +1527,19 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// `GRAPHIX_PAR_AUDIT`: no branch read what an earlier one published in
-/// the same cycle, which serial evaluation would have shown it.
-// CR claude for claude: [test-gap/medium] The audit checks one clause of the
-// independence rule: a branch read what an earlier one published. The other clause (an
-// earlier branch read what a later one fired, `analysis::read_before`) is never
-// checked, so a plan that breaks it passes `GRAPHIX_PAR_AUDIT=1` clean: the repro runs
-// to its end under the audit and prints a trace missing a value. Check each earlier
-// branch's reads against what each later one owns too. probe:
-// design/review-2026-11-16/repro/c-analysis-branch-fork-builtin-callback-ref.gx
-// (GRAPHIX_PAR=force GRAPHIX_PAR_AUDIT=1) Also reported as (x-parallel-02).
-// (c-analysis-branch-06)
+/// `GRAPHIX_PAR_AUDIT`: no branch read what another sibling published in
+/// the same cycle — neither an earlier sibling (which serial evaluation
+/// would have shown it) nor a later one (whose fire serial evaluation
+/// would have deferred to the next cycle).
 fn audit_in_order(branches: &[&Branch]) {
     for (i, b) in branches.iter().enumerate() {
         let Some(reads) = b.rt.reads.as_ref() else { continue };
         let reads = reads.lock();
         for a in &branches[..i] {
-            audit(&reads, &a.event, &a.rt, &b.event, &b.rt);
+            audit(&reads, &a.event, &a.rt, &b.event, &b.rt, "left");
+        }
+        for c in &branches[i + 1..] {
+            audit(&reads, &c.event, &c.rt, &b.event, &b.rt, "right");
         }
     }
 }
@@ -1557,7 +1562,7 @@ fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Bran
         ctx.cx.merge(cx);
         ctx.rt.merge(rt);
         ctx.event.merge(event);
-        crate::node::coretraits::adopt(ctx, sites);
+        coretraits::adopt(ctx, sites);
     }
     // a branch's table was read when its sync ran, in no order with its
     // siblings' joins: the runtime ends with the joins as they stand, and
@@ -1591,20 +1596,8 @@ pub(crate) fn alone<T>(
 /// Run `f`, one part of a fork, on a thread of the pool: under the
 /// runtime's control, the caller's tokio runtime and the forking
 /// thread's compile context, its share of `live` given back when it
-/// ends, or unwinds.
-// CR claude for claude: [risk/low] A part can run nested in a kernel's frame:
-// par_loop::run forks its chunks while the worker is inside with_kernel_env and
-// with_par_loan, and EvalPool's run_until then pops that worker's own deque, where the
-// enclosing fork_each's sibling parts wait. This sets the Control, tokio and the
-// TaskContext only, so a node-walk part sees KERNEL_ENV and PAR_LOAN of a kernel it is
-// no part of: emit_helpers::kernel_running answers true there and core's arith drops a
-// sum/product/divide failure the serial run logs. Clear both here with Restore::replace
-// (the chunk closure sets them again). Found by reading; not run. (x-unsafe-02)
-// 2026-11-30 claude: The consequence named here is gone: core's sum, product and divide
-// are deleted (Eric, D66, 2026-11-30) and emit_helpers::kernel_running with them, so
-// nothing reads the loan as a flag any more. What stands is the hazard itself: a
-// node-walk part still runs with the KERNEL_ENV and PAR_LOAN of a kernel it is no part
-// of.
+/// ends, or unwinds. Clears any kernel environment and parallel loan
+/// inherited from an enclosing kernel worker frame.
 pub(crate) fn as_part<T>(
     control: &Control,
     tokio: Option<&tokio::runtime::Handle>,
@@ -1612,10 +1605,16 @@ pub(crate) fn as_part<T>(
     f: impl FnOnce() -> T,
 ) -> T {
     with_control(control, || {
-        let _tokio = tokio.map(|h| h.enter());
-        let _cx = live.cx.clone().enter();
-        let _part = live.part();
-        f()
+        let _env = crate::Restore::replace(
+            &crate::fusion::emit_helpers::KERNEL_ENV,
+            std::ptr::null(),
+        );
+        crate::fusion::par_loop::with_par_loan(None, || {
+            let _tokio = tokio.map(|h| h.enter());
+            let _cx = live.cx.clone().enter();
+            let _part = live.part();
+            f()
+        })
     })
 }
 
@@ -1850,25 +1849,26 @@ where
     (ra, rb)
 }
 
-/// `GRAPHIX_PAR_AUDIT`: the right branch read nothing the left one
-/// published this cycle, which serial evaluation would have shown it.
+/// `GRAPHIX_PAR_AUDIT`: `reader` read nothing `sibling` (on its `side`)
+/// published this cycle.
 fn audit(
-    right_reads: &IntSet<BindId>,
-    left: &Event,
-    left_rt: &ForkRt,
-    right: &Event,
-    right_rt: &ForkRt,
+    reads: &IntSet<BindId>,
+    sibling: &Event,
+    sibling_rt: &ForkRt,
+    reader: &Event,
+    reader_rt: &ForkRt,
+    side: &str,
 ) {
     let own = |ev: &Event, rt: &ForkRt, id: &BindId| {
         ev.variables.map.contains_key(id)
             || rt.store.contains_key(id)
             || rt.ref_paths.contains_key(id)
     };
-    for id in right_reads {
-        if own(left, left_rt, id) && !own(right, right_rt, id) {
+    for id in reads {
+        if own(sibling, sibling_rt, id) && !own(reader, reader_rt, id) {
             panic!(
                 "GRAPHIX_PAR_AUDIT: a forked branch read {id:?}, which its \
-                 left sibling published in the same cycle"
+                 {side} sibling published in the same cycle"
             )
         }
     }
@@ -2299,5 +2299,71 @@ mod tests {
             table = later
         }
         assert!(rebuilt > 0, "no filter was built again");
+    }
+
+    #[test]
+    #[should_panic(expected = "right sibling published")]
+    fn audit_in_order_catches_earlier_branch_reading_later_siblings_publication() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let ctx = state.view();
+        let x = BindId::new();
+        // SAFETY: `ctx` outlives both branches and is not mutated while they exist.
+        let mut left = unsafe { Branch::new(&ctx) };
+        let mut right = unsafe { Branch::new(&ctx) };
+        left.rt.reads = Some(Mutex::new(IntSet::from_iter([x])));
+        right.rt.reads = Some(Mutex::new(IntSet::default()));
+        right.rt.store.insert(x, Some((TagValue::fired(Value::I64(1)), 0)));
+        audit_in_order(&[&left, &right]);
+    }
+
+    #[test]
+    fn queued_writes_tracks_branch_writes_patches_and_merges() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let x = BindId::new();
+        let y = BindId::new();
+        let mut ctx = state.view();
+        // SAFETY: `ctx` is only read while `parent` exists and merged after.
+        let mut parent = unsafe { Branch::new(&ctx) };
+        let shared = Shared::of(&ctx);
+        {
+            let mut pctx = shared.ctx(&mut parent);
+            pctx.rt.set_var(x, Value::I64(1));
+            pctx.rt.patch_var(x, Path::default(), Value::I64(2), None);
+            assert_eq!(pctx.rt.waiting_writes(&x), 2);
+            // SAFETY: `pctx` is only read while `child` exists.
+            let mut child = unsafe { Branch::new(&pctx) };
+            let cshared = Shared::of(&pctx);
+            {
+                let mut cctx = cshared.ctx(&mut child);
+                assert_eq!(cctx.rt.waiting_writes(&x), 2);
+                cctx.rt.set_level(x, Value::I64(3));
+                cctx.rt.patch_level(y, Path::default(), Value::I64(4));
+                assert_eq!(cctx.rt.waiting_writes(&x), 3);
+                assert_eq!(cctx.rt.waiting_writes(&y), 1);
+            }
+            pctx.rt.merge(child.rt);
+            assert_eq!(pctx.rt.waiting_writes(&x), 3);
+            assert_eq!(pctx.rt.waiting_writes(&y), 1);
+            pctx.rt.forget_writes(y);
+            assert_eq!(pctx.rt.waiting_writes(&y), 0);
+        }
+        ctx.rt.merge(parent.rt);
+        assert_eq!(ctx.rt.waiting_writes(&x), 3);
+        assert_eq!(ctx.rt.waiting_writes(&y), 0);
+    }
+
+    #[test]
+    fn as_part_clears_kernel_env_and_par_loan() {
+        let state = crate::rt::GXRt::new_state().expect("new_state");
+        let control = state.control.clone();
+        let live = Live::start(&control, 1);
+        let env_ptr = &state.env as *const crate::env::Env;
+        let _env =
+            crate::Restore::replace(&crate::fusion::emit_helpers::KERNEL_ENV, env_ptr);
+        assert!(!crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()).is_null());
+        as_part(&control, None, &live, || {
+            assert!(crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()).is_null());
+        });
+        assert_eq!(crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()), env_ptr);
     }
 }

@@ -46,21 +46,14 @@ impl Tag {
     /// has never produced.
     pub const STALE_BOTTOM: Tag = Tag(Self::TAINT_BIT | Self::STALE_BIT);
 
-    /// Wrap a raw tag byte; other bits are dropped. A kernel may leave
-    /// MOVED on a fire, where it means nothing ([`Tag::moved`]).
+    /// Wrap a raw tag byte; other bits are dropped, and `MOVED` is kept
+    /// only under `STALE`.
     #[inline]
-    // CR claude for claude: [risk/low] Tag derives Eq over raw bits, but this keeps
-    // MOVED on a tag that is not STALE, and the kernel ORs MOVED regardless of STALE.
-    // So one state has two encodings: a fused fire can be Tag(MOVED_BIT) rather than
-    // Tag::FIRED, and a fresh bottom can be FRESH_BOTTOM|MOVED, while the node-walk's
-    // Tag::join gives the canonical tag for the same inputs. The predicates read both
-    // correctly, but any `tag == Tag::FIRED` / `== Tag::FRESH_BOTTOM` (or a match on
-    // the constants) would judge the two engines differently. Nothing compares that way
-    // today; FusedKernel::quiescent compares only STALE_BOTTOM. Fix: canonicalise here
-    // (keep MOVED only under STALE; every TagValue::tag() passes through), then drop
-    // the caveat in this doc comment. Found by reading; not run. (c-cost-misc-02)
     pub fn from_raw(bits: u8) -> Self {
-        Tag(bits & (Self::STALE_BIT | Self::TAINT_BIT | Self::MOVED_BIT))
+        const _: () = assert!(Tag::MOVED_BIT == Tag::STALE_BIT >> 1);
+        let masked = bits & (Self::STALE_BIT | Self::TAINT_BIT | Self::MOVED_BIT);
+        let keep_moved = (masked & Self::STALE_BIT) >> 1;
+        Tag((masked & !Self::MOVED_BIT) | (masked & keep_moved))
     }
 
     pub fn bits(self) -> u8 {
@@ -466,5 +459,16 @@ mod tests {
         assert_eq!(tv.tag(), Tag::FRESH_BOTTOM);
         assert!(matches!(tv.view(), TagView::FreshBottom));
         assert!(tv.tag().triggers() && tv.tag().is_bottom());
+    }
+
+    #[test]
+    fn from_raw_canonicalizes_moved() {
+        assert_eq!(Tag::from_raw(Tag::MOVED_BIT), Tag::FIRED);
+        assert_eq!(Tag::from_raw(Tag::TAINT_BIT | Tag::MOVED_BIT), Tag::FRESH_BOTTOM);
+        assert_eq!(Tag::from_raw(Tag::STALE_BIT | Tag::MOVED_BIT), Tag::MOVED);
+        assert_eq!(
+            Tag::from_raw(Tag::STALE_BIT | Tag::TAINT_BIT | Tag::MOVED_BIT),
+            Tag::STALE_BOTTOM.moved_if(true)
+        );
     }
 }

@@ -47,31 +47,19 @@ fn check(path: &Path, quiet: bool, unchecked: bool) -> Result<Checked> {
     let text = fs::read_to_string(path)?;
     let kind = SourceKind::of_path(path);
     let cfg = FormatConfig::for_file(path)?;
-    if unchecked {
-        let s = format_source_unchecked(kind, &text, &cfg)?;
-        if !quiet {
-            print!("{}", &*s)
-        }
-        return Ok(Checked::Formatted);
-    }
-    let once = match format_source(kind, &text, &cfg) {
+    let fmt = |src: &str| match unchecked {
+        true => format_source_unchecked(kind, src, &cfg),
+        false => format_source(kind, src, &cfg),
+    };
+    let once = match fmt(&text) {
         Ok(s) => s,
         Err(e) if e.is::<Refused>() => return Err(e),
         Err(e) => return Ok(Checked::Unparsed(e)),
     };
-    // CR claude for claude: [bug/low] Given one file, `check` prints the formatted text
-    // and returns before the second pass. So the idempotence the doc promises for every
-    // file given is checked only when two or more files are given. The corpus harness
-    // run over a single file after a printer change reports a non-idempotent result as
-    // clean. Run the second pass in both cases and print `once` after it. Under
-    // `GXFMT_UNCHECKED`, no file's idempotence is checked, and a file that does not
-    // parse counts as bad among many where the checked path skips it. Found by reading;
-    // not run. (tests-shell-compiler-b-10)
+    let twice = fmt(&once).context("second pass")?;
+    anyhow::ensure!(*twice == *once, "NOT IDEMPOTENT");
     if !quiet {
         print!("{}", &*once);
-        return Ok(Checked::Formatted);
     }
-    let twice = format_source(kind, &once, &cfg).context("second pass")?;
-    anyhow::ensure!(*twice == *once, "NOT IDEMPOTENT");
     Ok(Checked::Formatted)
 }
