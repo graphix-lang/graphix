@@ -161,17 +161,6 @@ async fn fn_forward_resolutions_go_with_their_instance() -> Result<()> {
 async fn core_hook_sites_leave_no_bindings() -> Result<()> {
     let (tx, mut rx) = mpsc::channel(64);
     let ctx = init(tx).await?;
-    // CR claude for claude: [test-gap/medium] This test cannot fail on the code it
-    // names. Its comparison `T(1) == T(2)` has constant operands, so Eq dispatches
-    // once, at birth, and `n ~ (..)` re-reads the stored value at every tick. No
-    // dispatch follows the `impl Eq for U{k}` registrations, so `take_site` never
-    // rebuilds the (Eq, T) entry, and the `#seam` count is the birth site's whatever a
-    // rebuild does: deleting `take_site`'s deletion of the stale entry's pooled sites
-    // still passes. Make the operands fire each tick, `(n, T(n) == T(2))`, so each tick
-    // dispatches against the grown impl list. probe:
-    // design/review-2026-11-16/repro/tests-lib-b-a-hook-site-never-rebuilt.gx (a `dbg`
-    // in the Eq method prints once over five ticks in both engines; with `T(n)` it
-    // prints six times). (tests-lib-b-a-01)
     let (eid, _expr) = compile_one(
         &ctx,
         "{
@@ -179,7 +168,7 @@ async fn core_hook_sites_leave_no_bindings() -> Result<()> {
           impl Eq for T { let eq = |a, b| true };
           let n = 0;
           n <- sys::time::timer(duration:0.01s, true) ~ n + 1;
-          (n, n ~ (T(1) == T(2)))
+          (n, T(n) == T(2))
         }",
     )
     .await?;
@@ -328,15 +317,36 @@ async fn failed_dynamic_module_compiles_leave_no_definitions() -> Result<()> {
 
 /// What the runtime and the env hold: a count that grows with what a
 /// session has run and deleted is a leak.
-// CR claude for claude: [test-gap/medium] `held` is the leak measure for every reload,
-// drop and escape test below, and it leaves out `EnvStats::lambda_defs_len` and
-// `lowerings_len`. A `LambdaDef` or a lowering kept per reload or per dropped input
-// passes all of them, though each of `reloads`' 1000 reloads compiles a new `get`. Only
-// the failed-compile and returned-definition tests at the top count `lambda_defs_len`.
-// Add both counts to `held`; they are deterministic
-// (`returned_definitions_go_with_their_enclosing_definition` pins `lambda_defs_len`
-// exactly). Found by reading; not run. (tests-lib-b-a-02)
-async fn held(ctx: &TestCtx) -> Result<[usize; 17]> {
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    store_len: usize,
+    aliases_len: usize,
+    ref_var_keys: usize,
+    ref_var_total: usize,
+    by_id_len: usize,
+    lambda_defs_len: usize,
+    lowerings_len: usize,
+    trait_methods: usize,
+    trait_defs: usize,
+    impls: usize,
+    kept_traits: usize,
+    poly_binds: usize,
+    lexical_binds: usize,
+    lexical_typedefs: usize,
+    lexical_traits: usize,
+    lexical_modules: usize,
+    names: usize,
+    kept_impls: usize,
+    abstract_reps: usize,
+}
+
+impl Held {
+    fn trait_counts(&self) -> (usize, usize, usize, usize) {
+        (self.trait_methods, self.trait_defs, self.impls, self.kept_traits)
+    }
+}
+
+async fn held(ctx: &TestCtx) -> Result<Held> {
     let s = ctx.rt.env_stats().await?;
     let env = ctx.rt.get_env().await?;
     macro_rules! names {
@@ -344,25 +354,27 @@ async fn held(ctx: &TestCtx) -> Result<[usize; 17]> {
             (&$m).into_iter().map(|(_, names)| names.len()).sum::<usize>()
         };
     }
-    Ok([
-        s.store_len,
-        s.aliases_len,
-        s.ref_var_keys,
-        s.ref_var_total,
-        s.by_id_len,
-        env.trait_methods.len(),
-        env.trait_defs.len(),
-        names!(*env.impls),
-        env.kept_traits.len(),
-        env.poly_binds.len(),
-        names!(env.lexical.binds),
-        names!(env.lexical.typedefs),
-        names!(env.lexical.traits),
-        env.lexical.modules.len(),
-        env.names.len(),
-        env.kept_impls.len(),
-        env.abstract_reps.len(),
-    ])
+    Ok(Held {
+        store_len: s.store_len,
+        aliases_len: s.aliases_len,
+        ref_var_keys: s.ref_var_keys,
+        ref_var_total: s.ref_var_total,
+        by_id_len: s.by_id_len,
+        lambda_defs_len: s.lambda_defs_len,
+        lowerings_len: s.lowerings_len,
+        trait_methods: env.trait_methods.len(),
+        trait_defs: env.trait_defs.len(),
+        impls: names!(*env.impls),
+        kept_traits: env.kept_traits.len(),
+        poly_binds: env.poly_binds.len(),
+        lexical_binds: names!(env.lexical.binds),
+        lexical_typedefs: names!(env.lexical.typedefs),
+        lexical_traits: names!(env.lexical.traits),
+        lexical_modules: env.lexical.modules.len(),
+        names: env.names.len(),
+        kept_impls: env.kept_impls.len(),
+        abstract_reps: env.abstract_reps.len(),
+    })
 }
 
 /// The root binding `name`, which a test writes to drive a program.
@@ -1320,6 +1332,29 @@ async fn await_without(
     }
 }
 
+/// Bind `g`, escape `m::make` out of `module_decl` into `g`, drop the
+/// module, and compile a sweep input so the dropped module's tables are
+/// swept while `g` holds the escaped function.
+async fn escape_and_sweep(
+    ctx: &TestCtx,
+    rx: &mut Events,
+    module_decl: &str,
+) -> Result<graphix_compiler::rt::CompRes> {
+    let g = ctx.rt.compile(literal!("let g: fn(s: string) -> i64 = never();")).await?;
+    let a = ctx
+        .rt
+        .compile(ArcStr::from(format!("{module_decl}; g <- m::make; null")))
+        .await?;
+    await_update(ctx, rx, a.exprs[a.exprs.len() - 1].id, |v| *v == Value::Null).await?;
+    let (id, read) = compile_one(ctx, "{ let f = g; 7 }").await?;
+    await_update(ctx, rx, id, |v| *v == Value::I64(7)).await?;
+    drop((a, read));
+    let (id, x) = compile_one(ctx, "1").await?;
+    await_update(ctx, rx, id, |v| *v == Value::I64(1)).await?;
+    drop(x);
+    Ok(g)
+}
+
 /// Dropping a dynamic module frees its path for a new static module and
 /// retires any function that escaped from the dropped load.
 #[tokio::test(flavor = "current_thread")]
@@ -1331,19 +1366,12 @@ async fn a_function_escaping_a_dropped_dynamic_module_retires_beside_a_new_modul
     )];
     let (ctx, mut rx) =
         fixture_runtime(files, crate::TEST_REGISTER, Mode::Interp, |_| {}).await?;
-    let _g = ctx.rt.compile(literal!("let g: fn(s: string) -> i64 = never();")).await?;
-    let (id, a) = compile_one(
+    let _g = escape_and_sweep(
         &ctx,
-        format!("mod m dynamic {{ {DYNAMIC_LEN_MODULE} }}; g <- m::make; null"),
+        &mut rx,
+        &format!("mod m dynamic {{ {DYNAMIC_LEN_MODULE} }}"),
     )
     .await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::Null).await?;
-    let (id, read) = compile_one(&ctx, "{ let f = g; 7 }").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(7)).await?;
-    drop((a, read));
-    let (id, x) = compile_one(&ctx, "1").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(1)).await?;
-    drop(x);
     let made = ctx.rt.compile(literal!("mod m; m::make([1, 2])")).await?;
     await_update(&ctx, &mut rx, made.exprs[1].id, |v| *v == Value::I64(2)).await?;
     let late = ctx.rt.compile(literal!(r#"g("abc"); 99"#)).await?;
@@ -1370,15 +1398,7 @@ async fn a_function_escaping_a_dropped_file_module_keeps_its_imports_past_an_edi
     let files = FilesResolver::new(dir.path().to_path_buf(), None);
     let ctx =
         TestCtx::start(config(tx, crate::TEST_REGISTER, vec![files], |_| {})?).await?;
-    let _g = ctx.rt.compile(literal!("let g: fn(s: string) -> i64 = never();")).await?;
-    let a = ctx.rt.compile(literal!("mod m; g <- m::make; null")).await?;
-    await_update(&ctx, &mut rx, a.exprs[2].id, |v| *v == Value::Null).await?;
-    let (id, read) = compile_one(&ctx, "{ let f = g; 7 }").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(7)).await?;
-    drop((a, read));
-    let (id, x) = compile_one(&ctx, "1").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(1)).await?;
-    drop(x);
+    let _g = escape_and_sweep(&ctx, &mut rx, "mod m").await?;
     std::fs::write(&m, "use array::len; let make = |s: string| len([s, s, s, s])")?;
     let made = ctx.rt.compile(literal!(r#"mod m; m::make("ab")"#)).await?;
     await_update(&ctx, &mut rx, made.exprs[1].id, |v| *v == Value::I64(4)).await?;
@@ -1403,15 +1423,7 @@ async fn a_function_escaping_a_dropped_module_keeps_its_imports_beside_a_dynamic
     ];
     let (ctx, mut rx) =
         fixture_runtime(files, crate::TEST_REGISTER, Mode::Interp, |_| {}).await?;
-    let _g = ctx.rt.compile(literal!("let g: fn(s: string) -> i64 = never();")).await?;
-    let a = ctx.rt.compile(literal!("mod m; g <- m::make; null")).await?;
-    await_update(&ctx, &mut rx, a.exprs[2].id, |v| *v == Value::Null).await?;
-    let (id, read) = compile_one(&ctx, "{ let f = g; 7 }").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(7)).await?;
-    drop((a, read));
-    let (id, x) = compile_one(&ctx, "1").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(1)).await?;
-    drop(x);
+    let _g = escape_and_sweep(&ctx, &mut rx, "mod m").await?;
     let made = ctx
         .rt
         .compile(literal!(
@@ -1439,15 +1451,7 @@ async fn a_function_escaping_a_dropped_module_keeps_its_imports_past_a_refused_d
     ];
     let (ctx, mut rx) =
         fixture_runtime(files, crate::TEST_REGISTER, Mode::Interp, |_| {}).await?;
-    let _g = ctx.rt.compile(literal!("let g: fn(s: string) -> i64 = never();")).await?;
-    let a = ctx.rt.compile(literal!("mod m; g <- m::make; null")).await?;
-    await_update(&ctx, &mut rx, a.exprs[2].id, |v| *v == Value::Null).await?;
-    let (id, read) = compile_one(&ctx, "{ let f = g; 7 }").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(7)).await?;
-    drop((a, read));
-    let (id, x) = compile_one(&ctx, "1").await?;
-    await_update(&ctx, &mut rx, id, |v| *v == Value::I64(1)).await?;
-    drop(x);
+    let _g = escape_and_sweep(&ctx, &mut rx, "mod m").await?;
     let refused = ctx
         .rt
         .compile(literal!(
@@ -1625,8 +1629,8 @@ async fn escaped_and_retired(mode: Mode, code: &'static str) -> Result<()> {
     }
     let late = held(&ctx).await?;
     ctx.shutdown().await;
-    assert_eq!(late[8], 0, "{mode:?}: deleted dynamic module left kept_traits");
-    assert_eq!(late[15], 0, "{mode:?}: deleted dynamic module left kept_impls");
+    assert_eq!(late.kept_traits, 0, "{mode:?}: deleted dynamic module left kept_traits");
+    assert_eq!(late.kept_impls, 0, "{mode:?}: deleted dynamic module left kept_impls");
     assert_eq!(early, Some(late), "{mode:?}: grew over {ROUNDS} retired functions");
     Ok(())
 }
@@ -1739,6 +1743,59 @@ async fn released(ctx: &TestCtx, rx: &mut Events, names: &[&str]) -> Result<()> 
     Ok(())
 }
 
+/// Bind `old`/`new` after `roots_prefix`, declare each in turn (dropping the
+/// first before declaring the second), verify each alone, then verify the pair
+/// both before and after dropping the second declaration, release both, and
+/// assert trait counts return to `before`.
+async fn redeclared_dispatch<F>(
+    ctx: TestCtx,
+    mut rx: Events,
+    mode: Mode,
+    roots_prefix: &str,
+    mut declare: F,
+    cases: [(&str, i64, i64, i64); 2],
+) -> Result<()>
+where
+    F: FnMut(&str, i64) -> Result<String>,
+{
+    let _roots = ctx
+        .rt
+        .compile(ArcStr::from(format!(
+            "{roots_prefix}let old: fn(x: i64) -> i64 = never(); \
+             let new: fn(x: i64) -> i64 = never();"
+        )))
+        .await?;
+    let is = |n: i64| move |v: &Value| *v == Value::I64(n);
+    let before = held(&ctx).await?;
+    let mut made = Vec::new();
+    for (name, k, at3, _) in cases {
+        // the first declaration is gone before the second is made
+        made.clear();
+        let src = declare(name, k)?;
+        let res = ctx.rt.compile(ArcStr::from(src)).await?;
+        await_update(&ctx, &mut rx, res.exprs[res.exprs.len() - 1].id, is(1)).await?;
+        made.push(res);
+        let (id, call) = compile_one(&ctx, format!("{name}(3)")).await?;
+        await_update(&ctx, &mut rx, id, is(at3)).await?;
+        drop(call);
+    }
+    let (id, call) = compile_one(&ctx, "(old(3), new(3))").await?;
+    await_update(&ctx, &mut rx, id, is_pair(cases[0].2, cases[1].2)).await?;
+    drop((call, made));
+    let (id, call) = compile_one(&ctx, "(old(4), new(4))").await?;
+    await_update(&ctx, &mut rx, id, is_pair(cases[0].3, cases[1].3)).await?;
+    drop(call);
+    released(&ctx, &mut rx, &["old", "new"]).await?;
+    let after = held(&ctx).await?;
+    ctx.shutdown().await;
+    assert_eq!(
+        before.trait_counts(),
+        after.trait_counts(),
+        "{mode:?}: dispatchers, records, impls or kept"
+    );
+    Ok(())
+}
+
 /// A function that outlives its trait's declaration keeps dispatching
 /// through it once the trait and the impl are declared again at the same
 /// path: each function calls the impl it was made under, whichever of the
@@ -1752,7 +1809,7 @@ async fn a_function_escaping_a_dropped_trait_dispatches_past_its_redeclaration(
         "trait Sh { val sh: fn(self) -> i64 }; type C; impl Sh for C; val make: fn(x: i64) -> C",
     )?;
     let gx = dir.path().join("m.gx");
-    let (tx, mut rx) = mpsc::channel(1024);
+    let (tx, rx) = mpsc::channel(1024);
     let files = FilesResolver::new(dir.path().to_path_buf(), None);
     let cfg = config(tx, crate::TEST_REGISTER, vec![files], |ctx| {
         ctx.control.set_par_mode(mode.par());
@@ -1760,52 +1817,24 @@ async fn a_function_escaping_a_dropped_trait_dispatches_past_its_redeclaration(
     })?
     .flags(mode.flags());
     let ctx = TestCtx::start(cfg).await?;
-    let _roots = ctx
-        .rt
-        .compile(literal!(
-            "let old: fn(x: i64) -> i64 = never(); let new: fn(x: i64) -> i64 = never();"
-        ))
-        .await?;
-    let is = |n: i64| move |v: &Value| *v == Value::I64(n);
-    let before = held(&ctx).await?;
-    let mut made = Vec::new();
-    for (name, k) in [("old", 10), ("new", 20)] {
-        // the first declaration is gone before the second is made
-        made.clear();
-        std::fs::write(
-            &gx,
-            format!(
-                "type C = Abstract<i64>; impl Sh for C {{ let sh = |c: C| c.0 * {k} }}; \
-                 let make = |x: i64| C(x)"
-            ),
-        )?;
-        let res = ctx
-            .rt
-            .compile(ArcStr::from(format!(
-                "mod m; {name} <- |x: i64| m::Sh::sh(m::make(x)); 1"
-            )))
-            .await?;
-        await_update(&ctx, &mut rx, res.exprs[res.exprs.len() - 1].id, is(1)).await?;
-        made.push(res);
-        let (id, call) = compile_one(&ctx, format!("{name}(3)")).await?;
-        await_update(&ctx, &mut rx, id, is(3 * k)).await?;
-        drop(call)
-    }
-    let (id, call) = compile_one(&ctx, "(old(3), new(3))").await?;
-    await_update(&ctx, &mut rx, id, is_pair(30, 60)).await?;
-    drop((call, made));
-    let (id, call) = compile_one(&ctx, "(old(4), new(4))").await?;
-    await_update(&ctx, &mut rx, id, is_pair(40, 80)).await?;
-    drop(call);
-    released(&ctx, &mut rx, &["old", "new"]).await?;
-    let after = held(&ctx).await?;
-    ctx.shutdown().await;
-    assert_eq!(
-        before[5..9],
-        after[5..9],
-        "{mode:?}: dispatchers, records, impls or kept"
-    );
-    Ok(())
+    redeclared_dispatch(
+        ctx,
+        rx,
+        mode,
+        "",
+        |name, k| {
+            std::fs::write(
+                &gx,
+                format!(
+                    "type C = Abstract<i64>; impl Sh for C {{ let sh = |c: C| c.0 * {k} }}; \
+                     let make = |x: i64| C(x)"
+                ),
+            )?;
+            Ok(format!("mod m; {name} <- |x: i64| m::Sh::sh(m::make(x)); 1"))
+        },
+        [("old", 10, 30, 40), ("new", 20, 60, 80)],
+    )
+    .await
 }
 
 /// A function made in a later input than the trait and the impl it calls
@@ -1842,8 +1871,8 @@ async fn a_function_outliving_another_inputs_trait_dispatches_to_its_impl(
     let after = held(&ctx).await?;
     ctx.shutdown().await;
     assert_eq!(
-        before[5..9],
-        after[5..9],
+        before.trait_counts(),
+        after.trait_counts(),
         "{mode:?}: dispatchers, records, impls or kept"
     );
     Ok(())
@@ -1954,12 +1983,6 @@ async fn a_function_made_before_an_impl_dispatches_to_it_once_both_are_dropped(
 /// function that dispatches through the trait: the block that declares
 /// the impl and the function is dropped first, then the trait; and an
 /// impl and a function of separate inputs, dropped in each order.
-// CR claude for claude: [doc-drift/low] The doc above names a block declaring the impl
-// and the function, dropped before the trait, and impl and function inputs "dropped in
-// each order". The code builds no such block (trait, impl and function are always three
-// inputs) and runs four of the six orders, never `[0, 2, 1]` or `[2, 0, 1]` (the impl
-// dropped last, after the trait). Add the two orders and the block case, or make the
-// doc name the four it runs. Found by reading; not run. (tests-lib-b-a-11)
 async fn a_function_outliving_its_impl_beside_a_standing_trait_dispatches_to_it(
     mode: Mode,
 ) -> Result<()> {
@@ -1969,10 +1992,42 @@ async fn a_function_outliving_its_impl_beside_a_standing_trait_dispatches_to_it(
     let functions =
         [("|x: i64| Sh::sh(C(x)) + 1", 16), ("|x: i64| Sh::twice(C(x)) + app(C(x))", 61)];
     for (function, want) in functions {
-        for order in [[1, 0, 2], [1, 2, 0], [0, 1, 2], [2, 1, 0]] {
+        for order in [[1, 0, 2], [1, 2, 0], [0, 1, 2], [2, 1, 0], [0, 2, 1], [2, 0, 1]] {
             inputs_dropped_in_order(mode, trait_input, impl_input, function, want, order)
                 .await?
         }
+        const ROUNDS: usize = 30;
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let _saved =
+            ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
+        let is = |n: i64| move |v: &Value| *v == Value::I64(n);
+        let mut early = None;
+        for i in 0..5 + ROUNDS {
+            if i == 5 {
+                early = Some(held(&ctx).await?);
+            }
+            let declared = ctx.rt.compile(ArcStr::from(trait_input)).await?;
+            let (made, read) = compile_one(&ctx, "{ let f = app; 7 }").await?;
+            await_update(&ctx, &mut rx, made, is(7)).await?;
+            drop(read);
+            let (made, block) =
+                compile_one(&ctx, format!("{{ {impl_input}; saved <- {function}; 1 }}"))
+                    .await?;
+            await_update(&ctx, &mut rx, made, is(1)).await?;
+            let (landed, read) = compile_one(&ctx, "{ let f = saved; 7 }").await?;
+            await_update(&ctx, &mut rx, landed, is(7)).await?;
+            drop((block, read));
+            let (late, call) = compile_one(&ctx, "saved(3)").await?;
+            await_update(&ctx, &mut rx, late, is(want)).await?;
+            drop((declared, call));
+            let (late, call) = compile_one(&ctx, "saved(3)").await?;
+            await_update(&ctx, &mut rx, late, is(want)).await?;
+            drop(call);
+        }
+        let late = held(&ctx).await?;
+        ctx.shutdown().await;
+        assert_eq!(early, Some(late), "{mode:?}: block case grew over {ROUNDS} rounds");
     }
     Ok(())
 }
@@ -2011,35 +2066,22 @@ async fn a_function_escaping_a_dropped_block_dispatches_to_its_impl_of_a_plain_h
 async fn a_function_outliving_its_impl_of_a_plain_head_past_a_redeclaration_beside_a_standing_trait(
     mode: Mode,
 ) -> Result<()> {
-    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
-    let _roots = ctx
-        .rt
-        .compile(literal!(
-            "trait Sh { val sh: fn(self) -> i64 }; \
-             let old: fn(x: i64) -> i64 = never(); let new: fn(x: i64) -> i64 = never();"
-        ))
-        .await?;
-    let is = |n: i64| move |v: &Value| *v == Value::I64(n);
-    let declare = |name: &str, k: i64| {
-        format!(
-            "impl Sh for i64 {{ let sh = |c: i64| c * {k} }}; \
-             impl Sh for string {{ let sh = |c: string| {k} }}; \
-             {name} <- |x: i64| {{ let u: [i64, string] = x; Sh::sh(u) + Sh::sh(x) }}; 1"
-        )
-    };
-    for (name, k, want) in [("old", 2, 12), ("new", 3, 18)] {
-        let res = ctx.rt.compile(ArcStr::from(declare(name, k))).await?;
-        await_update(&ctx, &mut rx, res.exprs[res.exprs.len() - 1].id, is(1)).await?;
-        drop(res);
-        let (id, call) = compile_one(&ctx, format!("{name}(3)")).await?;
-        await_update(&ctx, &mut rx, id, is(want)).await?;
-        drop(call)
-    }
-    let (id, call) = compile_one(&ctx, "(old(3), new(3))").await?;
-    await_update(&ctx, &mut rx, id, is_pair(12, 18)).await?;
-    drop(call);
-    ctx.shutdown().await;
-    Ok(())
+    let (ctx, rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    redeclared_dispatch(
+        ctx,
+        rx,
+        mode,
+        "trait Sh { val sh: fn(self) -> i64 }; ",
+        |name, k| {
+            Ok(format!(
+                "impl Sh for i64 {{ let sh = |c: i64| c * {k} }}; \
+                 impl Sh for string {{ let sh = |c: string| {k} }}; \
+                 {name} <- |x: i64| {{ let u: [i64, string] = x; Sh::sh(u) + Sh::sh(x) }}; 1"
+            ))
+        },
+        [("old", 2, 12, 16), ("new", 3, 18, 24)],
+    )
+    .await
 }
 
 /// A generic function and a closure made beside the impl of a dropped block
@@ -2221,63 +2263,26 @@ async fn a_function_over_an_interfaces_impl_of_a_dropped_outside_trait_dispatche
 /// Impls of heads that are no abstract type, declared again with their
 /// trait at the same path: each function calls the impls and the default
 /// it was made under, through a union too, whichever declaration stands.
-// CR claude for claude: [structure/low] This test and
-// `a_function_escaping_a_dropped_trait_dispatches_past_its_redeclaration` are one
-// procedure (roots `old`/`new`, declare per name and drop the first, call each, call
-// the pair before and after dropping, `released`, compare `held`) differing only in the
-// declaration text and the answers.
-// `a_function_outliving_its_impl_of_a_plain_head_past_a_redeclaration_beside_a_standing_trait`
-// is a third copy, and the four `..._keeps_its_imports_...` tests repeat one
-// escape-then-sweep prologue. Factor one helper per shape. `held` also returns a
-// positional `[usize; 17]` that three tests slice as `[5..9]`, so a counter inserted
-// before index 9 silently changes what they compare: return a struct with named fields
-// and compare the four by name. Found by reading; not run. (tests-lib-b-a-10)
 async fn a_function_escaping_dropped_impls_of_plain_heads_dispatches_past_their_redeclaration(
     mode: Mode,
 ) -> Result<()> {
-    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
-    let _roots = ctx
-        .rt
-        .compile(literal!(
-            "let old: fn(x: i64) -> i64 = never(); let new: fn(x: i64) -> i64 = never();"
-        ))
-        .await?;
-    let is = |n: i64| move |v: &Value| *v == Value::I64(n);
-    let before = held(&ctx).await?;
-    let declare = |name: &str, k: i64| {
-        format!(
-            "trait Sh {{ val sh: fn(self) -> i64; val twice: fn(self) -> i64 = |s| sh(s) * {k} }}; \
-             impl Sh for i64 {{ let sh = |c: i64| c * {k} }}; \
-             impl Sh for string {{ let sh = |c: string| {k} }}; \
-             {name} <- |x: i64| {{ let u: [i64, string] = x; Sh::twice(u) + Sh::sh(x) }}; 1"
-        )
-    };
-    let mut made = Vec::new();
-    for (name, k, want) in [("old", 2, 18), ("new", 3, 36)] {
-        // the first declaration is gone before the second is made
-        made.clear();
-        let res = ctx.rt.compile(ArcStr::from(declare(name, k))).await?;
-        await_update(&ctx, &mut rx, res.exprs[res.exprs.len() - 1].id, is(1)).await?;
-        made.push(res);
-        let (id, call) = compile_one(&ctx, format!("{name}(3)")).await?;
-        await_update(&ctx, &mut rx, id, is(want)).await?;
-        drop(call)
-    }
-    let (id, call) = compile_one(&ctx, "(old(3), new(3))").await?;
-    await_update(&ctx, &mut rx, id, is_pair(18, 36)).await?;
-    drop((call, made));
-    let (id, call) = compile_one(&ctx, "(old(4), new(4))").await?;
-    await_update(&ctx, &mut rx, id, is_pair(24, 48)).await?;
-    drop(call);
-    released(&ctx, &mut rx, &["old", "new"]).await?;
-    let after = held(&ctx).await?;
-    ctx.shutdown().await;
-    assert_eq!(
-        before[5..9],
-        after[5..9],
-        "{mode:?}: dispatchers, records, impls or kept"
-    );
-    Ok(())
+    let (ctx, rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    redeclared_dispatch(
+        ctx,
+        rx,
+        mode,
+        "",
+        |name, k| {
+            Ok(format!(
+                "trait Sh {{ val sh: fn(self) -> i64; val twice: fn(self) -> i64 = |s| sh(s) * {k} }}; \
+                 impl Sh for i64 {{ let sh = |c: i64| c * {k} }}; \
+                 impl Sh for string {{ let sh = |c: string| {k} }}; \
+                 {name} <- |x: i64| {{ let u: [i64, string] = x; Sh::twice(u) + Sh::sh(x) }}; 1"
+            ))
+        },
+        [("old", 2, 18, 24), ("new", 3, 36, 48)],
+    )
+    .await
 }
 
 async fn a_function_over_a_dropped_trait_bound_in_a_nested_function_binds_its_calls(
