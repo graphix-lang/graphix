@@ -7,8 +7,8 @@ use ahash::AHashMap;
 use anyhow::{Result, bail};
 use graphix_fuzz::{
     CAMPAIGN_MINIMIZE_BUDGET, Corpus, Mode, OUTCOME_MANIFEST, Outcome, Regression,
-    Verdict, check, fusecheck_mismatches, fuzz, generate_campaign, minimize,
-    outcome_mismatches, regression_corpus_len, render, run_fusecheck, run_regression,
+    Verdict, fusecheck_mismatches, fuzz, generate_campaign, minimize, outcome_mismatches,
+    regression_corpus_len, render, run_fusecheck, run_regression,
 };
 use std::{
     future::Future,
@@ -637,6 +637,7 @@ async fn main() -> Result<ExitCode> {
                     out,
                     Outcome::CompileErr(_)
                         | Outcome::RuntimeErr(_)
+                        | Outcome::HarnessErr(_)
                         | Outcome::TypeViolation(_)
                 ) {
                     ok[i] = true;
@@ -648,6 +649,11 @@ async fn main() -> Result<ExitCode> {
                     Outcome::RuntimeErr(e) => {
                         *rejects
                             .entry(reject_key(&format!("RUNTIME: {}", first_line(&e))))
+                            .or_default() += 1
+                    }
+                    Outcome::HarnessErr(e) => {
+                        *rejects
+                            .entry(reject_key(&format!("HARNESS: {}", first_line(&e))))
                             .or_default() += 1
                     }
                     Outcome::TypeViolation(e) => {
@@ -741,6 +747,7 @@ async fn main() -> Result<ExitCode> {
                 Outcome::Timeout(_) => "timeout",
                 Outcome::Trace(_)
                 | Outcome::RuntimeErr(_)
+                | Outcome::HarnessErr(_)
                 | Outcome::TypeViolation(_) => "ran",
                 Outcome::Checked => unreachable!("a run never answers Checked"),
             };
@@ -847,11 +854,17 @@ async fn main() -> Result<ExitCode> {
         // named by argv[2] (the exit status is the subject's to set)
         Some("check-one") => {
             let code = read_stdin()?;
-            let verdict = match check(code.trim(), parent_budget(&args, campaign_timeout))
-                .await
+            let verdict = match graphix_fuzz::check_outcome(
+                code.trim(),
+                parent_budget(&args, campaign_timeout),
+            )
+            .await
             {
-                Some(d) => format!("diverge\n{}", graphix_fuzz::Finding::of(&d).encode()),
-                None => "agree\n".to_string(),
+                graphix_fuzz::CheckOutcome::Diverge(d) => {
+                    format!("diverge\n{}", graphix_fuzz::Finding::of(&d).encode())
+                }
+                graphix_fuzz::CheckOutcome::Agree(_) => "agree\n".to_string(),
+                graphix_fuzz::CheckOutcome::Harness(e) => format!("harness\n{e}\n"),
             };
             finish_child(&args, &verdict)?;
         }
@@ -1072,19 +1085,34 @@ async fn main() -> Result<ExitCode> {
                         }
                     }
                 }
-                "check" => match graphix_fuzz::check_verdict(code, timeout()).await {
-                    (None, Verdict::Excluded) => println!(
-                        "EXCLUDED — the oracle compares no values of this program; its \
-                         sessions agree in kind"
-                    ),
-                    (None, Verdict::Unsure) => println!(
-                        "UNSURE — no divergence, but a retry, slowness, containment or \
-                         nondeterminism decided it (see above)"
-                    ),
-                    (None, v) => {
-                        println!("AGREE ({v}) — every comparison the program owes holds")
+                "check" => match graphix_fuzz::check_outcome(code, timeout()).await {
+                    graphix_fuzz::CheckOutcome::Agree(r)
+                        if r.verdict == Verdict::Excluded =>
+                    {
+                        println!(
+                            "EXCLUDED — the oracle compares no values of this program; its \
+                             sessions agree in kind"
+                        )
                     }
-                    (Some(d), _) => {
+                    graphix_fuzz::CheckOutcome::Agree(r)
+                        if r.verdict == Verdict::Unsure =>
+                    {
+                        println!(
+                            "UNSURE — no divergence, but a retry, slowness, containment or \
+                             nondeterminism decided it (see above)"
+                        )
+                    }
+                    graphix_fuzz::CheckOutcome::Agree(r) => {
+                        println!(
+                            "AGREE ({}) — every comparison the program owes holds",
+                            r.verdict
+                        )
+                    }
+                    graphix_fuzz::CheckOutcome::Harness(e) => {
+                        println!("HARNESS — {e}");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    graphix_fuzz::CheckOutcome::Diverge(d) => {
                         let (la, lb) = d.pair.labels();
                         println!("DIVERGENCE — {}", d.bisect());
                         println!("  {la}: {}", render(&d.reference));

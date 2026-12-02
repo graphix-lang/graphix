@@ -102,6 +102,9 @@ pub enum Outcome {
     CompileErr(String),
     /// Runtime error / the runtime died before producing a result.
     RuntimeErr(String),
+    /// The runtime could not start because the OS refused a thread or memory:
+    /// a harness failure, never an agreement with itself or another run.
+    HarnessErr(String),
     /// Contained outside the language: neither quiesced nor hit the
     /// trace budget within the wall-clock backstop, or the stack budget
     /// aborted it first.
@@ -183,6 +186,9 @@ impl fmt::Display for Rendered<'_> {
             }
             Outcome::RuntimeErr(e) => {
                 write!(f, "RuntimeErr({})", e.lines().next().unwrap_or(""))
+            }
+            Outcome::HarnessErr(e) => {
+                write!(f, "HarnessErr({})", e.lines().next().unwrap_or(""))
             }
             Outcome::Timeout(c) => write!(f, "Timeout({c:?})"),
             Outcome::Checked => f.write_str("Checked"),
@@ -331,6 +337,7 @@ impl Outcome {
             Outcome::Timeout(_) => 3,
             Outcome::Checked => 4,
             Outcome::TypeViolation(_) => 5,
+            Outcome::HarnessErr(_) => 6,
         }
     }
 }
@@ -545,6 +552,20 @@ fn session_config(
 /// request and the fuzzer's fork policy. The program compiles (or
 /// restores) at construction under `timeout`; a construction abandoned
 /// at the deadline ends on its own thread, its handle gone.
+/// Whether `e` is the OS refusing a thread or memory during runtime startup
+/// (as opposed to an in-runtime failure such as warm image restore).
+fn is_os_start_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::OutOfMemory | std::io::ErrorKind::WouldBlock
+            ) || matches!(io.raw_os_error(), Some(libc::ENOMEM | libc::EAGAIN));
+        }
+        c.to_string().contains("starting the runtime's thread")
+    })
+}
+
 async fn start_session(
     subj: &Subject,
     mode: Mode,
@@ -577,19 +598,9 @@ async fn start_session(
     };
     match tokio::time::timeout(timeout, init).await {
         Ok(Ok(ctx)) => Ok(Started { ctx, rx, sink, exit }),
-        // CR claude for claude: [bug/medium] A runtime that could not start becomes a
-        // RuntimeErr outcome, and `Outcome::agrees_with` holds any two RuntimeErrs
-        // equal. So a check whose runtimes all failed to start answers "AGREE (reject)"
-        // without running anything, and one start failure beside a trace is filed as an
-        // engine, parallel or nondeterminism bug. Under a 128 MB cap with a check
-        // child's environment, every run of a twin program that is a DIVERGENCE
-        // uncapped reads RuntimeErr(runtime init failed: starting the runtime's
-        // thread), and the check prints AGREE (reject). Treat a start failure caused by
-        // the OS refusing a thread or memory as a harness failure the child reports
-        // instead of a verdict, and count it in BreakageWindow. Keep a warm run's
-        // image-restore failure as an outcome. probe:
-        // design/review-2026-11-16/repro/fuzz-lib-b-runtime-start-agrees.sh
-        // (fuzz-lib-b-02)
+        Ok(Err(e)) if is_os_start_error(&e) => {
+            Err(Outcome::HarnessErr(format!("runtime init failed: {e:?}")))
+        }
         Ok(Err(e)) => Err(Outcome::RuntimeErr(format!("runtime init failed: {e:?}"))),
         Err(_) => Err(Outcome::Timeout(Containment::Compile)),
     }
@@ -701,30 +712,10 @@ async fn drive(
     outcome
 }
 
-/// The longest a settle round waits for the replies in flight.
-// CR claude for claude: [bug/medium] `wait_settled!` waits up to this fixed 10 s for a
-// FinalValues epoch's replies. The wait runs inside the drive deadline, which is the
-// run's budget: 3 s per run in a campaign, 10 s in check and run. So a program that
-// keeps one call in flight forever (an accept nobody connects to, or a mutant of a tcp
-// or http fixture) reaches the deadline in every mode. The two `Timeout(Deadline)`
-// outcomes agree, and check reports AGREE (contained) without comparing a value. The
-// same program with an Excluded marker added runs Trace([0:5]) at once. Fix: make the
-// reply wait a fraction of the run's budget, shared by the drive's epochs (each epoch's
-// settle waits again). When `wait_replies` times out, take the segment as it stands and
-// end the loop. probe:
-// design/review-2026-11-16/repro/fuzz-main-aux-pending-reply-timeout.gx
-// (fuzz-main-aux-02)
-// CR claude for claude: [bug/medium] REPLY_WAIT (10 s) is never shorter than the
-// drive's own deadline (10 s for `check`, 3 s for campaigns and regress), so the bound
-// `wait_settled!` promises never fires. A FinalValues program with one async call that
-// never replies (a `sys::tcp::accept` nobody connects to) times out in every run, and
-// `step_or_timeout!` drops the segments already taken. Both engines then agree as
-// `Timeout(Deadline)`, a `contained` verdict that regress trusts, and none of the
-// program's values is compared. Bound each reply wait by a share of what is left of the
-// drive's deadline, and keep the epoch's segment when that bound expires, so a standing
-// request ends the settle round instead of the run. probe:
-// design/review-2026-11-16/repro/fuzz-lib-a-standing-reply-contained.gx (fuzz-lib-a-01)
-const REPLY_WAIT: Duration = Duration::from_secs(10);
+/// Upper cap on one FinalValues epoch's reply-settle wait; the actual bound is
+/// a share of what remains of the drive's deadline so a standing async call
+/// ends the settle round instead of timing out the whole run.
+const MAX_EPOCH_REPLY_WAIT: Duration = Duration::from_secs(2);
 
 async fn drive_inner(
     ctx: &TestCtx,
@@ -738,8 +729,14 @@ async fn drive_inner(
     let (spec, tier) = (spec.as_ref(), *tier);
     // one wall-clock deadline for the whole drive (a backstop for a
     // wedged evaluator) and one concurrent drain of the event channel
-    let deadline = tokio::time::sleep(timeout);
+    let deadline_at = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::sleep_until(deadline_at);
     tokio::pin!(deadline);
+    let total_epochs = 1
+        + sched.epochs.len()
+        + spec.map_or(0, |c| c.epochs.len())
+        + usize::from(spec.is_some() && route == Route::Dispatch);
+    let mut epochs_left = total_epochs;
     let drain = async {
         while rx.recv().await.is_some() {}
         future::pending::<()>().await
@@ -768,25 +765,51 @@ async fn drive_inner(
     }
     // One epoch's segment, settled. `trace_wait_idle` sees an in-flight
     // async IO task as idle, so the FinalValues tier waits out the replies
-    // in flight (up to REPLY_WAIT: a program may keep one in flight for
-    // ever) and re-waits after a grace sleep, for what timers and watches
-    // start, until a round is quiet; Exact-tier programs have no in-flight
-    // IO and skip the settle.
+    // in flight (bounded by a share of the remaining drive budget so a
+    // standing request ends the settle round instead of the run) and
+    // re-waits after a grace sleep, for what timers and watches start,
+    // until a round is quiet; Exact-tier programs have no in-flight IO and
+    // skip the settle.
     macro_rules! wait_settled {
         () => {{
+            let remaining_epochs = epochs_left.max(1) as u32;
+            epochs_left = epochs_left.saturating_sub(1);
             let mut seg = step_or_timeout!(
                 ctx.rt.trace_wait_idle(),
                 Ok(s) => s,
                 Err(e) => return Outcome::RuntimeErr(format!("trace_wait_idle: {e}"))
             );
             if tier == OracleTier::FinalValues {
+                let now = tokio::time::Instant::now();
+                let rem = deadline_at.saturating_duration_since(now);
+                let epoch_budget = (rem / (2 * remaining_epochs))
+                    .min(MAX_EPOCH_REPLY_WAIT);
+                let settle_end = now + epoch_budget;
                 for _ in 0..8 {
-                    step_or_timeout!(
-                        tokio::time::timeout(REPLY_WAIT, ctx.rt.wait_replies()),
-                        Ok(Err(e)) => return Outcome::RuntimeErr(format!("wait_replies: {e}")),
-                        _ => ()
+                    let wait = settle_end
+                        .saturating_duration_since(tokio::time::Instant::now());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    let timed_out = step_or_timeout!(
+                        tokio::time::timeout(wait, ctx.rt.wait_replies()),
+                        Ok(r) => match r {
+                            Ok(()) => false,
+                            Err(e) => {
+                                return Outcome::RuntimeErr(format!("wait_replies: {e}"));
+                            }
+                        },
+                        Err(_) => true
                     );
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if !timed_out {
+                        let grace = Duration::from_millis(150).min(
+                            settle_end
+                                .saturating_duration_since(tokio::time::Instant::now()),
+                        );
+                        if !grace.is_zero() {
+                            tokio::time::sleep(grace).await;
+                        }
+                    }
                     let more = step_or_timeout!(
                         ctx.rt.trace_wait_idle(),
                         Ok(s) => s,
@@ -795,12 +818,14 @@ async fn drive_inner(
                         }
                     );
                     seg.end_cycle = more.end_cycle;
-                    if more.events.is_empty() {
+                    if !more.events.is_empty() {
+                        seg.events.extend(more.events.iter().cloned());
+                        seg.capped_cycles |= more.capped_cycles;
+                        seg.capped_events |= more.capped_events;
+                    }
+                    if timed_out || more.events.is_empty() {
                         break;
                     }
-                    seg.events.extend(more.events.iter().cloned());
-                    seg.capped_cycles |= more.capped_cycles;
-                    seg.capped_events |= more.capped_events;
                 }
             }
             seg
@@ -819,6 +844,7 @@ async fn drive_inner(
     let last = compiled.exprs.last().expect("compile returned no exprs");
     let eid = last.id;
     let mut segs = Vec::with_capacity(1 + sched.epochs.len());
+    let mut dispatch_gap: Option<(usize, u64)> = None;
     segs.push(wait_settled!());
     // Every input's ref is created up front and each epoch's injections
     // go through one `set_many`: separate `set` calls can land in
@@ -934,26 +960,8 @@ async fn drive_inner(
                         }
                     );
                 }
-                // CR claude for claude: [bug/medium] This discards the gap segment's
-                // events but leaves its prints in the sink. The print loop's
-                // `take_through` then hands them to the first dispatch epoch. When that
-                // epoch has no trace event, its prints anchor at the first printed
-                // line. That is a gap print: a handler that prints at its instance's
-                // birth prints there when `compile_callable` builds the instance. So
-                // every later print in the epoch is offset by the number of gap cycles,
-                // 6, 7 or 8 from run to run. A deterministic program then reports an
-                // interp/dispatch vs jit/dispatch DIVERGENCE, or a route divergence
-                // (the in-language route has no such print), and would flake selfcheck.
-                // Fix: keep this segment's end_cycle and, in the print loop, discard
-                // `sink.take_through(gap_end)` just before the first dispatch epoch's
-                // take. Draining here would also take the earlier epochs' prints, which
-                // the loop has not distributed yet. The design says each dispatch epoch
-                // anchors at its dispatch. That holds only when the watched expression
-                // or the callable's result fires, because nothing records the
-                // dispatch's cycle. probe:
-                // design/review-2026-11-16/repro/fuzz-main-aux-dispatch-gap-prints.gx
-                // (fuzz-main-aux-03)
-                let _ = wait_settled!();
+                let gap = wait_settled!();
+                dispatch_gap = Some((segs.len(), gap.end_cycle));
                 for ep in &c.epochs {
                     let args =
                         ValArray::from_iter_exact(ep.iter().map(|(_, v)| v.value()));
@@ -979,6 +987,11 @@ async fn drive_inner(
     if tier != OracleTier::Excluded {
         let mut lines = Vec::new();
         for (epoch, seg) in segs.iter().enumerate() {
+            if let Some((first_dispatch, gap_end)) = dispatch_gap
+                && epoch == first_dispatch
+            {
+                let _ = sink.take_through(gap_end);
+            }
             let cycles = sink.take_through(seg.end_cycle);
             let Some(base) =
                 trace::Epoch::anchor(seg).or(cycles.first().map(|(c, _)| *c))
@@ -1698,9 +1711,12 @@ async fn cold_warm_with(
 /// its warm outcome is its own.
 fn restorable(cold: &Outcome, image: Result<Bytes, NoImage>) -> Result<Bytes, Outcome> {
     match (cold, image) {
-        (Outcome::CompileErr(_) | Outcome::Timeout(Containment::Compile), _) => {
-            Err(cold.clone())
-        }
+        (
+            Outcome::CompileErr(_)
+            | Outcome::Timeout(Containment::Compile)
+            | Outcome::HarnessErr(_),
+            _,
+        ) => Err(cold.clone()),
         (_, Ok(image)) => Ok(image),
         (_, Err(NoImage::NoJit)) => Err(cold.clone()),
         (_, Err(NoImage::Failed(e))) => {
@@ -1825,7 +1841,7 @@ pub enum Pair {
     /// same engine (`tested`): a program with no source of nondeterminism
     /// answered twice differently, a determinism bug in the engine or a
     /// normalization gap in the oracle.
-    Rerun(Mode),
+    Rerun(Run),
     /// A traced value of the last expression failed `Type::is_a` against
     /// its checked type: detected within a run (`reference` and `tested`
     /// both hold it), catching soundness bugs both engines agree on.
@@ -2017,6 +2033,21 @@ impl FromStr for Verdict {
     }
 }
 
+/// What an oracle check concluded about a program.
+#[derive(Debug)]
+pub enum CheckOutcome {
+    Agree(Recorded),
+    Diverge(Divergence),
+    /// A runtime could not start because the OS refused a thread or memory.
+    Harness(String),
+}
+
+/// [`check_judged`], keeping OS start failures as [`CheckOutcome::Harness`]
+/// rather than a verdict.
+pub async fn check_outcome(code: &str, timeout: Duration) -> CheckOutcome {
+    judged(code, timeout, None).await
+}
+
 /// [`check`] with the [`Verdict`] of an agreement: every comparison the
 /// subject owes, judged through the confirm ladder, stopping at the first
 /// divergence. A dropped comparison says nothing of the others, so they
@@ -2034,62 +2065,79 @@ pub async fn check_judged(
     code: &str,
     timeout: Duration,
 ) -> (Option<Divergence>, Recorded) {
-    judged(code, timeout, None).await
+    match judged(code, timeout, None).await {
+        CheckOutcome::Agree(r) => (None, r),
+        CheckOutcome::Diverge(d) => {
+            (Some(d), Recorded { verdict: Verdict::Unsure, why: None })
+        }
+        CheckOutcome::Harness(_) => {
+            (None, Recorded { verdict: Verdict::Unsure, why: None })
+        }
+    }
 }
 
-/// [`check_judged`] with each run holding at most `activations` live
+/// [`check_outcome`] with each run holding at most `activations` live
 /// activations, else the process's budget.
-async fn judged(
-    code: &str,
-    timeout: Duration,
-    activations: Option<u64>,
-) -> (Option<Divergence>, Recorded) {
+async fn judged(code: &str, timeout: Duration, activations: Option<u64>) -> CheckOutcome {
     let unsure = || Recorded { verdict: Verdict::Unsure, why: None };
     let tier = oracle_tier(code);
     let pairs = comparisons(code, sessions_enabled());
     let mut o = Oracle::new(code, tier, timeout, activations);
     o.make(&[Pair::Engine]).await;
+    if let Some(e) = o.harness_err() {
+        return CheckOutcome::Harness(e);
+    }
     if let Some(d) = o.construction().await {
-        return (Some(d), unsure());
+        return CheckOutcome::Diverge(d);
+    }
+    if let Some(e) = o.harness_err() {
+        return CheckOutcome::Harness(e);
     }
     if let Some(d) = o.check_pair().await {
-        return (Some(d), unsure());
+        return CheckOutcome::Diverge(d);
     }
     let mut dropped = false;
     for &pair in &pairs {
         o.make_group(&pairs, pair).await;
+        if let Some(e) = o.harness_err() {
+            return CheckOutcome::Harness(e);
+        }
         if let Some(d) = o.twin().await {
-            return (Some(d), unsure());
+            return CheckOutcome::Diverge(d);
         }
         match o.settle(pair).await {
             Settled::Agree => {
                 if let Some(d) = o.type_violation() {
-                    return (Some(d), unsure());
+                    return CheckOutcome::Diverge(d);
                 }
             }
             Settled::Drop => {
                 if let Some(d) = o.type_violation() {
-                    return (Some(d), unsure());
+                    return CheckOutcome::Diverge(d);
                 }
                 dropped = true;
             }
             Settled::Diverge(pair, reference, tested) => {
                 let d =
                     Divergence { code: code.to_string(), reference, tested, tier, pair };
-                return (Some(d), unsure());
+                return CheckOutcome::Diverge(d);
             }
+            Settled::Harness(e) => return CheckOutcome::Harness(e),
         }
     }
     if let Some(d) = o.type_violation() {
-        return (Some(d), unsure());
+        return CheckOutcome::Diverge(d);
     }
     if let Some(d) = o.twin().await {
-        return (Some(d), unsure());
+        return CheckOutcome::Diverge(d);
     }
-    match dropped {
-        true => (None, unsure()),
-        false => (None, o.recorded()),
+    if let Some(e) = o.harness_err() {
+        return CheckOutcome::Harness(e);
     }
+    CheckOutcome::Agree(match dropped {
+        true => unsure(),
+        false => o.recorded(),
+    })
 }
 
 /// A pin's verdict as the outcome manifest records it: a refusal's with
@@ -2125,7 +2173,7 @@ impl FromStr for Recorded {
 /// One run the oracle makes of a subject: an engine on a route, in a
 /// session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Run {
+pub struct Run {
     mode: Mode,
     route: Route,
     session: Session,
@@ -2170,6 +2218,27 @@ impl Run {
             m => m,
         };
         Run { mode, ..self }
+    }
+
+    /// The reference run of the pair that tests `self` (`Pair::runs`), or
+    /// `None` for the root unpruned serial node-walk.
+    fn reference(self) -> Option<Self> {
+        Some(match self.session {
+            Session::Warm => Run { session: Session::Cold, ..self },
+            Session::Cold | Session::Watched => Run { session: Session::NoCache, ..self },
+            Session::NoCache => match (self.mode, self.route) {
+                (Mode::Jit | Mode::Par | Mode::JitPar, route) => {
+                    Run::plain(Mode::Interp, route)
+                }
+                (Mode::Interp, Route::Dispatch) => {
+                    Run::plain(Mode::Interp, Route::InLanguage)
+                }
+                (Mode::Interp, Route::InLanguage) => {
+                    Run::plain(Mode::Unpruned, Route::InLanguage)
+                }
+                (Mode::Unpruned, _) => return None,
+            },
+        })
     }
 
     const fn plain(mode: Mode, route: Route) -> Self {
@@ -2394,6 +2463,8 @@ enum Settled {
     /// the nondeterminism a non-`Exact` tier allows.
     Drop,
     Diverge(Pair, Outcome, Outcome),
+    /// A runtime failed to start due to OS resource limits.
+    Harness(String),
 }
 
 /// A subject's runs, made as its comparisons ask for them.
@@ -2438,6 +2509,13 @@ impl<'a> Oracle<'a> {
         &self.runs.iter().find(|(r, _)| *r == run).expect("a made run").1
     }
 
+    fn harness_err(&self) -> Option<String> {
+        self.runs.iter().find_map(|(_, o)| match o {
+            Outcome::HarnessErr(e) => Some(e.clone()),
+            _ => None,
+        })
+    }
+
     /// Make `run` again at `budget`, and with a session run its sibling,
     /// since the warm run restores what the cold one wrote.
     async fn remake(&mut self, run: Run, budget: Duration) {
@@ -2455,6 +2533,13 @@ impl<'a> Oracle<'a> {
     /// `run` again at `budget`, watching its progress: its outcome when it
     /// timed out inside one cycle, else `None`.
     async fn stalled(&self, run: Run, budget: Duration) -> Option<Outcome> {
+        log_run("RUN", run);
+        let res = self.stalled_inner(run, budget).await;
+        log_run("DONE", run);
+        res
+    }
+
+    async fn stalled_inner(&self, run: Run, budget: Duration) -> Option<Outcome> {
         let image = match run.session {
             Session::NoCache | Session::Watched => SessionImage::None,
             Session::Cold => SessionImage::Write,
@@ -2524,31 +2609,28 @@ impl<'a> Oracle<'a> {
 
     /// The node-walk's construction outlived the deadline, and again at
     /// the slow budget: a single-run finding, since every run shares the
-    /// checker.
-    // CR claude for claude: [bug/medium] `construction` reruns the node-walk at the
-    // slow budget and drops the result when the rerun finishes. `settle(Pair::Engine)`
-    // then compares the stale `Timeout(Compile)` with the JIT's, and the two agree
-    // because Compile agrees with Compile. So does every session, forked and pruned
-    // pair whose construction also outlived the deadline. A program whose compile is
-    // merely slow therefore ends AGREE (contained), not even unsure, with no value
-    // compared, and a JIT construction that hangs beside it (fusion gone superlinear)
-    // is never seen. Campaigns run with a 3 s deadline, so this covers any compile
-    // slower than that on a loaded box. Store the slow run's outcome in `runs` and set
-    // `confirmed`, so the Engine pair retries the JIT side at the slow budget like any
-    // other one-sided construction timeout. Found by reading; not run. (fuzz-lib-a-04)
-    async fn construction(&self) -> Option<Divergence> {
+    /// checker. When the slow rerun completes, store it so the Engine pair
+    /// compares against it (and retries the JIT side at the slow budget).
+    async fn construction(&mut self) -> Option<Divergence> {
         let (a, _) = Pair::Engine.runs()?;
-        let o @ Outcome::Timeout(Containment::Compile) = self.get(a) else {
+        let o @ Outcome::Timeout(Containment::Compile) = self.get(a).clone() else {
             return None;
         };
         let again = run_one(self.code, a, slow_budget(self.timeout)).await;
-        matches!(again, Outcome::Timeout(Containment::Compile)).then(|| Divergence {
-            code: self.code.to_string(),
-            reference: o.clone(),
-            tested: again,
-            tier: self.tier,
-            pair: Pair::Construction,
-        })
+        if matches!(again, Outcome::Timeout(Containment::Compile)) {
+            return Some(Divergence {
+                code: self.code.to_string(),
+                reference: o,
+                tested: again,
+                tier: self.tier,
+                pair: Pair::Construction,
+            });
+        }
+        if let Some((_, x)) = self.runs.iter_mut().find(|(r, _)| *r == a) {
+            *x = again;
+        }
+        self.confirmed = true;
+        None
     }
 
     /// Both engines refused the program, but the check alone accepts it:
@@ -2564,7 +2646,14 @@ impl<'a> Oracle<'a> {
         if graphix_compiler::analysis::build_only_refusal(e) {
             return None;
         }
-        check_only(self.code, self.timeout).await.ok()?;
+        if run_log() {
+            eprintln!("RUN CHECK");
+        }
+        let r = check_only(self.code, self.timeout).await;
+        if run_log() {
+            eprintln!("DONE CHECK");
+        }
+        r.ok()?;
         Some(Divergence {
             code: self.code.to_string(),
             reference: Outcome::Checked,
@@ -2686,13 +2775,22 @@ impl<'a> Oracle<'a> {
             };
             let roomy = async |run: Run| {
                 let image = SessionImage::None;
-                run_subject(self.code, run.mode, run.route, image, budget, opts)
+                log_run("RUN", run);
+                let o = run_subject(self.code, run.mode, run.route, image, budget, opts)
                     .await
-                    .outcome
+                    .outcome;
+                log_run("DONE", run);
+                o
             };
             let again = roomy(ra).await;
+            if let Outcome::HarnessErr(e) = again {
+                return Settled::Harness(e);
+            }
             if matches!(again, Outcome::Trace(_)) {
                 let tested = roomy(rb).await;
+                if let Outcome::HarnessErr(e) = tested {
+                    return Settled::Harness(e);
+                }
                 if again.agrees_at(&tested, s) {
                     return Settled::Agree;
                 }
@@ -2737,7 +2835,11 @@ impl<'a> Oracle<'a> {
         if let Some(run) = retry {
             let cpu = self_cpu();
             self.remake(run, budget).await;
-            let burned = self_cpu().saturating_sub(cpu);
+            let mut burned = self_cpu().saturating_sub(cpu);
+            let mut slow_run = run;
+            if let Some(e) = self.harness_err() {
+                return Settled::Harness(e);
+            }
             (a, b) = (self.get(ra).clone(), self.get(rb).clone());
             if a.agrees_at(&b, s) {
                 return Settled::Agree;
@@ -2745,16 +2847,41 @@ impl<'a> Oracle<'a> {
             if self.runtime_contained(pair, &a, &b) {
                 return Settled::Drop;
             }
+            // When a construction timeout was remade beside a normal-budget
+            // Deadline, give the Deadline side the slow budget too.
+            let other = if run == ra { rb } else { ra };
+            let (this_o, other_o) = if run == ra { (&a, &b) } else { (&b, &a) };
+            if matches!(other_o, Outcome::Timeout(Containment::Deadline))
+                && !matches!(this_o, Outcome::Timeout(_))
+            {
+                let other_cpu = self_cpu();
+                self.remake(other, budget).await;
+                burned = self_cpu().saturating_sub(other_cpu);
+                slow_run = other;
+                if let Some(e) = self.harness_err() {
+                    return Settled::Harness(e);
+                }
+                (a, b) = (self.get(ra).clone(), self.get(rb).clone());
+                if a.agrees_at(&b, s) {
+                    return Settled::Agree;
+                }
+                if self.runtime_contained(pair, &a, &b) {
+                    return Settled::Drop;
+                }
+            }
             // A wedge sits at ~0% CPU; seconds of burn are an honestly slow
             // reference, which refutes nothing, unless it burns them inside
             // one cycle: a run that starts no cycle over the second half of
             // the slow budget loops there, which the tested side's answer
             // refutes
-            if run == ra
+            if slow_run == ra
                 && matches!(a, Outcome::Timeout(_))
                 && burned >= Duration::from_secs(5)
             {
                 if let Some(stalled) = self.stalled(ra, budget).await {
+                    if let Outcome::HarnessErr(e) = stalled {
+                        return Settled::Harness(e);
+                    }
                     return Settled::Diverge(pair, stalled, b);
                 }
                 eprintln!(
@@ -2768,26 +2895,29 @@ impl<'a> Oracle<'a> {
             }
         }
         // a reference that disagrees with itself is nondeterminism, a
-        // finding where the program has no source of it
-        // CR claude for claude: [risk/low] When no retry happened, this nondeterminism
-        // rerun of the reference runs at the normal budget, and a rerun that times out
-        // (a loaded box, a reference near its deadline) is read as the reference
-        // disagreeing with itself. At the Exact tier the finding is filed as
-        // `Pair::Rerun` with the timeout as its evidence, and the tested run is dropped
-        // from the record. At the other tiers a real divergence is dropped as
-        // NONDETERMINISTIC. `Pair::Rerun` also keeps only the mode, not the route and
-        // session of the run that varied. Treat a rerun that differs only by a Timeout
-        // as inconclusive: rerun at `slow_budget`, or report `Diverge(pair, a, b)`.
-        // Carry the whole `Run` in `Pair::Rerun`. Found by reading; not run.
-        // (fuzz-lib-a-05)
-        // 2026-11-26 claude: Soak nov26a added a rerun of the tested run outside the
-        // Exact tier, right below; it runs at the same budget and has the same
-        // weakness: a rerun that only times out reads as the run disagreeing with
-        // itself, and the comparison is dropped.
-        let again = run_one(self.code, ra, budget).await;
+        // finding where the program has no source of it; a rerun that
+        // differs only by a Timeout under load retries at slow_budget and
+        // stays inconclusive if it still times out
+        let slow = slow_budget(self.timeout);
+        let mut again = run_one(self.code, ra, budget).await;
+        if let Outcome::HarnessErr(e) = again {
+            return Settled::Harness(e);
+        }
+        if !again.agrees_at(&a, s)
+            && matches!(again, Outcome::Timeout(_)) != matches!(a, Outcome::Timeout(_))
+            && budget < slow
+        {
+            again = run_one(self.code, ra, slow).await;
+            if let Outcome::HarnessErr(e) = again {
+                return Settled::Harness(e);
+            }
+        }
         if !again.agrees_at(&a, s) {
+            if matches!(again, Outcome::Timeout(_)) != matches!(a, Outcome::Timeout(_)) {
+                return Settled::Diverge(pair, a, b);
+            }
             if self.tier == OracleTier::Exact {
-                return Settled::Diverge(Pair::Rerun(ra.mode), a, again);
+                return Settled::Diverge(Pair::Rerun(ra), a, again);
             }
             return self.varied("reference", &a, &again);
         }
@@ -2795,8 +2925,24 @@ impl<'a> Oracle<'a> {
         // from the order its replies land in: the tested run's answer is
         // one only if it repeats
         if self.tier != OracleTier::Exact {
-            let again = run_one(self.code, rb, budget).await;
-            if !again.agrees_at(&b, s) {
+            let mut again = run_one(self.code, rb, budget).await;
+            if let Outcome::HarnessErr(e) = again {
+                return Settled::Harness(e);
+            }
+            if !again.agrees_at(&b, s)
+                && matches!(again, Outcome::Timeout(_))
+                    != matches!(b, Outcome::Timeout(_))
+                && budget < slow
+            {
+                again = run_one(self.code, rb, slow).await;
+                if let Outcome::HarnessErr(e) = again {
+                    return Settled::Harness(e);
+                }
+            }
+            if !again.agrees_at(&b, s)
+                && matches!(again, Outcome::Timeout(_))
+                    == matches!(b, Outcome::Timeout(_))
+            {
                 return self.varied("tested run", &b, &again);
             }
         }
@@ -2935,7 +3081,10 @@ async fn first_pass(
     let suspect = |o: &Outcome| {
         matches!(
             o,
-            Outcome::Timeout(_) | Outcome::RuntimeErr(_) | Outcome::TypeViolation(_)
+            Outcome::Timeout(_)
+                | Outcome::RuntimeErr(_)
+                | Outcome::HarnessErr(_)
+                | Outcome::TypeViolation(_)
         ) || (tier != OracleTier::Excluded && twin_violation(o))
     };
     for &pair in &pairs {
@@ -3367,18 +3516,10 @@ fn bucket(d: &Divergence) -> (&'static str, u8, u8, Option<trace::TraceDiff>) {
     let td = match (&d.reference, &d.tested) {
         (Outcome::Trace(a), Outcome::Trace(b)) => match Strength::of(d.pair, d.tier) {
             Strength::Exact => a.first_difference(b),
-            // CR claude for claude: [bug/medium] `first_final_difference` answers
-            // `TraceDiff::FinalValue(epoch)`, so `Finding::key` for every
-            // FinalValues-tier and `Pair::Route` divergence holds the index of the
-            // first epoch whose settled value differs, not a class of difference.
-            // `minimize` requires the key to hold, so it rejects every schedule
-            // reduction that drops an epoch before the diverging one (`remove(i)`, the
-            // empty schedule) and every body reduction that moves the divergence to
-            // another epoch. One bug met at two epochs is two keys, each with its own
-            // MINIMIZE_PER_KEY minimizations. Collapse the index here, for example by
-            // mapping `FinalValue(_)` to one value. Found by reading; not run.
-            // (fuzz-lib-b-04)
-            Strength::Final => a.first_final_difference(b),
+            Strength::Final => a.first_final_difference(b).map(|d| match d {
+                trace::TraceDiff::FinalValue(_) => trace::TraceDiff::FinalValue(0),
+                other => other,
+            }),
             Strength::Kind => None,
         },
         _ => None,
@@ -3500,7 +3641,7 @@ impl Judge {
         match self {
             Judge::InProcess(t) => check(prog, t).await.map(|d| finding_key(&d)),
             Judge::Isolated(t) => match check_isolated(prog, t).await.0 {
-                PoolResult::Agree => None,
+                PoolResult::Agree | PoolResult::Harness(_) => None,
                 PoolResult::Diverge(f) => Some(f.key),
                 PoolResult::Crash(status) => Some(crash_class(&status)),
             },
@@ -4486,11 +4627,17 @@ pub async fn run_regression(timeout: Duration, bless: bool) -> Regression {
     let mut suspect: Vec<usize> = Vec::new();
     let job = |i: usize| async move {
         let _pin = InFlight::enter(entries[i].0);
-        check_judged(entries[i].1, timeout).await
+        check_outcome(entries[i].1, timeout).await
     };
     windowed(entries.len(), regress_parallelism(), job, |i, res| {
         let (d, r) = match res {
-            Ok(r) => r,
+            Ok(CheckOutcome::Agree(r)) => (None, r),
+            Ok(CheckOutcome::Diverge(d)) => {
+                (Some(d), Recorded { verdict: Verdict::Unsure, why: None })
+            }
+            Ok(CheckOutcome::Harness(e)) => {
+                panic!("regress {}: harness failure: {e}", entries[i].0)
+            }
             Err(e) => panic!("regress {}: {e}", entries[i].0),
         };
         let trusted = match r.verdict {
@@ -4513,10 +4660,14 @@ pub async fn run_regression(timeout: Duration, bless: bool) -> Regression {
             suspect.len()
         );
         for i in suspect {
-            let (d, r) = check_judged(entries[i].1, timeout * 4).await;
-            match d {
-                Some(d) => regressions.push((entries[i].0.to_string(), d)),
-                None => verdicts[i] = Some(r),
+            match check_outcome(entries[i].1, timeout * 4).await {
+                CheckOutcome::Diverge(d) => {
+                    regressions.push((entries[i].0.to_string(), d))
+                }
+                CheckOutcome::Agree(r) => verdicts[i] = Some(r),
+                CheckOutcome::Harness(e) => {
+                    panic!("regress {}: harness failure: {e}", entries[i].0)
+                }
             }
         }
     }
@@ -5186,6 +5337,9 @@ enum PoolResult {
     /// The isolated child died (signal / abort / hang). String = wait
     /// status + stderr tail.
     Crash(String),
+    /// A runtime inside the child failed to start because the OS refused a
+    /// thread or memory.
+    Harness(String),
 }
 
 /// Path used to re-exec ourselves for child processes. On Linux
@@ -5803,6 +5957,7 @@ async fn check_child(
                 Some(f) => PoolResult::Diverge(f),
                 None => PoolResult::Crash(format!("unreadable verdict: {v}")),
             },
+            Some(("harness", e)) => PoolResult::Harness(e.trim().to_string()),
             _ => PoolResult::Crash(format!("unreadable verdict: {v}")),
         },
         (Some(status), None) => died(prog, timeout, status, &c.stderr, serial).await,
@@ -5816,6 +5971,7 @@ pub async fn check_isolated_report(prog: &str, timeout: Duration) -> String {
     match check_isolated(prog, timeout).await.0 {
         PoolResult::Agree => "AGREE".to_string(),
         PoolResult::Crash(status) => format!("CRASH — {status}"),
+        PoolResult::Harness(e) => format!("HARNESS — {e}"),
         PoolResult::Diverge(f) => format!(
             "DIVERGENCE — {}\n  {}: {}\n  {}: {}",
             f.bisect, f.labels.0, f.reference, f.labels.1, f.tested
@@ -5823,20 +5979,42 @@ pub async fn check_isolated_report(prog: &str, timeout: Duration) -> String {
     }
 }
 
+/// Lines from `stderr` that belong to a crash itself: the panic's own lines
+/// (after `panicked at`) or memory-cap / abort diagnostics. A silent signal
+/// (e.g. SIGSEGV in JIT frames after oracle or failure logs) returns empty so
+/// `crash_claim` keys it per program.
+fn crash_words(stderr: &str) -> Vec<&str> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.starts_with("RUN ") && !l.starts_with("DONE "))
+        .collect();
+    if let Some(i) = lines.iter().position(|l| l.contains(PANIC_SITE)) {
+        return lines[i + 1..]
+            .iter()
+            .copied()
+            .filter(|l| !l.trim_start().starts_with("note: ") && !l.trim().is_empty())
+            .take(2)
+            .collect();
+    }
+    lines
+        .into_iter()
+        .filter(|l| {
+            failed_requests(l).next().is_some()
+                || ADDRESS_SPACE_DEATHS.iter().any(|d| l.contains(d))
+                || l.contains("fatal runtime error:")
+                || l.contains("has overflowed its stack")
+                || l.contains("a coverage hole in the check")
+                || l.contains("ERROR: AddressSanitizer")
+        })
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
 /// What a check child that left no verdict means.
-// CR claude for claude: [bug/high] After a cap death this answers Agree unless a JIT
-// run dies alone beside a node-walk trace, so a death it cannot pin on a run ends the
-// check with every later comparison unmade. Node-walk runs in flight are filtered out,
-// `Mode::Par` included (the budget ladder calls a forked node-walk's runaway beside a
-// serial trace a divergence). A dead run that survives alone is skipped, the serial
-// re-check falls through to Agree, the ladder's unlogged runs (`settle`'s roomy
-// remakes, `stalled`, `check_only`) default to a plain JIT rerun that cannot reproduce
-// them, and run-one children that die at startup read as 'the node-walk runs away too'.
-// Under a 200 MB cap the isolated check of a twin program that is a DIVERGENCE
-// in-process answers AGREE. Answer Agree only when the node-walk twin's run-one child
-// died after logging its RUN line, treat `Mode::Par` as a tested run, log the ladder's
-// runs, and answer every other cap death as a crash naming the runs in flight. probe:
-// design/review-2026-11-16/repro/fuzz-lib-b-cap-death-agrees.sh (fuzz-lib-b-01)
 async fn died(
     prog: &str,
     timeout: Duration,
@@ -5853,8 +6031,6 @@ async fn died(
             return PoolResult::Agree;
         }
     }
-    // the child's last stderr lines distinguish a node-walk overflow from
-    // a SIGSEGV in JIT'd frames (which prints nothing)
     let output =
         || stderr.lines().filter(|l| !l.starts_with("RUN ") && !l.starts_with("DONE "));
     let crash = |what: &str| {
@@ -5865,18 +6041,7 @@ async fn died(
             status.push_str(PANIC_SITE);
             status.push_str(at.trim_end_matches(':'));
         }
-        // CR claude for claude: [bug/medium] The crash status takes the child's last
-        // two stderr lines whatever printed them, so a signal with no panic (a SIGSEGV
-        // in JIT frames) is classed by the oracle's last message instead of its own
-        // words. The ladder's drop messages end in ` program: <the whole program>`, and
-        // the node-walk's `graphix::failure` logs print at ERROR level. A class holding
-        // the program text admits no reduction in `minimize`. A class holding a shared
-        // log line (an arith error) gives distinct segfaults one `crash_claim`, so
-        // after MINIMIZE_PER_KEY of them the rest are counted known and never recorded.
-        // Take the words only from the panic's own lines (from 'panicked at' on) or the
-        // cap and abort messages, and give a silent signal none, so `crash_claim` keys
-        // it per program. Found by reading; not run. (fuzz-lib-b-03)
-        for l in output().collect::<Vec<_>>().into_iter().rev().take(2).rev() {
+        for l in crash_words(stderr) {
             status.push_str(" | ");
             status.push_str(l);
         }
@@ -5887,15 +6052,18 @@ async fn died(
         Some(true) => return crash("allocation over the address-space cap: "),
         Some(false) => (),
     }
-    // The address-space cap stopped a runaway: containment, as the stack
-    // budget's abort is, when the node-walk's run of the same path runs
-    // away too. A run that dies alone beside the node-walk's value is
-    // that engine's runaway. The runs in flight at the death are re-run
-    // alone, each with its node-walk twin; with none logged, the plain
-    // engine pair.
+    // The address-space cap stopped a runaway: containment only when a
+    // node-walk twin run-one child dies under the cap after logging its RUN
+    // line. Every other cap death names the runs in flight (or re-checks
+    // serially when crowded runs survived alone).
     let mut flight: Vec<Run> = Vec::new();
+    let mut check_in_flight = false;
     for l in stderr.lines() {
-        if let Some(r) = l.strip_prefix("RUN ").and_then(Run::parse) {
+        if l == "RUN CHECK" {
+            check_in_flight = true;
+        } else if l == "DONE CHECK" {
+            check_in_flight = false;
+        } else if let Some(r) = l.strip_prefix("RUN ").and_then(Run::parse) {
             flight.push(r);
         } else if let Some(r) = l.strip_prefix("DONE ").and_then(Run::parse)
             && let Some(i) = flight.iter().position(|x| *x == r)
@@ -5903,54 +6071,100 @@ async fn died(
             flight.remove(i);
         }
     }
-    if flight.is_empty() {
-        flight.push(Run::plain(Mode::Jit, Route::InLanguage));
-    }
-    let crowded = flight.len() > 1;
-    // CR claude for claude: [risk/medium] A cap death is judged AGREE here without the
-    // comparison it stands for, in two ways. First, a JIT run whose rerun alone
-    // (run_isolated) neither dies nor traces is skipped and its node-walk twin is never
-    // consulted. That happens when the rerun reaches the deadline before the cap,
-    // without the memory the check child had already taken. A JIT runaway beside a
-    // node-walk trace then comes back as containment, while design/graphix_fuzz.md says
-    // a cap death is containment only when the node-walk alone runs away too. Second,
-    // this filter drops every node-walk mode. Mode::Par is the tested run of
-    // Pair::Par(Mode::Par), pruned Interp is the tested run of Pair::Prune, and
-    // Interp's Cold/Warm runs are the tested runs of the image pairs. A forked, pruned
-    // or restored node-walk that runs away in memory beside its reference's trace
-    // therefore ends AGREE; the serial re-check only isolates it for this filter to
-    // drop again. Fix: for each run in flight, take its reference from the pair that
-    // tests it (Pair::runs: serial Interp for Par and JitPar, Unpruned for Interp, the
-    // NoCache or Cold run for a session). Report the crash when the run alone yields no
-    // trace (run_isolated != Some(true)) while its reference alone traces. Found by
-    // reading; not run. (fuzz-lib-c-01)
-    for r in flight.into_iter().filter(|r| !r.mode.node_walk()) {
-        if run_isolated(prog, r, timeout).await.is_none()
-            && run_isolated(prog, r.node_walk(), timeout).await == Some(true)
-        {
-            return crash(&format!(
-                "the JIT alone exceeds the address-space cap beside a node-walk value \
-                 ({}): ",
-                r.token()
-            ));
+    let in_flight_desc = || {
+        let mut parts: Vec<String> = flight.iter().map(|r| r.token()).collect();
+        if check_in_flight {
+            parts.push("check_only".to_string());
         }
+        if parts.is_empty() { "<none logged>".to_string() } else { parts.join(", ") }
+    };
+    if flight.is_empty() {
+        return crash(&format!("address-space cap death ({}): ", in_flight_desc()));
+    }
+    let crowded = flight.len() > 1 || check_in_flight;
+    let mut node_walk_contained = false;
+    for &r in &flight {
+        if let Some(ref_run) = r.reference() {
+            let tested = run_isolated(prog, r, timeout).await;
+            if tested != IsolatedRun::Trace {
+                let reference = run_isolated(prog, ref_run, timeout).await;
+                if reference == IsolatedRun::Trace {
+                    return crash(&format!(
+                        "{} failed under the address-space cap beside {} tracing: ",
+                        r.token(),
+                        ref_run.token()
+                    ));
+                }
+                if reference == IsolatedRun::CapDied && ref_run.mode.node_walk() {
+                    node_walk_contained = true;
+                } else if !ref_run.mode.node_walk() {
+                    let nw = r.node_walk();
+                    match run_isolated(prog, nw, timeout).await {
+                        IsolatedRun::Trace => {
+                            return crash(&format!(
+                                "{} failed under the address-space cap beside {} tracing: ",
+                                r.token(),
+                                nw.token()
+                            ));
+                        }
+                        IsolatedRun::CapDied => node_walk_contained = true,
+                        IsolatedRun::Other | IsolatedRun::Failed => (),
+                    }
+                }
+            }
+        } else if run_isolated(prog, r, timeout).await == IsolatedRun::CapDied {
+            node_walk_contained = true;
+        }
+    }
+    if node_walk_contained && !check_in_flight {
+        return PoolResult::Agree;
     }
     // runs that die only together shared the cap: check again one at a
     // time, so every comparison is made and a death names its run
     if crowded && !serial {
         return Box::pin(check_child(prog, timeout, true)).await.0;
     }
-    PoolResult::Agree
+    crash(&format!("address-space cap death ({}): ", in_flight_desc()))
 }
 
-/// Make `run` in a child (`graphix-fuzz run-one`): whether it produced a
-/// trace, `None` when the child died.
-async fn run_isolated(prog: &str, run: Run, timeout: Duration) -> Option<bool> {
+/// Outcome of running one `Run` in an isolated `run-one` child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IsolatedRun {
+    /// Produced a trace.
+    Trace,
+    /// Finished with a non-trace verdict.
+    Other,
+    /// Died from the address-space cap after logging its `RUN` line.
+    CapDied,
+    /// Died before logging `RUN`, hung, or died for another reason.
+    Failed,
+}
+
+/// Make `run` in a child (`graphix-fuzz run-one`).
+async fn run_isolated(prog: &str, run: Run, timeout: Duration) -> IsolatedRun {
     let deadline = Deadline::Fixed(slow_budget(timeout) * 2 + Duration::from_secs(30));
     let (ms, token) = (timeout.as_millis().to_string(), run.token());
     let args: Vec<&str> = [ms.as_str()].into_iter().chain(token.split(' ')).collect();
-    let c = run_child("run-one", &args, &[], prog, false, deadline).await;
-    c.verdict.map(|v| v.trim() == "trace")
+    let env = [("GRAPHIX_FUZZ_RUN_LOG", "1")];
+    let c = run_child("run-one", &args, &env, prog, true, deadline).await;
+    match c.verdict {
+        Some(v) if v.trim() == "trace" => IsolatedRun::Trace,
+        Some(_) => IsolatedRun::Other,
+        None => {
+            let started = c
+                .stderr
+                .lines()
+                .any(|l| l.strip_prefix("RUN ").and_then(Run::parse) == Some(run));
+            if started
+                && c.status.is_some()
+                && cap_death(&c.stderr, mem_limit()) == Some(false)
+            {
+                IsolatedRun::CapDied
+            } else {
+                IsolatedRun::Failed
+            }
+        }
+    }
 }
 
 /// Oracle-check budget for the campaign's minimizer: a soak pays this
@@ -6271,6 +6485,10 @@ async fn derive_suspect(
     let (res, cpu) = check_isolated(prog, timeout).await;
     let finding = match res {
         PoolResult::Agree => false,
+        PoolResult::Harness(e) => {
+            eprintln!("HARNESS — {e}");
+            return (true, cpu);
+        }
         // a hang of a program on the clock, the network or a process is
         // the environment's
         PoolResult::Crash(status)
@@ -6432,31 +6650,19 @@ mod tests {
                     if compile_left { (compile, running) } else { (running, compile) };
                 oracle.runs.extend([(ra, a), (rb, b)]);
                 let settled = oracle.settle(pair).await;
-                // CR claude for claude: [bug/medium] This assertion accepts two false
-                // findings. When a construction timeout sits beside a runtime one,
-                // Oracle::settle remakes only the construction side at the slow budget,
-                // because its `retry` is a single run. The other side keeps its
-                // normal-budget Timeout(Deadline) and never gets the slow retry the
-                // ladder gives every other one-sided timeout. When the JIT is remade
-                // (compile_left false), the node-walk rerun at the slow budget finishes
-                // and is compared with its own normal-budget Deadline. For "1" that
-                // ends Diverge(Pair::Rerun(Interp), Timeout(Deadline), Trace), a
-                // nondeterminism finding. When the node-walk is remade (compile_left
-                // true), it ends Diverge(Pair::Engine, Trace, Timeout(Deadline)), an
-                // asymmetric JIT timeout. On a loaded box both findings come from a
-                // program that is only slow. Fix: in settle, after the remake, also
-                // remake the other side when it is still a one-sided Timeout(Deadline),
-                // the only containment that more time changes. Then assert here that
-                // the Deadline cases of "1" settle Agree with verdict Unsure, and keep
-                // the budget cases as they are. Found by reading; not run (settle is
-                // private, and no CLI path forces a construction timeout).
-                // (fuzz-lib-c-02)
-                assert!(!matches!(settled, Settled::Agree));
-                if !compile_left && runtime != Containment::Deadline {
+                if runtime == Containment::Deadline {
                     assert!(
-                        matches!(settled, Settled::Drop),
-                        "a recovered JIT beside a node-walk budget is still containment"
+                        matches!(settled, Settled::Agree),
+                        "compile_left={compile_left}: Deadline beside Compile should settle Agree"
                     );
+                } else {
+                    assert!(!matches!(settled, Settled::Agree));
+                    if !compile_left {
+                        assert!(
+                            matches!(settled, Settled::Drop),
+                            "a recovered JIT beside a node-walk budget is still containment"
+                        );
+                    }
                 }
                 assert!(oracle.confirmed);
                 assert!(
@@ -7285,6 +7491,160 @@ mod tests {
         assert_eq!(cap_death("thread 'main' panicked at src/lib.rs:1:1:", cap), None);
     }
 
+    #[test]
+    fn harness_err_never_agrees() {
+        let h1 = Outcome::HarnessErr("starting the runtime's thread".into());
+        let h2 = Outcome::HarnessErr("starting the runtime's thread".into());
+        let rt = Outcome::RuntimeErr("image restore failed".into());
+        assert!(!h1.agrees_with(&h2));
+        assert!(!h1.agrees_with(&rt));
+        assert_eq!(Verdict::of(&h1, &h2), Verdict::Unsure);
+        let io_err: anyhow::Error =
+            std::io::Error::from_raw_os_error(libc::ENOMEM).into();
+        assert!(is_os_start_error(&io_err.context("starting the runtime's thread")));
+        let restore_err = anyhow::anyhow!("program image version mismatch");
+        assert!(!is_os_start_error(&restore_err));
+    }
+
+    #[test]
+    fn crash_words_filters_silent_signals_and_keeps_panics_and_aborts() {
+        let silent = "RUN Jit InLanguage NoCache\n\
+                      CONTAINED — stack budget\n\
+                          program: let x = 1; x / 0\n\
+                      [ERROR graphix::failure] division by zero";
+        assert!(crash_words(silent).is_empty());
+
+        let panic = "CONTAINED — earlier\n\
+                     thread 'graphix-runtime' panicked at graphix-compiler/src/x.rs:10:5:\n\
+                     index out of bounds\n\
+                     note: run with `RUST_BACKTRACE=1`";
+        assert_eq!(crash_words(panic), vec!["index out of bounds"]);
+
+        let cap = "RUN Interp InLanguage NoCache\n\
+                   memory allocation of 80 bytes failed";
+        assert_eq!(crash_words(cap), vec!["memory allocation of 80 bytes failed"]);
+
+        let hole = "RUN Jit InLanguage NoCache\n\
+                    [ERROR graphix::failure] select: a coverage hole in the check";
+        assert_eq!(
+            crash_words(hole),
+            vec!["[ERROR graphix::failure] select: a coverage hole in the check"]
+        );
+    }
+
+    #[test]
+    fn run_reference_covers_every_tested_run() {
+        let plain = Run::plain;
+        assert_eq!(
+            plain(Mode::Jit, Route::InLanguage).reference(),
+            Some(plain(Mode::Interp, Route::InLanguage))
+        );
+        assert_eq!(
+            plain(Mode::Par, Route::InLanguage).reference(),
+            Some(plain(Mode::Interp, Route::InLanguage))
+        );
+        assert_eq!(
+            plain(Mode::JitPar, Route::InLanguage).reference(),
+            Some(plain(Mode::Interp, Route::InLanguage))
+        );
+        assert_eq!(
+            plain(Mode::Interp, Route::InLanguage).reference(),
+            Some(plain(Mode::Unpruned, Route::InLanguage))
+        );
+        assert_eq!(
+            plain(Mode::Interp, Route::Dispatch).reference(),
+            Some(plain(Mode::Interp, Route::InLanguage))
+        );
+        assert_eq!(plain(Mode::Unpruned, Route::InLanguage).reference(), None);
+        let cold =
+            Run { mode: Mode::Interp, route: Route::InLanguage, session: Session::Cold };
+        let warm = Run { session: Session::Warm, ..cold };
+        assert_eq!(cold.reference(), Some(plain(Mode::Interp, Route::InLanguage)));
+        assert_eq!(warm.reference(), Some(cold));
+    }
+
+    #[test]
+    fn bucket_collapses_final_value_epoch() {
+        let mk = |ep: usize| {
+            let mut a_eps =
+                vec![
+                    trace::Epoch { events: vec![(0, Value::I64(1))], capped: false };
+                    ep + 1
+                ];
+            let mut b_eps = a_eps.clone();
+            b_eps[ep].events[0].1 = Value::I64(2);
+            let a = Outcome::Trace(trace::Trace {
+                epochs: a_eps.drain(..).collect(),
+                stdout: vec![],
+                exit: None,
+            });
+            let b = Outcome::Trace(trace::Trace {
+                epochs: b_eps.drain(..).collect(),
+                stdout: vec![],
+                exit: None,
+            });
+            Divergence {
+                code: String::new(),
+                reference: a,
+                tested: b,
+                tier: OracleTier::FinalValues,
+                pair: Pair::Engine,
+            }
+        };
+        assert_eq!(bucket(&mk(0)), bucket(&mk(3)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standing_reply_finishes_within_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let code = format!(
+            "let c = sys::tcp::connect(\"{addr}\")$;\n\
+             let r = sys::io::Read::read(c, u64:1);\n\
+             str::len(\"abc\") * 7"
+        );
+        assert_eq!(oracle_tier(&code), OracleTier::FinalValues);
+        let o = run_program(&code, Mode::Interp, Duration::from_secs(3)).await;
+        drop(listener);
+        assert!(
+            matches!(o, Outcome::Trace(_)),
+            "standing read must end settle round, not time out the run: {o:?}"
+        );
+        assert!(o.agrees_at(&Outcome::single(Value::I64(21)), Strength::Final));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_gap_prints_discarded_before_first_epoch() {
+        let code = r#"// callable-v1: handler=m0::handler; cx0=i64:7; cx0=i64:9
+{ let o = m0::observe; o }
+// file-v1: m0.gx
+let observe = i64:0;
+let handler = |x: i64| -> null { println("born"); println("got [x]"); null };"#;
+        let d = check(code, Duration::from_secs(10)).await;
+        assert!(d.is_none(), "dispatch gap prints caused false divergence: {d:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn construction_stores_slow_rerun_outcome() {
+        let (ra, rb) = Pair::Engine.runs().unwrap();
+        let mut oracle =
+            Oracle::new("1", OracleTier::Exact, Duration::from_secs(2), None);
+        oracle.runs.extend([
+            (ra, Outcome::Timeout(Containment::Compile)),
+            (rb, Outcome::Timeout(Containment::Compile)),
+        ]);
+        assert!(oracle.construction().await.is_none());
+        assert!(oracle.confirmed);
+        assert!(
+            matches!(oracle.get(ra), Outcome::Trace(_)),
+            "construction must store slow rerun in runs: {:?}",
+            oracle.get(ra)
+        );
+        let settled = oracle.settle(Pair::Engine).await;
+        assert!(matches!(settled, Settled::Agree));
+        assert!(matches!(oracle.get(rb), Outcome::Trace(_)));
+    }
+
     /// How much fusion a probe demands under the JIT, beyond value
     /// agreement. Value agreement alone cannot distinguish "fused
     /// correctly" from "silently never fused".
@@ -7383,8 +7743,8 @@ mod tests {
             "{ #[tail_recursive] let rec f = |n: i64, acc: i64| -> i64 f(n, *(&acc)); \
              f(0, 0) }",
         ] {
-            let (d, _) = judged(code, hang_guard, budget).await;
-            assert!(d.is_none(), "{code}: {d:?}");
+            let r = judged(code, hang_guard, budget).await;
+            assert!(matches!(r, CheckOutcome::Agree(_)), "{code}: {r:?}");
         }
         let runaway = "{ #[tail_recursive] let rec f = |n: i64, acc: i64| -> i64 \
                        f(n, *(&acc)); f(0, 0) }";
@@ -7417,8 +7777,8 @@ mod tests {
         for mode in [Mode::Interp, Mode::Jit] {
             assert!(pairs.contains(&Pair::Watched(mode)), "{pairs:?}")
         }
-        let (d, _) = judged(code, budget, None).await;
-        assert!(d.is_none(), "{d:?}");
+        let r = judged(code, budget, None).await;
+        assert!(matches!(r, CheckOutcome::Agree(_)), "{r:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
