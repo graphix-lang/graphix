@@ -99,6 +99,22 @@ starts anew. A fold's slots are a chain, so where a map's keys moved a
 kept slot may follow another than it did: every accumulator is delivered
 again that cycle, `MOVED`, which recomputes and fires nothing.
 
+**Pure callbacks share one runner instead of N slots.** When a collection
+stays in the node-walk (for example because its callback calls an
+`Effect::Stateless(None)` builtin such as `re::is_match` or `str::parse`,
+or under `--no-fusion`), `MapQ` and `FoldQ` first build a single candidate
+instance and inspect it (`inspect_pure_call`). If the callback is sync,
+stateless, non-recursive, and holds no per-slot state (no escaping
+references or closures, no dynamic `Deref`, no nested collections, no
+stateful kernels, no raises or effects), `FoldQ` evaluates every element
+on that one `PureRunner` and `MapQ` evaluates across `min(chunks,
+eval_workers)` disjoint `PureRunner`s when forked — resetting local
+bindings and `Select` state between elements — instead of allocating a
+node graph per element. Deleting the collection or emptying it to zero
+elements deletes the runner so its external reads leave `refs()`, and a
+dynamic callback change rebuilds the candidate (falling back to
+per-element slots if the new callback is stateful).
+
 ## Fusion
 
 Collection Nodes participate in the normal distributed JIT contract:

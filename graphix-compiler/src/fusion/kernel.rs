@@ -189,6 +189,11 @@ impl FusedKernel {
         &self.feeders
     }
 
+    /// Whether this kernel holds per-instance state words across invocations.
+    pub(crate) fn has_state(&self) -> bool {
+        !self.state.is_empty()
+    }
+
     /// Rebuild a region from an image: the wrapper record installs into
     /// the context's module and the node allocates fresh state.
     pub(crate) fn image_decode(

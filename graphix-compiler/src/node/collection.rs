@@ -1,18 +1,22 @@
 use super::{
-    NOP, WakeBit,
+    NOP, VarRead, WakeBit,
     bind::Ref,
     callsite::{CallNode, CallSite},
     coretraits::with_hooks,
     genn,
     lambda::GXLambda,
     list,
+    op::compared_refs,
     pattern::StructPatternNode,
     prune::Prune,
+    read_var,
+    select::Select,
 };
 use crate::cost::{self, Parts, ProbeSite, SlotPlan, SlotSite};
 use crate::{
-    ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, PruneMode, Refs,
-    Scope, SourcePosition, Tag, TagValue, Update, View,
+    ApplyView, BindId, CompileCtx, Effect, ExecCtx, LambdaInstanceId, Node, NodeView,
+    Notify, ParMode, PruneMode, Refs, Scope, SourcePosition, Tag, TagValue, Update, View,
+    analysis,
     dbgenv::gxdbg_slot,
     expr::{Expr, ExprId},
     fusion::{
@@ -41,6 +45,7 @@ use bytes::BufMut;
 use immutable_chunkmap::map::Map as CMap;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, ValArray, Value};
+use nohash::IntSet;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use std::{cmp::Ordering, fmt::Debug, sync::OnceLock};
@@ -162,6 +167,11 @@ trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
     /// What each slot's call takes of the collection: its element, or a
     /// map's key and value.
     fn slot_args(&self) -> impl Iterator<Item = Args>;
+    /// Random-access lookup for `index` when O(1); `None` for walked
+    /// collections (`ListCollection`, `ValueMap`).
+    fn get_args(&self, _index: usize) -> Option<Args> {
+        None
+    }
     /// The types of [`Self::slot_args`], from the intrinsic's signature.
     fn slot_types(ft: &FnType) -> Result<ArgTypes>;
     /// The collection a source value holds; `fired` = the value was
@@ -208,6 +218,10 @@ impl MapCollection for ValArray {
 
     fn slot_args(&self) -> impl Iterator<Item = Args> {
         self.iter().map(|v| smallvec![v.clone()])
+    }
+
+    fn get_args(&self, index: usize) -> Option<Args> {
+        Some(smallvec![self[index].clone()])
     }
 
     fn select(value: Value, _: bool) -> Option<Self> {
@@ -444,6 +458,10 @@ impl MapCollection for IndexRange {
 
     fn slot_args(&self) -> impl Iterator<Item = Args> {
         (0..self.0).map(|i| smallvec![Value::I64(i as i64)])
+    }
+
+    fn get_args(&self, index: usize) -> Option<Args> {
+        Some(smallvec![Value::I64(index as i64)])
     }
 
     fn select(value: Value, fired: bool) -> Option<Self> {
@@ -744,22 +762,16 @@ fn each<const N: usize>(
     })
 }
 
-/// A collection's source as one update read it.
-struct Sourced<C> {
+/// A collection's source once read and verified non-bottom.
+struct SourceUpdate<C> {
     tag: Tag,
-    /// `None` while the source is bottom or not a collection.
-    source: Option<C>,
-    /// The slot count changed.
-    resized: bool,
+    source: C,
     /// The source returned from bottom.
     back: bool,
     /// It paused the slots, which resume.
     paused: bool,
     /// Its elements moved: it fired, or the collection woke.
     moved: bool,
-    /// Which slots are fresh, where they are not the ones past the old
-    /// length: slots that follow their elements ([`MapCollection::kept_slots`]).
-    born: Option<LPooled<Vec<bool>>>,
 }
 
 /// The source as the slots last saw it.
@@ -774,7 +786,7 @@ enum SourceSeen {
     Present,
 }
 
-/// What a collection's slots are to [`take_source`].
+/// What a collection's slots are to [`fit_slots`].
 struct SlotKind<S> {
     delete: fn(&mut S, &mut ExecCtx<'_>),
     call: fn(&mut S) -> &mut Node,
@@ -782,65 +794,67 @@ struct SlotKind<S> {
     elements: fn(&S) -> &[BindId],
 }
 
-/// Update a collection's source and, when it holds a collection, fit
-/// the slots to it (`make` builds a slot of the call kind the prototype
-/// settled on): by position, or, where `prev`'s slots follow their
-/// elements, each kept with its element. Build the fresh slots' instances
-/// where `build` says, and deliver each slot its element, or a map's key
-/// and value: a fresh slot always, any slot when the elements moved. A
-/// bottom source forgets the length; the slots stay,
-/// paused when it turns bottom (`kind.call`'s sleep, as a deselected arm's)
-/// and resumed when it returns ([`SourceSeen::Paused`]).
-#[allow(clippy::too_many_arguments)]
-fn take_source<C: MapCollection, S: Send>(
+/// Update a collection's source. On a bottom or non-collection value,
+/// pause any standing slots and return `Err(tag)`.
+fn read_source<C: MapCollection>(
     ctx: &mut ExecCtx<'_>,
     source: &mut Node,
-    prototype: &Node,
-    prev: &C,
-    slots: &mut Vec<S>,
     seen: &mut SourceSeen,
     woke: bool,
-    build: &mut ProbeSite,
-    kind: SlotKind<S>,
-    mut make: impl FnMut(&mut ExecCtx<'_>, CallKind) -> S,
-) -> Sourced<C> {
-    let old_len = slots.len();
+    has_elements: bool,
+    pause: impl FnOnce(&mut ExecCtx<'_>),
+) -> std::result::Result<SourceUpdate<C>, Tag> {
     let (tag, sval) = {
         let tv = source.update(ctx);
         let tag = tv.tag();
         (tag, if tag.is_bottom() { None } else { Some(tv.value_cloned()) })
     };
     let moved = tag.triggers() || tag.moved() || woke;
-    let source = sval.and_then(|value| C::select(value, tag.triggers()));
-    let Some(source) = source else {
+    let Some(source) = sval.and_then(|value| C::select(value, tag.triggers())) else {
         match seen {
             SourceSeen::Paused => (),
-            _ if slots.is_empty() => *seen = SourceSeen::Absent,
+            _ if !has_elements => *seen = SourceSeen::Absent,
             _ => {
-                for slot in slots.iter_mut() {
-                    (kind.call)(slot).sleep(ctx);
-                }
+                pause(ctx);
                 *seen = SourceSeen::Paused;
             }
         }
-        return Sourced {
-            tag,
-            source: None,
-            resized: false,
-            back: false,
-            paused: false,
-            moved,
-            born: None,
-        };
+        return Err(tag);
     };
     let (back, paused) = match std::mem::replace(seen, SourceSeen::Present) {
         SourceSeen::Absent => (true, false),
         SourceSeen::Paused => (true, true),
         SourceSeen::Present => (false, false),
     };
-    // what a slot calls, decided once a slot is added
+    Ok(SourceUpdate { tag, source, back, paused, moved })
+}
+
+/// Fit per-element `slots` to `su.source`: by position, or where `prev`'s
+/// slots follow their elements (`kept_slots`), each kept with its element.
+/// `prebuilt` supplies an already-constructed, prebound slot for index 0
+/// when transitioning from empty or a pure runner. Returns
+/// `(resized, born)`.
+#[allow(clippy::too_many_arguments)]
+fn fit_slots<C: MapCollection, S: Send>(
+    ctx: &mut ExecCtx<'_>,
+    prototype: &Node,
+    prev: &C,
+    su: &SourceUpdate<C>,
+    prev_len: usize,
+    slots: &mut Vec<S>,
+    mut prebuilt: Option<S>,
+    build: &mut ProbeSite,
+    kind: SlotKind<S>,
+    mut make: impl FnMut(&mut ExecCtx<'_>, CallKind) -> S,
+) -> (bool, Option<LPooled<Vec<bool>>>) {
+    let old_slots = slots.len();
+    let had_prebuilt = prebuilt.is_some();
+    let tag = su.tag;
     let mut call_kind = None;
-    let mut make = |ctx: &mut ExecCtx<'_>| {
+    let mut make_slot = |ctx: &mut ExecCtx<'_>| {
+        if let Some(slot) = prebuilt.take() {
+            return slot;
+        }
         let k = call_kind.get_or_insert_with(|| CallKind::slot(ctx, prototype)).clone();
         make(ctx, k)
     };
@@ -849,35 +863,26 @@ fn take_source<C: MapCollection, S: Send>(
             ctx.deliver(*id, TagValue::tagged(value, tag), Notify::Walk);
         }
     };
-    // a standing source holds what it held: its slots stand where they are
-    let kept = match moved || back {
-        true => with_hooks(ctx, || source.kept_slots(prev)),
+    let kept = match su.moved || su.back {
+        true => with_hooks(ctx, || su.source.kept_slots(prev)),
         false => None,
     };
     let Some(kept) = kept else {
-        let resized = resize(ctx, slots, source.len(), kind.delete, &mut make);
-        let fresh = old_len.min(slots.len());
-        build_fresh(ctx, &mut slots[fresh..], build, kind.call);
-        let from = if moved { 0 } else { fresh };
-        for (slot, args) in slots[from..].iter().zip(source.slot_args().skip(from)) {
+        resize(ctx, slots, su.source.len(), kind.delete, &mut make_slot);
+        let fresh = old_slots.min(slots.len());
+        let build_from =
+            if had_prebuilt && fresh == 0 { 1.min(slots.len()) } else { fresh };
+        build_fresh(ctx, &mut slots[build_from..], build, kind.call);
+        let from = if su.moved { 0 } else { fresh };
+        for (slot, args) in slots[from..].iter().zip(su.source.slot_args().skip(from)) {
             deliver(ctx, slot, args)
         }
-        return Sourced {
-            tag,
-            source: Some(source),
-            resized,
-            back,
-            paused,
-            moved,
-            born: None,
-        };
+        return (prev_len != slots.len(), None);
     };
     let mut old: LPooled<Vec<S>> = slots.drain(..).collect();
     let mut old = old.drain(..).enumerate();
     let mut born: LPooled<Vec<bool>> = LPooled::take();
     for held in kept.iter() {
-        // the slots kept keep their order, so one pass over the old ones
-        // finds each and deletes what stands before it
         let found = held.and_then(|at| {
             old.by_ref().find_map(|(i, mut slot)| match i == at as usize {
                 true => Some(slot),
@@ -890,7 +895,7 @@ fn take_source<C: MapCollection, S: Send>(
         born.push(found.is_none());
         let slot = match found {
             Some(slot) => slot,
-            None => make(ctx),
+            None => make_slot(ctx),
         };
         slots.push(slot)
     }
@@ -898,17 +903,750 @@ fn take_source<C: MapCollection, S: Send>(
         (kind.delete)(&mut slot, ctx)
     }
     ctx.apply_deferred();
-    for (slot, args) in slots.iter().zip(source.slot_args()) {
+    for (slot, args) in slots.iter().zip(su.source.slot_args()) {
         deliver(ctx, slot, args)
     }
-    Sourced {
-        tag,
-        source: Some(source),
-        resized: old_len != slots.len(),
-        back,
-        paused,
-        moved,
-        born: Some(born),
+    (prev_len != slots.len(), Some(born))
+}
+
+/// External bindings read by a pure callback runner, plus whether the body
+/// can observe dynamic state (abstract-type core-trait hooks or reference
+/// comparisons) that static ids do not cover.
+#[derive(Debug, Clone)]
+struct ExternalDeps {
+    ids: Box<[BindId]>,
+    opaque: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PureInfo {
+    has_select: bool,
+    external: ExternalDeps,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ExternalActivity {
+    /// Any external input was delivered this cycle (or deps are opaque).
+    any: bool,
+    /// Any external input stood moved this cycle (or deps are opaque).
+    moved: bool,
+    /// Any external input has a late fire queued for this cycle.
+    late: bool,
+}
+
+fn external_activity(
+    ctx: &ExecCtx<'_>,
+    deps: &ExternalDeps,
+    top_id: ExprId,
+) -> ExternalActivity {
+    if deps.opaque {
+        return ExternalActivity {
+            any: true,
+            moved: true,
+            late: ctx.event.late.is_some(),
+        };
+    }
+    let mut act = ExternalActivity::default();
+    for &id in &deps.ids {
+        if let Some(late) = &ctx.event.late
+            && ctx.event.variables.get(&id).is_none()
+            && let Some(fires) = late.get(&ctx.event.variables.var_of(id).id())
+        {
+            for (tv, r) in fires {
+                if r.root == top_id {
+                    act.any = true;
+                    act.late = true;
+                    act.moved |= tv.tag().moved();
+                }
+            }
+        }
+        if let Some(VarRead::Delivered(tv)) = read_var(ctx, &id) {
+            act.any = true;
+            act.moved |= tv.tag().moved();
+        }
+    }
+    act
+}
+
+/// Current non-bottom function value held by `callback_id`.
+fn callback_value(ctx: &ExecCtx<'_>, callback_id: BindId) -> Option<Value> {
+    let tv = read_var(ctx, &callback_id)?.production(ctx, &callback_id);
+    (!tv.tag().is_bottom()).then(|| tv.value_cloned())
+}
+
+/// Prebind a slot call site: from its constant `fnode`, or from `fv` for a
+/// dynamically bound callback.
+fn prebind_slot(call: &mut Node, ctx: &mut CompileCtx, fv: Option<Value>) {
+    let Some(cs) = call.downcast_mut::<CallNode>().and_then(CallNode::call_mut) else {
+        return;
+    };
+    match fv {
+        Some(v) => cs.prebind_value(ctx, v),
+        None => cs.prebind(ctx),
+    }
+}
+
+/// Walk a bound slot call and decide whether it is pure enough to share one
+/// instance across all elements: sync, stateless, no IO/events, no escaping
+/// references/closures, no dynamic deref subscriptions, no nested collections,
+/// no recursive or unresolved calls, and no stateful fused kernels.
+fn inspect_pure_call(
+    call: &Node,
+    callback_id: BindId,
+    slot_ids: &[BindId],
+    ctx: &ExecCtx<'_>,
+) -> Option<(Box<[BindId]>, PureInfo)> {
+    struct State {
+        visited: LPooled<IntSet<LambdaInstanceId>>,
+        has_select: bool,
+        opaque: bool,
+    }
+    fn walk(n: &Node, ctx: &ExecCtx<'_>, st: &mut State) -> bool {
+        let env = &ctx.env;
+        let holds_abs = |n: &Node| n.typ().holds_abstract(env);
+        let children = |n: &Node, st: &mut State| {
+            let mut ok = true;
+            n.for_each_child(&mut |c| {
+                if ok {
+                    ok = walk(c, ctx, st);
+                }
+            });
+            ok
+        };
+        match n.view() {
+            NodeView::CallSite(cs) => {
+                if cs.is_recursive_edge() {
+                    return false;
+                }
+                if !matches!(
+                    cs.fnode().view(),
+                    NodeView::Constant(_) | NodeView::Lambda(_)
+                ) && !walk(cs.fnode(), ctx, st)
+                {
+                    return false;
+                }
+                for arg in cs.args.values() {
+                    if let Some(a) = &arg.node
+                        && !walk(a, ctx, st)
+                    {
+                        return false;
+                    }
+                }
+                match cs.resolved_apply() {
+                    Some(ApplyView::BuiltIn(name)) => {
+                        if !matches!(ctx.builtin_effect(name), Effect::Stateless(_)) {
+                            return false;
+                        }
+                        if cs.typ().holds_abstract(env)
+                            || cs
+                                .args
+                                .values()
+                                .filter_map(|a| a.node.as_ref())
+                                .any(|a| holds_abs(a) || a.typ().compares_refs(env))
+                        {
+                            st.opaque = true;
+                        }
+                        true
+                    }
+                    Some(ApplyView::Lambda(g)) => {
+                        if st.visited.insert(g.instance_id()) {
+                            walk(g.body(), ctx, st)
+                        } else {
+                            true
+                        }
+                    }
+                    None | Some(ApplyView::Opaque) => false,
+                }
+            }
+            NodeView::FusedKernel(k) => {
+                let f = k.facts();
+                if k.has_state() || f.raises || f.io || f.recurses {
+                    return false;
+                }
+                if f.hooks {
+                    st.opaque = true;
+                }
+                k.feeders().iter().all(|c| walk(c, ctx, st))
+            }
+            NodeView::Select(_) => {
+                st.has_select = true;
+                children(n, st)
+            }
+            NodeView::Eq(o) => {
+                if holds_abs(&o.lhs)
+                    || holds_abs(&o.rhs)
+                    || compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some()
+                {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::Ne(o) => {
+                if holds_abs(&o.lhs)
+                    || holds_abs(&o.rhs)
+                    || compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some()
+                {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::Lt(o) => {
+                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::Gt(o) => {
+                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::Lte(o) => {
+                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::Gte(o) => {
+                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::StringInterpolate(si) => {
+                if si.args.iter().any(holds_abs) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::Map(m) => {
+                if m.typ.holds_abstract(env) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::MapRef(m) => {
+                if holds_abs(&m.source) || holds_abs(&m.key) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::TypeCast(tc) => {
+                if tc.target.holds_abstract(env) {
+                    st.opaque = true;
+                }
+                children(n, st)
+            }
+            NodeView::Qop(q) => !q.raises() && children(n, st),
+            NodeView::Module(m) => !analysis::is_dynamic_module(m) && children(n, st),
+            NodeView::ByRef(_)
+            | NodeView::Deref(_)
+            | NodeView::Lambda(_)
+            | NodeView::MapQ(_)
+            | NodeView::FoldQ(_)
+            | NodeView::Connect(_)
+            | NodeView::ConnectDeref(_)
+            | NodeView::Catch(_)
+            | NodeView::SeqGuard(_)
+            | NodeView::SeqAbort(_)
+            | NodeView::SeqMachine(_)
+            | NodeView::SeqCapture(_)
+            | NodeView::Sample(_)
+            | NodeView::Any(_) => false,
+            NodeView::Bind(_)
+            | NodeView::Block(_)
+            | NodeView::ExplicitParens(_)
+            | NodeView::ForkControl(_)
+            | NodeView::Never(_)
+            | NodeView::Struct(_)
+            | NodeView::StructWith(_)
+            | NodeView::Tuple(_)
+            | NodeView::Variant(_)
+            | NodeView::Construct(_)
+            | NodeView::Array(_)
+            | NodeView::ListLit(_)
+            | NodeView::StructRef(_)
+            | NodeView::TupleRef(_)
+            | NodeView::ArrayRef(_)
+            | NodeView::ArraySlice(_)
+            | NodeView::Ref(_)
+            | NodeView::Add(_)
+            | NodeView::Sub(_)
+            | NodeView::Mul(_)
+            | NodeView::Div(_)
+            | NodeView::Mod(_)
+            | NodeView::CheckedAdd(_)
+            | NodeView::CheckedSub(_)
+            | NodeView::CheckedMul(_)
+            | NodeView::CheckedDiv(_)
+            | NodeView::CheckedMod(_)
+            | NodeView::And(_)
+            | NodeView::Or(_)
+            | NodeView::Not(_)
+            | NodeView::Neg(_)
+            | NodeView::Constant(_)
+            | NodeView::TypeDef(_)
+            | NodeView::Impl(_)
+            | NodeView::Nop(_) => children(n, st),
+        }
+    }
+    let mut st = State { visited: LPooled::take(), has_select: false, opaque: false };
+    if !walk(call, ctx, &mut st) {
+        return None;
+    }
+    let mut refs = Refs::default();
+    refs.bound.extend(slot_ids.iter().copied());
+    call.refs(&mut refs);
+    let own_binds: Box<[BindId]> = refs.bound.iter().copied().collect();
+    let external_ids: Box<[BindId]> = refs
+        .refed
+        .iter()
+        .copied()
+        .filter(|id| !refs.bound.contains(id) && *id != callback_id)
+        .collect();
+    Some((
+        own_binds,
+        PureInfo {
+            has_select: st.has_select,
+            external: ExternalDeps { ids: external_ids, opaque: st.opaque },
+        },
+    ))
+}
+
+/// Reset per-element selection state on every `Select` inside a pure runner.
+fn reset_selects(n: &mut Node) {
+    if let Some(p) = n.as_prune_mut() {
+        return reset_selects(p.child_mut());
+    }
+    if let Some(CallNode::Lowered(inner, _)) = n.downcast_mut::<CallNode>() {
+        return reset_selects(inner);
+    }
+    if let Some(sel) = n.downcast_mut::<Select>() {
+        sel.reset_for_reuse();
+    }
+    if let Some(cs) = n.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
+        && let Some(apply) = cs.callee.apply_mut()
+    {
+        apply.for_each_body_mut(&mut |body| reset_selects(body));
+    }
+    n.for_each_child_mut(&mut |c| reset_selects(c));
+}
+
+/// One reusable callback instance evaluated across elements in order (or per
+/// worker chunk when forked).
+#[derive(Debug)]
+struct PureRunner {
+    acc_id: Option<BindId>,
+    ids: ArgIds,
+    call: Node,
+    own_binds: Box<[BindId]>,
+    used: bool,
+}
+
+impl PureRunner {
+    fn try_from_map(
+        slot: Slot,
+        callback_id: BindId,
+        ctx: &ExecCtx<'_>,
+    ) -> std::result::Result<(Self, PureInfo), Slot> {
+        let Some((own_binds, info)) =
+            inspect_pure_call(&slot.call, callback_id, &slot.ids, ctx)
+        else {
+            return Err(slot);
+        };
+        Ok((
+            Self { acc_id: None, ids: slot.ids, call: slot.call, own_binds, used: false },
+            info,
+        ))
+    }
+
+    fn try_from_fold(
+        slot: FoldSlot,
+        callback_id: BindId,
+        ctx: &ExecCtx<'_>,
+    ) -> std::result::Result<(Self, PureInfo), FoldSlot> {
+        let mut all_ids: SmallVec<[BindId; 3]> = smallvec![slot.acc_id];
+        all_ids.extend(slot.element_ids.iter().copied());
+        let Some((own_binds, info)) =
+            inspect_pure_call(&slot.call, callback_id, &all_ids, ctx)
+        else {
+            return Err(slot);
+        };
+        Ok((
+            Self {
+                acc_id: Some(slot.acc_id),
+                ids: slot.element_ids,
+                call: slot.call,
+                own_binds,
+                used: false,
+            },
+            info,
+        ))
+    }
+
+    fn is_retired(&self) -> bool {
+        matches!(self.call.view(), NodeView::CallSite(site) if site.is_retired())
+    }
+
+    fn bound_def(&self) -> Option<&Value> {
+        match self.call.view() {
+            NodeView::CallSite(site) => site.bound_def(),
+            _ => None,
+        }
+    }
+
+    fn clear_locals(&self, ctx: &mut ExecCtx<'_>) {
+        for &id in &self.own_binds {
+            ctx.event.variables.remove(&id);
+            ctx.rt.store_remove(&id);
+        }
+    }
+
+    fn reset(&mut self, ctx: &mut ExecCtx<'_>, has_select: bool) {
+        self.clear_locals(ctx);
+        self.call.sleep(ctx);
+        if has_select {
+            reset_selects(&mut self.call);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        acc: Option<TagValue>,
+        args: Args,
+        elem_tag: Tag,
+        is_fresh: bool,
+        standing: View,
+        has_select: bool,
+    ) -> TagValue {
+        if self.used {
+            self.reset(ctx, has_select);
+        }
+        self.used = true;
+        // Local deliveries are private to this element's evaluation: clearing
+        // event.root keeps store_fire from treating the runner's already-visited
+        // boundaries as passed readers and queuing late fires into the next cycle.
+        let saved_root = ctx.event.root.take();
+        if let (Some(acc_id), Some(acc_tv)) = (self.acc_id, acc) {
+            let acc_deliver = if acc_tv.tag().triggers() {
+                acc_tv
+            } else if acc_tv.tag().is_bottom() {
+                TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true))
+            } else {
+                TagValue::tagged(acc_tv.value_cloned(), Tag::MOVED)
+            };
+            ctx.deliver(acc_id, acc_deliver, Notify::Walk);
+        }
+        let deliver_tag = if elem_tag.triggers() { elem_tag } else { Tag::MOVED };
+        for (&id, value) in self.ids.iter().zip(args) {
+            ctx.deliver(id, TagValue::tagged(value, deliver_tag), Notify::Walk);
+        }
+        let res = if is_fresh {
+            ctx.enter_body(|ctx| self.call.update(ctx).clone())
+        } else {
+            ctx.under(standing, |ctx| self.call.update(ctx).clone())
+        };
+        ctx.event.root = saved_root;
+        res
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        if let Some(acc) = self.acc_id {
+            refs.bound.insert(acc);
+        }
+        refs.bound.extend(self.ids.iter().copied());
+        self.call.refs(refs);
+    }
+
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.call.sleep(ctx);
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.call.delete(ctx);
+        if let Some(acc) = &self.acc_id {
+            ctx.rt.store_release(acc);
+        }
+        for id in self.ids.iter() {
+            ctx.rt.store_release(id);
+        }
+    }
+}
+
+/// Random-access view of a collection's element arguments for chunked
+/// parallel evaluation; O(1) zero-copy for `ValArray` and `IndexRange`,
+/// materialized once only when a walked collection (`List`, `Map`) forks.
+enum SourceArgs<'a, C> {
+    Direct(&'a C),
+    Materialized(LPooled<Vec<Args>>),
+}
+
+impl<'a, C: MapCollection> SourceArgs<'a, C> {
+    fn of(source: &'a C) -> Self {
+        if source.len() == 0 || source.get_args(0).is_some() {
+            Self::Direct(source)
+        } else {
+            Self::Materialized(source.slot_args().collect())
+        }
+    }
+
+    fn get(&self, index: usize) -> Args {
+        match self {
+            Self::Direct(c) => c.get_args(index).expect("Direct requires O(1) get_args"),
+            Self::Materialized(v) => v[index].clone(),
+        }
+    }
+}
+
+/// Strip a synthetic `Tag::MOVED` (injected solely to carry element values
+/// across a shared runner) when no real input moved.
+#[inline]
+fn normalize_pure_tag(raw: Tag, genuine_moved: bool) -> Tag {
+    if raw.triggers() || genuine_moved {
+        raw
+    } else if raw.is_bottom() {
+        Tag::STALE_BOTTOM
+    } else {
+        Tag::STALE
+    }
+}
+
+/// Whether a pure runner's dynamic callback stayed unchanged, re-delivered the
+/// same definition, or changed (including while paused or asleep, or retired).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackState {
+    Unchanged,
+    SameDelivered { moved: bool },
+    Changed,
+}
+
+fn callback_state(
+    ctx: &ExecCtx<'_>,
+    prototype: &Node,
+    runner: &PureRunner,
+    callback_id: BindId,
+) -> CallbackState {
+    if runner.is_retired() {
+        return CallbackState::Changed;
+    }
+    if matches!(CallKind::slot(ctx, prototype), CallKind::Slot(Some(_))) {
+        return CallbackState::Unchanged;
+    }
+    let Some(read) = read_var(ctx, &callback_id) else {
+        return CallbackState::Changed;
+    };
+    let tv = read.production(ctx, &callback_id);
+    if tv.tag().is_bottom() || runner.bound_def() != Some(&tv.value_cloned()) {
+        return CallbackState::Changed;
+    }
+    match read {
+        VarRead::Delivered(dtv) | VarRead::Late(dtv) => {
+            CallbackState::SameDelivered { moved: dtv.tag().moved() }
+        }
+        VarRead::Standing(_) => CallbackState::Unchanged,
+    }
+}
+
+#[derive(Debug)]
+struct PureMap {
+    runners: SmallVec<[PureRunner; 1]>,
+    info: PureInfo,
+    len: usize,
+}
+
+impl PureMap {
+    fn new(runner: PureRunner, info: PureInfo) -> Self {
+        Self { runners: smallvec![runner], info, len: 0 }
+    }
+
+    fn ensure_runners(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        count: usize,
+        callback: &Callback,
+        element_types: &[Type],
+        prototype: &Node,
+    ) {
+        if self.runners.len() >= count {
+            return;
+        }
+        let kind = CallKind::slot(ctx, prototype);
+        let fv = match &kind {
+            CallKind::Slot(Some(_)) => None,
+            _ => self.runners[0].bound_def().cloned(),
+        };
+        let mut added = false;
+        while self.runners.len() < count {
+            if ctx.interrupted() {
+                break;
+            }
+            let mut slot = Slot::new(ctx, callback, element_types, kind.clone());
+            prebind_slot(&mut slot.call, ctx, fv.clone());
+            match PureRunner::try_from_map(slot, callback.id, ctx) {
+                Ok((runner, _)) => {
+                    self.runners.push(runner);
+                    added = true;
+                }
+                Err(mut slot) => {
+                    slot.delete(ctx);
+                    break;
+                }
+            }
+        }
+        if added {
+            ctx.apply_deferred();
+        }
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        for r in self.runners.iter_mut() {
+            r.delete(ctx);
+        }
+    }
+
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        for r in self.runners.iter_mut() {
+            r.sleep(ctx);
+        }
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        for r in self.runners.iter() {
+            r.refs(refs);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum MapSlots {
+    Empty,
+    PerElement(LPooled<Vec<Slot>>),
+    Pure(PureMap),
+}
+
+impl MapSlots {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::PerElement(slots) => slots.len(),
+            Self::Pure(pure) => pure.len,
+        }
+    }
+
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        match self {
+            Self::Empty => (),
+            Self::PerElement(slots) => {
+                for slot in slots.iter_mut() {
+                    slot.call.sleep(ctx);
+                }
+            }
+            Self::Pure(pure) => pure.sleep(ctx),
+        }
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        match self {
+            Self::Empty => (),
+            Self::PerElement(slots) => {
+                for slot in slots.iter_mut() {
+                    slot.delete(ctx);
+                }
+            }
+            Self::Pure(pure) => pure.delete(ctx),
+        }
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        match self {
+            Self::Empty => (),
+            Self::PerElement(slots) => {
+                for slot in slots.iter() {
+                    refs.bound.extend(slot.ids.iter().copied());
+                    slot.call.refs(refs);
+                }
+            }
+            Self::Pure(pure) => pure.refs(refs),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PureFold {
+    runner: PureRunner,
+    info: PureInfo,
+    len: usize,
+}
+
+impl PureFold {
+    fn new(runner: PureRunner, info: PureInfo) -> Self {
+        Self { runner, info, len: 0 }
+    }
+}
+
+#[derive(Debug)]
+enum FoldSlots {
+    Empty,
+    PerElement(LPooled<Vec<FoldSlot>>),
+    Pure(PureFold),
+}
+
+impl FoldSlots {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::PerElement(slots) => slots.len(),
+            Self::Pure(pure) => pure.len,
+        }
+    }
+
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        match self {
+            Self::Empty => (),
+            Self::PerElement(slots) => {
+                for slot in slots.iter_mut() {
+                    slot.call.sleep(ctx);
+                }
+            }
+            Self::Pure(pure) => pure.runner.sleep(ctx),
+        }
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        match self {
+            Self::Empty => (),
+            Self::PerElement(slots) => {
+                for slot in slots.iter_mut() {
+                    slot.delete(ctx);
+                }
+            }
+            Self::Pure(pure) => pure.runner.delete(ctx),
+        }
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        match self {
+            Self::Empty => (),
+            Self::PerElement(slots) => {
+                for slot in slots.iter() {
+                    refs.bound.insert(slot.acc_id);
+                    refs.bound.extend(slot.element_ids.iter().copied());
+                    slot.call.refs(refs);
+                }
+            }
+            Self::Pure(pure) => pure.runner.refs(refs),
+        }
     }
 }
 
@@ -1147,17 +1885,19 @@ impl MapQBase {
     }
 
     /// The traversal's result once every slot holds a value.
-    fn finish<C: MapCollection>(&self, slots: &[Slot], source: &C) -> Option<Value> {
-        let taken = |slot: &Slot| matches!(slot.value(), Value::Bool(true));
+    fn finish<'a, C: MapCollection>(
+        &self,
+        mut vals: impl Iterator<Item = &'a Value> + Clone,
+        source: &C,
+    ) -> Option<Value> {
+        let taken = |v: &Value| matches!(v, Value::Bool(true));
         let not_null = |v: &&Value| !matches!(v, Value::Null);
         let mut elems: LPooled<Vec<Value>> = match self.op {
-            MapOp::Init | MapOp::Map => slots.iter().map(|s| s.value().clone()).collect(),
-            MapOp::Filter => return source.kept(self.flavor, slots.iter().map(taken)),
-            MapOp::FilterMap => {
-                slots.iter().filter_map(|s| kept(s.value())).cloned().collect()
-            }
+            MapOp::Init | MapOp::Map => vals.cloned().collect(),
+            MapOp::Filter => return source.kept(self.flavor, vals.map(taken)),
+            MapOp::FilterMap => vals.filter_map(kept).cloned().collect(),
             MapOp::FlatMap if self.flavor == Flavor::CMap => {
-                let maps = slots.iter().filter_map(|s| match s.value() {
+                let maps = vals.filter_map(|v| match v {
                     Value::Map(m) => Some(m),
                     _ => None,
                 });
@@ -1167,17 +1907,17 @@ impl MapQBase {
             }
             MapOp::FlatMap => {
                 let mut elems = LPooled::take();
-                for s in slots {
-                    self.flavor.extend(&mut elems, s.value())
+                for v in vals {
+                    self.flavor.extend(&mut elems, v)
                 }
                 elems
             }
             MapOp::Find => {
-                let found = slots.iter().zip(source.slot_args()).find(|(s, _)| taken(s));
+                let found = vals.zip(source.slot_args()).find(|(v, _)| taken(v));
                 return Some(found.and_then(|(_, a)| C::found(a)).unwrap_or(Value::Null));
             }
             MapOp::FindMap => {
-                let found = slots.iter().map(Slot::value).find(not_null);
+                let found = vals.find(not_null);
                 return Some(found.cloned().unwrap_or(Value::Null));
             }
         };
@@ -1190,7 +1930,7 @@ struct MapQ<C: MapCollection> {
     slept: WakeBit,
     base: MapQBase,
     callback: Callback,
-    slots: LPooled<Vec<Slot>>,
+    slots: MapSlots,
     current: C,
     seen: SourceSeen,
     resident: TagValue,
@@ -1203,7 +1943,7 @@ impl<C: MapCollection> MapQ<C> {
             slept: WakeBit::default(),
             base,
             callback,
-            slots: LPooled::take(),
+            slots: MapSlots::Empty,
             current: C::default(),
             seen: SourceSeen::Absent,
             resident: TagValue::phantom(),
@@ -1271,8 +2011,24 @@ impl<C: MapCollection> MapQ<C> {
         Ok(Self::with(base, Callback::image_decode(ctx, buf)?))
     }
 
-    fn finish(&self, ctx: &mut ExecCtx<'_>) -> Option<Value> {
-        with_hooks(ctx, || self.base.finish(&self.slots, &self.current))
+    fn finish_vals<'a>(
+        &self,
+        ctx: &mut ExecCtx<'_>,
+        vals: impl Iterator<Item = &'a Value> + Clone,
+    ) -> Option<Value> {
+        with_hooks(ctx, || self.base.finish(vals, &self.current))
+    }
+
+    fn build_candidate(&self, ctx: &mut ExecCtx<'_>) -> Slot {
+        let kind = CallKind::slot(ctx, &self.base.prototype);
+        let fv = match &kind {
+            CallKind::Slot(Some(_)) => None,
+            _ => callback_value(ctx, self.callback.id),
+        };
+        let mut slot = Slot::new(ctx, &self.callback, &self.base.element_types, kind);
+        prebind_slot(&mut slot.call, ctx, fv);
+        ctx.apply_deferred();
+        slot
     }
 }
 
@@ -1448,18 +2204,6 @@ fn ranges(n: usize, grain: usize) -> LPooled<Vec<(usize, usize)>> {
 /// ahead of their first updates, where `site` says the builds pay for
 /// it; a slot built in order binds at its first update. `call` is a
 /// slot's call.
-// CR claude for eric: [perf/high] A collection builds, checks and analyzes one instance
-// of its callback per element at run time (`CallSite::prebind`, `build_bound`), so a
-// callback that does not fuse costs a node graph per element. Filtering 400,000 short
-// strings with `re::is_match` peaks at 3.0 GB and 33 s of CPU on the debug binary,
-// against 97 MB and 1.2 s with `str::ends_with`; `str::parse` over 100,000 strings
-// takes 1.1 GB. Every `Effect::Stateless(None)` builtin (`str::parse`, the `re::*`
-// calls, the sorts, the json/toml/pack writers) puts an ordinary data loop on this
-// path, and nothing warns of it. A callback whose body `analysis::def_body_facts` finds
-// pure holds no per-slot state: evaluate one instance over the elements in order, as
-// the kernel loop and the tail driver do, and keep an instance per slot only for a body
-// that keeps state; or give those builtins fast-call entries. probe:
-// design/review-2026-11-16/repro/a-compiler-slot-cliff.sh (a-compiler-01)
 fn build_fresh<S: Send>(
     ctx: &mut ExecCtx<'_>,
     fresh: &mut [S],
@@ -1624,17 +2368,329 @@ impl<C: MapCollection> Update for MapQ<C> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
-        let old_len = self.slots.len();
-        let mut production = None;
-        let (callback, element_types) = (&self.callback, &self.base.element_types);
-        let sourced = take_source::<C, _>(
+        let has_elements = self.slots.len() > 0;
+        let su = match read_source::<C>(
             ctx,
             &mut self.base.source,
-            &self.base.prototype,
-            &self.current,
-            &mut self.slots,
             &mut self.seen,
             woke,
+            has_elements,
+            |ctx| self.slots.sleep(ctx),
+        ) {
+            Ok(su) => su,
+            Err(tag) => return self.resident.set_bottom_as(tag),
+        };
+        let old_len = self.slots.len();
+        let new_len = su.source.len();
+        let resized = old_len != new_len;
+        let mut production = None;
+        {
+            // a resize or a return is a new result, fired as the source
+            // fired; so are moved elements under a result that reads them
+            let tag = su.tag.moved_if(resized || su.back);
+            if resized || su.back || (self.base.op.reads_elements() && su.moved) {
+                production = merge_tag(production, tag);
+            }
+            if new_len == 0 {
+                match &mut self.slots {
+                    MapSlots::Empty => (),
+                    MapSlots::PerElement(slots) => {
+                        for mut s in slots.drain(..) {
+                            s.delete(ctx);
+                        }
+                    }
+                    MapSlots::Pure(_) => {
+                        let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
+                        old.delete(ctx);
+                    }
+                }
+                self.current = su.source;
+                let v = self.finish_vals(ctx, std::iter::empty());
+                return match v {
+                    Some(v) => self.resident.set(TagValue::tagged(v, tag)),
+                    None => self.resident.set_bottom_as(tag),
+                };
+            }
+        }
+        // Check for a dynamic callback change while in Pure mode.
+        let mut pure_rebound = false;
+        let mut callback_moved = false;
+        let mut prebuilt: Option<Slot> = None;
+        if let MapSlots::Pure(pure) = &mut self.slots {
+            match callback_state(
+                ctx,
+                &self.base.prototype,
+                &pure.runners[0],
+                self.callback.id,
+            ) {
+                CallbackState::Unchanged => (),
+                CallbackState::SameDelivered { moved } => {
+                    pure_rebound = true;
+                    callback_moved = moved;
+                }
+                CallbackState::Changed => {
+                    pure_rebound = true;
+                    callback_moved = true;
+                    let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
+                    old.delete(ctx);
+                    self.fork.redecide();
+                }
+            }
+        }
+        if matches!(self.slots, MapSlots::Empty) {
+            let slot = self.build_candidate(ctx);
+            match PureRunner::try_from_map(slot, self.callback.id, ctx) {
+                Ok((runner, info)) => {
+                    let mut pure = PureMap::new(runner, info);
+                    pure.len = old_len;
+                    self.slots = MapSlots::Pure(pure);
+                }
+                Err(slot) => {
+                    prebuilt = Some(slot);
+                    self.slots = MapSlots::PerElement(LPooled::take());
+                }
+            }
+        }
+        if let MapSlots::Pure(pure) = &mut self.slots {
+            self.current = su.source;
+            let ext = external_activity(ctx, &pure.info.external, self.callback.top_id);
+            if !su.moved
+                && !su.back
+                && !resized
+                && !pure_rebound
+                && !woke
+                && ctx.event.view == View::Cycle
+                && !ext.any
+            {
+                return self.resident.ride();
+            }
+            let genuine_moved =
+                su.tag.moved() || woke || su.paused || callback_moved || ext.moved;
+            let mut out: LPooled<Vec<SlotState>> = LPooled::take();
+            out.resize_with(new_len, || SlotState::Bottom);
+            let has_select = pure.info.has_select;
+            let elem_tag = su.tag;
+            let (callback, element_types, prototype, current, fork) = (
+                &self.callback,
+                &self.base.element_types,
+                &self.base.prototype,
+                &self.current,
+                &mut self.fork,
+            );
+            let slots_prod = woken_slots(ctx, old_len, None, su.paused, |ctx, views| {
+                let standing = views.standing;
+                if pure_rebound {
+                    fork.redecide();
+                } else {
+                    fork.decide_siblings(
+                        ctx,
+                        new_len,
+                        [&pure.runners[0].call, &pure.runners[0].call].into_iter(),
+                    );
+                }
+                let eval_serial_iter =
+                    |ctx: &mut ExecCtx<'_>,
+                     runner: &mut PureRunner,
+                     out: &mut [SlotState]| {
+                        let mut prod = None;
+                        for (i, (slot_out, args)) in
+                            out.iter_mut().zip(current.slot_args()).enumerate()
+                        {
+                            if ctx.interrupted() {
+                                runner.clear_locals(ctx);
+                                return None;
+                            }
+                            let is_fresh = views.fresh(i);
+                            let tv = runner.eval(
+                                ctx, None, args, elem_tag, is_fresh, standing, has_select,
+                            );
+                            let tag =
+                                normalize_pure_tag(tv.tag(), genuine_moved || is_fresh);
+                            if tag.triggers() || tag.moved() {
+                                prod = merge_tag(prod, tag);
+                            }
+                            slot_out.set(&tv);
+                        }
+                        runner.clear_locals(ctx);
+                        Some(prod)
+                    };
+                if pure_rebound
+                    || ext.late
+                    || fork.in_order()
+                    || ctx.fork_mode() == ParMode::Off
+                    || new_len < 2
+                    || ctx.control.eval_unavailable()
+                {
+                    return eval_serial_iter(ctx, &mut pure.runners[0], &mut out);
+                }
+                let args_src = SourceArgs::of(current);
+                let eval_slice = |ctx: &mut ExecCtx<'_>,
+                                  runner: &mut PureRunner,
+                                  slice: &mut [SlotState],
+                                  at: usize| {
+                    let mut prod = None;
+                    for (j, slot_out) in slice.iter_mut().enumerate() {
+                        if ctx.interrupted() {
+                            runner.clear_locals(ctx);
+                            return None;
+                        }
+                        let i = at + j;
+                        let is_fresh = views.fresh(i);
+                        let tv = runner.eval(
+                            ctx,
+                            None,
+                            args_src.get(i),
+                            elem_tag,
+                            is_fresh,
+                            standing,
+                            has_select,
+                        );
+                        let tag = normalize_pure_tag(tv.tag(), genuine_moved || is_fresh);
+                        if tag.triggers() || tag.moved() {
+                            prod = merge_tag(prod, tag);
+                        }
+                        slot_out.set(&tv);
+                    }
+                    runner.clear_locals(ctx);
+                    Some(prod)
+                };
+                let eval_chunks = |ctx: &mut ExecCtx<'_>,
+                                   pure: &mut PureMap,
+                                   slice: &mut [SlotState],
+                                   at: usize,
+                                   grain: usize,
+                                   timed: &mut Parts| {
+                    let workers = crate::branch::eval_workers().max(1);
+                    let chunks = slice.len().div_ceil(grain.max(1)).min(workers);
+                    if chunks < 2 {
+                        return eval_slice(ctx, &mut pure.runners[0], slice, at);
+                    }
+                    pure.ensure_runners(ctx, chunks, callback, element_types, prototype);
+                    let actual = pure.runners.len().min(chunks);
+                    if actual < 2 {
+                        return eval_slice(ctx, &mut pure.runners[0], slice, at);
+                    }
+                    let step = slice.len().div_ceil(actual);
+                    let rs = ranges(slice.len(), step);
+                    let cuts = crate::branch::cut(slice, &rs);
+                    let parts = pure.runners[..rs.len()]
+                        .iter_mut()
+                        .zip(cuts)
+                        .zip(rs.iter().map(|r| at + r.0));
+                    let mut prod = None;
+                    for (p, ticks) in
+                        crate::branch::fork_each(ctx, parts, |c, ((runner, s), start)| {
+                            let t0 = cost::ticks();
+                            let p = eval_slice(c, runner, s, start);
+                            (p, cost::ticks_since(t0))
+                        })
+                    {
+                        timed.add(ticks);
+                        prod = merge_tags(prod, p?);
+                    }
+                    Some(prod)
+                };
+                let (standing_out, fresh_out) = out.split_at_mut(old_len.min(new_len));
+                let n_stand = standing_out.len();
+                let mut prod = if n_stand == 0 {
+                    None
+                } else {
+                    match fork.plan(ctx, n_stand) {
+                        SlotPlan::Serial => {
+                            eval_slice(ctx, &mut pure.runners[0], standing_out, 0)?
+                        }
+                        SlotPlan::Measure(t0) => {
+                            let r =
+                                eval_slice(ctx, &mut pure.runners[0], standing_out, 0)?;
+                            fork.measured(t0, n_stand);
+                            r
+                        }
+                        SlotPlan::Fork { grain } => {
+                            let (t0, mut parts) = (cost::ticks(), Parts::default());
+                            let r = eval_chunks(
+                                ctx,
+                                pure,
+                                standing_out,
+                                0,
+                                grain,
+                                &mut parts,
+                            )?;
+                            fork.forked(t0, n_stand, &parts);
+                            r
+                        }
+                    }
+                };
+                if !fresh_out.is_empty() {
+                    prod = fork.fresh.run_with(
+                        ctx,
+                        pure,
+                        fresh_out,
+                        n_stand,
+                        prod,
+                        |ctx, pure, item, at| {
+                            eval_slice(
+                                ctx,
+                                &mut pure.runners[0],
+                                std::slice::from_mut(item),
+                                at,
+                            )
+                        },
+                        |ctx, pure, slice, at, grain| match grain {
+                            None => eval_slice(ctx, &mut pure.runners[0], slice, at),
+                            Some(grain) => eval_chunks(
+                                ctx,
+                                pure,
+                                slice,
+                                at,
+                                grain,
+                                &mut Parts::default(),
+                            ),
+                        },
+                        merge_tags,
+                    )?;
+                }
+                Some(prod)
+            });
+            match slots_prod {
+                None => return self.resident.ride(),
+                Some(Some(tag)) => production = merge_tag(production, tag),
+                Some(None) => (),
+            }
+            pure.len = new_len;
+            let poisoned = out.iter().any(SlotState::is_bottom);
+            let tag = match production {
+                Some(tag) => tag,
+                None if poisoned => return self.resident.set_bottom(false),
+                None if woke => Tag::STALE,
+                None => return self.resident.ride(),
+            };
+            if tag.is_bottom() || poisoned {
+                return self.resident.set_bottom_as(tag);
+            }
+            let v = self.finish_vals(
+                ctx,
+                out.iter().map(|s| {
+                    s.value().expect("finish runs once every slot holds a value")
+                }),
+            );
+            return match v {
+                Some(v) => self.resident.set(TagValue::tagged(v, tag)),
+                None => self.resident.set_bottom_as(tag),
+            };
+        }
+        let MapSlots::PerElement(slots_vec) = &mut self.slots else {
+            unreachable!("Empty handled above");
+        };
+        let old_slot_len = slots_vec.len();
+        let (callback, element_types) = (&self.callback, &self.base.element_types);
+        let (_, born) = fit_slots::<C, _>(
+            ctx,
+            &self.base.prototype,
+            &self.current,
+            &su,
+            old_len,
+            slots_vec,
+            prebuilt,
             &mut self.fork.build,
             SlotKind {
                 delete: Slot::delete,
@@ -1643,26 +2699,7 @@ impl<C: MapCollection> Update for MapQ<C> {
             },
             |ctx, kind| Slot::new(ctx, callback, element_types, kind),
         );
-        let Sourced { tag, source, resized, back, paused, moved, born } = sourced;
-        let Some(source) = source else {
-            return self.resident.set_bottom_as(tag);
-        };
-        self.current = source;
-        {
-            // a resize or a return is a new result, fired as the source
-            // fired; so are moved elements under a result that reads them
-            let tag = tag.moved_if(resized || back);
-            if resized || back || (self.base.op.reads_elements() && moved) {
-                production = merge_tag(production, tag);
-            }
-            if self.slots.is_empty() {
-                let v = self.finish(ctx);
-                return match v {
-                    Some(v) => self.resident.set(TagValue::tagged(v, tag)),
-                    None => self.resident.set_bottom_as(tag),
-                };
-            }
-        }
+        self.current = su.source;
         let callback = self.callback.id;
         // CR claude for claude: [bug/high] `rebound` sees only a callback written in
         // the cycle the slots run. A callback that changes while the source is bottom
@@ -1680,9 +2717,9 @@ impl<C: MapCollection> Update for MapQ<C> {
         // (x-rerun-1-01)
         let slots = woken_slots(
             ctx,
-            old_len,
+            old_slot_len,
             born.as_ref().map(|born| &born[..]),
-            paused,
+            su.paused,
             |ctx, mut views| {
                 // after the paused slots' catch-up, which delivers a callback
                 // that changed meanwhile
@@ -1707,12 +2744,12 @@ impl<C: MapCollection> Update for MapQ<C> {
                 // `VarRead::Delivered`), and pin a moved callback in `lang::prune`. probe:
                 // design/review-2026-11-16/repro/c-prune-wake-idle-slot-moved-callback.gx
                 // (c-prune-wake-01)
-                let retired = self.slots.iter().any(|s| {
+                let retired = slots_vec.iter().any(|s| {
                     matches!(s.call.view(), NodeView::CallSite(site) if site.is_retired())
                 });
                 let rebound = ctx.event.variables.contains_key(&callback) || retired;
-                views.skip_idle = !moved && !rebound && ctx.event.view == View::Cycle;
-                update_slots(ctx, &mut self.slots, &mut self.fork, views, rebound)
+                views.skip_idle = !su.moved && !rebound && ctx.event.view == View::Cycle;
+                update_slots(ctx, slots_vec, &mut self.fork, views, rebound)
             },
         );
         match slots {
@@ -1722,12 +2759,12 @@ impl<C: MapCollection> Update for MapQ<C> {
         }
         // Bottomness is a question about the slots now; the production
         // tag decides only the fired bit.
-        let poisoned = self.slots.iter().any(|slot| slot.state.is_bottom());
+        let poisoned = slots_vec.iter().any(|slot| slot.state.is_bottom());
         if gxdbg_slot() {
             eprintln!(
                 "SLOT map prod={:?} poisoned={poisoned} slots={:?}",
                 production.map(|t| t.bits()),
-                self.slots.iter().map(|s| &s.state).collect::<LPooled<Vec<_>>>(),
+                slots_vec.iter().map(|s| &s.state).collect::<LPooled<Vec<_>>>(),
             );
         }
         let tag = match production {
@@ -1741,7 +2778,10 @@ impl<C: MapCollection> Update for MapQ<C> {
         if tag.is_bottom() || poisoned {
             return self.resident.set_bottom_as(tag);
         }
-        match self.finish(ctx) {
+        let v = with_hooks(ctx, || {
+            self.base.finish(slots_vec.iter().map(Slot::value), &self.current)
+        });
+        match v {
             Some(v) => self.resident.set(TagValue::tagged(v, tag)),
             None => self.resident.set_bottom_as(tag),
         }
@@ -1754,9 +2794,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         for id in base.prototype_ids.iter() {
             ctx.rt.store_release(id);
         }
-        for slot in slots.iter_mut() {
-            slot.delete(ctx);
-        }
+        slots.delete(ctx);
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
@@ -1783,10 +2821,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         self.base.source.refs(refs);
         refs.bound.extend(self.base.prototype_ids.iter().copied());
         self.base.prototype.refs(refs);
-        for slot in self.slots.iter() {
-            refs.bound.extend(slot.ids.iter().copied());
-            slot.call.refs(refs);
-        }
+        self.slots.refs(refs);
     }
 
     fn spec(&self) -> &Expr {
@@ -1797,9 +2832,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         self.slept.set();
         // Slot values survive sleep: sleep is pause.
         self.base.source.sleep(ctx);
-        for slot in self.slots.iter_mut() {
-            slot.call.sleep(ctx);
-        }
+        self.slots.sleep(ctx);
     }
 
     fn view(&self) -> NodeView<'_> {
@@ -1974,7 +3007,7 @@ struct FoldQ<C: MapCollection> {
     base: FoldQBase,
     callback: Callback,
     acc_type: Type,
-    slots: LPooled<Vec<FoldSlot>>,
+    slots: FoldSlots,
     current: C,
     seen: SourceSeen,
     resident: TagValue,
@@ -1988,12 +3021,30 @@ impl<C: MapCollection> FoldQ<C> {
             base,
             callback,
             acc_type,
-            slots: LPooled::take(),
+            slots: FoldSlots::Empty,
             current: C::default(),
             seen: SourceSeen::Absent,
             resident: TagValue::phantom(),
             build: ProbeSite::default(),
         })
+    }
+
+    fn build_candidate(&self, ctx: &mut ExecCtx<'_>) -> FoldSlot {
+        let kind = CallKind::slot(ctx, &self.base.prototype);
+        let fv = match &kind {
+            CallKind::Slot(Some(_)) => None,
+            _ => callback_value(ctx, self.callback.id),
+        };
+        let mut slot = FoldSlot::new(
+            ctx,
+            &self.callback,
+            &self.acc_type,
+            &self.base.element_types,
+            kind,
+        );
+        prebind_slot(&mut slot.call, ctx, fv);
+        ctx.apply_deferred();
+        slot
     }
 
     fn new(
@@ -2107,37 +3158,213 @@ impl<C: MapCollection> Update for FoldQ<C> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
-        let old_len = self.slots.len();
-        let (callback, acc, elt) =
-            (&self.callback, &self.acc_type, &self.base.element_types);
-        let sourced = take_source::<C, _>(
+        let has_elements = self.slots.len() > 0;
+        let su = read_source::<C>(
             ctx,
             &mut self.base.source,
-            &self.base.prototype,
-            &self.current,
-            &mut self.slots,
             &mut self.seen,
             woke,
+            has_elements,
+            |ctx| self.slots.sleep(ctx),
+        );
+        // A bottom init is a poisoned delivery to slot 0's acc, not a
+        // whole-fold abort: a callback that never consumes the acc
+        // recovers.
+        let init = self.base.init.update(ctx).clone();
+        let su = match su {
+            Ok(su) => su,
+            Err(tag) => return self.resident.set_bottom_as(tag),
+        };
+        let old_len = self.slots.len();
+        let new_len = su.source.len();
+        let resized = old_len != new_len;
+        if new_len == 0 {
+            match &mut self.slots {
+                FoldSlots::Empty => (),
+                FoldSlots::PerElement(slots) => {
+                    for mut s in slots.drain(..) {
+                        s.delete(ctx);
+                    }
+                }
+                FoldSlots::Pure(_) => {
+                    let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
+                    old.delete(ctx);
+                }
+            }
+            self.current = su.source;
+            // a resize or a return is a new result, fired as the source fired
+            let tag = su.tag.moved_if(resized || su.back);
+            return match init.tag() {
+                t if t.is_bottom() => self.resident.set_bottom(tag.join(t).triggers()),
+                t => {
+                    self.resident.set(TagValue::tagged(init.value_cloned(), tag.join(t)))
+                }
+            };
+        }
+        let mut pure_rebound = false;
+        let mut callback_moved = false;
+        let mut prebuilt: Option<FoldSlot> = None;
+        if let FoldSlots::Pure(pure) = &mut self.slots {
+            match callback_state(
+                ctx,
+                &self.base.prototype,
+                &pure.runner,
+                self.callback.id,
+            ) {
+                CallbackState::Unchanged => (),
+                CallbackState::SameDelivered { moved } => {
+                    pure_rebound = true;
+                    callback_moved = moved;
+                }
+                CallbackState::Changed => {
+                    pure_rebound = true;
+                    callback_moved = true;
+                    let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
+                    old.delete(ctx);
+                }
+            }
+        }
+        if matches!(self.slots, FoldSlots::Empty) {
+            let slot = self.build_candidate(ctx);
+            match PureRunner::try_from_fold(slot, self.callback.id, ctx) {
+                Ok((runner, info)) => {
+                    let mut pure = PureFold::new(runner, info);
+                    pure.len = old_len;
+                    self.slots = FoldSlots::Pure(pure);
+                }
+                Err(slot) => {
+                    prebuilt = Some(slot);
+                    self.slots = FoldSlots::PerElement(LPooled::take());
+                }
+            }
+        }
+        if let FoldSlots::Pure(pure) = &mut self.slots {
+            let kept = match su.moved || su.back {
+                true => with_hooks(ctx, || su.source.kept_slots(&self.current)),
+                false => None,
+            };
+            self.current = su.source;
+            let init_tag = init.tag();
+            let init_active = init_tag.triggers() || init_tag.moved();
+            let ext = external_activity(ctx, &pure.info.external, self.callback.top_id);
+            if !su.moved
+                && !su.back
+                && !resized
+                && !pure_rebound
+                && !woke
+                && !init_active
+                && kept.is_none()
+                && ctx.event.view == View::Cycle
+                && !ext.any
+            {
+                return self.resident.ride();
+            }
+            let born: Option<LPooled<Vec<bool>>> =
+                kept.map(|k| k.iter().map(Option::is_none).collect());
+            let reseated = born.is_some();
+            let genuine_base = su.tag.moved()
+                || woke
+                || su.paused
+                || callback_moved
+                || ext.moved
+                || reseated;
+            let mut prod: Option<Tag> = None;
+            if resized || su.back {
+                prod = merge_tag(prod, su.tag.moved_if(true));
+            }
+            let has_select = pure.info.has_select;
+            let elem_tag = su.tag;
+            let current = &self.current;
+            let mut acc = init;
+            let result = woken_slots(
+                ctx,
+                old_len,
+                born.as_ref().map(|b| &b[..]),
+                su.paused,
+                |ctx, views| {
+                    let standing = views.standing;
+                    for (i, args) in current.slot_args().enumerate() {
+                        if ctx.interrupted() {
+                            pure.runner.clear_locals(ctx);
+                            return None;
+                        }
+                        let is_fresh = views.fresh(i);
+                        let acc_in = if is_fresh {
+                            if acc.tag().is_bottom() {
+                                TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
+                            } else {
+                                TagValue::fired(acc.value_cloned())
+                            }
+                        } else if reseated && !acc.tag().is_bottom() {
+                            TagValue::tagged(acc.value_cloned(), acc.tag().moved_if(true))
+                        } else {
+                            acc
+                        };
+                        let acc_moved = acc_in.tag().moved();
+                        let tv = pure.runner.eval(
+                            ctx,
+                            Some(acc_in),
+                            args,
+                            elem_tag,
+                            is_fresh,
+                            standing,
+                            has_select,
+                        );
+                        let tag = normalize_pure_tag(
+                            tv.tag(),
+                            genuine_base || is_fresh || acc_moved,
+                        );
+                        let tv = if tag.is_bottom() {
+                            TagValue::tagged(Value::Null, tag)
+                        } else {
+                            TagValue::tagged(tv.value_cloned(), tag)
+                        };
+                        prod = merge_tag(prod, tag);
+                        acc = tv;
+                    }
+                    pure.runner.clear_locals(ctx);
+                    Some((prod, acc))
+                },
+            );
+            let Some((prod, acc)) = result else { return self.resident.ride() };
+            pure.len = new_len;
+            let prod = prod.unwrap_or(Tag::STALE);
+            return if acc.tag().is_bottom() {
+                self.resident.set_bottom_as(prod)
+            } else {
+                let tag = match prod.triggers() {
+                    true => Tag::FIRED,
+                    false => Tag::STALE.moved_if(prod.moved()),
+                };
+                self.resident.set(TagValue::tagged(acc.value_cloned(), tag))
+            };
+        }
+        let FoldSlots::PerElement(slots) = &mut self.slots else {
+            unreachable!("Empty handled above");
+        };
+        let old_slot_len = slots.len();
+        let (callback, acc_type, elt) =
+            (&self.callback, &self.acc_type, &self.base.element_types);
+        let (_, born) = fit_slots::<C, _>(
+            ctx,
+            &self.base.prototype,
+            &self.current,
+            &su,
+            old_len,
+            slots,
+            prebuilt,
             &mut self.build,
             SlotKind {
                 delete: FoldSlot::delete,
                 call: |s| &mut s.call,
                 elements: |s| &s.element_ids,
             },
-            |ctx, kind| FoldSlot::new(ctx, callback, acc, elt, kind),
+            |ctx, kind| FoldSlot::new(ctx, callback, acc_type, elt, kind),
         );
-        let Sourced { tag, source, resized, back, paused, moved, born } = sourced;
-        // A bottom init is a poisoned delivery to slot 0's acc, not a
-        // whole-fold abort: a callback that never consumes the acc
-        // recovers.
-        let init = self.base.init.update(ctx).clone();
-        let Some(source) = source else {
-            return self.resident.set_bottom_as(tag);
-        };
-        self.current = source;
+        self.current = su.source;
         // a quiet acc is news to no slot: it only stands, unless the
         // slots read their accs anew
-        let anew = moved || woke || back;
+        let anew = su.moved || woke || su.back;
         // a slot kept with its element may follow another slot now: the
         // accumulator it reads moved, whatever fed it
         let reseated = born.is_some();
@@ -2152,33 +3379,22 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 ctx.stand(id, tv)
             }
         };
-        if let Some(slot) = self.slots.first() {
+        if let Some(slot) = slots.first() {
             pass_acc(ctx, slot.acc_id, init.clone());
-        }
-        if self.slots.is_empty() {
-            // a resize or a return is a new result, fired as the source fired
-            let tag = tag.moved_if(resized || back);
-            return match init.tag() {
-                t if t.is_bottom() => self.resident.set_bottom(tag.join(t).triggers()),
-                t => {
-                    self.resident.set(TagValue::tagged(init.value_cloned(), tag.join(t)))
-                }
-            };
         }
         // Only slot productions seed the firing decision: a source or
         // init delivery reaches the result only through a slot that
         // consumes it, past a resize or a return. A triggering taint still
         // counts, for the bottom arm.
         let mut prod: Option<Tag> = None;
-        if resized || back {
-            prod = merge_tag(prod, tag.moved_if(true));
+        if resized || su.back {
+            prod = merge_tag(prod, su.tag.moved_if(true));
         }
-        let slots = &mut self.slots;
         let prod = woken_slots(
             ctx,
-            old_len,
+            old_slot_len,
             born.as_ref().map(|born| &born[..]),
-            paused,
+            su.paused,
             |ctx, views| {
                 for i in 0..slots.len() {
                     if ctx.interrupted() {
@@ -2253,7 +3469,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         // An interior slot's poison bottoms the fold only if a downstream
         // callback consumes it; only the last slot's state is the result.
         let prod = prod.unwrap_or(Tag::STALE);
-        match self.slots.last().map(|s| &s.state) {
+        match slots.last().map(|s| &s.state) {
             Some(SlotState::Bottom) => self.resident.set_bottom_as(prod),
             // A fold fires iff it resized, a slot fired, or the source came
             // back from bottom.
@@ -2278,9 +3494,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         for id in base.prototype_elements.iter() {
             ctx.rt.store_release(id);
         }
-        for slot in slots.iter_mut() {
-            slot.delete(ctx);
-        }
+        slots.delete(ctx);
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
@@ -2304,11 +3518,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         refs.bound.insert(self.base.prototype_acc);
         refs.bound.extend(self.base.prototype_elements.iter().copied());
         self.base.prototype.refs(refs);
-        for slot in self.slots.iter() {
-            refs.bound.insert(slot.acc_id);
-            refs.bound.extend(slot.element_ids.iter().copied());
-            slot.call.refs(refs);
-        }
+        self.slots.refs(refs);
     }
 
     fn spec(&self) -> &Expr {
@@ -2320,9 +3530,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         self.slept.set();
         self.base.source.sleep(ctx);
         self.base.init.sleep(ctx);
-        for slot in self.slots.iter_mut() {
-            slot.call.sleep(ctx);
-        }
+        self.slots.sleep(ctx);
     }
 
     fn view(&self) -> NodeView<'_> {

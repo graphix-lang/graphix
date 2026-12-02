@@ -968,14 +968,46 @@ impl ProbeSite {
     /// items a probe left, forked in ranges of the size it is given, or
     /// in order without one. `None` when either returns `None` (an
     /// interrupt).
+    #[allow(clippy::too_many_arguments)]
     pub fn run<S, T>(
         &mut self,
         ctx: &mut ExecCtx<'_>,
         items: &mut [S],
         at: usize,
-        mut acc: T,
+        acc: T,
         mut probe: impl FnMut(&mut ExecCtx<'_>, &mut S, usize) -> Option<T>,
         rest: impl FnOnce(&mut ExecCtx<'_>, &mut [S], usize, Option<usize>) -> Option<T>,
+        join: impl Fn(T, T) -> T,
+    ) -> Option<T> {
+        self.run_with(
+            ctx,
+            &mut (),
+            items,
+            at,
+            acc,
+            |ctx, (), item, i| probe(ctx, item, i),
+            |ctx, (), items, i, g| rest(ctx, items, i, g),
+            join,
+        )
+    }
+
+    /// [`Self::run`] threading mutable state `st` across `probe` and `rest`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with<St, S, T>(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        st: &mut St,
+        items: &mut [S],
+        at: usize,
+        mut acc: T,
+        mut probe: impl FnMut(&mut ExecCtx<'_>, &mut St, &mut S, usize) -> Option<T>,
+        rest: impl FnOnce(
+            &mut ExecCtx<'_>,
+            &mut St,
+            &mut [S],
+            usize,
+            Option<usize>,
+        ) -> Option<T>,
         join: impl Fn(T, T) -> T,
     ) -> Option<T> {
         let (mut items, mut at) = (items, at);
@@ -983,7 +1015,7 @@ impl ProbeSite {
         {
             ProbePlan::Serial => (None, 0),
             ProbePlan::Fork { grain } => {
-                let r = rest(ctx, items, at, Some(grain))?;
+                let r = rest(ctx, st, items, at, Some(grain))?;
                 return Some(join(acc, r));
             }
             ProbePlan::Probe => (
@@ -998,7 +1030,7 @@ impl ProbeSite {
                 (probed, items) = items.split_at_mut(k);
                 for item in probed {
                     let t0 = ticks();
-                    let r = probe(ctx, item, at)?;
+                    let r = probe(ctx, st, item, at)?;
                     self.probed(cal, ticks_since(t0));
                     acc = join(acc, r);
                     at += 1;
@@ -1009,7 +1041,7 @@ impl ProbeSite {
         if items.is_empty() {
             return Some(acc);
         }
-        let r = rest(ctx, items, at, grain)?;
+        let r = rest(ctx, st, items, at, grain)?;
         Some(join(acc, r))
     }
 }

@@ -2205,11 +2205,17 @@ impl CallSite {
     /// constant of, in the compile task `ctx`, ahead of its first
     /// dispatch. A no-op for any other site.
     pub(crate) fn prebind(&mut self, ctx: &mut CompileCtx) {
+        let NodeView::Constant(c) = self.fnode.view() else { return };
+        let fv = c.value.clone();
+        self.prebind_value(ctx, fv);
+    }
+
+    /// Build this site's instance of the callee `fv` ahead of its first
+    /// dispatch, leaving it [`Callee::Prebound`].
+    pub(crate) fn prebind_value(&mut self, ctx: &mut CompileCtx, fv: Value) {
         if self.is_fresh() || !matches!(self.callee, Callee::DynamicUnbound) {
             return;
         }
-        let NodeView::Constant(c) = self.fnode.view() else { return };
-        let fv = c.value.clone();
         let Some(f) = fv.downcast_ref::<LambdaDef>() else { return };
         if !ctx.lambda_defs.contains_key(&f.id) {
             return;
@@ -2230,6 +2236,14 @@ impl CallSite {
                 self.clear_prepared_bind(ctx);
                 self.callee = Callee::Failed(fv);
             }
+        }
+    }
+
+    /// The `LambdaDef` value this site is bound or prebound to, if any.
+    pub(crate) fn bound_def(&self) -> Option<&Value> {
+        match &self.callee {
+            Callee::DynamicBound { def, .. } | Callee::Prebound { def, .. } => Some(def),
+            _ => None,
         }
     }
 

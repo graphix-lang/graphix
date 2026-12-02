@@ -6476,7 +6476,7 @@ mod tests {
     /// takes to finish: both finish and agree.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deadline_beside_a_node_walk_budget_gets_the_same_room() {
-        let code = "array::init(300, |i| i + 1)";
+        let code = "array::init(300, |i| i + count(i))";
         let budget = 100;
         let opts = RunOpts { activations: Some(budget), ..RunOpts::default() };
         let hang_guard = Duration::from_secs(300);

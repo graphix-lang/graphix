@@ -803,6 +803,25 @@ fn bound_by(pat: &PatternNode, r: &mut Refs) {
 }
 
 impl Select {
+    /// Clear per-element selection state before reusing a pure `Select`
+    /// for another collection element.
+    pub(crate) fn reset_for_reuse(&mut self) {
+        self.selected = None;
+        self.arg.value = None;
+        self.arg.tag = Tag::FIRED;
+        self.consulted_guard_mask.clear(self.arms.len());
+        for (pat, _) in &mut self.arms {
+            if let Some(guard) = &mut pat.guard {
+                guard.value = None;
+                guard.tag = Tag::FIRED;
+            }
+        }
+        if let Some(facts) = &mut self.arm_facts {
+            facts.entered.clear(self.arms.len());
+            facts.guard_ran.clear(self.arms.len());
+        }
+    }
+
     /// Which arm the select holds, over what its argument reads: why a
     /// name another arm's pattern binds has no value.
     fn holds(&self) -> Vec<Because> {

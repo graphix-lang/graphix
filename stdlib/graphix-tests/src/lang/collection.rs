@@ -1134,3 +1134,94 @@ run!(
         )
     "#
 );
+
+// Pure callbacks that do not fuse (`re::is_match`, `str::parse`) share one
+// runner per worker rather than building a node graph per element, so a
+// large collection fits under a small activation budget.
+#[tokio::test]
+async fn pure_non_fusing_callbacks_share_a_runner() -> Result<()> {
+    use arcstr::literal;
+    use graphix_package_core::testing::{fixture_runtime, next_update};
+
+    let workers = std::thread::available_parallelism().map_or(32, |n| n.get()) as u64;
+    let cap = 6 * workers + 32;
+    for mode in Mode::ALL {
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let base = ctx.rt.control().live_activations();
+        ctx.rt.control().set_activation_budget(base + cap);
+        let compiled = ctx
+            .rt
+            .compile(literal!(
+                r#"{
+                    let a = array::init(5000, |i| "line [i]");
+                    let b = array::filter(a, |l| re::is_match(#pat: r"7$", l)$);
+                    let nums = array::init(5000, |i| "[i]");
+                    let parsed: Array<i64> = array::filter_map(nums, |s| select str::parse(s) {
+                        error as _ => null,
+                        i64 as n => `Keep(n)
+                    });
+                    let l = list::init(2000, |i| "[i]");
+                    let sum = list::fold(l, 0, |acc, s| {
+                        let p: Result<i64, `ParseError(string)> = str::parse(s);
+                        acc + select p { error as _ => 0, i64 as n => n }
+                    });
+                    (array::len(b), array::len(parsed), sum)
+                }"#
+            ))
+            .await?;
+        let id = compiled.exprs.last().unwrap().id;
+        let value = next_update(&ctx.rt, &mut rx, id).await?;
+        assert_eq!(format!("{value}"), "[i64:500, i64:5000, i64:1999000]", "{mode:?}");
+        let held = ctx.rt.control().live_activations().saturating_sub(base);
+        assert!(held <= cap, "{mode:?}: expected <= {cap} activations, got {held}");
+        drop(compiled);
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+// A shared pure runner reacts to captured changes, dynamic callback rebinds
+// (including while the source is bottom and switching to a stateful callback),
+// stale vs fired fold initializers, emptying/refilling, and #[parallel].
+run!(
+    pure_non_fusing_callback_reacts_to_rebind_and_captures,
+    prints("[[[i64:0, i64:2, i64:6, i64:6], [i64:1, i64:1, i64:6, i64:7], [i64:2, i64:2, i64:0, i64:2], [i64:3, i64:2, i64:30, i64:33], [i64:4, i64:2, i64:9, i64:13], [i64:5, i64:2, i64:9, i64:14]], [[i64:0, i64:2], [i64:2, i64:1], [i64:3, i64:2], [i64:4, i64:2], [i64:5, i64:2]], i64:3]"),
+    "/test.gx" => r#"
+        let n = 0;
+        n <- select n { k if k < 5 => k + 1, _ => never() };
+        let words = ["a1", "b2", "a3", "c4"];
+        let pat = select n { 0 => r"^a", 1 => r"^b", _ => r"[13]$" };
+        let by_cap = array::filter(words, |s| re::is_match(#pat: pat, s)$);
+        let p = 0;
+        p <- select n { 0 => 1, 2 => 2, _ => never() };
+        let pred: fn(s: string) -> bool = select p {
+            0 => |s| re::is_match(#pat: r"^a", s)$,
+            1 => |s| re::is_match(#pat: r"^b", s)$,
+            _ => |s| { let c = count(s); c > 0 && str::starts_with(#pfx: "a", s) }
+        };
+        let gated: Array<string> = select n { 1 => never(), _ => words };
+        let dyn_filt = array::filter(gated, pred);
+        let nums = select n {
+            0 => ["1", "2", "3"],
+            1 => ["1", "2", "3"],
+            2 => [],
+            3 => ["10", "x", "20"],
+            _ => ["4", "5"]
+        };
+        let sum_stale = array::fold(nums, 0, |a, s| {
+            let parsed: Result<i64, `ParseError(string)> = str::parse(s);
+            a + select parsed { error as _ => 0, i64 as k => k }
+        });
+        let sum_fired = array::fold(nums, n, |a, s| {
+            let parsed: Result<i64, `ParseError(string)> = str::parse(s);
+            a + select parsed { error as _ => 0, i64 as k => k }
+        });
+        let par_filt = #[parallel] array::filter(words, |s| re::is_match(#pat: r"^[ab]", s)$);
+        let result = (
+            array::group((n, array::len(by_cap), sum_stale, sum_fired), |k, _| k == 6),
+            array::group((n, array::len(dyn_filt)), |k, _| k == 5),
+            array::len(par_filt)
+        )
+    "#
+);

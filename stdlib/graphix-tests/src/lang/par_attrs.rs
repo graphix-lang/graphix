@@ -246,6 +246,7 @@ async fn fold_growth_builds_in_tasks() -> Result<()> {
     let code = r#"{
         let xs = #[serial] array::init(200, |i| i);
         array::fold(xs, 0, |a, b| {
+            let n = count(a);
             let c = select (a + b) % 4 {
                 0 => a / 2,
                 1 => b * 5 + 1,
@@ -255,7 +256,7 @@ async fn fold_growth_builds_in_tasks() -> Result<()> {
                 (b, c) if b > c => b - c,
                 (b, c) => c - b
             };
-            (a + b + c + d) % 65537
+            (a + b + c + d + n) % 65537
         })
     }"#;
     let serial = run_par(code, ParMode::Off).await?;

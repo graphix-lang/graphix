@@ -867,7 +867,9 @@ pub(crate) fn def_body_facts(
         _ => {
             if calls_builtin(cs, ctx) {
                 for a in cs.arg_nodes() {
-                    if let NodeView::Ref(r) = a.view() {
+                    if let NodeView::Ref(r) = a.view()
+                        && a.typ().is_function(&ctx.env)
+                    {
                         param(r.id, &mut calls);
                     }
                 }
@@ -939,7 +941,7 @@ fn walk_body(
 
 /// A dynamic module runs code its source delivers at run time, whose
 /// effects nothing here can see.
-fn is_dynamic_module(m: &Module) -> bool {
+pub(crate) fn is_dynamic_module(m: &Module) -> bool {
     matches!(&m.spec().kind, ExprKind::Module { value, .. }
         if matches!(&**value, ModuleKind::Dynamic { .. }))
 }
