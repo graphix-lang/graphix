@@ -306,7 +306,7 @@ impl Output {
                     Err(e) => return ControlFlow::Break(Err(e.into())),
                 },
                 GXEvent::Env(e) => {
-                    *env = e;
+                    *env = *e;
                     *newenv = Some(env.clone());
                 }
                 GXEvent::Idle => {

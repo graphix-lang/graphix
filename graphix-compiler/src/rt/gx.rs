@@ -1080,7 +1080,7 @@ impl GX {
                     }
                     self.debug.forget(&id);
                     debug!("delete {id:?}");
-                    batch.push(GXEvent::Env(self.ctx.env.clone()));
+                    batch.push(GXEvent::Env(Box::new(self.ctx.env.clone())));
                 }
                 ToGX::CompileCallable { id, rt, res } => {
                     let _ = res.send(self.compile_callable(id, rt));
