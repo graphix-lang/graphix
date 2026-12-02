@@ -11,8 +11,8 @@ cross-built `graphix-tests` for `x86_64-pc-windows-gnu`, run over ssh).
 ## The rule
 
 A fused kernel calls Rust helpers (`fusion/emit_helpers.rs`) through
-Cranelift `call` instructions. A two-word datum (`TagValue`,
-`ChildBlock`) never crosses that seam by value, because the C ABIs
+Cranelift `call` instructions. A two-word datum (`TagValue`)
+never crosses that seam by value, because the C ABIs
 disagree on a 16-byte struct: System V x86_64 and AAPCS64 use two
 registers, Win64 passes a pointer to a copy and returns through a
 hidden pointer, and others differ again. The one shape every C ABI
@@ -39,7 +39,7 @@ return into a trailing pointer parameter with no return slots.
   get a helper's `FuncRef`.
 - **The macro writes the seam.** `jit_helpers!` declares each helper's
   `extern "C"` definition from an ordinary `fn`: each parameter crosses
-  as its `HelperArg::Wire`, and a `-> TagValue` or `-> ChildBlock`
+  as its `HelperArg::Wire`, and a `-> TagValue`
   helper gets the out-pointer. Helper bodies are written against the
   plain types. A pair type has no by-value `HelperArg` impl, so a
   struct cannot cross by value.

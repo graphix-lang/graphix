@@ -1,6 +1,6 @@
 # JIT memory
 
-Status: eviction and relocation built 2026-10-22 (f-jit-04)
+Status: eviction and relocation built 2026-10-22
 Pins: `graphix-rt/tests/rt/jit_retention.rs`,
 `graphix-shell/tests/shell/jit_arena_rotation.rs`
 
