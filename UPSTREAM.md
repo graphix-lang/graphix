@@ -319,25 +319,72 @@ the state of a fix, and Graphix's side.
 - **Repro.** `design/review-2026-10-26/repro/tui-widgets-calendar-merge-overflow.sh`
   against a Graphix that still merges.
 - **Graphix's side.** Worked around (a short calendar on a large screen
-  crashed the display): the calendar draws a short month into a buffer
-  over its own rect and swaps the cells with the frame's
+  crashed the display): the calendar draws a short month into a private
+  buffer and swaps the rect's cells with the frame's
   (`stdlib/graphix-package-tui/src/calendar.rs`); nothing in Graphix
   calls `merge`. Not reported.
 
-## ratatui-widgets 0.3.2: Chart and BarChart add text widths in u16
+## ratatui-widgets 0.3.2: Chart, BarChart, List and Table add text widths in u16
 
 - **Bug.** `Chart::layout` tests a y axis title by `w + 1` and sizes the
-  legend by `inner_width + 2`, and `BarChart` places horizontal bars at
-  `area.x + label_size + margin`, all `u16` from `Line::width() as u16`.
-  A 65535-wide y title, a 65534-wide dataset name or a 65535-wide bar
-  label panics a debug build and wraps in release; a width past 65535
-  truncates and lays out wrong.
+  legend by `inner_width + 2`, `BarChart` places horizontal bars at
+  `area.x + label_size + margin`, and `List` places items at
+  `row_area.x + highlight_symbol.width() as u16` (with `Table` taking a
+  `highlight_symbol` the same way), all `u16` from `Line::width() as u16`
+  or `width() as u16`. A 65535-wide y title, a 65534-wide dataset name,
+  a 65535-wide bar label or a 65535-wide highlight symbol inside a
+  bordered block panics a debug build and wraps in release; a width past
+  65535 truncates and lays out wrong.
 - **Repro.** `design/review-2026-10-26/repro/tui-widgets-wide-text-overflow.sh`
+  and `design/review-2026-11-16/repro/tui-widgets-list-highlight-overflow.sh`
   against a Graphix that does not cut the text.
 - **Graphix's side.** Worked around (wide text crashed the display):
   axis titles and labels, dataset names and bar labels are cut to their
   rect before ratatui sees them (`into_borrowed_line_within`,
-  `stdlib/graphix-package-tui/src/lib.rs`). Not reported.
+  `stdlib/graphix-package-tui/src/lib.rs`), and `List` and `Table`
+  highlight symbols are cut to `rect.width` with `unicode_truncate`
+  (`stdlib/graphix-package-tui/src/list.rs`, `table.rs`; pin
+  `panic_test::list_with_huge_highlight_symbol_in_bordered_block_does_not_panic`).
+  Not reported.
+
+## ratatui-widgets 0.3.2: Monthly::render_monthly bounds weeks by buffer height instead of bottom
+
+- **Bug.** `Monthly::render_monthly` draws a week only while
+  `buf.area.height > y`, comparing an absolute row `y` with the buffer's
+  height instead of `buf.area.bottom()`. When drawn into a buffer whose
+  `area.y > 0`, weeks at or past `buf.area.height` are skipped: a 3-row
+  calendar at row 4 draws nothing, and one at row 1 drops its last row.
+- **Repro.** `design/review-2026-11-16/repro/tui-widgets-calendar-short-offset.sh`
+  against a Graphix that sizes `self.short` to `rect`.
+- **Upstream fix.** Check `y < buf.area.bottom()` (and `y < area.bottom()`)
+  instead of `buf.area.height > y`.
+- **Graphix's side.** Worked around: `CalendarW::draw`
+  (`stdlib/graphix-package-tui/src/calendar.rs`) anchors its private
+  buffer at row 0 (`Rect { y: 0, height: rect.bottom(), ..rect }`) so
+  `buf.area.height` equals `rect.bottom()`, while swapping only
+  `rect.positions()` with the frame buffer. Pin:
+  `widgets_test::a_short_calendar_draws_below_another_child`. Not reported.
+
+## ratatui-widgets 0.3.2: Table::get_column_widths casts column count to u16 before dividing
+
+- **Bug.** When no column widths are passed, `Table::get_column_widths`
+  computes the default width by dividing by `col_count.max(1) as u16`. A
+  row of 65536 cells wraps that divisor to 0 and panics with division by
+  zero in release as well as debug builds; below 65536, passing thousands
+  of columns to ratatui's layout solver takes seconds per frame even
+  though columns past `area.width` cannot render.
+- **Repro.** `design/review-2026-11-16/repro/tui-widgets-table-many-columns.sh`
+  against a Graphix that passes all columns with no default widths.
+- **Upstream fix.** Compute the default column width in `usize` (or
+  saturate the divisor) and bound column layout by `area.width`.
+- **Graphix's side.** Worked around (a 65536-column row panicked the
+  display): `TableW::draw` (`stdlib/graphix-package-tui/src/table.rs`)
+  cuts rows, header, footer and explicit widths to `rect.width` columns
+  and, when `#widths` is unset or empty, computes the default width in
+  `usize` (`rect.width as usize / col_count`) across the visible rows,
+  header and footer. Pin:
+  `panic_test::table_with_65536_columns_and_no_widths_does_not_panic`.
+  Not reported.
 
 ## line-clipping 0.3.7 / ratatui-widgets 0.3.2: finite line clipping overflows
 
