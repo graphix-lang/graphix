@@ -46,7 +46,10 @@ What follows:
    operator, a structure, a pure select, a `let`, a pure call, a `Stateless` builtin, a builtin that takes
    no trigger, an Io call's result (the call does not perform). A node that consumes events gives nothing
    until an input fires: `~`, `any`, `<-`, a raise to a handler, the act of an Io call, every `Sync` or
-   `Async` builtin. The split for a builtin is its `BuiltIn::EFFECT`.
+   `Async` builtin. `CachedArgs`-backed `Sync` handle constructors (such as `sys::io::stdout`,
+   `http::client`, `http::default_client`, and db cursor constructors) are the one exception: they evaluate
+   once quietly over standing arguments on late arm entry to stand their handle. The split for a builtin is
+   its `BuiltIn::EFFECT`.
 6. **The site is outside the body.** A select's result fires when its scrutinee or a consulted guard
    fires; a call's when its function or its body's result fires; a collection's when a slot fires, or its
    source fires and the collection resized, is empty, or gives back the source's elements (a filter, a
