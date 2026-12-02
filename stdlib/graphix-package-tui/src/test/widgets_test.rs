@@ -405,6 +405,32 @@ let result = block(#style: &style(#bg: `Blue), &calendar(&date(2024, 5, 15)))
 }
 
 #[tokio::test]
+async fn a_short_calendar_draws_below_another_child() -> Result<()> {
+    let mut h = TuiTestHarness::with_viewport(
+        r#"
+use tui::{layout::{child, layout}, text::text, calendar::{calendar, date}};
+let result = layout(#direction: &`Vertical, &[
+  child(#constraint: `Length(4), text(&"above")),
+  child(#constraint: `Length(3), calendar(&date(2024, 5, 15)))
+])
+"#,
+        24,
+        8,
+    )
+    .await?;
+    h.assert_lines(&[
+        "above",
+        "",
+        "",
+        "",
+        "           1  2  3  4",
+        "  5  6  7  8  9 10 11",
+        " 12 13 14 15 16 17 18",
+    ])?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn canvas_compiles_and_renders() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
@@ -488,16 +514,6 @@ let result = overlay(#layers: &layers, paragraph(&"JUST BASE"))
 }
 
 #[tokio::test]
-// CR claude for claude: [test-gap/low] No test checks that a key reaches only one
-// container child. This test has one layer, so OverlayW::handle_event sending to the
-// first layer instead of the top one still passes. No test puts a counting handler in
-// an unfocused layout child or an unselected tab, so LayoutW or TabsW sending to every
-// child passes too, against the rule in book/src/ui/tui/input.md: a handler in a pane
-// that is not focused, or in a tab that is not selected, sees no event at all. Fix: two
-// layers with counting handlers (only the top counts), and a counting handler in layout
-// child 1 and in tab 1 while child 0 and tab 0 hold the focus. Alternatively, in
-// examples_test::layout_nested_focus_scrolls_to_the_last_line, send Downs before the
-// Tab and assert that line 1 still shows. Found by reading; not run. (tests-tui-06)
 async fn overlay_top_layer_captures_input() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
@@ -506,36 +522,109 @@ use tui::input_handler::{self, *};
 use tui::overlay::{self, *};
 use tui::paragraph::{self, *};
 let base_hit = 0;
-let layer_hit = 0;
+let lower_hit = 0;
+let top_hit = 0;
 let on_base = |e: Event| -> [`Stop, `Continue] select e {
   k@ `Key(_) => { base_hit <- (k ~ base_hit) + 1; `Stop },
   _ => `Continue
 };
-let on_layer = |e: Event| -> [`Stop, `Continue] select e {
-  k@ `Key(_) => { layer_hit <- (k ~ layer_hit) + 1; `Stop },
+let on_lower = |e: Event| -> [`Stop, `Continue] select e {
+  k@ `Key(_) => { lower_hit <- (k ~ lower_hit) + 1; `Stop },
+  _ => `Continue
+};
+let on_top = |e: Event| -> [`Stop, `Continue] select e {
+  k@ `Key(_) => { top_hit <- (k ~ top_hit) + 1; `Stop },
   _ => `Continue
 };
 let base = input_handler(#handle: &on_base, &paragraph(&"base"));
-let modal = layer(input_handler(#handle: &on_layer, &paragraph(&"modal")));
-let result = overlay(#layers: &[modal], base)
+let lower = layer(input_handler(#handle: &on_lower, &paragraph(&"lower")));
+let top = layer(input_handler(#handle: &on_top, &paragraph(&"top")));
+let result = overlay(#layers: &[lower, top], base)
 "#,
     )
     .await?;
     h.watch("test::base_hit").await?;
-    h.watch("test::layer_hit").await?;
+    h.watch("test::lower_hit").await?;
+    h.watch("test::top_hit").await?;
     h.render()?;
     h.dispatch_event(ch('x')).await?;
     h.drain().await?;
     assert_eq!(
-        h.get_watched("test::layer_hit"),
+        h.get_watched("test::top_hit"),
         Some(&Value::I64(1)),
-        "layer missed the key"
+        "top layer missed key"
     );
     assert_eq!(
-        h.get_watched("test::base_hit"),
+        h.get_watched("test::lower_hit"),
         Some(&Value::I64(0)),
-        "base saw a captured key"
+        "lower layer saw key"
     );
+    assert_eq!(h.get_watched("test::base_hit"), Some(&Value::I64(0)), "base saw key");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unfocused_layout_child_and_unselected_tab_see_no_events() -> Result<()> {
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::{
+  input_handler::{Event, input_handler},
+  layout::{child, layout},
+  paragraph::paragraph
+};
+let hit0 = 0;
+let hit1 = 0;
+let focused = 0;
+let on0 = |e: Event| select e { k@ `Key(_) => { hit0 <- (k ~ hit0) + 1; `Stop }, _ => `Continue };
+let on1 = |e: Event| select e { k@ `Key(_) => { hit1 <- (k ~ hit1) + 1; `Stop }, _ => `Continue };
+let result = layout(#focused: &focused, &[
+  child(#constraint: `Fill(1), input_handler(#handle: &on0, &paragraph(&"a"))),
+  child(#constraint: `Fill(1), input_handler(#handle: &on1, &paragraph(&"b")))
+])
+"#,
+    )
+    .await?;
+    h.watch("test::hit0").await?;
+    h.watch("test::hit1").await?;
+    h.dispatch_event(ch('x')).await?;
+    assert_eq!(h.get_watched("test::hit0"), Some(&Value::I64(1)));
+    assert_eq!(h.get_watched("test::hit1"), Some(&Value::I64(0)));
+    h.set_var("test::focused", Value::I64(1))?;
+    h.drain().await?;
+    h.dispatch_event(ch('y')).await?;
+    assert_eq!(h.get_watched("test::hit0"), Some(&Value::I64(1)));
+    assert_eq!(h.get_watched("test::hit1"), Some(&Value::I64(1)));
+
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::{
+  line,
+  input_handler::{Event, input_handler},
+  paragraph::paragraph,
+  tabs::tabs
+};
+let hit0 = 0;
+let hit1 = 0;
+let selected = 0;
+let on0 = |e: Event| select e { k@ `Key(_) => { hit0 <- (k ~ hit0) + 1; `Stop }, _ => `Continue };
+let on1 = |e: Event| select e { k@ `Key(_) => { hit1 <- (k ~ hit1) + 1; `Stop }, _ => `Continue };
+let result = tabs(#selected: &selected, &[
+  (line("A"), input_handler(#handle: &on0, &paragraph(&"a"))),
+  (line("B"), input_handler(#handle: &on1, &paragraph(&"b")))
+])
+"#,
+    )
+    .await?;
+    h.watch("test::hit0").await?;
+    h.watch("test::hit1").await?;
+    h.dispatch_event(ch('x')).await?;
+    assert_eq!(h.get_watched("test::hit0"), Some(&Value::I64(1)));
+    assert_eq!(h.get_watched("test::hit1"), Some(&Value::I64(0)));
+    h.set_var("test::selected", Value::I64(1))?;
+    h.drain().await?;
+    h.dispatch_event(ch('y')).await?;
+    assert_eq!(h.get_watched("test::hit0"), Some(&Value::I64(1)));
+    assert_eq!(h.get_watched("test::hit1"), Some(&Value::I64(1)));
     Ok(())
 }
 

@@ -13,6 +13,7 @@ use ratatui::{
     layout::Rect,
     widgets::{List, ListState},
 };
+use unicode_truncate::UnicodeTruncateStr;
 
 graphix_compiler::rt::props! {
     struct Props {
@@ -53,38 +54,34 @@ impl TuiWidget for ListW {
 
     fn draw(&mut self, frame: &mut Frame, rect: Rect) -> Result<()> {
         let p = &self.p;
-        // CR claude for claude: [perf/medium] Every frame builds a ratatui item, with
-        // its own span Vec, for every element of `items`, though only rect.height of
-        // them can show. A long list costs O(items) per redraw: with 2^18 lines a 1 ms
-        // selection timer gets through about 370 ticks in 6 s against about 2900 with 2
-        // lines. TableW::draw does the same with every row and cell. Window it as
-        // ParagraphW does. Every item is one row, so pass `items[s..e]` with `s =
-        // min(offset, selected)` and `e = max(offset, selected) + rect.height`, shift
-        // the selection and offset by `s`, and add `s` back to the state's offset after
-        // the render. For TableW, bound the end by summing the RowV heights and
-        // margins. probe:
-        // design/review-2026-11-16/repro/tui-widgets-list-full-rebuild.sh
-        // (tui-widgets-03)
-        let mut list =
-            List::new(p.items.t.iter().flatten().map(|l| into_borrowed_line(&l.0)));
+        let items = p.items.t.as_deref().unwrap_or(&[]);
+        let selected = p.selected.t.flatten().map(|i| i.0);
+        let offset = p.scroll.t.flatten().map_or(self.state.offset(), |s| s.0);
+        let (slice, local_offset, local_selected, base) =
+            if items.is_empty() || rect.height == 0 {
+                (&items[..0], 0, selected, 0)
+            } else {
+                let len = items.len();
+                let h = rect.height as usize;
+                let off = offset.min(len - 1);
+                let sel = selected.map(|i| i.min(len - 1));
+                let start = match sel {
+                    Some(s) if s < off => s,
+                    Some(s) if s >= off.saturating_add(h) => s + 1 - h,
+                    _ => off,
+                };
+                let end = start.saturating_add(h).min(len);
+                (&items[start..end], 0, sel.map(|s| s - start), start)
+            };
+        let mut list = List::new(slice.iter().map(|l| into_borrowed_line(&l.0)));
         if let Some(Some(hs)) = &p.highlight_spacing.t {
             list = list.highlight_spacing(hs.0.clone());
         }
         if let Some(Some(s)) = &p.highlight_style.t {
             list = list.highlight_style(s.0);
         }
-        // CR claude for claude: [bug/low] The highlight symbol reaches ratatui uncut.
-        // ratatui's List rendering places items at `row_area.x +
-        // highlight_symbol.width() as u16`, so a 65535-column symbol in a list inside a
-        // bordered block panics under overflow checks; in release it wraps and the
-        // items vanish. This is the u16-width class the UPSTREAM.md entry "Chart and
-        // BarChart add text widths in u16" covers for charts and bars, at a site that
-        // fix did not reach. Cut it to the rect first, `sym.unicode_truncate(rect.width
-        // as usize).0`, and name the list in that UPSTREAM.md entry. probe:
-        // design/review-2026-11-16/repro/tui-widgets-list-highlight-overflow.sh
-        // (tui-widgets-06)
         if let Some(Some(sym)) = &p.highlight_symbol.t {
-            list = list.highlight_symbol(sym.as_str());
+            list = list.highlight_symbol(sym.unicode_truncate(rect.width as usize).0);
         }
         if let Some(Some(r)) = p.repeat_highlight_symbol.t {
             list = list.repeat_highlight_symbol(r);
@@ -92,13 +89,15 @@ impl TuiWidget for ListW {
         if let Some(Some(s)) = &p.style.t {
             list = list.style(s.0);
         }
-        // a render rewrites the state (an empty list deselects, a selection
-        // past the end clamps), so the program's values go in every frame
-        self.state.select(p.selected.t.flatten().map(|i| i.0));
-        if let Some(Some(s)) = p.scroll.t {
-            *self.state.offset_mut() = s.0;
-        }
+        self.state.select(local_selected);
+        *self.state.offset_mut() = local_offset;
         frame.render_stateful_widget(list, rect, &mut self.state);
+        if !slice.is_empty() {
+            *self.state.offset_mut() = self.state.offset().saturating_add(base);
+            if let Some(s) = self.state.selected() {
+                self.state.select(Some(s.saturating_add(base)));
+            }
+        }
         Ok(())
     }
 }

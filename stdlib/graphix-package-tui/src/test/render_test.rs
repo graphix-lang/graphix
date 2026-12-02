@@ -95,22 +95,40 @@ let result = sparkline(&[0.2, 0.5, 1.0, 0.4, 0.0 / 0.0])
     h.assert_lines(&["  █  ", "▃██▆ "])
 }
 
-/// More bars than the chart has room for, and values past what ratatui's
-/// u64 arithmetic held, draw what fits.
+/// More bars than the chart has room for draw what fits, scaled against the
+/// full dataset's maximum rather than only the visible prefix.
 #[tokio::test]
 async fn a_bar_chart_draws_the_bars_that_fit() -> Result<()> {
     let mut h = TuiTestHarness::with_viewport(
         r#"
 use tui::*;
 use tui::barchart::{self, *};
-let bars = array::init(40000, |i| bar(&(i + 1)));
+let bars = array::init(40000, |i| bar(&(40000 - i)));
 let result = bar_chart(#bar_gap: &0, &[bar_group(bars), bar_group([bar(&1)])])
 "#,
         8,
         2,
     )
     .await?;
-    h.assert_lines(&["    ▂▄▆█", "▂▄▆45678"])
+    h.assert_lines(&["█▇▇▇▇▇▇▇", "████████"])?;
+
+    let mut h = TuiTestHarness::with_viewport(
+        r#"
+use tui::*;
+use tui::barchart::{self, *};
+let bars = array::concat(array::init(20, |_| bar(&1)), [bar(&1000)]);
+let result = bar_chart(#bar_gap: &0, &[bar_group(bars)])
+"#,
+        8,
+        3,
+    )
+    .await?;
+    let lines = h.render_lines()?;
+    assert!(
+        lines.iter().all(|l| !l.contains('█')),
+        "offscreen max 1000 must keep 1-bars from drawing full height: {lines:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -435,4 +453,112 @@ let result = block(#border: &`All, &text(&"[tui::size.width]x[tui::size.height]"
         }
     }
     Ok(())
+}
+
+/// Long lists and tables window around their scroll/selection while preserving
+/// exact scroll-following behavior across jumps up, down, and past the end.
+#[tokio::test]
+async fn long_list_and_table_window_around_selection() -> Result<()> {
+    let mut h = TuiTestHarness::with_viewport(
+        r#"
+use tui::{line, list::list};
+let items = array::init(5000, |i| line("item-[i]"));
+let sel: [i64, null] = 0;
+let result = list(#highlight_symbol: &">", #selected: &sel, &items)
+"#,
+        16,
+        3,
+    )
+    .await?;
+    h.assert_lines(&[">item-0", " item-1", " item-2"])?;
+    h.set_var("test::sel", Value::I64(4999))?;
+    h.drain().await?;
+    h.assert_lines(&[" item-4997", " item-4998", ">item-4999"])?;
+    h.set_var("test::sel", Value::I64(4998))?;
+    h.drain().await?;
+    h.assert_lines(&[" item-4997", ">item-4998", " item-4999"])?;
+    h.set_var("test::sel", Value::I64(10))?;
+    h.drain().await?;
+    h.assert_lines(&[">item-10", " item-11", " item-12"])?;
+
+    let mut h = TuiTestHarness::with_viewport(
+        r#"
+use tui::{line, table::{cell, row, table}};
+let hdr = row([cell(line("H"))]);
+let rows = array::init(5000, |i| &row([cell(line("r-[i]"))]));
+let sel: [i64, null] = 0;
+let result = table(
+    #header: &hdr,
+    #highlight_symbol: &">",
+    #widths: &[`Length(12)],
+    #selected: &sel,
+    &rows
+)
+"#,
+        16,
+        4,
+    )
+    .await?;
+    h.assert_lines(&[" H", ">r-0", " r-1", " r-2"])?;
+    h.set_var("test::sel", Value::I64(4999))?;
+    h.drain().await?;
+    h.assert_lines(&[" H", " r-4997", " r-4998", ">r-4999"])?;
+    h.set_var("test::sel", Value::I64(4998))?;
+    h.drain().await?;
+    h.assert_lines(&[" H", " r-4997", ">r-4998", " r-4999"])?;
+    h.set_var("test::sel", Value::I64(5))?;
+    h.drain().await?;
+    h.assert_lines(&[" H", ">r-5", " r-6", " r-7"])
+}
+
+/// A wrapped paragraph's cached row offsets follow scroll changes, text updates,
+/// trim toggles, and viewport resizes.
+#[tokio::test]
+async fn wrapped_paragraph_scrolls_and_invalidates_cache() -> Result<()> {
+    let mut h = TuiTestHarness::with_viewport(
+        r#"
+use tui::{line, paragraph::paragraph};
+let second = "cccc dddd";
+let lines = [line("aaaa bbbb"), line(second), line("eeee")];
+let y = 0;
+let trim = true;
+let result = paragraph(#wrap: &true, #trim: &trim, #scroll: &{x: 0, y}, &lines)
+"#,
+        5,
+        2,
+    )
+    .await?;
+    h.assert_lines(&["aaaa", "bbbb"])?;
+    h.set_var("test::y", Value::I64(1))?;
+    h.drain().await?;
+    h.assert_lines(&["bbbb", "cccc"])?;
+    h.set_var("test::y", Value::I64(3))?;
+    h.drain().await?;
+    h.assert_lines(&["dddd", "eeee"])?;
+    // Updating line text shrinks the second line from 2 wrapped rows to 1.
+    h.set_var("test::second", Value::from("cc"))?;
+    h.set_var("test::y", Value::I64(2))?;
+    h.drain().await?;
+    h.assert_lines(&["cc", "eeee"])?;
+    // Toggling trim off keeps leading spaces so "  ab cd" expands from 1 row to 2.
+    h.set_var("test::second", Value::from("  ab cd"))?;
+    h.set_var("test::y", Value::I64(2))?;
+    h.drain().await?;
+    h.assert_lines(&["ab cd", "eeee"])?;
+    h.set_var("test::trim", Value::Bool(false))?;
+    h.drain().await?;
+    h.assert_lines(&["  ab", "cd"])?;
+    h.set_var("test::y", Value::I64(3))?;
+    h.drain().await?;
+    h.assert_lines(&["cd", "eeee"])?;
+    // Resizing changes wrapped row counts and invalidates the cache.
+    h.set_var("test::second", Value::from("cccc dddd"))?;
+    h.set_var("test::trim", Value::Bool(true))?;
+    h.dispatch_event(Event::Resize(12, 2)).await?;
+    h.set_var("test::y", Value::I64(1))?;
+    h.drain().await?;
+    h.assert_lines(&["cccc dddd", "eeee"])?;
+    h.set_var("test::y", Value::I64(100))?;
+    h.drain().await?;
+    h.assert_lines(&[])
 }

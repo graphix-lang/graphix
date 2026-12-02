@@ -1294,7 +1294,10 @@ async fn display(
         {
             live.terminal.draw(|f| {
                 if let Err(e) = screen.draw(f) {
-                    error!("error drawing {e:?}")
+                    error!(
+                        target: graphix_compiler::FAILURE_TARGET,
+                        "error drawing {e:?}"
+                    )
                 }
             })?;
         }
@@ -1304,7 +1307,10 @@ async fn display(
                 ControlFlow::Continue(Ok(ControlFlow::Continue(()))) => (),
                 ControlFlow::Continue(Ok(ControlFlow::Break(stop)))
                 | ControlFlow::Break(stop) => control.finish(Ok(stop)),
-                ControlFlow::Continue(Err(e)) => error!("error handling event {e:?}"),
+                ControlFlow::Continue(Err(e)) => error!(
+                    target: graphix_compiler::FAILURE_TARGET,
+                    "error handling event {e:?}"
+                ),
             }
             continue;
         }
@@ -1332,39 +1338,19 @@ async fn display(
                     }
                     match term.reading(screen.update(id, v), &mut liveness, &mut pending).await? {
                         ControlFlow::Continue(Ok(())) => (),
-                        // CR claude for claude: [bug/medium] These display() errors
-                        // (the draw, event and update ones) are logged under the
-                        // crate's own target. The shell turns that target off unless
-                        // the user passes --log-dir and RUST_LOG. A widget tree that
-                        // fails to build therefore leaves a blank or stale screen and
-                        // no message: an input_handler whose #[native] handler instance
-                        // does not fuse passes the check and the build, then draws
-                        // nothing and says nothing. The GUI logs the same failures
-                        // under FAILURE_TARGET and ends its display when nothing ever
-                        // opened, and the test harness returns them as errors. Fix: log
-                        // these with target: FAILURE_TARGET, and call
-                        // control.finish(Err(e)) when the root has never built
-                        // (Screen::source is None). probe:
-                        // design/review-2026-11-16/repro/tui-core-hidden-widget-error.sh
-                        // (tui-core-02)
-                        ControlFlow::Continue(Err(e)) => error!("error handling update {e:?}"),
+                        ControlFlow::Continue(Err(e)) => {
+                            error!(
+                                target: graphix_compiler::FAILURE_TARGET,
+                                "error handling update {e:?}"
+                            );
+                            if screen.source.is_none() {
+                                control.finish(Err(e));
+                            }
+                        }
                         ControlFlow::Break(stop) => control.finish(Ok(stop)),
                     }
                 },
             },
-            // CR claude for claude: [test-gap/low] No test reaches this arm or the
-            // retake below it. The suspend tests are headless, and the PTY tests cover
-            // Live and Term::reading alone. So Term::Suspended, the retake on resume
-            // (Live::take, the size write, the repaint), the refusal of a second
-            // suspension and the resume that a dropped resume sender gives are all
-            // unpinned. Deleting the retake's screen.resize, or a Suspended arm that
-            // never returns, passes the suite. Add a PTY test using the Tty harness in
-            // graphix-shell's repl_interrupt.rs: a script suspends, runs `sh -c 'stty
-            // -a'` through sys::process with inherited stdio (it must see icanon) and
-            // resumes; assert the alternate screen is entered again and a frame drawn,
-            // and that a second suspension asked meanwhile answers TerminalError. Found
-            // by reading; the scenario runs as
-            // design/review-2026-11-16/repro/tui-core-suspend-child.sh. (tui-core-04)
             s = suspend_rx.next() => if let Some(Suspend { ack }) = s {
                 if let Term::Suspended(_) = term {
                     let _ = ack.send(Err(anyhow!("the display is already suspended")));

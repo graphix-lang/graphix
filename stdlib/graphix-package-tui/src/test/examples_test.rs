@@ -15,13 +15,17 @@ fn examples_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../book/src/examples/tui")
 }
 
-async fn harness(name: &str) -> Result<TuiTestHarness> {
+async fn harness_with_prefix(name: &str, prefix: &str) -> Result<TuiTestHarness> {
     let path = examples_dir().join(format!("{name}.gx"));
     let src = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
-    let code = format!("let result = {{\n{src}\n}}");
+    let code = format!("{prefix}\nlet result = {{\n{src}\n}}");
     TuiTestHarness::with_register(&code, crate::TEST_REGISTER, VIEWPORT.0, VIEWPORT.1)
         .await
         .with_context(|| format!("example {name}"))
+}
+
+async fn harness(name: &str) -> Result<TuiTestHarness> {
+    harness_with_prefix(name, "").await
 }
 
 fn shows(h: &mut TuiTestHarness, text: &str) -> Result<bool> {
@@ -43,17 +47,6 @@ async fn renders(name: &str) -> Result<()> {
 
 /// Every example renders, several at once: each runtime runs on a thread of
 /// its own.
-// CR claude for claude: [test-gap/medium] Ten of the 21 interactive TUI examples are
-// never driven with a key: input_vim, input_focus, input_propagation, input_raw,
-// layout_focus, overview_state, paragraph_scrollable, table_interactive,
-// browser_navigation and browser_commands. every_example_renders only asks for a first
-// frame, and the check is silent on an unsampled arm write. So input_vim's Insert arm
-// rewritten as `text <- "[text][c]"` (the skill's first trap: after one key the text
-// grows without end at 100% CPU) passes every gate. Give each of the ten a keyed test
-// like list_interactive_selects (for input_vim: i, h, i, Esc shows "`Normal: hi"; the
-// browser pair against a listing the test publishes). A self-loop then hangs drain, and
-// the test fails. probe:
-// design/review-2026-11-16/repro/examples-tui-undriven-selfloop.sh (examples-tui-01)
 #[tokio::test(flavor = "multi_thread")]
 async fn every_example_renders() -> Result<()> {
     let mut names = vec![];
@@ -217,5 +210,152 @@ async fn layout_nested_focus_scrolls_to_the_last_line() -> Result<()> {
     let lines = h.render_lines()?;
     let at = |n: usize| lines.iter().position(|l| l.contains(&format!("│{n} I've got")));
     assert!(at(50).is_some() && at(49).is_none(), "{lines:#?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_vim_edits_and_leaves_insert_mode() -> Result<()> {
+    let mut h = harness("input_vim").await?;
+    h.drain().await?;
+    assert!(shows(&mut h, "`Normal: ")?);
+    h.dispatch_events([ch('i'), ch('h'), ch('i'), key(KeyCode::Esc)]).await?;
+    assert!(shows(&mut h, "`Normal: hi")?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_focus_cycles_panes() -> Result<()> {
+    let mut h = harness("input_focus").await?;
+    h.drain().await?;
+    assert_eq!(h.render()?[(0, 0)].symbol(), "┌");
+    h.dispatch_event(key(KeyCode::Tab)).await?;
+    assert_ne!(h.render()?[(0, 0)].symbol(), "┌");
+    assert!(h.render_lines()?[0].contains('┌'));
+    h.dispatch_event(key(KeyCode::BackTab)).await?;
+    assert_eq!(h.render()?[(0, 0)].symbol(), "┌");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_propagation_routes_outer_then_inner() -> Result<()> {
+    let mut h = harness("input_propagation").await?;
+    h.drain().await?;
+    assert!(shows(&mut h, "nothing yet")?);
+    h.dispatch_event(ch('a')).await?;
+    assert!(shows(&mut h, "outer took a")?);
+    h.dispatch_event(ch('b')).await?;
+    assert!(shows(&mut h, "inner took b")?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_raw_shows_key_codes() -> Result<()> {
+    let mut h = harness("input_raw").await?;
+    h.drain().await?;
+    assert!(shows(&mut h, "no key yet")?);
+    h.dispatch_event(ch('x')).await?;
+    assert!(shows(&mut h, "`Char(\"x\")")?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn layout_focus_cycles_borders() -> Result<()> {
+    let mut h = harness("layout_focus").await?;
+    h.drain().await?;
+    assert_eq!(h.render()?[(0, 1)].symbol(), "│");
+    h.dispatch_event(key(KeyCode::Tab)).await?;
+    assert_ne!(h.render()?[(0, 1)].symbol(), "│");
+    assert_eq!(h.render()?[(20, 1)].symbol(), "│");
+    h.dispatch_events([key(KeyCode::Tab), key(KeyCode::Tab)]).await?;
+    assert_eq!(h.render()?[(0, 1)].symbol(), "│");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overview_state_cycles_selection() -> Result<()> {
+    let mut h = harness("overview_state").await?;
+    h.drain().await?;
+    assert!(shows(&mut h, "> Item 1")?);
+    h.dispatch_event(key(KeyCode::Down)).await?;
+    assert!(shows(&mut h, "> Item 2")?);
+    h.dispatch_events([key(KeyCode::Down), key(KeyCode::Down)]).await?;
+    assert!(shows(&mut h, "> Item 1")?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paragraph_scrollable_scrolls_down_and_up() -> Result<()> {
+    let mut h = harness("paragraph_scrollable").await?;
+    h.drain().await?;
+    assert!(shows(&mut h, "│1: I have got")?);
+    h.dispatch_event(key(KeyCode::Down)).await?;
+    assert!(!shows(&mut h, "│1: I have got")? && shows(&mut h, "│2: I have got")?);
+    h.dispatch_event(key(KeyCode::Up)).await?;
+    assert!(shows(&mut h, "│1: I have got")?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn table_interactive_moves_selection() -> Result<()> {
+    let mut h = harness("table_interactive").await?;
+    h.drain().await?;
+    assert_eq!(h.render()?[(1, 2)].bg, Color::Yellow);
+    assert_ne!(h.render()?[(1, 3)].bg, Color::Yellow);
+    h.dispatch_event(key(KeyCode::Down)).await?;
+    assert_ne!(h.render()?[(1, 2)].bg, Color::Yellow);
+    assert_eq!(h.render()?[(1, 3)].bg, Color::Yellow);
+    h.dispatch_event(key(KeyCode::Up)).await?;
+    assert_eq!(h.render()?[(1, 2)].bg, Color::Yellow);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_navigation_drills_into_listing() -> Result<()> {
+    let mut h = harness_with_prefix(
+        "browser_navigation",
+        r#"
+let p1 = sys::net::publish("/local/ex_nav/alpha", 1);
+let p2 = sys::net::publish("/local/ex_nav/beta", 2);
+"#,
+    )
+    .await?;
+    h.wait_for(|h| shows(h, "local")).await?;
+    h.dispatch_event(key(KeyCode::Enter)).await?;
+    h.wait_for(|h| shows(h, "ex_nav")).await?;
+    h.dispatch_event(key(KeyCode::Enter)).await?;
+    h.wait_for(|h| Ok(shows(h, "alpha")? && shows(h, "beta")?)).await?;
+    h.dispatch_event(key(KeyCode::Down)).await?;
+    assert!(shows(&mut h, "beta")?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_commands_runs_command_and_navigates_back() -> Result<()> {
+    let mut h = harness_with_prefix(
+        "browser_commands",
+        r#"
+let p1 = sys::net::publish("/local/ex_cmd/alpha", 1);
+"#,
+    )
+    .await?;
+    h.wait_for(|h| shows(h, "local")).await?;
+    h.dispatch_event(key(KeyCode::Enter)).await?;
+    h.wait_for(|h| shows(h, "ex_cmd")).await?;
+    h.dispatch_event(key(KeyCode::Enter)).await?;
+    h.wait_for(|h| shows(h, "alpha")).await?;
+    h.dispatch_events([
+        ch(':'),
+        ch('b'),
+        ch('a'),
+        ch('d'),
+        ch('x'),
+        key(KeyCode::Backspace),
+    ])
+    .await?;
+    assert!(shows(&mut h, ":bad")?);
+    h.dispatch_event(key(KeyCode::Enter)).await?;
+    h.wait_for(|h| shows(h, "invalid command bad")).await?;
+    h.dispatch_event(key(KeyCode::Backspace)).await?;
+    h.wait_for(|h| shows(h, "ex_cmd")).await?;
     Ok(())
 }

@@ -287,17 +287,6 @@ async fn stderr_is_written_through_while_displaying() -> anyhow::Result<()> {
 /// takes the terminal.
 #[cfg(unix)]
 #[tokio::test]
-// CR claude for claude: [test-gap/medium] This pin can no longer fail. Since a display
-// reads through Events, Live::take only spawns the reader thread and never waits on
-// crossterm's event-reader lock. A reader of the dropped display left running still
-// lets the next Live::take return, and nothing typed after the drop is ever read: for
-// example Events::drop not stopping its thread, or the thread calling
-// crossterm::event::read without a bound and holding the lock. The test failed only
-// while Live::take built an EventStream, whose construction blocked on that lock.
-// UPSTREAM.md names it as the pin of the crossterm workaround. Fix: after other.join(),
-// assert that the dropped display's reader is gone (no thread named tui-events left in
-// /proc/self/task/*/comm on Linux), or type a key after the drop and assert the next
-// reader gets it. Found by reading; not run. (tests-tui-02)
 async fn a_display_ending_beside_another_reader_leaves_the_terminal() -> anyhow::Result<()>
 {
     use anyhow::Context;
@@ -312,6 +301,23 @@ async fn a_display_ending_beside_another_reader_leaves_the_terminal() -> anyhow:
         thread::sleep(Duration::from_millis(200));
         drop(term);
         other.join().expect("the other reader")?;
+        #[cfg(target_os = "linux")]
+        {
+            let has_reader = || -> anyhow::Result<bool> {
+                Ok(std::fs::read_dir("/proc/self/task")?
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+                    .any(|name| name.trim() == "tui-events"))
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while has_reader()? {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "dropped display left a tui-events thread running"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let _ = tx.send(crate::Live::take(false).map(drop));
@@ -319,6 +325,243 @@ async fn a_display_ending_beside_another_reader_leaves_the_terminal() -> anyhow:
         rx.recv()
             .context("the next display's thread ended without taking the terminal")??;
         Ok(())
+    })
+    .await?
+    {
+        assert!(output.status.success(), "{output:?}");
+    }
+    Ok(())
+}
+
+/// Suspending a live display hands the terminal in cooked mode to a child
+/// process, refuses a second suspend meanwhile, and resumes by re-entering
+/// the alternate screen, reporting size, and redrawing; dropping a held
+/// suspend expression also resumes the display.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_hands_terminal_to_child_and_resumes() -> anyhow::Result<()> {
+    use graphix_compiler::rt::GXEvent;
+    use graphix_package::CustomDisplay;
+    use graphix_package_core::testing::{Fixture, find_bind_id};
+    use netidx::publisher::Value;
+    use tokio::sync::oneshot;
+
+    const NAME: &str = "suspend_hands_terminal_to_child_and_resumes";
+    if let Some(output) =
+        in_child(NAME, Some(b""), || {
+            std::thread::spawn(|| {
+                let rt =
+                    tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                rt.block_on(async {
+            let code = r#"
+use tui::paragraph::paragraph;
+let hold = false;
+let s1 = tui::suspend(hold);
+let hold2 = false;
+let s2 = tui::suspend(hold2);
+let opts = sys::process::options(
+    #args: ["-c", "stty -a | grep -v -- -icanon | grep -q icanon"],
+    #stdio: sys::process::stdio(#stdin: `Inherit, #stdout: `Null, #stderr: `Null),
+    "sh"
+);
+let child_ok = select s1 {
+    t@ true => {
+        let c = sys::process::spawn(t ~ opts)$;
+        (sys::process::wait(c.proc)$).success
+    },
+    _ => never()
+};
+let sizes = count(tui::size);
+let label = "XXXXXX";
+let result = paragraph(&label)
+"#;
+            let (mut f, initial) =
+                Fixture::new(code, crate::TEST_REGISTER, |_| ()).await?;
+            let root_exp = f.compiled.exprs.pop().unwrap();
+            let root_id = root_exp.id;
+            let (stop_tx, _stop_rx) = oneshot::channel();
+            let mut disp =
+                crate::Tui::start(&f.gx, f.compiled.env.clone(), root_exp, stop_tx);
+            disp.process_update(&f.compiled.env, root_id, initial).await;
+            disp.batch_done().await;
+
+            let mut refs = Vec::new();
+            let mut watch_ids: ahash::AHashMap<
+                graphix_compiler::expr::ExprId,
+                (&'static str, Value),
+            > = ahash::AHashMap::default();
+            for name in ["test::s1", "test::s2", "test::child_ok", "test::sizes"] {
+                let r = f.gx.compile_ref(find_bind_id(&f.compiled.env, name)?).await?;
+                if let Some(v) = r.last.clone() {
+                    watch_ids.insert(r.id, (name, v));
+                } else {
+                    watch_ids.insert(r.id, (name, Value::Null));
+                }
+                refs.push(r);
+            }
+            type WatchMap =
+                ahash::AHashMap<graphix_compiler::expr::ExprId, (&'static str, Value)>;
+            let get = |m: &WatchMap, name: &str| {
+                m.values().find(|(n, _)| *n == name).map(|(_, v)| v.clone())
+            };
+            async fn drive_until(
+                what: &str,
+                f: &mut Fixture,
+                disp: &mut crate::Tui,
+                watch_ids: &mut WatchMap,
+                pred: impl Fn(&WatchMap) -> bool,
+            ) -> anyhow::Result<()> {
+                let deadline = tokio::time::Instant::now()
+                    + graphix_package_core::testing::HANG_GUARD;
+                while !pred(watch_ids) {
+                    let rem = deadline
+                        .checked_duration_since(tokio::time::Instant::now())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("timed out waiting for {what}: {watch_ids:?}")
+                        })?;
+                    let mut batch = tokio::time::timeout(rem, f.rx.recv())
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!("timed out waiting for {what}: {watch_ids:?}")
+                        })?
+                        .ok_or_else(|| anyhow::anyhow!("runtime stopped"))?;
+                    for ev in batch.drain(..) {
+                        if let GXEvent::Updated(id, v) = ev {
+                            if let Some(entry) = watch_ids.get_mut(&id) {
+                                entry.1 = v.clone();
+                            }
+                            disp.process_update(&f.compiled.env, id, v).await;
+                        }
+                    }
+                    disp.batch_done().await;
+                }
+                Ok(())
+            }
+
+            drive_until("initial sizes", &mut f, &mut disp, &mut watch_ids, |w| {
+                matches!(get(w, "test::sizes"), Some(Value::I64(n)) if n >= 1)
+            })
+            .await?;
+            let sizes_before = match get(&watch_ids, "test::sizes") {
+                Some(Value::I64(n)) => n,
+                other => anyhow::bail!("expected size count, got {other:?}"),
+            };
+
+            // Suspend, check child sees icanon, and check a second suspend fails.
+            f.gx.set(find_bind_id(&f.compiled.env, "test::hold")?, Value::Bool(true))?;
+            drive_until("child_ok", &mut f, &mut disp, &mut watch_ids, |w| {
+                get(w, "test::child_ok") == Some(Value::Bool(true))
+            })
+            .await?;
+            f.gx.set(find_bind_id(&f.compiled.env, "test::hold2")?, Value::Bool(true))?;
+            drive_until("s2 error", &mut f, &mut disp, &mut watch_ids, |w| {
+                matches!(get(w, "test::s2"), Some(Value::Error(_)))
+            })
+            .await?;
+
+            // Resume and confirm size is written again and a new frame draws.
+            f.gx.set(find_bind_id(&f.compiled.env, "test::hold2")?, Value::Bool(false))?;
+            f.gx.set(find_bind_id(&f.compiled.env, "test::hold")?, Value::Bool(false))?;
+            f.gx.set(
+                find_bind_id(&f.compiled.env, "test::label")?,
+                Value::from("RESUMED"),
+            )?;
+            drive_until("resume sizes", &mut f, &mut disp, &mut watch_ids, |w| {
+                matches!(get(w, "test::sizes"), Some(Value::I64(n)) if n > sizes_before)
+            })
+            .await?;
+
+            // Dropping a held suspend expression also resumes the display.
+            let sizes_mid = match get(&watch_ids, "test::sizes") {
+                Some(Value::I64(n)) => n,
+                other => anyhow::bail!("expected size count, got {other:?}"),
+            };
+            let sub = f.gx.compile(arcstr::literal!("tui::suspend(true)")).await?;
+            let sub_id = sub.exprs[0].id;
+            watch_ids.insert(sub_id, ("sub", Value::Null));
+            drive_until("sub suspend true", &mut f, &mut disp, &mut watch_ids, |w| {
+                get(w, "sub") == Some(Value::Bool(true))
+            })
+            .await?;
+            drop(sub);
+            drive_until("drop resume sizes", &mut f, &mut disp, &mut watch_ids, |w| {
+                matches!(get(w, "test::sizes"), Some(Value::I64(n)) if n > sizes_mid)
+            })
+            .await?;
+
+            disp.clear().await;
+            drop(refs);
+            Ok(())
+        })
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("child runtime thread panicked"))?
+        })
+        .await?
+    {
+        assert!(output.status.success(), "{output:?}");
+        let find = |hay: &[u8], needle: &[u8]| {
+            hay.windows(needle.len()).position(|w| w == needle)
+        };
+        let mut rest = &output.stdout[..];
+        let mut screens: LPooled<Vec<&[u8]>> = LPooled::take();
+        while let Some(i) = find(rest, b"\x1b[?1049h") {
+            let screen = &rest[i..];
+            let end = find(screen, b"\x1b[?1049l").unwrap_or(screen.len());
+            screens.push(&screen[..end]);
+            rest = &screen[end..];
+        }
+        assert!(
+            screens.len() >= 3,
+            "expected at least 3 alternate screen entries (initial + 2 resumes), got {}",
+            screens.len()
+        );
+        assert!(
+            screens[1..].iter().any(|s| find(s, b"RESUMED").is_some()),
+            "resumed frame did not draw RESUMED"
+        );
+    }
+    Ok(())
+}
+
+/// When the root widget fails to build before any screen has ever been drawn,
+/// the display finishes with an error instead of hanging on a blank screen.
+#[cfg(unix)]
+#[tokio::test]
+async fn root_build_failure_ends_display_with_error() -> anyhow::Result<()> {
+    use graphix_package::CustomDisplay;
+    use graphix_package_core::testing::Fixture;
+    use netidx::publisher::Value;
+    use tokio::sync::oneshot;
+
+    const NAME: &str = "root_build_failure_ends_display_with_error";
+    if let Some(output) = in_child(NAME, Some(b""), || {
+        std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(async {
+                let code = r#"
+use tui::paragraph::paragraph;
+let result = paragraph(&"ok")
+"#;
+                let (mut f, _) = Fixture::new(code, crate::TEST_REGISTER, |_| ()).await?;
+                let root_exp = f.compiled.exprs.pop().unwrap();
+                let root_id = root_exp.id;
+                let (stop_tx, stop_rx) = oneshot::channel();
+                let mut disp =
+                    crate::Tui::start(&f.gx, f.compiled.env.clone(), root_exp, stop_tx);
+                disp.process_update(&f.compiled.env, root_id, Value::I64(42)).await;
+                let res = tokio::time::timeout(
+                    graphix_package_core::testing::HANG_GUARD,
+                    stop_rx,
+                )
+                .await??;
+                assert!(res.is_err(), "expected root build error, got {res:?}");
+                disp.clear().await;
+                Ok(())
+            })
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("child runtime thread panicked"))?
     })
     .await?
     {

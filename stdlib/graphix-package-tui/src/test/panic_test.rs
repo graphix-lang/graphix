@@ -80,7 +80,7 @@ async fn barchart_bar_width_negative_does_not_panic() -> Result<()> {
 use tui::*;
 use tui::barchart::{self, *};
 let b = bar(#label: &line("X"), &10);
-let result = bar_chart(#bar_width: &-1, &[bar_group(#label: line("G"), [b])])
+let result = bar_chart(#bar_width: &-65535, &[bar_group(#label: line("G"), [b])])
 "#,
     )
     .await?;
@@ -89,23 +89,14 @@ let result = bar_chart(#bar_width: &-1, &[bar_group(#label: line("G"), [b])])
 }
 
 #[tokio::test]
-// CR claude for claude: [test-gap/low] Three of these clamp pins cannot fail if
-// validate::Dim or Index wrapped with `as` instead of clamping. This one draws one bar,
-// and a gap is only drawn between two bars. barchart_bar_width_negative_does_not_panic
-// draws a blank screen whether -1 clamps to 0 or wraps to 65535, since BarChartW::draw
-// fits no bar that wide. table_selected_negative_does_not_panic has one row, and
-// ratatui clamps a wrapped -1 to that same row. Fix: two bars and values whose wrap
-// differs from the clamp (#bar_gap: &65537 wraps to 1 and draws a second bar, clamped
-// to 1024 it draws one; #bar_width: &-65535 wraps to 1), and two table rows under
-// #selected: &-1 (clamped: the first row; wrapped: ratatui's last). Found by reading;
-// not run. (tests-tui-04)
 async fn barchart_bar_gap_huge_does_not_panic() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::*;
 use tui::barchart::{self, *};
-let b = bar(#label: &line("X"), &10);
-let result = bar_chart(#bar_gap: &999999, &[bar_group(#label: line("G"), [b])])
+let b1 = bar(#label: &line("X"), &10);
+let b2 = bar(#label: &line("Y"), &10);
+let result = bar_chart(#bar_gap: &65537, &[bar_group(#label: line("G"), [b1, b2])])
 "#,
     )
     .await?;
@@ -114,26 +105,18 @@ let result = bar_chart(#bar_gap: &999999, &[bar_group(#label: line("G"), [b])])
 }
 
 #[tokio::test]
-// CR claude for claude: [test-gap/low] This pin and
-// barchart_max_negative_does_not_panic draw one bar, which is full height whatever a
-// non-positive #max means, so they pin no scale. What it means today: Index clamps the
-// max to 0, BarChartW::draw passes chart.max(0), ratatui raises it to 1, and every
-// non-zero bar draws full height (under #max: &0, bars of 10 and 5 are both full).
-// sparkline's MaxV takes a non-positive max as unset and scales to the data. Fix: read
-// barchart's #max as MaxV does (positive, else the data's maximum, with the warning),
-// and give both pins two bars of different values. probe:
-// design/review-2026-11-16/repro/tests-tui-barchart-max-zero.gx (tests-tui-03)
 async fn barchart_max_zero_does_not_panic() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::*;
 use tui::barchart::{self, *};
-let b = bar(#label: &line("X"), &10);
-let result = bar_chart(#max: &0, &[bar_group(#label: line("G"), [b])])
+let b1 = bar(#label: &line("A"), &10);
+let b2 = bar(#label: &line("B"), &5);
+let result = bar_chart(#max: &0, &[bar_group(#label: line("G"), [b1, b2])])
 "#,
     )
     .await?;
-    h.assert_lines(&["█", "█", "█", "█", "█", "█", "█", "█", "X", "G"])?;
+    h.assert_lines(&["█", "█", "█", "█", "█ █", "█ █", "█ █", "█ 5", "A B", "G"])?;
     Ok(())
 }
 
@@ -143,12 +126,13 @@ async fn barchart_max_negative_does_not_panic() -> Result<()> {
         r#"
 use tui::*;
 use tui::barchart::{self, *};
-let b = bar(#label: &line("X"), &10);
-let result = bar_chart(#max: &-50, &[bar_group(#label: line("G"), [b])])
+let b1 = bar(#label: &line("A"), &10);
+let b2 = bar(#label: &line("B"), &5);
+let result = bar_chart(#max: &-50, &[bar_group(#label: line("G"), [b1, b2])])
 "#,
     )
     .await?;
-    h.assert_lines(&["█", "█", "█", "█", "█", "█", "█", "█", "X", "G"])?;
+    h.assert_lines(&["█", "█", "█", "█", "█ █", "█ █", "█ █", "█ 5", "A B", "G"])?;
     Ok(())
 }
 
@@ -352,11 +336,46 @@ async fn table_selected_negative_does_not_panic() -> Result<()> {
 use tui::*;
 use tui::table::{self, *};
 let r1 = row([cell(line("a"))]);
-let result = table(#highlight_symbol: &">>", #selected: &-1, &[&r1])
+let r2 = row([cell(line("b"))]);
+let result = table(#highlight_symbol: &">>", #selected: &-1, &[&r1, &r2])
 "#,
     )
     .await?;
-    h.assert_lines(&[">>a"])?;
+    h.assert_lines(&[">>a", "  b"])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_with_65536_columns_and_no_widths_does_not_panic() -> Result<()> {
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::*;
+use tui::table::{self, *};
+let c = cell(line("x"));
+let r = row(array::init(65536, |_| c));
+let result = table(&[&r])
+"#,
+    )
+    .await?;
+    h.render()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_with_huge_highlight_symbol_in_bordered_block_does_not_panic() -> Result<()>
+{
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::{line, block::block, list::list};
+let sym = str::join(#sep: "", array::init(65535, |_| ">"));
+let result = block(
+    #border: &`All,
+    &list(#highlight_symbol: &sym, #selected: &0, &[line("item")])
+)
+"#,
+    )
+    .await?;
+    h.render()?;
     Ok(())
 }
 

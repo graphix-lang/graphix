@@ -10,7 +10,6 @@ use netidx::publisher::Value;
 use ratatui::{
     Frame,
     layout::Rect,
-    text::Line,
     widgets::{Paragraph, Wrap},
 };
 
@@ -25,18 +24,30 @@ graphix_compiler::rt::props! {
     }
 }
 
-pub(super) struct ParagraphW(Props);
+struct WrapCache {
+    width: u16,
+    trim: bool,
+    prefix: Vec<usize>,
+}
+
+pub(super) struct ParagraphW {
+    p: Props,
+    wrap_cache: Option<WrapCache>,
+}
 
 impl ParagraphW {
     pub(super) async fn compile(gx: GXHandle, source: Value) -> Result<TuiW> {
-        Ok(TuiW::new(Self(Props::compile(&gx, &source).await.context("paragraph")?)))
+        Ok(TuiW::new(Self {
+            p: Props::compile(&gx, &source).await.context("paragraph")?,
+            wrap_cache: None,
+        }))
     }
 }
 
 #[async_trait]
 impl TuiWidget for ParagraphW {
     fn draw(&mut self, frame: &mut Frame, rect: Rect) -> Result<()> {
-        let p = &self.0;
+        let p = &self.p;
         let mut lines = p.lines.t.as_ref().map(|l| &l.0[..]).unwrap_or(&[]);
         let wrap =
             p.wrap.t.unwrap_or(true).then(|| Wrap { trim: p.trim.t.unwrap_or(true) });
@@ -45,38 +56,50 @@ impl TuiWidget for ParagraphW {
         match wrap {
             None => {
                 lines = lines.get(y..).unwrap_or(&[]);
+                lines = &lines[..lines.len().min(height)];
                 y = 0;
             }
             Some(wrap) => {
                 let width = rect.intersection(frame.area()).width;
-                let rows = |l: &Line<'static>| {
-                    Paragraph::new(into_borrowed_line(l)).wrap(wrap).line_count(width)
-                };
-                // CR claude for claude: [perf/low] A wrapped paragraph wraps every line
-                // above scroll.y at every frame. This loop runs Paragraph::line_count
-                // for each skipped line, and ratatui wraps the rest from the top up to
-                // y. A 2^18-line text followed at its tail takes about 70 ms a frame: a
-                // 1 ms scroll timer gets 90 ticks in 6 s against 2900 unwrapped. The
-                // row counts change only with the lines, the width or `trim`. Keep
-                // their prefix sum, rebuilt when one of those changes, binary-search
-                // the line holding row y, and hand ratatui the lines from there with
-                // the scroll set to the offset within that line. probe:
-                // design/review-2026-11-16/repro/tui-widgets-paragraph-wrap-scroll-cost.sh
-                // (tui-widgets-05)
-                while y > u16::MAX as usize
-                    && let Some((first, rest)) = lines.split_first()
-                {
-                    let r = rows(first);
-                    if r > y {
-                        break;
+                if width == 0 || height == 0 {
+                    lines = &[];
+                    y = 0;
+                } else {
+                    let needs_rebuild = match &self.wrap_cache {
+                        Some(c) => c.width != width || c.trim != wrap.trim,
+                        None => true,
+                    };
+                    if needs_rebuild {
+                        let mut prefix = Vec::with_capacity(lines.len() + 1);
+                        prefix.push(0);
+                        let mut total = 0usize;
+                        for l in lines {
+                            let rows = Paragraph::new(into_borrowed_line(l))
+                                .wrap(wrap)
+                                .line_count(width);
+                            total = total.saturating_add(rows);
+                            prefix.push(total);
+                        }
+                        self.wrap_cache =
+                            Some(WrapCache { width, trim: wrap.trim, prefix });
                     }
-                    y -= r;
-                    lines = rest;
+                    let prefix = &self.wrap_cache.as_ref().unwrap().prefix;
+                    let k = prefix.partition_point(|&sum| sum <= y);
+                    if k >= prefix.len() {
+                        lines = &[];
+                        y = 0;
+                    } else {
+                        let start = k - 1;
+                        let end_row = y.saturating_add(height);
+                        let end = prefix
+                            .partition_point(|&sum| sum < end_row)
+                            .clamp(start, lines.len());
+                        y -= prefix[start];
+                        lines = &lines[start..end];
+                    }
                 }
             }
         }
-        // every line takes at least one row, so none past these shows
-        lines = &lines[..lines.len().min(y.saturating_add(height))];
         let mut para = Paragraph::new(into_borrowed_lines(lines))
             .scroll((y.min(u16::MAX as usize) as u16, x));
         if let Some(wrap) = wrap {
@@ -97,7 +120,10 @@ impl TuiWidget for ParagraphW {
         id: ExprId,
         v: &'a Value,
     ) -> Result<crate::PendingUpdate<'a>> {
-        self.0.update(id, v).context("paragraph")?;
+        self.p.update(id, v).context("paragraph")?;
+        if id == self.p.lines.r.id || id == self.p.trim.r.id {
+            self.wrap_cache = None;
+        }
         Ok(None)
     }
 }

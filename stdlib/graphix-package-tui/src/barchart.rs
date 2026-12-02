@@ -8,7 +8,7 @@ use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
 use graphix_compiler::rt::{GXHandle, Ref};
-use netidx::publisher::Value;
+use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
     Frame,
@@ -72,6 +72,23 @@ impl BarGroupW {
     }
 }
 
+/// The scale's top: positive, else the data's maximum.
+#[derive(Clone, Copy)]
+struct MaxV(Option<u64>);
+
+impl FromValue for MaxV {
+    fn from_value(v: Value) -> Result<Self> {
+        match v.cast_to::<Option<i64>>()? {
+            Some(m) if m <= 0 => {
+                log::warn!("bar_chart max {m} is not positive; scaling to the data");
+                Ok(Self(None))
+            }
+            Some(m) => Ok(Self(Some(m as u64))),
+            None => Ok(Self(None)),
+        }
+    }
+}
+
 graphix_compiler::rt::props! {
     struct Props {
         bar_gap: Option<Dim>,
@@ -80,7 +97,7 @@ graphix_compiler::rt::props! {
         direction: Option<DirectionV>,
         group_gap: Option<Dim>,
         label_style: Option<StyleV>,
-        max: Option<Index>,
+        max: MaxV,
         style: Option<StyleV>,
         value_style: Option<StyleV>,
     }
@@ -151,8 +168,15 @@ impl TuiWidget for BarChartW {
         if let Some(Some(s)) = &p.style.t {
             chart = chart.style(s.0);
         }
-        if let Some(Some(m)) = p.max.t {
-            chart = chart.max(m.0 as u64);
+        let max = p.max.t.and_then(|m| m.0).or_else(|| {
+            self.data
+                .iter()
+                .flat_map(|(_, g)| &g.bars)
+                .filter_map(|(_, b)| b.value.t.map(|v| v.0 as u64))
+                .max()
+        });
+        if let Some(m) = max.filter(|&m| m > 0) {
+            chart = chart.max(m);
         }
         let direction = p.direction.t.flatten().map_or(Direction::Vertical, |d| d.0);
         chart = chart.direction(direction);
@@ -176,19 +200,6 @@ impl TuiWidget for BarChartW {
             }
         };
         let mut used = 0u32;
-        // CR claude for claude: [bug/medium] This loop hands ratatui only the bars that
-        // fit, and with no #max ratatui scales against the largest value it is given.
-        // So the scale is the visible bars' maximum, not the data's, and it changes
-        // with the terminal's size: twenty bars of 1 with one of 1000 last draw nothing
-        // for the 1s at 30 columns, but at 8 columns (the 1000 bar off screen) the
-        // eight 1s draw full height with "1" labels. Ratatui's BarChart and this
-        // package's sparkline both scale against all the data. Fix: when #max is unset,
-        // compute the maximum over every bar of every group before this loop and pass
-        // it with chart.max(..), keeping the truncation for the u16 width sum.
-        // render_test::a_bar_chart_draws_the_bars_that_fit pins the current scale (bars
-        // 1..8 of 40000 drawn full), and its expected lines change with the fix. probe:
-        // design/review-2026-11-16/repro/tests-tui-barchart-scale-follows-width.gx
-        // (tests-tui-01)
         'groups: for (_, group) in &self.data {
             let mut bars: SmallVec<[Bar; 8]> = SmallVec::new();
             for (_, bar) in &group.bars {

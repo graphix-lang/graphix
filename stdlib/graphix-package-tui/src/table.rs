@@ -13,9 +13,10 @@ use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Rect},
     widgets::{Cell, Row, Table, TableState},
 };
+use unicode_truncate::UnicodeTruncateStr;
 
 #[derive(Debug, Clone, Copy, FromValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -42,8 +43,15 @@ struct RowV {
 }
 
 impl RowV {
-    fn build(&self) -> Row<'_> {
-        let mut r = Row::new(self.cells.iter().map(|cell| {
+    fn total_height(&self) -> usize {
+        self.height
+            .map_or(1, |d| d.0 as usize)
+            .saturating_add(self.top_margin.map_or(0, |d| d.0 as usize))
+            .saturating_add(self.bottom_margin.map_or(0, |d| d.0 as usize))
+    }
+
+    fn build(&self, max_cols: usize) -> Row<'_> {
+        let mut r = Row::new(self.cells.iter().take(max_cols).map(|cell| {
             let c = Cell::new(into_borrowed_line(&cell.content.0));
             match &cell.style {
                 Some(s) => c.style(s.0),
@@ -63,6 +71,51 @@ impl RowV {
             r = r.bottom_margin(v.0);
         }
         r
+    }
+}
+
+fn row_height(r: &TRef<RowV>) -> usize {
+    r.t.as_ref().map_or(1, RowV::total_height)
+}
+
+fn row_window(
+    rows: &[(Value, TRef<RowV>)],
+    offset: usize,
+    selected: Option<usize>,
+    height: usize,
+) -> (usize, usize) {
+    let len = rows.len();
+    if len == 0 || height == 0 {
+        return (0, 0);
+    }
+    let off = offset.min(len - 1);
+    let sel = selected.map(|i| i.min(len - 1));
+    let forward = |start: usize| {
+        let mut sum = 0usize;
+        let mut end = start;
+        while end < len && sum < height {
+            sum = sum.saturating_add(row_height(&rows[end].1));
+            end += 1;
+        }
+        end
+    };
+    match sel {
+        Some(s) if s < off => (s, forward(s)),
+        Some(s) => {
+            let end = forward(off);
+            if s < end {
+                (off, end)
+            } else {
+                let mut sum = row_height(&rows[s].1);
+                let mut start = s;
+                while start > off && sum < height {
+                    start -= 1;
+                    sum = sum.saturating_add(row_height(&rows[start].1));
+                }
+                (start, s + 1)
+            }
+        }
+        None => (off, forward(off)),
     }
 }
 
@@ -173,19 +226,12 @@ impl TuiWidget for TableW {
 
     fn draw(&mut self, frame: &mut Frame, rect: Rect) -> Result<()> {
         let p = &self.p;
-        // CR claude for claude: [bug/medium] A row of 65536 cells with no `widths`
-        // crashes the display. ratatui's Table::get_column_widths divides by
-        // `col_count.max(1) as u16`, which is 0 there, and integer division by zero
-        // panics in release too. Below that, every column goes through ratatui's layout
-        // solver: 2^12 columns take seconds for the first frame and 2^14 none within 15
-        // s, though under the default widths no column is wider than 0 once the count
-        // exceeds the width. When `widths` is null, pass ratatui's default widths
-        // computed in usize (`width / count`). Cut the rows, header, footer and widths
-        // to at most rect.width columns. Add an UPSTREAM.md entry. probe:
-        // design/review-2026-11-16/repro/tui-widgets-table-many-columns.sh
-        // (tui-widgets-02)
-        let mut table = Table::default().rows(self.rows.iter().map(|(_, r)| {
-            r.t.as_ref().map_or_else(|| Row::default().height(1), |r| r.build())
+        let max_cols = rect.width as usize;
+        let (start, end) =
+            row_window(&self.rows, self.state.offset(), self.row, rect.height as usize);
+        let visible = &self.rows[start..end];
+        let mut table = Table::default().rows(visible.iter().map(|(_, r)| {
+            r.t.as_ref().map_or_else(|| Row::default().height(1), |r| r.build(max_cols))
         }));
         if let Some(Some(s)) = p.cell_highlight_style.t {
             table = table.cell_highlight_style(s.0);
@@ -196,17 +242,37 @@ impl TuiWidget for TableW {
         if let Some(Some(f)) = p.flex.t {
             table = table.flex(f.0);
         }
-        if let Some(Some(widths)) = &p.widths.t {
-            table = table.widths(widths.iter().map(|c| c.0));
+        if let Some(Some(widths)) = &p.widths.t
+            && !widths.is_empty()
+        {
+            table = table.widths(widths.iter().take(max_cols).map(|c| c.0));
+        } else {
+            let mut col_count = 0usize;
+            if let Some(Some(h)) = &p.header.t {
+                col_count = col_count.max(h.cells.len());
+            }
+            if let Some(Some(f)) = &p.footer.t {
+                col_count = col_count.max(f.cells.len());
+            }
+            for (_, r) in visible {
+                if let Some(r) = &r.t {
+                    col_count = col_count.max(r.cells.len());
+                }
+            }
+            let shown = col_count.min(max_cols);
+            let default_w =
+                if col_count > 0 { (rect.width as usize / col_count) as u16 } else { 0 };
+            table =
+                table.widths(std::iter::repeat_n(Constraint::Length(default_w), shown));
         }
         if let Some(Some(s)) = p.column_spacing.t {
             table = table.column_spacing(s.0);
         }
         if let Some(Some(h)) = &p.header.t {
-            table = table.header(h.build());
+            table = table.header(h.build(max_cols));
         }
         if let Some(Some(h)) = &p.footer.t {
-            table = table.footer(h.build());
+            table = table.footer(h.build(max_cols));
         }
         if let Some(Some(hs)) = &p.highlight_spacing.t {
             table = table.highlight_spacing(hs.0.clone());
@@ -215,14 +281,26 @@ impl TuiWidget for TableW {
             table = table.row_highlight_style(s.0);
         }
         if let Some(Some(sym)) = &p.highlight_symbol.t {
-            table = table.highlight_symbol(sym.as_str());
+            table = table.highlight_symbol(sym.unicode_truncate(max_cols).0);
         }
         if let Some(Some(s)) = &p.style.t {
             table = table.style(s.0);
         }
-        self.state.select(self.row);
+        let local_sel = if start < end {
+            self.row.map(|r| r.min(self.rows.len() - 1) - start)
+        } else {
+            self.row
+        };
+        self.state.select(local_sel);
+        *self.state.offset_mut() = 0;
         self.state.select_column(self.column);
         frame.render_stateful_widget(table, rect, &mut self.state);
+        if start < end {
+            *self.state.offset_mut() = self.state.offset().saturating_add(start);
+            if let Some(s) = self.state.selected() {
+                self.state.select(Some(s.saturating_add(start)));
+            }
+        }
         Ok(())
     }
 }

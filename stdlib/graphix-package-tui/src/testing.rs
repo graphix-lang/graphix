@@ -212,6 +212,10 @@ impl TuiTestHarness {
         self.f.watches.get(name)
     }
 
+    pub fn set_var(&self, name: &str, v: Value) -> Result<()> {
+        self.f.gx.set(testing::find_bind_id(&self.f.compiled.env, name)?, v)
+    }
+
     /// Deliver a crossterm event to the widget tree, then drain any
     /// reactive updates the callbacks produce. Same path the live
     /// runtime takes in `run()`.

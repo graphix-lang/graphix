@@ -944,14 +944,18 @@ async fn a_browser_does_not_leak_throttled_value_across_scroll() -> Result<()> {
         r##"
 use tui::{Tui, browser::{MoveCursor, browser}};
 let clock = sys::time::timer(duration:20.ms, true)$;
+let step = 0;
 let n = 0;
-n <- clock ~ n + 1;
+n <- select step { 0 => clock ~ n + 1, _ => never() };
 let pa = sys::net::publish("/local/thr/a/x", n);
 let pb = sys::net::publish("/local/thr/b/x", 7);
 let pc = sys::net::publish("/local/thr/c/y", 1);
-let listed = sys::net::list("/local/thr")$;
+let listed = sys::net::list_table("/local/thr")$;
 let path: string = never();
-path <- select array::len(listed) { l if l == 3 => l ~ "/local/thr", _ => never() };
+path <- select (array::len(listed.rows), array::len(listed.columns)) {
+  l@ (3, 2) => l ~ "/local/thr",
+  _ => never()
+};
 let cur: MoveCursor = never();
 let sel: [string, null] = never();
 let b: Tui = browser(
@@ -976,15 +980,18 @@ let row0_x = select b {
   },
   _ => never()
 };
-let step = 0;
-step <- select (step, sel$, row0_x) {
-  (0, "/local/thr/a", v) if v != "#SUB" => 1,
-  (1, "/local/thr/b", _) => 2,
-  (2, "/local/thr/c", _) => 3,
+step <- select (step, sel$, row0_x, n) {
+  (0, "/local/thr/a", v, m) if v != "#SUB" && m >= 2 => 1,
+  (1, "/local/thr/b", _, _) => 2,
+  (2, "/local/thr/c", _, _) => 3,
   _ => never()
 };
 cur <- select step { s@ 1 | s@ 2 => s ~ `Down(1), _ => never() };
-let wait = sys::time::timer(select step { s@ 3 => s ~ duration:600.ms, _ => never() }, false)$;
+let c_ready = uniq(select (step, row_c) {
+  (3, s) if str::ends_with(#sfx: ":1", s) => s ~ true,
+  _ => never()
+});
+let wait = sys::time::timer(select c_ready { r@ true => r ~ duration:400.ms, _ => never() }, false)$;
 let done = wait ~ row_c;
 let result = b
 "##,
@@ -992,7 +999,11 @@ let result = b
         3,
     )
     .await?;
-    done_reaches(&mut h, "c:#SUB:1").await
+    h.watch("test::done").await?;
+    h.wait_for(|h| Ok(matches!(h.get_watched("test::done"), Some(Value::String(_)))))
+        .await?;
+    assert_eq!(h.get_watched("test::done"), Some(&Value::from("c:#SUB:1")));
+    Ok(())
 }
 
 /// An idle browser in Table mode stops re-emitting widths once measured.
