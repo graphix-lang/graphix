@@ -15,13 +15,13 @@
 //! their bounds.
 
 use super::{Bound, DefaultType, FnType, Mutability, TVar, Type, node_addr};
-use crate::{env::Env, stack::ensure_sufficient};
+use crate::{AddrSet, env::Env, stack::ensure_sufficient};
 use ahash::AHashMap;
 use anyhow::Result;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::ControlFlow};
 
 /// [`holds`] of two function types.
 pub fn holds_fn(env: &Env, a: &FnType, b: &FnType) -> Result<bool> {
@@ -49,8 +49,9 @@ pub fn holds(env: &Env, a: &Type, b: &Type) -> Result<bool> {
 
 /// What a failed alternative takes back ([`Holds::attempt`]).
 enum Undo {
-    Memo((usize, usize, bool)),
+    Memo((usize, usize, bool, usize)),
     Name((Side, Side)),
+    Inst(usize),
 }
 
 /// One side of a pair of names: a type's identity ([`Holds::ident`]).
@@ -68,18 +69,28 @@ struct Holds<'e> {
     /// time: the pair under a walk, by its depth, and each one a walk
     /// found to hold, by the outermost assumption it relied on.
     names: LPooled<AHashMap<(Side, Side), usize>>,
-    /// Each node's identity, once.
-    idents: LPooled<AHashMap<usize, Side>>,
-    /// Answers by pair of nodes, the nodes kept so no other takes their
-    /// address, a pair that held with the outermost assumption it relied
-    /// on. A refusal stands whatever was assumed.
-    memo: LPooled<AHashMap<(usize, usize, bool), (bool, usize)>>,
+    /// Each node's identity per substitution version, once.
+    idents: LPooled<AHashMap<(usize, usize), Side>>,
+    /// Answers by pair of nodes and substitution version, the nodes kept so
+    /// no other takes their address, a pair that held with the outermost
+    /// assumption it relied on. A refusal stands whatever was assumed.
+    memo: LPooled<AHashMap<(usize, usize, bool, usize), (bool, usize)>>,
     /// The types this walk made (a union's combinations), kept so no other
     /// takes their nodes' addresses.
     keep: LPooled<Vec<Type>>,
-    /// The answers and names that rely on an assumption, in order: an
-    /// alternative that fails takes back what it took.
+    /// The answers, names and local quantifier bindings that rely on an
+    /// assumption, in order: an alternative that fails takes back what it
+    /// took.
     trail: LPooled<Vec<Undo>>,
+    /// Local instantiation of own quantifiers on the held side of
+    /// [`Self::function`]: `None` while still unchosen, `Some(t)` once
+    /// met.
+    inst: LPooled<AHashMap<usize, Option<Type>>>,
+    /// Version of [`Self::inst`]: `0` when empty, strictly fresh on every
+    /// non-empty change so memos and identities never cross substitutions.
+    inst_ver: usize,
+    /// Monotonic counter feeding [`Self::inst_ver`].
+    inst_epoch: usize,
     /// The depth of the walk.
     depth: usize,
     /// The outermost assumption the walk so far relied on ([`NONE`]).
@@ -124,6 +135,9 @@ impl<'e> Holds<'e> {
             names: LPooled::take(),
             memo: LPooled::take(),
             trail: LPooled::take(),
+            inst: LPooled::take(),
+            inst_ver: 0,
+            inst_epoch: 0,
             depth: 0,
             relied: NONE,
             invariant: false,
@@ -133,12 +147,97 @@ impl<'e> Holds<'e> {
             keep: LPooled::take(),
         }
     }
+
+    fn bump_inst(&mut self) {
+        if self.inst.is_empty() {
+            self.inst_ver = 0;
+        } else {
+            self.inst_epoch += 1;
+            self.inst_ver = self.inst_epoch;
+        }
+    }
+
+    /// `t` with top cell bindings and local quantifier substitutions followed.
+    fn decided_inst<'a>(&self, t: &'a Type) -> Cow<'a, Type> {
+        let mut cur = decided(t);
+        if self.inst.is_empty() {
+            return cur;
+        }
+        loop {
+            let Type::TVar(tv) = &*cur else { return cur };
+            let Some(Some(next)) = self.inst.get(&tv.cell_addr()) else {
+                return cur;
+            };
+            cur = Cow::Owned(decided(next).into_owned());
+        }
+    }
+
+    fn is_unbound_quant(&self, tv: &TVar) -> bool {
+        matches!(self.inst.get(&tv.cell_addr()), Some(None))
+    }
+
+    fn occurs(&self, addr: usize, t: &Type) -> bool {
+        fn go(
+            h: &Holds<'_>,
+            addr: usize,
+            t: &Type,
+            seen: &mut AddrSet,
+        ) -> ControlFlow<()> {
+            ensure_sufficient(|| {
+                let t = h.decided_inst(t);
+                let t = &*t;
+                match t {
+                    Type::TVar(tv) if tv.cell_addr() == addr => ControlFlow::Break(()),
+                    Type::TVar(_) => ControlFlow::Continue(()),
+                    t if node_addr(t).is_some_and(|n| !seen.insert(n)) => {
+                        ControlFlow::Continue(())
+                    }
+                    t => t.try_for_each_child(&mut |c| go(h, addr, c, seen)),
+                }
+            })
+        }
+        go(self, addr, t, &mut LPooled::take()).is_break()
+    }
+
+    fn bind_quantifier(&mut self, addr: usize, target: &Type) -> bool {
+        if self.occurs(addr, target) {
+            return false;
+        }
+        self.inst.insert(addr, Some(target.clone()));
+        self.trail.push(Undo::Inst(addr));
+        self.bump_inst();
+        true
+    }
+
+    /// `t` with every locally substituted quantifier replaced by its image.
+    fn subst(&self, t: &Type) -> Type {
+        fn go(h: &Holds<'_>, t: &Type) -> Option<Type> {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    let d = h.decided_inst(t);
+                    match &*d {
+                        Type::TVar(u) if u.same_cell(tv) => None,
+                        other => Some(go(h, other).unwrap_or_else(|| other.clone())),
+                    }
+                }
+                t => t.cow_children(&mut |c| go(h, c)),
+            })
+        }
+        if self.inst.is_empty() {
+            t.clone()
+        } else {
+            go(self, t).unwrap_or_else(|| t.clone())
+        }
+    }
+
     fn go(&mut self, a: &Type, b: &Type) -> Result<bool> {
         ensure_sufficient(|| {
-            let (a, b) = (decided(a), decided(b));
+            let (a, b) = (self.decided_inst(a), self.decided_inst(b));
             let (a, b) = (&*a, &*b);
-            let key =
-                node_addr(&a).zip(node_addr(&b)).map(|(x, y)| (x, y, self.invariant));
+            let entry_ver = self.inst_ver;
+            let key = node_addr(a)
+                .zip(node_addr(b))
+                .map(|(x, y)| (x, y, self.invariant, entry_ver));
             if let Some(k) = key {
                 // one node holds itself, but for a name whose arguments
                 // its parameters' bounds refuse, which is no type
@@ -157,7 +256,7 @@ impl<'e> Holds<'e> {
             self.depth += 1;
             let depth = self.depth;
             let outer = std::mem::replace(&mut self.relied, NONE);
-            let r = self.step(&a, &b);
+            let r = self.step(a, b);
             // what this walk assumed is discharged by its answer
             let relied = match self.relied {
                 d if d >= depth => NONE,
@@ -165,7 +264,9 @@ impl<'e> Holds<'e> {
             };
             self.relied = outer.min(relied);
             self.depth -= 1;
-            if let Some(k) = key {
+            if let Some(k) = key
+                && self.inst_ver == entry_ver
+            {
                 match &r {
                     Ok(false) => {
                         self.memo.insert(k, (false, NONE));
@@ -189,7 +290,8 @@ impl<'e> Holds<'e> {
         let mark = self.trail.len();
         let r = self.go(a, b)?;
         if !r {
-            for undo in self.trail.drain(mark..) {
+            let mut undone_inst = false;
+            for undo in self.trail.drain(mark..).rev() {
                 match undo {
                     Undo::Memo(k) => {
                         if self.memo.get(&k).is_some_and(|(r, _)| *r) {
@@ -199,7 +301,16 @@ impl<'e> Holds<'e> {
                     Undo::Name(n) => {
                         self.names.remove(&n);
                     }
+                    Undo::Inst(addr) => {
+                        if let Some(slot) = self.inst.get_mut(&addr) {
+                            *slot = None;
+                            undone_inst = true;
+                        }
+                    }
                 }
+            }
+            if undone_inst {
+                self.bump_inst();
             }
         }
         Ok(r)
@@ -254,7 +365,12 @@ impl<'e> Holds<'e> {
         if let T::Ref(tr) = a
             && let Some(tid) = self.env.trait_of_ref(tr)
         {
-            return Type::implements(tid, self.env, b);
+            let b = if self.inst.is_empty() {
+                Cow::Borrowed(b)
+            } else {
+                Cow::Owned(self.subst(b))
+            };
+            return Type::implements(tid, self.env, &b);
         }
         if let T::Ref(tr) = b
             && let Some(tid) = self.env.trait_of_ref(tr)
@@ -270,7 +386,18 @@ impl<'e> Holds<'e> {
         }
         match (a, b) {
             (T::TVar(x), T::TVar(y)) if x.same_cell(y) => Ok(true),
-            // two cells hold each other only through their bounds
+            (_, T::Bottom) => Ok(true),
+            (T::Bound(p), t) => self.predicate(*p, t),
+            (_, T::Bound(_)) => Ok(false),
+            (T::Hole, T::Hole) => Ok(true),
+            (T::Hole, _) | (_, T::Hole) => Ok(false),
+            (T::TVar(x), _) if self.is_unbound_quant(x) => {
+                Ok(self.bind_quantifier(x.cell_addr(), b))
+            }
+            (T::Any, T::TVar(y)) if self.is_unbound_quant(y) => Ok(true),
+            (_, T::TVar(y)) if self.is_unbound_quant(y) => {
+                Ok(self.bind_quantifier(y.cell_addr(), a))
+            }
             // two cells hold each other unless both are themselves alone,
             // when only their bounds tell
             (T::TVar(x), T::TVar(y)) => match (self.cell(x), self.cell(y)) {
@@ -302,11 +429,6 @@ impl<'e> Holds<'e> {
                     Ok(true)
                 }
             },
-            (_, T::Bottom) => Ok(true),
-            (T::Bound(p), t) => self.predicate(*p, t),
-            (_, T::Bound(_)) => Ok(false),
-            (T::Hole, T::Hole) => Ok(true),
-            (T::Hole, _) | (_, T::Hole) => Ok(false),
             (T::TVar(x), b) => match self.cell(x) {
                 Cell::Made => Ok(true),
                 Cell::Rigid => match b {
@@ -611,7 +733,8 @@ impl<'e> Holds<'e> {
         }
         // the name pair is assumed at this walk's depth
         let depth = self.depth;
-        self.names.insert(key.clone(), depth);
+        let entry_ver = self.inst_ver;
+        self.names.insert(key, depth);
         let before = std::mem::replace(&mut self.relied, NONE);
         let r = self.go(&ea, &eb)?;
         let relied = match self.relied {
@@ -619,15 +742,19 @@ impl<'e> Holds<'e> {
             d => d,
         };
         self.relied = before.min(relied);
-        match r {
-            true => {
-                self.names.insert(key.clone(), relied);
-                if relied != NONE {
-                    self.trail.push(Undo::Name(key));
+        if self.inst_ver != entry_ver {
+            self.names.remove(&key);
+        } else {
+            match r {
+                true => {
+                    self.names.insert(key, relied);
+                    if relied != NONE {
+                        self.trail.push(Undo::Name(key));
+                    }
                 }
-            }
-            false => {
-                self.names.insert(key, REFUSED);
+                false => {
+                    self.names.insert(key, REFUSED);
+                }
             }
         }
         Ok(r)
@@ -637,10 +764,10 @@ impl<'e> Holds<'e> {
     /// name, each shared node read once.
     fn ident(&mut self, t: &Type) -> Side {
         use std::hash::{BuildHasher, Hash, Hasher};
-        let t = decided(t);
+        let t = self.decided_inst(t);
         let t = &*t;
         let addr = node_addr(t);
-        if let Some(id) = addr.and_then(|a| self.idents.get(&a)) {
+        if let Some(id) = addr.and_then(|a| self.idents.get(&(a, self.inst_ver))) {
             return *id;
         }
         let parts: SmallVec<[Side; 8]> = ensure_sufficient(|| {
@@ -707,7 +834,7 @@ impl<'e> Holds<'e> {
             id = (id << 64) | h.finish() as u128;
         }
         if let Some(a) = addr {
-            self.idents.insert(a, id);
+            self.idents.insert((a, self.inst_ver), id);
         }
         id
     }
@@ -717,6 +844,9 @@ impl<'e> Holds<'e> {
     fn expand(&mut self, t: &Type) -> Result<Option<Type>> {
         if !matches!(t, Type::Ref(_)) {
             return Ok(Some(t.clone()));
+        }
+        if !self.inst.is_empty() {
+            return t.lookup_ref_with(self.env, false);
         }
         let key = self.ident(t);
         if let Some(e) = self.expansions.get(&key) {
@@ -729,6 +859,12 @@ impl<'e> Holds<'e> {
 
     /// Whether `t` meets the predicate `p`.
     fn predicate(&mut self, p: Bound, t: &Type) -> Result<bool> {
+        let t = if self.inst.is_empty() {
+            Cow::Borrowed(t)
+        } else {
+            Cow::Owned(self.subst(t))
+        };
+        let t = &*t;
         let env = self.env;
         if self.sealed
             && let Type::TVar(tv) = t
@@ -754,17 +890,60 @@ impl<'e> Holds<'e> {
     /// A function of type `f1` serves where `f0` is wanted: every call of
     /// `f0`'s shape is one `f1` takes, a label `f0` lets a caller leave out
     /// one `f1` defaults; parameters the other way, defaults, result and
-    /// throws this way; each side's declared bounds hold.
-    // CR claude for claude: [bug/low] A function type with quantifiers of its own on the
-    // held side is not instantiated: `[fn(x: string) -> i64, fn(x: string) -> string] ⊇
-    // fn<'c: Any>(x: 'c) -> 'c` is false (the identity serves as `string -> string`). The
-    // old relation bound copies of 'c; this relation binds nothing, so it needs a
-    // substitution local to the walk (the first meeting of an own quantifier takes the
-    // type it meets, later meetings must agree). False refuses, never admits, and no
-    // fixture reaches it (the mirror over every module agreed); the old relation's pin
-    // was typ::contains::tests::a_commit_decides_a_quantifier_an_earlier_task_left_open,
-    // deleted with the old entry points. (holds-01)
+    /// throws this way; each side's declared bounds hold. Own quantifiers of
+    /// `f1` are instantiated locally to this walk.
     fn function(&mut self, f0: &FnType, f1: &FnType) -> Result<bool> {
+        let mut own: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
+        if !f1.quantifiers.is_empty() {
+            let mut f0_quants: SmallVec<[usize; 4]> = SmallVec::new();
+            f0.each_quantifier(|_, tv| {
+                if let Some(open) = tv.open_cell() {
+                    f0_quants.push(open.cell_addr());
+                }
+            });
+            f1.each_quantifier(|_, tv| {
+                if let Some(open) = tv.open_cell() {
+                    let addr = open.cell_addr();
+                    if !self.inst.contains_key(&addr) && !f0_quants.contains(&addr) {
+                        own.push((open, addr));
+                    }
+                }
+            });
+        }
+        if own.is_empty() {
+            return self.function_body(f0, f1, &[]);
+        }
+        let trail_base = self.trail.len();
+        for (_, addr) in own.iter() {
+            self.inst.insert(*addr, None);
+        }
+        self.bump_inst();
+        let r = self.function_body(f0, f1, &own);
+        for (_, addr) in own.iter() {
+            self.inst.remove(addr);
+        }
+        let mut i = trail_base;
+        while i < self.trail.len() {
+            let drop_it = matches!(
+                self.trail[i],
+                Undo::Inst(a) if own.iter().any(|(_, o)| *o == a)
+            );
+            if drop_it {
+                self.trail.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.bump_inst();
+        r
+    }
+
+    fn function_body(
+        &mut self,
+        f0: &FnType,
+        f1: &FnType,
+        own: &[(TVar, usize)],
+    ) -> Result<bool> {
         let (pairs, ok) = f0.align(f1);
         if !ok || pairs.iter().any(|(s, t)| s.has_default() && !t.has_default()) {
             return Ok(false);
@@ -791,7 +970,34 @@ impl<'e> Holds<'e> {
                 return Ok(false);
             }
         }
-        Ok(self.go(&f0.rtype, &f1.rtype)? && self.go(&f0.throws, &f1.throws)?)
+        if !self.go(&f0.rtype, &f1.rtype)? || !self.go(&f0.throws, &f1.throws)? {
+            return Ok(false);
+        }
+        if !own.is_empty() {
+            let mut checked: SmallVec<[bool; 4]> = smallvec::smallvec![false; own.len()];
+            loop {
+                let mut progress = false;
+                for (idx, (q, addr)) in own.iter().enumerate() {
+                    if checked[idx] {
+                        continue;
+                    }
+                    let Some(Some(target)) = self.inst.get(addr).cloned() else {
+                        continue;
+                    };
+                    checked[idx] = true;
+                    progress = true;
+                    for c in q.cell_above().iter() {
+                        if !self.go(c, &target)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -812,5 +1018,89 @@ impl Type {
     /// types asks it.
     fn implements(tid: super::TraitId, env: &Env, t: &Type) -> Result<bool> {
         Type::trait_holds(tid, env, t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::typ::{
+        cast::tests::{parsed, typed},
+        tvar::{InTask, RigidGate, new_task},
+    };
+
+    fn hold_rigid(t: &Type, gates: &mut Vec<RigidGate>) {
+        let mut held = AddrSet::default();
+        super::super::contains::hold_rigid_through_bounds(t, &mut held, gates);
+        let mut walked = ahash::AHashSet::default();
+        t.quantifiers_seen(true, &mut walked, &mut |_, tv| {
+            if let Some(open) = tv.open_cell()
+                && held.insert(open.cell_addr())
+            {
+                gates.push(open.open_rigid());
+            }
+        });
+    }
+
+    #[test]
+    fn held_function_quantifiers_instantiate_locally() {
+        let (env, _) = typed(&[("Number", "[i64, f64]")], "null");
+        for (s, t, want) in [
+            (
+                "[fn(x: string) -> i64, fn(x: string) -> string]",
+                "fn<'c: Any>(x: 'c) -> 'c",
+                true,
+            ),
+            (
+                "[`A(fn(x: string) -> i64), `A(fn(x: string) -> string)]",
+                "`A(fn<'c: Any>(x: 'c) -> 'c)",
+                true,
+            ),
+            (
+                "[fn(x: string) -> i64, fn(x: bool) -> string]",
+                "fn<'c: Any>(x: 'c) -> 'c",
+                false,
+            ),
+            (
+                "[fn(x: string) -> string, fn(x: i64) -> i64]",
+                "fn<'c: Number>(x: 'c) -> 'c",
+                true,
+            ),
+            ("fn(x: string) -> string", "fn<'c: Number>(x: 'c) -> 'c", false),
+            (
+                "fn(x: (string, bool)) -> bool",
+                "fn<'c: Any>(x: [('c, i64), (string, 'c)]) -> 'c",
+                true,
+            ),
+            (
+                "fn(x: i64, y: Number) -> Number",
+                "fn<'a: Any, 'b: 'a>(x: 'b, y: 'a) -> 'a",
+                true,
+            ),
+            (
+                "fn(x: string, y: Number) -> Number",
+                "fn<'a: Any, 'b: 'a>(x: 'b, y: 'a) -> 'a",
+                false,
+            ),
+            ("fn<'a: i64>(x: 'a) -> 'a", "fn<'c: Number>(x: 'c) -> 'c", true),
+            ("fn<'a: Any>(x: 'a) -> 'a", "fn<'c: i64>(x: 'c) -> 'c", false),
+            ("fn(x: i64) -> i64", "fn<'c: NoError>(x: 'c) -> 'c", true),
+            (
+                "fn(x: Error<string>) -> Error<string>",
+                "fn<'c: NoError>(x: 'c) -> 'c",
+                false,
+            ),
+        ] {
+            let (s, t) = (parsed(&env, s), parsed(&env, t));
+            let mut gates = vec![];
+            hold_rigid(&s, &mut gates);
+            hold_rigid(&t, &mut gates);
+            let _later = InTask::enter(new_task());
+            assert_eq!(holds(&env, &s, &t).unwrap(), want, "{s} ⊇ {t}");
+            // Local instantiation never mutates the quantifier cells.
+            let mut cells = AHashMap::default();
+            t.collect_tvars(&mut cells);
+            assert!(cells.values().all(|tv| !tv.is_bound()), "mutated cell in {t}");
+        }
     }
 }

@@ -3,7 +3,7 @@
 //! equi-recursive containment (`type R = [i64, Array<R>]` and `type S =
 //! [i64, Array<R>]`) have one key, whatever form each was written in.
 
-use crate::typ::Type;
+use crate::typ::{DefaultType, FnArgKind, FnArgType, Type};
 use ahash::AHashMap;
 use compact_str::format_compact;
 use netidx_core::pack::encode_varint;
@@ -90,18 +90,6 @@ impl Graph {
                 match &members[..] {
                     [] => self.leaf(b'_', &[]),
                     [m] => *m,
-                    // CR claude for claude: [bug/medium] A union whose members are one
-                    // regular tree is keyed as a union node over that tree, not as the
-                    // tree: `key` deduplicates the members' ranks to one, but the
-                    // `Union` node stays. `B<[R, S]>` and `B<R>` over `type R = {a:
-                    // i64}; type S = {a: i64}` are one type to the check, yet two
-                    // abstract values of them with equal payloads compare unequal,
-                    // `array::dedup` keeps both and a map keyed by one misses the
-                    // other. Once the refinement settles, make a `Union` whose children
-                    // are one class stand for that class (forward it to the child and
-                    // refine again). probe:
-                    // design/review-2026-11-16/repro/t-settle-abstract-eq-union-of-one-tree.gx
-                    // (t-settle-04)
                     _ => self.push(Node::Union(members)),
                 }
             }
@@ -131,21 +119,45 @@ impl Graph {
                 let id = format_compact!("{id:?}");
                 self.ordered(b'b', id.as_bytes(), params)
             }
-            // a function, an application and a bound are compared as
-            // they print
-            Type::Fn(_) | Type::App(..) | Type::Bound(_) => {
-                // CR claude for claude: [bug/medium] A function type is keyed by its
-                // printed text, so the key takes its parameter names and the names of
-                // the typedefs it writes: `B<fn(x: i64) -> i64>` against `B<fn(y: i64)
-                // -> i64>`, and `B<fn(x: R) -> i64>` against `B<fn(x: S) -> i64>` over
-                // two typedefs of one body, are one type to the check and two keys.
-                // Abstract values of them with equal payloads compare unequal, since
-                // `GxAbstract::eq` reads the key before the payload or an `Eq` impl.
-                // Key a function as an ordered node: its labels and optional flags as
-                // the label, its argument, variadic, result and throws types as
-                // children. probe:
-                // design/review-2026-11-16/repro/t-settle-abstract-eq-fn-param-printed.gx
-                // (t-settle-05)
+            Type::Fn(ft) => {
+                let mut meta: LPooled<Vec<u8>> = LPooled::take();
+                let mut kids: LPooled<Vec<Type>> = LPooled::take();
+                let split = ft.first_positional();
+                let mut labeled: SmallVec<[&FnArgType; 4]> =
+                    ft.args[..split].iter().collect();
+                labeled.sort_by(|a, b| a.label().cmp(&b.label()));
+                encode_varint(labeled.len() as u64, &mut *meta);
+                for a in labeled {
+                    let FnArgKind::Labeled { name, default } = &a.kind else {
+                        unreachable!()
+                    };
+                    encode_varint(name.len() as u64, &mut *meta);
+                    meta.extend_from_slice(name.as_bytes());
+                    kids.push(a.typ.clone());
+                    match default {
+                        None => meta.push(0),
+                        Some(DefaultType::Each) => meta.push(2),
+                        Some(d) => {
+                            meta.push(1);
+                            kids.push(d.of(&a.typ).clone());
+                        }
+                    }
+                }
+                let pos = &ft.args[split..];
+                encode_varint(pos.len() as u64, &mut *meta);
+                for a in pos {
+                    kids.push(a.typ.clone());
+                }
+                meta.push(ft.vargs.is_some() as u8);
+                if let Some(v) = &ft.vargs {
+                    kids.push(v.clone());
+                }
+                kids.push(ft.rtype.clone());
+                kids.push(ft.throws.clone());
+                self.ordered(b'F', &meta, &kids)
+            }
+            // an application and a bound are compared as they print
+            Type::App(..) | Type::Bound(_) => {
                 let s = format_compact!("{t}");
                 self.leaf(b'f', s.as_bytes())
             }
@@ -186,6 +198,17 @@ impl Graph {
         }
         n
     }
+
+    fn kids_of(&self, i: usize) -> (&[u8], bool, SmallVec<[usize; 4]>) {
+        match &self.nodes[i] {
+            Node::Leaf(l) => (&l[..], false, SmallVec::new()),
+            Node::Ordered(l, ks) => {
+                (&l[..], false, ks.iter().map(|k| self.target(*k)).collect())
+            }
+            Node::Union(ks) => (&[], true, ks.iter().map(|k| self.target(*k)).collect()),
+            Node::Forward(_) => (&[], false, SmallVec::new()),
+        }
+    }
 }
 
 /// One node's signature in a refinement round: its label and its
@@ -203,60 +226,73 @@ pub(crate) fn key(roots: &[Type]) -> Arc<[u8]> {
     let mut g = Graph::default();
     let roots: SmallVec<[usize; 4]> = roots.iter().map(|t| g.node(t)).collect();
     let n = g.nodes.len();
-    let kids_of = |i: usize| -> (&[u8], bool, SmallVec<[usize; 4]>) {
-        match &g.nodes[i] {
-            Node::Leaf(l) => (&l[..], false, SmallVec::new()),
-            Node::Ordered(l, ks) => {
-                (&l[..], false, ks.iter().map(|k| g.target(*k)).collect())
-            }
-            Node::Union(ks) => (&[], true, ks.iter().map(|k| g.target(*k)).collect()),
-            Node::Forward(_) => (&[], false, SmallVec::new()),
-        }
-    };
-    let live: LPooled<Vec<usize>> =
-        (0..n).filter(|i| !matches!(g.nodes[*i], Node::Forward(_))).collect();
     // ranks by sorted signature, so they depend on the trees alone, never
     // on the order the graph was built in
+    let mut live: LPooled<Vec<usize>> = LPooled::take();
     let mut rank: LPooled<Vec<usize>> = LPooled::take();
-    rank.resize(n, 0);
-    let mut classes = 0;
     loop {
-        let sigs: LPooled<Vec<(usize, Sig)>> = live
-            .iter()
-            .map(|i| {
-                let (label, union, ks) = kids_of(*i);
-                let mut kids: SmallVec<[usize; 4]> =
-                    ks.iter().map(|k| rank[*k]).collect();
-                if union {
-                    kids.sort_unstable();
-                    kids.dedup();
-                }
-                (*i, Sig { label, union, kids })
-            })
-            .collect();
-        let mut distinct: LPooled<Vec<&Sig>> = sigs.iter().map(|(_, s)| s).collect();
-        distinct.sort();
-        distinct.dedup();
-        let next: LPooled<Vec<usize>> = sigs
-            .iter()
-            .map(|(_, s)| distinct.binary_search(&s).expect("present"))
-            .collect();
-        let count = distinct.len();
-        drop(distinct);
-        for ((i, _), r) in sigs.iter().zip(next.iter()) {
-            rank[*i] = *r
+        live.clear();
+        live.extend((0..n).filter(|i| !matches!(g.nodes[*i], Node::Forward(_))));
+        rank.clear();
+        rank.resize(n, 0);
+        let mut classes = 0;
+        loop {
+            let sigs: LPooled<Vec<(usize, Sig)>> = live
+                .iter()
+                .map(|i| {
+                    let (label, union, ks) = g.kids_of(*i);
+                    let mut kids: SmallVec<[usize; 4]> =
+                        ks.iter().map(|k| rank[*k]).collect();
+                    if union {
+                        kids.sort_unstable();
+                        kids.dedup();
+                    }
+                    (*i, Sig { label, union, kids })
+                })
+                .collect();
+            let mut distinct: LPooled<Vec<&Sig>> = sigs.iter().map(|(_, s)| s).collect();
+            distinct.sort();
+            distinct.dedup();
+            let next: LPooled<Vec<usize>> = sigs
+                .iter()
+                .map(|(_, s)| distinct.binary_search(&s).expect("present"))
+                .collect();
+            let count = distinct.len();
+            drop(distinct);
+            for ((i, _), r) in sigs.iter().zip(next.iter()) {
+                rank[*i] = *r
+            }
+            if count == classes {
+                break;
+            }
+            classes = count;
         }
-        if count == classes {
+        let mut collapsed = false;
+        for &i in live.iter() {
+            let single = match &g.nodes[i] {
+                Node::Union(ks) if !ks.is_empty() => {
+                    let first = g.target(ks[0]);
+                    let r = rank[first];
+                    (first != i && ks[1..].iter().all(|k| rank[g.target(*k)] == r))
+                        .then_some(first)
+                }
+                _ => None,
+            };
+            if let Some(target) = single {
+                g.nodes[i] = Node::Forward(Some(target));
+                collapsed = true;
+            }
+        }
+        if !collapsed {
             break;
         }
-        classes = count;
     }
     // a representative per class, and the class's children by rank
     let mut rep: LPooled<AHashMap<usize, usize>> = LPooled::take();
     for i in live.iter() {
         rep.entry(rank[*i]).or_insert(*i);
     }
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: LPooled<Vec<u8>> = LPooled::take();
     let mut seen: LPooled<AHashMap<usize, u64>> = LPooled::take();
     let mut stack: LPooled<Vec<usize>> = LPooled::take();
     for r in roots.iter() {
@@ -264,25 +300,25 @@ pub(crate) fn key(roots: &[Type]) -> Arc<[u8]> {
         while let Some(c) = stack.pop() {
             if let Some(k) = seen.get(&c) {
                 out.push(0);
-                encode_varint(*k, &mut out);
+                encode_varint(*k, &mut *out);
                 continue;
             }
             let visit = seen.len() as u64;
             seen.insert(c, visit);
-            let (label, union, ks) = kids_of(rep[&c]);
+            let (label, union, ks) = g.kids_of(rep[&c]);
             let mut kids: SmallVec<[usize; 4]> = ks.iter().map(|k| rank[*k]).collect();
             if union {
                 kids.sort_unstable();
                 kids.dedup();
             }
             out.push(if union { 2 } else { 1 });
-            encode_varint(label.len() as u64, &mut out);
+            encode_varint(label.len() as u64, &mut *out);
             out.extend_from_slice(label);
-            encode_varint(kids.len() as u64, &mut out);
+            encode_varint(kids.len() as u64, &mut *out);
             stack.extend(kids.iter().rev());
         }
     }
-    Arc::from(out)
+    Arc::from_iter(out.drain(..))
 }
 
 #[cfg(test)]
@@ -310,5 +346,58 @@ mod test {
         use crate::typ::cast::tests::typed_chain;
         let ((_o_env, o), (_p_env, p)) = (typed_chain("O", 8), typed_chain("P", 8));
         assert_eq!(key(&[o]), key(&[p]));
+    }
+
+    #[test]
+    fn a_union_of_one_regular_tree_keys_as_that_tree() {
+        let defs = [
+            ("R", "{a: i64}"),
+            ("S", "{a: i64}"),
+            ("T", "[Ra, Sa]"),
+            ("Ra", "Array<T>"),
+            ("Sa", "Array<T>"),
+            ("U", "Array<U>"),
+        ];
+        let typed = |t| Env::typed_at_root(&defs, t).unwrap();
+        let ((_e0, r), (_e1, rs)) = (typed("R"), typed("[R, S]"));
+        let ((_e2, nested), (_e3, arr_r)) =
+            (typed("[Array<[R, S]>, Array<R>]"), typed("Array<R>"));
+        let ((_e4, rec_u), (_e5, rec_t)) = (typed("U"), typed("T"));
+        let (_e6, distinct) = typed("[R, {a: string}]");
+        assert_eq!(key(&[r.clone()]), key(&[rs]));
+        assert_eq!(key(&[nested]), key(&[arr_r]));
+        assert_eq!(key(&[rec_u]), key(&[rec_t]));
+        assert_ne!(key(&[r]), key(&[distinct]));
+    }
+
+    #[test]
+    fn function_types_key_structurally() {
+        let defs = [
+            ("R", "{a: i64}"),
+            ("S", "{a: i64}"),
+            ("F", "fn(x: F) -> i64"),
+            ("G", "fn(y: G) -> i64"),
+        ];
+        let typed = |t| Env::typed_at_root(&defs, t).unwrap();
+        let eq = |a, b| {
+            let ((_ea, a), (_eb, b)) = (typed(a), typed(b));
+            assert_eq!(key(&[a]), key(&[b]));
+        };
+        let ne = |a, b| {
+            let ((_ea, a), (_eb, b)) = (typed(a), typed(b));
+            assert_ne!(key(&[a]), key(&[b]));
+        };
+        eq("fn(x: i64) -> i64", "fn(y: i64) -> i64");
+        eq("fn(x: R) -> S", "fn(y: S) -> R");
+        eq("fn(x: i64) -> i64 throws R", "fn(y: i64) -> i64 throws S");
+        eq("fn(#a: R, #b: S) -> i64", "fn(#b: R, #a: S) -> i64");
+        eq("fn(?#a: R) -> i64", "fn(?#a: S) -> i64");
+        eq("fn(x: i64, @args: R) -> i64", "fn(y: i64, @args: S) -> i64");
+        eq("F", "G");
+        ne("fn(#a: i64) -> i64", "fn(#b: i64) -> i64");
+        ne("fn(#a: i64) -> i64", "fn(?#a: i64) -> i64");
+        ne("fn(x: i64) -> i64", "fn(#a: i64) -> i64");
+        ne("fn(x: i64, @args: i64) -> i64", "fn(x: i64, y: i64) -> i64");
+        ne("fn(x: i64) -> i64", "fn(x: i64) -> i64 throws string");
     }
 }

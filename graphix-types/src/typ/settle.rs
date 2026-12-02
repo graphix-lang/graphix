@@ -180,69 +180,69 @@ pub fn settle_input(
     env: &Env,
     types: &[&Type],
 ) -> std::result::Result<(), (usize, anyhow::Error)> {
-    let mut seen: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+    let mut seen: LPooled<AddrSet> = LPooled::take();
     let mut nodes: LPooled<AddrSet> = LPooled::take();
     let mut reached: LPooled<Vec<(usize, TVar)>> = LPooled::take();
     let mut walked: LPooled<AHashSet<usize>> = LPooled::take();
     let mut quantifiers: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+    let collect_quantifiers =
+        |t: &Type,
+         walked: &mut AHashSet<usize>,
+         quantifiers: &mut AHashMap<usize, TVar>| {
+            let mut added: LPooled<Vec<TVar>> = LPooled::take();
+            t.quantifiers_seen(true, walked, &mut |_, tv| {
+                if let Some(open) = tv.open_cell()
+                    && quantifiers.insert(open.cell_addr(), open.clone()).is_none()
+                {
+                    added.push(open);
+                }
+            });
+            for tv in added.iter() {
+                for c in tv.cell_above().iter() {
+                    reached_cells(c, quantifiers)
+                }
+            }
+        };
     for (i, t) in types.iter().enumerate() {
         reach_new(t, i, &mut seen, &mut nodes, &mut reached);
-        t.quantifiers_seen(true, &mut walked, &mut |_, tv| {
-            if let Some(open) = tv.open_cell() {
-                quantifiers.insert(open.cell_addr(), open);
-            }
-        });
+        collect_quantifiers(t, &mut walked, &mut quantifiers);
     }
-    let owned: LPooled<Vec<TVar>> = quantifiers.values().cloned().collect();
-    for tv in owned.iter() {
-        for c in tv.cell_above().iter() {
-            reached_cells(c, &mut quantifiers)
+    let mut k = 0;
+    while k < reached.len() {
+        let (i, tv) = reached[k].clone();
+        k += 1;
+        if tv.level() != Level::Top
+            || tv.earlier_task()
+            || quantifiers.contains_key(&tv.cell_addr())
+        {
+            continue;
+        }
+        if !tv.is_bound() && !tv.is_rigid() {
+            super::bounds::settle_left(env, &tv).map_err(|e| (i, e))?
+        }
+        if let Some(b) = tv.binding() {
+            collect_quantifiers(&b, &mut walked, &mut quantifiers);
+            reach_new(&b, i, &mut seen, &mut nodes, &mut reached);
         }
     }
-    let top = |tv: &TVar| {
-        tv.level() == Level::Top
+    for (_, tv) in reached.iter() {
+        if tv.level() == Level::Top
             && !tv.earlier_task()
             && !quantifiers.contains_key(&tv.cell_addr())
-    };
-    // CR claude for claude: [bug/medium] A cell this loop binds to a conjunct's witness
-    // takes fresh copies of the conjunct's generic cells (`Witness::shared`), and the
-    // copies are in no list this function walks: they stay open and are never marked
-    // `Settled`. After `let f = 'a0: Array<'a1> |x0: 'a0| x0` and `let fs = [|w| f(w),
-    // |w| f(w)]` the REPL prints `fs` as `Array<fn(w: Array<'a1: unbound>) ->
-    // Array<'a1: unbound>>`, where `[|w: Array<'e>| w, |w| w]` prints `'e: _`, and a
-    // later use is refused as deciding an earlier input's type, not as a settled
-    // binding's. Make the loop a worklist: run `reach_new` over each cell it binds, so
-    // every cell the settle introduces is settled and marked. probe:
-    // design/review-2026-11-16/repro/t-settle-input-end-leaves-witness-copy-open.sh
-    // (t-settle-03)
-    for (i, tv) in reached.iter().filter(|(_, tv)| top(tv)) {
-        if !tv.is_bound() && !tv.is_rigid() {
-            super::bounds::settle_left(env, tv).map_err(|e| (*i, e))?
+        {
+            tv.mark_settled();
         }
     }
-    reached.iter().filter(|(_, tv)| top(tv)).for_each(|(_, tv)| tv.mark_settled());
     Ok(())
 }
 
-/// [`reached`], each cell met for the first time pushed with `owner`.
-// CR claude for claude: [structure/low] `reach_new`, `reached` and `settle_refs` are
-// one recursion written three times (a cell's binding, conjuncts and lower bounds; a
-// shared node once; a function type by `for_each_type`), apart only in what they do at
-// a cell's first visit, and `Reaching::of` is its worklist form. `walk_positions`
-// already takes that difference as a `first` closure. Write one walk taking `first` and
-// express the three through it, so a change to what a cell reaches is made once. Found
-// by reading; not run. (t-settle-08)
-fn reach_new(
-    t: &Type,
-    owner: usize,
-    seen: &mut AHashMap<usize, TVar>,
-    nodes: &mut AddrSet,
-    out: &mut Vec<(usize, TVar)>,
-) {
+/// Visits every cell `t` reaches, through bindings, conjuncts and lower
+/// bounds, entering a cell only when `first` says it is met for the first
+/// time; `nodes` holds the shared nodes already walked.
+fn walk_reached(t: &Type, nodes: &mut AddrSet, first: &mut dyn FnMut(&TVar) -> bool) {
     crate::stack::ensure_sufficient(|| match t {
         Type::TVar(tv) => {
-            if seen.insert(tv.cell_addr(), tv.clone()).is_none() {
-                out.push((owner, tv.clone()));
+            if first(tv) {
                 let (bound, cons, below) = {
                     let cell = tv.cell();
                     let cell = cell.read();
@@ -253,13 +253,30 @@ fn reach_new(
                     )
                 };
                 for t in bound.iter().chain(cons.iter()).chain(below.iter()) {
-                    reach_new(t, owner, seen, nodes, out)
+                    walk_reached(t, nodes, first)
                 }
             }
         }
         t if t.shared_identity().is_some_and(|n| !nodes.insert(n)) => (),
-        Type::Fn(ft) => ft.for_each_type(&mut |t| reach_new(t, owner, seen, nodes, out)),
-        t => t.for_each_child(&mut |c| reach_new(c, owner, seen, nodes, out)),
+        Type::Fn(ft) => ft.for_each_type(&mut |t| walk_reached(t, nodes, first)),
+        t => t.for_each_child(&mut |c| walk_reached(c, nodes, first)),
+    })
+}
+
+/// [`reached`], each cell met for the first time pushed with `owner`.
+fn reach_new(
+    t: &Type,
+    owner: usize,
+    seen: &mut AddrSet,
+    nodes: &mut AddrSet,
+    out: &mut Vec<(usize, TVar)>,
+) {
+    walk_reached(t, nodes, &mut |tv| {
+        let new = seen.insert(tv.cell_addr());
+        if new {
+            out.push((owner, tv.clone()));
+        }
+        new
     })
 }
 
@@ -374,27 +391,7 @@ fn reached_cells(t: &Type, out: &mut AHashMap<usize, TVar>) {
 
 /// `reached_cells`, each shared composite walked once (`nodes`).
 fn reached(t: &Type, out: &mut AHashMap<usize, TVar>, nodes: &mut AddrSet) {
-    crate::stack::ensure_sufficient(|| match t {
-        Type::TVar(tv) => {
-            if out.insert(tv.cell_addr(), tv.clone()).is_none() {
-                let (bound, cons, below) = {
-                    let cell = tv.cell();
-                    let cell = cell.read();
-                    (
-                        cell.binding.clone(),
-                        SmallVec::<[Type; 1]>::from(cell.above.all()),
-                        cell.lower.clone(),
-                    )
-                };
-                for t in bound.iter().chain(cons.iter()).chain(below.iter()) {
-                    reached(t, out, nodes)
-                }
-            }
-        }
-        t if t.shared_identity().is_some_and(|n| !nodes.insert(n)) => (),
-        Type::Fn(ft) => ft.for_each_type(&mut |t| reached(t, out, nodes)),
-        t => t.for_each_child(&mut |c| reached(c, out, nodes)),
-    })
+    walk_reached(t, nodes, &mut |tv| out.insert(tv.cell_addr(), tv.clone()).is_none())
 }
 
 /// The cells `t` holds as positions, through bindings, never through
@@ -466,5 +463,63 @@ impl Type {
             })
         }
         go(self, env, &mut LPooled::take()).unwrap_or_else(|| self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcstr::literal;
+    use triomphe::Arc;
+
+    #[test]
+    fn settle_input_settles_and_marks_reached_cells() {
+        let env = Env::default();
+        let inner = TVar::empty_named(literal!("a1"));
+        inner.set_level(Level::Top);
+        let leaf = TVar::empty_named(literal!("a2"));
+        leaf.set_level(Level::Top);
+        inner.add_cell_constraint(Type::Array(Arc::new(Type::TVar(leaf.clone()))));
+
+        let top = TVar::empty_named(literal!("w"));
+        top.set_level(Level::Top);
+        top.add_cell_constraint(Type::Array(Arc::new(Type::TVar(inner.clone()))));
+
+        let t = Type::TVar(top.clone());
+        settle_input(&env, &[&t]).unwrap();
+
+        let Some(Type::Array(ref outer)) = top.binding() else {
+            panic!("expected Array binding on top cell, got {:?}", top.binding());
+        };
+        let Type::TVar(c1) = &**outer else {
+            panic!("expected TVar in Array binding, got {outer}");
+        };
+        let Some(Type::Array(ref nested)) = c1.binding() else {
+            panic!("expected inner cell to be settled to Array, got {:?}", c1.binding());
+        };
+        let Type::TVar(c2) = &**nested else {
+            panic!("expected nested TVar in Array binding, got {nested}");
+        };
+        assert!(c2.settled_bottom());
+    }
+
+    #[test]
+    fn witness_copies_generic_cells_leaving_scheme_open() {
+        let env = Env::default();
+        let gen1 = TVar::empty_named(literal!("a1"));
+        gen1.set_level(Level::Generic);
+        let top = TVar::empty_named(literal!("w"));
+        top.set_level(Level::Top);
+        top.add_cell_constraint(Type::Array(Arc::new(Type::TVar(gen1.clone()))));
+
+        let w = top.witness(&env).unwrap().unwrap();
+        let Type::Array(ref elem) = w else {
+            panic!("expected Array witness, got {w}");
+        };
+        let Type::TVar(copy1) = &**elem else {
+            panic!("expected fresh TVar in witness, got {elem}");
+        };
+        assert!(!copy1.same_cell(&gen1));
+        assert!(!gen1.is_bound());
     }
 }
