@@ -510,6 +510,11 @@ graphix --publish-timeout 30 myprogram
 ### Module Resolution
 
 ```bash
+# Mount a pure-Graphix package directory as a package root, or override a
+# compiled-in package's Graphix source from disk (repeatable)
+graphix --package mylib=./mylib ./myprogram.gx
+graphix --package ./graphix-package-tui ./myprogram.gx
+
 # Set timeout for resolving netidx modules (seconds)
 graphix --resolve-timeout 10 netidx:/apps/myprogram
 
@@ -546,10 +551,12 @@ it writes an image of the session (the packages compiled in, and for a
 script the program itself, fusion's native code included) under
 `$XDG_CACHE_HOME/graphix/registration/<build-id>/`, and a later start of
 the same executable restores it instead of compiling. An entry records
-every source file the compile read, and the compile flags and
-`GRAPHIX_MODPATH` are part of its key: a changed file, flag or search
-path is a miss, and the program compiles again. A new build of
-`graphix` gets entries of its own.
+every source file the compile read, and the compile flags,
+`GRAPHIX_MODPATH`, and `--package` mounts are part of its key: a changed
+file, flag, package mount, or search path is a miss, and the program
+compiles again. A compiled-package override skips the shared registration
+entry so plain runs are unaffected. A new build of `graphix` gets entries
+of its own.
 
 ```bash
 # neither read nor write the cache

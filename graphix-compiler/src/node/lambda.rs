@@ -2767,7 +2767,7 @@ impl Lambda {
             // result as the type written here
             if !(flags.contains(CFlag::BindBuiltins)
                 || ctx.env.ide.is_lsp()
-                || ctx.env.package_source(&spec.ori))
+                || ctx.env.package_source(&spec.ori, &scope.lexical))
             {
                 bail!(
                     "builtin function {builtin} can be bound only in the source of a \

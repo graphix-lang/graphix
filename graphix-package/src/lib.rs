@@ -13,7 +13,9 @@ use flate2::bufread::MultiGzDecoder;
 use graphix_compiler::{
     ExecState,
     env::Env,
-    expr::{ExprId, ResolverRef, VfsEntry, VfsResolver},
+    expr::{
+        BufferOverrides, ExprId, PackageFilesResolver, ResolverRef, VfsEntry, VfsResolver,
+    },
 };
 /// `packages!()` builds `Vec<Box<dyn Package<X>>>` (owned, feature-gated) and
 /// `package_refs!()` builds `&'static [&'static dyn Package<NoExt>]` (const),
@@ -168,18 +170,6 @@ pub enum CustomResult<X: GXExt> {
 /// Trait implemented by Graphix packages, normally via `defpackage!`.
 /// Object-safe so packages can be collected as `Vec<Box<dyn Package<X>>>`
 /// or `&[&dyn Package<X>]` and driven uniformly.
-// CR claude for eric: [structure/medium] A package is a Rust crate compiled into the
-// shell, and that is the only way Graphix source becomes a package:
-// `graphix_ast_pack::emit` packs `src/graphix` at build time and `register` reads the
-// blob. A library with no builtin (a widget set over `tui`) still needs a toolchain and
-// a rebuild of the shell on every machine that installs it (`cargo build --release`,
-// fat LTO, a 106 MB binary here), a package author's edit to a `.gx` reaches a running
-// shell only through that rebuild, and a directory on `GRAPHIX_MODPATH` is unversioned
-// and is no package root (`package::` there means the program). Keep crates for
-// builtins and add a source tier: a package whose manifest declares no builtins is
-// fetched and served by a resolver as a package root (the image's probe record already
-// covers changed files), and a `--package-src name=dir` override serves an installed
-// package's Graphix from disk. Found by reading; not run. (a-packages-06)
 pub trait Package<X: GXExt>: Send + Sync {
     /// Register this package's builtins and Graphix modules: modules by path in
     /// `modules`, the package itself by name in `root_mods`. Registration is
@@ -225,6 +215,212 @@ pub trait Package<X: GXExt>: Send + Sync {
     }
 }
 
+/// A Graphix package loaded directly from a directory on disk
+/// (`--package [NAME=]DIR`): either a new pure-Graphix package or an
+/// override of a compiled-in package's Graphix source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePackage {
+    pub name: ArcStr,
+    pub dir: PathBuf,
+}
+
+fn validate_module_package_name(name: &str) -> Result<()> {
+    if name.contains('-') {
+        let suggested = name.replace('-', "_");
+        bail!(
+            "invalid package name `{name}`: use underscores instead of hyphens \
+             (e.g. `{suggested}`)"
+        )
+    }
+    let valid = name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !valid {
+        bail!("invalid package name `{name}`: must match [a-z][a-z0-9_]*")
+    }
+    if graphix_compiler::expr::parser::is_reserved_binding(name) {
+        bail!("invalid package name `{name}`: `{name}` is a reserved word")
+    }
+    Ok(())
+}
+
+fn crate_package_name(crate_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    let doc: DocumentMut = text.parse().ok()?;
+    let name = doc.get("package")?.get("name")?.as_str()?;
+    let suffix = name.strip_prefix("graphix-package-")?;
+    (!suffix.is_empty()).then(|| suffix.replace('-', "_"))
+}
+
+impl SourcePackage {
+    /// Parse a `--package` specification: either `NAME=DIR` or bare `DIR`.
+    /// When `DIR/src/graphix/mod.gx` exists, mounts `DIR/src/graphix` (and for
+    /// bare `DIR`, reads `Cargo.toml`'s `graphix-package-*` name if present,
+    /// else strips any `graphix-package-` prefix from the directory name and
+    /// maps `-` to `_`); otherwise expects `DIR/mod.gx` directly.
+    pub fn parse(spec: &str) -> Result<Self> {
+        if spec.starts_with('=') {
+            bail!("--package `{spec}`: missing package name before `=`")
+        }
+        let (explicit_name, raw_dir) = match spec.split_once('=') {
+            Some((n, d)) if !n.contains(['/', '\\']) => (Some(n), d),
+            _ => (None, spec),
+        };
+        if raw_dir.is_empty() {
+            bail!("--package `{spec}`: missing directory path")
+        }
+        let dir = PathBuf::from(raw_dir)
+            .canonicalize()
+            .with_context(|| format!("--package `{spec}`: {raw_dir}"))?;
+        if !dir.is_dir() {
+            bail!("--package `{spec}`: {} is not a directory", dir.display())
+        }
+        let crate_graphix = dir.join("src").join("graphix");
+        let (mount_dir, from_crate) = if dir.join("mod.gx").is_file() {
+            (dir.clone(), false)
+        } else if crate_graphix.join("mod.gx").is_file() {
+            (crate_graphix, true)
+        } else {
+            bail!(
+                "--package `{spec}`: expected mod.gx (or src/graphix/mod.gx) in {}",
+                dir.display()
+            )
+        };
+        let name = match explicit_name {
+            Some(n) => {
+                validate_module_package_name(n)?;
+                ArcStr::from(n)
+            }
+            None => {
+                let inferred = if from_crate
+                    && let Some(crate_name) = crate_package_name(&dir)
+                {
+                    crate_name
+                } else {
+                    let base =
+                        dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                            anyhow!(
+                                "--package `{spec}`: cannot infer package name from {}; \
+                                 pass NAME=DIR",
+                                dir.display()
+                            )
+                        })?;
+                    let short = if from_crate {
+                        base.strip_prefix("graphix-package-").unwrap_or(base)
+                    } else {
+                        base
+                    };
+                    short.replace('-', "_")
+                };
+                validate_module_package_name(&inferred).with_context(|| {
+                    format!(
+                        "--package `{spec}`: inferred name `{inferred}` from {}; \
+                         pass NAME=DIR",
+                        dir.display()
+                    )
+                })?;
+                ArcStr::from(inferred)
+            }
+        };
+        Ok(Self { name, dir: mount_dir })
+    }
+
+    /// The package scope when `file` is the `mod.gx` root of one of `packages`.
+    pub fn scope_for_root(packages: &[Self], file: &Path) -> Option<ArcStr> {
+        let canon = std::fs::canonicalize(file).ok();
+        let target = canon.as_deref().unwrap_or(file);
+        packages
+            .iter()
+            .find_map(|sp| (target == sp.dir.join("mod.gx")).then(|| sp.name.clone()))
+    }
+}
+
+/// Result of registering compiled packages together with any on-disk
+/// `--package` mounts.
+pub struct RegisteredPackages {
+    /// Compiled packages' VFS resolver (with overridden packages stripped).
+    pub vfs: ResolverRef,
+    /// On-disk packages' resolver, when any `--package` was given.
+    pub source_resolver: Option<ResolverRef>,
+    /// Root module source for compiled packages (including overridden ones,
+    /// in dependency order).
+    pub root: ArcStr,
+    /// Root module source for added pure-Graphix packages (loaded after
+    /// compiled packages / warm registration image).
+    pub extra_root: Option<ArcStr>,
+    /// Names of added pure-Graphix packages (inserted into `package_roots`
+    /// right before `extra_root` compiles).
+    pub extra_names: Vec<ArcStr>,
+    /// Whether any `--package` overrode a compiled-in package (so
+    /// `Entry::Registration` cannot be restored or written).
+    pub has_overrides: bool,
+}
+
+fn mod_root_source<'a>(names: impl IntoIterator<Item = &'a ArcStr>) -> ArcStr {
+    let mut root = String::new();
+    for name in names {
+        if !root.is_empty() {
+            root.push_str(";\n");
+        }
+        root.push_str("mod ");
+        root.push_str(name);
+    }
+    ArcStr::from(root)
+}
+
+/// Register `packages` together with any on-disk `source_packages`
+/// (`--package [NAME=]DIR`). A source package whose name matches a compiled
+/// package replaces its VFS modules in place (retaining package-source status
+/// for files under its directory within its scope); any other source package
+/// is mounted as a pure-Graphix package with no builtin-binding authority.
+pub fn register_packages_with_source<'a, X: GXExt + 'a>(
+    ctx: &mut ExecState<GXRt<X>>,
+    packages: impl IntoIterator<Item = &'a dyn Package<X>>,
+    source_packages: &[SourcePackage],
+    overrides: Option<BufferOverrides>,
+) -> Result<RegisteredPackages> {
+    let mut modules = AHashMap::default();
+    let mut root_mods = IndexSet::new();
+    for p in packages {
+        p.register(ctx, &mut modules, &mut root_mods)?;
+    }
+    let mut pkg_files = AHashMap::default();
+    let mut vfs_packages = root_mods.clone();
+    let mut override_dirs = Vec::new();
+    let mut extra_names = Vec::new();
+    for sp in source_packages {
+        if pkg_files.insert(sp.name.clone(), sp.dir.clone()).is_some() {
+            bail!("duplicate --package `{}`", sp.name)
+        }
+        if root_mods.contains(&sp.name) {
+            modules.retain(|p, _| {
+                netidx_core::path::Path::parts(p).next() != Some(sp.name.as_str())
+            });
+            vfs_packages.shift_remove(&sp.name);
+            override_dirs.push((sp.name.clone(), sp.dir.clone()));
+        } else {
+            extra_names.push(sp.name.clone());
+        }
+    }
+    let has_overrides = !override_dirs.is_empty();
+    if has_overrides {
+        ctx.env.package_overrides = triomphe::Arc::new(override_dirs);
+    }
+    let root = mod_root_source(root_mods.iter());
+    let extra_root =
+        (!extra_names.is_empty()).then(|| mod_root_source(extra_names.iter()));
+    let vfs = VfsResolver::with_packages(modules, vfs_packages);
+    let source_resolver =
+        (!pkg_files.is_empty()).then(|| PackageFilesResolver::new(pkg_files, overrides));
+    Ok(RegisteredPackages {
+        vfs,
+        source_resolver,
+        root,
+        extra_root,
+        extra_names,
+        has_overrides,
+    })
+}
+
 /// Register `packages` in `ctx`: the resolver of their Graphix modules,
 /// and the root module source naming each (`mod <name>`; core needs no
 /// `use`, the compiler's core prelude makes its root items visible
@@ -233,20 +429,8 @@ pub fn register_packages<'a, X: GXExt + 'a>(
     ctx: &mut ExecState<GXRt<X>>,
     packages: impl IntoIterator<Item = &'a dyn Package<X>>,
 ) -> Result<(ResolverRef, ArcStr)> {
-    let mut modules = AHashMap::default();
-    let mut root_mods = IndexSet::new();
-    for p in packages {
-        p.register(ctx, &mut modules, &mut root_mods)?;
-    }
-    let mut root = String::new();
-    for name in &root_mods {
-        if !root.is_empty() {
-            root.push_str(";\n");
-        }
-        root.push_str("mod ");
-        root.push_str(name);
-    }
-    Ok((VfsResolver::with_packages(modules, root_mods), ArcStr::from(root)))
+    let reg = register_packages_with_source(ctx, packages, &[], None)?;
+    Ok((reg.vfs, reg.root))
 }
 
 // new-package skeleton templates

@@ -51,10 +51,14 @@ compute at every startup on the target machine. The build id covers
 the packages compiled in; an executable without one has no cache. The
 registration entry's key is the image format and the package root; a
 program entry's adds the program (a script's path, or an embedded
-program's text), the compile flags and `GRAPHIX_MODPATH`, and the entry
+program's text), the compile flags, `GRAPHIX_MODPATH`, and `--package`
+mounts, and the entry
 opens with a record of every place its module resolution looked, as
 resolution reported them (`expr::Probes`): each file it read, with its
-digest, and each place it found nothing. A load re-verifies the record
+digest, and each place it found nothing. Pure-Graphix `--package`
+mounts compile after restoring the registration entry so stdlib stays
+warm; compiled-package overrides skip the registration entry and record
+their file probes into the program entry instead. A load re-verifies the record
 and a mismatch is a miss; a program whose resolution looked in netidx
 gets no entry (`cache.rs::sources_record`).
 A restored program compiles nothing, so its entry carries the warnings

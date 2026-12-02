@@ -1262,6 +1262,12 @@ pub struct GXConfig<X: GXExt> {
     /// The text of the root module
     #[builder(setter(strip_option), default)]
     root: Option<ArcStr>,
+    /// Additional pure-Graphix packages loaded from disk (`--package`) after
+    /// the compiled-package registration (or its restored image) and before
+    /// `program`: `(package_names, root_mod_source)`. Their file probes go
+    /// into `program_image` alongside `program`'s.
+    #[builder(setter(strip_option), default)]
+    extra_packages: Option<(Vec<ArcStr>, ArcStr)>,
     /// The set of module resolvers to use when resolving loaded modules
     #[builder(default)]
     resolvers: Vec<ResolverRef>,

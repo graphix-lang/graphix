@@ -1213,3 +1213,115 @@ graphix-package-notshipped = "0.1"
         assert!(!feature_depends_on("krb5_iov", "http", &edges));
     }
 }
+
+mod source_package {
+    use super::super::{SourcePackage, register_packages_with_source};
+    use graphix_rt::{GXRt, NoExt};
+    use std::fs;
+
+    #[test]
+    fn parse_explicit_and_inferred_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Direct directory with mod.gx: explicit NAME=DIR and inferred DIR name
+        let direct = tmp.path().join("my-lib");
+        fs::create_dir(&direct).unwrap();
+        fs::write(direct.join("mod.gx"), "let x = 1\n").unwrap();
+        let canon = direct.canonicalize().unwrap();
+
+        let sp = SourcePackage::parse(&format!("custom={}", direct.display())).unwrap();
+        assert_eq!(sp.name, "custom");
+        assert_eq!(sp.dir, canon);
+
+        let sp = SourcePackage::parse(&direct.display().to_string()).unwrap();
+        assert_eq!(sp.name, "my_lib");
+        assert_eq!(sp.dir, canon);
+
+        // Crate layout (src/graphix/mod.gx): strips graphix-package- prefix
+        let crate_dir = tmp.path().join("graphix-package-foo-bar");
+        let gx_dir = crate_dir.join("src").join("graphix");
+        fs::create_dir_all(&gx_dir).unwrap();
+        fs::write(gx_dir.join("mod.gx"), "let y = 2\n").unwrap();
+        let canon_gx = gx_dir.canonicalize().unwrap();
+
+        let sp = SourcePackage::parse(&crate_dir.display().to_string()).unwrap();
+        assert_eq!(sp.name, "foo_bar");
+        assert_eq!(sp.dir, canon_gx);
+
+        // Crate layout with Cargo.toml overrides the directory name
+        let wt_dir = tmp.path().join("worktree-01");
+        let wt_gx = wt_dir.join("src").join("graphix");
+        fs::create_dir_all(&wt_gx).unwrap();
+        fs::write(
+            wt_dir.join("Cargo.toml"),
+            "[package]\nname = \"graphix-package-netidx-admin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(wt_gx.join("mod.gx"), "let z = 3\n").unwrap();
+
+        let sp = SourcePackage::parse(&wt_dir.display().to_string()).unwrap();
+        assert_eq!(sp.name, "netidx_admin");
+        assert_eq!(sp.dir, wt_gx.canonicalize().unwrap());
+
+        // Explicit NAME=DIR overrides Cargo.toml
+        let sp = SourcePackage::parse(&format!("aliased={}", wt_dir.display())).unwrap();
+        assert_eq!(sp.name, "aliased");
+        assert_eq!(sp.dir, wt_gx.canonicalize().unwrap());
+
+        // scope_for_root matches only <dir>/mod.gx
+        let list = [sp];
+        assert_eq!(
+            SourcePackage::scope_for_root(&list, &wt_gx.join("mod.gx")).as_deref(),
+            Some("aliased")
+        );
+        assert_eq!(SourcePackage::scope_for_root(&list, &direct.join("mod.gx")), None);
+    }
+
+    #[test]
+    fn parse_rejects_bad_specs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_dir = tmp.path().join("good");
+        fs::create_dir(&ok_dir).unwrap();
+        fs::write(ok_dir.join("mod.gx"), "let x = 1\n").unwrap();
+
+        let empty_dir = tmp.path().join("empty");
+        fs::create_dir(&empty_dir).unwrap();
+
+        let err =
+            SourcePackage::parse(&format!("my-lib={}", ok_dir.display())).unwrap_err();
+        assert!(format!("{err:#}").contains("my_lib"), "{err:#}");
+
+        for bad in [
+            format!("={}", ok_dir.display()),
+            "good=".to_string(),
+            format!("1bad={}", ok_dir.display()),
+            format!("Bad={}", ok_dir.display()),
+            format!("let={}", ok_dir.display()),
+            format!("mod={}", ok_dir.display()),
+            format!("ok={}", empty_dir.display()),
+        ] {
+            assert!(SourcePackage::parse(&bad).is_err(), "expected failure for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn register_rejects_duplicate_source_package_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for d in [&a, &b] {
+            fs::create_dir(d).unwrap();
+            fs::write(d.join("mod.gx"), "let x = 1\n").unwrap();
+        }
+        let pkgs = [
+            SourcePackage::parse(&format!("dup={}", a.display())).unwrap(),
+            SourcePackage::parse(&format!("dup={}", b.display())).unwrap(),
+        ];
+        let mut ctx = GXRt::<NoExt>::new_state().unwrap();
+        let err =
+            register_packages_with_source(&mut ctx, std::iter::empty(), &pkgs, None)
+                .err()
+                .expect("duplicate should fail");
+        assert!(format!("{err:#}").contains("duplicate --package `dup`"), "{err:#}");
+    }
+}

@@ -118,13 +118,17 @@ types direct, a `map_value`, or a `reclaim`.
 
 **The signature is trusted** (fused code reads a builtin's
 result as the type written for it), so a `'name` body is admitted only in
-the source of a registered package (`Env::package_source`: a module a
-package serves, never a file, a netidx path or program text), under
+the source of a registered package (`Env::package_source`: a VFS module a
+registered package serves, or a file under a compiled-package override's
+canonical directory (`Env::package_overrides`) compiled under that
+package's scope — never a pure-Graphix `--package` mount, a top-level
+file, a netidx path or program text), under
 `CFlag::BindBuiltins` (a harness or an embedder whose own programs bind
 the builtins it registered; `testing::Mode::flags` sets it), or in the
 editor, which checks a package under development and runs nothing. A
 dynamic module's body is refused it whatever the flags
-(`CFlag::NoBuiltins`). Pin: `graphix-shell/tests/shell/builtin_binding.rs`.
+(`CFlag::NoBuiltins`). Pins: `graphix-shell/tests/shell/builtin_binding.rs`,
+`graphix-shell/tests/shell/source_packages.rs`.
 `EFFECT` is the one classification (`effects.rs`):
 `Async` (may produce later, autonomously, or never), `Sync` (same cycle
 but keeps cross-invocation state, or depends on WHICH args arrived),

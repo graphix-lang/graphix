@@ -474,6 +474,7 @@ impl<X: GXExt> GX<X> {
             .trace
             .map(|(max_events, max_cycles)| TraceState::new(max_events, max_cycles));
         let st = Instant::now();
+        let probes = cfg.program_image.as_ref().map(|_| Probes::default());
         let RegistrationImage { restore, save } = cfg.registration.unwrap_or_default();
         for (what, bytes) in restore {
             match t.restore_registration(bytes) {
@@ -484,12 +485,21 @@ impl<X: GXExt> GX<X> {
                 Err(e) => warn!("{what}: {e}"),
             }
         }
+        let mut recording_warnings = false;
         if !t.restored {
             if let Some(root) = cfg.root {
                 // The root declares packages; fusing their constants
                 // buys nothing and would put kernels in the image. Its
                 // flags are fixed, so an image is a function of its root.
-                t.compile_root(CFlag::FusionDisabled.into(), root).await?;
+                // When `save` is `None`, the registration is not cached
+                // separately (e.g. a compiled package was overridden from
+                // disk), so record any file probes into `probes`.
+                let root_probes = save.is_none().then_some(probes.as_ref()).flatten();
+                if root_probes.is_some() {
+                    t.ctx.env.record_warnings();
+                    recording_warnings = true;
+                }
+                t.compile_root(CFlag::FusionDisabled.into(), root, root_probes).await?;
             }
             if let Some(tx) = save {
                 let _ = tx.send(t.registration_image());
@@ -498,11 +508,22 @@ impl<X: GXExt> GX<X> {
         info!("root init time: {:?}", st.elapsed());
         let st_after = Instant::now();
         if t.program.is_none()
+            && let Some((names, extra)) = cfg.extra_packages
+        {
+            if probes.is_some() && !recording_warnings {
+                t.ctx.env.record_warnings();
+                recording_warnings = true;
+            }
+            for name in names {
+                t.ctx.env.package_roots.insert(name);
+            }
+            t.compile_root(CFlag::FusionDisabled.into(), extra, probes.as_ref()).await?;
+        }
+        if t.program.is_none()
             && let Some(source) = cfg.program
         {
             let st = Instant::now();
-            let probes = cfg.program_image.as_ref().map(|_| Probes::default());
-            if probes.is_some() {
+            if probes.is_some() && !recording_warnings {
                 t.ctx.env.record_warnings();
             }
             let loaded = t.load_program(&source, probes.as_ref(), 0).await;
@@ -545,11 +566,13 @@ impl<X: GXExt> GX<X> {
     }
 
     fn restore_registration(&mut self, bytes: Bytes) -> Result<()> {
+        let overrides = self.ctx.env.package_overrides.clone();
         let reg = self
             .ctx
             .view()
             .read_registration(bytes)
             .map_err(|e| anyhow!("reading the registration image: {e:?}"))?;
+        self.ctx.env.package_overrides = overrides;
         for (id, n) in reg.nodes {
             self.ctx.rt.updated.insert(id, true);
             self.nodes.insert(id, n);
@@ -1184,13 +1207,19 @@ impl<X: GXExt> GX<X> {
             || !self.ctx.rt.late.is_empty()
     }
 
-    async fn compile_root(&mut self, flags: BitFlags<CFlag>, text: ArcStr) -> Result<()> {
+    async fn compile_root(
+        &mut self,
+        flags: BitFlags<CFlag>,
+        text: ArcStr,
+        probes: Option<&Probes>,
+    ) -> Result<()> {
         let ori = Origin::new(None, Source::Unspecified, text);
         let exprs = expr::parser::parse(ori.clone())
             .with_context(|| format!("parsing the root module {ori}"))?;
-        let exprs =
-            join_in_order(exprs.iter().map(|e| e.resolve_modules(&self.resolvers, None)))
-                .await?;
+        let exprs = join_in_order(
+            exprs.iter().map(|e| e.resolve_modules(&self.resolvers, probes)),
+        )
+        .await?;
         self.prune_static_resolution();
         self.ctx.batch_connect_targets.clear();
         let mut nodes: LPooled<Vec<_>> = LPooled::take();

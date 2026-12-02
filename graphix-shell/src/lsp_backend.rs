@@ -11,6 +11,7 @@ use graphix_compiler::{
     expr::{BufferOverrides, FilesResolver, Load, ResolverRef},
 };
 use graphix_lsp::{Checked, Connection, LspBackend};
+use graphix_package::{SourcePackage, register_packages_with_source};
 use graphix_rt::{CheckResult, GXConfig, GXEvent, GXHandle, GXRt, NoExt};
 use parking_lot::Mutex;
 use poolshark::global::GPooled;
@@ -23,30 +24,51 @@ use tokio::{
 use triomphe::Arc;
 
 /// Build a tokio runtime, stand up a graphix runtime with the full
-/// stdlib loaded, and run the LSP server until it shuts down. The caller
-/// has started the log (`main::start_logger`: stderr, warn by default).
-pub fn run() -> Result<()> {
+/// stdlib (and any `--package` mounts) loaded, and run the LSP server
+/// until it shuts down. The caller has started the log
+/// (`main::start_logger`: stderr, warn by default).
+pub fn run(source_packages: Vec<SourcePackage>) -> Result<()> {
     let (connection, io_threads) = graphix_lsp::stdio::stdio()?;
-    serve(connection)?;
+    serve_with_packages(connection, source_packages)?;
     io_threads.join()?;
     Ok(())
 }
 
 /// [`run`] over any connection; tests drive `Connection::memory()`.
 pub fn serve(connection: Connection) -> Result<()> {
-    let rt = Runtime::new().context("building tokio runtime")?;
-    graphix_lsp::serve(connection, |_| rt.block_on(build_backend()))
+    serve_with_packages(connection, Vec::new())
 }
 
-async fn build_backend() -> Result<StdArc<dyn LspBackend>> {
+/// [`serve`] with additional on-disk `--package` mounts.
+pub fn serve_with_packages(
+    connection: Connection,
+    source_packages: Vec<SourcePackage>,
+) -> Result<()> {
+    let rt = Runtime::new().context("building tokio runtime")?;
+    graphix_lsp::serve(connection, |_| {
+        rt.block_on(build_backend(source_packages.clone()))
+    })
+}
+
+async fn build_backend(
+    source_packages: Vec<SourcePackage>,
+) -> Result<StdArc<dyn LspBackend>> {
     let mut ctx = GXRt::<NoExt>::new_state().context("creating graphix context")?;
     let packages = crate::stdlib_packages::<NoExt>();
-    let (vfs, root) =
-        graphix_package::register_packages(&mut ctx, packages.iter().map(|p| &**p))
-            .context("registering stdlib modules")?;
-    // The stdlib layer, shared by every per-project check.
-    let base_resolvers: Vec<ResolverRef> = vec![vfs];
     let buffer_overrides: BufferOverrides = Arc::new(Mutex::new(AHashMap::default()));
+    let reg = register_packages_with_source(
+        &mut ctx,
+        packages.iter().map(|p| &**p),
+        &source_packages,
+        Some(buffer_overrides.clone()),
+    )
+    .context("registering stdlib modules")?;
+    // The stdlib and `--package` layers, shared by every per-project check.
+    let mut base_resolvers: Vec<ResolverRef> = Vec::new();
+    if let Some(src) = reg.source_resolver {
+        base_resolvers.push(src);
+    }
+    base_resolvers.push(reg.vfs);
     let search = graphix_rt::search_path(
         &Default::default(),
         &mut ctx.libstate,
@@ -57,11 +79,15 @@ async fn build_backend() -> Result<StdArc<dyn LspBackend>> {
     // Drain runtime events so the channel never stalls the runtime.
     let (tx, rx) = mpsc::channel(100);
     task::spawn(drain(rx));
-    let gx = GXConfig::builder(ctx, tx)
+    let mut cfg = GXConfig::builder(ctx, tx)
         .flags(BitFlags::from(flags))
-        .root(root)
+        .root(reg.root)
         .resolvers(base_resolvers.clone())
-        .lsp_mode(true)
+        .lsp_mode(true);
+    if let Some(extra_root) = reg.extra_root {
+        cfg = cfg.extra_packages((reg.extra_names, extra_root));
+    }
+    let gx = cfg
         .build()
         .context("building runtime config")?
         .start()
@@ -73,6 +99,7 @@ async fn build_backend() -> Result<StdArc<dyn LspBackend>> {
         base_resolvers,
         search,
         buffer_overrides,
+        source_packages,
     }))
 }
 
@@ -92,6 +119,9 @@ struct ShellLspBackend {
     /// Open-buffer overrides, layered into every resolver chain so
     /// unsaved edits are visible to all checks.
     buffer_overrides: BufferOverrides,
+    /// On-disk `--package` mounts, so checking a mounted package's own
+    /// `mod.gx` sets its package scope even without a `Cargo.toml`.
+    source_packages: Vec<SourcePackage>,
 }
 
 impl ShellLspBackend {
@@ -124,6 +154,8 @@ impl LspBackend for ShellLspBackend {
         root: &Path,
         initial_scope: Option<ArcStr>,
     ) -> Result<Checked> {
+        let initial_scope =
+            SourcePackage::scope_for_root(&self.source_packages, root).or(initial_scope);
         let CheckResult { env, ide } =
             self.rt_handle.block_on(self.gx.check_with_resolvers(
                 Load::File(root.to_path_buf()),

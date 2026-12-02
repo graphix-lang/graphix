@@ -129,7 +129,9 @@ values are not pre-registered, so a value must be bound before the
    shadowable by declarations and imports.
 2. **The package prelude**: every registered package's NAME is a path
    root anywhere (`Env.package_roots`, populated by `defpackage!`'s
-   generated `register`). Only the name is implicit, never the items.
+   generated `register` and by `--package [NAME=]DIR` source packages
+   served through `PackageFilesResolver`). Only the name is implicit,
+   never the items.
 
 ### Shadowing and collisions
 

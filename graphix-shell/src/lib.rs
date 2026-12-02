@@ -17,7 +17,10 @@ use graphix_compiler::{
     },
     typ::TVal,
 };
-use graphix_package::{Cdc, CustomResult, MainThreadHandle, Package, register_packages};
+use graphix_package::{
+    Cdc, CustomResult, MainThreadHandle, Package, SourcePackage,
+    register_packages_with_source,
+};
 use graphix_package_core::{ProgramArgs, await_reaps};
 use graphix_rt::{
     CompExp, GXConfig, GXEvent, GXExt, GXHandle, GXRt, ProgramImage, RegistrationImage,
@@ -616,6 +619,11 @@ pub struct Shell<X: GXExt> {
     /// `packages` or extend with `add_packages`.
     #[builder(setter(custom), default = "stdlib_packages::<X>()")]
     packages: Vec<Box<dyn Package<X>>>,
+    /// On-disk Graphix packages (`--package [NAME=]DIR`): pure-Graphix
+    /// packages loaded after compiled packages, or overrides of compiled-in
+    /// packages' Graphix source.
+    #[builder(default)]
+    source_packages: Vec<SourcePackage>,
     /// Where `sys::exit` asks the shell to end, installed at init.
     #[builder(setter(skip), default)]
     // CR claude for claude: [structure/low] Two fields of `Shell` are not
@@ -721,9 +729,13 @@ impl<X: GXExt> Shell<X> {
         if !args.is_empty() {
             ctx.libstate.set(ProgramArgs(args));
         }
-        let (vfs_modules, root) =
-            register_packages(&mut ctx, self.packages.iter().map(|p| &**p))
-                .context("register package modules")?;
+        let reg = register_packages_with_source(
+            &mut ctx,
+            self.packages.iter().map(|p| &**p),
+            &self.source_packages,
+            None,
+        )
+        .context("register package modules")?;
         let program = match &self.mode {
             Mode::Script(source) => Some(source.clone()),
             Mode::Check(_) | Mode::Repl => None,
@@ -745,6 +757,10 @@ impl<X: GXExt> Shell<X> {
             }
             None => program.as_ref(),
         };
+        if self.cache == CacheMode::Warm && reg.has_overrides && cached_program.is_none()
+        {
+            bail!("--warm with an overridden compiled package requires a program file")
+        }
         let mut flags: BitFlags<CFlag> = match self.mode {
             Mode::Script(_) | Mode::Check(_) => CFlag::WarnUnhandled.into(),
             Mode::Repl => CFlag::ReplaceImports.into(),
@@ -755,9 +771,10 @@ impl<X: GXExt> Shell<X> {
         let cache = match self.cache {
             CacheMode::Off => None,
             CacheMode::On | CacheMode::Warm => match cache::RegistrationCache::new(
-                &root,
+                &reg.root,
                 cached_program,
                 flags.bits() as u64,
+                &self.source_packages,
             ) {
                 Ok(c) => Some(c),
                 Err(e) if self.cache == CacheMode::Warm => {
@@ -781,12 +798,16 @@ impl<X: GXExt> Shell<X> {
             {
                 image.restore.push(entry);
             }
-            image.restore.extend(c.load(Entry::Registration));
+            if !reg.has_overrides {
+                image.restore.extend(c.load(Entry::Registration));
+            }
             // What does not restore is compiled and written. The
             // registration entry serves a later run of a different
             // program under these packages; a program built into the
             // binary is the only one it runs, so it never writes one.
-            if !matches!(self.mode, Mode::Script(Load::Text(_))) {
+            // When a compiled-in package is overridden from disk, the
+            // root reads files that `Entry::Registration` does not probe.
+            if !reg.has_overrides && !matches!(self.mode, Mode::Script(Load::Text(_))) {
                 let (tx, rx) = oneshot::channel();
                 pending_registration = Some(rx);
                 image.save = Some(tx);
@@ -798,7 +819,11 @@ impl<X: GXExt> Shell<X> {
             }
             image
         });
-        let mut mods = vec![vfs_modules];
+        let mut mods = Vec::new();
+        if let Some(src) = reg.source_resolver {
+            mods.push(src);
+        }
+        mods.push(reg.vfs);
         if let Mode::Script(Load::File(p)) | Mode::Check(Load::File(p)) = &self.mode
             && let Some(dir) = p.parent()
         {
@@ -808,6 +833,9 @@ impl<X: GXExt> Shell<X> {
         let mut gx = GXConfig::builder(ctx, sub);
         if let Some(r) = registration {
             gx = gx.registration(r);
+        }
+        if let Some(extra_root) = reg.extra_root {
+            gx = gx.extra_packages((reg.extra_names, extra_root));
         }
         if let Some(p) = program {
             gx = gx.program(p);
@@ -820,7 +848,7 @@ impl<X: GXExt> Shell<X> {
         }
         gx = gx.flags(flags).paused(self.debug_wait);
         let config =
-            gx.root(root).resolvers(mods).build().context("building rt config")?;
+            gx.root(reg.root).resolvers(mods).build().context("building rt config")?;
         let pending = cache.map(|cache| PendingImages {
             cache,
             registration: pending_registration,
@@ -922,7 +950,8 @@ impl<X: GXExt> Shell<X> {
     async fn check_with(&self, gx: &GXHandle<X>) -> Result<()> {
         let Mode::Check(source) = &self.mode else { bail!("check requires Mode::Check") };
         let initial_scope = match source {
-            Load::File(p) => graphix_lsp::workspace::detect_package_scope(p),
+            Load::File(p) => SourcePackage::scope_for_root(&self.source_packages, p)
+                .or_else(|| graphix_lsp::workspace::detect_package_scope(p)),
             _ => None,
         };
         let baseline =

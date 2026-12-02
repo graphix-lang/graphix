@@ -374,3 +374,35 @@ ok let st = mod m dynamic { sig { val v: &mut i64 }; source "let x = 1; let v = 
 no "belongs to module str, not this module" str::trim <- |s: string| s; 0
 no "i64 does not contain string" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; let g = m::c; g <- {f: |x: i64| x}; g.f("s")
 ```
+
+## Packages on disk (`--package`)
+
+Pass `--package [NAME=]DIR` (repeatable, in dependency order) to mount a
+directory of Graphix source as a package root without rebuilding the
+shell. `DIR` holds `mod.gx` (and optional `mod.gxi` and submodules), or
+is a package crate directory containing `src/graphix/mod.gx`. When `NAME=`
+is omitted, the name comes from `Cargo.toml`'s `graphix-package-*` name
+(for a crate directory) or the directory basename (with any
+`graphix-package-` prefix stripped and `-` mapped to `_`).
+
+- **Pure-Graphix packages**: when `NAME` is not compiled into the binary,
+  `DIR` is mounted as a real package root (`mylib::...` works without
+  `mod mylib;`, `package::` inside submodules resolves to `/mylib`, and a
+  script's own `mod mylib;` is refused). Pure-Graphix mounts have no
+  `'builtin` binding authority.
+- **Overriding a compiled package's Graphix source**: when `NAME` is
+  already compiled into the binary (e.g. a shell built once with your
+  Rust builtins, or a stdlib package), `DIR` replaces its compiled-in
+  `.gx`/`.gxi` files in place while keeping its compiled Rust builtins.
+  Files under `DIR` compiled under scope `/<NAME>` may still bind
+  builtins (and `Built::admits` still validates every `#[builtin]`
+  signature); top-level scripts and other scopes still cannot.
+- Works with running scripts, `--check`, `--expand`, the REPL,
+  `graphix lsp --package ...`, and `graphix --package ... debug --run`.
+  Checking a mounted package's `mod.gx` directly (`--package mylib=dir
+  --check dir/mod.gx`) checks it under scope `/mylib`.
+- Pure-Graphix mounts keep the stdlib registration cache warm and record
+  every file in `DIR` in the program image's probe record, so edits
+  invalidate automatically. Compiled-package overrides skip the shared
+  registration image (never polluting plain runs) and probe every
+  overridden file into the program image.

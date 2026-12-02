@@ -19,6 +19,7 @@ use graphix_compiler::{
     expr::{Load, Probe, names_nothing},
     image,
 };
+use graphix_package::SourcePackage;
 use graphix_rt::ProgramImage;
 use log::{info, warn};
 use netidx_core::utils::make_sha3_token;
@@ -353,7 +354,12 @@ impl RegistrationCache {
     /// The cache entries for this root and, when it is one a later start
     /// can find again, the program; an error when there is no cache
     /// directory or no build id to file the entries under.
-    pub(crate) fn new(root: &str, program: Option<&Load>, flags: u64) -> Result<Self> {
+    pub(crate) fn new(
+        root: &str,
+        program: Option<&Load>,
+        flags: u64,
+        source_packages: &[SourcePackage],
+    ) -> Result<Self> {
         let root_dir = dirs::cache_dir()
             .ok_or_else(|| anyhow!("no cache directory"))?
             .join("graphix")
@@ -386,6 +392,14 @@ impl RegistrationCache {
                 search.extend_from_slice(&(dir.len() as u64).to_le_bytes());
                 search.extend_from_slice(dir.as_encoded_bytes());
             }
+            let mut pkgs = Vec::new();
+            for sp in source_packages {
+                pkgs.extend_from_slice(&(sp.name.len() as u64).to_le_bytes());
+                pkgs.extend_from_slice(sp.name.as_bytes());
+                let dir = sp.dir.as_os_str();
+                pkgs.extend_from_slice(&(dir.len() as u64).to_le_bytes());
+                pkgs.extend_from_slice(dir.as_encoded_bytes());
+            }
             Some(digest(&[
                 &format,
                 root.as_bytes(),
@@ -393,6 +407,7 @@ impl RegistrationCache {
                 &[matches!(p, Load::File(_)) as u8],
                 &id,
                 &search,
+                &pkgs,
             ]))
         });
         Ok(RegistrationCache { root: root_dir, build, registration, program })

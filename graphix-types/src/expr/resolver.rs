@@ -211,6 +211,45 @@ impl ModuleResolver for FilesResolver {
     }
 }
 
+/// Filesystem loader for explicitly mounted packages (`--package [NAME=]DIR`):
+/// resolves each package's root module (`mod <name>` at `/`) from
+/// `<dir>/mod.gx` (and optional `<dir>/mod.gxi`) and refuses a program's
+/// own root `mod <name>`. Submodules resolve beside the loaded file through
+/// [`file_submodule_base`].
+#[derive(Debug, Clone)]
+pub struct PackageFilesResolver {
+    pub packages: AHashMap<ArcStr, PathBuf>,
+    pub overrides: Option<BufferOverrides>,
+}
+
+impl PackageFilesResolver {
+    pub fn new(
+        packages: AHashMap<ArcStr, PathBuf>,
+        overrides: Option<BufferOverrides>,
+    ) -> ResolverRef {
+        SArc::new(PackageFilesResolver { packages, overrides })
+    }
+}
+
+impl ModuleResolver for PackageFilesResolver {
+    fn resolve<'a>(
+        &'a self,
+        scope: &'a ModPath,
+        parent: &'a Arc<Origin>,
+        name: &'a Path,
+        _errors: &'a mut Vec<anyhow::Error>,
+        probes: Option<&'a Probes>,
+    ) -> Pin<Box<dyn Future<Output = Resolution> + Send + Sync + 'a>> {
+        Box::pin(async move {
+            resolve_from_package_files(scope, parent, name, self, probes).await
+        })
+    }
+
+    fn overrides(&self) -> Option<BufferOverrides> {
+        self.overrides.clone()
+    }
+}
+
 /// `s` split at each `sep` that `esc` does not escape, into at most `n`
 /// fields, the last holding the rest; the fields keep their escapes. An
 /// escape escapes the one char after it, a separator included.
@@ -453,6 +492,63 @@ fn stray_interface(intf: &dyn fmt::Display, imp: &dyn fmt::Display) -> anyhow::E
     )
 }
 
+async fn read_file_probed(
+    overrides: Option<&BufferOverrides>,
+    probes: Option<&Probes>,
+    path: &PathBuf,
+) -> Result<Option<ArcStr>> {
+    let text = match overrides.and_then(|o| o.lock().get(path).cloned()) {
+        Some(s) => Some(s),
+        None => read_optional(path).await?,
+    };
+    if let Some(probes) = probes {
+        probes.push(Probe::File(path.clone(), text.clone()))
+    }
+    Ok(text)
+}
+
+async fn resolve_from_package_files(
+    scope: &ModPath,
+    parent: &Arc<Origin>,
+    name: &Path,
+    r: &PackageFilesResolver,
+    probes: Option<&Probes>,
+) -> Resolution {
+    if scope.0 != Path::root() {
+        return Resolution::TryNextMethod;
+    }
+    let Some(dir) = r.packages.get(&**name) else {
+        return Resolution::TryNextMethod;
+    };
+    if matches!(parent.source, Source::File(_) | Source::Netidx(_) | Source::Program) {
+        return Resolution::Broken(anyhow::anyhow!(
+            "`{name}` is the name of a package, so a program's own module cannot \
+             take it: rename the module"
+        ));
+    }
+    let overrides = r.overrides.as_ref();
+    let imp = dir.join("mod.gx");
+    let intf = dir.join("mod.gxi");
+    let imp_text = match read_file_probed(overrides, probes, &imp).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return Resolution::Broken(anyhow::anyhow!("{}: no such file", imp.display()));
+        }
+        Err(e) => return Resolution::Broken(e),
+    };
+    let intf_text = match read_file_probed(overrides, probes, &intf).await {
+        Ok(t) => t,
+        Err(e) => return Resolution::Broken(e),
+    };
+    let unit = |text: ArcStr, path: PathBuf| {
+        Unit::parsed(Origin::new(Some(parent.clone()), Source::File(path), text))
+    };
+    Resolution::Resolved {
+        interface: intf_text.map(|t| unit(t, intf)),
+        implementation: unit(imp_text, imp),
+    }
+}
+
 // CR claude for eric: [bug/medium] A module file reached through a symlink is paired
 // with the interface beside the link, never the one beside its real file, and its
 // submodules resolve beside the link. With `proj/common.gx -> ../shared/common.gx`, the
@@ -476,20 +572,6 @@ async fn resolve_from_files(
     errors: &mut Vec<anyhow::Error>,
     probes: Option<&Probes>,
 ) -> Resolution {
-    async fn read(
-        overrides: Option<&BufferOverrides>,
-        probes: Option<&Probes>,
-        path: &PathBuf,
-    ) -> Result<Option<ArcStr>> {
-        let text = match overrides.and_then(|o| o.lock().get(path).cloned()) {
-            Some(s) => Some(s),
-            None => read_optional(path).await?,
-        };
-        if let Some(probes) = probes {
-            probes.push(Probe::File(path.clone(), text.clone()))
-        }
-        Ok(text)
-    }
     let unit = |text: ArcStr, path: PathBuf| {
         Unit::parsed(Origin::new(Some(parent.clone()), Source::File(path), text))
     };
@@ -503,8 +585,8 @@ async fn resolve_from_files(
     let probe = async |(imp, intf): (&str, &str)| -> Result<LayoutProbe<Shown, ArcStr>> {
         let (imp, intf) =
             (base.join(format!("{rel}{imp}")), base.join(format!("{rel}{intf}")));
-        let imp_text = read(overrides, probes, &imp).await?;
-        let intf_text = read(overrides, probes, &intf).await?;
+        let imp_text = read_file_probed(overrides, probes, &imp).await?;
+        let intf_text = read_file_probed(overrides, probes, &intf).await?;
         Ok(LayoutProbe {
             implementation: (Shown(imp), imp_text),
             interface: (Shown(intf), intf_text),
@@ -1396,6 +1478,64 @@ mod test {
         let e = resolve_first(main, &[lib]).await.unwrap_err();
         let msg = format!("{e:#}");
         assert!(!msg.contains("Origin {"), "{msg}");
+    }
+
+    /// `PackageFilesResolver` mounts `dir/mod.gx` (and probes `dir/mod.gxi`
+    /// even when absent), keeps submodules inside `dir`, and refuses a
+    /// program's own root `mod <pkg>;`.
+    #[tokio::test]
+    async fn package_files_resolver_loads_probes_and_guards_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("mylib");
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(pkg.join("mod.gx"), "mod sub;\nlet v = sub::x").unwrap();
+        std::fs::write(pkg.join("sub.gx"), "let x = 1").unwrap();
+        // stray file in app dir must never shadow pkg/sub.gx
+        std::fs::write(app.join("sub.gx"), "let x = 99").unwrap();
+        std::fs::write(app.join("mylib.gx"), "let x = 2").unwrap();
+
+        let mut map = AHashMap::default();
+        map.insert(literal!("mylib"), pkg.clone());
+        let pfr = PackageFilesResolver::new(map, None);
+        let app_files = FilesResolver::new(app.clone(), None);
+        let resolvers: Resolvers = SArc::from([pfr.clone(), app_files.clone()]);
+
+        // Root load from Source::Unspecified resolves pkg/mod.gx and pkg/sub.gx,
+        // recording file probes for mod.gx, absent mod.gxi, and sub.gx.
+        let root = Origin { text: literal!("mod mylib;"), ..Origin::default() };
+        let expr = parser::parse(root).unwrap()[0].clone();
+        let probes = Probes::default();
+        let resolved = expr.resolve_modules(&resolvers, Some(&probes)).await.unwrap();
+        let (m, sig) = body(&resolved);
+        assert!(sig.is_none());
+        let (sub, _) = body(&m[0]);
+        assert_eq!(sub[0].ori.source, Source::File(pkg.join("sub.gx")));
+        let probed = probes.take();
+        assert!(
+            probed.iter().any(
+                |p| matches!(p, Probe::File(f, Some(_)) if f == &pkg.join("mod.gx"))
+            )
+        );
+        assert!(
+            probed
+                .iter()
+                .any(|p| matches!(p, Probe::File(f, None) if f == &pkg.join("mod.gxi")))
+        );
+        assert!(
+            probed.iter().any(
+                |p| matches!(p, Probe::File(f, Some(_)) if f == &pkg.join("sub.gx"))
+            )
+        );
+
+        // A program file's own root `mod mylib;` is refused.
+        let prog = file(app.join("main.gx"), "mod mylib;");
+        let err = resolve_first(prog, &[pfr, app_files]).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`mylib` is the name of a package"),
+            "{err:#}"
+        );
     }
 }
 

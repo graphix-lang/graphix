@@ -9,7 +9,7 @@ use flexi_logger::{
     filter::{LogLineFilter, LogLineWriter},
 };
 use graphix_compiler::{CFlag, DROPPED_TARGET, FAILURE_TARGET, expr::Load};
-use graphix_package::{GraphixPM, MainThreadHandle, PackageId};
+use graphix_package::{GraphixPM, MainThreadHandle, PackageId, SourcePackage};
 use graphix_package_core::{NetConfig, NetTimeouts};
 use graphix_rt::NoExt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
@@ -131,7 +131,12 @@ enum Command {
     },
     /// Run the Language Server Protocol server (communicates over stdio).
     /// Editors typically launch this automatically; you don't usually run it directly.
-    Lsp,
+    Lsp {
+        /// mount a directory of Graphix source as a package (`NAME=DIR` or `DIR`).
+        /// May be given more than once
+        #[arg(long = "package", value_name = "[NAME=]DIR")]
+        source_packages: Vec<String>,
+    },
     /// Attach to a running program that offers its debugger (graphix
     /// --debug FILE): ask what a binding holds and why, watch it, set
     /// it, and evaluate Graphix in the program. `help` lists the commands
@@ -148,8 +153,8 @@ enum Command {
         /// run this program with its debugger offered, attach to it, and
         /// stop it when the commands are done: one command in place of
         /// two. Its output is passed on, each line marked [out] or [err].
-        /// --no-fusion, --no-cache, --no-netidx and --no-init given
-        /// before `debug` are its to run with
+        /// --no-fusion, --no-cache, --no-netidx, --no-init and --package
+        /// given before `debug` are its to run with
         #[arg(long, value_name = "FILE", conflicts_with = "target")]
         run: Option<PathBuf>,
         /// with --run: hold the program before its first cycle
@@ -267,6 +272,11 @@ struct Params {
     /// check the program and print each seq's lowered machine
     #[arg(long = "expand")]
     expand: bool,
+    /// mount a directory of Graphix source as a package (`NAME=DIR` or `DIR`):
+    /// adds a pure-Graphix package, or overrides a compiled-in package's
+    /// Graphix source from disk without rebuilding. May be given more than once
+    #[arg(long = "package", value_name = "[NAME=]DIR")]
+    source_packages: Vec<String>,
     /// enable or disable compiler flags. Currently supported flags are,
     /// - unhandled, no-unhandled: warn about unhandled ? operators (default)
     /// - error, no-error makes warnings errors
@@ -463,7 +473,13 @@ fn tokio_main(
             let net = p.netidx.clone();
             NetConfig::Load { load: std::sync::Arc::new(move || net.load()), bind: p.bind }
         };
+        let source_packages: Vec<SourcePackage> = p
+            .source_packages
+            .iter()
+            .map(|s| SourcePackage::parse(s))
+            .collect::<Result<_>>()?;
         let mut shell = ShellBuilder::<NoExt>::default();
+        shell = shell.source_packages(source_packages);
         shell = shell.program_args(program_args);
         shell = shell.no_init(p.no_init);
         shell = shell.cache(match (p.no_cache, p.warm) {
@@ -642,9 +658,15 @@ fn main() -> Result<()> {
     };
     match p.command {
         Some(Command::Package { action }) => return handle_package(action),
-        Some(Command::Lsp) => {
+        Some(Command::Lsp { source_packages: lsp_packages }) => {
             let _logger = start_logger(p.log_dir.as_deref(), "warn")?;
-            return graphix_shell::lsp_backend::run();
+            let source_packages: Vec<SourcePackage> = p
+                .source_packages
+                .iter()
+                .chain(lsp_packages.iter())
+                .map(|s| SourcePackage::parse(s))
+                .collect::<Result<_>>()?;
+            return graphix_shell::lsp_backend::run(source_packages);
         }
         Some(Command::Debug {
             target,
@@ -662,8 +684,14 @@ fn main() -> Result<()> {
                 (p.no_netidx, "--no-netidx"),
                 (p.no_init, "--no-init"),
             ];
-            let flags = given.iter().filter(|(on, _)| *on).map(|(_, f)| f.to_string());
-            let flags = flags.collect();
+            let mut flags: Vec<String> = given
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, f)| (*f).to_string())
+                .collect();
+            for sp in &p.source_packages {
+                flags.push(format!("--package={sp}"));
+            }
             let run =
                 run.map(|file| graphix_shell::debug::Run { file, args, held, flags });
             return graphix_shell::debug::run(graphix_shell::debug::Args {

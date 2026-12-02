@@ -35,7 +35,9 @@ use smallvec::SmallVec;
 use std::{
     fmt,
     hash::Hash,
-    iter, mem, ptr,
+    iter, mem,
+    path::PathBuf,
+    ptr,
     sync::{
         OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -1427,6 +1429,12 @@ pub struct Env {
     /// Registered package names, usable as module path roots from
     /// anywhere. Global.
     pub package_roots: TrackedSet<ArcStr>,
+    /// Compiled-in packages explicitly overridden from disk (`--package
+    /// name=dir`): files under `dir` compiled within scope `/<name>` retain
+    /// package-source status for `'builtin` bindings. Never populated for
+    /// pure-Graphix `--package` mounts.
+    #[doc(hidden)]
+    pub package_overrides: Arc<Vec<(ArcStr, PathBuf)>>,
     /// Whether compiles serve an editor, and the IDE side-channels
     /// ([`Ide`]) a check records into.
     pub ide: IdeMode,
@@ -1453,18 +1461,22 @@ pub struct Env {
 }
 
 impl Env {
-    /// Whether `ori` is the source of a module a registered package
-    /// serves: no file, netidx path or program text is, whatever module
-    /// it is loaded as.
-    pub fn package_source(&self, ori: &Origin) -> bool {
+    /// Whether `ori` at `scope` is the source of a module a registered
+    /// package serves: VFS entries of any registered package, or files
+    /// under an explicitly overridden compiled package's directory
+    /// compiled within that package's scope. No other file, netidx path
+    /// or program text is.
+    pub fn package_source(&self, ori: &Origin, scope: &str) -> bool {
         match &ori.source {
             Source::Vfs(module) => Path::parts(module)
                 .next()
                 .is_some_and(|root| self.package_roots.contains(root)),
-            Source::File(_)
-            | Source::Netidx(_)
-            | Source::Program
-            | Source::Unspecified => false,
+            Source::File(path) => Path::parts(scope).next().is_some_and(|root| {
+                self.package_overrides
+                    .iter()
+                    .any(|(name, dir)| name.as_str() == root && path.starts_with(dir))
+            }),
+            Source::Netidx(_) | Source::Program | Source::Unspecified => false,
         }
     }
 
@@ -1486,6 +1498,7 @@ impl Env {
             kept_impls: self.kept_impls.fork(),
             poly_binds: self.poly_binds.fork(),
             package_roots: self.package_roots.fork(),
+            package_overrides: self.package_overrides.clone(),
             block_types: self.block_types.clone(),
             ide: self.ide.fork(),
             lexical: self.lexical.clone(),
@@ -1513,6 +1526,7 @@ impl Env {
             kept_impls,
             poly_binds,
             package_roots,
+            package_overrides: _,
             block_types: _,
             ide,
             unsettled: _,
@@ -4152,6 +4166,7 @@ impl Env {
             poly_binds,
             // a package stays registered across its recheck
             package_roots: _,
+            package_overrides: _,
             // each load names its blocks apart
             block_types: _,
             ide: _,

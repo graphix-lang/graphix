@@ -14,6 +14,7 @@
 //! client's.
 
 use graphix_lsp::uri::uri_to_path;
+use graphix_package::SourcePackage;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     notification::{self as notif, Notification as _},
@@ -60,6 +61,30 @@ impl Client {
     pub fn start(files: &[(&str, &str)]) -> Self {
         let mut t = Self::queued(files);
         t.initialize();
+        t
+    }
+
+    /// Write `files` under a fresh root and start a server with `--package` mounts.
+    pub fn start_with_packages(
+        files: &[(&str, &str)],
+        packages: Vec<SourcePackage>,
+    ) -> Self {
+        let mut t = Self::queued(files);
+        let id = t.queue_initialize();
+        t.start_server_with_packages(packages);
+        t.response::<req::Initialize>(id);
+        t
+    }
+
+    /// Write `files` under a fresh root and start a server mounting that root
+    /// itself as `--package <name>=<root>`.
+    pub fn start_as_source_package(name: &str, files: &[(&str, &str)]) -> Self {
+        let mut t = Self::queued(files);
+        let spec = format!("{name}={}", t.root.display());
+        let sp = SourcePackage::parse(&spec).unwrap();
+        let id = t.queue_initialize();
+        t.start_server_with_packages(vec![sp]);
+        t.response::<req::Initialize>(id);
         t
     }
 
@@ -132,13 +157,18 @@ impl Client {
     /// cannot have read one of them, so what is queued behind a message
     /// the server answers is what the test queued after it.
     pub fn start_server(&mut self) {
+        self.start_server_with_packages(Vec::new());
+    }
+
+    fn start_server_with_packages(&mut self, packages: Vec<SourcePackage>) {
         let pending = self.pending.take().expect("the server is already running");
         for msg in pending {
             self.conn.sender.send(msg).unwrap();
         }
         let conn = self.server_conn.take().expect("the server is already running");
-        self.server =
-            Some(thread::spawn(move || graphix_shell::lsp_backend::serve(conn)));
+        self.server = Some(thread::spawn(move || {
+            graphix_shell::lsp_backend::serve_with_packages(conn, packages)
+        }));
     }
 
     pub fn path(&self, file: &str) -> PathBuf {

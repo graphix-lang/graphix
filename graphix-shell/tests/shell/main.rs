@@ -49,6 +49,7 @@ mod script_scope;
 mod seqq_nested_credit;
 mod shared_bodies;
 mod sig_imports;
+mod source_packages;
 mod standing_bottom_logs;
 mod swallowed_error_logs;
 mod task_audit;

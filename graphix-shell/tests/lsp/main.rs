@@ -1742,3 +1742,70 @@ println(\"[r]\")
         got.len()
     );
 }
+
+/// `--package` mounts a pure-Graphix directory as a package root in the LSP:
+/// consumers hover and jump into it without `mod mylib;`, and opening the
+/// package's own `mod.gx` / submodules checks them under its package scope.
+#[test]
+fn source_package_hover_and_package_scope() {
+    let pkg_dir = tempfile::tempdir().unwrap();
+    let pkg = pkg_dir.path().join("mylib");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("mod.gxi"),
+        "val prefix: string;\nmod sub;\nval greet: fn(who: string) -> string;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("mod.gx"),
+        "let prefix = \"hi\";\nmod sub;\nlet greet = |who| \"[prefix], [who]\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("sub.gx"),
+        "let tagged = |s: string| -> string \"[package::prefix]:[s]\";\n",
+    )
+    .unwrap();
+    let sp = graphix_package::SourcePackage::parse(&format!("mylib={}", pkg.display()))
+        .unwrap();
+
+    // Consumer project using `mylib` without `mod mylib;`.
+    let mut c = Client::start_with_packages(
+        &[(
+            "main.gx",
+            "let a = mylib::greet(\"world\");\nlet b = mylib::sub::tagged(\"x\");\nprintln(\"[a] [b]\")\n",
+        )],
+        vec![sp.clone()],
+    );
+    c.open("main.gx");
+    assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
+    hover_is(&mut c, "mylib::|greet", "mylib::greet: fn(who: string) -> string");
+    hover_is(
+        &mut c,
+        "mylib::sub::|tagged",
+        "mylib::sub::tagged: fn(s: string) -> string",
+    );
+    hover_is(&mut c, "let |a =", "a: string");
+
+    // Opening the pure-Graphix package itself (no Cargo.toml) checks `mod.gx`
+    // and `sub.gx` under scope `/mylib` so `package::prefix` resolves cleanly.
+    let mut c2 = Client::start_as_source_package(
+        "mylib",
+        &[
+            (
+                "mod.gxi",
+                "val prefix: string;\nmod sub;\nval greet: fn(who: string) -> string;\n",
+            ),
+            (
+                "mod.gx",
+                "let prefix = \"hi\";\nmod sub;\nlet greet = |who| \"[prefix], [who]\";\n",
+            ),
+            ("sub.gx", "let tagged = |s: string| -> string \"[package::prefix]:[s]\";\n"),
+        ],
+    );
+    c2.open("sub.gx");
+    assert_eq!(c2.files_with_diagnostics(), Vec::<String>::new());
+    let got = c2.hover("sub.gx", "package::|prefix");
+    let sig = got.as_deref().and_then(|h| h.lines().nth(1));
+    assert_eq!(sig, Some("package::prefix: string"), "hover: {got:?}");
+}
