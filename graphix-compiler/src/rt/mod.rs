@@ -523,13 +523,7 @@ enum ToGX {
 #[derive(Debug, Clone)]
 pub enum GXEvent {
     Updated(ExprId, Value),
-    // CR claude for claude: [perf/medium] Env inline makes every GXEvent 968 bytes
-    // (Value is 16, ExprId 8). Every Updated event in every batch, every move out of
-    // the subscriber's drain, and every Vec the batch pool keeps pays 40 times the
-    // payload, though only a Delete makes an Env event. Box it: `Env(Box<Env>)`, then
-    // adjust graphix-shell's process_batch arm. probe:
-    // design/review-2026-11-16/repro/rt-handle-contracts.rs (review_event_size) (rt-03)
-    Env(Env),
+    Env(Box<Env>),
     /// The runtime went idle after a [`GXHandle::notify_idle`]: every
     /// update of the cycles before it came before it.
     Idle,
@@ -1340,5 +1334,19 @@ impl GXConfig {
             aborted,
             _gone: gone_tx,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gx_event_stays_small() {
+        assert!(
+            std::mem::size_of::<GXEvent>() <= 32,
+            "GXEvent grew to {} bytes",
+            std::mem::size_of::<GXEvent>()
+        );
     }
 }
