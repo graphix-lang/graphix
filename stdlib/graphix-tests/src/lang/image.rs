@@ -6,17 +6,19 @@ use crate::{TEST_REGISTER, init};
 use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
-use graphix_compiler::rt::{CompRes, GXEvent, GXHandle, RegistrationImage};
+use graphix_compiler::rt::{
+    CompRes, GXConfigBuilder, GXEvent, GXHandle, RegistrationImage,
+};
 use graphix_compiler::{
-    CFlag, ParMode, PrintFlag,
+    BitFlags, CFlag, ParMode, PrintFlag,
     env::Env,
-    expr::{Load, VfsEntry, VfsResolver},
+    expr::{Load, ModuleResolver, VfsEntry, VfsResolver},
     format_with_flags,
     image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
     typ::Type,
 };
 use graphix_package_core::testing::{
-    self, Mode, PackageRef, Root, TestCtx, config, fixture_runtime,
+    self, Mode, PackageRef, Root, TestCtx, TestState, config, fixture_runtime,
 };
 use netidx::publisher::Value;
 use netidx_core::pack::Pack;
@@ -323,33 +325,77 @@ let rec k = |n: i64| -> i64 select n { 0 => 0, _ => n + array::fold(array::map([
     Ok(())
 }
 
-/// `program` compiled cold with fusion on and restored from its image
-/// produces the same values, the restored runtime running its kernels:
-/// the values.
-async fn kernels_restore(program: &str) -> Result<Vec<Value>> {
-    let (tx, mut cold_rx) = mpsc::channel(10);
+type EventsRx = mpsc::Receiver<GPooled<Vec<GXEvent>>>;
+
+async fn start_cold_cfg(
+    cfg: GXConfigBuilder,
+    program: &str,
+    flags: BitFlags<CFlag>,
+) -> Result<(TestCtx, Bytes)> {
     let (reg_tx, _reg_rx) = oneshot::channel();
     let (prog_tx, prog_rx) = oneshot::channel();
-    let cold = TestCtx::start(
-        config(tx, TEST_REGISTER, vec![], |_| {})?
-            .flags(Default::default())
+    let ctx = TestCtx::start(
+        cfg.flags(flags)
             .registration(RegistrationImage::save(reg_tx))
             .program(Load::Text(program.into()))
             .program_image(prog_tx),
     )
     .await?;
     let image = prog_rx.await??.image;
+    Ok((ctx, image))
+}
+
+async fn start_warm_cfg(
+    cfg: GXConfigBuilder,
+    image: Bytes,
+    flags: BitFlags<CFlag>,
+    fallback: Option<&str>,
+) -> Result<TestCtx> {
+    let cfg = cfg.flags(flags).registration(RegistrationImage::load(image));
+    let cfg = match fallback {
+        Some(program) => cfg.program(Load::Text(program.into())),
+        None => cfg,
+    };
+    TestCtx::start(cfg).await
+}
+
+async fn start_cold(
+    program: &str,
+    flags: BitFlags<CFlag>,
+    resolvers: Vec<std::sync::Arc<dyn ModuleResolver>>,
+    setup: impl FnOnce(&mut TestState) + Send + 'static,
+) -> Result<(TestCtx, EventsRx, Bytes)> {
+    let (tx, rx) = mpsc::channel(10);
+    let cfg = config(tx, TEST_REGISTER, resolvers, setup)?;
+    let (ctx, image) = start_cold_cfg(cfg, program, flags).await?;
+    Ok((ctx, rx, image))
+}
+
+async fn start_warm(
+    image: Bytes,
+    flags: BitFlags<CFlag>,
+    resolvers: Vec<std::sync::Arc<dyn ModuleResolver>>,
+    fallback: Option<&str>,
+    setup: impl FnOnce(&mut TestState) + Send + 'static,
+) -> Result<(TestCtx, EventsRx)> {
+    let (tx, rx) = mpsc::channel(10);
+    let cfg = config(tx, TEST_REGISTER, resolvers, setup)?;
+    let ctx = start_warm_cfg(cfg, image, flags, fallback).await?;
+    Ok((ctx, rx))
+}
+
+/// `program` compiled cold with fusion on and restored from its image
+/// produces the same values, the restored runtime running its kernels:
+/// the values.
+async fn kernels_restore(program: &str) -> Result<Vec<Value>> {
+    let (cold, mut cold_rx, image) =
+        start_cold(program, BitFlags::empty(), vec![], |_| {}).await?;
     let stats = cold.rt.fusion_stats().await?;
     assert!(stats.fused > 0, "the program must fuse something: {stats:?}");
     let cold_values = first_values(&cold.rt, &mut cold_rx).await?;
     cold.shutdown().await;
-    let (tx, mut warm_rx) = mpsc::channel(10);
-    let warm = TestCtx::start(
-        config(tx, TEST_REGISTER, vec![], |_| {})?
-            .flags(Default::default())
-            .registration(RegistrationImage::load(image)),
-    )
-    .await?;
+    let (warm, mut warm_rx) =
+        start_warm(image, BitFlags::empty(), vec![], None, |_| {}).await?;
     // the root's owner; dropping it deletes the program
     let _program = warm.rt.program().await?.expect("the program restored");
     let warm_values = first_values(&warm.rt, &mut warm_rx).await?;
@@ -396,52 +442,33 @@ async fn session(program: &str, image: Option<Bytes>, par: ParMode) -> Result<Se
 }
 
 /// [`session`] as `run` says, under an activation budget, when given.
-// CR claude for claude: [structure/low] Seven tests (`kernels_restore`,
-// `fused_program_image`, `program_image_restores_builtins`,
-// `a_restored_module_hears_its_interface`,
-// `a_restored_module_dropped_is_declared_again`,
-// `a_restored_interface_pair_calls_what_was_written`,
-// `a_restored_static_call_holds_its_callee_while_it_lives`) copy the cold start and the
-// warm start this function builds. They do so because it fixes `FusionDisabled` and no
-// resolvers and keeps the runtime to itself. Split it into a cold start and a warm
-// start that take flags and resolvers and return the live runtime, and have this
-// function and the seven tests call them. Found by reading; not run.
-// (tests-interfaces-image-10)
 async fn session_with(
     program: &str,
     run: Run,
     par: ParMode,
     budget: Option<u64>,
 ) -> Result<Session> {
-    let (tx, mut rx) = mpsc::channel(10);
-    let (reg_tx, _reg_rx) = oneshot::channel();
-    let (prog_tx, prog_rx) = oneshot::channel();
-    let cfg = config(tx, TEST_REGISTER, vec![], move |ctx| {
+    let setup = move |ctx: &mut TestState| {
         ctx.control.set_par_mode(par);
         if let Some(b) = budget {
             ctx.control.set_activation_budget(b)
         }
-    })?
-    .flags(CFlag::FusionDisabled.into());
-    let source = Load::Text(program.into());
-    let cfg = match run {
-        Run::Cold => cfg
-            .program(source)
-            .registration(RegistrationImage::save(reg_tx))
-            .program_image(prog_tx),
+    };
+    let flags: BitFlags<CFlag> = CFlag::FusionDisabled.into();
+    let (ctx, mut rx, written) = match run {
+        Run::Cold => {
+            let (ctx, rx, image) = start_cold(program, flags, vec![], setup).await?;
+            (ctx, rx, Some(image))
+        }
         Run::Warm(image) => {
-            drop(prog_tx);
-            cfg.registration(RegistrationImage::load(image))
+            let (ctx, rx) = start_warm(image, flags, vec![], None, setup).await?;
+            (ctx, rx, None)
         }
         Run::WarmOrCold(image) => {
-            drop(prog_tx);
-            cfg.program(source).registration(RegistrationImage::load(image))
+            let (ctx, rx) =
+                start_warm(image, flags, vec![], Some(program), setup).await?;
+            (ctx, rx, None)
         }
-    };
-    let ctx = TestCtx::start(cfg).await?;
-    let written = match prog_rx.await {
-        Ok(image) => Some(image?.image),
-        Err(_) => None,
     };
     let compiled = ctx.rt.program().await?.expect("the program compiled or restored");
     let values = first_values(&ctx.rt, &mut rx).await?;
@@ -770,16 +797,8 @@ async fn program_image_restores_fork_control() -> Result<()> {
     assert_eq!(cold_program.exprs[0].output, warm_program.exprs[0].output);
     assert_eq!(cold_values, warm_values);
     // Auto forks none of this program without its attributes
-    // CR claude for claude: [test-gap/low] `> 0` holds as long as one of the three
-    // attributes survives: the tuple's `#[parallel]` alone forks. So a warm start that
-    // dropped the attribute on `double`'s expression and on `triple`'s let still
-    // passes, though the test claims all three restore. Every fork point here is under
-    // `#[parallel]` (which forks whatever the cost model says) or `#[serial]`, so
-    // assert `warm_forks == cold_forks`, as `warm_fork_point_keeps_its_verdict` does.
-    // If the root's own forks make the session totals unstable, count the program's
-    // forks apart from them. Found by reading; not run. (tests-interfaces-image-06)
     assert!(cold_forks > 0, "the cold run forked nothing");
-    assert!(warm_forks > 0, "the warm run lost the attributes");
+    assert_eq!(warm_forks, cold_forks, "the warm run lost fork control");
     Ok(())
 }
 
@@ -1070,18 +1089,8 @@ let e = is_err(n);
 
 #[tokio::test]
 async fn program_image_restores_builtins() -> Result<()> {
-    let (tx, mut cold_rx) = mpsc::channel(10);
-    let (reg_tx, _reg_rx) = oneshot::channel();
-    let (prog_tx, prog_rx) = oneshot::channel();
-    let cold = TestCtx::start(
-        config(tx, TEST_REGISTER, vec![], |_| {})?
-            .flags(CFlag::FusionDisabled.into())
-            .registration(RegistrationImage::save(reg_tx))
-            .program(Load::Text(BUILTINS.into()))
-            .program_image(prog_tx),
-    )
-    .await?;
-    let image = prog_rx.await??.image;
+    let flags: BitFlags<CFlag> = CFlag::FusionDisabled.into();
+    let (cold, mut cold_rx, image) = start_cold(BUILTINS, flags, vec![], |_| {}).await?;
     let cold_values = first_values(&cold.rt, &mut cold_rx).await?;
     let last = cold_values.last().expect("the program produced its tuple");
     assert_eq!(
@@ -1089,13 +1098,7 @@ async fn program_image_restores_builtins() -> Result<()> {
         "[i64:5, i64:1, i64:5, i64:5, i64:5, i64:5, i64:5, i64:5, i64:5, i64:6, i64:7, \
          true, i64:42, f64:4., false, i64:5]"
     );
-    let (tx, mut warm_rx) = mpsc::channel(10);
-    let warm = TestCtx::start(
-        config(tx, TEST_REGISTER, vec![], |_| {})?
-            .flags(CFlag::FusionDisabled.into())
-            .registration(RegistrationImage::load(image)),
-    )
-    .await?;
+    let (warm, mut warm_rx) = start_warm(image, flags, vec![], None, |_| {}).await?;
     // the root's owner; dropping it deletes the program
     let _program = warm.rt.program().await?.expect("the program restored");
     let warm_values = first_values(&warm.rt, &mut warm_rx).await?;
@@ -1173,28 +1176,12 @@ async fn a_restored_module_hears_its_interface() -> Result<()> {
         "mod m; let n = 0; select n { k if k < 3 => n <- k + 1, _ => never() }; \
          *m::x <- n ~ n * 10; m::y"
     );
-    let (tx, mut cold_rx) = mpsc::channel(10);
-    let (reg_tx, _reg_rx) = oneshot::channel();
-    let (prog_tx, prog_rx) = oneshot::channel();
-    let cold = TestCtx::start(
-        config(tx, TEST_REGISTER, files(), |_| {})?
-            .flags(CFlag::FusionDisabled.into())
-            .registration(RegistrationImage::save(reg_tx))
-            .program(Load::Text(program))
-            .program_image(prog_tx),
-    )
-    .await?;
-    let image = prog_rx.await??.image;
+    let flags: BitFlags<CFlag> = CFlag::FusionDisabled.into();
+    let (cold, mut cold_rx, image) = start_cold(&program, flags, files(), |_| {}).await?;
     let cold_values = first_values(&cold.rt, &mut cold_rx).await?;
     assert_eq!(cold_values.last(), Some(&Value::I64(31)), "{cold_values:?}");
     cold.shutdown().await;
-    let (tx, mut warm_rx) = mpsc::channel(10);
-    let warm = TestCtx::start(
-        config(tx, TEST_REGISTER, files(), |_| {})?
-            .flags(CFlag::FusionDisabled.into())
-            .registration(RegistrationImage::load(image)),
-    )
-    .await?;
+    let (warm, mut warm_rx) = start_warm(image, flags, files(), None, |_| {}).await?;
     // the root's owner; dropping it deletes the program
     let _program = warm.rt.program().await?.expect("the program restored");
     assert_eq!(cold_values, first_values(&warm.rt, &mut warm_rx).await?);
@@ -1228,25 +1215,12 @@ async fn a_restored_module_dropped_is_declared_again() -> Result<()> {
     };
     let program = literal!("mod m; json::write_str(m::make(3))$");
     let expected = [Value::String(literal!("{\"C\":30}"))];
-    let (tx, mut cold_rx) = mpsc::channel(10);
-    let (reg_tx, _reg_rx) = oneshot::channel();
-    let (prog_tx, prog_rx) = oneshot::channel();
-    let cold = TestCtx::start(
-        config(tx, TEST_REGISTER, files(), |_| {})?
-            .registration(RegistrationImage::save(reg_tx))
-            .program(Load::Text(program.clone()))
-            .program_image(prog_tx),
-    )
-    .await?;
-    let image = prog_rx.await??.image;
+    let (cold, mut cold_rx, image) =
+        start_cold(&program, BitFlags::empty(), files(), |_| {}).await?;
     assert_eq!(first_values(&cold.rt, &mut cold_rx).await?, expected);
     cold.shutdown().await;
-    let (tx, mut warm_rx) = mpsc::channel(10);
-    let warm = TestCtx::start(
-        config(tx, TEST_REGISTER, files(), |_| {})?
-            .registration(RegistrationImage::load(image)),
-    )
-    .await?;
+    let (warm, mut warm_rx) =
+        start_warm(image, BitFlags::empty(), files(), None, |_| {}).await?;
     assert!(warm.rt.env_stats().await?.restored, "the warm runtime compiled cold");
     let restored = warm.rt.program().await?.expect("the program restored");
     assert_eq!(first_values(&warm.rt, &mut warm_rx).await?, expected);
@@ -1273,7 +1247,7 @@ async fn a_restored_interface_pair_calls_what_was_written() -> Result<()> {
         (&[("/test.gx", ROOT_WRITE_BEFORE_A_LOAD)], Value::I64(101)),
         (&A_WRITE_IN_A_SLEEPING_ARM.files(), Value::String("101 101".into())),
     ];
-    let fused = graphix_compiler::BitFlags::empty();
+    let fused = BitFlags::empty();
     let walked = CFlag::FusionDisabled.into();
     for ((fixture, expected), flags) in
         fixtures.iter().flat_map(|f| [(f, fused), (f, walked)])
@@ -1288,31 +1262,15 @@ async fn a_restored_interface_pair_calls_what_was_written() -> Result<()> {
             });
             vec![VfsResolver::new(ahash::AHashMap::from_iter(files))]
         };
-        let (tx, mut cold_rx) = mpsc::channel(10);
-        let (reg_tx, _reg_rx) = oneshot::channel();
-        let (prog_tx, prog_rx) = oneshot::channel();
-        let cold = TestCtx::start(
-            config(tx, TEST_REGISTER, files(), |_| {})?
-                .flags(flags)
-                .registration(RegistrationImage::save(reg_tx))
-                .program(Load::Text(program.clone()))
-                .program_image(prog_tx),
-        )
-        .await?;
-        let image = prog_rx.await??.image;
+        let (cold, mut cold_rx, image) =
+            start_cold(&program, flags, files(), |_| {}).await?;
         assert_eq!(
             first_values(&cold.rt, &mut cold_rx).await?,
             [expected.clone()],
             "{root} cold"
         );
         cold.shutdown().await;
-        let (tx, mut warm_rx) = mpsc::channel(10);
-        let warm = TestCtx::start(
-            config(tx, TEST_REGISTER, files(), |_| {})?
-                .flags(flags)
-                .registration(RegistrationImage::load(image)),
-        )
-        .await?;
+        let (warm, mut warm_rx) = start_warm(image, flags, files(), None, |_| {}).await?;
         assert!(
             warm.rt.env_stats().await?.restored,
             "{root}: the warm runtime compiled cold"
@@ -1361,21 +1319,13 @@ async fn a_restored_env_keeps_the_runtimes_lsp_mode() -> Result<()> {
 /// its statement and reaches the body's `count`.
 #[tokio::test]
 async fn imaged_body_reads_are_registered() -> Result<()> {
-    // CR claude for claude: [test-gap/low] Two timers (150 ms, 300 ms) order the arm's
-    // entry after g's write; neither event derives from the other. A runtime stalled
-    // across both deadlines takes both writes in one cycle, and then g fires in the
-    // entry's cycle. The stale read of g that the comment names is not exercised, yet
-    // the test still passes, and it spends 300 ms a session. Derive the entry from the
-    // write (`sel <- g ~ 1`, or one counter driving both) so each event follows from
-    // the one before it. The same holds for `nested_imaged_body_reads_are_registered`.
-    // Found by reading; not run. (tests-interfaces-image-07)
     let program = r#"
-        let to_b = sys::time::timer(duration:300.ms, false);
-        let sel = 0;
-        sel <- to_b ~ 1;
-        let gt = sys::time::timer(duration:150.ms, false);
+        let tick = 0;
+        tick <- select tick { 0 => 1, _ => never() };
         let g: i64 = never();
-        g <- gt ~ 42;
+        g <- select tick { 1 => 42, _ => never() };
+        let sel = 0;
+        sel <- g ~ 1;
         let late: i64 = never();
         late <- select sel { 1 => 7, _ => never() };
         let f = |x: i64| -> string "[x] [g] [count(late)]";
@@ -1395,12 +1345,12 @@ async fn imaged_body_reads_are_registered() -> Result<()> {
 #[tokio::test]
 async fn nested_imaged_body_reads_are_registered() -> Result<()> {
     let program = r#"
-        let to_b = sys::time::timer(duration:300.ms, false);
-        let sel = 0;
-        sel <- to_b ~ 1;
-        let gt = sys::time::timer(duration:150.ms, false);
+        let tick = 0;
+        tick <- select tick { 0 => 1, _ => never() };
         let g: i64 = never();
-        g <- gt ~ 42;
+        g <- select tick { 1 => 42, _ => never() };
+        let sel = 0;
+        sel <- g ~ 1;
         let late: i64 = never();
         late <- select sel { 1 => 7, _ => never() };
         let f = |x: i64| -> string "[x] [g] [count(late)]";
@@ -1416,18 +1366,8 @@ async fn nested_imaged_body_reads_are_registered() -> Result<()> {
 
 /// The program image `program` writes, compiled with fusion on.
 async fn fused_program_image(program: &str) -> Result<Bytes> {
-    let (tx, _rx) = mpsc::channel(10);
-    let (reg_tx, _reg_rx) = oneshot::channel();
-    let (prog_tx, prog_rx) = oneshot::channel();
-    let ctx = TestCtx::start(
-        config(tx, TEST_REGISTER, vec![], |_| {})?
-            .flags(Default::default())
-            .registration(RegistrationImage::save(reg_tx))
-            .program(Load::Text(program.into()))
-            .program_image(prog_tx),
-    )
-    .await?;
-    let image = prog_rx.await??.image;
+    let (ctx, _rx, image) =
+        start_cold(program, BitFlags::empty(), vec![], |_| {}).await?;
     ctx.shutdown().await;
     Ok(image)
 }
@@ -1439,7 +1379,7 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
 /// each carry their holds.
 #[tokio::test]
 async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> {
-    let cfg_with_f = |tx| -> Result<graphix_compiler::rt::GXConfigBuilder> {
+    let cfg_with_f = |tx| -> Result<GXConfigBuilder> {
         let mut ctx = graphix_compiler::rt::GXRt::new_state()?;
         let (modules, root) =
             graphix_package::register_packages(&mut ctx, TEST_REGISTER.iter().copied())?;
@@ -1449,7 +1389,7 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
             .root(root)
             .resolvers(vec![modules]))
     };
-    let fused = graphix_compiler::BitFlags::empty();
+    let fused = BitFlags::empty();
     let walked = CFlag::FusionDisabled.into();
     for (program, flags) in [
         ("f(\"abc\")", walked),
@@ -1463,17 +1403,7 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
         ("{ let g = |s: string| -> i64 f(s) + 1; g(\"abc\") }", fused),
     ] {
         let (tx, _rx) = mpsc::channel(10);
-        let (reg_tx, _reg_rx) = oneshot::channel();
-        let (prog_tx, prog_rx) = oneshot::channel();
-        let cold = TestCtx::start(
-            cfg_with_f(tx)?
-                .flags(flags)
-                .registration(RegistrationImage::save(reg_tx))
-                .program(Load::Text(program.into()))
-                .program_image(prog_tx),
-        )
-        .await?;
-        let image = prog_rx.await??.image;
+        let (cold, image) = start_cold_cfg(cfg_with_f(tx)?, program, flags).await?;
         assert_eq!(
             cold.rt.fusion_stats().await?.fused > 0,
             flags.is_empty(),
@@ -1481,10 +1411,7 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
         );
         cold.shutdown().await;
         let (tx, _rx) = mpsc::channel(10);
-        let warm = TestCtx::start(
-            cfg_with_f(tx)?.flags(flags).registration(RegistrationImage::load(image)),
-        )
-        .await?;
+        let warm = start_warm_cfg(cfg_with_f(tx)?, image, flags, None).await?;
         assert!(
             warm.rt.env_stats().await?.restored,
             "{program}: the warm runtime compiled cold"

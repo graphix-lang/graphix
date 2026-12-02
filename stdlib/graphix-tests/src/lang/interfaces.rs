@@ -333,22 +333,11 @@ run!(
     "#
 ; FuseExpect::None);
 
-// A signature's union beside a function-typed parameter pairs with its
-// implementation's. Whether a crossed pairing waits for the parameters after
-// it, which only a union of two variables of the signature asks, is unpinned:
-// a union of two bare variables is refused, and one of members holding them
-// is formal-union-nested-01.
-// CR claude for claude: [readability/low] The name says the pairing waits for later
-// parameters, while the comment above says that question is unpinned and CLAUDE.md says
-// nothing waits for a later argument. What the fixture pins is a union with one
-// variable member (`['a, string]` against `['d, string]`) pairing with its
-// implementation's, which waits for nothing. Rename it for that
-// (`union_with_one_variable_member_pairs_with_its_implementations`) and drop the
-// finding id `formal-union-nested-01` from the comment. Found by reading; not run.
-// (tests-interfaces-image-08)
+// A signature's union with one variable member pairs with its
+// implementation's beside a function-typed parameter.
 run!(
-    union_pairing_waits_for_later_parameters,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(0))),
+    union_with_one_variable_member_pairs_with_its_implementations,
+    is(Value::I64(0)),
     "/test.gx" => r#"
         mod inner;
         let result = inner::f(1, |n: i64| n, 1, "s")
@@ -1034,34 +1023,27 @@ run!(
     "#
 ; FuseExpect::Jit);
 
-// An interface-only type declared after a `val` the implementation binds
+// An interface-only `mod` declared after a `val` the implementation binds
 // by destructuring lands after that `let`, where the body can name it.
-// CR claude for claude: [test-gap/medium] This fixture cannot fail for the anchoring
-// its comment names. A gxi-only `type` needs no value and goes ahead of the whole body
-// (`resolver::needs_no_value`): T is in force above `let (a, c)` (a cast to T there
-// checks), and `let b: T` reads it wherever it lands. What places a gxi-only `mod` or
-// `use` after the val it follows is the destructuring anchor (`Anchor::of_expr`
-// collecting a pattern's names), and nothing pins it. Give the fixture gxi `val a: i64;
-// mod l; val w: i64; val c: i64` over `let (a, c) = (1, 1); let w = l::z + 1`; it is
-// refused "l::z not defined" when the anchor is missed. Fix the comment to match.
-// probe: design/review-2026-11-16/repro/tests-interfaces-image-type-not-anchored.sh
-// (tests-interfaces-image-03)
 run!(
-    interface_type_anchored_after_destructuring,
-    is(Value::I64(3)),
+    interface_mod_anchored_after_destructuring,
+    is(Value::I64(4)),
     "/test.gx" => r#"
         mod inner;
-        let result = inner::a + inner::c + inner::b
+        let result = inner::a + inner::c + inner::w
     "#,
     "/test/inner.gxi" => r#"
         val a: i64;
-        type T = i64;
-        val b: T;
+        mod l;
+        val w: i64;
         val c: i64
     "#,
     "/test/inner.gx" => r#"
         let (a, c) = (1, 1);
-        let b: T = 1
+        let w = l::z + 1
+    "#,
+    "/test/inner/l.gx" => r#"
+        let z = 1
     "#
 ; FuseExpect::Jit);
 
@@ -1645,7 +1627,7 @@ run!(
 
 run!(
     a_wider_bound_met_through_a_later_bound_holds,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a.len() == 1),
+    prints(r#"[["s"]]"#),
     "/test.gx" => "mod m; let result = m::f([[\"s\"]])",
     "/test/m.gxi" => "val f: fn<'a: Array<'z>, 'b: Array<'a>, 'z: [i64, string]>(x: 'b) -> 'b;",
     "/test/m.gx" => "let f = 'p: Array<'r>, 'q: Array<'p>, 'r: [i64, string, f64] |x: 'q| -> 'q x"
@@ -2595,7 +2577,7 @@ run!(
 
 run!(
     each_declared_conjunct_of_a_bound_holds,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a.len() == 1),
+    prints(r#"["s"]"#),
     "/test.gx" => "mod m; let result = m::f([\"s\"])",
     "/test/m.gxi" => "val f: fn<'a: [i64, string], 'b: Array<'a>>(x: 'b) -> 'b;",
     "/test/m.gx" => "let f = 'p: [i64, string], 'r: [i64, string, f64], 'q: Array<'p> + Array<'r> |x: 'q| -> 'q x"
