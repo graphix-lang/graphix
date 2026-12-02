@@ -2,8 +2,8 @@
 //! guarded walks run on heap segments and the parser refuses an AST
 //! deeper than `parser::max_nesting()`, so a deep program is a compile
 //! error. What the parser admits is checked, run with fusion on and off,
-//! run restored from an image, run as a called lambda's body (which fuses)
-//! and formatted.
+//! run restored from an image, run as a called lambda's body (which fuses
+//! pure shapes) and formatted.
 //!
 //! Each case runs in a child process on a small stack (an overflow
 //! aborts, so it cannot be caught in-process). The child
@@ -25,6 +25,7 @@ use std::{
     env,
     fmt::Write,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -35,10 +36,7 @@ mod common;
 #[cfg(target_os = "linux")]
 use {
     common::Instructions,
-    std::{
-        process::Output,
-        time::{Duration, Instant},
-    },
+    std::{process::Output, time::Duration},
 };
 
 const STACK: usize = 512 * 1024;
@@ -91,8 +89,54 @@ const MODE_VAR: &str = "GRAPHIX_DEEP_MODE";
 /// image, or run it as the body of a called lambda, which fuses.
 const MODES: [&str; 6] = ["check", "run", "nofusion", "fmt", "image", "twin"];
 
+/// Pure shapes whose twin call must fuse (`#[native] twin(1)`).
+const FUSED_TWINS: &[&str] = &[
+    "parens",
+    "array",
+    "maplit",
+    "slicepat",
+    "tuple",
+    "structlit",
+    "variant",
+    "call",
+    "block",
+    "field",
+    "index",
+    "interp",
+    "tuplepat",
+    "select",
+    "qop",
+    "list",
+    "listpat",
+    "variantpat",
+    "structpat",
+    "orpat",
+    "tupleidx",
+    "mapidx",
+    "slice",
+    "structwith",
+    "parenchain",
+    "lambdachain",
+    "neg",
+    "not",
+    "abstract",
+    "flattype",
+    "calleechain",
+];
+
+/// Name bound by the last `let` statement in `body`, if the last line is a `let`.
+fn last_let_name<'a>(body: &[&'a str]) -> Option<&'a str> {
+    let last = body.last()?.trim_start();
+    let rest = last.strip_prefix("let ")?;
+    let rest = rest.strip_prefix("rec ").unwrap_or(rest).trim_start();
+    let end =
+        rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+    (end > 0).then_some(&rest[..end])
+}
+
 /// The program a child of `mode` compiles: a twin's typedefs stay at the
-/// top level.
+/// top level, and the twin returns the last `let`'s binding (or trailing
+/// expression) so the nest is live in the fused region.
 fn source(shape: &str, d: usize, mode: &str) -> String {
     let program = program(shape, d);
     match mode {
@@ -100,21 +144,20 @@ fn source(shape: &str, d: usize, mode: &str) -> String {
             let (types, body): (Vec<&str>, Vec<&str>) =
                 program.lines().partition(|l| l.starts_with("type "));
             let types: String = types.iter().map(|t| format!("{t}\n")).collect();
-            // CR claude for claude: [test-gap/medium] The twin mode does not fuse the
-            // nest it is meant to cover. `source` wraps the program as `|z| {
-            // <program>; z }`, and every `let x = <deep>` shape leaves `x` unused, so
-            // the fused region drops it. GRAPHIX_DUMP_CLIF of the twin is the same size
-            // at depth 10 and at depth 200 for parens, array, tuple, structlit, variant
-            // and select; returning `x` instead makes it grow with the depth. So for
-            // these nests no mode runs lowering or the JIT emitter on the small stack
-            // (only `call`, `lambdachain` and `calleechain` reach them), and an
-            // overflow there would go unseen. Fix: end the twin's body with the name
-            // the program's last `let` binds, and assert that the twin fused
-            // (`#[native]` on the pure shapes, or a fusion count). Correct the header's
-            // "(which fuses)" until it does. probe:
-            // design/review-2026-11-16/repro/tests-shell-compiler-a-twin-never-fuses-the-nest.sh
-            // (tests-shell-compiler-a-01)
-            format!("{types}let twin = |z| {{\n{};\nz\n}};\ntwin(1)", body.join("\n"))
+            let call = if FUSED_TWINS.contains(&shape) {
+                "#[native] twin(1)"
+            } else {
+                "twin(1)"
+            };
+            match last_let_name(&body) {
+                Some(name) => format!(
+                    "{types}let twin = |z| {{\n{};\n{name}\n}};\n{call}",
+                    body.join("\n")
+                ),
+                None => {
+                    format!("{types}let twin = |z| {{\n{}\n}};\n{call}", body.join("\n"))
+                }
+            }
         }
         _ => program,
     }
@@ -806,14 +849,6 @@ fn completes_within(args: &[&str], program: &str, budget: u64) {
 /// others its modules) exits within `budget` instructions, its threads'
 /// together, with its stderr; one that passes the budget is killed.
 #[cfg(target_os = "linux")]
-// CR claude for claude: [risk/low] `exits_within` pipes the child's stderr but reads it
-// only after the child exits. A run that writes more than a pipe buffer (64 KiB) to
-// stderr, such as a future warning over 20,000 lets, blocks in write, retires no
-// instructions and is reported as a hang after 600 s. common::within_deadline already
-// drains both pipes on threads for this reason. Make `exits_within` use it, with its
-// poll loop also checking the instruction budget beside the deadline, instead of
-// keeping a second spawn-and-poll loop. Found by reading; not run.
-// (tests-shell-compiler-a-08)
 fn exits_within(args: &[&str], files: &[(&str, &str)], budget: u64) -> Output {
     let dir = tempfile::tempdir().expect("a dir for the program");
     for (name, text) in files {
@@ -821,11 +856,12 @@ fn exits_within(args: &[&str], files: &[(&str, &str)], budget: u64) -> Output {
     }
     let work = Instructions::count()
         .expect("count instructions (kernel.perf_event_paranoid must be 2 or lower)");
-    let start = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_graphix"))
+    let child = Command::new(env!("CARGO_BIN_EXE_graphix"))
         .args(args)
         .arg(dir.path().join(files[0].0))
         .env("XDG_CACHE_HOME", dir.path())
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env_remove("GRAPHIX_MODPATH")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -834,25 +870,14 @@ fn exits_within(args: &[&str], files: &[(&str, &str)], budget: u64) -> Output {
     let over = |done: u64| {
         format!("{args:?} retired {:.1}G instructions, over {:.1}G", gi(done), gi(budget))
     };
-    loop {
-        if child.try_wait().expect("wait for graphix").is_some() {
-            let out = child.wait_with_output().expect("graphix's output");
-            let done = work.read();
-            eprintln!("{args:?}: {:.1}G instructions of {:.1}G", gi(done), gi(budget));
-            assert!(done <= budget, "{}", over(done));
-            break out;
-        }
+    let out = common::within_deadline_and(child, HANG, || {
         let done = work.read();
-        if done > budget || start.elapsed() > HANG {
-            let _ = child.kill();
-            let _ = child.wait();
-            match done > budget {
-                true => panic!("{}", over(done)),
-                false => panic!("{args:?} ran past {HANG:?}"),
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+        (done > budget).then(|| over(done))
+    });
+    let done = work.read();
+    eprintln!("{args:?}: {:.1}G instructions of {:.1}G", gi(done), gi(budget));
+    assert!(done <= budget, "{}", over(done));
+    out
 }
 
 /// `n` instructions in billions.
@@ -861,9 +886,6 @@ fn gi(n: u64) -> f64 {
     n as f64 / BILLION as f64
 }
 
-/// A type as deep as the program is long checks in time linear in the
-/// program: `flattype` at eight times `FLAT_DEPTH` checks well inside a
-/// budget a walk of each let's whole type blows several times over.
 /// Nested `try` blocks, each a lexical scope, check in time quadratic
 /// in their depth: a name's lookup consults its module's root once per
 /// scope chain, not once per level.
@@ -886,6 +908,9 @@ fn nested_trys_check_in_time() {
     checks_within(&program("trywith", 993), 250 * BILLION)
 }
 
+/// A type as deep as the program is long checks in time linear in the
+/// program: `flattype` at eight times `FLAT_DEPTH` checks well inside a
+/// budget a walk of each let's whole type blows several times over.
 #[test]
 #[cfg(target_os = "linux")]
 fn flat_type_chain_checks_in_linear_time() {
@@ -1528,20 +1553,9 @@ fn generic_pair_call_chains_build_in_time() {
 /// walks of the call and of its settle pass a ground cell by or read what
 /// it keeps of its binding. Its build at 320 links is held where it
 /// stands: an instance's elaboration and fusion still walk its resolved
-/// signature (call-dag-arg-walk-01).
+/// signature (`design/type_operation_scaling.md`).
 #[test]
 #[cfg(target_os = "linux")]
-// CR claude for claude: [style/low] These comments cite review ids that are no longer
-// in the tree: (call-dag-arg-walk-01) here and on
-// generic_pair_call_chains_share_their_resolutions, and (x-panics-02) on
-// swallowed_error_logs.rs's an_empty_rand_range_is_logged. The "9.5 G before" and "14.5
-// G before" on the select-arm cost tests narrate history. The limitation this comment
-// names still holds and is now tracked nowhere: a chain of generic pair calls builds in
-// quadratic time but checks in linear time (--expand --no-fusion: 0.28, 0.85 and 3.30 s
-// at 640, 1280 and 2560 links). Drop the ids and the "before" figures, and record the
-// quadratic build in design/ (or a CR) where someone will find it. probe:
-// design/review-2026-11-16/repro/tests-shell-compiler-a-pair-chain-elab-quadratic.sh
-// (tests-shell-compiler-a-10)
 fn generic_pair_call_chains_check_in_linear_time() {
     let program = |links| {
         chain(
@@ -1560,8 +1574,7 @@ fn generic_pair_call_chains_check_in_linear_time() {
 /// each link's whole argument once a call passes: a ground cell keeps
 /// its resolution, a written binding's instance of a ground cell that
 /// holds no function is that resolution, and a containment takes a
-/// ground cell over parts its resolution shares at once
-/// (call-dag-arg-walk-01).
+/// ground cell over parts its resolution shares at once.
 #[test]
 #[cfg(target_os = "linux")]
 fn generic_pair_call_chains_share_their_resolutions() {
@@ -2095,13 +2108,7 @@ fn deep_nesting_does_not_overflow() {
             .env("XDG_CACHE_HOME", cache.path().join(format!("{shape}-{depth}-{mode}")))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            // CR claude for claude: [readability/low] A failing child's message is
-            // thrown away. `run_child` prints the error ("{shape}@{depth} {mode}:
-            // ..."), and a stack overflow prints its own line, both to this null
-            // stderr, so the parent's report says only "Some(5), not Some(0)" or
-            // "None". Pipe stderr and put each failing child's text in its `failed`
-            // entry. Found by reading; not run. (tests-shell-compiler-a-09)
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn child")
     };
@@ -2114,28 +2121,54 @@ fn deep_nesting_does_not_overflow() {
         .chain([("chainbounds", CHAIN_DEPTH, "check")])
         .chain([("rigidchain", CHAIN_DEPTH, "check")])
         .collect();
-    let mut codes: HashMap<(&str, usize, &str), Option<i32>> = HashMap::new();
+    let mut results: HashMap<(&str, usize, &str), (Option<i32>, String)> = HashMap::new();
     for batch in cases.chunks(CONCURRENCY) {
-        let running: Vec<_> =
-            batch.iter().map(|&(s, d, m)| ((s, d, m), spawn(s, d, m))).collect();
-        for (case, mut child) in running {
-            codes.insert(case, child.wait().expect("wait child").code());
+        let running: Vec<_> = batch
+            .iter()
+            .map(|&(s, d, m)| {
+                let mut child = spawn(s, d, m);
+                let mut stderr = child.stderr.take().expect("piped stderr");
+                let drain = thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stderr.read_to_end(&mut buf);
+                    String::from_utf8_lossy(&buf).into_owned()
+                });
+                ((s, d, m), child, drain)
+            })
+            .collect();
+        for (case, mut child, drain) in running {
+            let code = child.wait().expect("wait child").code();
+            let err = drain.join().unwrap_or_default();
+            results.insert(case, (code, err));
         }
     }
     let mut failed: Vec<String> = vec![];
-    for (&(shape, depth, mode), code) in &codes {
+    for (&(shape, depth, mode), (code, err)) in &results {
         let want = match depth {
             REJECTED if FLAT_AT_REJECTED.contains(&shape) => continue,
             REJECTED => Some(REFUSED),
             _ => Some(0),
         };
         if *code != want {
-            failed.push(format!("{shape}@{depth} {mode}: {code:?}, not {want:?}"))
+            let tail = err.trim();
+            if tail.is_empty() {
+                failed.push(format!("{shape}@{depth} {mode}: {code:?}, not {want:?}"));
+            } else {
+                failed.push(format!(
+                    "{shape}@{depth} {mode}: {code:?}, not {want:?}\n{tail}"
+                ));
+            }
         }
     }
     for shape in FLAT_AT_REJECTED {
-        if codes[&(*shape, REJECTED, "check")].is_none() {
-            failed.push(format!("{shape}@{REJECTED}: killed by a signal"))
+        let (code, err) = &results[&(*shape, REJECTED, "check")];
+        if code.is_none() {
+            let tail = err.trim();
+            if tail.is_empty() {
+                failed.push(format!("{shape}@{REJECTED}: killed by a signal"));
+            } else {
+                failed.push(format!("{shape}@{REJECTED}: killed by a signal\n{tail}"));
+            }
         }
     }
     assert!(
@@ -2145,6 +2178,40 @@ fn deep_nesting_does_not_overflow() {
          than returning an error): {failed:#?}",
         failed.len(),
     );
+}
+
+/// Every pure shape's twin mode fuses its live nest (`#[native]` holds and
+/// CLIF grows with depth).
+#[test]
+fn twin_mode_fuses_nested_pure_shapes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clif_of = |shape: &str, depth: usize| {
+        let program = format!("{};\nsys::exit(0)\n", source(shape, depth, "twin"));
+        let ran = common::graphix(
+            dir.path(),
+            &program,
+            &["--no-cache"],
+            &[("GRAPHIX_DUMP_CLIF", "1")],
+        );
+        assert!(ran.status.success(), "{shape}@{depth}: {}\n{}", ran.status, ran.stderr);
+        assert!(
+            ran.stderr.lines().any(|l| l == ";; clif twin"),
+            "{shape}@{depth}: twin did not fuse:\n{}",
+            ran.stderr
+        );
+        ran.stderr.len()
+    };
+    for &shape in FUSED_TWINS {
+        let _ = clif_of(shape, 12);
+    }
+    for shape in ["parens", "array", "tuple", "structlit", "variant", "select"] {
+        let small = clif_of(shape, 5);
+        let big = clif_of(shape, 25);
+        assert!(
+            big > small * 2,
+            "{shape}: twin CLIF did not grow with depth ({small} at 5, {big} at 25)"
+        );
+    }
 }
 
 #[test]
@@ -2193,7 +2260,7 @@ fn select_over_tuple_arms_binding_a_name_checks_in_time() {
 /// A select whose arms pair a null part with a bind part for each key
 /// (`` `A(k, null) => k, `A(k, x) => 0 ``): the bound cells are one cell
 /// each, so the union of them is walked once a pair of arms, not merged
-/// member against member (3.8 G at 200 pairs, 9.5 G before).
+/// member against member.
 #[test]
 #[cfg(target_os = "linux")]
 fn select_over_variant_arms_pairing_null_and_a_name_checks_in_time() {
@@ -2208,8 +2275,7 @@ fn select_over_variant_arms_pairing_null_and_a_name_checks_in_time() {
 }
 
 /// [`select_over_variant_arms_pairing_null_and_a_name_checks_in_time`] over
-/// tuples, whose members the union holds apart (8.7 G at 200 pairs, 14.5 G
-/// before).
+/// tuples, whose members the union holds apart.
 #[test]
 #[cfg(target_os = "linux")]
 fn select_over_tuple_arms_pairing_null_and_a_name_checks_in_time() {

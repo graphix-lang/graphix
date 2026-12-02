@@ -145,7 +145,7 @@ sys::exit(resp ~ 0)
 }
 
 /// A rand range holding no value (an empty one, a float one included, or
-/// one with a NaN bound) produces nothing and logs the range (x-panics-02).
+/// one with a NaN bound) produces nothing and logs the range.
 #[test]
 fn an_empty_rand_range_is_logged() {
     const PROGRAM: &str = r#"
