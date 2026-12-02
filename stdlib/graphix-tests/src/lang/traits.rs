@@ -4159,7 +4159,7 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "the implementation requires 'a: Singleton, which the signature does not declare"
+        "the implementation requires 'a: Number + Singleton, which the signature does not declare"
     )
 );
 

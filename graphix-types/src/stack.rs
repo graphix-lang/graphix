@@ -253,32 +253,6 @@ pub fn self_block_freed() {
     });
 }
 
-/// Count `n` per-activation kernel blocks allocated (or freed, negative)
-/// against the runtime whose cycle runs on this thread. A block is born
-/// and freed in one runtime's cycles, so it is released where it was
-/// charged.
-#[doc(hidden)]
-// CR claude for claude: [structure/low] This takes any `i64` but charges or releases an
-// activation only for exactly 1 or -1. Any other count moves `self_blocks` with no
-// activation, so the two counts drift apart silently, and a batched free would leak the
-// activation budget. Both callers (`graphix_site_child_block`, `free_self_block_tree`)
-// pass a literal 1 or -1. Take `born: bool` (or split into a born and a freed function)
-// so a count that skips the activation cannot be written. Found by reading; not run.
-// (t-misc-04)
-// 2026-12-02 claude: Added `self_block_born` and `self_block_freed`; waiting on the two
-// `fusion/emit_helpers.rs` callers to migrate before deleting `record_self_blocks`.
-pub fn record_self_blocks(n: i64) {
-    match n {
-        1 => self_block_born(),
-        -1 => self_block_freed(),
-        n => with_current_control(|c| {
-            if let Some(c) = c {
-                c.self_blocks.fetch_add(n, Ordering::Relaxed);
-            }
-        }),
-    }
-}
-
 /// The stack a thread a runtime starts for its nodes begins with: its
 /// own thread and each evaluation worker.
 pub const WORKER_STACK: usize = 16 << 20;

@@ -888,3 +888,104 @@ run!(
     refused("Array<'a> does not implement Show: a bound of its impl is not met: 'a does not implement Show: the body needs 'a within Show, which the signature does not declare: write 'a: Number + Show");
     FuseExpect::None
 );
+
+run!(
+    val_interface_missing_two_bounds_names_both,
+    refused("the body needs 'a within Number + Singleton, which the signature does not declare: write 'a: Number + Singleton"),
+    "/test/m.gxi" => "val double: fn(x: 'a) -> 'a",
+    "/test/m.gx" => "let double = |x| x + x",
+    "/test.gx" => "mod m; let result = m::double(2)";
+    FuseExpect::None
+);
+
+run!(
+    val_interface_indirect_value_missing_two_bounds_names_both,
+    refused("the implementation requires 'a: Number + Singleton, which the signature does not declare"),
+    "/test/m.gxi" => "val double: fn(x: 'a) -> 'a",
+    "/test/m.gx" => "let f = |x| x + x; let double = f",
+    "/test.gx" => "mod m; let result = m::double(2)";
+    FuseExpect::None
+);
+
+run!(
+    val_interface_declaring_both_bounds_checks,
+    prints("i64:4"),
+    "/test/m.gxi" => "val double: fn<'a: Number + Singleton>(x: 'a) -> 'a",
+    "/test/m.gx" => "let double = |x| x + x",
+    "/test.gx" => "mod m; let result = m::double(2)";
+    FuseExpect::Jit
+);
+
+run!(
+    trait_method_missing_two_bounds_names_both,
+    r#"{
+        type Counter = Abstract<i64>;
+        trait Twice { val twice: fn(self, x: 'a) -> 'a };
+        impl Twice for Counter { let twice = |c, x| x + x };
+        Twice::twice(Counter(1), 2)
+    }"#,
+    refused("the body needs 'a within Number + Singleton, which the signature does not declare: write 'a: Number + Singleton");
+    FuseExpect::None
+);
+
+run!(
+    trait_method_declaring_both_bounds_checks,
+    r#"{
+        type Counter = Abstract<i64>;
+        trait Twice { val twice: fn<'a: Number + Singleton>(self, x: 'a) -> 'a };
+        impl Twice for Counter { let twice = |c, x| x + x };
+        Twice::twice(Counter(1), 2)
+    }"#,
+    prints("i64:4");
+    FuseExpect::Jit
+);
+
+run!(
+    one_number_open_member_decided_later_refused_top_level,
+    refused("[i64, f64] must be OneNumber here"),
+    "/test.gx" => r#"
+        let f = 'a: [Number, null] + OneNumber |x: 'a| x;
+        let e = never();
+        let i: i64 = 1;
+        let u = select 0 { 0 => i, _ => e };
+        let r = f(u);
+        e <- 1.5;
+        let result = r
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    one_number_open_member_decided_later_refused_body_local,
+    r#"{
+        let f = 'a: [Number, null] + OneNumber |x: 'a| x;
+        let e = never();
+        let i: i64 = 1;
+        let u = select 0 { 0 => i, _ => e };
+        let r = f(u);
+        e <- 1.5;
+        r
+    }"#,
+    refused("[i64, f64] must be OneNumber here");
+    FuseExpect::None
+);
+
+run!(
+    concrete_required_user_call_names_result_remedy,
+    r#"{
+        let f = |x: i64| str::parse("[x]")$;
+        f(1)
+    }"#,
+    refused("the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes (the binding taking this call's result or the function's return type)");
+    FuseExpect::None
+);
+
+run!(
+    concrete_required_param_call_names_parameter,
+    r#"{
+        let f = 'a: Concrete |#h: [fn(v: 'a) -> i64, null] = null| -> i64 0;
+        f(#h: |v| 3)
+    }"#,
+    refused("the type 'a must be known here, a type-directed operation reads it: annotate it (parameter #h)");
+    FuseExpect::None
+);

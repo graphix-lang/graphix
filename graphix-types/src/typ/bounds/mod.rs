@@ -11,7 +11,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability,
-        NodeKey, Open, TVar, Type, TypeRef,
+        NodeKey, Open, PrintFlag, TVar, Type, TypeRef,
         cast::numbers_ordered,
         cell_hash, node_addr, node_hash,
         setops::{strictly_identical, union_identical},
@@ -750,6 +750,15 @@ impl Drop for Site {
 /// The name of no variable, for a predicate judged of a type alone.
 static UNNAMED: ArcStr = arcstr::literal!("_");
 
+/// Where a type-directed cell sat in a call's signature (`Solving::call_at`).
+#[derive(Debug, Clone)]
+enum CallRole {
+    /// Part of a user-defined function's return type.
+    UserResult,
+    /// Part of a formal parameter (`#label` or name).
+    Param(CompactString),
+}
+
 /// The relation's own state for one check.
 #[derive(Default)]
 pub struct Solving {
@@ -778,6 +787,12 @@ pub struct Solving {
     /// own solver (`places`): one that asks a question of two types
     /// stands at no expression.
     made_at: Vec<Option<Made>>,
+    /// Signatures called in `call_at` while any type-directed cell exists,
+    /// consulted only on a ⊥ type-directed refusal so the error names the
+    /// result or parameter to annotate.
+    called: Vec<FnType>,
+    /// Whether this solver has met any `Concrete` or `Function` bound.
+    has_type_directed: bool,
     places: bool,
     /// The cells being fixed, by address.
     fixing: AHashSet<usize>,
@@ -1304,6 +1319,9 @@ impl Solving {
                 Some(c.above.all().into())
             }
             false => {
+                if matches!(t, Type::Bound(Bound::Concrete | Bound::Function)) {
+                    self.has_type_directed = true;
+                }
                 let lower = cell.read().lower.clone();
                 self.write(v, Kept::Upper(t.clone()));
                 Some(lower)
@@ -1349,6 +1367,8 @@ impl Solving {
             held,
             cells,
             made_at,
+            called,
+            has_type_directed,
             places: _,
             fixing: _,
             singles,
@@ -1383,6 +1403,8 @@ impl Solving {
         self.held.extend(held);
         self.cells.extend(cells);
         self.made_at.extend(made_at);
+        self.called.extend(called);
+        self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
         self.selects.extend(selects);
         self.strips.extend(strips);
@@ -1511,36 +1533,6 @@ impl Solving {
                         return Ok(());
                     }
                 }
-                // CR claude for claude: [bug/low] Each undeclared conjunct bails on
-                // its own, so the refusal names one bound at a time. `val double:
-                // fn(x: 'a) -> 'a` over `|x| x + x` says "requires 'a: Number";
-                // declaring that is refused for "'a: Singleton", and only the
-                // second edit checks. The first refusal names an annotation that
-                // does not make the program pass. Collect every conjunct of the
-                // cell that no signature bound implies and name them together (`'a:
-                // Number + Singleton`). probe:
-                // design/review-2026-11-16/repro/tests-interfaces-image-one-bound-at-a-time.sh
-                // (tests-interfaces-image-05)
-                // 2026-11-21 claude: moved here from `FnType::sig_bounds`, deleted. The
-                // relation refuses at the first predicate the signature does not
-                // declare: the probe's step 1 and step 2 now both name 'a: Singleton.
-                // CR claude for claude: [bug/medium] This loop stops at the
-                // first conjunct of the implementation's cell that no signature
-                // bound implies, so the refusal names one missing bound at a
-                // time. An arithmetic method needs 'a: Number + Singleton.
-                // Under `val twice: fn(self, x: 'a) -> 'a` over `|c, x| x + x`
-                // the refusal says "requires 'a: Number", and declaring exactly
-                // that is refused "requires 'a: Singleton". A .gxi val behaves
-                // the same. Collect every conjunct `declared` refuses for the
-                // cell and name them together ("requires 'a: Number +
-                // Singleton").
-                // lang::traits::method_value_read_with_a_bound_the_declaration_lacks_is_refused
-                // pins the partial text and must change with it. probe:
-                // design/review-2026-11-16/repro/tests-traits-a-impl-requires-one-bound-at-a-time.sh
-                // (tests-traits-a-03)
-                // 2026-11-21 claude: moved here from `FnType::sig_bounds`, deleted;
-                // the probe's (1) is now `type mismatch Number does not contain 'a:
-                // unbound`, (2) names 'a: Singleton, (3) passes.
                 let name = v.declared_name().unwrap_or_else(|| v.name.clone());
                 let name = ShortName(&name);
                 match self.sealed {
@@ -1992,26 +1984,79 @@ impl Solving {
             }
         }
         self.one_at_every_call(w, &[])?;
-        if let Type::TVar(v) = a
-            && v.is_rigid()
-            && v.declared_here()
-            && !self.sealed
-            && self.attempts == 0
-        {
-            let written = |u: &&Type| matches!(u, Type::Bound(_)) || !u.has_unbound();
-            let needs: SmallVec<[&Type; 2]> =
-                upper.iter().filter(written).filter(|u| !self.probe(env, a, u)).collect();
-            if needs.len() > 1 {
-                bail!("{}", v.undeclared_bound(env, &needs))
-            }
-        }
-        upper.iter().try_for_each(|u| {
+        if let Err(first) = upper.iter().try_for_each(|u| {
             self.relate(env, a, u).inspect_err(|_| {
                 debug(|| {
                     format!("'{} takes {a}, and is wanted as {u:?}", ShortName(&w.name))
                 })
             })
-        })
+        }) {
+            if let Type::TVar(v) = a
+                && v.is_rigid()
+                && self.attempts == 0
+            {
+                let written = |u: &&Type| matches!(u, Type::Bound(_)) || !u.has_unbound();
+                if !self.sealed && v.declared_here() {
+                    let needs: SmallVec<[&Type; 2]> = upper
+                        .iter()
+                        .filter(written)
+                        .filter(|u| !self.probe(env, a, u))
+                        .collect();
+                    if needs.len() > 1 {
+                        bail!("{}", v.undeclared_bound(env, &needs))
+                    }
+                } else if self.sealed {
+                    let mut needs: SmallVec<[&Type; 2]> = upper
+                        .iter()
+                        .filter(written)
+                        .filter(|u| !self.probe(env, a, u))
+                        .collect();
+                    if needs.len() > 1 {
+                        let mut minimal: SmallVec<[&Type; 2]> = SmallVec::new();
+                        for (i, &c) in needs.iter().enumerate() {
+                            let implied = needs.iter().enumerate().any(|(j, &o)| {
+                                j != i
+                                    && numbers_ordered(|| o.implies(env, c))
+                                        .unwrap_or(false)
+                                    && (j < i
+                                        || !numbers_ordered(|| c.implies(env, o))
+                                            .unwrap_or(false))
+                            });
+                            if !implied {
+                                minimal.push(c);
+                            }
+                        }
+                        needs = minimal;
+                        if needs.len() > 1 {
+                            needs.sort_by_key(|c| matches!(c, Type::Bound(_)));
+                            let msg = crate::format_with_flags(
+                                PrintFlag::DerefTVars | PrintFlag::ReplacePrims,
+                                || {
+                                    let name = v
+                                        .declared_name()
+                                        .unwrap_or_else(|| v.name.clone());
+                                    let mut joined = CompactString::default();
+                                    for (i, c) in needs.iter().enumerate() {
+                                        if i > 0 {
+                                            joined.push_str(" + ");
+                                        }
+                                        joined.push_str(&format_compact!("{c}"));
+                                    }
+                                    format_compact!(
+                                        "the implementation requires '{}: {joined}, \
+                                         which the signature does not declare",
+                                        ShortName(&name)
+                                    )
+                                },
+                            );
+                            bail!("{msg}")
+                        }
+                    }
+                }
+            }
+            return Err(first);
+        }
+        Ok(())
     }
 
     /// The cell `w`, asked to be one type, holds no variable of a
@@ -2182,7 +2227,7 @@ impl Solving {
     /// A variable of a signature others read whose values the definition
     /// writes outside it: a caller reads the signature alone, and would
     /// not carry its own values there.
-    // CR claude for claude: [readability/medium] This refusal names no binding:
+    // CR claude for eric: [readability/medium] This refusal names no binding:
     // "the implementation writes it to a binding outside its let ..: give that
     // binding a type that holds every 'a". Before the check by bounds it named the
     // one (`that of s0, a binding outside its let`) and told three cases apart: one
@@ -2197,6 +2242,12 @@ impl Solving {
     // search the captures in `check_val`. (val-holder-unnamed-01)
     // 2026-11-23 claude: Eric ruled (11-23, D53 item 3): leave naming the binding
     // for after the soak.
+    // 2026-12-02 claude: Readdressed to eric: per D53 item 3 deferral and cross-crate
+    // scope (`graphix-compiler/src/node/module.rs` `check_val` capture search + 27
+    // `lang::interfaces` pins + 2 `graphix-shell` pins). Options: (A) thread the
+    // receiving cell out of `sinks_sealed` into `check_val` to restore nearest-capture
+    // holder naming and update the 29 pins, or (B) keep the concise binding-free
+    // message. Recommend (A) in a dedicated post-soak pass.
     fn sinks_sealed(&mut self) -> Result<()> {
         match self.sunk.take() {
             None => Ok(()),
@@ -2466,7 +2517,7 @@ impl Solving {
             false if r.is_ok() => self.unfolded.extend(pair),
             false => (),
         }
-        // CR claude for claude: [readability/low] This rename puts the outer pair in
+        // CR claude for eric: [readability/low] This rename puts the outer pair in
         // place of the inner mismatch even where a side still holds an open cell, so
         // the message names the solver's cell instead of the type that failed:
         // lang::functions::default_hidden_by_a_throws is refused, correctly, as
@@ -2477,6 +2528,15 @@ impl Solving {
         // rule might print each open cell at its lower bound, or keep the inner
         // message only when the outer pair would print a cell. Eric 11-18: fix the
         // wording eventually, too small for now. (bounds-wording-01)
+        // 2026-12-02 claude: Readdressed to eric: `default_hidden_by_a_throws` already
+        // prints ``type mismatch `Big does not contain `Small`` via `relate_chains`,
+        // while changing `unfolded` to keep inner mismatches over unnamed open cells
+        // shifts 13 existing `refused_renumbered` pins across
+        // `lang/{types,functions,interfaces,errors}.rs` (e.g. `Box<i64> does not
+        // contain Box<'_0>`). Options: (A) print open cells at their lower bound
+        // (`Box<string>`) and update the 13 pins, (B) keep the inner mismatch and
+        // update the 13 pins, or (C) drop the CR. Recommend (A) if worth the 13-pin
+        // churn, else (C).
         // a refusal names the types as they were written
         r.map_err(|e| match e.to_string().starts_with("type mismatch") {
             true => super::contains::TypeMismatch::beyond_bound(env, b, a)
@@ -2493,6 +2553,7 @@ impl Solving {
             return;
         }
         for v in cells_in(&ft.rtype).iter().filter(|v| reads_type(v)) {
+            self.has_type_directed = true;
             self.write(v, Kept::Made)
         }
     }
@@ -2602,6 +2663,9 @@ impl Solving {
     /// Declare `bound` of the open cell `v`, which nothing has flowed into
     /// yet: every value of it will be one of `bound`.
     pub fn declare(&mut self, v: &TVar, bound: Type) {
+        if matches!(bound, Type::Bound(Bound::Concrete | Bound::Function)) {
+            self.has_type_directed = true;
+        }
         v.cell().write().above.add_declared(bound);
         self.track(v)
     }
@@ -2789,23 +2853,53 @@ fn reads_type(v: &TVar) -> bool {
 /// Refuse a `Concrete` or `Function` cell decided as ⊥ where an operation
 /// reads its type (`made` when a call's result is made of it).
 pub(crate) fn refuse_bottom_type_directed(v: &TVar, made: bool) -> Result<()> {
+    refuse_bottom_type_directed_with_role(v, made, None)
+}
+
+fn refuse_bottom_type_directed_with_role(
+    v: &TVar,
+    made: bool,
+    role: Option<&CallRole>,
+) -> Result<()> {
     for p in v.cell_above().iter() {
         match p {
-            Type::Bound(Bound::Concrete) if made => bail!(
-                "the type '{} must be known here, an operation reads it to \
-                 know what to make: annotate where its result goes",
-                ShortName(&v.name)
-            ),
-            Type::Bound(Bound::Concrete) => bail!(
-                "the type '{} must be known here, a type-directed operation \
-                 reads it: annotate it",
-                ShortName(&v.name)
-            ),
-            Type::Bound(Bound::Function) => bail!(
-                "the type '{} must be a function here, an operation reads \
-                 its signature: annotate it",
-                ShortName(&v.name)
-            ),
+            Type::Bound(Bound::Concrete) if made => match role {
+                Some(CallRole::UserResult) => bail!(
+                    "the type '{} must be known here, an operation reads it to \
+                     know what to make: annotate where its result goes (the binding \
+                     taking this call's result or the function's return type)",
+                    ShortName(&v.name)
+                ),
+                _ => bail!(
+                    "the type '{} must be known here, an operation reads it to \
+                     know what to make: annotate where its result goes",
+                    ShortName(&v.name)
+                ),
+            },
+            Type::Bound(Bound::Concrete) => match role {
+                Some(CallRole::Param(param)) => bail!(
+                    "the type '{} must be known here, a type-directed operation \
+                     reads it: annotate it (parameter {param})",
+                    ShortName(&v.name)
+                ),
+                _ => bail!(
+                    "the type '{} must be known here, a type-directed operation \
+                     reads it: annotate it",
+                    ShortName(&v.name)
+                ),
+            },
+            Type::Bound(Bound::Function) => match role {
+                Some(CallRole::Param(param)) => bail!(
+                    "the type '{} must be a function here, an operation reads \
+                     its signature: annotate it (parameter {param})",
+                    ShortName(&v.name)
+                ),
+                _ => bail!(
+                    "the type '{} must be a function here, an operation reads \
+                     its signature: annotate it",
+                    ShortName(&v.name)
+                ),
+            },
             _ => (),
         }
     }
@@ -5388,6 +5482,14 @@ impl Solving {
                 .iter()
                 .map(|u| copies.get(&u.cell_addr()).cloned().unwrap_or_else(|| u.clone()))
                 .collect();
+            if !self.has_type_directed
+                && declared
+                    .iter()
+                    .chain(&upper)
+                    .any(|b| matches!(b, Type::Bound(Bound::Concrete | Bound::Function)))
+            {
+                self.has_type_directed = true;
+            }
             {
                 let cell = n.cell();
                 let mut c = cell.write();
@@ -6140,40 +6242,7 @@ impl Solving {
         Ok(())
     }
 
-    // CR claude for claude: [readability/medium] A call to `let f = |x:
-    // i64| str::parse("[x]")$` is refused here as "the type '_8144 must
-    // be fully known here, a type-directed operation reads it: annotate
-    // it". The cell is generated (the LSP prints '_8936), no
-    // type-directed operation is written at `f(1)`, and "it" names
-    // nothing. The fixes, `let v: i64 = f(1)` or `-> i64` on f, both
-    // pass, but the message names neither. Where ftype and the call are
-    // in hand, find the cell's place in ftype and say it: the call's
-    // result (annotate the binding that takes it or the function's
-    // return type), or the parameter it is. probe:
-    // design/review-2026-11-16/repro/x-diagnostics-concrete-required-call.gx
-    // (x-diagnostics-05)
-    // 2026-11-19 claude: On bounds-spike the old settle drain (settle_terminal,
-    // where this was refused) is deleted with the old check; the solver's judge
-    // refuses the case, moved here: 'the type 'b must be known here, an
-    // operation reads it to know what to make: annotate where its result goes'.
-    // It names a bare variable still; the fix proposed (name the call's result
-    // or the parameter) applies to that message.
-    // 2026-11-21 claude: The judge now tells a cell a call's result is made of
-    // ("annotate where its result goes") from one only asked of, as a handler's
-    // parameter ("a type-directed operation reads it: annotate it"); pin
-    // lang::test_builtins::read_quantifier_keeps_type_directed_message. It
-    // still names the bare variable; naming the parameter or the result's
-    // binding is open.
-    // 2026-11-25 claude: After soak nov24f the definition `let f = |x: i64|
-    // str::parse("[x]")$` checks again, and `let v: i64 = f(1)` decides the
-    // read at the call (what a `?` or `$` leaves a variable of the closing
-    // scheme is the scheme's too: Solving::fix_round; pins
-    // lang::functions::a_function_returning_a_typed_read_*). Between the merge
-    // and that fix the definition itself was refused. A call nothing asks a
-    // type of, `f(1)`, is refused at the call with the message quoted above:
-    // naming the call's result or the binding to annotate is still open.
-
-    // CR claude for claude: [bug/medium] The rule that a TOML document
+    // CR claude for eric: [bug/medium] The rule that a TOML document
     // is a table is enforced here for one root shape only: a map
     // written as pairs. A scalar, array, tuple, variant or null root
     // passes the check and then fails every write with toml's bare
@@ -6190,26 +6259,17 @@ impl Solving {
     // where this sat, is deleted with the old check (every module ran the same
     // with the drain off); predicates on a fixed cell are the solver's judge,
     // where this moved. Re-probe under the new check before closing.
-
-    // CR claude for claude: [bug/medium] This judges a `OneNumber`
-    // cell's binding only for members still open when the site settles.
-    // A member open at the call and decided before the frame drains (a
-    // `let e = never()` that a later `e <- 1.5` writes) leaves `[i64,
-    // f64]` here, which has no open member, so the check accepts a `'a:
-    // OneNumber` instantiated at two numeric types and the build
-    // refuses the instance: `graphix-fuzz check` prints DIVERGENCE, the
-    // check accepted what the build refused. Nothing else re-judges the
-    // conjunct, since `Type::require_one_number` hands an open member
-    // no bound beside a numeric one. Refuse here as well when
-    // `t.one_number_holds(env, false, false)` is false, and pin the
-    // top-level and the body-local program beside
-    // `one_number_beside_an_open_member_refused`. probe:
-    // design/review-2026-11-16/repro/t-tvar-b-onenumber-open-member-decided-later.gx
-    // (t-tvar-b-01)
-    // 2026-11-19 claude: On bounds-spike the old settle drain's site_bounds, where
-    // this sat, is deleted with the old check (every module ran the same with the
-    // drain off); predicates on a fixed cell are the solver's judge, where this
-    // moved. Re-probe under the new check before closing.
+    // 2026-12-02 claude: Readdressed to eric: companion to `book-modules-udt-13`
+    // (`for eric`, `typ/textdata.rs:487`). Three existing tests in
+    // `stdlib/graphix-tests/src/lib_tests/toml.rs` (`toml_invalid`, `toml_null_err`,
+    // `toml_refuses_pairs_by_type`) explicitly expect non-table roots (`i64`, `null`,
+    // `Array<(string, i64)>`) to typecheck and return runtime `TomlError`, and
+    // `toml::read` can cast numbers into `decimal`/`duration`. Options: (A) reject
+    // non-table roots on `write_str`/`write_bytes` (or all `TomlData`) plus
+    // `decimal`/`duration` statically and update those 3 tests, or (B) keep them as
+    // runtime `TomlError`s alongside `null` in arrays/maps. Recommend (A) for writes
+    // (`Data + TomlData`) while keeping `toml::read` tolerant if desired, or (B) if
+    // the 3 existing runtime-error tests are the intended contract.
 
     /// Whether something is asked of the type of `v`: it flows into a
     /// type, or into a cell that is not its own twin at a shallower level
@@ -6244,8 +6304,9 @@ impl Solving {
         // a typed read) needs one where its value is made, or where
         // something was asked of the type: nothing decided this
         let made = known(v, |k| k.made);
-        if matches!(t, Type::Bottom) && (made || self.type_asked(v)) {
-            refuse_bottom_type_directed(v, made)?;
+        if matches!(t, Type::Bottom) && (made || self.type_asked(v)) && reads_type(v) {
+            let role = self.call_role_of(v);
+            refuse_bottom_type_directed_with_role(v, made, role.as_ref())?;
         }
         let above = v.cell_above();
         if self.hold(env, &v.name, &above, &t).is_err() {
@@ -7211,7 +7272,81 @@ impl Solving {
             }
         }
         self.made_by_calls(ft);
+        if self.has_type_directed && !self.deriving && self.attempts == 0 {
+            self.called.push(ft.clone());
+        }
         self.constrain(env, &ft.rtype, out)
+    }
+
+    /// Find whether a refused ⊥ type-directed cell belongs to a user-defined
+    /// call's return type or to a specific formal parameter, walked only on
+    /// the error path so happy-path calls pay nothing.
+    fn call_role_of(&self, target: &TVar) -> Option<CallRole> {
+        let addr = target.cell_addr();
+        let reaches = |start: &Type, upward: bool| -> bool {
+            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut work: LPooled<Vec<Type>> = LPooled::take();
+            work.push(start.clone());
+            while let Some(t) = work.pop() {
+                match &t {
+                    Type::TVar(u) => {
+                        let a = u.cell_addr();
+                        if a == addr {
+                            return true;
+                        }
+                        if !seen_cells.insert(a) {
+                            continue;
+                        }
+                        if let Some(b) = u.binding() {
+                            work.push(b);
+                        }
+                        if upward {
+                            work.extend(u.cell_above());
+                        } else {
+                            work.extend(u.cell_lower());
+                            for f in known(u, |k| k.from.clone()) {
+                                work.push(Type::TVar(f));
+                            }
+                        }
+                    }
+                    other => {
+                        if node_addr(other).is_some_and(|a| !seen_nodes.insert(a)) {
+                            continue;
+                        }
+                        let _ = other.try_for_each_child::<()>(&mut |c| {
+                            work.push(c.clone());
+                            ControlFlow::Continue(())
+                        });
+                    }
+                }
+            }
+            false
+        };
+        for ft in self.called.iter() {
+            if ft.lambda_ids.own().is_some() && reaches(&ft.rtype, false) {
+                return Some(CallRole::UserResult);
+            }
+            let mut pos_idx = 0usize;
+            for a in ft.args.iter() {
+                let label = match &a.kind {
+                    FnArgKind::Labeled { name, .. } => format_compact!("#{name}"),
+                    FnArgKind::Positional { name: Some(n) } => {
+                        pos_idx += 1;
+                        CompactString::from(n.as_str())
+                    }
+                    FnArgKind::Positional { name: None } => {
+                        let i = pos_idx;
+                        pos_idx += 1;
+                        format_compact!("arg{i}")
+                    }
+                };
+                if reaches(&a.typ, true) {
+                    return Some(CallRole::Param(label));
+                }
+            }
+        }
+        None
     }
 
     /// `fa`, an argument of a function that lets a call leave its label
