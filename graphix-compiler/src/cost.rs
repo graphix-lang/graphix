@@ -1072,15 +1072,8 @@ impl LoopSite {
     /// the run's fixed cost, so while the estimate is unknown or under
     /// `T / PROBE_BATCH` a probe times at least [`PROBE_BATCH`] slots; a
     /// settled loop of dearer slots probes the one it asks for.
-    // CR claude for claude: [dead/low] This never answers Some(0). ProbePlan::of plans
-    // a probe only for two or more slots, ProbeSite::probes then gives at least one,
-    // and the later arms keep k >= 1. So the `0 => 0` arm, par_loop::run's `if k > 0`,
-    // and the Option in LoopSite::grain's `probed` (always Some, in the unit tests too)
-    // are dead. Drop the arm, make grain take `probed: (u64, usize)`, and run the probe
-    // unconditionally in par_loop::run. Found by reading; not run. (c-cost-misc-03)
     pub(crate) fn probes(&self, cal: &Calibration, n: usize) -> Option<usize> {
         self.probe.try_lock().map(|p| match p.probes(n) {
-            0 => 0,
             k if p.hist.n == 0
                 || cal.floor(p.hist.p75()).saturating_mul(PROBE_BATCH as u64) < cal.t =>
             {
@@ -1092,19 +1085,18 @@ impl LoopSite {
 
     /// The range size for the `n` slots that `probes` left, or `None`
     /// when they run in order; `probed` is the probe run's ticks per slot
-    /// and its slots, if it ran any. A settled estimate that no fork pays
-    /// at starts a stretch of untimed runs.
+    /// and its slots. A settled estimate that no fork pays at starts a
+    /// stretch of untimed runs.
     pub(crate) fn grain(
         &self,
         cal: &Calibration,
-        probed: Option<(u64, usize)>,
+        probed: (u64, usize),
         n: usize,
     ) -> Option<usize> {
         let mut p = self.probe.lock();
-        if let Some((t, k)) = probed {
-            for _ in 0..k {
-                p.probed(cal, t);
-            }
+        let (t, k) = probed;
+        for _ in 0..k {
+            p.probed(cal, t);
         }
         match p.grain(cal, n, CHUNKS_PER_WORKER) {
             None if p.hist.n >= SETTLE => {
@@ -1185,7 +1177,7 @@ mod tests {
         assert!(!l.untimed(3), "a fresh site times its loops");
         assert_eq!(l.probes(&cal, 3), Some(3));
         // slots at T/64: loops under 128 slots cannot pay for a fork
-        assert_eq!(l.grain(&cal, Some((1 << 4, 4)), 0), None);
+        assert_eq!(l.grain(&cal, (1 << 4, 4), 0), None);
         assert!(l.untimed(127));
         assert!(!l.untimed(128), "a long enough loop is timed");
         let guard = l.probe.lock();
@@ -1382,13 +1374,13 @@ mod tests {
         let heavy = LoopSite::default();
         assert_eq!(heavy.probes(&cal, 32), Some(PROBE_BATCH));
         assert_eq!(heavy.probes(&cal, 8), Some(8));
-        heavy.grain(&cal, Some((1 << 12, 4)), 28);
+        heavy.grain(&cal, (1 << 12, 4), 28);
         assert_eq!(heavy.probes(&cal, 32), Some(1));
         let cheap = LoopSite::default();
-        cheap.grain(&cal, Some((1 << 4, 4)), 28);
+        cheap.grain(&cal, (1 << 4, 4), 28);
         assert_eq!(cheap.probes(&cal, 32), Some(PROBE_BATCH));
         let unsettled = LoopSite::default();
-        unsettled.grain(&cal, Some((1 << 12, 1)), 31);
+        unsettled.grain(&cal, (1 << 12, 1), 31);
         assert_eq!(unsettled.probes(&cal, 32), Some(3));
     }
 
@@ -1399,7 +1391,7 @@ mod tests {
         let cal = Calibration { t: 1000, shift: 0 };
         let l = LoopSite::default();
         // slots at 64 ticks: 31 of them are 1984 ticks, under 2T
-        assert_eq!(l.grain(&cal, Some((64, 4)), 0), None);
+        assert_eq!(l.grain(&cal, (64, 4), 0), None);
         assert!(l.untimed(31));
         assert!(!l.untimed(32), "32 slots reach 2T");
     }

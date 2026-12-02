@@ -161,20 +161,16 @@ pub(crate) unsafe fn run(
             let Some(k) = site.probes(cal, len) else {
                 return unsafe { in_order(chunk, frame, len, find, out) };
             };
-            let mut probed = None;
-            if k > 0 {
-                let mut r = Run::new(0, k, find);
-                let t0 = cost::ticks();
-                unsafe { run_here(chunk, frame, &mut r) };
-                let each = cost::ticks_since(t0) / k as u64;
-                probed = Some((each, k));
-                let aborted = r.aborted;
-                runs.push(r);
-                if aborted {
-                    return unsafe { finish(&mut runs, find, out) };
-                }
+            let mut r = Run::new(0, k, find);
+            let t0 = cost::ticks();
+            unsafe { run_here(chunk, frame, &mut r) };
+            let each = cost::ticks_since(t0) / k as u64;
+            let aborted = r.aborted;
+            runs.push(r);
+            if aborted {
+                return unsafe { finish(&mut runs, find, out) };
             }
-            (k, site.grain(cal, probed, len - k))
+            (k, site.grain(cal, (each, k), len - k))
         }
     };
     match grain {
