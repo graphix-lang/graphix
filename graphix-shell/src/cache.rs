@@ -350,6 +350,54 @@ fn sources_unchanged(record: &str) -> bool {
 
 static TEMP: AtomicU64 = AtomicU64::new(0);
 
+fn cache_keys(
+    format: &[u8],
+    isa: &str,
+    fingerprint: u64,
+    root: &str,
+    program: Option<&Load>,
+    flags: &[u8],
+    source_packages: &[SourcePackage],
+) -> (String, Option<String>) {
+    let fp = fingerprint.to_le_bytes();
+    let host = digest(&[isa.as_bytes(), &fp]);
+    let registration = digest(&[format, host.as_bytes(), root.as_bytes()]);
+    let program = program.and_then(|p| {
+        let id = match p {
+            Load::File(path) => path.to_string_lossy().into_owned().into_bytes(),
+            Load::Text(text) => text.as_bytes().to_vec(),
+            Load::Netidx(_) => return None,
+        };
+        // the search path decides which file a module name reaches
+        // the whole module search path, the data dir's included
+        let mut search = Vec::new();
+        for dir in graphix_compiler::rt::search_dirs() {
+            let dir = dir.into_os_string();
+            search.extend_from_slice(&(dir.len() as u64).to_le_bytes());
+            search.extend_from_slice(dir.as_encoded_bytes());
+        }
+        let mut pkgs = Vec::new();
+        for sp in source_packages {
+            pkgs.extend_from_slice(&(sp.name.len() as u64).to_le_bytes());
+            pkgs.extend_from_slice(sp.name.as_bytes());
+            let dir = sp.dir.as_os_str();
+            pkgs.extend_from_slice(&(dir.len() as u64).to_le_bytes());
+            pkgs.extend_from_slice(dir.as_encoded_bytes());
+        }
+        Some(digest(&[
+            format,
+            host.as_bytes(),
+            root.as_bytes(),
+            flags,
+            &[matches!(p, Load::File(_)) as u8],
+            &id,
+            &search,
+            &pkgs,
+        ]))
+    });
+    (registration, program)
+}
+
 impl RegistrationCache {
     /// The cache entries for this root and, when it is one a later start
     /// can find again, the program; an error when there is no cache
@@ -368,48 +416,17 @@ impl RegistrationCache {
             build_id().ok_or_else(|| anyhow!("the executable has no build id"))?;
         let format = [image::REGISTRATION_FORMAT];
         let flags = flags.to_le_bytes();
-        // CR claude for claude: [perf/low] The keys name the build id and the root but
-        // not the host's ISA, yet `decode_registration` refuses an entry whose ISA
-        // description differs. That includes the registration entry, though it holds no
-        // native code. Two hosts running one binary over one cache directory (an NFS
-        // home) with different CPU features each refuse and then overwrite the other's
-        // entries, so every start on both is cold. Fix: put a digest of
-        // `isa_description()` and `build_fingerprint()` into both keys (or into the
-        // build directory's name), so each host keeps its own entries. probe:
-        // design/review-2026-11-16/repro/x-image-isa-not-in-key.sh (x-image-02)
-        let registration = digest(&[&format, root.as_bytes()]);
-        let program = program.and_then(|p| {
-            let id = match p {
-                Load::File(path) => path.to_string_lossy().into_owned().into_bytes(),
-                Load::Text(text) => text.as_bytes().to_vec(),
-                Load::Netidx(_) => return None,
-            };
-            // the search path decides which file a module name reaches
-            // the whole module search path, the data dir's included
-            let mut search = Vec::new();
-            for dir in graphix_compiler::rt::search_dirs() {
-                let dir = dir.into_os_string();
-                search.extend_from_slice(&(dir.len() as u64).to_le_bytes());
-                search.extend_from_slice(dir.as_encoded_bytes());
-            }
-            let mut pkgs = Vec::new();
-            for sp in source_packages {
-                pkgs.extend_from_slice(&(sp.name.len() as u64).to_le_bytes());
-                pkgs.extend_from_slice(sp.name.as_bytes());
-                let dir = sp.dir.as_os_str();
-                pkgs.extend_from_slice(&(dir.len() as u64).to_le_bytes());
-                pkgs.extend_from_slice(dir.as_encoded_bytes());
-            }
-            Some(digest(&[
-                &format,
-                root.as_bytes(),
-                &flags,
-                &[matches!(p, Load::File(_)) as u8],
-                &id,
-                &search,
-                &pkgs,
-            ]))
-        });
+        let isa = graphix_compiler::fusion::emit::isa_description();
+        let fingerprint = graphix_compiler::fusion::emit::build_fingerprint();
+        let (registration, program) = cache_keys(
+            &format,
+            &isa,
+            fingerprint,
+            root,
+            program,
+            &flags,
+            source_packages,
+        );
         Ok(RegistrationCache { root: root_dir, build, registration, program })
     }
 
@@ -1001,5 +1018,41 @@ mod tests {
         assert!(record.contains("m/mod.gx"), "{record}");
         assert!(record.contains("m.gxi"), "{record}");
         assert!(sources_unchanged(&record), "{record}");
+    }
+
+    #[test]
+    fn cache_keys_depend_on_isa_and_build_fingerprint() {
+        let prog = Load::Text(arcstr::literal!("1 + 1"));
+        let (reg_a, prog_a) = cache_keys(
+            &[1],
+            "x86_64 has_avx2",
+            100,
+            "mod core",
+            Some(&prog),
+            &[0; 8],
+            &[],
+        );
+        let (reg_b, prog_b) = cache_keys(
+            &[1],
+            "x86_64 has_sse42",
+            100,
+            "mod core",
+            Some(&prog),
+            &[0; 8],
+            &[],
+        );
+        let (reg_c, prog_c) = cache_keys(
+            &[1],
+            "x86_64 has_avx2",
+            200,
+            "mod core",
+            Some(&prog),
+            &[0; 8],
+            &[],
+        );
+        assert_ne!(reg_a, reg_b);
+        assert_ne!(prog_a, prog_b);
+        assert_ne!(reg_a, reg_c);
+        assert_ne!(prog_a, prog_c);
     }
 }

@@ -3,13 +3,14 @@ use anyhow::{Error, Result, bail};
 use crossterm::event::Event;
 use futures::{StreamExt, channel::mpsc};
 use graphix_package::Ended;
+use poolshark::local::LPooled;
 use reedline::{
     DefaultPrompt, DefaultPromptSegment, EditMode, Emacs, IdeMenu, KeyCode, KeyModifiers,
     MenuBuilder, PromptEditMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent,
     Signal, default_emacs_keybindings,
 };
 use std::{
-    io::IsTerminal,
+    io::{BufRead, IsTerminal},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,13 +18,26 @@ use std::{
 };
 use tokio::{sync::oneshot, task};
 
-/// What the shell reads next: a line editor signal, a key that leaves
-/// the display or interrupts the runtime, or the display that showed the
-/// output ended because the program asked it to.
+/// What the shell reads next: a line editor signal, a non-UTF-8 piped line,
+/// a key that leaves the display or interrupts the runtime, or the display
+/// that showed the output ended because the program asked it to.
 pub(super) enum Read {
     Signal(Signal),
+    BadLine(Error),
     Key(Key),
     Ended,
+}
+
+fn read_piped_line(reader: &mut impl BufRead) -> Result<Read> {
+    let mut buf: LPooled<Vec<u8>> = LPooled::take();
+    match reader.read_until(b'\n', &mut buf) {
+        Ok(0) => Ok(Read::Signal(Signal::CtrlD)),
+        Ok(_) => match std::str::from_utf8(&buf) {
+            Ok(s) => Ok(Read::Signal(Signal::Success(s.to_owned()))),
+            Err(e) => Ok(Read::BadLine(Error::from(e))),
+        },
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Emacs editing, with the interrupt key, Ctrl-\ (Ctrl-4 as a terminal
@@ -102,32 +116,16 @@ impl InputReader {
                     }
                 }
                 let r = task::block_in_place(|| match &mut line_editor {
-                    Some(ed) => ed.read_line(&prompt).map_err(Error::from),
-                    None => {
-                        let mut line = String::new();
-                        // CR claude for claude: [bug/low] A piped line that is not
-                        // UTF-8 makes read_line fail with InvalidData. Shell::run takes
-                        // an input error with no display up as the end of the session,
-                        // so one bad line exits 1 ('stream did not contain valid
-                        // UTF-8'), discards every binding and leaves the later lines
-                        // unread. The same error with a value showing is only printed.
-                        // Read the line as bytes (`read_until(b'\n')`) and pass a line
-                        // that is not UTF-8 to the shell as that input's own error, so
-                        // the session goes on as after any refused input. probe:
-                        // design/review-2026-11-16/repro/x-repl-non-utf8-line.sh
-                        // (x-repl-03)
-                        match std::io::stdin().read_line(&mut line) {
-                            Ok(0) => Ok(Signal::CtrlD),
-                            Ok(_) => Ok(Signal::Success(line)),
-                            Err(e) => Err(e.into()),
-                        }
-                    }
-                });
-                let r = r.map(|sig| match sig {
-                    Signal::CtrlC if interrupt.swap(false, Ordering::Relaxed) => {
-                        Read::Key(Key::Interrupt)
-                    }
-                    sig => Read::Signal(sig),
+                    Some(ed) => ed
+                        .read_line(&prompt)
+                        .map(|sig| match sig {
+                            Signal::CtrlC if interrupt.swap(false, Ordering::Relaxed) => {
+                                Read::Key(Key::Interrupt)
+                            }
+                            sig => Read::Signal(sig),
+                        })
+                        .map_err(Error::from),
+                    None => read_piped_line(&mut std::io::stdin().lock()),
                 });
                 let (o_tx, o_rx) = oneshot::channel();
                 c_rx = o_rx;
@@ -183,5 +181,29 @@ impl InputReader {
                 read
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn non_utf8_piped_line_is_reported_and_reading_continues() {
+        let mut cursor = Cursor::new(b"let a = 1\n\xff\xfe\na + 1\n".as_slice());
+        assert!(matches!(
+            read_piped_line(&mut cursor).unwrap(),
+            Read::Signal(Signal::Success(ref s)) if s == "let a = 1\n"
+        ));
+        assert!(matches!(read_piped_line(&mut cursor).unwrap(), Read::BadLine(_)));
+        assert!(matches!(
+            read_piped_line(&mut cursor).unwrap(),
+            Read::Signal(Signal::Success(ref s)) if s == "a + 1\n"
+        ));
+        assert!(matches!(
+            read_piped_line(&mut cursor).unwrap(),
+            Read::Signal(Signal::CtrlD)
+        ));
     }
 }

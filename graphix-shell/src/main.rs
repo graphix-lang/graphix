@@ -180,25 +180,7 @@ enum Command {
     /// stdout when no file is named. Width and indent come from the
     /// nearest graphixfmt.json at or above the file, else the one in the
     /// user's configuration directory under graphix/, else 90 and 4
-    Fmt {
-        /// the .gx and .gxi files to format
-        files: Vec<PathBuf>,
-        /// write nothing; list the files that would change and fail if any would
-        #[arg(long, conflicts_with = "stdout")]
-        check: bool,
-        /// print the formatted text instead of rewriting the files
-        #[arg(long)]
-        stdout: bool,
-        /// stdin is an interface (.gxi)
-        #[arg(long)]
-        interface: bool,
-        /// the line width to fit, over graphixfmt.json's
-        #[arg(long)]
-        width: Option<usize>,
-        /// the spaces one level of nesting indents by, over graphixfmt.json's
-        #[arg(long)]
-        indent: Option<usize>,
-    },
+    Fmt(graphix_shell::fmt::Args),
 }
 
 #[derive(Parser)]
@@ -255,20 +237,15 @@ struct Params {
     /// attempted/fused and per-region blocker reasons) to stderr
     #[arg(long = "fusion-stats", conflicts_with = "check")]
     fusion_stats: bool,
-    /// do not execute the program, just veryify that it compiles and
-    /// type checks.
-    // CR claude for claude: [doc-drift/medium] The help text says --check verifies that
-    // the program 'compiles and type checks', and --expand only 'check[s]' and prints.
-    // --check is the check alone (CFlag::CheckOnly, no elaboration and no fusion), so
-    // #[native], #[parallel], the definition assertions and elaboration refusals pass
-    // it; --expand is the build that refuses them. Say so in both helps, point --check
-    // at --expand for build-only refusals, and fix 'veryify'. CLAUDE.md's command block
-    // and the skill's 'Running and checking' need the same words. probe:
-    // design/review-2026-11-16/repro/x-doc-drift-check-passes-native-refusal.sh
-    // (x-doc-drift-02)
+    /// do not execute the program, just verify that it parses and type checks
+    /// (check-only, without elaboration or fusion; use --expand to also check
+    /// build-only refusals such as #[native], #[parallel], and definition
+    /// assertions)
     #[arg(long = "check")]
     check: bool,
-    /// check the program and print each seq's lowered machine
+    /// build the program (checking, elaborating, and enforcing #[native],
+    /// #[parallel], and definition assertions) and print each seq's lowered
+    /// machine without executing it
     #[arg(long = "expand")]
     expand: bool,
     /// mount a directory of Graphix source as a package (`NAME=DIR` or `DIR`):
@@ -701,16 +678,7 @@ fn main() -> Result<()> {
                 timeout,
             });
         }
-        Some(Command::Fmt { files, check, stdout, interface, width, indent }) => {
-            return graphix_shell::fmt::run(graphix_shell::fmt::Args {
-                files,
-                check,
-                stdout,
-                interface,
-                width,
-                indent,
-            });
-        }
+        Some(Command::Fmt(args)) => return graphix_shell::fmt::run(args),
         None => (),
     }
     let (handle, main_rx) = MainThreadHandle::new();
@@ -730,4 +698,26 @@ fn main() -> Result<()> {
         std::process::exit(code)
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn check_and_expand_help_describe_check_only_vs_build() {
+        let help = Params::command().render_long_help().to_string();
+        assert!(!help.contains("veryify"), "{help}");
+        assert!(help.contains("check-only") && help.contains("--expand"), "{help}");
+        assert!(help.contains("#[native]"), "{help}");
+    }
+
+    #[test]
+    fn fmt_subcommand_rejects_interface_with_files() {
+        assert!(Params::try_parse_from(["graphix", "fmt", "--interface"]).is_ok());
+        assert!(
+            Params::try_parse_from(["graphix", "fmt", "--interface", "a.gx"]).is_err()
+        );
+    }
 }

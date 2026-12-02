@@ -15,8 +15,8 @@ use graphix_compiler::{
     CFlag, ExecState, FusionStats, StopCause,
     env::Env,
     expr::{
-        CouldNotResolve, ExprId, FilesResolver, Load, ModPath, ResolverFactory,
-        ResolverRef,
+        CouldNotResolve, ExprId, ExprKind, FilesResolver, Load, ModPath, Origin,
+        ResolverFactory, ResolverRef, Source, parser,
     },
     typ::TVal,
 };
@@ -81,22 +81,34 @@ fn print_fusion_stats(base: &FusionStats, after: &FusionStats) {
     }
 }
 
-/// The argv[0] a program loaded from `source` names itself by, as it was
-/// asked for on the command line.
-// CR claude for claude: [readability/low] The comment says argv[0] is the program "as
-// it was asked for on the command line". But `configure` canonicalizes a script's path
-// before it calls `argv0`, and main.rs canonicalizes it before that. So `graphix
-// ./link.gx` gives the link's resolved absolute target, which is what
-// tests/shell/program_args.rs pins. argv0_names_the_program_as_asked_for passes an
-// absolute path and cannot tell. Make the comment say what argv[0] is: the script's
-// canonical path, or `netidx:` and the path. probe: `graphix --no-cache ./alink.gx a
-// b`, with alink.gx a symlink to args.gx, printed `["/…/args.gx", "a", "b"]`.
-// (shell-05)
+/// The argv[0] a program loaded from `source` names itself by: the script's
+/// canonical path, or `netidx:` and the path.
 fn argv0(source: &Load) -> Option<ArcStr> {
     match source {
         Load::File(p) => Some(arcstr::format!("{}", p.display())),
         Load::Netidx(p) => Some(arcstr::format!("netidx:{p}")),
         Load::Text(_) => None,
+    }
+}
+
+/// Whether `line` parses to something other than empty/comment no-ops.
+fn has_statements(line: &ArcStr) -> bool {
+    let ori = Origin::new(None, Source::Unspecified, line.clone());
+    !matches!(
+        parser::parse(ori),
+        Ok(exprs) if exprs.iter().all(|e| matches!(e.kind, ExprKind::NoOp))
+    )
+}
+
+fn reset_message(cause: StopCause) -> &'static str {
+    match cause {
+        StopCause::Interrupt => "interrupted: the session was reset",
+        StopCause::Stack => {
+            "stack budget exceeded (GRAPHIX_STACK_BUDGET): the session was reset"
+        }
+        StopCause::Activations => {
+            "activation budget exceeded (GRAPHIX_ACTIVATION_BUDGET): the session was reset"
+        }
     }
 }
 
@@ -419,9 +431,39 @@ struct Session {
 }
 
 impl Session {
+    fn new(
+        gx: GXHandle,
+        from_gx: mpsc::Receiver<GPooled<Vec<GXEvent>>>,
+        exit: oneshot::Receiver<i32>,
+        mut signals: KeySignals,
+        keys: &mpsc::UnboundedSender<Key>,
+        script: bool,
+    ) -> Self {
+        // Armed before the first cycle: a program may wedge inside
+        // `load_env`, before the input loop exists.
+        let keys = {
+            let (gx, keys) = (gx.clone(), keys.clone());
+            tokio::spawn(async move {
+                while let Some(key) = signals.recv().await {
+                    if script || key == Key::Interrupt {
+                        gx.interrupt();
+                    }
+                    if keys.send(key).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        Self { gx, from_gx, exit: Some(exit), keys, debug: None }
+    }
+
+    fn stopped_by(&self) -> Option<StopCause> {
+        self.gx.control().stopped_by()
+    }
+
     /// Whether the interrupt stopped the runtime.
     fn interrupted(&self) -> bool {
-        self.gx.control().stopped_by() == Some(StopCause::Interrupt)
+        self.stopped_by() == Some(StopCause::Interrupt)
     }
 
     /// End the session. A custom display holds the terminal (or a window)
@@ -619,15 +661,6 @@ pub struct Shell {
     /// packages' Graphix source.
     #[builder(default)]
     source_packages: Vec<SourcePackage>,
-    /// Where `sys::exit` asks the shell to end, installed at init.
-    #[builder(setter(skip), default)]
-    // CR claude for claude: [structure/low] Two fields of `Shell` are not
-    // configuration. `exit` is per-runtime state: `configure` parks a receiver here and
-    // `start` takes it back with an `expect`, while `check` and `warm` leave it set and
-    // unused. Return it from `configure`/`init` beside the handle instead, and drop the
-    // field and the `expect`. `_phantom` is dead: `X` is already used by `packages` and
-    // `setup_context`. Found by reading; not run. (shell-06)
-    exit: Option<tokio::sync::oneshot::Receiver<i32>>,
 }
 
 impl ShellBuilder {
@@ -654,20 +687,24 @@ struct PendingImages {
 }
 
 impl Shell {
+    fn is_script(&self) -> bool {
+        self.mode.file_mode() || self.packages.iter().any(|p| p.main_program().is_some())
+    }
+
     async fn init(
         &mut self,
         sub: mpsc::Sender<GPooled<Vec<GXEvent>>>,
-    ) -> Result<GXHandle> {
-        let (config, pending) = self.configure(sub)?;
+    ) -> Result<(GXHandle, oneshot::Receiver<i32>)> {
+        let (config, exit, pending) = self.configure(sub)?;
         let handle = config.start().await.context("loading initial modules")?;
         self.store(pending).await?;
-        Ok(handle)
+        Ok((handle, exit))
     }
 
     /// `--warm`: compile, write the cache's entries and run nothing.
     async fn warm(&mut self) -> Result<()> {
         let (sub, _) = mpsc::channel(1);
-        let (config, pending) = self.configure(sub)?;
+        let (config, _exit, pending) = self.configure(sub)?;
         let compiled = config.compile().await.context("loading initial modules");
         self.store(pending).await?;
         compiled
@@ -689,7 +726,7 @@ impl Shell {
     fn configure(
         &mut self,
         sub: mpsc::Sender<GPooled<Vec<GXEvent>>>,
-    ) -> Result<(GXConfig, Option<PendingImages>)> {
+    ) -> Result<(GXConfig, oneshot::Receiver<i32>, Option<PendingImages>)> {
         if let Mode::Script(Load::File(p)) | Mode::Check(Load::File(p)) = &mut self.mode {
             *p = p.canonicalize().with_context(|| p.display().to_string())?;
         }
@@ -699,7 +736,6 @@ impl Shell {
         }
         let (exit, exit_rx) = graphix_package_core::ExitRequest::new();
         ctx.libstate.set(exit);
-        self.exit = Some(exit_rx);
         // argv[0] names the program: its file, or the binary a package's
         // embedded program is; an embedder's internal source gets exactly
         // the arguments it passes
@@ -847,7 +883,7 @@ impl Shell {
             registration: pending_registration,
             program: pending_program,
         });
-        Ok((config, pending))
+        Ok((config, exit_rx, pending))
     }
 
     /// Write the image the runtime sent, if it sent one: it sends none
@@ -959,7 +995,7 @@ impl Shell {
     /// Compile and typecheck the `Mode::Check` source.
     pub async fn check(mut self) -> Result<()> {
         let (tx, _from_gx) = mpsc::channel(100);
-        let gx = self.init(tx).await?;
+        let (gx, _exit) = self.init(tx).await?;
         self.check_with(&gx).await
     }
 
@@ -979,31 +1015,27 @@ impl Shell {
         // that arrives meanwhile ends the shell with its code, not the
         // process with its default action
         let mut terminated = Terminated::new()?;
-        // CR claude for claude: [bug/low] A script's Ctrl-C (SIGINT), and the interrupt
-        // key's SIGQUIT, are not heard while the program compiles. `start` installs
-        // `KeySignals` before `init`, which takes away the process's default action,
-        // but the key task that reads them is spawned only after the runtime has
-        // compiled the program. So the shell ends with 130 only once the compile is
-        // over: 2.2 s into a 3 s cold compile in the probe. SIGTERM at the same point
-        // ends the shell at once through the `terminated` arm of this select. For a
-        // script, hear the keys here too: a key during the start returns
-        // `Some(INTERRUPTED)` as SIGTERM returns its code, e.g. by creating
-        // `KeySignals` in `run` and handing them to `start`. probe:
-        // design/review-2026-11-16/repro/shell-sigint-waits-for-compile.sh (shell-02)
-        let mut session = tokio::select! {
-            session = self.start(&keys_tx) => session?,
+        let mut signals = KeySignals::new()?;
+        let script = self.is_script();
+        let (tx, from_gx) = mpsc::channel(100);
+        let (gx, exit) = tokio::select! {
+            res = self.init(tx) => res?,
             code = terminated.recv() => return Ok(code),
+            _ = signals.recv(), if script => return Ok(Some(INTERRUPTED)),
         };
+        let mut session = Session::new(gx, from_gx, exit, signals, &keys_tx, script);
         let script = self.mode.file_mode();
         let mut input = InputReader::new();
         let mut output = if script { Output::EmptyScript } else { Output::None };
         let mut newenv = None;
         let mut exprs = vec![];
         let mut greeted = script;
-        // the interrupt stopped the session's runtime: start a fresh one
-        let mut interrupted = false;
+        // what stopped the previous REPL session's runtime: start a fresh one
+        let mut reset: Option<StopCause> = None;
+        // a piped line read before discovering the previous runtime stopped on a budget
+        let mut pending_line: Option<String> = None;
         let exit = 'session: loop {
-            if interrupted {
+            if reset.is_some() {
                 session.finish(&mut output).await;
                 exprs.clear();
                 session = self.start(&keys_tx).await?;
@@ -1021,7 +1053,7 @@ impl Shell {
                 Ok(Err(_)) if script => break Ok(Some(INTERRUPTED)),
                 // interrupted again before the fresh runtime served the load
                 Ok(Err(_)) => {
-                    interrupted = true;
+                    reset = Some(StopCause::Interrupt);
                     continue;
                 }
                 Err(code) => break Ok(code),
@@ -1039,154 +1071,209 @@ impl Shell {
                      session, ctrl-d to exit, and tab for help"
                 )
             }
-            if std::mem::take(&mut interrupted) {
+            if let Some(cause) = reset.take() {
                 // a key pressed while the runtime was replaced is that replacement's
                 while keys.try_recv().is_ok() {}
-                eprintln!("interrupted: the session was reset");
+                eprintln!("{}", reset_message(cause));
             }
             loop {
+                if !script
+                    && let Some(cause @ (StopCause::Stack | StopCause::Activations)) =
+                        session.stopped_by()
+                {
+                    reset = Some(cause);
+                    continue 'session;
+                }
                 let mut key = None;
-                select! {
-                    code = exit_requested(&mut session.exit) => if let Some(code) = code {
-                        // the cycle that asked may never end: a signal still
-                        // ends the shell, and what stopped a runtime inside
-                        // that cycle decides below, not the program's code
-                        let shown = select! {
-                            shown = output.process_exited(
-                                &session.gx, &mut session.from_gx, &mut env, &mut newenv,
-                            ) => shown,
-                            code = terminated.recv() => break 'session Ok(code),
-                        };
-                        match shown {
-                            ControlFlow::Break(r) => break 'session r,
-                            ControlFlow::Continue(true) => break 'session Ok(Some(code)),
-                            ControlFlow::Continue(false) => (),
-                        }
-                    },
-                    batch = session.from_gx.recv() => match batch {
-                        None if session.interrupted() => key = Some(Key::Interrupt),
-                        // CR claude for claude: [bug/low] A runtime a budget stopped
-                        // ends the REPL here with the error and exit 1, and the inputs
-                        // after the runaway are never read, where the interrupt resets
-                        // the session and keeps the shell (`Session::interrupted` knows
-                        // `StopCause::Interrupt` alone). The book says a program over a
-                        // budget is stopped the way the interrupt key stops it. In the
-                        // REPL take the reset path for a budget stop too, saying which
-                        // budget; a script keeps its exit. Add the case to
-                        // repl_interrupt.rs. probe:
-                        // design/review-2026-11-16/repro/x-recursion-repl-budget-ends-shell.sh
-                        // (x-recursion-05)
-                        None => break 'session Err(session.gx.stopped("graphix runtime is dead")),
-                        Some(mut batch) => {
-                            let shown =
-                                output.process_batch(&mut env, &mut newenv, &mut batch).await;
-                            if let ControlFlow::Break(r) = shown {
-                                break 'session r
+                let mut ready_line = pending_line.take();
+                if ready_line.is_none() {
+                    select! {
+                        code = exit_requested(&mut session.exit) => if let Some(code) = code {
+                            // the cycle that asked may never end: a signal still
+                            // ends the shell, and what stopped a runtime inside
+                            // that cycle decides below, not the program's code
+                            let shown = select! {
+                                shown = output.process_exited(
+                                    &session.gx, &mut session.from_gx, &mut env, &mut newenv,
+                                ) => shown,
+                                code = terminated.recv() => break 'session Ok(code),
+                            };
+                            match shown {
+                                ControlFlow::Break(r) => break 'session r,
+                                ControlFlow::Continue(true) => break 'session Ok(Some(code)),
+                                ControlFlow::Continue(false) => (),
                             }
-                        }
-                    },
-                    code = terminated.recv() => break 'session Ok(code),
-                    k = keys.recv() => key = k,
-                    input = input.read_line(&mut output, &mut newenv, script) => {
-                        match input {
-                            // with no display up the error is the input's own
-                            Err(e) if script || matches!(output, Output::None) => break 'session Err(e),
-                            Err(e) => {
-                                eprintln!("error: {e:?}");
-                                // A display that failed is still the output.
-                                output.clear().await;
-                            }
-                            // a program that ended its display ended successfully
-                            Ok(Read::Ended) if script => break 'session Ok(None),
-                            Ok(Read::Ended) => output.clear().await,
-                            Ok(Read::Key(k)) => key = Some(k),
-                            // piped input ended: what its lines started runs
-                            // first, a program that never idles for at most the
-                            // teardown's bound, and may end the shell with its
-                            // own status
-                            Ok(Read::Signal(Signal::CtrlD)) if !io::stdin().is_terminal() => {
-                                let shown = output
-                                    .process_ended(
-                                        &session.gx, &mut session.from_gx,
-                                        &mut session.exit, &mut env, &mut newenv,
-                                    )
-                                    .await;
-                                match shown {
-                                    ControlFlow::Break(r) => break 'session r,
-                                    ControlFlow::Continue(code) => break 'session Ok(code),
+                        },
+                        batch = session.from_gx.recv() => match batch {
+                            None => match session.stopped_by() {
+                                Some(StopCause::Interrupt) => key = Some(Key::Interrupt),
+                                Some(cause @ (StopCause::Stack | StopCause::Activations))
+                                    if !script =>
+                                {
+                                    reset = Some(cause);
+                                    continue 'session;
                                 }
-                            }
-                            Ok(Read::Signal(Signal::CtrlD | Signal::ExternalBreak(_))) => {
-                                break 'session Ok(None)
-                            }
-                            Ok(Read::Signal(Signal::Success(line))) => {
-                                let shown = async {
-                                    // what shows is shown as it stands, its
-                                    // first cycle's values at least, before
-                                    // the line replaces it
-                                    output
-                                        .process_sent(&session.gx, &mut session.from_gx, &mut env, &mut newenv)
-                                        .await?;
-                                    // CR claude for claude: [bug/low] A piped line is
-                                    // compiled while the value it replaces is still
-                                    // installed, so that value's static calls still
-                                    // hold their callees. After `g(5)`, the line `g <-
-                                    // |x: i64| -> i64 x + 100` is refused ('an earlier
-                                    // compile calls it as a fixed function at ...
-                                    // g(5)'), though the display it names is the one
-                                    // this line removes. At a terminal the same inputs
-                                    // pass, because Ctrl-C cleared the display before
-                                    // the next line could be typed. Clear the shown
-                                    // output after process_sent has shown what it
-                                    // produced and before the compile, as Ctrl-C does
-                                    // at a terminal. probe:
-                                    // design/review-2026-11-16/repro/x-repl-piped-output-holds.sh
-                                    // (x-repl-04)
-                                    match session.gx.compile(ArcStr::from(line)).await {
-                                        // the reset says why
-                                        Err(_) if session.interrupted() => (),
-                                        Err(e) => eprintln!("error: {e:?}"),
-                                        Ok(res) => {
-                                            env = res.env;
-                                            newenv = Some(env.clone());
-                                            exprs.extend(res.exprs);
-                                            if exprs.last().map(|e| e.output).unwrap_or(false) {
-                                                let e = exprs.pop().unwrap();
-                                                println!("-: {}", graphix_lsp::display_type(&e.typ));
-                                                output.clear().await;
-                                                let o = Output::from_expr(
-                                                    &session.gx, &env, e, &run_on_main,
-                                                    &self.packages,
-                                                ).await;
-                                                output = o.unwrap_or_else(|e| {
-                                                    eprintln!("error: {e:?}");
-                                                    Output::None
-                                                });
-                                            } else {
-                                                output.clear().await;
-                                                Output::chosen(&session.gx, &self.packages, None).await;
-                                            }
-                                        }
-                                    }
-                                    ControlFlow::Continue(())
-                                };
-                                let (shown, k) = busy(shown, &mut keys).await;
+                                _ => break 'session Err(session.gx.stopped("graphix runtime is dead")),
+                            },
+                            Some(mut batch) => {
+                                let shown =
+                                    output.process_batch(&mut env, &mut newenv, &mut batch).await;
                                 if let ControlFlow::Break(r) = shown {
                                     break 'session r
                                 }
-                                key = k;
                             }
-                            // the line editor's Ctrl-C abandoned the line
-                            Ok(Read::Signal(_)) => (),
+                        },
+                        code = terminated.recv() => break 'session Ok(code),
+                        k = keys.recv() => key = k,
+                        input = input.read_line(&mut output, &mut newenv, script) => {
+                            match input {
+                                // with no display up the error is the input's own
+                                Err(e) if script || matches!(output, Output::None) => break 'session Err(e),
+                                Err(e) => {
+                                    eprintln!("error: {e:?}");
+                                    // A display that failed is still the output.
+                                    output.clear().await;
+                                }
+                                Ok(Read::BadLine(e)) => {
+                                    let shown = output
+                                        .process_sent(&session.gx, &mut session.from_gx, &mut env, &mut newenv)
+                                        .await;
+                                    if let ControlFlow::Break(r) = shown {
+                                        break 'session r;
+                                    }
+                                    eprintln!("error: {e:?}");
+                                }
+                                // a program that ended its display ended successfully
+                                Ok(Read::Ended) if script => break 'session Ok(None),
+                                Ok(Read::Ended) => output.clear().await,
+                                Ok(Read::Key(k)) => key = Some(k),
+                                // piped input ended: what its lines started runs
+                                // first, a program that never idles for at most the
+                                // teardown's bound, and may end the shell with its
+                                // own status
+                                Ok(Read::Signal(Signal::CtrlD)) if !io::stdin().is_terminal() => {
+                                    let shown = output
+                                        .process_ended(
+                                            &session.gx, &mut session.from_gx,
+                                            &mut session.exit, &mut env, &mut newenv,
+                                        )
+                                        .await;
+                                    if !script
+                                        && let Some(cause @ (StopCause::Stack | StopCause::Activations)) =
+                                            session.stopped_by()
+                                    {
+                                        eprintln!("{}", reset_message(cause));
+                                        break 'session Ok(None);
+                                    }
+                                    match shown {
+                                        ControlFlow::Break(r) => break 'session r,
+                                        ControlFlow::Continue(code) => break 'session Ok(code),
+                                    }
+                                }
+                                Ok(Read::Signal(Signal::CtrlD | Signal::ExternalBreak(_))) => {
+                                    break 'session Ok(None)
+                                }
+                                Ok(Read::Signal(Signal::Success(line))) => {
+                                    ready_line = Some(line);
+                                }
+                                // the line editor's Ctrl-C abandoned the line
+                                Ok(Read::Signal(_)) => (),
+                            }
+                        },
+                    }
+                }
+                if let Some(line) = ready_line {
+                    let mut carry: Option<(StopCause, String)> = None;
+                    let shown = async {
+                        // what shows is shown as it stands, its
+                        // first cycle's values at least, before
+                        // the line replaces it
+                        output
+                            .process_sent(
+                                &session.gx,
+                                &mut session.from_gx,
+                                &mut env,
+                                &mut newenv,
+                            )
+                            .await?;
+                        // If the previous line's execution stopped this runtime on a
+                        // budget, reset first and run this line on the fresh session.
+                        if !script
+                            && let Some(
+                                cause @ (StopCause::Stack | StopCause::Activations),
+                            ) = session.stopped_by()
+                        {
+                            carry = Some((cause, line));
+                            return ControlFlow::Continue(());
                         }
-                    },
+                        let line = ArcStr::from(line);
+                        if has_statements(&line) {
+                            output.clear().await;
+                        }
+                        match session.gx.compile(line).await {
+                            // the reset says why
+                            Err(_)
+                                if session.interrupted()
+                                    || (!script && session.stopped_by().is_some()) => {}
+                            Err(e) => eprintln!("error: {e:?}"),
+                            Ok(res) => {
+                                env = res.env;
+                                newenv = Some(env.clone());
+                                if !res.exprs.is_empty() {
+                                    exprs.extend(res.exprs);
+                                    if exprs.last().map(|e| e.output).unwrap_or(false) {
+                                        let e = exprs.pop().unwrap();
+                                        println!(
+                                            "-: {}",
+                                            graphix_lsp::display_type(&e.typ)
+                                        );
+                                        output.clear().await;
+                                        let o = Output::from_expr(
+                                            &session.gx,
+                                            &env,
+                                            e,
+                                            &run_on_main,
+                                            &self.packages,
+                                        )
+                                        .await;
+                                        output = o.unwrap_or_else(|e| {
+                                            eprintln!("error: {e:?}");
+                                            Output::None
+                                        });
+                                    } else {
+                                        output.clear().await;
+                                        Output::chosen(&session.gx, &self.packages, None)
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                        ControlFlow::Continue(())
+                    };
+                    let (shown, k) = busy(shown, &mut keys).await;
+                    if let ControlFlow::Break(r) = shown {
+                        break 'session r;
+                    }
+                    if let Some((cause, line)) = carry {
+                        pending_line = Some(line);
+                        reset = Some(cause);
+                        continue 'session;
+                    }
+                    if !script
+                        && let Some(cause @ (StopCause::Stack | StopCause::Activations)) =
+                            session.stopped_by()
+                    {
+                        reset = Some(cause);
+                        continue 'session;
+                    }
+                    key = k;
                 }
                 match key {
                     None => (),
                     Some(_) if script => break 'session Ok(Some(INTERRUPTED)),
                     Some(Key::Leave) => output.clear().await,
                     Some(Key::Interrupt) => {
-                        interrupted = true;
+                        reset = Some(StopCause::Interrupt);
                         continue 'session;
                     }
                 }
@@ -1202,27 +1289,11 @@ impl Shell {
     async fn start(&mut self, keys: &mpsc::UnboundedSender<Key>) -> Result<Session> {
         // heard from before the runtime starts: a process that does not
         // catch the interrupt's SIGQUIT dies of it
-        let mut signals = KeySignals::new()?;
+        let signals = KeySignals::new()?;
         let (tx, from_gx) = mpsc::channel(100);
-        let gx = self.init(tx).await?;
-        let exit = self.exit.take().expect("init installs the exit request");
+        let (gx, exit) = self.init(tx).await?;
         let script = self.mode.file_mode();
-        // Armed before the first cycle: a program may wedge inside
-        // `load_env`, before the input loop exists.
-        let keys = {
-            let (gx, keys) = (gx.clone(), keys.clone());
-            tokio::spawn(async move {
-                while let Some(key) = signals.recv().await {
-                    if script || key == Key::Interrupt {
-                        gx.interrupt();
-                    }
-                    if keys.send(key).is_err() {
-                        break;
-                    }
-                }
-            })
-        };
-        Ok(Session { gx, from_gx, exit: Some(exit), keys, debug: None })
+        Ok(Session::new(gx, from_gx, exit, signals, keys, script))
     }
 }
 
@@ -1237,6 +1308,54 @@ mod test {
         let net = Load::Netidx(netidx_core::path::Path::from("/apps/p.gx"));
         assert_eq!(argv0(&net).as_deref(), Some("netidx:/apps/p.gx"));
         assert_eq!(argv0(&Load::Text(arcstr::literal!("1"))), None);
+    }
+
+    #[test]
+    fn has_statements_ignores_empty_and_comment_lines() {
+        assert!(!has_statements(&arcstr::literal!("")));
+        assert!(!has_statements(&arcstr::literal!("   \n")));
+        assert!(!has_statements(&arcstr::literal!("// only a comment\n")));
+        assert!(has_statements(&arcstr::literal!("let x = 1;")));
+        assert!(has_statements(&arcstr::literal!("g <- |x: i64| -> i64 x + 1")));
+    }
+
+    #[test]
+    fn reset_message_names_the_exceeded_budget() {
+        assert_eq!(
+            reset_message(StopCause::Interrupt),
+            "interrupted: the session was reset"
+        );
+        assert!(reset_message(StopCause::Stack).contains("GRAPHIX_STACK_BUDGET"));
+        assert!(
+            reset_message(StopCause::Activations).contains("GRAPHIX_ACTIVATION_BUDGET")
+        );
+    }
+
+    /// Clearing the displayed output before compiling the next line releases
+    /// static calls held by that output so its callee can be rebound.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_displayed_output_before_compile_releases_fixed_callee() {
+        let mut shell = ShellBuilder::default()
+            .mode(Mode::Repl)
+            .no_init(true)
+            .cache(CacheMode::Off)
+            .build()
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(100);
+        let (gx, _exit) = shell.init(tx).await.unwrap();
+        let _def = gx.compile("let g = |x: i64| -> i64 x + 1".into()).await.unwrap();
+        let mut display = gx.compile("g(5)".into()).await.unwrap();
+        let mut output = Output::Text(display.exprs.pop().unwrap());
+        let refused = gx
+            .compile("g <- |x: i64| -> i64 x + 100".into())
+            .await
+            .expect_err("rebind must be refused while static call display is live");
+        assert!(format!("{refused:#}").contains("fixed function"), "{refused:#}");
+        output.clear().await;
+        let _rebind = gx
+            .compile("g <- |x: i64| -> i64 x + 100".into())
+            .await
+            .expect("clearing displayed output must release its fixed callee");
     }
 
     /// `--warm` of a program the cache keeps no entry for fails, before
@@ -1267,7 +1386,7 @@ mod test {
             .build()
             .unwrap();
         let (tx, _rx) = mpsc::channel(1);
-        shell.configure(tx).unwrap();
+        let (_, _exit, _) = shell.configure(tx).unwrap();
         let Mode::Script(Load::File(p)) = &shell.mode else { panic!("not a script") };
         assert_eq!(p, &relative.canonicalize().unwrap());
     }

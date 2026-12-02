@@ -8,21 +8,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// CR claude for claude: [structure/low] These fields repeat Command::Fmt in main.rs,
-// which copies them across one by one. The `--interface` flag that both declare ('stdin
-// is an interface') is accepted beside FILES and silently ignored: `graphix fmt
-// --interface --stdout iface.gx` parses the file as a program and fails. Fix: derive
-// clap::Args here, make the subcommand `Fmt(fmt::Args)`, drop the copy, and give
-// `interface` `conflicts_with = "files"`. probe:
-// design/review-2026-11-16/repro/x-formatter-interface-flag-ignored.sh (x-formatter-05)
+#[derive(clap::Args)]
 pub struct Args {
+    /// the .gx and .gxi files to format
     pub files: Vec<PathBuf>,
+    /// write nothing; list the files that would change and fail if any would
+    #[arg(long, conflicts_with = "stdout")]
     pub check: bool,
+    /// print the formatted text instead of rewriting the files
+    #[arg(long)]
     pub stdout: bool,
+    /// stdin is an interface (.gxi)
+    #[arg(long, conflicts_with = "files")]
     pub interface: bool,
-    /// override the configured line width
+    /// the line width to fit, over graphixfmt.json's
+    #[arg(long)]
     pub width: Option<usize>,
-    /// override the configured indent
+    /// the spaces one level of nesting indents by, over graphixfmt.json's
+    #[arg(long)]
     pub indent: Option<usize>,
 }
 
@@ -115,4 +118,26 @@ pub fn run(args: Args) -> Result<()> {
         bail!("{unformatted} file(s) are not formatted")
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        fmt: Args,
+    }
+
+    #[test]
+    fn interface_flag_conflicts_with_files() {
+        assert!(Wrapper::try_parse_from(["fmt", "--interface"]).is_ok());
+        assert!(Wrapper::try_parse_from(["fmt", "a.gx"]).is_ok());
+        assert!(Wrapper::try_parse_from(["fmt", "--interface", "a.gx"]).is_err());
+        assert!(
+            Wrapper::try_parse_from(["fmt", "--interface", "--stdout", "a.gx"]).is_err()
+        );
+    }
 }
