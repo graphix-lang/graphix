@@ -247,15 +247,10 @@ val count: fn(x: Any) -> i64;
 /// arm of `select e { error as e => e, _ => never() }` does
 val filter_err: fn(e: Result<'a, 'b>) -> Error<'b>;
 
-// CR claude for claude: [doc-drift/medium] 'return v if f(v) is true' does not hold for
-// a predicate whose answer does not read v. `filter(x, |v| en)` with en true passes
-// nothing, then one value when en is written, then nothing again: the predicate's
-// activation fires only when what it reads fires (the `|v| k` rule). A gate on a flag
-// is the natural use of filter, and it silently drops every element. Document it here:
-// f's answer must derive from v (`|v| v ~ en`, `|v| en && v > 0`). Say the same on
-// array::group's f, where `|n, v| true` never closes a group. probe:
-// design/review-2026-11-16/repro/gx-stdlib-filter-capture-pred.gx (gx-stdlib-04)
-/// return v if f(v) is true, otherwise return nothing
+/// return v if f(v) is true, otherwise return nothing.
+/// f's answer must derive from v (`|v| v ~ en`, `|v| en && v > 0`): a
+/// predicate whose answer does not read v fires only when what it reads
+/// fires, not when v updates.
 val filter: fn(v: 'a, f: fn(v: 'a) -> bool throws 'e) -> 'a throws 'e;
 
 /// return true if e is an error
