@@ -6,9 +6,9 @@ use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use arcstr::{ArcStr, literal};
 use enumflags2::BitFlags;
-use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
+use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt, TRef, props};
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope,
+    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope, StopCause,
     expr::{
         Load, ModPath, ModuleResolver, Origin, Probes, Resolution, ResolverRef, VfsEntry,
         VfsResolver,
@@ -328,5 +328,84 @@ async fn a_write_through_a_dropped_ref_lands() -> Result<()> {
             "the write of {i} through a dropped ref was lost"
         );
     }
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_ref_set_leaves_last_unchanged() -> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let _m = gx.compile(literal!("let x: i64 = 0; x")).await?;
+    gx.wait_idle().await?;
+    let env = gx.get_env().await?;
+    let mut r =
+        gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["x"])).await?;
+    let mut tr: TRef<i64> = TRef::new(gx.compile_ref(r.bid).await?)?;
+    while rx.try_recv().is_ok() {}
+    r.set(Value::from("hello"))?;
+    gx.wait_idle().await?;
+    let fresh = gx.compile_ref(r.bid).await?;
+    assert_eq!(r.last, Some(Value::I64(0)));
+    assert_eq!(r.last, fresh.last);
+    tr.set(42)?;
+    assert_eq!(tr.t, Some(0), "TRef::set updated cached value before delivery");
+    gx.wait_idle().await?;
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if let GXEvent::Updated(id, v) = e {
+                r.update(id, &v);
+                tr.update(id, &v)?;
+            }
+        }
+    }
+    assert_eq!(r.last, Some(Value::I64(42)));
+    assert_eq!(tr.t, Some(42));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn props_update_changed_skips_equal_deliveries() -> Result<()> {
+    props! {
+        struct SampleProps {
+            label: ArcStr,
+            count: i64,
+        }
+    }
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let m = gx
+        .compile(literal!(
+            "let s = { label: \"hi\", count: 1 };\n\
+             { label: &s.label, count: &s.count }"
+        ))
+        .await?;
+    let wid = m.exprs.last().context("no widget expr")?.id;
+    let vals = produced(&gx, &mut rx, wid).await;
+    let w = vals.last().context("widget produced no value")?;
+    let mut p = SampleProps::compile(&gx, w).await?;
+    assert_eq!(p.label.t, Some(literal!("hi")));
+    assert_eq!(p.count.t, Some(1));
+    assert!(!p.update_changed(p.label.r.id, &Value::from("hi"))?);
+    assert!(p.update(p.label.r.id, &Value::from("hi"))?);
+    assert!(p.update_changed(p.label.r.id, &Value::from("bye"))?);
+    assert_eq!(p.label.t, Some(literal!("bye")));
+    assert!(!p.update_changed(p.label.r.id, &Value::from("bye"))?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_reports_each_budget_cause_distinctly() -> Result<()> {
+    let (gx_stack, _rx1) = start(BitFlags::empty()).await?;
+    gx_stack.control().stop(StopCause::Stack);
+    let msg = gx_stack.stopped("fallback").to_string();
+    assert!(msg.contains("exceeded the runtime's budget"), "{msg}");
+    assert!(msg.contains("GRAPHIX_STACK_BUDGET"), "{msg}");
+    assert!(!msg.contains("GRAPHIX_ACTIVATION_BUDGET"), "{msg}");
+
+    let (gx_act, _rx2) = start(BitFlags::empty()).await?;
+    gx_act.control().stop(StopCause::Activations);
+    let msg = gx_act.stopped("fallback").to_string();
+    assert!(msg.contains("exceeded the runtime's budget"), "{msg}");
+    assert!(msg.contains("calls and collection slots"), "{msg}");
+    assert!(msg.contains("GRAPHIX_ACTIVATION_BUDGET"), "{msg}");
+    assert!(!msg.contains("GRAPHIX_STACK_BUDGET"), "{msg}");
+    assert!(!msg.contains("runaway recursion"), "{msg}");
     Ok(())
 }
