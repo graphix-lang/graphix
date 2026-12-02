@@ -124,7 +124,7 @@ and `v` to fit each one's referent (`ConnectDeref::typecheck0_with`).
 
 Covariance with writes let `&a` (`a: i64`) be typed `&[i64, string]`
 and `*r <- "s"` store a string in `a`; the JIT then panicked on the
-slot type (c-node-mod-01, t-fntyp-01). Plain invariance refused the
+slot type. Plain invariance refused the
 optional props every widget takes (`&x` into `&[T, null]`). Most
 references are only read, so the split keeps those covariant, makes
 the writable ones exact, and shows the grant at the call site. Eric:
