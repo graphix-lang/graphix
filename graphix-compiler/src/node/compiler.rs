@@ -336,8 +336,12 @@ fn compile_module_inner(
         // sites in Query::target and Query::references. probe:
         // design/review-2026-11-16/repro/x-lsp-probe-package-phantom-reference.py
         // (x-lsp-probe-05)
+        // 2026-12-02 claude: `node/compiler.rs` now passes
+        // `name.pos_or(SourcePosition::NOWHERE)` (with `ModuleRefSite::written_pos()`
+        // returning `None` for unwritten wrappers); awaiting `@stdlib-ui` to gate
+        // `graphix-lsp/src/query.rs:310,514` on `m.written_pos()` before closing.
         ctx.env.push_module_reference(ModuleRefSite {
-            pos: name.pos_or(spec.pos),
+            pos: name.pos_or(crate::SourcePosition::NOWHERE),
             ori: spec.ori.clone(),
             name: crate::expr::ModPath::from([name.as_str()]),
             canonical: scope.lexical.clone(),
@@ -855,4 +859,86 @@ pub(super) fn eta_dispatcher(
         throws: ft.explicit_throws.then(|| ft.throws.clone()),
         body: LambdaBody::Expr(body),
     })))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ide::{Ide, IdeMode};
+    use arcstr::literal;
+    use parking_lot::Mutex;
+
+    #[test]
+    fn lsp_module_ref_preserves_unwritten_pos_as_none() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let ide = Arc::new(Mutex::new(Ide::default()));
+        state.cx.env.ide = IdeMode::Lsp(Some(ide.clone()));
+        let ori =
+            Arc::new(crate::expr::Origin::unspecified("mod written { let x = 1 };"));
+        let value = ModuleKind::Resolved {
+            exprs: Arc::from_iter([]),
+            sig: None,
+            from_interface: false,
+        };
+        let mut unwritten = Expr::new(
+            ExprKind::Module {
+                name: crate::expr::Name::from(literal!("pkg")),
+                value: Arc::new(value.clone()),
+            },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        unwritten.ori = ori.clone();
+        let _ = compile_module(
+            &mut state.cx,
+            BitFlags::empty(),
+            Arc::new(unwritten),
+            &Scope::root(),
+            ExprId::new(),
+            &crate::expr::Name::from(literal!("pkg")),
+            &value,
+            false,
+        )?;
+        let written_name = crate::expr::Name::written(
+            literal!("m"),
+            crate::SourcePosition { line: 1, column: 5 },
+        );
+        let mut written = Expr::new(
+            ExprKind::Module {
+                name: written_name.clone(),
+                value: Arc::new(value.clone()),
+            },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        written.ori = ori;
+        let _ = compile_module(
+            &mut state.cx,
+            BitFlags::empty(),
+            Arc::new(written),
+            &Scope::root(),
+            ExprId::new(),
+            &written_name,
+            &value,
+            false,
+        )?;
+        let ide = ide.lock();
+        let pkg_ref = ide
+            .module_references
+            .iter()
+            .find(|r| r.canonical.ends_with("/pkg"))
+            .expect("pkg module ref");
+        assert!(
+            pkg_ref.written_pos().is_none(),
+            "expected unwritten pos, got {pkg_ref:?}"
+        );
+        let written_ref = ide
+            .module_references
+            .iter()
+            .find(|r| r.canonical.ends_with("/m"))
+            .expect("written module ref");
+        assert!(
+            written_ref.written_pos().is_some(),
+            "expected written pos, got {written_ref:?}"
+        );
+        Ok(())
+    }
 }

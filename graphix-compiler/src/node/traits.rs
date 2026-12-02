@@ -1532,7 +1532,7 @@ impl Impl {
         let trait_def = Arc::<TraitDef>::decode(buf)?;
         let body = decode_node(ctx, buf)?;
         let n = crate::image::count_decode(buf)?;
-        let mut prototypes = Vec::with_capacity(n);
+        let mut prototypes = Vec::with_capacity(crate::image::prealloc(n));
         for _ in 0..n {
             let site = decode_node(ctx, buf)?;
             let args = SmallVec::<[BindId; 2]>::decode(buf)?;
@@ -1757,12 +1757,7 @@ impl CallSite {
             return self.lower_core_call(ctx, core);
         }
         // a union self dispatches per member, as the check judged it
-        let union = match &self_t {
-            Type::Set(_) => true,
-            Type::Primitive(p) => p.len() > 1,
-            _ => false,
-        };
-        if union && !def.hole {
+        if !def.hole && Type::trait_dispatches_by_member(&ctx.env, def.id, &self_t)? {
             let members = Type::dispatch_members_of(&ctx.env, def.id, &self_t)?;
             if let Some((a, b)) = Type::dispatch_crossing(&ctx.env, &members)? {
                 let why = Type::crossing_refusal(&def.name, &self_t, a, b);

@@ -2122,3 +2122,78 @@ run!(
 }"#,
     prints("[i64:11, i64:11, i64:3, i64:4]")
 );
+
+// References to an interface val and the module binding implementing it
+// compare equal through `==`.
+
+run!(
+    ref_equality_across_module_interface_val,
+    prints("[[i64:0, true, true, i64:5, i64:5], [i64:1, true, true, i64:9, i64:9], [i64:2, true, true, i64:9, i64:9]]"),
+    "/test.gx" => r#"
+mod m;
+let c = array::iter([0, 1, 2]);
+m::set_x(select c { 0 => 9, _ => never() });
+let o = &m::x;
+let result = array::group((c, m::r == o, m::same(o), *m::r, *o), |n, _| n == 3)
+"#,
+    "/test/m.gxi" => r#"
+val x: i64;
+val r: &i64;
+val same: fn(a: &i64) -> bool;
+val set_x: fn(v: i64) -> null;
+"#,
+    "/test/m.gx" => r#"
+let x = 5;
+let r = &x;
+let same = |a: &i64| a == &x;
+let set_x = |v: i64| { x <- v; null }
+"#
+    ; FuseExpect::None
+);
+
+// Field reads over unions of structs, tuples, and errors, and struct-with
+// over a union of structs, all fuse under #[native].
+
+run!(
+    union_struct_field_read_fuses,
+    r#"{
+    let g = |s: [{a: i64, b: i64}, {a: i64, c: string}]| #[native] (s.a + 1);
+    let y: [{a: i64, b: i64}, {a: i64, c: string}] = {a: 5, c: "z"};
+    g(y)
+}"#,
+    is(Value::I64(6));
+    FuseExpect::Jit
+);
+
+run!(
+    union_tuple_index_read_fuses,
+    r#"{
+    let g = |t: [(i64, i64), (i64, string, i64)]| #[native] (t.0 + 1);
+    let y: [(i64, i64), (i64, string, i64)] = (5, "z", 9);
+    g(y)
+}"#,
+    is(Value::I64(6));
+    FuseExpect::Jit
+);
+
+run!(
+    union_struct_with_fuses,
+    r#"{
+    let g = |s: [{a: i64, b: i64}, {a: string, b: i64}]| #[native] ({s with b: 3}.b);
+    let y: [{a: i64, b: i64}, {a: string, b: i64}] = {a: "z", b: 9};
+    g(y)
+}"#,
+    is(Value::I64(3));
+    FuseExpect::Jit
+);
+
+run!(
+    union_error_payload_read_fuses,
+    r#"{
+    let g = |e: [Error<`A(i64)>, Error<`B(i64)>]| #[native] select e.0 { `A(n) => n, `B(n) => n + 1 };
+    let y: [Error<`A(i64)>, Error<`B(i64)>] = error(`B(5));
+    g(y)
+}"#,
+    is(Value::I64(6));
+    FuseExpect::Jit
+);

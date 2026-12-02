@@ -356,7 +356,7 @@ impl SeqMachine {
         let pc = decode_node(ctx, buf)?;
         let pc_id = pc_id(&pc).map_err(|_| PackError::InvalidFormat)?;
         let n = crate::image::count_decode(buf)?;
-        let mut steps = Vec::with_capacity(n);
+        let mut steps = Vec::with_capacity(crate::image::prealloc(n));
         for _ in 0..n {
             let label = ArcStr::decode(buf)?;
             let until = bool::decode(buf)?;

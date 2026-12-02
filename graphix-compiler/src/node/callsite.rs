@@ -3312,7 +3312,10 @@ impl CallSite {
         let rtype = Type::decode(buf)?;
         let fnode = decode_node(ctx, buf)?;
         let n = crate::image::count_decode(buf)?;
-        let mut args = ArgMap::with_capacity_and_hasher(n, Default::default());
+        let mut args = ArgMap::with_capacity_and_hasher(
+            crate::image::prealloc(n),
+            Default::default(),
+        );
         for _ in 0..n {
             let (key, arg) = Arg::image_decode(ctx, buf)?;
             args.insert(key, arg);
@@ -3361,9 +3364,11 @@ impl CallSite {
         let top_id = ExprId::decode(buf)?;
         let fork = ForkSite::image_decode(buf)?;
         let n = crate::image::count_decode(buf)?;
-        let held = (0..n)
-            .map(|_| BindId::decode(buf))
-            .collect::<Result<SmallVec<[BindId; 1]>, _>>()?;
+        let mut held: SmallVec<[BindId; 1]> =
+            SmallVec::with_capacity(crate::image::prealloc(n));
+        for _ in 0..n {
+            held.push(BindId::decode(buf)?);
+        }
         let mut site =
             Self::unbound(spec, ftype, rtype, fnode, args, scope, flags, top_id);
         site.fork = fork;

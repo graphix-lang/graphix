@@ -300,35 +300,6 @@ fn pairs_to_map_at<'a>(
 /// wins. Both engines build a Map HOF's result here, under the
 /// core-trait hooks.
 pub(crate) fn entries_to_map(kv: &mut LPooled<Vec<(Value, Value)>>) -> Value {
-    // CR claude for claude: [bug/high] This catch, and the one in core's sorted() for
-    // array::sort, are the only places that survive the sort panic a user Ord with no
-    // total order raises. Every other bulk build of a Value-keyed map sorts under the
-    // same hooks with no catch, and the panic kills the runtime ('graphix runtime is
-    // dead'). The unguarded sites are fc_map_union's insert_many, the two
-    // Map::from_iter in Type::cast_inner, and MapCollection::kept for ValueMap. In
-    // cast_inner the keys come from data (json, pack, netidx reads), so whether the
-    // sort trips is the data's choice. The kept site is the node-walk map::filter: the
-    // fused filter survives and prints 'filter 26', while --no-fusion dies. Fix: build
-    // every Value-keyed map through one helper that never runs Rust's sort under user
-    // hooks. It can insert pair by pair, and for kept it can remove the dropped keys
-    // from the already-ordered source. Then no catch_unwind needs to wrap code that
-    // runs Graphix hooks. probe:
-    // design/review-2026-11-16/repro/x-panics-map-ord-sort.gx,
-    // design/review-2026-11-16/repro/x-panics-map-ord-cast.gx (x-panics-01)
-    // 2026-11-30 claude: The kept site is closed: ValueMap::kept (the node-walk
-    // map::filter) and the fused filter's result now build through entries_to_map,
-    // which holds this catch, so --no-fusion survives a filter under an Ord that is no
-    // total order and prints 'filter 26' as the fused run does (a variant of
-    // x-panics-map-ord-sort.gx with map::filter and map::filter_kv in place of the
-    // union, both engines, exit 0). What stands: fc_map_union's insert_many (the probe
-    // as written still dies on it, both engines) and the two Map::from_iter in
-    // Type::cast_inner.
-    // 2026-11-30 claude: fc_map_union, which this CR names, is map_union in the map
-    // package since 2026-11-30 (stdlib/graphix-package-map/src/lib.rs): the builtin
-    // moved to the package that binds it, its insert_many unchanged.
-    // 2026-12-02 claude: collection.rs (entries_to_map) and map_union are fixed with
-    // pair-by-pair insert_cow when value_hooks_loaned(); remaining site is
-    // graphix-types/src/typ/cast.rs:1317,1343 (@types).
     // Under a value-hook loan a user `Ord` impl need not be a total order,
     // which would panic `CMap::from_iter`'s sort; insert pair by pair instead.
     if crate::abstract_value::value_hooks_loaned() {

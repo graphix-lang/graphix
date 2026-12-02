@@ -75,9 +75,12 @@ impl Map {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = crate::image::count_decode(buf)?;
-        let entries = (0..2 * n)
-            .map(|_| decode_node(ctx, buf))
-            .collect::<Result<Box<[_]>, PackError>>()?;
+        let total = n.checked_mul(2).ok_or(PackError::BufferShort)?;
+        let mut entries = Vec::with_capacity(crate::image::prealloc(total));
+        for _ in 0..total {
+            entries.push(decode_node(ctx, buf)?);
+        }
+        let entries = entries.into_boxed_slice();
         Ok(Self::with(
             spec,
             typ,

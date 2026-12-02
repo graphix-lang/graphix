@@ -32,7 +32,7 @@ use netidx_core::pack::{Pack, PackError, encode_varint};
 use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::iter;
+use std::{iter, sync::OnceLock};
 use triomphe::Arc;
 
 /// The `Update` methods Struct, Tuple and Variant share: children `n`
@@ -259,7 +259,7 @@ impl StructWith {
         let typ = Type::decode(buf)?;
         let source = decode_node(ctx, buf)?;
         let n = crate::image::count_decode(buf)?;
-        let mut replace = Vec::with_capacity(n);
+        let mut replace = Vec::with_capacity(crate::image::prealloc(n));
         for _ in 0..n {
             replace.push(Replace::image_decode(ctx, buf)?);
         }
@@ -512,21 +512,6 @@ impl Update for StructRef {
         NodeView::StructRef(self)
     }
 
-    // CR claude for claude: [perf/medium] Field reads over a union of structs (`s.a`),
-    // tuples (`t.0`) or errors (`e.0`), and `{s with ..}` over a union of structs,
-    // never fuse. emit_field_ref_node and emit_struct_with_node require a single struct
-    // or tuple type, so the kernel refuses the region and `#[native]` refuses the
-    // program, though the check accepts the read and the node-walk performs it. Where
-    // the members agree on the position (sorted_field_idx is Some; a tuple's `.N`
-    // always does), read that element of the value whatever member it is. Read a union
-    // of errors' payload as emit_abstract_ref_node reads one error's. Pin each form
-    // with FuseExpect::Jit. probe:
-    // design/review-2026-11-16/repro/c-data-map-union-field-read-never-fuses.gx Also
-    // reported as (x-kind-markers-06). (c-data-map-02)
-    // 2026-12-02 claude: TupleRef::emit_clif now routes unions of Error/Abstract to
-    // emit_abstract_ref_node so e.0 over an error union fuses. Struct/tuple field reads
-    // and struct-with over unions depend on emit_field_ref_node and
-    // emit_struct_with_node in graphix-compiler/src/fusion/emit/nodes.rs.
     fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
         let sorted_idx = self
             .sorted_field_idx
@@ -709,8 +694,9 @@ pub struct Construct {
     pub rep: Type,
     pub arg: Node,
     /// `typ`'s parameters as the checker left them, taken at the first
-    /// construction: what every value minted here carries.
-    params: Option<Arc<[Type]>>,
+    /// construction along with the shared key cell every value minted here
+    /// shares.
+    params: Option<Box<(Arc<[Type]>, abstract_value::ParamsKey)>>,
     resident: TagValue,
     slept: WakeBit,
 }
@@ -805,15 +791,18 @@ impl Update for Construct {
         let tv = self.arg.update(ctx);
         let tag = tv.tag();
         dense_gate!(self, tag, tag.is_bottom());
-        let params =
-            self.params.get_or_insert_with(|| match &self.typ.frozen(&ctx.env) {
+        let (params, params_key) = &**self.params.get_or_insert_with(|| {
+            let params = match &self.typ.frozen(&ctx.env) {
                 Type::Abstract { params, .. } => params.clone(),
                 _ => Arc::from_iter([]),
-            });
-        let v = abstract_value::wrap(
+            };
+            Box::new((params, Arc::new(OnceLock::new())))
+        });
+        let v = abstract_value::wrap_with_key(
             self.id,
             self.name.clone(),
             params.clone(),
+            params_key.clone(),
             tv.value_cloned(),
         );
         self.resident.set(TagValue::tagged(v, tag))

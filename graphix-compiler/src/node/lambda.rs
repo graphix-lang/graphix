@@ -509,45 +509,56 @@ impl DefTable {
             buf,
             |sub| {
                 let n = image::count_decode(sub)?;
-                let mut types = AHashMap::with_capacity(n);
+                let mut types = AHashMap::with_capacity(image::prealloc(n));
                 for _ in 0..n {
                     types.insert(ExprId::decode(sub)?, Type::decode(sub)?);
                 }
                 let n = image::count_decode(sub)?;
-                let mut ftypes = AHashMap::with_capacity(n);
+                let mut ftypes = AHashMap::with_capacity(image::prealloc(n));
                 for _ in 0..n {
                     ftypes.insert(ExprId::decode(sub)?, FnType::decode(sub)?);
                 }
                 let n = image::count_decode(sub)?;
-                let mut aux = AHashMap::with_capacity(n);
+                let mut aux = AHashMap::with_capacity(image::prealloc(n));
                 for _ in 0..n {
                     let id = ExprId::decode(sub)?;
                     let m = image::count_decode(sub)?;
-                    let ts =
-                        (0..m).map(|_| Type::decode(sub)).collect::<Result<_, _>>()?;
-                    aux.insert(id, ts);
+                    let mut ts = Vec::with_capacity(image::prealloc(m));
+                    for _ in 0..m {
+                        ts.push(Type::decode(sub)?);
+                    }
+                    aux.insert(id, ts.into_boxed_slice());
                 }
                 let n = image::count_decode(sub)?;
-                let formals =
-                    (0..n).map(|_| Type::decode(sub)).collect::<Result<_, _>>()?;
+                let mut formals = Vec::with_capacity(image::prealloc(n));
+                for _ in 0..n {
+                    formals.push(Type::decode(sub)?);
+                }
+                let formals = formals.into_boxed_slice();
                 let n = image::count_decode(sub)?;
-                let mut lambdas = AHashMap::with_capacity(n);
+                let mut lambdas = AHashMap::with_capacity(image::prealloc(n));
                 for _ in 0..n {
                     lambdas.insert(ExprId::decode(sub)?, Self::image_decode(sub)?);
                 }
                 let n = image::count_decode(sub)?;
-                let typedefs = (0..n)
-                    .map(|_| image::resolved_decode(sub))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut typedefs = Vec::with_capacity(image::prealloc(n));
+                for _ in 0..n {
+                    typedefs.push(image::resolved_decode(sub)?);
+                }
                 let n = image::count_decode(sub)?;
-                let captures =
-                    (0..n).map(|_| Pack::decode(sub)).collect::<Result<_, _>>()?;
+                let mut captures = Vec::with_capacity(image::prealloc(n));
+                for _ in 0..n {
+                    captures.push(Pack::decode(sub)?);
+                }
+                let captures = captures.into_boxed_slice();
                 let facts = LambdaFacts::decode(sub)?;
                 let calls_own = bool::decode(sub)?;
                 let n = image::count_decode(sub)?;
-                let calls_captured = (0..n)
-                    .map(|_| Ok((LambdaId::decode(sub)?, u32::decode(sub)?)))
-                    .collect::<Result<_, _>>()?;
+                let mut calls_captured = Vec::with_capacity(image::prealloc(n));
+                for _ in 0..n {
+                    calls_captured.push((LambdaId::decode(sub)?, u32::decode(sub)?));
+                }
+                let calls_captured = calls_captured.into_boxed_slice();
                 Ok(SArc::new(DefTable::with(
                     types,
                     ftypes,

@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use bytes::BufMut;
 use compact_str::format_compact;
 use enumflags2::BitFlags;
-use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
+use netidx_core::pack::{Pack, PackError, encode_varint};
 use netidx_value::Value;
 use smallvec::SmallVec;
 use std::sync::{LazyLock, OnceLock};
@@ -474,8 +474,11 @@ impl Callback {
             2 => Function::Value,
             _ => return Err(PackError::UnknownTag),
         };
-        let n = decode_varint(buf)? as usize;
-        let args = (0..n).map(|_| BindId::decode(buf)).collect::<Result<_, _>>()?;
+        let n = crate::image::count_decode(buf)?;
+        let mut args = SmallVec::with_capacity(crate::image::prealloc(n));
+        for _ in 0..n {
+            args.push(BindId::decode(buf)?);
+        }
         Ok(Self::with(call, function, args))
     }
 }

@@ -31,7 +31,7 @@ use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use compact_str::format_compact;
 use enumflags2::BitFlags;
-use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint, varint_len};
+use netidx_core::pack::{Pack, PackError, encode_varint, varint_len};
 use netidx_value::{ValError, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -223,7 +223,7 @@ impl Pack for Path {
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let n = decode_varint(buf)? as usize;
+        let n = crate::image::count_decode(buf)?;
         let mut steps: LPooled<Vec<Step>> = LPooled::take();
         for _ in 0..n {
             steps.push(Step::decode(buf)?);
@@ -479,7 +479,7 @@ impl Place {
     fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         let root = decode_node(ctx, buf)?;
         let n = crate::image::count_decode(buf)?;
-        let mut steps = Vec::with_capacity(n);
+        let mut steps = Vec::with_capacity(crate::image::prealloc(n));
         for _ in 0..n {
             steps.push(PlaceStep::image_decode(ctx, buf)?);
         }
@@ -920,14 +920,6 @@ pub(crate) fn ref_cell(v: &Value) -> Option<BindId> {
 /// binding at the end of its byref chain, else the cell itself (a
 /// chainless reference's own cell is its only storage).
 pub(crate) fn ref_target<'a>(ctx: &'a ExecCtx<'_>, cell: BindId) -> (BindId, &'a Path) {
-    // CR claude for claude: [bug/medium] The binding returned is the one the reference
-    // was written against, not its variable: an interface `val` and the binding
-    // implementing it are one variable (`CompileCtx::join_interface_pair`) under two
-    // ids, so `m::r == &m::x` is false where the module's `r` is `&x`, though a write
-    // to `m::x` is read through both; `uniq` over references compares the same way.
-    // `ExecCtx::ref_targets` should name the root by its variable (`rt.var_of`) before
-    // comparing; `Deref::address` must keep registering the id it has. probe:
-    // design/review-2026-11-16/repro/c-bind-ref-equality-across-val.sh (c-bind-05)
     match ctx.rt.ref_path(&cell) {
         Some(RefPath::At(root, path)) => (*root, path),
         Some(RefPath::Nowhere) => (cell, Path::empty()),

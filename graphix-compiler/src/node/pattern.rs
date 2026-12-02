@@ -3256,7 +3256,11 @@ fn boxed_decode(
     buf: &mut impl bytes::Buf,
 ) -> Result<Box<[StructPatternNode]>, PackError> {
     let n = count_decode(buf)?;
-    (0..n).map(|_| StructPatternNode::decode(buf)).collect()
+    let mut out = Vec::with_capacity(crate::image::prealloc(n));
+    for _ in 0..n {
+        out.push(StructPatternNode::decode(buf)?);
+    }
+    Ok(out.into_boxed_slice())
 }
 
 /// The compiled pattern is data: bind ids, literals and shapes.
@@ -3409,11 +3413,15 @@ impl StructPatternNode {
                 let all = Pack::decode(buf)?;
                 let width = Pack::decode(buf)?;
                 let n = count_decode(buf)?;
-                let binds = (0..n)
-                    .map(|_| {
-                        Ok((Pack::decode(buf)?, Pack::decode(buf)?, Pack::decode(buf)?))
-                    })
-                    .collect::<Result<_, PackError>>()?;
+                let mut binds = Vec::with_capacity(crate::image::prealloc(n));
+                for _ in 0..n {
+                    binds.push((
+                        Pack::decode(buf)?,
+                        Pack::decode(buf)?,
+                        Pack::decode(buf)?,
+                    ));
+                }
+                let binds = binds.into_boxed_slice();
                 Self::Struct { all, width, binds }
             }
             7 => Self::Variant {
