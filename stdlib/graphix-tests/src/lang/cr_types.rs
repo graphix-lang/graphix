@@ -322,7 +322,7 @@ run!(
     could_match_same_def_apart_params_takes_shared,
     COULD_MATCH_SAME_DEF_APART_PARAMS_TAKES_SHARED,
     is(Value::Array([Value::I64(1), Value::I64(2)].into_iter().collect()));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // Applying a typedef whose parameter bound creates a constructor cycle on a
