@@ -54,6 +54,7 @@ struct DiffHist {
 
 /// A finished pair's difference, what its walk reached and what the
 /// difference holds.
+#[derive(Clone)]
 struct Done {
     answer: Type,
     reached: Reached,
@@ -150,12 +151,20 @@ impl DiffHist {
         match (t0, t1) {
             (
                 Type::Set(_),
-                Type::Set(_) | Type::Error(_) | Type::Array(_) | Type::List(_),
+                Type::Set(_)
+                | Type::Error(_)
+                | Type::Array(_)
+                | Type::List(_)
+                | Type::Map(_),
             )
-            | (Type::Error(_) | Type::Array(_) | Type::List(_), Type::Set(_))
+            | (
+                Type::Error(_) | Type::Array(_) | Type::List(_) | Type::Map(_),
+                Type::Set(_),
+            )
             | (Type::Error(_), Type::Error(_))
             | (Type::Array(_), Type::Array(_))
-            | (Type::List(_), Type::List(_)) => (),
+            | (Type::List(_), Type::List(_))
+            | (Type::Map(_), Type::Map(_)) => (),
             _ => return None,
         }
         Some((t0.node_key()?, t1.node_key()?))
@@ -163,6 +172,27 @@ impl DiffHist {
 
     fn holds(&mut self, c: OverCut) {
         self.over_cut = self.over_cut.max(c)
+    }
+
+    /// Replay a kept difference into this walk's `reached` and `over_cut`.
+    fn replay(&mut self, done: Done) -> Type {
+        self.reached.union(&done.reached);
+        self.holds(done.over_cut);
+        done.answer
+    }
+
+    /// Run `f` with a fresh `cut` and `reached`, folding both back into
+    /// the enclosing walk and returning `f`'s result alongside this walk's
+    /// `cut` and what it reached.
+    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, usize, Reached) {
+        let outer_cut = mem::replace(&mut self.cut, usize::MAX);
+        let outer_reached = mem::take(&mut self.reached);
+        let r = f(self);
+        let cut = mem::replace(&mut self.cut, outer_cut);
+        self.cut = self.cut.min(cut);
+        let reached = mem::replace(&mut self.reached, outer_reached);
+        self.reached.union(&reached);
+        (r, cut, reached)
     }
 
     /// `f`'s difference, apart from the pair being walked: the pair holds
@@ -383,15 +413,18 @@ fn diff_already_normal(before: &Type, after: &Type) -> bool {
 /// binding, and inside a function type the cells pair consistently
 /// (`fn('a) -> 'a` is `fn('b) -> 'b`, not `fn('a) -> 'b`).
 pub(super) fn union_identical(t0: &Type, t1: &Type) -> bool {
-    Identity::new(None, &mut NodePairs::default()).same(t0, t1)
+    Identity::new(Pairing::ByPosition, &mut NodePairs::default()).same(t0, t1)
 }
 
 /// [`union_identical`] with a name read as the definition it means in
 /// `env` ([`TypeRef::same_definition`]), filled or not: what a walk has
 /// filled so far tells no two types apart.
 pub(super) fn union_identical_in(env: &Env, t0: &Type, t1: &Type) -> bool {
-    Identity { env: Some(env), ..Identity::new(None, &mut NodePairs::default()) }
-        .same(t0, t1)
+    Identity {
+        env: Some(env),
+        ..Identity::new(Pairing::ByPosition, &mut NodePairs::default())
+    }
+    .same(t0, t1)
 }
 
 /// Whether each of `a` is [`strictly_identical`] to its own member of `b`,
@@ -417,21 +450,15 @@ pub(super) fn strictly_same_unordered(a: &[Type], b: &[Type]) -> bool {
 /// [`union_identical`] with every unbound cell by identity, inside a
 /// function type too: one signature's variables are its own.
 pub(crate) fn strictly_identical(t0: &Type, t1: &Type) -> bool {
-    Identity { strict: true, ..Identity::new(None, &mut NodePairs::default()) }
-        .same(t0, t1)
+    Identity::new(Pairing::Strict, &mut NodePairs::default()).same(t0, t1)
 }
 
 /// [`one_type`] with a union's members but its open cells read in order:
 /// a narrowing walks two such types alike, where a union of two members
 /// one type with each other walks apart from one of them.
 pub(super) fn walks_alike(t0: &Type, t1: &Type, ends: &mut StandingEnds) -> bool {
-    Identity {
-        strict: true,
-        sets: Some(ends),
-        in_order: true,
-        ..Identity::new(None, &mut NodePairs::default())
-    }
-    .same(t0, t1)
+    Identity::new(Pairing::Sets { ends, in_order: true }, &mut NodePairs::default())
+        .same(t0, t1)
 }
 
 /// Whether the function types `t0` and `t1` differ by a renaming of their
@@ -440,8 +467,7 @@ pub(super) fn walks_alike(t0: &Type, t1: &Type, ends: &mut StandingEnds) -> bool
 pub(super) fn renames(env: &Env, t0: &Type, t1: &Type) -> bool {
     Identity {
         env: Some(env),
-        across: true,
-        ..Identity::new(None, &mut NodePairs::default())
+        ..Identity::new(Pairing::Across, &mut NodePairs::default())
     }
     .same(t0, t1)
 }
@@ -456,7 +482,7 @@ impl Type {
             env: Some(env),
             pairs: Some(SmallVec::new()),
             expanding: Some(SmallVec::new()),
-            ..Identity::new(None, &mut NodePairs::default())
+            ..Identity::new(Pairing::ByPosition, &mut NodePairs::default())
         }
         .same(self, other)
     }
@@ -503,12 +529,35 @@ impl Collapsing {
     }
 }
 
-/// The alternatives of a join, with the nodes each holds read once while
+/// Whether two strictly ascending slices share at least one element.
+fn has_overlap(a: &[u32], b: &[u32]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.is_empty() {
+        return false;
+    }
+    if short.len() == 1 {
+        return long.binary_search(&short[0]).is_ok();
+    }
+    if short.len().saturating_mul(8) < long.len() {
+        return short.iter().any(|x| long.binary_search(x).is_ok());
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < short.len() && j < long.len() {
+        match short[i].cmp(&long[j]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
+/// The alternatives of a join, with the nodes each holds indexed once while
 /// this thread writes no cell.
 #[derive(Default)]
 pub(super) struct Alternatives {
     alts: SmallVec<[Type; 4]>,
-    held: Option<(u64, SmallVec<[LPooled<AHashSet<NodeKey>>; 4]>)>,
+    held: Option<(u64, LPooled<AHashMap<NodeKey, SmallVec<[u32; 2]>>>)>,
 }
 
 impl Alternatives {
@@ -518,19 +567,6 @@ impl Alternatives {
 
     /// Whether one alternative holds both `t0` and `t1`: two members of one
     /// alternative are two, however alike.
-    // CR claude for claude: [perf/medium] apart scans the held-node set of every
-    // alternative of the join, and union_tagged collapses each member into the
-    // accumulator through it. A union of N same-shaped composite alternatives therefore
-    // costs N² probes; alternatives() also groups members by tag with a linear find. An
-    // array literal of 8000 structs (or tuples, or one-element arrays) takes 146 ms of
-    // Typecheck0, 4x per doubling, against 0.2 ms for 8000 integers, and `any` and
-    // select arms over composites pay alike. element_union's dedupe catches only
-    // primitives and shared Arcs, never separately written literals, and
-    // a_literals_element_union_is_linear pins only i64. Index the held nodes by key
-    // when `held` is built (key to the alternatives holding it), so apart is two
-    // lookups; group alternatives() by tag in a map; pin a struct-literal array. probe:
-    // design/review-2026-11-16/repro/x-perf-compile-composite-literal-union.py
-    // (x-perf-compile-04)
     pub(super) fn apart(&mut self, t0: &Type, t1: &Type) -> bool {
         let (Some(k0), Some(k1)) = (t0.node_key(), t1.node_key()) else {
             return false;
@@ -542,11 +578,20 @@ impl Alternatives {
         if self.held.as_ref().is_none_or(|(at, _)| *at != writes) {
             #[cfg(test)]
             HELD_READS.with(|n| n.set(n.get() + 1));
-            let nodes = self.alts.iter().map(|a| held_nodes(a)).collect();
-            self.held = Some((writes, nodes));
+            let mut index: LPooled<AHashMap<NodeKey, SmallVec<[u32; 2]>>> =
+                LPooled::take();
+            let mut seen: LPooled<AddrSet> = LPooled::take();
+            for (i, a) in self.alts.iter().enumerate() {
+                seen.clear();
+                index_held_nodes(a, i as u32, &mut index, &mut seen);
+            }
+            self.held = Some((writes, index));
         }
-        let (_, nodes) = self.held.as_ref().unwrap();
-        nodes.iter().any(|n| n.contains(&k0) && n.contains(&k1))
+        let (_, index) = self.held.as_ref().unwrap();
+        let (Some(l0), Some(l1)) = (index.get(&k0), index.get(&k1)) else {
+            return false;
+        };
+        has_overlap(l0, l1)
     }
 }
 
@@ -556,9 +601,16 @@ impl Alternatives {
 /// they are identical as they stand.
 pub(super) fn union_collapses(t0: &Type, t1: &Type, collapsing: &mut Collapsing) -> bool {
     let mark = collapsing.mark();
-    let mut same =
-        Identity::new(Some(collapsing), &mut NodePairs::default()).same(t0, t1);
-    if same && collapsing.alts.apart(t0, t1) && !strictly_identical(t0, t1) {
+    let mut found = NodePairs::default();
+    let mut id = Identity::new(Pairing::Collapsing(collapsing), &mut found);
+    let mut same = id.same(t0, t1);
+    let differs_as_standing = id.renamed || id.reordered;
+    drop(id);
+    if same
+        && differs_as_standing
+        && collapsing.alts.apart(t0, t1)
+        && !strictly_identical(t0, t1)
+    {
         same = false;
     }
     if !same {
@@ -572,12 +624,7 @@ pub(super) fn union_collapses(t0: &Type, t1: &Type, collapsing: &mut Collapsing)
 /// says which one it is: two open cells are identical when they have one
 /// name and the same bounds.
 pub(super) fn written_identical(t0: &Type, t1: &Type) -> bool {
-    Identity {
-        by_name: true,
-        pairs: Some(SmallVec::new()),
-        ..Identity::new(None, &mut NodePairs::default())
-    }
-    .same(t0, t1)
+    Identity::new(Pairing::ByName, &mut NodePairs::default()).same(t0, t1)
 }
 
 /// The verdicts of node pairs whose walk read no cell: no variable, and
@@ -618,38 +665,56 @@ impl Ambiguity {
     }
 }
 
+/// How [`Identity`] pairs open cells and reads unions.
+enum Pairing<'a> {
+    /// Open cells pair only with themselves.
+    Strict,
+    /// Open cells pair only with themselves, and unions are read as sets
+    /// of leaves (open cells through `ends`, the rest in order or not).
+    Sets { ends: &'a mut StandingEnds, in_order: bool },
+    /// Inside a function type (or from the start for
+    /// [`Type::same_up_to_renaming`]), open cells of matching genericity
+    /// pair consistently by position.
+    ByPosition,
+    /// Like [`Self::ByPosition`], pairing a scheme's cell with a live one
+    /// too ([`renames`]).
+    Across,
+    /// Open cells of one name pair, wherever they stand
+    /// ([`written_identical`]).
+    ByName,
+    /// Like [`Self::ByPosition`] for a union collapse: live cells pair only
+    /// with themselves, and any pairing ambiguity is recorded on the
+    /// collapse.
+    Collapsing(&'a mut Collapsing),
+}
+
+impl Pairing<'_> {
+    fn for_probe<'b>(&'b mut self, scratch: &'b mut Collapsing) -> Pairing<'b> {
+        match self {
+            Pairing::Strict => Pairing::Strict,
+            Pairing::Sets { ends, in_order } => {
+                Pairing::Sets { ends, in_order: *in_order }
+            }
+            Pairing::ByPosition => Pairing::ByPosition,
+            Pairing::Across => Pairing::Across,
+            Pairing::ByName => Pairing::ByName,
+            Pairing::Collapsing(_) => Pairing::Collapsing(scratch),
+        }
+    }
+
+    fn is_strict(&self) -> bool {
+        matches!(self, Pairing::Strict | Pairing::Sets { .. })
+    }
+}
+
 /// Identity of `t0` and `t1`.
 struct Identity<'a> {
-    // CR claude for claude: [structure/low] Six flags and options (`strict`, `sets`,
-    // `in_order`, `by_name`, `unbounded`, `across`) spell the walks the constructors
-    // below build, and most of their other combinations mean nothing: `sets` needs
-    // `strict` (its doc), `in_order` needs `sets`, `by_name` needs `pairs` to be `Some`
-    // from the start, `unbounded` acts only with `live`. Nothing keeps a new caller
-    // from building one of those, and `another_pairing` copies all six by hand. One
-    // enum of how two open cells pair (by identity; by identity over sets, in order or
-    // not; by position; by position across a scheme; by name; welded, unbounded or not)
-    // in place of the six fields makes the others unrepresentable and turns the tests
-    // in `cells` and at the head of `same_inner` into one match. Found by reading; not
-    // run. (t-setops-11)
-    strict: bool,
-    /// A union is the set of its members ([`one_type`]), its open cells
-    /// read through where their forwarding chains end; with `strict`
-    /// alone, since a failed search for a member must pair no cells.
-    sets: Option<&'a mut StandingEnds>,
-    /// With `sets`, a union's members but its open cells in order
-    /// ([`walks_alike`]).
-    in_order: bool,
-    /// Two open cells of one name are identical, whatever holds them
-    /// (`pairs` holds those met, never `None`).
-    by_name: bool,
-    /// A scheme's cell pairs with a live one too ([`renames`]).
-    across: bool,
-    /// The union collapse this walk is for, where an ambiguity goes; two
-    /// live cells are identical there only where they are one.
-    collapsing: Option<&'a mut Collapsing>,
+    pairing: Pairing<'a>,
     /// Names are compared by what they mean here, else by their cells.
     env: Option<&'a Env>,
-    /// Inside a function type: the cells paired so far, by address.
+    /// Inside a function type (or from the start for [`Pairing::ByName`]
+    /// and [`Type::same_up_to_renaming`]): the cells paired so far, by
+    /// address.
     pairs: Option<SmallVec<[(usize, usize); 4]>>,
     /// The nodes found identical outside a function type.
     found: &'a mut NodePairs,
@@ -658,6 +723,8 @@ struct Identity<'a> {
     found_in_fn: NodePairs,
     /// Two distinct cells were paired.
     renamed: bool,
+    /// Two unions matched out of order via [`strictly_same_unordered`].
+    reordered: bool,
     /// How many pairs of distinct cells were paired.
     paired: usize,
     /// The first pairing of unions the walk took by position that another
@@ -677,19 +744,16 @@ struct Identity<'a> {
 }
 
 impl<'a> Identity<'a> {
-    fn new(collapsing: Option<&'a mut Collapsing>, found: &'a mut NodePairs) -> Self {
+    fn new(pairing: Pairing<'a>, found: &'a mut NodePairs) -> Self {
+        let pairs = matches!(pairing, Pairing::ByName).then(SmallVec::new);
         Self {
-            strict: false,
-            sets: None,
-            in_order: false,
-            by_name: false,
-            across: false,
-            collapsing,
+            pairing,
             env: None,
-            pairs: None,
+            pairs,
             found,
             found_in_fn: NodePairs::default(),
             renamed: false,
+            reordered: false,
             paired: 0,
             ambiguity: None,
             settled: None,
@@ -731,8 +795,10 @@ impl<'a> Identity<'a> {
     fn same(&mut self, t0: &Type, t1: &Type) -> bool {
         #[cfg(test)]
         IDENTITY_STEPS.with(|n| n.set(n.get() + 1));
-        // one shared node is identical to itself, however large
-        if t0.node_key().is_some_and(|a| t1.node_key() == Some(a)) {
+        // one shared node is identical to itself, however large; inside a
+        // pairing scope every cell must still be recorded in `pairs`
+        if self.pairs.is_none() && t0.node_key().is_some_and(|a| t1.node_key() == Some(a))
+        {
             return true;
         }
         let pair = match (t0, t1) {
@@ -743,15 +809,20 @@ impl<'a> Identity<'a> {
             {
                 t0.node_key().zip(t1.node_key())
             }
-            _ => self.found.key(t0, t1),
+            _ => match self.pairs.is_some() {
+                true => self.found_in_fn.key(t0, t1),
+                false => self.found.key(t0, t1),
+            },
         };
         if let Some(pair) = pair {
             if let Some(same) = self.settled.as_ref().and_then(|s| s.get(pair)) {
                 return same;
             }
-            if self.found.contains(pair)
-                || (self.pairs.is_some() && self.found_in_fn.contains(pair))
-            {
+            let cached = match self.pairs.is_some() {
+                true => self.found_in_fn.contains(pair),
+                false => self.found.contains(pair),
+            };
+            if cached {
                 self.read_cell = true;
                 return true;
             }
@@ -793,20 +864,24 @@ impl<'a> Identity<'a> {
                     pairs.truncate(n)
                 }
                 self.renamed = renamed;
+                self.reordered = true;
                 return true;
             }
-            if self.ambiguity.is_none()
-                && self.collapsing.as_ref().is_none_or(|l| l.ambiguity.is_none())
-                && let Some((i, j)) = self.another_pairing(a, b, pairs.unwrap_or(0))
+            let no_amb = self.ambiguity.is_none()
+                && match &self.pairing {
+                    Pairing::Collapsing(c) => c.ambiguity.is_none(),
+                    _ => true,
+                };
+            if no_amb && let Some((i, j)) = self.another_pairing(a, b, pairs.unwrap_or(0))
             {
                 let found = Box::new(Ambiguity {
                     union: a.iter().cloned().collect(),
                     typ: b[j].clone(),
                     members: [a[i].clone(), a[j].clone()],
                 });
-                match &mut self.collapsing {
-                    Some(collapsing) => collapsing.ambiguity = Some(found),
-                    None => self.ambiguity = Some(found),
+                match &mut self.pairing {
+                    Pairing::Collapsing(collapsing) => collapsing.ambiguity = Some(found),
+                    _ => self.ambiguity = Some(found),
                 }
             }
         }
@@ -834,16 +909,10 @@ impl<'a> Identity<'a> {
                 let mut found = NodePairs::default();
                 let mut scratch = Collapsing::new();
                 let mut probe = Identity {
-                    strict: self.strict,
-                    sets: self.sets.as_deref_mut(),
-                    in_order: self.in_order,
-                    by_name: self.by_name,
-                    across: self.across,
-                    collapsing: self.collapsing.as_ref().map(|_| &mut scratch),
                     env: self.env,
                     pairs: self.pairs.as_ref().map(|p| SmallVec::from_slice(&p[..base])),
                     expanding: self.expanding.clone(),
-                    ..Identity::new(None, &mut found)
+                    ..Identity::new(self.pairing.for_probe(&mut scratch), &mut found)
                 };
                 costs.push(probe.same(x, y).then_some(probe.paired));
             }
@@ -877,10 +946,13 @@ impl<'a> Identity<'a> {
     /// an open cell is one only with itself, any other member is one with
     /// another only by a walk of the two.
     fn same_members(&mut self, a: &[Type], b: &[Type]) -> bool {
-        let ends = self.sets.as_deref_mut().expect("a walk of sets");
+        let Pairing::Sets { ends, in_order } = &mut self.pairing else {
+            unreachable!("a walk of sets")
+        };
+        let in_order = *in_order;
         let (a, b) = (Leaves::of(a, ends), Leaves::of(b, ends));
         a.cells[..] == b.cells[..]
-            && match self.in_order {
+            && match in_order {
                 true => self.all(&a.rest, &b.rest),
                 false => self.within(&a.rest, &b.rest) && self.within(&b.rest, &a.rest),
             }
@@ -892,60 +964,71 @@ impl<'a> Identity<'a> {
     }
 
     fn cells(&mut self, a: &TVar, b: &TVar) -> bool {
-        // CR claude for claude: [bug/medium] A cell that stands beside itself inside a
-        // function type records no pair: this return, and the same-node shortcut at the
-        // top of `Identity::same`, answer true before `pairs` is read, so the cell is
-        // then free to pair with another one. `union_identical` finds `fn(x: 'a) -> 'a`
-        // identical to `fn(x: 'a) -> 'b`, which its own doc says it is not;
-        // `RefHist::shape_id` gives the two one id, and a walk keyed by `ref_id` reads
-        // one for the other (the check accepts `q(v)` over `(f, g, n)` with `g: fn(x:
-        // 'a) -> 'b` typed as `f: fn(x: 'a) -> 'a`). While `pairs` is `Some`, record
-        // the pair (x, x) here through the lookup the distinct cells take, and skip the
-        // shortcut in `same` for a `Type::TVar`. probe:
-        // design/review-2026-11-16/repro/t-setops-identity-shared-cell.gx and
-        // `a_cell_met_beside_itself_pairs_with_no_other` in
-        // t-setops-identity-and-alternatives.rs (t-setops-02)
-        if a.same_cell(b) {
-            return true;
-        }
         let (x, y) = (a.cell_addr(), b.cell_addr());
-        let Some(pairs) = &mut self.pairs else { return false };
-        if self.by_name {
-            if a.name != b.name {
-                return false;
-            }
-            if !pairs.contains(&(x, y)) {
-                pairs.push((x, y));
-                let (ca, cb) = (a.cell_above(), b.cell_above());
-                return self.all(&ca, &cb);
-            }
-            return true;
-        }
-        if !self.across && a.level().is_generic() != b.level().is_generic() {
-            return false;
-        }
-        match pairs.iter().find(|(p, q)| *p == x || *q == y) {
-            Some(&(p, q)) => p == x && q == y,
-            None => {
-                // two live cells are one only where they are; making them
-                // one would decide what neither has decided
-                if self.collapsing.is_some() && !a.level().is_generic() {
+        let Some(pairs) = &mut self.pairs else {
+            return x == y;
+        };
+        match &self.pairing {
+            Pairing::Strict | Pairing::Sets { .. } => x == y,
+            Pairing::ByName => {
+                if x == y {
+                    return true;
+                }
+                if a.name != b.name {
                     return false;
                 }
-                pairs.push((x, y));
-                self.renamed = true;
-                self.paired += 1;
-                let (ca, cb) = (a.cell_above(), b.cell_above());
-                if !self.across {
+                if !pairs.contains(&(x, y)) {
+                    pairs.push((x, y));
+                    let (ca, cb) = (a.cell_above(), b.cell_above());
                     return self.all(&ca, &cb);
                 }
-                let kept = self.pairs.as_ref().map_or(0, |p| p.len());
-                if !self.all(&ca, &cb)
-                    && let Some(p) = &mut self.pairs
-                {
-                    p.truncate(kept)
-                }
                 true
+            }
+            Pairing::ByPosition | Pairing::Across | Pairing::Collapsing(_) => {
+                let across = matches!(self.pairing, Pairing::Across);
+                if !across && a.level().is_generic() != b.level().is_generic() {
+                    return false;
+                }
+                match pairs.iter().find(|(p, q)| *p == x || *q == y) {
+                    Some(&(p, q)) => p == x && q == y,
+                    None => {
+                        if x == y {
+                            pairs.push((x, x));
+                            let ca = a.cell_above();
+                            if !across {
+                                return self.all(&ca, &ca);
+                            }
+                            let kept = self.pairs.as_ref().map_or(0, |p| p.len());
+                            if !self.all(&ca, &ca)
+                                && let Some(p) = &mut self.pairs
+                            {
+                                p.truncate(kept)
+                            }
+                            return true;
+                        }
+                        // two live cells are one only where they are; making them
+                        // one would decide what neither has decided
+                        if matches!(self.pairing, Pairing::Collapsing(_))
+                            && !a.level().is_generic()
+                        {
+                            return false;
+                        }
+                        pairs.push((x, y));
+                        self.renamed = true;
+                        self.paired += 1;
+                        let (ca, cb) = (a.cell_above(), b.cell_above());
+                        if !across {
+                            return self.all(&ca, &cb);
+                        }
+                        let kept = self.pairs.as_ref().map_or(0, |p| p.len());
+                        if !self.all(&ca, &cb)
+                            && let Some(p) = &mut self.pairs
+                        {
+                            p.truncate(kept)
+                        }
+                        true
+                    }
+                }
             }
         }
     }
@@ -953,7 +1036,7 @@ impl<'a> Identity<'a> {
     #[inline(never)]
     fn same_inner(&mut self, t0: &Type, t1: &Type) -> bool {
         self.read_cell |= matches!(t0, Type::TVar(_)) || matches!(t1, Type::TVar(_));
-        if self.sets.is_some() {
+        if matches!(self.pairing, Pairing::Sets { .. }) {
             match (members_of(t0), members_of(t1)) {
                 (None, None) => (),
                 (s0, s1) => {
@@ -965,26 +1048,15 @@ impl<'a> Identity<'a> {
         }
         match (t0, t1) {
             (Type::TVar(a), Type::TVar(b)) => match (a.binding(), b.binding()) {
-                (Some(x), Some(y)) => a.same_cell(b) || self.same(&x, &y),
+                (Some(x), Some(y)) => {
+                    (self.pairs.is_none() && a.same_cell(b)) || self.same(&x, &y)
+                }
                 (None, None) => self.cells(a, b),
                 (None, Some(y)) => matches!(y, Type::TVar(_)) && self.same(t0, &y),
                 (Some(x), None) => matches!(x, Type::TVar(_)) && self.same(&x, t1),
             },
-            // CR claude for claude: [bug/low] Both alternatives call `self.same(&x,
-            // t)`: with the bound cell on the right the two sides are swapped, so
-            // inside a function type the cells beneath are recorded as (right, left),
-            // and the consistency check in `cells`, which reads each pair as (left,
-            // right), misses a left cell paired twice. `union_identical` finds `fn(x:
-            // Array<'a>, y: 'a)` identical to `fn(x: 'c, y: 'e)` with `'c` bound to
-            // `Array<'b>`, and not the other way round, nor with `Array<'b>` written in
-            // place of `'c`. Split the arm: `(t, Type::TVar(a)) =>
-            // a.binding().is_some_and(|x| self.same(t, &x))`. probe:
-            // `a_bound_cell_on_the_right_keeps_the_sides` in
-            // design/review-2026-11-16/repro/t-setops-identity-and-alternatives.rs
-            // (t-setops-04)
-            (Type::TVar(a), t) | (t, Type::TVar(a)) => {
-                a.binding().is_some_and(|x| self.same(&x, t))
-            }
+            (Type::TVar(a), t) => a.binding().is_some_and(|x| self.same(&x, t)),
+            (t, Type::TVar(a)) => a.binding().is_some_and(|x| self.same(t, &x)),
             (Type::Bottom, Type::Bottom)
             | (Type::Any, Type::Any)
             | (Type::Hole, Type::Hole)
@@ -1041,13 +1113,14 @@ impl<'a> Identity<'a> {
                 tg0 == tg1 && self.all(a, b)
             }
             (Type::Fn(f0), Type::Fn(f1)) => {
-                let outer = !self.strict && self.pairs.is_none();
+                let outer = !self.pairing.is_strict() && self.pairs.is_none();
                 if outer {
                     self.pairs = Some(SmallVec::new());
                 }
+                let by_name = matches!(self.pairing, Pairing::ByName);
                 let r = f0.args.len() == f1.args.len()
                     && f0.quantifiers.len() == f1.quantifiers.len()
-                    && (!self.by_name || f0.quantifiers == f1.quantifiers)
+                    && (!by_name || f0.quantifiers == f1.quantifiers)
                     && f0.args.iter().zip(f1.args.iter()).all(|(a, b)| {
                         a.kind.same_shape(&b.kind)
                             && self.same(&a.typ, &b.typ)
@@ -1135,46 +1208,55 @@ fn sole<'a>(ts: &[&'a Type]) -> Option<&'a Type> {
     held.all(|t| node.is_some() && t.node_key() == node).then_some(one)
 }
 
-/// The nodes that stand somewhere in `t`, through its bindings.
-fn held_nodes(t: &Type) -> LPooled<AHashSet<NodeKey>> {
-    fn walk(t: &Type, found: &mut AHashSet<NodeKey>, seen: &mut AddrSet) {
-        ensure_sufficient(|| match t {
-            Type::TVar(tv) => {
-                if let Some(b) = tv.binding() {
-                    walk(&b, found, seen)
+/// Index every node that stands somewhere in `t`, through its bindings,
+/// under alternative `alt`.
+fn index_held_nodes(
+    t: &Type,
+    alt: u32,
+    index: &mut AHashMap<NodeKey, SmallVec<[u32; 2]>>,
+    seen: &mut AddrSet,
+) {
+    ensure_sufficient(|| match t {
+        Type::TVar(tv) => {
+            if let Some(b) = tv.binding() {
+                index_held_nodes(&b, alt, index, seen)
+            }
+        }
+        t => {
+            if let Some(a) = node_addr(t)
+                && !seen.insert(a)
+            {
+                return;
+            }
+            if let Some(k) = t.node_key() {
+                let list = index.entry(k).or_default();
+                if list.last() != Some(&alt) {
+                    list.push(alt);
                 }
             }
-            t => {
-                if let Some(a) = node_addr(t)
-                    && !seen.insert(a)
-                {
-                    return;
-                }
-                if let Some(k) = t.node_key() {
-                    found.insert(k);
-                }
-                t.for_each_child(&mut |c| walk(c, found, seen));
-            }
-        })
-    }
-    let mut found = LPooled::take();
-    walk(t, &mut found, &mut LPooled::take());
-    found
+            t.for_each_child(&mut |c| index_held_nodes(c, alt, index, seen));
+        }
+    })
 }
 
 /// The alternatives `ts` are members of, `tags[i]` the one `ts[i]` is of,
 /// each of two or more members a union of them.
 fn alternatives(ts: &[&Type], tags: &[u32]) -> SmallVec<[Type; 4]> {
-    let mut by_tag: SmallVec<[(u32, SmallVec<[Type; 2]>); 4]> = SmallVec::new();
-    for (t, tag) in ts.iter().zip(tags) {
-        match by_tag.iter_mut().find(|(g, _)| g == tag) {
-            Some((_, ms)) => ms.push((*t).clone()),
-            None => by_tag.push((*tag, smallvec![(*t).clone()])),
+    let mut by_tag: LPooled<AHashMap<u32, usize>> = LPooled::take();
+    let mut groups: LPooled<Vec<SmallVec<[Type; 2]>>> = LPooled::take();
+    for (t, &tag) in ts.iter().zip(tags) {
+        match by_tag.get(&tag) {
+            Some(&idx) => groups[idx].push((*t).clone()),
+            None => {
+                let idx = groups.len();
+                by_tag.insert(tag, idx);
+                groups.push(smallvec![(*t).clone()]);
+            }
         }
     }
-    by_tag
-        .into_iter()
-        .map(|(_, mut ms)| match ms.len() {
+    groups
+        .drain(..)
+        .map(|mut ms| match ms.len() {
             1 => ms.remove(0),
             _ => Type::Set(Arc::from_iter(ms)),
         })
@@ -1211,48 +1293,34 @@ impl Type {
         t1: &TypeRef,
         t: &Self,
     ) -> Result<Self> {
-        // CR claude for claude: [bug/low] `kept` holds no alternatives, so the rule
-        // `union_tagged` states (members of one alternative collapse only where
-        // identical as they stand, `Alternatives::apart`) is not applied to the
-        // parameters of two applications: `union_exact_of_members` of `R<fn(q: 'c) ->
-        // i64>` and `R<fn(q: 'd) -> i64>` is the one member `R<fn(q: 'c) -> i64>`,
-        // where the bare functions stay two. The variant arm of `union_inner` counts
-        // its differing positions with a `Welds::new()` too, so `` `P(fn(q: 'c) -> i64,
-        // i64) `` with `` `P(fn(q: 'd) -> i64, string) `` is one variant with two
-        // positions unioned at once, which its own comment says invents pairs. Give
-        // both the alternatives of `welds`: ask `welds.alts.apart` beside each
-        // `union_collapses`, as `union_collapses` itself does. probe:
-        // `members_of_one_alternative_collapse_only_as_they_stand` in
-        // design/review-2026-11-16/repro/t-setops-identity-and-alternatives.rs
-        // (t-setops-09)
-        let mut kept = Collapsing::new();
-        let mut differ = t0
-            .params
-            .iter()
-            .zip(t1.params.iter())
-            .enumerate()
-            .filter(|(_, (a, b))| !union_collapses(a, b, &mut kept));
-        let (i, (p0, p1)) = match (differ.next(), differ.next()) {
-            (None, _) => {
-                collapsing.absorb(&mut kept);
-                return Ok(self.clone());
+        let mark = collapsing.mark();
+        let mut differing = None;
+        for (i, (a, b)) in t0.params.iter().zip(t1.params.iter()).enumerate() {
+            if !union_collapses(a, b, collapsing) {
+                if differing.is_some() {
+                    collapsing.rewind(mark);
+                    return Ok(pair(self, t));
+                }
+                differing = Some((i, (a, b)));
             }
-            (Some(d), None) => d,
-            (Some(_), Some(_)) => return Ok(pair(self, t)),
+        }
+        let Some((i, (p0, p1))) = differing else {
+            return Ok(self.clone());
         };
         if merge == Merge::Exact
             && !t0.resolve_in(env).is_some_and(|d| d.param_is_linear(i))
         {
+            collapsing.rewind(mark);
             return Ok(pair(self, t));
         }
         let mut params: LPooled<Vec<Type>> = t0.params.iter().cloned().collect();
-        params[i] = p0.union_int(env, hist, merge, &mut kept, p1)?;
+        params[i] = p0.union_int(env, hist, merge, collapsing, p1)?;
         let merged =
             Type::Ref(Arc::new(t0.with_params(Arc::from_iter(params.drain(..)))));
         if merged.decided_holds(env, self)? && merged.decided_holds(env, t)? {
-            collapsing.absorb(&mut kept);
             Ok(merged)
         } else {
+            collapsing.rewind(mark);
             Ok(pair(self, t))
         }
     }
@@ -1363,13 +1431,21 @@ impl Type {
                 // Component-wise union is exact only when at most one
                 // position differs: `P(A, X) ∪ `P(B, Y) is not
                 // `P([A, B], [X, Y]) (that invents `P(A, Y)).
-                let differing = || {
-                    t0.iter()
-                        .zip(t1.iter())
-                        .filter(|(a, b)| !union_collapses(a, b, &mut Collapsing::new()))
-                        .count()
+                let at_most_one_diff = |collapsing: &mut Collapsing| {
+                    let mark = collapsing.mark();
+                    let mut diffs = 0usize;
+                    for (a, b) in t0.iter().zip(t1.iter()) {
+                        if !union_collapses(a, b, collapsing) {
+                            diffs += 1;
+                            if diffs > 1 {
+                                break;
+                            }
+                        }
+                    }
+                    collapsing.rewind(mark);
+                    diffs <= 1
                 };
-                if tg0 == tg1 && t0.len() == t1.len() && differing() <= 1 {
+                if tg0 == tg1 && t0.len() == t1.len() && at_most_one_diff(collapsing) {
                     let mut typs = t0
                         .iter()
                         .zip(t1.iter())
@@ -1425,14 +1501,22 @@ impl Type {
     }
 
     fn union_with(env: &Env, merge: Merge, ts: &[&Type]) -> Result<Self> {
-        let tags: LPooled<Vec<u32>> = (0..ts.len() as u32).collect();
-        Self::union_tagged(env, merge, ts, &tags)
+        Self::union_joining(env, merge, ts, || ts.iter().map(|t| (*t).clone()).collect())
     }
 
     /// [`Self::union_with`] of `ts`, `tags[i]` the alternative `ts[i]` is a
     /// member of: members of one alternative collapse only where
     /// identical as they stand.
     fn union_tagged(env: &Env, merge: Merge, ts: &[&Type], tags: &[u32]) -> Result<Self> {
+        Self::union_joining(env, merge, ts, || alternatives(ts, tags))
+    }
+
+    fn union_joining(
+        env: &Env,
+        merge: Merge,
+        ts: &[&Type],
+        alts: impl FnOnce() -> SmallVec<[Type; 4]>,
+    ) -> Result<Self> {
         if let Some(one) = sole(ts) {
             return Ok(one.normalize());
         }
@@ -1441,7 +1525,7 @@ impl Type {
             return Ok(Type::Primitive(BitFlags::empty()));
         };
         let mut hist = RefHist::new();
-        let mut collapsing = Collapsing::joining(alternatives(ts, tags));
+        let mut collapsing = Collapsing::joining(alts());
         let mut acc = first.clone();
         for t in iter {
             acc = acc.union_int(env, &mut hist, merge, &mut collapsing, t)?;
@@ -1466,34 +1550,20 @@ impl Type {
         };
         let writes = cell_writes();
         if memo_on()
-            && let Some(Kept { answer: (k, at), .. }) =
-                hist.parts.get().and_then(|m| m.get(&key))
-            && *at == writes
-            && hist.path_clear_of(&k.reached)
+            && let Some(done) = hist
+                .parts
+                .get()
+                .and_then(|m| m.get(&key))
+                .filter(|Kept { answer: (k, at), .. }| {
+                    *at == writes && hist.path_clear_of(&k.reached)
+                })
+                .map(|Kept { answer: (k, _), .. }| k.clone())
         {
-            let (answer, reached, over_cut) =
-                (k.answer.clone(), k.reached.clone(), k.over_cut);
-            hist.reached.union(&reached);
-            hist.holds(over_cut);
-            return Ok(answer);
+            return Ok(hist.replay(done));
         }
-        // CR claude for claude: [structure/low] The walk of a pair is written twice,
-        // here and in the `Type::Ref` arm of `diff_inner`: both save `hist.cut` and
-        // `hist.reached`, run the walk, fold them back and keep a `Done` where `cut >=
-        // depth`, and both replay a kept `Done` with the same lines (`reached.union`,
-        // `holds(over_cut)`, the answer). A change to what a kept difference carries,
-        // or to when one may be kept, has to be made in both. Make them two methods of
-        // `DiffHist`: `replay(&Done) -> Type`, and one that runs a closure between the
-        // save and the fold and returns the walk's cut and what it reached. Found by
-        // reading; not run. (t-setops-10)
         let depth = hist.hist.len() + 1;
-        let outer_cut = mem::replace(&mut hist.cut, usize::MAX);
-        let outer_reached = mem::take(&mut hist.reached);
-        let r = ensure_sufficient(|| self.diff_inner(env, hist, t));
-        let cut = mem::replace(&mut hist.cut, outer_cut);
-        hist.cut = hist.cut.min(cut);
-        let reached = mem::replace(&mut hist.reached, outer_reached);
-        hist.reached.union(&reached);
+        let (r, cut, reached) =
+            hist.scoped(|hist| ensure_sufficient(|| self.diff_inner(env, hist, t)));
         if cut >= depth
             && cell_writes() == writes
             && let Ok(d) = &r
@@ -1517,15 +1587,14 @@ impl Type {
                 let defs = def_pair(env, t0, t1);
                 if kept
                     && memo_on()
-                    && let Some(k) = hist.done.get().and_then(|m| m.get(&key))
-                    && hist.path_clear_of(&k.answer.reached)
+                    && let Some(done) = hist
+                        .done
+                        .get()
+                        .and_then(|m| m.get(&key))
+                        .filter(|k| hist.path_clear_of(&k.answer.reached))
+                        .map(|k| k.answer.clone())
                 {
-                    let k = &k.answer;
-                    let (answer, reached, over_cut) =
-                        (k.answer.clone(), k.reached.clone(), k.over_cut);
-                    hist.reached.union(&reached);
-                    hist.holds(over_cut);
-                    return Ok(answer);
+                    return Ok(hist.replay(done));
                 }
                 if let Some((r, depth)) = hist.hist.get(&key) {
                     let r = r.clone();
@@ -1556,29 +1625,25 @@ impl Type {
                 let depth = hist.hist.len() + 1;
                 hist.hist.insert(key, (self.clone(), depth));
                 hist.unfoldings.enter(defs, key);
-                let outer_cut = mem::replace(&mut hist.cut, usize::MAX);
-                let outer_reached = mem::take(&mut hist.reached);
-                hist.reach(Reach::Pair(key));
-                if let Some(defs) = defs {
-                    hist.reach(Reach::Defs(defs));
-                }
-                // a residual keeps the name of a union or an error it took
-                // nothing from (the two a difference builds anew): a later
-                // pair is keyed by it, and met again
-                let r = t0.diff_int(env, hist, &t1).map(|d| match (self, &t0) {
-                    (Type::Ref(_), Type::Set(_) | Type::Error(_))
-                        if union_identical(&d, &t0) =>
-                    {
-                        self.clone()
+                let (r, cut, reached) = hist.scoped(|hist| {
+                    hist.reach(Reach::Pair(key));
+                    if let Some(defs) = defs {
+                        hist.reach(Reach::Defs(defs));
                     }
-                    _ => d,
+                    // a residual keeps the name of a union or an error it took
+                    // nothing from (the two a difference builds anew): a later
+                    // pair is keyed by it, and met again
+                    t0.diff_int(env, hist, &t1).map(|d| match (self, &t0) {
+                        (Type::Ref(_), Type::Set(_) | Type::Error(_))
+                            if union_identical(&d, &t0) =>
+                        {
+                            self.clone()
+                        }
+                        _ => d,
+                    })
                 });
                 hist.unfoldings.leave(defs);
                 hist.hist.remove(&key);
-                let cut = mem::replace(&mut hist.cut, outer_cut);
-                hist.cut = hist.cut.min(cut);
-                let reached = mem::replace(&mut hist.reached, outer_reached);
-                hist.reached.union(&reached);
                 if kept
                     && cut >= depth
                     && let Ok(d) = &r
@@ -1661,22 +1726,21 @@ impl Type {
                     Ok(self.diff_one_part(env, hist, t)?.unwrap_or_else(|| self.clone()))
                 }
             }
-            // CR claude for claude: [bug/low] A map loses only an identical map, where
-            // an array, a list and an Error lose themselves to a test whose element
-            // type covers theirs. `Map<Any, Any> as m` over `[Map<string, i64>, null]`
-            // leaves the map reaching the arms after it, so `Map<Any, Any> as m => ..,
-            // null as _ => .., _ => ..` is accepted with a dead third arm; the same
-            // select over `[Array<i64>, null]` with `Array<Any>` is refused. Subtract
-            // the map where the key's and the value's differences are both empty, as
-            // the `(Type::List(t0), Type::List(t1)) | (Type::Array(t0),
-            // Type::Array(t1))` arm does for its element. probe:
-            // design/review-2026-11-16/repro/t-setops-diff-wider-test-not-subtracted.gx
-            // (t-setops-07)
-            (Type::Map { .. }, Type::Map { .. }) => {
-                if same_type(self, t) {
-                    Ok(Type::Primitive(BitFlags::empty()))
-                } else {
-                    Ok(self.clone())
+            (Type::Map(m0), Type::Map(m1)) => {
+                let covered = same_type(self, t)
+                    || (matches!(
+                        m0.key.diff_int(env, hist, &m1.key)?,
+                        Type::Primitive(p) if p.is_empty()
+                    ) && matches!(
+                        m0.value.diff_int(env, hist, &m1.value)?,
+                        Type::Primitive(p) if p.is_empty()
+                    ));
+                match covered {
+                    true => Ok(Type::Primitive(BitFlags::empty())),
+                    false => {
+                        hist.over_cut = hist.over_cut.min(CUT);
+                        Ok(self.clone())
+                    }
                 }
             }
             (Type::Map { .. }, Type::Primitive(p)) => {
@@ -1708,21 +1772,13 @@ impl Type {
                     return Ok(Type::Primitive(BitFlags::empty()));
                 }
                 Ok(match (tv0.binding(), tv1.binding()) {
-                    (None, _) => Type::TVar(tv0.clone()),
+                    (None, None) => Type::TVar(tv0.clone()),
+                    (None, Some(t1)) => self.diff_int(env, hist, &t1)?,
                     (Some(t0), None) => t0.diff_int(env, hist, t1)?,
                     (Some(t0), Some(t1)) => t0.diff_int(env, hist, &t1)?,
                 })
             }
-            // CR claude for claude: [bug/low] This arm, and the cell-against-cell arm
-            // above it, stand above `(_, Type::Any)`, so an open cell less `Any` is the
-            // cell. `Array<'a>` less `Array<Any>` is then not covered (the element's
-            // difference is `'a`, not empty), and `Array<Any> as a => .., null as _ =>
-            // .., _ => ..` over `[Array<'a>, null]` is accepted with a dead third arm,
-            // where `Array<i64>` in place of `Array<'a>` refuses it. Every value is a
-            // value of `Any`: move `(_, Type::Any)` above the `Type::TVar` arms, or
-            // answer empty in them where `is_any(t)`. probe:
-            // design/review-2026-11-16/repro/t-setops-diff-wider-test-not-subtracted.gx
-            // (t-setops-08)
+            (_, Type::Any) => Ok(Type::Primitive(BitFlags::empty())),
             (Type::TVar(tv), t) => Ok(match tv.binding() {
                 Some(tv) => tv.diff_int(env, hist, t)?,
                 None => self.clone(),
@@ -1765,7 +1821,6 @@ impl Type {
                     Ok(self.clone())
                 }
             }
-            (_, Type::Any) => Ok(Type::Primitive(BitFlags::empty())),
             (Type::Any, _) => Ok(Type::Any),
             (Type::Primitive(s0), Type::Primitive(s1)) => {
                 let mut s = *s0;
@@ -1891,18 +1946,7 @@ impl Type {
         if p0.len() != p1.len() {
             return Ok(None);
         }
-        // CR claude for claude: [bug/low] `union_parts` reads a position through bound
-        // cells but not through a typedef name, so a product whose one differing
-        // position is a named union loses nothing. Over `(O, i64)` with `type O = [i64,
-        // null]`, the arms `(null, _)` and `(i64, i64) as (a, b)` leave `(O, i64)`
-        // reaching a third arm `_`, which is accepted, where the same select over
-        // `([i64, null], i64)` refuses it as unreachable (`` `K(O) `` against ``
-        // `K([i64, null]) `` alike). `held_by_shape` reads a minuend's name through:
-        // read it here too (`lookup_ref_with(env, false)` before `parts_of`), so
-        // `whole` is the named union's members. probe:
-        // design/review-2026-11-16/repro/t-setops-diff-one-part-named-union.gx
-        // (t-setops-06)
-        if !p0.iter().any(|a| union_parts(a).is_some()) {
+        if !p0.iter().any(|a| union_parts(env, a).is_some()) {
             return Ok(None);
         }
         let mut apart = None;
@@ -1915,23 +1959,12 @@ impl Type {
             }
         }
         let Some(i) = apart else { return Ok(None) };
-        let Some(whole) = union_parts(p0[i]) else { return Ok(None) };
+        let Some(whole) = union_parts(env, p0[i]) else { return Ok(None) };
         let d = p0[i].diff_int(env, hist, p1[i])?;
-        // CR claude for claude: [bug/medium] Where the difference at the one part is a
-        // lone open cell (['b, null] less null is the declared 'b), parts_of returns
-        // None, since deref_cloned is None for an open cell. diff_one_part then gives
-        // up, and what reaches the next arm keeps the whole part, null included. The
-        // next arm's bind holds null: over `` `B(['b, null]) `` with 'b: [i64, string],
-        // `` `B(null) => 1, `B(v) => select v { i64 as n => n, string as s =>
-        // str::len(s) } `` is refused for a missing null, and `` `B(v) => v `` returns
-        // [i64, null, 'b]. The concrete `` `B([i64, string, null]) `` and `` `B(['b,
-        // i64, null]) `` both check. Read a lone open cell as one member here. Then
-        // update lang::select::distribution_variable_beside_null_is_its_bound and
-        // distribution_variable_beside_a_variant_is_its_bound, which pin residuals
-        // naming the covered null and `C(bool), and pin the bind. probe:
-        // design/review-2026-11-16/repro/tests-select-c-null-arm-leaves-null-beside-a-variable.sh
-        // (tests-select-c-01)
-        let Some((flags, rest)) = parts_of(&d) else { return Ok(None) };
+        if union_identical(&d, p0[i]) {
+            return Ok(None);
+        }
+        let (flags, rest) = parts_of(&d);
         if !whole.0.contains(flags) || !each_member_of(&rest, &whole.1) {
             return Ok(None);
         }
@@ -2006,30 +2039,105 @@ fn each_member_of(ms: &[Type], of: &[Type]) -> bool {
     })
 }
 
+/// `t` read through bound cells, keeping an open cell at the end of a
+/// forwarding chain rather than dropping it.
+fn deref_or_open(t: &Type) -> Type {
+    match t.deref_cloned() {
+        Some(t) => t,
+        None => match t {
+            Type::TVar(tv) => tv.open_cell().map(Type::TVar).unwrap_or_else(|| t.clone()),
+            _ => t.clone(),
+        },
+    }
+}
+
 /// The primitive flags and the other members of `t`.
-fn parts_of(t: &Type) -> Option<(BitFlags<Typ>, SmallVec<[Type; 4]>)> {
+fn parts_of(t: &Type) -> (BitFlags<Typ>, SmallVec<[Type; 4]>) {
     let mut flags = BitFlags::empty();
     let mut rest: SmallVec<[Type; 4]> = SmallVec::new();
-    let mut add = |m: &Type| match m {
-        Type::Primitive(p) => flags |= *p,
-        m => rest.push(m.clone()),
+    let mut add = |m: &Type| match deref_or_open(m) {
+        Type::Primitive(p) => flags |= p,
+        m => rest.push(m),
     };
-    match t.deref_cloned()? {
+    match deref_or_open(t) {
         Type::Set(ref ms) => ms.iter().for_each(&mut add),
         m => add(&m),
     }
-    Some((flags, rest))
+    (flags, rest)
 }
 
-/// [`parts_of`] where `t` is a union of two or more.
-fn union_parts(t: &Type) -> Option<(BitFlags<Typ>, SmallVec<[Type; 4]>)> {
-    parts_of(t).filter(|(flags, rest)| flags.len() + rest.len() > 1)
+/// Whether `t` reaches a reference to definition `target`, following
+/// typedef bodies and bound cells once per definition and shared node.
+fn reaches_def(env: &Env, target: usize, t: &Type) -> bool {
+    fn go(
+        env: &Env,
+        target: usize,
+        t: &Type,
+        defs: &mut AddrSet,
+        nodes: &mut AddrSet,
+    ) -> ControlFlow<()> {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => go(env, target, &b, defs, nodes),
+                None => ControlFlow::Continue(()),
+            },
+            Type::Ref(tr) => {
+                if let Some(r) = tr.resolve_in(env) {
+                    let def = r.def_key();
+                    if def == target {
+                        return ControlFlow::Break(());
+                    }
+                    if defs.insert(def)
+                        && let Ok(Some(body)) = t.lookup_ref_with(env, false)
+                    {
+                        go(env, target, &body, defs, nodes)?;
+                    }
+                }
+                tr.params.iter().try_for_each(|p| go(env, target, p, defs, nodes))
+            }
+            t if node_addr(t).is_some_and(|n| !nodes.insert(n)) => {
+                ControlFlow::Continue(())
+            }
+            t => t.try_for_each_child(&mut |c| go(env, target, c, defs, nodes)),
+        })
+    }
+    go(env, target, t, &mut LPooled::take(), &mut LPooled::take()).is_break()
+}
+
+/// [`parts_of`] where `t` (read through bound cells and non-recursive
+/// typedef names) is a union of two or more.
+fn union_parts(env: &Env, t: &Type) -> Option<(BitFlags<Typ>, SmallVec<[Type; 4]>)> {
+    let mut cur = deref_or_open(t);
+    let mut seen: SmallVec<[usize; 4]> = SmallVec::new();
+    while let Type::Ref(ref tr) = cur {
+        let def = tr.resolve_in(env)?.def_key();
+        if seen.contains(&def) {
+            return None;
+        }
+        seen.push(def);
+        let next = cur.lookup_ref_with(env, false).ok()??;
+        if reaches_def(env, def, &next) {
+            return None;
+        }
+        cur = deref_or_open(&next);
+    }
+    let (flags, rest) = parts_of(&cur);
+    (flags.len() + rest.len() > 1).then_some((flags, rest))
 }
 
 /// Whether every value of `t0` is one of `t1` by their shapes alone
 /// ([`Held::of`]), against the pair budget of `hist`'s walk.
 fn held_by_shape(env: &Env, hist: &mut DiffHist, t0: &Type, t1: &Type) -> bool {
-    Held { env, hist, read: SmallVec::new(), minuend_reads: 0 }.of(t0, t1)
+    Held {
+        env,
+        hist,
+        read: SmallVec::new(),
+        minuend_reads: 0,
+        memo: Lazy::new(),
+        steps: 0,
+        read_t1_ref: false,
+    }
+    .of(t0, t1)
 }
 
 /// The walk of [`held_by_shape`].
@@ -2041,6 +2149,12 @@ struct Held<'a> {
     read: SmallVec<[(usize, usize); 4]>,
     /// How many names of `t0` the path is reading.
     minuend_reads: usize,
+    /// Answers for pairs of shared nodes whose walk read no name of `t1`,
+    /// past [`NodePairs::EAGER`] steps.
+    memo: Lazy<AHashMap<(NodeKey, NodeKey), Kept<bool>>>,
+    steps: u32,
+    /// Whether the current pair's walk read any name of `t1`.
+    read_t1_ref: bool,
 }
 
 impl Held<'_> {
@@ -2054,26 +2168,38 @@ impl Held<'_> {
     /// never again on a path once `t0` has read a name since it began: the
     /// walk stops where both sides recur.
     fn of(&mut self, t0: &Type, t1: &Type) -> bool {
+        #[cfg(test)]
+        HELD_STEPS.with(|n| n.set(n.get() + 1));
+        let key = if self.steps < NodePairs::EAGER {
+            self.steps += 1;
+            None
+        } else {
+            t0.node_key().zip(t1.node_key())
+        };
+        if memo_on()
+            && let Some(k) = key
+            && let Some(kept) = self.memo.get().and_then(|m| m.get(&k))
+        {
+            return kept.answer;
+        }
         if is_any(t1) || union_identical(t0, t1) {
             return true;
         }
+        let outer_read = mem::replace(&mut self.read_t1_ref, false);
+        let held = ensure_sufficient(|| self.of_inner(t0, t1));
+        let read_t1 = self.read_t1_ref;
+        self.read_t1_ref |= outer_read;
+        if !read_t1 && let Some(k) = key {
+            self.memo.get_mut().insert(k, Kept::new(held, t0, t1));
+        }
+        held
+    }
+
+    fn of_inner(&mut self, t0: &Type, t1: &Type) -> bool {
         let env = self.env;
         let product =
             |t: &Type| matches!(t, Type::Tuple(_) | Type::Struct(_) | Type::Variant(..));
-        // CR claude for claude: [perf/medium] `Held::of` keeps no answer for a pair of
-        // shared nodes, so where `t1` holds `t0` by shape without being identical to it
-        // (the `union_identical` test above fails) a tuple, struct or variant whose
-        // positions share their parts is walked once per path: `Type::diff` of two
-        // tuple types nested d deep costs 2^d. A two-arm select over `select c { true
-        // => (a26, 0), false => (b26, null) }`, each of `a26` and `b26` built by 26
-        // lets of `(x, x)`, takes 22 s to check where the lets alone take 0.1 s, and
-        // the time doubles per level. Every other walk of this file takes a DAG once
-        // per pair of nodes (`NodePairs`, `DiffHist::parts`): keep here the pairs of
-        // shared nodes found held whose walk read no name of `t1` (the answer of the
-        // others depends on `read`). probe:
-        // design/review-2026-11-16/repro/t-setops-held-by-shape-dag.gx,
-        // t-setops-held-by-shape-dag.rs (t-setops-03)
-        ensure_sufficient(|| match (t0.deref_cloned(), t1.deref_cloned()) {
+        match (t0.deref_cloned(), t1.deref_cloned()) {
             (Some(t0 @ Type::Ref(_)), Some(t1)) => {
                 if !product(&t1) && identical_normal(&t0, &t1) {
                     return true;
@@ -2117,13 +2243,14 @@ impl Held<'_> {
             }
             (_, Some(ref t1)) if product(t1) => false,
             _ => identical_normal(t0, t1),
-        })
+        }
     }
 
     /// [`Self::of`] with `t1`, the name `tr`, read through: not held where
     /// the path reads it already from before `t0` read a name, or the pair
     /// budget is spent.
     fn read_through(&mut self, t0: &Type, t1: &Type, tr: &TypeRef) -> bool {
+        self.read_t1_ref = true;
         let Some(def) = tr.resolve_in(self.env).map(|r| r.def_key()) else {
             return false;
         };
@@ -2169,6 +2296,7 @@ impl Held<'_> {
 thread_local! {
     pub(super) static DIFF_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIFF_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HELD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static IDENTITY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NO_MEMO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2396,7 +2524,14 @@ pub(crate) mod tests {
     // difference is not a part of the union.
     #[test]
     fn diff_keeps_the_rest_of_a_union_at_the_one_differing_position() {
-        let (env, _) = typed(&[("L", "[`Cons(i64, L), `Nil]")], "null");
+        let (env, _) = typed(
+            &[
+                ("L", "[`Cons(i64, L), `Nil]"),
+                ("O", "[i64, null]"),
+                ("OptL", "[L, null]"),
+            ],
+            "null",
+        );
         for (t0, t1, left) in [
             ("`A([i64, string])", "`A(i64)", "`A(string)"),
             ("`A([i64, string])", "`A([i64, string])", "[]"),
@@ -2408,6 +2543,9 @@ pub(crate) mod tests {
             ("([i64, null], [i64, null])", "(i64, i64)", "([i64, null], [i64, null])"),
             ("{a: [i64, null], b: i64}", "{a: i64, b: Any}", "{ a: null, b: i64 }"),
             ("`A([`B, `C])", "`A(`B)", "`A(`C)"),
+            ("(O, i64)", "(null, Any)", "(i64, i64)"),
+            ("`K(O)", "`K(null)", "`K(i64)"),
+            ("`K(OptL)", "`K(null)", "`K(L)"),
             ("`A(L)", "`A(`Nil)", "`A(L)"),
         ] {
             let d = parsed(&env, t0).diff(&env, &parsed(&env, t1)).unwrap();
@@ -3306,5 +3444,199 @@ pub(crate) mod tests {
         let steps = CHAIN_STEPS.with(|s| s.get());
         assert!(steps <= n + 8, "{steps} links walked for {} members", members.len());
         assert!(union(Typ::Bool).walks_as_one_of(&members, &mut ends));
+    }
+
+    #[test]
+    fn a_cell_met_beside_itself_pairs_with_no_other() {
+        let cell = |n: &str| Type::TVar(TVar::empty_named(arcstr::ArcStr::from(n)));
+        let written = |src: &str, cells: &[(&str, &Type)]| {
+            let known: AHashMap<arcstr::ArcStr, Type> = cells
+                .iter()
+                .map(|(n, t)| (arcstr::ArcStr::from(*n), (*t).clone()))
+                .collect();
+            parse_type(src).unwrap().replace_tvars(&known)
+        };
+        let (a, b, c) = (cell("a"), cell("b"), cell("c"));
+        let f0 = written("fn(x: 'a) -> 'a", &[("a", &a)]);
+        let shared = written("fn(x: 'a) -> 'b", &[("a", &a), ("b", &b)]);
+        let apart = written("fn(x: 'c) -> 'b", &[("c", &c), ("b", &b)]);
+        let renamed = written("fn(x: 'c) -> 'c", &[("c", &c)]);
+        assert!(!union_identical(&f0, &shared));
+        assert!(!union_identical(&shared, &f0));
+        assert!(!union_identical(&f0, &apart));
+        assert!(union_identical(&f0, &renamed));
+
+        // Also when the shared cell stands inside a shared composite Arc or a bound cell.
+        let arr_a = Type::Array(Arc::new(a.clone()));
+        let bound_c = cell("c");
+        let Type::TVar(cv) = &bound_c else { unreachable!() };
+        cv.bind(arr_a.clone());
+        let g0 = written("fn(x: 'p) -> 'a", &[("p", &arr_a), ("a", &a)]);
+        let g1 = written("fn(x: 'p) -> 'b", &[("p", &arr_a), ("b", &b)]);
+        assert!(!union_identical(&g0, &g1));
+        let h0 = written("fn(x: 'c) -> 'a", &[("c", &bound_c), ("a", &a)]);
+        let h1 = written("fn(x: 'c) -> 'b", &[("c", &bound_c), ("b", &b)]);
+        assert!(!union_identical(&h0, &h1));
+    }
+
+    #[test]
+    fn a_bound_cell_on_the_right_keeps_the_sides() {
+        let cell = |n: &str| Type::TVar(TVar::empty_named(arcstr::ArcStr::from(n)));
+        let written = |src: &str, cells: &[(&str, &Type)]| {
+            let known: AHashMap<arcstr::ArcStr, Type> = cells
+                .iter()
+                .map(|(n, t)| (arcstr::ArcStr::from(*n), (*t).clone()))
+                .collect();
+            parse_type(src).unwrap().replace_tvars(&known)
+        };
+        let (a, b, c, e) = (cell("a"), cell("b"), cell("c"), cell("e"));
+        let f0 = written("fn(x: Array<'a>, y: 'a) -> null", &[("a", &a)]);
+        let Type::TVar(cv) = &c else { unreachable!() };
+        cv.bind(written("Array<'b>", &[("b", &b)]));
+        let bound = written("fn(x: 'c, y: 'e) -> null", &[("c", &c), ("e", &e)]);
+        let plain = written("fn(x: Array<'b>, y: 'e) -> null", &[("b", &b), ("e", &e)]);
+        assert!(!union_identical(&f0, &bound));
+        assert!(!union_identical(&bound, &f0));
+        assert!(!union_identical(&f0, &plain));
+    }
+
+    #[test]
+    fn members_of_one_alternative_collapse_only_as_they_stand() {
+        let (env, _) = typed(&[("R<'f>", "{f: 'f}"), ("Pair<'f>", "('f, 'f)")], "null");
+        let parse_pair = |written: &str| {
+            let t = parsed(&env, written).named_in(&mut AHashMap::default());
+            let Type::Set(ref ms) = t else { unreachable!("{t}") };
+            (ms[0].clone(), ms[1].clone())
+        };
+        // Bare functions of one alternative stay two.
+        let (p, q) = parse_pair("[fn(q: 'c) -> i64, fn(q: 'd) -> i64]");
+        let u = Type::union_exact_of_parts(&env, &[&p, &q], &[0, 0]).unwrap();
+        assert!(matches!(&u, Type::Set(ms) if ms.len() == 2), "{u}");
+        // Linear applied typedef keeps both distinct function members inside the param.
+        let (p, q) = parse_pair("[R<fn(q: 'c) -> i64>, R<fn(q: 'd) -> i64>]");
+        let u = Type::union_exact_of_parts(&env, &[&p, &q], &[0, 0]).unwrap();
+        assert!(
+            matches!(&u, Type::Ref(r) if matches!(&r.params[0], Type::Set(ms) if ms.len() == 2)),
+            "{u}"
+        );
+        // Non-linear applied typedef of one alternative stays two members.
+        let (p, q) = parse_pair("[Pair<fn(q: 'c) -> i64>, Pair<fn(q: 'd) -> i64>]");
+        let u = Type::union_exact_of_parts(&env, &[&p, &q], &[0, 0]).unwrap();
+        assert!(matches!(&u, Type::Set(ms) if ms.len() == 2), "{u}");
+        // Variant with two differing positions (one differing only by renaming) stays two.
+        let (p, q) =
+            parse_pair("[`P(fn(q: 'c) -> i64, i64), `P(fn(q: 'd) -> i64, string)]");
+        let u = Type::union_exact_of_parts(&env, &[&p, &q], &[0, 0]).unwrap();
+        assert!(matches!(&u, Type::Set(ms) if ms.len() == 2), "{u}");
+    }
+
+    #[test]
+    fn diff_subtracts_maps_and_open_cells_under_any() {
+        let (env, _) = typed(&[], "null");
+        for (t0, t1, empty) in [
+            ("Map<string, i64>", "Map<Any, Any>", true),
+            ("Map<string, i64>", "Map<string, Any>", true),
+            ("Map<string, 'a>", "Map<string, Any>", true),
+            ("Map<string, 'a>", "Map<Any, Any>", true),
+            ("Map<string, i64>", "Map<i64, Any>", false),
+            ("Array<'a>", "Array<Any>", true),
+            ("List<'a>", "List<Any>", true),
+            ("'a", "Any", true),
+        ] {
+            let d = parsed(&env, t0).diff(&env, &parsed(&env, t1)).unwrap();
+            assert_eq!(d.is_uninhabited(), empty, "{t0} - {t1} = {d}");
+        }
+        // Open cell less another cell bound to Any is empty.
+        let a = Type::TVar(TVar::empty_named(literal!("a")));
+        let b_var = TVar::empty_named(literal!("b"));
+        b_var.bind(Type::Any);
+        let d = a.diff(&env, &Type::TVar(b_var)).unwrap();
+        assert!(d.is_uninhabited(), "{d}");
+    }
+
+    #[test]
+    fn diff_one_part_keeps_lone_open_cell_after_subtracting_null() {
+        let (env, _) = typed(&[], "null");
+        let t0 = parsed(&env, "`B(['b, null])");
+        let t1 = parsed(&env, "`B(null)");
+        let d = t0.diff(&env, &t1).unwrap();
+        assert_eq!(d.to_string(), "`B('b)");
+        let t0 = parsed(&env, "(['b, null], i64)");
+        let t1 = parsed(&env, "(null, Any)");
+        let d = t0.diff(&env, &t1).unwrap();
+        assert_eq!(d.to_string(), "('b, i64)");
+    }
+
+    #[test]
+    fn diff_of_two_tuple_dags_is_linear_in_their_nodes() {
+        let env = Env::default();
+        let dag = |leaf: &str, depth: usize| {
+            let mut t = parsed(&env, leaf);
+            for _ in 0..depth {
+                t = Type::Tuple(Arc::from_iter([t.clone(), t.clone()]));
+            }
+            t
+        };
+        let bound_dag = |leaf: &str, depth: usize| {
+            let mut t = parsed(&env, leaf);
+            for i in 0..depth {
+                let tv = TVar::empty_named(arcstr::format!("n{i}"));
+                tv.bind(t);
+                let v = Type::TVar(tv);
+                t = Type::Tuple(Arc::from_iter([v.clone(), v]));
+            }
+            t
+        };
+        for depth in [16, 26] {
+            let narrow = dag("(i64, i64)", depth);
+            let wide = dag("([i64, null], i64)", depth);
+            super::HELD_STEPS.with(|n| n.set(0));
+            assert!(narrow.diff(&env, &wide).unwrap().is_uninhabited());
+            let steps = super::HELD_STEPS.with(|n| n.get());
+            assert!(
+                steps <= depth * 8 + 128,
+                "bare tuple DAG depth {depth} took {steps} Held steps"
+            );
+
+            let narrow_b = bound_dag("(i64, i64)", depth);
+            let wide_b = bound_dag("([i64, null], i64)", depth);
+            super::HELD_STEPS.with(|n| n.set(0));
+            assert!(narrow_b.diff(&env, &wide_b).unwrap().is_uninhabited());
+            let steps_b = super::HELD_STEPS.with(|n| n.get());
+            assert!(
+                steps_b <= depth * 12 + 128,
+                "bound-cell DAG depth {depth} took {steps_b} Held steps"
+            );
+        }
+    }
+
+    #[test]
+    fn union_of_many_struct_alternatives_collapses_linearly() {
+        let env = Env::default();
+        let structs: Vec<Type> = (0..2000)
+            .map(|_| {
+                Type::Struct(Arc::from_iter([
+                    (literal!("x"), Type::Primitive(Typ::I64.into()), Default::default()),
+                    (
+                        literal!("y"),
+                        Type::Primitive(Typ::String.into()),
+                        Default::default(),
+                    ),
+                ]))
+            })
+            .collect();
+        let refs: Vec<&Type> = structs.iter().collect();
+        super::HELD_READS.with(|n| n.set(0));
+        let u = Type::union(&env, &refs).unwrap();
+        assert_eq!(u.to_string(), "{ x: i64, y: string }");
+        assert_eq!(super::HELD_READS.with(|n| n.get()), 0);
+        // Indexed `apart` also handles many distinct alternatives in O(1) lookup.
+        let mut alts = Alternatives::new(structs.iter().cloned().collect());
+        super::HELD_READS.with(|n| n.set(0));
+        for w in structs.windows(2) {
+            assert!(!alts.apart(&w[0], &w[1]));
+            assert!(alts.apart(&w[0], &w[0]));
+        }
+        assert_eq!(super::HELD_READS.with(|n| n.get()), 1);
     }
 }
