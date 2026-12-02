@@ -6,7 +6,7 @@ use graphix_package_core::{
     run,
     testing::{
         Collect, FuseExpect, Mode, TestCtx, config, fixture_runtime, is, next_update,
-        prints, updates_until,
+        prints, refused, updates_until,
     },
 };
 use netidx_value::Value;
@@ -848,3 +848,86 @@ async fn deep_static_call_chain_fuses_native() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn native_refusal_formats_clean_deduped_reasons() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(16);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let err_write = format_compact!(
+        "{:#}",
+        ctx.rt
+            .compile(literal!(
+                r#"{
+                    let g = |x: i64| { let y = 0; y <- x; y };
+                    let f = |x: i64| #[native] (g(x) + 1);
+                    f(1)
+                }"#
+            ))
+            .await
+            .expect_err("write in callee must refuse #[native]")
+    );
+    assert!(
+        !err_write.contains("emit_clif:"),
+        "expected emit_clif prefix stripped, got: {err_write}"
+    );
+    assert!(
+        !err_write.contains("not discovered"),
+        "expected wrapper bullet deduplicated, got: {err_write}"
+    );
+    let bullets: Vec<&str> =
+        err_write.lines().filter(|l| l.trim_start().starts_with("- ")).collect();
+    assert_eq!(bullets.len(), 1, "expected 1 deduped bullet, got: {bullets:?}");
+
+    let err_any = format_compact!(
+        "{:#}",
+        ctx.rt
+            .compile(literal!(
+                r#"{
+                    let f = |x: Any| #[native] select x { i64 as n => n, _ => 0 };
+                    f(1)
+                }"#
+            ))
+            .await
+            .expect_err("select over Any must refuse #[native]")
+    );
+    assert!(
+        err_any.contains("a select over Any cannot be fused"),
+        "expected author-facing Any wording, got: {err_any}"
+    );
+    assert!(
+        !err_any.contains("emit_clif:") && !err_any.contains("freeze concrete"),
+        "expected no internal wording, got: {err_any}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mut_ref_chain_compiles_cleanly() -> Result<()> {
+    let depth = 400usize;
+    let mut src: LPooled<String> = LPooled::take();
+    src.push_str("{\n  let x0 = 0;\n");
+    for i in 1..=depth {
+        let _ = writeln!(src, "  let x{i} = &mut x{};", i - 1);
+    }
+    let _ = writeln!(src, "  let _ = x{depth};\n  x0\n}}");
+    let (tx, mut rx) = mpsc::channel(16);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let res = ctx.rt.compile(ArcStr::from(src.as_str())).await?;
+    let val = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+    assert_eq!(val, Value::I64(0));
+    ctx.shutdown().await;
+    Ok(())
+}
+
+run!(
+    trait_with_args_above_decl_names_trait,
+    r#"{
+        let x: Array<Sh<i64>> = [1];
+        trait Sh { val show: fn(self) -> string };
+        impl Sh for i64 { let show = |i| "i" };
+        x
+    }"#,
+    refused("trait Sh used as a type above its declaration");
+    FuseExpect::None
+);

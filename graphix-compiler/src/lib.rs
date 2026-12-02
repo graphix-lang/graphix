@@ -619,27 +619,13 @@ pub trait Apply: Debug + Send + Sync + Any {
     /// returned `&TagValue` is the builtin's resident result slot.
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue;
 
-    /// Delete any internally generated nodes.
     /// Each node of the body, when the application has one.
-    // CR claude for claude: [readability/low] The first doc line above, "Delete any
-    // internally generated nodes.", is Apply::delete's: this method visits the body's
-    // nodes and deletes nothing, and delete below has no doc. Move the line down onto
-    // delete. Found by reading; not run. (c-lib-05)
     fn for_each_body_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
 
-    // CR claude for claude: [doc-drift/low] The trait docs misstate the contract.
-    // `delete` has no doc, and its line (`Delete any internally generated nodes.`) sits
-    // on `for_each_body_mut`, which deletes nothing. Yet `delete` carries the
-    // obligation: release every `RtVar`, timer, task and ref the builtin made.
-    // `sleep`'s doc says the builtin keeps its output, but every event source (`Iter`,
-    // `Range`, `Timer`, `AfterIdle`, `Throttle`, `Subscribe`, `WatchStream`) clears it
-    // by design (design/async_sleep_outputs.md). The doc also does not say that a send
-    // through the builtin's own variable must be taken back (`InFlight`), the rule
-    // `Group` and `queuefn` break. Move the line here, state the release contract, and
-    // give `sleep` the output and take-back rules. Found by reading; not run.
-    // (x-node-contract-04)
+    /// Delete any internally generated nodes and release every resource
+    /// this application allocated (`RtVar`, timer, task, or reference).
     fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {
         ()
     }
@@ -681,15 +667,12 @@ pub trait Apply: Debug + Send + Sync + Any {
     /// by builtins that create nodes.
     fn refs<'a>(&self, _refs: &mut Refs) {}
 
-    /// Pause the builtin (an unselected arm): it keeps its state and its
-    /// output, and aborts any operation in flight, which it does not
-    /// restart unless an argument fires.
-    // CR claude for claude: [doc-drift/low] The doc above says a sleeping builtin keeps
-    // its output. An event source clears it by rule (design/async_sleep_outputs.md: its
-    // output is its last event, which does not survive the sleep), and `Iter`, `Range`
-    // and `Throttle` in graphix-package-core set `out` to the phantom at sleep, as the
-    // timers and subscriptions do. Say that state is kept, and that an event source's
-    // last event is not. Found by reading; not run. (core-lib-07)
+    /// Pause the builtin (an unselected arm): it keeps its state, aborts
+    /// any operation in flight (which it does not restart unless an
+    /// argument fires), and takes back any pending send through its own
+    /// variable (`InFlight`). Event sources clear their output at sleep,
+    /// since their last event does not survive a sleep
+    /// (`design/async_sleep_outputs.md`).
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_>);
 
     /// Start afresh: the update after a sleep is a birth (a seq step
@@ -1169,22 +1152,25 @@ impl Attribute for Native {
         if report.is_empty() && walked.is_empty() {
             return Ok(());
         }
-        let mut reasons = CompactString::new("");
+        let mut formatted: LPooled<Vec<CompactString>> = LPooled::take();
+        for failure in &report {
+            formatted.push(format_native_reason(&failure.reason));
+        }
+        let mut bullets: LPooled<Vec<CompactString>> = LPooled::take();
+        for (i, r) in formatted.iter().enumerate() {
+            let dup = bullets.iter().any(|prev| prev == r)
+                || formatted.iter().enumerate().any(|(j, other)| {
+                    i != j && r.len() > other.len() && r.contains(other.as_str())
+                });
+            if !dup {
+                bullets.push(r.clone());
+            }
+        }
+        let mut reasons: LPooled<String> = LPooled::take();
         {
             use std::fmt::Write;
-            for failure in &report {
-                // CR claude for claude: [readability/low] The #[native] refusal prints
-                // each fusion blocker verbatim, so authors read "emit_clif: select
-                // scrutinee type Any doesn't freeze concrete". Over a g that writes a
-                // binding they also get "emit_clif: lambda call site `g(x)` not
-                // discovered — subtree node-walks; ...", which restates the bullet
-                // before it. Strip the `emit_clif: ` prefix here, drop a reason another
-                // bullet already contains, and word the common blockers (Any scrutinee,
-                // reference, stateful builtin) in the program's terms; fusion stats can
-                // keep the raw text. probe:
-                // design/review-2026-11-16/repro/x-diagnostics-native-internal-reasons.sh
-                // (x-diagnostics-09)
-                let _ = write!(reasons, "\n  - {}", failure.reason);
+            for bullet in bullets.iter() {
+                let _ = write!(reasons, "\n  - {bullet}");
             }
             for spec in &walked {
                 let _ = write!(reasons, "\n  - the node-walk computes `{spec}`");
@@ -1195,6 +1181,42 @@ impl Attribute for Native {
             "#[native] expression did not fully fuse to native code:{reasons}"
         );
     }
+}
+
+/// Turn a fusion-internal failure reason into author-facing wording for
+/// `#[native]` refusals while keeping `FusionStats::failed` raw.
+fn format_native_reason(raw: &str) -> CompactString {
+    let s = raw.strip_prefix("emit_clif: ").unwrap_or(raw);
+    let s = if let Some((_, rest)) =
+        s.split_once(" not discovered — subtree node-walks; ")
+        && !rest.is_empty()
+    {
+        rest
+    } else {
+        s
+    };
+    let s = s
+        .strip_suffix(" — subtree node-walks")
+        .or_else(|| s.strip_suffix(" — de-fuse"))
+        .unwrap_or(s);
+    if let Some(rest) = s.strip_prefix("select scrutinee type ")
+        && let Some(typ) = rest.strip_suffix(" doesn't freeze concrete")
+    {
+        if typ == "Any" {
+            return CompactString::const_new("a select over Any cannot be fused");
+        }
+        return format_compact!(
+            "a select over `{typ}` has no concrete native representation"
+        );
+    }
+    if let Some(rest) = s.strip_prefix("select arm type ")
+        && let Some(typ) = rest.strip_suffix(" doesn't freeze concrete")
+    {
+        return format_compact!(
+            "a select arm of type `{typ}` has no concrete native representation"
+        );
+    }
+    CompactString::from(s)
 }
 
 /// The failures behind the node-walk residue under `node`, into `report`;
@@ -1403,6 +1425,47 @@ macro_rules! env_restore_methods {
             self.env.swap_lexical(env);
             let r = f(self);
             self.env.swap_lexical(env);
+            r
+        }
+
+        /// The reader a node at `top_id` inside the current boundary is.
+        pub fn reader(&self, top_id: ExprId) -> prune::Reader {
+            prune::Reader {
+                root: top_id,
+                boundary: self.boundary.clone(),
+                late: false,
+                read: None,
+            }
+        }
+
+        /// [`Self::reader`] for a node that reads [`Event::late`].
+        pub fn late_reader(&self, top_id: ExprId) -> prune::Reader {
+            self.stamped_reader(top_id, None)
+        }
+
+        /// [`Self::late_reader`] keeping the read stamp `read`.
+        pub(crate) fn stamped_reader(
+            &self,
+            top_id: ExprId,
+            read: Option<&prune::ReadStamp>,
+        ) -> prune::Reader {
+            prune::Reader {
+                root: top_id,
+                boundary: self.boundary.clone(),
+                late: true,
+                read: read.cloned(),
+            }
+        }
+
+        /// Run `f` inside `boundary`.
+        pub fn in_boundary<T>(
+            &mut self,
+            boundary: Option<&prune::BoundaryRef>,
+            f: impl FnOnce(&mut Self) -> T,
+        ) -> T {
+            let outer = mem::replace(&mut self.boundary, boundary.cloned());
+            let r = f(self);
+            self.boundary = outer;
             r
         }
     };
@@ -1789,47 +1852,6 @@ impl CompileCtx {
         *self.pending_refs.entry((id, reader)).or_default() += 1;
     }
 
-    /// The reader a node at `top_id` inside the current boundary is.
-    pub fn reader(&self, top_id: ExprId) -> prune::Reader {
-        prune::Reader {
-            root: top_id,
-            boundary: self.boundary.clone(),
-            late: false,
-            read: None,
-        }
-    }
-
-    /// [`Self::reader`] for a node that reads [`Event::late`].
-    pub fn late_reader(&self, top_id: ExprId) -> prune::Reader {
-        self.stamped_reader(top_id, None)
-    }
-
-    /// [`Self::late_reader`] keeping the read stamp `read`.
-    pub(crate) fn stamped_reader(
-        &self,
-        top_id: ExprId,
-        read: Option<&prune::ReadStamp>,
-    ) -> prune::Reader {
-        prune::Reader {
-            root: top_id,
-            boundary: self.boundary.clone(),
-            late: true,
-            read: read.cloned(),
-        }
-    }
-
-    /// `f` compiling inside `boundary`.
-    pub fn in_boundary<T>(
-        &mut self,
-        boundary: Option<&prune::BoundaryRef>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let outer = mem::replace(&mut self.boundary, boundary.cloned());
-        let r = f(self);
-        self.boundary = outer;
-        r
-    }
-
     /// Abandon a node compiling built: it is deleted, with the runtime,
     /// at the next [`ExecCtx::apply_deferred`].
     pub fn discard(&mut self, node: Node) {
@@ -1863,23 +1885,6 @@ impl CompileCtx {
     /// a write is held to its type (`Connect::typecheck0_with`).
     /// The bindings `id` is one variable with ([`StaticCallees::join`]),
     /// each a target with it.
-    // CR claude for claude: [perf/low] A let chain of writable references (`let x_i =
-    // &mut x_{i-1}`) still checks in quadratic time: 0.57/1.98/8.01 s at
-    // 2500/5000/10000 lets. The `&` chain takes 0.10/0.12/0.16 s and a flat `&mut`
-    // program 0.13/0.16/0.24 s. GRAPHIX_PROFILE puts the time in BuildGraph and
-    // Typecheck0, both x4 per doubling. A `&` chain whose bindings are each written
-    // (`x_i <- x_i`) is quadratic too, so the cost is per written binding and grows
-    // with its nested reference type. Each such binding walks its whole type with a
-    // fresh seen set: holds_generic via generalized_earlier here, Type::claim_free in
-    // Bind's written-target loop, and monomorphic at its typecheck0. Stop these walks
-    // at the referent's shared type, as the `&` fix did, or memo them by node across
-    // the batch. Pin the &mut chain beside the `&` one. probe:
-    // design/review-2026-11-16/repro/x-rerun-2-mut-ref-chain-quadratic.sh
-    // (x-rerun-2-03)
-    // 2026-11-21 claude: CompileCtx::monomorphic is deleted: a write's type is now
-    // bounds::instantiate, one walk of the type's open cells and a copy only where it
-    // holds a cell no definition owns. The other two walks named here stand; the
-    // chain is not re-measured.
     pub(crate) fn mark_connect_target(&mut self, id: BindId) -> Result<()> {
         let ids = self.static_callees.variable(id);
         if let Some(call) = ids.iter().find_map(|id| self.static_callees.held(*id)) {
@@ -1896,7 +1901,7 @@ impl CompileCtx {
         }
         self.batch_connect_targets.insert(id);
         self.connect_targets.insert(id);
-        if !self.generalized_earlier(id) {
+        if self.env.poly_binds.contains(&id) && !self.generalized_earlier(id) {
             self.env.poly_binds.remove(&id);
         }
         Ok(())
@@ -2471,42 +2476,8 @@ impl<'a> ExecCtx<'a> {
             true => TagValue::tagged(Value::Null, tag),
             false => tv.clone(),
         };
-        // CR claude for claude: [structure/low] This branch is `stand_moved` line for
-        // line: `store_insert_var` when there is no root, else `store_fire` with the
-        // late readers and `produced_var`, then `notify_marked_var`. Only the value
-        // handed to `late_var` differs (`tv` here, the bottom-normalized `stored`
-        // there), and no late reader of a bottom can tell them apart. Fix: `if
-        // tag.triggers() || tag.moved()` calls the one body with `stored`; rename
-        // `stand_moved` to say it is the fire path and drop its `#[cold]`. Found by
-        // reading; not run. Also reported as (x-prune-05). (x-dup-05)
-        if tag.triggers() {
-            match self.event.root {
-                None => self.rt.store_insert_var(var, stored),
-                Some(root) => {
-                    let mut passed = None;
-                    let elsewhere = self.rt.store_fire(
-                        var,
-                        stored,
-                        root,
-                        self.boundary.as_ref(),
-                        took,
-                        &mut passed,
-                    );
-                    if let Some(passed) = passed {
-                        for r in passed {
-                            self.rt.late_var(var, tv.clone(), r)
-                        }
-                    }
-                    if elsewhere {
-                        self.rt.produced_var(var)
-                    }
-                }
-            }
-            if notify == Notify::Roots {
-                self.rt.notify_marked_var(var)
-            }
-        } else if tag.moved() {
-            self.stand_moved(var, stored, notify, took)
+        if tag.triggers() || tag.moved() {
+            self.deliver_fire(var, stored, notify, took)
         } else {
             self.rt.store_insert_standing_var(var, stored)
         }
@@ -2519,7 +2490,7 @@ impl<'a> ExecCtx<'a> {
     pub fn stand(&mut self, id: BindId, tv: TagValue) {
         let var = self.rt.var_of(id);
         match tv.tag().moved() {
-            true => self.stand_moved(var, tv, Notify::Walk, None),
+            true => self.deliver_fire(var, tv, Notify::Walk, None),
             false => self.rt.store_insert_standing_var(var, tv),
         }
     }
@@ -2533,20 +2504,11 @@ impl<'a> ExecCtx<'a> {
         self.event.variables.insert(id, tv);
     }
 
-    /// Store what a wake stood moved as a fire is stored, stamped this
-    /// cycle under its own tag, a fire to no reader: every reader's
-    /// boundary is marked, and the readers the walk has passed take it
-    /// next cycle, so each recomputes from the new value.
-    #[cold]
-    #[inline(never)]
-    // CR claude for claude: [structure/low] This body is the fire branch of
-    // deliver_took again: store_insert_var with no root, else store_fire, late_var for
-    // each passed reader, produced_var, then notify_marked_var. The two differ only in
-    // which copy late_var is handed, and those differ only in a bottom's placeholder
-    // payload. Keep the block in one inline method both call with the stored
-    // production, so a change to how an event reaches passed readers is made once.
-    // Found by reading; not run. (c-lib-03)
-    fn stand_moved(
+    /// Store a fired or moved production stamped this cycle, marking every
+    /// reader's boundary and queuing readers the walk has already passed
+    /// for next cycle.
+    #[inline]
+    fn deliver_fire(
         &mut self,
         var: branch::Var,
         tv: TagValue,
@@ -2613,61 +2575,6 @@ impl<'a> ExecCtx<'a> {
     /// [`Self::ref_var`] for a reader taken earlier.
     pub(crate) fn ref_reader(&mut self, id: BindId, reader: prune::Reader) {
         self.rt.ref_var(id, reader)
-    }
-
-    /// The reader a node at `top_id` inside the walk's boundary is.
-    // CR claude for claude: [structure/low] `reader`, `late_reader`, `stamped_reader`
-    // and `in_boundary` here repeat CompileCtx's four methods. They read a second
-    // `boundary` field, which `DerefMut` copies into `cx.boundary` and `Deref` does
-    // not: through `&ExecCtx`, CompileCtx's versions read a stale boundary, and only
-    // these shadowing copies keep callers off them. Fix: build the reader in one place
-    // (`prune::Reader::new(top_id, boundary, late, read)`) and have both contexts'
-    // methods call it, or keep the boundary in `cx` alone and set it in `in_boundary`.
-    // Found by reading; not run. (x-dup-06)
-    // CR claude for claude: [structure/low] reader, late_reader, stamped_reader and
-    // in_boundary here are copies of CompileCtx's, each over its own type's `boundary`.
-    // A reader recorded at compile time and one dropped at run time must compare equal,
-    // so a field added to prune::Reader has to be set alike in both copies. Stamp the
-    // four onto both types from the macro that already does so for with_restored
-    // (env_restore_methods!). Found by reading; not run. (c-lib-04)
-    pub fn reader(&self, top_id: ExprId) -> prune::Reader {
-        prune::Reader {
-            root: top_id,
-            boundary: self.boundary.clone(),
-            late: false,
-            read: None,
-        }
-    }
-
-    /// [`Self::reader`] for a node that reads [`Event::late`].
-    pub fn late_reader(&self, top_id: ExprId) -> prune::Reader {
-        self.stamped_reader(top_id, None)
-    }
-
-    /// [`Self::late_reader`] keeping the read stamp `read`.
-    pub(crate) fn stamped_reader(
-        &self,
-        top_id: ExprId,
-        read: Option<&prune::ReadStamp>,
-    ) -> prune::Reader {
-        prune::Reader {
-            root: top_id,
-            boundary: self.boundary.clone(),
-            late: true,
-            read: read.cloned(),
-        }
-    }
-
-    /// `f` walking inside `boundary`.
-    pub fn in_boundary<T>(
-        &mut self,
-        boundary: Option<&prune::BoundaryRef>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let outer = mem::replace(&mut self.boundary, boundary.cloned());
-        let r = f(self);
-        self.boundary = outer;
-        r
     }
 
     /// Deliver `tv` to `id` this cycle in the event alone (its store entry
@@ -3096,27 +3003,27 @@ impl std::fmt::Debug for DynScope {
     }
 }
 
-/// The chain can be as deep as a recursion, so the drop is a loop, not
-/// glue recursing into `parent`.
+/// The chain can be as deep as a recursion, so the drop drains `machine`,
+/// `counter`, and `parent` iteratively instead of recursing through `Arc`
+/// drops.
 impl Drop for DynNode {
     fn drop(&mut self) {
-        // CR claude for claude: [risk/low] This loop frees nothing past the first link
-        // of a chain of `Try` or `Machine` handlers. A node under one also holds its
-        // parent in `counter` (and in `machine` under a `Machine`), so
-        // `Arc::try_unwrap` of the parent fails and the loop breaks. The parent is then
-        // freed by the glue drop of those fields, which repeats the same failure one
-        // link up: the chain is released by recursion outside any stack guard, unlike
-        // what the comment says. A recursion through seq steps builds such a chain as
-        // deep as it recurses. Fix: take `machine` and `counter` before the loop, and
-        // take each unwrapped node's `machine` and `counter` before trying its parent.
-        // Pin it in deep_drop.rs with a 50000-link chain of `with_catch(..,
-        // HandlerKind::Machine)`. Found by reading; not run (today's cubic cost of
-        // recursion through seq keeps such a chain from getting deep). (x-stack-05)
-        let mut next = self.parent.0.take();
-        while let Some(handler) = next {
-            match Arc::try_unwrap(handler.0) {
-                Ok(mut node) => next = node.parent.0.take(),
-                Err(_) => break,
+        let mut work: LPooled<Vec<ErrorHandler>> = LPooled::take();
+        let push = |work: &mut Vec<ErrorHandler>, node: &mut DynNode| {
+            if let Some(m) = node.machine.take() {
+                work.push(m);
+            }
+            if let Some(c) = node.counter.take() {
+                work.push(c);
+            }
+            if let Some(p) = node.parent.0.take() {
+                work.push(p);
+            }
+        };
+        push(&mut work, self);
+        while let Some(handler) = work.pop() {
+            if let Ok(mut node) = Arc::try_unwrap(handler.0) {
+                push(&mut work, &mut node);
             }
         }
     }
@@ -3390,24 +3297,14 @@ pub(crate) fn defer_written_names(
     t: &Type,
     spec: &Expr,
 ) -> Result<()> {
-    // CR claude for claude: [bug/low] A bare annotation that is a trait written above
-    // it (`let x: Sh = 1`) fails inside `defer_unresolved_names` as "undefined type Sh"
-    // before `trait_as_type` is asked, and a cast target and a type test
-    // (`cast<Sh>(v)`, `Sh as s`) say the same below the declaration, where `Array<Sh>`
-    // and `never<Sh>()` say "trait Sh used as a type". The author is told the name is
-    // missing when it is declared on the line. Ask `trait_as_type` first here, and give
-    // the cast's target and the pattern's test the same refusal. probe:
-    // design/review-2026-11-16/repro/x-traits-abstract-trait-as-type-undefined.sh
-    // (x-traits-abstract-09)
-    if defer_unresolved_names(ctx, t, spec)?
-        && let Some(name) = t.trait_as_type(&ctx.env)
-    {
+    if let Some(name) = t.trait_as_type(&ctx.env) {
         bailat!(
             spec,
             "trait {name} used as a type above its declaration: a trait is a bound, \
              of a parameter or of a quantifier written below it"
         )
     }
+    defer_unresolved_names(ctx, t, spec)?;
     Ok(())
 }
 
@@ -4377,6 +4274,16 @@ mod handler_tests {
         assert!(!outer.has_nested_errors());
         inner.handled(0);
         assert!(!try_.has_nested_errors() && !machine.has_nested_errors());
+    }
+
+    #[test]
+    fn deep_machine_handler_chain_drops_iteratively() {
+        let mut scope = DynScope::root();
+        for _ in 0..50_000 {
+            scope = under(&scope, HandlerKind::Machine);
+        }
+        assert_eq!(scope.depth(), 50_000);
+        drop(scope);
     }
 }
 
