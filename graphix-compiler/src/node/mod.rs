@@ -1700,19 +1700,6 @@ fn check_in_tasks(
         })
     };
     match control.eval_pool() {
-        // CR claude for claude: [structure/low] Three functions fork a `CompileCtx` per
-        // part, run the parts on the evaluation pool and join them in order: this one,
-        // `fusion::fuse_each` and `branch::compile_each`. Only `compile_each` enters
-        // the pool through `branch::on_pool` and `as_part`; this one and `fuse_each`
-        // call `EvalPool::map` bare, so a dynamic module's load checked inside a cycle
-        // runs its tasks without the runtime's `Control` on their threads (no stack
-        // budget, no interrupt) and uncounted by `Control::eval_saturated`. Give the
-        // three one body over `&mut CompileCtx` that enters the pool as `compile_each`
-        // does. Found by reading; not run. (x-parallel-05)
-        // 2026-12-02 claude: `check_in_tasks` now enters the pool via `branch::on_pool`
-        // and `branch::as_part` with `Live` accounting; `fusion::fuse_each`
-        // (`graphix-compiler/src/fusion/mod.rs:1807`) and shared helper unification await
-        // `@compiler-fusion` / `@compiler-rt`.
         Some(_) => on_pool(control, |pool| pool.map(&mut work, &mut results, check_task)),
         None => results.extend(work.iter_mut().map(check_task)),
     }

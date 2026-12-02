@@ -2072,3 +2072,53 @@ async fn impl_method_refusal_omits_redundant_bare_origin_frame() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+// A catch handler whose binder settles to Bottom warns under WarnUnhandled,
+// while catches over an open callee or a raising seq do not falsely warn.
+
+#[tokio::test(flavor = "current_thread")]
+async fn silent_catch_warnings() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(100);
+    let flags = CFlag::WarnUnhandled | CFlag::WarningsAreErrors;
+    let ctx =
+        TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| ())?.flags(flags)).await?;
+    for src in [
+        literal!("{ catch(e) println(\"[e]\"); 1 + 2 }"),
+        literal!("{ let x = 0; catch(e) println(\"[e]\"); seq x { 1 + 2 } }"),
+    ] {
+        let err = format!("{:#}", ctx.rt.compile(src).await.unwrap_err());
+        assert!(
+            err.contains("catch handler hears nothing"),
+            "expected silent-catch warning, got: {err}"
+        );
+    }
+    for src in [
+        literal!(
+            "{ let f = |cb| { catch(e) println(\"[e]\"); cb(1) }; f(|x| error(`E(x))?) }"
+        ),
+        literal!("{ let x = 0; catch(e) println(\"[e]\"); seq x { error(`E)? } }"),
+    ] {
+        ctx.rt
+            .compile(src)
+            .await
+            .expect("catch over throwing callee or seq should not warn");
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+// An untaken select arm stays dormant while another arm runs, then wakes and
+// tracks its free reads once selected.
+
+run!(
+    dormant_select_arm_wakes_on_switch,
+    r#"{
+    let i = array::iter([1, 2, 3, 4]);
+    let flag = select i { 3 => true, 4 => true, _ => false };
+    let z = 10;
+    let rs = array::init(4, |_| &z);
+    let ts = array::map(rs, |r| select flag { true => i, false => *r + 1 });
+    array::group(ts[0]$, |n, _| n == 4)
+}"#,
+    prints("[i64:11, i64:11, i64:3, i64:4]")
+);

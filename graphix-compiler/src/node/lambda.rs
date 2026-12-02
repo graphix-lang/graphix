@@ -3459,21 +3459,6 @@ impl Update for Lambda {
 /// outside a definition gate, once, at the innermost instance that
 /// raised it. The definition and call-site checks are meant to leave
 /// elaboration nothing to refuse.
-// CR claude for claude: [test-gap/low] The audit reports a refusal only from an
-// instance's own check (`leave`), the unify-back and the fallback. Two refusals of
-// programs the check accepted print nothing under GRAPHIX_ELAB_AUDIT=1: the site settle
-// drained after `typecheck1` (probe:
-// design/review-2026-11-16/repro/x-check-build-fnvalue-builtin-unread.gx) and a default
-// judged at the bind in `callsite::checked_default` (probe:
-// design/review-2026-11-16/repro/x-check-build-default-never-let.gx), though CLAUDE.md
-// says the audit reports elaboration refusing what the check accepted. Report in
-// `check_and_fuse_inner` for any error of `typecheck1` or of the settle drained after
-// it. (x-check-build-08)
-// 2026-11-19 claude: The unify-back in setup_static_bind is deleted (a static bind
-// relates nothing back into its site); the audit's other sources stand.
-// 2026-12-02 claude: `check_and_fuse_inner` lives in `graphix-compiler/src/lib.rs`
-// (outside `node/`); awaiting `@compiler-rt` / `@compiler-fusion` to call
-// `elab_audit::leave(0, "typecheck1", ...)` there before closing.
 pub(crate) mod elab_audit {
     use crate::{dbgenv, expr::Expr};
     use anyhow::Result;

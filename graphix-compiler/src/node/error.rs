@@ -1742,27 +1742,6 @@ impl Catch {
         child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
-        // CR claude for claude: [bug/low] A handler that reads its binder's parts over
-        // a region no raise reaches is refused with "expected tuple not _" at `e.0`,
-        // which names neither the catch nor the cause; a seq's `with(e)` does the same.
-        // `{ catch(e) msg <- "[e.0.error]"; a[1]$ }` is the smallest case, and the same
-        // handler written `"[e]"` checks with no warning though it can never run. Fix:
-        // when the binder's raised type is still bottom once the covered region is
-        // checked, say so over the handler's error (`Told::over`: no `?` under this
-        // catch raises, so `e` has no type) and warn that the catch hears nothing.
-        // probe:
-        // design/review-2026-11-16/repro/x-engine-seq-errors-catch-no-raise-diagnostic.gx
-        // (x-engine-seq-errors-06)
-        // 2026-11-24 claude: On bounds-spike a handler that reads its binder's parts
-        // where no raise reaches now checks and builds: the binder is a value nothing
-        // decides, and the build no longer looks up a field's place in a type the check
-        // left at bottom (data.rs::field_place; pins
-        // lang::tuples_structs::catch_binder_field_read_where_nothing_raises and the fuzz
-        // corpus's undecided-struct-read-nov2026). So the refusal this CR quotes is gone,
-        // and what stands is its second half: nothing says the catch hears nothing.
-        // 2026-12-02 claude: Awaiting Pending::SilentCatch in lib.rs (@compiler-fusion)
-        // so the dead-catch check runs after typ::bounds::end (avoiding false positives
-        // on open callees and false negatives on silent seq).
         wrap!(self.handler, child(&mut self.handler, ctx))?;
         // a handler that reads the error was checked at the bind's type; a
         // handler that ignores it (the REPL's tail catch) takes any raise
@@ -1771,19 +1750,18 @@ impl Catch {
         if refs.is_refed(self.bind_id) {
             self.own_handler.seal();
         }
-        if check
-            && let Some(flags) = self.unused_warning.take()
-            && !refs.is_refed(self.bind_id)
-        {
-            // One registration is the catch's delivery slot. Further registrations
-            // read its binder, including those in checked definition bodies.
-            let mut registrations = 0;
-            let reads = ctx.pending_refs.iter().any(|((id, _), count)| {
-                if *id == self.bind_id {
-                    registrations += count;
-                }
-                registrations > 1
-            });
+        if check && let Some(flags) = self.unused_warning.take() {
+            let reads = refs.is_refed(self.bind_id) || {
+                // One registration is the catch's delivery slot. Further registrations
+                // read its binder, including those in checked definition bodies.
+                let mut registrations = 0;
+                ctx.pending_refs.iter().any(|((id, _), count)| {
+                    if *id == self.bind_id {
+                        registrations += count;
+                    }
+                    registrations > 1
+                })
+            };
             if !reads {
                 let ExprKind::Catch(c) = &self.spec.kind else { unreachable!() };
                 ctx.env.warn(
@@ -1795,6 +1773,14 @@ impl Catch {
                         "catch handler never reads its error; sample the error binder (`e ~ value`)"
                     ),
                 )?;
+            } else if flags.contains(CFlag::WarnUnhandled)
+                && self.written().is_none()
+                && let Ok(binder) = self.binder(ctx)
+            {
+                if let Type::TVar(tv) = &binder {
+                    bounds::with(|s| s.track(tv));
+                }
+                crate::defer_silent_catch(ctx, binder, self.spec.clone(), flags);
             }
         }
         let Some(abort) = &mut self.action else { return Ok(()) };

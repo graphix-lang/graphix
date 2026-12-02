@@ -15,7 +15,7 @@ use crate::{
         parser,
     },
     format_with_flags,
-    ide::{ModuleRefSite, SigImplLink},
+    ide::{ModuleRefSite, SigImplLink, TypeSigImplLink},
     image::{
         self, ImageBuf,
         nodes::{NodeTag, decode_node, decode_nodes, encode_nodes, put_tag},
@@ -1366,10 +1366,11 @@ fn check_sig_items(
                     }
                 }
             }
-            SigKind::Trait(_)
-            | SigKind::TypeDef(_)
-            | SigKind::Module(_)
-            | SigKind::Use { .. } => false,
+            SigKind::TypeDef(sig_td) => {
+                push_type_sig_link(ctx, &scope.lexical, si, sig_td, nodes);
+                false
+            }
+            SigKind::Trait(_) | SigKind::Module(_) | SigKind::Use { .. } => false,
         }) })()
         .map_err(at)?;
         if missing {
@@ -1377,6 +1378,33 @@ fn check_sig_items(
         }
     }
     Ok(())
+}
+
+fn push_type_sig_link(
+    ctx: &CompileCtx,
+    scope: &ModPath,
+    si: &SigItem,
+    sig_td: &TypeDefExpr,
+    nodes: &[Node],
+) {
+    if !ctx.env.ide.is_lsp() {
+        return;
+    }
+    let impl_spec = nodes.iter().map(|n| n.spec()).find(|e| {
+        !Arc::ptr_eq(&e.ori, &si.ori)
+            && matches!(&e.kind, ExprKind::TypeDef(td) if td.name == sig_td.name)
+    });
+    if let Some(e) = impl_spec {
+        let ExprKind::TypeDef(td) = &e.kind else { unreachable!() };
+        ctx.env.push_type_sig_link(TypeSigImplLink {
+            scope: scope.clone(),
+            name: sig_td.name.name.as_str().into(),
+            sig_pos: sig_td.name.pos_or(si.pos),
+            sig_ori: si.ori.clone(),
+            impl_pos: td.name.pos_or(e.pos),
+            impl_ori: e.ori.clone(),
+        });
+    }
 }
 
 /// A script's interface over its names at `scope` and its statements
@@ -1422,6 +1450,7 @@ pub fn check_script_sig(
                 // the language server sees the val as a module's: a binding
                 // of its own, with its doc, linked to the script's
                 if ctx.env.ide.is_lsp() {
+                    declared.record_ide_refs(&ctx.env, scope);
                     let sig = crate::env::Bind {
                         id: BindId::new(),
                         typ: declared.clone(),
@@ -1464,9 +1493,11 @@ pub fn check_script_sig(
                 )
                 .map_err(at)?;
             }
-            SigKind::TypeDef(_) | SigKind::Trait(_) => {
-                check_redefinition(scope, si, nodes).map_err(at)?
+            SigKind::TypeDef(sig_td) => {
+                check_redefinition(scope, si, nodes).map_err(at)?;
+                push_type_sig_link(ctx, scope, si, sig_td, nodes);
             }
+            SigKind::Trait(_) => check_redefinition(scope, si, nodes).map_err(at)?,
             SigKind::Module(_) | SigKind::Use { .. } => (),
         }
     }
@@ -1515,8 +1546,8 @@ pub struct Module {
     spec: Arc<Expr>,
     flags: BitFlags<CFlag>,
     body: Body,
-    env: Lexical,
-    /// What `env` was before any body compiled: the names the module
+    loaded: LoadedBody,
+    /// What `loaded.env` was before any body compiled: the names the module
     /// statement made. A load compiles into a copy of it, so the body it
     /// replaces keeps the names it declared until it is gone.
     base: Lexical,
@@ -1528,20 +1559,12 @@ pub struct Module {
     sig_decls: SigDecls,
     sig: Sig,
     pub(crate) scope: Scope,
-    proxy: Vec<Proxy>,
-    pub(crate) nodes: Box<[Node]>,
-    /// catch-statement indices in `nodes` (see `Block::catches`).
-    pub(crate) catches: Box<[usize]>,
-    /// The statements as runs for forking, as a block's are.
-    pub(crate) runs: Runs,
     top_id: ExprId,
     resident: TagValue,
     /// A `let` among the statements re-raised at a wake in the last update
     /// that walked them, and the block around the module has not taken
     /// that back yet (`Block::reraised`).
     reraised: bool,
-    /// The `let`s and modules among the statements (`Block::lets`).
-    lets: Option<node::Lets>,
     /// The lets of the block around the module, which it marks when it
     /// notes a re-raise.
     pub(crate) around: Option<node::Lets>,
@@ -1550,15 +1573,33 @@ pub struct Module {
     declared: Option<Box<DeclaredCheck>>,
 }
 
-/// A module's compiled body, set aside while its replacement compiles:
-/// put back if the new source does not check, retired when it does.
-struct SetAside {
+/// A module's compiled body: held directly by `Module`, swapped out while
+/// its replacement compiles, put back if the new source does not check,
+/// and retired when it does.
+#[derive(Debug)]
+struct LoadedBody {
     env: Lexical,
     nodes: Box<[Node]>,
+    /// The `let`s and modules among the statements (`Block::lets`).
     lets: Option<node::Lets>,
+    /// catch-statement indices in `nodes` (see `Block::catches`).
     catches: Box<[usize]>,
     proxy: Vec<Proxy>,
+    /// The statements as runs for forking, as a block's are.
     runs: Runs,
+}
+
+impl LoadedBody {
+    fn empty(env: Lexical) -> Self {
+        Self {
+            env,
+            nodes: Box::new([]),
+            lets: None,
+            catches: Box::new([]),
+            proxy: Vec::new(),
+            runs: Runs::default(),
+        }
+    }
 }
 
 /// The load of the module's source that `env` is the view of: none where
@@ -1580,59 +1621,48 @@ enum Retire {
 }
 
 impl Module {
+    #[allow(clippy::too_many_arguments)]
     fn with(
         spec: Arc<Expr>,
         flags: BitFlags<CFlag>,
         body: Body,
-        env: Lexical,
+        mut loaded: LoadedBody,
         sig_binds: Map<CompactString, BindId>,
         sig_decls: SigDecls,
         sig: Sig,
         scope: Scope,
-        proxy: Vec<Proxy>,
-        mut nodes: Box<[Node]>,
-        catches: Box<[usize]>,
-        runs: Runs,
         top_id: ExprId,
     ) -> Self {
-        let base = env.clone();
-        let lets = node::Lets::wire(&mut nodes);
+        let base = loaded.env.clone();
+        loaded.lets = node::Lets::wire(&mut loaded.nodes);
         Self {
             spec,
             flags,
             body,
-            env,
+            loaded,
             base,
             sig_binds,
             sig_decls,
             sig,
             scope,
-            proxy,
-            nodes,
-            catches,
-            runs,
             top_id,
             resident: TagValue::phantom(),
             reraised: false,
-            lets,
             around: None,
             declared: None,
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn nodes(&self) -> &[Node] {
-        &self.nodes
+        &self.loaded.nodes
     }
 
-    #[allow(dead_code)]
     pub(crate) fn catches(&self) -> &[usize] {
-        &self.catches
+        &self.loaded.catches
     }
 
-    #[allow(dead_code)]
     pub(crate) fn runs(&self) -> &Runs {
-        &self.runs
+        &self.loaded.runs
     }
 
     pub(crate) fn reraised(&self) -> bool {
@@ -1643,7 +1673,7 @@ impl Module {
     /// (`node::take_back_reraised`).
     pub(crate) fn take_back_reraised(&mut self, ctx: &mut ExecCtx<'_>) {
         self.reraised = false;
-        let Self { lets: Some(lets), nodes, .. } = self else { return };
+        let LoadedBody { lets: Some(lets), nodes, .. } = &mut self.loaded else { return };
         lets.iter().for_each(|i| node::take_back_reraised(&mut nodes[i], ctx))
     }
 
@@ -1677,9 +1707,9 @@ impl Module {
             ctx.record_ref(p.outer, top_id);
             p.join(ctx);
         }
+        let loaded = LoadedBody { env, nodes, lets: None, catches, proxy, runs };
         Ok(Node::new(Self::with(
-            spec, flags, body, env, sig_binds, sig_decls, sig, scope, proxy, nodes,
-            catches, runs, top_id,
+            spec, flags, body, loaded, sig_binds, sig_decls, sig, scope, top_id,
         )))
     }
 
@@ -1769,15 +1799,11 @@ impl Module {
             spec,
             flags,
             body,
-            env.lexical(),
+            LoadedBody::empty(env.lexical()),
             sig_binds(&ctx.env, scope),
             sig_decls,
             sig,
             scope.clone(),
-            Vec::new(),
-            Box::new([]),
-            Box::new([]),
-            Runs::default(),
             top_id,
         )))
     }
@@ -1804,15 +1830,11 @@ impl Module {
             spec,
             flags,
             Body::Static { task },
-            env,
+            LoadedBody::empty(env),
             sig_binds(&ctx.env, scope),
             sig_decls,
             sig,
             scope.clone(),
-            Vec::new(),
-            Box::new([]),
-            Box::new([]),
-            Runs::default(),
             top_id,
         );
         let _module = profile::module(&scope.lexical);
@@ -1834,7 +1856,7 @@ impl Module {
         &mut self,
         ctx: &mut ExecCtx<'_>,
         text: ArcStr,
-        replaced: &mut SetAside,
+        replaced: &mut LoadedBody,
     ) -> Result<()> {
         let load = ctx.env.block_types.next_load();
         let ori = Arc::new(Origin::new(None, Source::Unspecified, text).loaded(load));
@@ -1855,7 +1877,7 @@ impl Module {
         // saved before the scrub, so a failure puts back the imports the
         // body that keeps running registered
         let saved = Saved::take(ctx);
-        let SetAside { env, nodes, proxy, .. } = replaced;
+        let LoadedBody { env, nodes, proxy, .. } = replaced;
         ctx.with_restored_mut(env, |ctx| {
             nodes.iter_mut().for_each(|n| n.unregister(ctx))
         });
@@ -1868,8 +1890,8 @@ impl Module {
             StaticCallees::set_aside(&ctx.static_callees, holders.take_holders(), vars);
         // `names` is a global registry: a recompile must scrub the
         // previous source's imports or they accumulate
-        ctx.env.clear_names_under(&self.scope.lexical, self.env.input.as_ref());
-        let env = self.env.clone();
+        ctx.env.clear_names_under(&self.scope.lexical, self.loaded.env.input.as_ref());
+        let env = self.loaded.env.clone();
         let interface = self.sig.items.iter().filter_map(|si| match &si.kind {
             SigKind::TypeDef(td) => Some(td.name.name.clone()),
             _ => None,
@@ -1891,7 +1913,7 @@ impl Module {
             reload_var,
             arena.clone(),
         );
-        self.env.load = env.load.with_own(load.clone());
+        self.loaded.env.load = env.load.with_own(load.clone());
         let pending = mem::take(&mut ctx.pending_imports);
         let names = mem::take(&mut ctx.pending_names);
         let census = ctx.attr_census.lock().len();
@@ -1901,12 +1923,13 @@ impl Module {
             .compile_inner(ctx, &exprs)
             .and_then(|()| {
                 crate::check_pending_imports(ctx)?;
-                self.nodes
+                self.loaded
+                    .nodes
                     .iter()
                     .try_for_each(|n| crate::analysis::analyze(n, ctx).map(drop))
             })
             .map_err(|e| input.refused(ctx, e))
-            .and_then(|()| input.end(ctx, &self.env, None));
+            .and_then(|()| input.end(ctx, &self.loaded.env, None));
         // CR claude for eric: [bug/medium] A loaded body's statements are never fused
         // and the load drops what it added to the attribute census here unchecked, so
         // `#[native]` on a statement of a loaded source asserts nothing: `let v =
@@ -1925,7 +1948,7 @@ impl Module {
             let failed = self.set_aside();
             self.retire(ctx, failed, Retire::Rollback);
             ctx.drop_deferred();
-            self.env = env;
+            self.loaded.env = env;
             if let (Body::Dynamic { sig_env, .. }, Some(saved_sig)) =
                 (&mut self.body, sig_env)
             {
@@ -1981,8 +2004,8 @@ impl Module {
         let dynamic = matches!(self.body, Body::Dynamic { .. });
         // a loaded body is checked as an input is, from its compile on
         let check = dynamic.then(bounds::Check::begin);
-        let scope = self.scope.in_view(&self.env);
-        let compiled = ctx.with_restored_mut(&mut self.env, |ctx| {
+        let scope = self.scope.in_view(&self.loaded.env);
+        let compiled = ctx.with_restored_mut(&mut self.loaded.env, |ctx| {
             if dynamic {
                 ctx.env.declare_module_site(
                     &self.scope.lexical,
@@ -2007,9 +2030,9 @@ impl Module {
                 return Err(e);
             }
         };
-        (self.nodes, self.catches) = (nodes, catches);
-        self.lets = node::Lets::wire(&mut self.nodes);
-        self.runs = Runs::default();
+        (self.loaded.nodes, self.loaded.catches) = (nodes, catches);
+        self.loaded.lets = node::Lets::wire(&mut self.loaded.nodes);
+        self.loaded.runs = Runs::default();
         if let Some(check) = check {
             self.check_body(ctx)
                 .and_then(|()| check.end(&ctx.env))
@@ -2018,7 +2041,7 @@ impl Module {
             self.proxy_lambda_defs(ctx);
             self.typecheck1_nodes(ctx)?;
         }
-        export_sig(&mut ctx.env, &self.env, &self.scope, &self.sig);
+        export_sig(&mut ctx.env, &self.loaded.env, &self.scope, &self.sig);
         Ok(())
     }
 }
@@ -2173,12 +2196,9 @@ impl Module {
     fn check_body(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let _profile = profile::phase(Phase::ModuleCheck);
         let Self {
-            env,
-            nodes,
-            catches,
+            loaded: LoadedBody { env, nodes, catches, proxy, .. },
             body,
             top_id,
-            proxy,
             scope,
             sig,
             sig_binds,
@@ -2265,7 +2285,9 @@ impl Module {
     /// body's at each load.
     pub(crate) fn exports(&self, f: &mut dyn FnMut(BindId)) {
         let sig_env = match &self.body {
-            Body::Static { .. } => return self.proxy.iter().for_each(|p| f(p.outer)),
+            Body::Static { .. } => {
+                return self.loaded.proxy.iter().for_each(|p| f(p.outer));
+            }
             Body::Dynamic { sig_env, .. } => sig_env,
         };
         let binds = |scope: &Scope| sig_env.binds.get(&scope.lexical);
@@ -2293,7 +2315,7 @@ impl Module {
         if let Body::Dynamic { .. } = self.body {
             return;
         }
-        for Proxy { inner, outer, .. } in self.proxy.iter() {
+        for Proxy { inner, outer, .. } in self.loaded.proxy.iter() {
             let hit = ctx.bind_to_lambda.contains_key(inner);
             if crate::dbgenv::gxdbg_resolve() {
                 eprintln!("B2L-PROXY {inner:?} -> {outer:?} hit={hit}");
@@ -2311,7 +2333,7 @@ impl Module {
     /// its typedefs seeded there before (the check has ended) and after
     /// (for what elaboration defined), as the root's are.
     fn typecheck1_nodes(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        let Self { env, nodes, catches, scope, .. } = self;
+        let Self { loaded: LoadedBody { env, nodes, catches, .. }, scope, .. } = self;
         let _module = profile::module(&scope.lexical);
         ctx.with_restored_mut(env, |ctx| {
             ctx.env.seed_typedef_refs_under(&scope.lexical);
@@ -2332,41 +2354,14 @@ impl Module {
     /// from the module statement's own: a replacement compiles into
     /// fresh names, as the first load did, while a failed compile lets
     /// the previous body be put back intact.
-    fn set_aside(&mut self) -> SetAside {
-        // CR claude for claude: [structure/low] A loaded body is six loose fields of
-        // `Module` (`env`, `nodes`, `lets`, `catches`, `proxy`, `runs`) mirrored by
-        // `SetAside` and moved one by one here and in `put_back`. A per-body field
-        // added to `Module` and not to `SetAside` would stay with the wrong body across
-        // a failed reload, and nothing in the types says so. Hold the body as one
-        // `SetAside` field, so this is one `mem::replace` and `put_back` one
-        // assignment. `task` is read only for a static body (`static_task`), so it
-        // belongs in `Body::Static`. `Module::with` then takes nine arguments, not
-        // fourteen. Found by reading; not run. (c-module-traits-07)
-        // 2026-12-02 claude: Moved `task` into `Body::Static` and added `nodes()`,
-        // `catches()`, `runs()` accessors on `Module`. Folding the six loose fields
-        // into one `SetAside` field awaits `graphix-compiler/src/analysis.rs:173-174`
-        // switching to those accessors.
-        let env = mem::replace(&mut self.env, self.base.clone());
-        SetAside {
-            env,
-            nodes: mem::take(&mut self.nodes),
-            lets: self.lets.take(),
-            catches: mem::take(&mut self.catches),
-            proxy: mem::take(&mut self.proxy),
-            runs: mem::take(&mut self.runs),
-        }
+    fn set_aside(&mut self) -> LoadedBody {
+        mem::replace(&mut self.loaded, LoadedBody::empty(self.base.clone()))
     }
 
     /// Put a set-aside body back where it was: the load that would
     /// replace it failed, so it runs on.
-    fn put_back(&mut self, body: SetAside) {
-        let SetAside { env, nodes, lets, catches, proxy, runs } = body;
-        self.env = env;
-        self.nodes = nodes;
-        self.lets = lets;
-        self.catches = catches;
-        self.proxy = proxy;
-        self.runs = runs;
+    fn put_back(&mut self, body: LoadedBody) {
+        self.loaded = body;
     }
 
     /// Tear down a set-aside body: one a reload replaced, one deleted
@@ -2374,8 +2369,8 @@ impl Module {
     /// load retires whole: its private abstract types and core hook sites
     /// are unregistered immediately, and `reload_var` wakes any standing
     /// call sites bound to its functions so they tear down too.
-    fn retire(&self, ctx: &mut ExecCtx<'_>, body: SetAside, kind: Retire) {
-        let SetAside { mut env, nodes, proxy, .. } = body;
+    fn retire(&self, ctx: &mut ExecCtx<'_>, body: LoadedBody, kind: Retire) {
+        let LoadedBody { mut env, nodes, proxy, .. } = body;
         let dynamic = matches!(self.body, Body::Dynamic { .. });
         let load = own_load(&self.base, &env).cloned();
         let own_types = load.as_ref().map(|l| l.retire());
@@ -2425,8 +2420,9 @@ impl Module {
     }
 
     fn sleep_nodes(&mut self, ctx: &mut ExecCtx<'_>) {
-        ctx.with_restored_mut(&mut self.env, |ctx| {
-            for n in &mut self.nodes {
+        let LoadedBody { env, nodes, .. } = &mut self.loaded;
+        ctx.with_restored_mut(env, |ctx| {
+            for n in nodes.iter_mut() {
                 n.sleep(ctx);
             }
         });
@@ -2450,7 +2446,14 @@ impl Update for Module {
             Body::Static { task } => *task,
         };
         let _task = InTask::enter(task);
-        let Self { env, nodes, catches, top_id, proxy, scope, sig, sig_binds, .. } = self;
+        let Self {
+            loaded: LoadedBody { env, nodes, catches, proxy, .. },
+            top_id,
+            scope,
+            sig,
+            sig_binds,
+            ..
+        } = self;
         join_implemented_vals(ctx, sig_binds, nodes);
         ctx.with_restored_mut(env, |ctx| {
             super::typecheck_in_order(ctx, nodes, catches, false, |n, ctx| {
@@ -2467,14 +2470,14 @@ impl Update for Module {
         if let Body::Dynamic { source, .. } = &self.body {
             f(source)
         }
-        self.nodes.iter().for_each(f)
+        self.loaded.nodes.iter().for_each(f)
     }
 
     fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         if let Body::Dynamic { source, .. } = &mut self.body {
             f(source)
         }
-        self.nodes.iter_mut().for_each(f)
+        self.loaded.nodes.iter_mut().for_each(f)
     }
 
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -2482,7 +2485,7 @@ impl Update for Module {
         // says: an image is written before any cycle, so no body has
         // loaded and the two are one.
         if let Body::Dynamic { .. } = &self.body
-            && !self.nodes.is_empty()
+            && !self.loaded.nodes.is_empty()
         {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
@@ -2497,16 +2500,16 @@ impl Update for Module {
                 image::lexical_encode(sig_env, buf)?;
             }
         }
-        image::lexical_encode(&self.env, buf)?;
+        image::lexical_encode(&self.loaded.env, buf)?;
         SharedMap(self.sig_binds.clone()).encode(buf)?;
         self.sig_decls.traits.encode(buf)?;
         self.sig_decls.impls.encode(buf)?;
         self.sig.encode(buf)?;
         image::scope_encode(&self.scope, buf)?;
-        self.proxy.encode(buf)?;
-        encode_nodes(&self.nodes, buf)?;
-        image::slice_encode(&self.catches, buf)?;
-        self.runs.image_encode(buf)?;
+        self.loaded.proxy.encode(buf)?;
+        encode_nodes(&self.loaded.nodes, buf)?;
+        image::slice_encode(&self.loaded.catches, buf)?;
+        self.loaded.runs.image_encode(buf)?;
         self.top_id.encode(buf)
     }
 
@@ -2567,7 +2570,7 @@ impl Update for Module {
             // prime the fresh nodes' external refs from the store: the
             // events that carried those values are long gone
             let mut refs = Refs::default();
-            for n in self.nodes.iter() {
+            for n in self.loaded.nodes.iter() {
                 n.refs(&mut refs);
             }
             refs.with_external_refs(|id| {
@@ -2579,8 +2582,10 @@ impl Update for Module {
             });
         }
         let view = if compiled { View::Birth } else { View::Cycle };
-        ctx.under(view, |ctx| self.runs.update(ctx, &mut self.nodes, &self.catches));
-        if node::Lets::take_mark(&self.lets) {
+        ctx.under(view, |ctx| {
+            self.loaded.runs.update(ctx, &mut self.loaded.nodes, &self.loaded.catches)
+        });
+        if node::Lets::take_mark(&self.loaded.lets) {
             self.reraised = true;
             self.around.iter().for_each(node::Lets::mark)
         }
@@ -2591,7 +2596,7 @@ impl Update for Module {
         }
         // a trait default's binding is shared by every impl it serves, so
         // each impl's method binding takes its production
-        for Proxy { inner, outer, private_inner } in &self.proxy {
+        for Proxy { inner, outer, private_inner } in &self.loaded.proxy {
             if *private_inner {
                 continue;
             }
@@ -2627,7 +2632,7 @@ impl Update for Module {
         };
         if reload_var.is_none() {
             for def in self.sig_decls.traits.iter() {
-                let body = self.env.binds.get(&def.path);
+                let body = self.loaded.env.binds.get(&def.path);
                 let names = def.methods.iter().map(|m| m.name.as_str());
                 let splice = names.chain([TraitDef::ANCHOR]).filter_map(|n| body?.get(n));
                 ctx.keep_trait(def, splice.copied())
@@ -2669,7 +2674,7 @@ impl Update for Module {
     fn typ(&self) -> &Type {
         match &self.body {
             Body::Static { .. } => {
-                self.nodes.last().map(|n| n.typ()).unwrap_or(Type::BOTTOM)
+                self.loaded.nodes.last().map(|n| n.typ()).unwrap_or(Type::BOTTOM)
             }
             Body::Dynamic { .. } => &DYNAMIC_TYP,
         }
@@ -2684,7 +2689,7 @@ impl Update for Module {
                         &self.scope.lexical,
                         &self.sig,
                         &self.sig_binds,
-                        &self.nodes,
+                        &self.loaded.nodes,
                     )
                 })
                 .at(&self.spec)?;
@@ -2705,7 +2710,7 @@ impl Update for Module {
                     (res, None) => res,
                     (res, Some(w)) => {
                         // a body that checks is refused where it wrote
-                        let wrote = w.statement().and_then(|i| self.nodes.get(i));
+                        let wrote = w.statement().and_then(|i| self.loaded.nodes.get(i));
                         let shown = res.as_ref().err().and_then(shown_in);
                         let shown = shown.or(wrote.map(|n| &n.spec().ori));
                         let shown = shown.unwrap_or(&self.spec.ori);
@@ -2750,7 +2755,7 @@ impl Update for Module {
         // A dynamic module's body compiles at run time (`compile_source`),
         // after fusion, and is never fused; its loader is not fused here.
         let _module = profile::module(&self.scope.lexical);
-        for child in self.nodes.iter_mut() {
+        for child in self.loaded.nodes.iter_mut() {
             crate::fusion::fuse(child, ctx)?;
         }
         Ok(None)
@@ -2814,4 +2819,64 @@ fn decided_binds(
         (true, false) => out.push_str("annotate the binding it decides"),
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ide::{Ide, IdeMode};
+    use arcstr::literal;
+    use parking_lot::Mutex;
+
+    #[test]
+    fn lsp_records_type_sig_impl_link_and_script_val_type_refs() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let ide = Arc::new(Mutex::new(Ide::default()));
+        state.cx.env.ide = IdeMode::Lsp(Some(ide.clone()));
+        let sig_ori = Origin::new(
+            None,
+            Source::File("foo.gxi".into()),
+            literal!("type T;\nval f: fn(x: T) -> T;\n"),
+        );
+        let impl_ori = Origin::new(
+            None,
+            Source::File("foo.gx".into()),
+            literal!("type T = Abstract<i64>;\nlet f = |x: T| x;\n"),
+        );
+        let sig = parser::parse_sig(sig_ori.clone())?;
+        let body = add_interface_modules(parser::parse(impl_ori.clone())?, &sig);
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: body.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(impl_ori.clone());
+        let _node = crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            wrapped,
+            &body,
+            Some(&sig),
+        )?;
+        let ide = ide.lock();
+        assert!(
+            ide.type_sig_links.iter().any(|l| {
+                l.name == "T"
+                    && l.sig_ori.source == sig_ori.source
+                    && l.impl_ori.source == impl_ori.source
+            }),
+            "expected TypeSigImplLink for T, got {:?}",
+            ide.type_sig_links
+        );
+        assert_eq!(
+            ide.type_refs
+                .iter()
+                .filter(|r| r.canonical_name == "T" && r.ori.source == sig_ori.source)
+                .count(),
+            2,
+            "expected two TypeRefSites for T in script .gxi val signature, got {:?}",
+            ide.type_refs
+        );
+        Ok(())
+    }
 }

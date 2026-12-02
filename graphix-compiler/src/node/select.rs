@@ -289,6 +289,11 @@ impl Select {
         spec: Arc<Expr>,
         flags: BitFlags<CFlag>,
     ) -> Node {
+        if !seq_world(flags) {
+            for arm in &arms {
+                set_arm_dormant(arm, true);
+            }
+        }
         Node::new(Self {
             selected: None,
             arg,
@@ -310,7 +315,7 @@ impl Select {
     ) -> Result<Node, PackError> {
         let arg = Held::image_decode(ctx, buf)?;
         let n = crate::image::count_decode(buf)?;
-        let mut arms = Vec::with_capacity(n);
+        let mut arms = Vec::with_capacity(crate::image::prealloc(n));
         for _ in 0..n {
             let pat = PatternNode::image_decode(ctx, buf)?;
             let body = decode_node(ctx, buf)?;
@@ -741,7 +746,10 @@ fn deselect(
     if sleep {
         super::deselecting_arm(true, || arm.1.sleep(ctx))
     }
-    let Some(tracked) = tracked else { return };
+    let Some(tracked) = tracked else {
+        set_arm_dormant(arm, true);
+        return;
+    };
     tracked.deselect(ctx, j, sleep, |r| arm_refs(arm, r));
     tracked.observe(ctx);
     tracked
@@ -751,6 +759,12 @@ fn deselect(
 /// The walk-pruning boundary around an arm's body.
 fn arm_boundary(arm: &(PatternNode, Node)) -> Option<&BoundaryRef> {
     arm.1.as_prune().map(|p| p.boundary_ref())
+}
+
+fn set_arm_dormant(arm: &(PatternNode, Node), dormant: bool) {
+    if let Some(b) = arm_boundary(arm) {
+        b.set_dormant(dormant);
+    }
 }
 
 /// An arm's free reads: its body's refs less its pattern's binds.
@@ -773,10 +787,14 @@ impl Select {
         self.arg.value = None;
         self.arg.tag = Tag::FIRED;
         self.consulted_guard_mask.clear(self.arms.len());
-        for (pat, _) in &mut self.arms {
-            if let Some(guard) = &mut pat.guard {
+        let dormant = !seq_world(self.flags);
+        for arm in &mut self.arms {
+            if let Some(guard) = &mut arm.0.guard {
                 guard.value = None;
                 guard.tag = Tag::FIRED;
+            }
+            if dormant {
+                set_arm_dormant(arm, true);
             }
         }
         if let Some(facts) = &mut self.arm_facts {
@@ -1072,6 +1090,9 @@ impl Update for Select {
                 if dbgenv::graphix_dbg_select() {
                     eprintln!("SELECT[{}] same-arm i={i} arg={v:?}", spec.pos);
                 }
+                if tracked.is_none() {
+                    set_arm_dormant(&arms[i], false);
+                }
                 arms[i].0.bind_event(ctx, v, arg_prod);
                 let (t, v) = evaluate_arm(tracked, &mut arms[i], i, ctx);
                 planes.emit(t, v)
@@ -1086,6 +1107,9 @@ impl Update for Select {
                 }
                 if let Some(j) = selected.replace(i).or(held.filter(|j| *j != i)) {
                     deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
+                }
+                if tracked.is_none() {
+                    set_arm_dormant(&arms[i], false);
                 }
                 // A bind is a facet of its scrutinee's delivery: a stale
                 // scrutinee binds stale, at a first consult, a wake or a
@@ -1167,7 +1191,7 @@ impl Update for Select {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         let Self {
-            selected: _,
+            selected,
             arg,
             arms,
             typ: _,
@@ -1177,9 +1201,14 @@ impl Update for Select {
             slept,
             arm_facts,
             discriminants: _,
-            flags: _,
+            flags,
         } = self;
         slept.set();
+        if !seq_world(*flags)
+            && let Some(i) = *selected
+        {
+            set_arm_dormant(&arms[i], true);
+        }
         let stopped = wake::stopped(ctx);
         let mut tracked = arm_facts.as_mut().and_then(|f| f.tracked.as_mut());
         if let Some(tracked) = &mut tracked {
@@ -1555,6 +1584,82 @@ impl Select {
         let rtypes: LPooled<Vec<&Type>> =
             self.arms.iter().map(|(_, n)| n.typ()).collect();
         self.typ = Type::union(&ctx.env, &rtypes)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Notify, View, node::prune::Prune};
+    use arcstr::literal;
+
+    #[test]
+    fn untaken_arm_stays_dormant_and_does_not_mark_enclosing_boundary() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let flag = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "flag",
+                Type::Primitive(netidx_value::Typ::Bool.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        let tick = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "tick",
+                Type::Primitive(netidx_value::Typ::I64.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        let spec = crate::expr::parser::parse_one(&literal!(
+            "select flag { true => tick, false => 0 }"
+        ))?;
+        let mut wrapped = Prune::compile(&mut state.cx, |ctx| {
+            crate::compiler::compile(ctx, BitFlags::empty(), spec, &scope, ExprId::new())
+        })?;
+        let outer = wrapped.as_prune().expect("outer prune").boundary_ref().clone();
+        let (arm0, arm1) = match wrapped.as_prune().unwrap().child().view() {
+            NodeView::Select(sel) => (
+                arm_boundary(&sel.arms[0]).unwrap().clone(),
+                arm_boundary(&sel.arms[1]).unwrap().clone(),
+            ),
+            _ => panic!("expected Select"),
+        };
+        let mut ctx = state.view();
+        ctx.apply_deferred();
+        ctx.deliver(flag, TagValue::fired(Value::Bool(false)), Notify::Walk);
+        ctx.deliver(tick, TagValue::fired(Value::I64(1)), Notify::Walk);
+        ctx.under(View::Birth, |ctx| {
+            let tv = wrapped.update(ctx);
+            assert_eq!(tv.value_cloned(), Value::I64(0));
+        });
+        // Untaken arm 0 is dormant: marking it must not climb to `outer`.
+        arm0.mark(10);
+        assert!(arm0.marked(10));
+        assert!(!outer.marked(10));
+        // Active arm 1 climbs to `outer`.
+        arm1.mark(11);
+        assert!(outer.marked(11));
+        // Switching to arm 0 makes arm 0 active and arm 1 dormant.
+        ctx.deliver(flag, TagValue::fired(Value::Bool(true)), Notify::Walk);
+        ctx.under(View::Cycle, |ctx| {
+            let tv = wrapped.update(ctx);
+            assert_eq!(tv.value_cloned(), Value::I64(1));
+        });
+        arm1.mark(12);
+        assert!(arm1.marked(12));
+        assert!(!outer.marked(12));
+        arm0.mark(13);
+        assert!(outer.marked(13));
         Ok(())
     }
 }

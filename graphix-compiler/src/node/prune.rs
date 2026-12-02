@@ -90,9 +90,45 @@ impl Prune {
         self.boundary.visit(ctx.rt.cycle());
     }
 
-    /// The walk of `child`, which pruning would have
-    /// skipped: it must deliver the ridden `resident`, publish nothing and
-    /// queue no effect.
+    /// Whether `post` matches `pre` as a quiet standing entry (no fire,
+    /// no move, same bottomness and value).
+    fn matches_standing(pre: Option<&TagValue>, post: Option<&TagValue>) -> bool {
+        match (pre, post) {
+            (None, None) => true,
+            (Some(s), Some(p)) => {
+                !p.tag().triggers()
+                    && !p.tag().moved()
+                    && s.tag().is_bottom() == p.tag().is_bottom()
+                    && (p.tag().is_bottom() || s.with_value(|a| p.with_value(|b| a == b)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a store delta left the entry unchanged: either an exact
+    /// save/restore (such as `PatternNode::retract` putting back a prior
+    /// cycle's entry verbatim) or a quiet standing rewrite of the same value.
+    fn store_unchanged(
+        pre: Option<&(TagValue, u64)>,
+        post: Option<&(TagValue, u64)>,
+    ) -> bool {
+        match (pre, post) {
+            (None, None) => true,
+            (Some((s, sc)), Some((p, pc))) => {
+                let same_val = s.tag().is_bottom() == p.tag().is_bottom()
+                    && (p.tag().is_bottom()
+                        || s.with_value(|a| p.with_value(|b| a == b)));
+                same_val
+                    && ((s.tag() == p.tag() && sc == pc)
+                        || (!p.tag().triggers() && !p.tag().moved()))
+            }
+            _ => false,
+        }
+    }
+
+    /// The walk of `child`, which pruning would have skipped: it must
+    /// deliver the ridden `resident`, change no store or reference-path
+    /// entry, publish nothing beyond what stood, and queue no effect.
     pub(crate) fn audit(
         child: &mut Node,
         ctx: &mut ExecCtx<'_>,
@@ -100,64 +136,39 @@ impl Prune {
     ) -> TagValue {
         let mut expected = resident.clone();
         expected.ride();
-        let ((tv, published), effects) = branch::alone(ctx, |ctx| {
-            let tv = child.update(ctx).clone();
-            // a stale publication of what the store holds reads as no
-            // publication in a plain cycle
-            // CR claude for claude: [test-gap/low] This test cannot fail for a quiet
-            // entry the walk delivered: ExecCtx::deliver and stand write the branch's
-            // store before the event entry, and `ctx.rt.store_get` here reads that
-            // branch's store, so the entry is compared with itself. The audit therefore
-            // never reports a quiet publication that changed its binding (a moved
-            // stand, a formal stood at a first dispatch, a stale pattern bind); only
-            // ExecCtx::publish's event-only entries are compared with the store as it
-            // stood. Store-only writes (ByRef::bottom_mirror) and reference path moves
-            // sit in the branch's deltas and are not looked at either. Compare each own
-            // entry, and each store delta, with the entry the view the branch forked
-            // from holds. probe:
-            // design/review-2026-11-16/repro/x-prune-audit-published-vacuous.gx (a let
-            // republished as 2010 over 11 is reported `published []`; the panic comes
-            // from the queued calls alone) (x-prune-03)
-            let standing = |id: &BindId, tv: &TagValue| {
-                !tv.tag().triggers()
-                    && ctx.rt.store_get(id).is_some_and(|(s, _)| {
-                        s.tag().is_bottom() == tv.tag().is_bottom()
-                            && (tv.tag().is_bottom()
-                                || s.with_value(|a| tv.with_value(|b| a == b)))
-                    })
-            };
-            let published: LPooled<Vec<(BindId, TagValue)>> = ctx
-                .event
-                .variables
-                .own_ids()
-                .map(|id| (id, ctx.event.variables.get(&id).cloned().expect("own")))
-                .filter(|(id, tv)| !standing(id, tv))
-                .collect();
-            (tv, published)
-        });
-        // CR claude for claude: [test-gap/medium] `standing` above asks the branch's
-        // own store, which the walk it audits has just written: a quiet publication (a
-        // `let` stood again, a moved stand delivered through `deliver_took`) is
-        // compared with itself and always reads as no publication, whatever the store
-        // held before the walk. Store-only writes (`ExecCtx::stand`, an argument whose
-        // overlay entry its call site removed) are not listed at all, and this check
-        // ignores `Tag::moved`. So a missing mark under a boundary whose own value does
-        // not change passes the audit, and the plain gate that leans on it. Compare
-        // each binding in the branch's store delta with the parent's entry before the
-        // merge, and the moved bit of the production with the resident's. Found by
-        // reading; not run. (c-prune-wake-04)
+        let (tv, audit) = branch::alone_audited(ctx, |ctx| child.update(ctx).clone());
+        let published: LPooled<Vec<(BindId, TagValue)>> = audit
+            .own
+            .iter()
+            .filter(|(_, post, pre)| !Self::matches_standing(pre.as_ref(), Some(post)))
+            .map(|(id, post, _)| (*id, post.clone()))
+            .collect();
+        let store: LPooled<Vec<(BindId, Option<TagValue>)>> = audit
+            .store_deltas
+            .iter()
+            .filter(|(_, pre, post)| !Self::store_unchanged(pre.as_ref(), post.as_ref()))
+            .map(|(id, _, post)| (*id, post.as_ref().map(|(p, _)| p.clone())))
+            .collect();
         let quiet = !tv.tag().triggers()
+            && tv.tag().moved() == expected.tag().moved()
             && tv.tag().is_bottom() == expected.tag().is_bottom()
             && (tv.tag().is_bottom()
                 || tv.with_value(|a| expected.with_value(|b| a == b)));
-        if !quiet || !published.is_empty() || !effects.is_empty() {
+        if !quiet
+            || !published.is_empty()
+            || !store.is_empty()
+            || !audit.paths_changed.is_empty()
+            || !audit.effects.is_empty()
+        {
             panic!(
                 "GRAPHIX_PRUNE=audit: a boundary nothing marked changed in a cycle: \
-                 {:?} -> {:?}, published {:?}, queued {:?}, at {} `{}`",
+                 {:?} -> {:?}, published {:?}, store {:?}, paths {:?}, queued {:?}, at {} `{}`",
                 expected,
                 tv,
                 published,
-                effects,
+                store,
+                audit.paths_changed,
+                audit.effects,
                 child.spec().pos,
                 child.spec()
             )
@@ -256,5 +267,149 @@ impl Update for Prune {
             crate::fusion::descend(&mut self.child, ctx)
         })?;
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Notify, Tag,
+        node::place::{Path, RefPath},
+    };
+    use netidx_value::Value;
+    use std::fmt;
+
+    struct ProbeNode {
+        spec: Expr,
+        typ: Type,
+        resident: TagValue,
+        action: Box<dyn FnMut(&mut ExecCtx<'_>) -> TagValue + Send + Sync>,
+    }
+
+    impl fmt::Debug for ProbeNode {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("ProbeNode")
+        }
+    }
+
+    impl Update for ProbeNode {
+        fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+            let tv = (self.action)(ctx);
+            self.resident.set(tv)
+        }
+
+        fn for_each_child<'a>(&'a self, _: &mut dyn FnMut(&'a Node)) {}
+        fn for_each_child_mut(&mut self, _: &mut dyn FnMut(&mut Node)) {}
+        fn typ(&self) -> &Type {
+            &self.typ
+        }
+        fn spec(&self) -> &Expr {
+            &self.spec
+        }
+        fn view(&self) -> NodeView<'_> {
+            unreachable!("ProbeNode::view")
+        }
+    }
+
+    fn probe(
+        action: impl FnMut(&mut ExecCtx<'_>) -> TagValue + Send + Sync + 'static,
+    ) -> Node {
+        Node::new(ProbeNode {
+            spec: Expr::new(
+                crate::expr::ExprKind::Constant(Value::Null),
+                Default::default(),
+            ),
+            typ: Type::BOTTOM.clone(),
+            resident: TagValue::phantom(),
+            action: Box::new(action),
+        })
+    }
+
+    #[test]
+    #[should_panic(expected = "GRAPHIX_PRUNE=audit")]
+    fn audit_catches_quiet_deliver_changing_binding() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let id = BindId::new();
+        let mut ctx = state.view();
+        ctx.rt.store_insert(id, TagValue::fired(Value::I64(11)));
+        let mut child = probe(move |ctx| {
+            ctx.deliver(id, TagValue::stale(Value::I64(2010)), Notify::Walk);
+            TagValue::stale(Value::Null)
+        });
+        let resident = TagValue::stale(Value::Null);
+        Prune::audit(&mut child, &mut ctx, &resident);
+    }
+
+    #[test]
+    #[should_panic(expected = "GRAPHIX_PRUNE=audit")]
+    fn audit_catches_store_only_write() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let id = BindId::new();
+        let mut ctx = state.view();
+        ctx.rt.store_insert(id, TagValue::fired(Value::I64(1)));
+        let mut child = probe(move |ctx| {
+            ctx.rt.store_insert(id, TagValue::stale(Value::I64(2)));
+            TagValue::stale(Value::Null)
+        });
+        let resident = TagValue::stale(Value::Null);
+        Prune::audit(&mut child, &mut ctx, &resident);
+    }
+
+    #[test]
+    #[should_panic(expected = "GRAPHIX_PRUNE=audit")]
+    fn audit_catches_ref_path_change() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let cell = BindId::new();
+        let root = BindId::new();
+        let mut ctx = state.view();
+        let mut child = probe(move |ctx| {
+            ctx.rt.set_ref_path(cell, RefPath::At(root, Path::default()));
+            TagValue::stale(Value::Null)
+        });
+        let resident = TagValue::stale(Value::Null);
+        Prune::audit(&mut child, &mut ctx, &resident);
+    }
+
+    #[test]
+    #[should_panic(expected = "GRAPHIX_PRUNE=audit")]
+    fn audit_catches_moved_production() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let mut ctx = state.view();
+        let mut child = probe(|_| TagValue::tagged(Value::I64(5), Tag::MOVED));
+        let resident = TagValue::stale(Value::I64(5));
+        Prune::audit(&mut child, &mut ctx, &resident);
+    }
+
+    #[test]
+    fn audit_accepts_quiet_deliver_matching_standing_store() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let id = BindId::new();
+        let mut ctx = state.view();
+        ctx.rt.store_insert(id, TagValue::fired(Value::I64(7)));
+        let mut child = probe(move |ctx| {
+            ctx.deliver(id, TagValue::stale(Value::I64(7)), Notify::Walk);
+            TagValue::stale(Value::I64(7))
+        });
+        let resident = TagValue::fired(Value::I64(7));
+        let tv = Prune::audit(&mut child, &mut ctx, &resident);
+        assert_eq!(tv.value(), Value::I64(7));
+    }
+
+    #[test]
+    fn audit_accepts_tentative_retract_restoring_prior_store_entry() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let id = BindId::new();
+        let mut ctx = state.view();
+        ctx.rt.store_insert(id, TagValue::fired(Value::I64(7)));
+        let mut child = probe(move |ctx| {
+            let prev = ctx.rt.store_get(&id).cloned();
+            ctx.rt.store_insert(id, TagValue::stale(Value::I64(8)));
+            ctx.rt.store_put(id, prev);
+            TagValue::stale(Value::Null)
+        });
+        let resident = TagValue::stale(Value::Null);
+        let tv = Prune::audit(&mut child, &mut ctx, &resident);
+        assert_eq!(tv.value(), Value::Null);
     }
 }
