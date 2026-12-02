@@ -1260,17 +1260,6 @@ impl Apply for Exit {
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
-// CR claude for eric: [structure/medium] An embedder confines a script only by the set
-// of packages it registers. Every registered builtin is reachable from any script by
-// its marker (`let w = |#path: string, data: string| -> .. 'sys_fs_write_all` writes a
-// file with no `sys::fs` name in the program; `CFlag::NoBuiltins` is applied to a
-// dynamic module's body alone), so the module tree confines nothing, and `sys` is one
-// package: a script that needs a timer or `sys::exit` comes with the filesystem,
-// sockets and process spawning. Split `sys` into packages along its modules (time and
-// exit, fs, net, tcp/tls, process), or give `ShellBuilder` a deny-list of builtin name
-// prefixes applied at registration. probe:
-// design/review-2026-11-16/repro/a-packages-marker-reaches-any-builtin.gx
-// (a-packages-09)
 /// `sys::io::BufRead` is a stream of the runtime's: the readers written
 /// in Rust ask a value of it for its handle.
 fn registered() {
