@@ -532,7 +532,10 @@ async fn resolve_from_package_files(
     let imp_text = match read_file_probed(overrides, probes, &imp).await {
         Ok(Some(t)) => t,
         Ok(None) => {
-            return Resolution::Broken(anyhow::anyhow!("{}: no such file", imp.display()));
+            return Resolution::Broken(anyhow::anyhow!(
+                "{}: no such file",
+                imp.display()
+            ));
         }
         Err(e) => return Resolution::Broken(e),
     };

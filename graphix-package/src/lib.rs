@@ -291,12 +291,11 @@ impl SourcePackage {
                 ArcStr::from(n)
             }
             None => {
-                let inferred = if from_crate
-                    && let Some(crate_name) = crate_package_name(&dir)
-                {
-                    crate_name
-                } else {
-                    let base =
+                let inferred =
+                    if from_crate && let Some(crate_name) = crate_package_name(&dir) {
+                        crate_name
+                    } else {
+                        let base =
                         dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
                             anyhow!(
                                 "--package `{spec}`: cannot infer package name from {}; \
@@ -304,13 +303,13 @@ impl SourcePackage {
                                 dir.display()
                             )
                         })?;
-                    let short = if from_crate {
-                        base.strip_prefix("graphix-package-").unwrap_or(base)
-                    } else {
-                        base
+                        let short = if from_crate {
+                            base.strip_prefix("graphix-package-").unwrap_or(base)
+                        } else {
+                            base
+                        };
+                        short.replace('-', "_")
                     };
-                    short.replace('-', "_")
-                };
                 validate_module_package_name(&inferred).with_context(|| {
                     format!(
                         "--package `{spec}`: inferred name `{inferred}` from {}; \
@@ -795,6 +794,105 @@ async fn write_packages(p: &Packages) -> Result<()> {
     Ok(())
 }
 
+/// The `[package].version` in a `Cargo.toml`, if present.
+fn manifest_version(manifest: &str) -> Option<CompactString> {
+    let doc: DocumentMut = manifest.parse().ok()?;
+    doc.get("package")?.get("version")?.as_str().map(CompactString::from)
+}
+
+/// Parse a `Cargo.lock` into the locked `graphix-shell` version and each
+/// locked `graphix-package-*` crate's version (by short name).
+fn parse_lockfile_versions(
+    contents: &str,
+) -> Option<(CompactString, BTreeMap<CompactString, CompactString>)> {
+    let doc: toml::Value = toml::from_str(contents).ok()?;
+    let pkgs = doc.get("package")?.as_array()?;
+    let mut shell = None;
+    let mut external = BTreeMap::new();
+    for pkg in pkgs {
+        let Some(name) = pkg.get("name").and_then(|v| v.as_str()) else { continue };
+        let Some(ver) = pkg.get("version").and_then(|v| v.as_str()) else { continue };
+        if name == "graphix-shell" {
+            shell = Some(ver.to_compact_string());
+        } else if let Some(short) = name.strip_prefix("graphix-package-") {
+            external.insert(short.to_compact_string(), ver.to_compact_string());
+        }
+    }
+    Some((shell?, external))
+}
+
+/// The locked `graphix-package-*` versions from `saved_lock`, when it exists
+/// and matches `expected_shell`.
+async fn read_locked_external(
+    saved_lock: &Path,
+    expected_shell: &str,
+) -> BTreeMap<CompactString, CompactString> {
+    let Ok(contents) = fs::read_to_string(saved_lock).await else {
+        return BTreeMap::new();
+    };
+    match parse_lockfile_versions(&contents) {
+        Some((shell, pkgs)) if shell == expected_shell => pkgs,
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Copy `saved_lock` into `source_dir/Cargo.lock` when it exists and locks the
+/// same `graphix-shell` version as `source_dir`. When the shell version differs
+/// (e.g. a shell upgrade), keeps `source_dir`'s shipped `Cargo.lock`.
+async fn seed_lockfile(saved_lock: &Path, source_dir: &Path) -> Result<bool> {
+    let saved_contents = match fs::read_to_string(saved_lock).await {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format_compact!("reading {}", saved_lock.display()));
+        }
+    };
+    let manifest = source_manifest(source_dir).await?;
+    let source_version = manifest_version(&manifest);
+    match parse_lockfile_versions(&saved_contents) {
+        Some((lock_version, _))
+            if source_version.as_deref() == Some(lock_version.as_str()) =>
+        {
+            fs::write(source_dir.join("Cargo.lock"), saved_contents).await.with_context(
+                || format_compact!("seeding {}", source_dir.join("Cargo.lock").display()),
+            )?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+        None => {
+            eprintln!(
+                "warning: ignoring unreadable {}; resolving dependencies fresh",
+                saved_lock.display()
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Atomically persist `source_dir/Cargo.lock` to `saved_lock`.
+async fn save_lockfile(source_dir: &Path, saved_lock: &Path) -> Result<()> {
+    let src = source_dir.join("Cargo.lock");
+    let contents = match fs::read(&src).await {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format_compact!("reading {}", src.display()));
+        }
+    };
+    if let Some(parent) = saved_lock.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let tmp = saved_lock.with_extension("lock.tmp");
+    fs::write(&tmp, contents)
+        .await
+        .with_context(|| format_compact!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, saved_lock)
+        .await
+        .with_context(|| format_compact!("saving {}", saved_lock.display()))?;
+    Ok(())
+}
+
 /// The shell features a standalone build of the package with manifest
 /// `package` turns on: the stdlib packages it depends on that the shell
 /// (manifest `shell`) ships, but core, which is always compiled.
@@ -928,18 +1026,6 @@ fn removal_cascade(
 /// The shell manifest `content` with the external packages added to its
 /// `[dependencies]`. Stdlib packages are permanent optional deps selected
 /// by Cargo feature; neither they nor `[features]` are touched.
-// CR claude for eric: [risk/medium] A third-party package enters the shell's manifest
-// as a caret requirement and no lockfile survives a rebuild (`prepare_source` unpacks a
-// fresh source whose `Cargo.lock` names the shell's own dependencies only), so every
-// `add`, `remove` and `rebuild` resolves each third-party package, and everything only
-// it depends on, to the newest compatible release: adding package `b` can change the
-// code of installed package `a`, and two machines with one packages.toml can run
-// different code. Package code runs with the shell's full authority and its build
-// script runs at install, so an upgrade nobody asked for is a trust decision the user
-// did not make. Keep the resolved `Cargo.lock` beside packages.toml, copy it into the
-// unpacked source before the build, and let only `update` move it. The book's
-// Rebuilding section states the current behaviour as intended, so this needs a ruling.
-// Found by reading; not run. (a-packages-07)
 fn with_external(
     content: &str,
     external: &BTreeMap<CompactString, PackageEntry>,
@@ -1503,6 +1589,57 @@ impl Selection {
     }
 }
 
+/// True if `latest` is strictly newer than every comparator base in `req`
+/// (never offering a downgrade for an unmatched requirement such as `>=2.0.0`).
+fn req_older_than(req: &semver::VersionReq, latest: &semver::Version) -> bool {
+    !req.comparators.is_empty()
+        && req.comparators.iter().all(|c| {
+            let base =
+                semver::Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
+            latest >= &base
+        })
+}
+
+/// Decide whether an external package recorded with requirement `cur` (and
+/// optionally locked at `locked` in `Cargo.lock`) should be offered an update
+/// to `latest`. Returns `(shown_old, new_req)` preserving any single-version
+/// operator (`=`, `^`, `~`) the user wrote.
+fn external_update_target(
+    cur: &str,
+    locked: Option<&str>,
+    latest: &str,
+) -> Option<(CompactString, CompactString)> {
+    let latest_ver = semver::Version::parse(latest).ok()?;
+    let trimmed = cur.trim();
+    let (prefix, rest) = match trimmed.as_bytes().first() {
+        Some(b'=') => ("=", trimmed[1..].trim_start()),
+        Some(b'^') => ("^", trimmed[1..].trim_start()),
+        Some(b'~') => ("~", trimmed[1..].trim_start()),
+        _ => ("", trimmed),
+    };
+    if let Ok(cur_ver) = semver::Version::parse(rest) {
+        let built = locked
+            .and_then(|v| semver::Version::parse(v).ok())
+            .filter(|v| *v >= cur_ver)
+            .unwrap_or(cur_ver);
+        if latest_ver > built {
+            let old = if prefix.is_empty() {
+                built.to_compact_string()
+            } else {
+                format_compact!("{prefix}{built}")
+            };
+            let new = format_compact!("{prefix}{latest}");
+            return Some((old, new));
+        }
+        return None;
+    }
+    let req = semver::VersionReq::parse(trimmed).ok()?;
+    if !req.matches(&latest_ver) && req_older_than(&req, &latest_ver) {
+        return Some((trimmed.to_compact_string(), latest.to_compact_string()));
+    }
+    None
+}
+
 /// Compute the available changes from the current state. Pure.
 fn compute_update_plan(
     current_shell: &str,
@@ -1510,6 +1647,7 @@ fn compute_update_plan(
     stdlib_set_from_source: &BTreeSet<CompactString>,
     packages: &Packages,
     external_latest: &BTreeMap<CompactString, CompactString>,
+    external_locked: &BTreeMap<CompactString, CompactString>,
 ) -> UpdatePlan {
     // BTreeSet iterates sorted, so new_stdlib comes out sorted.
     let shell = version_gt(latest_shell, current_shell).then(|| ShellBump {
@@ -1526,30 +1664,15 @@ fn compute_update_plan(
     });
     let mut external_updates = Vec::new();
     for (name, entry) in &packages.external {
-        if let PackageEntry::Version(cur) = entry {
-            if let Some(latest) = external_latest.get(name) {
-                // CR claude for eric: [bug/medium] A recorded external version is a
-                // Cargo requirement ("1.2.0" means ^1.2.0), and every rebuild resolves
-                // it afresh, because the unpacked source's lockfile does not name it
-                // (the book's Rebuilding section says so). This compares it to
-                // crates.io's newest as if it were the built version. Effects: a
-                // semver-compatible newer release is offered, and taking it runs a full
-                // LTO rebuild that only rewrites the record. A requirement that is not
-                // a bare version (`=1.2.3`, the only way to hold a version) fails
-                // semver parsing, so version_gt's string-inequality fallback offers
-                // "=1.2.3 -> 1.2.3" even when nothing is newer, and apply_selection
-                // replaces the pin with a caret requirement, so the next build moves to
-                // the newest 1.x. Decide what update should offer, e.g. parse the
-                // record as semver::VersionReq and offer latest only when the
-                // requirement does not match it, keeping an operator the user wrote.
-                // The book is stale either way: it says a new major version needs a
-                // manual edit of packages.toml (update offers majors today), and
-                // describes `add mypackage@1.2.0` as installing that specific version.
-                // Found by reading; not run (needs crates.io). (package-02)
-                if version_gt(latest, cur) {
-                    external_updates.push((name.clone(), cur.clone(), latest.clone()));
-                }
-            }
+        if let PackageEntry::Version(cur) = entry
+            && let Some(latest) = external_latest.get(name)
+            && let Some((old, new)) = external_update_target(
+                cur,
+                external_locked.get(name).map(CompactString::as_str),
+                latest,
+            )
+        {
+            external_updates.push((name.clone(), old, new));
         }
     }
     UpdatePlan { shell, external_updates }
@@ -1865,6 +1988,8 @@ pub struct GraphixPM {
     version: CompactString,
     /// The running shell's executable, which a rebuild replaces.
     exe: PathBuf,
+    /// Graphix data directory holding `packages.toml` and `Cargo.lock`.
+    data_dir: PathBuf,
     /// Where the unpacked source builds ([`shared_target_dir`]).
     target_dir: PathBuf,
 }
@@ -1886,8 +2011,13 @@ impl GraphixPM {
             Duration::from_secs(1),
         )?;
         let exe = std::env::current_exe().context("locating the running graphix")?;
+        let data_dir = graphix_data_dir()?;
         let target_dir = shared_target_dir()?;
-        Ok(Self { cratesio, cargo, version: version.into(), exe, target_dir })
+        Ok(Self { cratesio, cargo, version: version.into(), exe, data_dir, target_dir })
+    }
+
+    fn packages_lock_path(&self) -> PathBuf {
+        self.data_dir.join("Cargo.lock")
     }
 
     fn check_rebuild_exe(&self) -> Result<()> {
@@ -1984,7 +2114,9 @@ impl GraphixPM {
 
     /// Build and install `packages` from an unpacked source tree, the record
     /// reconciled with what the source ships first, and back up the current
-    /// binary.
+    /// binary. Seeds `source_dir/Cargo.lock` from the saved lockfile when the
+    /// shell version matches and persists the resolved lockfile only once the
+    /// new binary is in place.
     async fn install_from_source(
         &self,
         source_dir: &Path,
@@ -1992,6 +2124,8 @@ impl GraphixPM {
     ) -> Result<()> {
         reconcile(source_dir, packages).await?;
         packages.enforce_invariants();
+        let saved_lock = self.packages_lock_path();
+        seed_lockfile(&saved_lock, source_dir).await?;
         println!("Updating Cargo.toml...");
         let registered = self.add_external(source_dir, &packages.build_plan()).await?;
         for name in reinstall_registered(packages, &registered) {
@@ -2005,6 +2139,7 @@ impl GraphixPM {
         let built =
             self.cargo_build(source_dir, &plan.features, &self.target_dir).await?;
         self.replace_exe(&built).await?;
+        save_lockfile(source_dir, &saved_lock).await?;
         // Clean up old previous binaries (>1 week)
         self.cleanup_old_binaries().await;
         println!("Done! Restart graphix to use the updated packages.");
@@ -2280,6 +2415,7 @@ impl GraphixPM {
             true => (None, BTreeSet::new()),
             false => {
                 let source = self.prepare_source(&version).await?;
+                seed_lockfile(&self.packages_lock_path(), &source).await?;
                 let cargo = fs::read_to_string(source.join("Cargo.toml")).await?;
                 let edges = feature_edges(&cargo)?;
                 let mut plan = installed.build_plan();
@@ -2552,12 +2688,15 @@ impl GraphixPM {
                 }
             }
         }
+        let external_locked =
+            read_locked_external(&self.packages_lock_path(), current).await;
         let plan = compute_update_plan(
             &current,
             &latest,
             &stdlib_latest,
             &packages,
             &external_latest,
+            &external_locked,
         );
         if plan.is_empty() {
             println!("graphix is already up to date (version {current})");

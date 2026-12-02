@@ -45,10 +45,11 @@ Install a package from crates.io:
 graphix package add mypackage
 ```
 
-Install a specific version:
+Install with a Cargo version requirement (a bare version means `^1.2.0`; prefix with `=` to pin an exact release):
 
 ```
 graphix package add mypackage@1.2.0
+graphix package add mypackage@=1.2.0
 ```
 
 Install from a local path (useful during development):
@@ -109,10 +110,14 @@ cannot be replaced: this includes debug, release, custom profiles and
 custom target directories. Copy the binary to your chosen installation
 directory first; it need not be under `$CARGO_HOME/bin`.
 
-A rebuild also picks up minor and patch version updates of third-party
-packages automatically. The shell source's `Cargo.lock` keeps the shell's own
-dependencies locked, but it does not name your packages, so Cargo resolves
-each of them to the latest compatible version within its semver range.
+The resolved `Cargo.lock` is stored beside `packages.toml` in the Graphix
+data directory and reused on every `add`, `remove`, and `rebuild` at the
+same `graphix-shell` version. Already-installed third-party packages and
+their transitive dependencies stay pinned rather than silently upgrading when
+another package is added or removed. Copying both `packages.toml` and
+`Cargo.lock` reproduces the same build on another machine. (To force a fresh
+resolution of transitive dependencies without bumping package versions,
+delete `Cargo.lock` and run `graphix package rebuild`.)
 
 ## Updating
 
@@ -123,27 +128,30 @@ graphix package update
 ```
 
 This queries crates.io for the latest `graphix-shell` and the latest version
-of each third-party package installed from crates.io, and lists the changes
-it found: a newer shell (the standard library comes with it), the standard
-library packages the newer shell ships that you have not installed or
-removed, and the third-party updates. It then asks `Apply all changes?
-[Y/e/n]`: `Y` applies them all, `e` lets you toggle items one by one, `n`
-cancels. Declining the shell update also declines the new standard library
-packages, which only build against it. With `--yes` (or `-y`) every change
-is applied without asking; without `--yes` the command refuses to run when
-stdin is not a terminal. `packages.toml` is written only after the rebuild
-succeeds.
+of each third-party package installed from crates.io (comparing against the
+version locked in `Cargo.lock`, when present, and preserving any `=`, `^`,
+or `~` operator written in `packages.toml`), and lists the changes it found:
+a newer shell (the standard library comes with it), the standard library
+packages the newer shell ships that you have not installed or removed, and
+newer third-party releases (patch, minor, or major). It then asks `Apply all
+changes? [Y/e/n]`: `Y` applies them all, `e` lets you toggle items one by
+one, `n` cancels. Declining the shell update also declines the new standard
+library packages, which only build against it, and keeps the saved
+`Cargo.lock` so only the third-party packages you selected move while
+unchecked packages stay pinned. Accepting a shell update starts from the new
+shell's shipped `Cargo.lock`. With `--yes` (or `-y`) every change is applied
+without asking; without `--yes` the command refuses to run when stdin is not
+a terminal. `packages.toml` and `Cargo.lock` are written only after the
+rebuild succeeds.
 
 If nothing is newer, the command prints a message and exits without
 rebuilding.
 
-To update a third-party package to a new **major** version, edit the version
-in `packages.toml` directly and run `graphix package rebuild`.
-
 ## Package Storage
 
-The package list is stored in `packages.toml` in the Graphix data
-directory, the same one that holds your init modules:
+The package list (`packages.toml`) and resolved lockfile (`Cargo.lock`) are
+stored in the Graphix data directory, the same one that holds your init
+modules:
 
 | Platform | Location |
 |----------|----------|
@@ -181,11 +189,13 @@ When you add or remove a package, the package manager:
    from the Cargo cache, or downloads it from crates.io
 2. Adds your third-party packages to its `Cargo.toml` as dependencies (the
    shell registers every package its manifest names)
-3. Builds it with `cargo build --release`, the installed standard library
-   packages selected as Cargo features; the source's `Cargo.lock` is kept,
-   so only a package you added brings dependencies of its own
-4. Moves the previous binary aside, with a timestamp, and puts the new one
-   in its place
+3. Copies your saved `Cargo.lock` (if present and for the same
+   `graphix-shell` version) into the unpacked source and builds it with
+   `cargo build --release`, the installed standard library packages selected
+   as Cargo features; already-locked packages stay pinned while new or
+   updated ones resolve
+4. Moves the previous binary aside, with a timestamp, puts the new one in
+   its place, and saves the resolved `Cargo.lock` beside `packages.toml`
 
 This means you need a working Rust toolchain installed. Builds share one
 target directory in the graphix data directory, so the first takes

@@ -411,6 +411,7 @@ async fn install_from_source_replaces_the_exe() {
     std::fs::write(&exe, "old").unwrap();
     let mut pm = super::GraphixPM::new(env!("CARGO_PKG_VERSION")).await.unwrap();
     pm.exe = exe.clone();
+    pm.data_dir = tmp.path().join("data");
     pm.target_dir = tmp.path().join("target");
     let mut packages = super::Packages {
         stdlib_installed: ["core", "str"].into_iter().map(Into::into).collect(),
@@ -420,6 +421,7 @@ async fn install_from_source_replaces_the_exe() {
             .collect(),
     };
     pm.install_from_source(&source_dir, &mut packages).await.expect("install");
+    assert!(pm.packages_lock_path().is_file(), "resolved Cargo.lock was not saved");
     assert_eq!(
         packages.stdlib_installed,
         ["array", "core", "str"].into_iter().map(Into::into).collect()
@@ -591,12 +593,12 @@ println(select entries { 2 => \"GRAPHIX_STANDALONE_OK var=[v] ex=[ex] args=[a]\"
 mod pure {
     use super::super::{
         DEFAULT_PACKAGES, PackageEntry, Packages, Selection, ShellBump, UpdatePlan,
-        apply_selection, compute_update_plan, feature_depends_on, feature_edges,
-        graphix_executable, installed_dependents, normalize_selection, parse_packages,
-        parse_toggles, plan_items, refuse_foreign_graphix_package,
-        registered_by_external, reinstall_dependencies, reinstall_registered,
-        removal_cascade, selection_from_indices, standalone_features,
-        stdlib_packages_in_cargo_toml, to_toml_string, version_gt,
+        apply_selection, compute_update_plan, external_update_target, feature_depends_on,
+        feature_edges, graphix_executable, installed_dependents, normalize_selection,
+        parse_lockfile_versions, parse_packages, parse_toggles, plan_items,
+        refuse_foreign_graphix_package, registered_by_external, reinstall_dependencies,
+        reinstall_registered, removal_cascade, selection_from_indices,
+        standalone_features, stdlib_packages_in_cargo_toml, to_toml_string, version_gt,
     };
     use compact_str::{CompactString, ToCompactString};
     use std::{
@@ -799,6 +801,7 @@ anyhow = \"1\"\n";
             &sset(&["core", "array"]),
             &pkgs,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         assert!(plan.is_empty());
     }
@@ -817,7 +820,14 @@ anyhow = \"1\"\n";
         let src = sset(&["core", "math", "xls"]);
         let mut latest = BTreeMap::new();
         latest.insert("widgets".to_compact_string(), "1.5.0".to_compact_string());
-        let plan = compute_update_plan("0.9.0", "0.10.0", &src, &pkgs, &latest);
+        let plan = compute_update_plan(
+            "0.9.0",
+            "0.10.0",
+            &src,
+            &pkgs,
+            &latest,
+            &BTreeMap::new(),
+        );
         let bump = plan.shell.as_ref().unwrap();
         assert_eq!((bump.current.as_str(), bump.latest.as_str()), ("0.9.0", "0.10.0"));
         assert_eq!(bump.new_stdlib, vec!["math".to_compact_string()]);
@@ -1202,6 +1212,84 @@ graphix-package-notshipped = "0.1"
     }
 
     #[test]
+    fn external_update_target_respects_operators_and_locked_version() {
+        let pair =
+            |a: &str, b: &str| Some((a.to_compact_string(), b.to_compact_string()));
+
+        // Bare version with no lockfile
+        assert_eq!(external_update_target("1.2.0", None, "1.2.0"), None);
+        assert_eq!(
+            external_update_target("1.2.0", None, "1.2.5"),
+            pair("1.2.0", "1.2.5")
+        );
+        assert_eq!(
+            external_update_target("1.2.0", None, "2.0.0"),
+            pair("1.2.0", "2.0.0")
+        );
+
+        // Bare version whose Cargo.lock already resolved a newer patch within ^1.2.0
+        assert_eq!(external_update_target("1.2.0", Some("1.2.5"), "1.2.5"), None);
+        assert_eq!(
+            external_update_target("1.2.0", Some("1.2.5"), "1.2.6"),
+            pair("1.2.5", "1.2.6")
+        );
+
+        // Exact pin: never offered as no-op `=1.2.3 -> 1.2.3`, preserves `=` on bump
+        assert_eq!(external_update_target("=1.2.3", Some("1.2.3"), "1.2.3"), None);
+        assert_eq!(external_update_target("=1.2.3", None, "1.2.3"), None);
+        assert_eq!(external_update_target("=1.2.3", None, "1.2.0"), None);
+        assert_eq!(
+            external_update_target("=1.2.3", Some("1.2.3"), "1.2.4"),
+            pair("=1.2.3", "=1.2.4")
+        );
+
+        // Caret and tilde pins preserve their operator
+        assert_eq!(external_update_target("^1.2.0", None, "1.2.0"), None);
+        assert_eq!(
+            external_update_target("^1.2.0", Some("1.2.0"), "1.3.0"),
+            pair("^1.2.0", "^1.3.0")
+        );
+        assert_eq!(
+            external_update_target("~1.2.0", Some("1.2.0"), "1.2.9"),
+            pair("~1.2.0", "~1.2.9")
+        );
+
+        // Compound / range requirements: no offer while matched, no downgrade
+        assert_eq!(external_update_target(">=1.0, <2.0", None, "1.5.0"), None);
+        assert_eq!(
+            external_update_target(">=1.0, <2.0", None, "2.0.0"),
+            pair(">=1.0, <2.0", "2.0.0")
+        );
+        assert_eq!(external_update_target(">=2.0.0", None, "1.5.0"), None);
+        assert_eq!(external_update_target("not-a-version", None, "1.0.0"), None);
+    }
+
+    #[test]
+    fn parse_lockfile_versions_extracts_shell_and_packages() {
+        let lock = "\
+version = 4
+
+[[package]]
+name = \"graphix-shell\"
+version = \"0.9.0\"
+
+[[package]]
+name = \"graphix-package-widgets\"
+version = \"1.2.5\"
+
+[[package]]
+name = \"anyhow\"
+version = \"1.0.95\"
+";
+        let (shell, pkgs) = parse_lockfile_versions(lock).unwrap();
+        assert_eq!(shell, "0.9.0");
+        assert_eq!(pkgs.get("widgets").map(CompactString::as_str), Some("1.2.5"));
+        assert!(!pkgs.contains_key("anyhow"));
+        assert!(parse_lockfile_versions("not toml [[[").is_none());
+        assert!(parse_lockfile_versions("version = 4\n").is_none());
+    }
+
+    #[test]
     fn krb5_iov_uses_weak_dep_syntax() {
         let content = shell_cargo_toml();
         // krb5_iov must reference sys/http weakly (`?/`) so enabling it never
@@ -1323,5 +1411,175 @@ mod source_package {
                 .err()
                 .expect("duplicate should fail");
         assert!(format!("{err:#}").contains("duplicate --package `dup`"), "{err:#}");
+    }
+}
+
+mod lockfile {
+    use super::super::{
+        PackageEntry, parse_lockfile_versions, read_locked_external, rewrite_manifest,
+        save_lockfile, seed_lockfile, shell_metadata,
+    };
+    use compact_str::{CompactString, ToCompactString};
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    fn write_registry_crate(reg: &Path, name: &str, version: &str, deps: &str) {
+        let dir = reg.join(format!("{name}-{version}"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n\
+                 [dependencies]\n{deps}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+    }
+
+    fn write_fake_shell(
+        dir: &Path,
+        version: &str,
+        reg: &Path,
+        shipped_lock: Option<&str>,
+    ) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join(".cargo")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"graphix-shell\"\nversion = \"{version}\"\nedition = \"2021\"\n\
+                 [dependencies]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            dir.join(".cargo/config.toml"),
+            format!(
+                "[source.crates-io]\nreplace-with = \"local-reg\"\n\
+                 [source.local-reg]\ndirectory = \"{}\"\n",
+                reg.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        if let Some(lock) = shipped_lock {
+            fs::write(dir.join("Cargo.lock"), lock).unwrap();
+        }
+    }
+
+    fn resolved_version(metadata: &serde_json::Value, crate_name: &str) -> String {
+        metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str() == Some(crate_name))
+            .unwrap_or_else(|| panic!("crate {crate_name} missing from metadata"))["version"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn ext(pairs: &[(&str, &str)]) -> BTreeMap<CompactString, PackageEntry> {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                (k.to_compact_string(), PackageEntry::Version(v.to_compact_string()))
+            })
+            .collect()
+    }
+
+    /// Saving and re-seeding `Cargo.lock` keeps already-installed third-party
+    /// packages (and their transitive dependencies) pinned when another package
+    /// is added, lets a selective `update` move only the bumped package, and
+    /// discards a stale lockfile when `graphix-shell` itself upgrades.
+    #[tokio::test]
+    async fn saved_lockfile_pins_third_party_packages_across_rebuilds() {
+        let cargo = Path::new(env!("CARGO"));
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = tmp.path().join("registry");
+        let data_dir = tmp.path().join("data");
+        let saved_lock = data_dir.join("Cargo.lock");
+        fs::create_dir_all(&reg).unwrap();
+
+        // Initial registry: alpha 1.0.0 (depends on dep-a ^1.0.0), dep-a 1.0.0, beta 1.0.0.
+        write_registry_crate(&reg, "dep-a", "1.0.0", "");
+        write_registry_crate(&reg, "graphix-package-alpha", "1.0.0", "dep-a = \"1.0.0\"");
+        write_registry_crate(&reg, "graphix-package-beta", "1.0.0", "");
+
+        // 1. Install alpha@1.0.0 -> resolves alpha 1.0.0 + dep-a 1.0.0 and saves Cargo.lock.
+        let src1 = tmp.path().join("src1");
+        write_fake_shell(&src1, "0.9.0", &reg, None);
+        assert!(!seed_lockfile(&saved_lock, &src1).await.unwrap());
+        rewrite_manifest(&src1, &ext(&[("alpha", "1.0.0")])).await.unwrap();
+        let meta1 = shell_metadata(cargo, &src1, &[]).await.unwrap();
+        assert_eq!(resolved_version(&meta1, "graphix-package-alpha"), "1.0.0");
+        assert_eq!(resolved_version(&meta1, "dep-a"), "1.0.0");
+        save_lockfile(&src1, &saved_lock).await.unwrap();
+        assert!(saved_lock.is_file());
+        assert!(!saved_lock.with_extension("lock.tmp").exists());
+
+        // 2. Publish newer compatible versions of alpha, dep-a, and beta.
+        write_registry_crate(&reg, "dep-a", "1.0.1", "");
+        write_registry_crate(&reg, "graphix-package-alpha", "1.0.1", "dep-a = \"1.0.0\"");
+        write_registry_crate(&reg, "graphix-package-beta", "1.0.1", "");
+
+        // Contrast: without seeding Cargo.lock, adding beta silently upgrades alpha + dep-a.
+        let src_unseeded = tmp.path().join("src_unseeded");
+        write_fake_shell(&src_unseeded, "0.9.0", &reg, None);
+        rewrite_manifest(&src_unseeded, &ext(&[("alpha", "1.0.0"), ("beta", "1.0.0")]))
+            .await
+            .unwrap();
+        let meta_unseeded = shell_metadata(cargo, &src_unseeded, &[]).await.unwrap();
+        assert_eq!(resolved_version(&meta_unseeded, "graphix-package-alpha"), "1.0.1");
+        assert_eq!(resolved_version(&meta_unseeded, "dep-a"), "1.0.1");
+
+        // 3. With seed_lockfile, adding beta keeps alpha AND dep-a pinned at 1.0.0.
+        let src2 = tmp.path().join("src2");
+        write_fake_shell(&src2, "0.9.0", &reg, None);
+        assert!(seed_lockfile(&saved_lock, &src2).await.unwrap());
+        rewrite_manifest(&src2, &ext(&[("alpha", "1.0.0"), ("beta", "1.0.0")]))
+            .await
+            .unwrap();
+        let meta2 = shell_metadata(cargo, &src2, &[]).await.unwrap();
+        assert_eq!(resolved_version(&meta2, "graphix-package-alpha"), "1.0.0");
+        assert_eq!(resolved_version(&meta2, "dep-a"), "1.0.0");
+        assert_eq!(resolved_version(&meta2, "graphix-package-beta"), "1.0.1");
+        save_lockfile(&src2, &saved_lock).await.unwrap();
+
+        // read_locked_external reports the locked versions for the matching shell only.
+        let locked = read_locked_external(&saved_lock, "0.9.0").await;
+        assert_eq!(locked.get("alpha").map(CompactString::as_str), Some("1.0.0"));
+        assert_eq!(locked.get("beta").map(CompactString::as_str), Some("1.0.1"));
+        assert!(read_locked_external(&saved_lock, "0.10.0").await.is_empty());
+
+        // 4. Selective update: publish beta 1.0.2, bump only alpha to 1.0.1 in Cargo.toml ->
+        //    alpha moves to 1.0.1 while beta stays pinned at 1.0.1.
+        write_registry_crate(&reg, "graphix-package-beta", "1.0.2", "");
+        let src3 = tmp.path().join("src3");
+        write_fake_shell(&src3, "0.9.0", &reg, None);
+        assert!(seed_lockfile(&saved_lock, &src3).await.unwrap());
+        rewrite_manifest(&src3, &ext(&[("alpha", "1.0.1"), ("beta", "1.0.0")]))
+            .await
+            .unwrap();
+        let meta3 = shell_metadata(cargo, &src3, &[]).await.unwrap();
+        assert_eq!(resolved_version(&meta3, "graphix-package-alpha"), "1.0.1");
+        assert_eq!(resolved_version(&meta3, "graphix-package-beta"), "1.0.1");
+        assert_eq!(resolved_version(&meta3, "dep-a"), "1.0.0");
+
+        // 5. Shell upgrade (0.9.0 -> 0.10.0): seed_lockfile keeps 0.10.0's shipped Cargo.lock.
+        let src4 = tmp.path().join("src4");
+        let shipped = "version = 4\n\n[[package]]\nname = \"graphix-shell\"\nversion = \"0.10.0\"\n";
+        write_fake_shell(&src4, "0.10.0", &reg, Some(shipped));
+        assert!(!seed_lockfile(&saved_lock, &src4).await.unwrap());
+        let after = fs::read_to_string(src4.join("Cargo.lock")).unwrap();
+        assert_eq!(after, shipped);
+        assert_eq!(parse_lockfile_versions(&after).unwrap().0, "0.10.0");
+
+        // 6. Corrupt saved lockfile is ignored cleanly, preserving the source's lockfile.
+        let bad_lock = data_dir.join("Bad.lock");
+        fs::write(&bad_lock, "not valid toml [[[").unwrap();
+        assert!(!seed_lockfile(&bad_lock, &src4).await.unwrap());
+        assert_eq!(fs::read_to_string(src4.join("Cargo.lock")).unwrap(), shipped);
     }
 }
