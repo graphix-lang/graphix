@@ -3,7 +3,7 @@
 //! the resolvers) keys the entry or keeps it from being written.
 
 mod common;
-use common::{Ran, graphix};
+use common::{CACHE_LOG, Ran, graphix, program_image};
 use graphix_compiler::expr::{FilesResolver, Load};
 use graphix_package::MainThreadHandle;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
@@ -15,8 +15,9 @@ fn warnings_as_errors_refuse_a_cached_warned_program() {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = "let x = cast<i64>(\"1\")?;\n\
                    sys::exit(sys::time::after_idle(duration:10.ms, x - 1))\n";
-    let cold = graphix(dir.path(), program, &[], &[]);
+    let cold = graphix(dir.path(), program, &[], &[CACHE_LOG]);
     assert!(cold.status.success(), "{}", cold.stderr);
+    assert!(program_image(&cold).0, "first run wrote no image: {}", cold.log);
     let strict = graphix(dir.path(), program, &["-W", "error"], &[]);
     assert!(!strict.status.success(), "the warned program ran under -W error");
     assert!(strict.stderr.contains("will not be caught"), "{}", strict.stderr);
@@ -48,19 +49,10 @@ fn a_restored_pure_assertion_warns_as_cold() {
     };
     let cold_and_warm = |root: &str, args: &[&str]| {
         let dir = tempfile::tempdir().expect("tempdir");
-        let env = [("RUST_LOG", "info")];
-        let cold = graphix(dir.path(), &program(root), args, &env);
-        let warm = graphix(dir.path(), &program(root), args, &env);
-        // CR claude for claude: [test-gap/low] This counts a stale image as a restore:
-        // "Program image <path> is stale" (cache.rs) contains "Program image /", so a
-        // warm run that rejected the image and compiled cold passes as restored. Use
-        // `program_image(&warm) == (false, true)` under `CACHE_LOG`, as the image tests
-        // do. The other tests in this file never assert their premise either:
-        // `warnings_as_errors_refuse_a_cached_warned_program` and
-        // `a_prepended_search_directory_is_seen` also pass if the first run wrote no
-        // image, so assert `program_image(&first).0` there. Found by reading; not run.
-        // (tests-shell-compiler-a-07)
-        assert!(warm.log.contains("Program image /"), "warm compiled: {}", warm.log);
+        let cold = graphix(dir.path(), &program(root), args, &[CACHE_LOG]);
+        assert_eq!(program_image(&cold), (true, false), "cold: {}", cold.log);
+        let warm = graphix(dir.path(), &program(root), args, &[CACHE_LOG]);
+        assert_eq!(program_image(&warm), (false, true), "warm compiled: {}", warm.log);
         (diagnostics(&cold), diagnostics(&warm))
     };
     let (cold, warm) = cold_and_warm("(f(5), h(1))", &[]);
@@ -83,10 +75,13 @@ fn a_prepended_search_directory_is_seen() {
     fs::write(b.join("m.gx"), "let x = 1").expect("write b/m.gx");
     let program = "mod m;\nsys::exit(sys::time::after_idle(duration:10.ms, m::x))\n";
     let run = |path: String| {
-        graphix(dir.path(), program, &[], &[("GRAPHIX_MODPATH", &path)]).status.code()
+        graphix(dir.path(), program, &[], &[CACHE_LOG, ("GRAPHIX_MODPATH", &path)])
     };
-    assert_eq!(run(b.display().to_string()), Some(1));
-    assert_eq!(run(format!("{},{}", a.display(), b.display())), Some(2));
+    let first = run(b.display().to_string());
+    assert_eq!(first.status.code(), Some(1), "{}", first.stderr);
+    assert!(program_image(&first).0, "first run wrote no image: {}", first.log);
+    let second = run(format!("{},{}", a.display(), b.display()));
+    assert_eq!(second.status.code(), Some(2), "{}", second.stderr);
 }
 
 /// An embedder's own module resolvers are not the cache's to vouch for:

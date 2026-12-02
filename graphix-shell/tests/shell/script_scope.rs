@@ -226,27 +226,18 @@ fn a_function_body_s_write_makes_its_let_one_instance() {
         let main = format!(
             "{holder}let g = |v: i64| {{ {write} <- |x: i64| x + 1; v }};\n{shows}"
         );
-        // CR claude for claude: [test-gap/low] The printed value checked here, "(1,
-        // 1)", is what the program prints in its first cycle, before the write lands.
-        // The test therefore passes whether or not the write ever takes effect; today
-        // "(2, 1)" follows. The same holds for the super, &mut super and import cases
-        // below. The "nested glob over a lambda" case checks "1", which its own
-        // `println(g(1))` prints whatever `f` becomes. Check the line after the write
-        // lands: "(2, 1)", and "2" for the lambda case. probe:
-        // design/review-2026-11-16/repro/tests-shell-compiler-a-write-effect-unpinned.gx
-        // (tests-shell-compiler-a-06)
-        accepted(case, &main, &[], "(1, 1)");
+        accepted(case, &main, &[], "(2, 1)");
     }
     let main = format!(
         "{holder}let r = {{ use array::*; let g = |v: i64| {{ j <- |x: i64| x + 1; v }}; \
          g(1) }};\n{EXIT}println((j(1), r))\n"
     );
-    accepted("nested glob", &main, &[], "(1, 1)");
+    accepted("nested glob", &main, &[], "(2, 1)");
     let main = format!(
         "let f = |x| x;\n{{ use array::*; let g = |v: i64| {{ f <- |x: i64| x + 1; v }}; \
          println(g(1)) }};\n{EXIT}println(f(1))\n"
     );
-    accepted("nested glob over a lambda", &main, &[], "1");
+    accepted("nested glob over a lambda", &main, &[], "2");
     let main = format!("{holder}mod m;\n{EXIT}println((j(1), m::n))\n");
     for (case, m) in [
         ("super", "let g = |v: i64| { super::j <- |x: i64| x + 1; v };\nlet n = g(1)\n"),

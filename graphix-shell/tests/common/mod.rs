@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     thread,
@@ -69,18 +69,15 @@ pub fn repl(dir: &Path, args: &[&str], input: &str) -> Ran {
     let mut child =
         command(dir).args(args).stdin(Stdio::piped()).spawn().expect("run graphix");
     let mut stdin = child.stdin.take().expect("the REPL's stdin");
-    // CR claude for claude: [risk/low] The whole input is written before `finish`
-    // starts the threads that drain stdout and stderr, and before the `HANG` deadline
-    // starts. The REPL prints while it reads, so once its output fills the stdout pipe
-    // it stops reading stdin. This `write_all` then blocks once the stdin pipe is full,
-    // and the test hangs with nothing to end it: about 170 KB of `i + 0` lines does it
-    // today. Write the input from a thread of its own, or start the drains first, so
-    // `within_deadline` bounds the whole run. probe:
-    // design/review-2026-11-16/repro/tests-shell-compiler-b-repl-write-deadlock.py
-    // (tests-shell-compiler-b-06)
-    stdin.write_all(input.as_bytes()).expect("write the REPL's input");
-    drop(stdin);
-    finish(dir, child)
+    let bytes = input.as_bytes().to_vec();
+    let writer = thread::spawn(move || match stdin.write_all(&bytes) {
+        Ok(()) => (),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => (),
+        Err(e) => panic!("write the REPL's input: {e}"),
+    });
+    let ran = finish(dir, child);
+    writer.join().expect("REPL stdin writer thread");
+    ran
 }
 
 /// `graphix` with no netidx, its log in `dir/log` (emptied first) and
@@ -99,16 +96,9 @@ fn command(dir: &Path) -> Command {
 fn bare_command(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphix"));
     cmd.arg("--no-netidx")
-        // CR claude for claude: [risk/low] The cache is the test's own, but the module
-        // search path is the developer's: `XDG_DATA_HOME` and `GRAPHIX_MODPATH` pass
-        // through. A script therefore resolves modules from ~/.local/share/graphix.
-        // `repl` passes no `--no-init`, so it runs the user's `init` module, whose
-        // output lands in `Ran::stdout`, which piped_flood.rs and script_exit.rs parse.
-        // Set `XDG_DATA_HOME` to a directory under `dir` and remove `GRAPHIX_MODPATH`
-        // here. probe:
-        // design/review-2026-11-16/repro/tests-shell-compiler-b-repl-user-init.sh
-        // (tests-shell-compiler-b-07)
         .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env_remove("GRAPHIX_MODPATH")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
@@ -141,7 +131,18 @@ pub fn output(mut cmd: Command) -> std::process::Output {
 /// The child's output once it exits. One still running after [`HANG`] is
 /// sent SIGABRT, so systemd-coredump keeps its threads' stacks, and the
 /// test fails naming the pid to read them by.
-fn within_deadline(mut child: Child) -> std::process::Output {
+pub fn within_deadline(child: Child) -> std::process::Output {
+    within_deadline_and(child, HANG, || None)
+}
+
+/// [`within_deadline`] with a caller-chosen hang timeout and an extra
+/// per-poll stop check (e.g. an instruction budget). If `stop` returns
+/// `Some(reason)`, the child is killed and the test panics with `reason`.
+pub fn within_deadline_and(
+    mut child: Child,
+    hang: Duration,
+    mut stop: impl FnMut() -> Option<String>,
+) -> std::process::Output {
     let drain = |r: Option<Box<dyn Read + Send>>| {
         thread::spawn(move || {
             let mut buf = vec![];
@@ -158,7 +159,18 @@ fn within_deadline(mut child: Child) -> std::process::Output {
         if let Some(status) = child.try_wait().expect("wait for graphix") {
             break status;
         }
-        if start.elapsed() > HANG {
+        if let Some(reason) = stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr =
+                String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+            if stderr.is_empty() {
+                panic!("{reason}");
+            } else {
+                panic!("{reason}\nstderr:\n{stderr}");
+            }
+        }
+        if start.elapsed() > hang {
             let pid = child.id();
             #[cfg(unix)]
             unsafe {
@@ -170,7 +182,7 @@ fn within_deadline(mut child: Child) -> std::process::Output {
             let stderr =
                 String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
             panic!(
-                "graphix (pid {pid}) ran past {HANG:?}: aborted it for a core, read its \
+                "graphix (pid {pid}) ran past {hang:?}: aborted it for a core, read its \
                  threads with `coredumpctl debug {pid}` then `thread apply all bt`\n\
                  stderr:\n{stderr}"
             )
@@ -270,6 +282,47 @@ impl Instructions {
                 n
             })
             .sum()
+    }
+}
+
+/// User CPU time consumed by process `pid`, where `/proc/<pid>/stat` reports
+/// it.
+#[cfg(unix)]
+pub fn child_utime(pid: u32) -> Option<Duration> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let ticks: u64 = after_comm.split_whitespace().nth(11)?.parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    Some(Duration::from_nanos(ticks.saturating_mul(1_000_000_000) / hz as u64))
+}
+
+/// Wait at least 500 ms and assert that process `pid` burns user CPU time
+/// (proving a spinning runtime thread rather than an idle process).
+#[cfg(unix)]
+pub fn assert_spinning(pid: u32, label: &str) {
+    let utime_before = child_utime(pid);
+    let window_start = Instant::now();
+    thread::sleep(Duration::from_millis(500));
+    if let Some(before) = utime_before {
+        let mut gained = child_utime(pid)
+            .map(|after| after.saturating_sub(before))
+            .unwrap_or_default();
+        while gained < Duration::from_millis(250)
+            && window_start.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(100));
+            gained = child_utime(pid)
+                .map(|after| after.saturating_sub(before))
+                .unwrap_or_default();
+        }
+        assert!(
+            gained >= Duration::from_millis(250),
+            "{label}: consumed only {gained:?} utime in {:?} — it is idle, not wedged",
+            window_start.elapsed()
+        );
     }
 }
 

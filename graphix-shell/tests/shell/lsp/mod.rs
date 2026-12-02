@@ -1,12 +1,6 @@
 //! End-to-end LSP tests: the real server and backend, driven as an
 //! editor would.
 
-// CR claude for claude: [structure/low] This is a second integration binary for
-// graphix-shell. CLAUDE.md says the crate has one (tests/shell/main.rs) and that only a
-// test needing its own process gets a target. Nothing here needs one: the server runs
-// on an in-process thread. Fold it into tests/shell as a module (the harness with it,
-// and lsp_modpath.rs's #[path] updated), or document the exception in CLAUDE.md. Found
-// by reading; not run. (x-doc-drift-10)
 mod harness;
 
 use graphix_compiler::typ::Brief;
@@ -1293,8 +1287,8 @@ fn a_lone_interface_reports_its_parse_error() {
     let mut c = Client::start(&[("api.gxi", "val x: i64 = ;\n")]);
     c.open("api.gxi");
     assert_eq!(c.diagnostics("api.gxi").len(), 1);
-    let mut c = Client::start(&[("api.gxi", "val x: i64;\n")]);
-    c.open("api.gxi");
+    c.edit("api.gxi", "val x: i64;\n");
+    assert_eq!(c.diagnostics("api.gxi"), vec![]);
     assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
 }
 
@@ -1308,6 +1302,10 @@ fn an_interface_alone_is_checked_with_its_implementation() {
     ]);
     c.open("api.gxi");
     assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
+    assert_eq!(
+        c.definition("api.gxi", "val |double"),
+        Some(c.site("api.gx", "let |double")),
+    );
     // and a mismatch is reported on the implementation
     let mut c = Client::start(&[
         ("api.gx", "let double = |n: i64| -> i64 n * 2;\n"),
