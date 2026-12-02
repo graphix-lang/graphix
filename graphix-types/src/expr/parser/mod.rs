@@ -412,12 +412,6 @@ fn path_segments<'a, O>(
     Ok(v)
 }
 
-fn modpath(i: &mut Input) -> R<ModPath> {
-    let mut root = path_root(i)?;
-    let mut v = path_segments(i, fname)?;
-    Ok(ModPath(Path::from_iter(root.drain(..).map(|n| n.name).chain(v.drain(..)))))
-}
-
 fn csep(i: &mut Input) -> R<char> {
     separator(i, ',', COMMA_WHY)
 }
@@ -1695,10 +1689,6 @@ pub fn parse_fn_type(s: &str) -> anyhow::Result<FnType> {
 /// Parse one type expression
 pub fn parse_type(s: &str) -> anyhow::Result<Type> {
     parse_all(s, text_origin(s), false, false, typexp::typ)
-}
-
-pub(super) fn parse_path(s: &str) -> anyhow::Result<ModPath> {
-    parse_all(s, text_origin(s), false, false, modpath)
 }
 
 pub const GRAPHIX_MUST_ESC: [char; 4] = ['"', '\\', '[', ']'];

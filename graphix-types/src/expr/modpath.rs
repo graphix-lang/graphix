@@ -1,11 +1,10 @@
-use super::parser;
 use crate::image;
 use bytes::{Buf, BufMut};
 use netidx_core::{
     pack::{Pack, PackError},
     path::Path,
 };
-use std::{borrow::Borrow, fmt, ops::Deref, result, str::FromStr};
+use std::{borrow::Borrow, fmt, ops::Deref};
 
 #[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Hash)]
 pub struct ModPath(pub Path);
@@ -31,19 +30,6 @@ impl Pack for ModPath {
         } else {
             Ok(ModPath(Path::decode(buf)?))
         }
-    }
-}
-
-// CR claude for claude: [dead/low] Nothing calls this: no `.parse::<ModPath>()`,
-// `ModPath::from_str` or path-string `.parse()` in this repo or ../netidx. It is the
-// only caller of parser::parse_path, which is the only caller of parser::modpath, a
-// path grammar that refuses capitalized segments every other one accepts. Delete the
-// three. Found by reading; not run. (t-parser-b-09)
-impl FromStr for ModPath {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
-        parser::parse_path(s)
     }
 }
 

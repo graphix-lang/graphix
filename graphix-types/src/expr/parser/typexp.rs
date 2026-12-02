@@ -362,7 +362,7 @@ fn uniontyp(i: &mut Input, noted: bool) -> R<Noted> {
     let listed = commented(i, &item, ',', COMMA_WHY, &|i| i.token(']').map(drop), false)?;
     i.sptoken(']')?;
     let end = i.pos();
-    parsed(i, union_members(listed, end, noted))
+    parsed(i, listed_union(listed, end, noted))
 }
 
 fn tupletyp(i: &mut Input) -> R<Type> {
@@ -665,7 +665,9 @@ pub(super) fn struct_fields(
     Ok((Type::Struct(Arc::from_iter(fields.drain(..))), notes))
 }
 
-pub(super) fn union_members(
+/// Build a union type from its listed members, validating and collecting their
+/// written comments.
+pub(super) fn listed_union(
     listed: Listed<ListItem<Type>>,
     end: SourcePosition,
     noted: bool,

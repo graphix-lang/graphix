@@ -43,13 +43,21 @@ fn write_seq_head<W: Write>(
         if let SeqTrigger::Bind(b) = t {
             write_seq_let(w, b)?;
         }
-        match trigger_parens(t.expr(), bound) {
+        let parens = trigger_parens(t.expr(), bound);
+        match parens {
             TriggerParens::None => trigger(w, t.expr(), false)?,
             TriggerParens::Whole => trigger(w, t.expr(), true)?,
             TriggerParens::Source(source) => {
                 let _paren = Restore::replace(&PAREN_SOURCE, std::ptr::from_ref(source));
                 trigger(w, t.expr(), false)?
             }
+        }
+        if !matches!(parens, TriggerParens::Whole)
+            && s.abort.is_none()
+            && s.kind.flush().is_none()
+            && ends_bodyless(t.expr())
+        {
+            write!(w, " {{}}")?;
         }
     }
     let mut first = s.trigger.is_none();
@@ -1081,7 +1089,8 @@ impl PrettyDisplay for TraitMethod {
             writeln!(buf, "{a}")?;
         }
         write!(buf, "val {}: ", self.name)?;
-        self.typ.fmt_pretty(buf)?;
+        let tail = if self.default.is_some() { " =".len() } else { 0 };
+        buf.with_tail(tail, |buf| self.typ.fmt_pretty(buf))?;
         match &self.default {
             None => Ok(()),
             Some(d) => {
@@ -1517,34 +1526,21 @@ fn write_fields(f: &mut Formatter<'_>, fields: &[(ArcStr, Expr)]) -> fmt::Result
 }
 
 /// The fields of a struct literal or a functional update, one to a line.
-// CR claude for claude: [structure/low] This loop, ApplyExpr::fmt_pretty_inner's
-// argument loop and SelectExpr::fmt_pretty_inner's arm loop each re-implement
-// `pretty_separated`: `item_sep` with the previous item's eol, then `item_end` with the
-// last item's eol and below. `pretty_items` and the Map layout already call
-// `pretty_separated`, so the comment rules for a comma list live in four places. Pass
-// each of these lists to `pretty_separated` with its item closure, an eol of the
-// value's `eol_of`, and the last value's `below_of`, and delete the copies. Found by
-// reading; not run. (t-print-03)
 fn pretty_fields(buf: &mut PrettyBuf, fields: &[(ArcStr, Expr)]) -> fmt::Result {
     buf.nested(|buf| {
         let fields = as_written(fields);
-        for (i, (name, e)) in fields.iter().enumerate() {
-            if i > 0 {
-                item_sep(buf, ",", eol_of(&fields[i - 1].1))?
-            }
+        let below = fields.last().map(|(_, e)| below_of(e)).unwrap_or(&[]);
+        let item = |buf: &mut PrettyBuf, (name, e): &&(ArcStr, Expr)| {
             write_leading(buf, &e.dec)?;
             match puns(name, e) {
-                true => writeln!(buf, "{name}")?,
+                true => writeln!(buf, "{name}"),
                 false => {
                     write!(buf, "{name}:")?;
-                    pretty_tail_bare(buf, e)?
+                    pretty_tail_bare(buf, e)
                 }
             }
-        }
-        match fields.last() {
-            Some((_, last)) => item_end(buf, eol_of(last), below_of(last)),
-            None => Ok(()),
-        }
+        };
+        pretty_separated(buf, &fields, ",", item, |(_, e)| eol_of(e), below)
     })
 }
 
@@ -1688,27 +1684,22 @@ impl PrettyDisplay for ApplyExpr {
             return writeln!(buf, "()");
         }
         writeln!(buf, "(")?;
+        let below = args.last().map(|(_, e)| below_of(e)).unwrap_or(&[]);
         buf.nested(|buf| {
-            for (i, (name, e)) in args.iter().enumerate() {
-                if i > 0 {
-                    item_sep(buf, ",", eol_of(&args[i - 1].1))?
-                }
+            let item = |buf: &mut PrettyBuf, (name, e): &(Option<ArcStr>, Expr)| {
                 if name.is_some() {
                     write_leading(buf, &e.dec)?;
                 }
                 match name {
-                    None => e.fmt_pretty(buf)?,
-                    Some(name) if puns(name, e) => writeln!(buf, "#{name}")?,
+                    None => e.fmt_pretty(buf),
+                    Some(name) if puns(name, e) => writeln!(buf, "#{name}"),
                     Some(name) => {
                         write!(buf, "#{name}:")?;
-                        pretty_tail_bare(buf, e)?
+                        pretty_tail_bare(buf, e)
                     }
                 }
-            }
-            match args.last() {
-                Some((_, last)) => item_end(buf, eol_of(last), below_of(last)),
-                None => Ok(()),
-            }
+            };
+            pretty_separated(buf, args, ",", item, |(_, e)| eol_of(e), below)
         })?;
         writeln!(buf, ")")
     }
@@ -1741,7 +1732,8 @@ impl Arg {
         write!(buf, "{}", self.pattern)?;
         if let Some(t) = &self.constraint {
             write!(buf, ": ")?;
-            pretty_type(buf, t)?
+            let tail = if self.kind.default().is_some() { " =" } else { "" };
+            pretty_type(buf, t, tail)?
         }
         Ok(())
     }
@@ -1801,7 +1793,7 @@ impl LambdaExpr {
             write!(buf, "@args")?;
             if let Some(typ) = typ {
                 write!(buf, ": ")?;
-                pretty_type(buf, typ)?;
+                pretty_type(buf, typ, "")?;
             }
             item_sep(buf, "", self.vargs_comments.eol.text())?;
         }
@@ -1849,7 +1841,7 @@ impl LambdaExpr {
             None => Ok(()),
             Some(t) => {
                 write!(buf, " throws ")?;
-                pretty_type(buf, t)
+                pretty_type(buf, t, "")
             }
         }
     }
@@ -1956,33 +1948,32 @@ impl PrettyDisplay for SelectExpr {
         let SelectExpr { arg, arms } = self;
         pretty_scrutinee(buf, arg)?;
         writeln!(buf, " {{")?;
+        let below = arms.last().map(|(_, e)| below_of(e)).unwrap_or(&[]);
         buf.nested(|buf| {
-            for (i, (pat, expr)) in arms.iter().enumerate() {
+            let arm = |buf: &mut PrettyBuf, (pat, expr): &(super::Pattern, Expr)| {
                 write_leading(buf, &expr.dec)?;
-                if let Some(tp) = &pat.type_predicate {
-                    pretty_type(buf, tp)?;
-                    write!(buf, " as ")?;
-                }
                 // the pattern stays flat only if its guard fits beside it too
                 let follows = match &pat.guard {
                     Some(g) if !shows(&g.dec) => format_compact!(" if {g} =>"),
                     _ => CompactString::const_new(" =>"),
                 };
+                if let Some(tp) = &pat.type_predicate {
+                    let after =
+                        format_compact!(" as {}{follows}", pat.structure_predicate);
+                    pretty_type(buf, tp, &after)?;
+                    write!(buf, " as ")?;
+                }
                 pretty_pattern_then(buf, &pat.structure_predicate, &follows)?;
                 write!(buf, " ")?;
                 if let Some(guard) = &pat.guard {
-                    pretty_after(buf, "if", guard)?;
+                    buf.with_tail(" =>".len(), |buf| pretty_after(buf, "if", guard))?;
                     buf.kill_newline();
                     write!(buf, " ")?;
                 }
                 write!(buf, "=>")?;
-                pretty_tail_bare(buf, expr)?;
-                match i < arms.len() - 1 {
-                    true => item_sep(buf, ",", eol_of(expr))?,
-                    false => item_end(buf, eol_of(expr), below_of(expr))?,
-                }
-            }
-            Ok(())
+                pretty_tail_bare(buf, expr)
+            };
+            pretty_separated(buf, arms, ",", arm, |(_, e)| eol_of(e), below)
         })?;
         writeln!(buf, "}}")
     }
@@ -1997,20 +1988,7 @@ fn pretty_then(buf: &mut PrettyBuf, e: &Expr, suffix: &str) -> fmt::Result {
         let start = buf.mark();
         let col = buf.col();
         write!(buf, "{}{suffix}", Bare(e))?;
-        // CR claude for claude: [bug/low] Several layouts leave no room for the text
-        // that follows a child on its line, so the formatter writes lines past the
-        // width. This check uses `<=` and leaves nothing for the `;` or `,` after the
-        // suffix, while `fmt_flat` keeps one column (its newline) and
-        // `pretty_tail_bare` and `pretty_lookup` test with `<`. A select guard is laid
-        // out with no room for ` =>` (SelectExpr::fmt_pretty_inner), a map key with
-        // none for ` =>`, and a formal's type in `Arg::pretty_head` (and in
-        // `TraitMethod`) with none for its default's ` =`. Test with `<` here, and lay
-        // each of the others out under `with_tail` of the text that follows, as
-        // `BindExpr::fmt_pretty_inner` does for ` =`. It shows in the stdlib at the
-        // default width: tui's browser.gx formats
-        // `structure.columns[slot_item(first_col, col_slots, c)]$;` to 91 columns.
-        // probe: design/review-2026-11-16/repro/t-print-then-overflow.sh (t-print-02)
-        if col + buf.width_since(start) + buf.tail <= buf.limit {
+        if col + buf.width_since(start) + buf.tail < buf.limit {
             return writeln!(buf);
         }
         buf.rollback(start);
@@ -2023,21 +2001,13 @@ fn pretty_then(buf: &mut PrettyBuf, e: &Expr, suffix: &str) -> fmt::Result {
 
 /// Whether `e` ends with an impl that has no body, which reads a `{`
 /// printed after it as its body.
-// CR claude for claude: [bug/low] An impl with no methods prints without `{}`, so
-// whatever prints a `{` after an expression must notice one at its end. This walk does
-// so only for a select scrutinee, and it misses a `catch` handler. A seq trigger, bare
-// or bound, that ends in one (`seq a ~ |x| impl Foo for i64 {} { 1 }`) prints so that
-// the seq body reads back as the impl's body. The scrutinee `catch(e) impl Foo for i64
-// {}` breaks the same way. `graphix fmt` refuses all three as a formatter bug. Fix: add
-// `Catch` (its handler) here, and have `trigger_parens` parenthesize a trigger that
-// `ends_bodyless`. Pin both in format.rs's `seq_trigger_reads_back_as_written`. probe:
-// design/review-2026-11-16/repro/t-print-bodyless-impl-trigger.sh (t-print-01)
 fn ends_bodyless(e: &Expr) -> bool {
     use ExprKind::*;
     match &e.kind {
         Impl(i) => i.methods.is_empty() && !shows_comments(i.below.lines()),
         Bind(b) => ends_bodyless(&b.value),
         Connect { value, .. } => ends_bodyless(value),
+        Catch(c) => ends_bodyless(&c.handler),
         Lambda(l) => matches!(&l.body, LambdaBody::Expr(b) if ends_bodyless(b)),
         Not { expr } | Neg(expr) | Deref(expr) | ByRef(_, expr) => ends_bodyless(expr),
         ExprKind::BinOp { rhs, .. } => ends_bodyless(rhs),
@@ -2170,19 +2140,10 @@ impl PrettyDisplay for ExprKind {
                 buf.nested(|buf| {
                     for (i, b) in bounds.iter().enumerate() {
                         if i > 0 {
-                            // CR claude for claude: [bug/medium] When the slice does
-                            // not fit flat, this writes `..` and then the end bound's
-                            // fmt_pretty, which prints the bound's comments and
-                            // attributes where the cursor stands. `x[1..\n// d\n2]`
-                            // prints `1..// d`, which does not parse, so `graphix fmt`
-                            // (and the language server's formatting) refuses a valid
-                            // file as a formatter bug; with `#[sync]` there it prints
-                            // `1..#[sync]` on the `..` line. Fix: after `..`, start a
-                            // new line when the end bound `shows` decorations, as
-                            // pretty_after does for a decorated tail. probe:
-                            // design/review-2026-11-16/repro/tests-expr-slice-end-comment.gx
-                            // (tests-expr-01)
-                            write!(buf, "..")?
+                            match b.as_ref().is_some_and(|b| shows(&b.dec)) {
+                                false => write!(buf, "..")?,
+                                true => writeln!(buf, "..")?,
+                            }
                         }
                         if let Some(b) = b {
                             b.fmt_pretty(buf)?;
@@ -2211,7 +2172,7 @@ impl PrettyDisplay for ExprKind {
                     None => write!(buf, " with({}) ", t.bind)?,
                     Some(ty) => {
                         write!(buf, " with({}: ", t.bind)?;
-                        pretty_type(buf, ty)?;
+                        pretty_type(buf, ty, ") ")?;
                         write!(buf, ") ")?
                     }
                 }
@@ -2247,7 +2208,7 @@ impl PrettyDisplay for ExprKind {
             }
             TypeCast { expr, typ } => {
                 write!(buf, "cast<")?;
-                pretty_type(buf, typ)?;
+                pretty_type(buf, typ, ">")?;
                 write!(buf, ">")?;
                 pretty_print_exprs(
                     buf,
@@ -2264,7 +2225,7 @@ impl PrettyDisplay for ExprKind {
                 buf.nested(|buf| {
                     let entry = |buf: &mut PrettyBuf, (k, v): &(Expr, Expr)| {
                         write_leading(buf, &k.dec)?;
-                        Bare(k).fmt_pretty(buf)?;
+                        buf.with_tail(" =>".len(), |buf| Bare(k).fmt_pretty(buf))?;
                         buf.kill_newline();
                         write!(buf, " =>")?;
                         pretty_tail(buf, v)
@@ -2289,7 +2250,7 @@ impl PrettyDisplay for ExprKind {
                 write!(buf, "never")?;
                 if let Some(t) = typ {
                     write!(buf, "<")?;
-                    pretty_type(buf, t)?;
+                    pretty_type(buf, t, ">")?;
                     write!(buf, ">")?
                 }
                 pretty_print_exprs(buf, args, "(", ")", ",", true)
@@ -2347,7 +2308,7 @@ impl PrettyDisplay for ExprKind {
                     None => write!(buf, "catch({})", c.bind)?,
                     Some(t) => {
                         write!(buf, "catch({}: ", c.bind)?;
-                        pretty_type(buf, t)?;
+                        pretty_type(buf, t, ")")?;
                         write!(buf, ")")?
                     }
                 }
@@ -3082,20 +3043,10 @@ fn pretty_prefixed(
     }
 }
 
-/// `t` where it stands on the line, flat when it fits, else laid out
-/// over lines; no newline after.
-// CR claude for claude: [bug/low] pretty_type lays a type out with no tail, so a caller
-// that writes more on the same line overruns the width. At width 90, a select arm's
-// written type test prints ` Array<{ <63..69 a's>: i64 }> as q =>` in 91..97 columns
-// (SelectExpr::fmt_pretty_inner), and a labeled default prints ` #d: Map<string, { <59
-// a's>: i64 }> =` in 91 (LambdaExpr::pretty_args through Arg::pretty_head).
-// x-rerun-3-07's fix put a tail only on BindExpr's annotation and pretty_lone_arg. Fix:
-// take the following text as a parameter, lay the type out under buf.with_tail, and
-// pass ` as <pattern> =>` and ` =` from those two callers. Extend
-// type_hugs_fit_the_width to cover both shapes. probe:
-// design/review-2026-11-16/repro/x-rerun-1-fmt-type-trailer-width.sh (x-rerun-1-05)
-fn pretty_type(buf: &mut PrettyBuf, t: &Type) -> fmt::Result {
-    t.fmt_pretty(buf)?;
+/// `t` where it stands on the line, flat when it fits with `tail` after it,
+/// else laid out over lines; no newline after.
+fn pretty_type(buf: &mut PrettyBuf, t: &Type, tail: &str) -> fmt::Result {
+    buf.with_tail(tail.chars().count(), |buf| t.fmt_pretty(buf))?;
     buf.kill_newline();
     Ok(())
 }

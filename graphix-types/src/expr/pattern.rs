@@ -1209,6 +1209,9 @@ fn slice_type(list: bool, elem: Type) -> Type {
 // parser::typexp::union_members. Move this family into typ/ as Type methods and give
 // typexp's parser function a name that says it builds a union from listed items. Found
 // by reading; not run. (t-parser-b-06)
+// 2026-12-02 (claude): renamed parser::typexp::union_members to listed_union; moving
+// this family into typ/ as Type methods (and migrating typ/ + graphix-compiler callers)
+// remains for @types since it edits graphix-types/src/typ/.
 pub fn union_members(env: &Env, t: &Type, out: &mut SmallVec<[Type; 8]>) -> Result<()> {
     union_members_open(env, t, out).map(|_| ())
 }

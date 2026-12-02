@@ -1,8 +1,8 @@
 use crate::{
     PrintFlag,
     expr::{
-        Expr, ExprKind, ModuleKind, Origin, SeqExpr, Sig, SigItem, SigKind, TraitExpr,
-        TraitMethod, TryWithExpr, UseItem,
+        Expr, ExprKind, ModuleKind, Origin, Sig, SigItem, SigKind, TraitExpr,
+        TraitMethod, UseItem,
         ornament::{Ornament, Ornaments},
         parser::{parse, parse_sig},
         print::{
@@ -16,11 +16,13 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
+use enumflags2::BitFlags;
 use poolshark::local::LPooled;
 use serde_derive::Deserialize;
 use smallvec::SmallVec;
 use std::{
-    fmt, fs,
+    fmt::{self, Write as _},
+    fs,
     path::{Component, Path, PathBuf},
 };
 use triomphe::Arc;
@@ -169,27 +171,23 @@ fn merge_uses<T: Clone>(
         let same = m.path == n.path && m.rename == n.rename;
         binds(m) == reads(n) || binds(n) == reads(m) || (binds(m) == binds(n) && !same)
     }
+    /// Would splitting `names` into separate statements let one item resolve
+    /// through or shadow a sibling from the same statement?
+    fn self_dependent(names: &[UseItem]) -> bool {
+        names
+            .iter()
+            .enumerate()
+            .any(|(j, m)| names[j + 1..].iter().any(|n| depends(m, n)))
+    }
     let mut merged: LPooled<Vec<T>> = LPooled::take();
     // (group, reexport, name) of each name in the run of adjacent uses
     let mut run: LPooled<Vec<(usize, bool, UseItem)>> = LPooled::take();
     let mut i = 0;
     while i < items.len() {
         let first = &items[i];
-        // CR claude for claude: [bug/medium] Every name of one use statement gets the
-        // same group, so a statement whose items depend on each other is sorted by root
-        // and split into statements that do. `use {gui::text, text::text as mk}` (whose
-        // `text::text` reads the outer `use tui::text`, since a statement's items do
-        // not see each other) becomes `use gui::text; use text::text as mk`, where
-        // `text::text` reads the sibling: a program that checks is rewritten into one
-        // the check refuses, and a refused one into one that checks. The guard cannot
-        // see it, because Parsed::new merges the input and the reparse alike. Fix: test
-        // `depends` between the names of one statement too, and either put the reader
-        // in a group before the binder or leave that statement unsplit as a decorated
-        // use is. The same merge runs over sigs and .gxi uses. Pin both directions in
-        // uses_merge_at_every_level. probe:
-        // design/review-2026-11-16/repro/x-formatter-use-split-rebinds.gx
-        // (x-formatter-01)
-        while let Some((reexport, names)) = items.get(i).and_then(&as_use) {
+        while let Some((reexport, names)) =
+            items.get(i).and_then(&as_use).filter(|(_, names)| !self_dependent(names))
+        {
             // the group after the last one it depends on: every group
             // depends on the one before it, so a reparse groups alike
             let group = run
@@ -289,23 +287,6 @@ fn merge_uses_within(e: &Expr) -> Expr {
     let e = ensure_sufficient(|| e.map_children(&mut merge_uses_within));
     let kind = match &e.kind {
         Block { exprs } => Block { exprs: merge_expr_uses(exprs, exprs.last()) },
-        // CR claude for claude: [dead/low] This arm and the `TryWith` arm merge the use
-        // statements of a seq body, a try body and a with handler. The check refuses
-        // every declaration in those lists ('a declaration is not a seq step'), so the
-        // two arms only ever reformat a program that does not compile. A use that a seq
-        // needs sits in a `{ .. }` statement, which the `Block` arm already merges.
-        // Delete both arms. probe:
-        // design/review-2026-11-16/repro/t-format-resolver-seq-use-merge-dead.sh
-        // (t-format-resolver-04)
-        Seq(s) => Seq(Arc::new(SeqExpr {
-            body: merge_expr_uses(&s.body, None),
-            ..(**s).clone()
-        })),
-        TryWith(t) => TryWith(Arc::new(TryWithExpr {
-            body: merge_expr_uses(&t.body, None),
-            handler: merge_expr_uses(&t.handler, None),
-            ..(**t).clone()
-        })),
         Module { name, value } if let ModuleKind::Dynamic { sig, source } = &**value => {
             Module {
                 name: name.clone(),
@@ -368,19 +349,23 @@ impl Parsed {
     }
 
     /// The first place `other` says something else, as the text each
-    /// side prints there.
-    // CR claude for claude: [risk/medium] This guard decides by Expr equality, which is
-    // blind where the proptest oracle (expr/test.rs check_type, same_constant) is not.
-    // TVar equality holds for any two unbound cells, so `|x: 'a| -> 'a x` equals `|x:
-    // 'a| -> 'b x`, and a lambda constraint equals the same bound on another variable.
-    // FnType equality skips explicit_throws. Value equality takes -0.0 for 0.0 and
-    // decimal:1.50 for decimal:1.5. A printer change that loses any of these, all
-    // program-visible, would be written silently. Fix: also compare each item's
-    // canonical print (format_with_flags(BitFlags::empty(), ..)), as pack_round_trip
-    // does, and add a renamed-variable case to
-    // the_guard_refuses_text_that_says_something_else. Found by reading; not run.
-    // (x-formatter-02)
+    /// side prints there. Compares both structural equality and canonical
+    /// print so program-visible details that `PartialEq` ignores (unbound
+    /// type-variable names, positional arg names, `explicit_throws`, `-0.0`
+    /// vs `0.0`, decimal scale) cannot slip past.
     fn difference(&self, other: &Self) -> Option<(CompactString, CompactString)> {
+        fn canonical_eq<T: fmt::Display>(a: &T, b: &T) -> bool {
+            format_with_flags(BitFlags::empty(), || {
+                let mut sa: LPooled<String> = LPooled::take();
+                let mut sb: LPooled<String> = LPooled::take();
+                let _ = write!(&mut sa, "{a}");
+                let _ = write!(&mut sb, "{b}");
+                *sa == *sb
+            })
+        }
+        fn same<T: PartialEq + fmt::Display>(a: &T, b: &T) -> bool {
+            a == b && canonical_eq(a, b)
+        }
         fn smallest(a: &Expr, b: &Expr) -> (CompactString, CompactString) {
             let children = |e| {
                 let mut acc: SmallVec<[&Expr; 8]> = SmallVec::new();
@@ -389,11 +374,14 @@ impl Parsed {
             };
             let (ac, bc) = (children(a), children(b));
             if ac.len() == bc.len()
-                && let Some((a, b)) = ac.iter().zip(bc.iter()).find(|(a, b)| a != b)
+                && let Some((a, b)) =
+                    ac.iter().zip(bc.iter()).find(|(a, b)| !same(*a, *b))
             {
                 return ensure_sufficient(|| smallest(a, b));
             }
-            (format_compact!("{}: {a}", a.pos), format_compact!("{}: {b}", b.pos))
+            format_with_flags(BitFlags::empty(), || {
+                (format_compact!("{}: {a}", a.pos), format_compact!("{}: {b}", b.pos))
+            })
         }
         fn count(
             what: &str,
@@ -405,15 +393,20 @@ impl Parsed {
         }
         match (self, other) {
             (Self::Program(a), Self::Program(b)) => {
-                let differ = a.iter().zip(b.iter()).find(|(a, b)| a != b);
+                let differ = a.iter().zip(b.iter()).find(|(a, b)| !same(*a, *b));
                 differ
                     .map(|(a, b)| smallest(a, b))
                     .or_else(|| count("expressions", a.len(), b.len()))
             }
             (Self::Interface(a), Self::Interface(b)) => {
-                let differ = a.items.iter().zip(b.items.iter()).find(|(a, b)| a != b);
+                let differ =
+                    a.items.iter().zip(b.items.iter()).find(|(a, b)| !same(*a, *b));
                 differ
-                    .map(|(a, b)| (format_compact!("{a}"), format_compact!("{b}")))
+                    .map(|(a, b)| {
+                        format_with_flags(BitFlags::empty(), || {
+                            (format_compact!("{a}"), format_compact!("{b}"))
+                        })
+                    })
                     .or_else(|| count("items", a.len(), b.len()))
             }
             (Self::Program(_), Self::Interface(_))
@@ -469,27 +462,15 @@ pub fn format_source(
     // a file whose every line ends in CRLF keeps them; the layout is LF
     let lines = text.matches('\n').count();
     let (parsed, buf) = layout(kind, text, cfg)?;
-    // CR claude for claude: [readability/low] The comment below ('a literal's own
-    // already are') is wrong. `parse_all` reads every CRLF as LF (`crlf_as_lf`), so a
-    // raw or template string spanning a line holds LF in the laid-out text, and this
-    // loop gives it its CR like any layout break; that is what keeps
-    // `crlf_lines_stay_crlf` passing. The `prev != '\r'` test never fires on output the
-    // guard accepts. Quoted and template strings escape a CR, and a raw string whose
-    // value holds CR LF prints quoted and is refused: `r"a<CR><CR><LF>b"` in a CRLF
-    // file checks, yet fmt says it 'changed a string's delimiters'. Push '\r' before
-    // every '\n' and say why. probe:
-    // design/review-2026-11-16/repro/t-format-resolver-raw-crlf-refused.sh
-    // (t-format-resolver-05)
     if lines > 0 && text.matches("\r\n").count() == lines {
-        // the layout's line breaks become CRLF; a literal's own already are
+        // `parse_all` reads every CRLF as LF, so every `\n` in the laid-out
+        // text (layout breaks and multi-line literals alike) needs `\r`.
         let mut crlf: LPooled<String> = LPooled::take();
-        let mut prev = '\0';
         for c in buf.as_str().chars() {
-            if c == '\n' && prev != '\r' {
+            if c == '\n' {
                 crlf.push('\r');
             }
             crlf.push(c);
-            prev = c;
         }
         guard(kind, &parsed, &crlf)?;
         return Ok(crlf);
@@ -508,19 +489,6 @@ fn guard(kind: SourceKind, parsed: &Parsed, out: &str) -> Result<()> {
             bail!(Refused(msg.as_str().into()))
         }
     };
-    // CR claude for claude: [risk/medium] This check is `Expr ==`, which is not
-    // syntactic for types. `TVar`'s `PartialEq` compares cells by binding, so any two
-    // unbound variables are equal, and every variable a parse makes is unbound.
-    // `FnArgKind`'s ignores a positional parameter's name, and `FnType`'s compares the
-    // quantifiers only through `constraint_view`. As a result, `|x: 'a, y: 'b| -> 'a x`
-    // and `|x: 'a, y: 'b| -> 'b x` compare equal, and so do `type T<'a, 'b> = ('a, 'b)`
-    // and `('b, 'a)`. A printer slip that renamed or swapped a variable would be
-    // written to disk, against this function's contract. No such printer bug is known
-    // today; the fn-type quantifier reconstruction is where one would come from. Also
-    // compare the two parses' canonical prints (each item under
-    // `format_with_flags(BitFlags::empty(), ..)`, which names every variable), or have
-    // `Ornaments` push each type's variable names, and pin it with a `refused` case
-    // that renames a variable. Found by reading; not run. (t-format-resolver-02)
     if let Some((was, now)) = parsed.difference(&reparsed) {
         let msg = format_compact!(
             "the formatted text says something else\nwas {was}\nnow {now}"
@@ -565,6 +533,8 @@ mod tests {
             "seqq t; flush(\n  // c\n  e\n) {\n  a;\n  c\n}\n",
             "select\n  // c\n  x {\n  _ => 2\n}\n",
             "mod m dynamic {\n  sig { val x: i64 };\n  source\n    // c\n    \"let x = 1\"\n};\nm::x\n",
+            "let x = [1, 2, 3];\nx[1..\n    // d\n    2]\n",
+            "let x = [1, 2, 3];\nx[1..\n    #[sync]\n    2]\n",
         ] {
             stable(SourceKind::Program, src);
         }
@@ -642,6 +612,10 @@ mod tests {
             "seq ({s with a: 2}).a + 1 { 1; 2 }",
             "seq ({ s with a: 2 }).a + 1 { 1; 2 }\n",
         );
+        // triggers and catch scrutinees ending in a bodyless impl stay parseable
+        stable(SourceKind::Program, "seq a ~ |x| impl Foo for i64 {} { 1 }");
+        stable(SourceKind::Program, "seq let p = a ~ |x| impl Foo for i64 {} { 1 }");
+        stable(SourceKind::Program, "select catch(e) impl Foo for i64 {} { _ => 1 }");
     }
 
     #[test]
@@ -721,6 +695,44 @@ mod tests {
             "delimiters",
         );
         refused(Program, "f(r\"a\")", "f(\"a\")", "delimiters");
+        // canonical print catches unbound tvar renames, explicit_throws, -0.0 and decimal scale
+        refused(
+            Program,
+            "|x: 'a, y: 'b| -> 'a x",
+            "|x: 'a, y: 'b| -> 'b x",
+            "says something else",
+        );
+        refused(
+            Program,
+            "type T<'a, 'b> = ('a, 'b); 1",
+            "type T<'a, 'b> = ('b, 'a); 1",
+            "says something else",
+        );
+        refused(
+            Interface,
+            "val f: fn(x: 'a, y: 'b) -> 'a",
+            "val f: fn(x: 'a, y: 'b) -> 'b",
+            "says something else",
+        );
+        refused(
+            Interface,
+            "val f: fn(x: i64) -> i64",
+            "val f: fn(y: i64) -> i64",
+            "says something else",
+        );
+        refused(
+            Program,
+            "let f: fn(x: i64) -> i64 throws _ = g; f",
+            "let f: fn(x: i64) -> i64 = g; f",
+            "says something else",
+        );
+        refused(Program, "let x = -0.0; x", "let x = 0.0; x", "says something else");
+        refused(
+            Program,
+            "let x = decimal:1.50; x",
+            "let x = decimal:1.5; x",
+            "says something else",
+        );
     }
 
     #[test]
@@ -802,6 +814,23 @@ mod tests {
             Interface,
             "use b::x; use a::{z, y}; val v: i64",
             "use a::{y, z};\nuse b::x;\nval v: i64\n",
+        );
+        // a single use statement whose items depend on each other stays unsplit
+        formats_to(
+            Program,
+            "use tui::text;\n{\n    use {gui::text, text::text as mk};\n    mk\n}\n",
+            "use tui::text;\n{ use {gui::text, text::text as mk}; mk }\n",
+        );
+        formats_to(Program, "use {a::b, b::c};\nc\n", "use {a::b, b::c};\nc\n");
+        formats_to(
+            Interface,
+            "use {gui::text, text::text as mk};\nval v: i64\n",
+            "use {gui::text, text::text as mk};\nval v: i64\n",
+        );
+        formats_to(
+            Program,
+            "mod m dynamic {\n    sig {\n        use {gui::text, text::text as mk};\n        val v: i64\n    };\n    source \"let v = 1\"\n};\nm::v\n",
+            "mod m dynamic {\n    sig { use {gui::text, text::text as mk}; val v: i64 };\n    source \"let v = 1\";\n};\n\nm::v\n",
         );
         let long = "use tui::{line, span, style, block::block, input_handler::{Event, on_press}, layout::{child, layout}, list::list}";
         formats_to(
@@ -1700,7 +1729,7 @@ mod tests {
     }
 
     // a hugged type argument leaves the columns of the closers after it,
-    // and a let's laid-out annotation those of its ` =`
+    // and laid-out annotations leave room for what follows on the same line
     #[test]
     fn type_hugs_fit_the_width() {
         use SourceKind::Program;
@@ -1710,10 +1739,36 @@ mod tests {
             for src in [
                 format!("let zz: Array<{{{a}: i64, b: i64}}> = [];\nzz"),
                 format!("type T = Array<`A({{{a}: i64}})>;\n1"),
+                format!("let h = |#d: Map<string, {{{a}: i64}}> = {{}}| 1;\nh()"),
             ] {
                 fits(&format_source(Program, &src, &cfg).unwrap(), DEFAULT_WIDTH);
                 stable(Program, &src);
             }
+        }
+        for n in 60..=72 {
+            let a = "a".repeat(n);
+            let src = format!(
+                "let v: [i64, Array<{{{a}: i64}}>] = 1;\n\
+                 select v {{ Array<{{{a}: i64}}> as q => 1, _ => 2 }}"
+            );
+            fits(&format_source(Program, &src, &cfg).unwrap(), DEFAULT_WIDTH);
+            stable(Program, &src);
+        }
+        // postfix suffix, select guard, map key, formal default and trait method
+        // default all leave room for their following tokens
+        for (width, src) in [
+            (20, "let c = aaaaaaaaa.b[cc]$;\nc\n"),
+            (30, "let r = select x { y if ggg(aaaaaa, bbbbbbb) => 1, _ => 2 };\nr\n"),
+            (24, "let m = {fff(aaaaa, bbbbbbb) => 1, x => 2};\nm\n"),
+            (40, "let f = |#selected_background: [null, Color] = null, x| x;\nf\n"),
+            (
+                44,
+                "trait T {\n    val show: fn(self, a: i64, b: i64) -> i64 = |s, a, b| a\n};\n1\n",
+            ),
+        ] {
+            let cfg = FormatConfig { width, ..FormatConfig::default() };
+            fits(&format_source(Program, src, &cfg).unwrap(), width);
+            stable(Program, src);
         }
     }
 

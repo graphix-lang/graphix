@@ -6,7 +6,7 @@ use crate::{
     },
     format_with_flags,
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::{AHashMap, AHashSet, AHasher};
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
 use bytes::Bytes;
@@ -19,6 +19,8 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
     fmt::{self, Write as _},
+    hash::{Hash, Hasher},
+    mem,
     path::PathBuf,
     pin::Pin,
     str::FromStr,
@@ -282,18 +284,11 @@ pub fn split_escaped(
 }
 
 /// Parse a GRAPHIX_MODPATH-style list (`scheme:payload,{...}`) into
-/// resolvers. `file:` is built in, other schemes look up `factories`,
-/// an entry with no registered scheme is a file path, read through
-/// `overrides`, and an empty entry (a trailing comma's) is nothing.
-// CR claude for claude: [doc-drift/low] The doc above says 'an entry with no registered
-// scheme is a file path', and book/src/shell.md says the same. The code skips, with a
-// warning, an entry whose scheme no factory reads (`modpath_skips_an_unread_scheme`
-// pins it), so `GRAPHIX_MODPATH=lib:mods` never searches the directory `lib:mods`.
-// Rewrite both to say that an entry with no scheme is a file path, that one whose
-// scheme no factory reads is skipped, and that `file:` is how to write a path whose
-// first component looks like a scheme. probe:
-// design/review-2026-11-16/repro/t-format-resolver-modpath-unregistered-scheme.sh
-// (t-format-resolver-06)
+/// resolvers. `file:` is built in, other schemes look up `factories`, an
+/// entry with no scheme is a file path (read through `overrides`), an entry
+/// whose scheme no factory reads is skipped with a warning, `file:` writes
+/// a path whose first component looks like a scheme, and an empty entry (a
+/// trailing comma's) is nothing.
 pub fn parse_modpath(
     factories: &AHashMap<ArcStr, ResolverFactory>,
     libstate: &mut crate::LibState,
@@ -1195,6 +1190,7 @@ impl<F: Future + Unpin> Future for Guarded<F> {
 /// first. A file is known by its canonical path, so a directory that
 /// links back into itself is a cycle; the names loaded stay as written.
 struct LoadChain {
+    hash: u64,
     source: Source,
     name: Name,
     prev: Option<Arc<LoadChain>>,
@@ -1210,6 +1206,18 @@ fn chain_source(source: &Source) -> Source {
     }
 }
 
+fn hash_source(source: &Source) -> u64 {
+    let mut h = AHasher::default();
+    mem::discriminant(source).hash(&mut h);
+    match source {
+        Source::File(p) => p.hash(&mut h),
+        Source::Netidx(p) => p.hash(&mut h),
+        Source::Vfs(s) => s.hash(&mut h),
+        Source::Program | Source::Unspecified => (),
+    }
+    h.finish()
+}
+
 impl LoadChain {
     /// The chain a load from `source` starts: the source itself, named by
     /// its file name, when it is one place.
@@ -1219,11 +1227,9 @@ impl LoadChain {
             Source::Netidx(p) => ArcStr::from(Path::basename(p)?),
             Source::Vfs(_) | Source::Program | Source::Unspecified => return None,
         };
-        Some(Arc::new(Self {
-            source: chain_source(source),
-            name: Name::from(name),
-            prev: None,
-        }))
+        let source = chain_source(source);
+        let hash = hash_source(&source);
+        Some(Arc::new(Self { hash, source, name: Name::from(name), prev: None }))
     }
 
     fn push(
@@ -1232,24 +1238,15 @@ impl LoadChain {
         name: &Name,
     ) -> Result<Arc<Self>> {
         let source = &chain_source(source);
+        let hash = hash_source(source);
         let mut cur = chain.as_ref();
         while let Some(c) = cur {
-            // CR claude for claude: [perf/low] Resolving a chain of nested module files
-            // is cubic in its length: `--check` of 250 files takes 0.14 s, 500 files
-            // 0.84 s, 1000 files 6.0 s (each `m.gx` holds `mod m;`, its module in
-            // `m/m.gx`). Each push canonicalizes the new file (a realpath over a path
-            // as long as the chain), and this check compares it with every link by
-            // `Source::eq`, a path compare as long as the chain. Fix: store a hash of
-            // each link's canonical source in `LoadChain` and compare hashes before
-            // paths, so a push costs one canonicalize and a pass of integer compares.
-            // probe: design/review-2026-11-16/repro/x-stack-module-chain-cubic.sh
-            // (x-stack-04)
-            if c.source == *source {
+            if c.hash == hash && c.source == *source {
                 let mut names: SmallVec<[&ArcStr; 4]> = SmallVec::new();
                 let mut back = chain.as_ref();
                 while let Some(b) = back {
                     names.push(&b.name.name);
-                    if b.source == *source {
+                    if b.hash == hash && b.source == *source {
                         break;
                     }
                     back = b.prev.as_ref();
@@ -1263,6 +1260,7 @@ impl LoadChain {
             cur = c.prev.as_ref();
         }
         Ok(Arc::new(LoadChain {
+            hash,
             source: source.clone(),
             name: name.clone(),
             prev: chain.clone(),
@@ -1539,6 +1537,25 @@ mod test {
             format!("{err:#}").contains("`mylib` is the name of a package"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn load_chain_detects_cycles_with_cached_hashes() {
+        let mut chain = LoadChain::root(&Source::Netidx(Path::from("/m0")));
+        let mut path = String::from("/m0");
+        for i in 1..=200 {
+            path.push_str(&format!("/m{i}"));
+            let src = Source::Netidx(Path::from(ArcStr::from(path.as_str())));
+            let name = Name::from(ArcStr::from(format!("m{i}")));
+            chain = Some(LoadChain::push(&chain, &src, &name).unwrap());
+        }
+        let target = Source::Netidx(Path::from("/m0/m1/m2"));
+        let err = LoadChain::push(&chain, &target, &Name::from(literal!("m2")))
+            .err()
+            .expect("cycle")
+            .to_string();
+        assert!(err.starts_with("import cycle: m2 -> m3 ->"), "{err}");
+        assert!(err.contains("-> m200 -> m2 ("), "{err}");
     }
 }
 

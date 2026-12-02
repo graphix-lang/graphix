@@ -311,21 +311,6 @@ fn decorations() -> impl Strategy<Value = Option<Arc<Decorations>>> {
 /// `inner` with decorations above it. Legal only where the parser captures
 /// decorations: an expression position or a select arm, impl method or
 /// struct field head. Decorating an operand is a parse error.
-// CR claude for claude: [test-gap/medium] The generator decorates only block items,
-// struct and `with` fields, a select's scrutinee, guards and arms, seq statements and
-// clauses, impl methods and a dynamic module's source. Every other child the parser
-// reads through expr_knot takes comments and attributes above it too, and no round trip
-// ever generates one there: array, list, tuple and variant elements, call/any/never
-// arguments, map keys and values, index and slice bounds, the operand of `T(..)` and
-// `cast<T>(..)`, a let's or connect's value, a lambda's body and defaults, a catch
-// handler, try/with statements. That is how the ArraySlice layout that writes a
-// decorated end bound after `..` got past every pp_round_trip. Fix: wrap those children
-// in `decorated(..)` in array!, list_lit!, tuple!, variant!, apply!, any!, never!,
-// map!, arrayref!, arrayslice!, mapref!, construct!, typecast!, bind!, connect!,
-// catch_stmt!, lambda! and seq_item!'s try/with, leaving operator operands and postfix
-// sources bare. probe: design/review-2026-11-16/repro/tests-expr-slice-end-comment.gx
-// (a sweep of these positions through graphix fmt found that one failure).
-// (tests-expr-02)
 fn decorated(inner: impl Strategy<Value = Expr>) -> impl Strategy<Value = Expr> {
     (inner, decorations()).prop_map(|(mut e, dec)| {
         e.dec = dec;
@@ -1178,12 +1163,16 @@ macro_rules! tupleref {
 
 macro_rules! bind {
     ($inner:expr) => {
-        ($inner, any::<bool>(), structure_pattern_no_or(), option::of(typexp())).prop_map(
-            |(value, rec, p, typ)| {
+        (
+            decorated($inner),
+            any::<bool>(),
+            structure_pattern_no_or(),
+            option::of(typexp()),
+        )
+            .prop_map(|(value, rec, p, typ)| {
                 ExprKind::Bind(Arc::new(BindExpr { rec, pattern: p, value, typ }))
                     .to_expr_nopos()
-            },
-        )
+            })
     };
 }
 
@@ -1217,7 +1206,7 @@ macro_rules! qop {
 
 macro_rules! catch_stmt {
     ($inner:expr) => {
-        (random_fname(), option::of(typexp()), $inner).prop_map(
+        (random_fname(), option::of(typexp()), decorated($inner)).prop_map(
             |(bind, constraint, handler)| {
                 ExprKind::Catch(Arc::new(CatchExpr {
                     bind: bind.into(),
@@ -1233,7 +1222,7 @@ macro_rules! catch_stmt {
 
 macro_rules! arrayslice {
     ($inner:expr) => {
-        ($inner, option::of($inner), option::of($inner)).prop_map(
+        ($inner, option::of(decorated($inner)), option::of(decorated($inner))).prop_map(
             |(source, start, end)| {
                 ExprKind::ArraySlice {
                     source: Arc::new(source),
@@ -1250,7 +1239,7 @@ macro_rules! apply {
     ($inner:expr) => {
         (
             $inner,
-            collection::vec((option::of(random_fname()), $inner), (0, 10)),
+            collection::vec((option::of(random_fname()), decorated($inner)), (0, 10)),
             trailers(),
         )
             .prop_map(|(f, mut args, trailers)| {
@@ -1267,10 +1256,12 @@ macro_rules! apply {
 
 macro_rules! any {
     ($inner:expr) => {
-        (collection::vec($inner, (0, 10)), trailers()).prop_map(|(mut args, trailers)| {
-            trailers.on(args.iter_mut());
-            ExprKind::Any { args: Arc::from(args) }.to_expr_nopos()
-        })
+        (collection::vec(decorated($inner), (0, 10)), trailers()).prop_map(
+            |(mut args, trailers)| {
+                trailers.on(args.iter_mut());
+                ExprKind::Any { args: Arc::from(args) }.to_expr_nopos()
+            },
+        )
     };
 }
 
@@ -1300,13 +1291,13 @@ macro_rules! seq_item {
             until_stmt!($inner.clone()),
             (
                 collection::vec(
-                    prop_oneof![until_stmt!($inner.clone()), $inner.clone()],
+                    decorated(prop_oneof![until_stmt!($inner.clone()), $inner.clone()]),
                     1..4
                 ),
                 prop_oneof![Just(ArcStr::from("_")), random_fname()],
                 option::of(typexp()),
                 collection::vec(
-                    prop_oneof![until_stmt!($inner.clone()), $inner.clone()],
+                    decorated(prop_oneof![until_stmt!($inner.clone()), $inner.clone()]),
                     1..4
                 ),
             )
@@ -1360,7 +1351,7 @@ macro_rules! lambda {
                     random_fname(),
                     structure_pattern_no_or(),
                     option::of(typexp()),
-                    option::of($inner),
+                    option::of(decorated($inner)),
                 ),
                 (0, 10),
             ),
@@ -1369,7 +1360,7 @@ macro_rules! lambda {
             collection::vec((random_fname(), bound(typexp())), (0, 4)),
             option::of(typexp()),
             option::of(random_fname()),
-            $inner,
+            decorated($inner),
         )
             .prop_map(
                 |(mut args, vargs, rtype, constraints, throws, builtin, body)| {
@@ -1449,7 +1440,7 @@ macro_rules! structure {
 
 macro_rules! variant {
     ($inner:expr) => {
-        (typart(), collection::vec($inner, (0, 10)), trailers()).prop_map(
+        (typart(), collection::vec(decorated($inner), (0, 10)), trailers()).prop_map(
             |(tag, mut a, trailers)| {
                 trailers.on(a.iter_mut());
                 ExprKind::Variant { tag, args: Arc::from_iter(a) }.to_expr_nopos()
@@ -1460,7 +1451,7 @@ macro_rules! variant {
 
 macro_rules! construct {
     ($inner:expr) => {
-        (typart(), $inner).prop_map(|(name, a)| {
+        (typart(), decorated($inner)).prop_map(|(name, a)| {
             ExprKind::Construct { name: ModPath::from([name]), arg: Arc::new(a) }
                 .to_expr_nopos()
         })
@@ -1469,7 +1460,7 @@ macro_rules! construct {
 
 macro_rules! connect {
     ($inner:expr) => {
-        ($inner, any::<bool>(), modpath()).prop_map(|(e, deref, n)| {
+        (decorated($inner), any::<bool>(), modpath()).prop_map(|(e, deref, n)| {
             ExprKind::Connect {
                 name: n,
                 at: WrittenAt::NOWHERE,
@@ -1483,7 +1474,7 @@ macro_rules! connect {
 
 macro_rules! arrayref {
     ($inner:expr) => {
-        ($inner, $inner).prop_map(|(source, i)| {
+        ($inner, decorated($inner)).prop_map(|(source, i)| {
             ExprKind::ArrayRef { source: Arc::new(source), i: Arc::new(i) }
                 .to_expr_nopos()
         })
@@ -1492,7 +1483,7 @@ macro_rules! arrayref {
 
 macro_rules! mapref {
     ($inner:expr) => {
-        ($inner, $inner).prop_map(|(source, key)| {
+        ($inner, decorated($inner)).prop_map(|(source, key)| {
             ExprKind::MapRef { source: Arc::new(source), key: Arc::new(key) }
                 .to_expr_nopos()
         })
@@ -1501,7 +1492,7 @@ macro_rules! mapref {
 
 macro_rules! typecast {
     ($inner:expr) => {
-        ($inner, typexp()).prop_map(|(expr, typ)| {
+        (decorated($inner), typexp()).prop_map(|(expr, typ)| {
             ExprKind::TypeCast { expr: Arc::new(expr), typ: Arc::new(typ) }
                 .to_expr_nopos()
         })
@@ -1510,51 +1501,55 @@ macro_rules! typecast {
 
 macro_rules! never {
     ($inner:expr) => {
-        (collection::vec($inner, 0..3), option::of(typexp()), trailers()).prop_map(
-            |(mut args, typ, trailers)| {
+        (collection::vec(decorated($inner), 0..3), option::of(typexp()), trailers())
+            .prop_map(|(mut args, typ, trailers)| {
                 trailers.on(args.iter_mut());
                 ExprKind::Never { typ: typ.map(Arc::new), args: Arc::from(args) }
                     .to_expr_nopos()
-            },
-        )
+            })
     };
 }
 
 macro_rules! array {
     ($inner:expr) => {
-        (collection::vec($inner, (0, 10)), trailers()).prop_map(|(mut a, trailers)| {
-            trailers.on(a.iter_mut());
-            ExprKind::Array { args: Arc::from_iter(a) }.to_expr_nopos()
-        })
-    };
-}
-
-macro_rules! list_lit {
-    ($inner:expr) => {
-        (collection::vec($inner, (0, 10)), trailers()).prop_map(|(mut a, trailers)| {
-            trailers.on(a.iter_mut());
-            ExprKind::List { args: Arc::from_iter(a) }.to_expr_nopos()
-        })
-    };
-}
-
-macro_rules! map {
-    ($inner:expr) => {
-        (collection::vec(($inner, $inner), (0, 10)), trailers()).prop_map(
+        (collection::vec(decorated($inner), (0, 10)), trailers()).prop_map(
             |(mut a, trailers)| {
-                trailers.on(a.iter_mut().map(|(_, v)| v));
-                ExprKind::Map { args: Arc::from_iter(a) }.to_expr_nopos()
+                trailers.on(a.iter_mut());
+                ExprKind::Array { args: Arc::from_iter(a) }.to_expr_nopos()
             },
         )
     };
 }
 
+macro_rules! list_lit {
+    ($inner:expr) => {
+        (collection::vec(decorated($inner), (0, 10)), trailers()).prop_map(
+            |(mut a, trailers)| {
+                trailers.on(a.iter_mut());
+                ExprKind::List { args: Arc::from_iter(a) }.to_expr_nopos()
+            },
+        )
+    };
+}
+
+macro_rules! map {
+    ($inner:expr) => {
+        (collection::vec((decorated($inner), decorated($inner)), (0, 10)), trailers())
+            .prop_map(|(mut a, trailers)| {
+                trailers.on(a.iter_mut().map(|(_, v)| v));
+                ExprKind::Map { args: Arc::from_iter(a) }.to_expr_nopos()
+            })
+    };
+}
+
 macro_rules! tuple {
     ($inner:expr) => {
-        (collection::vec($inner, (2, 10)), trailers()).prop_map(|(mut a, trailers)| {
-            trailers.on(a.iter_mut());
-            ExprKind::Tuple { args: Arc::from_iter(a) }.to_expr_nopos()
-        })
+        (collection::vec(decorated($inner), (2, 10)), trailers()).prop_map(
+            |(mut a, trailers)| {
+                trailers.on(a.iter_mut());
+                ExprKind::Tuple { args: Arc::from_iter(a) }.to_expr_nopos()
+            },
+        )
     };
 }
 
@@ -1695,14 +1690,15 @@ fn undecorated_sigitem() -> impl Strategy<Value = SigItem> {
     ]
 }
 
-// CR claude for claude: [test-gap/low] check_trait compares a method's name, doc,
-// comments, eol, receiver, type and default, but not its attributes, and trait_decl!
-// puts #[pure] on about half the methods it generates. A printer or parser that
-// dropped, doubled or moved a method's #[pure]/#[sync] (node/traits.rs reads them as
-// what every impl must satisfy) passes expr_round_trip and every pp_round_trip; only
-// the formatter's ornament guard would notice, at a user's file. Fix: compare m0.attrs
-// with m1.attrs by name and arguments, through one helper shared with check_dec. Found
-// by reading; not run. (tests-expr-03)
+fn check_attrs(a0: &[Attr], a1: &[Attr]) -> bool {
+    a0.len() == a1.len()
+        && a0.iter().zip(a1.iter()).all(|(a0, a1)| {
+            a0.name == a1.name
+                && a0.args.len() == a1.args.len()
+                && a0.args.iter().zip(a1.args.iter()).all(|(e0, e1)| check(e0, e1))
+        })
+}
+
 fn check_trait(t0: &TraitExpr, t1: &TraitExpr) -> bool {
     (t0.name == t1.name)
         && (t0.sealed == t1.sealed)
@@ -1714,6 +1710,7 @@ fn check_trait(t0: &TraitExpr, t1: &TraitExpr) -> bool {
                 && (m0.doc == m1.doc)
                 && (m0.comments.lines() == m1.comments.lines())
                 && (m0.eol.text() == m1.eol.text())
+                && check_attrs(&m0.attrs, &m1.attrs)
                 && (m0.self_index == m1.self_index)
                 && (check_type(&Type::Fn(m0.typ.clone()), &Type::Fn(m1.typ.clone())))
                 && match (&m0.default, &m1.default) {
@@ -2336,16 +2333,7 @@ fn check_dec(d0: &Option<Arc<Decorations>>, d1: &Option<Arc<Decorations>>) -> bo
             (d0.comments == d1.comments)
                 && (d0.eol == d1.eol)
                 && (d0.below == d1.below)
-                && (d0.attrs.len() == d1.attrs.len())
-                && d0.attrs.iter().zip(d1.attrs.iter()).all(|(a0, a1)| {
-                    a0.name == a1.name
-                        && a0.args.len() == a1.args.len()
-                        && a0
-                            .args
-                            .iter()
-                            .zip(a1.args.iter())
-                            .all(|(e0, e1)| check(e0, e1))
-                })
+                && check_attrs(&d0.attrs, &d1.attrs)
         }
         _ => false,
     }
@@ -2708,19 +2696,10 @@ fn operands_ending_in_a_lambda_print_in_parens() {
 fn generated_trees_are_often_undecorated() {
     use proptest::{strategy::ValueTree, test_runner::TestRunner};
     let (strategy, mut runner) = (expr(), TestRunner::deterministic());
-    // CR claude for claude: [test-gap/low] This calls a tree bare when no node has
-    // `dec`, but what keeps a tree off one line is print::decorated under
-    // PrintFlag::AsWritten. That also counts a trait method's comments, doc, eol and
-    // attributes (trait_decl! gives most methods one), a trait's or impl's comments
-    // below, a typedef's notes and an interface item's comments, none of which live in
-    // `dec`. The test can therefore pass while few generated trees print flat, the
-    // condition its doc says it guards. Fix: count
-    // `format_with_flags(PrintFlag::AsWritten, || !print::decorated(&e))`. Found by
-    // reading; not run. (tests-expr-05)
     let bare = (0..400)
         .filter(|_| {
             let e = strategy.new_tree(&mut runner).expect("a tree").current();
-            e.fold(true, &mut |bare, e| bare && e.dec.is_none())
+            format_with_flags(PrintFlag::AsWritten, || !print::decorated(&e))
         })
         .count();
     assert!(bare >= 120, "{bare} of 400 trees undecorated");
@@ -3141,15 +3120,7 @@ mod tree_sitter_compat {
                 "i64:4/i64:2",
                 "(binary_expression (type_ascription (primitive_type) (literal (number))) (type_ascription",
             ),
-            // CR claude for claude: [test-gap/low] `bytes:AQID==` is not a Graphix
-            // program: the parser refuses it ("base64 decode failed", the padding is
-            // extra), so this case pins tree-sitter's reading of text the language does
-            // not have; `bytes:AQID` is the literal meant. Nothing in ts_tree_shapes
-            // checks that the parser takes its sources; assert parser_takes(src) in the
-            // loop, as ts_accepts_what_the_parser_does does. probe:
-            // design/review-2026-11-16/repro/tests-expr-bytes-fixture.gx
-            // (tests-expr-04)
-            ("bytes:AQID==", "(type_ascription (primitive_type))"),
+            ("bytes:AQID", "(type_ascription (primitive_type))"),
             // an annotation keeps the binding; a primitive is a primitive
             ("let x: Foo = 1", "(let_binding pattern: (structure_pattern (pattern_bind"),
             ("|e: Event| e", "(lambda_param (structure_pattern (pattern_bind"),
@@ -3170,6 +3141,7 @@ mod tree_sitter_compat {
             // a tight `{` after a body's map access still opens the body
             ("select m{k} { _ => 1 }", "(select value: (map_ref"),
         ] {
+            assert!(parser_takes(src), "{src}: parser refused a tree-sitter shape");
             let tree = parser.parse(src, None).unwrap();
             let sexp = tree.root_node().to_sexp();
             assert!(sexp.contains(shape), "{src}: expected {shape} in {sexp}");
