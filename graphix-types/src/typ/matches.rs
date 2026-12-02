@@ -298,21 +298,10 @@ impl Type {
                     .collect::<Result<AndAc>>()?
                     .0;
             // one definition at parameters that are apart may still share
-            // a value, the empty array of each: its expansions say
-            // CR claude for claude: [bug/high] Outside `shared`, two applications of
-            // one definition whose parameters are apart are answered apart without
-            // their expansions, though a member that holds no parameter is a value of
-            // both: over `type T<'a> = [`K('a), null]; type W<'a> = `W(T<'a>)`,
-            // `W<i64>` and `W<string>` share `W(null)`. The arm `[W<i64>, `W(i64)] as
-            // v` over `[W<string>, `W(i64)]` then types `v` as `W(i64)`, takes
-            // `W(null)` at run time, and fused code answers 1 where the node-walk logs
-            // "can't add null"; the same test written `W(T<i64>)` is typed with the
-            // null. Return here only on a true and let a false fall to the expansion
-            // arm, as `shared` does. probe:
-            // design/review-2026-11-16/repro/t-contains-b-could-match-same-definition-apart.gx
-            // (t-contains-b-02)
-            if alike || !hist.shared {
-                return Ok(alike);
+            // a value (a parameter-free member or empty collection): its
+            // expansions say
+            if alike {
+                return Ok(true);
             }
         }
         match (self, t) {
@@ -974,5 +963,25 @@ mod tests {
                 "{n}: {pairs} {steps}"
             );
         }
+    }
+
+    #[test]
+    fn same_definition_at_apart_params_checks_expansion() {
+        let (env, _) = typed(
+            &[
+                ("T<'a>", "[`K('a), null]"),
+                ("W<'a>", "`W(T<'a>)"),
+                ("Box<'a>", "{ v: 'a }"),
+                ("Rec<'a>", "[`Cons('a, Rec<'a>), `Nil]"),
+                ("Stream<'a>", "`Step('a, Stream<'a>)"),
+            ],
+            "null",
+        );
+        let ty = |s: &str| parsed(&env, s);
+        assert!(ty("W<i64>").could_match(&env, &ty("W<string>")).unwrap());
+        assert!(ty("T<i64>").could_match(&env, &ty("T<string>")).unwrap());
+        assert!(ty("Rec<i64>").could_match(&env, &ty("Rec<string>")).unwrap());
+        assert!(!ty("Box<i64>").could_match(&env, &ty("Box<string>")).unwrap());
+        assert!(!ty("Stream<i64>").could_match(&env, &ty("Stream<string>")).unwrap());
     }
 }

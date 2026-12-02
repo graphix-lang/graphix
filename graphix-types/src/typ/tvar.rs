@@ -2661,23 +2661,6 @@ impl TVar {
     }
 
     /// Add a conjunct to this var's cell constraints (deduped).
-    // CR claude for claude: [bug/high] Nothing checks that a conjunct added here does
-    // not reach the cell itself under a constructor: `narrow_cell` skips one that holds
-    // the cell bare (`holds_cell`), and `require_bounds` and `add_body_bound` check
-    // nothing. `Type::require_singleton` hands an open union member the known member
-    // beside it (`[z, Array<z>]` gives z the conjunct `Array<z>`), and
-    // `TypeRef::hold_bounds_of` a typedef parameter's bound over the same variable
-    // (`T<'x, 'x>` over `type T<'p: Array<'q>, 'q>`). The definition is accepted, and a
-    // call's check binds the cell to an array of itself and allocates until it is
-    // killed (6 GB in under a second). Refuse a conjunct whose `cycle_toward` the cell
-    // is `Cycle::Constructor`: as the infinite type from `add_body_bound`, and by
-    // `mark_cycle_refused` where a bind hands it. probe:
-    // design/review-2026-11-16/repro/t-tvar-a-self-conjunct-oom.sh (t-tvar-a-02)
-    // 2026-11-21 claude: require_bounds and require_singleton are deleted (no bind
-    // hands a predicate). Re-probed: no run grows; singleton_call is refused
-    // ('[Array<..>, Array<Array<..>>] is more than one type, where Singleton asks for
-    // one'), typedef_call is accepted (exit 0); both definitions still check where the
-    // probe expects 'cannot infer a finite type here'.
     pub fn add_cell_constraint(&self, c: Type) {
         let cell = self.cell();
         let existing: SmallVec<[Type; 1]> = cell.read().above.declared().into();
@@ -2770,9 +2753,23 @@ impl TVar {
         Ok((!lacking.is_empty()).then(|| v.undeclared_bound(env, &lacking)))
     }
 
+    /// Refuse a conjunct that reaches this cell under a constructor: no
+    /// finite type satisfies `self ⊆ C<..self..>`.
+    pub(super) fn check_finite_conjunct(&self, env: &Env, c: &Type) -> Result<()> {
+        c.seed_refs(env);
+        if cycle_toward(&self.cell(), c, Toward::Above) == Some(Cycle::Constructor) {
+            return Err(super::contains::InfiniteType.into());
+        }
+        Ok(())
+    }
+
     /// Add the conjunct `c` a body needs of the cell: the variable of a
     /// definition being checked takes none its signature does not declare.
     pub fn add_body_bound(&self, env: &Env, c: Type) -> Result<()> {
+        if matches!(&c, Type::TVar(u) if u.same_cell(self)) {
+            return Ok(());
+        }
+        self.check_finite_conjunct(env, &c)?;
         if !self.declared_here() {
             self.add_cell_constraint(c);
             return Ok(());
@@ -5604,6 +5601,22 @@ mod tests {
             w[0].add_cell_constraint(array_of(&w[1]))
         }
         cells
+    }
+
+    #[test]
+    fn add_body_bound_refuses_constructor_cycle() {
+        let env = Env::default();
+        let x = TVar::empty_named(literal!("x"));
+        let err = x.add_body_bound(&env, array_of(&x)).unwrap_err();
+        assert!(err.is::<super::super::contains::InfiniteType>(), "{err}");
+        let y = TVar::empty_named(literal!("y"));
+        x.add_body_bound(&env, array_of(&y)).unwrap();
+        let err = y.add_body_bound(&env, array_of(&x)).unwrap_err();
+        assert!(err.is::<super::super::contains::InfiniteType>(), "{err}");
+        // a bare reflexive bound is finite and skipped
+        let z = TVar::empty_named(literal!("z"));
+        z.add_body_bound(&env, Type::TVar(z.clone())).unwrap();
+        assert!(z.cell_above().is_empty());
     }
 
     /// A var a merge left forwarding to another cell is that cell to an

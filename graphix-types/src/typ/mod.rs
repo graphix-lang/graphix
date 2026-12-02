@@ -1787,7 +1787,12 @@ impl TypeRef {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
             match arg.open_cell(env) {
-                Some(tv) => tv.add_cell_constraint(bound),
+                Some(tv) => {
+                    if !matches!(&bound, Type::TVar(u) if u.same_cell(&tv)) {
+                        tv.check_finite_conjunct(env, &bound)?;
+                        tv.add_cell_constraint(bound);
+                    }
+                }
                 None if !arg.has_unbound() && !bound.has_unbound() => {
                     bound.check_contains(env, arg)?
                 }

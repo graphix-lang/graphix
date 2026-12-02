@@ -287,3 +287,72 @@ run!(
     ));
     FuseExpect::Jit
 );
+
+// Two applications of one typedef at apart parameters still match when their
+// expansions share a parameter-free member.
+const COULD_MATCH_SAME_DEF_APART_PARAMS_REFUSED: &str = r#"
+{
+    type T<'a> = [`K('a), null];
+    type W<'a> = `W(T<'a>);
+    let f = |x: [W<string>, `W(i64)]| select x {
+        [W<i64>, `W(i64)] as v => select v { `W(n) => n + 1 },
+        W<string> as _ => 0
+    };
+    f(`W(null))
+}
+"#;
+
+run!(
+    could_match_same_def_apart_params_refused,
+    COULD_MATCH_SAME_DEF_APART_PARAMS_REFUSED,
+    refused("type mismatch i64 does not contain [i64, null]");
+    FuseExpect::None
+);
+
+const COULD_MATCH_SAME_DEF_APART_PARAMS_TAKES_SHARED: &str = r#"
+{
+    type T<'a> = [`K('a), null];
+    type W<'a> = `W(T<'a>);
+    let f = |x: W<string>| select x { W<i64> as _ => 1, _ => 2 };
+    (f(`W(null)), f(`W(`K("hi"))))
+}
+"#;
+
+run!(
+    could_match_same_def_apart_params_takes_shared,
+    COULD_MATCH_SAME_DEF_APART_PARAMS_TAKES_SHARED,
+    is(Value::Array([Value::I64(1), Value::I64(2)].into_iter().collect()));
+    FuseExpect::None
+);
+
+// Applying a typedef whose parameter bound creates a constructor cycle on a
+// variable is refused as an infinite type.
+const TYPEDEF_SELF_CONJUNCT_CYCLE_DEF: &str = r#"
+{
+    type T<'p: Array<'q>, 'q> = {a: 'p, b: 'q};
+    let f = |z: 'x| -> T<'x, 'x> {a: z, b: z};
+    1
+}
+"#;
+
+run!(
+    typedef_self_conjunct_cycle_def_refused,
+    TYPEDEF_SELF_CONJUNCT_CYCLE_DEF,
+    refused("cannot infer a finite type here");
+    FuseExpect::None
+);
+
+const TYPEDEF_MUTUAL_CONJUNCT_CYCLE_DEF: &str = r#"
+{
+    type T<'p: Array<'q>, 'q> = {a: 'p, b: 'q};
+    let f = |x: 'x, y: 'y| -> (T<'x, 'y>, T<'y, 'x>) ({a: x, b: y}, {a: y, b: x});
+    1
+}
+"#;
+
+run!(
+    typedef_mutual_conjunct_cycle_def_refused,
+    TYPEDEF_MUTUAL_CONJUNCT_CYCLE_DEF,
+    refused("cannot infer a finite type here");
+    FuseExpect::None
+);
