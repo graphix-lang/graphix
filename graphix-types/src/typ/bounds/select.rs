@@ -4,17 +4,21 @@
 //! arm leaves must be nothing. A pattern tests only what is written in it,
 //! and a test admits what the run time cannot tell from it.
 
-use super::{Solving, alike, deep, open, placed, rep, shallow, union_of};
+use super::{
+    ChainStatus, Chained, Solving, Use, alike, chain_payload, chain_status,
+    chain_struct_ambiguous, chain_var_ambiguous, deep, open, placed, rep, shallow,
+    union_of,
+};
 use crate::{
     env::Env,
     expr::{At, Expr, WrittenAt},
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, TVar, Type, cast::Indiscernible, node_addr,
+        AbstractId, Bound, TVar, Type, TypeRef, cast::Indiscernible, node_addr,
         setops::strictly_identical,
     },
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
@@ -1557,6 +1561,291 @@ impl Solving {
         Ok(())
     }
 
+    /// Whether routing `whole` through select `id` reaches an `ErrChain`
+    /// whose payload is undecided (returns `Ok(true)` to wait) or ambiguous
+    /// (returns `Err`). Checks both top-level `whole` (which `expand`
+    /// unfolds unconditionally) and any nested `ErrChain` matched by a
+    /// structural pattern.
+    fn select_chain_waits(&self, env: &Env, id: usize, whole: &Type) -> Result<bool> {
+        fn check_chain(env: &Env, p: &Type) -> Result<bool> {
+            match chain_status(env, p)? {
+                ChainStatus::AmbiguousVar(v) => Err(chain_var_ambiguous(&v)),
+                ChainStatus::AmbiguousStruct => Err(chain_struct_ambiguous()),
+                ChainStatus::Undecided => Ok(true),
+                ChainStatus::Always
+                | ChainStatus::NeverConcrete
+                | ChainStatus::NeverVar(_) => Ok(false),
+            }
+        }
+
+        fn check_top(env: &Env, t: &Type, seen: &mut AHashSet<Type>) -> Result<bool> {
+            ensure_sufficient(|| {
+                let t = shallow(t);
+                if let Some(p) = chain_payload(env, &t) {
+                    return check_chain(env, &p);
+                }
+                match &t {
+                    Type::App(c, x) => match Type::app_filled(c, x) {
+                        Some(body) => check_top(env, &body, seen),
+                        None => Ok(false),
+                    },
+                    Type::Set(ms) => {
+                        for m in ms.iter() {
+                            if check_top(env, m, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    Type::Ref(_) => {
+                        if !seen.insert(t.clone()) {
+                            return Ok(false);
+                        }
+                        match t.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
+                            Some(body) => check_top(env, &body, seen),
+                            None => Ok(false),
+                        }
+                    }
+                    _ => Ok(false),
+                }
+            })
+        }
+
+        fn check_test(
+            env: &Env,
+            ty: &Type,
+            t: &Type,
+            seen: &mut AHashSet<(Type, Type)>,
+        ) -> Result<bool> {
+            ensure_sufficient(|| {
+                let (ty, t) = (shallow(ty), shallow(t));
+                if matches!(ty, Type::Any) {
+                    return Ok(false);
+                }
+                if let Type::App(c, x) = &ty {
+                    return match Type::app_filled(c, x) {
+                        Some(body) => check_test(env, &body, &t, seen),
+                        None => Ok(false),
+                    };
+                }
+                if let Type::App(c, x) = &t {
+                    return match Type::app_filled(c, x) {
+                        Some(body) => check_test(env, &ty, &body, seen),
+                        None => Ok(false),
+                    };
+                }
+                match (&ty, &t) {
+                    (_, Type::Set(ms)) => {
+                        for m in ms.iter() {
+                            if check_test(env, &ty, m, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (Type::Set(ys), _) => {
+                        for y in ys.iter() {
+                            if check_test(env, y, &t, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (_, Type::Ref(_)) => {
+                        if let Some(p) = chain_payload(env, &t)
+                            && check_chain(env, &p)?
+                        {
+                            return Ok(true);
+                        }
+                        if !seen.insert((ty.clone(), t.clone())) {
+                            return Ok(false);
+                        }
+                        match t.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
+                            Some(body) => check_test(env, &ty, &body, seen),
+                            None => Ok(false),
+                        }
+                    }
+                    (Type::Ref(_), _) => {
+                        if !seen.insert((ty.clone(), t.clone())) {
+                            return Ok(false);
+                        }
+                        match ty.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
+                            Some(body) => check_test(env, &body, &t, seen),
+                            None => Ok(false),
+                        }
+                    }
+                    (Type::Error(ey), Type::Error(et))
+                    | (Type::Array(ey), Type::Array(et))
+                    | (Type::List(ey), Type::List(et))
+                    | (Type::ByRef(_, ey), Type::ByRef(_, et)) => {
+                        check_test(env, ey, et, seen)
+                    }
+                    (Type::Map(ym), Type::Map(tm)) => {
+                        Ok(check_test(env, &ym.key, &tm.key, seen)?
+                            || check_test(env, &ym.value, &tm.value, seen)?)
+                    }
+                    (Type::Tuple(ys), Type::Tuple(ts)) if ys.len() == ts.len() => {
+                        for (y, x) in ys.iter().zip(ts.iter()) {
+                            if check_test(env, y, x, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (Type::Variant(ytag, ys, _), Type::Variant(ttag, ts, _))
+                        if ytag == ttag && ys.len() == ts.len() =>
+                    {
+                        for (y, x) in ys.iter().zip(ts.iter()) {
+                            if check_test(env, y, x, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (Type::Struct(ys), Type::Struct(ts)) => {
+                        for (n, y, _) in ys.iter() {
+                            if let Some((_, x, _)) = ts.iter().find(|(m, ..)| m == n)
+                                && check_test(env, y, x, seen)?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (
+                        Type::Abstract { id: yid, params: yparams },
+                        Type::Abstract { id: tid, params: tparams },
+                    ) if yid == tid => {
+                        match (rep(env, yid, yparams), rep(env, tid, tparams)) {
+                            (Some(ybody), Some(tbody)) => {
+                                check_test(env, &ybody, &tbody, seen)
+                            }
+                            _ => Ok(false),
+                        }
+                    }
+                    _ => Ok(false),
+                }
+            })
+        }
+
+        fn check_pat(
+            env: &Env,
+            pat: &Pat,
+            t: &Type,
+            seen: &mut AHashSet<Type>,
+        ) -> Result<bool> {
+            ensure_sufficient(|| {
+                let t = shallow(t);
+                if let Type::App(c, x) = &t {
+                    return match Type::app_filled(c, x) {
+                        Some(body) => check_pat(env, pat, &body, seen),
+                        None => Ok(false),
+                    };
+                }
+                match (pat, &t) {
+                    (Pat::Any(_), _) => Ok(false),
+                    (Pat::Whole(_, p), _) => check_pat(env, p, &t, seen),
+                    (Pat::Test(ty, p), _) => {
+                        let mut test_seen: LPooled<AHashSet<(Type, Type)>> =
+                            LPooled::take();
+                        if check_test(env, ty, &t, &mut test_seen)? {
+                            return Ok(true);
+                        }
+                        check_pat(env, p, &t, seen)
+                    }
+                    (Pat::Or(ps), _) => {
+                        for p in ps.iter() {
+                            if check_pat(env, p, &t, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (_, Type::Set(ms)) => {
+                        for m in ms.iter() {
+                            if check_pat(env, pat, m, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (_, Type::Ref(_)) => {
+                        if let Some(p) = chain_payload(env, &t)
+                            && check_chain(env, &p)?
+                        {
+                            return Ok(true);
+                        }
+                        if !seen.insert(t.clone()) {
+                            return Ok(false);
+                        }
+                        match t.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
+                            Some(body) => check_pat(env, pat, &body, seen),
+                            None => Ok(false),
+                        }
+                    }
+                    (Pat::Abs(_, aid, p), Type::Abstract { id: have, params })
+                        if aid == have =>
+                    {
+                        match rep(env, have, params) {
+                            Some(body) => check_pat(env, p, &body, seen),
+                            None => Ok(false),
+                        }
+                    }
+                    (Pat::Tuple(_, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
+                        for (p, ty) in ps.iter().zip(ts.iter()) {
+                            if check_pat(env, p, ty, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (Pat::Variant(_, tag, ps), Type::Variant(u, ts, _))
+                        if tag == u && ps.len() == ts.len() =>
+                    {
+                        for (p, ty) in ps.iter().zip(ts.iter()) {
+                            if check_pat(env, p, ty, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (Pat::Struct(_, fs, _), Type::Struct(ts)) => {
+                        for (n, p) in fs.iter() {
+                            if let Some((_, ty, _)) = ts.iter().find(|(m, ..)| m == n)
+                                && check_pat(env, p, ty, seen)?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    (Pat::Elems { elems, .. }, Type::Array(e) | Type::List(e)) => {
+                        for p in elems.iter() {
+                            if check_pat(env, p, e, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    _ => Ok(false),
+                }
+            })
+        }
+
+        let mut seen: LPooled<AHashSet<Type>> = LPooled::take();
+        if check_top(env, whole, &mut seen)? {
+            return Ok(true);
+        }
+        let template = self.selects[id].template.clone();
+        for arm in template.arms.iter() {
+            seen.clear();
+            if check_pat(env, &arm.pat, whole, &mut seen)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// [`Self::select_route`], with `arm` the arm being routed when it
     /// refuses.
     fn select_route_at(
@@ -1569,6 +1858,11 @@ impl Solving {
         let whole = deep(t);
         if !self.looked(env, id, &whole).is_empty() {
             self.selects[id].waiting.push(t.clone());
+            return Ok(());
+        }
+        if self.select_chain_waits(env, id, &whole)? {
+            let made = self.site();
+            self.chains.push((Chained::Read(Use::Select(id), t.clone()), made));
             return Ok(());
         }
         self.select_shape(env, id, &whole)?;
