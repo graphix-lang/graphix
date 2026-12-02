@@ -1,8 +1,8 @@
 // A REPL input is checked and run alone: at its end every cell it leaves
 // open settles, ⊥ where nothing bounds it, and a later input that would
-// decide one is refused, naming the binding to annotate; each refusal is
-// paired with the annotation that lifts it. A dynamic module's load is an
-// input of the same kind, after the program that loads it.
+// decide one is refused, naming the binding to annotate; each settlement
+// refusal is paired with the annotation that lifts it. A dynamic module's
+// load is an input of the same kind, after the program that loads it.
 
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
@@ -20,20 +20,22 @@ enum Step {
     Refuse(&'static str, &'static str),
     /// Refused, with an error that ends with the message.
     RefuseEnding(&'static str, &'static str),
-    /// Accepted, and produces the value.
+    /// Accepted, and produces the value as its first update.
     Produce(&'static str, Value),
-    /// Accepted, and produces a string that contains the text.
+    /// Accepted, and produces each value in order.
+    ProduceSeq(&'static str, Vec<Value>),
+    /// Accepted, and produces a string that contains the text as its first update.
     ProduceText(&'static str, &'static str),
 }
 
-use Step::{Accept, Produce, ProduceText, Refuse, RefuseEnding};
+use Step::{Accept, Produce, ProduceSeq, ProduceText, Refuse, RefuseEnding};
 
 /// Whether `v` is what `step` is to produce.
 fn produced(step: &Step, v: &Value) -> bool {
     match step {
         Produce(_, want) => v == want,
         ProduceText(_, text) => matches!(v, Value::String(s) if s.contains(text)),
-        Accept(_) | Refuse(..) | RefuseEnding(..) => false,
+        Accept(_) | Refuse(..) | RefuseEnding(..) | ProduceSeq(..) => false,
     }
 }
 
@@ -74,29 +76,30 @@ async fn session_over(files: &[(&'static str, &str)], steps: &[Step]) -> Result<
                     }
                 }
             }
+            ProduceSeq(input, wants) => {
+                let r = ctx.rt.compile(ArcStr::from(*input)).await?;
+                let id = r.exprs[0].id;
+                held.push(r);
+                for want in wants {
+                    let v = next_update_raw(&ctx.rt, &mut rx, id)
+                        .await
+                        .with_context(|| format!("{input} never produced {want}"))?;
+                    if &v != want {
+                        bail!("{input} produced {v}, expected {want}");
+                    }
+                }
+                continue;
+            }
             Produce(input, _) | ProduceText(input, _) => input,
         };
         let r = ctx.rt.compile(ArcStr::from(*input)).await?;
         let id = r.exprs[0].id;
         held.push(r);
-        // CR claude for claude: [test-gap/medium] A `Produce`/`ProduceText` step skips
-        // every update that is not the wanted value, so it passes when the right value
-        // arrives after wrong ones. `loop_over_an_earlier_bottom_union_of_arrays`
-        // relies on its loop staying bottom. If the later input's loop fired over the
-        // earlier bottom (the source taken as an empty array), `any` would deliver 0
-        // and then 7, this loop would skip the 0, and the test would pass. Its
-        // one-input sibling
-        // `fusion_review::hof_over_a_bottom_union_of_arrays_is_bottom` holds the first
-        // update and would fail. Hold each Produce step to the input's first update, as
-        // run!'s predicates are held. Nothing here asserts the "runs fused" the test's
-        // comment claims either. Found by reading; not run. (tests-lang-rest-c-03)
-        loop {
-            let v = next_update_raw(&ctx.rt, &mut rx, id)
-                .await
-                .with_context(|| format!("{input} never produced its value"))?;
-            if produced(step, &v) {
-                break;
-            }
+        let v = next_update_raw(&ctx.rt, &mut rx, id)
+            .await
+            .with_context(|| format!("{input} never produced its value"))?;
+        if !produced(step, &v) {
+            bail!("{input} produced {v}");
         }
     }
     Ok(())
@@ -125,8 +128,6 @@ async fn annotated_empty_literal_takes_a_later_write() -> Result<()> {
     .await
 }
 
-/// A later input's loop over an earlier input's bottom, whose type is a
-/// union of arrays, runs fused and stays bottom.
 /// A catch entered alone has seen no error when its input ends: one that
 /// reads its binder is refused a later input's raise, naming the
 /// annotation, and an annotated one takes it, its binder the type written.
@@ -195,13 +196,15 @@ async fn settled_parameter_is_told_by_its_binding_alone() -> Result<()> {
     Ok(())
 }
 
+/// A later input's loop over an earlier input's bottom, whose type is a
+/// union of arrays, runs fused and stays bottom.
 #[tokio::test(flavor = "current_thread")]
 async fn loop_over_an_earlier_bottom_union_of_arrays() -> Result<()> {
     session(&[
         Accept("let f = |x| select x { [a] => [a], [] => [], _ => never() }"),
         Accept("let r = f([1, 2])"),
         Produce(
-            "any(array::len(array::map(r, |v| v + 1)), sys::time::after_idle(duration:10.ms, 7))",
+            "any(array::len(#[native] array::map(r, |v| v + 1)), sys::time::after_idle(duration:10.ms, 7))",
             Value::I64(7),
         ),
     ])
@@ -386,6 +389,7 @@ async fn earlier_value_is_decided_by_no_later_use() -> Result<()> {
 // in (bounds `fix_cell`), and have `settled_cause` take such a cell on the value's
 // side where the other side does not hold its bound, so the note names `a` here.
 // (repl-settled-at-bound-01)
+// 2026-12-02 claude: blocked on graphix-types (`bounds::fix_cell` / `tvar::settled_cause`).
 #[tokio::test(flavor = "current_thread")]
 async fn written_instance_is_left_at_its_bound() -> Result<()> {
     session(&[
@@ -640,7 +644,10 @@ async fn parameter_write_beside_a_settled_payload_takes_both() -> Result<()> {
         Accept("type B<'p> = Abstract<'p>"),
         Accept("let f = |a, z| { a <- B([z]); a.0 }"),
         Accept("let x = B([])"),
-        Produce("f(x, 1)", Value::Array([Value::I64(1)].into())),
+        ProduceSeq(
+            "f(x, 1)",
+            vec![Value::Array([].into()), Value::Array([Value::I64(1)].into())],
+        ),
     ])
     .await
 }
@@ -760,15 +767,6 @@ async fn settled_note_goes_where_the_settled_part_refuses() -> Result<()> {
 
 /// A select over members whose parts its input left open judged them
 /// apart by those parts as they stood: a later input may not decide them.
-// CR claude for claude: [test-gap/low] The file's header says each refusal is paired
-// with the annotation that lifts it, but this one has no twin. Neither do
-// `builtin_alias_written_by_an_earlier_input` (a typed handler),
-// `load_names_every_cell_it_would_decide` and
-// `returned_default_of_a_returned_function_is_judged_in_a_later_input`. CLAUDE.md asks
-// a refusing rule to pin the annotation that makes the program pass. Without the twin,
-// a change that also refused the annotated program would go unseen. Add each twin (here
-// `let e1: Array<i64> = []`, the same select, then `e1 <- [1]` accepted), or narrow the
-// header. Found by reading; not run. (tests-lang-rest-c-08)
 #[tokio::test(flavor = "current_thread")]
 async fn select_judgment_holds_across_inputs() -> Result<()> {
     session(&[
@@ -784,6 +782,18 @@ async fn select_judgment_holds_across_inputs() -> Result<()> {
             "e1 is Array<_>, settled when its input ended, and cannot hold Array<i64>; \
              declare e1: Array<i64> where it is bound",
         ),
+    ])
+    .await?;
+    session(&[
+        Accept("let b = true"),
+        Accept("let e1: Array<i64> = []"),
+        Accept("let e2 = []"),
+        Accept(
+            "let v = select b { true => {a: [1], c: e1}, false => {a: [\"s\"], c: e2} }",
+        ),
+        Accept("let r = select v { {a, ..} => \"[a]\" }"),
+        Accept("e1 <- [1]"),
+        Produce("e1", Value::Array([Value::I64(1)].into())),
     ])
     .await
 }
@@ -1031,13 +1041,11 @@ async fn returned_default_of_a_returned_function_is_judged_in_a_later_input() ->
     let call = ctx.rt.compile(ArcStr::from("mk(1)(2)(3)")).await?;
     let id = call.exprs[0].id;
     let want = Value::Array([Value::I64(1)].into());
-    loop {
-        let v = next_update_raw(&ctx.rt, &mut rx, id)
-            .await
-            .context("mk(1)(2)(3) never produced its value")?;
-        if v == want {
-            break;
-        }
+    let v = next_update_raw(&ctx.rt, &mut rx, id)
+        .await
+        .context("mk(1)(2)(3) never produced its value")?;
+    if v != want {
+        bail!("mk(1)(2)(3) produced {v}");
     }
     drop(call);
     let _m = ctx.rt.compile(ArcStr::from("let m = mk(1)")).await?;
@@ -1048,6 +1056,19 @@ async fn returned_default_of_a_returned_function_is_judged_in_a_later_input() ->
     let msg = "type mismatch _ does not contain i64: it holds the type of `m`";
     if !e.contains(msg) {
         bail!("m(2)(3) was refused otherwise: {e}")
+    }
+    let _m2 = ctx
+        .rt
+        .compile(ArcStr::from(
+            "let m2: fn(j: i64) -> fn(?#d: i64, x: i64) -> Array<i64> = mk(1)",
+        ))
+        .await?;
+    let call2 = ctx.rt.compile(ArcStr::from("m2(2)(3)")).await?;
+    let v2 = next_update_raw(&ctx.rt, &mut rx, call2.exprs[0].id)
+        .await
+        .context("m2(2)(3) never produced its value")?;
+    if v2 != want {
+        bail!("m2(2)(3) produced {v2}");
     }
     Ok(())
 }

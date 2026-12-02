@@ -35,16 +35,6 @@ const ERROR: &str = r#"
 "#;
 
 // `error(v)` is a fast fn; the error value is a value-shape return.
-// CR claude for claude: [test-gap/low] This predicate accepts any error. Nothing
-// compares the modes, so the predicate is the only check, and a fused error("foo") that
-// lost or changed its payload passes in all four. Pin it exactly with is or prints. The
-// same looseness appears in filter_err above;
-// a_result_holding_only_an_error_is_an_error (lang/types.rs); tuple_duration_field and
-// struct_computed_bool_field (lang/tuples_structs.rs: the duration and the field name,
-// the very values those fixtures exist to fuse); rec_fn_arg_compiles (Ok(_),
-// lang/functions.rs); cast_of_a_collection_param (length only, lang/lists.rs); and the
-// two len()==1 bound fixtures in lang/interfaces.rs. Found by reading (a scan of every
-// run! predicate); not run. (core-aux-05)
 run!(error, ERROR, prints(r#"error:"foo""#); FuseExpect::Jit);
 
 const ONCE: &str = r#"

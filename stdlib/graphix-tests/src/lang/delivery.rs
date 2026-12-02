@@ -5,10 +5,10 @@
 
 use anyhow::Result;
 use arcstr::ArcStr;
-use graphix_compiler::expr::VfsEntry;
+use graphix_compiler::expr::{Load, VfsEntry};
 use graphix_package_core::testing::{
-    Collect, Mode, collect, compile_result, data, fixture_runtime, result_source,
-    updates_until,
+    Collect, Mode, check_fixture, collect, compile_result, data, fixture_runtime,
+    result_source, updates_until, verdicts_agree,
 };
 use netidx::publisher::Value;
 
@@ -18,14 +18,6 @@ fn shown(values: Vec<Value>) -> Vec<String> {
 
 /// `/test.gx` (`let result = {code}`) beside `files`, run in `mode` until
 /// the runtime settles: every update of the result.
-// CR claude for claude: [test-gap/low] This helper and input_updates build and run
-// without check_fixture. So no delivery fixture (nor the modules.rs test that calls
-// this) holds the check to the build in Interp, as run!, run_delta_with and
-// run_tempdir_fixture do. errors.rs's repl_inputs_produce re-implements input_updates
-// and runs only under init's defaults, so the REPL catch tests never run the node-walk
-// or the forced fork modes. Run check_fixture plus verdicts_agree in Mode::Interp here,
-// as run_delta_with does, then make input_updates pub(super) and run the two REPL catch
-// tests through it under modes!. Found by reading; not run. (tests-lang-rest-d-09)
 pub(super) async fn result_updates(
     code: &str,
     files: &[(&str, &str)],
@@ -34,7 +26,15 @@ pub(super) async fn result_updates(
     let files = files.iter().map(|(p, c)| (*p, VfsEntry::from(ArcStr::from(*c))));
     let all = std::iter::once(("/test.gx", result_source(code))).chain(files);
     let (ctx, mut rx) = fixture_runtime(all, &crate::TEST_REGISTER, mode, |_| ()).await?;
-    let res = compile_result(&ctx).await?;
+    let checked = match mode {
+        Mode::Interp => Some(check_fixture(&ctx).await),
+        _ => None,
+    };
+    let built = compile_result(&ctx).await;
+    if let Some(checked) = checked {
+        verdicts_agree(checked, built.as_ref().map(|_| ()))?;
+    }
+    let res = built?;
     let values =
         updates_until(&ctx.rt, &mut rx, res.exprs[0].id, Collect::Settled).await?;
     ctx.shutdown().await;
@@ -44,7 +44,7 @@ pub(super) async fn result_updates(
 /// Each of `inputs` compiled as a root of its own, in order, as REPL
 /// inputs are: every update of the input at `probe` until the runtime
 /// settles.
-async fn input_updates(
+pub(super) async fn input_updates(
     files: &[(&str, &str)],
     inputs: &[&str],
     probe: usize,
@@ -55,7 +55,21 @@ async fn input_updates(
         fixture_runtime(files, &crate::TEST_REGISTER, mode, |_| ()).await?;
     let mut held = Vec::with_capacity(inputs.len());
     for input in inputs {
-        held.push(ctx.rt.compile(ArcStr::from(*input)).await?);
+        let src = ArcStr::from(*input);
+        let checked = match mode {
+            Mode::Interp => Some(
+                ctx.rt
+                    .check(Load::Text(ArcStr::from(format!("{input};\nnull"))), None)
+                    .await
+                    .map(|_| ()),
+            ),
+            _ => None,
+        };
+        let built = ctx.rt.compile(src).await;
+        if let Some(checked) = checked {
+            verdicts_agree(checked, built.as_ref().map(|_| ()))?;
+        }
+        held.push(built?);
     }
     let id = held[probe].exprs[0].id;
     let values = updates_until(&ctx.rt, &mut rx, id, Collect::Settled).await?;

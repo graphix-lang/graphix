@@ -8,6 +8,7 @@ use graphix_package_core::{
     testing::{FuseExpect, is, prints, refused, settles},
 };
 use netidx::publisher::Value;
+use std::time::Duration;
 
 const TUPLES0: &str = r#"
 {
@@ -33,15 +34,9 @@ const TUPLE_DURATION_FIELD: &str = r#"
 }
 "#;
 
-// CR claude for claude: [test-gap/low] The predicate accepts any Duration in the first
-// slot, so a kernel that wrote the duration field wrong (zero, or its seconds and
-// nanoseconds swapped) passes, and the fixture exists for exactly that encoding. Pin
-// it: `[Value::Duration(d), Value::I64(2)] if **d == Duration::from_secs(1)`.
-// struct_computed_bool_field below accepts any field name the same way; pin "x". Found
-// by reading; not run. (tests-lang-rest-b-07)
 run!(tuple_duration_field, TUPLE_DURATION_FIELD, |v: Result<&Value>| match v {
     Ok(Value::Array(a)) => {
-        matches!(&a[..], [Value::Duration(_), Value::I64(2)])
+        matches!(&a[..], [Value::Duration(d), Value::I64(2)] if **d == Duration::from_secs(1))
     }
     _ => false,
 });
@@ -56,7 +51,7 @@ run!(struct_computed_bool_field, STRUCT_COMPUTED_BOOL_FIELD, |v: Result<&Value>|
     Ok(Value::Array(a)) => matches!(
         &a[..],
         [Value::Array(f)]
-            if matches!(&f[..], [Value::String(_), Value::Bool(false)])
+            if matches!(&f[..], [Value::String(s), Value::Bool(false)] if &**s == "x")
     ),
     _ => false,
 }; FuseExpect::Jit;

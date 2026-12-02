@@ -123,21 +123,11 @@ const CATCH_ARRAY_INDEX_FUSED: &str = r#"
     let caught = never();
     catch(e) caught <- e ~ 1;
     let a = [10, 20, 30];
-    let v = a[5]? * 2;
+    let v = #[native] (a[5]? * 2);
     caught
 }
 "#;
 
-// CR claude for claude: [test-gap/low] FuseExpect::Jit asserts only that the build
-// fused some region, and this fixture fuses one besides `a[5]? * 2`. With that
-// expression replaced by `count(a)` the build still fuses a region, so the test passes
-// whether or not a handler-ful `?` fuses. qop_handler_deliver,
-// catch_in_inline_callback_per_instance and a_raise_given_up_reads_alike_fused also
-// claim a specific expression fuses while counting any region. Put #[native] on the
-// claimed expression in each (all build with it today), as testing.rs says a fixture
-// whose point is one expression's fusion does. probe:
-// design/review-2026-11-16/repro/tests-lang-rest-d-fuse-jit-blind.sh
-// (tests-lang-rest-d-05)
 run!(catch_array_index_fused, CATCH_ARRAY_INDEX_FUSED, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(1)))
 });
@@ -308,7 +298,7 @@ const QOP_HANDLER_DELIVER: &str = r#"
   let caught = i64:0;
   catch(e) caught <- e ~ i64:1;
   let a = [i64:10, i64:20];
-  a[i64:0]? + i64:100
+  #[native] (a[i64:0]? + i64:100)
 }
 "#;
 
@@ -402,50 +392,27 @@ run!(
     FuseExpect::None
 );
 
-/// Compile each of `inputs` as a REPL input, then `probe`, and wait for
-/// the probe to produce the string `want`.
-async fn repl_inputs_produce(inputs: &[&str], probe: &str, want: &str) -> Result<()> {
-    use anyhow::Context;
-    use arcstr::ArcStr;
-    use graphix_package_core::testing::{init, next_update};
-    use tokio::sync::mpsc;
-    let (tx, mut rx) = mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    // CompRes deletes its graph on Drop; hold every input's handle.
-    let mut held = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        held.push(ctx.rt.compile(ArcStr::from(*input)).await?);
-    }
-    let probe = ctx.rt.compile(ArcStr::from(probe)).await?;
-    let id = probe.exprs[0].id;
-    loop {
-        let v = next_update(&ctx.rt, &mut rx, id)
-            .await
-            .with_context(|| format!("the probe never produced {want:?}"))?;
-        if let Value::String(s) = v
-            && &*s == want
-        {
-            return Ok(());
-        }
-    }
-}
-
 /// A catch installed by one `GXHandle::compile` input covers later
 /// inputs; the `?`'s delivery crosses tops via `set_var`.
-#[tokio::test(flavor = "current_thread")]
-async fn catch_repl_cross_input() -> Result<()> {
-    repl_inputs_produce(
+async fn catch_repl_cross_input(mode: Mode) -> Result<()> {
+    let got = super::delivery::input_updates(
+        &[],
         &[
             "let tag = \"\"",
             "catch(e: Error<ErrChain<`ArrayIndexError(string)>>) tag <- e ~ \"caught\"",
             "let a = [1]",
             "a[9]?",
+            "select tag { \"\" => never(\"\"), t => t }",
         ],
-        "select tag { \"\" => never(\"\"), t => t }",
-        "caught",
+        4,
+        mode,
     )
-    .await
+    .await?;
+    assert_eq!(got, ["\"caught\""], "{mode:?}");
+    Ok(())
 }
+
+modes!(catch_repl_cross_input);
 
 /// A raise is stored, in its handler's root or another's: a reader
 /// the handler enters after the raise reads it.
@@ -469,9 +436,9 @@ run!(
     FuseExpect::Jit
 );
 
-#[tokio::test(flavor = "current_thread")]
-async fn catch_repl_reader_entered_after_the_raise() -> Result<()> {
-    repl_inputs_produce(
+async fn catch_repl_reader_entered_after_the_raise(mode: Mode) -> Result<()> {
+    let got = super::delivery::input_updates(
+        &[],
         &[
             "let seen = false",
             "let out = \"\"",
@@ -480,12 +447,17 @@ async fn catch_repl_reader_entered_after_the_raise() -> Result<()> {
                out <- select seen { true => seen ~ \"[e.0.error]\", false => never() } \
              }",
             "error(`Boom)?",
+            "select out { \"\" => never(\"\"), s => s }",
         ],
-        "select out { \"\" => never(\"\"), s => s }",
-        "`Boom",
+        4,
+        mode,
     )
-    .await
+    .await?;
+    assert_eq!(got, ["\"`Boom\""], "{mode:?}");
+    Ok(())
 }
+
+modes!(catch_repl_reader_entered_after_the_raise);
 
 // A handler reads its annotated binder by the written type, a raise or
 // none: nothing raised leaves the binder bottom, and its reads stand.
@@ -498,20 +470,25 @@ run!(
 
 /// The written type read through a typedef's name, by an input checked
 /// before anything is raised.
-#[tokio::test(flavor = "current_thread")]
-async fn catch_repl_reader_through_a_typedef() -> Result<()> {
-    repl_inputs_produce(
+async fn catch_repl_reader_through_a_typedef(mode: Mode) -> Result<()> {
+    let got = super::delivery::input_updates(
+        &[],
         &[
             "type E = Error<ErrChain<`Boom>>",
             "let out = \"\"",
             "catch(e: E) out <- e ~ \"[e.0.error]\"",
             "error(`Boom)?",
+            "select out { \"\" => never(\"\"), s => s }",
         ],
-        "select out { \"\" => never(\"\"), s => s }",
-        "`Boom",
+        4,
+        mode,
     )
-    .await
+    .await?;
+    assert_eq!(got, ["\"`Boom\""], "{mode:?}");
+    Ok(())
 }
+
+modes!(catch_repl_reader_through_a_typedef);
 
 // A handler installed inside a recursive body belongs to its
 // activation.
@@ -572,7 +549,7 @@ run!(catch_through_call, CATCH_THROUGH_CALL, is(Value::I64(6)); FuseExpect::Jit)
 const CATCH_IN_INLINE_CALLBACK_PER_INSTANCE: &str = r#"
 {
     let h = |x: [i64, Error<`E(string)>]| -> i64 x?;
-    let g = |a: Array<[i64, Error<`E(string)>]>| -> Array<i64> array::map(a, h);
+    let g = |a: Array<[i64, Error<`E(string)>]>| -> Array<i64> #[native] array::map(a, h);
     let a1: Array<[i64, Error<`E(string)>]> = [1, error(`E("one"))];
     let a2: Array<[i64, Error<`E(string)>]> = [2, error(`E("two"))];
     let got1 = never();
@@ -1253,16 +1230,6 @@ async fn catch_without_binder_warns(mode: Mode) -> Result<()> {
 
 modes!(catch_without_binder_warns);
 
-// CR claude for claude: [test-gap/medium] This test and
-// catch_ascription_refuses_open_callback match only 'does not contain', which most type
-// mismatches say. Both call with `B, which a check of the call alone would also refuse.
-// The rule refuses the definition: a call the handler fits (`run(error(`A))`, `run(||
-// 1)`) gets 'this error reaches a catch whose handler was checked to take
-// Error<ErrChain<`A>>'. Call with `A and `|| 1`, and pin that phrase as
-// catch_ascription_refuses_rigid_union_raise does, so moving the refusal from the
-// definition to the call fails them. probe:
-// design/review-2026-11-16/repro/tests-lang-rest-d-ascription-pin-weak.sh
-// (tests-lang-rest-d-04)
 run!(
     catch_ascription_refuses_open_raise,
     r#"{
@@ -1270,9 +1237,11 @@ run!(
             catch(e: Error<ErrChain<`A>>) never(e);
             r? + 1
         };
-        run(error(`B))
+        run(error(`A))
     }"#,
-    refused("does not contain")
+    refused(
+        "the body needs 'e within `A, which the signature does not declare: write 'e: `A"
+    )
 );
 
 run!(
@@ -1282,9 +1251,12 @@ run!(
             catch(e: Error<ErrChain<`A>>) never(e);
             g() + 1
         };
-        run(|| error(`B)?)
+        run(|| 1)
     }"#,
-    refused("does not contain")
+    refused(
+        "the body needs 'e within Error<ErrChain<`A>>, \
+         which the signature does not declare: write 'e: Error<ErrChain<`A>>"
+    )
 );
 
 run!(
@@ -1456,7 +1428,7 @@ run!(
         select t {
             t if t != 2 => {
                 catch(e) {
-                    let cur = t * 0 + select e.0.error { `R(k) => k };
+                    let cur = #[native] (t * 0 + select e.0.error { `R(k) => k });
                     seen <- t ~ seen * 10 + cur
                 };
                 let a = select t { 1 => error(`R(t))?, _ => 0 };
@@ -1604,18 +1576,10 @@ fn past_the_pair_budget(body: &str) -> String {
 
 // Past the pair budget a `?` or `$` result type is still the operand less
 // its error.
-// CR claude for claude: [test-gap/low] `let w: Kept = v` only checks that v fits
-// [names, null]. A strip that also took the null (v: [names]) fits it too, so this test
-// and its _with_dollar twin cannot catch the strip past the pair budget taking too
-// much. Add a read that needs the null, `select v { null as _ => 1, _ => 2 }`, which is
-// refused as an unreachable arm if the null went, as
-// a_large_named_operand_strips_its_error does inside the budget. Found by reading; the
-// current build keeps the null (a [names] annotation on v is refused).
-// (tests-lang-rest-d-06)
 run!(
     an_operand_past_the_pair_budget_strips_its_error_with_q,
     past_the_pair_budget(
-        "let f = |x: X| -> i64 { catch(e) println(\"[e]\"); let v = x?; let w: Kept = v; 1 }; f(null)"
+        "let f = |x: X| -> i64 { catch(e) println(\"[e]\"); let v = x?; let w: Kept = v; select v { null as _ => 1, _ => 2 } }; f(null)"
     ),
     is(Value::I64(1));
     FuseExpect::Jit
@@ -1623,9 +1587,11 @@ run!(
 
 run!(
     an_operand_past_the_pair_budget_strips_its_error_with_dollar,
-    past_the_pair_budget("let f = |x: X| { let v = x$; let w: Kept = v; 1 }; f(null)"),
+    past_the_pair_budget(
+        "let f = |x: X| { let v = x$; let w: Kept = v; select v { null as _ => 1, _ => 2 } }; f(null)"
+    ),
     is(Value::I64(1));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 /// `n` named tags beside null (`X`) and alone (`Tags`), and a function over
