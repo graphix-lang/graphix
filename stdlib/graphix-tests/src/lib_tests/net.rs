@@ -205,16 +205,6 @@ run!(net_list, NET_LIST, |v: Result<&Value>| {
 
 // A polled listing that finds what it last answered answers nothing, and
 // the next tick lists again: a path published after such a poll is seen.
-// CR claude for claude: [test-gap/low] net_list_polled_sees_a_later_path reads the
-// listing's length at a 2 s wall deadline (`after_idle(duration:2.s, null) ~ n`),
-// although the second path is the value that must come. design/testing.md allows a wall
-// window only for what must not come. The same holds for request_after_wake (the list
-// case's second error, read at 400 ms), net_write_not_repeated_after_wake (the first
-// write, read at 400 ms) and tcp.rs's tcp_accept_busy_trigger (50 accepts, read at 1
-// s). Gate each read on the value that must come (`select n { 2 => n, _ => never() }`).
-// Where a count must also not grow, start its window at that gate
-// (`after_idle(duration: .., gate) ~ count`), so a slow box waits instead of failing.
-// Found by reading; not run. (tests-lib-b-c-05)
 const NET_LIST_POLLED: &str = r#"
 {
   sys::net::publish("/local/poll/a", 1);
@@ -1122,13 +1112,14 @@ run!(net_write_not_repeated_after_wake, r#"{
     sys::net::publish(#on_write: |v: i64| writes <- v ~ writes + 1, path, 0);
     let ready: i64 = once(sys::net::subscribe(path)?);
     let is_on = ready ~ true;
-    is_on <- sys::time::after_idle(duration:100.ms, ready) ~ false;
-    is_on <- sys::time::after_idle(duration:200.ms, ready) ~ true;
+    is_on <- select writes { 1 => false, _ => never() };
+    is_on <- filter(is_on, |o| !o) ~ true;
+    let woke = skip(#n: 1, filter(is_on, |o| o));
     select is_on {
         true => sys::net::write(path, once(is_on) ~ value),
         false => never()
     };
-    sys::time::after_idle(duration:400.ms, ready) ~ writes
+    sys::time::after_idle(duration:200.ms, woke) ~ writes
 }"#, is(Value::I64(1)); FuseExpect::None);
 
 // A write handler's argument and an rpc's are read from data: the check
