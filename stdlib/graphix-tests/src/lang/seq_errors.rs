@@ -538,7 +538,7 @@ modes!(
 
 /// A type error in a seq step is told at the step as written, under no
 /// frame of the machine its lowering built and with none of the names that
-/// lowering bound (tests-seq-08, x-errors-04).
+/// lowering bound.
 #[tokio::test(flavor = "current_thread")]
 async fn a_step_error_names_nothing_lowered() -> Result<()> {
     for (src, step) in [

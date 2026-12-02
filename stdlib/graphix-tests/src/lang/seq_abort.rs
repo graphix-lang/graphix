@@ -107,30 +107,21 @@ async fn abort_bypasses_try(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-// The event is an initial step: a timer in it starts with each run. Run 1
-// finishes inside its 140 ms; run 2 outlasts its own. A timer started once
-// at init would fire while idle and let run 2 finish.
-// CR claude for claude: [risk/medium] Two independent timers race here and in
-// abort_timer_budgets_every_run. Run 1 (run 22 there) has to see two 40 ms ticks before
-// its 140 ms budget ends, with 60 ms to spare. A stall of the runtime thread of about
-// 100 ms between the ticks lets the budget win and the run is aborted: the fixture's
-// program with a computation at tick 2 standing in for load gives no value instead of
-// 1. Make every edge causal: queue three requests on a seqq with the same abort, have
-// runs 1 and 2 wait on something that never comes so only each run's own budget ends it
-// and its abort dequeues the next, and have run 3 answer at once; expect [3]. A budget
-// born once at init would leave run 2 running and give nothing. probe:
-// design/review-2026-11-16/repro/tests-seq-abort-budget-timer-race.sh (tests-seq-02)
+// The event is an initial step: a timer in it starts with each run. Runs 1
+// and 2 wait on nothing so only each run's own abort timer ends it and
+// dequeues the next; run 3 answers immediately. A timer started once at
+// init would leave run 2 stalled and give nothing.
 async fn abort_timer_starts_with_the_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let tick = count(sys::time::timer(duration:40.ms, 16)?);
-        let go = select tick { 1 | 9 => tick, _ => never() };
-        seq go; abort(sys::time::timer(duration:140.ms, false)) {
-            until live(tick) > go + select go { 1 => 1, _ => 6 };
-            go
+        let step = 0;
+        step <- select step { n if n < 4 => n + 1, _ => never() };
+        let req = select step { 1 | 2 | 3 => step, _ => never() };
+        seqq req; abort(sys::time::timer(duration:30.ms, false)) {
+            select req { 3 => req, _ => never() }
         }
     }"#;
     let (values, _) = run_delta(code, mode).await?;
-    assert_eq!(as_i64s(&values), [1]);
+    assert_eq!(as_i64s(&values), [3]);
     Ok(())
 }
 
@@ -364,20 +355,20 @@ async fn abort_after_given_up_errors(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-// The budget restarts with every run, not only the first: runs 1, 8 and
-// 15 each outlast their 140 ms and are aborted, each trigger after an
-// abort starts a run, and run 22 finishes inside its own budget.
+// The budget restarts with every run, not only the first: runs 1, 2 and 3
+// each wait on nothing until their own abort timer dequeues the next, and
+// run 4 answers immediately.
 async fn abort_timer_budgets_every_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let tick = count(sys::time::timer(duration:40.ms, 30)?);
-        let go = select tick { 1 | 8 | 15 | 22 => tick, _ => never() };
-        seq go; abort(sys::time::timer(duration:140.ms, false)) {
-            until live(tick) > go + select go { 22 => 1, _ => 6 };
-            go
+        let step = 0;
+        step <- select step { n if n < 5 => n + 1, _ => never() };
+        let req = select step { 1 | 2 | 3 | 4 => step, _ => never() };
+        seqq req; abort(sys::time::timer(duration:30.ms, false)) {
+            select req { 4 => req, _ => never() }
         }
     }"#;
     let (values, _) = run_delta(code, mode).await?;
-    assert_eq!(as_i64s(&values), [22]);
+    assert_eq!(as_i64s(&values), [4]);
     Ok(())
 }
 

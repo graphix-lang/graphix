@@ -115,14 +115,8 @@ async fn live_until(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-// An `until` reads everything live but the trigger's name, which is the
-// request this run serves, as it is under `seq`.
-// CR claude for claude: [doc-drift/low] The comment above says an `until` reads
-// everything live but the trigger's name. An until condition reads its variables
-// through the step's entry snapshot (seq_blocks.md §5, a_fixed_until_warns); only what
-// is under live(..) is read live, as live(step) is here. Say that the until waits on
-// live(step) while `request` is this run's request. Found by reading; not run.
-// (tests-seq-07)
+// An `until` waits on `live(step)` while `request` is this run's request,
+// as it is under `seq`.
 async fn until_waits_on_its_own_request(mode: Mode) -> Result<()> {
     for kw in ["seq", "seqq"] {
         let code = format!(
@@ -391,13 +385,6 @@ pub(super) const DELAYED_CAPTURE_REQUESTS: &str = r#"{
         seqq let value = request { (value, capture) }
     }"#;
 
-// CR claude for claude: [test-gap/low] capture never changes after it arrives, so this
-// test passes whether requests that waited for it keep its first complete snapshot
-// (seq_blocks.md §8) or read it when each is dequeued. Change capture again while
-// requests 2 and 3 are still queued behind a slow run 1, and add a request after the
-// change. Today that gives (1, 22) (2, 22) (3, 22) (10, 33); pin that. probe:
-// design/review-2026-11-16/repro/tests-seq-seqq-shared-snapshot-unpinned.sh
-// (tests-seq-06)
 async fn delayed_capture_keeps_each_request(mode: Mode) -> Result<()> {
     use poolshark::local::LPooled;
     let (values, _) = run_delta(DELAYED_CAPTURE_REQUESTS, mode).await?;
@@ -409,6 +396,33 @@ async fn delayed_capture_keeps_each_request(mode: Mode) -> Result<()> {
 }
 
 modes!(delayed_capture_keeps_each_request);
+
+// Requests waiting for a bottom capture share its first complete snapshot,
+// even if the capture changes before queued requests dequeue; a request
+// arriving after the change takes the new snapshot.
+async fn delayed_capture_shares_first_complete_snapshot(mode: Mode) -> Result<()> {
+    use poolshark::local::LPooled;
+    let code = r#"{
+        let step = 0;
+        step <- select step { n if n < 15 => n + 1, _ => never() };
+        let request = select step { 1 | 2 | 3 | 10 => step, _ => never() };
+        let capture = never<i64>();
+        capture <- select step { 6 => 22, 8 => 33, _ => never() };
+        seqq let value = request {
+            until live(step) >= 12;
+            (value, capture)
+        }
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    let expected: LPooled<Vec<_>> = [(1, 22), (2, 22), (3, 22), (10, 33)]
+        .into_iter()
+        .map(|(a, b)| Value::Array(ValArray::from([Value::I64(a), Value::I64(b)])))
+        .collect();
+    assert_eq!(&values[..], &expected[..]);
+    Ok(())
+}
+
+modes!(delayed_capture_shares_first_complete_snapshot);
 
 /// The body's period is 11 cycles, so one of these `t` ends a request in the
 /// cycle its step completes, wherever the lowering moves that cycle.

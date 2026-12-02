@@ -245,15 +245,7 @@ run!(
 
 // A call whose argument reads the world live is issued again at each fire
 // of that argument, a pattern bind of a live scrutinee included, and the
-// step completes on the call's first value after entry (x-rerun-1-01).
-// CR claude for claude: [style/low] The comment above ends in a review finding id. So
-// do the comments of a_nullary_call_answers_each_run,
-// a_callee_reads_its_world_fresh_each_run, a_callees_own_state_starts_fresh_each_run,
-// a_callee_bottom_at_the_issue_is_born_when_it_returns and
-// a_callee_answers_a_captured_event_as_it_stands (t-seq-03), and of seq_errors.rs
-// a_step_error_names_nothing_lowered (tests-seq-08, x-errors-04). An id points at a
-// past bug, which the comment rule leaves to git log, and the sentences before each one
-// already state the rule. Delete the ids. Found by reading; not run. (tests-seq-08)
+// step completes on the call's first value after entry.
 run!(
     a_call_over_a_live_argument_is_issued_at_each_fire,
     r#"{
@@ -270,7 +262,7 @@ run!(
 );
 
 // A nullary call in a step is issued on the entry clock, as any call is,
-// so each run's answer is that run's (t-seq-03). Each run after the first
+// so each run's answer is that run's. Each run after the first
 // starts from the answer before it.
 run!(
     a_nullary_call_answers_each_run,
@@ -288,7 +280,7 @@ run!(
     }
 );
 
-// A call a step issues is a fresh frame at every run (t-seq-03): the
+// A call a step issues is a fresh frame at every run: the
 // callee reads what stands, its captures included, as a fresh call would,
 // so each run reads back the file it wrote, through a function, a function
 // it calls, a function value (bound at its first call or before) and a
@@ -412,7 +404,7 @@ async fn a_steps_callq_answers_its_own_run(mode: Mode) -> Result<()> {
 
 // The state a callee keeps starts afresh at each run, `count`'s and a
 // written `let`'s alike, while what it captures from outside keeps its
-// value across runs (t-seq-03).
+// value across runs.
 async fn a_callees_own_state_starts_fresh_each_run(mode: Mode) -> Result<()> {
     let code = r#"{
         let next = never<i64>();
@@ -461,7 +453,7 @@ async fn a_call_outside_a_seq_resumes(mode: Mode) -> Result<()> {
 // A call issued through a function value that is bottom at the issue is
 // the run's fresh frame when the function returns, a cycle later: the
 // callee reads the file this run wrote and its own `count` starts afresh,
-// a call inside it through such a function included (t-seq-03).
+// a call inside it through such a function included.
 async fn a_callee_bottom_at_the_issue_is_born_when_it_returns(mode: Mode) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = escape_path(dir.path().join("f.txt").display());
@@ -502,7 +494,7 @@ async fn a_callee_bottom_at_the_issue_is_born_when_it_returns(mode: Mode) -> Res
 
 // A callee that returns an event it captures answers the event as it
 // stands at each run, its last fire, as a fresh call reads it; it does not
-// wait for the next fire (t-seq-03).
+// wait for the next fire.
 async fn a_callee_answers_a_captured_event_as_it_stands(mode: Mode) -> Result<()> {
     let code = r#"{
         let step = 0;

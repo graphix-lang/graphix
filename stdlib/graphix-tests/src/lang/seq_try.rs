@@ -240,14 +240,6 @@ async fn seqq_credit(mode: Mode) -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-// CR claude for claude: [test-gap/low] The `with(e: Error<`Wrong>)` case below is the
-// only pin of a typed with binder. Error<`Oops> (the right tag, no ErrChain) is refused
-// too, so this case passes whether or not the binder is typed Error<ErrChain<..>>.
-// Nothing pins that a covering annotation checks and runs, so a change that refused
-// every annotated with would pass the gate. Add a run of `with(e:
-// Error<ErrChain<`Oops>>)` reading (e.0).error (it checks and gives 7 today) and a
-// refusal of `with(e: Error<`Oops>)` whose message names ErrChain. probe:
-// design/review-2026-11-16/repro/tests-seq-typed-with-unpinned.sh (tests-seq-05)
 async fn refusals() -> Result<()> {
     for (src, needle) in [
         (
@@ -278,6 +270,10 @@ async fn refusals() -> Result<()> {
         (
             "{ let bad = |v| -> [i64, Error<`Oops>] error(`Oops); seq { try { bad(1)? } with(e: Error<`Wrong>) { 0 } } }",
             "`Wrong does not contain ErrChain<",
+        ),
+        (
+            "{ let bad = |v| -> [i64, Error<`Oops>] error(`Oops); seq { try { bad(1)? } with(e: Error<`Oops>) { 0 } } }",
+            "`Oops does not contain ErrChain<",
         ),
     ] {
         refused_everywhere(src, needle).await?;
@@ -410,4 +406,15 @@ run!(
   }
 }"#,
     |v: Result<&Value>| matches!(v, Ok(Value::I64(57)))
+);
+
+// A covering `Error<ErrChain<..>>` annotation on `with` checks and lets
+// the handler read `(e.0).error`.
+run!(
+    typed_with_binder_covers_and_runs,
+    r#"{
+  let bad = |v: i64| -> [i64, Error<`Oops>] error(`Oops);
+  seq { try { bad(1)? } with(e: Error<ErrChain<`Oops>>) { select (e.0).error { `Oops => 7 } } }
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::I64(7)))
 );

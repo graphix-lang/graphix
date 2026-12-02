@@ -138,26 +138,16 @@ run!(
     FuseExpect::Jit
 );
 
-// A bare `pc ~ x` at an entry that finds `x` bottom banks the fire. An `x`
-// that arrives and goes bottom again while the arm sleeps does not pay the
-// bank, at the wake or after it: neither entry issues anything.
-// CR claude for claude: [test-gap/low] This fixture cannot fail on the bank it
-// describes. With `~!` in place of the inner `~` it still gives 0, because the arm is
-// never awake while x stands: it is asleep at 4-5 when x is 1, and asleep again from
-// 10, before x is 2. The comment says the bank is not paid at the wake or after it. A
-// variant whose arm stays awake after the wake (one trigger fire at step 1 while x is
-// bottom, the arm asleep 3-8, x arriving at 12 while it is awake) pays the bank made
-// before the sleep: `~` gives 1, `~!` gives 0, as sleep-is-pause says it should.
-// Replace the fixture with that variant expecting 1 (the reason the lowering's
-// snapshots use `~!`) and say that in the comment. probe:
-// design/review-2026-11-16/repro/tests-seq-bank-fixture-vacuous.sh (tests-seq-04)
+// A bare `trig ~ x` at an entry that finds `x` bottom banks the fire, and
+// the bank survives its arm's sleep: when `x` arrives while the arm is
+// awake again, `~` pays it (1), whereas `~!` does not (0).
 const SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE: &str = r#"
 {
   let step = 0;
   step <- select step { s if s < 16 => s + 1, _ => never() };
-  type Pc = [`Idle, `Wait];
-  let pc: Pc = `Idle;
-  pc <- select step { 1 => `Wait, 7 => `Idle, 8 => `Wait, _ => never() };
+  let awake = true;
+  awake <- select step { 3 => false, 9 => true, _ => never() };
+  let trig = select step { 1 => step, _ => never() };
   let x = select step {
     s if s < 4 => never(),
     s if s < 6 => 1,
@@ -165,12 +155,9 @@ const SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE: &str = r#"
     _ => 2
   };
   let n = 0;
-  select pc {
-    `Idle => never(),
-    `Wait => {
-      n <- (pc ~ x) ~ (n + 1);
-      pc <- pc ~ `Idle
-    }
+  select awake {
+    false => never(),
+    true => n <- (trig ~ x) ~ (n + 1)
   };
   select step { 16 => n, _ => never() }
 }
@@ -179,6 +166,13 @@ const SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE: &str = r#"
 run!(
     seq_bare_sample_bank_outlives_a_passing_value,
     SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    seq_strict_sample_drops_bank_across_sleep,
+    SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE.replace("trig ~ x", "trig ~! x"),
     is(Value::I64(0));
     FuseExpect::Jit
 );

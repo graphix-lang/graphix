@@ -114,25 +114,23 @@ async fn let_fire_reaches_a_later_cycle(mode: Mode) -> Result<()> {
 }
 
 // A let's fire a step read live at its own entry is not raised again to
-// that step in a later cycle: `a` fires once, so `count(a)` stays 1 and
-// the `until` never completes.
-// CR claude for claude: [test-gap/medium] This test cannot fail on what it names. An
-// until condition reads `a` through the step's entry snapshot (`any(pc, once(sin)) ~!
-// sin`, see --expand), which fires once per entry, so count(a) is 1 whatever the fire
-// tracker does with `a` later. A change that re-raised the carried let fire to the
-// awake step every cycle (TrackedFires::enter) still passes. `until live(count(a)) >=
-// 2` counts a's raw fires, as let_fire_reaches_a_later_cycle does, and stalls today.
-// With `>= 1` it completes, a control that the run reaches the until. Use the live
-// form. probe: design/review-2026-11-16/repro/tests-seq-until-count-vacuous.sh
-// (tests-seq-03)
+// that step in a later cycle: `a` fires once, so `live(count(a))` reaches
+// 1 (completing with 2) and never reaches 2 (stalling).
 async fn let_fire_read_live_is_not_raised_again(mode: Mode) -> Result<()> {
-    let code = r#"{
+    let stall = r#"{
         let step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 2 => step, _ => never() };
-        seq go { let a = go; until count(a) >= 2; a }
+        seq go { let a = go; until live(count(a)) >= 2; a }
     }"#;
-    assert_eq!(run(code, mode).await?, Vec::<i64>::new());
+    assert_eq!(run(stall, mode).await?, Vec::<i64>::new());
+    let control = r#"{
+        let step = 0;
+        step <- select step { n if n < 8 => n + 1, _ => never() };
+        let go = select step { 2 => step, _ => never() };
+        seq go { let a = go; until live(count(a)) >= 1; a }
+    }"#;
+    assert_eq!(run(control, mode).await?, [2]);
     Ok(())
 }
 
