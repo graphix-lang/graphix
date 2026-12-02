@@ -40,7 +40,7 @@ use winit::{
     window::{CursorIcon, WindowId},
 };
 
-/// The interface's clipboard: the process's one instance.
+/// The interface's clipboard.
 struct Clipboard;
 
 impl clipboard::Clipboard for Clipboard {

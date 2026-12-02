@@ -52,30 +52,32 @@ impl<Op: ClipboardOp> ImageState for ClipboardBuiltin<Op> {
     }
 }
 
-/// The process's clipboard, one instance for every call and the event
-/// loop: on X11 the instance owns what was written, so dropping it after
-/// each call would lose the text unless a clipboard manager took it.
+/// Keep-alive handle for the process's clipboard. On X11, arboard
+/// instances share one global context that tears down and hands the
+/// selection to the clipboard manager when the last instance drops;
+/// holding one here keeps written content alive across per-operation
+/// instances until [`release`] runs at shutdown.
 static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = parking_lot::const_mutex(None);
 
-// CR claude for claude: [bug/high] The CLIPBOARD lock is held across `f(cb)`, so a read
-// waiting on the clipboard's owner holds the process's only clipboard for the whole
-// wait. arboard's X11 read waits up to 6 formats x 4 s; its Wayland read never times
-// out. Every write builtin, the GUI thread's copy/paste (event_loop.rs `Clipboard`) and
-// `release()` at process end wait behind it. With a frozen owner under Wayland the
-// process never exits. Fix: keep the static only as a keep-alive and run each op on its
-// own `arboard::Clipboard::new()`; X11 instances share arboard's global context, so a
-// temporary one owns nothing. Also update UPSTREAM.md's wl-clipboard-rs entry, which
-// says no such owner has been seen. probe:
-// design/review-2026-11-16/repro/gui-core-clipboard-lock-wedges-exit.sh (gui-core-01)
+pub(crate) fn with_keep_alive<C, E, T>(
+    keep_alive: &Mutex<Option<C>>,
+    new_cb: impl Fn() -> Result<C, E>,
+    f: impl FnOnce(&mut C) -> Result<T, E>,
+) -> Result<T, E> {
+    {
+        let mut slot = keep_alive.lock();
+        if slot.is_none() {
+            *slot = Some(new_cb()?);
+        }
+    }
+    let mut cb = new_cb()?;
+    f(&mut cb)
+}
+
 pub(crate) fn clipboard<T>(
     f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
 ) -> Result<T, arboard::Error> {
-    let mut cb = CLIPBOARD.lock();
-    let cb = match &mut *cb {
-        Some(cb) => cb,
-        slot @ None => slot.insert(arboard::Clipboard::new()?),
-    };
-    f(cb)
+    with_keep_alive(&CLIPBOARD, arboard::Clipboard::new, f)
 }
 
 /// Log a failure of the interface's clipboard, which has no caller to

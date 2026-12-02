@@ -1,11 +1,12 @@
-use arcstr::literal;
-use netidx::publisher::Value;
-use std::path::PathBuf;
-
 use crate::clipboard::{
     file_list_from_value, files_to_value, html_args_from_value, image_args_from_value,
-    image_to_value,
+    image_to_value, with_keep_alive,
 };
+use arcstr::literal;
+use netidx::publisher::Value;
+use parking_lot::Mutex;
+use std::{path::PathBuf, sync::mpsc};
+use triomphe::Arc;
 
 #[test]
 fn image_value_roundtrip() {
@@ -75,6 +76,54 @@ fn image_args_refuse_a_wrong_length() {
         bytes: std::borrow::Cow::Owned(vec![0; 8]),
     });
     assert!(image_args_from_value(&v).is_err());
+}
+
+/// A blocked clipboard operation does not hold the keep-alive lock, so
+/// concurrent operations and release complete without waiting on it, while
+/// the keep-alive retains a live handle across normal operations until release.
+#[test]
+fn clipboard_op_does_not_hold_keep_alive_lock() {
+    let keep_alive = Arc::new(Mutex::new(None::<Arc<()>>));
+    let shared = Arc::new(());
+    let new_cb = || Ok::<_, ()>(shared.clone());
+
+    // Normal op populates keep-alive and keeps shared alive after the op drops its handle.
+    with_keep_alive(&keep_alive, new_cb, |_cb| Ok(())).unwrap();
+    assert!(keep_alive.lock().is_some());
+    assert_eq!(Arc::count(&shared), 2);
+
+    // Block an op inside `f`; verify another op and release both proceed without blocking.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (unblock_tx, unblock_rx) = mpsc::channel();
+    let t = {
+        let keep_alive = keep_alive.clone();
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            with_keep_alive(
+                &keep_alive,
+                || Ok::<_, ()>(shared.clone()),
+                |_cb| {
+                    entered_tx.send(()).unwrap();
+                    unblock_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        })
+    };
+    entered_rx.recv().unwrap();
+
+    // Concurrent op runs while thread `t` is blocked in `f`.
+    let concurrent = with_keep_alive(&keep_alive, new_cb, |_cb| Ok(42)).unwrap();
+    assert_eq!(concurrent, 42);
+
+    // Release succeeds immediately while thread `t` is still blocked in `f`.
+    drop(keep_alive.lock().take());
+    assert!(keep_alive.lock().is_none());
+
+    unblock_tx.send(()).unwrap();
+    t.join().unwrap();
+    assert_eq!(Arc::count(&shared), 1);
 }
 
 /// The builtins write and read back the system clipboard.
