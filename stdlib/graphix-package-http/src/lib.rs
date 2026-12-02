@@ -22,32 +22,74 @@ use hyper::{StatusCode, body::Frame};
 use netidx_derive::{FromValue, IntoValue};
 use netidx_value::{FromValue, ValArray, Value};
 use std::{
+    cmp::Ordering,
     fmt,
+    hash::{Hash, Hasher},
     io::{Error, ErrorKind},
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{oneshot, watch},
+    time::{Instant, Sleep},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ClientId(u64);
+
+impl ClientId {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, AtomicOrdering::Relaxed))
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ClientValue {
-    // CR claude for claude: [structure/low] reqwest::Client is already a
-    // reference-counted handle (cheap Clone, shared pool), so Arc<reqwest::Client>
-    // here, in DEFAULT_CLIENT and in RequestArgs adds a second indirection and
-    // allocation for nothing. Hold reqwest::Client directly and clone it. Found by
-    // reading; not run. (http-sqlite-db1-07)
-    // 2026-12-01 claude: RequestArgs is gone since 2026-12-01: http_request is an
-    // async fn under #[builtin] that takes the client as a ClientValue parameter.
-    // The Arc this names is ClientValue's and DEFAULT_CLIENT's.
-    inner: Arc<reqwest::Client>,
+    id: ClientId,
+    inner: reqwest::Client,
 }
 
-graphix_package_core::impl_abstract_arc!(
+impl ClientValue {
+    fn new(inner: reqwest::Client) -> Self {
+        Self { id: ClientId::new(), inner }
+    }
+}
+
+impl PartialEq for ClientValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for ClientValue {}
+
+impl PartialOrd for ClientValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ClientValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.id.cmp(&other.id)
+    }
+}
+
+impl Hash for ClientValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+graphix_package_core::impl_no_pack!(ClientValue);
+graphix_package_core::abstract_wrapper!(
     ClientValue,
     static CLIENT_WRAPPER = "http::Client"
 );
@@ -224,8 +266,8 @@ impl From<Method> for reqwest::Method {
 /// How long a client waits for a connection, unless it says otherwise.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-static DEFAULT_CLIENT: LazyLock<Arc<reqwest::Client>> = LazyLock::new(|| {
-    Arc::new(
+static DEFAULT_CLIENT: LazyLock<ClientValue> = LazyLock::new(|| {
+    ClientValue::new(
         reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
@@ -249,16 +291,12 @@ impl EvalCached for HttpClientEv {
         let connect_timeout = cached.get::<Option<Duration>>(a::connect_timeout)?;
         cached.value(a::trigger)?;
         let build = || {
-            // CR claude for claude: [bug/low] #redirect_limit: u32:0 builds
-            // Policy::limited(0), which answers every 3xx with a 'too many redirects'
-            // error, so no setting lets a program see a redirect's status or Location.
-            // Make 0 mean Policy::none() (the 3xx is the response) and say so in
-            // mod.gxi's `client` doc, which does not describe #redirect_limit at all.
-            // probe:
-            // design/review-2026-11-16/repro/http-sqlite-db1-redirect-limit-zero.gx
-            // (http-sqlite-db1-05)
-            let mut builder = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::limited(redirect_limit as usize));
+            let redirect = if redirect_limit == 0 {
+                reqwest::redirect::Policy::none()
+            } else {
+                reqwest::redirect::Policy::limited(redirect_limit as usize)
+            };
+            let mut builder = reqwest::Client::builder().redirect(redirect);
             if let Some(timeout) = timeout {
                 builder = builder.timeout(timeout);
             }
@@ -280,7 +318,7 @@ impl EvalCached for HttpClientEv {
             let client = builder.build().map_err(|e| {
                 http_err(format_args!("failed to build client: {}", chain(e)))
             })?;
-            Ok(ClientValue { inner: Arc::new(client) }.into())
+            Ok(ClientValue::new(client).into())
         };
         Some(build().unwrap_or_else(HttpError::into_error))
     }
@@ -297,7 +335,7 @@ impl EvalCached for HttpDefaultClientEv {
 
     fn eval(&mut self, _ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
         cached.value(crate::sig::http_default_client::index::trigger)?;
-        Some(ClientValue { inner: DEFAULT_CLIENT.clone() }.into())
+        Some(DEFAULT_CLIENT.clone().into())
     }
 }
 
@@ -494,21 +532,11 @@ fn build_hyper_response(
         }
     };
     let mut response = hyper::Response::builder().status(status);
-    // CR claude for claude: [bug/low] Framing belongs to the server. A Reply's
-    // content-length is dropped here, but its transfer-encoding reaches hyper, which
-    // then frames the response from it. A duplicated chunked header is sent as
-    // `transfer-encoding: chunked, chunked` (chunked applied twice, which RFC 9112
-    // forbids and intermediaries frame differently). gzip is sent as
-    // `transfer-encoding: gzip, chunked` with `connection: close, chunked` over an
-    // uncompressed body. A program copying an upstream response's headers into its
-    // Reply does this unawares. Drop transfer-encoding beside content-length, and say
-    // so in the Reply doc. probe:
-    // design/review-2026-11-16/repro/x-security-http-reply-transfer-encoding.py
-    // (x-security-03)
     for h in headers.iter() {
         if let Some([Value::String(k), Value::String(v)]) =
             rep::read_tuple(h).map(rep::Parts::elems)
             && !k.eq_ignore_ascii_case(hyper::header::CONTENT_LENGTH.as_str())
+            && !k.eq_ignore_ascii_case(hyper::header::TRANSFER_ENCODING.as_str())
         {
             response = response.header(&**k, &**v);
         }
@@ -627,28 +655,83 @@ enum MaybeTls {
     Tls(tokio_rustls::server::TlsStream<tokio::net::TcpStream>),
 }
 
-impl AsyncRead for MaybeTls {
+/// Connection I/O whose response writes must make progress within `send_timeout`.
+struct ConnIo {
+    io: MaybeTls,
+    send_timeout: Duration,
+    deadline: Option<Pin<Box<Sleep>>>,
+    armed: bool,
+}
+
+impl ConnIo {
+    fn new(io: MaybeTls, send_timeout: Duration) -> Self {
+        Self { io, send_timeout, deadline: None, armed: false }
+    }
+
+    fn poll_send_timeout<T>(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<T>> {
+        let deadline = match self.deadline.as_mut() {
+            Some(d) => {
+                if !self.armed {
+                    let Some(target) = Instant::now().checked_add(self.send_timeout)
+                    else {
+                        return Poll::Pending;
+                    };
+                    d.as_mut().reset(target);
+                    self.armed = true;
+                }
+                d
+            }
+            None => {
+                let Some(target) = Instant::now().checked_add(self.send_timeout) else {
+                    return Poll::Pending;
+                };
+                self.armed = true;
+                self.deadline.insert(Box::pin(tokio::time::sleep_until(target)))
+            }
+        };
+        match deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.armed = false;
+                Poll::Ready(Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "response write timed out",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncRead for ConnIo {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
+        match &mut self.get_mut().io {
             MaybeTls::Plain(s) => Pin::new(s).poll_read(cx, buf),
             MaybeTls::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
 
-impl AsyncWrite for MaybeTls {
+impl AsyncWrite for ConnIo {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
+        let this = self.get_mut();
+        let res = match &mut this.io {
             MaybeTls::Plain(s) => Pin::new(s).poll_write(cx, buf),
             MaybeTls::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        };
+        match res {
+            Poll::Ready(r) => {
+                this.armed = false;
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.poll_send_timeout(cx),
         }
     }
 
@@ -656,9 +739,17 @@ impl AsyncWrite for MaybeTls {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
+        let this = self.get_mut();
+        let res = match &mut this.io {
             MaybeTls::Plain(s) => Pin::new(s).poll_flush(cx),
             MaybeTls::Tls(s) => Pin::new(s).poll_flush(cx),
+        };
+        match res {
+            Poll::Ready(r) => {
+                this.armed = false;
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.poll_send_timeout(cx),
         }
     }
 
@@ -666,9 +757,17 @@ impl AsyncWrite for MaybeTls {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
+        let this = self.get_mut();
+        let res = match &mut this.io {
             MaybeTls::Plain(s) => Pin::new(s).poll_shutdown(cx),
             MaybeTls::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        };
+        match res {
+            Poll::Ready(r) => {
+                this.armed = false;
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.poll_send_timeout(cx),
         }
     }
 }
@@ -697,21 +796,12 @@ async fn serve_connection(
             }
         }
     };
+    let io = ConnIo::new(io, limits.send_timeout);
     let service = hyper::service::service_fn(|req| {
         let resp =
             handle_http_request(req, post.clone(), limits.max_body, limits.body_timeout);
         async move { Ok::<_, std::convert::Infallible>(resp.await) }
     });
-    // CR claude for claude: [bug/medium] Nothing bounds writing a response.
-    // header_timeout and body_timeout bound only what the server reads, so a client
-    // that requests an answer bigger than the socket buffers (16 MiB in the probe) and
-    // never reads it holds its connection and its max_connections permit until it
-    // disconnects. 768 such clients lock every other client out. Bound the write: add a
-    // `#send_timeout` to Limits and the gxi, enforced in
-    // MaybeTls::poll_write/poll_flush by a deadline armed while a write is pending and
-    // reset on progress. When it passes, fail the write with TimedOut, which closes the
-    // connection and frees the permit. probe:
-    // design/review-2026-11-16/repro/x-security-http-slow-read.py (x-security-02)
     let conn = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(limits.header_timeout)
@@ -730,14 +820,16 @@ async fn serve_connection(
 }
 
 /// What a connection may take: a request's body, at most `max_body`
-/// bytes in `body_timeout`, and its headers in `header_timeout`, counted
+/// bytes in `body_timeout`, its headers in `header_timeout`, counted
 /// from when it may send them (a new connection, or the last response),
-/// so a connection idle that long between requests is closed.
+/// so a connection idle that long between requests is closed, and at most
+/// `send_timeout` for a stalled response write to make progress.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     max_body: usize,
     header_timeout: Duration,
     body_timeout: Duration,
+    send_timeout: Duration,
 }
 
 /// What every connection of a server is served under.
@@ -759,13 +851,13 @@ impl Service for Http {
     const ARITY: usize = crate::sig::http_serve::ARITY;
     const ADDR: usize = crate::sig::http_serve::index::addr;
     const SETTINGS: std::ops::Range<usize> =
-        crate::sig::http_serve::index::cert..crate::sig::http_serve::end::body_timeout;
+        crate::sig::http_serve::index::cert..crate::sig::http_serve::end::send_timeout;
     const HANDLER: usize = crate::sig::http_serve::index::handler;
 
     fn settings(args: &[Value]) -> std::result::Result<(usize, Settings), Value> {
         use crate::sig::http_serve::index as a;
         if args.len() != Self::SETTINGS.len() {
-            return Err(http_err("expected six settings").into_error());
+            return Err(http_err("expected seven settings").into_error());
         }
         let setting = |i: usize| &args[i - Self::SETTINGS.start];
         let (cert, key) = (setting(a::cert), setting(a::key));
@@ -797,6 +889,7 @@ impl Service for Http {
             max_body,
             header_timeout: duration(setting(a::header_timeout))?,
             body_timeout: duration(setting(a::body_timeout))?,
+            send_timeout: duration(setting(a::send_timeout))?,
         };
         Ok((max_conns, Settings { tls, limits }))
     }
@@ -835,7 +928,8 @@ mod test {
     use super::*;
     use futures::{FutureExt, channel::mpsc};
     use graphix_compiler::BindId;
-    use graphix_package_core::Inbox;
+    use graphix_package_core::{Inbox, run, testing::prints};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A request and where its answer goes.
     type Asked = (Value, Asker);
@@ -858,5 +952,136 @@ mod test {
         assert!(reply.abandoned());
         let left = woken.try_recv().expect("the leaving's wake");
         assert_eq!(left[0].0, id);
+    }
+
+    run!(
+        client_identity_and_default_client_sharing,
+        r#"{
+            let d1 = http::default_client(null)$;
+            let d2 = http::default_client(null)$;
+            let c1 = http::client(null)$;
+            let c2 = http::client(null)$;
+            (d1 == d2, c1 == c1, c1 != c2)
+        }"#,
+        prints("[true, true, true]")
+    );
+
+    run!(
+        redirect_limit_zero_returns_3xx_response,
+        r#"{
+            let srv = http::serve(
+                #addr: "127.0.0.1:0",
+                #send_timeout: duration:5.s,
+                #handler: |req| req ~ {
+                    body: "moved",
+                    headers: [("location", "/dest")],
+                    status: u16:302
+                }
+            )$;
+            let addr = http::server_addr(srv);
+            let c = http::client(#redirect_limit: u32:0, addr)$;
+            let resp = http::get(c, "http://[addr]/start")$;
+            let loc = array::find_map(resp.headers, |(k, v)| select k {
+                "location" => v,
+                _ => null
+            });
+            (resp.status, loc)
+        }"#,
+        prints(r#"[u16:302, "/dest"]"#)
+    );
+
+    #[tokio::test]
+    async fn reply_drops_transfer_encoding_and_content_length() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut woken) = mpsc::channel(4);
+        let inbox: Arc<Inbox<Asked>> = Arc::default();
+        let post = Post::new(tx, BindId::new(), inbox.clone());
+        let (_close_tx, close_rx) = watch::channel(false);
+        let limits = Limits {
+            max_body: 1024,
+            header_timeout: Duration::from_secs(5),
+            body_timeout: Duration::from_secs(5),
+            send_timeout: Duration::from_secs(5),
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_connection(stream, None, post, limits, close_rx).await;
+        });
+        let reply_task = tokio::spawn(async move {
+            let _ = woken.next().await;
+            let mut asked = Vec::new();
+            inbox.take(&mut asked);
+            let (_, asker) = asked.pop().unwrap();
+            let headers = ValArray::from_iter([
+                Value::from((ArcStr::from("transfer-encoding"), ArcStr::from("chunked"))),
+                Value::from((ArcStr::from("transfer-encoding"), ArcStr::from("gzip"))),
+                Value::from((ArcStr::from("content-length"), ArcStr::from("999"))),
+                Value::from((ArcStr::from("x-keep"), ArcStr::from("yes"))),
+            ]);
+            let reply = Value::from([
+                (ArcStr::from("body"), Value::String(ArcStr::from("hello"))),
+                (ArcStr::from("headers"), Value::Array(headers)),
+                (ArcStr::from("status"), Value::U16(200)),
+            ]);
+            asker.reply(reply);
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        reply_task.await.unwrap();
+        server.await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("transfer-encoding"), "unexpected TE header:\n{text}");
+        assert!(lower.contains("content-length: 5\r\n"), "wrong CL header:\n{text}");
+        assert!(lower.contains("x-keep: yes\r\n"), "missing x-keep header:\n{text}");
+        assert!(text.ends_with("\r\n\r\nhello"), "wrong body:\n{text}");
+    }
+
+    #[tokio::test]
+    async fn send_timeout_closes_stalled_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut woken) = mpsc::channel(4);
+        let inbox: Arc<Inbox<Asked>> = Arc::default();
+        let post = Post::new(tx, BindId::new(), inbox.clone());
+        let (_close_tx, close_rx) = watch::channel(false);
+        let limits = Limits {
+            max_body: 1024,
+            header_timeout: Duration::from_secs(5),
+            body_timeout: Duration::from_secs(5),
+            send_timeout: Duration::from_millis(150),
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_connection(stream, None, post, limits, close_rx).await;
+        });
+        let reply_task = tokio::spawn(async move {
+            let _ = woken.next().await;
+            let mut asked = Vec::new();
+            inbox.take(&mut asked);
+            let (_, asker) = asked.pop().unwrap();
+            let big = Bytes::from(vec![b'x'; 16 * 1024 * 1024]);
+            let reply = Value::from([
+                (ArcStr::from("body"), Value::Bytes(big.into())),
+                (ArcStr::from("headers"), Value::Array(ValArray::default())),
+                (ArcStr::from("status"), Value::U16(200)),
+            ]);
+            asker.reply(reply);
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        // Hold client open without reading: server must time out the stalled write.
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("stalled response write did not time out")
+            .unwrap();
+        reply_task.await.unwrap();
+        drop(client);
     }
 }

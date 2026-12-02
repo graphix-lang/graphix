@@ -36,8 +36,8 @@ let request = |#method = `GET, #headers = [], #body = null, #timeout = null, #ma
     send(#method, #headers, #body: sent, #timeout, #max_body, client, url)
 };
 let get = |#max_body = null, client, url| request(#max_body, client, url);
-let serve_sent = |#addr: string, #cert: [bytes, null], #key: [bytes, null], #max_connections: i64, #max_body: i64, #header_timeout: duration, #body_timeout: duration, #handler: fn(req: Request) -> Reply<sys::io::Buffered> throws 'e| -> Result<Server, `HTTPError(string)> throws 'e 'http_serve;
-let serve = |#addr, #cert = null, #key = null, #max_connections = 768, #max_body = 16777216, #header_timeout = duration:30.s, #body_timeout = duration:60.s, #handler| {
+let serve_sent = |#addr: string, #cert: [bytes, null], #key: [bytes, null], #max_connections: i64, #max_body: i64, #header_timeout: duration, #body_timeout: duration, #send_timeout: duration, #handler: fn(req: Request) -> Reply<sys::io::Buffered> throws 'e| -> Result<Server, `HTTPError(string)> throws 'e 'http_serve;
+let serve = |#addr, #cert = null, #key = null, #max_connections = 768, #max_body = 16777216, #header_timeout = duration:30.s, #body_timeout = duration:60.s, #send_timeout = duration:60.s, #handler| {
     let sending = |req: Request| -> Reply<sys::io::Buffered> throws 'e {
         let reply = handler(req);
         let body: Sent = select reply.body {
@@ -47,5 +47,5 @@ let serve = |#addr, #cert = null, #key = null, #max_connections = 768, #max_body
         };
         {reply with body}
     };
-    serve_sent(#addr, #cert, #key, #max_connections, #max_body, #header_timeout, #body_timeout, #handler: sending)
+    serve_sent(#addr, #cert, #key, #max_connections, #max_body, #header_timeout, #body_timeout, #send_timeout, #handler: sending)
 }
