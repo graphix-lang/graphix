@@ -8,6 +8,7 @@ mod bottom;
 mod buffer;
 mod callable;
 mod core;
+mod cr_stdlib_core;
 mod db;
 mod dirs;
 mod expr_types;

@@ -994,20 +994,8 @@ fn untyped_shape(env: &Env, v: &Value, form: Form) -> Result<Shape> {
 /// The production of a raw builtin whose consumed values are `tags`
 /// (a trigger's fire is not a value), when any of them is bottom: a
 /// bottom (a fresh one if any bottom fired), which the builtin returns
-/// where it would ride. An emission owed to an earlier input still
-/// delivers, and the resident re-surfaces once the values return.
-// CR claude for claude: [bug/high] A builtin that returns this bottom and later rides
-// its resident brings a value back from bottom with no fire and no moved mark, which no
-// consumer expects. With d bottom for one cycle, `(n, once(d))` and `select once(d)
-// {..}` see the value again, `let on = once(d)` and `max(once(d), 0)` stay bottom
-// forever (Bind publishes nothing, CachedArgs rides its bottom), and `f(once(d))` or
-// `array::map([once(d)], ..)` is bottom in the node-walk and present in the JIT
-// (graphix-fuzz reports DIVERGENCE). once, take, filter and queue all do it. Tag the
-// first ride after a returned bottom Tag::MOVED, in one helper here that owns the
-// resident, so Bind, CachedArgs, formals and slots recompute; or drop the resident as
-// Uniq does and say so above. probe:
-// design/review-2026-11-16/repro/x-engine-firing-once-resurface-after-bottom.gx
-// (x-engine-firing-02)
+/// where it would ride. Pair with [`Resident`] so the first ride after a
+/// returned bottom carries [`Tag::MOVED`].
 pub fn bottom_of(tags: impl IntoIterator<Item = Tag>) -> Option<&'static TagValue> {
     let mut bottom = None;
     for t in tags {
@@ -1016,6 +1004,64 @@ pub fn bottom_of(tags: impl IntoIterator<Item = Tag>) -> Option<&'static TagValu
         }
     }
     bottom.map(TagValue::bottom_null)
+}
+
+/// The resident output of a raw builtin whose consumed inputs can go
+/// bottom: returning a bottom remembers that the resident was eclipsed,
+/// and the first ride after the inputs recover tags the re-surfacing
+/// resident [`Tag::MOVED`] so consumers recompute from it without firing.
+#[derive(Debug)]
+pub struct Resident {
+    out: TagValue,
+    eclipsed: bool,
+}
+
+impl Resident {
+    pub fn phantom() -> Self {
+        Self { out: TagValue::phantom(), eclipsed: false }
+    }
+
+    pub fn set(&mut self, tv: TagValue) -> &TagValue {
+        self.eclipsed = false;
+        self.out.set(tv)
+    }
+
+    pub fn set_bottom(&mut self, trig: bool) -> &TagValue {
+        self.eclipsed = false;
+        self.out.set_bottom(trig)
+    }
+
+    pub fn eclipse(
+        &mut self,
+        tags: impl IntoIterator<Item = Tag>,
+    ) -> Option<&'static TagValue> {
+        let bottom = bottom_of(tags)?;
+        self.eclipsed = !self.out.tag().is_bottom();
+        Some(bottom)
+    }
+
+    pub fn ride(&mut self) -> &TagValue {
+        if std::mem::take(&mut self.eclipsed) && !self.out.tag().is_bottom() {
+            self.out.retag(Tag::MOVED)
+        } else {
+            self.out.ride()
+        }
+    }
+
+    pub fn ride_or(&mut self, bottom: Option<&'static TagValue>) -> &TagValue {
+        match bottom {
+            Some(b) => {
+                self.eclipsed = !self.out.tag().is_bottom();
+                b
+            }
+            None => self.ride(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.out = TagValue::phantom();
+        self.eclipsed = false;
+    }
 }
 
 /// The TICK view of a production at a builtin's arg seam — `Some` iff
@@ -1197,13 +1243,13 @@ pub trait Elements: Debug + Send + Sync + 'static {
 #[derive(Debug)]
 pub struct Iter<C> {
     var: RtVar,
-    out: TagValue,
+    out: Resident,
     elems: PhantomData<fn() -> C>,
 }
 
 impl<C> Iter<C> {
     fn new(var: RtVar) -> Self {
-        Self { var, out: TagValue::phantom(), elems: PhantomData }
+        Self { var, out: Resident::phantom(), elems: PhantomData }
     }
 }
 
@@ -1252,10 +1298,7 @@ impl<C: Elements> Apply for Iter<C> {
         }
         match ctx.event.variables.get(&self.var.id).map(|tv| tv.value_cloned()) {
             Some(v) => self.out.set(TagValue::fired(v)),
-            None => match bottom {
-                Some(bottom) => bottom,
-                None => self.out.ride(),
-            },
+            None => self.out.ride_or(bottom),
         }
     }
 
@@ -1265,11 +1308,11 @@ impl<C: Elements> Apply for Iter<C> {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 
@@ -1318,7 +1361,7 @@ pub struct IterQ<C: Elements> {
     returned: VecDeque<Value>,
     sent: InFlight<Value>,
     var: RtVar,
-    out: TagValue,
+    out: Resident,
 }
 
 impl<C: Elements> IterQ<C> {
@@ -1329,7 +1372,7 @@ impl<C: Elements> IterQ<C> {
             returned: VecDeque::new(),
             sent: InFlight::default(),
             var,
-            out: TagValue::phantom(),
+            out: Resident::phantom(),
         }
     }
 }
@@ -1407,10 +1450,7 @@ impl<C: Elements> Apply for IterQ<C> {
         }
         match self.sent.receive(ctx, &self.var) {
             Some(v) => self.out.set(TagValue::fired(v)),
-            None => match bottom {
-                Some(bottom) => bottom,
-                None => self.out.ride(),
-            },
+            None => self.out.ride_or(bottom),
         }
     }
 
@@ -1455,7 +1495,7 @@ impl<C: Elements> Apply for IterQ<C> {
         self.queue.clear();
         self.returned.clear();
         self.triggered = 0;
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 
@@ -2914,12 +2954,12 @@ fn core_error(e: &Value) -> Value {
 #[derive(Debug)]
 struct Once {
     val: bool,
-    out: TagValue,
+    out: Resident,
 }
 
 impl Once {
     fn with(val: bool) -> Self {
-        Once { val, out: TagValue::phantom() }
+        Once { val, out: Resident::phantom() }
     }
 }
 
@@ -2972,7 +3012,7 @@ impl Apply for Once {
                 // for once, take and filter. probe:
                 // design/review-2026-11-16/repro/lang-skill-once-stuck-bottom.gx
                 // (lang-skill-01)
-                if let Some(bottom) = bottom_of([x.tag()]) {
+                if let Some(bottom) = self.out.eclipse([x.tag()]) {
                     return bottom;
                 }
                 seam_tick(x).and_then(|tv| {
@@ -2996,7 +3036,7 @@ impl Apply for Once {
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.val = false;
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 
@@ -3018,12 +3058,12 @@ fn seed_count(n: &TagValue, left: &mut Option<usize>) {
 #[derive(Debug)]
 struct Counted<const TAKE: bool> {
     n: Option<usize>,
-    out: TagValue,
+    out: Resident,
 }
 
 impl<const TAKE: bool> Counted<TAKE> {
     fn with(n: Option<usize>) -> Self {
-        Counted { n, out: TagValue::phantom() }
+        Counted { n, out: Resident::phantom() }
     }
 
     const N: usize = if TAKE {
@@ -3077,7 +3117,7 @@ impl<const TAKE: bool> Apply for Counted<TAKE> {
         let n_tag = n.tag();
         seed_count(n, &mut self.n);
         let x = from[Self::E].update(ctx);
-        if let Some(bottom) = bottom_of([n_tag, x.tag()]) {
+        if let Some(bottom) = self.out.eclipse([n_tag, x.tag()]) {
             return bottom;
         }
         let res = seam_tick(x).and_then(|tv| {
@@ -3101,7 +3141,7 @@ impl<const TAKE: bool> Apply for Counted<TAKE> {
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.n = None;
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 
@@ -3300,12 +3340,12 @@ fn core_bit_not(a: &Value) -> Option<Value> {
 struct Filter {
     pred: genn::Callback,
     pending: Option<Value>,
-    out: TagValue,
+    out: Resident,
 }
 
 impl Filter {
     fn with(pred: genn::Callback) -> Self {
-        Self { pred, pending: None, out: TagValue::phantom() }
+        Self { pred, pending: None, out: Resident::phantom() }
     }
 }
 
@@ -3365,7 +3405,7 @@ impl Apply for Filter {
             self.pred.feed_arg(ctx, 0, tv.clone());
         }
         let pred = self.pred.update(ctx);
-        if let Some(bottom) = bottom_of([x_tag, pred.tag()]) {
+        if let Some(bottom) = self.out.eclipse([x_tag, pred.tag()]) {
             return bottom;
         }
         let res = seam_tick(pred).and_then(|b| match b.value_cloned() {
@@ -3400,6 +3440,7 @@ impl Apply for Filter {
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.pending = None;
+        self.out.clear();
     }
 }
 
@@ -3415,7 +3456,7 @@ struct Queue {
     floor: u64,
     sent: InFlight<(u64, Value)>,
     var: RtVar,
-    out: TagValue,
+    out: Resident,
 }
 
 impl Queue {
@@ -3427,7 +3468,7 @@ impl Queue {
             floor: 0,
             sent: InFlight::default(),
             var,
-            out: TagValue::phantom(),
+            out: Resident::phantom(),
         }
     }
 }
@@ -3508,10 +3549,7 @@ impl Apply for Queue {
         }
         match self.sent.receive(ctx, &self.var) {
             Some(v) => self.out.set(TagValue::fired(v)),
-            None => match bottom {
-                Some(bottom) => bottom,
-                None => self.out.ride(),
-            },
+            None => self.out.ride_or(bottom),
         }
     }
 
@@ -3533,7 +3571,7 @@ impl Apply for Queue {
         self.triggered = 0;
         self.pushed = 0;
         self.floor = 0;
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 
@@ -3764,12 +3802,12 @@ struct Throttle {
     run: Run,
     top_id: ExprId,
     last_v: Option<Value>,
-    out: TagValue,
+    out: Resident,
 }
 
 impl Throttle {
     fn with(wait: Duration, top_id: ExprId, last_v: Option<Value>) -> Self {
-        Self { wait, run: Run::Idle, top_id, last_v, out: TagValue::phantom() }
+        Self { wait, run: Run::Idle, top_id, last_v, out: Resident::phantom() }
     }
 }
 
@@ -3840,10 +3878,7 @@ impl Apply for Throttle {
         let bottom = bottom_of([rate_tag, x_tag]);
         macro_rules! ride {
             () => {
-                return match bottom {
-                    Some(bottom) => bottom,
-                    None => self.out.ride(),
-                }
+                return self.out.ride_or(bottom)
             };
         }
         macro_rules! emit {
@@ -3912,25 +3947,25 @@ impl Apply for Throttle {
         if let Run::Pending { last, .. } = self.run {
             self.run = Run::Held { last };
         }
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.run = Run::Idle;
         self.last_v = None;
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 
 #[derive(Debug)]
 struct Count {
     count: i64,
-    out: TagValue,
+    out: Resident,
 }
 
 impl Count {
     fn with(count: i64) -> Self {
-        Count { count, out: TagValue::phantom() }
+        Count { count, out: Resident::phantom() }
     }
 }
 
@@ -3966,7 +4001,7 @@ impl Apply for Count {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let x = from[crate::sig::core_count::index::x].update(ctx);
-        if let Some(bottom) = bottom_of([x.tag()]) {
+        if let Some(bottom) = self.out.eclipse([x.tag()]) {
             return bottom;
         }
         match seam_tick(x) {
@@ -3982,7 +4017,7 @@ impl Apply for Count {
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.count = 0;
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 

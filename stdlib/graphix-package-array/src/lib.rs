@@ -14,7 +14,7 @@ use graphix_compiler::{
     typ::{FnType, Type},
 };
 use graphix_derive::builtin;
-use graphix_package_core::{bottom_of, seam_tick, seam_value, sort_by_key};
+use graphix_package_core::{Resident, bottom_of, seam_tick, seam_value, sort_by_key};
 use netidx::subscriber::Value;
 use netidx_core::pack::PackError;
 use netidx_derive::IntoValue;
@@ -157,7 +157,7 @@ struct Group {
     pred: genn::Callback,
     ready: bool,
     in_flight: GroupInFlight,
-    out: TagValue,
+    out: Resident,
 }
 
 impl Group {
@@ -168,7 +168,7 @@ impl Group {
             pred,
             ready: true,
             in_flight: GroupInFlight::None,
-            out: TagValue::phantom(),
+            out: Resident::phantom(),
         }
     }
 }
@@ -292,10 +292,7 @@ impl Apply for Group {
         // place of a ride
         match res {
             Some(v) => self.out.set(TagValue::fired(v)),
-            None => match bottom_of([x_tag]) {
-                Some(bottom) => bottom,
-                None => self.out.ride(),
-            },
+            None => self.out.ride_or(bottom_of([x_tag])),
         }
     }
 
@@ -327,7 +324,7 @@ impl Apply for Group {
         self.buf.clear();
         self.ready = true;
         self.in_flight = GroupInFlight::None;
-        self.out = TagValue::phantom();
+        self.out.clear();
     }
 }
 

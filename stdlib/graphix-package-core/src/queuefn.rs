@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use std::{collections::VecDeque, fmt::Debug, sync::Arc as SArc};
 use triomphe::Arc;
 
-use crate::{bottom_of, seam_tick, seam_value};
+use crate::{Resident, bottom_of, seam_tick, seam_value};
 
 use serde_derive::{Deserialize, Serialize};
 
@@ -193,7 +193,7 @@ struct WrapperApply {
     /// binding per argument of this site's (`from[i]` feeds the `i`th).
     call: genn::Callback,
     typ: Arc<FnType>,
-    out: TagValue,
+    out: Resident,
 }
 
 impl Apply for WrapperApply {
@@ -305,7 +305,7 @@ impl Apply for WrapperApply {
         }
         match self.call.update(ctx).view() {
             TagView::Fired(v) => self.out.set(TagValue::fired(v.value_cloned())),
-            _ if let Some(bottom) = bottom => bottom,
+            _ if bottom.is_some() => self.out.ride_or(bottom),
             TagView::Stale(_) => self.out.ride(),
             // the wrapped call's bottom is the wrapper's
             TagView::FreshBottom => self.out.set_bottom(true),
@@ -671,7 +671,7 @@ fn build_wrapper_apply(
         state,
         call,
         typ: ftyp,
-        out: TagValue::phantom(),
+        out: Resident::phantom(),
     }))
 }
 
