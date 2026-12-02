@@ -218,3 +218,80 @@ run!(
     is(Value::I64(42));
     FuseExpect::Jit
 );
+
+#[tokio::test]
+async fn fed_builtin_callback_raise_order_matches_node_walk() -> Result<()> {
+    for mode in Mode::ALL {
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let res = ctx
+            .rt
+            .compile(literal!(
+                r#"{
+                    let x = 0;
+                    select x { n if n < 4 => x <- x + 1, _ => never() };
+                    let f = |a: i64, b: i64| a * 100 + b;
+                    let chk = |tag: i64, v: i64| -> Result<i64, `Bad(i64)>
+                        select v { 2 => error(`Bad(tag)), v => v };
+                    let seen: Array<i64> = [];
+                    let _ = {
+                        catch(e) {
+                            let tag = select e.0.error { `Bad(t) => t };
+                            seen <- array::push(tag ~ seen, tag)
+                        };
+                        f(chk(1, x)?, filter(x, |v: i64| chk(2, v)? >= 0))
+                    };
+                    (x, seen)
+                }"#
+            ))
+            .await?;
+        let vals =
+            updates_until(&ctx.rt, &mut rx, res.exprs[0].id, Collect::Settled).await?;
+        assert_eq!(
+            format_compact!("{}", vals.last().unwrap()),
+            "[i64:4, [i64:1, i64:2]]",
+            "{mode:?}"
+        );
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+run!(
+    variant_payload_slice_tail_loop_native,
+    r#"{
+        let rec f = |v: [`A(Array<i64>), `B], acc: i64| -> i64 select v {
+            `A([h, rest..]) => f(`A(rest), acc + h),
+            `A([]) => acc,
+            `B => acc
+        };
+        let g = |v: [`A([Array<i64>, null]), `B]| -> i64 select v {
+            `A([]) => 10,
+            `A([h, ..]) => h,
+            `A(null) => 20,
+            `B => 30
+        };
+        let h = |v: [`A(Array<i64>), `A(Array<string>)]| -> i64 select v {
+            `A(Array<i64>) as `A([x, ..]) => x,
+            `A(Array<string>) as `A([s, ..]) => str::len(s),
+            _ => 0
+        };
+        let k = |v: [`A(Array<i64>), (string, Array<string>)]| -> i64 select v {
+            `A([x, ..]) => x,
+            _ => 99
+        };
+        #[native] (
+            f(`A(array::init(2000, |i| i)), 0),
+            g(`A(null)),
+            g(`A([])),
+            g(`B),
+            h(`A([7, 8])),
+            h(`A(["hello"])),
+            k(("A", ["not-i64"]))
+        )
+    }"#,
+    is(Value::Array(netidx_value::ValArray::from_iter_exact(
+        [1999000, 20, 10, 30, 7, 5, 99].into_iter().map(Value::I64)
+    )));
+    FuseExpect::Jit
+);

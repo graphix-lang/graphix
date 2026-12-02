@@ -1077,25 +1077,20 @@ pub(crate) fn raises_to_handler(n: &Node) -> bool {
 }
 
 /// Whether evaluating `node` can raise to a handler: a `?` under one
-/// that it reaches through statically resolved calls, or a call with no
-/// static target, whose body no walk sees.
-// CR claude for claude: [bug/high] A raise in a lambda handed to a builtin is not seen
-// here: the walk follows statically resolved lambda calls and counts a call with no
-// static target, but a builtin call is neither and its callback's body is not walked.
-// `try_fuse_feeding_args` therefore feeds `filter(x, |v| chk(2, v)? >= 0)` after a
-// fused argument that raises; the feeder runs before the kernel, and the two errors
-// reach their catch in the opposite order to the node-walk's (`Bad(2) before `Bad(1)).
-// Count a builtin call handed a function-typed argument as able to raise, as
-// `analysis::callback_facts` judges one, and pin it beside the fed-argument ordering
-// pin in fusion_review.rs. probe:
-// design/review-2026-11-16/repro/f-mod-lowering-fed-arg-raise-order.gx
-// (f-mod-lowering-02)
-pub(crate) fn may_raise_to_handler(node: &Node) -> bool {
+/// that it reaches through statically resolved calls, a call with no
+/// static target, or a builtin handed a function argument whose callback
+/// body no walk sees.
+pub(crate) fn may_raise_to_handler(node: &Node, ctx: &CompileCtx) -> bool {
     let mut any = false;
     for_each_reachable_node(node, &mut |n| {
         any |= raises_to_handler(n)
-            || matches!(n.view(), NodeView::CallSite(cs)
-                if matches!(cs.resolved_apply(), None | Some(ApplyView::Opaque)))
+            || matches!(n.view(), NodeView::CallSite(cs) if match cs.resolved_apply() {
+                None | Some(ApplyView::Opaque) => true,
+                Some(ApplyView::Lambda(_)) => false,
+                Some(ApplyView::BuiltIn(_)) => cs.args.values().any(|a| {
+                    a.node.as_ref().is_some_and(|n| n.typ().is_function(&ctx.env))
+                }),
+            })
     });
     any
 }
@@ -1460,7 +1455,8 @@ fn try_fuse_feeding_args(
             let Some(node) = arg.node.as_ref() else { continue };
             match (
                 *feed,
-                may_raise_to_handler(node) || crate::analysis::region_facts(node, ctx).io,
+                may_raise_to_handler(node, ctx)
+                    || crate::analysis::region_facts(node, ctx).io,
             ) {
                 (true, true) if fused_effect => return Ok(None),
                 (false, true) => fused_effect = true,

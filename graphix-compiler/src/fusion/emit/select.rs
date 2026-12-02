@@ -734,7 +734,8 @@ impl LeafAt {
             };
             return Ok((cx.call_helper(helper, &[ptr, idx_v])?[0], None));
         }
-        let typed = exact && matches!(self, LeafAt::ListHead { .. });
+        let typed =
+            exact && matches!(self, LeafAt::ListHead { .. } | LeafAt::Payload { .. });
         let words = self.words(cx)?;
         let (ptr, test) = value_array(cx, words, typ, typed)?;
         Ok((ptr, (!typed).then_some(test)))
@@ -855,7 +856,15 @@ fn emit_leaf_cond_inner(
                 binds.push(at.bind(*id, typ, LocalKind::Value));
             }
             let words = at.words(cx)?;
-            Some(emit_variant_cond(cx, words, tag, payloads, typ, binds)?)
+            Some(emit_variant_cond(
+                cx,
+                words,
+                tag,
+                payloads,
+                typ,
+                exact.then_some(typ),
+                binds,
+            )?)
         }
         StructPatternNode::Slice { kind: SliceKind::List, .. }
         | StructPatternNode::SlicePrefix { list: true, .. } => {
@@ -2387,8 +2396,9 @@ fn emit_structure_cond(
             };
             // A wildcard payload types as `Any` in an inferred predicate;
             // the scrutinee's member for the tag has the payload types.
+            let scrut_frozen = kernel_abi::freeze_for_abi_normalized(scrut_typ);
             let pred = kernel_abi::freeze_for_abi(pred_typ)
-                .or_else(|| kernel_abi::freeze_for_abi_normalized(scrut_typ))
+                .or_else(|| scrut_frozen.clone())
                 .ok_or_else(|| {
                     anyhow!(
                         "emit_clif: variant pattern predicate {:?} \
@@ -2396,7 +2406,15 @@ fn emit_structure_cond(
                         pred_typ
                     )
                 })?;
-            Some(emit_variant_cond(cx, (disc, payload), tag, pbinds, &pred, binds)?)
+            Some(emit_variant_cond(
+                cx,
+                (disc, payload),
+                tag,
+                pbinds,
+                &pred,
+                scrut_frozen.as_ref(),
+                binds,
+            )?)
         }
         // CR claude for claude: [perf/medium] A list pattern over an option of a list
         // goes straight to emit_list_pattern_cond with the scrutinee's own type, which
@@ -2562,17 +2580,70 @@ fn emit_member_cond(
     Ok(Some((test, c)))
 }
 
+/// If `scrut` holds no other member whose runtime representation can
+/// match `graphix_variant_tag_eq(tag, arity)` and has exactly one
+/// variant case of `(tag, arity)`, return that case's payload types.
+fn unique_variant_payloads<'a>(
+    scrut: &'a Type,
+    tag: &ArcStr,
+    arity: usize,
+) -> Option<&'a [Type]> {
+    if arity == 0 {
+        return None;
+    }
+    let members = match scrut {
+        Type::Set(members) => &members[..],
+        t => std::slice::from_ref(t),
+    };
+    let mut found: Option<&'a [Type]> = None;
+    for m in members {
+        match m {
+            Type::Variant(t, e, _) => {
+                if t == tag && e.len() == arity {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(&e[..]);
+                }
+            }
+            Type::Primitive(flags) if !flags.contains(Typ::Array) => (),
+            Type::Bottom
+            | Type::Fn(_)
+            | Type::Error(_)
+            | Type::ByRef(..)
+            | Type::Map(_)
+            | Type::Abstract { .. } => (),
+            Type::Any
+            | Type::Primitive(_)
+            | Type::Ref(_)
+            | Type::Set(_)
+            | Type::TVar(_)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Tuple(_)
+            | Type::Struct(_)
+            | Type::App(..)
+            | Type::Hole
+            | Type::Bound(_) => return None,
+        }
+    }
+    found
+}
+
 /// A variant pattern's condition over the value whose words are `v`
 /// (the scrutinee, or a borrowed leaf or payload): its tag and arity,
 /// then each payload's own pattern against its member of `pred`, the
 /// frozen predicate. A member of `pred` that is no variant (a null)
-/// fails the tag test.
+/// fails the tag test. When `scrut` has a single case of this tag and
+/// arity and its payload type matches `pred`'s, the payload leaf is
+/// emitted with `exact = true`.
 fn emit_variant_cond(
     cx: &mut BodyCx,
     v: (ClifValue, ClifValue),
     tag: &ArcStr,
     pbinds: &[StructPatternNode],
     pred: &Type,
+    scrut: Option<&Type>,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<ClifValue> {
     // each payload is read at its one type: the predicate's cases of this
@@ -2600,22 +2671,11 @@ fn emit_variant_cond(
     let arity = cx.b.ins().iconst(types::I64, pbinds.len() as i64);
     let call = cx.call_helper("graphix_variant_tag_eq", &[v.0, v.1, tag_ptr, arity])?;
     let mut cond = call[0];
-    // CR claude for claude: [perf/high] Every payload leaf is emitted with exact =
-    // false, so a tuple, array or struct pattern inside a variant payload (`` `A([h,
-    // rest..]) ``) tests the payload with graphix_inferred_type_matches on every
-    // evaluation. That walks every element, while the node-walk's shape test is
-    // shallow. A tail loop `` `A([h, rest..]) => f(`A(rest), acc + h) `` is quadratic
-    // when fused: 1.4 s / 4.9 s / 18.9 s at n = 20k / 40k / 80k. The node-walk takes
-    // 4.4 s at 80k, and the same loop that binds the payload first and selects on it
-    // takes 0.2 s. A payload has the value's own type when the scrutinee has one case
-    // of this tag and arity and the predicate's payload type is that case's. Pass exact
-    // there and let LeafAt::array take value_array's disc test for an exact Payload.
-    // Keep the deep test only where another case of the same tag and arity could be
-    // read. probe: design/review-2026-11-16/repro/f-select-payload-slice-deep-test.sh
-    // (f-select-02)
+    let scrut_elts = scrut.and_then(|s| unique_variant_payloads(s, tag, pbinds.len()));
     for (idx, (sub, elt)) in pbinds.iter().zip(elts.iter()).enumerate() {
+        let exact = scrut_elts.is_some_and(|se| se[idx] == *elt);
         if let Some(c) =
-            emit_leaf_cond(cx, LeafAt::Payload { v, idx }, sub, elt, false, binds)?
+            emit_leaf_cond(cx, LeafAt::Payload { v, idx }, sub, elt, exact, binds)?
         {
             cond = cx.b.ins().band(cond, c);
         }
