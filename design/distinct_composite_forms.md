@@ -118,7 +118,7 @@ bool, datetime or duration member: `takes_scalar`). Unmarked array data reads
 as a tuple of its length, then a struct, before the rest of its class,
 so what a writer emits of a tuple or a struct reads back as it
 (`Type::cast_member`). An array the source type says is one
-(`Type::cast_from`, which both engines' casts call) reads as an array
+(`Type::cast_with`, which both engines' casts call) reads as an array
 member it inhabits before any of that. Within each group (`Type::tier`)
 a union tries its members three times (`Holds`): every leaf held exactly
 (`holds_exactly`; a bool is held by the number 1 or 0), then held exactly
