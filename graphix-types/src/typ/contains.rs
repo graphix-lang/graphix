@@ -6,8 +6,7 @@ use crate::{
     format_with_flags,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, Brief, CoreTrait, FnType, Indiscernible, Open, TVar, TraitId,
-        Type,
+        AbstractId, Bound, Brief, CoreTrait, Indiscernible, Open, TVar, TraitId, Type,
         cast::shares_form,
         node_addr,
         setops::{strictly_identical, union_identical},
@@ -736,82 +735,32 @@ impl<'a> DataMeet<'a> {
                 let x = expand(1)?;
                 self.walk([t[0], &x])
             }
-            [Type::Set(s), o] => s.iter().find_map(|m| self.walk([m, o])),
-            [o, Type::Set(s)] => s.iter().find_map(|m| self.walk([o, m])),
             [Type::Fn(f0), Type::Fn(f1)] => {
                 let lens = [self.own[0].len(), self.own[1].len()];
                 self.own[0].extend(f0.quantifiers.iter().cloned());
                 self.own[1].extend(f1.quantifiers.iter().cloned());
-                let found = self.fn_parts(f0, f1);
+                let mut found = None;
+                f0.any_part_pair(f1, &mut |a, b| {
+                    found = self.walk([a, b]);
+                    found.is_some()
+                });
                 self.own[0].truncate(lens[0]);
                 self.own[1].truncate(lens[1]);
                 found
             }
-            // CR claude for claude: [bug/medium] `DataMeet` pairs the parameters of any
-            // two abstract types, where `contains` (and `any_part_pair`) pair them only
-            // under one id. So passing `B<fn() -> i64>` where `A<'d: Data>` is wanted
-            // is refused as "fn() -> i64 is not data", and no change to the function
-            // fixes that; with `B(1)` the same call reports the real type mismatch.
-            // This walk is one of three in this file that pair two types' parts, each
-            // by its own rules. `any_part_pair` checks ids, pairs refs by
-            // `same_filled_definition`, pairs function args by position with no throws
-            // or vargs, and has no App. `DataMeet` has no id check, expands refs, pairs
-            // labeled args by label, and walks throws, vargs and App. `same_name_apart`
-            // is a positional `for_each_child` zip whatever the two heads are. Fix: one
-            // pairing function with `contains`'s rules, which `meets_itself`,
-            // `decided_part`, `nests`, `DataMeet` and `same_name_apart` call with their
-            // own leaf test; at least require one abstract id here. probe:
-            // design/review-2026-11-16/repro/x-dup-datameet-abstract-ids.gx (x-dup-02)
-            [Type::Tuple(a), Type::Tuple(b)]
-            | [Type::Abstract { params: a, .. }, Type::Abstract { params: b, .. }] => {
-                self.zip(a, b)
+            [s, t] => {
+                let mut found = None;
+                any_part_pair(s, t, &mut |a, b| {
+                    found = self.walk([a, b]);
+                    found.is_some()
+                });
+                found
             }
-            [Type::Variant(n0, a, _), Type::Variant(n1, b, _)] if n0 == n1 => {
-                self.zip(a, b)
-            }
-            [Type::Struct(a), Type::Struct(b)] => a.iter().find_map(|(n, x, _)| {
-                let (_, y, _) = b.iter().find(|(m, _, _)| m == n)?;
-                self.walk([x, y])
-            }),
-            [Type::Array(a), Type::Array(b)]
-            | [Type::List(a), Type::List(b)]
-            | [Type::Error(a), Type::Error(b)]
-            | [Type::ByRef(_, a), Type::ByRef(_, b)] => self.walk([a, b]),
-            [Type::Map(m0), Type::Map(m1)] => self
-                .walk([&m0.key, &m1.key])
-                .or_else(|| self.walk([&m0.value, &m1.value])),
-            [Type::App(c0, a0), Type::App(c1, a1)] => {
-                self.walk([c0, c1]).or_else(|| self.walk([a0, a1]))
-            }
-            _ => None,
         }
     }
 
     fn zip(&mut self, a: &[Type], b: &[Type]) -> Option<Type> {
         a.iter().zip(b.iter()).find_map(|(x, y)| self.walk([x, y]))
-    }
-
-    /// A function's arguments, positional ones by position and labeled
-    /// ones by label, then its variadic argument, result and throws.
-    fn fn_parts(&mut self, f0: &FnType, f1: &FnType) -> Option<Type> {
-        f0.args
-            .iter()
-            .filter(|a| a.is_positional())
-            .zip(f1.args.iter().filter(|a| a.is_positional()))
-            .find_map(|(x, y)| self.walk([&x.typ, &y.typ]))
-            .or_else(|| {
-                f0.args.iter().find_map(|x| {
-                    let l = x.label()?;
-                    let y = f1.args.iter().find(|y| y.label() == Some(l))?;
-                    self.walk([&x.typ, &y.typ])
-                })
-            })
-            .or_else(|| match (&f0.vargs, &f1.vargs) {
-                (Some(a), Some(b)) => self.walk([a, b]),
-                _ => None,
-            })
-            .or_else(|| self.walk([&f0.rtype, &f1.rtype]))
-            .or_else(|| self.walk([&f0.throws, &f1.throws]))
     }
 }
 
@@ -853,11 +802,12 @@ fn same_name_apart(
                 {
                     return None;
                 }
-                let mut c0: LPooled<Vec<Type>> = LPooled::take();
-                let mut c1: LPooled<Vec<Type>> = LPooled::take();
-                t0.for_each_child(&mut |c| c0.push(c.clone()));
-                t1.for_each_child(&mut |c| c1.push(c.clone()));
-                c0.iter().zip(c1.iter()).find_map(|(a, b)| walk(a, b, seen))
+                let mut found = None;
+                any_part_pair(t0, t1, &mut |a, b| {
+                    found = walk(a, b, seen);
+                    found.is_some()
+                });
+                found
             }
         })
     }
@@ -919,15 +869,6 @@ impl TypeMismatch {
         Some(Self::refusing(expected, actual, None, Some(note)))
     }
 
-    // CR claude for claude: [bug/low] A union one of whose members is a cell bound
-    // to another member's type prints that type twice. `{ let v = [1]; let f = |x:
-    // i64| v[0]$; let t: null = f; 1 }` is refused "null does not contain fn(x: i64)
-    // -> [i64, i64]", and `|y: i64| (v1 +? y)` over `let v1 = 0` prints "[[i64, i64],
-    // Error<`ArithError(string)>]"; main prints `i64` and `[i64, Error<..>]`. The
-    // verdicts are right. The types are kept as the solver holds them and printed
-    // through their cells; make the union again once the cells are looked through
-    // (`Type::flatten_set` over the members read with `PrintFlag::DerefTVars`), here
-    // or in the printer. Found triaging soak nov24c. (mismatch-doubled-member-01)
     fn refusing(
         expected: &Type,
         actual: &Type,
@@ -1011,17 +952,9 @@ fn discernible_cell(t: &Type) -> Option<(TVar, Type)> {
 }
 
 /// Whether `f` holds of a pair of parts `s` and `t` place alike: a
-/// function's result and arguments, each member of a union beside the
-/// other side, the parts of one constructor on both sides.
-// CR claude for claude: [structure/medium] This file pairs the parts of two types in
-// five walks, and each pairs a function's arguments by its own rule: here by index when
-// the counts are equal, without vargs or throws; DataMeet::fn_parts by position and by
-// label, with vargs and throws; commit_parts by index when counts and names are equal;
-// Link::equal_inner by a blind zip; same_name_apart by zipping for_each_child.
-// commit_parts' rule is why a bound's parts miss a callback whose parameter is named
-// differently. Give FnType one argument pairing beside its contains_int and make this
-// function the one enumeration of paired parts, so the other four keep only their own
-// TVar, Ref and Set arms. Found by reading; not run. (t-contains-a-04)
+/// function's arguments, variadic argument, result and throws, each member
+/// of a union beside the other side, the parts of one constructor on both
+/// sides.
 pub(super) fn any_part_pair(
     s: &Type,
     t: &Type,
@@ -1031,11 +964,7 @@ pub(super) fn any_part_pair(
         a.len() == b.len() && a.iter().zip(b.iter()).any(|(a, b)| f(a, b))
     }
     match (s, t) {
-        (Type::Fn(f0), Type::Fn(f1)) => {
-            f(&f0.rtype, &f1.rtype)
-                || (f0.args.len() == f1.args.len()
-                    && f0.args.iter().zip(f1.args.iter()).any(|(a, b)| f(&a.typ, &b.typ)))
-        }
+        (Type::Fn(f0), Type::Fn(f1)) => f0.any_part_pair(f1, f),
         (Type::Set(ms), t) => ms.iter().any(|m| f(m, t)),
         (s, Type::Set(ms)) => ms.iter().any(|m| f(s, m)),
         (Type::Array(a), Type::Array(b))
@@ -1043,6 +972,7 @@ pub(super) fn any_part_pair(
         | (Type::Error(a), Type::Error(b))
         | (Type::ByRef(_, a), Type::ByRef(_, b)) => f(a, b),
         (Type::Map(m0), Type::Map(m1)) => f(&m0.key, &m1.key) || f(&m0.value, &m1.value),
+        (Type::App(c0, a0), Type::App(c1, a1)) => f(c0, c1) || f(a0, a1),
         (Type::Tuple(a), Type::Tuple(b)) => zip(a, b, f),
         (Type::Variant(n0, a, _), Type::Variant(n1, b, _)) if n0 == n1 => zip(a, b, f),
         (Type::Abstract { id: i0, params: a }, Type::Abstract { id: i1, params: b })
@@ -1266,19 +1196,25 @@ impl Type {
         meet: [&Type; 2],
     ) -> Option<anyhow::Error> {
         if let Some(a) = self.uncastable_but(env, &|id| own.contains(&id)) {
+            if let Self::Abstract { .. } = &a
+                && let Some(im) = env.impls_all(CoreTrait::Cast.id()).and_then(|l| {
+                    l.iter()
+                        .find(|im| {
+                            env.impl_hidden(im)
+                                && env.heads_overlap(&im.target, &a).unwrap_or(false)
+                        })
+                        .cloned()
+                })
+            {
+                return Some(anyhow::anyhow!(
+                    "{a} has no Cast implementation here: the impl in module {} is \
+                     not in its interface (declare `impl Cast for {a};` there)",
+                    crate::written_scope(&im.scope)
+                ));
+            }
             let minted = matches!(&a, Self::Abstract { id, .. }
                 if env.abstract_reps.get(id).is_some());
             let advice = match minted {
-                // CR claude for claude: [readability/low] This advice is also given
-                // when the impl exists and is only hidden from a sibling's check
-                // because its module's interface does not declare it: the sibling's
-                // `json::write_str(m0::make(5))` is told to implement Cast for a type
-                // whose module already does. A user trait's refusal in the same place
-                // names the interface and the line to add. Where `impls_all` holds a
-                // Cast impl for the id that `impl_hidden` filters, say the impl is not
-                // in its module's interface and name the declaration. probe:
-                // design/review-2026-11-16/repro/x-traits-abstract-sibling-cast-undeclared-message.gx
-                // (x-traits-abstract-10)
                 true => "implement Cast for it where it is defined",
                 false => {
                     "it is a Rust type, which crosses data only where its package \
@@ -1351,7 +1287,15 @@ impl Type {
                              not met"
                         ),
                     ),
-                    None => anyhow::anyhow!("{m} does not implement {name}"),
+                    None => match m {
+                        Self::TVar(tv)
+                            if let Some(note) =
+                                tv.undeclared_needs(env, &[c.clone()]).ok().flatten() =>
+                        {
+                            anyhow::anyhow!("{m} does not implement {name}: {note}")
+                        }
+                        _ => anyhow::anyhow!("{m} does not implement {name}"),
+                    },
                 },
                 Some(im) => anyhow::anyhow!(
                     "{m} does not implement {name} here: the impl in module {} is \
@@ -1410,16 +1354,6 @@ impl Type {
 
     /// Why a bound of an impl of `tid` whose head holds `m` is not met by
     /// what its parameter took.
-    // CR claude for claude: [bug/medium] When a head parameter met a declared variable
-    // whose bounds lack the impl's bound, this reports nothing, so bound_refusal says
-    // only "Array<'a> does not implement Show". Example: `'a: Number |x: Array<'a>|
-    // Show::show(x)` under `impl<'b: Show> Show for Array<'b>`, an impl that visibly
-    // matches. A body's call of a bounded function in the same spot names the fix
-    // ("write 'a: Ordered + Number"). Report the unmet bound and the annotation ("a
-    // bound of its impl is not met: write 'a: Number + Show"), and pin it in
-    // lang::traits; nothing pins this refusal today. probe:
-    // design/review-2026-11-16/repro/tests-traits-a-rigid-impl-bound-no-remedy.sh
-    // (tests-traits-a-04)
     fn impl_bound_refusal(
         env: &Env,
         tid: TraitId,
@@ -1432,14 +1366,51 @@ impl Type {
                 continue;
             };
             head.drop_bounds();
-            if !head.contains(env, m).ok()? {
+            let copies: SmallVec<[TVar; 4]> = im
+                .params
+                .iter()
+                .filter_map(|p| known.get(&p.cell_addr()).cloned())
+                .collect();
+            if copies.len() != im.params.len() {
                 continue;
             }
-            for p in im.params.iter() {
-                let taken = known.get(&p.cell_addr()).and_then(TVar::binding);
+            let Some(taken) = super::bounds::match_head(env, &head, m, &copies) else {
+                continue;
+            };
+            let mut subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+            for (p, t) in im.params.iter().zip(taken.iter()) {
+                if let Some(t) = t {
+                    subst.insert(p.name.clone(), t.clone());
+                }
+            }
+            for (p, taken) in im.params.iter().zip(taken.iter()) {
                 let Some(taken) = taken else { continue };
-                for c in p.cell_above().iter() {
-                    if let Some(why) = Self::bound_refusal(env, c, &taken, asking) {
+                let above: SmallVec<[Type; 2]> = p
+                    .cell_above()
+                    .iter()
+                    .map(|c| {
+                        if subst.is_empty() { c.clone() } else { c.replace_tvars(&subst) }
+                    })
+                    .collect();
+                if let Self::TVar(tv) = taken
+                    && let Some(note) = tv.undeclared_needs(env, &above).ok().flatten()
+                {
+                    let trait_name = above.iter().find_map(|c| {
+                        let Self::Ref(r) = c else { return None };
+                        let tid = env.trait_of_ref(r)?;
+                        (!Self::trait_holds(tid, env, taken).ok()?)
+                            .then(|| env.trait_def(tid).map(|d| d.name.clone()))
+                            .flatten()
+                    });
+                    return Some(match trait_name {
+                        Some(name) => {
+                            anyhow::anyhow!("{taken} does not implement {name}: {note}")
+                        }
+                        None => anyhow::anyhow!("{note}"),
+                    });
+                }
+                for c in above.iter() {
+                    if let Some(why) = Self::bound_refusal(env, c, taken, asking) {
                         return Some(why);
                     }
                 }
@@ -1460,6 +1431,25 @@ impl Type {
         Ok(members)
     }
 
+    /// Whether `t` dispatches a call of non-constructor trait `tid` by
+    /// member rather than by a single impl: `t` is a union, or a folded
+    /// composite over a union ([`unfold`]) that no impl holds whole.
+    pub fn trait_dispatches_by_member(env: &Env, tid: TraitId, t: &Self) -> Result<bool> {
+        let union = match t {
+            Self::Set(_) => true,
+            Self::Primitive(p) => p.len() > 1,
+            _ => false,
+        };
+        if union {
+            return Ok(true);
+        }
+        if unfold(t).is_empty() {
+            return Ok(false);
+        }
+        Ok(!CoreTrait::of_id(tid).is_some_and(CoreTrait::structural)
+            && find_impl(env, tid, t)?.is_none())
+    }
+
     /// [`Self::dispatch_members`] for a dispatch of the trait `tid`: a
     /// member no impl holds whole that stands for several ([`unfold`]) is
     /// taken apart into them, since each may have an impl of its own.
@@ -1469,10 +1459,16 @@ impl Type {
         t: &Self,
     ) -> Result<SmallVec<[Type; 8]>> {
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
+        let structural = CoreTrait::of_id(tid).is_some_and(CoreTrait::structural);
         for m in Self::dispatch_members(env, t)? {
-            let apart = match Self::trait_holds(tid, env, &m)? {
-                true => SmallVec::new(),
-                false => unfold(&m),
+            let unfolded = unfold(&m);
+            let apart = if unfolded.is_empty()
+                || structural
+                || find_impl(env, tid, &m)?.is_some()
+            {
+                SmallVec::new()
+            } else {
+                unfolded
             };
             let each = match apart.is_empty() {
                 true => SmallVec::from_iter([m]),
@@ -1676,6 +1672,10 @@ impl Type {
         // too where no impl holds `t` whole and `unfold(t)` is not empty, and lower
         // the call the same way (`Impl` call lowering in node/traits.rs gates on the
         // same test). Main refuses the program too. (traits-folded-receiver-01)
+        // 2026-12-02 claude: Added `Type::trait_dispatches_by_member` and made
+        // `dispatch_members_of` check whole-impl match (`find_impl`) instead of
+        // recursing into `trait_holds`; flipping `union` here awaits `@compiler-node`
+        // switching `node/traits.rs:1586` to `Type::trait_dispatches_by_member`.
 
         // nor when its dispatch, which tests each member, can't tell two
         // apart or gives a value of two to the one the union puts first; each

@@ -2197,6 +2197,25 @@ impl TVar {
             false => Some(Type::TVar(TVar::empty_named(self.name.clone()))),
         }
     }
+
+    /// The standing binding or lower bounds a generated cell prints as
+    /// under `PrintFlag::DerefTVars`, if it is not already on the print
+    /// stack.
+    pub(super) fn standing_parts(&self) -> Option<(Option<Type>, SmallVec<[Type; 1]>)> {
+        if !prints_held(self)
+            || PRINTING_CELLS.with_borrow(|s| s.contains(&self.cell_addr()))
+        {
+            return None;
+        }
+        let cell = self.cell();
+        let c = cell.read();
+        (c.binding.is_some() || !c.lower.is_empty())
+            .then(|| (c.binding.clone(), c.lower.clone()))
+    }
+}
+
+thread_local! {
+    static PRINTING_CELLS: RefCell<AddrSet> = RefCell::new(AddrSet::default());
 }
 
 impl fmt::Display for TVar {
@@ -2218,12 +2237,9 @@ impl fmt::Display for TVar {
             // A cell can be reachable from its own constraints; a
             // revisit on the print stack elides. Contents are cloned
             // out before recursing (never recurse under the cell guard).
-            thread_local! {
-                static PRINTING: RefCell<AddrSet> = RefCell::new(AddrSet::default());
-            }
             let _printing = Printing::enter(|| Type::TVar(self.clone()));
             let addr = self.cell_addr();
-            if !PRINTING.with_borrow_mut(|s| s.insert(addr)) {
+            if !PRINTING_CELLS.with_borrow_mut(|s| s.insert(addr)) {
                 return write!(f, "'{}: …", ShortName(&printed_name(self)));
             }
             let r = (|| {
@@ -2242,12 +2258,8 @@ impl fmt::Display for TVar {
                 match (&typ, held, &below[..]) {
                     (Some(t), true, _) => return write!(f, "{t}"),
                     (None, true, [l]) => return write!(f, "{l}"),
-                    (None, true, [l, ls @ ..]) => {
-                        write!(f, "[{l}")?;
-                        for l in ls {
-                            write!(f, ", {l}")?
-                        }
-                        return write!(f, "]");
+                    (None, true, [_, ..]) => {
+                        return super::print::write_deref_set(f, &below);
                     }
                     _ => {
                         // CR claude for claude: [readability/medium] A generated cell
@@ -2304,7 +2316,7 @@ impl fmt::Display for TVar {
                 };
                 write!(f, "{t}")
             })();
-            PRINTING.with_borrow_mut(|s| s.remove(&addr));
+            PRINTING_CELLS.with_borrow_mut(|s| s.remove(&addr));
             r
         }
     }

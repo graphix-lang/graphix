@@ -790,3 +790,101 @@ async fn concrete_parse_in_array_of_lambdas_repl() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    abstract_nested_in_array_ordered_refusal_grammar,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        let x = 1;
+        let v: Box<&i64> = Box(&x);
+        array::sort([[v]])
+    }"#,
+    refused("'a must be Ordered, but Array<Box<&i64>> holds Box<&i64>: Box<&i64> has no Ord implementation, so its values compare by its representation, which can't tell them apart or order them here; implement Ord for it");
+    FuseExpect::None
+);
+
+run!(
+    abstract_nested_in_array_unnamed_ordered_refusal_grammar,
+    r#"{
+        type R = Abstract<&i64>;
+        let x = 1;
+        [R(&x)] < [R(&x)]
+    }"#,
+    refused("Array<R> must be Ordered here, but it holds R: R has no Ord implementation, so its values compare by its representation, which can't tell them apart or order them here; implement Ord for it");
+    FuseExpect::None
+);
+
+run!(
+    distinct_abstract_with_fn_param_reports_type_mismatch_not_not_data,
+    r#"{
+        type A<'a> = Abstract<'a>;
+        type B<'a> = Abstract<'a>;
+        let take = 'd: Data |x: A<'d>| x;
+        take(B(|| 1))
+    }"#,
+    refused("type mismatch A<");
+    FuseExpect::None
+);
+
+run!(
+    mismatch_union_with_bound_cell_does_not_double_member,
+    r#"{
+        let v = [1];
+        let f = |x: i64| v[0]$;
+        let t: null = f;
+        1
+    }"#,
+    refused("type mismatch null does not contain fn(x: i64) -> i64");
+    FuseExpect::None
+);
+
+run!(
+    mismatch_error_union_with_bound_cell_does_not_double_member,
+    r#"{
+        let v1 = 0;
+        let f = |y: i64| (v1 +? y);
+        let t: null = f;
+        1
+    }"#,
+    refused("type mismatch null does not contain fn(y: i64) -> [i64, Error<`ArithError(string)>]");
+    FuseExpect::None
+);
+
+run!(
+    sibling_hidden_cast_impl_names_interface_declaration,
+    refused("Box has no Cast implementation here: the impl in module /test/m0 is not in its interface (declare `impl Cast for Box;` there)"),
+    "/test/m0.gxi" => r#"
+        type Box;
+        val make: fn(x: i64) -> Box;
+    "#,
+    "/test/m0.gx" => r#"
+        type Box = Abstract<i64>;
+        impl Cast for Box {};
+        let make = |x: i64| Box(x)
+    "#,
+    "/test/m1.gxi" => r#"
+        val out: Result<string, `JsonError(string)>;
+    "#,
+    "/test/m1.gx" => r#"
+        let out = json::write_str(super::m0::make(5))
+    "#,
+    "/test.gx" => r#"
+        mod m0;
+        mod m1;
+        let result = m1::out
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    rigid_var_failing_impl_bound_names_remedy,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "i" };
+        impl<'b: Show> Show for Array<'b> { let show = |xs| "arr" };
+        let h = 'a: Number |x: Array<'a>| -> string Show::show(x);
+        h([1])
+    }"#,
+    refused("Array<'a> does not implement Show: a bound of its impl is not met: 'a does not implement Show: the body needs 'a within Show, which the signature does not declare: write 'a: Number + Show");
+    FuseExpect::None
+);

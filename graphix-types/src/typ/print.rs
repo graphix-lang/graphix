@@ -414,6 +414,78 @@ impl Type {
     }
 }
 
+/// Flatten direct `Set` and held-`TVar` members for standing-set printing,
+/// visiting each shared `Set` or cell at most once so DAGs stay linear.
+fn standing_members(s: &[Type], out: &mut Vec<Type>) {
+    fn push(
+        t: &Type,
+        seen_cells: &mut SmallVec<[usize; 8]>,
+        seen_sets: &mut SmallVec<[usize; 8]>,
+        out: &mut Vec<Type>,
+    ) {
+        match t {
+            Type::Set(inner) => {
+                let addr = (**inner).as_ptr() as usize;
+                if seen_sets.contains(&addr) {
+                    return;
+                }
+                seen_sets.push(addr);
+                for m in set_members(inner) {
+                    push(m, seen_cells, seen_sets, out);
+                }
+            }
+            Type::TVar(tv) => match tv.standing_parts() {
+                Some((Some(b), _)) => {
+                    let addr = tv.cell_addr();
+                    if seen_cells.contains(&addr) {
+                        return;
+                    }
+                    seen_cells.push(addr);
+                    push(&b, seen_cells, seen_sets, out);
+                }
+                Some((None, below)) => {
+                    let addr = tv.cell_addr();
+                    if seen_cells.contains(&addr) {
+                        return;
+                    }
+                    seen_cells.push(addr);
+                    for l in below.iter() {
+                        push(l, seen_cells, seen_sets, out);
+                    }
+                }
+                None => out.push(t.clone()),
+            },
+            Type::Primitive(p) => {
+                if out.iter().any(|m| matches!(m, Type::Primitive(q) if q.contains(*p))) {
+                    return;
+                }
+                let mut replaced = false;
+                out.retain_mut(|m| match m {
+                    Type::Primitive(q) if p.contains(*q) => {
+                        if !replaced {
+                            *m = Type::Primitive(*p);
+                            replaced = true;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                });
+                if !replaced {
+                    out.push(t.clone());
+                }
+            }
+            _ => out.push(t.clone()),
+        }
+    }
+    let mut seen_cells = SmallVec::new();
+    let mut seen_sets = SmallVec::new();
+    for m in set_members(s) {
+        push(m, &mut seen_cells, &mut seen_sets, out);
+    }
+}
+
 /// A set printed where cells print as they stand
 /// ([`crate::print_standing`]): a member identical to an earlier one (two
 /// names of one cell), or printing as it does where either holds a cell
@@ -426,14 +498,16 @@ impl Type {
 /// that is kept as far as it printed, and once the kept text passes
 /// [`SHOWN`] the next member that is not identical to one kept counts as
 /// kept unprinted, since none of it shows.
-fn write_deref_set(f: &mut fmt::Formatter<'_>, s: &[Type]) -> fmt::Result {
+pub(super) fn write_deref_set(f: &mut fmt::Formatter<'_>, s: &[Type]) -> fmt::Result {
     if ALONE.get() {
         return Err(fmt::Error);
     }
     let cap = SHOWN.get();
+    let mut flat: LPooled<Vec<Type>> = LPooled::take();
+    standing_members(s, &mut flat);
     let mut text: LPooled<String> = LPooled::take();
     let mut kept: SmallVec<[(&Type, usize, usize); 16]> = SmallVec::new();
-    for t in set_members(s) {
+    for t in flat.iter() {
         if kept.iter().any(|(k, _, _)| strictly_identical(k, t)) {
             continue;
         }

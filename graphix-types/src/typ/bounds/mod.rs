@@ -212,6 +212,43 @@ pub fn unifies(env: &Env, pairs: &[(&Type, &Type)]) -> bool {
         .trying(false, |s| pairs.iter().try_for_each(|(a, b)| s.equal(env, a, b)))
 }
 
+/// Whether `head` (whose open cells are fresh copies) unifies with
+/// `target` in an isolated solver without mutating `target`'s cells,
+/// returning the type each cell of `params` took.
+pub(super) fn match_head(
+    env: &Env,
+    head: &Type,
+    target: &Type,
+    params: &[TVar],
+) -> Option<SmallVec<[Option<Type>; 4]>> {
+    let mut gates: LPooled<Vec<super::tvar::RigidGate>> = LPooled::take();
+    super::contains::hold_rigid_through_bounds(target, &mut LPooled::take(), &mut gates);
+    let mut taken = None;
+    let ok = Solving::default().trying(false, |s| {
+        s.equal(env, head, target)?;
+        taken = Some(
+            params
+                .iter()
+                .map(|p| {
+                    p.binding()
+                        .or_else(|| match &p.cell_lower()[..] {
+                            [] => None,
+                            [one] => Some(one.clone()),
+                            many => Some(Type::Set(Arc::from_iter(many.iter().cloned()))),
+                        })
+                        .or_else(|| match &p.cell_above()[..] {
+                            [] => None,
+                            [one] => Some(one.clone()),
+                            _ => None,
+                        })
+                })
+                .collect(),
+        );
+        Ok(())
+    });
+    ok.then(|| taken.unwrap())
+}
+
 /// `f` over this thread's solver; none where no check by bounds is
 /// running, or where the solver itself is asking, of two decided types.
 pub fn with<T>(f: impl FnOnce(&mut Solving) -> T) -> Option<T> {
@@ -1588,6 +1625,9 @@ impl Solving {
             {
                 return self.hold(env, &UNNAMED, std::slice::from_ref(&b), &a);
             }
+            (_, Type::Bound(Bound::Data)) if !a.has_unbound() => {
+                return self.hold(env, &UNNAMED, std::slice::from_ref(&b), &a);
+            }
             (_, Type::Bound(_)) if self.of_declared(&a) => {
                 return self.hold_declared(env, &a, &b);
             }
@@ -1703,7 +1743,21 @@ impl Solving {
                 true => Ok(self.held.push((a.clone(), b.clone(), false))),
                 false => match b.contains(env, &a)? {
                     true => Ok(()),
-                    false => bail!("{a} does not implement {b}"),
+                    false => {
+                        Err(match Type::bound_refusal(env, &b, &a, &mut Vec::new()) {
+                            Some(why)
+                                if matches!(&a, Type::Set(_))
+                                    || matches!(&a, Type::Primitive(p) if p.len() > 1) =>
+                            {
+                                Told::over(
+                                    why,
+                                    &format_compact!("{a} does not implement {b}"),
+                                )
+                            }
+                            Some(why) => why,
+                            None => anyhow!("{a} does not implement {b}"),
+                        })
+                    }
                 },
             },
             (Type::Set(ms), _) => ms.iter().try_for_each(|m| self.constrain(env, m, &b)),

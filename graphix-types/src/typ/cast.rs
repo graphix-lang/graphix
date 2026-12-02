@@ -3139,10 +3139,13 @@ impl Indiscernible {
     /// The refusal of a map key type for this reason.
     pub fn as_map_key(&self) -> anyhow::Error {
         format_with_flags(PrintFlag::DerefTVars, || match self {
-            Indiscernible::Abstract(a, kind) => anyhow::anyhow!(
-                "a map key type can't hold {}",
-                Indiscernible::by_representation(a, *kind)
-            ),
+            Indiscernible::Abstract(a, kind) => {
+                let a = a.resolve_tvars();
+                anyhow::anyhow!(
+                    "a map key type can't hold {a}: {}",
+                    Indiscernible::by_representation(&a, *kind)
+                )
+            }
             Indiscernible::Pair(a, b) => anyhow::anyhow!(
                 "{} and {} can't share a map key type: they have the same runtime \
                      form; wrap them in distinct variants",
@@ -3432,20 +3435,18 @@ impl Type {
                     n.resolve_tvars(),
                     Indiscernible::OPEN_NUMBER
                 ),
-                // CR claude for claude: [readability/low] This joins "holds" to a
-                // sentence that starts with the type and its verb: "Array<Box<[i64,
-                // f64]>> must be Ordered here, but it holds Box<[i64, f64]> has no Ord
-                // implementation, so its values compare by its representation, ...".
-                // Split `by_representation` into the type and the clause after it, so
-                // this arm reads "holds T, which has no Ord implementation, so .." and
-                // the operator's message keeps "T has no ..". probe:
-                // design/review-2026-11-16/repro/t-cast-not-discernible-wording.gx
-                // (t-cast-13)
                 Indiscernible::Abstract(a, kind) => {
-                    anyhow::anyhow!(
-                        "{what} holds {}",
-                        Indiscernible::by_representation(a, *kind)
-                    )
+                    let a = a.resolve_tvars();
+                    let reason = Indiscernible::by_representation(&a, *kind);
+                    match (a == t, name.starts_with('_')) {
+                        (true, true) => {
+                            anyhow::anyhow!("{t} must be {bound} here: {reason}")
+                        }
+                        (true, false) => {
+                            anyhow::anyhow!("'{name} must be {bound}, but {reason}")
+                        }
+                        (false, _) => anyhow::anyhow!("{what} holds {a}: {reason}"),
+                    }
                 }
             }
         })

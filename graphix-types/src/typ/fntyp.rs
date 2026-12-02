@@ -1634,6 +1634,35 @@ impl FnType {
         super::holds::holds_fn(env, self, t)
     }
 
+    /// Whether `f` holds of a pair of parts `self` and `other` place alike:
+    /// positional arguments by position, labeled arguments by label, then
+    /// variadic argument, result, and throws.
+    pub(super) fn any_part_pair(
+        &self,
+        other: &Self,
+        f: &mut impl FnMut(&Type, &Type) -> bool,
+    ) -> bool {
+        self.args
+            .iter()
+            .filter(|a| a.is_positional())
+            .zip(other.args.iter().filter(|a| a.is_positional()))
+            .any(|(x, y)| f(&x.typ, &y.typ))
+            || self.args.iter().any(|x| {
+                let Some(l) = x.label() else { return false };
+                other
+                    .args
+                    .iter()
+                    .find(|y| y.label() == Some(l))
+                    .is_some_and(|y| f(&x.typ, &y.typ))
+            })
+            || match (&self.vargs, &other.vargs) {
+                (Some(a), Some(b)) => f(a, b),
+                _ => false,
+            }
+            || f(&self.rtype, &other.rtype)
+            || f(&self.throws, &other.throws)
+    }
+
     pub fn check_contains(&self, env: &Env, other: &Self) -> Result<()> {
         if !self.contains(env, other)? {
             bail!("Fn type mismatch {self} does not contain {other}")
@@ -1991,19 +2020,89 @@ impl FnType {
     }
 }
 
-// CR claude for claude: [readability/low] The test module starts here, a thousand lines
-// long, and 950 lines of production code follow it: the `Pack` impl, `param_bounds_of`,
-// `Meetings`, `Places`, `place_in_order`, `held_at`, `ReadCopies` and
-// `copied_in_two_places`. A reader takes the file's code as ended at `mod tests` and
-// misses the walks the build's instance check runs. Move the tests to the end of the
-// file, the placement walks to a file of their own and the read copies, which walk
-// `Type` and not `FnType`, to another. Found by reading; not run. (t-fntyp-08)
-// 2026-11-21 claude: Meetings, Places, place_in_order, held_at and sig_bounds are
-// deleted (bounds consolidation); ReadCopies and copied_in_two_places still follow the
-// test module.
-// 2026-11-21 claude: ReadCopies, the read walk and copied_in_two_places are deleted
-// (scheme_read went with the old instantiation); the Pack impls still follow the test
-// module.
+impl FnType {
+    /// The conjuncts travel with their cells: each TVar writes its own,
+    /// or the image's shared cell definition holds them.
+    fn shape_len(&self) -> usize {
+        self.args.encoded_len()
+            + self.vargs.encoded_len()
+            + self.rtype.encoded_len()
+            + self.throws.encoded_len()
+            + self.explicit_throws.encoded_len()
+            + self.quantifiers.encoded_len()
+    }
+
+    fn shape_encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        self.args.encode(buf)?;
+        self.vargs.encode(buf)?;
+        self.rtype.encode(buf)?;
+        self.throws.encode(buf)?;
+        self.explicit_throws.encode(buf)?;
+        self.quantifiers.encode(buf)
+    }
+
+    fn shape_decode(
+        buf: &mut impl Buf,
+        own: Option<LambdaId>,
+    ) -> Result<Self, PackError> {
+        let args = <Arc<[FnArgType]> as Pack>::decode(buf)?;
+        let vargs = <Option<Type> as Pack>::decode(buf)?;
+        let rtype = <Type as Pack>::decode(buf)?;
+        let throws = <Type as Pack>::decode(buf)?;
+        let explicit_throws = <bool as Pack>::decode(buf)?;
+        let quantifiers = <Arc<[ArcStr]> as Pack>::decode(buf)?;
+        // Provenance only; excluded from FnType identity.
+        let lambda_ids = LambdaIds::default();
+        if let Some(id) = own {
+            lambda_ids.set_id(id);
+        }
+        Ok(FnType {
+            args,
+            vargs,
+            rtype,
+            throws,
+            explicit_throws,
+            quantifiers,
+            lambda_ids,
+        })
+    }
+}
+
+/// Under an image session a function type is an object carrying its
+/// own lambda id, written once and referenced afterwards (a binding's
+/// type and its definition share one).
+impl Pack for FnType {
+    fn encoded_len(&self) -> usize {
+        if image::is_encoding() { image::fntype_len(self) } else { self.shape_len() }
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        if image::is_encoding() {
+            image::fntype_encode(self, buf, |buf| {
+                self.lambda_ids.own().encode(buf)?;
+                self.shape_encode(buf)
+            })
+        } else {
+            self.shape_encode(buf)
+        }
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        if image::is_decoding() {
+            image::object_decode(
+                buf,
+                |buf| {
+                    let own = <Option<LambdaId> as Pack>::decode(buf)?;
+                    Self::shape_decode(buf, own)
+                },
+                |b| Self::decode(b),
+            )
+        } else {
+            Self::shape_decode(buf, None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -2718,88 +2817,5 @@ mod tests {
         let s = format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(ft)));
         assert!(s.contains("throws"), "explicit throws should be shown, got: {s}");
         assert!(s.contains("`Boom"), "throws variant should be printed, got: {s}");
-    }
-}
-
-impl FnType {
-    /// The conjuncts travel with their cells: each TVar writes its own,
-    /// or the image's shared cell definition holds them.
-    fn shape_len(&self) -> usize {
-        self.args.encoded_len()
-            + self.vargs.encoded_len()
-            + self.rtype.encoded_len()
-            + self.throws.encoded_len()
-            + self.explicit_throws.encoded_len()
-            + self.quantifiers.encoded_len()
-    }
-
-    fn shape_encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        self.args.encode(buf)?;
-        self.vargs.encode(buf)?;
-        self.rtype.encode(buf)?;
-        self.throws.encode(buf)?;
-        self.explicit_throws.encode(buf)?;
-        self.quantifiers.encode(buf)
-    }
-
-    fn shape_decode(
-        buf: &mut impl Buf,
-        own: Option<LambdaId>,
-    ) -> Result<Self, PackError> {
-        let args = <Arc<[FnArgType]> as Pack>::decode(buf)?;
-        let vargs = <Option<Type> as Pack>::decode(buf)?;
-        let rtype = <Type as Pack>::decode(buf)?;
-        let throws = <Type as Pack>::decode(buf)?;
-        let explicit_throws = <bool as Pack>::decode(buf)?;
-        let quantifiers = <Arc<[ArcStr]> as Pack>::decode(buf)?;
-        // Provenance only; excluded from FnType identity.
-        let lambda_ids = LambdaIds::default();
-        if let Some(id) = own {
-            lambda_ids.set_id(id);
-        }
-        Ok(FnType {
-            args,
-            vargs,
-            rtype,
-            throws,
-            explicit_throws,
-            quantifiers,
-            lambda_ids,
-        })
-    }
-}
-
-/// Under an image session a function type is an object carrying its
-/// own lambda id, written once and referenced afterwards (a binding's
-/// type and its definition share one).
-impl Pack for FnType {
-    fn encoded_len(&self) -> usize {
-        if image::is_encoding() { image::fntype_len(self) } else { self.shape_len() }
-    }
-
-    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        if image::is_encoding() {
-            image::fntype_encode(self, buf, |buf| {
-                self.lambda_ids.own().encode(buf)?;
-                self.shape_encode(buf)
-            })
-        } else {
-            self.shape_encode(buf)
-        }
-    }
-
-    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        if image::is_decoding() {
-            image::object_decode(
-                buf,
-                |buf| {
-                    let own = <Option<LambdaId> as Pack>::decode(buf)?;
-                    Self::shape_decode(buf, own)
-                },
-                |b| Self::decode(b),
-            )
-        } else {
-            Self::shape_decode(buf, None)
-        }
     }
 }

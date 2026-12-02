@@ -1429,7 +1429,7 @@ run!(
 
 run!(
     abstract_reference_is_no_key,
-    refused("R must be Ordered here, but it holds R has no Ord implementation, so its values compare by its representation, which can't tell them apart or order them here; implement Ord for it"),
+    refused("R must be Ordered here: R has no Ord implementation, so its values compare by its representation, which can't tell them apart or order them here; implement Ord for it"),
     "/test.gx" => r##"
         type R = Abstract<&i64>;
         let x = 1;
