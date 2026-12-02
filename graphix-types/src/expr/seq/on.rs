@@ -301,15 +301,17 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         SeqTrigger::Bind(b) => b.pattern.with_names(&mut |n| {
             own.insert(n.clone());
         }),
-        SeqTrigger::Expr(e) => own.extend(simple_ref_name(e)),
+        SeqTrigger::Expr(e) => own.extend(simple_ref_name(e.unparen())),
     }
     let mut vars: LPooled<IndexMap<ArcStr, Expr>> = LPooled::take();
     for stmt in seq.body.iter() {
         captured(stmt, false, &mut |r| {
-            let (ExprKind::Ref { name } | ExprKind::Connect { name, deref: true, .. }) =
-                &r.kind
-            else {
-                return;
+            let (name, at_pos) = match &r.kind {
+                ExprKind::Ref { name } => (name, r.pos),
+                ExprKind::Connect { name, at, deref: true, .. } => {
+                    (name, at.get().unwrap_or(r.pos))
+                }
+                _ => return,
             };
             let key = ref_key(name);
             let outer = !own.contains(key)
@@ -318,6 +320,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
                     Ok(Some((_, bind))) if !is_function(env, bind));
             if outer {
                 let mut read = r.clone();
+                read.pos = at_pos;
                 read.kind = ExprKind::Ref { name: name.clone() };
                 vars.insert(ArcStr::from(key), read);
             }
@@ -333,7 +336,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         map.insert(key, Redirect::Entry(cell.clone()));
         samples.push((cell, read))
     }
-    let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings);
+    let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings, Resolve { env, scope });
     let body: LPooled<Vec<Expr>> = body.iter().map(|x| through(x, &targets)).collect();
     let (bound, declares_below) = bound_in(seq.body);
     let mut fired =
@@ -505,5 +508,21 @@ mod test {
     fn a_catch_in_the_block_is_refused() {
         let e = refused("on k { catch(e) x <- e; f(k)? }");
         assert!(e.contains("catch is not allowed inside an on block"), "{e}");
+    }
+
+    #[test]
+    fn glob_use_keeps_unrelated_samples_in_on_block() {
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let ori = Arc::new(Origin::default());
+        env.bind_variable(&root, "step", Type::Bottom, Default::default(), ori.clone());
+        let m = ModPath::from(["m"]);
+        env.lexical.modules.insert_cow(m.clone());
+        env.bind_variable(&m, "len", Type::Bottom, Default::default(), ori);
+        let e = parse_one("on k { let v = { use m::*; step }; out <- v }").unwrap();
+        let lowered = crate::expr::seq::desugar(&e, &env, &root).unwrap();
+        let text = crate::format_with_flags(PrintFlag::Lowered, || lowered.to_string());
+        let sample = format_compact!("{SAMPLE}{}_0_step", e.id.inner());
+        assert!(text.contains(&format!("use m::*; {sample}")), "{text}");
     }
 }
