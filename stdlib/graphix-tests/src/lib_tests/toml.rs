@@ -205,7 +205,7 @@ run!(omitted_required_field_refused, r##"{
 
 /// What toml::write_str writes, toml::read reads back: a table holding
 /// the deepest arrays the reader takes round-trips, and one array
-/// deeper is refused on write (small-pkgs-06).
+/// deeper is refused on write.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_deepest_written_table_reads_back() -> Result<()> {
     use graphix_package_core::testing::eval_modes;

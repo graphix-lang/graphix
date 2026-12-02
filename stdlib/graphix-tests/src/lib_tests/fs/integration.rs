@@ -15,25 +15,25 @@ run!(test_write_then_read, WRITE_THEN_READ, |v: Result<&Value>| {
 
 // Watch a directory, write a file, receive modify events. macOS reports
 // writes as Create, so both are in the interest set.
-// CR claude for claude: [structure/low] The macOS and non-macOS
-// `WRITE_THEN_WATCH_MODIFY` fixtures are the same 22 lines except for the `#interest`
-// list. Keep one fixture and splice the list in, choosing it with `cfg!(target_os =
-// "macos")` inside a `format!` (run! takes an expression, as `&with_forms(..)` in
-// json.rs does). A fix to the program then cannot reach one platform only. Found by
-// reading; not run. (tests-lib-b-b-06)
-#[cfg(not(target_os = "macos"))]
-const WRITE_THEN_WATCH_MODIFY: &str = r#"{
-  let paths = {
+fn write_then_watch_modify() -> String {
+    let interest = if cfg!(target_os = "macos") {
+        "[`Established, `Modify, `Create]"
+    } else {
+        "[`Established, `Modify]"
+    };
+    format!(
+        r#"{{
+  let paths = {{
     let temp = sys::fs::tempdir::create(null)?;
     let temp_path = sys::fs::tempdir::path(temp);
     let file_path = sys::join_path(temp_path, "watch_write_test.txt");
     let write_result = sys::fs::write_all(#path: file_path, "initial");
-    {dir: temp_path, file: write_result ~ file_path}
-  };
+    {{dir: temp_path, file: write_result ~ file_path}}
+  }};
 
-  use sys::fs::watch::{self, *};
+  use sys::fs::watch::{{self, *}};
   let w = create(null)?;
-  let handle = watch(#interest: [`Established, `Modify], w, paths.dir)?;
+  let handle = watch(#interest: {interest}, w, paths.dir)?;
   let watch_path = path(handle);
   let established = once(watch_path);
   let modify_event = skip(#n:1, watch_path);
@@ -44,34 +44,11 @@ const WRITE_THEN_WATCH_MODIFY: &str = r#"{
   let modify_ok = modify_event$ != "";
 
   content_ok && modify_ok
-}"#;
+}}"#
+    )
+}
 
-#[cfg(target_os = "macos")]
-const WRITE_THEN_WATCH_MODIFY: &str = r#"{
-  let paths = {
-    let temp = sys::fs::tempdir::create(null)?;
-    let temp_path = sys::fs::tempdir::path(temp);
-    let file_path = sys::join_path(temp_path, "watch_write_test.txt");
-    let write_result = sys::fs::write_all(#path: file_path, "initial");
-    {dir: temp_path, file: write_result ~ file_path}
-  };
-
-  use sys::fs::watch::{self, *};
-  let w = create(null)?;
-  let handle = watch(#interest: [`Established, `Modify, `Create], w, paths.dir)?;
-  let watch_path = path(handle);
-  let established = once(watch_path);
-  let modify_event = skip(#n:1, watch_path);
-  let write_done = sys::fs::write_all(#path: established ~ paths.file, "modified by write_all");
-  let content = sys::fs::read_all(write_done ~ paths.file);
-
-  let content_ok = content$ == "modified by write_all";
-  let modify_ok = modify_event$ != "";
-
-  content_ok && modify_ok
-}"#;
-
-run!(test_write_then_watch_modify, WRITE_THEN_WATCH_MODIFY, |v: Result<&Value>| {
+run!(test_write_then_watch_modify, write_then_watch_modify(), |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
 

@@ -103,7 +103,7 @@ run!(test_create_new_existing, CREATE_NEW_EXISTING, |v: Result<&Value>| {
 });
 
 // An fstat beside a line reader leaves it reading: only what consumes
-// the stream or moves its position ends the reader (x-rerun-5-01).
+// the stream or moves its position ends the reader.
 run!(
     fstat_leaves_lines_reading,
     r#"{

@@ -218,16 +218,16 @@ run!(net_list, NET_LIST, |v: Result<&Value>| {
 const NET_LIST_POLLED: &str = r#"
 {
   sys::net::publish("/local/poll/a", 1);
-  sys::net::publish(sys::time::after_idle(duration:700.ms, "/local/poll/b"), 2);
   let tick = sys::time::timer(duration:100.ms, true);
   let n = array::len(sys::net::list(#trigger: tick, "/local/poll")?);
-  sys::time::after_idle(duration:2.s, null) ~ n
+  sys::net::publish(sys::time::after_idle(duration:700.ms, once(n)) ~ "/local/poll/b", 2);
+  select n { 2 => n, _ => never() }
 }
 "#;
 
 run!(net_list_polled_sees_a_later_path, NET_LIST_POLLED, |v: Result<&Value>| {
     matches!(v, Ok(Value::I64(2)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A path replaced by another in one cycle: the resolver's change number for
 // the directory can be what it was before (its shards count apart), and the
@@ -1058,15 +1058,26 @@ async fn request_after_wake(call: &str, issues: i64) -> Result<()> {
         let args = null;
         let trigger = null;
         let is_on = true;
-        is_on <- sys::time::after_idle(duration:100.ms, false);
-        is_on <- sys::time::after_idle(duration:200.ms, true);
         let errors = 0;
         catch(e) errors <- e ~ errors + 1;
         let response: Any = select is_on {{
             true => {call},
             false => never()
         }};
-        sys::time::after_idle(duration:400.ms, null) ~ errors
+        is_on <- select errors {{ 1 => false, _ => never() }};
+        is_on <- filter(is_on, |o| !o) ~ true;
+        let woke = skip(#n: 1, filter(is_on, |o| o));
+        let gate = "#
+    )?;
+    if issues == 1 {
+        write!(code, "woke")?;
+    } else {
+        write!(code, "select errors {{ {issues} => errors, _ => never() }}")?;
+    }
+    write!(
+        code,
+        r#";
+        sys::time::after_idle(duration:200.ms, gate) ~ errors
     }}"#
     )?;
     let (value, ctx) = testing::eval_with_setup(&code, &crate::TEST_REGISTER, |ctx| {
@@ -1122,15 +1133,7 @@ run!(net_write_not_repeated_after_wake, r#"{
 
 // A write handler's argument and an rpc's are read from data: the check
 // refuses a function, a reference and a type it cannot settle, so every
-// write reaches the handler cast (x-builtin-effects-02, gx-stdlib-01,
-// sys-net-03, tests-lib-b2-01, tests-lib-b2-02).
-// CR claude for claude: [style/low] The comment above ends in review finding ids
-// (x-builtin-effects-02, gx-stdlib-01, sys-net-03, tests-lib-b2-01, tests-lib-b2-02),
-// which record the pin's history, not its rule. The comments on TCP_READ_ACROSS_SLEEP,
-// pack_refuses_trailing_bytes, the_deepest_written_table_reads_back and
-// exit_without_a_listener_keeps_the_process do the same, and graphix-tests holds about
-// 60 more. Drop the ids and keep the rule each comment states. Found by reading; not
-// run. (tests-lib-b-c-08)
+// write reaches the handler cast.
 run!(net_on_write_open_type_refused, r#"{
     let n: i64 = -1;
     sys::net::publish(#on_write: |v: Array<'b>| n <- v ~ array::len(v), "/local/ow_open", 0);

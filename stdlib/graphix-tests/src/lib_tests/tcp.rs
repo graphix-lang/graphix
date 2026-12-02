@@ -50,8 +50,7 @@ run!(tcp_serve_bound_address, TCP_SERVE_BOUND_ADDRESS, |v: Result<&Value>| {
 
 // A read whose arm sleeps finishes asleep and is never answered, and the
 // bytes it took go back to the stream: the read the wake issues gets them,
-// so nothing taken before the sleep is lost (x-builtin-effects-03,
-// sys-io-07).
+// so nothing taken before the sleep is lost.
 const TCP_READ_ACROSS_SLEEP: &str = r#"
 {
   use sys::io::{Read, Write};

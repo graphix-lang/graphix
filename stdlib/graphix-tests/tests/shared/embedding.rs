@@ -1,13 +1,15 @@
 //! The embedder's API over a running program: callables, their
 //! arguments, and `set_many`.
 
+use crate::TEST_REGISTER;
 use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use arcstr::{ArcStr, literal};
 use graphix_compiler::expr::{VfsEntry, VfsResolver};
 use graphix_compiler::rt::{GXEvent, GXHandle};
-use graphix_package_core::testing::{self, PackageRef, TestCtx, find_bind_id};
+use graphix_package_core::testing::{self, TestCtx, find_bind_id};
 use netidx::{path::Path, protocol::valarray::ValArray, publisher::Value};
+use poolshark::global::GPooled;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -24,22 +26,14 @@ let sy = 0;
 let result = 0
 "#;
 
-async fn runtime(
-    tx: mpsc::Sender<poolshark::global::GPooled<Vec<GXEvent>>>,
-) -> Result<TestCtx> {
-    // CR claude for claude: [style/low] `runtime` expands
-    // `graphix_package::package_refs!()` again, as hook_loan.rs's
-    // nested_builtin_runs_unarmed does, although this binary's main.rs already defines
-    // `TEST_REGISTER` from the same macro and runtime_cost.rs uses it. Use
-    // `crate::TEST_REGISTER` in both. Found by reading; not run. (tests-lib-b-c-09)
-    let packages: &[PackageRef] = graphix_package::package_refs!();
+async fn runtime(tx: mpsc::Sender<GPooled<Vec<GXEvent>>>) -> Result<TestCtx> {
     let tbl = AHashMap::from_iter([(
         Path::from("/test.gx"),
         VfsEntry::from(ArcStr::from(PROG)),
     )]);
     testing::TestCtx::start(testing::config(
         tx,
-        packages,
+        TEST_REGISTER,
         vec![VfsResolver::new(tbl)],
         |_| {},
     )?)
@@ -235,46 +229,70 @@ async fn a_deleted_writer_leaves_no_store_entry() -> Result<()> {
     Ok(())
 }
 
+async fn drain_until_idle(
+    gx: &GXHandle,
+    rx: &mut mpsc::Receiver<GPooled<Vec<GXEvent>>>,
+    wid: Option<graphix_compiler::expr::ExprId>,
+) -> Result<Vec<String>> {
+    let mut seen = Vec::new();
+    let mut take = |mut b: GPooled<Vec<GXEvent>>| {
+        if let Some(wid) = wid {
+            for e in b.drain(..) {
+                if let GXEvent::Updated(id, v) = e
+                    && id == wid
+                {
+                    seen.push(format!("{}", testing::data(v)));
+                }
+            }
+        }
+    };
+    let idle = gx.wait_idle();
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            r = &mut idle => {
+                r?;
+                while let Ok(b) = rx.try_recv() {
+                    take(b);
+                }
+                return Ok(seen);
+            }
+            Some(b) = rx.recv() => take(b),
+        }
+    }
+}
+
 /// Every write of a `set_many` lands in one cycle, even one whose
-/// variable already has a write waiting: the set waits with it. The two
-/// sends share an input batch (a current_thread runtime, no await
-/// between them).
+/// variable already has a write waiting: the set waits with it. Holding
+/// the capacity-1 update channel parks the runtime in `send_batch`, so
+/// both sends are queued into the next cycle's `sets` before it runs.
 #[tokio::test(flavor = "current_thread")]
 async fn set_many_lands_in_one_cycle() -> Result<()> {
-    let (tx, mut rx) = mpsc::channel(1000);
+    let (tx, mut rx) = mpsc::channel(1);
+    let probe = tx.clone();
     let ctx = runtime(tx).await?;
     let gx = ctx.rt.clone();
     let m = gx.compile(literal!("mod test")).await?;
+    drain_until_idle(&gx, &mut rx, None).await?;
     let sx = find_bind_id(&m.env, "test::sx")?;
     let sy = find_bind_id(&m.env, "test::sy")?;
     let w = gx.compile(literal!("(test::sx, test::sy)")).await?;
     let wid = w.exprs.last().context("no expr")?.id;
-    gx.wait_idle().await?;
-    while rx.try_recv().is_ok() {}
-    // CR claude for claude: [test-gap/low] The doc above says these two sends share an
-    // input batch because the test runs on a current_thread runtime. But the runtime
-    // loop runs on a thread of its own (`RuntimeThread::spawn`) and can wake on the
-    // first send and run it alone. Split batches give the same `[5, 0]`, `[1, 2]`, so
-    // the case the test names, 'a variable that already has a write waiting', goes
-    // unexercised, and a `set_many` that let `sy` land ahead of `sx`'s queued write
-    // would then pass. Make the shared batch certain: while the runtime waits for room
-    // in `send_batch` it pushes every input into the next cycle's sets, so make both
-    // sends while an undrained capacity-1 update channel holds it there. Then fix the
-    // comment. Found by reading; not run. (tests-lib-b-c-07)
+    drain_until_idle(&gx, &mut rx, None).await?;
+    // Hold the sole channel slot so the blocker write's cycle parks in `send_batch`.
+    let hold = probe.reserve().await?;
+    gx.set(sx, Value::I64(99))?;
+    // First query drains `Set(99)` into `do_cycle`; the second can answer only from
+    // inside `send_batch`, once `do_cycle` has reached it and blocked on `hold`.
+    gx.get_env().await?;
+    gx.get_env().await?;
     gx.set(sx, Value::I64(5))?;
     gx.set_many([(sx, Value::I64(1)), (sy, Value::I64(2))])?;
-    gx.wait_idle().await?;
-    let mut seen = vec![];
-    while let Ok(mut b) = rx.try_recv() {
-        for e in b.drain(..) {
-            if let GXEvent::Updated(id, v) = e
-                && id == wid
-            {
-                seen.push(format!("{}", graphix_package_core::testing::data(v)));
-            }
-        }
-    }
-    assert_eq!(seen, ["[i64:5, i64:0]", "[i64:1, i64:2]"]);
+    // Confirm `send_batch` pushed both writes into `sets` before releasing `hold`.
+    gx.get_env().await?;
+    drop(hold);
+    let seen = drain_until_idle(&gx, &mut rx, Some(wid)).await?;
+    assert_eq!(seen, ["[i64:99, i64:0]", "[i64:5, i64:0]", "[i64:1, i64:2]"]);
     drop(w);
     drop(m);
     ctx.shutdown().await;

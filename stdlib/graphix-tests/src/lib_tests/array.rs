@@ -1253,7 +1253,7 @@ run!(group_late_answer_belongs_to_its_element, r#"{
 }; FuseExpect::Jit);
 
 // A seq step's next run is a rebirth: group forgets what an aborted run
-// buffered (collections-str-05).
+// buffered.
 run!(group_is_reborn_with_a_seq_run, r#"{
     let t = sys::time::timer(duration: 60.ms, 3);
     let k = count(t);
@@ -1269,7 +1269,7 @@ run!(group_is_reborn_with_a_seq_run, r#"{
 }; FuseExpect::Jit);
 
 // A numeric sort orders integers exactly, past f64's 2^53, and an
-// integer against a float by value (collections-str-03).
+// integer against a float by value.
 run!(numeric_sort_is_exact, r#"{
     let a = [9007199254740993, 9007199254740992];
     let s = ["9007199254740993", "9007199254740992", "1.5", "1", "2"];

@@ -628,8 +628,7 @@ run!(rand, RAND, |v: Result<&Value>| {
     }
 }; FuseExpect::None);
 
-// A float range of finite bounds wider than f64 holds is sampled
-// (x-panics-02).
+// A float range of finite bounds wider than f64 holds is sampled.
 run!(rand_wide_float_range, r#"
   rand::rand(#start: f64:-1e308, #end: f64:1e308, #clock: null)
 "#, |v: Result<&Value>| {
@@ -940,7 +939,7 @@ run!(queuefn_sleep_is_a_pause, r#"{
 }; FuseExpect::Jit);
 
 // A throttle whose arm sleeps keeps the window its last emission opened:
-// the first fire after the wake waits out the rest of it (core-lib-02).
+// the first fire after the wake waits out the rest of it.
 run!(throttle_sleep_keeps_the_window, r#"{
     let c = 0;
     c <- select c { n if n < 6 => n + 1, _ => never() };
@@ -959,8 +958,7 @@ run!(throttle_sleep_keeps_the_window, r#"{
     matches!(v, Ok(v) if v.to_string() == "[i64:0]")
 }; FuseExpect::Jit);
 
-// The elements a range owes deliver though its arguments go bottom
-// (core-lib-01).
+// The elements a range owes deliver though its arguments go bottom.
 run!(range_delivers_past_a_bottom_argument, r#"{
     let go = 0;
     let j = select go { 0 => 5, _ => never() };
@@ -974,7 +972,7 @@ run!(range_delivers_past_a_bottom_argument, r#"{
 }; FuseExpect::Jit);
 
 // all over a type holding a reference still compares an abstract part by
-// its core Eq (core-lib-03).
+// its core Eq.
 run!(all_with_a_reference_uses_eq, r#"{
     type Key = Abstract<string>;
     impl Eq for Key { let eq = |a, b| str::to_lower(a.0) == str::to_lower(b.0) };

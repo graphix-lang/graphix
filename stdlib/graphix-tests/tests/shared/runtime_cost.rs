@@ -38,22 +38,15 @@ async fn idle_slots_do_not_enter_their_call_sites() -> Result<()> {
             )
             .await?;
             let control = ctx.rt.control();
-            let before = control.boundaries().1;
+            let (walked0, skipped0) = control.boundaries();
             let result = compile_result(&ctx).await?;
             let values =
                 updates_until(&ctx.rt, &mut rx, result.exprs[0].id, Collect::Settled)
                     .await?;
-            // CR claude for claude: [test-gap/low] The bound counts only boundaries a
-            // `Prune` skipped. When `skip_idle_slot` does not short-circuit an idle
-            // slot and the slot's body boundary is marked dirty, the body is walked,
-            // and walks are counted in `boundaries().0`, which this test never reads. A
-            // change that marks every slot body on each write to `i`, or that stops
-            // wrapping lambda bodies in `Prune`, enters all 200 idle call sites every
-            // cycle and still passes with `skipped` near zero. Take `(walked, skipped)`
-            // before and after the run, and bound their sum by what the current code
-            // walks (a few boundaries per cycle, not 200). Found by reading; not run.
-            // (tests-lib-b-b-03)
-            let skipped = control.boundaries().1 - before;
+            let (walked1, skipped1) = control.boundaries();
+            let walked = walked1 - walked0;
+            let skipped = skipped1 - skipped0;
+            let entered = walked + skipped;
             ctx.shutdown().await;
             assert_eq!(values.len(), 101, "{mode:?}");
             for (i, value) in values.iter().enumerate() {
@@ -68,7 +61,10 @@ async fn idle_slots_do_not_enter_their_call_sites() -> Result<()> {
                 assert_eq!(value, &expected, "{mode:?}, {i}");
             }
             if !defaults {
-                assert!(skipped < 5000, "{mode:?}: entered {skipped} idle boundaries");
+                assert!(
+                    entered < 5000,
+                    "{mode:?}: entered {entered} boundaries ({walked} walked, {skipped} skipped)"
+                );
             }
         }
     }

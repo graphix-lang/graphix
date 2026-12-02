@@ -1150,7 +1150,7 @@ run!(
 // Exact-length slice arms pool their elements' heads per length: `[true]`
 // with `[false]` claims length 1, of an array or a list, through a tuple
 // element too; a length short of a combination stays uncovered, and an arm
-// whose combinations earlier ones match is dead (x-typecheck-patterns-07).
+// whose combinations earlier ones match is dead.
 run!(slice_arms_pool_heads_per_length, r#"{
   let f = |a: Array<bool>| select a { [] => 0, [true] => 1, [false] => 2, [_, _, ..] => 3 };
   let g = |l: List<(bool, i64)>| select l {
@@ -4210,7 +4210,7 @@ run!(capture_slice_rest, CAPTURE_SLICE_REST, |v: Result<&Value>| {
 
 // A whole capture stands over one member at a time: it is the union of the
 // members it can match, whole, not the union of their positions' parts, so
-// it fits the scrutinee's own type (c-pattern-04).
+// it fits the scrutinee's own type.
 run!(capture_keeps_its_member, r#"{
   type U = [(i64, string), (string, i64)];
   type A = [Array<i64>, Array<string>];
@@ -10384,7 +10384,7 @@ run!(guard_below_the_claim_answers_for_the_claimed_value, r#"{
 
 // A guard flip that moves the select to another arm binds its pattern
 // stale, a bind being a facet of its scrutinee's delivery: `x ~ 100` does
-// not fire when only the limit changed (guard-flip-bind-01).
+// not fire when only the limit changed.
 run!(a_guard_flip_binds_stale, r#"{
   let step = 0;
   step <- select step { k if k < 4 => (k ~ step) + 1, _ => never() };

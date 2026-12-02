@@ -15,7 +15,7 @@ run!(pack_i64, r#"{let v: i64 = pack::read(pack::write_bytes(42)$)?; v}"#, |v: R
 }; FuseExpect::None);
 
 // Bytes left after the value are refused, as json and toml refuse
-// trailing input (small-pkgs-05).
+// trailing input.
 run!(pack_refuses_trailing_bytes, r#"{
     let a: Result<i64, pack::ReadError> = pack::read(buffer::from_array(
         [u8:6, u8:0, u8:0, u8:0, u8:0, u8:0, u8:0, u8:0, u8:42, u8:99, u8:99, u8:99]

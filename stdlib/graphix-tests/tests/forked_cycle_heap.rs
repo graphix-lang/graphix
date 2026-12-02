@@ -103,7 +103,7 @@ async fn grow(
     program: CompactString,
     fused: bool,
     par: ParMode,
-) -> Result<(i64, i64, usize, usize)> {
+) -> Result<(i64, i64, usize, usize, bool)> {
     let (tx, mut rx) = mpsc::channel(1024);
     let cfg = testing::config(tx, REGISTER, vec![], |ctx| {
         ctx.control.set_par_mode(par);
@@ -126,9 +126,10 @@ async fn grow(
         *live = LIVE.load(Ordering::Relaxed);
     }
     let stats = ctx.fusion_stats().await?;
+    let uniq_failed = stats.failed.iter().any(|f| f.reason.contains("uniq"));
     drop(res);
     ctx.shutdown().await;
-    Ok((at[0], at[1], stats.fused, stats.failed.len()))
+    Ok((at[0], at[1], stats.fused, stats.failed.len(), uniq_failed))
 }
 
 fn assert_heap_settles(
@@ -138,9 +139,9 @@ fn assert_heap_settles(
     root: &str,
     fused: bool,
     par: ParMode,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     let program = program(leaf, node, root);
-    let (settled, later, regions, failed) = thread::spawn(move || {
+    let (settled, later, regions, failed, uniq_failed) = thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(RUNTIME_THREADS)
             .enable_all()
@@ -160,7 +161,7 @@ fn assert_heap_settles(
         per_cycle <= MAX_BYTES_PER_CYCLE,
         "{what}: the heap grew {per_cycle} bytes a cycle, over {MAX_BYTES_PER_CYCLE}"
     );
-    (regions, failed)
+    (regions, failed, uniq_failed)
 }
 
 /// One test, so the worker count is set before any runtime reads it.
@@ -173,21 +174,16 @@ fn forked_heap_settles() {
     assert_heap_settles("node-walk", "n", FLAT_MAP, FIXED, false, Force);
     assert_heap_settles("shrinking, serial", "n", SHRINK, SHRINKING, false, Off);
     assert_heap_settles("shrinking, forked", "n", SHRINK, SHRINKING, false, Force);
-    let (regions, _) = assert_heap_settles("fused", "n", FLAT_MAP, FIXED, true, Force);
-    assert!(regions > 0, "nothing fused");
-    let (regions, failed) =
+    let (regions, _, uniq_failed) =
+        assert_heap_settles("fused", "n", FLAT_MAP, FIXED, true, Force);
+    assert!(
+        regions > 0 && !uniq_failed,
+        "{regions} regions fused, uniq_failed={uniq_failed}"
+    );
+    let (regions, failed, uniq_failed) =
         assert_heap_settles("partly fused", "uniq(n)", JOIN, FIXED, true, Force);
-    // CR claude for claude: [test-gap/medium] `failed > 0` cannot fail.
-    // `FusionStats::failed` counts the whole context, and every program `program`
-    // builds records three failures of its own whatever fuses: the counter's `let n =
-    // 0`, its `n <- n + 1` and the sample `l ~ n`. That includes the wholly fused
-    // FLAT_MAP program. A change that lets the JOIN/`uniq(n)` recursion fuse whole
-    // still passes, and the 'partly fused' heap silently becomes a second fused one.
-    // Have `grow` return whether a failure names the leaf (`stats.failed.iter().any(|f|
-    // f.reason.contains("uniq"))`) and assert that. Or tell the cases apart with
-    // `#[native]` on the root call, which the fused program builds and the partly fused
-    // one is refused. probe:
-    // design/review-2026-11-16/repro/tests-lib-b-c-heap-fusion-asserts-vacuous.sh
-    // (tests-lib-b-c-02)
-    assert!(regions > 0 && failed > 0, "{regions} regions fused, {failed} failed");
+    assert!(
+        regions > 0 && uniq_failed,
+        "{regions} regions fused, {failed} failed, none naming uniq"
+    );
 }

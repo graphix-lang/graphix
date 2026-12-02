@@ -25,8 +25,6 @@ impl EvalCached for Probe {
 
 #[tokio::test(flavor = "current_thread")]
 async fn nested_builtin_runs_unarmed() -> Result<()> {
-    let packages: &[graphix_package_core::testing::PackageRef] =
-        graphix_package::package_refs!();
     let (value, ctx) = eval_with_setup(
         r#"{
             type Key = Abstract<i64>;
@@ -41,7 +39,7 @@ async fn nested_builtin_runs_unarmed() -> Result<()> {
             };
             (probe(Key(1), Key(2)), "[Outer(0)]")
         }"#,
-        packages,
+        crate::TEST_REGISTER,
         |ctx| ctx.register_builtin::<CachedArgs<Probe>>().unwrap(),
     )
     .await?;

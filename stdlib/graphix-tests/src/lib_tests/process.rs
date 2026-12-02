@@ -333,8 +333,7 @@ run!(io_lines_batched, IO_LINES_BATCHED, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 // A sleeping batched reader is held back as the unbatched one is: what
-// the child writes while the arm sleeps arrives at the wake
-// (sys-io-01, x-node-contract-01).
+// the child writes while the arm sleeps arrives at the wake.
 #[cfg(unix)]
 run!(io_lines_batched_keeps_lines_across_a_sleep, r#"
 {

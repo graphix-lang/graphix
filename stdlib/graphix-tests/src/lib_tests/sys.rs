@@ -166,14 +166,6 @@ run!(after_idle_refuses_a_number, r#"sys::time::after_idle(0.05, 7)"#,
 run!(timer_refuses_a_number, r#"sys::time::timer(1, true)"#,
     refused("duration does not contain i64"); FuseExpect::None);
 
-// CR claude for claude: [test-gap/low] handle_accessors_are_sync and
-// born_builtins_and_parse_are_sync carry `; build_only`, the `run!` form for a refusal
-// only a build makes. But the check and the build both accept them, so the exemption
-// only drops the interp run's `testing::verdicts_agree` assertion. A check that began
-// refusing a `#[sync]` lambda, `sys::dirs::config_dir()` or `args::parse(never())`
-// would pass here. Remove `; build_only` from both. probe:
-// design/review-2026-11-16/repro/tests-lib-b-c-build-only-accepted.sh
-// (tests-lib-b-c-06)
 run!(handle_accessors_are_sync, r#"{
     #[sync]
     let peer = |s: sys::tcp::TcpStream| sys::tcp::Socket::peer_addr(s);
@@ -185,7 +177,7 @@ run!(handle_accessors_are_sync, r#"{
     let pid = |p: sys::process::Proc| sys::process::pid(p);
     (peer(never()), local(never()), server(never()), pid(never()));
     true
-}"#, is(Value::Bool(true)); FuseExpect::Jit; build_only);
+}"#, is(Value::Bool(true)); FuseExpect::Jit);
 
 run!(born_builtins_and_parse_are_sync, r#"{
     #[sync]
@@ -196,7 +188,7 @@ run!(born_builtins_and_parse_are_sync, r#"{
     let parse = |c: args::Command| args::parse(c);
     (cfg("x.toml"), argv(1), parse(never()));
     true
-}"#, is(Value::Bool(true)); FuseExpect::None; build_only);
+}"#, is(Value::Bool(true)); FuseExpect::None);
 
 run!(stdio_constructors_are_sync, r#"{
     #[sync]
@@ -336,7 +328,7 @@ run!(a_cursor_does_not_write, r#"{
 // sys::exit under an embedder that seeded an ExitRequest and stopped
 // listening ends the program and not the process, which is the
 // embedder's. The program runs in a child of this binary, which a process
-// exit would end with the program's code (fuzz-lib-b-01).
+// exit would end with the program's code.
 #[tokio::test(flavor = "current_thread")]
 async fn exit_without_a_listener_keeps_the_process() -> Result<()> {
     const CHILD: &str = "GRAPHIX_TEST_EXIT_CHILD";

@@ -591,7 +591,7 @@ async fn program_image_restores() -> Result<()> {
 }
 
 /// An image another build wrote is refused, as one written for another
-/// isa is: the runtime given it compiles cold (c-image-04).
+/// isa is: the runtime given it compiles cold.
 #[tokio::test]
 async fn an_image_from_another_build_is_refused() -> Result<()> {
     let program = "let x = 20; x + 2";

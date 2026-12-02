@@ -489,8 +489,7 @@ async fn the_deepest_written_value_reads_back() -> Result<()> {
     deepest_written_reads_back("i64", "1", 0).await
 }
 
-/// An empty container is a container though it holds no leaf
-/// (small-pkgs-09).
+/// An empty container is a container though it holds no leaf.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_innermost_container_counts() -> Result<()> {
     deepest_written_reads_back("Array<i64>", "[]", 1).await?;
@@ -572,7 +571,7 @@ run!(flat_list_round_trips, r#"{
 
 // An untyped array is never a list's cells: cast to a list it converts
 // element by element, whatever its last element is, and a list written
-// by pack, json or toml reads back whole (t-expr-core-01).
+// by pack, json or toml reads back whole.
 run!(untyped_arrays_cast_to_lists_whole, r#"{
     let a: Any = [[1], []];
     let b: Any = [[1], [2]];
@@ -604,7 +603,7 @@ run!(composite_casts_by_form, r#"{
 // A writer reads a value's kind markers, never its data form: a union
 // member is the one the value is (a struct beside null, a tuple of pairs
 // beside null, an inline struct under a nullable), and a list's elements
-// keep their type (x-kind-markers-01, t-rep-03).
+// keep their type.
 run!(writers_choose_members_by_kind, r#"{
     let f: [{a: i64}, null] = {a: 1};
     let c: [((string, i64), (string, i64)), null] = (("a", 1), ("b", 2));
@@ -618,7 +617,7 @@ run!(writers_choose_members_by_kind, r#"{
 }; FuseExpect::Jit);
 
 // A map keyed by datetimes or durations is written as its pairs, each key
-// as such a value is, so it reads back into its type (x-rerun-3-01).
+// as such a value is, so it reads back into its type.
 run!(time_map_keys_read_back, r#"{
     type E = json::ReadError;
     let m: Map<datetime, i64> = {datetime:"2020-01-01T00:00:00Z" => 1};
@@ -649,7 +648,7 @@ run!(string_data_map_keys_read_back, r#"{
 
 // An integer or decimal target reads a number's text exactly, refusing
 // what does not fit, a float target the float nearest it, and a read with
-// neither an f64 (small-pkgs-02).
+// neither an f64.
 run!(json_number_read_exactly, r#"{
     type E = json::ReadError;
     let show = |r: Result<[i64, decimal, f64], E>| select r { error as _ => "refused", v => "[v]" };
@@ -664,7 +663,7 @@ run!(json_number_read_exactly, r#"{
 
 // Exactness is the position's: beside an integer field, a number read
 // into Any or a string is the f64 a read with no integer gives, and one
-// read into a decimal stays exact (x-kind-markers-06).
+// read into a decimal stays exact.
 run!(json_exact_number_is_per_position, r#"{
     type E = json::ReadError;
     let a: Result<{n: i64, s: string, xs: Array<Any>}, E> = json::read(
@@ -676,8 +675,7 @@ run!(json_exact_number_is_per_position, r#"{
     (a$.s, a$.xs, b$.d, b$.x)
 }"#, prints(r#"["0.1", [f64:0.1, f64:9007199254740994.], decimal:0.1000000000000000000001, f64:0.1]"#); FuseExpect::None);
 
-// A number past f64's range is an error, never a NaN the text never held
-// (x-engine-collections-05).
+// A number past f64's range is an error, never a NaN the text never held.
 run!(json_number_out_of_range, r#"{
     let r: Result<f64, json::ReadError> = json::read("1e400");
     select r { error as e => "[e]", v => "[v]" }
@@ -685,7 +683,7 @@ run!(json_number_out_of_range, r#"{
     matches!(v, Ok(Value::String(s)) if s.starts_with("error:`JsonError(\"number out of range"))
 }; FuseExpect::Jit);
 
-/// Bytes are written as an array: one container more (x-rerun-3-03).
+/// Bytes are written as an array: one container more.
 #[tokio::test(flavor = "multi_thread")]
 async fn written_bytes_count_as_a_container() -> Result<()> {
     deepest_written_reads_back("bytes", "bytes:AQID", 1).await
@@ -732,9 +730,8 @@ run!(
 );
 
 // Every union in a type JSON reads or writes tells its members apart by a
-// tag (x-rerun-5-04): an integer beside a whole f32 or duration, which
-// JSON writes as a float, is refused as a target, a written value and a
-// map key.
+// tag: an integer beside a whole f32 or duration, which JSON writes as a
+// float, is refused as a target, a written value and a map key.
 run!(
     json_target_float_beside_an_integer_refused,
     r#"{
@@ -839,7 +836,7 @@ run!(decimal_excess_precision_rounds, r#"{
 }"#, prints("[true, true, true]"); FuseExpect::Jit);
 
 // A decimal is written as an exact JSON number, so it reads back as
-// itself (small-pkgs-08).
+// itself.
 run!(json_decimal_written_as_an_exact_number, r#"{
     type E = json::ReadError;
     let d = decimal:12345678901234567890.123456789;

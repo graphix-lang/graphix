@@ -3,7 +3,7 @@ use arcstr::ArcStr;
 use graphix_compiler::rt::GXEvent;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, HANG_GUARD, escape_path},
+    testing::{FuseExpect, escape_path, next_update},
 };
 use netidx::subscriber::Value;
 use poolshark::global::GPooled;
@@ -39,7 +39,7 @@ macro_rules! watch_test {
         expect: $expect:expr
     ) => {
         watch_test! {
-            @wait if $expect { HANG_GUARD } else { NO_EVENT },
+            @no_event !$expect,
             name: $test_name,
             interest: $interest,
             setup: |$temp_dir| $setup,
@@ -57,7 +57,7 @@ macro_rules! watch_test {
                     $action
                 }
             },
-            until: $expect && _event_count > 1,
+            until: _event_count > 1,
             verify: {
                 assert!(_event_count >= 1, "the watch never established");
                 let got_event = _event_count > 1;
@@ -77,7 +77,7 @@ macro_rules! watch_test {
         verify: { $($verify:stmt);* $(;)? }
     ) => {
         watch_test! {
-            @wait HANG_GUARD,
+            @no_event false,
             name: $test_name,
             interest: $interest,
             setup: |$setup_dir| $setup,
@@ -88,7 +88,7 @@ macro_rules! watch_test {
         }
     };
     (
-        @wait $wait:expr,
+        @no_event $no_event:expr,
         name: $test_name:ident,
         interest: $interest:expr,
         setup: |$setup_dir:ident| $setup:block,
@@ -116,45 +116,35 @@ macro_rules! watch_test {
             let compiled = ctx.rt.compile(ArcStr::from(code)).await?;
             let eid = compiled.exprs[0].id;
 
-            let timeout = tokio::time::sleep($wait);
-            tokio::pin!(timeout);
             let mut event_count = 0;
             $(let mut $state_name: $state_type = $state_init;)*
 
-            // CR claude for claude: [structure/medium] This wait loop, and its copies
-            // in test_watch_multiple_related_paths and
-            // test_watch_simultaneous_events_all_delivered, bypasses
-            // `testing::next_update`, which design/testing.md names as every test's
-            // wait for a value. When the runtime dies, `rx.recv()` yields `None`, the
-            // `Some(..)` pattern disables the branch on every pass, and the test sleeps
-            // out the whole `HANG_GUARD` (600 s). It then fails with 'the watch never
-            // established' or 'Did not receive ..' instead of 'the runtime died'. Drive
-            // the loops with `next_update(&ctx.rt, &mut rx, eid)`, which fails at once
-            // on a dead or settled runtime, and keep the no-event case as
-            // `tokio::time::timeout(NO_EVENT, next_update(..))`. Found by reading; not
-            // run. (tests-lib-b-c-03)
-            'events: loop {
-                tokio::select! {
-                    _ = &mut timeout => break,
-                    Some(mut batch) = rx.recv() => {
-                        for event in batch.drain(..) {
-                            if let GXEvent::Updated(id, Value::String(kind)) = event
-                                && id == eid
-                            {
-                                event_count += 1;
-                                eprintln!("Event #{event_count}: {kind}");
-                                {
-                                    let $event_count = event_count;
-                                    let $kind: &str = kind.trim_start_matches('`');
-                                    let $event_dir = &temp_dir;
-                                    $(let $state_param = &mut $state_param;)*
-                                    $on_event
-                                }
-                                if $until {
-                                    break 'events;
-                                }
-                            }
-                        }
+            loop {
+                let v = if $no_event && event_count >= 1 {
+                    match tokio::time::timeout(
+                        NO_EVENT,
+                        next_update(&ctx.rt, &mut rx, eid),
+                    )
+                    .await
+                    {
+                        Ok(r) => r?,
+                        Err(_) => break,
+                    }
+                } else {
+                    next_update(&ctx.rt, &mut rx, eid).await?
+                };
+                if let Value::String(kind) = v {
+                    event_count += 1;
+                    eprintln!("Event #{event_count}: {kind}");
+                    {
+                        let $event_count = event_count;
+                        let $kind: &str = kind.trim_start_matches('`');
+                        let $event_dir = &temp_dir;
+                        $(let $state_param = &mut $state_param;)*
+                        $on_event
+                    }
+                    if $until {
+                        break;
                     }
                 }
             }
@@ -468,41 +458,25 @@ async fn test_watch_multiple_related_paths() -> Result<()> {
     let compiled = ctx.rt.compile(ArcStr::from(code)).await?;
     let eid = compiled.exprs[0].id;
 
-    let timeout = tokio::time::sleep(HANG_GUARD);
-    tokio::pin!(timeout);
     let mut event_count = 0;
     let mut created_file = false;
-    let mut got_create = false;
 
-    'events: loop {
-        tokio::select! {
-            _ = &mut timeout => break,
-            Some(mut batch) = rx.recv() => {
-                for event in batch.drain(..) {
-                    if let GXEvent::Updated(id, v) = event {
-                        if id == eid && matches!(v, Value::String(_)) {
-                            event_count += 1;
-                            eprintln!("Event #{event_count}: {v}");
+    loop {
+        let v = next_update(&ctx.rt, &mut rx, eid).await?;
+        if let Value::String(e) = &v {
+            event_count += 1;
+            eprintln!("Event #{event_count}: {v}");
 
-                            if !created_file {
-                                eprintln!("Creating file2");
-                                fs::write(&file2, b"content").await?;
-                                created_file = true;
-                            } else if let Value::String(e) = &v
-                                && e.starts_with("create ")
-                                && e.contains("file2.txt")
-                            {
-                                got_create = true;
-                                break 'events;
-                            }
-                        }
-                    }
-                }
+            if !created_file {
+                eprintln!("Creating file2");
+                fs::write(&file2, b"content").await?;
+                created_file = true;
+            } else if e.starts_with("create ") && e.contains("file2.txt") {
+                break;
             }
         }
     }
 
-    assert!(got_create, "Should get create event through flattened stream");
     Ok(())
 }
 
@@ -529,28 +503,18 @@ async fn test_watch_simultaneous_events_all_delivered() -> Result<()> {
     );
     let compiled = ctx.rt.compile(ArcStr::from(code)).await?;
     let eid = compiled.exprs[0].id;
-    let timeout = tokio::time::sleep(HANG_GUARD);
-    tokio::pin!(timeout);
-    let mut paths: Vec<Value> = Vec::new();
-    loop {
-        tokio::select! {
-            _ = &mut timeout => break,
-            Some(mut batch) = rx.recv() => {
-                for event in batch.drain(..) {
-                    if let GXEvent::Updated(id, v) = event
-                        && id == eid
-                    {
-                        paths.push(graphix_package_core::testing::data(v));
-                        // a third event, if one comes, comes with the two
-                        if paths.len() == 2 {
-                            timeout
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + Duration::from_millis(500));
-                        }
-                    }
-                }
-            }
-        }
+    let mut paths: Vec<Value> = Vec::with_capacity(2);
+    for _ in 0..2 {
+        paths.push(next_update(&ctx.rt, &mut rx, eid).await?);
+    }
+    // a third event, if one comes, comes with the two
+    if let Ok(extra) = tokio::time::timeout(
+        Duration::from_millis(500),
+        next_update(&ctx.rt, &mut rx, eid),
+    )
+    .await
+    {
+        paths.push(extra?);
     }
     assert_eq!(paths.len(), 2, "one Established per watch: {paths:?}");
     Ok(())
@@ -700,31 +664,18 @@ async fn watch_hears_after_a_wake() -> Result<()> {
     };
     let dir = tempfile::tempdir()?;
     let d = escape_path(dir.path().display());
-    // CR claude for claude: [test-gap/low] watch_hears_after_a_wake orders the sleep,
-    // the wake and the write it must hear by three independent wall timers (300, 600,
-    // 1000 ms). It then ends the collection with `Collect::Quiet(1500 ms)`, a wall
-    // deadline on the path that must come. CLAUDE.md asks that each event follow from
-    // the one before it, and design/testing.md allows a wall window only for what must
-    // not come. On a loaded box the write can land before the woken `path` stream
-    // re-attaches, or the path can arrive after the window, and the test fails with no
-    // defect. Trigger the write on the wake (e.g. `#path: skip(#n: 1, filter(on, |o|
-    // o)) ~ "{d}/b"`) and collect `Collect::First(2)` ("off", then the path).
-    // watch_rebuilds_after_wake has the same shape: sample its sleep on the first
-    // Established (`on <- once(established) ~ false`) and its wake on the sleep. Found
-    // by reading; not run. (tests-lib-b-c-04)
     let code = format!(
         r#"{{
             use sys::fs::watch::{{self, *}};
             let w = create(null)?;
-            let wd = watch(#interest: [`Create], w, "{d}")?;
+            let wd = watch(#interest: [`Established, `Create], w, "{d}")?;
             let is_on = true;
-            is_on <- sys::time::timer(duration:300.ms, false) ~ false;
-            is_on <- sys::time::timer(duration:600.ms, false) ~ true;
-            let wrote = sys::fs::write_all(
-                #path: sys::time::timer(duration:1000.ms, false) ~ "{d}/b",
-                "x"
-            )$;
-            select is_on {{ true => path(wd)?, false => "off" }}
+            let out = select is_on {{ true => path(wd)?, false => "off" }};
+            is_on <- once(out) ~ false;
+            is_on <- filter(is_on, |o| !o) ~ true;
+            let woke = skip(#n: 1, filter(is_on, |o| o));
+            let wrote = sys::fs::write_all(#path: woke ~ "{d}/b", "x")$;
+            out
         }}"#
     );
     let (ctx, mut rx) = fixture_runtime(
@@ -735,19 +686,13 @@ async fn watch_hears_after_a_wake() -> Result<()> {
     )
     .await?;
     let res = compile_result(&ctx).await?;
-    let values = updates_until(
-        &ctx.rt,
-        &mut rx,
-        res.exprs[0].id,
-        Collect::Quiet(Duration::from_millis(1500)),
-    )
-    .await?;
+    let values =
+        updates_until(&ctx.rt, &mut rx, res.exprs[0].id, Collect::First(3)).await?;
     ctx.shutdown().await;
     let b = dir.path().join("b");
+    assert_eq!(values[1], Value::String("off".into()), "{values:?}");
     assert!(
-        values
-            .iter()
-            .any(|v| matches!(v, Value::String(s) if std::path::Path::new(&**s) == b)),
+        matches!(&values[2], Value::String(s) if std::path::Path::new(&**s) == b),
         "{values:?}"
     );
     Ok(())
@@ -760,8 +705,6 @@ run!(watch_rebuilds_after_wake, r#"{
     let watcher = watch::create(null)?;
     let interest = [`Established];
     let is_on = true;
-    is_on <- sys::time::after_idle(duration:100.ms, false);
-    is_on <- sys::time::after_idle(duration:200.ms, true);
     let event = select is_on {
         true => watch::events(watch::watch(#interest:interest, watcher, path)?)?,
         false => never()
@@ -770,6 +713,8 @@ run!(watch_rebuilds_after_wake, r#"{
         `Established => true,
         _ => never()
     };
+    is_on <- once(established) ~ false;
+    is_on <- filter(is_on, |o| !o) ~ true;
     array::group(established, |n, _| n == 2)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Array(a)) if a[..] == [Value::Bool(true), Value::Bool(true)])

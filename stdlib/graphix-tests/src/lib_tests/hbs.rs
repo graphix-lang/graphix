@@ -143,7 +143,7 @@ run!(hbs_partial_cycle_refused, r#"{
 
 // Blocks count toward the bound as partials do, and a template whose
 // text nests its blocks past a cap is refused before it is built: neither
-// overflows the stack (x-panics-03).
+// overflows the stack.
 run!(hbs_block_nesting_refused, r#"{
     let nest = |k: i64, inner: string| str::concat(
         str::join(#sep: "", array::init(k, |i| "{{#if a}}")),
@@ -185,7 +185,7 @@ run!(hbs_block_nesting_refused, r#"{
 // reads as no tag (`\{{{{` escapes whole, a path key `[..]` may hold
 // `}}`) closes nothing, and subexpressions nested in one tag count as
 // blocks do. Compiling a deep text answers rather than overflowing the
-// stack (small-pkgs-01, x-rerun-5-05).
+// stack.
 run!(hbs_text_nesting_refused, r##"{
     let repeat = |k: i64, s: string| str::join(#sep: "", array::init(k, |i| s));
     let nest = |k: i64, open: string, inner: string, close: string|
@@ -217,7 +217,7 @@ run!(hbs_partial_tree_renders, r#"{
 }; FuseExpect::Jit);
 
 // A refusal names the value as Graphix prints it, never by its runtime
-// form (gx-stdlib-02).
+// form.
 run!(hbs_refusals_print_values, r#"{
     let tuple = hbs::render("x", (1, 2));
     let variant = hbs::render(#partials: `A(1), "x", {a: 1});
@@ -232,7 +232,7 @@ run!(hbs_refusals_print_values, r#"{
 }; FuseExpect::Jit);
 
 // The partials are data, as the data is: the check refuses a reference or
-// a function there (gx-stdlib-05).
+// a function there.
 run!(hbs_partials_reference_refused, r#"{
     let p = "P";
     hbs::render(#partials: &p, "hi {{a}}", {a: 1})
