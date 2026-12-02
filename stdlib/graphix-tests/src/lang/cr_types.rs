@@ -1,6 +1,6 @@
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, is, refused},
+    testing::{FuseExpect, is, prints, refused},
 };
 use netidx::publisher::Value;
 
