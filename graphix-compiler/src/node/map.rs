@@ -1,7 +1,7 @@
 use super::{
     WakeBit,
     compiler::compile,
-    coretraits::with_hooks,
+    coretraits::with_value_hooks,
     data::{composite_plumbing, gathered},
     dense_gate,
 };
@@ -105,6 +105,23 @@ impl Map {
     }
 }
 
+/// Build a `Value::Map` from `(key, value)` pairs, checking key orderability
+/// when `check_keys` is set. Caller runs under `coretraits::with_value_hooks`.
+pub(crate) fn build_map(
+    entries: impl IntoIterator<Item = (Value, Value)>,
+    check_keys: bool,
+    spec: Option<&Expr>,
+) -> Option<Value> {
+    let mut m = CMap::new();
+    for (k, v) in entries {
+        if check_keys && !super::coretraits::ordered_at(&k, spec) {
+            return None;
+        }
+        m.insert_cow(k, v);
+    }
+    Some(Value::Map(m))
+}
+
 impl Update for Map {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         put_tag(NodeTag::Map, buf);
@@ -121,16 +138,9 @@ impl Update for Map {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let (mut vals, tag) = gathered!(self, ctx, Value::Map(CMap::new()));
-        let m = with_hooks(ctx, || {
-            let mut m = CMap::new();
-            while let (Some(k), Some(v)) = (vals.next(), vals.next()) {
-                if self.check_keys && !super::coretraits::ordered(&k) {
-                    return None;
-                }
-                m.insert_cow(k, v);
-            }
-            Some(Value::Map(m))
-        });
+        let spec = &self.spec;
+        let entries = std::iter::from_fn(|| Some((vals.next()?, vals.next()?)));
+        let m = with_value_hooks(ctx, || build_map(entries, self.check_keys, Some(spec)));
         match m {
             Some(m) => self.resident.set(TagValue::tagged(m, tag)),
             None => self.resident.set_bottom_as(tag),
@@ -199,7 +209,16 @@ pub struct MapRef {
 /// `map key not found` error. Shared by the node-walk and the JIT so
 /// both agree bit-for-bit. `src` must be a `Value::Map`.
 pub(crate) fn map_get(src: &Value, key: &Value, check_key: bool) -> Option<Value> {
-    if check_key && !super::coretraits::ordered(key) {
+    map_get_at(src, key, check_key, None)
+}
+
+fn map_get_at(
+    src: &Value,
+    key: &Value,
+    check_key: bool,
+    spec: Option<&Expr>,
+) -> Option<Value> {
+    if check_key && !super::coretraits::ordered_at(key, spec) {
         return None;
     }
     Some(match src {
@@ -311,8 +330,11 @@ impl Update for MapRef {
         let k = self.key.update(ctx);
         let tag = s.tag().join(k.tag());
         dense_gate!(self, tag, tag.is_bottom());
-        let v = with_hooks(ctx, || {
-            s.with_value(|s| k.with_value(|k| map_get(s, k, self.check_key)))
+        let spec = &self.spec;
+        let v = with_value_hooks(ctx, || {
+            s.with_value(|s| {
+                k.with_value(|k| map_get_at(s, k, self.check_key, Some(spec)))
+            })
         });
         match v {
             Some(v) => self.resident.set(TagValue::tagged(v, tag)),

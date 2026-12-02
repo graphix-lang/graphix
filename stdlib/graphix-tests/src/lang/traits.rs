@@ -5168,7 +5168,7 @@ run!(
         impl T for i64 { let m = { let g = |y: self| y + 1; |s, x| g(s) + x } };
         let result = T::m(1, 2)
     "#
-; FuseExpect::None);
+; FuseExpect::Jit);
 
 run!(
     impl_self_in_a_cast_a_never_and_a_type_test,
@@ -5710,7 +5710,7 @@ run!(
         };
         let result = T::m(([1], ["s"]))
     "#
-; FuseExpect::None);
+; FuseExpect::Jit);
 
 run!(
     self_in_a_lambda_a_call_builds_the_method_from,
@@ -6520,7 +6520,7 @@ run!(
         impl T for i64 { let m = { let k = 1; |s, x, y| y } };
         let result = (T::m(1, [1], 2), T::m(1, ["a"], "b"))
     "#
-    ; FuseExpect::None
+    ; FuseExpect::Jit
 );
 
 // A recursive method's name is its lambda's own signature while the

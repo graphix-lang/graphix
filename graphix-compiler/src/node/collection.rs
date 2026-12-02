@@ -2,7 +2,7 @@ use super::{
     NOP, VarRead, WakeBit,
     bind::Ref,
     callsite::{CallNode, CallSite},
-    coretraits::with_hooks,
+    coretraits::with_value_hooks,
     genn,
     lambda::GXLambda,
     list,
@@ -42,6 +42,7 @@ use crate::{
 use anyhow::{Result, anyhow, bail};
 use arcstr::literal;
 use bytes::BufMut;
+use compact_str::format_compact;
 use immutable_chunkmap::map::Map as CMap;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, ValArray, Value};
@@ -176,12 +177,12 @@ trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
     fn slot_types(ft: &FnType) -> Result<ArgTypes>;
     /// The collection a source value holds; `fired` = the value was
     /// just produced, so a refusal is news worth logging.
-    fn select(value: Value, fired: bool) -> Option<Self>;
+    fn select(value: Value, fired: bool, spec: &Expr) -> Option<Self>;
     /// The elements `keep` keeps, as this collection is under `flavor`.
     fn kept(&self, flavor: Flavor, keep: impl Iterator<Item = bool>) -> Option<Value> {
         let kept =
             self.slot_args().zip(keep).filter_map(|(a, k)| k.then(|| element(a))?);
-        flavor.build(&mut kept.collect(), false)
+        flavor.build(&mut kept.collect(), false, None)
     }
     /// What a find answers of the slot it takes: its element, or a map's
     /// entry as a pair.
@@ -224,7 +225,7 @@ impl MapCollection for ValArray {
         Some(smallvec![self[index].clone()])
     }
 
-    fn select(value: Value, _: bool) -> Option<Self> {
+    fn select(value: Value, _: bool, _: &Expr) -> Option<Self> {
         match value {
             Value::Array(a) => Some(a),
             _ => None,
@@ -273,6 +274,14 @@ pub(crate) fn pairs_to_map<'a>(
     pairs: impl IntoIterator<Item = &'a Value>,
     check_keys: bool,
 ) -> Option<Value> {
+    pairs_to_map_at(pairs, check_keys, None)
+}
+
+fn pairs_to_map_at<'a>(
+    pairs: impl IntoIterator<Item = &'a Value>,
+    check_keys: bool,
+    spec: Option<&Expr>,
+) -> Option<Value> {
     let mut kv: LPooled<Vec<(Value, Value)>> = LPooled::take();
     kv.extend(pairs.into_iter().filter_map(|v| {
         let pair = split_pair(v);
@@ -281,7 +290,7 @@ pub(crate) fn pairs_to_map<'a>(
         }
         pair
     }));
-    if check_keys && !kv.iter().all(|(k, _)| super::coretraits::ordered(k)) {
+    if check_keys && !kv.iter().all(|(k, _)| super::coretraits::ordered_at(k, spec)) {
         return None;
     }
     Some(entries_to_map(&mut kv))
@@ -393,7 +402,7 @@ impl MapCollection for ValueMap {
         Some(kept)
     }
 
-    fn select(value: Value, _: bool) -> Option<Self> {
+    fn select(value: Value, _: bool, _: &Expr) -> Option<Self> {
         match value {
             Value::Map(m) => Some(m),
             _ => None,
@@ -422,7 +431,7 @@ impl MapCollection for ListCollection {
         list::Iter::new(self.value.clone()).map(|v| smallvec![v])
     }
 
-    fn select(value: Value, _: bool) -> Option<Self> {
+    fn select(value: Value, _: bool, _: &Expr) -> Option<Self> {
         let len = list::len(&value)?;
         Some(Self { value, len })
     }
@@ -442,10 +451,19 @@ pub const MAX_ARRAY_INIT_LEN: i64 = 16 * 1024 * 1024;
 /// The diagnostic of a collection init count past the element limit,
 /// from both engines.
 pub(crate) fn log_init_oversize(n: i64) {
-    log::error!(
-        target: crate::FAILURE_TARGET,
-        "collection init size {n} exceeds the {MAX_ARRAY_INIT_LEN} element limit"
-    );
+    log_init_oversize_at(n, None)
+}
+
+fn log_init_oversize_at(n: i64, spec: Option<&Expr>) {
+    match spec {
+        Some(spec) => super::error::report_failure!(&format_compact!(
+            "collection init size {n} exceeds the {MAX_ARRAY_INIT_LEN} element limit {}",
+            crate::diagnostic_site(spec)
+        )),
+        None => super::error::report_failure!(&format_compact!(
+            "collection init size {n} exceeds the {MAX_ARRAY_INIT_LEN} element limit"
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -464,11 +482,11 @@ impl MapCollection for IndexRange {
         Some(smallvec![Value::I64(index as i64)])
     }
 
-    fn select(value: Value, fired: bool) -> Option<Self> {
+    fn select(value: Value, fired: bool, spec: &Expr) -> Option<Self> {
         let Value::I64(n) = value else { return None };
         if n > MAX_ARRAY_INIT_LEN {
             if fired {
-                log_init_oversize(n);
+                log_init_oversize_at(n, Some(spec));
             }
             return None;
         }
@@ -799,6 +817,7 @@ struct SlotKind<S> {
 fn read_source<C: MapCollection>(
     ctx: &mut ExecCtx<'_>,
     source: &mut Node,
+    spec: &Expr,
     seen: &mut SourceSeen,
     woke: bool,
     has_elements: bool,
@@ -810,7 +829,8 @@ fn read_source<C: MapCollection>(
         (tag, if tag.is_bottom() { None } else { Some(tv.value_cloned()) })
     };
     let moved = tag.triggers() || tag.moved() || woke;
-    let Some(source) = sval.and_then(|value| C::select(value, tag.triggers())) else {
+    let Some(source) = sval.and_then(|value| C::select(value, tag.triggers(), spec))
+    else {
         match seen {
             SourceSeen::Paused => (),
             _ if !has_elements => *seen = SourceSeen::Absent,
@@ -864,7 +884,7 @@ fn fit_slots<C: MapCollection, S: Send>(
         }
     };
     let kept = match su.moved || su.back {
-        true => with_hooks(ctx, || su.source.kept_slots(prev)),
+        true => with_value_hooks(ctx, || su.source.kept_slots(prev)),
         false => None,
     };
     let Some(kept) = kept else {
@@ -1921,7 +1941,7 @@ impl MapQBase {
                 return Some(found.cloned().unwrap_or(Value::Null));
             }
         };
-        self.flavor.build(&mut elems, self.check_keys)
+        self.flavor.build(&mut elems, self.check_keys, Some(&self.spec))
     }
 }
 
@@ -2016,7 +2036,7 @@ impl<C: MapCollection> MapQ<C> {
         ctx: &mut ExecCtx<'_>,
         vals: impl Iterator<Item = &'a Value> + Clone,
     ) -> Option<Value> {
-        with_hooks(ctx, || self.base.finish(vals, &self.current))
+        with_value_hooks(ctx, || self.base.finish(vals, &self.current))
     }
 
     fn build_candidate(&self, ctx: &mut ExecCtx<'_>) -> Slot {
@@ -2372,6 +2392,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         let su = match read_source::<C>(
             ctx,
             &mut self.base.source,
+            &self.base.spec,
             &mut self.seen,
             woke,
             has_elements,
@@ -2778,7 +2799,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         if tag.is_bottom() || poisoned {
             return self.resident.set_bottom_as(tag);
         }
-        let v = with_hooks(ctx, || {
+        let v = with_value_hooks(ctx, || {
             self.base.finish(slots_vec.iter().map(Slot::value), &self.current)
         });
         match v {
@@ -3162,6 +3183,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         let su = read_source::<C>(
             ctx,
             &mut self.base.source,
+            &self.base.spec,
             &mut self.seen,
             woke,
             has_elements,
@@ -3240,7 +3262,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         }
         if let FoldSlots::Pure(pure) = &mut self.slots {
             let kept = match su.moved || su.back {
-                true => with_hooks(ctx, || su.source.kept_slots(&self.current)),
+                true => with_value_hooks(ctx, || su.source.kept_slots(&self.current)),
                 false => None,
             };
             self.current = su.source;
@@ -3573,11 +3595,16 @@ fn fuse_callback(
 
 impl Flavor {
     /// This flavor's collection over `elems`, which it drains.
-    fn build(self, elems: &mut LPooled<Vec<Value>>, check_keys: bool) -> Option<Value> {
+    fn build(
+        self,
+        elems: &mut LPooled<Vec<Value>>,
+        check_keys: bool,
+        spec: Option<&Expr>,
+    ) -> Option<Value> {
         match self {
             Self::Array => Some(Value::Array(ValArray::from_iter_exact(elems.drain(..)))),
             Self::List => Some(list::from_iter(elems.drain(..))),
-            Self::CMap => pairs_to_map(elems.iter(), check_keys),
+            Self::CMap => pairs_to_map_at(elems.iter(), check_keys, spec),
         }
     }
 

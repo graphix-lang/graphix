@@ -534,3 +534,273 @@ run!(
 }"#,
     is(Value::I64(4000))
 );
+
+// A writable chainless cell (`&mut <expr>`) retains its written value across arm wakes.
+
+run!(
+    mut_default_cell_keeps_written_value_across_wake,
+    r#"{
+    let c = array::iter([0, 1, 2, 3, 4, 5]);
+    let comp = |#sel: &mut [i64, null] = &mut null, t: i64| {
+        *sel <- select t { 0 => 99, _ => never() };
+        *sel
+    };
+    let out = select c % 2 == 0 {
+        true => comp(c),
+        false => -1
+    };
+    let o = (c, out);
+    array::group(o, |n, _| n == 6)
+}"#,
+    prints(
+        "[[i64:0, null], [i64:1, i64:-1], [i64:2, i64:99], [i64:3, i64:-1], [i64:4, i64:99], [i64:5, i64:-1]]"
+    )
+);
+
+run!(
+    mut_expr_cell_keeps_written_value_across_wake,
+    r#"{
+    let c = array::iter([0, 1, 2, 3, 4, 5]);
+    let base = 1;
+    let out = select c % 2 == 0 {
+        true => {
+            let r1 = &mut 0;
+            let r2 = &mut (base + 0);
+            *r1 <- select c { 0 => 50, _ => never() };
+            *r2 <- select c { 0 => 50, _ => never() };
+            (*r1, *r2)
+        },
+        false => (-1, -1)
+    };
+    select c { 4 => out, _ => never() }
+}"#,
+    prints("[i64:50, i64:50]")
+);
+
+// A place reference stands quietly on first arm entry and moves quietly at a wake
+// when its key changed while asleep.
+
+run!(
+    place_ref_is_quiet_on_first_entry_and_quiet_wake_retarget,
+    r#"{
+    let n = 0;
+    n <- select n { k if k < 6 => k + 1, _ => never() };
+    let b = 1;
+    b <- select n { 2 => 3, _ => never() };
+    let src = [10, 20, 30];
+    let st = {p: 1, q: 2};
+    let x = 7;
+    let e1 = 0; let e2 = 0; let e3 = 0; let e4 = 0; let w = -1;
+    let k1 = 0; let k2 = 0; let v = -1;
+    select 5 {
+        kk if n > 2 => {
+            let r1 = &src[0];
+            e1 <- count(*r1);
+            w <- *r1;
+            let r2 = &st.p;
+            e2 <- count(*r2);
+            let r3 = &x;
+            e3 <- count(*r3);
+            e4 <- count(src[0]$);
+            0
+        },
+        _ => -1
+    };
+    select n % 4 < 2 {
+        true => {
+            let re = &src[b - 1];
+            k1 <- count(*re);
+            v <- *re;
+            k2 <- count(src[b - 1]$);
+            0
+        },
+        false => -1
+    };
+    select n { 6 => (e1, e2, e3, e4, w, k1, k2, v), _ => never() }
+}"#,
+    prints("[i64:0, i64:0, i64:0, i64:0, i64:-1, i64:1, i64:1, i64:10]")
+);
+
+run!(
+    moving_place_ref_updates_value_quietly_at_wake,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let n = 0;
+    n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
+    let sel = 0;
+    sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
+    let arr = [10, 20, 30];
+    let w = 0;
+    let a = select sel { 0 => { let r = &arr[n % 3]; w <- *r; *r }, _ => -1 };
+    let a6 = -1;
+    a6 <- select clk { 6 => a, _ => never() };
+    select clk { 7 => (a6, w), _ => never() }
+}"#,
+    prints("[i64:10, i64:20]")
+);
+
+// Dereferencing outside a woken arm takes a quiet retarget without firing.
+
+run!(
+    deref_outside_arm_is_quiet_on_quiet_target_retarget,
+    r#"{
+    let c = array::iter([0, 1, 2, 3, 4, 5]);
+    let x = 10;
+    let y = 20;
+    let which = 0;
+    which <- select c { 0 => 1, _ => never() };
+    let h = never();
+    h <- once(select c % 2 == 0 {
+        true => { let t = select which { 0 => &x, _ => &y }; &t },
+        false => never()
+    });
+    let o = (c, count(**h), **h);
+    array::group(o, |n, _| n == 5)
+}"#,
+    prints(
+        "[[i64:1, i64:1, i64:10], [i64:2, i64:1, i64:20], [i64:3, i64:1, i64:20], [i64:4, i64:1, i64:20], [i64:5, i64:1, i64:20]]"
+    )
+);
+
+// A deref of a held copy of a moving place bottoms when the place moves out of bounds.
+
+run!(
+    deref_of_held_copy_bottoms_when_place_moves_out_of_bounds,
+    r#"{
+    let c = array::iter([0, 1, 2, 3, 4, 5]);
+    let a = [10, 20, 30];
+    let i = 0;
+    i <- select c { 0 => 1, 2 => 9, _ => never() };
+    let r = &a[i];
+    let h = never();
+    h <- once(r);
+    let v = *h;
+    let w = *r;
+    let nv = count(c ~ v);
+    let nw = count(c ~ w);
+    select c { 5 => (nv, nw), _ => never() }
+}"#,
+    prints("[i64:3, i64:3]")
+);
+
+// A bare trait name used as a type reports the trait refusal above and below its declaration.
+
+run!(
+    bare_trait_annotation_above_declaration_refused_as_trait,
+    r#"{
+    let x: T = 1;
+    trait T { val m: fn(self) -> i64 };
+    0
+}"#,
+    refused("trait T used as a type above its declaration");
+    FuseExpect::None
+);
+
+run!(
+    cast_target_trait_refused_as_trait,
+    r#"{
+    trait Sh { val show: fn(self) -> string };
+    cast<Sh>(1)
+}"#,
+    refused("trait Sh used as a type");
+    FuseExpect::None
+);
+
+run!(
+    pattern_test_trait_refused_as_trait,
+    r#"{
+    trait Sh { val show: fn(self) -> string };
+    let x: Any = 1;
+    select x { Sh as s => 1, _ => 0 }
+}"#,
+    refused("trait Sh used as a type");
+    FuseExpect::None
+);
+
+// Writing one sibling in a literal destructuring `let` keeps unwritten lambda siblings generic.
+
+run!(
+    written_sibling_in_literal_destructure_keeps_unwritten_lambda_generic,
+    r#"{
+    let (f, n) = (|x| x + x, 1);
+    n <- 2;
+    (f(1), f(1.5))
+}"#,
+    prints("[i64:2, f64:3.]");
+    FuseExpect::None
+);
+
+run!(
+    written_lambda_sibling_keeps_other_lambda_generic,
+    r#"{
+    let (f, g) = (|x| x, |y| y + y);
+    f <- |x: i64| x + 1;
+    (f(1), g(1), g(1.5))
+}"#,
+    prints("[i64:1, i64:2, f64:3.]");
+    FuseExpect::None
+);
+
+run!(
+    glob_written_sibling_keeps_unwritten_sibling_generic,
+    r#"{
+    let (f, g) = (|x| x + x, |y| y);
+    let h = || g;
+    { use str; g <- |x: i64| x + 1 };
+    (f(1), f(1.5), h()(1))
+}"#,
+    prints("[i64:2, f64:3., i64:1]");
+    FuseExpect::None
+);
+
+run!(
+    glob_written_sibling_does_not_generalize_through_closure,
+    r#"{
+    let (f, g) = (|x| x + x, |y| y);
+    let h = || g;
+    { use str; g <- |x: i64| x + 1 };
+    (f(1), f(1.5), h()("s"))
+}"#,
+    refused("does not contain");
+    FuseExpect::None
+);
+
+run!(
+    glob_written_single_lambda_does_not_generalize_through_closure,
+    r#"{
+    let g = |y| y;
+    let h = || g;
+    { use str; g <- |x: i64| x + 1 };
+    h()("s")
+}"#,
+    refused("does not contain");
+    FuseExpect::None
+);
+
+// A `let` of a block whose value is a lambda binds calls statically and fuses.
+
+run!(
+    let_of_block_returning_lambda_fuses_statically,
+    r#"{
+    let c = array::iter([0, 1, 2]);
+    let f = { let n = 1; |x: i64| x + n };
+    let g = |y: i64| #[native] f(y) * 2;
+    select c { 2 => g(c), _ => never() }
+}"#,
+    is(Value::I64(6))
+);
+
+// A deref of a chained reference built below its reader evaluates without extra cell traffic.
+
+run!(
+    chained_ref_deref_before_byref_evaluates_cleanly,
+    r#"{
+    let n = array::iter([0, 1, 2, 3, 4]);
+    let b = n * 2;
+    let p: &i64 = never();
+    let ys = array::map([1], |x| select x { v => v + *p });
+    p <- once(&b);
+    select n { 4 => ys, _ => never() }
+}"#,
+    prints("[i64:9]")
+);

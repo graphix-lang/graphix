@@ -219,8 +219,13 @@ pub(crate) fn join_raised(env: &Env, handler: &ErrorHandler, etyp: &Type) -> Res
         return Ok(());
     }
     let (catch, _) = handler.id();
-    let Some(Type::TVar(tv)) = env.by_id.get(&catch).map(|b| &b.typ) else {
+    let Some(bind_typ) = env.by_id.get(&catch).map(|b| &b.typ) else {
         bail!("BUG: catch {catch:?} has no inferred bind")
+    };
+    let tv = match bind_typ {
+        Type::TVar(tv) => tv,
+        other if handler.sealed() => return other.check_contains(env, etyp),
+        _ => bail!("BUG: catch {catch:?} has no inferred bind"),
     };
     // a catch its binding's written type seals takes what fits that type,
     // and its binding learns nothing from a raise
@@ -1988,10 +1993,13 @@ impl ErrorRelay {
         Self { handler, receipts: Receipts::default() }
     }
 
-    /// The relay, and the scope the function it covers compiles under.
-    pub fn new(ctx: &mut CompileCtx, scope: &Scope, top_id: ExprId) -> (Self, Scope) {
-        // the check gives the cell what the function raises as it flows in
-        let typ = Type::empty_tvar();
+    fn make(
+        ctx: &mut CompileCtx,
+        scope: &Scope,
+        top_id: ExprId,
+        runtime: bool,
+    ) -> (Self, Scope) {
+        let typ = if runtime { Type::Any } else { Type::empty_tvar() };
         let lexical = scope.append_block("ca", top_id.inner()).lexical;
         let bind_id = ctx
             .env
@@ -2006,7 +2014,26 @@ impl ErrorRelay {
         ctx.record_ref(bind_id, top_id);
         let covered = scope.with_catch((bind_id, top_id), HandlerKind::Catch);
         let handler = covered.dynamic.handler().unwrap();
+        if runtime {
+            handler.seal();
+        }
         (Self::with(handler), covered)
+    }
+
+    /// The relay, and the scope the function it covers compiles under.
+    pub fn new(ctx: &mut CompileCtx, scope: &Scope, top_id: ExprId) -> (Self, Scope) {
+        Self::make(ctx, scope, top_id, false)
+    }
+
+    /// Like [`Self::new`], for a request relay built at runtime outside any
+    /// compile task: its catch bind is sealed to `Any` so later compile tasks
+    /// checking raises against it never mutate a foreign type cell.
+    pub fn new_runtime(
+        ctx: &mut CompileCtx,
+        scope: &Scope,
+        top_id: ExprId,
+    ) -> (Self, Scope) {
+        Self::make(ctx, scope, top_id, true)
     }
 
     /// The error the function raised this cycle, which also goes on.

@@ -1,34 +1,31 @@
+pub use super::place::{ByRef, Deref};
+pub(crate) use super::place::{ref_cell, ref_target};
 use super::{
     VarRead, WakeBit, audit_quiet,
-    coretraits::with_hooks,
     lambda::{DefBody, DefOrigin, LambdaDef},
     pattern::{Holder, StructPatternNode},
-    place::{self, Path, RefPath},
     read_var_by, solving,
 };
 use crate::{
     BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, LambdaId, Node, NodeView,
-    Notify, Refs, Scope, StaticHold, Tag, TagValue, Update, bailat,
+    Notify, Refs, Scope, StaticHold, TagValue, Update, bailat,
     compiler::compile,
     dbgenv,
-    env::{self, Env},
+    env::Env,
     explain::Explain,
-    expr::{self, At, BinOp, Expr, ExprId, ExprKind, ModPath, PlaceAccess, Told},
+    expr::{self, At, BinOp, Expr, ExprId, ExprKind, ModPath, Told},
     fusion::{
-        descend,
         emit::{BodyCx, CompiledExpr, emit_ref_node},
-        fuse, fuse_parts,
+        fuse,
     },
-    ide::{FieldRefSite, ReferenceSite},
+    ide::ReferenceSite,
     image::{
         ImageBuf,
         nodes::{NodeTag, decode_node, put_tag},
     },
-    prune::ReadStamp,
     seek::BoundBy,
     typ::{
-        CoreTrait, DefaultType, FnArgKind, FnArgType, FnType, Mutability, TVar, Type,
-        bounds::{self, Use},
+        CoreTrait, DefaultType, FnArgKind, FnArgType, FnType, TVar, Type, bounds,
         tvar::{AtLevel, Level, current_level},
     },
     wrap,
@@ -36,16 +33,13 @@ use crate::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
-use bytes::{Buf, BufMut};
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use graphix_types::tracked::SameValue;
-use netidx_core::pack::{Pack, PackError, encode_varint};
+use netidx_core::pack::{Pack, PackError};
 use netidx_value::Value;
-use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
-    any::Any,
     cell::{Cell, RefCell},
     mem,
 };
@@ -681,17 +675,26 @@ impl Bind {
                 _ => None,
             };
             // a pattern over a literal of its own shape names the
-            // literal's parts: those that are definitions are generic
+            // literal's parts: those that are unwritten definitions are generic
+            let is_written = |n: &ArcStr| {
+                ctx.written.innermost().is_some_and(|w| {
+                    w.contains(&(spec.id, CompactString::from(n.as_str())))
+                })
+            };
             let mut named: SmallVec<[(&ArcStr, &Expr); 4]> = SmallVec::new();
-            let parts_defined = pat.single_bind().is_none()
+            let generic_parts: SmallVec<[ArcStr; 4]> = if pat.single_bind().is_none()
                 && annotation.is_none()
                 && literal_parts(pat, value, &mut named)
-                && named.iter().any(|(_, e)| defines(ctx, scope, e))
-                && !named.iter().any(|(n, _)| {
-                    ctx.written.innermost().is_some_and(|w| {
-                        w.contains(&(spec.id, CompactString::from(n.as_str())))
-                    })
-                });
+            {
+                named
+                    .iter()
+                    .filter(|(n, e)| !is_written(n) && defines(ctx, scope, e))
+                    .map(|(n, _)| (*n).clone())
+                    .collect()
+            } else {
+                SmallVec::new()
+            };
+            let parts_defined = !generic_parts.is_empty();
             if forwarded.is_some() {
                 held = Held::Scheme
             } else if parts_defined || (unwritten && defines(ctx, scope, value)) {
@@ -701,19 +704,18 @@ impl Bind {
                 };
                 held = Held::Definition(Level::Def { depth, owner: LambdaId::new() })
             }
-            let generic_parts: SmallVec<[ArcStr; 4]> = match parts_defined {
-                true => named
-                    .iter()
-                    .filter(|(_, e)| defines(ctx, scope, e))
-                    .map(|(n, _)| (*n).clone())
-                    .collect(),
-                false => SmallVec::new(),
-            };
             parts_generic = Some(generic_parts).filter(|_| parts_defined);
             if let Held::Definition(level) = held {
                 let around = Defining::around();
                 let mut ids: SmallVec<[ExprId; 4]> = SmallVec::new();
                 outside_parts(ctx, scope, value, &mut ids);
+                if parts_defined {
+                    for (n, e) in &named {
+                        if is_written(n) {
+                            ids.push(e.id);
+                        }
+                    }
+                }
                 outside = ids.into_iter().map(|id| (id, around)).collect();
                 defining = Some(Defining::enter(level, around))
             }
@@ -799,8 +801,19 @@ impl Bind {
         // self-references keep the definition's cells.
         let mut node = node;
         if !matches!(held, Held::Value) {
-            name_value(&mut node, true);
+            match &parts_generic {
+                Some(names) => {
+                    mark_literal_parts(
+                        &mut node,
+                        pat,
+                        &|n| names.iter().any(|g| g == n),
+                        Naming::Named,
+                    );
+                }
+                None => name_value(&mut node, true),
+            }
             let mut generic: SmallVec<[BindId; 4]> = SmallVec::new();
+            let mut non_generic: SmallVec<[BindId; 4]> = SmallVec::new();
             pattern.ids(&mut |id| {
                 let named = |names: &SmallVec<[ArcStr; 4]>| {
                     ctx.env
@@ -810,10 +823,17 @@ impl Bind {
                 };
                 if parts_generic.as_ref().is_none_or(named) {
                     generic.push(id)
+                } else {
+                    non_generic.push(id)
                 }
             });
             for id in generic {
                 ctx.env.poly_binds.insert(id);
+            }
+            // non-generic parts of a destructuring literal take cells at the
+            // enclosing level, not the definition's
+            for id in non_generic {
+                ctx.env.retype(id, Type::empty_tvar());
             }
         }
         // a name its block writes, wherever the writer stands, is a `<-`
@@ -889,72 +909,79 @@ impl Bind {
         let ExprKind::Bind(b) = &self.spec.kind else {
             bail!("BUG: a let without its expression")
         };
-        // CR claude for claude: [bug/low] The deferred check reaches only
-        // annotations the let's compile got through. A bare `let x: T = 1` above
-        // `trait T` is refused by `Bind::compile`, before the block's names are
-        // registered, as "undefined type T", on the line that declares T; `let x:
-        // (T, i64)` gets "trait T used as a type above its declaration", and a
-        // `type T` declared below is in force above. Let the compile leave a name
-        // it cannot resolve to this check, which knows by then that it is a trait,
-        // and pin the bare form beside lang::types::annotation_above_its_trait.
-        // probe:
-        // design/review-2026-11-16/repro/c-bind-bare-trait-annotation-undefined-type.sh
-        // (c-bind-09)
-        // 2026-11-18 claude: Moved with the deferred-name check into
-        // Bind::check_by_bounds, where the check by bounds runs it; the old typecheck0
-        // path is deleted.
         if b.typ.is_some() {
             crate::defer_written_names(ctx, &self.typ, &self.spec)?;
         }
-        // CR claude for claude: [bug/low] `written` is true when any name of the
-        // pattern is written, and the whole value is then held to one instance:
-        // `let (f, n) = (|x| x, 1); n <- 2; (f(1), f("s"))` is refused at `f("s")`
-        // ("i64 does not contain string", naming neither the write nor a fix)
-        // though nothing writes `f`, while `Bind::compile` generalizes the
-        // unwritten names of such a pattern and the forwarded form (`let s = (|x|
-        // x, 1); let (f, n) = s; n <- 2`) keeps `f` generic through `type_leaves`.
-        // Hold only the written leaves to one instance, as `type_leaves` does, or
-        // say in generics.md that one written name makes every sibling one instance
-        // and name the write in the refusal. probe:
-        // design/review-2026-11-16/repro/c-bind-written-sibling-pins-unwritten-lambda.sh
-        // (c-bind-07)
-        // 2026-11-19 claude: Moved here from Bind::check_value, deleted with Bind's
-        // instance fallback (a let with no row is related in a check of its own now).
-        // The check by bounds accepts the probe's three programs: a written name of a
-        // pattern over a literal holds only itself to one instance (Held::Definition's
-        // parts, check_by_bounds). Pin:
-        // lang::quantified::a_literal_s_name_beside_a_written_one_is_generic ([i64:1,
-        // "s"]).
-        // 2026-12-01 claude: A second look (2026-12-01) found the note above false on
-        // the tree: a written name still holds every name of its pattern to one
-        // instance. bind.rs's parts_defined is false when any name of the pattern is
-        // written, so the whole let is Held::Value, and check_value's 'written' is
-        // any-name too. 'let (f, n) = (|x| x + x, 1); (f(1), f(1.5))' checks; with 'n <-
-        // 2;' added it is refused ('cannot compute with [i64, f64]: both operands must
-        // be one numeric type'), and so is 'let (f, g) = (|x| x, |y| y + y); f <- |x:
-        // i64| x + 1; (f(1), g(1), g(1.5))'. The probe's three programs print ok only
-        // because one instance of '|x| x' widens to [i64, string], which is also why the
-        // pin a_literal_s_name_beside_a_written_one_is_generic cannot fail: it uses the
-        // identity. Neither remedy this CR offers was applied: written leaves are not
-        // held alone, generics.md says nothing of a written sibling, and the refusal
-        // names neither the write nor a fix. A pin that tells the two apart: '|x| x + x'
-        // at (f(1), f(1.5)) beside a written sibling.
-
-        // a write compiled after this let makes it one value after all
-        let written = written(ctx, &self.pattern);
-        if written {
-            mark_value(&mut self.node, true, Naming::Unnamed)
-        }
+        // a write compiled after this let makes the written name one value
+        // after all; in a pattern over a literal, unwritten generic siblings
+        // stay generic
+        let single = b.pattern.single_bind().is_some();
+        let around = current_level();
+        let mut extra_outside: SmallVec<[(ExprId, Level); 4]> = SmallVec::new();
+        let generalize_def = if matches!(self.held, Held::Definition(_)) {
+            if single {
+                let w = written(ctx, &self.pattern);
+                if w {
+                    self.pattern.ids(&mut |id| {
+                        ctx.env.poly_binds.remove(&id);
+                    });
+                    mark_value(&mut self.node, true, Naming::Unnamed);
+                }
+                !w
+            } else {
+                let mut newly_written: SmallVec<[ArcStr; 4]> = SmallVec::new();
+                let mut any_poly = false;
+                self.pattern.ids(&mut |id| {
+                    if ctx.connect_targets.contains(&id) {
+                        if ctx.env.poly_binds.remove(&id)
+                            && let Some(bind) = ctx.env.by_id.get(&id)
+                        {
+                            bind.typ.claim_free(around);
+                            newly_written.push(ArcStr::from(bind.name.as_str()));
+                        }
+                    } else if ctx.env.poly_binds.contains(&id) {
+                        any_poly = true;
+                    }
+                });
+                if !newly_written.is_empty() {
+                    mark_literal_parts(
+                        &mut self.node,
+                        &b.pattern,
+                        &|n| newly_written.iter().any(|w| w == n),
+                        Naming::Unnamed,
+                    );
+                    let mut named: SmallVec<[(&ArcStr, &Expr); 4]> = SmallVec::new();
+                    if literal_parts(&b.pattern, &b.value, &mut named) {
+                        for (n, e) in named {
+                            if newly_written.iter().any(|w| w == n) {
+                                extra_outside.push((e.id, around));
+                            }
+                        }
+                    }
+                }
+                if !any_poly {
+                    mark_value(&mut self.node, true, Naming::Unnamed);
+                }
+                any_poly
+            }
+        } else {
+            if written(ctx, &self.pattern) {
+                mark_value(&mut self.node, true, Naming::Unnamed);
+            }
+            false
+        };
+        let _extra = OutsideParts::record(extra_outside);
         let node = &mut self.node;
         match self.held {
-            Held::Definition(level) if !written => {
+            Held::Definition(level) if generalize_def => {
                 let mark = solving(|s| s.mark());
                 let depth = level.depth() - 1;
                 let generalize = |ctx: &CompileCtx, t: &Type| {
                     solving(|s| s.generalize(&ctx.env, t, depth, mark))
                 };
                 let _at = AtLevel::enter(level);
-                let opens = b.typ.is_none()
+                let opens = single
+                    && b.typ.is_none()
                     && ctx.holder_reads.is_none()
                     && holds_literally(&b.value);
                 if opens {
@@ -980,10 +1007,14 @@ impl Bind {
                 match b.typ.is_some() {
                     false => {
                         solving(|s| s.name_as(&self.typ, &value));
-                        wrap!(node, generalize(ctx, &value))?;
-                        // a pattern over a literal: each name is its part
-                        let mut parts: SmallVec<[(&ArcStr, Type); 4]> = SmallVec::new();
-                        if b.pattern.single_bind().is_none() {
+                        if single {
+                            wrap!(node, generalize(ctx, &value))?;
+                        } else {
+                            // a pattern over a literal: generalize only the
+                            // unwritten definition parts; any other flows
+                            // into its own cell
+                            let mut parts: SmallVec<[(&ArcStr, Type); 4]> =
+                                SmallVec::new();
                             if !literal_part_types(
                                 &b.pattern, &b.value, &value, &mut parts,
                             ) {
@@ -998,16 +1029,17 @@ impl Bind {
                                 let part = ctx.env.by_id.get(&id).and_then(|bind| {
                                     parts.iter().find(|(n, _)| n.as_str() == bind.name)
                                 });
-                                // a definition's name is its scheme; any
-                                // other part flows into its name's cell
                                 match part {
                                     Some((_, t)) if ctx.env.poly_binds.contains(&id) => {
+                                        wrap!(node, generalize(ctx, t))?;
                                         ctx.env.retype(id, t.clone())
                                     }
                                     Some((_, t)) => {
+                                        t.claim_free(around);
                                         let held =
                                             ctx.env.by_id.get(&id).map(|b| b.typ.clone());
                                         if let Some(held) = held {
+                                            held.claim_free(around);
                                             wrap!(node, held.check_contains(&ctx.env, t))?
                                         }
                                     }
@@ -1026,9 +1058,19 @@ impl Bind {
                     }
                 }
             }
-            Held::Definition(level) => {
-                let _at = AtLevel::enter(level);
+            Held::Definition(_) | Held::Value => {
+                if matches!(self.held, Held::Definition(_)) {
+                    self.typ.claim_free(around);
+                    self.pattern.ids(&mut |id| {
+                        if let Some(bind) = ctx.env.by_id.get(&id) {
+                            bind.typ.claim_free(around);
+                        }
+                    });
+                }
                 wrap!(node, node.typecheck0(ctx))?;
+                if matches!(self.held, Held::Definition(_)) {
+                    node.typ().claim_free(around);
+                }
                 wrap!(node, self.typ.check_contains(&ctx.env, node.typ()))?;
                 if b.pattern.single_bind().is_none() {
                     let pat = self.pattern.by_bounds(ctx).at(&self.spec)?;
@@ -1037,15 +1079,6 @@ impl Bind {
                 }
             }
             Held::Scheme => wrap!(node, node.typecheck0(ctx))?,
-            Held::Value => {
-                wrap!(node, node.typecheck0(ctx))?;
-                wrap!(node, self.typ.check_contains(&ctx.env, node.typ()))?;
-                if b.pattern.single_bind().is_none() {
-                    let pat = self.pattern.by_bounds(ctx).at(&self.spec)?;
-                    super::pattern::destructure(ctx, pat, &self.typ, self.spec.pos)
-                        .at(&self.spec)?
-                }
-            }
         }
         if let Some(t) = defaults_taken(&self.typ, self.node.typ()) {
             self.pattern.ids(&mut |id| ctx.env.retype(id, t.clone()));
@@ -1110,18 +1143,9 @@ impl Bind {
     }
 
     /// The LambdaDef `Value` this binding holds when its value node is
-    /// a lambda; `None` otherwise.
+    /// a lambda (through parentheses or a block's final expression); `None`
+    /// otherwise.
     pub(crate) fn lambda_def_value(&self) -> Option<Value> {
-        // CR claude for claude: [perf/medium] `lambda_value` sees a lambda through
-        // parentheses only, while `names_generic` and `aliased_lambda` read the value
-        // past a block's final expression (`value_of`). So `let f = { let n = 1; |x:
-        // i64| x + n }`, which generics.md lists among the bindings that name a
-        // function, records nothing in `bind_to_lambda`: every call through `f`
-        // dispatches at run time and `#[native] f(y) * 2` is refused ("no static
-        // callee"), where `let f = { let n = 1; let h = |x: i64| x + n; h }` fuses.
-        // Read the lambda through `value_of` here. probe:
-        // design/review-2026-11-16/repro/c-bind-block-lambda-no-static-callee.gx Also
-        // reported as (tests-lang-rest-c-02). (c-bind-06)
         lambda_value(&self.node).map(|l| l.def_value().clone())
     }
 }
@@ -1760,80 +1784,6 @@ impl Update for Ref {
     }
 }
 
-/// One accessor of a place reference's path, with its key expression
-/// where the key is dynamic.
-#[derive(Debug)]
-// CR claude for claude: [structure/low] From here to the end of the file (some 1150
-// lines: `PlaceStep`, `Place`, `Referent`, `ByRef`, `Deref`, `Addr`, `ref_target`, less
-// the few generalization helpers between them) is the reference and place machinery, in
-// the file of `let` and the variable read, while node/place.rs, which owns `Path`,
-// `Step`, `RefPath` and the read and write along a path, is 480 lines. Move these nodes
-// to place.rs so bind.rs keeps `Bind`, `Ref` and what generalizes them; nothing changes
-// but the module paths `NodeView`, the image decoder and `ExecCtx::ref_targets` name.
-// Found by reading; not run. (c-bind-12)
-enum PlaceStep {
-    Index(Node),
-    Tuple(usize),
-    Field(expr::Name),
-    Key(Node, bool),
-}
-
-/// The place a `&root[i].f` reference stands for: the root node (a
-/// variable reference or a dereference) and the path's steps
-/// (design/place_references.md), typed from `scope`. `path` is the path
-/// as last resolved.
-#[derive(Debug)]
-struct Place {
-    root: Node,
-    steps: Vec<PlaceStep>,
-    scope: ModPath,
-    path: Path,
-}
-
-impl PlaceStep {
-    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        match self {
-            PlaceStep::Index(n) => {
-                buf.put_u8(0);
-                n.image_encode(buf)
-            }
-            PlaceStep::Tuple(i) => {
-                buf.put_u8(1);
-                i.encode(buf)
-            }
-            PlaceStep::Field(f) => {
-                buf.put_u8(2);
-                f.encode(buf)
-            }
-            PlaceStep::Key(n, check) => {
-                buf.put_u8(3);
-                n.image_encode(buf)?;
-                check.encode(buf)
-            }
-        }
-    }
-
-    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
-        if !buf.has_remaining() {
-            return Err(PackError::BufferShort);
-        }
-        match buf.get_u8() {
-            0 => Ok(PlaceStep::Index(decode_node(ctx, buf)?)),
-            1 => Ok(PlaceStep::Tuple(usize::decode(buf)?)),
-            2 => Ok(PlaceStep::Field(expr::Name::decode(buf)?)),
-            3 => Ok(PlaceStep::Key(decode_node(ctx, buf)?, bool::decode(buf)?)),
-            _ => Err(PackError::UnknownTag),
-        }
-    }
-}
-
-enum PlaceSpec {
-    Index(Expr),
-    Tuple(usize),
-    Field(expr::Name),
-    Key(Expr),
-}
-
 /// Whether something writes a name `pattern` binds.
 fn written(ctx: &CompileCtx, pattern: &StructPatternNode) -> bool {
     let mut written = false;
@@ -1841,19 +1791,32 @@ fn written(ctx: &CompileCtx, pattern: &StructPatternNode) -> bool {
     written
 }
 
+/// Whether `view` is a data literal whose parts a generalized binding names.
+fn data_literal(view: NodeView<'_>) -> bool {
+    matches!(
+        view,
+        NodeView::Struct(_)
+            | NodeView::StructWith(_)
+            | NodeView::Tuple(_)
+            | NodeView::Variant(_)
+            | NodeView::Array(_)
+            | NodeView::ListLit(_)
+            | NodeView::Map(_)
+    )
+}
+
 /// Mark the lambdas and references a binding names in its value `node`:
 /// the value itself past parentheses and a block's final expression, the
 /// binding a field or tuple read reads, and where `data`, every part of the
-/// data literals it is built of ([`holds_function`]'s walk).
+/// data literals it is built of.
 pub(crate) fn name_value(node: &mut Node, data: bool) {
     mark_value(node, data, Naming::Named)
 }
 
-/// [`name_value`]'s walk, giving each reference it reaches `naming`; a
-/// lambda is named only by [`Naming::Named`].
+/// [`name_value`]'s walk, giving each reference and lambda it reaches `naming`.
 fn mark_value(node: &mut Node, data: bool, naming: Naming) {
     if let Some(l) = node.downcast_mut::<super::lambda::Lambda>() {
-        return l.named |= naming == Naming::Named;
+        return l.named = naming == Naming::Named;
     }
     if let Some(r) = node.downcast_mut::<Ref>() {
         return r.naming = naming;
@@ -1875,1210 +1838,60 @@ fn mark_value(node: &mut Node, data: bool, naming: Naming) {
     if let Some(t) = node.downcast_mut::<super::data::TupleRef>() {
         return mark_value(&mut t.source, false, naming);
     }
-    // CR claude for claude: [structure/low] The data literal kinds are listed here and
-    // again in `holds_function`, and what a `let` names past parentheses and a block's
-    // final expression is walked three ways (`value_of`, this function, `name_passed`'s
-    // fallback) beside `ungrouped`, which stops at parentheses. `holds_function`
-    // generalizes a binding (`poly_binds`) whose parts this walk must then name, so the
-    // copies have to agree: a kind added to one list alone leaves a generalized binding
-    // with unnamed parts, and `lambda_def_value` already stops short through
-    // `ungrouped`. One `fn data_literal(view) -> bool` for both lists, and
-    // `lambda_value` over `value_of`, remove the copies. Found by reading; not run.
-    // (c-bind-10)
-    let literal = matches!(
-        node.view(),
-        NodeView::Struct(_)
-            | NodeView::StructWith(_)
-            | NodeView::Tuple(_)
-            | NodeView::Variant(_)
-            | NodeView::Array(_)
-            | NodeView::ListLit(_)
-            | NodeView::Map(_)
-    );
-    if data && literal {
+    if data && data_literal(node.view()) {
         node.for_each_child_mut(&mut |c| mark_value(c, true, naming))
     }
 }
 
-/// The lambda `node` is, seen through grouping parentheses.
+/// Apply `naming` to the sub-nodes of a literal `node` whose names in `pat`
+/// satisfy `select` (mirroring [`literal_parts`]).
+fn mark_literal_parts(
+    node: &mut Node,
+    pat: &expr::StructurePattern,
+    select: &impl Fn(&ArcStr) -> bool,
+    naming: Naming,
+) {
+    use expr::StructurePattern as P;
+    if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
+        return mark_literal_parts(&mut p.n, pat, select, naming);
+    }
+    match pat {
+        P::Ignore => (),
+        P::Bind(n) => {
+            if select(&n.name) {
+                mark_value(node, true, naming);
+            }
+        }
+        P::Tuple { all: None, binds } => {
+            if let Some(t) = node.downcast_mut::<super::data::Tuple>()
+                && binds.len() == t.n.len()
+            {
+                for (p, c) in binds.iter().zip(t.n.iter_mut()) {
+                    mark_literal_parts(c, p, select, naming);
+                }
+            }
+        }
+        P::Struct { exhaustive: true, all: None, binds } => {
+            if let Some(s) = node.downcast_mut::<super::data::Struct>()
+                && binds.len() == s.n.len()
+            {
+                for (field, p, _) in binds.iter() {
+                    if let Some(idx) = s.names.iter().position(|n| n == field) {
+                        mark_literal_parts(&mut s.n[idx], p, select, naming);
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+/// The lambda `node` is, seen through grouping parentheses and a block's
+/// final expression.
 fn lambda_value(node: &Node) -> Option<&super::lambda::Lambda> {
-    match ungrouped(node) {
+    match value_of(node).view() {
         NodeView::Lambda(l) => Some(l),
         _ => None,
-    }
-}
-
-/// What `node` is under its grouping parentheses.
-fn ungrouped(node: &Node) -> NodeView<'_> {
-    let mut view = node.view();
-    while let NodeView::ExplicitParens(p) = view {
-        view = p.n.view();
-    }
-    view
-}
-
-/// Where a place resolved to this cycle.
-struct Address<'a> {
-    /// The binding at the bottom of the reference chain.
-    bind: BindId,
-    /// The path from `bind`'s value.
-    path: &'a Path,
-    /// The tail of `path` the place's own steps resolved: the path
-    /// from the root node's production.
-    steps: &'a [place::Step],
-}
-
-/// What a place resolved to this cycle.
-struct Resolved<'a> {
-    /// `None` while the root's address or a key is undetermined.
-    address: Option<Address<'a>>,
-    /// The root's production.
-    root: TagValue,
-    /// Did the root or a key fire?
-    moved: bool,
-}
-
-/// The binding a place's root stands for and the path already under
-/// it (a dereferenced place reference composes); `None` while a
-/// dereferenced reference is bottom.
-fn root_place(root: &Node) -> Option<(BindId, &Path)> {
-    let any = &**root as &dyn Any;
-    match any.downcast_ref::<Ref>() {
-        Some(r) => Some((r.id, Path::empty())),
-        None => {
-            let a = any.downcast_ref::<Deref>()?.addr.as_ref()?;
-            Some((a.id, &a.path))
-        }
-    }
-}
-
-impl Place {
-    fn with(root: Node, steps: Vec<PlaceStep>, scope: ModPath) -> Self {
-        Place { root, steps, scope, path: Path::new() }
-    }
-
-    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        self.root.image_encode(buf)?;
-        encode_varint(self.steps.len() as u64, buf);
-        for s in &self.steps {
-            s.image_encode(buf)?;
-        }
-        self.scope.encode(buf)
-    }
-
-    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
-        let root = decode_node(ctx, buf)?;
-        let n = crate::image::count_decode(buf)?;
-        let mut steps = Vec::with_capacity(n);
-        for _ in 0..n {
-            steps.push(PlaceStep::image_decode(ctx, buf)?);
-        }
-        let scope = ModPath::decode(buf)?;
-        Ok(Self::with(root, steps, scope))
-    }
-
-    /// The accessor chain of `expr` down to a variable or a
-    /// dereference, root first, a bare dereference (`*r`) included;
-    /// `None` for anything else, a bare variable included.
-    fn of(expr: &Expr) -> Option<(Expr, Vec<PlaceSpec>)> {
-        let (root, steps) = expr.place()?;
-        if steps.is_empty() && !matches!(root.unparen().kind, ExprKind::Deref(_)) {
-            return None;
-        }
-        let specs = steps
-            .into_iter()
-            .map(|s| match s {
-                PlaceAccess::Index(i) => PlaceSpec::Index(i.clone()),
-                PlaceAccess::Tuple(f) => PlaceSpec::Tuple(f),
-                PlaceAccess::Field(f) => PlaceSpec::Field(f.clone()),
-                PlaceAccess::Key(k) => PlaceSpec::Key(k.clone()),
-            })
-            .collect();
-        Some((root.clone(), specs))
-    }
-
-    fn compile(
-        ctx: &mut CompileCtx,
-        flags: BitFlags<CFlag>,
-        scope: &Scope,
-        top_id: ExprId,
-        root: Expr,
-        specs: Vec<PlaceSpec>,
-    ) -> Result<Self> {
-        let root = compile(ctx, flags, root, scope, top_id)?;
-        let steps = specs
-            .into_iter()
-            .map(|s| {
-                Ok(match s {
-                    PlaceSpec::Index(e) => {
-                        PlaceStep::Index(compile(ctx, flags, e, scope, top_id)?)
-                    }
-                    PlaceSpec::Tuple(i) => PlaceStep::Tuple(i),
-                    PlaceSpec::Field(f) => PlaceStep::Field(f),
-                    PlaceSpec::Key(e) => {
-                        PlaceStep::Key(compile(ctx, flags, e, scope, top_id)?, true)
-                    }
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self::with(root, steps, scope.lexical.clone()))
-    }
-
-    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Resolved<'_> {
-        let root = self.root.update(ctx).clone();
-        let mut moved = root.tag().triggers();
-        let mut suffix: LPooled<Vec<place::Step>> = LPooled::take();
-        let mut complete = true;
-        for step in &mut self.steps {
-            match step {
-                PlaceStep::Index(n) => {
-                    let tv = n.update(ctx);
-                    moved |= tv.tag().triggers();
-                    let i = if tv.tag().is_bottom() {
-                        None
-                    } else {
-                        tv.with_value(super::array::index_i64)
-                    };
-                    match i {
-                        Some(i) => suffix.push(place::Step::Index(i)),
-                        None => complete = false,
-                    }
-                }
-                PlaceStep::Tuple(i) => suffix.push(place::Step::Index(*i as i64)),
-                PlaceStep::Field(name) => {
-                    suffix.push(place::Step::Field(name.name.clone()))
-                }
-                PlaceStep::Key(n, check) => {
-                    let tv = n.update(ctx);
-                    moved |= tv.tag().triggers();
-                    if tv.tag().is_bottom() {
-                        complete = false
-                    } else {
-                        suffix.push(place::Step::Key(tv.value_cloned(), *check))
-                    }
-                }
-            }
-        }
-        let own_steps = suffix.len();
-        let address = if complete {
-            root_place(&self.root).map(|(bind, prefix)| {
-                self.path.set(prefix, &suffix);
-                Address {
-                    bind,
-                    path: &self.path,
-                    steps: if own_steps == 0 { &[] } else { self.path.suffix() },
-                }
-            })
-        } else {
-            None
-        };
-        Resolved { address, root, moved }
-    }
-
-    fn each(&mut self, f: &mut dyn FnMut(&mut Node)) {
-        f(&mut self.root);
-        for step in &mut self.steps {
-            match step {
-                PlaceStep::Index(n) | PlaceStep::Key(n, _) => f(n),
-                PlaceStep::Tuple(_) | PlaceStep::Field(_) => (),
-            }
-        }
-    }
-
-    fn each_ref<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
-        f(&self.root);
-        for step in &self.steps {
-            match step {
-                PlaceStep::Index(n) | PlaceStep::Key(n, _) => f(n),
-                PlaceStep::Tuple(_) | PlaceStep::Field(_) => (),
-            }
-        }
-    }
-
-    /// The keys fuse as parts; the root only descends, so it stays the
-    /// variable or dereference `root_place` reads.
-    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        descend(&mut self.root, ctx)?;
-        let keys = self.steps.iter_mut().filter_map(|s| match s {
-            PlaceStep::Index(n) | PlaceStep::Key(n, _) => Some(n),
-            PlaceStep::Tuple(_) | PlaceStep::Field(_) => None,
-        });
-        fuse_parts(keys, ctx).map(|_| ())
-    }
-
-    /// Whether the part the steps reach in the type of the binding `r`
-    /// names holds a variable a read of the binding copies; where a step
-    /// does not resolve, whether what it stands on does.
-    fn part_holds_generic(&self, ctx: &CompileCtx, r: &Ref) -> bool {
-        let Some(bind) = ctx.env.by_id.get(&r.id) else { return true };
-        let mut t = bind.typ.clone();
-        for step in &self.steps {
-            let Some(mut whole) = t.with_deref(|b| b.cloned()) else {
-                return crate::holds_generic(&t);
-            };
-            if let Type::Ref(_) = &whole {
-                match whole.lookup_ref(&ctx.env) {
-                    Ok(named) => whole = named,
-                    Err(_) => return crate::holds_generic(&whole),
-                }
-            }
-            let part = match (step, &whole) {
-                (PlaceStep::Field(n), Type::Struct(fs)) => {
-                    fs.iter().find(|(f, ..)| *f == n.name).map(|(_, t, _)| t.clone())
-                }
-                (PlaceStep::Tuple(i), Type::Tuple(ts)) => ts.get(*i).cloned(),
-                (PlaceStep::Index(_), Type::Array(e)) => Some(Type::clone(e)),
-                (PlaceStep::Key(..), Type::Map(m)) => Some(m.value.clone()),
-                _ => None,
-            };
-            match part {
-                Some(part) => t = part,
-                None => return crate::holds_generic(&whole),
-            }
-        }
-        crate::holds_generic(&t)
-    }
-
-    /// The element type: each step's accessor rule over the root's type,
-    /// without the access's failure (a place handles that at runtime). A
-    /// writable field step over a union needs every member's field to be
-    /// one type, so a write keeps the root in its own member.
-    fn elem_type(
-        &self,
-        ctx: &mut CompileCtx,
-        spec: &Expr,
-        writable: bool,
-    ) -> Result<Type> {
-        let mut cur = self.root.typ().clone();
-        for step in &self.steps {
-            cur = match step {
-                // a writable step's part is the part's own type: a write
-                // through it is a write of the whole
-                PlaceStep::Index(i) => {
-                    super::array::check_index(&ctx.env, i)?;
-                    let et = Type::empty_tvar();
-                    let at = Type::Array(Arc::new(et.clone()));
-                    at.check_contains(&ctx.env, &cur)?;
-                    if writable {
-                        cur.check_contains(&ctx.env, &at)?
-                    }
-                    et
-                }
-                PlaceStep::Key(k, _) => {
-                    let (kt, vt) = (Type::empty_tvar(), Type::empty_tvar());
-                    let mt = Type::map(kt.clone(), vt.clone());
-                    mt.check_contains(&ctx.env, &cur)?;
-                    kt.check_contains(&ctx.env, k.typ())?;
-                    if writable {
-                        cur.check_contains(&ctx.env, &mt)?
-                    }
-                    vt
-                }
-                PlaceStep::Tuple(i) => {
-                    let out = Type::empty_tvar();
-                    let (out_, from) = (out.clone(), self.scope.clone());
-                    let read = Use::Index { i: *i, out: out_, write: writable, from };
-                    solving(|s| s.watch(&ctx.env, &cur, read))?;
-                    out
-                }
-                PlaceStep::Field(name) => {
-                    let out = Type::empty_tvar();
-                    // the language server shows the field at the read's
-                    // type, which the check fills
-                    if ctx.env.ide.is_lsp() {
-                        ctx.env.push_field_ref(FieldRefSite {
-                            pos: name.pos_or(spec.pos),
-                            ori: spec.ori.clone(),
-                            name: name.name.clone(),
-                            typ: out.clone(),
-                        });
-                    }
-                    let read = Use::Field {
-                        field: name.name.clone(),
-                        out: out.clone(),
-                        write: writable,
-                    };
-                    solving(|s| s.watch(&ctx.env, &cur, read))?;
-                    out
-                }
-            };
-        }
-        Ok(cur)
-    }
-}
-
-/// What a reference stands for: a binding's value channel (`&x`, or a
-/// derived channel for any other expression), or a place.
-#[derive(Debug)]
-enum Referent {
-    Channel(Node),
-    Place(Place),
-}
-
-impl Referent {
-    fn each(&mut self, f: &mut dyn FnMut(&mut Node)) {
-        match self {
-            Referent::Channel(n) => f(n),
-            Referent::Place(p) => p.each(f),
-        }
-    }
-
-    fn each_ref<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
-        match self {
-            Referent::Channel(n) => f(n),
-            Referent::Place(p) => p.each_ref(f),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct ByRef {
-    pub(crate) spec: Arc<Expr>,
-    pub typ: Type,
-    referent: Referent,
-    pub id: BindId,
-    resident: TagValue,
-    /// What the runtime holds the cell stands for, when it holds anything.
-    registered: Option<RefPath>,
-    /// Shared by every reference value this site published: the last to
-    /// drop releases the cell, its place and what it names.
-    keep: Option<triomphe::Arc<crate::reference::Keep>>,
-}
-
-impl ByRef {
-    fn with(spec: Arc<Expr>, typ: Type, referent: Referent, id: BindId) -> Node {
-        Node::new(Self {
-            spec,
-            typ,
-            referent,
-            id,
-            resident: TagValue::phantom(),
-            registered: None,
-            keep: None,
-        })
-    }
-
-    pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_>,
-        buf: &mut &[u8],
-    ) -> Result<Node, PackError> {
-        let spec = Arc::new(Expr::decode(buf)?);
-        let typ = Type::decode(buf)?;
-        let id = BindId::decode(buf)?;
-        let referent = match bool::decode(buf)? {
-            false => Referent::Channel(decode_node(ctx, buf)?),
-            true => Referent::Place(Place::image_decode(ctx, buf)?),
-        };
-        Ok(Self::with(spec, typ, referent, id))
-    }
-
-    pub(crate) fn compile(
-        ctx: &mut CompileCtx,
-        flags: BitFlags<CFlag>,
-        spec: Arc<Expr>,
-        scope: &Scope,
-        top_id: ExprId,
-        mutability: Mutability,
-        expr: &Expr,
-    ) -> Result<Node> {
-        let id = BindId::new();
-        // A place reference types as a reference to the element and
-        // still mints a cell so embedders keep reading the mirror.
-        let (referent, typ) = match Place::of(expr) {
-            Some((root, specs)) => {
-                let mut place = Place::compile(ctx, flags, scope, top_id, root, specs)?;
-                // a writable place in a generalized binding is its scheme's
-                if let Mutability::Mut = mutability
-                    && let Some(r) = place.root.downcast_mut::<Ref>()
-                {
-                    r.naming = Naming::Named;
-                }
-                (
-                    Referent::Place(place),
-                    Type::ByRef(mutability, Arc::new(Type::empty_tvar())),
-                )
-            }
-            None => {
-                let child = compile(ctx, flags, expr.unparen().clone(), scope, top_id)?;
-                let named = match (&*child as &dyn Any).downcast_ref::<Ref>() {
-                    Some(c) => {
-                        ctx.env.byref_chain.insert(id, c.id);
-                        true
-                    }
-                    None => false,
-                };
-                let referent = match mutability {
-                    Mutability::Mut if !named => Type::empty_tvar(),
-                    _ => child.typ().clone(),
-                };
-                // a reference to an unnamed expression is its own cell: its
-                // binding types an embedder's write through it
-                if !named {
-                    let cell = env::Bind {
-                        id,
-                        typ: referent.clone(),
-                        doc: None,
-                        scope: scope.lexical.clone(),
-                        name: format_compact!("{spec}"),
-                        pos: spec.pos,
-                        ori: spec.ori.clone(),
-                        binder: Some(env::Binder::Referent),
-                    };
-                    ctx.env.by_id.insert(id, Arc::new(cell));
-                }
-                (Referent::Channel(child), Type::ByRef(mutability, Arc::new(referent)))
-            }
-        };
-        // a binding a writable reference names is written as a `<-` target
-        // is: a wake keeps its last write, and a call through it dispatches
-        if let Mutability::Mut = mutability {
-            let (named, place) = match &referent {
-                Referent::Place(p) => {
-                    ((&*p.root as &dyn Any).downcast_ref::<Ref>(), Some(p))
-                }
-                Referent::Channel(c) => ((&**c as &dyn Any).downcast_ref::<Ref>(), None),
-            };
-            if let Some(r) = named {
-                if let Some(bind) = ctx.env.by_id.get(&r.id) {
-                    super::check_same_module_write(bind, scope, true)
-                        .map_err(|e| e.at(&spec))?;
-                }
-                if narrows_generic(ctx, r)
-                    && place.is_none_or(|p| p.part_holds_generic(ctx, r))
-                {
-                    return Err(narrowing_refusal(ctx, r).at(&spec));
-                }
-                ctx.mark_connect_target(r.id).map_err(|e| e.at(&spec))?;
-            }
-        }
-        Ok(Self::with(spec, typ, referent, id))
-    }
-
-    /// Write the cell, which `Deref` reads for a chainless reference and
-    /// embedders read directly: a fire this cycle, bottoms included, as a
-    /// `let` publishes; a quiet production under an init view stands in
-    /// it, so the cell exists from the reference's birth.
-    fn publish(&self, ctx: &mut ExecCtx<'_>, tv: TagValue) {
-        // CR claude for claude: [bug/high] A `&mut e` over an unnamed expression is a
-        // cell only the reference reaches, so the cell is the state, yet every quiet
-        // production under an init view stands the initializer over it: a write through
-        // the reference is lost at each wake of the arm that made it (`&mut 0`, `&mut
-        // null`, a default `#sel: &mut [T, null] = &mut never()` as tui's browser and
-        // gui's window declare). The named form (`let v = 0; &mut v`) keeps the write,
-        // as design/sleep_and_wake.md says of a `&mut`'s referent. Stand a quiet
-        // production in a writable chainless cell only while the store holds nothing
-        // for it, as `Bind::update` holds a `<-` target; a read-only one recomputes as
-        // now. Pin both forms beside findings/wake-mut-referent-nov2026. probe:
-        // design/review-2026-11-16/repro/c-bind-mut-cell-reset-at-wake.gx (c-bind-01)
-        if tv.tag().triggers() {
-            ctx.deliver(self.id, tv, Notify::Roots)
-        // CR claude for claude: [bug/medium] At a wake this stands the initializer over
-        // the fresh cell of a `&mut <expr>`, so a value written through the reference
-        // is lost with no event: `&mut 0` and `&mut (base + 0)` written 50 read 0 and 1
-        // again after their arm sleeps and wakes, while `&mut z` over a `let z` keeps
-        // 50. A `&mut`'s referent is state and keeps the value it holds at a wake. For
-        // a writable reference to an unnamed expression, stand a quiet production only
-        // while the cell holds nothing, as Bind::update holds a written binding. probe:
-        // design/review-2026-11-16/repro/x-refs-fresh-mut-cell-reset-at-wake.gx
-        // (x-refs-02)
-        } else if ctx.event.init() || tv.tag().moved() {
-            ctx.stand(self.id, tv);
-        }
-    }
-
-    /// Drop the place registration.
-    fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
-        if self.registered.take().is_some() {
-            ctx.rt.clear_ref_path(&self.id);
-        }
-    }
-
-    /// The cell when the place has no element: bottom.
-    fn bottom_mirror(&self, ctx: &mut ExecCtx<'_>) {
-        ctx.rt.store_insert(self.id, TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM));
-    }
-}
-
-/// The cell a reference value names.
-pub(crate) fn ref_cell(v: &Value) -> Option<BindId> {
-    crate::reference::cell(v)
-}
-
-/// What the reference `cell` names: its registered place, else the
-/// binding at the end of its byref chain, else the cell itself (a
-/// chainless reference's own cell is its only storage).
-pub(crate) fn ref_target<'a>(ctx: &'a ExecCtx<'_>, cell: BindId) -> (BindId, &'a Path) {
-    // CR claude for claude: [bug/medium] The binding returned is the one the reference
-    // was written against, not its variable: an interface `val` and the binding
-    // implementing it are one variable (`CompileCtx::join_interface_pair`) under two
-    // ids, so `m::r == &m::x` is false where the module's `r` is `&x`, though a write
-    // to `m::x` is read through both; `uniq` over references compares the same way.
-    // `ExecCtx::ref_targets` should name the root by its variable (`rt.var_of`) before
-    // comparing; `Deref::address` must keep registering the id it has. probe:
-    // design/review-2026-11-16/repro/c-bind-ref-equality-across-val.sh (c-bind-05)
-    match ctx.rt.ref_path(&cell) {
-        Some(RefPath::At(root, path)) => (*root, path),
-        Some(RefPath::Nowhere) => (cell, Path::empty()),
-        None => (ctx.env.byref_chain.get(&cell).copied().unwrap_or(cell), Path::empty()),
-    }
-}
-
-impl Update for ByRef {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
-        self.referent.each_ref(f)
-    }
-
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
-        self.referent.each(f)
-    }
-
-    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        put_tag(NodeTag::ByRef, buf);
-        self.spec.encode(buf)?;
-        self.typ.encode(buf)?;
-        self.id.encode(buf)?;
-        match &self.referent {
-            Referent::Channel(n) => {
-                false.encode(buf)?;
-                n.image_encode(buf)
-            }
-            Referent::Place(p) => {
-                true.encode(buf)?;
-                p.image_encode(buf)
-            }
-        }
-    }
-
-    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        // the reference fires when its address changes; a write of its
-        // root only refreshes the mirror
-        let retargeted = match &mut self.referent {
-            Referent::Channel(n) => {
-                let tv = n.update(ctx).clone();
-                self.publish(ctx, tv);
-                false
-            }
-            Referent::Place(place) => {
-                let Resolved { address, root, moved } = place.update(ctx);
-                let Some(Address { bind, path, steps }) = address else {
-                    let lost = matches!(self.registered, Some(RefPath::At(..)));
-                    if !matches!(self.registered, Some(RefPath::Nowhere)) {
-                        ctx.rt.set_ref_path(self.id, RefPath::Nowhere);
-                        self.registered = Some(RefPath::Nowhere);
-                    }
-                    if lost {
-                        self.bottom_mirror(ctx);
-                    }
-                    return self.resident.set_bottom(lost || ctx.event.born());
-                };
-                let same = matches!(&self.registered,
-                    Some(RefPath::At(r, p)) if *r == bind && p == path);
-                // CR claude for claude: [bug/medium] An address that changed with no
-                // fire behind it is published as a fire: the mirror gets `Tag::FIRED`
-                // and the reference re-fires its readers. That happens at a wake when
-                // the key changed while the arm slept, and for a reference outside the
-                // arm whose key is a moved value, so `w <- *r` over `&arr[n % 3]`
-                // writes in the wake cycle and `count(*r)` ticks. A wake fires nothing
-                // for anyone. Separate a retarget a fire caused from a quiet one, and
-                // for the quiet one publish the mirror `Tag::MOVED` and stand the
-                // reference moved. probe:
-                // design/review-2026-11-16/repro/x-sleep-wake-moving-ref-fires-on-quiet-key.gx
-                // (x-sleep-wake-02)
-                // CR claude for claude: [bug/medium] A changed address is taken as an
-                // event even when no input of the place fired: `!same` is true the
-                // first time a place reference registers and when its index moved while
-                // its arm slept, so the mirror is published fired and the reference
-                // fires. `*r` over `&src[0]`, `&st.p` or `&src[b - 1]` then fires at a
-                // guard-flip entry and at a wake, where `w <- *r` writes and a count
-                // ticks, while `&x` and the plain read `src[i]$` are quiet. That breaks
-                // "a wake fires nothing" and this node's own rule ("standing where a
-                // body first makes it"). Fire only at a birth or when the address
-                // changed and the place's root or index fired; otherwise stand the
-                // mirror and set the resident stale, moved if retargeted. Deref's
-                // comment about catch-up deciding at a wake describes machinery that is
-                // gone. probe:
-                // design/review-2026-11-16/repro/x-engine-firing-place-ref-fires-at-entry.gx
-                // (x-engine-firing-04)
-                let moved = moved || !same;
-                if !same {
-                    let to = RefPath::At(bind, path.clone());
-                    ctx.rt.set_ref_path(self.id, to.clone());
-                    self.registered = Some(to);
-                }
-                // the cell mirrors the element, read through the address;
-                // a bottom root sets it bottom
-                if moved || ctx.event.init() {
-                    let read = match root.tag().is_bottom() {
-                        true => None,
-                        false => Some(with_hooks(ctx, || {
-                            root.with_value(|v| place::read_path(v, steps))
-                        })),
-                    };
-                    match read {
-                        Some(Ok(v)) => {
-                            let tag = if moved { Tag::FIRED } else { root.tag() };
-                            self.publish(ctx, TagValue::tagged(v, tag))
-                        }
-                        Some(Err(e)) => {
-                            // CR claude for claude: [bug/medium] A failed read through
-                            // a place reference is a running program's failure, but
-                            // this logs it at warn under the module target, not
-                            // FAILURE_TARGET, and with no site: "read through a
-                            // reference: index 2 out of range for length 1". The
-                            // deref's path read below does the same. Under the target
-                            // but also siteless are coretraits' "references have no
-                            // order, including under Any" and
-                            // collection::log_init_oversize. Report all of them with
-                            // report_failure! and diagnostic_site of the reading
-                            // expression, as arith errors and unhandled `?` are. probe:
-                            // design/review-2026-11-16/repro/x-diagnostics-failure-no-site.sh
-                            // (x-diagnostics-07)
-                            log::warn!("read through a reference: {e}");
-                            self.bottom_mirror(ctx);
-                        }
-                        None => self.bottom_mirror(ctx),
-                    }
-                }
-                !same
-            }
-        };
-        // a reference is a constant: fired where it is born or moves,
-        // standing where a body first makes it
-        let first = self.resident.tag().is_bottom() && self.keep.is_none();
-        if ctx.event.born() || retargeted || first {
-            // CR claude for claude: [bug/high] A place reference (`&a[i]`, `&(*r).f`)
-            // fires where a body first makes it and at a wake that finds its path
-            // moved: `retargeted` is true whenever the path differs from `registered`,
-            // which is None on a body's first run and stale after a sleep. Entering or
-            // waking a body is not an event, and a plain `&x` stands in both cases;
-            // here the reference, its `*r` and every effect over them fire on arm
-            // entry, and a holder of a copy outside the arm ticks at the wake
-            // (Deref::update makes a moved path fresh). Fire only when the root or a
-            // key fired this cycle; otherwise publish the reference stale (first make)
-            // or moved (resume), stand the mirror cell with that tag, and let Deref
-            // take the cell's tag for a moved path. The Deref comment about catch-up at
-            // a wake names a mechanism that is gone. probe:
-            // design/review-2026-11-16/repro/x-refs-place-ref-fires-on-entry-and-wake.gx
-            // Also reported as (c-bind-02). (x-refs-01)
-            let fires = ctx.event.born() || retargeted;
-            let target = ctx.env.byref_chain.get(&self.id).copied();
-            let target = target.or_else(|| match &self.registered {
-                Some(RefPath::At(r, _)) => Some(*r),
-                Some(RefPath::Nowhere) | None => None,
-            });
-            let keep = match &self.keep {
-                Some(keep) => {
-                    if let Some(t) = target {
-                        keep.retarget(t)
-                    }
-                    keep
-                }
-                None => self.keep.insert(crate::reference::Lives::keep(
-                    ctx.control.lives(),
-                    self.id,
-                    target,
-                )),
-            };
-            let r = crate::reference::reference(self.id, Some(keep.clone()));
-            self.resident.set(match fires {
-                true => TagValue::fired(r),
-                false => TagValue::stale(r),
-            })
-        } else {
-            self.resident.ride()
-        }
-    }
-
-    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        match self.keep.take() {
-            // the references it published keep the cell, its place and what
-            // it names until the last one drops (ExecCtx::release_references)
-            Some(_) => {
-                self.registered = None;
-                self.resident = TagValue::phantom();
-            }
-            None => {
-                ctx.env.byref_chain.remove(&self.id);
-                ctx.env.by_id.remove(&self.id);
-                ctx.rt.store_release(&self.id);
-                self.unregister(ctx);
-            }
-        }
-        self.referent.each(&mut |n| n.delete(ctx));
-    }
-
-    fn spec(&self) -> &Expr {
-        &self.spec
-    }
-
-    fn typ(&self) -> &Type {
-        &self.typ
-    }
-
-    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
-        match &mut self.referent {
-            Referent::Channel(n) => fuse_parts([n], ctx),
-            Referent::Place(p) => p.fuse(ctx).map(|()| None),
-        }
-    }
-
-    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        let mut result = Ok(());
-        self.referent.each(&mut |n| {
-            if result.is_ok() {
-                result = wrap!(n, n.typecheck1(ctx));
-            }
-        });
-        result?;
-        if let Referent::Place(place) = &mut self.referent {
-            for step in &mut place.steps {
-                if let PlaceStep::Key(n, check) = step {
-                    *check = n.typ().orders_refs(&ctx.env);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    super::typed_by_row!();
-
-    fn view(&self) -> NodeView<'_> {
-        NodeView::ByRef(self)
-    }
-}
-
-#[derive(Debug)]
-pub struct Deref {
-    pub(crate) spec: Arc<Expr>,
-    pub typ: Type,
-    pub child: Node,
-    pub(super) top_id: ExprId,
-    resident: TagValue,
-    /// Where the reference points; `None` while it is bottom.
-    addr: Option<Addr>,
-    /// Its target may fire later in the walk of its own boundary (a
-    /// nested block or a call after it in its statement makes it).
-    read: ReadStamp,
-}
-
-/// A reference's target as a `Deref` reads it: the reference's own
-/// cell, which a moving place reference notifies when its path moves,
-/// the binding it resolves to and the path into that binding's value
-/// (empty unless the reference is a place).
-#[derive(Debug, Clone, netidx_derive::Pack)]
-struct Addr {
-    cell: BindId,
-    id: BindId,
-    path: Path,
-}
-
-/// How a `Deref`'s target changed at an update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Moved {
-    No,
-    /// Same binding, another path: a moving place reference's key moved.
-    Path,
-    /// Another binding than the one it read.
-    Target,
-    /// The first binding since it read none.
-    First,
-}
-
-impl Deref {
-    fn with(
-        spec: Arc<Expr>,
-        typ: Type,
-        child: Node,
-        top_id: ExprId,
-        addr: Option<Addr>,
-        read: ReadStamp,
-    ) -> Node {
-        let resident = TagValue::phantom();
-        Node::new(Self { spec, typ, child, top_id, resident, addr, read })
-    }
-
-    pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_>,
-        buf: &mut &[u8],
-    ) -> Result<Node, PackError> {
-        let spec = Arc::new(Expr::decode(buf)?);
-        let typ = Type::decode(buf)?;
-        let child = decode_node(ctx, buf)?;
-        let top_id = ExprId::decode(buf)?;
-        let addr = Option::<Addr>::decode(buf)?;
-        let read = ReadStamp::default();
-        if let Some(a) = &addr {
-            let reader = ctx.stamped_reader(top_id, Some(&read));
-            if a.cell != a.id {
-                ctx.record_reader(a.cell, reader.clone());
-            }
-            ctx.record_reader(a.id, reader);
-        }
-        Ok(Self::with(spec, typ, child, top_id, addr, read))
-    }
-
-    pub(crate) fn compile(
-        ctx: &mut CompileCtx,
-        flags: BitFlags<CFlag>,
-        spec: Arc<Expr>,
-        scope: &Scope,
-        top_id: ExprId,
-        expr: &Expr,
-    ) -> Result<Node> {
-        let child = compile(ctx, flags, expr.clone(), scope, top_id)?;
-        let typ = Type::empty_tvar();
-        Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default()))
-    }
-
-    /// Address `cell`'s referent: the place it stands for, else the
-    /// binding at the end of its byref chain (`&x`'s cell mirrors x a
-    /// cycle late, the referent does not; a chainless reference's own
-    /// cell is its only storage). Returns the binding and how it moved.
-    fn address(&mut self, ctx: &mut ExecCtx<'_>, cell: BindId) -> (BindId, Moved) {
-        let (id, path) = ref_target(ctx, cell);
-        let (same_id, same_path) = match &self.addr {
-            Some(a) => (a.id == id, a.id == id && &a.path == path),
-            None => (false, false),
-        };
-        let path: Option<Path> = (!same_path).then(|| path.clone());
-        let moved = match (&mut self.addr, path) {
-            (Some(a), None) => {
-                Self::swap_cell(ctx, a, cell, self.top_id, &self.read);
-                Moved::No
-            }
-            (Some(a), Some(p)) if same_id => {
-                Self::swap_cell(ctx, a, cell, self.top_id, &self.read);
-                a.path = p;
-                Moved::Path
-            }
-            (prev, p) => {
-                let moved = match prev {
-                    Some(_) => Moved::Target,
-                    None => Moved::First,
-                };
-                ctx.event.learned = true;
-                self.release(ctx);
-                let reader = ctx.stamped_reader(self.top_id, Some(&self.read));
-                // CR claude for claude: [perf/low] A Deref registers as a late reader
-                // of the reference's cell whenever the cell is not the referent, but
-                // for a chained reference (`&b`, whose target the byref chain fixes) it
-                // never reads the cell: it reads `b`, and the cell only tells it of a
-                // place whose path moved. ByRef::publish fires that cell at every fire
-                // of `b`, so each Deref of `&b` is marked twice, and one walked before
-                // the `&b` expression (a reference written back to an earlier binding)
-                // takes the cell's fire late: GX::deliver_late schedules a cycle of its
-                // own and walks every such reader again for a value none of them reads.
-                // Register on the cell only when it names a place (Rt::ref_path answers
-                // for it), and keep that in Addr so release and swap_cell unregister
-                // what was registered. probe:
-                // design/review-2026-11-16/repro/x-prune-deref-cell-late-walk.gx
-                // (x-prune-02)
-                if cell != id {
-                    ctx.ref_reader(cell, reader.clone());
-                }
-                ctx.ref_reader(id, reader);
-                self.addr = Some(Addr { cell, id, path: p.unwrap_or_default() });
-                moved
-            }
-        };
-        (id, moved)
-    }
-
-    /// Follow another reference cell to the same binding.
-    fn swap_cell(
-        ctx: &mut ExecCtx<'_>,
-        a: &mut Addr,
-        cell: BindId,
-        top_id: ExprId,
-        read: &ReadStamp,
-    ) {
-        if a.cell == cell {
-            return;
-        }
-        ctx.event.learned = true;
-        let reader = ctx.stamped_reader(top_id, Some(read));
-        if a.cell != a.id {
-            ctx.unref_reader(a.cell, reader.clone());
-        }
-        if cell != a.id {
-            ctx.ref_reader(cell, reader);
-        }
-        a.cell = cell;
-    }
-
-    fn release(&mut self, ctx: &mut ExecCtx<'_>) {
-        if let Some(a) = self.addr.take() {
-            let reader = ctx.stamped_reader(self.top_id, Some(&self.read));
-            if a.cell != a.id {
-                ctx.unref_reader(a.cell, reader.clone());
-            }
-            ctx.unref_reader(a.id, reader);
-        }
-    }
-}
-
-impl Update for Deref {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
-        f(&self.child)
-    }
-
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
-        f(&mut self.child)
-    }
-
-    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        put_tag(NodeTag::Deref, buf);
-        self.spec.encode(buf)?;
-        self.typ.encode(buf)?;
-        self.child.image_encode(buf)?;
-        self.top_id.encode(buf)?;
-        // CR claude for claude: [dead/low] `addr` is state `update` sets, and an image
-        // is taken before any cycle (`Update::image_encode`'s contract), so this always
-        // writes `None`: the branch of `Deref::image_decode` that registers readers for
-        // a decoded address never runs, and `Addr` derives `Pack` for it alone. Drop
-        // the field from the image and decode with `None`. Found by reading; not run.
-        // (c-bind-11)
-        self.addr.encode(buf)
-    }
-
-    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        let tv = self.child.update(ctx);
-        let addr = tv.tag();
-        let cell = match addr.is_bottom() {
-            true => None,
-            false => tv.with_value(ref_cell),
-        };
-        let Some(cell) = cell else {
-            self.release(ctx);
-            return self.resident.set_bottom(addr.triggers());
-        };
-        let (id, moved) = self.address(ctx, cell);
-        // a target the arm around it learns only now may owe a fire
-        let owed = super::wake::owed(ctx, &id);
-        self.read.read(ctx.rt.cycle());
-        let res = read_var_by(ctx, &id, self.top_id, Some(&self.read)).map(|read| {
-            let tv = read.production(ctx, &id);
-            let tag = tv.tag();
-            match owed && !tag.triggers() && !tag.is_bottom() {
-                true => TagValue::fired(tv.value_cloned()),
-                false => tv,
-            }
-        });
-        let res = match (res, &self.addr) {
-            (Some(tv), Some(a)) if !a.path.is_empty() && !tv.tag().is_bottom() => {
-                let read =
-                    with_hooks(ctx, || tv.with_value(|v| place::read_path(v, &a.path)));
-                match read {
-                    Ok(v) => {
-                        let mut c = TagValue::fired(v);
-                        c.retag(tv.tag());
-                        Some(c)
-                    }
-                    Err(e) => {
-                        // CR claude for claude: [bug/low] This warning is logged at
-                        // every update that finds the element missing, fired or not,
-                        // with no source position and under the module's own log
-                        // target: a reference left pointing past the end logs one line
-                        // per cycle its reader is walked (10 lines for one move in the
-                        // probe), and nothing says which `*r` it is. Log once, where
-                        // the bottom is fresh, with this node's spec position, under
-                        // `FAILURE_TARGET` as the dropped write through the same
-                        // reference is; `ByRef::update`'s copy of the message likewise.
-                        // probe:
-                        // design/review-2026-11-16/repro/c-bind-missing-place-read-logs-every-cycle.sh
-                        // (c-bind-08)
-                        log::warn!("read through a reference: {e}");
-                        // CR claude for claude: [bug/medium] When the reference's path
-                        // moved to a place that does not exist and neither the root nor
-                        // the reference fired (a copy held by a `<-`, read here), this
-                        // bottom is stale, and a `let` over the dereference does not
-                        // publish it: `let copy = *held` keeps 20, the element of the
-                        // place the reference left, while `*r` over the reference
-                        // itself is bottom. A value that becomes bottom is a fresh
-                        // bottom. Make it fresh for Moved::Path and Moved::Target
-                        // outside a wake, as the `None if moved != Moved::No` branch
-                        // below does. probe:
-                        // design/review-2026-11-16/repro/x-refs-held-copy-reads-vanished-place.gx
-                        // (x-refs-03)
-                        // CR claude for claude: [bug/medium] When the read through the
-                        // path fails after the path moved (a held copy of `&a[i]` whose
-                        // key went past the end), neither the reference nor the root
-                        // fired, so this bottom is not fresh; `Bind::update` publishes
-                        // nothing for it and a `let v = *h` keeps the old element while
-                        // `*r` on the reference itself goes bottom. The arm for a moved
-                        // address with nothing to read below already makes its bottom
-                        // fresh: do the same here (`moved` is `Path` or `Target`,
-                        // outside a wake). probe:
-                        // design/review-2026-11-16/repro/c-bind-deref-moved-to-missing-element-keeps-value.gx
-                        // (c-bind-04)
-                        return self.resident.set_bottom(tv.tag().join(addr).triggers());
-                    }
-                }
-            }
-            (res, _) => res,
-        };
-        match res {
-            Some(mut tv) => {
-                // a move to another element is read fired
-                // CR claude for claude: [bug/medium] A retarget is read fired unless
-                // this deref is itself under a wake view, so a deref outside the arm
-                // fires when the reference it reads was retargeted quietly by the arm's
-                // wake (its production is `Tag::MOVED`): `count(*r2)` ticks and `w <-
-                // *r2` writes at the wake. The pins move the referent's value under a
-                // fixed reference, never the reference. Read the new target fresh only
-                // when the address production fired; when it moved, stand the result
-                // moved. The bottom branch below takes the same test. probe:
-                // design/review-2026-11-16/repro/x-sleep-wake-deref-fires-on-quiet-retarget.gx
-                // (x-sleep-wake-03)
-                // CR claude for claude: [bug/medium] Whether a moved address is read
-                // fired is decided by this node's own view, so a `*h` outside the arm
-                // (View::Cycle) fires when a wake inside the arm moved what `h` names
-                // quietly: `**h` over an arm's `let t = select which { 0 => &x, _ => &y
-                // }` ticks a `count` at the wake, and so does `*h` over an arm's
-                // `&a[i]` whose key moved while it slept; the same program over values
-                // reads the new value with no event (design/bind_driven_bodies.md 1.4).
-                // A target move needs no `fresh`: the reference changed, so its own tag
-                // says fired or moved. A path move needs the tag of the move, which the
-                // reference's cell can carry (FIRED for a live key, MOVED at a wake).
-                // The comment on the arm below names the deleted wake catch-up. probe:
-                // design/review-2026-11-16/repro/c-bind-deref-outside-fires-at-wake.gx
-                // (c-bind-03)
-                let t = match moved {
-                    // at a wake, catch-up decides through the reference's fire
-                    Moved::Path | Moved::Target if !ctx.event.wake() => {
-                        tv.tag().join(addr).fresh()
-                    }
-                    Moved::Path | Moved::Target | Moved::No | Moved::First => {
-                        tv.tag().join(addr)
-                    }
-                };
-                tv.retag(t);
-                if moved == Moved::No && !t.triggers() {
-                    audit_quiet(ctx, &id, &self.resident, &tv, &self.spec)
-                }
-                self.resident.set(tv)
-            }
-            // a moved address with nothing to read is bottom
-            None if moved != Moved::No => {
-                let fresh =
-                    matches!(moved, Moved::Path | Moved::Target) && !ctx.event.wake();
-                self.resident.set_bottom(addr.triggers() || fresh)
-            }
-            None => self.resident.ride(),
-        }
-    }
-
-    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.release(ctx);
-        self.child.delete(ctx);
-    }
-
-    fn spec(&self) -> &Expr {
-        &self.spec
-    }
-
-    fn typ(&self) -> &Type {
-        &self.typ
-    }
-
-    fn refs(&self, refs: &mut Refs) {
-        self.child.refs(refs);
-        if let Some(a) = &self.addr {
-            refs.read(a.id);
-            refs.read(a.cell);
-        }
-    }
-
-    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
-        fuse_parts([&mut self.child], ctx)
-    }
-
-    super::typed_by_row!();
-
-    fn view(&self) -> NodeView<'_> {
-        NodeView::Deref(self)
-    }
-}
-
-/// Whether a writable reference to `r` could narrow a binding generalized
-/// before the reference compiled.
-fn narrows_generic(ctx: &CompileCtx, r: &Ref) -> bool {
-    ctx.env.poly_binds.contains(&r.id) && ctx.generalized_earlier(r.id)
-}
-
-fn narrowing_refusal(ctx: &CompileCtx, r: &Ref) -> anyhow::Error {
-    let (name, hint) = match ctx.env.by_id.get(&r.id) {
-        Some(bind) => super::generic_target(&ctx.env, bind),
-        None => (format_compact!("{}", r.spec), ""),
-    };
-    anyhow::anyhow!(
-        "{name} is generic, and a writable reference to it would let a write narrow it: \
-         write it with <- a value as general{hint}"
-    )
-}
-
-impl ByRef {
-    fn typecheck0_with(
-        &mut self,
-        ctx: &mut CompileCtx,
-        child: &mut super::Child<'_>,
-        check: bool,
-    ) -> Result<()> {
-        let mut res = Ok(());
-        self.referent.each(&mut |n| {
-            if res.is_ok() {
-                res = child(n, ctx).map_err(|e| e.at(n.spec()));
-            }
-        });
-        res?;
-        if !check {
-            return Ok(());
-        }
-        let Type::ByRef(mutability, cell) = &self.typ else {
-            bail!("BUG: a reference not typed as one")
-        };
-        // a reference to a value of the referent's type: a writable
-        // one of exactly that type. A writable reference to an
-        // expression no binding names is to a cell of its own, which
-        // the expression's values flow into and its uses decide
-        let t = match &self.referent {
-            Referent::Channel(n)
-                if *mutability == Mutability::Mut && !(&**n as &dyn Any).is::<Ref>() =>
-            {
-                return wrap!(self, cell.check_contains(&ctx.env, n.typ()));
-            }
-            Referent::Channel(n) => n.typ().clone(),
-            Referent::Place(p) => {
-                let writable = *mutability == Mutability::Mut;
-                // a writable place through `*r` writes through `r`: what
-                // `*r` reads is written back whole
-                if writable
-                    && let Some(d) = (&*p.root as &dyn Any).downcast_ref::<Deref>()
-                {
-                    let write = Use::Write { value: d.typ.clone() };
-                    wrap!(self, solving(|s| s.watch(&ctx.env, d.child.typ(), write)))?;
-                }
-                wrap!(self, p.elem_type(ctx, &self.spec, writable))?
-            }
-        };
-        let rtype = Type::ByRef(*mutability, Arc::new(t));
-        wrap!(self, self.typ.check_contains(&ctx.env, &rtype))
-    }
-}
-
-impl Deref {
-    fn typecheck0_with(
-        &mut self,
-        ctx: &mut CompileCtx,
-        child: &mut super::Child<'_>,
-        check: bool,
-    ) -> Result<()> {
-        wrap!(self.child, child(&mut self.child, ctx))?;
-        if !check {
-            return Ok(());
-        }
-        let read = Type::ByRef(Mutability::Shared, Arc::new(self.typ.clone()));
-        wrap!(self, read.check_contains(&ctx.env, self.child.typ()))
     }
 }
 

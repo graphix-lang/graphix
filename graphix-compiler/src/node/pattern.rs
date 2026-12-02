@@ -28,7 +28,10 @@ use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
-use netidx_core::pack::{Pack, PackError, encode_varint, varint_len};
+use netidx_core::{
+    pack::{Pack, PackError, encode_varint, varint_len},
+    path::Path,
+};
 use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
@@ -1799,7 +1802,14 @@ impl StructPatternNode {
             }
             type_predicate = match type_predicate.lookup_ref_peek(&ctx.env) {
                 Ok(t) => t,
-                Err(e) if binds && e.is::<ChangesLater>() => break,
+                Err(e)
+                    if binds
+                        && (e.is::<ChangesLater>()
+                            || (Path::levels(&*tr.name) == 1
+                                && e.is::<crate::typ::UnresolvableRef>())) =>
+                {
+                    break;
+                }
                 Err(e) => return Err(e),
             };
         }
@@ -2777,6 +2787,13 @@ impl PatternNode {
                 let t = super::lambda::body_annotation(ctx, t, &scope.lexical);
                 crate::warn_later_block_names(ctx, flags, &t)?;
                 t.refuse_quantified_fns(&ctx.env)?;
+                if let Some(name) = t.trait_as_type(&ctx.env) {
+                    bail!(
+                        "trait {name} used as a type: a trait is a bound — write it as \
+                         a parameter's type (`fn(x: {name})`) or a quantifier's \
+                         (`fn<'a: {name}>`)"
+                    )
+                }
                 (true, t.lookup_ref(&ctx.env)?)
             }
             None => {

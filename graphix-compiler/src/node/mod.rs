@@ -2402,11 +2402,11 @@ impl Update for StringInterpolate {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         use std::fmt::Write;
         // rendered under the value-hook loan so a core `Display` impl on
-        // an abstract part applies (`coretraits::with_display_hooks`)
+        // an abstract part applies (`coretraits::with_value_display_hooks`)
         let (tag, prods) = gather(ctx, &mut self.args, &mut self.fork);
         dense_gate!(self, tag, tag.is_bottom());
         let mut buf: LPooled<String> = LPooled::take();
-        coretraits::with_display_hooks(ctx, |env| {
+        coretraits::with_value_display_hooks(ctx, |env| {
             for (typ, tv) in self.typs.iter().zip(prods.iter()) {
                 tv.with_value(|v| match v {
                     Value::String(s) => write!(buf, "{s}"),
@@ -3456,6 +3456,13 @@ impl TypeCast {
         let target = typ.scope_refs(&scope.lexical);
         crate::warn_later_block_names(ctx, flags, &target)?;
         target.refuse_quantified_fns(&ctx.env).at(&spec)?;
+        if let Some(name) = target.trait_as_type(&ctx.env) {
+            bailat!(
+                spec,
+                "trait {name} used as a type: a trait is a bound — write it as a \
+                 parameter's type (`fn(x: {name})`) or a quantifier's (`fn<'a: {name}>`)"
+            )
+        }
         target.check_cast(&ctx.env).at(&spec)?;
         let typ = Type::union(&ctx.env, &[&target, &CAST_ERR])?;
         Ok(Self::with(spec, typ, target, n, false, true))

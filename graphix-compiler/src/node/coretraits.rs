@@ -14,7 +14,7 @@ use crate::{
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
     env::{Env, ImplDef},
-    expr::ExprId,
+    expr::{Expr, ExprId},
     typ::{AbstractId, CoreTrait, FnType, TVar, Type},
 };
 use ahash::AHashMap;
@@ -851,12 +851,26 @@ pub fn with_value_display_hooks<T>(
     with_hooks_inner(ctx, || f(&env))
 }
 
-/// Refuse a value whose ordering reaches a reference, under the caller's hooks.
-pub fn ordered(v: &Value) -> bool {
+/// Refuse a value whose ordering reaches a reference, under the caller's hooks,
+/// naming `spec` where given.
+pub fn ordered_at(v: &Value, spec: Option<&Expr>) -> bool {
     if crate::reference::orderable(v) {
         true
     } else {
-        super::error::report_failure!("references have no order, including under Any");
+        match spec {
+            Some(spec) => super::error::report_failure!(&format_compact!(
+                "references have no order, including under Any {}",
+                crate::diagnostic_site(spec)
+            )),
+            None => super::error::report_failure!(
+                "references have no order, including under Any"
+            ),
+        }
         false
     }
+}
+
+/// Refuse a value whose ordering reaches a reference, under the caller's hooks.
+pub fn ordered(v: &Value) -> bool {
+    ordered_at(v, None)
 }

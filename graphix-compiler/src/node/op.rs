@@ -251,24 +251,19 @@ macro_rules! compare_op {
                 if matches!(self.state, Equality::Undecided) {
                     self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), $ordered);
                 }
-                let (l, r, _, tag) = gated_operands!(self, ctx);
+                let (l, r, trig, tag) = gated_operands!(self, ctx);
                 if $ordered && matches!(self.state, Equality::Targets(_)) {
-                    // CR claude for claude: [bug/medium] A standing ordered compare
-                    // over references hidden under Any logs "references have no order,
-                    // including under Any" at every cycle its statement is visited, not
-                    // once. The bottom it leaves makes dense_gate! recompute it at each
-                    // visit, and coretraits::ordered logs unconditionally, whereas the
-                    // arith ops log only when `trig` is set. The line also names no
-                    // site, unlike "arith error <site> ...". Fix: keep the `trig` that
-                    // gated_operands! returns, test with crate::reference::orderable,
-                    // and report once, with diagnostic_site(&self.spec), when trig is
-                    // set. probe:
-                    // design/review-2026-11-16/repro/c-error-op-ordered-ref-log-flood.gx
-                    // (c-error-op-01)
-                    let valid = coretraits::with_hooks(ctx, || {
-                        l.with_value(coretraits::ordered) && r.with_value(coretraits::ordered)
+                    let valid = coretraits::with_value_hooks(ctx, || {
+                        l.with_value(crate::reference::orderable)
+                            && r.with_value(crate::reference::orderable)
                     });
                     if !valid {
+                        if trig {
+                            let site = diagnostic_site(&self.spec);
+                            report_failure!(&format_compact!(
+                                "references have no order, including under Any {site}"
+                            ));
+                        }
                         return self.resident.set_bottom_as(tag);
                     }
                 }
@@ -289,12 +284,12 @@ macro_rules! compare_op {
                     Equality::Targets(t) if !$ordered => {
                         let lv = l.with_value(|v| ctx.ref_targets(t, v));
                         let rv = r.with_value(|v| ctx.ref_targets(t, v));
-                        coretraits::with_hooks(ctx, || (lv $op rv).into())
+                        coretraits::with_value_hooks(ctx, || (lv $op rv).into())
                     }
                     Equality::Values { hooks: false } => {
                         l.with_value(|lv| r.with_value(|rv| (lv $op rv).into()))
                     }
-                    _ => coretraits::with_hooks(ctx, || {
+                    _ => coretraits::with_value_hooks(ctx, || {
                         l.with_value(|lv| r.with_value(|rv| (lv $op rv).into()))
                     }),
                 };

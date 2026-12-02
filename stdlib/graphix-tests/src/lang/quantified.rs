@@ -311,7 +311,7 @@ run!(
     a_block_whose_value_is_a_lambda_is_generic,
     "{ let f = { let n = 1; |x| x }; (f(1), f(\"s\")) }",
     prints(r#"[i64:1, "s"]"#);
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 run!(
@@ -1983,7 +1983,7 @@ run!(
     r#"{ let f = |a| { let h = { array::map([a], |x| |y| true); |n| n }; h(a) };
         (f(1), f("s")) }"#,
     prints(r#"[i64:1, "s"]"#);
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // A part of a generic value that is computed once (a call among data that
