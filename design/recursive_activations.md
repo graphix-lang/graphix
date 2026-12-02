@@ -327,13 +327,10 @@ fails silently (a segfault) past it. Containment otherwise is
 
 ## 5. The cost of an activation
 
-The interp's constant is fine: ~8µs and ~15KB per activation in
-release, and a flat 10k-slot async map runs in 0.4s. Every call is a
-retained activation, so the node-walk's memory is that constant times
-the whole call tree, not the depth: linear recursion costs O(depth),
-naive `fib(n)` O(calls) (fib(22), 57k calls, peaks near 1GB node-walked,
-while the fused fib(25) stays under 100MB). Per §2 the lever is instance
-size. What was
+Every call is a retained activation, so the node-walk's memory is linear
+in the whole call tree, not the depth: linear recursion costs O(depth)
+and naive `fib(n)` costs O(calls). Per §2 the lever is instance size.
+What was
 superlinear was the DYNAMIC SCOPE: `Scope { lexical, dynamic }` were
 both path strings, `Scope::append` extended both, and an activation's
 body compiled under its call site's dynamic path — one retained string
@@ -371,12 +368,14 @@ it.
 | async tail | 1.25s / 584MB → 0.35s / 151MB | 4.44s / 2083MB → 0.69s / 271MB |
 | flat async map | unchanged (0.41s / 197MB) | unchanged (0.83s / 359MB) |
 
-Nested cases are linear now (~25µs, ~10KB per activation above the
-36MB base). `activation_heap.rs` counts the live heap bytes of 1, 5k and
-20k node-walked activations and slots in-process (~6.0KB an activation,
-~3.2KB a slot, the same on every host) and caps their slope a few percent
-over; `recursion_memory.rs` holds the peak RSS slope of the same programs,
-stacks included, to a loose 12KB and 4KB.
+Nested cases are linear. `activation_heap.rs` counts the live heap bytes
+of 1, 5k and 20k node-walked activations and slots in-process (and 20k,
+80k and 160k fused activations) and caps their slope a few percent over
+the measured cost (5,290 bytes per node-walked activation, 3,164 bytes
+per slot, 192 bytes per fused activation, the same on every host);
+`recursion_memory.rs` holds the peak RSS slope of the same node-walked
+programs, stacks included, to 9,850 bytes per activation (measuring
+~8.8–9.4 KB) and 4 KB per slot (measuring ~3.2 KB).
 
 ## 6. The Collection trait
 

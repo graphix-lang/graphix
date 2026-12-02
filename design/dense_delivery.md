@@ -33,24 +33,22 @@ fired error logs n times; standing bottoms never log).
 
 ### The signature
 
-<!-- CR claude for claude: [doc-drift/low] Three statements in this section no longer
-match the code. `Update::update` takes no `event` argument: the event is `ctx.event`.
-`Bind` does not forward its child's borrow: `Bind::update` returns the phantom, and a
-`Block` with a `let`, a catch or a run that may fork returns its own `resident`, a clone
-of its last child's production. R1's gate formula omits `Tag::moved`: `dense_gate!` also
-recomputes when the join moved. Found by reading; not run. (c-node-mod-04) -->
 ```rust
-fn update(&mut self, ctx: &mut ExecCtx<R>, event: &mut Event) -> &TagValue
+fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue
 ```
 
-A borrowed production, no `Option`. Every computing node owns one
+A borrowed production, no `Option` (the event is `ctx.event`). Every
+computing node owns one
 production slot — the RESIDENT is the return slot, initialised to the
 bottom-tagged phantom (`TagValue::phantom()`; `never()`, never-produced
 and pre-first-value async sources are all this one state). A quiet
 cycle downgrades the slot's tag to Stale in place (`resident.ride()`);
-triggered inputs recompute into it. Delegating nodes (Block → last
-child, Bind, Module) forward the child's borrow. `Apply::update` has the
-same shape plus `from`. There is no clone cost over the sparse form:
+triggered inputs recompute into it. `Bind::update` returns the phantom;
+a `Block` without `let`s, catches, or forking forwards its last child's
+borrow (a module block returns the phantom), while one with a `let`,
+catch, or fork returns its own `resident` cloned from its last child's
+production. `Apply::update` has the
+same shape plus `from: &mut [Node]`. There is no clone cost over the sparse form:
 clones occur only at genuine store points (store writes, composite
 builds, the FFI staging copy).
 
@@ -140,7 +138,7 @@ payload unchanged since the last recompute" holds: an awake node. The
 first update after a sleep recomputes (`design/sleep_and_wake.md`). The
 uniform gate is `dense_gate!` (`node/mod.rs`): bottom in ⇒ bottom out
 (FreshBottom iff a delivery triggered); otherwise ride unless `trig ∨
-bottom-resident ∨ woke`. `node::gather` is the per-child join
+moved ∨ bottom-resident ∨ woke`. `node::gather` is the per-child join
 accumulator every composite uses.
 
 **R2 — read-side init.** There are no FIRED backfills. One rule at the
@@ -378,12 +376,9 @@ what `dense_deltas.rs` cites.
 8. `~`'s trigger debt is Fired-only, uniform across depths.
 9. once/take/skip/count/hold/uniq are `Sync` (exact per-arg firing
    restores the classification).
-<!-- CR claude for claude: [doc-drift/low] Delta 10 says the str split family is `Sync`,
-but `str_split`, `str_rsplit`, `str_splitn` and `str_rsplitn` are `fast_builtin!`s
-(`Effect::Stateless` with a fast call) and fuse, and nothing in `dense_deltas.rs` cites
-delta 10. Drop the item or restate it as built. Found by reading; not run.
-(x-builtin-effects-04) -->
-10. str `split`/`rsplit`/`splitn`/`rsplitn` are `Sync`.
+10. Retired: str `split`/`rsplit`/`splitn`/`rsplitn` are
+    `Effect::Stateless` with fast calls (`#[builtin]` in
+    `graphix-package-str`) and fuse.
 11. Internal pacing changes are invisible at the GXEvent boundary; any
     trace-visible delta beyond this list indicates a mis-gated
     consumer.

@@ -79,18 +79,11 @@ use super::{answer, identicon};      // relative
 use package::tui::pump;              // package-relative
 ```
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph calls `use gui::text::{self,
-*}` 'the one blessed glob in exemplar code'. The skill says no globs ('{self, *} on a
-widget module is a habit, not a need'), the book says to import a widget's function by
-path, and no example uses the idiom. State the skill's rule and keep `{self, *}` only as
-what the kind-filter rule permits (the 'Load-bearing for {self, *}' bullet too). Drop
-the history sentence about the collisions the change 'immediately caught'. Found by
-reading; the check accepts the idiom with an unused-import warning. (x-doc-drift-12) -->
 An imported name covers every declaration kind that shares it (value,
-type, module). Globs are legal and style-discouraged; the one blessed
-glob in exemplar code is the widget-module idiom `use gui::text::{self,
-*}` — a module and its main function sharing a name is what the
-spelling is FOR. `use` is legal inside any block or lambda body,
+type, module). Globs are legal and discouraged by style: name what you
+use and import a widget's function by path (`use gui::text::text`),
+avoiding `{self, *}` (though the kind-filter rule below permits it).
+`use` is legal inside any block or lambda body,
 importing into that lexical scope only. It compiles to a static env
 mutation plus a `Nop` node; there is no reactive `Use` node that
 un-imports on delete. A `use` in a `.gxi` is a private import shared
@@ -146,14 +139,11 @@ import → glob → package prelude → core prelude.
   compiles with `CFlag::ReplaceImports` so a re-`use` shadows, like a
   `let` re-binding; file modules keep the error.
 - Two globs providing one name: allowed at import, **error at first
-  use** naming both sources, unless both reach the same item (Rust's rule — glob pairs are common and
-  mostly disjoint). This immediately caught two real latent collisions
-  the old walk resolved silently by search order: `window` (the gui
-  widget vs `array::window`) and `Table` (`gui::data_table` vs
-  `sys::net`).
+  use** naming both sources, unless both reach the same item (Rust's
+  rule — glob pairs are common and mostly disjoint).
 - An explicit import covers only the kinds its target has; a kind miss
-  falls through to globs. Load-bearing for `{self, *}`: the module name
-  is the explicit entry, the same-named val arrives by glob.
+  falls through to globs. This permits `{self, *}`: the module name is
+  the explicit entry, and a same-named val arrives by glob.
 - Path roots consult module-kind entries only, so `let array = …` never
   breaks `array::len` (Rust's locals-don't-block-paths rule). The
   earlier ruling that an item named like a package is refused was

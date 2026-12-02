@@ -38,12 +38,6 @@ Scoped tracing and every debug environment variable.
 compiler tracing to one expression — the stdlib typechecks on every
 compile, so unscoped prints are gigabytes.
 
-<!-- CR claude for claude: [doc-drift/low] The table lacks `GRAPHIX_FUSE_AUDIT=1` (run!
-prints FUSEAUDIT, FUSEAUDIT-BLOCKER and PARAUDIT-NOFORK lines instead of asserting
-FuseExpect; only testing.md says so). `GRAPHIX_QUIET` is a dbg_flag!, so any value,
-`off` included, enables the audit the row documents as `=audit`. Either say 'any value'
-or read it with env_mode as GRAPHIX_PRUNE is read. Found by reading; not run.
-(x-doc-drift-11) -->
 | env var | prints |
 |---|---|
 | `GRAPHIX_DBG_BIND=1` | every tvar bind, impl lookup, top-level `contains` verdict |
@@ -61,7 +55,7 @@ or read it with env_mode as GRAPHIX_PRUNE is read. Found by reading; not run.
 | `GRAPHIX_TM_SITES=1` | `graphix-fuzz typemorph <file>`: a must-reject flip's verdict also says where the refusal was placed (the expression, the positions it passed) and what the mutation reached; triage only, since the verdict text is a finding's class |
 | `GRAPHIX_ABORT_ON_NO_MATCH=1` | an abort at a select no arm matched, a coverage hole (both engines report it once; the fuzzer's children set it, so a hole is a crash finding) |
 | `GRAPHIX_PAR_AUDIT=1` | a panic at a join whose right branch read what its left sibling published |
-| `GRAPHIX_QUIET=audit` | a panic where a reader in an ordinary cycle reads a quiet value, which no wake stood again (`Tag::moved`), that differs from its last production: a value changed under a reader nothing told to recompute (`design/bind_driven_bodies.md`, the moved mark; a seq machine's own names are exempt). The fixtures of `lib_tests::bottom` that deliver a changed value stale by hand trip it |
+| `GRAPHIX_QUIET=<any>` | a panic where a reader in an ordinary cycle reads a quiet value, which no wake stood again (`Tag::moved`), that differs from its last production: a value changed under a reader nothing told to recompute (`design/bind_driven_bodies.md`, the moved mark; a seq machine's own names are exempt). Read as a `dbg_flag!`, so any value enables it. The fixtures of `lib_tests::bottom` that deliver a changed value stale by hand trip it |
 | `GRAPHIX_PRUNE=audit` | walk pruning walks every boundary and panics where a skip would have changed a production or published (`off` walks everything) |
 | `GRAPHIX_PAR_T=<ticks>` | the base wake threshold fixed in place of calibration; `Auto` still accounts for measured branch overhead and unprofitable forks |
 | `GRAPHIX_DBG_PAR=1` | the fork threshold's calibration and each kernel loop forked |
@@ -85,6 +79,7 @@ or read it with env_mode as GRAPHIX_PRUNE is read. Found by reading; not run.
 | `GRAPHIX_JIT_ARENA=<bytes>` | the arena a JIT generation reserves (256MB by default; outside a page..2GiB, fusion is unavailable) |
 | `GRAPHIX_DISABLE_PACKED_AST=1` | module resolution parses source even where a packed AST is available |
 | `GRAPHIX_TEST_ROOT=compile` | every test runtime compiles its package root from source instead of restoring the process's image of it (A/B for the restore) |
+| `GRAPHIX_FUSE_AUDIT=1` | `run!` prints `FUSEAUDIT`, `FUSEAUDIT-BLOCKER`, and `PARAUDIT-NOFORK` lines instead of asserting `FuseExpect` (`design/testing.md`) |
 | `GRAPHIX_FUSION_DISCOVERY=1` | `run!` asserts no `FuseExpect` and prints each fixture's observed level (`FUSEMAP`) |
 | `GXDBG_SLOT=1` | per-slot production tags and the collection fold decision |
 | `GXDBG_SHALLOW=1` | each select arm's shallow discriminator |

@@ -150,20 +150,14 @@ exceed it stops the runtime through the same `Control`
 stop as a timeout — containment, like the deadline, not a program
 outcome.
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph says a node-walked activation
-holds about 20 KB of heap; tail_calls_are_calls.md says ~25 KB (2.5 GB at depth 100k)
-and recursive_activations.md says 15, 10 and 6.0 KB in turn, with fib(22) near 1 GB. The
-pin, activation_heap.rs, caps one at 5,170 bytes, and the debug binary measures 976 MB
-resident for 100,000 node-walked tail activations and 514 MB for fib(22). Keep one
-figure, in recursive_activations.md beside its pin, and have the other two docs cite it.
-Measured with the review's debug binary; no repro file. (x-recursion-09) -->
 The activation budget counts what a runaway recursion actually grows:
 live activations, each a call's instance, a collection slot's or a
 kernel's per-activation block, charged where a cycle binds one and
 released at its delete, against the runtime's `Control`
 (`Control::set_activation_budget`, `set_activation_budget`,
 `GRAPHIX_ACTIVATION_BUDGET`; unlimited by default, so an embedder
-chooses). A node-walked activation holds about 20 KB of heap, so memory
+chooses). Each node-walked activation retains several KB of heap
+(`recursive_activations.md` §5), so memory
 runs out long before stack, and a count follows the program where stack
 bytes follow the thread and the fork schedule; past the budget the
 runtime stops the same way (`CtlFlag::ActivationBudget` beside

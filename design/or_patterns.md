@@ -172,38 +172,31 @@ cell for the rest).
   as for any pattern. The shallow discriminator (`PatternNode::shallow_discriminant`)
   shallows each alternative's member of the arm's predicate, as for any
   union predicate.
-<!-- CR claude for claude: [doc-drift/low] Three claims in this paragraph are stale.
-Explicit type predicates on or-arms fuse: or_arm takes each alternative's members of the
-written type and emits the test once. A binding or-pattern at an element or payload
-fuses (SelectArmBind::Or). The guard prologue no longer evaluates the guard on every
-invocation: it branches around the guard wherever its arm's pattern does not admit the
-value. Rewrite the paragraph to the code. probe:
-design/review-2026-11-16/repro/f-select-or-patterns-doc.gx (f-select-06) -->
 - **JIT**: or-arms emit natively via `emit_or_chain`
-  (`fusion/emit/select.rs`). The alternatives' structure conditions
-  run left to right in their own block runs (each via
-  `emit_structure_cond` against its member of the arm's raw inferred
-  Set); the FIRST match materializes ITS binds through the ordinary
-  `install_arm_binds` into a temporary env scope and forwards the
-  values (ownership transferred), through a block of its own, to ONE
-  `done` block, whose params bind the arm's canonical locals once under
-  the shared BindIds. The layout's ids are total by same-binds (a
-  mismatch Errs, de-fuse, never miscompiles); each id takes its
-  alternatives' common kind, or a Value where they differ (the shared
-  name's type is the union of theirs), and an alternative's block widens
-  its scalar to the Value words. The guard prologue uses
-  the same chain with no fail target: the no-match path feeds `done`
-  with matched=0 and tainted drop-safe placeholders, so the guard still
-  evaluates every invocation; the take chain passes the arm's fail
-  block and `done` is match-only. The arm's env mark is taken BEFORE
-  the chain, so the select-arm-exit scope drops cover the chain's owned
-  binds on every edge. Explicit type predicates on or-arms refuse
-  (`[T, U] as v` covers type alternation). Refusal residue is whatever
-  an alternative's own shape refuses — the single-arm vocabulary, per
-  alternative. An or-pattern at an element or a variant payload that
-  binds nothing ORs its alternatives' tests of the element's borrowed
-  Value words in one block (their reads are total); one that binds
-  refuses.
+  (`fusion/emit/select.rs`). `or_arm` pairs each alternative with the
+  members of the arm's predicate it may admit and emits any explicit
+  type predicate once, ANDing it into each alternative's condition.
+  The alternatives' structure conditions run left to right in their own
+  block runs (`emit_alt_match` via `emit_structure_cond`); the FIRST
+  match materializes ITS binds through the ordinary `install_arm_binds`
+  into a temporary env scope and forwards the values (ownership
+  transferred), through a block of its own, to ONE `done` block, whose
+  params bind the arm's canonical locals once under the shared BindIds.
+  The layout's ids are total by same-binds (a mismatch Errs, de-fuse,
+  never miscompiles); each id takes its alternatives' common kind, or a
+  Value where they differ (the shared name's type is the union of
+  theirs), and an alternative's block widens its scalar to the Value
+  words. In the guard prologue, `emit_select_arms` branches around the
+  guard wherever the scrutinee is absent or the arm's pattern does not
+  admit the value (standing asleep as `TAINT | STALE`); the take chain
+  passes the arm's fail block and `done` is match-only. The arm's env
+  mark is taken BEFORE the chain, so the select-arm-exit scope drops
+  cover the chain's owned binds on every edge. Refusal residue is
+  whatever an alternative's own shape refuses — the single-arm
+  vocabulary, per alternative. An or-pattern at an element or a variant
+  payload fuses whether or not it binds: non-binding tests OR their
+  alternatives in one block, and binding ones emit via
+  `SelectArmBind::Or` and `emit_or_chain`.
 
 ## Open
 

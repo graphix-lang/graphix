@@ -190,21 +190,14 @@ request.
 
 ## 6. Parallel evaluation
 
-<!-- CR claude for claude: [doc-drift/low] This section gives the fork rule as one
-clause (a later sibling reads what an earlier one publishes) and lists a handler both
-reach among the publications. As built (`analysis::plan_runs`, `design/parallel_eval.md`
-§3.2) there are three: that one, an earlier sibling reading what a later one fires
-(`read_before`), and two ordered calls; and `analysis::publishes` holds no handler,
-`branch::merge_in_order` queuing the later of two deliveries. The code is right: point
-this section at §3.2 instead of restating it. Found by reading; not run.
-(c-analysis-branch-11) -->
-What the summary provides: the read set of the independence rule
-(`parallel_eval.md` §3.2, `analysis::plan_block`). A later sibling
-depends on an earlier one iff it reads what the earlier one publishes
-within the cycle (a `let`, a pattern bind, a handler both reach). A
-connect's write lands next cycle, and the merge keeps the next cycle's
-queue in serial order, so writes never make siblings dependent and the
-plan does not consult write sets.
+What the summary provides: the read set used by the independence rules
+in `design/parallel_eval.md` §3.2 (`analysis::plan_runs`: a later
+sibling reading what an earlier one publishes, an earlier sibling
+reading what a later one fires via `read_before`, or two ordered calls).
+A connect's write lands next cycle and `branch::merge_in_order` keeps
+queued writes and handler deliveries in serial order, so writes and
+handlers are not in `analysis::publishes` and the plan does not consult
+write sets.
 
 What it doesn't provide:
 - the order of external effects (`println`, network writes);

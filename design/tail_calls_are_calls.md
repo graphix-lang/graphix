@@ -45,9 +45,8 @@ through one activation assumed a stateless body cannot tell one
 activation from many. It can: an activation's select keeps its
 selection (the arm that is awake, the guards that ran), and one select
 standing for every depth holds one selection for all of them.
-Activations cost
-memory and time instead: ~25 KB and ~50 µs each (fusion off,
-`sum(i - 1, acc + i)` at depth 100k: 2.5 GB / 5.1 s). Programs run with
+Activations cost linear memory and time instead
+(`recursive_activations.md` §5). Programs run with
 fusion on, and a fused tail loop is a native loop, so the cost falls
 only on tail loops that do not fuse.
 
