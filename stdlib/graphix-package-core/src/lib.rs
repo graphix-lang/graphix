@@ -58,7 +58,7 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The success member `T` of a `Result<T, E>` return type, in either the
 /// named form or the expanded `[T, Error<E>]` form. Shape only; the
-/// typecheck-time validation is [`extract_cast_type`].
+/// typecheck-time validation is [`data_target`].
 pub fn cast_target(rtype: &Type) -> Option<Type> {
     let target = rtype.with_deref(|t| match t? {
         Type::Ref(tr)
@@ -102,15 +102,6 @@ fn without_errors(t: &Type) -> Option<Type> {
         }
         _ => member(t),
     })
-}
-
-// CR claude for claude: [dead/low] `extract_cast_type` has one caller, `data_target`,
-// whose body is only a call to it, and nothing outside this file uses it. That makes
-// two public names for one function. Delete it, give `data_target` its body
-// (`result_cast_type(env, &resolved?.rtype)`), and point `cast_target`'s doc at
-// `data_target`. Found by reading; not run. (core-lib-06)
-pub fn extract_cast_type(env: &Env, resolved_typ: Option<&FnType>) -> Option<Type> {
-    result_cast_type(env, &resolved_typ?.rtype)
 }
 
 /// The success member of the `Result` `t`, when a read can cast to it.
@@ -1170,26 +1161,28 @@ impl RtVar {
 
 #[derive(Debug)]
 pub struct CachedVals {
-    /// Each argument's last value and the tag it arrived with.
-    slots: Box<[(Option<Value>, Tag)]>,
+    /// Each argument's last value (`Value::Null` when not yet delivered; see `tags`).
+    values: Box<[Value]>,
+    /// Each argument's arrival tag and whether a value has ever been delivered.
+    tags: Box<[(Tag, bool)]>,
     evaluated: Evaluated,
 }
 
 impl CachedVals {
-    fn with(slots: Box<[(Option<Value>, Tag)]>) -> Self {
-        CachedVals { slots, evaluated: Evaluated(false) }
+    fn with(values: Box<[Value]>, tags: Box<[(Tag, bool)]>) -> Self {
+        CachedVals { values, tags, evaluated: Evaluated(false) }
     }
 
     /// The slots with those at `idx` as data leaving the program, their
     /// forms kept ([`write_marked_data`]).
     fn as_data(&self, ctx: &mut ExecCtx<'_>, idx: &[usize]) -> Result<CachedVals> {
-        let mut slots = self.slots.clone();
+        let mut values = self.values.clone();
         for i in idx {
-            if let Some((Some(v), _)) = slots.get_mut(*i) {
-                *v = write_marked_data(ctx, v)?;
+            if self.tags.get(*i).is_some_and(|(_, p)| *p) {
+                values[*i] = write_marked_data(ctx, &values[*i])?;
             }
         }
-        let mut out = Self::with(slots);
+        let mut out = Self::with(values, self.tags.clone());
         out.evaluated = self.evaluated;
         Ok(out)
     }
@@ -1241,15 +1234,37 @@ pub trait Elements: Debug + Send + Sync + 'static {
 /// `iter`: each element of every collection that fires, one per cycle,
 /// in order.
 #[derive(Debug)]
-pub struct Iter<C> {
+pub struct Iter<C: Elements> {
     var: RtVar,
+    queue: VecDeque<C::Cursor>,
+    in_flight: bool,
     out: Resident,
     elems: PhantomData<fn() -> C>,
 }
 
-impl<C> Iter<C> {
+impl<C: Elements> Iter<C> {
     fn new(var: RtVar) -> Self {
-        Self { var, out: Resident::phantom(), elems: PhantomData }
+        Self {
+            var,
+            queue: VecDeque::new(),
+            in_flight: false,
+            out: Resident::phantom(),
+            elems: PhantomData,
+        }
+    }
+
+    fn pump(&mut self, ctx: &mut ExecCtx<'_>) {
+        if self.in_flight {
+            return;
+        }
+        while let Some(front) = self.queue.front_mut() {
+            if let Some(e) = C::next(front) {
+                ctx.rt.set_var(self.var.id, e);
+                self.in_flight = true;
+                return;
+            }
+            self.queue.pop_front();
+        }
     }
 }
 
@@ -1278,6 +1293,9 @@ impl<C: Elements> BuiltIn for Iter<C> {
 
 impl<C: Elements> Apply for Iter<C> {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        if self.in_flight || !self.queue.is_empty() {
+            return Err(PackError::Application(image::NOT_QUIESCENT));
+        }
         self.var.image_encode(buf)
     }
 
@@ -1286,17 +1304,17 @@ impl<C: Elements> Apply for Iter<C> {
         // a bottom collection stands in place of a ride
         let x = from[C::ITER_SOURCE].update(ctx);
         let bottom = bottom_of([x.tag()]);
-        if let Some(v) = seam_tick(x).map(|tv| tv.value_cloned())
-            && let Some(mut c) = C::cursor(v)
-        {
-            while let Some(e) = C::next(&mut c) {
-                if ctx.interrupted() {
-                    return self.out.ride();
-                }
-                ctx.rt.set_var(self.var.id, e);
-            }
+        let delivered = ctx.event.variables.get(&self.var.id).map(|tv| tv.value_cloned());
+        if delivered.is_some() {
+            self.in_flight = false;
         }
-        match ctx.event.variables.get(&self.var.id).map(|tv| tv.value_cloned()) {
+        if let Some(v) = seam_tick(x).map(|tv| tv.value_cloned())
+            && let Some(c) = C::cursor(v)
+        {
+            self.queue.push_back(c);
+        }
+        self.pump(ctx);
+        match delivered {
             Some(v) => self.out.set(TagValue::fired(v)),
             None => self.out.ride_or(bottom),
         }
@@ -1308,10 +1326,14 @@ impl<C: Elements> Apply for Iter<C> {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
+        self.queue.clear();
+        self.in_flight = false;
         self.out.clear();
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
+        self.queue.clear();
+        self.in_flight = false;
         self.out.clear();
     }
 }
@@ -1775,11 +1797,11 @@ macro_rules! pack_image_state {
 
 impl CachedVals {
     pub fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        encode_varint(self.slots.len() as u64, buf);
-        for (v, _) in self.slots.iter() {
-            v.encode(buf)?;
+        encode_varint(self.values.len() as u64, buf);
+        for (v, (_, present)) in self.values.iter().zip(self.tags.iter()) {
+            present.then(|| v.clone()).encode(buf)?;
         }
-        for (_, t) in self.slots.iter() {
+        for (t, _) in self.tags.iter() {
             t.bits().encode(buf)?;
         }
         Ok(())
@@ -1787,15 +1809,25 @@ impl CachedVals {
 
     pub fn image_decode(buf: &mut &[u8]) -> Result<Self, PackError> {
         let n = decode_varint(buf)? as usize;
-        let mut vals: LPooled<Vec<Option<Value>>> = LPooled::take();
+        let mut values = Vec::with_capacity(n);
+        let mut present: LPooled<Vec<bool>> = LPooled::take();
         for _ in 0..n {
-            vals.push(<Option<Value> as Pack>::decode(buf)?);
+            match <Option<Value> as Pack>::decode(buf)? {
+                Some(v) => {
+                    values.push(v);
+                    present.push(true);
+                }
+                None => {
+                    values.push(Value::Null);
+                    present.push(false);
+                }
+            }
         }
-        let mut slots = Vec::with_capacity(n);
-        for v in vals.drain(..) {
-            slots.push((v, Tag::from_raw(u8::decode(buf)?)));
+        let mut tags = Vec::with_capacity(n);
+        for p in present.drain(..) {
+            tags.push((Tag::from_raw(u8::decode(buf)?), p));
         }
-        Ok(CachedVals::with(slots.into()))
+        Ok(CachedVals::with(values.into(), tags.into()))
     }
 
     pub fn new(from: &[Node]) -> CachedVals {
@@ -1804,37 +1836,60 @@ impl CachedVals {
 
     /// Slots holding `values`, each as if it just fired.
     pub fn from_values(values: impl IntoIterator<Item = Option<Value>>) -> CachedVals {
-        CachedVals::with(values.into_iter().map(|v| (v, Tag::FIRED)).collect())
+        let iter = values.into_iter();
+        let (lo, _) = iter.size_hint();
+        let mut vals = Vec::with_capacity(lo);
+        let mut tags = Vec::with_capacity(lo);
+        for v in iter {
+            match v {
+                Some(v) => {
+                    vals.push(v);
+                    tags.push((Tag::FIRED, true));
+                }
+                None => {
+                    vals.push(Value::Null);
+                    tags.push((Tag::FIRED, false));
+                }
+            }
+        }
+        CachedVals::with(vals.into(), tags.into())
     }
 
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.values.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.values.is_empty()
     }
 
     /// Argument `i`'s value, when it has one.
     pub fn value(&self, i: usize) -> Option<&Value> {
-        self.slots.get(i)?.0.as_ref()
+        self.tags.get(i).and_then(|(_, p)| p.then(|| &self.values[i]))
     }
 
     /// Each argument's value, `None` where it has none.
     pub fn values(&self) -> impl Iterator<Item = Option<&Value>> {
-        self.slots.iter().map(|(v, _)| v.as_ref())
+        self.values.iter().zip(self.tags.iter()).map(|(v, (_, p))| p.then_some(v))
+    }
+
+    /// The contiguous argument slice when every slot has been delivered.
+    pub fn as_slice(&self) -> Option<&[Value]> {
+        self.tags.iter().all(|(_, p)| *p).then_some(&*self.values)
     }
 
     /// The tag argument `i` last arrived with.
     pub fn tag(&self, i: usize) -> Option<Tag> {
-        Some(self.slots.get(i)?.1)
+        Some(self.tags.get(i)?.0)
     }
 
     pub fn clear(&mut self) {
-        for (v, t) in self.slots.iter_mut() {
-            *v = None;
-            *t = Tag::FIRED;
+        // Assign rather than `slice::fill`: `netidx_value::Value::clone_from`
+        // bitwise-copies `Copy` sources without dropping a heap `*self`.
+        for v in self.values.iter_mut() {
+            *v = Value::Null;
         }
+        self.tags.fill((Tag::FIRED, false));
         self.evaluated = Evaluated(false);
     }
 
@@ -1842,7 +1897,7 @@ impl CachedVals {
     /// wrapper bottoms the invocation on this instead of calling `eval`,
     /// so builtin authors never see a bottomed or missing arg.
     pub fn any_bottom(&self) -> bool {
-        self.slots.iter().any(|(v, t)| v.is_none() || t.is_bottom())
+        self.tags.iter().any(|(t, p)| !*p || t.is_bottom())
     }
 
     /// Update the slots from the arg nodes (a stale production refreshes
@@ -1868,7 +1923,9 @@ impl CachedVals {
         from: &mut [Node],
     ) -> Option<Tag> {
         let mut prod: Option<Tag> = None;
-        for (src, (slot, slot_tag)) in from.iter_mut().zip(self.slots.iter_mut()) {
+        for (src, (slot, (slot_tag, present))) in
+            from.iter_mut().zip(self.values.iter_mut().zip(self.tags.iter_mut()))
+        {
             let tv = src.update(ctx);
             let tag = tv.tag();
             if tag.is_bottom() {
@@ -1879,12 +1936,12 @@ impl CachedVals {
             } else {
                 let evaluated = &mut self.evaluated;
                 tv.with_value(|v| {
-                    let same = |old: &Value| {
-                        graphix_compiler::tval::value_words(old)
-                            == graphix_compiler::tval::value_words(v)
-                    };
-                    if !slot.as_ref().is_some_and(same) {
-                        *slot = Some(v.clone());
+                    let same = *present
+                        && graphix_compiler::tval::value_words(slot)
+                            == graphix_compiler::tval::value_words(v);
+                    if !same {
+                        *slot = v.clone();
+                        *present = true;
                         *evaluated = Evaluated(false);
                     }
                 });
@@ -1987,28 +2044,12 @@ pub fn fast_get<T: FromValue>(args: &[Value], i: usize) -> Option<T> {
     args.get(i).and_then(|v| v.clone().cast_to::<T>().ok())
 }
 
-/// The cached argument slots as a fast fn's `&[Value]` view; `None`
-/// if any slot has never been delivered.
-// CR claude for claude: [perf/low] Every node-walk evaluation of a fast builtin clones
-// all its cached arguments into a pooled Vec, one Arc increment and decrement per
-// string, array, map or abstract argument, only to lend them as a slice. Store
-// CachedVals' values contiguously (`Box<[Value]>` beside the tags, a never-delivered
-// slot marked in its tag and read as None by `value`) and pass that slice to the fast
-// fn directly. Found by reading; not run. (core-lib-05)
-fn fast_args(from: &CachedVals) -> Option<LPooled<Vec<Value>>> {
-    let mut args: LPooled<Vec<Value>> = LPooled::take();
-    for v in from.values() {
-        args.push(v?.clone());
-    }
-    Some(args)
-}
-
 /// Run a builtin's fast fn over the cached argument slots —
 /// the node-walk half of a fastcall builtin, so `eval` and the JIT share
 /// one implementation.
 pub fn fast_eval(ctx: &mut ExecCtx<'_>, f: FastFn, from: &CachedVals) -> Option<Value> {
-    let args = fast_args(from)?;
-    coretraits::with_hooks(ctx, || f(&args))
+    let args = from.as_slice()?;
+    coretraits::with_hooks(ctx, || f(args))
 }
 
 /// [`fast_eval`] for a `FastCall::Typed` fn: `typ` is the call site's
@@ -2019,8 +2060,8 @@ pub fn fast_eval_typed(
     typ: &FnType,
     from: &CachedVals,
 ) -> Option<Value> {
-    let args = fast_args(from)?;
-    coretraits::with_display_hooks(ctx, |env| f(env, typ, &args))
+    let args = from.as_slice()?;
+    coretraits::with_display_hooks(ctx, |env| f(env, typ, args))
 }
 
 /// A value as `#numeric` compares it: a number, or a string writing an
@@ -2109,6 +2150,7 @@ pub trait EvalCached: Debug + Default + Send + Sync + ImageState + 'static {
     /// See `graphix_compiler::BuiltIn::ORDERED`.
     const ORDERED: bool = false;
     const ORDER_ARG: Option<usize> = None;
+    const EQ_ARG: Option<usize> = None;
     /// See `graphix_compiler::BuiltIn::BUILT`.
     const BUILT: Option<Built> = None;
 
@@ -2172,6 +2214,7 @@ impl<T: EvalCached> BuiltIn for CachedArgs<T> {
     const NAME: &str = T::NAME;
     const ORDERED: bool = T::ORDERED;
     const ORDER_ARG: Option<usize> = T::ORDER_ARG;
+    const EQ_ARG: Option<usize> = T::EQ_ARG;
     const BUILT: Option<Built> = T::BUILT;
 
     fn init<'a, 'b, 'c, 'd>(
@@ -2505,7 +2548,7 @@ pub struct CachedArgsAsync<T: EvalCachedAsync> {
 /// success type. Stored data preserves composite kinds and reads
 /// abstract types through their Cast implementation.
 pub fn data_target(env: &Env, resolved: Option<&FnType>) -> Option<Type> {
-    extract_cast_type(env, resolved)
+    result_cast_type(env, &resolved?.rtype)
 }
 
 /// Stored data `v` read back as `t` ([`data_target`]); data it can't be is
@@ -3168,24 +3211,11 @@ impl ImageState for AllEv {
     }
 }
 
-// CR claude for claude: [bug/high] `all` fuses through `fc_all`, which compares values
-// raw, while `AllEv::eval` compares references by what they name (`ctx.ref_targets`),
-// as `==` does. An abstract type wrapping a reference (`type W = Abstract<&i64>`)
-// crosses the kernel boundary as a Value, so `|p: W, q: W| all(p, q)` fuses. There it
-// bottoms where the node-walk answers `p`, because two `&x` are two cells naming one
-// place. Emit refuses `==` over the same type ("comparison over references requires
-// runtime context"), but `all` has no such guard: lowering's `builtin_order_arg` check
-// covers only builtins that order. Fix: let a builtin declare the argument it compares
-// with its trait (Eq here, Ord for the `OrderChecked` ones), and refuse the fast call
-// in `try_register_builtin_call_from_callsite` when the argument's type
-// `compares_refs`. Pin it beside `any_reference_all_in_lambda`, whose `Any` never
-// reaches a kernel. probe:
-// design/review-2026-11-16/repro/x-builtin-effects-all-refs-jit.gx
-// (x-builtin-effects-01)
 impl EvalCached for AllEv {
     const EFFECT: Effect =
         Effect::Stateless(Some(graphix_compiler::FastCall::Plain(fc_all)));
     const NAME: &str = crate::sig::core_all::NAME;
+    const EQ_ARG: Option<usize> = Some(crate::sig::core_all::index::a);
 
     fn init(
         ctx: &mut CompileCtx,
@@ -3658,15 +3688,57 @@ impl Apply for Hold {
 }
 
 #[derive(Debug)]
+enum RangeItem {
+    /// Half-open span `[next, end)` with `next < end`.
+    Span { next: i64, end: i64 },
+    /// Deferred error queued behind any earlier elements.
+    Err(Value),
+}
+
+#[derive(Debug)]
 struct Range {
     var: RtVar,
     args: CachedVals,
+    queue: VecDeque<RangeItem>,
+    in_flight: bool,
     out: TagValue,
 }
 
 impl Range {
     fn with(var: RtVar, args: CachedVals) -> Self {
-        Range { var, args, out: TagValue::phantom() }
+        Range {
+            var,
+            args,
+            queue: VecDeque::new(),
+            in_flight: false,
+            out: TagValue::phantom(),
+        }
+    }
+
+    fn pump(&mut self, ctx: &mut ExecCtx<'_>) {
+        if self.in_flight {
+            return;
+        }
+        let Some(front) = self.queue.front_mut() else {
+            return;
+        };
+        let next_val = match front {
+            RangeItem::Span { next, end } => {
+                let v = *next;
+                if v + 1 < *end {
+                    *next = v + 1;
+                } else {
+                    self.queue.pop_front();
+                }
+                Value::I64(v)
+            }
+            RangeItem::Err(_) => match self.queue.pop_front() {
+                Some(RangeItem::Err(e)) => e,
+                _ => unreachable!(),
+            },
+        };
+        ctx.rt.set_var(self.var.id, next_val);
+        self.in_flight = true;
     }
 }
 
@@ -3697,14 +3769,11 @@ impl BuiltIn for Range {
     }
 }
 
-/// Each element of a range is one queued set_var, so the range is
-/// capped at `MAX_ARRAY_INIT_LEN` elements.
-fn range_len_exceeds_cap(i: i64, j: i64) -> bool {
-    j as i128 - i as i128 > graphix_compiler::node::MAX_ARRAY_INIT_LEN as i128
-}
-
 impl Apply for Range {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        if self.in_flight || !self.queue.is_empty() {
+            return Err(PackError::Application(image::NOT_QUIESCENT));
+        }
         self.var.image_encode(buf)?;
         self.args.image_encode(buf)
     }
@@ -3712,54 +3781,28 @@ impl Apply for Range {
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_range::index as a;
         let invocation = self.args.update(ctx, from);
+        let delivered = ctx.event.variables.get(&self.var.id).map(|tv| tv.value_cloned());
+        if delivered.is_some() {
+            self.in_flight = false;
+        }
         if invocation == Invocation::Fired {
-            let err = match (self.args.value(a::i), self.args.value(a::j)) {
+            match (self.args.value(a::i), self.args.value(a::j)) {
                 (Some(Value::I64(i)), Some(Value::I64(j))) if i <= j => {
-                    let e = literal!("RangeError");
-                    if range_len_exceeds_cap(*i, *j) {
-                        Some(errf!(
-                            e,
-                            "range {i}..{j} exceeds the {} element limit",
-                            graphix_compiler::node::MAX_ARRAY_INIT_LEN
-                        ))
-                    } else {
-                        // CR claude for claude: [perf/low] Every element is queued as a
-                        // runtime write at once, and the runtime holds them all while
-                        // it delivers one a cycle. range(0, 16000000), the cap, peaks
-                        // at 1.08 GB RSS against 73 MB idle. The cap bounds one
-                        // invocation, so each later firing appends another backlog.
-                        // Keep a `(next, end)` cursor per pending range, as `IterQ`
-                        // keeps its cursors, and set the next element when the previous
-                        // one is delivered. That gives the same pacing in O(1) memory,
-                        // and `range_len_exceeds_cap` can go. `Iter::update` clones its
-                        // collection into the queue the same way. probe:
-                        // design/review-2026-11-16/repro/core-lib-range-eager-memory.sh
-                        // (core-lib-04)
-                        for v in *i..*j {
-                            ctx.rt.set_var(self.var.id, Value::I64(v));
-                        }
-                        None
+                    if i < j {
+                        self.queue.push_back(RangeItem::Span { next: *i, end: *j });
                     }
                 }
                 _ => {
                     let e = literal!("RangeError");
-                    Some(err!(e, "invalid args i must be <= j"))
+                    self.queue.push_back(RangeItem::Err(err!(
+                        e,
+                        "invalid args i must be <= j"
+                    )));
                 }
-            };
-            // CR claude for claude: [bug/low] This returns the RangeError before the
-            // delivery check below. An element of an earlier range that the runtime
-            // delivers this cycle is never output: range(0, 5) whose `j` turns -1 as
-            // element 2 arrives yields 0, 1, err, 3, 4. Send the error through
-            // `self.var`, so it queues behind the elements already sent, or hold it for
-            // the next cycle as `CachedArgsAsync::update` does with
-            // `answer_next_cycle`. probe:
-            // design/review-2026-11-16/repro/core-lib-range-error-drops-element.gx
-            // (core-lib-03)
-            if let Some(e) = err {
-                return self.out.set(TagValue::fired(e));
             }
         }
-        match ctx.event.variables.get(&self.var.id).map(|tv| tv.value_cloned()) {
+        self.pump(ctx);
+        match delivered {
             Some(v) => self.out.set(TagValue::fired(v)),
             None => match invocation {
                 Invocation::Bottom { fresh } => self.out.set_bottom(fresh),
@@ -3774,10 +3817,14 @@ impl Apply for Range {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
+        self.queue.clear();
+        self.in_flight = false;
         self.out = TagValue::phantom();
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
+        self.queue.clear();
+        self.in_flight = false;
         self.out = TagValue::phantom();
     }
 }
@@ -4106,8 +4153,8 @@ impl Apply for Uniq {
         // one allocation is one value when every equality is structural:
         // a core Eq implementation need not be reflexive
         let changed = match last.as_ref() {
-            Some(l) if !coretraits::hooks_live(&ctx.env) => !structural_eq(l, &cmp),
-            _ => coretraits::with_hooks(ctx, || Some(&cmp) != last.as_ref()),
+            Some(l) if !coretraits::eq_hooks_live(&ctx.env) => !structural_eq(l, &cmp),
+            _ => coretraits::with_value_hooks(ctx, || Some(&cmp) != last.as_ref()),
         };
         if changed {
             *last = Some(cmp);
@@ -4351,16 +4398,12 @@ fn emit_line(ctx: &mut ExecCtx<'_>, dest: LogDest, line: &str, suffix: &str) {
             sink.push(ctx.rt.cycle(), line, suffix)
         }
         // a reader that has gone takes nothing, and the program goes on
-        // CR claude for claude: [bug/medium] Rust's stdout is line-buffered and nothing
-        // here flushes it. `println`, `log` and `dbg` end in a newline, but `print`
-        // does not, so its text waits for some later newline or the exit. `print("name?
-        // ")` followed by a read of stdin shows the prompt only together with the
-        // reply. Flush the locked handle after the write when the text does not end in
-        // '\n' (Stderr is unbuffered). probe:
-        // design/review-2026-11-16/repro/core-lib-print-unflushed-prompt.sh
-        // (core-lib-02)
         (LogDest::Stdout, None) => {
-            let _ = write!(std::io::stdout().lock(), "{line}{suffix}");
+            let mut out = std::io::stdout().lock();
+            let _ = write!(out, "{line}{suffix}");
+            if !suffix.ends_with('\n') && !line.ends_with('\n') {
+                let _ = out.flush();
+            }
         }
         (LogDest::Stderr, None) => {
             let _ = write!(std::io::stderr().lock(), "{line}{suffix}");
@@ -4917,6 +4960,7 @@ mod structural_eq_test {
 #[cfg(test)]
 mod order_check_test {
     use super::*;
+    use crate::testing::{FuseExpect, prints};
     use graphix_compiler::{BindId, expr::parser::parse_fn_type, reference, rt::GXRt};
 
     #[tokio::test]
@@ -4936,4 +4980,83 @@ mod order_check_test {
         }
         Ok(())
     }
+
+    #[test]
+    fn cached_vals_as_slice_borrows_contiguously() {
+        let mut c = CachedVals::from_values([None, Some(Value::I64(2))]);
+        assert!(c.as_slice().is_none());
+        let c2 = CachedVals::from_values([Some(Value::I64(1)), Some(Value::I64(2))]);
+        let slice = c2.as_slice().expect("all slots present");
+        assert_eq!(slice, &[Value::I64(1), Value::I64(2)]);
+        assert!(std::ptr::eq(&slice[0], c2.value(0).unwrap()));
+        c.clear();
+        assert!(c.as_slice().is_none());
+    }
+
+    #[test]
+    fn cached_vals_clear_drops_heap_values() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        #[derive(Debug)]
+        struct Counter(Arc<AtomicUsize>);
+        impl Drop for Counter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[derive(Debug, Clone)]
+        struct Probe {
+            inner: Arc<Counter>,
+        }
+        crate::impl_abstract_arc!(Probe, static PROBE_WRAPPER = "test::Probe");
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut c = CachedVals::from_values([Some(
+            PROBE_WRAPPER.wrap(Probe { inner: Arc::new(Counter(drops.clone())) }),
+        )]);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        c.clear();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    crate::run!(
+        all_abstract_ref_in_lambda_agrees_across_modes,
+        r#"{
+            type W = Abstract<&i64>;
+            let f = |p: W, q: W| all(p, q);
+            let x = 7;
+            let r = f(W(&x), W(&x));
+            *(r.0)
+        }"#,
+        prints("i64:7");
+        FuseExpect::None
+    );
+
+    crate::run!(
+        range_large_span_streams_lazily,
+        r#"{
+            let r = range(0, 100000000)$;
+            select r { 3 => r, _ => never() }
+        }"#,
+        prints("i64:3")
+    );
+
+    crate::run!(
+        range_error_queues_behind_in_flight_elements,
+        r#"{
+            let j = 5;
+            let r = range(0, j);
+            j <- select r { 2 => -1, _ => never() };
+            let log = "";
+            log <- select r {
+                i64 as n => n ~ "[log][n],",
+                error as _ => never()
+            };
+            select r { error as e => e ~ log, _ => never() }
+        }"#,
+        prints(r#""0,1,2,3,4,""#);
+        FuseExpect::None
+    );
 }

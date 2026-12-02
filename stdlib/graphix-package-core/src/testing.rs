@@ -33,17 +33,12 @@ pub struct TestCtx {
 /// failing to when it should, fails the test.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FuseExpect {
-    /// The program builds a fused kernel and the JIT runs it natively.
-    // CR claude for claude: [doc-drift/low] These variant docs promise more than
-    // check_fuse_expectation asserts. Jit says the JIT runs the kernel, and None says
-    // the program makes no kernel at all. Both are judged only by CompRes::fused at the
-    // end of the build: a kernel need not run before the judged value, and a run-time
-    // bind fuses later. Say what is asserted: Jit means the build fuses a region, None
-    // means the build fuses none. The run! doc below also says each mode is a
-    // #[tokio::test(flavor = "current_thread")]; the expansion is a plain #[test]
-    // calling run_fixture. Found by reading; not run. (core-aux-06)
+    /// The build fuses at least one region (`CompRes::fused > 0`). A region
+    /// need not run before the judged value, and a run-time bind may fuse
+    /// later; any region that runs must enter its JIT wrapper.
     Jit,
-    /// The program produces no fused kernel at all.
+    /// The build fuses no region (`CompRes::fused == 0`); a run-time bind
+    /// may still fuse later.
     None,
 }
 
@@ -475,14 +470,9 @@ async fn fixture_mode(
     if reset_counters_after_init {
         ctx.rt.control().reset_invocations();
     }
-    let checked = if check { Some(check_fixture(&ctx).await) } else { None };
     // the stdlib root's own cycles fork too: count the fixture's
     let forks_before = ctx.rt.control().forks();
-    let built = compile_result(&ctx).await;
-    let check_refusal = match checked {
-        Some(checked) => verdicts_agree(checked, built.as_ref().map(|_| ()))?,
-        None => None,
-    };
+    let (built, check_refusal) = check_and_compile_result(&ctx, check).await?;
     let regions = built.as_ref().ok().map(|res| res.fused);
     match built {
         Err(e) => {
@@ -559,14 +549,7 @@ pub async fn run_tempdir_fixture(
     let entry = VfsEntry::from(ArcStr::from(code.as_str()));
     let (ctx, mut rx) =
         fixture_runtime([("/test.gx", entry)], register, mode, |_| {}).await?;
-    let checked = match mode {
-        Mode::Interp => Some(check_fixture(&ctx).await),
-        _ => None,
-    };
-    let built = compile_result(&ctx).await;
-    if let Some(checked) = checked {
-        verdicts_agree(checked, built.as_ref().map(|_| ()))?;
-    }
+    let (built, _) = check_and_compile_result(&ctx, mode == Mode::Interp).await?;
     // the fixture's expression lives as long as `built`
     let built = built?;
     let v = next_update_raw(&ctx.rt, &mut rx, built.exprs[0].id).await?;
@@ -579,6 +562,22 @@ pub async fn run_tempdir_fixture(
 /// value is read from; it lives as long as the returned `CompRes`.
 pub async fn compile_result(ctx: &TestCtx) -> Result<CompRes> {
     ctx.rt.compile(arcstr::literal!("{ mod test; test::result }")).await
+}
+
+/// Check and compile `{ mod test; test::result }` when `check` is true,
+/// holding the check to the build's verdict ([`verdicts_agree`]). Returns
+/// `(built, check_refusal)` where `check_refusal` is `Some` when both refused.
+pub async fn check_and_compile_result(
+    ctx: &TestCtx,
+    check: bool,
+) -> Result<(Result<CompRes>, Option<anyhow::Error>)> {
+    let checked = if check { Some(check_fixture(ctx).await) } else { None };
+    let built = compile_result(ctx).await;
+    let check_refusal = match checked {
+        Some(checked) => verdicts_agree(checked, built.as_ref().map(|_| ()))?,
+        None => None,
+    };
+    Ok((built, check_refusal))
 }
 
 /// The check of a fixture's program, which a run holds against its build:
@@ -856,6 +855,26 @@ pub fn prints(expected: &'static str) -> impl Fn(Result<&Value>) -> bool {
     move |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == expected)
 }
 
+async fn refusal_inner(
+    code: &str,
+    register: &[PackageRef],
+    check: bool,
+) -> Result<String> {
+    let (ctx, _rx) =
+        fixture_runtime([("/test.gx", result_source(code))], register, Mode::Jit, |_| {})
+            .await?;
+    let r = check_and_compile_result(&ctx, check).await;
+    if let Err(dead) = ctx.rt.get_env().await {
+        bail!("the runtime died compiling {code} ({dead:#})")
+    }
+    ctx.shutdown().await;
+    let (built, _) = r?;
+    match built {
+        Ok(_) => bail!("compiled: {code}"),
+        Err(e) => Ok(format!("{e:#}")),
+    }
+}
+
 /// The compile error `let result = {code}` gets, in full; an error if it
 /// compiles, or if the runtime died compiling it.
 // CR claude for claude: [test-gap/medium] refusal builds the program and never checks
@@ -884,22 +903,17 @@ pub fn prints(expected: &'static str) -> impl Fn(Result<&Value>) -> bool {
 // probe: the 108 sweep programs agree under graphix --check today, so this is a gap,
 // not a live split. (core-aux-04)
 pub async fn refusal(code: &str, register: &[PackageRef]) -> Result<String> {
-    let (ctx, _rx) =
-        fixture_runtime([("/test.gx", result_source(code))], register, Mode::Jit, |_| {})
-            .await?;
-    let r = compile_result(&ctx).await;
-    if let Err(dead) = ctx.rt.get_env().await {
-        bail!("the runtime died compiling {code} ({dead:#})")
-    }
-    ctx.shutdown().await;
-    match r {
-        Ok(_) => bail!("compiled: {code}"),
-        Err(e) => Ok(format!("{e:#}")),
-    }
+    refusal_inner(code, register, false).await
 }
 
-/// The error compiling `text` gets, with `files` served by the resolver;
-/// an error if it compiles.
+/// [`refusal`] without the check gate, for a refusal only a build makes
+/// (`#[native]`, the definition assertions).
+pub async fn refusal_build_only(code: &str, register: &[PackageRef]) -> Result<String> {
+    refusal_inner(code, register, false).await
+}
+
+/// The error compiling `text` gets, with `files` served by the resolver,
+/// holding the check to the build's verdict; an error if it compiles.
 pub async fn compile_error(
     files: &[(&str, &str)],
     text: &str,
@@ -914,9 +928,12 @@ pub async fn compile_error(
     let ctx =
         start_rooted(tx, register, resolvers, |_| {}, BitFlags::empty(), Root::Restored)
             .await?;
-    let e = ctx.rt.compile(ArcStr::from(text)).await.err();
+    let src = ArcStr::from(text);
+    let checked = ctx.rt.check(Load::Text(src.clone()), None).await.map(|_| ());
+    let built = ctx.rt.compile(src).await;
     ctx.shutdown().await;
-    e.ok_or_else(|| anyhow::anyhow!("{text} compiled"))
+    verdicts_agree(checked, built.as_ref().map(|_| ()))?;
+    built.err().ok_or_else(|| anyhow::anyhow!("{text} compiled"))
 }
 
 /// The `BindId` of a module-qualified name like `"test::clicks"`. Scope
@@ -995,10 +1012,8 @@ impl Fixture {
         )
         .await?;
         let gx = ctx.rt.clone();
-        let compiled = gx
-            .compile(arcstr::literal!("{ mod test; test::result }"))
-            .await
-            .context("compile graphix code")?;
+        let (compiled, _) = check_and_compile_result(&ctx, true).await?;
+        let compiled = compiled.context("compile graphix code")?;
         let initial = next_update_raw(&ctx.rt, &mut rx, compiled.exprs[0].id).await?;
         let f = Self {
             _ctx: ctx,
@@ -1159,7 +1174,8 @@ where
     F: FnOnce(&mut TestState),
 {
     let (ctx, mut rx) = fixture_runtime(files, register, Mode::Jit, setup).await?;
-    let res = compile_result(&ctx).await?;
+    let (built, _) = check_and_compile_result(&ctx, true).await?;
+    let res = built?;
     let v = next_update_raw(&ctx.rt, &mut rx, res.exprs[0].id).await?;
     Ok((v, ctx))
 }
@@ -1176,15 +1192,9 @@ pub async fn eval_modes(
         let (ctx, mut rx) =
             fixture_runtime([("/test.gx", result_source(code))], register, mode, |_| {})
                 .await?;
-        let checked = match mode {
-            Mode::Interp => Some(check_fixture(&ctx).await),
-            _ => None,
-        };
-        let built = compile_result(&ctx).await;
-        if let Some(checked) = checked {
-            verdicts_agree(checked, built.as_ref().map(|_| ()))
-                .with_context(|| format!("{code}"))?;
-        }
+        let (built, _) = check_and_compile_result(&ctx, mode == Mode::Interp)
+            .await
+            .with_context(|| format!("{code}"))?;
         let got = match built {
             Ok(res) => Ok(next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?),
             Err(e) => Err(format!("{e:#}")),
@@ -1235,7 +1245,8 @@ pub async fn collect(
     let (ctx, mut rx) =
         fixture_runtime([("/test.gx", result_source(code))], register, mode, |_| {})
             .await?;
-    let res = compile_result(&ctx).await?;
+    let (built, _) = check_and_compile_result(&ctx, true).await?;
+    let res = built?;
     let values = updates_until(&ctx.rt, &mut rx, res.exprs[0].id, until).await?;
     ctx.shutdown().await;
     Ok(values)
@@ -1287,9 +1298,9 @@ pub fn escape_path(path: std::path::Display) -> LPooled<String> {
 /// - **par**, **jit_par**: the same two with every fork point forked
 ///   (`ParMode::Force`, `design/parallel_eval.md`).
 ///
-/// Expands to `mod $name { … }` holding one
-/// `#[tokio::test(flavor = "current_thread")]` per mode; the
-/// `; jit_only` form holds only the fused two (and so no check).
+/// Expands to `mod $name { … }` holding one `#[test]` per mode calling
+/// [`run_fixture`]; the `; jit_only` form holds only the fused two (and so
+/// no check).
 #[macro_export]
 macro_rules! run {
     // The `; shape:` and `; jit_only` arms must precede the plain

@@ -1,13 +1,17 @@
+use crate::{CachedArgs, CachedVals, EvalCached};
 use ::bytes::{BufMut, Bytes, BytesMut};
 use arcstr::ArcStr;
 use compact_str::format_compact;
-use graphix_compiler::{BindId, ExecCtx, effects::Effect, errf, rep};
+use graphix_compiler::{
+    BindId, ExecCtx, WriteTarget,
+    effects::Effect,
+    errf,
+    node::{coretraits, place::read_path},
+    rep,
+};
 use graphix_derive::builtin;
 use netidx_derive::IntoValue;
 use netidx_value::{PBytes, ValArray, Value};
-
-use crate::{CachedArgs, CachedVals, EvalCached};
-use graphix_compiler::{WriteTarget, node::place::read_path};
 
 #[derive(Debug, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -165,7 +169,7 @@ fn reference(r: &Value) -> Result<BindId, Value> {
 impl<'a> Decoder<'a> {
     /// The length a reference holds: this pass's write first, else the
     /// store; `None` when it has not arrived.
-    fn len(&self, ctx: &ExecCtx<'_>, r: &Value) -> Result<Option<usize>, Value> {
+    fn len(&self, ctx: &mut ExecCtx<'_>, r: &Value) -> Result<Option<usize>, Value> {
         let Some(target) = ctx.write_target(reference(r)?) else { return Ok(None) };
         let written =
             self.written.iter().rev().find(|(_, t, _)| t.as_ref() == Some(&target));
@@ -173,20 +177,15 @@ impl<'a> Decoder<'a> {
             Some((_, _, v)) => Some(v.clone()),
             None => match &target {
                 WriteTarget::Bind(b) => ctx.rt.store_value(b),
-                WriteTarget::Place(root, path) => {
-                    // CR claude for claude: [bug/low] This reads a length place outside
-                    // `coretraits::with_hooks`, which `read_path` requires for a map
-                    // step: a length given as `&m{K(11)}`, where `K` is an abstract
-                    // type whose `Ord` makes K(11) and K(1) one key, is not found, the
-                    // miss is taken as a length that has not arrived, and the decode
-                    // stays bottom, while `m{K(11)}` and `*len` both read 3. Every
-                    // other caller of read_path and write_path lends the hooks. Take
-                    // the context mutably and read under with_hooks; report a place
-                    // that does not exist as a DecodeError. probe:
-                    // design/review-2026-11-16/repro/x-refs-decode-length-place-no-hooks.gx
-                    // (x-refs-06)
-                    ctx.rt.store_value(root).and_then(|rv| read_path(&rv, path).ok())
-                }
+                WriteTarget::Place(root, path) => match ctx.rt.store_value(root) {
+                    None => None,
+                    Some(rv) => Some(
+                        coretraits::with_value_hooks(ctx, || read_path(&rv, path))
+                            .map_err(|e| {
+                                decode_err(format_args!("length place: {e:#}"))
+                            })?,
+                    ),
+                },
             },
         };
         match v {
@@ -234,7 +233,7 @@ impl<'a> Decoder<'a> {
     /// not arrived.
     fn element(
         &mut self,
-        ctx: &ExecCtx<'_>,
+        ctx: &mut ExecCtx<'_>,
         tag: &str,
         a: &[Value],
     ) -> Result<Option<()>, Value> {
@@ -337,6 +336,7 @@ pub(crate) type BufferDecode = CachedArgs<DecodeEv>;
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::testing::prints;
 
     fn bytes(b: &'static [u8]) -> Value {
         Value::Bytes(PBytes::new(Bytes::from_static(b)))
@@ -358,4 +358,49 @@ mod test {
         assert!(none.is_empty());
         assert!(core_bytes_concat(&[Value::I64(1)]).is_none());
     }
+
+    crate::run!(
+        decode_length_place_uses_custom_ord_hooks,
+        r#"{
+            type K = Abstract<i64>;
+            impl Eq for K {
+                let eq = |a, b| a.0 % 10 == b.0 % 10
+            };
+            impl Ord for K {
+                let cmp = |a, b| {
+                    let x = a.0 % 10;
+                    let y = b.0 % 10;
+                    select x < y {
+                        true => `Less,
+                        false => select x > y { true => `Greater, false => `Equal }
+                    }
+                }
+            };
+            let m = { K(1) => u64:3 };
+            let out = "";
+            let rest = buffer::decode(
+                buffer::from_string("abcdef"),
+                [`UTF8(&m{K(11)}, &mut out)]
+            )$;
+            select out {
+                "" => never(),
+                s => (s, buffer::to_string(rest)$)
+            }
+        }"#,
+        prints(r#"["abc", "def"]"#)
+    );
+
+    crate::run!(
+        decode_missing_length_place_returns_decode_error,
+        r#"{
+            let m = { 1 => u64:3 };
+            let out = "";
+            let res = buffer::decode(
+                buffer::from_string("abcdef"),
+                [`UTF8(&m{99}, &mut out)]
+            );
+            is_err(res)
+        }"#,
+        prints("true")
+    );
 }
