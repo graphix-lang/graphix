@@ -50,31 +50,6 @@ graphix_compiler::rt::props! {
     }
 }
 
-impl Drawn {
-    fn update_changed(&mut self, id: ExprId, v: &Value) -> Result<bool> {
-        let mut changed = false;
-        changed |= self.projection.update_changed(id, v).context("projection")?.is_some();
-        changed |= self.style.update_changed(id, v).context("style")?.is_some();
-        changed |= self.title.update_changed(id, v).context("title")?.is_some();
-        changed |= self.x_label.update_changed(id, v).context("x_label")?.is_some();
-        changed |= self.x_range.update_changed(id, v).context("x_range")?.is_some();
-        changed |= self.y_label.update_changed(id, v).context("y_label")?.is_some();
-        changed |= self.y_range.update_changed(id, v).context("y_range")?.is_some();
-        changed |= self.z_label.update_changed(id, v).context("z_label")?.is_some();
-        changed |= self.z_range.update_changed(id, v).context("z_range")?.is_some();
-        Ok(changed)
-    }
-}
-
-impl Size {
-    fn update_changed(&mut self, id: ExprId, v: &Value) -> Result<bool> {
-        let mut changed = false;
-        changed |= self.height.update_changed(id, v).context("height")?.is_some();
-        changed |= self.width.update_changed(id, v).context("width")?.is_some();
-        Ok(changed)
-    }
-}
-
 pub(crate) struct ChartW {
     gx: GXHandle,
     datasets_ref: Ref,
