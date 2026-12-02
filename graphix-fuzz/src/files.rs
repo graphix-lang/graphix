@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! // schedule-v1: …                (optional, before the body)
-//! { mod m0; m0::f(i64:2) }
+//! m0::f(i64:2)
 //! // file-v1: m0.gxi
 //! val f: fn(x: i64) -> i64;
 //! // file-v1: m0.gx
@@ -85,14 +85,6 @@ fn find_marker(text: &str) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-// CR claude for claude: [bug/low] `Subject::parse` mounts each section at `/{name}`
-// after the harness's own modules. A section named `test.gx` (the subject's own module)
-// or `inputs.gx` (the injected inputs) therefore silently replaces that module. `i64:1`
-// followed by `// file-v1: test.gx` with `let result = i64:2` runs as 2 in every mode,
-// and its body is never compiled. Fix: refuse the stems `test` and `inputs` here, or
-// have `Subject::parse` refuse a section whose path its table already holds. probe:
-// design/review-2026-11-16/repro/fuzz-main-aux-section-clobbers-body.gx
-// (fuzz-main-aux-06)
 fn validate_name(name: &str) -> Result<(), String> {
     let stem = name
         .strip_suffix(".gx")
@@ -103,6 +95,9 @@ fn validate_name(name: &str) -> Result<(), String> {
         && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !ok {
         return Err(format!("file section {name}: invalid module stem"));
+    }
+    if matches!(stem, "test" | "inputs") {
+        return Err(format!("file section {name}: reserved module stem `{stem}`"));
     }
     Ok(())
 }
@@ -120,7 +115,7 @@ mod test {
 
     #[test]
     fn split_render_roundtrip() {
-        let body = "{ mod m0; m0::f(i64:2) }";
+        let body = "m0::f(i64:2)";
         let files = vec![
             ("m0.gxi".to_string(), "val f: fn(x: i64) -> i64;".to_string()),
             ("m0.gx".to_string(), "let f = |x: i64| -> i64 x + i64:1".to_string()),
@@ -134,8 +129,14 @@ mod test {
 
     #[test]
     fn malformed_names_reject() {
-        for bad in ["// file-v1: nope.txt\nx", "// file-v1: 0m.gx\nx", "// file-v1: \nx"]
-        {
+        for bad in [
+            "// file-v1: nope.txt\nx",
+            "// file-v1: 0m.gx\nx",
+            "// file-v1: \nx",
+            "i64:1\n// file-v1: test.gx\nlet result = i64:2",
+            "i64:1\n// file-v1: test.gxi\nval result: i64;",
+            "i64:1\n// file-v1: inputs.gx\nlet in0 = i64:2",
+        ] {
             assert!(split(bad).is_err(), "{bad}");
         }
     }

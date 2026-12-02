@@ -17,7 +17,7 @@ use graphix_compiler::{
     node::lambda::{DefOrigin, LambdaDef},
     reference, rep,
 };
-use netidx::publisher::Value;
+use netidx_value::Value;
 use std::fmt;
 
 /// Default trace budgets (see [`graphix_compiler::rt::GXHandle::trace_start`]):

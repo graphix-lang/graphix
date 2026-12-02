@@ -1,4 +1,4 @@
-contained	abort-seam-jul2026/01_depth_trip_settled_taint.gx
+contained	ActivationBudget/ActivationBudget	abort-seam-jul2026/01_depth_trip_settled_taint.gx
 reject	N: type mismatch Number does not contain Option<'a>	abstract-opaque-overtag-jul2026/00_het_list_fn_fold.gx
 reject	N: type mismatch Number does not contain Option<'a>	abstract-opaque-overtag-jul2026/01_het_list_nested_list.gx
 trace	abstract-ord-mixed-types-sep2026/00_map_key_union.gx
@@ -71,7 +71,7 @@ trace	composite-qop-jun2026/01_composite_success_qop_segv.gx
 trace	composite-qop-jun2026/02_borrowed_inner_qop.gx
 reject	N: fn(len: iN, x: [iN, Array<_>]) -> bool throws _ is not data: data holds no function and no reference	concrete-refusal-order-sep2026/00_open_parse_target.gx
 trace	connect-instance-identity-aug2026/01_write_only_let_in_slot_callback.gx
-contained	connect-instance-identity-aug2026/02_connect_in_rec_arg.gx
+contained	ActivationBudget/ActivationBudget	connect-instance-identity-aug2026/02_connect_in_rec_arg.gx
 trace	connect-instance-identity-aug2026/03_self_connect_in_rec_arm.gx
 trace	const-body-firing-jul2026/p1_empty_static.gx
 trace	const-body-firing-jul2026/p4_no_taint.gx
@@ -285,7 +285,7 @@ trace	narrow-index-operand-verifier-aug2026/00_u8_slice_bound_verifier_error.gx
 trace	narrow-int-abi-jul2026/01_float_cmp_false_in_struct.gx
 trace	narrow-int-abi-jul2026/02_int_cmp_false_in_tuple.gx
 trace	narrow-int-abi-jul2026/03_bool_in_string_interp.gx
-contained	native-loop-queue-budget-nov2026/00_runaway_loop_that_raises.gx
+contained	ActivationBudget/ActivationBudget	native-loop-queue-budget-nov2026/00_runaway_loop_that_raises.gx
 trace	neg-standing-bottom-aug2026/00_byref_write_stomped.gx
 trace	neg-standing-bottom-aug2026/01_dynmod_dispatch_repoisoned.gx
 reject	N: a let binding is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	nested-bind-stmt-dead-elim-aug2026/00_array_literal_selfconnect.gx
@@ -373,7 +373,7 @@ trace	rec-union-abi-jul2026/01_rec_union_acc_scalar_sig.gx
 trace	recursion-fires-like-chain-aug2026/00_same_args_quiet.gx
 trace	recursion-fires-like-chain-aug2026/01_capture_fires_through_chain.gx
 trace	recursion-fires-like-chain-aug2026/02_nontail_const_base.gx
-contained	recursion-fires-like-chain-aug2026/03_soak_trip_adjacent.gx
+contained	ActivationBudget/ActivationBudget	recursion-fires-like-chain-aug2026/03_soak_trip_adjacent.gx
 trace	recursive-activation-blocks-aug2026/00_recursive_ride_needs_own_block.gx
 trace	recursive-activation-blocks-aug2026/01_hand_inlined_twin.gx
 trace	recursive-activation-blocks-aug2026/02_tail_position_ride.gx
@@ -598,7 +598,7 @@ trace	tail-loop-internal-connect-aug2026/02_inlined_twin.gx
 trace	tail-loop-internal-connect-aug2026/03_nontail_twin.gx
 trace	tail-loop-io-oct2026/01_callee_constant_io.gx
 trace	tail-quiet-poll-rederivation-aug2026/00_iter_fed_const_loop.gx
-contained	tail-quiet-poll-rederivation-aug2026/01_depth_trip_then_refwrite.gx
+contained	ActivationBudget/ActivationBudget	tail-quiet-poll-rederivation-aug2026/01_depth_trip_then_refwrite.gx
 trace	tail-scrut-fire-jul2026/01_const_base_arm_framed.gx
 trace	tail-scrut-fire-jul2026/02_const_base_arm_unframed_first_pass.gx
 trace	tail-select-bottom-out-aug2026/00_nested_scrut_rides_past_base.gx
@@ -615,8 +615,8 @@ trace	taint-cache-callee-jul2026/01_float_cache_block_param.gx
 trace	transient-prime-park-jul2026/01_refired_deep_rec_superlinear.gx
 trace	transient-rebind-init-jul2026/00_capture_wake_const_body.gx
 trace	transient-rebind-init-jul2026/01_dynmod_rec_soup.gx
-contained	trip-poison-extent-aug2026/01_ride_too_narrow_residue_trip.gx
-contained	trip-poison-extent-aug2026/02_ride_too_wide_toplevel.gx
+contained	ActivationBudget/ActivationBudget	trip-poison-extent-aug2026/01_ride_too_narrow_residue_trip.gx
+contained	ActivationBudget/ActivationBudget	trip-poison-extent-aug2026/02_ride_too_wide_toplevel.gx
 reject	N: type mismatch iN does not contain { b: fN, y: iN }	trycatch-rtype-orphan-aug2026/01_struct_add_admission.gx
 trace	tval-union-blind-print-jul2026/00_group_tuple_render.gx
 trace	tval-union-blind-print-jul2026/01_never_union_tuple_render.gx

@@ -36,14 +36,8 @@ use graphix_compiler::{
 };
 use graphix_package::Package;
 use graphix_package_core::testing::{TestCtx, TestState, config};
-// CR claude for claude: [structure/low] The fuzzer depends on the networking `netidx`
-// crate only for these re-exports (here, schedule.rs, trace.rs); mutate.rs already uses
-// `netidx_value::Value`. Import `netidx_value::{Value, ValArray}` and drop `netidx`
-// from graphix-fuzz's Cargo.toml. CLAUDE.md and design/netidx_extraction.md say
-// networking crates appear only in stdlib packages: true then, except the shell's CLI,
-// which they should name. Found by reading; not run. (x-doc-drift-09)
-use netidx::{protocol::valarray::ValArray, publisher::Value};
 use netidx_core::path::Path;
+use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use std::{collections::BTreeMap, fmt, future, str::FromStr, time::Duration};
@@ -654,16 +648,10 @@ async fn program_result(ctx: &TestCtx) -> anyhow::Result<CompRes> {
     ctx.rt.program().await.and_then(|p| p.ok_or_else(|| anyhow::anyhow!("no program")))
 }
 
-/// [`run_program`], also returning the compile-time [`FusionStats`]
-/// delta for the program itself (stats accumulate per `ExecState`, so the
-/// post-init baseline is subtracted); `None` when the runtime did not
-/// answer.
-// CR claude for claude: [doc-drift/low] The doc says these are the compile-time stats
-// with the post-init baseline subtracted. Nothing is subtracted: `run_subject` reads
-// `ctx.fusion_stats()` after the drive, and that also counts the run-time binds its
-// cycles fused. `SubjectRun::stats` gives the real reason the counts are the program's
-// own: the registration compiles unfused or is restored. Say that, and that the counts
-// include run-time binds. Found by reading; not run. (fuzz-lib-a-07)
+/// [`run_program`], also returning the program's [`FusionStats`] read
+/// after the drive (the counts are the program's own because the
+/// registration compiles unfused or is restored, and include run-time
+/// binds its cycles fused); `None` when the runtime did not answer.
 pub async fn run_program_with_stats(
     code: &str,
     mode: Mode,
@@ -848,36 +836,26 @@ async fn drive_inner(
     segs.push(wait_settled!());
     // Every input's ref is created up front and each epoch's injections
     // go through one `set_many`: separate `set` calls can land in
-    // different cycles depending on scheduler timing.
-    // CR claude for claude: [structure/low] Two copies of one loop inject the
-    // schedule's inputs and the in-language route's callable arguments: compile each
-    // name's ref under `input_scope`, then `set_many` each epoch and push its settled
-    // segment. One copy keys its map by a `&str` it finds by searching the epochs
-    // again, the other by an owned `String`. The in-language callable epochs are only
-    // more injection epochs after the schedule's. Build one ref map over
-    // `sched.inputs()` and, on `Route::InLanguage`, `c.args()`, keyed by the owned
-    // names, and run one loop over `sched.epochs` chained with `c.epochs`. Found by
-    // reading; not run. (fuzz-lib-a-06)
-    let mut refs: AHashMap<&str, graphix_compiler::rt::Ref> = AHashMap::new();
-    for (name, _) in sched.inputs() {
+    // different cycles depending on scheduler timing. On `Route::InLanguage`,
+    // the callable's arguments and epochs follow the schedule's in one loop.
+    let in_lang = matches!(route, Route::InLanguage).then_some(spec).flatten();
+    let mut refs: AHashMap<String, graphix_compiler::rt::Ref> = AHashMap::new();
+    let input_names = sched.inputs().into_iter().map(|(n, _)| ("input", n)).chain(
+        in_lang.into_iter().flat_map(|c| c.args()).map(|(n, _)| ("callable arg", n)),
+    );
+    for (kind, name) in input_names {
         let scope = input_scope(&compiled.env, &name);
         let path = graphix_compiler::expr::ModPath::from([name.as_str()]);
         let r = step_or_timeout!(
             ctx.rt.compile_ref_by_name(&compiled.env, &scope, &path),
             Ok(r) => r,
-            Err(e) => return Outcome::RuntimeErr(format!("input {name}: {e}"))
+            Err(e) => return Outcome::RuntimeErr(format!("{kind} {name}: {e}"))
         );
-        // keys borrow from `sched`, alive for the whole drive
-        let key = sched
-            .epochs
-            .iter()
-            .flat_map(|ep| ep.iter())
-            .map(|(n, _)| n.as_str())
-            .find(|n| *n == name)
-            .expect("inputs() names come from the epochs");
-        refs.insert(key, r);
+        refs.insert(name, r);
     }
-    for ep in &sched.epochs {
+    let inject_epochs =
+        sched.epochs.iter().chain(in_lang.into_iter().flat_map(|c| c.epochs.iter()));
+    for ep in inject_epochs {
         let sets: Vec<(graphix_compiler::BindId, Value)> =
             ep.iter().map(|(name, v)| (refs[name.as_str()].bid, v.value())).collect();
         if let Err(e) = ctx.rt.set_many(sets) {
@@ -887,94 +865,60 @@ async fn drive_inner(
     }
     // Both routes append one traced epoch per dispatch after the
     // schedule's own, so the routes' traces align epoch-for-epoch.
-    if let Some(c) = spec {
-        match route {
-            Route::InLanguage => {
-                let mut arefs: AHashMap<String, graphix_compiler::rt::Ref> =
-                    AHashMap::new();
-                for (name, _) in c.args() {
-                    let scope = input_scope(&compiled.env, &name);
-                    let path = graphix_compiler::expr::ModPath::from([name.as_str()]);
-                    let r = step_or_timeout!(
-                        ctx.rt.compile_ref_by_name(&compiled.env, &scope, &path),
-                        Ok(r) => r,
-                        Err(e) => {
-                            return Outcome::RuntimeErr(format!(
-                                "callable arg {name}: {e}"
-                            ));
-                        }
-                    );
-                    arefs.insert(name, r);
-                }
-                for ep in &c.epochs {
-                    let sets: Vec<(graphix_compiler::BindId, Value)> = ep
-                        .iter()
-                        .map(|(name, v)| (arefs[name.as_str()].bid, v.value()))
-                        .collect();
-                    if let Err(e) = ctx.rt.set_many(sets) {
-                        return Outcome::RuntimeErr(format!("set_many: {e}"));
-                    }
-                    segs.push(wait_settled!());
-                }
+    if let Some(c) = spec
+        && route == Route::Dispatch
+    {
+        let scope = program_scope(&compiled.env);
+        let path = graphix_compiler::expr::ModPath::from(c.handler.split("::"));
+        let r = step_or_timeout!(
+            ctx.rt.compile_ref_by_name(&compiled.env, &scope, &path),
+            Ok(r) => r,
+            Err(e) => {
+                return Outcome::RuntimeErr(format!("handler {}: {e}", c.handler));
             }
-            Route::Dispatch => {
-                let scope = program_scope(&compiled.env);
-                let path = graphix_compiler::expr::ModPath::from(c.handler.split("::"));
-                let r = step_or_timeout!(
-                    ctx.rt.compile_ref_by_name(&compiled.env, &scope, &path),
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Outcome::RuntimeErr(format!(
-                            "handler {}: {e}",
-                            c.handler
-                        ));
-                    }
-                );
-                let lambda = match r.last.clone() {
-                    Some(v) => v,
-                    None => {
-                        return Outcome::RuntimeErr(format!(
-                            "handler {} has no value",
-                            c.handler
-                        ));
-                    }
-                };
-                let cb = step_or_timeout!(
-                    ctx.rt.compile_callable(lambda),
-                    Ok(cb) => cb,
-                    Err(e) => {
-                        return Outcome::RuntimeErr(format!("compile_callable: {e}"));
-                    }
-                );
-                // The embedder timeline has cycles between building the
-                // callable and the first dispatch; back-to-back dispatch
-                // would let a reference delivered at init reach the instance.
-                // Their segment is set aside, so the first dispatch epoch
-                // anchors at its own dispatch as the later ones do.
-                for _ in 0..3 {
-                    step_or_timeout!(
-                        ctx.rt.compile(ArcStr::from("i64:0")),
-                        Ok(_) => (),
-                        Err(e) => {
-                            return Outcome::RuntimeErr(format!("gap compile: {e}"));
-                        }
-                    );
-                }
-                let gap = wait_settled!();
-                dispatch_gap = Some((segs.len(), gap.end_cycle));
-                for ep in &c.epochs {
-                    let args =
-                        ValArray::from_iter_exact(ep.iter().map(|(_, v)| v.value()));
-                    step_or_timeout!(
-                        cb.call(args),
-                        Ok(()) => (),
-                        Err(e) => {
-                            return Outcome::RuntimeErr(format!("dispatch: {e}"));
-                        }
-                    );
-                    segs.push(wait_settled!());
-                }
+        );
+        let lambda = match r.last.clone() {
+            Some(v) => v,
+            None => {
+                return Outcome::RuntimeErr(format!(
+                    "handler {} has no value",
+                    c.handler
+                ));
             }
+        };
+        let cb = step_or_timeout!(
+            ctx.rt.compile_callable(lambda),
+            Ok(cb) => cb,
+            Err(e) => {
+                return Outcome::RuntimeErr(format!("compile_callable: {e}"));
+            }
+        );
+        // The embedder timeline has cycles between building the
+        // callable and the first dispatch; back-to-back dispatch
+        // would let a reference delivered at init reach the instance.
+        // Their segment is set aside, so the first dispatch epoch
+        // anchors at its own dispatch as the later ones do.
+        for _ in 0..3 {
+            step_or_timeout!(
+                ctx.rt.compile(ArcStr::from("i64:0")),
+                Ok(_) => (),
+                Err(e) => {
+                    return Outcome::RuntimeErr(format!("gap compile: {e}"));
+                }
+            );
+        }
+        let gap = wait_settled!();
+        dispatch_gap = Some((segs.len(), gap.end_cycle));
+        for ep in &c.epochs {
+            let args = ValArray::from_iter_exact(ep.iter().map(|(_, v)| v.value()));
+            step_or_timeout!(
+                cb.call(args),
+                Ok(()) => (),
+                Err(e) => {
+                    return Outcome::RuntimeErr(format!("dispatch: {e}"));
+                }
+            );
+            segs.push(wait_settled!());
         }
     }
     if let Some(err) = check_traced_types(&segs, eid, &last.typ, &compiled.env) {
@@ -2962,24 +2906,17 @@ impl<'a> Oracle<'a> {
     /// How an agreement concluded: the engines' kind, unless the ladder
     /// decided something or the program is excluded. A contained callable
     /// is unsure: its runs are four, the budget's race decides it.
-    /// [`Self::verdict`], a refusal's with the node-walk's innermost cause.
+    /// [`Self::verdict`], a refusal's with the node-walk's innermost cause
+    /// and a containment's with both engines' containment kinds.
     fn recorded(&self) -> Recorded {
         let verdict = self.verdict();
-        let (a, _) = Pair::Engine.runs().expect("a comparison");
-        // CR claude for claude: [test-gap/medium] A Contained verdict records no
-        // containment kind, and `Containment::agrees_with` lets Deadline agree with
-        // ActivationBudget. So the outcome manifest cannot tell the seven contained
-        // pins (each stopped by its activation budget in both engines) from a build
-        // where both engines deadlock at the deadline: the loaded pass trusts the
-        // matching row and `regress` passes. That misses a change that turns a budget
-        // trip into a deadlock in both engines, the Timeout==Timeout blind spot in the
-        // gate itself. Record the two runs' containment kinds in `why` for Contained
-        // and bless. A loaded run that reaches the deadline first is then untrusted and
-        // retried alone, where the budget trips first. Found by reading; not run.
-        // (fuzz-lib-b-05)
-        let why = match (verdict, self.get(a)) {
-            (Verdict::Rejected, Outcome::CompileErr(e) | Outcome::RuntimeErr(e)) => {
+        let (a, b) = Pair::Engine.runs().expect("a comparison");
+        let why = match (verdict, self.get(a), self.get(b)) {
+            (Verdict::Rejected, Outcome::CompileErr(e) | Outcome::RuntimeErr(e), _) => {
                 Some(tm_error_head(e).replace('\t', " "))
+            }
+            (Verdict::Contained, Outcome::Timeout(ca), Outcome::Timeout(cb)) => {
+                Some(format!("{ca:?}/{cb:?}"))
             }
             _ => None,
         };
@@ -3695,15 +3632,6 @@ fn crash_claim(status: &str, prog: &str) -> String {
 /// With `want`, a [`Finding::key`] or a crash class, a program whose
 /// finding has another key comes back unchanged. `progress` sees each smaller
 /// program the minimizer settles on.
-// CR claude for claude: [test-gap/low] minimize and shrink have no test. Nothing checks
-// the design's guard that the returned text reproduces the key it was asked to keep, or
-// that a failed composite round falls back by halving to a verified prefix. A
-// deterministic subject exists: a value carrying the twin tag is a Pair::Twin finding
-// in every run. `{ let a = i64:1; let b = a + i64:2; let c = "TwinDiverged"; let d = b
-// * i64:3; (d, c) }` shrinks at budget 40 to `{ let a = 1; let b = a; let c =
-// "TwinDiverged"; let d = b; c }`. A test should minimize it with Judge::InProcess and
-// assert that the result is shorter and that check on it gives the same finding_key.
-// probe: design/review-2026-11-16/repro/fuzz-lib-c-minimize-twin-pin.sh (fuzz-lib-c-05)
 pub async fn minimize(
     code: &str,
     judge: Judge,
@@ -4987,37 +4915,34 @@ impl Corpus {
                 if path.extension().and_then(|e| e.to_str()) != Some("gx") {
                     continue;
                 }
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                let kind = stem.and_then(|s| {
+                    s.strip_prefix("divergence_")
+                        .map(|n| ("divergence", n))
+                        .or_else(|| s.strip_prefix("crash_").map(|n| ("crash", n)))
+                        .or_else(|| s.strip_prefix("typeflip_").map(|n| ("typeflip", n)))
+                });
                 if let Ok(body) = std::fs::read_to_string(&path) {
                     if let Some(k) = body.lines().find_map(|l| l.strip_prefix(KEY_LINE)) {
                         *keys.entry(unescape_line(k)).or_default() += 1;
                     }
-                    // CR claude for claude: [bug/low] A typeflip file holds its subject
-                    // verbatim, and 70 corpus pins carry a `// minimized:` line. The
-                    // typemorph source probes every pin first, so a flip found in one
-                    // of them reloads here as the pin's tail instead of its class, and
-                    // is written again by every later campaign. Choose the key by the
-                    // file name's prefix (divergence_, crash_, typeflip_), which this
-                    // function already parses for the counter. Found by reading; not
-                    // run. (fuzz-lib-b-07)
-                    if let Some(m) = extract_minimized(&body) {
-                        seen.insert(m);
-                    } else if let Some(class) = typeflip_class_of(&body) {
-                        seen.insert(class);
-                    } else if let Some((_, p)) = body.split_once("// mutant:\n") {
-                        // crash finding: dedup by `record_crash`'s key
-                        seen.insert(crash_key(p));
+                    let dedup = match kind.map(|(k, _)| k) {
+                        Some("typeflip") => typeflip_class_of(&body),
+                        Some("crash") => {
+                            body.split_once("// mutant:\n").map(|(_, p)| crash_key(p))
+                        }
+                        Some("divergence") => extract_minimized(&body),
+                        _ => extract_minimized(&body)
+                            .or_else(|| typeflip_class_of(&body))
+                            .or_else(|| {
+                                body.split_once("// mutant:\n").map(|(_, p)| crash_key(p))
+                            }),
+                    };
+                    if let Some(d) = dedup {
+                        seen.insert(d);
                     }
                 }
-                if let Some(n) = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| {
-                        s.strip_prefix("divergence_")
-                            .or_else(|| s.strip_prefix("crash_"))
-                            .or_else(|| s.strip_prefix("typeflip_"))
-                    })
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
+                if let Some(n) = kind.and_then(|(_, s)| s.parse::<usize>().ok()) {
                     max_idx = max_idx.max(n + 1);
                 }
             }
@@ -6393,12 +6318,12 @@ pub async fn run_aggregator(
                         0
                     };
                     eprintln!(
-                        "  {}…{} run, {} {} ({} known), {} crashes, {} in corpus, \
+                        "  {}…{} run, {} {}, {} crashes ({} known), {} in corpus, \
                          {} novel shapes, {}% cpu, {}% individual, {} refused",
                         KINDS[si].tag(), stats[si].run, stats[si].divergences,
-                        KINDS[si].findings(), found[si].known.load(Relaxed),
-                        stats[si].crashes, corpus.len(), stats[si].novel, pct, ipct,
-                        stats[si].refused
+                        KINDS[si].findings(), stats[si].crashes,
+                        found[si].known.load(Relaxed), corpus.len(), stats[si].novel,
+                        pct, ipct, stats[si].refused
                     );
                 }
                 suspect[si] += r.suspect.len();
@@ -6466,21 +6391,7 @@ async fn derive_suspect(
     use std::sync::atomic::Ordering::Relaxed;
     let prog = suspect.prog();
     if kind == SourceKind::Typemorph {
-        let (confirmed, cpu) = confirm_typeflip(corpus, tally, suspect, timeout).await;
-        // CR claude for claude: [bug/low] A typemorph subject whose fresh-process
-        // confirm failed is counted twice. confirm_typeflip's Err arm records the
-        // crash, adds it to tally.crashes and returns true, which its doc says means
-        // the fresh process flipped. This line then adds it to tally.divergences, which
-        // the progress line prints as flips. So a dead typemorph child, or a subject it
-        // cannot run (a HARNESS error), shows as one crash and one flip. Fix: count a
-        // flip in confirm_typeflip where it records confirmed flips, and drop this
-        // increment. tally.known has the same mix: it counts crashes past their claim
-        // but is printed beside the divergences, so count those crashes separately or
-        // print known after both counts. Found by reading; not run. (fuzz-lib-c-06)
-        if confirmed {
-            tally.divergences.fetch_add(1, Relaxed);
-        }
-        return (confirmed, cpu);
+        return confirm_typeflip(corpus, tally, suspect, timeout).await;
     }
     let (res, cpu) = check_isolated(prog, timeout).await;
     let finding = match res {
@@ -6545,38 +6456,52 @@ async fn derive_suspect(
 /// a fresh process and record each flip class it shows there; a flip
 /// only one of the two processes shows is an acceptance flap, its own
 /// class. A fresh process that died or wedged is a crash, recorded per
-/// program. True when the fresh process flipped.
+/// program. True when the subject produced a finding (confirmed flip or
+/// crash), updating `tally` for the kind it found.
 async fn confirm_typeflip(
     corpus: &Corpus,
     tally: &Tally,
     suspect: &Suspect,
     timeout: Duration,
 ) -> (bool, Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
     let prog = suspect.prog();
-    let (r, cpu) = typemorph_child(prog, timeout).await;
+    let (r, mut cpu) = typemorph_child(prog, timeout).await;
+    let record_crash = |e: &str| {
+        tally.crashes.fetch_add(1, Relaxed);
+        if corpus.record_crash(prog, e, &crash_claim(e, prog), None) {
+            println!("CRASH — typemorph child {e}");
+            println!("    program: {}", prog.replace('\n', "\\n"));
+        }
+    };
     let (flips, confirmed) = match (r, suspect) {
-        // CR claude for claude: [risk/low] A subject the batch child never judged has
-        // every flip of one fresh process recorded as confirmed, so an acceptance flap
-        // there is filed as a typeflip class instead of the `unconfirmed` class; only a
-        // Flagged subject is held to two processes. When this run shows flips, probe
-        // once more and pass both through `confirmed_flips` with the first run's ids,
-        // as `typemorph_scan` does. Found by reading; not run. (fuzz-lib-b-08)
         (Ok(rep), Suspect::Unjudged(_)) => {
-            let f = tm_flips(&rep);
-            let confirmed = !f.is_empty();
-            (f, confirmed)
+            let first = tm_flips(&rep);
+            if first.is_empty() {
+                (Vec::new(), false)
+            } else {
+                let ids: Vec<String> = first.iter().map(|f| f.id.clone()).collect();
+                let (r2, cpu2) = typemorph_child(prog, timeout).await;
+                cpu += cpu2;
+                match r2 {
+                    Ok(rep2) => confirmed_flips(tm_flips(&rep2), &ids),
+                    Err(e) => {
+                        record_crash(&e);
+                        return (true, cpu);
+                    }
+                }
+            }
         }
         (Ok(rep), Suspect::Flagged(_, batch)) => confirmed_flips(tm_flips(&rep), batch),
         // a confirm that measured nothing confirms nothing
         (Err(e), _) => {
-            tally.crashes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if corpus.record_crash(prog, &e, &crash_claim(&e, prog), None) {
-                println!("CRASH — typemorph child {e}");
-                println!("    program: {}", prog.replace('\n', "\\n"));
-            }
+            record_crash(&e);
             return (true, cpu);
         }
     };
+    if confirmed {
+        tally.divergences.fetch_add(1, Relaxed);
+    }
     for Flip { id, head, mutant } in flips {
         if corpus.record_typeflip(prog, &id, &head, mutant.as_deref()) {
             println!("TYPEFLIP — {id}: {head}");
@@ -7645,6 +7570,62 @@ let handler = |x: i64| -> null { println("born"); println("got [x]"); null };"#;
         assert!(matches!(oracle.get(rb), Outcome::Trace(_)));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn minimize_shrinks_twin_finding_preserving_key() {
+        let orig = r#"{ let a = i64:1; let b = a + i64:2; let c = "TwinDiverged"; let d = b * i64:3; (d, c) }"#;
+        let t = Duration::from_secs(10);
+        let d0 = check(orig, t).await.expect("orig must diverge as Pair::Twin");
+        let key0 = finding_key(&d0);
+        let (shrunk, _) =
+            minimize(orig, Judge::InProcess(t), 40, Some(&key0), &|_| ()).await;
+        assert!(
+            shrunk.len() < orig.len(),
+            "minimize did not shrink `{orig}` -> `{shrunk}`"
+        );
+        let d1 = check(&shrunk, t).await.expect("minimized must still diverge");
+        assert_eq!(finding_key(&d1), key0, "minimized changed key: `{shrunk}`");
+    }
+
+    #[test]
+    fn corpus_load_keys_by_filename_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pin = "// minimized:\ni64:1\n";
+        let corpus = Corpus::load(dir.path());
+        assert!(corpus.record_typeflip(pin, "retype#1", "mismatch", None));
+        let reloaded = Corpus::load(dir.path());
+        assert!(!reloaded.record_typeflip(pin, "retype#1", "mismatch", None));
+        assert!(reloaded.record_typeflip(pin, "widen#2", "other", None));
+    }
+
+    #[test]
+    fn recorded_contained_records_both_containment_kinds() {
+        let (ra, rb) = Pair::Engine.runs().unwrap();
+        let make = |ca, cb| {
+            let mut o =
+                Oracle::new("i64:1", OracleTier::Exact, Duration::from_secs(1), None);
+            o.runs = vec![(ra, Outcome::Timeout(ca)), (rb, Outcome::Timeout(cb))];
+            o.recorded()
+        };
+        let budget = make(Containment::ActivationBudget, Containment::ActivationBudget);
+        let deadline = make(Containment::Deadline, Containment::Deadline);
+        assert_eq!(budget.verdict, Verdict::Contained);
+        assert_eq!(budget.why.as_deref(), Some("ActivationBudget/ActivationBudget"));
+        assert_eq!(deadline.why.as_deref(), Some("Deadline/Deadline"));
+        assert_eq!(budget.to_string().parse::<Recorded>().ok(), Some(budget.clone()));
+        assert_ne!(budget, deadline);
+        let manifest = format!("{budget}\tpin.gx\n");
+        let r = Regression {
+            regressions: Vec::new(),
+            verdicts: vec![("pin.gx".to_string(), deadline)],
+        };
+        assert_eq!(
+            outcome_mismatches(&manifest, &r),
+            [
+                "changed outcome: pin.gx: contained\tActivationBudget/ActivationBudget -> contained\tDeadline/Deadline"
+            ]
+        );
+    }
+
     /// How much fusion a probe demands under the JIT, beyond value
     /// agreement. Value agreement alone cannot distinguish "fused
     /// correctly" from "silently never fused".
@@ -8500,65 +8481,26 @@ let handler = |x: i64| -> null { println("born"); println("got [x]"); null };"#;
         let t = Duration::from_secs(10);
         let mut rng = Rng::new(0xD17EC7);
         let mut fused = 0usize;
-        let mut budget_skipped = 0usize;
+        let mut dropped = 0usize;
         for _ in 0..120 {
             let code = gen_program(&mut rng);
-            let (interp, (direct, stats)) = tokio::join!(
-                run_program(&code, Mode::Interp, t),
+            let tier = oracle_tier(&code);
+            let mut oracle = Oracle::new(&code, tier, t, None);
+            let ((), (_, stats)) = tokio::join!(
+                oracle.make(&[Pair::Engine]),
                 run_program_with_stats(&code, Mode::Jit, t),
             );
             fused += stats.map_or(0, |s| s.fused);
-            // at the strength the oracle compares this program at: an
-            // async reply lands in whichever cycle the scheduler allows
-            let strength = Strength::of(Pair::Engine, oracle_tier(&code));
-            // assert only when interp agrees with itself, mirroring the
-            // oracle's double-run guard
-            // CR claude for claude: [test-gap/low] This sweep runs its own retry logic,
-            // weaker than Oracle::settle's, so it cannot fail on three classes the
-            // oracle reports. (1) A pair still one-sided after the 4x retry (i2 or j2 a
-            // Timeout) is counted in budget_skipped and passed, so a JIT that hangs
-            // where the node-walk answers never fails it. (2) An Exact program whose
-            // node-walk disagrees with its rerun is skipped, where the oracle reports
-            // Pair::Rerun. (3) After a timeout retry it compares the first `interp`,
-            // which was the Timeout, with `interp2`, so a value divergence the 4x runs
-            // showed is skipped as nondeterminism. Fix: judge each program with the
-            // oracle's Engine ladder (Oracle::new(&code, tier, t, None),
-            // make(&[Pair::Engine]), settle(Pair::Engine)) and panic on
-            // Settled::Diverge. Keep run_program_with_stats only for the fused count.
-            // Found by reading; not run. (fuzz-lib-c-04)
-            if !interp.agrees_at(&direct, strength) {
-                // a Timeout on either side is the budget talking under
-                // suite load: re-check at 4x before believing it
-                if matches!(interp, Outcome::Timeout(_))
-                    || matches!(direct, Outcome::Timeout(_))
-                {
-                    let big = t * 4;
-                    let (i2, j2) = tokio::join!(
-                        run_program(&code, Mode::Interp, big),
-                        run_program(&code, Mode::Jit, big),
-                    );
-                    if i2.agrees_at(&j2, strength)
-                        || matches!(i2, Outcome::Timeout(_))
-                        || matches!(j2, Outcome::Timeout(_))
-                    {
-                        budget_skipped += 1;
-                        continue;
-                    }
+            match oracle.settle(Pair::Engine).await {
+                Settled::Agree => (),
+                Settled::Drop => dropped += 1,
+                Settled::Harness(e) => panic!("harness failure for `{code}`: {e}"),
+                Settled::Diverge(pair, a, b) => {
+                    panic!("{pair:?} diverge for `{code}`: {a:?} vs {b:?}")
                 }
-                let interp2 = run_program(&code, Mode::Interp, t).await;
-                if !interp.agrees_at(&interp2, strength) {
-                    continue; // nondeterministic — not a backend bug
-                }
-                panic!(
-                    "Interp vs Jit diverge for `{code}`: \
-                     {interp:?} vs {direct:?}"
-                );
             }
         }
-        // the live coverage number; budget skips reported beside it
-        eprintln!(
-            "sweep: {fused} regions fused across 120 programs              ({budget_skipped} skipped on budget)"
-        );
+        eprintln!("sweep: {fused} regions fused across 120 programs ({dropped} dropped)");
     }
 
     /// Every hand seed passes the check: a refused seed only ever seeds
@@ -9268,33 +9210,22 @@ mod batch_files_test {
     /// observable.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batched_files_do_not_alias() {
-        // CR claude for claude: [test-gap/medium] This test cannot fail. Both subjects
-        // are refused when checked alone: the `mod m0;` in the body gives "module
-        // test::m0 could not be found", because the driver already declares `mod m0;`
-        // itself. A refusal counts as agreement here, since `v != BatchVerdict::Other`
-        // admits BatchVerdict::Refused. So a batch child that served one subject's
-        // m0.gx to the other still passes: b over a's m0 is also refused. Fix: write
-        // the subjects as `m0::k0` and `str::len(m0::k0)`, and require
-        // BatchVerdict::Ran for both. Each of those checks AGREE (trace) alone, and b
-        // over a's m0 is refused. The module doc of files.rs shows the same refused `{
-        // mod m0; m0::f(i64:2) }` form. probe:
-        // design/review-2026-11-16/repro/fuzz-lib-c-batched-files-alias-vacuous.sh
-        // (fuzz-lib-c-03)
-        let a = "{ mod m0; m0::k0 }\n// file-v1: m0.gx\nlet k0 = i64:1\n";
-        let b = "{ mod m0; str::len(m0::k0) }\n// file-v1: m0.gx\nlet k0 = \"xy\"\n";
+        let a = "m0::k0\n// file-v1: m0.gx\nlet k0 = i64:1\n";
+        let b = "str::len(m0::k0)\n// file-v1: m0.gx\nlet k0 = \"xy\"\n";
         for progs in
             [vec![a.to_string(), b.to_string()], vec![b.to_string(), a.to_string()]]
         {
-            let mut verdicts: Vec<(usize, bool)> = Vec::new();
+            let mut verdicts: Vec<(usize, BatchVerdict)> = Vec::new();
             run_batch(&progs, Duration::from_secs(10), |i, v| {
-                verdicts.push((i, v != BatchVerdict::Other));
+                verdicts.push((i, v));
             })
             .await;
             assert_eq!(verdicts.len(), 2, "both subjects must report");
-            for (i, agreed) in verdicts {
-                assert!(
-                    agreed,
-                    "subject {i} did not agree — files aliased across the batch"
+            for (i, v) in verdicts {
+                assert_eq!(
+                    v,
+                    BatchVerdict::Ran,
+                    "subject {i} verdict was {v:?}, not Ran — files aliased across the batch"
                 );
             }
         }
@@ -9513,7 +9444,7 @@ mod fusecheck_test {
         let env = Env::default();
         let eid = ExprId::new();
         let other = ExprId::new();
-        let int = Type::Primitive(netidx::publisher::Typ::I64.into());
+        let int = Type::Primitive(netidx_value::Typ::I64.into());
         let segs = [TraceSegment {
             events: poolshark::global::GPooled::orphan(vec![
                 TraceEvent::Updated {

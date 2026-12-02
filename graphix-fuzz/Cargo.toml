@@ -20,7 +20,6 @@ compact_str = { workspace = true }
 ahash = { workspace = true }
 enumflags2 = { workspace = true }
 tokio = { workspace = true }
-netidx = { workspace = true }
 netidx-core = { workspace = true }
 netidx-value = { workspace = true }
 parking_lot = { workspace = true }

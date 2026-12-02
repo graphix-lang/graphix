@@ -14,7 +14,7 @@
 //! never(0);` (the `<-` keeps the binding unstable so fusion binds a
 //! kernel input); epoch 0 observes the canonical default.
 
-use netidx::publisher::Value;
+use netidx_value::Value;
 
 use crate::trace;
 
