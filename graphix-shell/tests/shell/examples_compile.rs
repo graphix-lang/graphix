@@ -3,24 +3,27 @@
 //! --expand` does: checked, elaborated and fused, never run. And
 //! check every ```graphix fence and REPL type readout written inline in the book.
 
+use super::common;
 use anyhow::{Context, Result, anyhow};
+use arcstr::ArcStr;
+use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
 use futures::{StreamExt, stream};
-use graphix_compiler::rt::GXRt;
 use graphix_compiler::{
-    CFlag, ExecState, Node, Saved, Scope, compile_stmt,
-    expr::{Expr, Load, Origin, parser},
-    shown_type,
+    CFlag,
+    expr::{ExprKind, Load, Origin, parser},
+    rt::{CompExp, GXConfig, GXEvent, GXHandle, GXRt, RegistrationImage},
 };
 use graphix_package::register_packages;
 use graphix_package_core::testing::renumbered;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
-use poolshark::local::LPooled;
+use poolshark::global::GPooled;
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
+use tokio::sync::{OnceCell, mpsc, oneshot};
 
 /// Every `.gx` file under `dir`, recursively, EXCEPT files that are a
 /// `mod <stem>;` submodule of a sibling — those only compile as part
@@ -64,19 +67,7 @@ async fn examples_compile() -> Result<()> {
         .map(|f| async move {
             let r = ShellBuilder::default()
                 .cache(CacheMode::Off)
-                // CR claude for claude: [test-gap/medium] The examples build without
-                // CFlag::WarningsAreErrors, so a warning the check prints still passes
-                // the gate. Example: input_vim with its Insert write made constant
-                // (`mode <- `Insert`, the trap the input page names) prints "constants
-                // in an arm do not fire", and the build returns Ok. All 129 book
-                // examples and 43 bench programs check clean under -W error today.
-                // Adding CFlag::WarningsAreErrors here costs nothing, and every warning
-                // the check knows (a constant arm write, a catch that never reads its
-                // binder, `until` without `live`) then fails the gate for the
-                // documentation corpus. probe:
-                // design/review-2026-11-16/repro/examples-tui-warning-passes-gate.sh
-                // (examples-tui-02)
-                .enable_flags(CFlag::ExpandSeq.into())
+                .enable_flags(CFlag::ExpandSeq | CFlag::WarningsAreErrors)
                 .mode(Mode::Check(Load::File(f.clone())))
                 .build()
                 .expect("building shell")
@@ -98,8 +89,10 @@ async fn examples_compile() -> Result<()> {
 }
 
 /// A ```graphix fence of a book page: its info string after `graphix`,
-/// its body, where it starts, and, for a `refused` fence followed by a
-/// transcript of the refusal, the transcript's last line.
+/// its body, where it starts, for a `refused` fence followed by a
+/// transcript of the refusal the transcript's last line, and for an
+/// accepted script followed by a `$ graphix` output fence the expected
+/// stdout lines.
 struct Fence {
     page: PathBuf,
     at: String,
@@ -107,6 +100,7 @@ struct Fence {
     tag: String,
     body: String,
     shown: Option<String>,
+    expected_output: Option<String>,
 }
 
 /// The fence a page is inside.
@@ -118,7 +112,7 @@ enum Open {
 /// A transcript's error message: its last line without the cause's
 /// number, if it shows an error.
 fn shown_error(transcript: &str) -> Option<String> {
-    if !transcript.contains("Error:") {
+    if !transcript.contains("Error:") && !transcript.contains("error:") {
         return None;
     }
     let last = transcript.lines().rev().find(|l| !l.trim().is_empty())?.trim();
@@ -126,11 +120,59 @@ fn shown_error(transcript: &str) -> Option<String> {
     Some(msg.map_or(last, |(_, m)| m).to_string())
 }
 
-/// The ```graphix fences a page holds, in order, each with the error
-/// transcript written after it, if any.
-fn page_fences(page: &Path, text: &str, fences: &mut Vec<Fence>) {
+/// Expected stdout lines from a non-error `$ graphix ...` output fence.
+fn shown_output(transcript: &str) -> Option<String> {
+    if transcript.contains("Error:") {
+        return None;
+    }
+    let mut lines = transcript.lines();
+    let first = lines.find(|l| !l.trim().is_empty())?;
+    if !first.trim_start().starts_with("$ graphix") {
+        return None;
+    }
+    let rest: Vec<&str> = lines.collect();
+    Some(rest.join("\n").trim().to_string())
+}
+
+/// Error message shown under a refused REPL transcript line: either the
+/// last `N: <msg>` line of a `Caused by:` block, or the text after
+/// `error: ... ` / `error: ` with wrapped continuation lines joined.
+fn shown_repl_error(lines: &[&str]) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    if lines.iter().any(|l| l.trim() == "Caused by:") {
+        let joined = lines.join("\n");
+        return shown_error(&joined);
+    }
+    let first = lines[0]
+        .strip_prefix("error: ... ")
+        .or_else(|| lines[0].strip_prefix("Error: ... "))
+        .or_else(|| lines[0].strip_prefix("error: "))
+        .or_else(|| lines[0].strip_prefix("Error: "))?;
+    let mut msg = String::from(first.trim());
+    for line in &lines[1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        msg.push(' ');
+        msg.push_str(trimmed);
+    }
+    Some(msg)
+}
+
+/// The ```graphix fences a page holds, in order, each with the error or
+/// output transcript written after it, if any. When `bare` is `Some`,
+/// every opening fence with no info string is recorded in it.
+fn page_fences(
+    page: &Path,
+    text: &str,
+    fences: &mut Vec<Fence>,
+    mut bare: Option<&mut Vec<String>>,
+) {
     let mut open: Option<Open> = None;
-    let mut refused: Option<usize> = None;
+    let mut prev: Option<usize> = None;
     for (n, line) in text.lines().enumerate() {
         // an opening fence's info string holds no backtick (CommonMark):
         // "```x```" is inline code
@@ -147,34 +189,35 @@ fn page_fences(page: &Path, text: &str, fences: &mut Vec<Fence>) {
                         tag: tag.trim().to_string(),
                         body: String::new(),
                         shown: None,
+                        expected_output: None,
                     }),
-                    // CR claude for claude: [test-gap/low] A fence opened with a bare
-                    // ``` is `Open::Other` and is never checked, though some hold
-                    // programs. book/src/udt/polymorphic.md has three (its FoodKind,
-                    // Point3 and refused Point3 examples) and udt/variants.md has one.
-                    // They have drifted. The page shows `{x: 1, y: 1, z: 3.14}` where
-                    // the program prints `{x: 1.0, y: 1.0, z: 3.14}`. It shows
-                    // `Point3<'a: [Int, Real]> does not contain {x: string, ..}` where
-                    // the check says `Point3<'a: unbound within Number> does not
-                    // contain { x: string, .. }`. Tag them: `graphix`,
-                    // `graphix,refused` with its transcript, or `graphix,ignore`. Then
-                    // have `page_fences` require an info string on every opening fence
-                    // (`text` for output and transcripts), so the next untagged program
-                    // is reported. probe:
-                    // design/review-2026-11-16/repro/tests-shell-compiler-b-untagged-fences.sh
-                    // (tests-shell-compiler-b-03)
-                    None => Open::Other(String::new()),
+                    None => {
+                        if line.trim_start_matches('`').trim().is_empty()
+                            && let Some(bare) = bare.as_deref_mut()
+                        {
+                            bare.push(format!("{}:{}", page.display(), n + 1));
+                        }
+                        Open::Other(String::new())
+                    }
                 })
             }
             (Some(_), true) => match open.take() {
                 Some(Open::Graphix(f)) => {
-                    refused = matches!(Claim::of(&f.tag), Claim::Refused)
-                        .then_some(fences.len());
+                    prev = Some(fences.len());
                     fences.push(f)
                 }
                 Some(Open::Other(body)) => {
-                    if let Some(i) = refused.take() {
-                        fences[i].shown = shown_error(&body)
+                    if let Some(i) = prev.take() {
+                        match Claim::of(&fences[i].tag) {
+                            Claim::Refused => fences[i].shown = shown_error(&body),
+                            Claim::Accepted
+                                if !fences[i].body.contains('〉')
+                                    && !fences[i].body.contains("{{#include") =>
+                            {
+                                fences[i].expected_output = shown_output(&body)
+                            }
+                            _ => (),
+                        }
                     }
                 }
                 None => (),
@@ -187,14 +230,18 @@ fn page_fences(page: &Path, text: &str, fences: &mut Vec<Fence>) {
     }
 }
 
-fn book_fences(dir: &Path, fences: &mut Vec<Fence>) -> Result<()> {
+fn book_fences(
+    dir: &Path,
+    fences: &mut Vec<Fence>,
+    mut bare: Option<&mut Vec<String>>,
+) -> Result<()> {
     for e in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
         let p = e?.path();
         if p.is_dir() {
-            book_fences(&p, fences)?;
+            book_fences(&p, fences, bare.as_deref_mut())?;
         } else if p.extension().is_some_and(|x| x == "md") {
             let text = fs::read_to_string(&p)?;
-            page_fences(&p, &text, fences);
+            page_fences(&p, &text, fences, bare.as_deref_mut());
         }
     }
     Ok(())
@@ -206,6 +253,19 @@ async fn check(text: &str) -> Result<Result<()>> {
     parser::parse(Origin::unspecified(text))?;
     Ok(ShellBuilder::default()
         .cache(CacheMode::Off)
+        .mode(Mode::Check(Load::Text(text.into())))
+        .build()
+        .expect("building shell")
+        .check()
+        .await)
+}
+
+/// Full build (`CFlag::ExpandSeq`: check, elaborate and fuse) on `text`.
+async fn check_expand(text: &str) -> Result<Result<()>> {
+    parser::parse(Origin::unspecified(text))?;
+    Ok(ShellBuilder::default()
+        .cache(CacheMode::Off)
+        .enable_flags(CFlag::ExpandSeq.into())
         .mode(Mode::Check(Load::Text(text.into())))
         .build()
         .expect("building shell")
@@ -249,125 +309,115 @@ impl Claim {
     }
 }
 
+/// A paused runtime compiling REPL lines through `GX::compile` with the
+/// shell's REPL flags (`CFlag::ReplaceImports`) and formatting `-:` with
+/// `graphix_lsp::display_type`.
 struct Repl {
-    ctx: ExecState,
-    scope: Scope,
-    nodes: LPooled<Vec<Node>>,
+    gx: GXHandle,
+    _rx: mpsc::Receiver<GPooled<Vec<GXEvent>>>,
+    held: Vec<CompExp>,
+    output: Option<CompExp>,
+}
+
+async fn repl_root_image() -> Result<Bytes> {
+    static IMAGE: OnceCell<Bytes> = OnceCell::const_new();
+    IMAGE
+        .get_or_try_init(|| async {
+            let (tx, _rx) = mpsc::channel(1);
+            let (image_tx, image_rx) = oneshot::channel();
+            let mut ctx = GXRt::new_state()?;
+            let packages = graphix_shell::stdlib_packages();
+            let (resolver, root) =
+                register_packages(&mut ctx, packages.iter().map(|p| &**p))?;
+            GXConfig::builder(ctx, tx)
+                .root(root)
+                .resolvers(vec![resolver])
+                .flags(CFlag::ReplaceImports | CFlag::FusionDisabled)
+                .registration(RegistrationImage::save(image_tx))
+                .build()?
+                .compile()
+                .await?;
+            image_rx.await.context("REPL root compile sent no image")?
+        })
+        .await
+        .cloned()
 }
 
 impl Repl {
     async fn new() -> Result<Self> {
+        let image = repl_root_image().await?;
+        let (tx, rx) = mpsc::channel(64);
         let mut ctx = GXRt::new_state()?;
         let packages = graphix_shell::stdlib_packages();
         let (resolver, root) =
             register_packages(&mut ctx, packages.iter().map(|p| &**p))?;
-        let resolvers = std::sync::Arc::from([resolver]);
-        let mut repl = Self { ctx, scope: Scope::root(), nodes: LPooled::take() };
-        for e in parser::parse(Origin::unspecified(&root))?.iter() {
-            let e = e.resolve_modules(&resolvers, None).await?;
-            repl.statement(e)?;
-        }
-        Ok(repl)
+        let gx = GXConfig::builder(ctx, tx)
+            .root(root)
+            .resolvers(vec![resolver])
+            .flags(CFlag::ReplaceImports | CFlag::FusionDisabled)
+            .registration(RegistrationImage::load(image))
+            .paused(true)
+            .build()?
+            .start()
+            .await?;
+        Ok(Self { gx, _rx: rx, held: Vec::new(), output: None })
     }
 
-    fn statement(&mut self, e: Expr) -> Result<CompactString> {
-        // CR claude for claude: [structure/low] `Repl` re-implements the shell's REPL
-        // and drifts from it. `GX::compile` compiles each line under the session's
-        // flags, which in `Mode::Repl` hold `CFlag::ReplaceImports`. It also resolves
-        // the line's modules, prunes the last batch's `<-` targets from static
-        // resolution and opens a block-type load. The shell prints `-:` through
-        // formatting this file copies. Here each input compiles under `CheckOnly |
-        // FusionDisabled` alone. So `〉use array::len`, `〉use str::len`, `〉len("abc")`,
-        // which the REPL answers `-: i64`, is refused here as "`len` is already
-        // imported". A transcript that depends on the other steps is judged by rules
-        // the REPL does not apply. Compile with the REPL's flags, and move
-        // `GX::compile`'s per-line loop and the shell's readout into functions both
-        // call. probe:
-        // design/review-2026-11-16/repro/tests-shell-compiler-b-gate-repl-flags.sh
-        // (tests-shell-compiler-b-04)
-        let (n, scope) = compile_stmt(
-            &mut self.ctx.view(),
-            CFlag::CheckOnly | CFlag::FusionDisabled,
-            &self.scope,
-            e,
-        )?;
+    async fn input(&mut self, text: &str) -> Result<CompactString> {
+        // Release the previous displayed expression before compiling the next
+        // input, matching `graphix-shell`'s REPL loop.
+        self.output = None;
+        let res = self.gx.compile(ArcStr::from(text)).await?;
+        let mut exprs: Vec<CompExp> = res.exprs.into_iter().collect();
         let shown =
-            graphix_lsp::display_type(&shown_type(&self.ctx.env, &self.scope, &n));
-        self.scope = scope;
-        self.nodes.push(n);
-        Ok(shown)
-    }
-
-    fn input(&mut self, text: &str) -> Result<CompactString> {
-        let exprs = parser::parse(Origin::unspecified(text))?;
-        let saved = Saved::take(&mut self.ctx);
-        let scope = self.scope.clone();
-        let before = self.nodes.len();
-        let mut shown = CompactString::default();
-        for e in exprs.iter() {
-            match self.statement(e.clone()) {
-                Ok(t) => shown = t,
-                Err(e) => {
-                    for mut node in self.nodes.drain(before..).rev() {
-                        node.delete(&mut self.ctx.view());
-                    }
-                    self.scope = scope;
-                    saved.restore(&mut self.ctx);
-                    return Err(e);
-                }
-            }
+            exprs.last().map(|e| graphix_lsp::display_type(&e.typ)).unwrap_or_default();
+        if exprs.last().is_some_and(|e| e.output) {
+            self.output = exprs.pop();
         }
+        self.held.extend(exprs);
         Ok(shown)
     }
 
-    fn transcript(&mut self, text: &str) -> Result<()> {
+    async fn transcript(&mut self, text: &str) -> Result<()> {
         let mut lines = text.lines().peekable();
         while let Some(line) = lines.next() {
             let Some(input) = line.strip_prefix('〉') else { continue };
             let mut shown = None;
-            // CR claude for claude: [test-gap/medium] A transcript's refusal is checked
-            // only for refusing. The message on the page's `error:` line is dropped,
-            // whereas a `refused` fence's transcript must match (`shown_error`).
-            // book/src/functions/polymorphism.md's `eq(v, v)` shows "'a must be
-            // Discernible, but [..] holds ..". The check now says "[..] must be
-            // Discernible here, but it holds ..", and the gate is green. An input
-            // refused for a reason other than the one the page shows passes too. Keep
-            // the shown message (the text after `error: ... ` with its wrapped lines
-            // joined, or the last `N: ` line) and require the refusal's `{e:#}` to
-            // contain it, then update the page. probe:
-            // design/review-2026-11-16/repro/tests-shell-compiler-b-repl-refusal-text.sh
-            // (tests-shell-compiler-b-01)
-            let mut refused = false;
+            let mut error_lines = Vec::new();
+            let mut in_error = false;
             while let Some(line) = lines.next_if(|l| !l.starts_with('〉')) {
                 if let Some(typ) = line.strip_prefix("-:") {
                     shown = Some(typ.trim());
                 }
                 // a refusal's message, never a value that is an error
-                refused |= line.starts_with("Error: ") || line.starts_with("error: ");
+                if line.starts_with("Error: ") || line.starts_with("error: ") {
+                    in_error = true;
+                }
+                if in_error {
+                    error_lines.push(line);
+                }
             }
-            let result = self.input(input);
+            let expected_err = shown_repl_error(&error_lines);
+            let result = self.input(input).await;
             if let Some(shown) = shown {
                 let actual = result.with_context(|| format_compact!("input {input}"))?;
                 anyhow::ensure!(
                     renumbered(&actual) == renumbered(shown),
                     "input {input}: the page shows -: {shown}, the check says -: {actual}"
                 );
-            // CR claude for claude: [test-gap/low] When a transcript shows a refused
-            // input, this checks only that the input is refused, never the message. A
-            // `refused` fence's message is compared through `shown_error`. Two book
-            // transcripts have drifted unnoticed: fundamental_types.md shows `in:
-            // i64:1` for `!1` (the printer now writes `1`), and polymorphism.md shows
-            // `'a must be Discernible, but ...` for `eq(v, v)` (now `[..] must be
-            // Discernible here, but it holds ...`). Compare the transcript's last line,
-            // after its `N: ` or `error: ... ` prefix, with the error chain as
-            // `fence_failure` does for a refused fence, and fix the two pages. probe:
-            // design/review-2026-11-16/repro/book-core-transcript-messages.sh
-            // (book-core-05)
-            } else if refused {
-                anyhow::ensure!(
-                    result.is_err(),
-                    "input {input}: the page shows a refusal, but the check accepts it"
-                );
+            } else if let Some(expected) = expected_err {
+                match result {
+                    Ok(_) => anyhow::bail!(
+                        "input {input}: the page shows a refusal, but the check accepts it"
+                    ),
+                    Err(e) => {
+                        let actual = format!("{e:#}");
+                        anyhow::ensure!(
+                            actual.contains(&expected),
+                            "input {input}: the page shows `{expected}`, the check says {actual}"
+                        );
+                    }
+                }
             } else {
                 result.with_context(|| format_compact!("input {input}"))?;
             }
@@ -378,18 +428,26 @@ impl Repl {
 
 impl Drop for Repl {
     fn drop(&mut self) {
-        for mut node in self.nodes.drain(..).rev() {
-            node.delete(&mut self.ctx.view());
-        }
+        self.output = None;
+        self.held.clear();
+        self.gx.abort();
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn transcript_type_readouts_are_checked() -> Result<()> {
     let mut repl = Repl::new().await?;
-    repl.transcript("〉let x = 1\n〉x\n-: i64\n1\n")?;
-    let error = repl.transcript("〉x\n-: string\n1\n").unwrap_err();
+    repl.transcript("〉let x = 1\n〉x\n-: i64\n1\n").await?;
+    // REPL sessions compile with CFlag::ReplaceImports, so replacing an import succeeds.
+    repl.transcript("〉use array::len\n〉use str::len\n〉len(\"abc\")\n-: i64\n3\n")
+        .await?;
+    let error = repl.transcript("〉x\n-: string\n1\n").await.unwrap_err();
     assert!(error.to_string().contains("the page shows -: string"));
+    let stale_err = repl
+        .transcript("〉let bad: i64 = \"a\"\nerror: ... completely wrong reason\n")
+        .await
+        .unwrap_err();
+    assert!(stale_err.to_string().contains("the page shows `completely wrong reason`"));
     assert_eq!(renumbered("('_123, '_123, '_456)"), "('_0, '_0, '_1)");
     assert_ne!(renumbered("('_123, '_123)"), renumbered("('_1, '_2)"));
     Ok(())
@@ -403,7 +461,7 @@ async fn refused_fences_need_a_transcript() -> Result<()> {
     let body = "let x: i64 = \"a\";\nx\n";
     let fence = "```graphix,refused\nlet x: i64 = \"a\";\nx\n```\n";
     let mut fences = vec![];
-    page_fences(Path::new("page.md"), fence, &mut fences);
+    page_fences(Path::new("page.md"), fence, &mut fences, None);
     assert_eq!(fences.len(), 1);
     let missing = fence_failure(&fences[0])
         .await
@@ -412,34 +470,40 @@ async fn refused_fences_need_a_transcript() -> Result<()> {
 
     let msg = check(body).await?.unwrap_err().root_cause().to_string();
     let page = format!(
-        "{fence}\n```\n$ graphix test.gx\nError: in file test.gx\n\nCaused by:\n    0: {msg}\n```\n"
+        "{fence}\n```text\n$ graphix test.gx\nError: in file test.gx\n\nCaused by:\n    0: {msg}\n```\n"
     );
     let mut fences = vec![];
-    page_fences(Path::new("page.md"), &page, &mut fences);
+    page_fences(Path::new("page.md"), &page, &mut fences, None);
     assert_eq!(fences.len(), 1);
     assert_eq!(fences[0].shown.as_deref(), Some(msg.as_str()));
     assert_eq!(fence_failure(&fences[0]).await, None);
 
     let page = page.replace(msg.as_str(), "string does not contain i64");
     let mut fences = vec![];
-    page_fences(Path::new("page.md"), &page, &mut fences);
+    page_fences(Path::new("page.md"), &page, &mut fences, None);
     let stale = fence_failure(&fences[0]).await.expect("a stale transcript is reported");
     assert!(stale.contains("the page shows"), "{stale}");
     Ok(())
 }
 
 /// A line of inline code between triple backticks opens no fence, so the
-/// fences after it pair as written.
+/// fences after it pair as written, while a bare opening fence is reported.
 #[test]
 fn inline_code_opens_no_fence() {
     let page = "```(1, w, _)```\n\n```graphix,refused\nlet x: i64 = \"a\";\nx\n```\n\n\
-                ```\nError: in file test.gx\n    0: no\n```\n";
+                ```text\nError: in file test.gx\n    0: no\n```\n";
     let mut fences = vec![];
-    page_fences(Path::new("page.md"), page, &mut fences);
+    let mut bare = vec![];
+    page_fences(Path::new("page.md"), page, &mut fences, Some(&mut bare));
     assert_eq!(fences.len(), 1);
+    assert!(bare.is_empty(), "{bare:?}");
     assert_eq!(fences[0].tag, ",refused");
     assert_eq!(fences[0].body, "let x: i64 = \"a\";\nx\n");
     assert_eq!(fences[0].shown.as_deref(), Some("no"));
+
+    let untagged = "```\nlet x = 1\n```\n";
+    page_fences(Path::new("page.md"), untagged, &mut fences, Some(&mut bare));
+    assert_eq!(bare, ["page.md:1"]);
 }
 
 /// One line of a `cases` fence.
@@ -465,17 +529,7 @@ impl<'a> Case<'a> {
         // a parse error is a refusal too, of a program written wrong on purpose
         let verdict = |r: Result<Result<()>>| r.and_then(|r| r).err();
         match self {
-            // CR claude for claude: [test-gap/low] An `ok` case is judged by the check
-            // alone: `check` runs Mode::Check without CFlag::ExpandSeq, which adds
-            // CheckOnly, so the program is never elaborated or fused. An `ok` line the
-            // build refuses (elaboration refusing what the check accepted, a
-            // type-system bug by CLAUDE.md) or fusion panics on would pass the gate,
-            // while the book's example files are built with ExpandSeq. Judge an
-            // accepted case with the same ExpandSeq build examples_compile uses. All
-            // 351 ok lines build and agree under graphix-fuzz check today, so this is a
-            // gap, not a live failure. Found by running every ok line through `graphix
-            // --expand`; not run as a test. (lang-skill-06)
-            Case::Accepted(program) => verdict(check(program).await),
+            Case::Accepted(program) => verdict(check_expand(program).await),
             Case::Refused { text, program } => match verdict(check(program).await) {
                 None => Some(anyhow!("the case says refused, but the check accepts it")),
                 Some(e) if !format!("{e:#}").contains(text) => {
@@ -507,8 +561,9 @@ async fn case_failures(f: &Fence) -> Option<String> {
 }
 
 /// Why the page's claim about `f` is false, if it is false: the fence
-/// must hold what its tag says, and a `refused` fence must show which
-/// refusal.
+/// must hold what its tag says, a `refused` fence must show which
+/// refusal, and a standalone script followed by a `$ graphix` output
+/// fence must produce those printed lines.
 async fn fence_failure(f: &Fence) -> Option<String> {
     let failed = match Claim::of(&f.tag) {
         Claim::Nothing => return None,
@@ -517,19 +572,48 @@ async fn fence_failure(f: &Fence) -> Option<String> {
         Claim::Fragment => parser::parse(Origin::unspecified(&f.body)).err(),
         Claim::ReplSetup => return None,
         Claim::Accepted if f.body.contains('〉') => return None,
-        // CR claude for claude: [test-gap/low] An accepted fence is only checked, never
-        // run. So the outputs the book prints after one (the `$ graphix test.gx`
-        // blocks: connect.md's 0..10, select.md's 42/15/7 and its slice, struct,
-        // variant and or-pattern outputs, semantics.md's `4` and `5 3 2`, labeled.md's
-        // 84, use.md's map output) and every transcript's value lines are pinned by
-        // nothing. No other test pins them either. A change to connect queuing, select
-        // firing or printing would leave them wrong with this gate green. For an
-        // untagged fence whose next plain fence starts with `$ graphix` and shows no
-        // `Error:`, run the program through the shell (as `common::graphix` does in the
-        // shell tests) and compare its printed lines. Skip fences that subscribe to
-        // netidx. Found by reading; not run. (book-core-06)
         Claim::Accepted => match check(&f.body).await {
-            Ok(r) => r.err(),
+            Ok(Ok(())) => match f.expected_output.as_deref() {
+                Some(expected) if !f.body.contains("sys::net::") => {
+                    let produces_output = parser::parse(Origin::unspecified(&f.body))
+                        .ok()
+                        .and_then(|es| es.last().cloned())
+                        .is_some_and(|e| !matches!(e.kind, ExprKind::Bind(_)));
+                    if !produces_output {
+                        None
+                    } else {
+                        let wrapped = format!(
+                            "let book_out = {{\nnull;\n{}\n}};\n\
+                             sys::exit(sys::time::after_idle(duration: 100.ms, any(book_out ~ 0, 0)));\n\
+                             book_out\n",
+                            f.body
+                        );
+                        let ran = tokio::task::spawn_blocking(move || {
+                            let dir = tempfile::tempdir().expect("tempdir");
+                            common::graphix(dir.path(), &wrapped, &["--no-cache"], &[])
+                        })
+                        .await
+                        .expect("graphix task");
+                        if !ran.status.success() {
+                            Some(anyhow!(
+                                "script exited with {}: {}",
+                                ran.status,
+                                ran.stderr.trim()
+                            ))
+                        } else if ran.stdout.trim() != expected.trim() {
+                            Some(anyhow!(
+                                "output mismatch:\n  page shows:\n{}\n  graphix printed:\n{}",
+                                expected.trim(),
+                                ran.stdout.trim()
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            },
+            Ok(Err(e)) => Some(e),
             Err(e) => Some(e),
         },
         Claim::Refused => match check(&f.body).await {
@@ -556,7 +640,7 @@ async fn cases_fences_judge_each_line() -> Result<()> {
         let page = format!("```graphix,cases\n{body}\n```\n");
         async move {
             let mut fences = vec![];
-            page_fences(Path::new("page.md"), &page, &mut fences);
+            page_fences(Path::new("page.md"), &page, &mut fences, None);
             assert_eq!(fences.len(), 1);
             fence_failure(&fences[0]).await
         }
@@ -582,7 +666,7 @@ async fn cases_fences_judge_each_line() -> Result<()> {
 async fn design_cases_check() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../design");
     let mut fences = vec![];
-    book_fences(&root, &mut fences)?;
+    book_fences(&root, &mut fences, None)?;
     fences.retain(|f| matches!(Claim::of(&f.tag), Claim::Cases));
     assert!(
         fences.len() >= 9,
@@ -610,7 +694,7 @@ async fn design_cases_check() -> Result<()> {
 async fn skill_fences_check() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide/skills/graphix-lang");
     let mut fences = vec![];
-    book_fences(&root, &mut fences)?;
+    book_fences(&root, &mut fences, None)?;
     let cases =
         fences.iter().filter(|f| matches!(Claim::of(&f.tag), Claim::Cases)).count();
     assert!(cases >= 20, "the skill looks wrong: only {cases} cases fences");
@@ -630,20 +714,28 @@ async fn skill_fences_check() -> Result<()> {
 }
 
 /// Every ```graphix fence in the book holds what its tag claims
-/// ([`Claim`]); an `{{#include}}` is checked where the file lives.
+/// ([`Claim`]), and every opening fence carries an info string; an
+/// `{{#include}}` is checked where the file lives.
 #[tokio::test(flavor = "multi_thread")]
 async fn book_fences_check() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../book/src");
     let mut fences = vec![];
-    book_fences(&root, &mut fences)?;
+    let mut bare = vec![];
+    book_fences(&root, &mut fences, Some(&mut bare))?;
     assert!(fences.len() >= 400, "book looks wrong: only {} fences", fences.len());
-    let mut failures: Vec<String> = stream::iter(fences.iter())
-        .filter(|f| std::future::ready(!f.body.contains("{{#include")))
-        .map(|f| fence_failure(f))
-        .buffer_unordered(8)
-        .filter_map(|r| async move { r })
-        .collect()
-        .await;
+    let mut failures: Vec<String> = bare
+        .into_iter()
+        .map(|at| format!("{at}: opening ``` fence has no info string"))
+        .collect();
+    failures.extend(
+        stream::iter(fences.iter())
+            .filter(|f| std::future::ready(!f.body.contains("{{#include")))
+            .map(|f| fence_failure(f))
+            .buffer_unordered(8)
+            .filter_map(|r| async move { r })
+            .collect::<Vec<_>>()
+            .await,
+    );
     let mut page = None;
     let mut repl = None;
     for f in &fences {
@@ -659,9 +751,9 @@ async fn book_fences_check() -> Result<()> {
         }
         let repl = repl.as_mut().unwrap();
         let result = if setup {
-            repl.input(&f.body).map(|_| ())
+            repl.input(&f.body).await.map(|_| ())
         } else {
-            repl.transcript(&f.body)
+            repl.transcript(&f.body).await
         };
         if let Err(e) = result {
             failures.push(format!("{}: {e:#}", f.at));
