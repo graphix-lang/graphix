@@ -1029,3 +1029,297 @@ run!(
     prints(r#"["A", i64:7]"#);
     FuseExpect::Jit
 );
+
+// Dynamic module in a function body whose sig declares a trait is refused at check time.
+
+run!(
+    dynamic_module_sig_trait_in_function_body_refused,
+    r#"{
+    let mk = |x: i64| {
+        let st = mod m dynamic {
+            sig { trait Sh { val sh: fn(self) -> i64 } };
+            source "let y = 1"
+        };
+        select st { _ => x }
+    };
+    mk(1)
+}"#,
+    refused("trait Sh is in a function body");
+    FuseExpect::None
+);
+
+// Generic body-private type aliases resolve when checking a module's interface.
+
+run!(
+    static_module_generic_body_private_alias_in_val_fn,
+    prints("[i64:0, i64:1]"),
+    "/test.gx" => r#"mod m; let result = (m::f([1, 2]), m::g(["a"]))"#,
+    "/test/m.gxi" => "val f: fn(x: Array<'a>) -> i64; val g: fn(x: Array<'a>) -> i64",
+    "/test/m.gx" => "type Inner<'a> = Array<'a>; type V<'a> = Inner<'a>; let f = |x: V<'a>| 0; let g: fn(x: V<'a>) -> i64 = |x| 1"
+);
+
+run!(
+    dynamic_module_generic_body_private_alias_in_val_fn,
+    r#"{
+    let st = mod m dynamic {
+        sig {
+            val f: fn(x: Array<'a>) -> i64;
+            val g: fn(x: Array<'a>) -> i64
+        };
+        source "type Inner<'a> = Array<'a>; type V<'a> = Inner<'a>; let f = |x: V<'a>| 0; let g: fn(x: V<'a>) -> i64 = |x| 1"
+    };
+    select st {
+        error as e => never(dbg(e)),
+        null as _ => (m::f([1, 2]), m::g(["a"]))
+    }
+}"#,
+    prints("[i64:0, i64:1]");
+    FuseExpect::None
+);
+
+run!(
+    static_module_generic_body_private_alias_shadowing_outer,
+    is(Value::I64(7)),
+    "/test.gx" => "type V<'a> = List<'a>; mod m; let result = m::f([1, 2])",
+    "/test/m.gxi" => "val f: fn(x: Array<'a>) -> i64",
+    "/test/m.gx" => "type V<'a> = Array<'a>; let f = |x: V<'a>| 7"
+);
+
+// A `use` whose leading segment another `use` in the same block binds resolves through that import.
+
+run!(
+    use_prefix_defers_to_later_use_binding_same_name,
+    prints("[i64:2, i64:2]"),
+    "/test.gx" => r#"
+        mod a;
+        mod b;
+        let result = (
+            { use b::x; use a::b; x },
+            { use b::*; use a::b; x }
+        )
+    "#,
+    "/test/b.gx" => "let x = 1",
+    "/test/a.gx" => "mod b",
+    "/test/a/b.gx" => "let x = 2"
+);
+
+// Same-named different definitions in a signature mismatch are told apart.
+
+run!(
+    dynamic_module_sig_mismatch_same_name_abstract_tells_apart,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("the two C are different definitions")),
+    "/test.gx" => r#"
+        type C = Abstract<i64>;
+        let st = mod foo dynamic {
+            sig {
+                use super::C;
+                val f: fn(x: C) -> C
+            };
+            source "let f = { type C = Abstract<string>; |x: C| -> C x }"
+        };
+        let result = select st {
+            error as e => select e.0 { `DynamicLoadError(msg) => msg },
+            null as _ => never()
+        }
+    "#
+);
+
+run!(
+    static_module_sig_mismatch_same_name_abstract_tells_apart,
+    refused("the two C are different definitions"),
+    "/test.gx" => "type C = Abstract<i64>; mod foo; let result = 1",
+    "/test/foo.gxi" => "use super::C; val f: fn(x: C) -> C",
+    "/test/foo.gx" => r#"type C = Abstract<string>; let f = |x: C| C("s")"#
+    ; FuseExpect::None
+);
+
+// A duplicate impl fulfilling an interface declaration is sited at the second impl in `.gx`.
+
+run!(
+    duplicate_impl_of_interface_sited_at_second_impl,
+    |v: Result<&Value>| matches!(v, Err(e) if {
+        let s = format!("{e:#}");
+        s.contains("impl T for i64 is implemented twice (first at line: 1, column: 1)")
+            && s.contains("at: line: 2, column: 1 in module /test/m, in: impl T for i64 { let f = |x| x + 1 }")
+    }),
+    "/test.gx" => "mod m; let result = 1",
+    "/test/m.gxi" => "trait T { val f: fn(self) -> i64 }; impl T for i64",
+    "/test/m.gx" => "impl T for i64 { let f = |x| x };\nimpl T for i64 { let f = |x| x + 1 }"
+    ; FuseExpect::None
+);
+
+// Constructor-trait impl heads reject union aliases, bare parameter aliases and overlapping ADTs.
+
+run!(
+    constructor_trait_impl_for_union_alias_refused,
+    r#"{
+    type Opt<'a> = ['a, null];
+    trait Ctor { val f: fn(self<'a>) -> i64 };
+    impl Ctor for Opt<'_> { let f = |x| 1 };
+    1
+}"#,
+    refused("a union is never an implementation target");
+    FuseExpect::None
+);
+
+run!(
+    constructor_trait_impl_for_bare_param_alias_refused,
+    r#"{
+    type Id<'a> = 'a;
+    trait Ctor { val f: fn(self<'a>) -> i64 };
+    impl Ctor for Id<'_> { let f = |x| 1 };
+    1
+}"#,
+    refused("a bare type parameter is not an implementation target");
+    FuseExpect::None
+);
+
+run!(
+    constructor_trait_impl_for_overlapping_adt_aliases_refused,
+    r#"{
+    type A<'a> = [`X('a), `Y];
+    type B<'a> = [`X('a), `Z];
+    trait Ctor { val f: fn(self<'a>) -> i64 };
+    impl Ctor for A<'_> { let f = |x| 1 };
+    impl Ctor for B<'_> { let f = |x| 2 };
+    1
+}"#,
+    refused("conflicting implementation");
+    FuseExpect::None
+);
+
+// Impl head constraints reject invalid bounds (quantified fn types and nested trait-as-type).
+
+run!(
+    impl_head_constraint_quantified_fn_refused,
+    r#"{
+    trait T { val f: fn(self) -> i64 };
+    impl<'a: fn<'b: Number>(x: 'b) -> 'b> T for Array<'a> { let f = |xs| 1 };
+    1
+}"#,
+    refused("a function type with type variables of its own");
+    FuseExpect::None
+);
+
+run!(
+    impl_head_constraint_nested_trait_as_type_refused,
+    r#"{
+    trait Show { val show: fn(self) -> string };
+    trait T { val f: fn(self) -> i64 };
+    impl<'k: Array<Show>> T for Map<'k, i64> { let f = |m| 1 };
+    1
+}"#,
+    refused("trait Show used as a type: a trait is a bound");
+    FuseExpect::None
+);
+
+// `#[pure]` / `#[sync]` trait methods report clear diagnostics for non-lambdas and impure lambdas.
+
+run!(
+    pure_trait_method_non_lambda_names_method_trait_and_remedy,
+    r#"{
+    type W = Abstract<i64>;
+    let show = |w: W| w.0;
+    trait Show { #[pure] val fmt: fn(self) -> i64 };
+    impl Show for W { let fmt = show };
+    1
+}"#,
+    |v: Result<&Value>| matches!(v, Err(e) if {
+        let s = format!("{e:#}");
+        s.contains("method fmt of trait Show requires #[pure]")
+            && s.contains("|s| show(s)")
+    });
+    FuseExpect::None
+);
+
+run!(
+    pure_trait_default_non_lambda_names_method_and_trait,
+    r#"{
+    trait Show { #[pure] val fmt: fn(self) -> i64 = { let c = 1; |s| c } };
+    1
+}"#,
+    refused("method fmt of trait Show requires #[pure]");
+    FuseExpect::None
+);
+
+run!(
+    pure_trait_method_impure_lambda_names_method_trait_and_site,
+    r#"{
+    type W = Abstract<i64>;
+    trait Show { #[pure] val fmt: fn(self) -> i64 };
+    impl Show for W {
+        let fmt = |w: W| count(w.0)
+    };
+    1
+}"#,
+    |v: Result<&Value>| matches!(v, Err(e) if {
+        let s = format!("{e:#}");
+        s.contains("method fmt of trait Show requires #[pure]: this function is not a pure function")
+            && s.contains("line: 5")
+    });
+    FuseExpect::None;
+    build_only
+);
+
+// A dynamic module declared inside a function body blames the module declaration when a load writes an impl.
+
+run!(
+    dynamic_module_in_fn_body_loading_impl_blames_module,
+    r#"{
+    trait T { val f: fn(self) -> i64 };
+    let mk = |x: i64| {
+        let st = mod m dynamic {
+            sig { val y: i64 };
+            source "type W = Abstract<i64>; impl T for W { let f = |w| w.0 }; let y = 1"
+        };
+        select st {
+            error as e => select e.0 { `DynamicLoadError(msg) => msg },
+            null as _ => never()
+        }
+    };
+    mk(1)
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("is in a dynamic module declared inside a function body"))
+);
+
+// Redeclaring a constructor-trait impl while a live function keeps the old impl succeeds.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redeclared_constructor_trait_impl_with_kept_impl_succeeds() -> Result<()> {
+    use arcstr::literal;
+    use graphix_package_core::testing::{Mode, fixture_runtime, next_update};
+
+    let (ctx, mut rx) =
+        fixture_runtime([], crate::TEST_REGISTER, Mode::Interp, |_| {}).await?;
+    let _t = ctx
+        .rt
+        .compile(literal!(
+            "trait MyMap { val map: fn(self<'a>, f: fn(x: 'a) -> 'b) -> self<'b> }"
+        ))
+        .await?;
+    let im1 = ctx
+        .rt
+        .compile(literal!(
+            "impl MyMap for Array<'_> { let map = |xs, f| array::map(xs, f) }"
+        ))
+        .await?;
+    let _keep = ctx
+        .rt
+        .compile(literal!("let keep_old = |xs: Array<i64>| MyMap::map(xs, |x| x + 1)"))
+        .await?;
+    drop(im1);
+    let im2 = ctx
+        .rt
+        .compile(literal!(
+            "impl MyMap for Array<'_> { let map = |xs, f| array::map(xs, f) }; MyMap::map([1, 2], |x| x + 10)"
+        ))
+        .await?;
+    let out_id = im2.exprs.last().unwrap().id;
+    let v = next_update(&ctx.rt, &mut rx, out_id).await?;
+    assert_eq!(v.to_string(), "[i64:11, i64:12]");
+    drop(im2);
+    drop(_keep);
+    drop(_t);
+    ctx.shutdown().await;
+    Ok(())
+}

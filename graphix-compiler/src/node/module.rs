@@ -4,7 +4,7 @@ use crate::{
     compiler::compile,
     env::{
         Env, Glob, ImplDef, ImportEntry, Lexical, LoadToken, Map, Redeclared, TraitDef,
-        UseAnchor, scope_params,
+        TypeDef, UseAnchor, scope_params,
     },
     errf,
     expr::{
@@ -25,7 +25,7 @@ use crate::{
     shared_map::SharedMap,
     stack::ensure_sufficient,
     typ::{
-        Brief, FnArgKind, FnArgType, FnType, TVar, Type, UnresolvableRef,
+        Brief, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, Type, UnresolvableRef,
         bounds::{self, Keeps},
         tvar::{ForeignWrite, InTask, Level, OwnWrites, TaskId, new_task, settled_note},
     },
@@ -111,6 +111,35 @@ pub(crate) fn declares_module(e: &Expr) -> bool {
     declares
 }
 
+/// Names a `use` statement binds in the current scope (non-glob items).
+fn use_bound_names<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
+    let items = match &e.kind {
+        ExprKind::Use { names, .. } => &names[..],
+        _ => &[],
+    };
+    items.iter().filter_map(|item| {
+        if item.is_glob() {
+            return None;
+        }
+        item.bound_name().or_else(|| Path::basename(&*item.path.0))
+    })
+}
+
+/// Leading path segments of `e`'s multi-segment items (and globs), other than
+/// the path keywords `self`, `super` and `package`.
+fn use_lead_segments<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
+    let items = match &e.kind {
+        ExprKind::Use { names, .. } => &names[..],
+        _ => &[],
+    };
+    items.iter().filter_map(|item| {
+        let mut parts = Path::parts(&*item.path.0);
+        let first = parts.next()?;
+        let _second = parts.next()?;
+        (!matches!(first, "self" | "super" | "package")).then_some(first)
+    })
+}
+
 /// Install every `use` the statement list `exprs` writes at `scope`,
 /// before any of its statements compiles: a list's imports are in force
 /// throughout it. One whose path goes through a module another of the
@@ -120,14 +149,6 @@ pub(crate) fn declares_module(e: &Expr) -> bool {
 /// installed here is a no-op there. An import whose target does not
 /// exist yet is pending, as one a statement installs is. A name the list
 /// declares twice is refused here ([`Redeclared`]).
-// CR claude for claude: [bug/low] A `use` whose path starts at a module alias
-// that a `use` written below it imports is resolved against an outer module of
-// that name where one exists, since the first pass finds it: in `mod a; mod b;
-// { use b::X; use a::b; .. }` with a module `a::b`, `X` is `/b`'s and not
-// `a::b`'s. Rust reads `b` as the block's import throughout. Resolve the
-// list's module-kind imports first, or refuse a path whose first segment a
-// later `use` of the list imports. Found by reading; not run.
-// (rust-scoping-use-prefix-01)
 pub(crate) fn install_uses(
     ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
@@ -142,6 +163,18 @@ pub(crate) fn install_uses(
         let mut i = 0;
         while i < waiting.len() {
             let e = waiting[i];
+            // defer a path whose leading segment another waiting `use` in this
+            // list binds, so it never resolves against an outer module first
+            let blocked = use_lead_segments(e).any(|lead| {
+                waiting
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && use_bound_names(other).any(|b| b == lead))
+            });
+            if blocked {
+                i += 1;
+                continue;
+            }
             let ExprKind::Use { reexport, names } = &e.kind else { unreachable!() };
             let installed = compile_use_items(
                 &mut ctx.env,
@@ -453,17 +486,8 @@ fn bind_sig_item(
                 si_ori.clone(),
             )?;
         }
-        // CR claude for claude: [bug/medium] A dynamic module in a function body whose
-        // sig declares a trait passes the check, and then no source can load. The load
-        // splices the trait into the body, where `Trait::compile` refuses it (`trait Sh
-        // is in a function body`), for a source that never names the trait. A sig
-        // `impl` there is refused at the check by `impl_outside_functions`, and a
-        // static module's interface with a trait is refused at the check through its
-        // splice. Refuse it here by the same test, with one helper for the trait and
-        // the impl. probe:
-        // design/review-2026-11-16/repro/c-module-traits-sig-trait-in-fn-body.gx
-        // (c-module-traits-02)
         SigKind::Trait(t) => {
+            traits::trait_outside_functions(env, &scope.lexical, &t.name)?;
             let tref = traits::trait_ref(&scope.lexical, &t.name, si.pos, si_ori);
             let mut sigs = t
                 .methods
@@ -485,7 +509,7 @@ fn bind_sig_item(
             )?);
         }
         SigKind::Impl(im) => {
-            traits::impl_outside_functions(&scope.lexical, &im.trait_name)?;
+            traits::impl_outside_functions(env, &scope.lexical, &im.trait_name)?;
             // the implementation's own registration of the same
             // (trait, target) replaces these bindings
             let Some(trait_id) = env.lookup_trait(&scope.lexical, &im.trait_name)? else {
@@ -599,31 +623,195 @@ fn impl_sig(target: &Type, params: &[TVar]) -> FnType {
     }
 }
 
+fn type_addr(t: &Type) -> Option<usize> {
+    match t {
+        Type::Ref(a) => Some(Arc::as_ptr(a) as usize),
+        Type::Fn(a) => Some(Arc::as_ptr(a) as usize),
+        Type::Set(a) | Type::Tuple(a) | Type::Variant(_, a, _) => {
+            Some(Arc::as_ptr(a) as *const () as usize)
+        }
+        Type::Struct(a) => Some(Arc::as_ptr(a) as *const () as usize),
+        Type::Array(a) | Type::List(a) | Type::Error(a) | Type::ByRef(_, a) => {
+            Some(Arc::as_ptr(a) as usize)
+        }
+        Type::Map(a) => Some(Arc::as_ptr(a) as usize),
+        Type::App(a, _) => Some(Arc::as_ptr(a) as usize),
+        Type::Abstract { params, .. } => Some(Arc::as_ptr(params) as *const () as usize),
+        Type::TVar(tv) => Some(tv.cell_addr()),
+        Type::Bottom | Type::Any | Type::Primitive(_) | Type::Hole | Type::Bound(_) => {
+            None
+        }
+    }
+}
+
+fn find_typedef<'a>(
+    env: &'a Env,
+    r: &std::sync::Arc<ResolvedRef>,
+    name: &ModPath,
+) -> Option<&'a TypeDef> {
+    let m = env.lexical.typedefs.get(r.canonical_scope())?;
+    let base = Path::basename(&*name.0).unwrap_or(&*name.0);
+    m.get(base)
+        .filter(|_| {
+            env.typedef_definition(r.canonical_scope(), base)
+                .is_some_and(|d| std::sync::Arc::ptr_eq(&d, r))
+        })
+        .or_else(|| {
+            m.iter().find_map(|(k, td)| {
+                env.typedef_definition(r.canonical_scope(), k)
+                    .is_some_and(|d| std::sync::Arc::ptr_eq(&d, r))
+                    .then_some(td)
+            })
+        })
+}
+
+fn same_typedef_decl(
+    env_a: &Env,
+    a: &std::sync::Arc<ResolvedRef>,
+    env_b: &Env,
+    b: &std::sync::Arc<ResolvedRef>,
+    name: &ModPath,
+) -> bool {
+    if std::sync::Arc::ptr_eq(a, b) {
+        return true;
+    }
+    if a.canonical_scope() != b.canonical_scope() {
+        return false;
+    }
+    match (find_typedef(env_a, a, name), find_typedef(env_b, b, name)) {
+        (Some(ta), Some(tb)) => Arc::ptr_eq(ta.ori(), tb.ori()) && ta.pos() == tb.pos(),
+        _ => false,
+    }
+}
+
+fn describe_def(env: &Env, name: &ModPath, scope: &ModPath) -> CompactString {
+    let base = Path::basename(&*name.0).unwrap_or(&*name.0);
+    if let Some(td) = env.lexical.typedefs.get(scope).and_then(|m| m.get(base)) {
+        format_compact!("in {scope} at {}", td.pos())
+    } else {
+        let mod_scope = crate::mod_root(scope);
+        let scope_str: &str = scope;
+        if scope_str == mod_scope {
+            format_compact!("in {scope}")
+        } else {
+            format_compact!("a local definition in {mod_scope}")
+        }
+    }
+}
+
+/// Note telling apart two same-named definitions at the same position in `t0`
+/// and `t1`, when both sides would otherwise print alike.
+fn same_name_apart_note(env: &Env, t0: &Type, t1: &Type) -> Option<CompactString> {
+    fn walk(
+        env: &Env,
+        t0: &Type,
+        t1: &Type,
+        seen: &mut AHashSet<(usize, usize)>,
+    ) -> Option<CompactString> {
+        ensure_sufficient(|| match (t0, t1) {
+            (Type::TVar(tv), _) => walk(env, &tv.binding()?, t1, seen),
+            (_, Type::TVar(tv)) => walk(env, t0, &tv.binding()?, seen),
+            (Type::Ref(r0), Type::Ref(r1)) if r0.name == r1.name => {
+                if let (Some(d0), Some(d1)) = (r0.resolve_in(env), r1.resolve_in(env))
+                    && r0.def_key() != r1.def_key()
+                    && (d0.canonical_scope() != d1.canonical_scope()
+                        || t0.lookup_ref_declared(env).map(|(p, _)| p)
+                            != t1.lookup_ref_declared(env).map(|(p, _)| p))
+                {
+                    let s0 = describe_def(env, &r0.name, d0.canonical_scope());
+                    let s1 = describe_def(env, &r1.name, d1.canonical_scope());
+                    return Some(format_compact!(
+                        "the two {} are different definitions ({s0} and {s1})",
+                        r0.name
+                    ));
+                }
+                r0.params
+                    .iter()
+                    .zip(r1.params.iter())
+                    .find_map(|(a, b)| walk(env, a, b, seen))
+            }
+            (
+                Type::Abstract { id: id0, params: p0 },
+                Type::Abstract { id: id1, params: p1 },
+            ) => {
+                if id0 != id1
+                    && let (Some(n0), Some(n1)) = (id0.name(), id1.name())
+                    && n0 == n1
+                {
+                    let name = ModPath::from([n0.clone()]);
+                    let loc = |id| match env.abstract_reps.get(id) {
+                        Some(r) => describe_def(env, &name, &r.scope),
+                        None => CompactString::const_new("another scope"),
+                    };
+                    let s0 = loc(id0);
+                    let s1 = loc(id1);
+                    return Some(format_compact!(
+                        "the two {n0} are different definitions ({s0} and {s1})"
+                    ));
+                }
+                p0.iter().zip(p1.iter()).find_map(|(a, b)| walk(env, a, b, seen))
+            }
+            (Type::Ref(r), Type::Abstract { id, .. })
+            | (Type::Abstract { id, .. }, Type::Ref(r)) => {
+                let d = r.resolve_in(env)?;
+                let Type::Abstract { id: rid, .. } = d.typ() else { return None };
+                let aname = id.name()?;
+                if rid != id && Path::basename(&*r.name.0) == Some(aname.as_str()) {
+                    let s0 = describe_def(env, &r.name, d.canonical_scope());
+                    let s1 = match env.abstract_reps.get(id) {
+                        Some(rep) => describe_def(env, &r.name, &rep.scope),
+                        None => CompactString::const_new("another scope"),
+                    };
+                    let (a, b) = match t0 {
+                        Type::Ref(_) => (s0, s1),
+                        _ => (s1, s0),
+                    };
+                    return Some(format_compact!(
+                        "the two {aname} are different definitions ({a} and {b})"
+                    ));
+                }
+                None
+            }
+            _ => {
+                if let (Some(a), Some(b)) = (type_addr(t0), type_addr(t1))
+                    && !seen.insert((a, b))
+                {
+                    return None;
+                }
+                let mut c0: LPooled<Vec<Type>> = LPooled::take();
+                let mut c1: LPooled<Vec<Type>> = LPooled::take();
+                t0.for_each_child(&mut |c| c0.push(c.clone()));
+                t1.for_each_child(&mut |c| c1.push(c.clone()));
+                c0.iter().zip(c1.iter()).find_map(|(a, b)| walk(env, a, b, seen))
+            }
+        })
+    }
+    walk(env, t0, t1, &mut LPooled::take())
+}
+
 /// Refuse an implementation of `val name` whose type `typ` does not fit
 /// the declared `declared` (`bounds::fits`).
 fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
-    // CR claude for claude: [readability/low] Two references of one name
-    // over two definitions print alike in this note: `val f is declared
-    // fn(x: C) -> C but implemented fn(x: C) -> C: in return type:
-    // signature has C, implementation has C`, for a body that declares its
-    // own `C` beside the one its sig imports. Type::contains_mismatch tells
-    // such a pair apart (`the two C are different definitions, at .. and
-    // ..`): say the same here when the two sides print alike. probe:
-    // design/review-2026-11-16/repro/x-typecheck-generics-sig-mismatch-same-name.gx
-    // (x-typecheck-generics-06)
-    // 2026-11-21 claude: moved here from `Type::sig_matches_inner`, deleted. The
-    // probe now says `val f is declared fn(x: C) -> C but implemented fn(x: C) -> C:
-    // type mismatch fn(x: C) -> C does not contain fn(x: C) -> C`: the two `C` still
-    // print alike.
     let refused = |e: anyhow::Error| {
         let settled = match settled_note(env, &[typ]) {
             Some(n) => format_compact!(": {n}"),
             None => format_compact!(""),
         };
-        let typ = format_with_flags(PrintFlag::DerefTVars, || {
+        let typ_str = format_with_flags(PrintFlag::DerefTVars, || {
             format_compact!("{}", Brief(typ))
         });
-        anyhow!("val {name} is declared {declared} but implemented {typ}: {e:#}{settled}")
+        let err_str = format_compact!("{e:#}");
+        let apart = match !err_str.contains("different definitions") {
+            true => match same_name_apart_note(env, declared, typ) {
+                Some(n) => format_compact!(": {n}"),
+                None => format_compact!(""),
+            },
+            false => format_compact!(""),
+        };
+        anyhow!(
+            "val {name} is declared {declared} but implemented {typ_str}: \
+             {err_str}{apart}{settled}"
+        )
     };
 
     // a binding the check typed is its declaration where one instance of
@@ -1125,20 +1313,22 @@ fn check_sig_items(
                 });
                 match (fulfilled.next(), fulfilled.next()) {
                     (None, _) => true,
-                    // CR claude for claude: [bug/low] The surrounding `at` places this
-                    // refusal at the signature's `impl T for X;`, and the duplicate is
-                    // named as "(at line: L, column: C)" with no file. Read in the
-                    // frame's file (the .gxi), that position points at nothing, and an
-                    // editor marks the declaration rather than the second impl. Place
-                    // the refusal at the duplicate's spec and name the first
-                    // implementation's position. probe:
-                    // design/review-2026-11-16/repro/tests-traits-a-implemented-twice-placed-at-gxi.sh
-                    // (tests-traits-a-07)
-                    (Some(_), Some(dup)) => bail!(
-                        "impl {} for {target} is implemented twice (at {})",
-                        im.trait_name,
-                        dup.spec().pos
-                    ),
+                    (Some(first), Some(dup)) => {
+                        let other = if first.spec().ori.source == dup.spec().ori.source {
+                            format_compact!("{}", first.spec().pos)
+                        } else {
+                            format_compact!(
+                                "{} in {}",
+                                first.spec().pos,
+                                first.spec().ori.source
+                            )
+                        };
+                        return Err(anyhow!(
+                            "impl {} for {target} is implemented twice (first at {other})",
+                            im.trait_name,
+                        )
+                        .at(dup.spec()));
+                    }
                     (Some(i), None) => {
                         let trait_def = ctx
                             .env
@@ -1296,8 +1486,9 @@ static DYNAMIC_TYP: LazyLock<Type> = LazyLock::new(|| {
 /// Where a module's body comes from.
 #[derive(Debug)]
 enum Body {
-    /// Compiled with the program.
-    Static,
+    /// Compiled with the program, in its own compile task: the cells it
+    /// creates are its own, and its check writes no others.
+    Static { task: TaskId },
     /// Loaded at run time from the text `source` produces. The program's
     /// check of the signature and each load's run in `sig_env`: a dynamic
     /// module not exported from its parent would otherwise lose its bound
@@ -1344,9 +1535,6 @@ pub struct Module {
     /// The statements as runs for forking, as a block's are.
     pub(crate) runs: Runs,
     top_id: ExprId,
-    /// The compile task a static body compiles and checks in: the cells
-    /// it creates are its own, and its check writes no others.
-    task: TaskId,
     resident: TagValue,
     /// A `let` among the statements re-raised at a wake in the last update
     /// that walked them, and the block around the module has not taken
@@ -1406,7 +1594,6 @@ impl Module {
         catches: Box<[usize]>,
         runs: Runs,
         top_id: ExprId,
-        task: TaskId,
     ) -> Self {
         let base = env.clone();
         let lets = node::Lets::wire(&mut nodes);
@@ -1425,13 +1612,27 @@ impl Module {
             catches,
             runs,
             top_id,
-            task,
             resident: TagValue::phantom(),
             reraised: false,
             lets,
             around: None,
             declared: None,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn catches(&self) -> &[usize] {
+        &self.catches
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn runs(&self) -> &Runs {
+        &self.runs
     }
 
     pub(crate) fn reraised(&self) -> bool {
@@ -1453,7 +1654,7 @@ impl Module {
         let spec = Arc::new(Expr::decode(buf)?);
         let flags = image::flags_decode(buf)?;
         let body = match u8::decode(buf)? {
-            0 => Body::Static,
+            0 => Body::Static { task: TaskId::OUTSIDE },
             1 => Body::dynamic(decode_node(ctx, buf)?, image::lexical_decode(buf)?),
             _ => return Err(PackError::UnknownTag),
         };
@@ -1477,20 +1678,8 @@ impl Module {
             p.join(ctx);
         }
         Ok(Node::new(Self::with(
-            spec,
-            flags,
-            body,
-            env,
-            sig_binds,
-            sig_decls,
-            sig,
-            scope,
-            proxy,
-            nodes,
-            catches,
-            runs,
-            top_id,
-            TaskId::OUTSIDE,
+            spec, flags, body, env, sig_binds, sig_decls, sig, scope, proxy, nodes,
+            catches, runs, top_id,
         )))
     }
 
@@ -1590,7 +1779,6 @@ impl Module {
             Box::new([]),
             Runs::default(),
             top_id,
-            TaskId::OUTSIDE,
         )))
     }
 
@@ -1615,7 +1803,7 @@ impl Module {
         let mut t = Self::with(
             spec,
             flags,
-            Body::Static,
+            Body::Static { task },
             env,
             sig_binds(&ctx.env, scope),
             sig_decls,
@@ -1626,7 +1814,6 @@ impl Module {
             Box::new([]),
             Runs::default(),
             top_id,
-            task,
         );
         let _module = profile::module(&scope.lexical);
         t.compile_inner(ctx, &exprs)
@@ -1689,7 +1876,7 @@ impl Module {
         });
         let key = ctx.env.load_key(&self.scope.lexical, &self.spec.ori, self.spec.pos);
         let (sig_env, reload_var) = match &self.body {
-            Body::Static => unreachable!("compile_source on a static module"),
+            Body::Static { .. } => unreachable!("compile_source on a static module"),
             Body::Dynamic { sig_env, reload_var, .. } => {
                 (Some(sig_env.clone()), *reload_var)
             }
@@ -1754,7 +1941,7 @@ impl Module {
     /// Compile the body. A static body is checked with its module
     /// statement (`typecheck0`), a loaded one here.
     fn compile_inner(&mut self, ctx: &mut CompileCtx, exprs: &[Expr]) -> Result<()> {
-        let allow_builtins = matches!(self.body, Body::Static);
+        let allow_builtins = matches!(self.body, Body::Static { .. });
         let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
         let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
         let declared = declare_vals(
@@ -1788,7 +1975,7 @@ impl Module {
             .then(|| Box::new(DeclaredCheck { returns: filled, vals }));
         let exprs = declared.as_deref().map_or(exprs, |d| &d[..]);
         let flags = match self.body {
-            Body::Static => self.flags,
+            Body::Static { .. } => self.flags,
             Body::Dynamic { .. } => self.flags | CFlag::NoBuiltins,
         };
         let dynamic = matches!(self.body, Body::Dynamic { .. });
@@ -1834,7 +2021,153 @@ impl Module {
         export_sig(&mut ctx.env, &self.env, &self.scope, &self.sig);
         Ok(())
     }
+}
 
+/// When `typecheck0` fails on a body val whose spliced signature references a
+/// type that the body shadows under the same name, explain that the two names
+/// refer to different definitions.
+fn shadowed_declared_val_note(
+    body_env: &Env,
+    declared_vals: &AHashMap<ExprId, (ArcStr, Type)>,
+    err: &anyhow::Error,
+) -> Option<CompactString> {
+    let full = format_compact!("{err:#}");
+    if full.contains("different definitions") {
+        return None;
+    }
+    let leaf = format_compact!("{}", err.root_cause());
+    let (lhs, rhs) = leaf.split_once("does not contain")?;
+    fn walk(
+        body_env: &Env,
+        t: &Type,
+        lhs: &str,
+        rhs: &str,
+        seen: &mut AHashSet<usize>,
+    ) -> Option<CompactString> {
+        ensure_sufficient(|| {
+            if let Some(addr) = type_addr(t)
+                && !seen.insert(addr)
+            {
+                return None;
+            }
+            if let Type::Ref(r) = t {
+                let short = Path::basename(&*r.name.0).unwrap_or(&*r.name.0);
+                if lhs.contains(short)
+                    && rhs.contains(short)
+                    && let Some(d_sig) = r.resolve_in(body_env)
+                    && let Some(d_body) =
+                        body_env.lookup_typedef(&r.scope, &r.name).ok().flatten()
+                    && !same_typedef_decl(body_env, &d_sig, body_env, &d_body, &r.name)
+                {
+                    let s0 = describe_def(body_env, &r.name, d_sig.canonical_scope());
+                    let s1 = describe_def(body_env, &r.name, d_body.canonical_scope());
+                    return Some(format_compact!(
+                        "the two {} are different definitions ({s0} and {s1})",
+                        r.name
+                    ));
+                }
+            }
+            let mut found = None;
+            t.for_each_child(&mut |c| {
+                if found.is_none() {
+                    found = walk(body_env, c, lhs, rhs, seen);
+                }
+            });
+            found
+        })
+    }
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    for (name, decl_typ) in declared_vals.values() {
+        if full.contains(&*format_compact!("val {name} is declared"))
+            && let Some(note) = walk(body_env, decl_typ, lhs, rhs, &mut seen)
+        {
+            return Some(note);
+        }
+    }
+    None
+}
+
+/// Fill the resolution cell of every `Type::Ref` reachable from `t` that
+/// `check_sig` will read outside the body's env: every closed reference and
+/// every open reference whose definition in `body_env` differs from what
+/// `check_env` resolves, recursing into filled private definitions' parameter
+/// bounds and bodies.
+fn seed_body_refs(
+    body_env: &Env,
+    check_env: &Env,
+    t: &Type,
+    seen_nodes: &mut AHashSet<usize>,
+    seen_cells: &mut AHashSet<usize>,
+) {
+    ensure_sufficient(|| {
+        if let Some(addr) = type_addr(t)
+            && !seen_nodes.insert(addr)
+        {
+            return;
+        }
+        match t {
+            Type::Ref(tr) if seen_cells.insert(tr.cell_addr()) => {
+                let closed = tr.params.iter().all(|p| p.tvar_free());
+                let body_def =
+                    body_env.lookup_typedef(&tr.scope, &tr.name).ok().flatten();
+                let check_def =
+                    check_env.lookup_typedef(&tr.scope, &tr.name).ok().flatten();
+                let visible_outside = match (&body_def, &check_def) {
+                    (Some(b), Some(c)) => {
+                        same_typedef_decl(body_env, b, check_env, c, &tr.name)
+                    }
+                    (None, None) => {
+                        body_env.lookup_trait(&tr.scope, &tr.name).ok().flatten()
+                            == check_env.lookup_trait(&tr.scope, &tr.name).ok().flatten()
+                    }
+                    _ => false,
+                };
+                if closed || !visible_outside {
+                    if let Some(r) = tr.resolve_in(body_env) {
+                        if !visible_outside {
+                            if let Some(td) = find_typedef(body_env, &r, &tr.name) {
+                                for (_, c) in td.params().iter() {
+                                    if let Some(c) = c {
+                                        seed_body_refs(
+                                            body_env, check_env, c, seen_nodes,
+                                            seen_cells,
+                                        );
+                                    }
+                                }
+                            }
+                            seed_body_refs(
+                                body_env,
+                                check_env,
+                                r.typ(),
+                                seen_nodes,
+                                seen_cells,
+                            );
+                        }
+                    } else {
+                        let _ = tr.resolve_only_in(body_env);
+                    }
+                }
+            }
+            Type::TVar(tv) => {
+                if let Some(b) = tv.binding() {
+                    seed_body_refs(body_env, check_env, &b, seen_nodes, seen_cells);
+                }
+                for c in tv.cell_above().iter() {
+                    seed_body_refs(body_env, check_env, c, seen_nodes, seen_cells);
+                }
+                for l in tv.cell_lower().iter() {
+                    seed_body_refs(body_env, check_env, l, seen_nodes, seen_cells);
+                }
+            }
+            _ => (),
+        }
+        t.for_each_child(&mut |c| {
+            seed_body_refs(body_env, check_env, c, seen_nodes, seen_cells)
+        });
+    })
+}
+
+impl Module {
     /// Check the body's statements under the module's env, then the body
     /// against the signature.
     fn check_body(&mut self, ctx: &mut CompileCtx) -> Result<()> {
@@ -1852,7 +2185,7 @@ impl Module {
             declared,
             ..
         } = self;
-        if matches!(body, Body::Static) {
+        if matches!(body, Body::Static { .. }) {
             check_val_variables(&ctx.env, sig, sig_binds)?;
         }
         join_implemented_vals(ctx, sig_binds, nodes);
@@ -1862,60 +2195,57 @@ impl Module {
             ctx.declared_returns.extend(d.returns.drain(..));
             ctx.declared_vals.extend(d.vals.drain(..).map(|(id, n, t)| (id, (n, t))));
         }
+        let check_env = match body {
+            Body::Static { .. } => ctx.env.clone(),
+            Body::Dynamic { sig_env, .. } => {
+                let mut e = ctx.env.clone();
+                e.lexical = sig_env.clone();
+                e
+            }
+        };
         let checked = ctx.with_restored_mut(env, |ctx| -> Result<()> {
-            super::typecheck0_statements(ctx, nodes, catches, false)?;
+            if let Err(e) = super::typecheck0_statements(ctx, nodes, catches, false) {
+                return Err(
+                    match shadowed_declared_val_note(&ctx.env, &ctx.declared_vals, &e) {
+                        Some(note) => Told::over(e, &note),
+                        None => e,
+                    },
+                );
+            }
             // the interface is checked outside the body's env, where a
-            // type the body declares has no name: fill each closed one
-            let mut seen = LPooled::take();
-            nodes
-                .iter()
-                .for_each(|n| n.typ().seed_closed_names_seen(&ctx.env, &mut seen));
+            // type the body declares has no name: fill each closed name and
+            // each body-private generic name before leaving the body's env
+            let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+            for n in nodes.iter() {
+                seed_body_refs(
+                    &ctx.env,
+                    &check_env,
+                    n.typ(),
+                    &mut seen_nodes,
+                    &mut seen_cells,
+                );
+            }
+            for (_, id, _) in implemented_vals(&ctx.env, sig_binds, nodes).drain(..) {
+                if let Some(b) = ctx.env.by_id.get(&id) {
+                    seed_body_refs(
+                        &ctx.env,
+                        &check_env,
+                        &b.typ,
+                        &mut seen_nodes,
+                        &mut seen_cells,
+                    );
+                }
+            }
             Ok(())
         });
         ctx.declared_returns = saved_returns;
         ctx.declared_vals = saved_vals;
         checked?;
         match body {
-            // CR claude for claude: [bug/medium] A val implemented by a lambda whose
-            // parameter is annotated with a type the module's body declares (`type V =
-            // i64; let f = |x: V| x` under `val f: fn(x: i64) -> i64`) is refused,
-            // `undefined type V in foo`: a static module at the check, a dynamic one at
-            // its load. `check_sig` runs outside the body's env
-            // (`with_restored_mut(env, ..)` covers `typecheck0_statements` alone, and a
-            // dynamic body runs it in `sig_env`), so `Type::sig_matches_inner` cannot
-            // resolve a name of the implementation whose cell no earlier lookup filled.
-            // `let f: fn(x: V) -> i64 = |x| x` and `|x: i64| -> V x` pass only because
-            // their own checks filled it. Resolve the names each implemented val's type
-            // writes while the body's env is in force, before `check_sig`, or have
-            // `Lambda` resolve its written parameter types where it scopes them; pin
-            // both module kinds. probe:
-            // design/review-2026-11-16/repro/t-fntyp-private-alias-param.sh
-            // (t-fntyp-01)
-            // 2026-11-21 claude: Its probe passes in both module kinds; pinned by
-            // lang::interfaces::{val_implemented_over_a_type_the_body_declares,
-            // dynamic_val_implemented_over_a_type_the_body_declares}. A val whose
-            // implementation's type holds a typedef the body declares inside a cell's
-            // bound (B<P<i64>> through [c, t]) still missed: check_body now fills every
-            // name its statements' types reach while the body's env is in force, and
-            // Type::seed_refs walks lower bounds too (pin
-            // lang::block_types::abstract_parameter_a_module_annotation_decides_compares,
-            // which fails without it).
-            // 2026-11-21 claude: Correction to the note above: check_body fills only the
-            // names whose arguments hold no type variable (Type::seed_closed_names_seen).
-            // Filling an open one, T24<'a> under a let's annotation, in the body's env
-            // first changed how the val's match read 'a
-            // (write_through_a_deep_nest_of_typedef_applications_ends then refused with
-            // other words). A body-private name with a variable argument, inside a val's
-            // implementation, is still this CR's case.
-            // 2026-12-01 claude: A second look (2026-12-01): the probe passes and the
-            // three pins are real, but the original symptom still shows for a GENERIC
-            // alias private to the body. foo.gxi 'val f: fn(x: Array<'a>) -> i64;' with
-            // foo.gx 'type V<'a> = Array<'a>; let f = |x: V<'a>| 0' is refused: 'val f is
-            // declared fn(x: Array<'a>) -> i64 but implemented fn(x: V<'a: unbound>) ->
-            // i64: undefined type V in foo'; the same for 'let f: fn(x: V<'a>) -> i64 =
-            // |x| 0' and for a dynamic module. '|x: Array<'a>| 0' checks, and so does the
-            // alias where the body returns x. No pin covers it.
-            Body::Static => check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes),
+            Body::Static { .. } => {
+                check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes)
+            }
             Body::Dynamic { sig_env, .. } => ctx.with_restored_mut(sig_env, |ctx| {
                 check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes)
             }),
@@ -1924,7 +2254,10 @@ impl Module {
 
     /// The compile task of a static body, which its statement checks in.
     pub(crate) fn static_task(&self) -> Option<TaskId> {
-        matches!(self.body, Body::Static).then_some(self.task)
+        match self.body {
+            Body::Static { task } => Some(task),
+            Body::Dynamic { .. } => None,
+        }
     }
 
     /// Each signature binding outside the module, which a load
@@ -1932,7 +2265,7 @@ impl Module {
     /// body's at each load.
     pub(crate) fn exports(&self, f: &mut dyn FnMut(BindId)) {
         let sig_env = match &self.body {
-            Body::Static => return self.proxy.iter().for_each(|p| f(p.outer)),
+            Body::Static { .. } => return self.proxy.iter().for_each(|p| f(p.outer)),
             Body::Dynamic { sig_env, .. } => sig_env,
         };
         let binds = |scope: &Scope| sig_env.binds.get(&scope.lexical);
@@ -2009,6 +2342,10 @@ impl Module {
         // assignment. `task` is read only for a static body (`static_task`), so it
         // belongs in `Body::Static`. `Module::with` then takes nine arguments, not
         // fourteen. Found by reading; not run. (c-module-traits-07)
+        // 2026-12-02 claude: Moved `task` into `Body::Static` and added `nodes()`,
+        // `catches()`, `runs()` accessors on `Module`. Folding the six loose fields
+        // into one `SetAside` field awaits `graphix-compiler/src/analysis.rs:173-174`
+        // switching to those accessors.
         let env = mem::replace(&mut self.env, self.base.clone());
         SetAside {
             env,
@@ -2106,10 +2443,13 @@ impl Update for Module {
     ) -> Result<()> {
         // the check judged a dynamic module's signature and source: an
         // instance types the source from its rows
-        if let Body::Dynamic { source, .. } = &mut self.body {
-            return wrap!(source, source.typecheck0_instance(ctx, types));
-        }
-        let _task = InTask::enter(self.task);
+        let task = match &mut self.body {
+            Body::Dynamic { source, .. } => {
+                return wrap!(source, source.typecheck0_instance(ctx, types));
+            }
+            Body::Static { task } => *task,
+        };
+        let _task = InTask::enter(task);
         let Self { env, nodes, catches, top_id, proxy, scope, sig, sig_binds, .. } = self;
         join_implemented_vals(ctx, sig_binds, nodes);
         ctx.with_restored_mut(env, |ctx| {
@@ -2150,7 +2490,7 @@ impl Update for Module {
         self.spec.encode(buf)?;
         image::flags_encode(self.flags, buf)?;
         match &self.body {
-            Body::Static => 0u8.encode(buf)?,
+            Body::Static { .. } => 0u8.encode(buf)?,
             Body::Dynamic { source, sig_env, reload_var: _ } => {
                 1u8.encode(buf)?;
                 source.image_encode(buf)?;
@@ -2177,7 +2517,7 @@ impl Update for Module {
         let mut bottom = false;
         let mut failed = None;
         let src = match &mut self.body {
-            Body::Static => None,
+            Body::Static { .. } => None,
             Body::Dynamic { source, .. } => {
                 let tv = source.update(ctx);
                 let tag = tv.tag();
@@ -2279,7 +2619,7 @@ impl Update for Module {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let reload_var = match &mut self.body {
-            Body::Static => None,
+            Body::Static { .. } => None,
             Body::Dynamic { source, reload_var, .. } => {
                 source.delete(ctx);
                 Some(*reload_var)
@@ -2328,7 +2668,9 @@ impl Update for Module {
 
     fn typ(&self) -> &Type {
         match &self.body {
-            Body::Static => self.nodes.last().map(|n| n.typ()).unwrap_or(Type::BOTTOM),
+            Body::Static { .. } => {
+                self.nodes.last().map(|n| n.typ()).unwrap_or(Type::BOTTOM)
+            }
             Body::Dynamic { .. } => &DYNAMIC_TYP,
         }
     }
@@ -2350,12 +2692,13 @@ impl Update for Module {
                 let t = Type::Primitive(Typ::String | Typ::Error);
                 wrap!(source, t.check_contains(&ctx.env, source.typ()))?;
             }
-            Body::Static => {
-                let task = InTask::enter(self.task);
+            Body::Static { task } => {
+                let task_id = *task;
+                let task = InTask::enter(task_id);
                 let _module = profile::module(&self.scope.lexical);
-                let writes = OwnWrites::enter(self.task);
+                let writes = OwnWrites::enter(task_id);
                 let (checked, solved) =
-                    bounds::in_task(bounds::checking(), Keeps::Before(self.task), || {
+                    bounds::in_task(bounds::checking(), Keeps::Before(task_id), || {
                         self.check_body(ctx)
                     });
                 let res = match (checked, writes.foreign()) {

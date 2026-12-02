@@ -88,7 +88,7 @@ fn method_bind(env: &Env, m: Method, im: &ImplDef) -> Result<Option<BindId>> {
         .iter()
         .find(|d| d.name == m.name())
         .ok_or_else(|| anyhow!("core trait {} lacks {}", def.name, m.name()))?;
-    match im.methods.get(m.name()).copied().or(decl.default) {
+    match super::traits::method_bind_opt(decl, im) {
         Some(bind) => Ok(Some(bind)),
         None if CoreTrait::runtime_method(t.id(), m.name()) => Ok(None),
         None => Err(anyhow!("impl {} for {} has no {}", def.name, im.target, m.name())),

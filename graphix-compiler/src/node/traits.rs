@@ -19,7 +19,8 @@ use crate::{
     BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Scope,
     SourcePosition, TagValue, Update, bailat,
     env::{
-        Env, Glob, ImplDef, Map, TraitDef, TraitMethodRef, TraitMethodSig, scope_is_under,
+        Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef,
+        TraitMethodSig, scope_is_under,
     },
     expr::{
         ApplyExpr, At, Attr, BindExpr, Decorations, ErrorSite, Expr, ExprId, ExprKind,
@@ -45,10 +46,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
-use netidx_core::pack::{Pack, PackError, encode_varint};
+use netidx_core::{
+    pack::{Pack, PackError, encode_varint},
+    path::Path,
+};
 use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::fmt::{Display, Write};
 use triomphe::Arc;
 
 /// A declared signature as parsed, scoped to the module declaring it
@@ -107,57 +112,6 @@ pub(crate) fn method_sig(
         ..ft
     })
 }
-
-// CR claude for claude: [bug/medium] When the method returns what the shared
-// binding holds, the hint "give {b} a type that holds every {v}" cannot work.
-// Examples are `|s, x| k(s, x)` over a written `k`, and `st.k(x)` over `{k: |x| { y
-// <- x; y }}`. With `y: Any` the check refuses again: "'a: unbound does not contain
-// Any". lang::traits::method_over_a_written_lambda_names_it,
-// method_over_a_struct_of_lambdas_names_what_they_write and
-// method_over_a_struct_of_a_named_helper_names_what_it_writes pin this hint, and
-// method_handing_a_written_lambda_its_argument_annotated had to change the method
-// body too. Give the binding hint only where the method does not return the
-// binding's value. Otherwise say the method returns one type for every call, so it
-// should return what the call passed or the method should be declared at one type.
-// Pin a passing program for each of these refusals. module::check_val's `give {b} a
-// type` arms carry the same hint. probe:
-// design/review-2026-11-16/repro/tests-traits-b-remedy-does-not-pass.sh
-// (tests-traits-b-01)
-// 2026-11-18 claude: On bounds-spike the old method check (implements, hold_paired
-// and its 'give {b} a type' hints) is deleted with the old check; a method is held
-// to its declaration by fits_declared, whose refusal does not give that hint. The
-// fixtures named here pass by their bounds.manifest lines. Re-probe the wording
-// under the new check before closing.
-
-// CR claude for claude: [readability/low] When a method's value reads a binding
-// still undecided at the impl (`let h = never(); impl T for i64 { let m = h };
-// h <- ..`), `implemented` is an open cell. The leaf is then "'_8187 is not a
-// function": a generated variable, and false, since h is a function. Annotating
-// `h` makes it check, but nothing names `h`. For an unbound cell, refuse naming
-// the read binding as undecided here and to annotate it, as
-// callsite::undecided_binds words it. Pin that leaf in
-// lang::traits::method_value_read_of_an_undecided_binding_is_refused, which
-// today pins only the told note. probe:
-// design/review-2026-11-16/repro/tests-traits-b-undecided-method-read.sh
-// (tests-traits-b-04)
-// 2026-11-18 claude: On bounds-spike the old method check (implements, where
-// this leaf was made) is deleted with the old check; a method is held to its
-// declaration by fits_declared. Re-probe what the refusal says now for an
-// undecided method read.
-
-// CR claude for claude: [structure/low] Which binding a trait call reaches is
-// worked out here for the check and again in `resolve_trait_call` and
-// `lower_trait_union` for the build: the same alias expansion, open-cell test
-// and union test over the self type.
-// `im.methods.get(name).copied().or(m.default)` is written four times, in these
-// three and in `coretraits::method_bind`. The check's verdict on an omitted
-// default holds only while the copies agree. Give `TraitMethodDef` one
-// `bind_in(&ImplDef) -> Option<BindId>`, and have both callers read one
-// function that classifies the resolved self type (bottom, open, core, union
-// members, one type). Found by reading; not run. (c-module-traits-06)
-// 2026-11-19 claude: On bounds-spike the old method check (decided_methods) is
-// deleted with the old check; a method is held to its declaration by
-// fits_declared. Re-probe under the new check before closing.
 
 /// Under a check by bounds, whether a method's body, whose binding holds
 /// the scheme `made`, is the `declared` signature for whatever each of the
@@ -218,28 +172,179 @@ fn required_attrs(requires: &[ArcStr]) -> impl Iterator<Item = Attr> + '_ {
     requires.iter().map(|name| Attr { name: name.clone(), args: Arc::from_iter([]) })
 }
 
-/// An impl is a global fact: one a function body declares, in a module
-/// or an interface, would be registered by every compile of the body.
-pub(crate) fn impl_outside_functions(
-    lexical: &ModPath,
-    trait_name: &ModPath,
+/// Refuse a non-lambda method value when the trait method requires `#[pure]`
+/// or `#[sync]`, naming the method, the trait's requirement and the lambda to
+/// write.
+fn check_required_lambda(
+    trait_name: &str,
+    decl: &TraitMethodDef,
+    value: &Expr,
+    site: &Expr,
 ) -> Result<()> {
-    // CR claude for claude: [readability/low] A dynamic module declared in a function
-    // body can load no source that writes an `impl`, of its own type included, and this
-    // refusal tells the source's author to move the impl out of a function when the
-    // function is around the module in the loading program. Where the scope crosses a
-    // dynamic module, say that the module is declared inside a function so its loads
-    // may write no impl; or allow an impl whose head is the load's own type, which the
-    // load's view keeps to itself. probe:
-    // design/review-2026-11-16/repro/x-dyn-modules-impl-in-fn-module.gx
-    // (x-dyn-modules-11)
-    if netidx_core::path::Path::parts(&**lexical).any(crate::is_fn_block) {
+    if decl.requires.is_empty() || matches!(value.unparen().kind, ExprKind::Lambda(_)) {
+        return Ok(());
+    }
+    let mut reqs = CompactString::new("");
+    for (i, r) in decl.requires.iter().enumerate() {
+        if i > 0 {
+            reqs.push(' ');
+        }
+        let _ = write!(reqs, "#[{r}]");
+    }
+    let simple_ref = matches!(
+        value.unparen().kind,
+        ExprKind::Ref { .. } | ExprKind::StructRef { .. } | ExprKind::TupleRef { .. }
+    );
+    if simple_ref && decl.typ.vargs.is_none() {
+        let mut params = CompactString::new("");
+        let mut args = CompactString::new("");
+        for (i, a) in decl.typ.args.iter().enumerate() {
+            if i > 0 {
+                params.push_str(", ");
+                args.push_str(", ");
+            }
+            match &a.kind {
+                FnArgKind::Positional { name: Some(n) } if &**n != "self" => {
+                    params.push_str(n);
+                    args.push_str(n);
+                }
+                FnArgKind::Positional { .. } => {
+                    if i == 0 {
+                        params.push('s');
+                        args.push('s');
+                    } else {
+                        let _ = write!(params, "a{i}");
+                        let _ = write!(args, "a{i}");
+                    }
+                }
+                FnArgKind::Labeled { name, .. } => {
+                    let _ = write!(params, "#{name}");
+                    let _ = write!(args, "#{name}: {name}");
+                }
+            }
+        }
+        bailat!(
+            site,
+            "method {} of trait {trait_name} requires {reqs}, which checks a lambda \
+             directly; write `|{params}| {}({args})`",
+            decl.name,
+            value.unparen()
+        )
+    }
+    bailat!(
+        site,
+        "method {} of trait {trait_name} requires {reqs}, which checks a lambda \
+         directly; write a lambda literal for {}",
+        decl.name,
+        decl.name
+    )
+}
+
+/// Verify every `#[pure]` / `#[sync]` requirement of `methods` on the checked
+/// lambda bound by `lookup`, siting any refusal at the method's expression.
+fn check_method_assertions<'a>(
+    ctx: &CompileCtx,
+    trait_name: &str,
+    methods: &[TraitMethodDef],
+    require_def: bool,
+    mut lookup: impl FnMut(&TraitMethodDef) -> Option<(BindId, &'a Expr)>,
+) -> Result<()> {
+    for method in methods.iter().filter(|m| !m.requires.is_empty()) {
+        let Some((bind, site)) = lookup(method) else { continue };
+        let Some(def) =
+            ctx.bind_to_lambda.get(&bind).and_then(|v| v.downcast_ref::<LambdaDef>())
+        else {
+            if require_def {
+                bailat!(site, "impl method {} has no checked definition", method.name);
+            }
+            continue;
+        };
+        for name in method.requires.iter() {
+            let kind = DefAssertionKind::from_name(name).expect("method requirement");
+            if let Some(message) = crate::analysis::assertion_failure(kind, def) {
+                return Err(anyhow!(
+                    "method {} of trait {trait_name} requires {message}",
+                    method.name
+                )
+                .at(site));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The binding an impl provides for `m`, falling back to `m`'s default.
+pub(super) fn method_bind_opt(m: &TraitMethodDef, im: &ImplDef) -> Option<BindId> {
+    im.methods.get(m.name.as_str()).copied().or(m.default)
+}
+
+/// The binding an impl provides for `m`, falling back to `m`'s default.
+fn method_bind(
+    def: &TraitDef,
+    m: &TraitMethodDef,
+    im: &ImplDef,
+    target: &Type,
+) -> Result<BindId> {
+    method_bind_opt(m, im).ok_or_else(|| {
+        anyhow!(
+            "impl {} for {target} has no method {} and the trait declares no default",
+            def.name,
+            m.name
+        )
+    })
+}
+
+/// A trait or impl is a global fact: one a function body declares, in a module
+/// or an interface, would be registered by every compile of the body.
+fn decl_outside_functions(
+    env: &Env,
+    lexical: &ModPath,
+    what: &str,
+    name: impl Display,
+    why: &str,
+) -> Result<()> {
+    if let Some(load) = env.lexical.load.own.as_ref() {
+        let ls: &str = load.scope();
+        let inside = lexical
+            .strip_prefix(ls)
+            .is_some_and(|rest| Path::parts(rest).any(crate::is_fn_block));
+        if !inside && Path::parts(ls).any(crate::is_fn_block) {
+            bail!(
+                "{what} {name} is in a dynamic module declared inside a function body; \
+                 {why}, so loads of a module inside a function may not declare one \
+                 (declare the module outside every function)"
+            )
+        }
+    }
+    if Path::parts(&**lexical).any(crate::is_fn_block) {
         bail!(
-            "impl {trait_name} is in a function body; an implementation is global, \
-             declare it outside every function"
+            "{what} {name} is in a function body; {why}, declare it outside every \
+             function"
         )
     }
     Ok(())
+}
+
+pub(crate) fn trait_outside_functions(
+    env: &Env,
+    lexical: &ModPath,
+    name: &str,
+) -> Result<()> {
+    decl_outside_functions(env, lexical, "trait", name, "a trait is declared once")
+}
+
+pub(crate) fn impl_outside_functions(
+    env: &Env,
+    lexical: &ModPath,
+    trait_name: &ModPath,
+) -> Result<()> {
+    decl_outside_functions(
+        env,
+        lexical,
+        "impl",
+        trait_name,
+        "an implementation is global",
+    )
 }
 
 /// The constructor a constructor trait selects its implementation by,
@@ -491,14 +596,7 @@ impl Trait {
         top_id: ExprId,
     ) -> Result<Node> {
         let supers = supertraits(&ctx.env, &scope.lexical, t).at(&spec)?;
-        if netidx_core::path::Path::parts(&*scope.lexical).any(crate::is_fn_block) {
-            bailat!(
-                spec,
-                "trait {} is in a function body; a trait is declared once, outside \
-                 every function",
-                t.name
-            )
-        }
+        trait_outside_functions(&ctx.env, &scope.lexical, &t.name).at(&spec)?;
         let tref = trait_ref(&scope.lexical, &t.name, spec.pos, &spec.ori);
         let mut sigs = t
             .methods
@@ -526,6 +624,7 @@ impl Trait {
             // bound under a name no method call reaches (`#show`): a
             // bare `show` in a sibling default is the dispatcher
             if let Some(body) = &m.default {
+                check_required_lambda(&t.name, d, body, body)?;
                 default_module_sigs(body)?;
                 let sig = d.typ.reset_tvars();
                 let private = format_compact!("#{}", m.name.name);
@@ -623,21 +722,21 @@ impl Update for Trait {
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.defaults, self.defaults.typecheck1(ctx))?;
         let Some(record) = ctx.env.trait_def(self.def.id) else { return Ok(()) };
-        for m in record.methods.iter().filter(|m| !m.requires.is_empty()) {
-            let Some(id) = m.default else { continue };
-            let Some(def) =
-                ctx.bind_to_lambda.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>())
-            else {
-                continue;
-            };
-            for name in m.requires.iter() {
-                let kind = DefAssertionKind::from_name(name).expect("method requirement");
-                if let Some(message) = crate::analysis::assertion_failure(kind, def) {
-                    return Err(anyhow!("{message}").at(&self.spec));
-                }
+        let site_of = |name: &str| {
+            if let ExprKind::Trait(t) = &self.spec.kind
+                && let Some(body) = t
+                    .methods
+                    .iter()
+                    .find(|tm| tm.name.name.as_str() == name)
+                    .and_then(|tm| tm.default.as_ref())
+            {
+                return body;
             }
-        }
-        Ok(())
+            &*self.spec
+        };
+        check_method_assertions(ctx, &self.def.name, &record.methods, false, |m| {
+            Some((m.default?, site_of(&m.name)))
+        })
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
@@ -741,6 +840,72 @@ pub struct Impl {
     pub(crate) prototypes: Vec<SynthCall>,
 }
 
+/// Whether every member of a constructor typedef's union body is a tagged
+/// variant (e.g. a recursive ADT `type L<'a> = [`C('a, L<'a>), `N]`), never an
+/// untagged bare parameter, primitive, or structural union.
+fn is_variant_adt(env: &Env, ms: &[Type]) -> Result<bool> {
+    let mut work: LPooled<Vec<Type>> = ms.iter().cloned().collect();
+    let mut any = false;
+    while let Some(m) = work.pop() {
+        let mut cur = m;
+        loop {
+            match cur.with_deref(|t| t.cloned()) {
+                Some(r @ Type::Ref(_)) => cur = r.lookup_ref(env)?,
+                Some(Type::Set(ref inner)) => {
+                    work.extend(inner.iter().cloned());
+                    break;
+                }
+                Some(Type::Variant(..)) => {
+                    any = true;
+                    break;
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(any)
+}
+
+/// Refuse a constructor-trait head whose filled form could match an already
+/// registered implementation of the same trait (other than a same-module
+/// interface declaration that this implementation fulfils).
+fn check_hole_overlap(
+    env: &Env,
+    scope: &ModPath,
+    trait_def: &TraitDef,
+    target: &Type,
+    declared: bool,
+) -> Result<()> {
+    let Some(list) = env.impls.get(&trait_def.id) else { return Ok(()) };
+    let Some(filled) = target.reset_tvars().fill_hole(&Type::empty_tvar()) else {
+        return Ok(());
+    };
+    let fulfilling = (!declared)
+        .then(|| env.impl_entry(trait_def.id, target).ok().flatten())
+        .flatten();
+    for other in list.iter() {
+        if other.declared
+            && !declared
+            && Path::dirname(&*other.scope) == Some(&**scope)
+            && fulfilling.as_ref().is_some_and(|f| Arc::ptr_eq(f, other))
+        {
+            continue;
+        }
+        if let Some(ofilled) = other.target.reset_tvars().fill_hole(&Type::empty_tvar())
+            && (filled.could_match(env, &ofilled)?
+                || ofilled.could_match(env, &filled)?)
+        {
+            bail!(
+                "conflicting implementation: {} is already implemented for {} at {}",
+                trait_def.name,
+                other.target,
+                other.pos
+            )
+        }
+    }
+    Ok(())
+}
+
 /// The orphan rule: an abstract type's impl belongs to the type's
 /// package or the trait's; any other target only to the trait's
 /// package. A dynamic module is its own coherence boundary: it may only
@@ -792,22 +957,41 @@ pub(crate) fn check_target(
             ),
         }
     }
-    // a constructor trait's reference head is the named constructor,
-    // never expanded: it belongs to the package defining the name
-    // CR claude for claude: [bug/medium] This arm accepts any named head for a
-    // constructor trait after the package check, so an alias of a union (`type Opt<'a>
-    // = ['a, null]`) and of a bare variable (`type Id<'a> = 'a`) are targets, which
-    // design/traits.md says are never offered. Two such heads that both fit a type are
-    // no conflict to `heads_overlap`, and the call takes the impl written first:
-    // `Functor::fmap(1, f)` answers error:`E, null or f(1) by the order of three impl
-    // lines. Expand the name and refuse a union or a parameter as the body, and treat
-    // heads that admit one type as overlapping. probe:
-    // design/review-2026-11-16/repro/x-traits-abstract-ctor-trait-alias-heads.gx
-    // (x-traits-abstract-06)
     if trait_def.hole
         && let Type::Ref(tr) = target
         && env.trait_of_ref(tr).is_none()
     {
+        let mut canonical = target.lookup_ref(env)?;
+        while let Type::Ref(r) = &canonical
+            && env.trait_of_ref(r).is_none()
+        {
+            canonical = canonical.lookup_ref(env)?;
+        }
+        match &canonical {
+            Type::Ref(r) if env.trait_of_ref(r).is_some() => {
+                bail!("a trait is not an implementation target")
+            }
+            Type::Hole | Type::TVar(_) => bail!(
+                "impl {} for {target}: a bare type parameter is not an implementation \
+                 target",
+                trait_def.name
+            ),
+            Type::Any | Type::Bottom => bail!(
+                "impl {} for {target}: not an implementation target",
+                trait_def.name
+            ),
+            Type::Primitive(p) if p.len() > 1 => bail!(
+                "impl {} for {target}: a union is never an implementation target; \
+                 implement each member",
+                trait_def.name
+            ),
+            Type::Set(ms) if !is_variant_adt(env, ms)? => bail!(
+                "impl {} for {target}: a union is never an implementation target; \
+                 implement each member",
+                trait_def.name
+            ),
+            _ => (),
+        }
         let resolved = tr.resolve_in(env);
         let type_scope = resolved.as_ref().map_or("", |r| r.canonical_scope());
         if !owns_trait && !owns_type(type_scope) && !sig_declared {
@@ -821,6 +1005,7 @@ pub(crate) fn check_target(
                 trait_def.name
             )
         }
+        check_hole_overlap(env, scope, trait_def, target, declared)?;
         return Ok(());
     }
     let canonical = match target {
@@ -925,6 +1110,9 @@ pub(crate) fn check_target(
             }
         }
     }
+    if trait_def.hole {
+        check_hole_overlap(env, scope, trait_def, target, declared)?;
+    }
     Ok(())
 }
 
@@ -981,16 +1169,6 @@ pub(crate) fn impl_head(
     if let Some(name) = undeclared {
         bail!("undeclared type variable '{name} in impl target {target}")
     }
-    // CR claude for claude: [bug/low] An impl head's bounds are not checked as bounds:
-    // nothing in `impl_head` calls `Type::check_bound`, which a lambda's declared
-    // variables, a typedef's parameters and a quantified signature's conjuncts all pass
-    // through. So `impl<'a: fn<'b: Number>(x: 'b) -> 'b> T for Array<'a> {}` is
-    // accepted, against the rule that a function type with variables of its own stands
-    // only as a declared signature's top, and `impl<'k: Array<Show>> T for Map<string,
-    // 'k> {}` uses a trait as a type, which `'a: Array<Show> |x: 'a| ..` and `type
-    // X<'a: Array<Show>> = ..` refuse. Call `check_bound` on each scoped constraint
-    // here and pin both refusals. probe:
-    // design/review-2026-11-16/repro/t-fntyp-impl-head-bound-unchecked.gx (t-fntyp-04)
     for (tv, tc) in head.constraints.iter() {
         in_target.clear();
         tc.collect_tvars(&mut in_target);
@@ -1004,8 +1182,12 @@ pub(crate) fn impl_head(
     let constraints: LPooled<Vec<(&TVar, Type)>> = head
         .constraints
         .iter()
-        .map(|(tv, tc)| (tv, tc.scope_refs_named(scope, &mut known)))
-        .collect();
+        .map(|(tv, tc)| {
+            let tc = tc.scope_refs_named(scope, &mut known);
+            tc.check_bound(env)?;
+            Ok((tv, tc))
+        })
+        .collect::<Result<_>>()?;
     seed_conjuncts(&known, constraints.iter().map(|(tv, tc)| (*tv, tc.clone())))?;
     let holes = target.holes();
     if trait_def.hole {
@@ -1050,7 +1232,8 @@ impl Impl {
         im: &ImplExpr,
         top_id: ExprId,
     ) -> Result<Node> {
-        impl_outside_functions(&scope.lexical, &im.head.trait_name).at(&spec)?;
+        impl_outside_functions(&ctx.env, &scope.lexical, &im.head.trait_name)
+            .at(&spec)?;
         let trait_id =
             match ctx.env.lookup_trait(&scope.lexical, &im.head.trait_name).at(&spec)? {
                 Some(id) => id,
@@ -1090,6 +1273,7 @@ impl Impl {
             if !provided.insert(name.name.clone()) {
                 bailat!(m, "method {name} is implemented twice");
             }
+            check_required_lambda(&trait_def.name, decl, &b.value, m)?;
             let sig = method_sig_at(&decl.typ, &target);
             // a lambda takes the declaration on its parameters and its
             // result, and its binding is its own scheme, which the impl's
@@ -1440,35 +1624,24 @@ impl Update for Impl {
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.body, self.body.typecheck1(ctx))?;
-        for method in self.trait_def.methods.iter().filter(|m| !m.requires.is_empty()) {
-            let Some(bind) = self.def.methods.get(method.name.as_str()) else { continue };
-            let def = ctx
-                .bind_to_lambda
-                .get(bind)
-                .and_then(|v| v.downcast_ref::<LambdaDef>())
-                .ok_or_else(|| {
-                    anyhow!("impl method {} has no checked definition", method.name)
-                })?;
-            // CR claude for claude: [bug/medium] A trait method's `#[pure]` or
-            // `#[sync]` reaches the user in two unhelpful forms. A method whose value
-            // is no lambda (`impl Display for W { let fmt = show }`, a documented
-            // method form) is refused by the decoration `Impl::compile` adds, as
-            // `#[pure] annotates a function definition`: an attribute the program never
-            // wrote, with no remedy. A lambda that breaks the requirement is refused
-            // here at the whole impl, naming neither the method nor the trait that
-            // requires it. Refuse a value that is no lambda where the method is
-            // compiled, naming the method, the trait's requirement and the lambda to
-            // write (`|w| show(w)`), and site this refusal at the method with the same
-            // names. `Trait::typecheck1` repeats this loop and can share it. probe:
-            // design/review-2026-11-16/repro/c-module-traits-pure-method-reads-binding.gx
-            // (c-module-traits-04)
-            for name in method.requires.iter() {
-                let kind = DefAssertionKind::from_name(name).expect("method requirement");
-                if let Some(message) = crate::analysis::assertion_failure(kind, def) {
-                    return Err(anyhow!("{message}").at(&self.spec));
-                }
+        let site_of = |name: &str| {
+            if let ExprKind::Impl(im) = &self.spec.kind
+                && let Some(m) = im.methods.iter().find(|m| {
+                    matches!(&m.kind, ExprKind::Bind(b)
+                        if b.pattern.single_bind().is_some_and(|n| &**n == name))
+                })
+            {
+                return m;
             }
-        }
+            &*self.spec
+        };
+        check_method_assertions(
+            ctx,
+            &self.trait_def.name,
+            &self.trait_def.methods,
+            true,
+            |m| Some((*self.def.methods.get(m.name.as_str())?, site_of(&m.name))),
+        )?;
         if self.prototypes.is_empty() {
             wrap!(self.body, self.build_prototypes(ctx))?;
         }
@@ -1630,15 +1803,7 @@ impl CallSite {
         let Some(im) = ctx.env.find_impl(def.id, &self_t)? else {
             bailat!(self.spec, "no implementation of {} for {}", def.name, self_t)
         };
-        let Some(bind) = im.methods.get(m.name.as_str()).copied().or(m.default) else {
-            bailat!(
-                self.spec,
-                "impl {} for {} has no method {} and the trait declares no default",
-                def.name,
-                self_t,
-                m.name
-            )
-        };
+        let bind = method_bind(&def, m, &im, &self_t).at(&self.spec)?;
         self.retarget(ctx, bind);
         let fv = ctx.bind_to_lambda.get(&bind).cloned();
         if let Some(fv) = fv
@@ -1788,10 +1953,7 @@ impl CallSite {
                     Type::Set(Arc::from_iter(members.iter().cloned()))
                 )
             };
-            let Some(bind) = im.methods.get(m.name.as_str()).copied().or(m.default)
-            else {
-                bailat!(self.spec, "impl {} for {mem} has no method {}", def.name, m.name)
-            };
+            let bind = method_bind(def, m, &im, mem).at(&self.spec)?;
             targets.push((mem.clone(), bind));
         }
         let spec = (*self.spec).clone();
