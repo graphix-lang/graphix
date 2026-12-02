@@ -60,8 +60,7 @@ impl fmt::Debug for ErrorContext {
 impl std::error::Error for ErrorContext {}
 
 /// `at: <pos>[ in <source>], in: <the start of the expression>..`, the
-/// original expression recovered when a lowering rewrote its names and
-/// the source span is available.
+/// original expression recovered from its source span when available.
 impl fmt::Display for ErrorContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MAX: usize = 38;
@@ -100,13 +99,12 @@ impl fmt::Display for ErrorContext {
             }
         }
         let mut head = Head(LPooled::take(), false);
-        let complete = if self.expr.mentions_lowered() {
-            self.source_text()
-                .and_then(|source| parser::parse_one(source).ok())
-                .is_none_or(|written| write!(head, "{}", Bare(&written)).is_ok())
-        } else {
-            write!(head, "{}", Bare(&self.expr)).is_ok()
-        };
+        let complete =
+            match self.source_text().and_then(|source| parser::parse_one(source).ok()) {
+                Some(written) => write!(head, "{}", Bare(&written)).is_ok(),
+                None if self.expr.mentions_lowered() => true,
+                None => write!(head, "{}", Bare(&self.expr)).is_ok(),
+            };
         let Head(snippet, truncated) = head;
         if !complete && !truncated {
             return Err(fmt::Error);
@@ -355,5 +353,22 @@ mod test {
             .filter_map(|f| f.split_once(", in: ").map(|(_, s)| s))
             .collect();
         assert_eq!(snippets, ["let x = #[serial] s + 1", "s + 1"], "{frames:?}");
+    }
+
+    #[test]
+    fn an_annotated_lambda_frame_keeps_its_source_text() {
+        let source = "let f = |x| x + 1";
+        let parsed =
+            parser::parse(Origin { text: source.into(), ..Origin::default() }).unwrap();
+        let ExprKind::Bind(b) = &parsed[0].kind else { panic!("not a bind") };
+        let ExprKind::Lambda(l) = &b.value.kind else { panic!("not a lambda") };
+        let mut rewritten = (**l).clone();
+        rewritten.rtype = Some(parser::parse_type("i64").unwrap());
+        let mut spec = b.value.clone();
+        spec.kind = ExprKind::Lambda(triomphe::Arc::new(rewritten));
+        let e = anyhow::anyhow!("boom").at(&spec);
+        let msg = format!("{e}");
+        assert!(msg.contains("in: |x| x + 1"), "{msg}");
+        assert!(!msg.contains("-> i64"), "{msg}");
     }
 }

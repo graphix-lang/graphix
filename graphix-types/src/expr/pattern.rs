@@ -3,12 +3,14 @@ use crate::{
     PrintFlag,
     env::Env,
     format_with_flags, print_as_written,
-    typ::{AbstractId, TVar, Type, Unfolded, strictly_identical},
+    typ::{AbstractId, TVar, Type, strictly_identical},
 };
+use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use netidx_derive::Pack;
 use netidx_value::Value;
+use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use std::fmt;
 use triomphe::Arc;
@@ -512,8 +514,8 @@ impl StructurePattern {
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
         // an open scrutinee completes against its bound, whose values it holds
         match scrutinee.open_bound(env) {
-            Some(bound) => union_members(env, &bound, &mut members)?,
-            None => union_members(env, scrutinee, &mut members)?,
+            Some(bound) => bound.union_members(env, &mut members)?,
+            None => scrutinee.union_members(env, &mut members)?,
         }
         if members.iter().any(|m| matches!(m, Type::Any)) && self.has_partial_struct() {
             over_any.get_or_insert_with(|| self.no_struct_type(scrutinee));
@@ -836,27 +838,52 @@ impl StructurePattern {
         written: Option<&Type>,
         met: Met,
     ) -> Result<Option<(TVar, Option<Type>)>> {
+        let mut may_hold = PatMemo::new();
+        let mut none = PatMemo::new();
+        self.meets_in(env, ids, typ, written, met, &mut may_hold, &mut none)
+    }
+
+    fn meets_in(
+        &self,
+        env: &Env,
+        ids: &AbstractOf,
+        typ: &Type,
+        written: Option<&Type>,
+        met: Met,
+        may_hold: &mut PatMemo<bool>,
+        none: &mut PatMemo<()>,
+    ) -> Result<Option<(TVar, Option<Type>)>> {
         crate::stack::ensure_sufficient(|| match self {
             Self::Ignore | Self::Bind(_) => Ok(None),
             Self::Or(alts) if !matches!(met, Met::Decided(_)) => {
+                let pat_ptr = self as *const Self as usize;
+                let open = matches!(met, Met::Decided(_)) || typ.has_unbound();
+                if written.is_none() && none.get(pat_ptr, typ, open).is_some() {
+                    return Ok(None);
+                }
                 for a in alts.iter() {
-                    if let Some(r) = a.meets(env, ids, typ, written, met)? {
+                    if let Some(r) =
+                        a.meets_in(env, ids, typ, written, met, may_hold, none)?
+                    {
                         return Ok(Some(r));
                     }
+                }
+                if written.is_none() {
+                    none.insert(pat_ptr, typ.clone(), (), open);
                 }
                 Ok(None)
             }
             _ => {
+                let pat_ptr = self as *const Self as usize;
+                let open = matches!(met, Met::Decided(_)) || typ.has_unbound();
+                if written.is_none() && none.get(pat_ptr, typ, open).is_some() {
+                    return Ok(None);
+                }
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
                 let mut rigid: SmallVec<[TVar; 2]> = SmallVec::new();
                 let (stop, held) = met.decided();
-                union_members_stopping(
-                    env,
-                    typ,
-                    &mut members,
-                    &stop,
-                    &held,
-                    &mut |tv| match met {
+                typ.union_members_stopping(env, &mut members, &stop, &held, &mut |tv| {
+                    match met {
                         Met::Decided(_) => {
                             if stop(tv) {
                                 rigid.push(tv.clone())
@@ -867,8 +894,8 @@ impl StructurePattern {
                                 rigid.push(c)
                             }
                         }
-                    },
-                )?;
+                    }
+                })?;
                 for tv in rigid {
                     // beside a member of its shape a destructure chooses
                     // among members, so tests what it decided
@@ -890,14 +917,19 @@ impl StructurePattern {
                 }
                 if let Self::Or(alts) = self {
                     for a in alts.iter() {
-                        if let Some(r) = a.meets(env, ids, typ, written, met)? {
+                        if let Some(r) =
+                            a.meets_in(env, ids, typ, written, met, may_hold, none)?
+                        {
                             return Ok(Some(r));
                         }
+                    }
+                    if written.is_none() {
+                        none.insert(pat_ptr, typ.clone(), (), open);
                     }
                     return Ok(None);
                 }
                 for m in members.iter() {
-                    if !self.may_hold_met(env, ids, m, met)? {
+                    if !self.may_hold_met_in(env, ids, m, met, may_hold)? {
                         continue;
                     }
                     let Some(parts) = self.parts_over(env, ids, m) else { continue };
@@ -910,10 +942,15 @@ impl StructurePattern {
                     };
                     for (i, (p, t)) in parts.iter().enumerate() {
                         let w = ws.as_ref().map(|ws| &ws[i]);
-                        if let Some(r) = p.meets(env, ids, t, w, met)? {
+                        if let Some(r) =
+                            p.meets_in(env, ids, t, w, met, may_hold, none)?
+                        {
                             return Ok(Some(r));
                         }
                     }
+                }
+                if written.is_none() {
+                    none.insert(pat_ptr, typ.clone(), (), open);
                 }
                 Ok(None)
             }
@@ -955,30 +992,38 @@ impl StructurePattern {
             env: &Env,
             ids: &AbstractOf,
             typ: &Type,
+            memo: &mut PatMemo<bool>,
         ) -> Result<bool> {
             if matches!(p, StructurePattern::Ignore | StructurePattern::Bind(_)) {
                 return Ok(true);
             }
-            crate::stack::ensure_sufficient(|| {
+            let pat_ptr = p as *const StructurePattern as usize;
+            let open_key = typ.has_unbound();
+            if let Some(&hit) = memo.get(pat_ptr, typ, open_key) {
+                return Ok(hit);
+            }
+            let res = crate::stack::ensure_sufficient(|| -> Result<bool> {
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
                 // an open cell there, the arm's own, takes the shape it
                 // destructures
-                let open = union_members_open(env, typ, &mut members)?;
+                let open = typ.union_members_open(env, &mut members)?;
                 if members.is_empty() {
                     return Ok(open);
                 }
                 for m in members.iter() {
                     let Some(parts) = p.parts_over(env, ids, m) else { return Ok(false) };
                     for (q, t) in parts {
-                        if !fits(q, env, ids, &t)? {
+                        if !fits(q, env, ids, &t, memo)? {
                             return Ok(false);
                         }
                     }
                 }
                 Ok(true)
-            })
+            })?;
+            memo.insert(pat_ptr, typ.clone(), res, open_key);
+            Ok(res)
         }
-        Ok(self.only_destructures() && fits(self, env, ids, typ)?)
+        Ok(self.only_destructures() && fits(self, env, ids, typ, &mut PatMemo::new())?)
     }
 
     /// The part of `written`, a written test, each of this pattern's `n`
@@ -993,7 +1038,7 @@ impl StructurePattern {
         n: usize,
     ) -> Result<Option<SmallVec<[Type; 8]>>> {
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-        if union_members_open(env, written, &mut members)? || members.is_empty() {
+        if written.union_members_open(env, &mut members)? || members.is_empty() {
             return Ok(Some((0..n).map(|_| written.clone()).collect()));
         }
         let mut parts: SmallVec<[SmallVec<[Type; 2]>; 8]> =
@@ -1023,17 +1068,18 @@ impl StructurePattern {
     /// member of `typ` has the constructor, tag, arity or fields it tests,
     /// or the type of a literal it tests, here or below.
     pub fn may_hold(&self, env: &Env, ids: &AbstractOf, typ: &Type) -> Result<bool> {
-        self.may_hold_met(env, ids, typ, Met::Rigid)
+        self.may_hold_met_in(env, ids, typ, Met::Rigid, &mut PatMemo::new())
     }
 
     /// [`Self::may_hold`], a cell `met` reads as decided taken as the open
     /// cell it was.
-    fn may_hold_met(
+    fn may_hold_met_in(
         &self,
         env: &Env,
         ids: &AbstractOf,
         typ: &Type,
         met: Met,
+        memo: &mut PatMemo<bool>,
     ) -> Result<bool> {
         let (stop, held) = met.decided();
         crate::stack::ensure_sufficient(|| match self {
@@ -1041,40 +1087,54 @@ impl StructurePattern {
             Self::Literal { .. } if matches!(typ, Type::TVar(tv) if stop(tv)) => Ok(true),
             Self::Literal { value, .. } => Type::of_literal(value)?.could_match(env, typ),
             Self::Or(alts) => {
+                let pat_ptr = self as *const Self as usize;
+                let open_key = matches!(met, Met::Decided(_)) || typ.has_unbound();
+                if let Some(&hit) = memo.get(pat_ptr, typ, open_key) {
+                    return Ok(hit);
+                }
+                let mut res = false;
                 for a in alts.iter() {
-                    if a.may_hold_met(env, ids, typ, met)? {
-                        return Ok(true);
+                    if a.may_hold_met_in(env, ids, typ, met, memo)? {
+                        res = true;
+                        break;
                     }
                 }
-                Ok(false)
+                memo.insert(pat_ptr, typ.clone(), res, open_key);
+                Ok(res)
             }
             _ => {
+                let pat_ptr = self as *const Self as usize;
+                let open_key = matches!(met, Met::Decided(_)) || typ.has_unbound();
+                if let Some(&hit) = memo.get(pat_ptr, typ, open_key) {
+                    return Ok(hit);
+                }
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
                 let mut open = false;
-                union_members_stopping(
-                    env,
-                    typ,
-                    &mut members,
-                    &stop,
-                    &held,
-                    &mut |_| open = true,
-                )?;
-                if open {
-                    return Ok(true);
-                }
-                'members: for m in members.iter() {
-                    if let Type::Any = m {
-                        return Ok(true);
-                    }
-                    let Some(parts) = self.parts_over(env, ids, m) else { continue };
-                    for (p, t) in parts {
-                        if !p.may_hold_met(env, ids, &t, met)? {
-                            continue 'members;
+                typ.union_members_stopping(env, &mut members, &stop, &held, &mut |_| {
+                    open = true
+                })?;
+                let res = if open {
+                    true
+                } else {
+                    let mut matched = false;
+                    'members: for m in members.iter() {
+                        if let Type::Any = m {
+                            matched = true;
+                            break;
                         }
+                        let Some(parts) = self.parts_over(env, ids, m) else { continue };
+                        for (p, t) in parts {
+                            if !p.may_hold_met_in(env, ids, &t, met, memo)? {
+                                continue 'members;
+                            }
+                        }
+                        matched = true;
+                        break;
                     }
-                    return Ok(true);
-                }
-                Ok(false)
+                    matched
+                };
+                memo.insert(pat_ptr, typ.clone(), res, open_key);
+                Ok(res)
             }
         })
     }
@@ -1195,40 +1255,60 @@ fn slice_type(list: bool, elem: Type) -> Type {
     if list { Type::List(Arc::new(elem)) } else { Type::Array(Arc::new(elem)) }
 }
 
-/// The concrete members of `t`: bound tvars dereferenced, aliases
-/// expanded, unions flattened, in the order first met; an application met
-/// again adds nothing, its members are in already. An unbound tvar
-/// contributes none. An alias chain ends: a typedef recursing through
-/// unions and aliases alone is refused at its definition.
-#[doc(hidden)]
-// CR claude for claude: [structure/low] This family (union_members, _open, _with,
-// _stopping) is a Type walk (deref tvars, expand aliases once, flatten unions) that
-// bind.rs, the compiler's lib.rs and fusion's select emit import through `expr::`. It
-// has nothing to do with patterns. Three other functions share the name with different
-// contracts: typ::setops::union_members, node::callsite::union_members and
-// parser::typexp::union_members. Move this family into typ/ as Type methods and give
-// typexp's parser function a name that says it builds a union from listed items. Found
-// by reading; not run. (t-parser-b-06)
-// 2026-12-02 (claude): renamed parser::typexp::union_members to listed_union; moving
-// this family into typ/ as Type methods (and migrating typ/ + graphix-compiler callers)
-// remains for @types since it edits graphix-types/src/typ/.
-pub fn union_members(env: &Env, t: &Type, out: &mut SmallVec<[Type; 8]>) -> Result<()> {
-    union_members_open(env, t, out).map(|_| ())
+/// Memo over `(pattern_ptr, Type)` for recursive pattern walks (`meets`,
+/// `may_hold_met`, `destructures`). Closed types key by structural equality;
+/// open or `Met::Decided` types compare by `strictly_identical` so distinct
+/// cells never collide.
+struct PatMemo<V> {
+    closed: LPooled<AHashMap<(usize, Type), V>>,
+    open: LPooled<AHashMap<usize, SmallVec<[(Type, V); 2]>>>,
 }
 
-/// [`union_members`], and whether an unbound tvar was among them.
+impl<V> PatMemo<V> {
+    fn new() -> Self {
+        Self { closed: LPooled::take(), open: LPooled::take() }
+    }
+
+    fn get(&self, pat_ptr: usize, typ: &Type, open: bool) -> Option<&V> {
+        if !open {
+            self.closed.get(&(pat_ptr, typ.clone()))
+        } else {
+            self.open
+                .get(&pat_ptr)?
+                .iter()
+                .find_map(|(t, v)| strictly_identical(t, typ).then_some(v))
+        }
+    }
+
+    fn insert(&mut self, pat_ptr: usize, typ: Type, val: V, open: bool) {
+        if !open {
+            self.closed.insert((pat_ptr, typ), val);
+        } else {
+            let bucket = self.open.entry(pat_ptr).or_default();
+            if !bucket.iter().any(|(t, _)| strictly_identical(t, &typ)) {
+                bucket.push((typ, val));
+            }
+        }
+    }
+}
+
+/// Forwarding shim to [`Type::union_members`].
+#[doc(hidden)]
+pub fn union_members(env: &Env, t: &Type, out: &mut SmallVec<[Type; 8]>) -> Result<()> {
+    t.union_members(env, out)
+}
+
+/// Forwarding shim to [`Type::union_members_open`].
 #[doc(hidden)]
 pub fn union_members_open(
     env: &Env,
     t: &Type,
     out: &mut SmallVec<[Type; 8]>,
 ) -> Result<bool> {
-    let mut open = false;
-    union_members_with(env, t, out, &mut |_| open = true)?;
-    Ok(open)
+    t.union_members_open(env, out)
 }
 
-/// [`union_members`], handing each unbound tvar among them to `open`.
+/// Forwarding shim to [`Type::union_members_with`].
 #[doc(hidden)]
 pub fn union_members_with(
     env: &Env,
@@ -1236,65 +1316,7 @@ pub fn union_members_with(
     out: &mut SmallVec<[Type; 8]>,
     open: &mut dyn FnMut(&TVar),
 ) -> Result<()> {
-    union_members_stopping(env, t, out, &|_| false, &|_| None, open)
-}
-
-/// [`union_members_with`], where a tvar `stop` takes is handed to `open`
-/// as it stands, bound or not, and one `held` reads is that binding.
-fn union_members_stopping(
-    env: &Env,
-    t: &Type,
-    out: &mut SmallVec<[Type; 8]>,
-    stop: &dyn Fn(&TVar) -> bool,
-    held: &dyn Fn(&TVar) -> Option<Type>,
-    open: &mut dyn FnMut(&TVar),
-) -> Result<()> {
-    fn go(
-        env: &Env,
-        t: &Type,
-        out: &mut SmallVec<[Type; 8]>,
-        unfolded: &mut Unfolded,
-        stop: &dyn Fn(&TVar) -> bool,
-        held: &dyn Fn(&TVar) -> Option<Type>,
-        open: &mut dyn FnMut(&TVar),
-    ) -> Result<()> {
-        if let Type::TVar(tv) = t {
-            if stop(tv) {
-                open(tv);
-                return Ok(());
-            }
-            if let Some(b) = held(tv) {
-                return go(env, &b, out, unfolded, stop, held, open);
-            }
-        }
-        crate::stack::ensure_sufficient(|| match t.deref_cloned() {
-            None => {
-                if let Type::TVar(tv) = t {
-                    open(tv)
-                }
-                Ok(())
-            }
-            Some(t) => match &t {
-                Type::Set(ts) => ts
-                    .iter()
-                    .try_for_each(|t| go(env, t, out, unfolded, stop, held, open)),
-                Type::Ref(tr) => {
-                    tr.resolve_in(env);
-                    match unfolded.first(&t) {
-                        true => {
-                            go(env, &t.lookup_ref(env)?, out, unfolded, stop, held, open)
-                        }
-                        false => Ok(()),
-                    }
-                }
-                _ => {
-                    out.push(t);
-                    Ok(())
-                }
-            },
-        })
-    }
-    go(env, t, out, &mut Unfolded::default(), stop, held, open)
+    t.union_members_with(env, out, open)
 }
 
 /// A struct pattern's fields in the order they print (as written when
@@ -1543,5 +1565,28 @@ mod tests {
         assert!(!parse_pat("(W({a, ..}), _)").has_partial_struct());
         assert!(parse_pat("(W({a, ..}), {b, ..})").has_partial_struct());
         assert!(parse_pat("{a, ..}").has_partial_struct());
+    }
+
+    #[test]
+    fn meets_and_may_hold_scale_linearly_over_mutual_recursive_unions() {
+        let (env, t_ref) = Env::typed_at_root(
+            &[("T", "[(T, i64), (U, string)]"), ("U", "[(T, bool), (U, f64)]")],
+            "T",
+        )
+        .unwrap();
+        let mut pat_src = String::from("v");
+        for _ in 0..22 {
+            pat_src = format!("({pat_src}, _)");
+        }
+        let pat = parse_pat(&pat_src);
+        let no_abs = |_: &StructurePattern| None;
+        let start = std::time::Instant::now();
+        assert!(pat.may_hold(&env, &no_abs, &t_ref).unwrap());
+        assert!(pat.meets_rigid(&env, &no_abs, &t_ref).unwrap().is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "meets_rigid / may_hold over D=22 mutual recursive unions took {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -13,6 +13,7 @@ use crate::{
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
+use netidx_value::Value;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
@@ -123,6 +124,25 @@ impl Pat {
                 v.encode(buf)?;
                 p.image_encode(buf)
             }
+            Pat::LitVal(t, v) => {
+                buf.put_u8(10);
+                t.encode(buf)?;
+                v.encode(buf)
+            }
+            Pat::ElemsPrefix { all: v, list, elems, tail } => {
+                buf.put_u8(11);
+                put_cell(v, buf)?;
+                list.encode(buf)?;
+                all(elems, buf)?;
+                put_cell(tail, buf)
+            }
+            Pat::ElemsSuffix { all: v, list, head, elems } => {
+                buf.put_u8(12);
+                put_cell(v, buf)?;
+                list.encode(buf)?;
+                put_cell(head, buf)?;
+                all(elems, buf)
+            }
         })
     }
 
@@ -163,6 +183,19 @@ impl Pat {
                     Pat::Abs(v, id, Box::new(Pat::image_decode(buf)?))
                 }
                 9 => Pat::Whole(TVar::decode(buf)?, Box::new(Pat::image_decode(buf)?)),
+                10 => Pat::LitVal(Type::decode(buf)?, Value::decode(buf)?),
+                11 => Pat::ElemsPrefix {
+                    all: get_cell(buf)?,
+                    list: bool::decode(buf)?,
+                    elems: all(buf)?,
+                    tail: get_cell(buf)?,
+                },
+                12 => Pat::ElemsSuffix {
+                    all: get_cell(buf)?,
+                    list: bool::decode(buf)?,
+                    head: get_cell(buf)?,
+                    elems: all(buf)?,
+                },
                 _ => return Err(PackError::InvalidFormat),
             })
         })
@@ -445,5 +478,53 @@ impl Known {
             uses,
             left,
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bytes::BytesMut;
+    use netidx_value::Typ;
+
+    #[test]
+    fn pat_litval_and_directed_slices_round_trip() {
+        let cell = TVar::default();
+        let i64_ty = Type::Primitive(Typ::I64.into());
+        let pats = [
+            Pat::LitVal(i64_ty.clone(), Value::I64(42)),
+            Pat::ElemsPrefix {
+                all: Some(cell.clone()),
+                list: true,
+                elems: vec![Pat::LitVal(i64_ty.clone(), Value::I64(7))],
+                tail: Some(cell.clone()),
+            },
+            Pat::ElemsSuffix {
+                all: None,
+                list: false,
+                head: Some(cell),
+                elems: vec![Pat::Any(None), Pat::LitVal(i64_ty, Value::I64(9))],
+            },
+        ];
+        let mut buf = BytesMut::new();
+        for pat in &pats {
+            pat.image_encode(&mut buf).unwrap();
+        }
+        let mut cur = buf.freeze();
+        assert!(matches!(
+            Pat::image_decode(&mut cur).unwrap(),
+            Pat::LitVal(_, Value::I64(42))
+        ));
+        assert!(matches!(
+            Pat::image_decode(&mut cur).unwrap(),
+            Pat::ElemsPrefix { all: Some(_), list: true, elems, tail: Some(_) }
+                if elems.len() == 1
+        ));
+        assert!(matches!(
+            Pat::image_decode(&mut cur).unwrap(),
+            Pat::ElemsSuffix { all: None, list: false, head: Some(_), elems }
+                if elems.len() == 2
+        ));
+        assert!(!cur.has_remaining());
     }
 }

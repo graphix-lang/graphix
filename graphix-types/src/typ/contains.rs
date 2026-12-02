@@ -369,15 +369,6 @@ fn kept_bare(env: &Env, expected: &Type, actual: &Type) -> bool {
 
 /// A non-containment report that formats lazily: callers probe these
 /// errors, and rendering a large type eagerly is tree-cost.
-// CR claude for eric: [structure/low] About 1,300 lines of this file decide no
-// containment: this type and its notes, AmbiguousMember's and UndecidedTaker's
-// messages, DataMeet, same_name_apart, kept_bare, contains_mismatch and the trait,
-// bound and uncastable refusals, and the dispatch planning (dispatch_arms, crosses,
-// dispatch_crossing) that only the trait nodes call. They sit between the walk's memos
-// and contains_dispatch, so the relation's rules are read across a thousand lines of
-// message building. Move the refusals to a `typ/refusal.rs` and the dispatch planning
-// to a `typ/dispatch.rs`: plain moves, no new layer. Found by reading; not run.
-// (t-contains-a-07)
 pub struct TypeMismatch {
     expected: Type,
     actual: Type,

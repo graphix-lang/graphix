@@ -464,15 +464,6 @@ fn reach_new(
     })
 }
 
-// CR claude for claude: [structure/low] From `variable_outside_functions` to
-// `Unrolling` this file holds walks no settle calls and that call no settle:
-// `VariableUnion`, `OutsideFunctions`, `Held`, `DataPositions` and `Unrolling` serve
-// signature checks and a call's widening in callsite.rs, lambda.rs, traits.rs and
-// module.rs, and the module's header names only the settle phase. Move them to a module
-// of their own (typ/positions.rs), so settle.rs is the settle and each is found by its
-// file's name. Found by reading; not run. (t-settle-09)
-// 2026-11-19 claude: Moved here from above VariableUnion, which is deleted with its
-// rule (Eric ruled 11-19: drop the variable-union rule); the rest of the CR stands.
 impl Type {
     /// [`FnType::reached_cells`] for a type.
     #[doc(hidden)]

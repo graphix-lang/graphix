@@ -3,7 +3,7 @@ use crate::{
     abstract_value::{self, CastHook},
     env::Env,
     errf,
-    expr::{parser::parse_literal_value, union_members},
+    expr::parser::parse_literal_value,
     format_with_flags, list, rep,
     stack::ensure_sufficient,
     typ::{
@@ -28,15 +28,6 @@ use std::{
 };
 use triomphe::Arc;
 
-// CR claude for claude: [structure/low] This file is four subsystems under one name:
-// the cast walk and its conversions; the `Verdicts` searches behind `holds_fn`,
-// `holds_ref` and `data_holds`; the run-time type test (`is_a_int`,
-// `ShallowScrutinee`); and the runtime-form judgments (`rep_collision`,
-// `rep_ambiguity`, `compared_ref`, `map_refs`). They share `rep_head` and `ref_key` and
-// little else, and a reader looking for select's test or the `Ordered` rule has no
-// reason to open a file named for casts. Move the last three to files of their own
-// beside this one (`holds.rs`, `is_a.rs`, `form.rs`) with their tests; no code changes.
-// Found by reading; not run. (t-cast-12)
 #[derive(Debug, Clone, Copy)]
 #[bitflags]
 #[repr(u8)]
@@ -2186,7 +2177,7 @@ impl ShallowScrutinee {
         self.members
             .get_or_init(|| {
                 let mut members = SmallVec::new();
-                union_members(env, &self.typ, &mut members).ok()?;
+                self.typ.union_members(env, &mut members).ok()?;
                 Some(members)
             })
             .as_deref()
@@ -4517,7 +4508,7 @@ pub(crate) mod tests {
         let defs: Vec<(&str, &str)> = defs.iter().map(|(n, b)| (&**n, &**b)).collect();
         let (env, t) = typed(&defs, "L16");
         let mut members = smallvec::SmallVec::new();
-        crate::expr::union_members(&env, &t, &mut members).unwrap();
+        t.union_members(&env, &mut members).unwrap();
         let leaves: Vec<String> = members.iter().map(|m| m.to_string()).collect();
         assert_eq!(leaves, ["`A", "`B", "`A", "`C"]);
         let mut flat = poolshark::local::LPooled::take();

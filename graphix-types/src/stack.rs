@@ -725,19 +725,6 @@ impl Control {
 
     /// Abort the runtime where it holds more than its activation budget.
     fn holds(&self, held: u64) {
-        // CR claude for eric: [bug/low] This stops a program that has no recursion and
-        // says a recursion did it. A node-walk collection's slots count against the
-        // activation budget and a fused loop's do not, so under
-        // GRAPHIX_ACTIVATION_BUDGET=50000 a 60000-element array::map with a stateful
-        // callback exits with "a runaway recursion exceeded the runtime's budget" while
-        // the same map with a pure callback prints its answer. The fuzzer's budget of
-        // 50000 makes every program holding more node-walk slots than that CONTAINED,
-        // never compared. Name what was held (calls, collection slots, kernel blocks)
-        // in this message and the shell's, and decide whether slots count at all: leave
-        // them out, or count a fused loop's too so the verdict does not depend on
-        // fusion. probe:
-        // design/review-2026-11-16/repro/x-engine-collections-activation-budget-wide-map.gx
-        // (x-engine-collections-02)
         if held > self.activation_budget() && self.stop(StopCause::Activations) {
             log::error!(
                 "activation budget ({}) exceeded by live calls, collection slots, or \

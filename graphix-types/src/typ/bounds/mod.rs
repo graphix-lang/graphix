@@ -1444,6 +1444,38 @@ impl Solving {
         self.trying(false, |s| s.constrain(env, a, b))
     }
 
+    /// Like [`Self::probe`], and verifies that each freshly opened cell in
+    /// `opened` still has compatible decided upper bounds.
+    pub(super) fn probe_opened(
+        &mut self,
+        env: &Env,
+        a: &Type,
+        b: &Type,
+        opened: &[TVar],
+    ) -> bool {
+        self.trying(false, |s| {
+            s.constrain(env, a, b)?;
+            for v in opened {
+                let mut demands: SmallVec<[Type; 4]> = SmallVec::new();
+                for u in v.cell_above() {
+                    let u = deep(&u);
+                    if !matches!(
+                        u,
+                        Type::TVar(_) | Type::Bound(_) | Type::Bottom | Type::Any
+                    ) && !u.is_trait_ref(env)
+                        && !u.has_free()
+                    {
+                        demands.push(u);
+                    }
+                }
+                if demands.len() > 1 {
+                    s.meet(env, &demands)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Whether `f` succeeds; where it does not, every bound it added is
     /// taken back.
     fn attempting(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> bool {
@@ -3292,81 +3324,13 @@ pub fn specialize(t: &Type, known: &mut AHashMap<usize, TVar>) -> Type {
     solving.copy(t, Level::GENERIC.depth() - 1, Level::GENERIC, known)
 }
 
-// CR claude for claude: [structure/low] `take` and `Type::take_row` (typ/tvar.rs) are
-// one walk written twice: both give an instance's own type the parts of its
-// definition's row, cell by cell, and both now fill a written name from the row's
-// (`TypeRef::fill_as`). They differ in what they do where the shapes part (`take_row`
-// lets the instance's own knowledge stand and reads an open row cell through its one
-// lower bound, `take` answers false) and in `take_row`'s memo over shared nodes. A
-// fix to one misses the other: the unresolved-name bug of soak nov24b was in both.
-// Keep one, with the lenient reading a flag if both are needed. Found by reading; not
-// run. (take-row-twice-01)
 /// Give each open cell of `own`, a type an instance compiled, the part of
 /// `row` at its place, where `row` is that type as the definition's check
 /// left it and the instance reads it ([`specialize`]), and each name
 /// written in `own` what the definition's check resolved it to. False
 /// where an open cell of `own` finds no part.
 pub fn take(own: &Type, row: &Type) -> bool {
-    let all = |xs: &[Type], ys: &[Type]| {
-        xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| take(x, y))
-    };
-    ensure_sufficient(|| match (own, row) {
-        (Type::TVar(v), row) => match v.binding() {
-            Some(b) => take(&b, row),
-            None => {
-                if !matches!(row, Type::TVar(r) if r.same_cell(v)) {
-                    v.cell().write().set_binding(Some(row.clone()))
-                }
-                true
-            }
-        },
-        (own, Type::TVar(r)) => match r.binding() {
-            Some(b) => take(own, &b),
-            None => !own.has_unbound(),
-        },
-        (Type::Fn(f), Type::Fn(g)) => {
-            let default = |a: &FnArgType, b: &FnArgType| match (
-                a.kind.own_default(),
-                b.kind.own_default(),
-            ) {
-                (Some(x), Some(y)) => take(x, y),
-                _ => true,
-            };
-            f.args.len() == g.args.len()
-                && f.args
-                    .iter()
-                    .zip(g.args.iter())
-                    .all(|(a, b)| take(&a.typ, &b.typ) && default(a, b))
-                && match (&f.vargs, &g.vargs) {
-                    (Some(a), Some(b)) => take(a, b),
-                    (None, None) => true,
-                    _ => false,
-                }
-                && take(&f.rtype, &g.rtype)
-                && take(&f.throws, &g.throws)
-        }
-        (Type::Array(x), Type::Array(y))
-        | (Type::List(x), Type::List(y))
-        | (Type::Error(x), Type::Error(y))
-        | (Type::ByRef(_, x), Type::ByRef(_, y)) => take(x, y),
-        (Type::Map(m), Type::Map(n)) => take(&m.key, &n.key) && take(&m.value, &n.value),
-        (Type::Tuple(xs), Type::Tuple(ys))
-        | (Type::Set(xs), Type::Set(ys))
-        | (Type::Variant(_, xs, _), Type::Variant(_, ys, _))
-        | (Type::Abstract { params: xs, .. }, Type::Abstract { params: ys, .. }) => {
-            all(xs, ys)
-        }
-        (Type::Ref(a), Type::Ref(b)) => {
-            a.fill_as(b);
-            all(&a.params, &b.params)
-        }
-        (Type::App(c, x), Type::App(d, y)) => take(c, d) && take(x, y),
-        (Type::Struct(xs), Type::Struct(ys)) => {
-            xs.len() == ys.len()
-                && xs.iter().zip(ys.iter()).all(|((_, x, _), (_, y, _))| take(x, y))
-        }
-        (own, _) => !own.has_unbound(),
-    })
+    own.take_row_with(row, false)
 }
 
 /// A method of a trait whose `self` is a constructor, as the
@@ -6205,6 +6169,10 @@ impl Solving {
             format!("fix '{} := {r}{cells}", ShortName(&v.name))
         });
         v.cell().write().set_binding(Some(r.clone()));
+        let fixed_from_bound = demanded(v) && !matches!(r, Type::Bottom);
+        if fixed_from_bound {
+            v.mark_demanded();
+        }
         // a cell still open that flows into this one is decided later, by
         // its own scope: whatever decides it must fit what this one now is.
         // At ⊥ nothing decided this one, which asks nothing of the other.
@@ -6241,6 +6209,9 @@ impl Solving {
                 }
                 debug(|| format!("fix '{} := {r}", ShortName(&w.name)));
                 w.cell().write().set_binding(Some(r.clone()));
+                if fixed_from_bound {
+                    w.mark_demanded();
+                }
                 super::tvar::prove_ground_by_parts(&w);
                 if w.cell_above().iter().any(judged) {
                     self.judged.push(w.clone())

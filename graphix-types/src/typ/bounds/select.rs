@@ -22,7 +22,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
-use netidx_value::Typ;
+use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
@@ -37,6 +37,9 @@ pub enum Pat {
     /// A literal of a primitive type: `whole` where the literal is every
     /// value of the type (`null`).
     Lit(Type, bool),
+    /// A literal carrying its exact value so duplicate literals are detected
+    /// structurally; `Value::Null` is whole for `null`.
+    LitVal(Type, Value),
     Tuple(Option<TVar>, Vec<Pat>),
     Variant(Option<TVar>, ArcStr, Vec<Pat>),
     /// The named fields; `exhaustive` where the pattern names every field.
@@ -49,6 +52,20 @@ pub enum Pat {
         elems: Vec<Pat>,
         open: Option<Option<TVar>>,
     },
+    /// An array or list by a prefix of its elements and an open tail.
+    ElemsPrefix {
+        all: Option<TVar>,
+        list: bool,
+        elems: Vec<Pat>,
+        tail: Option<TVar>,
+    },
+    /// An array or list by an open head and a suffix of its elements.
+    ElemsSuffix {
+        all: Option<TVar>,
+        list: bool,
+        head: Option<TVar>,
+        elems: Vec<Pat>,
+    },
     Or(Vec<Pat>),
     /// An abstract type's constructor around what it holds.
     Abs(Option<TVar>, AbstractId, Box<Pat>),
@@ -56,12 +73,54 @@ pub enum Pat {
     Whole(TVar, Box<Pat>),
 }
 
+#[derive(Clone, Copy)]
+enum SliceSide {
+    Exact,
+    Open,
+    Prefix,
+    Suffix,
+}
+
 impl Pat {
+    fn slice_parts(&self) -> Option<(bool, SliceSide, &[Pat])> {
+        match self {
+            Pat::Elems { list, elems, open: None, .. } => {
+                Some((*list, SliceSide::Exact, elems))
+            }
+            Pat::Elems { list, elems, open: Some(_), .. } => {
+                Some((*list, SliceSide::Open, elems))
+            }
+            Pat::ElemsPrefix { list, elems, .. } => {
+                Some((*list, SliceSide::Prefix, elems))
+            }
+            Pat::ElemsSuffix { list, elems, .. } => {
+                Some((*list, SliceSide::Suffix, elems))
+            }
+            _ => None,
+        }
+    }
+
+    fn elems_parts(
+        &self,
+    ) -> Option<(&Option<TVar>, bool, &[Pat], Option<Option<&TVar>>, bool)> {
+        match self {
+            Pat::Elems { all, list, elems, open } => {
+                Some((all, *list, elems, open.as_ref().map(|o| o.as_ref()), false))
+            }
+            Pat::ElemsPrefix { all, list, elems, tail } => {
+                Some((all, *list, elems, Some(tail.as_ref()), false))
+            }
+            Pat::ElemsSuffix { all, list, head, elems } => {
+                Some((all, *list, elems, Some(head.as_ref()), true))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether every value `other` admits, this pattern admits, whatever
     /// the scrutinee's type: its structure alone takes all of `other`'s.
-    /// Slice (`Pat::Elems`) coverage runs only when `judged` so unannotated
-    /// polymorphic slice ladders stay allowed until a concrete scrutinee is
-    /// judged.
+    /// Slice coverage runs only when `judged` so unannotated polymorphic
+    /// slice ladders stay allowed until a concrete scrutinee is judged.
     fn covers(&self, env: &Env, other: &Pat, judged: bool) -> bool {
         ensure_sufficient(|| match (self, other) {
             (Pat::Whole(_, p), q) => p.covers(env, q, judged),
@@ -79,7 +138,9 @@ impl Pat {
                     && p.covers(env, q, judged)
             }
             (p, Pat::Test(_, q)) => p.covers(env, q, judged),
-            (Pat::Lit(t, true), Pat::Lit(u, true)) => t == u,
+            (Pat::Lit(t, true), Pat::Lit(u, true) | Pat::LitVal(u, _)) => t == u,
+            (Pat::LitVal(t, v), Pat::Lit(u, true)) => matches!(v, Value::Null) && t == u,
+            (Pat::LitVal(t, v1), Pat::LitVal(u, v2)) => t == u && v1 == v2,
             (Pat::Tuple(_, ps), Pat::Tuple(_, qs)) => {
                 ps.len() == qs.len()
                     && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
@@ -97,19 +158,34 @@ impl Pat {
                             .is_some_and(|(_, q)| p.covers(env, q, judged))
                     })
             }
-            (
-                Pat::Elems { list: l1, elems: ps, open: o1, .. },
-                Pat::Elems { list: l2, elems: qs, open: o2, .. },
-            ) if judged && l1 == l2 => match (o1, o2) {
-                (None, None) => {
-                    ps.len() == qs.len()
-                        && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+            (p, q)
+                if judged
+                    && let Some((l1, s1, ps)) = p.slice_parts()
+                    && let Some((l2, s2, qs)) = q.slice_parts()
+                    && l1 == l2 =>
+            {
+                match (s1, s2) {
+                    (SliceSide::Exact, SliceSide::Exact) => {
+                        ps.len() == qs.len()
+                            && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+                    }
+                    (SliceSide::Exact, _) => false,
+                    (SliceSide::Prefix, SliceSide::Exact | SliceSide::Prefix) => {
+                        ps.len() <= qs.len()
+                            && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+                    }
+                    (SliceSide::Suffix, SliceSide::Exact | SliceSide::Suffix) => {
+                        ps.len() <= qs.len()
+                            && ps
+                                .iter()
+                                .zip(&qs[qs.len() - ps.len()..])
+                                .all(|(p, q)| p.covers(env, q, judged))
+                    }
+                    (SliceSide::Open | SliceSide::Prefix | SliceSide::Suffix, _) => {
+                        ps.len() <= qs.len() && ps.iter().all(|p| p.takes_all())
+                    }
                 }
-                // `Pat::Elems` does not distinguish prefix from suffix runs, so an
-                // open slice covers another only when its elements all take anything.
-                (Some(_), _) => ps.len() <= qs.len() && ps.iter().all(|p| p.takes_all()),
-                (None, Some(_)) => false,
-            },
+            }
             (Pat::Abs(_, a, p), Pat::Abs(_, b, q)) => a == b && p.covers(env, q, judged),
             _ => false,
         })
@@ -142,6 +218,7 @@ impl Pat {
             Pat::Any(v) => Pat::Any(named(v, f)),
             Pat::Test(t, p) => Pat::Test(t.clone(), Box::new(p.map_cells(f))),
             Pat::Lit(t, whole) => Pat::Lit(t.clone(), *whole),
+            Pat::LitVal(t, v) => Pat::LitVal(t.clone(), v.clone()),
             Pat::Tuple(v, ps) => {
                 let v = named(v, f);
                 Pat::Tuple(v, all(ps, f))
@@ -160,6 +237,18 @@ impl Pat {
                 let elems = all(elems, f);
                 let open = open.as_ref().map(|o| named(o, f));
                 Pat::Elems { all: v, list: *list, elems, open }
+            }
+            Pat::ElemsPrefix { all: v, list, elems, tail } => {
+                let v = named(v, f);
+                let elems = all(elems, f);
+                let tail = named(tail, f);
+                Pat::ElemsPrefix { all: v, list: *list, elems, tail }
+            }
+            Pat::ElemsSuffix { all: v, list, head, elems } => {
+                let v = named(v, f);
+                let head = named(head, f);
+                let elems = all(elems, f);
+                Pat::ElemsSuffix { all: v, list: *list, head, elems }
             }
             Pat::Or(ps) => Pat::Or(all(ps, f)),
             Pat::Abs(v, id, p) => {
@@ -181,7 +270,7 @@ impl Pat {
         };
         match self {
             Pat::Any(_) | Pat::Struct(_, _, false) | Pat::Abs(..) => None,
-            Pat::Test(t, _) | Pat::Lit(t, _) => Some(t.clone()),
+            Pat::Test(t, _) | Pat::Lit(t, _) | Pat::LitVal(t, _) => Some(t.clone()),
             Pat::Tuple(_, ps) => Some(Type::Tuple(all(ps))),
             Pat::Variant(_, tag, ps) => {
                 Some(Type::Variant(tag.clone(), all(ps), WrittenAt::default()))
@@ -191,8 +280,16 @@ impl Pat {
                     (n.clone(), p.admits().unwrap_or(Type::Any), WrittenAt::default())
                 }))))
             }
-            Pat::Elems { list: false, .. } => Some(Type::Array(Arc::new(Type::Any))),
-            Pat::Elems { list: true, .. } => Some(Type::List(Arc::new(Type::Any))),
+            Pat::Elems { list: false, .. }
+            | Pat::ElemsPrefix { list: false, .. }
+            | Pat::ElemsSuffix { list: false, .. } => {
+                Some(Type::Array(Arc::new(Type::Any)))
+            }
+            Pat::Elems { list: true, .. }
+            | Pat::ElemsPrefix { list: true, .. }
+            | Pat::ElemsSuffix { list: true, .. } => {
+                Some(Type::List(Arc::new(Type::Any)))
+            }
             Pat::Or(ps) => {
                 let ts: Option<SmallVec<[Type; 4]>> =
                     ps.iter().map(|p| p.admits()).collect();
@@ -226,10 +323,15 @@ impl Pat {
             | Pat::Variant(all, ..)
             | Pat::Struct(all, ..)
             | Pat::Elems { all, .. }
+            | Pat::ElemsPrefix { all, .. }
+            | Pat::ElemsSuffix { all, .. }
             | Pat::Abs(all, ..) => all.is_some(),
-            Pat::Any(_) | Pat::Lit(..) | Pat::Test(..) | Pat::Or(_) | Pat::Whole(..) => {
-                false
-            }
+            Pat::Any(_)
+            | Pat::Lit(..)
+            | Pat::LitVal(..)
+            | Pat::Test(..)
+            | Pat::Or(_)
+            | Pat::Whole(..) => false,
         }
     }
 
@@ -239,7 +341,7 @@ impl Pat {
     fn blind(&self, env: &Env, captured: bool) -> Option<ArcStr> {
         let captured = captured || self.captures();
         match self {
-            Pat::Any(_) | Pat::Lit(..) => None,
+            Pat::Any(_) | Pat::Lit(..) | Pat::LitVal(..) => None,
             Pat::Abs(_, id, p) => {
                 blind(env, id, captured).or_else(|| p.blind(env, captured))
             }
@@ -247,7 +349,11 @@ impl Pat {
             Pat::Tuple(_, ps) | Pat::Variant(_, _, ps) | Pat::Or(ps) => {
                 ps.iter().find_map(|p| p.blind(env, captured))
             }
-            Pat::Elems { elems, .. } => elems.iter().find_map(|p| p.blind(env, captured)),
+            Pat::Elems { elems, .. }
+            | Pat::ElemsPrefix { elems, .. }
+            | Pat::ElemsSuffix { elems, .. } => {
+                elems.iter().find_map(|p| p.blind(env, captured))
+            }
             Pat::Struct(_, fs, _) => fs.iter().find_map(|(_, p)| p.blind(env, captured)),
         }
     }
@@ -752,8 +858,13 @@ fn pat_target(pat: &Pat) -> PatTarget<'_> {
         Pat::Variant(_, tag, _) => PatTarget::Variants(SmallVec::from_elem(tag, 1)),
         Pat::Tuple(_, ps) => PatTarget::Tuple(ps.len()),
         Pat::Abs(_, id, _) => PatTarget::Abs(*id),
-        Pat::Struct(..) | Pat::Elems { .. } => PatTarget::Other,
-        Pat::Lit(lit, _) if matches!(lit, Type::Primitive(_)) => PatTarget::Other,
+        Pat::Struct(..)
+        | Pat::Elems { .. }
+        | Pat::ElemsPrefix { .. }
+        | Pat::ElemsSuffix { .. } => PatTarget::Other,
+        Pat::Lit(lit, _) | Pat::LitVal(lit, _) if matches!(lit, Type::Primitive(_)) => {
+            PatTarget::Other
+        }
         Pat::Or(ps) if !ps.is_empty() => {
             let mut tags: SmallVec<[&ArcStr; 2]> = SmallVec::new();
             for p in ps {
@@ -977,8 +1088,11 @@ struct CoverIndex {
     structs: LPooled<Vec<usize>>,
     abstracts: LPooled<AHashMap<AbstractId, SmallVec<[usize; 2]>>>,
     whole_lits: LPooled<Vec<usize>>,
+    lits: LPooled<AHashMap<(Type, Value), SmallVec<[usize; 2]>>>,
     elems_open_all: [Option<(usize, usize)>; 2],
     elems_exact: LPooled<AHashMap<(bool, usize), SmallVec<[usize; 2]>>>,
+    elems_prefix: [LPooled<Vec<usize>>; 2],
+    elems_suffix: [LPooled<Vec<usize>>; 2],
     tests_by_head: LPooled<AHashMap<TypeHead, SmallVec<[usize; 2]>>>,
     tests_general: LPooled<Vec<usize>>,
     all_tests: LPooled<Vec<usize>>,
@@ -996,12 +1110,22 @@ impl CoverIndex {
             structs: LPooled::take(),
             abstracts: LPooled::take(),
             whole_lits: LPooled::take(),
+            lits: LPooled::take(),
             elems_open_all: [None, None],
             elems_exact: LPooled::take(),
+            elems_prefix: [LPooled::take(), LPooled::take()],
+            elems_suffix: [LPooled::take(), LPooled::take()],
             tests_by_head: LPooled::take(),
             tests_general: LPooled::take(),
             all_tests: LPooled::take(),
             ors: LPooled::take(),
+        }
+    }
+
+    fn note_open_all(&mut self, list: bool, len: usize, i: usize) {
+        let slot = &mut self.elems_open_all[list as usize];
+        if slot.is_none_or(|(min, _)| len < min) {
+            *slot = Some((len, i));
         }
     }
 
@@ -1023,8 +1147,11 @@ impl CoverIndex {
                     None => self.tests_general.push(i),
                 }
             }
-            Pat::Lit(_, true) => self.whole_lits.push(i),
+            Pat::Lit(_, true) | Pat::LitVal(_, Value::Null) => self.whole_lits.push(i),
             Pat::Lit(_, false) => (),
+            Pat::LitVal(t, v) => {
+                self.lits.entry((t.clone(), v.clone())).or_default().push(i);
+            }
             Pat::Variant(_, tag, ps) => {
                 self.variants.entry((tag.clone(), ps.len())).or_default().push(i);
             }
@@ -1040,14 +1167,25 @@ impl CoverIndex {
                     self.elems_exact.entry((*list, elems.len())).or_default().push(i);
                 }
                 Some(_) if elems.iter().all(|p| p.takes_all()) => {
-                    let slot = &mut self.elems_open_all[*list as usize];
-                    if slot.is_none_or(|(min, _)| elems.len() < min) {
-                        *slot = Some((elems.len(), i));
-                    }
+                    self.note_open_all(*list, elems.len(), i);
                 }
                 Some(_) => (),
             },
-            Pat::Elems { .. } => (),
+            Pat::ElemsPrefix { list, elems, .. } if self.judged => {
+                if elems.iter().all(|p| p.takes_all()) {
+                    self.note_open_all(*list, elems.len(), i);
+                } else {
+                    self.elems_prefix[*list as usize].push(i);
+                }
+            }
+            Pat::ElemsSuffix { list, elems, .. } if self.judged => {
+                if elems.iter().all(|p| p.takes_all()) {
+                    self.note_open_all(*list, elems.len(), i);
+                } else {
+                    self.elems_suffix[*list as usize].push(i);
+                }
+            }
+            Pat::Elems { .. } | Pat::ElemsPrefix { .. } | Pat::ElemsSuffix { .. } => (),
             Pat::Whole(..) => unreachable!(),
         }
     }
@@ -1059,8 +1197,17 @@ impl CoverIndex {
     fn covered_by_nontest(&self, env: &Env, arms: &[Arm], q: &Pat, later: &Pat) -> bool {
         match q.strip_whole() {
             Pat::Any(_) => false,
-            Pat::Lit(_, true) => self.any_covers(env, arms, &self.whole_lits, later),
+            Pat::Lit(_, true) | Pat::LitVal(_, Value::Null) => {
+                self.any_covers(env, arms, &self.whole_lits, later)
+            }
             Pat::Lit(_, false) => false,
+            Pat::LitVal(t, v) => {
+                self.lits
+                    .get(&(t.clone(), v.clone()))
+                    .is_some_and(|ids| self.any_covers(env, arms, ids, later))
+                    || (!self.whole_lits.is_empty()
+                        && self.any_covers(env, arms, &self.whole_lits, later))
+            }
             Pat::Variant(_, tag, ps) => self
                 .variants
                 .get(&(tag.clone(), ps.len()))
@@ -1082,12 +1229,44 @@ impl CoverIndex {
                     return true;
                 }
                 open.is_none()
-                    && self
+                    && (self
                         .elems_exact
                         .get(&(*list, elems.len()))
                         .is_some_and(|ids| self.any_covers(env, arms, ids, later))
+                        || self.any_covers(
+                            env,
+                            arms,
+                            &self.elems_prefix[*list as usize],
+                            later,
+                        )
+                        || self.any_covers(
+                            env,
+                            arms,
+                            &self.elems_suffix[*list as usize],
+                            later,
+                        ))
             }
-            Pat::Elems { .. } => false,
+            Pat::ElemsPrefix { list, elems, .. } if self.judged => {
+                if let Some((min, idx)) = self.elems_open_all[*list as usize]
+                    && min <= elems.len()
+                    && arms[idx].pat.covers(env, later, true)
+                {
+                    return true;
+                }
+                self.any_covers(env, arms, &self.elems_prefix[*list as usize], later)
+            }
+            Pat::ElemsSuffix { list, elems, .. } if self.judged => {
+                if let Some((min, idx)) = self.elems_open_all[*list as usize]
+                    && min <= elems.len()
+                    && arms[idx].pat.covers(env, later, true)
+                {
+                    return true;
+                }
+                self.any_covers(env, arms, &self.elems_suffix[*list as usize], later)
+            }
+            Pat::Elems { .. } | Pat::ElemsPrefix { .. } | Pat::ElemsSuffix { .. } => {
+                false
+            }
             Pat::Test(_, inner) => self.covered_by_nontest(env, arms, inner, later),
             Pat::Or(qs) => qs
                 .first()
@@ -1109,9 +1288,13 @@ impl CoverIndex {
             Pat::Tuple(_, ps) => Some(TypeHead::Tuple(ps.len())),
             Pat::Struct(..) => Some(TypeHead::Struct),
             Pat::Abs(_, id, _) => Some(TypeHead::Abstract(*id)),
-            Pat::Elems { list: false, .. } => Some(TypeHead::Array),
-            Pat::Elems { list: true, .. } => Some(TypeHead::List),
-            Pat::Lit(lit, _) => type_head(lit),
+            Pat::Elems { list: false, .. }
+            | Pat::ElemsPrefix { list: false, .. }
+            | Pat::ElemsSuffix { list: false, .. } => Some(TypeHead::Array),
+            Pat::Elems { list: true, .. }
+            | Pat::ElemsPrefix { list: true, .. }
+            | Pat::ElemsSuffix { list: true, .. } => Some(TypeHead::List),
+            Pat::Lit(lit, _) | Pat::LitVal(lit, _) => type_head(lit),
             Pat::Or(qs) => {
                 return qs
                     .first()
@@ -2044,6 +2227,13 @@ impl Solving {
                 };
                 Routed { part: self.both(env, true, &t, lit), rest, binds: vec![] }
             }
+            (Pat::LitVal(lit, v), _) => {
+                let rest = match matches!(v, Value::Null) {
+                    true => self.less(env, true, &t, lit),
+                    false => t.clone(),
+                };
+                Routed { part: self.both(env, true, &t, lit), rest, binds: vec![] }
+            }
             // which instance it is is not known: the payload is read as
             // every instance's fits, and no name takes the whole of a type
             // no one instance holds
@@ -2117,10 +2307,11 @@ impl Solving {
             // the arrays of one length the arms before left: a pattern
             // of that length, or a shorter one with a run, takes them as
             // the tuple of their elements
-            (Pat::Elems { all, list, elems: ps, open: run }, _)
-                if let Some((array, n, tuples)) = elems_left(&t) =>
+            (pat, _)
+                if let Some((all, list, ps, run, suffix)) = pat.elems_parts()
+                    && let Some((array, n, tuples)) = elems_left(&t) =>
             {
-                let kind = matches!(&array, Type::List(_)) == *list;
+                let kind = matches!(&array, Type::List(_)) == list;
                 let fits = match run {
                     None => ps.len() == n,
                     Some(_) => ps.len() <= n,
@@ -2128,9 +2319,15 @@ impl Solving {
                 if !kind || !fits {
                     return none();
                 }
-                let mut ps = ps.clone();
-                ps.resize(n, Pat::Any(None));
-                let r = self.route_memo(env, &Pat::Tuple(None, ps), &tuples, None);
+                let mut padded = Vec::with_capacity(n);
+                if suffix {
+                    padded.resize(n - ps.len(), Pat::Any(None));
+                    padded.extend(ps.iter().cloned());
+                } else {
+                    padded.extend(ps.iter().cloned());
+                    padded.resize(n, Pat::Any(None));
+                }
+                let r = self.route_memo(env, &Pat::Tuple(None, padded), &tuples, None);
                 if nothing(&r.part) {
                     return none();
                 }
@@ -2144,16 +2341,17 @@ impl Solving {
                     part: array,
                 }
             }
-            (Pat::Elems { all, list, elems, open: run }, _)
-                if matches!(plain(t.clone()), Type::Array(_) | Type::List(_)) =>
+            (pat, _)
+                if let Some((all, list, elems, run, _)) = pat.elems_parts()
+                    && matches!(plain(t.clone()), Type::Array(_) | Type::List(_)) =>
             {
                 // a pattern takes the arrays of its length, or of its
                 // length and longer where it leaves a run open
                 let (taken, from, array) =
                     lengths(&t).unwrap_or((0, usize::MAX, t.clone()));
                 let e = match &array {
-                    Type::Array(e) if !*list => e.clone(),
-                    Type::List(e) if *list => e.clone(),
+                    Type::Array(e) if !list => e.clone(),
+                    Type::List(e) if list => e.clone(),
                     _ => return none(),
                 };
                 let n = elems.len();
@@ -2181,7 +2379,7 @@ impl Solving {
                     (false, None) if n < 64 => {
                         let each =
                             Type::Tuple(Arc::from_iter((0..n).map(|_| (*e).clone())));
-                        let tuple = Pat::Tuple(None, elems.clone());
+                        let tuple = Pat::Tuple(None, elems.to_vec());
                         let rest = self.route_memo(env, &tuple, &each, None).rest;
                         union_of([
                             left(&array, taken | 1 << n, from),
@@ -2195,7 +2393,12 @@ impl Solving {
                 };
                 Routed { binds: named(all, &array, binds), part: array, rest }
             }
-            (Pat::Elems { list, .. }, Type::Any) => {
+            (
+                Pat::Elems { list, .. }
+                | Pat::ElemsPrefix { list, .. }
+                | Pat::ElemsSuffix { list, .. },
+                Type::Any,
+            ) => {
                 let e = Arc::new(Type::Any);
                 let r = self.route_memo(
                     env,
@@ -2608,7 +2811,12 @@ impl Solving {
                         }
                         Ok(false)
                     }
-                    (Pat::Elems { elems, .. }, Type::Array(e) | Type::List(e)) => {
+                    (
+                        Pat::Elems { elems, .. }
+                        | Pat::ElemsPrefix { elems, .. }
+                        | Pat::ElemsSuffix { elems, .. },
+                        Type::Array(e) | Type::List(e),
+                    ) => {
                         for p in elems.iter() {
                             if check_pat(env, p, e, seen)? {
                                 return Ok(true);
@@ -3123,6 +3331,7 @@ mod tests {
     use ahash::AHashMap;
     use arcstr::ArcStr;
     use compact_str::format_compact;
+    use netidx_value::Value;
     use std::time::Instant;
     use triomphe::Arc;
 
@@ -3607,5 +3816,258 @@ mod tests {
             "expected both 'a and 'b in elem binding, got {bound}"
         );
         assert!(s.finish(&env).is_ok());
+    }
+
+    #[test]
+    fn literal_values_and_directed_slices_coverage_and_routing() {
+        let (env, _) = typed(&[], "null");
+        let i64_ty = parsed(&env, "i64");
+        let u64_ty = parsed(&env, "u64");
+        let arr_i64 = parsed(&env, "Array<i64>");
+        let lit_i = |n: i64| Pat::LitVal(i64_ty.clone(), Value::I64(n));
+
+        // Repeated literal value is refused; distinct literal values and
+        // distinct primitive types with the same numeric value stay accepted.
+        let mut s = Solving::default();
+        let id = s.select(
+            vec![
+                Arm { pat: lit_i(1), guarded: false },
+                Arm { pat: lit_i(1), guarded: false },
+                Arm { pat: Pat::Any(None), guarded: false },
+            ],
+            ArcStr::from("here"),
+        );
+        assert!(s.watch(&env, &i64_ty, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).unwrap_err().to_string().contains("will never match"));
+
+        // Repeated literal across written and inferred tests (`A(1) vs `A(i64) as `A(1)).
+        for reverse in [false, true] {
+            let mut s = Solving::default();
+            let plain = Arm {
+                pat: Pat::Variant(None, ArcStr::from("A"), vec![lit_i(1)]),
+                guarded: false,
+            };
+            let tested = Arm {
+                pat: Pat::Test(
+                    parsed(&env, "`A(i64)"),
+                    Box::new(Pat::Variant(None, ArcStr::from("A"), vec![lit_i(1)])),
+                ),
+                guarded: false,
+            };
+            let rest = Arm { pat: Pat::Any(None), guarded: false };
+            let arms = if reverse {
+                vec![plain, tested, rest]
+            } else {
+                vec![tested, plain, rest]
+            };
+            let id = s.select(arms, ArcStr::from("here"));
+            assert!(s.watch(&env, &parsed(&env, "`A(i64)"), Use::Select(id)).is_ok());
+            assert!(s.finish(&env).unwrap_err().to_string().contains("will never match"));
+        }
+
+        // Distinct literals and distinct types (`1i64` vs `1u64`) stay accepted.
+        let mut s = Solving::default();
+        let id = s.select(
+            vec![
+                Arm { pat: lit_i(1), guarded: false },
+                Arm { pat: lit_i(2), guarded: false },
+                Arm { pat: Pat::LitVal(u64_ty.clone(), Value::U64(1)), guarded: false },
+                Arm { pat: Pat::Any(None), guarded: false },
+            ],
+            ArcStr::from("here"),
+        );
+        assert!(s.watch(&env, &parsed(&env, "[i64, u64]"), Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+
+        // Prefix `[1, ..]` covers `[1, 2, ..]` and `[1, 2]`, NOT `[.., 1]`.
+        for (a0, a1, should_fail) in [
+            (
+                Pat::ElemsPrefix {
+                    all: None,
+                    list: false,
+                    elems: vec![lit_i(1)],
+                    tail: None,
+                },
+                Pat::ElemsPrefix {
+                    all: None,
+                    list: false,
+                    elems: vec![lit_i(1), lit_i(2)],
+                    tail: None,
+                },
+                true,
+            ),
+            (
+                Pat::ElemsPrefix {
+                    all: None,
+                    list: false,
+                    elems: vec![lit_i(1)],
+                    tail: None,
+                },
+                Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![lit_i(1), lit_i(2)],
+                    open: None,
+                },
+                true,
+            ),
+            (
+                Pat::ElemsSuffix {
+                    all: None,
+                    list: false,
+                    head: None,
+                    elems: vec![lit_i(2)],
+                },
+                Pat::ElemsSuffix {
+                    all: None,
+                    list: false,
+                    head: None,
+                    elems: vec![lit_i(1), lit_i(2)],
+                },
+                true,
+            ),
+            (
+                Pat::ElemsSuffix {
+                    all: None,
+                    list: false,
+                    head: None,
+                    elems: vec![lit_i(2)],
+                },
+                Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![lit_i(1), lit_i(2)],
+                    open: None,
+                },
+                true,
+            ),
+            (
+                Pat::ElemsPrefix {
+                    all: None,
+                    list: false,
+                    elems: vec![lit_i(1)],
+                    tail: None,
+                },
+                Pat::ElemsSuffix {
+                    all: None,
+                    list: false,
+                    head: None,
+                    elems: vec![lit_i(1)],
+                },
+                false,
+            ),
+            (
+                Pat::ElemsSuffix {
+                    all: None,
+                    list: false,
+                    head: None,
+                    elems: vec![lit_i(1)],
+                },
+                Pat::ElemsPrefix {
+                    all: None,
+                    list: false,
+                    elems: vec![lit_i(1)],
+                    tail: None,
+                },
+                false,
+            ),
+            (
+                Pat::ElemsPrefix {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Any(None)],
+                    tail: None,
+                },
+                Pat::ElemsSuffix {
+                    all: None,
+                    list: false,
+                    head: None,
+                    elems: vec![lit_i(1)],
+                },
+                true,
+            ),
+        ] {
+            let mut s = Solving::default();
+            let id = s.select(
+                vec![
+                    Arm { pat: a0, guarded: false },
+                    Arm { pat: a1, guarded: false },
+                    Arm { pat: Pat::Any(None), guarded: false },
+                ],
+                ArcStr::from("here"),
+            );
+            assert!(s.watch(&env, &arr_i64, Use::Select(id)).is_ok());
+            let res = s.finish(&env);
+            if should_fail {
+                assert!(
+                    res.unwrap_err().to_string().contains("will never match"),
+                    "expected dead arm refusal"
+                );
+            } else {
+                assert!(res.is_ok(), "unexpected refusal: {:?}", res.unwrap_err());
+            }
+        }
+
+        // Suffix routing against `elems_left`: after `[`A, `A]` leaves
+        // `(`A, `B) | (`B, `A) | (`B, `B)`, `[.., `A]` takes `(`B, `A)` and
+        // `[`B, `A]` after it is unreachable while `[`A, `B]` remains live.
+        let arr_ab = parsed(&env, "Array<[`A, `B]>");
+        let a = || Pat::Variant(None, ArcStr::from("A"), vec![]);
+        let b = || Pat::Variant(None, ArcStr::from("B"), vec![]);
+        let mut s = Solving::default();
+        let id = s.select(
+            vec![
+                Arm {
+                    pat: Pat::Elems {
+                        all: None,
+                        list: false,
+                        elems: vec![a(), a()],
+                        open: None,
+                    },
+                    guarded: false,
+                },
+                Arm {
+                    pat: Pat::ElemsSuffix {
+                        all: None,
+                        list: false,
+                        head: None,
+                        elems: vec![a()],
+                    },
+                    guarded: false,
+                },
+                Arm {
+                    pat: Pat::Elems {
+                        all: None,
+                        list: false,
+                        elems: vec![b(), a()],
+                        open: None,
+                    },
+                    guarded: false,
+                },
+                Arm { pat: Pat::Any(None), guarded: false },
+            ],
+            ArcStr::from("here"),
+        );
+        assert!(s.watch(&env, &arr_ab, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).unwrap_err().to_string().contains("will never match"));
+
+        // 1000 distinct `Pat::LitVal` arms stay linear.
+        let mut arms: Vec<Arm> = (0..1000i64)
+            .map(|n| {
+                let (w, _) = var("w");
+                Arm { pat: Pat::Whole(w, Box::new(lit_i(n))), guarded: false }
+            })
+            .collect();
+        arms.push(Arm { pat: Pat::Any(None), guarded: false });
+        let start = Instant::now();
+        let mut s = Solving::default();
+        let id = s.select(arms, ArcStr::from("here"));
+        assert!(s.watch(&env, &i64_ty, Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert!(
+            start.elapsed().as_secs_f64() < 2.0,
+            "1000 LitVal arms took {:?}",
+            start.elapsed()
+        );
     }
 }

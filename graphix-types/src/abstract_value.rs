@@ -162,18 +162,6 @@ impl GxAbstract {
     }
 
     fn params_key(&self) -> &[u8] {
-        // CR claude for claude: [perf/low] The key is made once per abstract VALUE:
-        // each `GxAbstract` owns its `params_key` cell and `Construct::update` mints a
-        // value an update, so sorting, deduplicating or comparing N values of a
-        // parametric abstract type builds N graphs and runs N refinements
-        // (`regular::key` allocates an unpooled `Vec`, an `AHashMap` and the output
-        // each time) over one `params` allocation the values share. Share the key cell
-        // among the values a `Construct` mints (it keeps the cell beside its cached
-        // `params` and hands both to `wrap`), so a comparison reads a key made once per
-        // site. Found by reading; not run. (t-settle-07)
-        // 2026-12-02 claude: Added shared `ParamsKey`, `wrap_with_key`, and
-        // `GxAbstract::with_payload` here; remaining callers (`Construct::update` in
-        // `node/data.rs` and `emit_helpers.rs`) are in `compiler-node`/`compiler-fusion`.
         self.params_key.get_or_init(|| crate::typ::regular::key(&self.params))
     }
 }

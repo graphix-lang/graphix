@@ -78,15 +78,6 @@ pub(crate) fn bind_epoch() -> u64 {
     BIND_EPOCH.load(atomic::Ordering::SeqCst)
 }
 
-// CR claude for claude: [structure/low] This file interleaves five mechanisms that
-// share only `TCell`'s fields: the ground proofs and the `ReachOrder`, `CycleWalk` and
-// `BarePath` walks, the task records (`OwnWrites`, `decided_of`), `Level`, the
-// settled-⊥ diagnostics and `TVar`'s own operations. A cell mutation must pass three
-// guards that live in three of them (an occurs walk, `decided`, `bound_cell_changes`),
-// and three mutators were found skipping one (`merge_one`'s lower bounds,
-// `add_cell_constraint`, `closes_cycle`). Move the reachability walks to `typ/reach.rs`
-// and the task records to `typ/task.rs` as plain file moves, leaving here the cell and
-// its mutators. Found by reading; not run. (t-tvar-a-08)
 /// The cells one compile epoch made, and their one owner: every other
 /// reference to one keeps nothing ([`CellLink::Epoch`]), so the cycles
 /// their bounds form cost nothing. What keeps the epoch's work (the env
@@ -1860,6 +1851,9 @@ pub(crate) enum CellFact {
     /// decided, so a ⊥ it holds is required of whatever a later input sends
     /// into it, and a dynamic load reopens nothing of it.
     Settled,
+    /// The cell was fixed to a non-bottom type solely from its upper bounds
+    /// with nothing flowing into it (`bounds::fix_cell`).
+    Demanded,
 }
 
 impl Default for TCell {
@@ -1923,6 +1917,9 @@ impl TCell {
     /// Bind the cell, or clear its binding with `None`.
     pub(crate) fn set_binding(&mut self, binding: Option<Type>) {
         BIND_EPOCH.fetch_add(1, atomic::Ordering::SeqCst);
+        if binding.is_none() {
+            self.facts.remove(CellFact::Demanded);
+        }
         self.binding = binding;
         self.of_binding = None
     }
@@ -1945,10 +1942,14 @@ pub fn settled_note(env: &Env, types: &[&Type]) -> Option<CompactString> {
         .filter(|tv| tv.settled_bottom())
         .map(|tv| tv.cell_addr())
         .collect();
+    settled_note_for(env, &settled)
+}
+
+fn settled_note_for(env: &Env, settled: &[usize]) -> Option<CompactString> {
     if settled.is_empty() {
         return None;
     }
-    let b = binding_holding(env, &settled)?;
+    let b = binding_holding(env, settled)?;
     Some(format_compact!(
         "it holds the type of `{}` ({}), settled when its input ended; declare {}'s \
          type where it is bound",
@@ -1972,45 +1973,49 @@ pub fn binding_holding<'a>(env: &'a Env, cells: &[usize]) -> Option<&'a Arc<Bind
 }
 
 /// [`settled_note`] for a refusal of `container` to hold `contained`,
-/// where a settled ⊥ is its cause ([`settled_cause`]); `exact` where the
-/// two must be one type.
+/// where a settled ⊥ or bound-settled cell is its cause ([`settled_cause`]);
+/// `exact` where the two must be one type.
 pub fn settled_cause_note(
     env: &Env,
     container: &Type,
     contained: &Type,
     exact: bool,
 ) -> Option<CompactString> {
-    match settled_cause(env, container, contained, exact) {
-        true => settled_note(env, &[container, contained]),
-        false => None,
-    }
+    let settled = settled_cause(env, container, contained, exact);
+    settled_note_for(env, &settled)
 }
 
-/// Whether a ⊥ an input's end settled is why `container` fails to hold
-/// `contained`: the relation fails on copies as they stand, and passes on
-/// copies with the settled-⊥ cells opened. A refusal another part or
-/// union member causes still fails with them open, so declaring the
-/// binding would not lift it.
-fn settled_cause(env: &Env, container: &Type, contained: &Type, exact: bool) -> bool {
+/// The settled-⊥ or bound-settled cells whose settling is why `container`
+/// fails to hold `contained`: the relation fails on copies as they stand, and
+/// passes on copies with those cells opened (preserving their upper bounds).
+/// A refusal another part or union member causes still fails with them open,
+/// so declaring the binding would not lift it.
+fn settled_cause(
+    env: &Env,
+    container: &Type,
+    contained: &Type,
+    exact: bool,
+) -> SmallVec<[usize; 4]> {
     thread_local! {
         static PROBING: Cell<bool> = const { Cell::new(false) };
     }
     if PROBING.get() {
-        return false;
+        return SmallVec::new();
     }
     let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
     container.reached_cells(&mut cells);
     contained.reached_cells(&mut cells);
     let settled: SmallVec<[(usize, TVar); 4]> = cells
         .iter()
-        .filter(|(_, tv)| tv.settled_bottom())
+        .filter(|(_, tv)| tv.settled_undecided())
         .map(|(&addr, tv)| (addr, tv.clone()))
         .collect();
     if settled.is_empty() {
-        return false;
+        return SmallVec::new();
     }
     let probe_copies = |open_settled: bool| {
         let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+        let mut opened_cells: SmallVec<[TVar; 4]> = SmallVec::new();
         if open_settled {
             let opened: SmallVec<[(TVar, TVar); 4]> = settled
                 .iter()
@@ -2025,6 +2030,7 @@ fn settled_cause(env: &Env, container: &Type, contained: &Type, exact: bool) -> 
                     let c = c.reset_tvars_int(&mut known, Fresh::Copy).unwrap_or(c);
                     open.add_cell_constraint(c);
                 }
+                opened_cells.push(open.clone());
             }
         }
         let container = container
@@ -2036,7 +2042,7 @@ fn settled_cause(env: &Env, container: &Type, contained: &Type, exact: bool) -> 
         let mut gates: LPooled<Vec<RigidGate>> = LPooled::take();
         for (&addr, orig) in cells.iter() {
             if orig.is_rigid()
-                && (!open_settled || !orig.settled_bottom())
+                && (!open_settled || !orig.settled_undecided())
                 && let Some(copy) = known.get(&addr)
             {
                 gates.push(copy.open_rigid());
@@ -2044,11 +2050,19 @@ fn settled_cause(env: &Env, container: &Type, contained: &Type, exact: bool) -> 
         }
         match exact {
             true => super::bounds::unifies(env, &[(&container, &contained)]),
-            false => super::bounds::Solving::default().probe(env, &contained, &container),
+            false => super::bounds::Solving::default().probe_opened(
+                env,
+                &contained,
+                &container,
+                &opened_cells,
+            ),
         }
     };
     let _probing = crate::Restore::replace(&PROBING, true);
-    probe_copies(true) && !probe_copies(false)
+    match probe_copies(true) && !probe_copies(false) {
+        true => settled.into_iter().map(|(addr, _)| addr).collect(),
+        false => SmallVec::new(),
+    }
 }
 
 /// Where a binding is declared, for a refusal that names it: the line and
@@ -2987,6 +3001,21 @@ impl TVar {
         matches!(c.binding, Some(Type::Bottom)) && c.facts.contains(CellFact::Settled)
     }
 
+    /// Whether the cell holds a non-bottom type settled solely from its upper
+    /// bounds when its input ended (nothing flowed into it).
+    pub(super) fn settled_at_bound(&self) -> bool {
+        let cell = self.cell();
+        let c = cell.read();
+        c.facts.contains(CellFact::Settled | CellFact::Demanded)
+            && c.binding.as_ref().is_some_and(|b| !matches!(b, Type::Bottom))
+    }
+
+    /// Whether the cell was settled by its input's end with nothing flowing in
+    /// (to ⊥ or to its upper bound).
+    pub(super) fn settled_undecided(&self) -> bool {
+        self.settled_bottom() || self.settled_at_bound()
+    }
+
     fn mark(&self, fact: CellFact) {
         let cell = self.cell();
         let mut c = cell.write();
@@ -2998,6 +3027,11 @@ impl TVar {
     /// Mark the cell settled by its input's end; see [`CellFact::Settled`].
     pub(super) fn mark_settled(&self) {
         self.mark(CellFact::Settled)
+    }
+
+    /// Mark the cell as fixed solely from its upper bounds; see [`CellFact::Demanded`].
+    pub(super) fn mark_demanded(&self) {
+        self.mark(CellFact::Demanded)
     }
 
     /// Whether a ⊥ was produced into the cell while it was open: a
@@ -4121,19 +4155,32 @@ impl Type {
     /// shape the instance's own knowledge stands. False when an open cell
     /// of `self` found no part of `row` to take.
     pub fn take_row(&self, row: &Type) -> bool {
+        self.take_row_with(row, true)
+    }
+
+    /// Shared walk behind [`Self::take_row`] (`lenient: true`, letting the
+    /// instance's own knowledge stand on shape/length mismatch and reading an
+    /// open row cell through its single lower bound) and [`super::bounds::take`]
+    /// (`lenient: false`, requiring matching structure lengths).
+    pub(super) fn take_row_with(&self, row: &Type, lenient: bool) -> bool {
         let mut seen: LPooled<AHashMap<(usize, usize), bool>> = LPooled::take();
-        self.take_row_at(row, &mut seen)
+        self.take_row_at(row, lenient, &mut seen)
     }
 
     /// A shared pair of nodes is taken once: what its first visit bound
     /// stands, so the walk is linear in a DAG, not in its paths.
-    fn take_row_at(&self, row: &Type, seen: &mut AHashMap<(usize, usize), bool>) -> bool {
+    fn take_row_at(
+        &self,
+        row: &Type,
+        lenient: bool,
+        seen: &mut AHashMap<(usize, usize), bool>,
+    ) -> bool {
         ensure_sufficient(|| {
             let key = super::node_addr(self).zip(super::node_addr(row));
             if let Some(r) = key.and_then(|k| seen.get(&k)) {
                 return *r;
             }
-            let r = self.take_row_inner(row, seen);
+            let r = self.take_row_inner(row, lenient, seen);
             if let Some(k) = key {
                 seen.insert(k, r);
             }
@@ -4144,6 +4191,7 @@ impl Type {
     fn take_row_inner(
         &self,
         row: &Type,
+        lenient: bool,
         seen: &mut AHashMap<(usize, usize), bool>,
     ) -> bool {
         let each =
@@ -4151,86 +4199,196 @@ impl Type {
                 .len()
                 == b.len()
             {
-                true => {
-                    a.iter().zip(b).fold(true, |ok, (a, b)| a.take_row_at(b, seen) & ok)
-                }
-                false => !self.has_unbound(),
+                true => a
+                    .iter()
+                    .zip(b)
+                    .fold(true, |ok, (a, b)| a.take_row_at(b, lenient, seen) & ok),
+                false => lenient && !self.has_unbound(),
             };
         match (self, row) {
             (Type::TVar(tv), row) => match tv.binding() {
-                Some(b) => b.take_row_at(row, seen),
+                Some(b) => b.take_row_at(row, lenient, seen),
                 None => match row {
                     Type::TVar(r) if r.cell_addr() == tv.cell_addr() => true,
-                    row if would_cycle_inner(&tv.cell(), row) => false,
+                    row if lenient && would_cycle_inner(&tv.cell(), row) => false,
                     row => {
-                        tv.bind(row.clone());
+                        if lenient {
+                            tv.bind(row.clone());
+                        } else {
+                            tv.cell().write().set_binding(Some(row.clone()));
+                        }
                         true
                     }
                 },
             },
             (t, Type::TVar(r)) => match r.binding() {
-                Some(b) => t.take_row_at(&b, seen),
-                None => match &r.cell_lower()[..] {
-                    [lower] => t.take_row_at(lower, seen),
+                Some(b) => t.take_row_at(&b, lenient, seen),
+                None if lenient => match &r.cell_lower()[..] {
+                    [lower] => t.take_row_at(lower, lenient, seen),
                     _ => !t.has_unbound(),
                 },
+                None => !t.has_unbound(),
             },
             (Type::App(c, x), Type::App(d, y)) => {
-                c.take_row_at(d, seen) & x.take_row_at(y, seen)
+                c.take_row_at(d, lenient, seen) & x.take_row_at(y, lenient, seen)
             }
             (Type::Set(a), Type::Set(b)) | (Type::Tuple(a), Type::Tuple(b)) => {
                 each(a, b, seen)
             }
-            (Type::Variant(ta, a, _), Type::Variant(tb, b, _)) if ta == tb => {
+            (Type::Variant(ta, a, _), Type::Variant(tb, b, _))
+                if !lenient || ta == tb =>
+            {
                 each(a, b, seen)
             }
             (Type::Array(a), Type::Array(b))
             | (Type::List(a), Type::List(b))
-            | (Type::Error(a), Type::Error(b)) => a.take_row_at(b, seen),
-            (Type::ByRef(m0, a), Type::ByRef(m1, b)) if m0 == m1 => {
-                a.take_row_at(b, seen)
+            | (Type::Error(a), Type::Error(b)) => a.take_row_at(b, lenient, seen),
+            (Type::ByRef(m0, a), Type::ByRef(m1, b)) if !lenient || m0 == m1 => {
+                a.take_row_at(b, lenient, seen)
             }
             (Type::Struct(a), Type::Struct(b))
-                if a.len() == b.len()
-                    && a.iter().zip(b.iter()).all(|(a, b)| a.0 == b.0) =>
+                if !lenient
+                    || (a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(a, b)| a.0 == b.0)) =>
             {
-                a.iter()
-                    .zip(b.iter())
-                    .fold(true, |ok, ((_, a, _), (_, b, _))| a.take_row_at(b, seen) & ok)
+                if a.len() != b.len() {
+                    return false;
+                }
+                a.iter().zip(b.iter()).fold(true, |ok, ((_, a, _), (_, b, _))| {
+                    a.take_row_at(b, lenient, seen) & ok
+                })
             }
             (Type::Map(a), Type::Map(b)) => {
-                a.key.take_row_at(&b.key, seen) & a.value.take_row_at(&b.value, seen)
+                a.key.take_row_at(&b.key, lenient, seen)
+                    & a.value.take_row_at(&b.value, lenient, seen)
             }
             (
                 Type::Abstract { id: ia, params: a },
                 Type::Abstract { id: ib, params: b },
-            ) if ia == ib => each(a, b, seen),
-            (Type::Ref(a), Type::Ref(b)) if a.name == b.name => {
+            ) if !lenient || ia == ib => each(a, b, seen),
+            (Type::Ref(a), Type::Ref(b)) if !lenient || a.name == b.name => {
                 a.fill_as(b);
                 each(&a.params, &b.params, seen)
             }
             (Type::Fn(f), Type::Fn(g))
-                if f.args.len() == g.args.len()
-                    && f.vargs.is_some() == g.vargs.is_some() =>
+                if !lenient
+                    || (f.args.len() == g.args.len()
+                        && f.vargs.is_some() == g.vargs.is_some()) =>
             {
+                if f.args.len() != g.args.len() || f.vargs.is_some() != g.vargs.is_some()
+                {
+                    return false;
+                }
                 let args = f.args.iter().zip(g.args.iter());
                 let ok = args.fold(true, |ok, (a, b)| {
                     let default = match (a.kind.own_default(), b.kind.own_default()) {
-                        (Some(x), Some(y)) => x.take_row_at(y, seen),
+                        (Some(x), Some(y)) => x.take_row_at(y, lenient, seen),
                         _ => true,
                     };
-                    a.typ.take_row_at(&b.typ, seen) & default & ok
+                    a.typ.take_row_at(&b.typ, lenient, seen) & default & ok
                 });
                 let vargs = match (&f.vargs, &g.vargs) {
-                    (Some(a), Some(b)) => a.take_row_at(b, seen),
+                    (Some(a), Some(b)) => a.take_row_at(b, lenient, seen),
                     _ => true,
                 };
                 ok & vargs
-                    & f.rtype.take_row_at(&g.rtype, seen)
-                    & f.throws.take_row_at(&g.throws, seen)
+                    & f.rtype.take_row_at(&g.rtype, lenient, seen)
+                    & f.throws.take_row_at(&g.throws, lenient, seen)
             }
             (t, _) => !t.has_unbound(),
         }
+    }
+
+    /// The non-union members `self` expands to: bound tvars dereferenced,
+    /// typedef references expanded once each, unions flattened. An unbound
+    /// tvar contributes none.
+    pub fn union_members(&self, env: &Env, out: &mut SmallVec<[Type; 8]>) -> Result<()> {
+        self.union_members_open(env, out).map(|_| ())
+    }
+
+    /// [`Self::union_members`], and whether an unbound tvar was among them.
+    pub fn union_members_open(
+        &self,
+        env: &Env,
+        out: &mut SmallVec<[Type; 8]>,
+    ) -> Result<bool> {
+        let mut open = false;
+        self.union_members_with(env, out, &mut |_| open = true)?;
+        Ok(open)
+    }
+
+    /// [`Self::union_members`], handing each unbound tvar among them to `open`.
+    pub fn union_members_with(
+        &self,
+        env: &Env,
+        out: &mut SmallVec<[Type; 8]>,
+        open: &mut dyn FnMut(&TVar),
+    ) -> Result<()> {
+        self.union_members_stopping(env, out, &|_| false, &|_| None, open)
+    }
+
+    /// [`Self::union_members_with`], where a tvar `stop` takes is handed to
+    /// `open` as it stands, bound or not, and one `held` reads is that binding.
+    pub(crate) fn union_members_stopping(
+        &self,
+        env: &Env,
+        out: &mut SmallVec<[Type; 8]>,
+        stop: &dyn Fn(&TVar) -> bool,
+        held: &dyn Fn(&TVar) -> Option<Type>,
+        open: &mut dyn FnMut(&TVar),
+    ) -> Result<()> {
+        fn go(
+            env: &Env,
+            t: &Type,
+            out: &mut SmallVec<[Type; 8]>,
+            unfolded: &mut super::Unfolded,
+            stop: &dyn Fn(&TVar) -> bool,
+            held: &dyn Fn(&TVar) -> Option<Type>,
+            open: &mut dyn FnMut(&TVar),
+        ) -> Result<()> {
+            if let Type::TVar(tv) = t {
+                if stop(tv) {
+                    open(tv);
+                    return Ok(());
+                }
+                if let Some(b) = held(tv) {
+                    return go(env, &b, out, unfolded, stop, held, open);
+                }
+            }
+            ensure_sufficient(|| match t.deref_cloned() {
+                None => {
+                    if let Type::TVar(tv) = t {
+                        open(tv)
+                    }
+                    Ok(())
+                }
+                Some(t) => match &t {
+                    Type::Set(ts) => ts
+                        .iter()
+                        .try_for_each(|t| go(env, t, out, unfolded, stop, held, open)),
+                    Type::Ref(tr) => {
+                        tr.resolve_in(env);
+                        match unfolded.first(&t) {
+                            true => go(
+                                env,
+                                &t.lookup_ref(env)?,
+                                out,
+                                unfolded,
+                                stop,
+                                held,
+                                open,
+                            ),
+                            false => Ok(()),
+                        }
+                    }
+                    _ => {
+                        out.push(t);
+                        Ok(())
+                    }
+                },
+            })
+        }
+        go(env, self, out, &mut super::Unfolded::default(), stop, held, open)
     }
 
     /// Whether `self` is concrete now: no open cell, and `Concrete ⊇ self`
@@ -4719,7 +4877,7 @@ impl Type {
         #[cfg(test)]
         NARROW_STEPS.with(|n| n.set(n.get() + 1));
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-        crate::expr::union_members(env, self, &mut members)?;
+        self.union_members(env, &mut members)?;
         members.retain(|m| pred.could_match(env, m).unwrap_or(true));
         match members.len() {
             1 if members[0].needs_split(env, pred)? => {
@@ -4883,7 +5041,7 @@ impl Type {
         match shape {
             Shape::Union(t) => {
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-                crate::expr::union_members(env, &t, &mut members)?;
+                t.union_members(env, &mut members)?;
                 for m in members.iter() {
                     if p.could_match(env, m)? {
                         m.open_over_any_int(env, p, walk)?
@@ -5284,13 +5442,13 @@ impl Type {
             cells.iter().map(|_| Some(SmallVec::new())).collect();
         let mut ends: SmallVec<[TVar; 8]> = SmallVec::new();
         let mut alts: SmallVec<[Type; 8]> = SmallVec::new();
-        crate::expr::union_members(env, self, &mut alts)?;
+        self.union_members(env, &mut alts)?;
         if alts.is_empty() {
             alts.push(self.clone())
         }
         let mut orig_alts: SmallVec<[Type; 8]> = SmallVec::new();
         if orig.node_key() != self.node_key() {
-            crate::expr::union_members(env, orig, &mut orig_alts)?;
+            orig.union_members(env, &mut orig_alts)?;
             if orig_alts.is_empty() {
                 orig_alts.push(orig.clone())
             }
@@ -6543,6 +6701,45 @@ mod tests {
         // Exact mode blames settled-⊥ on contained side; covariant mode does not.
         assert!(settled_cause_note(&env, &arr_i64, &arr_settled, false).is_none());
         assert!(settled_cause_note(&env, &arr_i64, &arr_settled, true).is_some());
+
+        // A cell settled at its upper bound (`Number`) is blamed when a narrower
+        // type (`i64`) fits its bound, and not blamed when an incompatible type
+        // (`string`) would fail even with the cell open.
+        let num = Type::Primitive(Typ::number());
+        let q = TVar::empty_named(literal!("q"));
+        q.add_cell_constraint(num.clone());
+        q.bind(num);
+        q.mark_demanded();
+        q.mark_settled();
+        let fn_of = |a: Type, r: Type| {
+            Type::Fn(Arc::new(FnType {
+                args: Arc::from_iter([crate::typ::FnArgType {
+                    kind: crate::typ::FnArgKind::Positional { name: None },
+                    typ: a,
+                }]),
+                vargs: None,
+                rtype: r,
+                throws: Type::Bottom,
+                explicit_throws: false,
+                quantifiers: Arc::from_iter([]),
+                lambda_ids: Default::default(),
+            }))
+        };
+        let fn_q = fn_of(Type::TVar(q.clone()), Type::TVar(q));
+        let arr_fn_q = Type::Array(Arc::new(fn_q.clone()));
+        env.bind_variable(
+            &ModPath::root(),
+            "a",
+            arr_fn_q,
+            crate::SourcePosition { line: 1, column: 20 },
+            Arc::new(Origin::unspecified("let (k, w) = { let a = [g, g]; ... }")),
+        );
+        let fn_i64 = fn_of(prim(Typ::I64), prim(Typ::I64));
+        let note =
+            settled_cause_note(&env, &fn_i64, &fn_q, false).expect("settled at bound");
+        assert!(note.contains("`a`"), "{note}");
+        let fn_str = fn_of(prim(Typ::String), prim(Typ::String));
+        assert!(settled_cause_note(&env, &fn_str, &fn_q, false).is_none());
     }
 
     #[test]

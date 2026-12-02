@@ -1180,3 +1180,48 @@ run!(
     prints(r#"[[i64:1], "[\"A\",1]"]"#);
     FuseExpect::None
 );
+
+#[tokio::test(flavor = "current_thread")]
+async fn repl_written_instance_settled_at_bound_names_binding() -> Result<()> {
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let h1 = ctx.rt.compile(ArcStr::from("let g = 'q: Number |x: 'q| -> 'q x")).await?;
+    let h2 = ctx
+        .rt
+        .compile(ArcStr::from(
+            "let (k, w) = { let a = [g, g]; (a, |f| { a <- f; null }) }",
+        ))
+        .await?;
+    let bad_narrow = "let z: fn(x: i64) -> i64 = k[0]$";
+    for msg in [
+        format!(
+            "{:#}",
+            ctx.rt.check(Load::Text(ArcStr::from(bad_narrow)), None).await.unwrap_err()
+        ),
+        format!("{:#}", ctx.rt.compile(ArcStr::from(bad_narrow)).await.unwrap_err()),
+    ] {
+        assert!(
+            msg.contains("it holds the type of `a` (line 1, column 20")
+                && msg.contains(
+                    "settled when its input ended; declare a's type where it is bound"
+                ),
+            "expected settled-at-bound note naming `a`, got: {msg}"
+        );
+    }
+    let bad_outside = "let z: fn(x: string) -> string = k[0]$";
+    for msg in [
+        format!(
+            "{:#}",
+            ctx.rt.check(Load::Text(ArcStr::from(bad_outside)), None).await.unwrap_err()
+        ),
+        format!("{:#}", ctx.rt.compile(ArcStr::from(bad_outside)).await.unwrap_err()),
+    ] {
+        assert!(
+            !msg.contains("settled when its input ended"),
+            "string violates Number even if `a` were open, should not blame `a`: {msg}"
+        );
+    }
+    drop((h1, h2));
+    ctx.shutdown().await;
+    Ok(())
+}
