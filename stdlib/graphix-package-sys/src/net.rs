@@ -161,7 +161,7 @@ impl Apply for Write {
         // the standing value goes to a new path when nothing queued is newer
         let mut standing = val_fired;
         let mut err = None;
-        if (woke || path_fired)
+        if (woke || path_fired || (val_fired && self.dv.is_right()))
             && let Some(path) = &path
             && let p = as_path(path.clone())
             && (woke || !self.same_path(p.as_ref()))
@@ -222,6 +222,7 @@ impl Apply for Write {
     }
 
     fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.slept = WakeBit::default();
         self.release(ctx);
         self.dv = Either::Right(VecDeque::new());
         self.out = TagValue::phantom();
@@ -1123,7 +1124,9 @@ impl Apply for Publish {
         strict_arg(ctx, &mut from[a::strict], &mut self.strict);
         let (pathv, path_fired) = seam_arg(ctx, &mut from[a::path]);
         let (val, val_fired) = seam_arg(ctx, &mut from[a::v]);
-        if f_fired && let Some(v) = fv {
+        if (f_fired || (!self.handler && (path_fired || val_fired || woke)))
+            && let Some(v) = fv
+        {
             self.handler = !matches!(v, Value::Null);
             if self.handler {
                 self.on_write.feed_fn(ctx, TagValue::fired(v));
@@ -1658,5 +1661,51 @@ mod test {
             select tick { 4 => seen, _ => never() }
         }"#,
         |v: Result<&Value>| matches!(v, Ok(Value::Array(xs)) if xs.contains(&Value::I64(102)))
+    );
+
+    graphix_package_core::run!(
+        write_late_entry_connects_standing_path_and_does_not_repeat_after_wake,
+        r#"{
+            let path = "/local/write_late_standing";
+            let log: Array<i64> = [];
+            let _ = sys::net::publish(
+                #on_write: |v: i64| log <- v ~ array::push(log, v),
+                path,
+                0
+            );
+            let ready: i64 = once(sys::net::subscribe(path)$);
+            let is_on = ready ~ true;
+            let phase = 0;
+            phase <- select array::len(log) { 1 => 1, _ => never() };
+            is_on <- select phase { 1 => false, 2 => true, _ => never() };
+            phase <- select is_on { false => 2, _ => never() };
+            let _ = select is_on {
+                true => sys::net::write(path, once(is_on) ~ 42),
+                false => never()
+            };
+            let settled = select (phase, is_on) { (2, true) => 1, _ => never() };
+            let _ = sys::net::write(path, settled ~ 99);
+            select array::len(log) { 2 => log, _ => never() }
+        }"#,
+        graphix_package_core::testing::prints("[i64:42, i64:99]")
+    );
+
+    graphix_package_core::run!(
+        publish_late_entry_uses_standing_on_write_handler,
+        r#"{
+            let path = "/local/pub_late_handler";
+            let got = 0;
+            let h = |v: i64| got <- v;
+            let go = false;
+            let _ = select go {
+                true => sys::net::publish(#on_write: h, path, go ~ 0),
+                false => never()
+            };
+            go <- once(true);
+            let sub: i64 = once(sys::net::subscribe(go ~ path)$);
+            let _ = sys::net::write(path, sub ~ 77);
+            select got { 77 => 77, _ => never() }
+        }"#,
+        |v: Result<&Value>| matches!(v, Ok(Value::I64(77)))
     );
 }
