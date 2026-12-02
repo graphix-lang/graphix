@@ -34,16 +34,12 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 const MAGIC: &[u8; 4] = b"GXIM";
 
 /// The registration image's format; a cache key includes it.
-pub const REGISTRATION_FORMAT: u8 = 112;
+pub const REGISTRATION_FORMAT: u8 = 113;
 
 /// `PackError::Application` payload: the session holds state the
-/// image cannot carry (a pending settle, an open gate, a kernel).
-// CR claude for claude: [doc-drift/low] The doc above lists "a kernel" among the state
-// the image cannot carry, but FusedKernel and its BodyRecords are imaged and only a
-// kernel that ran is refused. NOT_QUIESCENT means a pending settle, an open gate or
-// resolving lambda, core hook sites, or state a cycle created (a raised handler, a
-// kernel or call site that ran, a runtime-built definition); reword the list to say
-// that. Found by reading; not run. (c-image-04)
+/// image cannot carry (a pending settle, an open gate or resolving
+/// lambda, core hook sites, or state a cycle created: a raised handler,
+/// a kernel or call site that ran, a runtime-built definition).
 pub const NOT_QUIESCENT: u64 = 2;
 
 /// The program a session compiled after its packages, when it did: the
@@ -314,21 +310,15 @@ impl ExecCtx<'_> {
     /// the read and leaves the session as it was, so it can compile
     /// cold.
     pub fn read_registration(&mut self, image: Bytes) -> Result<Registration, PackError> {
+        if self.image_decoder.get().is_some() {
+            return Err(PackError::Application(NOT_QUIESCENT));
+        }
         let saved = Saved::take(self);
         let mark = self.fusion.restored_mark();
         let mut nodes = Vec::new();
         match self.decode_registration(image, &mut nodes) {
             Ok((dec, scope, program)) => {
                 let fresh = self.image_decoder.set(dec).is_ok();
-                // CR claude for claude: [risk/low] read_registration is pub, and a
-                // second successful read on one session trips only this debug_assert.
-                // In release the second decoder is dropped here, while that image's
-                // restored definitions keep DefTables holding only a Weak to it (every
-                // later instance of them is then refused: their check tables are gone)
-                // and its imaged sites look their instance ids up in the first image.
-                // Refuse the read before anything decodes when image_decoder is already
-                // set, so the session stays as it was, as for any failed read. Found by
-                // reading; not run. (c-image-03)
                 debug_assert!(fresh, "a session restores one registration image");
                 self.apply_deferred();
                 Ok(Registration { nodes, scope, program })
@@ -478,5 +468,30 @@ impl ExecCtx<'_> {
             PackError::InvalidFormat
         })?;
         Ok((shared, scope, program))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rt::GXRt;
+
+    #[test]
+    fn second_read_registration_is_refused() {
+        let state = GXRt::new_state().expect("new_state");
+        let image = state
+            .write_registration(&[], &Scope::root(), None)
+            .expect("write_registration");
+        let mut target = GXRt::new_state().expect("target new_state");
+        let first = target.view().read_registration(image.clone());
+        assert!(first.is_ok(), "first read_registration failed: {:?}", first.err());
+        let defs_after_first = target.lambda_defs.len();
+        let second = target.view().read_registration(image);
+        assert!(
+            matches!(second, Err(PackError::Application(NOT_QUIESCENT))),
+            "expected NOT_QUIESCENT on second read_registration, got {:?}",
+            second.err()
+        );
+        assert_eq!(target.lambda_defs.len(), defs_after_first);
     }
 }

@@ -18,7 +18,10 @@ use crate::{
         emit::BodyRecord,
         kernel_abi::{ActivationLayout, KernelSig, SiteLeaf},
     },
-    node::{callsite::InstanceRefsTable, lambda::DefTable},
+    node::{
+        callsite::InstanceRefsTable,
+        lambda::{BodyShare, DefTable},
+    },
 };
 use ahash::AHashMap;
 use bytes::{Buf, BufMut};
@@ -44,6 +47,8 @@ pub(crate) struct Compiled {
     pub(crate) records: Table<usize, triomphe::Arc<BodyRecord>>,
     /// Definitions' check tables by `Arc`.
     pub(crate) def_tables: Table<usize, sync::Arc<DefTable>>,
+    /// Definitions' body shares by `Arc`.
+    pub(crate) body_shares: Table<usize, BodyShare>,
     /// Whether a call site writes its instance into the heap, for a
     /// first dispatch to decode, rather than inline.
     pub(crate) defer_instances: bool,

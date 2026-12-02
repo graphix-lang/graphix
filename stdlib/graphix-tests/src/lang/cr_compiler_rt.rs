@@ -1,14 +1,20 @@
 // Integration tests for compiler runtime and analysis invariants.
 
 use super::dense_deltas::{run_delta, run_delta_with};
+use crate::TEST_REGISTER;
 use anyhow::Result;
-use graphix_compiler::ParMode;
+use graphix_compiler::{
+    CFlag, ParMode,
+    expr::Load,
+    rt::{GXEvent, RegistrationImage},
+};
 use graphix_package_core::{
     run,
-    testing::{Collect, FuseExpect, Mode, as_i64s, is, refused},
+    testing::{Collect, FuseExpect, Mode, TestCtx, as_i64s, config, data, is, refused},
 };
 use netidx::publisher::Value;
 use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 
 // A builtin handed a callback that calls a pure function or writes an
 // unrelated variable keeps `seqq` captures of other variables as snapshots.
@@ -419,5 +425,97 @@ async fn parallel_slot_call_through_formal_forks() -> Result<()> {
         assert_eq!(ran.values.last(), Some(&want));
         assert!(ran.forks > 0, "{mode:?}: #[parallel] slot through formal did not fork");
     }
+    Ok(())
+}
+
+// A returned function whose labeled default reads a capture from its enclosing
+// definition keeps its held captures and shared `BodyShare` across a warm
+// registration image restore, so dynamic modules and later inputs omitting the
+// default compile identically cold and warm.
+const HELD_DEFAULT_DIRECT_PROG: &str = r#"
+let mk = |z: i64| |#d = z, x: i64| d + x;
+let g = mk(1);
+let status = mod m dynamic {
+    sig {
+        use super::g;
+        val v: i64
+    };
+    source "let v = g(2)"
+};
+select status {
+    error as e => never(dbg(e)),
+    null as _ => m::v
+}
+"#;
+
+const HELD_DEFAULT_RETURNED_LOCAL_PROG: &str = r#"
+let outer = |n: i64| { let inner = |#m: i64 = n * 2, k: i64| k + m; inner };
+let st = mod m dynamic {
+    sig { use super::outer; val v: i64 };
+    source "let v = outer(3)(5)"
+};
+(st, m::v)
+"#;
+
+async fn run_cold_and_warm_program(program: &str, want: Value) -> Result<()> {
+    let run_once = |image: Option<bytes::Bytes>| {
+        let program = program.to_string();
+        async move {
+            let (tx, mut rx) = mpsc::channel(256);
+            let (reg_tx, _reg_rx) = oneshot::channel();
+            let (prog_tx, prog_rx) = oneshot::channel();
+            let cfg = config(tx, TEST_REGISTER, vec![], |_| {})?
+                .flags(CFlag::FusionDisabled.into());
+            let source = Load::Text(program.into());
+            let cfg = match image {
+                None => cfg
+                    .program(source)
+                    .registration(RegistrationImage::save(reg_tx))
+                    .program_image(prog_tx),
+                Some(img) => {
+                    drop(prog_tx);
+                    cfg.registration(RegistrationImage::load(img))
+                }
+            };
+            let ctx = TestCtx::start(cfg).await?;
+            let written = match prog_rx.await {
+                Ok(img) => Some(img?.image),
+                Err(_) => None,
+            };
+            let comp = ctx.rt.program().await?.expect("program root");
+            let id = comp.exprs[0].id;
+            ctx.rt.wait_idle().await?;
+            let mut vals = Vec::new();
+            while let Ok(mut b) = rx.try_recv() {
+                for e in b.drain(..) {
+                    if let GXEvent::Updated(eid, v) = e
+                        && eid == id
+                    {
+                        vals.push(data(v));
+                    }
+                }
+            }
+            let stats = ctx.rt.env_stats().await?;
+            ctx.shutdown().await;
+            Ok::<_, anyhow::Error>((vals, written, stats.restored))
+        }
+    };
+    let (cold, image, cold_restored) = run_once(None).await?;
+    assert!(!cold_restored);
+    assert_eq!(cold, [want.clone()]);
+    let (warm, _, warm_restored) = run_once(Some(image.expect("program image"))).await?;
+    assert!(warm_restored);
+    assert_eq!(warm, [want]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_returned_default_survives_warm_image() -> Result<()> {
+    run_cold_and_warm_program(HELD_DEFAULT_DIRECT_PROG, Value::I64(3)).await?;
+    run_cold_and_warm_program(
+        HELD_DEFAULT_RETURNED_LOCAL_PROG,
+        Value::from([Value::Null, Value::I64(11)]),
+    )
+    .await?;
     Ok(())
 }
