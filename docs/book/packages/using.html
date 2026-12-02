@@ -175,31 +175,31 @@ v
 <code>hbs</code>, <code>tui</code>, <code>gui</code>) are pre-installed and available by default.</p>
 <h2 id="searching-for-packages"><a class="header" href="#searching-for-packages">Searching for Packages</a></h2>
 <p>Search crates.io for packages matching a query:</p>
-<pre><code>graphix package search http
+<pre><code class="language-bash">graphix package search http
 </code></pre>
 <p>This searches for crates matching <code>graphix-package-*http*</code>. Results show the
 package name, version, and description.</p>
 <h2 id="installing-packages"><a class="header" href="#installing-packages">Installing Packages</a></h2>
 <p>Install a package from crates.io:</p>
-<pre><code>graphix package add mypackage
+<pre><code class="language-bash">graphix package add mypackage
 </code></pre>
 <p>Install with a Cargo version requirement (a bare version means <code>^1.2.0</code>; prefix with <code>=</code> to pin an exact release):</p>
-<pre><code>graphix package add mypackage@1.2.0
+<pre><code class="language-bash">graphix package add mypackage@1.2.0
 graphix package add mypackage@=1.2.0
 </code></pre>
 <p>Install from a local path (useful during development):</p>
-<pre><code>graphix package add mypackage --path /home/user/mypackage
+<pre><code class="language-bash">graphix package add mypackage --path /home/user/mypackage
 </code></pre>
 <h3 id="alternative-registries"><a class="header" href="#alternative-registries">Alternative Registries</a></h3>
 <p>If your organization uses a private Cargo registry instead of crates.io, use
 the <code>--skip-crates-io-check</code> flag to bypass the crates.io validation:</p>
-<pre><code>graphix package add mypackage@1.0.0 --skip-crates-io-check
+<pre><code class="language-bash">graphix package add mypackage@1.0.0 --skip-crates-io-check
 </code></pre>
 <p>Configure your alternative registry in <code>~/.cargo/config.toml</code> using Cargo's
 standard <a href="https://doc.rust-lang.org/cargo/reference/source-replacement.html">source replacement</a>
 mechanism.</p>
 <h2 id="removing-packages"><a class="header" href="#removing-packages">Removing Packages</a></h2>
-<pre><code>graphix package remove mypackage
+<pre><code class="language-bash">graphix package remove mypackage
 </code></pre>
 <p>Standard library packages can be removed too (all but <code>core</code>), and added
 back with <code>graphix package add</code>. Removing one also removes the installed
@@ -211,13 +211,13 @@ nothing.</p>
 Cargo, its modules will still be available (since it remains a transitive
 dependency). This is by design -- Cargo manages the dependency graph.</p>
 <h2 id="listing-installed-packages"><a class="header" href="#listing-installed-packages">Listing Installed Packages</a></h2>
-<pre><code>graphix package list
+<pre><code class="language-bash">graphix package list
 </code></pre>
 <p>Shows the installed standard library packages, the removed ones, and the
 third-party packages with their versions or paths.</p>
 <h2 id="rebuilding"><a class="header" href="#rebuilding">Rebuilding</a></h2>
 <p>If you manually edit the packages file, you can trigger a rebuild:</p>
-<pre><code>graphix package rebuild
+<pre><code class="language-bash">graphix package rebuild
 </code></pre>
 <p>A rebuild replaces the executable you are running. Cargo build outputs
 cannot be replaced: this includes debug, release, custom profiles and
@@ -233,7 +233,7 @@ resolution of transitive dependencies without bumping package versions,
 delete <code>Cargo.lock</code> and run <code>graphix package rebuild</code>.)</p>
 <h2 id="updating"><a class="header" href="#updating">Updating</a></h2>
 <p>To update graphix and your packages to their latest versions:</p>
-<pre><code>graphix package update
+<pre><code class="language-bash">graphix package update
 </code></pre>
 <p>This queries crates.io for the latest <code>graphix-shell</code> and the latest version
 of each third-party package installed from crates.io (comparing against the

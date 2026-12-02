@@ -158,13 +158,13 @@
                         <h1 id="creating-packages"><a class="header" href="#creating-packages">Creating Packages</a></h1>
 <h2 id="scaffolding-a-new-package"><a class="header" href="#scaffolding-a-new-package">Scaffolding a New Package</a></h2>
 <p>Create a new package with:</p>
-<pre><code>graphix package create mylib
+<pre><code class="language-bash">graphix package create mylib
 </code></pre>
 <p>Or specify a directory:</p>
-<pre><code>graphix package create mylib --dir ~/projects
+<pre><code class="language-bash">graphix package create mylib --dir ~/projects
 </code></pre>
 <p>This creates a <code>graphix-package-mylib</code> directory with the following structure:</p>
-<pre><code>graphix-package-mylib/
+<pre><code class="language-text">graphix-package-mylib/
   Cargo.toml
   README.md
   build.rs
@@ -808,7 +808,7 @@ fast call (<code>Effect::Stateless(None)</code>, or any <code>Sync</code> or <co
 since a call to it does not fuse.</p>
 <h2 id="publishing"><a class="header" href="#publishing">Publishing</a></h2>
 <p>Packages are published to crates.io like any other Rust crate:</p>
-<pre><code>cd graphix-package-mylib
+<pre><code class="language-bash">cd graphix-package-mylib
 cargo publish
 </code></pre>
 <p>Once published, anyone can install it with <code>graphix package add mylib</code>.</p>

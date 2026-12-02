@@ -272,6 +272,10 @@ type Chart = {
   style: &amp;[ChartStyle, null]
 };
 
+/// Pixel sizes (`stroke_width`, `point_size`, `bar_width`, `dash`, `gap`,
+/// `margin`, `x_label_area_size`, `y_label_area_size`) clamp to `[0, 4096]`;
+/// `label_offset` clamps to `[-1000, 1000]` percent of radius, and 3D
+/// `projection.scale` clamps to `[0.01, 100]`.
 val chart: fn(
   ?#title: &amp;[string, null],
   ?#x_label: &amp;[string, null],
@@ -556,16 +560,7 @@ chart::chart(#title: &amp;"Summary", #style: &amp;headline, &amp;[...])
 <li><strong>margin</strong> — Margin in pixels around the plot area. Defaults to 10.</li>
 <li><strong>title_size</strong> — Font size for the chart title. Defaults to 16. Must be finite, positive and at most 4096 pixels.</li>
 <li><strong>title_color</strong> — Color of the chart title text. Defaults to black when null.</li>
-</ul>
-<!-- CR claude for claude: [doc-drift/low] A series takes the palette color at its own
-index in the datasets array: series_color is called with the dataset's index (draw_xy,
-draw_bar_chart via bar_series, draw_3d_chart), so a series with #color still uses up its
-slot. With palette [a, b] and datasets [line(#color: red), line(), line()], the second
-line is b and the third a, not a then b as this sentence suggests. An empty palette
-array also counts as null (palette_color filters it out). Say both. Found by reading;
-not run. (book-ui-a-04) -->
-<ul>
-<li><strong>palette</strong> — Colors assigned, in order, to series that set no <code>#color</code> of their own, and to pie slices without <code>#colors</code>. Cycles when there are more series than colors. When null, a built-in eight-color palette is used.</li>
+<li><strong>palette</strong> — Colors indexed by each series's position in <code>datasets</code> (wrapping around when there are more series than colors), used for series without <code>#color</code> and pie slices without <code>#colors</code>. A series with an explicit <code>#color</code> still occupies its index slot. When <code>null</code> or empty (<code>[]</code>), a built-in eight-color palette is used.</li>
 <li><strong>legend_position</strong> — Position of the series legend. Defaults to <code>`UpperLeft</code> when null.</li>
 <li><strong>legend</strong> — Legend appearance via a <code>LegendStyle</code> struct. When null, defaults to white background with black border.</li>
 <li><strong>mesh</strong> — Grid and axis styling via a <code>MeshStyle</code> struct. When null, plotters defaults are used.</li>

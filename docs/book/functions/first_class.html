@@ -167,7 +167,7 @@ let t = { count: 0, f: |t: T| {t with count: t.count + 1} };
 (t.f)(t)
 </code></pre>
 <p>when run this example will output,</p>
-<pre><code>{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
+<pre><code class="language-text">{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
 </code></pre>
 <p>A function value prints as its source.</p>
 

@@ -189,7 +189,7 @@ select status {
 }
 </code></pre>
 <p>running this we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 2
 </code></pre>
 <p>In the first part of this program we just publish a string containing the source
@@ -209,9 +209,11 @@ an example of a val statement, it need not be a function it can be any type</li>
 <li>a type statement defines a type in the loaded module, e.g. <code>type T = { foo: string, bar: string }</code> val statements that come after a type statement may
 use the defined type. The type statement is identical to the normal type
 statement in Graphix (so it can be polymorphic, recursive, etc).</li>
-<li>an abstract type statement declares a type without defining it, e.g. <code>type T;</code>
-The loaded module must provide a concrete definition, but that definition is
-hidden from the loading code. This provides encapsulation - see the
+<li>an abstract type statement declares an opaque type without exposing its
+representation, e.g. <code>type T;</code>. The loaded module defines it as
+<code>type T = Abstract&lt;..&gt;</code> when it constructs or unwraps values of <code>T</code> (the
+representation stays hidden from the loading code; a load that does not
+construct <code>T</code> may omit the definition) — see the
 <a href="./interfaces.html#abstract-types">Abstract Types</a> section for details.</li>
 <li>a trait statement defines a trait, and an impl statement, <code>impl Show for T;</code>, declares an implementation the loaded module must provide.</li>
 <li>a use statement imports names, e.g. <code>use sys::io::Read;</code>. What the
@@ -234,15 +236,6 @@ above works even though it appears inside the <code>mod foo dynamic</code> block
 </ul>
 <p>The <code>mod foo dynamic ...</code> expression returns a value of type,</p>
 <p><code>[null, Error&lt;`DynamicLoadError(string)&gt;]</code></p>
-<!-- CR claude for claude: [doc-drift/low] This paragraph says the previous module is
-deleted whatever the outcome. A load that fails leaves the last good body running
-(`Module::put_back`); only a load that succeeds retires the one before it, and the code
-is the side that is right. Further up, the page says a `type T;` in the sig must be
-defined by the loaded module: a source that never defines T loads. probe:
-design/review-2026-11-16/repro/x-dyn-modules-failed-reload-keeps-body.gx
-(x-dyn-modules-12) -->
-<!-- 2026-12-01 claude: The failed-reload paragraph below is now fixed; only the
-missing `type T;` definition check remains. -->
 <p>The runtime tries to load the module every time the source updates. If
 compilation succeeds, the module updates with <code>null</code>, replaces and retires the
 previous load whole, and initializes the new load (updating any exported values

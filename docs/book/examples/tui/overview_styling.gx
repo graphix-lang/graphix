@@ -1,12 +1,29 @@
-use tui::{style, paragraph::paragraph};
+use tui::{
+  style,
+  input_handler::{Event, input_handler, on_press},
+  paragraph::paragraph
+};
 
 let is_selected = true;
 
-paragraph(
-  #style: &style(
-    #fg: select is_selected { true => `Yellow, false => `White },
-    #bg: `DarkGray,
-    #add_modifier: [`Bold]
-  ),
-  &"a styled paragraph"
+let handle_event = |e: Event| on_press(e, |k| on k {
+    select k.code {
+        `Char(" ") => {
+            is_selected <- !is_selected;
+            `Stop
+        },
+        _ => `Continue
+    }
+});
+
+input_handler(
+    #handle: &handle_event,
+    &paragraph(
+        #style: &style(
+            #fg: select is_selected { true => `Yellow, false => `White },
+            #bg: `DarkGray,
+            #add_modifier: [`Bold]
+        ),
+        &"a styled paragraph (Space toggles highlight)"
+    )
 )

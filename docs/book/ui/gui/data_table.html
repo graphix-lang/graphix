@@ -406,7 +406,7 @@ toggle, etc.).</p>
 </li>
 <li>
 <p><strong><code>#show_row_name</code></strong> -- When <code>true</code> (the default) a synthesized
-leftmost column shows each row's basename (<code>Path::basename(row)</code>).
+leftmost column shows each row's basename (<code>str::basename(row)</code>).
 Set <code>false</code> for tables where the row identity is already carried
 by a regular column.</p>
 </li>
@@ -428,23 +428,17 @@ path.</p>
 <p><strong><code>#on_header_click</code></strong> -- Fired when the user clicks a data
 column's header label. Receives the column name.</p>
 </li>
-</ul>
-<!-- CR claude for claude: [doc-drift/low] This passage, and the Subscription Window
-section at the end of the page, say on_update fires for sort columns across every row.
-The dispatch task delivers only Grid roles (a SortMarker update only sets
-sort_col_dirty), and data_table_test::a_resort_delivers_the_cells_it_shows asserts that
-an off-screen sort cell does not fire on_update. Say instead that on_update covers the
-subscription window; sort columns stay subscribed on every row but only re-sort. Found
-by reading; not run. (gui-datatable-05) -->
-<ul>
-<li><strong><code>#on_update</code></strong> -- Fired for each update of a cell the table
-subscribes: rows within 50 and columns within two of the visible window,
-plus sort columns across every row. A cell scrolling back in re-delivers
-its current value. Useful to
+<li>
+<p><strong><code>#on_update</code></strong> -- Fired for each update of a cell in the subscription
+window (rows within 50 and columns within two of the visible window;
+sort columns stay subscribed across every row so off-screen rows still
+re-sort, without firing <code>#on_update</code>). A cell scrolling back in
+re-delivers its current value. Useful to
 mirror live values into graphix state without subscribing
 separately, but an aggregate over every row
 (<code>data_table_calculated.gx</code>'s sum) is complete only while the whole
-table is subscribed. Receives the cell path and new value.</li>
+table is subscribed. Receives the cell path and new value.</p>
+</li>
 </ul>
 <h2 id="column-types"><a class="header" href="#column-types">Column Types</a></h2>
 <p>Each <code>ColumnSpec</code> carries a <code>typ: ColumnType</code> picked with one of the
@@ -501,14 +495,10 @@ all rows' values) so cells are visually comparable. Pass <code>#min</code> /
 </ul>
 <h2 id="column-widths-and-resizing"><a class="header" href="#column-widths-and-resizing">Column Widths and Resizing</a></h2>
 <p>Widths are controlled by two refs per column:</p>
-<!-- CR claude for claude: [readability/low] `Some(f64)` is a Rust name; Graphix has no
-Some, and this field is `&[f64, null]`, pinned by a bare number (`#width: &120.0`). The
-`#show_row_name` item likewise cites Rust's `Path::basename(row)` where Graphix's is
-str::basename. Say "when it holds an f64" and name str::basename. Found by reading; not
-run. (book-ui-b-07) -->
 <ul>
 <li>
-<p><strong><code>width: &amp;[f64, null]</code></strong> -- When <code>Some(f64)</code> the column is pinned
+<p><strong><code>width: &amp;[f64, null]</code></strong> -- When it holds an <code>f64</code> (e.g.
+<code>#width: &amp;120.0</code>), the column is pinned
 to that width (and the resize handle at the column header vanishes
 unless an <code>on_resize</code> callback is also set). When <code>null</code> the
 column auto-sizes to its content, with a per-column cap (default
@@ -933,7 +923,8 @@ mod icon;
 // on a sine-wave pattern staggered per row. The Sparkline column
 // accumulates the history and draws a rolling chart.
 let tick = time::timer(duration:1.s, true);
-let t = cast&lt;f64&gt;(count(tick))$;
+let t = 0.;
+t &lt;- tick ~ t + 1.;
 
 let cpu_1 = 50.0 + 40.0 * math::sin(t / 4.0);
 let cpu_2 = 50.0 + 30.0 * math::sin((t + 10.) / 5.0);
@@ -1023,15 +1014,7 @@ let tbl = {
     // but will be looked up in the score map for a default value.
     // that lets us add virtual rows that don't exist in netidx
     let rows = array::concat(raw.rows, ["vr0", "vr1", "vr2"]);
-    // CR claude for claude: [dead/low] This uniq never drops anything. list_table
-    // answers only a changed listing, and the &amp;`Netidx(score) source does not fire
-    // again when the sliders write score (the widget reads the referent), so the struct
-    // fires once per real change. No other data_table example has one, and here it
-    // suggests a Table needs deduplicating before data_table. Make the last expression
-    // `{ rows, columns }`. probe:
-    // design/review-2026-11-16/repro/examples-gui-virtual-uniq-noop.gx
-    // (examples-gui-03)
-    uniq({ rows, columns })
+    { rows, columns }
 };
 
 let layout = column(
@@ -1099,7 +1082,9 @@ mod icon;
 // * Column sort driven by pick_list widgets in the controls row
 // * Selection echoed in the footer
 
-let t = cast&lt;f64&gt;(count(time::timer(duration:1.s, true)))$;
+let tick = time::timer(duration:1.s, true);
+let t = 0.;
+t &lt;- tick ~ t + 1.;
 
 type State = [`Healthy, `Degraded, `Down];
 
@@ -1281,17 +1266,7 @@ let host_ids = array::init(300, |i| "[i + 1]");
 let base = "/local/graphix/data_table_scrolling";
 
 // Drive every metric off one clock so all rows update in lockstep.
-// CR claude for claude: [bug/low] Every metric here is `rand::rand(.., #clock: tick)`,
-// and the timer is bottom until its first tick. So nothing is published for 2 s,
-// list_table first answers an empty table, and the window shows no rows until then.
-// data_table_sparkline.gx's `t` (`count(tick)`) leaves its rows unpublished for 1 s the
-// same way, and data_table_dashboard.gx's `t` makes the cpu column appear 1 s late,
-// re-laying out the table. data_table_calculated and data_table_virtual avoid it with
-// `any(initial, ..)`. Fix: `let tick = any(null, time::timer(duration:2.s, true));`
-// here, and the driven counter `let t = 0.; t &lt;- tick ~ t + 1.;` in the other two.
-// probe: design/review-2026-11-16/repro/examples-gui-first-tick-publish.gx
-// (examples-gui-01)
-let tick = time::timer(duration:2.s, true);
+let tick = any(null, time::timer(duration:2.s, true));
 
 // A progress column draws a fraction in [0, 1].
 let rand01 = || rand::rand(#start: 0., #end: 1., #clock: tick);
@@ -1362,10 +1337,12 @@ widgets, no netidx subscriptions.</li>
 <p>Netidx cells are subscribed within the visible rows plus 50 rows on either
 side, and the visible columns plus two columns on either side. Horizontal
 scrolling, keyboard navigation, column widths and viewport resizing move
-this window. A column used for sorting remains subscribed over every row,
-even outside the visible columns. <code>on_update</code> receives updates from these
-subscriptions; it does not provide a complete stream for every table cell.
-Sparkline history records only updates received while subscribed.</p>
+this window. A column used for sorting remains subscribed over every row
+so off-screen rows still re-sort, even outside the visible columns.
+<code>on_update</code> receives updates only for cells inside the subscription
+window (not off-screen sort-only subscriptions); it does not provide a
+complete stream for every table cell. Sparkline history records only
+updates received while subscribed.</p>
 
                     </main>
 

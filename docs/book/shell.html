@@ -181,8 +181,8 @@ module's load is checked the same way, after the statements before it</li>
 <li>Completion is available via the Tab key</li>
 <li>The value and type of output expressions are
 <ul>
-<li>built into TUIs if they are of type Tui</li>
-<li>printed to stdout if they are not</li>
+<li>handed to a package's custom display when its type matches (<code>tui</code>'s <code>Tui</code> renders a TUI, <code>gui</code>'s <code>Array&lt;&amp;Window&gt;</code> opens GUI windows)</li>
+<li>printed to stdout otherwise</li>
 </ul>
 </li>
 <li><code>Ctrl+C</code> gives the prompt back: it leaves the value being shown (or
@@ -204,13 +204,9 @@ end of the input ends the shell once what its lines started has run (at
 most five seconds for a program that never goes idle), with the status a
 <code>sys::exit</code> among them asked for</li>
 </ul>
-<!-- CR claude for claude: [doc-drift/low] Only the unhandled-error warning is off in
-the REPL (`Mode::Repl` gets no `CFlag::WarnUnhandled`). The check's other warnings still
-print there: an `until` with no `live`, a constant write in an arm, a catch handler that
-never reads its binder. Say "it does not warn about a `?` no catch covers unless `-W
-unhandled` is given". probe: design/review-2026-11-16/repro/book-core-repl-warnings.sh
-(book-core-08) -->
-<p>REPL mode is designed for interactive exploration. It doesn't enable warnings by default to keep the experience lightweight.</p>
+<p>REPL mode is designed for interactive exploration. It does not warn
+about a <code>?</code> no catch covers unless <code>-W unhandled</code> is given; the
+checker's other warnings still print.</p>
 <h3 id="script-mode"><a class="header" href="#script-mode">Script Mode</a></h3>
 <p>When you pass a file path, directory path, or netidx url to <code>graphix</code>, it runs in script mode:</p>
 <pre><code class="language-bash">graphix ./myprogram.gx
@@ -222,8 +218,8 @@ graphix netidx:/path/to/my/program
 <li>The entire program source is loaded, compiled, and executed</li>
 <li>The value of the last expression is
 <ul>
-<li>built into a TUI if it is of type Tui</li>
-<li>printed to stdout as it updates if it is not</li>
+<li>handed to a package's custom display when its type matches (<code>tui</code>'s <code>Tui</code> renders a TUI, <code>gui</code>'s <code>Array&lt;&amp;Window&gt;</code> opens GUI windows)</li>
+<li>printed to stdout as it updates otherwise</li>
 </ul>
 </li>
 <li><code>Ctrl+C</code>, or the interrupt <code>Ctrl+\</code>, stops the program and exits
@@ -233,7 +229,7 @@ with status 130</li>
 <p>Script mode is for running complete programs. The shell stays running to
 handle the reactive graph's ongoing updates.</p>
 <h3 id="check-mode"><a class="header" href="#check-mode">Check Mode</a></h3>
-<p>Check mode compiles a program but doesn't execute it:</p>
+<p>Check mode parses and typechecks a program without building or executing it:</p>
 <pre><code class="language-bash">graphix --check ./myprogram
 </code></pre>
 <p>You can pass the same program sources to check mode as you can to script
@@ -323,19 +319,17 @@ output expression that the shell will print.</p>
 <li><code>print("Hello")</code> will print "Hello" as a side effect</li>
 <li>The shell will print the value of <code>x * y</code> (200) as the program output</li>
 </ul>
-<!-- CR claude for claude: [doc-drift/low] The shell has a second special output this
-chapter never names. A last expression of type `Array<&Window>` opens GUI windows (the
-gui package's `is_custom` and `init_custom` hooks), and any package may claim a type for
-a custom display (`Package::maybe_init_custom`). Here, in the REPL and Script Mode lists
-above ("built into TUIs if they are of type Tui, printed to stdout if they are not"),
-and in getting_started.md "Understanding the Output", a GUI program reads as one whose
-value prints. State the rule once: a package's display (tui's `Tui`, gui's
-`Array<&Window>`) takes the last value, and anything else prints. Link the GUI chapter.
-Found by reading; not run. (book-core-04) -->
-<h3 id="special-output-tuis"><a class="header" href="#special-output-tuis">Special Output TUIs</a></h3>
-<p>When the type of the output expression is a Tui then instead of
-printing the expression to stdout the Graphix shell will switch to TUI
-mode and will render the output expression as a tui. For example,</p>
+<h3 id="special-output-tuis-and-guis"><a class="header" href="#special-output-tuis-and-guis">Special Output: TUIs and GUIs</a></h3>
+<p>Any package may claim a type for a custom display
+(<code>Package::maybe_init_custom</code>). In the standard library, two packages do:</p>
+<ul>
+<li><strong><code>tui</code></strong>: an output expression of type <code>Tui</code> switches the shell into
+TUI mode and renders the widget in the terminal (see
+<a href="./ui/tui/overview.html">TUI Overview</a>).</li>
+<li><strong><code>gui</code></strong>: an output expression of type <code>Array&lt;&amp;Window&gt;</code> opens native
+GUI windows (see <a href="./ui/gui/overview.html">GUI Overview</a>).</li>
+</ul>
+<p>Anything else prints to stdout. For example, in the REPL:</p>
 <pre><code class="language-graphix">〉let count = 0
 〉count &lt;- sys::time::timer(duration:1.s, true) ~ count + 1
 〉tui::text::text(&amp;"count is [count]")
@@ -354,7 +348,7 @@ interactively.</p>
 </code></pre>
 <p>This automatically adds <code>/home/user/myproject/src</code> to the module path. Any <code>.gx</code> files in that directory can be loaded as modules.</p>
 <p>For example, if you have:</p>
-<pre><code>/home/user/myproject/src/
+<pre><code class="language-text">/home/user/myproject/src/
   main.gx
   utils.gx
   math.gx
@@ -369,7 +363,7 @@ utils::helper()
 <h3 id="running-a-local-directory"><a class="header" href="#running-a-local-directory">Running a Local Directory</a></h3>
 <p>When you run a local directory, the shell looks for <code>main.gx</code> in that directory and executes it. The directory is also added to the module search path.</p>
 <p>For example, with this structure:</p>
-<pre><code>/home/user/myproject/src/
+<pre><code class="language-text">/home/user/myproject/src/
   main.gx
   utils.gx
   math.gx
@@ -418,12 +412,15 @@ graphix myprogram.gx
 </code></pre>
 <p>The syntax is a comma-separated list of entries:</p>
 <ul>
-<li><code>file:</code> entries, and entries with no registered scheme, are
-filesystem paths (on Windows, the prefix keeps drive letters
-unambiguous: <code>file:C:\graphix\lib</code>)</li>
+<li><code>file:</code> entries, and entries with no scheme (a scheme is two or more
+ASCII letters followed by <code>:</code>, so Windows drive letters like <code>C:</code> are
+not schemes), are filesystem paths; prefix with <code>file:</code> to write a
+path whose first component looks like a scheme (e.g. <code>file:lib:mods</code>)
+or to make drive letters explicit (<code>file:C:\graphix\lib</code>)</li>
 <li><code>netidx:</code> entries are netidx paths (available when netidx is
 enabled)</li>
-<li>Other schemes can be registered by embedders</li>
+<li>Other schemes can be registered by embedders; an entry whose scheme no
+resolver reads is skipped with a warning</li>
 <li>Escape literal commas in paths with <code>\</code></li>
 <li>An entry a resolver refuses stops the shell at startup, naming it</li>
 </ul>
@@ -440,7 +437,7 @@ enabled)</li>
 <p>Understanding module resolution makes it straightforward to structure larger projects.</p>
 <h3 id="single-directory-projects"><a class="header" href="#single-directory-projects">Single-Directory Projects</a></h3>
 <p>For small to medium projects, keep all <code>.gx</code> files in a single directory:</p>
-<pre><code>myproject/
+<pre><code class="language-text">myproject/
   main.gx
   ui.gx
   logic.gx
@@ -452,7 +449,7 @@ enabled)</li>
 <p>The module resolution will automatically find the other <code>.gx</code> files in <code>myproject/</code>.</p>
 <h3 id="hierarchical-projects"><a class="header" href="#hierarchical-projects">Hierarchical Projects</a></h3>
 <p>For larger projects, use directory hierarchies:</p>
-<pre><code>myproject/
+<pre><code class="language-text">myproject/
   main.gx
   ui/
     mod.gx
@@ -486,7 +483,7 @@ ui::widgets::button("Click me")
 <p>To share code across multiple projects, use the init directory or <code>GRAPHIX_MODPATH</code>:</p>
 <p><strong>Option 1: Init Directory</strong></p>
 <p>Place shared modules in your platform's init directory (e.g., <code>~/.local/share/graphix</code> on Linux):</p>
-<pre><code>~/.local/share/graphix/
+<pre><code class="language-text">~/.local/share/graphix/
   common.gx
   mylib.gx
 </code></pre>
@@ -599,13 +596,9 @@ normally; the first refusal prints one line on stderr saying why, and
 <p>A <code>netidx:</code> script keeps no program entry, since nothing tells the cache
 its source changed: the program compiles at every start, and <code>--warm</code>
 refuses it.</p>
-<!-- CR claude for claude: [doc-drift/low] This is stale. The image records the warnings
-its compile printed, and a warm start replays them (`GXRt::restore_registration` calls
-`Env::replay_warnings`), so a restored program prints the same warnings and `--no-cache`
-is not needed to see them. Rewrite the sentence to say that. probe:
-design/review-2026-11-16/repro/book-core-warm-start-warnings.sh (book-core-03) -->
-<p>A restored program compiles nothing, so warnings printed while
-compiling appear only on a cold start: pass <code>--no-cache</code> to see them.
+<p>A cached program records the compile-time warnings its build printed,
+and a warm start replays them, so a restored program prints the same
+warnings as a cold start without needing <code>--no-cache</code>.
 <code>--fusion-stats</code> never starts from the cache's program entry, so it
 always prints its profile.</p>
 <h3 id="debugging-native-code"><a class="header" href="#debugging-native-code">Debugging Native Code</a></h3>

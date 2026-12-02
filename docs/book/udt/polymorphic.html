@@ -160,7 +160,7 @@
 use them in the type definition in order to create type aliases with type
 parameters. For example, suppose in our foods example we wanted to specify that
 `Other could carry a value other than a string,</p>
-<pre><code>type FoodKind&lt;'a&gt; = [
+<pre><code class="language-graphix">type FoodKind&lt;'a&gt; = [
   `Vegetable,
   `Fruit,
   `Meat,
@@ -171,40 +171,30 @@ let v: FoodKind&lt;`Cookie&gt; = `Other(`Cookie);
 v
 </code></pre>
 <p>if we paste this program into a file and run it we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `Other(`Cookie)
 </code></pre>
-<!-- CR claude for claude: [doc-drift/low] The programs and outputs on this page sit in
-plain ``` fences, which examples_compile.rs never checks, and they have drifted. The
-Point3 run prints {x: 1.0, y: 1.0, z: 3.14} (a whole float prints with its point), not
-{x: 1, y: 1, z: 3.14}. The refusal reads "type mismatch Point3<'a: unbound within
-Number> does not contain { x: string, y: string, z: string }", not the [Int, Real] text
-shown. variants.md and named.md keep their programs in plain fences too. Tag the
-runnable ones ```graphix, the refusal ```graphix,refused with its transcript, and fences
-holding `...` ```graphix,ignore, so the gate holds them, then update the outputs. probe:
-design/review-2026-11-16/repro/book-modules-udt-polymorphic-stale-output.sh
-(book-modules-udt-09) -->
 <p>We can even place constraints on the type that a type variable can take. For example,</p>
-<pre><code>type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
-let f = |p: Point3&lt;'a&gt;, x: 'a| {p with x: p.x + x};
+<pre><code class="language-graphix">type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
+let f = 'a: Number + Singleton |p: Point3&lt;'a&gt;, x: 'a| {p with x: p.x + x};
 f({x: 0., y: 1., z: 3.14}, 1.)
 </code></pre>
 <p>Running this program we get,</p>
-<pre><code>$ graphix test.gx
-{x: 1, y: 1, z: 3.14}
+<pre><code class="language-text">$ graphix test.gx
+{x: 1.0, y: 1.0, z: 3.14}
 </code></pre>
 <p>However, consider,</p>
-<pre><code>type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
+<pre><code class="language-graphix refused">type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
 let v: Point3&lt;'a&gt; = {x: "foo", y: "bar", z: "baz"};
 v
 </code></pre>
 <p>Running this, we can see that <code>'a</code> is indeed constrained, since we get</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file "test.gx"
 
 Caused by:
     0: at: line: 2, column: 21, in: { x: "foo", y: "bar", z: "baz" }
-    1: type mismatch Point3&lt;'a: [Int, Real]&gt; does not contain {x: string, y: string, z: string}
+    1: type mismatch Point3&lt;'a&gt; does not contain { x: string, y: string, z: string }
 </code></pre>
 <p>Indicating that we can't construct a Point3 with the type parameter of <code>string</code>,
 because the constraint is violated.</p>

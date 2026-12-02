@@ -158,21 +158,21 @@
                         <h1 id="variants"><a class="header" href="#variants">Variants</a></h1>
 <p>Variants allow you to define a case that belongs to a set of possible cases a
 value is allowed to be. For example we might categorize foods,</p>
-<pre><code>[`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]
+<pre><code class="language-graphix ignore">[`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]
 </code></pre>
 <p>Here we've defined a set of variants that together cover all the cases we want
 to model. We can write a function that will only accept a member of this set,</p>
-<pre><code>let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| ...
+<pre><code class="language-graphix ignore">let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| ...
 </code></pre>
 <p>and the type checker will ensure that it is an error caught at compile time to
 pass any other type of value to this function. The most interesting variant in this set is probably</p>
-<pre><code>`Other(string)
+<pre><code class="language-graphix ignore">`Other(string)
 </code></pre>
 <p>Because it carries data with it. Variant cases can carry an zero or more values
 with them (types separated by commas, e.g. `Other(string, i64)). We can use
 pattern matching to extract these values at run time. Lets write the body of our
 food consuming function,</p>
-<pre><code>let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| select food {
+<pre><code class="language-graphix">let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| select food {
   `Vegetable =&gt; "it's a vegetable",
   `Fruit =&gt; "it's a fruit",
   `Meat =&gt; "it's meat",
@@ -182,7 +182,7 @@ food consuming function,</p>
 f(`Other("foo"))
 </code></pre>
 <p>If we copy the above into a file and run it we will get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 "it's a foo"
 </code></pre>
 <p>In this example the type checker will ensure that,</p>

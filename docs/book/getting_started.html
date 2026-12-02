@@ -167,12 +167,12 @@
 <pre><code class="language-bash">graphix
 </code></pre>
 <p>You'll see a prompt that looks like this:</p>
-<pre><code>Welcome to the graphix shell
+<pre><code class="language-text">Welcome to the graphix shell
 Press ctrl-c to get the prompt back, ctrl-\ to reset the session, ctrl-d to exit, and tab for help
 〉
 </code></pre>
 <p>The REPL evaluates expressions and shows you both the type and the value. The output format is:</p>
-<pre><code>-: Type
+<pre><code class="language-text">-: Type
 value
 </code></pre>
 <p>Let's try it!</p>
@@ -290,7 +290,7 @@ text(&amp;"Count: [counter]")
 <ul>
 <li><strong>The last value</strong> is what determines what the shell displays
 <ul>
-<li>If it's a <code>Tui</code> type (like our text example), then it is rendered as a TUI</li>
+<li>If a package provides a custom display for its type (<code>tui</code>'s <code>Tui</code> renders a TUI, <code>gui</code>'s <code>Array&lt;&amp;Window&gt;</code> opens <a href="./ui/gui/overview.html">GUI windows</a>), the shell hands the value to that display</li>
 <li>Otherwise, the value is printed to the console every time it updates</li>
 </ul>
 </li>

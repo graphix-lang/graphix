@@ -178,6 +178,9 @@ val fold: fn(a: Array&lt;'a&gt;, init: 'b, f: fn(acc: 'b, x: 'a) -&gt; 'b throws
 /// and calls f with the length of the internal buffer and the value of v.
 /// If f returns true then group returns the internal buffer as an array
 /// otherwise group returns nothing.
+/// f's answer must derive from len or x (`|n, v| v ~ flag`, `|n, _| n &gt;= 4`):
+/// a predicate whose answer does not read either parameter (such as `|n, v| true`)
+/// never fires on an arrival and never closes a group.
 /// group waits for f's answer before it takes the next v, and queues
 /// the updates that arrive meanwhile. An f that answers nothing for an
 /// element, because it raised or read something with no value yet, holds

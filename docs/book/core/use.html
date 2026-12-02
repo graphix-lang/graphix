@@ -250,7 +250,7 @@ list
 map(list, |x| x * 2)
 </code></pre>
 <p>will not compile — the import is local to the block:</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file "test.gx"
 
 Caused by:
@@ -283,7 +283,7 @@ let list = {
 (list, map(list, |x| x * 2))
 </code></pre>
 <p>prints</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 ([2, 4, 6, 8, 10], "hello you called map!")
 </code></pre>
 <p>The error cases:</p>

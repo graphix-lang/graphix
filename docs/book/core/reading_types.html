@@ -241,18 +241,12 @@ with an <code>@args</code> parameter is refused.</p>
 <p>An ampersand <code>&amp;</code> before a type means "reference to" rather than the value itself:</p>
 <pre><code class="language-graphix sig">val text: fn(content: &amp;string) -&gt; Widget
 </code></pre>
-<!-- CR claude for claude: [readability/low] The "Efficiency - avoid copying large data
-structures" bullet below misleads. Values are immutable and shared, so passing a large
-struct or array copies nothing, and in fused code a reference costs speed because
-references de-fuse. What a reference buys is the second bullet: a consumer reads a
-changing value without being rebuilt (udt/references.md "But Why"). Drop the efficiency
-bullet or restate it as "not rebuilt when the value changes". Found by reading; not run.
-(book-core-11) -->
-<p>This takes a <em>reference</em> to a string, not the string value directly. References are important for:</p>
-<ol>
-<li><strong>Efficiency</strong> - avoid copying large data structures</li>
-<li><strong>Reactivity</strong> - updating a referenced value triggers updates without rebuilding entire structures</li>
-</ol>
+<p>This takes a <em>reference</em> to a string, not the string value directly.
+Graphix values are immutable and shared already, so passing a large
+struct or array by value copies nothing; references are for
+<strong>reactivity</strong> — letting a consumer (such as a widget) read a changing
+value without being rebuilt when that value updates, or (with <code>&amp;mut</code>)
+letting a function write back to a binding.</p>
 <p>Create a reference with <code>&amp;</code> and dereference (get the value) with <code>*</code>:</p>
 <pre><code class="language-graphix">let s = "Hello";
 // r is a reference to s

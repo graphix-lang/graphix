@@ -409,7 +409,7 @@ val parse: fn&lt;'b: Concrete&gt;(s: string) -&gt; Result&lt;'b, `ParseError(str
 known where it settles, at the call or inside a function that is never
 called, and a generic wrapper (<code>let p = |s| str::parse(s)</code>) carries the
 requirement to its own callers. The builtin's <code>typecheck1</code> only extracts
-the type with <code>extract_cast_type(Some(resolved))</code>. It never refuses: a
+the type with <code>data_target(&amp;ctx.env, Some(resolved))</code>. It never refuses: a
 program that type checked has a known type there.</p>
 <h4 id="builtins-that-wrap-a-function"><a class="header" href="#builtins-that-wrap-a-function">Builtins that wrap a function</a></h4>
 <p>A builtin that takes any function and reads its signature, such as
@@ -433,23 +433,20 @@ argument nodes are references to them, so feeding an argument is
 delivering to its variable (<code>args()</code> lists their ids, for a builtin that
 writes one for a later cycle with <code>ctx.rt.set_var</code>).</p>
 <h3 id="the-store-refs-delete"><a class="header" href="#the-store-refs-delete">The store, refs, delete</a></h3>
-<!-- CR claude for claude: [doc-drift/low] The `ExecCtx::deliver(id, tv)` this paragraph
-names takes a third argument: `deliver(id, tv, notify: Notify)`. Notify::Walk schedules
-the walk's readers alone, and Notify::Roots also the roots that read the binding. A
-builtin author following this paragraph writes a call that does not compile, and is not
-told which Notify to choose. Give the real signature and say when each Notify applies.
-Found by reading; not run. (book-modules-udt-14) -->
 <p>When a call site is initialized for the first time, or a select arm
 wakes from sleep, it needs the current value of every variable it
 depends on, so the runtime keeps the current value of every variable
 in its store. A value read from the store is <code>Stale</code>, a value and no
 event, except in the program's first cycle, where it reads <code>Fired</code>. A
 builtin that sets a variable itself never writes
-<code>ctx.event.variables</code> directly: <code>ExecCtx::deliver(id, tv)</code> delivers this
-cycle and updates the store (a bottom stands there as a stale one), and
-<code>ExecCtx::publish(id, tv)</code> delivers this cycle alone. Both mark the
-variable's readers, so the walk visits them (<code>Callback::feed_arg</code> and
-<code>feed_fn</code> deliver).</p>
+<code>ctx.event.variables</code> directly: <code>ExecCtx::deliver(id, tv, notify)</code>
+delivers this cycle and updates the store (a bottom stands there as a
+stale one), where <code>Notify::Walk</code> schedules only the current walk's
+readers (for a binding read within its own root, such as a callback
+argument) and <code>Notify::Roots</code> also schedules other roots that read the
+binding to update this cycle. <code>ExecCtx::publish(id, tv)</code> delivers to
+this cycle's overlay alone. Both mark the variable's readers so the walk
+visits them (<code>Callback::feed_arg</code> and <code>feed_fn</code> deliver).</p>
 <p><code>refs</code> reports every variable a node depends on, so the runtime can
 hand them their values when the node wakes from sleep or a call site
 stands up for the first time; a builtin that owns a <code>Callback</code> forwards

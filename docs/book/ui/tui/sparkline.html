@@ -271,14 +271,14 @@ layout(
 simulated CPU value over netidx, so you can run it without any
 external publisher. Drop the <code>publish</code> call and point the subscribe at
 a real path to chart live data instead — for example, the output of:</p>
-<pre><code>top -b | \
+<pre><code class="language-bash">top -b | \
 grep --line-buffered Cpu | \
 awk '{ printf("/local/metrics/cpu|f64|%s\n", 100 - $8); fflush() }' | \
 netidx publisher
 </code></pre>
 <pre><code class="language-graphix">use tui::sparkline::sparkline;
 use core::math;
-use sys::time;
+use sys::{net, time};
 
 // Self-contained: publish a simulated CPU value once a second, then
 // subscribe to it for a rolling 60-sample sparkline. Drop the
@@ -287,10 +287,10 @@ let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
 let cpu_source = 50.0;
 cpu_source &lt;- tick ~ 50.0 + 40.0 * math::sin(t / 7.0);
-sys::net::publish("/local/graphix/sparkline_rolling/cpu", cpu_source);
+net::publish("/local/graphix/sparkline_rolling/cpu", cpu_source);
 
 let data: Array&lt;f64&gt; = [];
-let new_value: f64 = sys::net::subscribe("/local/graphix/sparkline_rolling/cpu")$;
+let new_value: f64 = net::subscribe("/local/graphix/sparkline_rolling/cpu")$;
 
 data &lt;- array::window(
     #n: 60,

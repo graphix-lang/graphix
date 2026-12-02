@@ -178,7 +178,7 @@ let t = array::iter(ts);
 (t.f)(t)
 </code></pre>
 <p>when run this example will output,</p>
-<pre><code>{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
+<pre><code class="language-text">{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
 {count: -1, f: Abstract(|t: T| { t with count: t.count - 1 })}
 </code></pre>
 <p>You can see that <code>f</code> is bound to a different function in each struct,

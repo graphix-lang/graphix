@@ -219,7 +219,7 @@ let mut env = handle.get_env().await?;
 for ev in batch.drain(..) {
     match ev {
         GXEvent::Updated(id, v) if id == e.id =&gt; println!("2 + 2 = {v}"),
-        GXEvent::Env(e) =&gt; env = e,
+        GXEvent::Env(e) =&gt; env = *e,
         _ =&gt; ()
     }
 }
@@ -316,7 +316,7 @@ handle.notify_idle()?;
     for ev in batch.drain(..) {
         match ev {
             GXEvent::Updated(id, v) =&gt; println!("{id:?} = {v}"),
-            GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Env(e) =&gt; env = *e,
             GXEvent::Idle =&gt; break 'idle,
         }
     }
@@ -358,7 +358,7 @@ callable's <code>answer</code> id:</p>
                 println!("sum returned {v}");
                 break 'answer;
             }
-            GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Env(e) =&gt; env = *e,
             _ =&gt; (),
         }
     }

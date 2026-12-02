@@ -381,7 +381,7 @@ has no bound, so the header lists nothing: <code>f</code> may throw anything, or
 nothing at all, and each call's <code>'e</code> is whatever its <code>f</code> throws.</p>
 <p>We can see a more practical example in the type of <code>array::map</code> (this
 implementation of which I will not repeat here), which is,</p>
-<pre><code>fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; 'b throws 'e) -&gt; Array&lt;'b&gt; throws 'e
+<pre><code class="language-graphix ignore">fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; 'b throws 'e) -&gt; Array&lt;'b&gt; throws 'e
 </code></pre>
 <p>So map takes an array of <code>'a</code>, and a function mapping <code>'a</code> to <code>'b</code> and possibly
 throwing <code>'e</code> and returns an array of <code>'b</code> possibly throwing <code>'e</code>.</p>
@@ -393,7 +393,7 @@ and are enforced at each call site. For example consider,</p>
 <pre><code class="language-graphix">let f = |x, y| x + y
 </code></pre>
 <p>The shell prints its type as</p>
-<pre><code>fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a
+<pre><code class="language-text">fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a
 </code></pre>
 <p>The compiler named the variable it inferred, and the header gives its
 bound.</p>

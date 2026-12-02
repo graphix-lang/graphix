@@ -167,7 +167,7 @@ represent paths data can take through the program. A simple expression like,</p>
 <pre><code class="language-graphix">2 + 2
 </code></pre>
 <p>will compile to a graph like</p>
-<pre><code>         
+<pre><code class="language-text">         
 const(2) ──&gt; + &lt;── const(2)
          
 </code></pre>
@@ -178,7 +178,7 @@ such as,</p>
 x * 10
 </code></pre>
 <p>compiles to a graph like</p>
-<pre><code>                                  const(10)
+<pre><code class="language-text">                                  const(10)
                                       │
                                       │
                                       ▼
@@ -192,7 +192,7 @@ that happens the new value will flow through the graph and will be
 printed again (the shell prints a program's value each time it
 changes). If the published value of "/foo" is initially 10, and
 then the value of "/foo" changes to 5 then the program will print.</p>
-<pre><code>100
+<pre><code class="language-text">100
 50
 </code></pre>
 <p>It will keep running forever, if "/foo" changes again, it will print

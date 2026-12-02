@@ -181,9 +181,10 @@ type Response = {
 };
 
 /// What a `serve` handler answers a request with. The body is text or
-/// bytes, sent whole under their length (one in `headers` is dropped), or
-/// anything that reads, sent as it is read: a file, a cursor, a reader of
-/// your own.
+/// bytes, sent whole under their length, or anything that reads, sent as it
+/// is read: a file, a cursor, a reader of your own. Any `content-length` or
+/// `transfer-encoding` in `headers` is dropped, since framing belongs to
+/// the server.
 type Reply&lt;'r: sys::io::Read&gt; = {
     body: [bytes, string, 'r],
     headers: Array&lt;(string, string)&gt;,
@@ -205,9 +206,11 @@ type Server;
 
 /// Create a configured HTTP client. `#timeout` bounds each request whole
 /// (none by default); `#connect_timeout` bounds its connection (30 s by
-/// default). `#ca_cert` (PEM, one certificate or more) is the only CA the
-/// client trusts: a server certificate must chain to it, whatever the
-/// platform trusts. A `#ca_cert` holding no certificate is refused.
+/// default). `#redirect_limit` is the maximum number of redirects to follow
+/// (10 by default; 0 follows none and returns the 3xx response itself).
+/// `#ca_cert` (PEM, one certificate or more) is the only CA the client
+/// trusts: a server certificate must chain to it, whatever the platform
+/// trusts. A `#ca_cert` holding no certificate is refused.
 val client: fn(
     ?#timeout: [duration, null],
     ?#default_headers: Array&lt;(string, string)&gt;,
@@ -249,30 +252,26 @@ val get: fn(?#max_body: [i64, null], client: Client, url: string) -&gt; Result&l
 /// Return the bound address of a running server.
 val server_addr: fn(server: Server) -&gt; string;
 
-// CR claude for claude: [doc-drift/medium] The doc above says a request is 'answered by
-// that instance's first value', but the instance answers with the first value its reply
-// fires. A reply that does not derive from the request never fires: `#handler: |req|
-// {body: "hi", headers: [], status: u16:200}` holds every request until the client
-// gives up, with no error or log, while `|req| req ~ {..}` answers. sys::net::rpc's doc
-// for #f uses the same wording and has the same trap. In both, say that the reply must
-// derive from the request (read a field, select on it, or `req ~ reply`) and that a
-// constant error is raised as `error(req ~ `Bad)?`, as stdlib.md already says. probe:
-// design/review-2026-11-16/repro/gx-stdlib-http-constant-reply.sh (gx-stdlib-03)
 /// Start an HTTP server. Each request runs an instance of `#handler` of
-/// its own, concurrently with the others, and is answered by that
-/// instance's first value; one that raises, or that the server drops (it
-/// sleeps or is deleted), is answered 500 with a generic body, the error
-/// logged here: a handler that wants the client to see details answers its
-/// own 500. A request its instance never answers is held, with its
-/// connection and its share of `#max_connections`, until the client gives
-/// up. The handler is given a request when its head has arrived, and reads
-/// its body as a stream. A body that declares more than `#max_body` bytes
-/// (16 MiB by default) is answered 413 without reaching the handler, and a
-/// read past that many is an error. A connection has `#header_timeout`
-/// (30 s) to send a request's headers, idle between requests included,
-/// and `#body_timeout` (60 s) for each part of its body. A reply whose
-/// body reads (a file, a reader of the handler's own) is sent as it is
-/// read, and the handler's instance lives until it has been sent.
+/// its own, concurrently with the others, and is answered by the first
+/// value its reply fires: the reply must derive from `req` (read a field,
+/// select on it, or `req ~ reply`), since a constant expression never fires
+/// and holds the request until the client gives up, and a constant error is
+/// raised as `error(req ~ `Bad)?`. An instance that raises, or that the
+/// server drops (it sleeps or is deleted), is answered 500 with a generic
+/// body, the error logged here: a handler that wants the client to see
+/// details answers its own 500. A request its instance never answers is
+/// held, with its connection and its share of `#max_connections`, until the
+/// client gives up. The handler is given a request when its head has
+/// arrived, and reads its body as a stream. A body that declares more than
+/// `#max_body` bytes (16 MiB by default) is answered 413 without reaching
+/// the handler, and a read past that many is an error. A connection has
+/// `#header_timeout` (30 s) to send a request's headers, idle between
+/// requests included, `#body_timeout` (60 s) for each part of its body, and
+/// `#send_timeout` (60 s) for a stalled response write to make progress
+/// before the connection is closed. A reply whose body reads (a file, a
+/// reader of the handler's own) is sent as it is read, and the handler's
+/// instance lives until it has been sent.
 val serve: fn&lt;'r: sys::io::Read&gt;(
     #addr: string,
     ?#cert: [bytes, null],
@@ -281,6 +280,7 @@ val serve: fn&lt;'r: sys::io::Read&gt;(
     ?#max_body: i64,
     ?#header_timeout: duration,
     ?#body_timeout: duration,
+    ?#send_timeout: duration,
     #handler: fn(req: Request) -&gt; Reply&lt;'r&gt; throws 'e
 ) -&gt; Result&lt;Server, `HTTPError(string)&gt; throws 'e;
 

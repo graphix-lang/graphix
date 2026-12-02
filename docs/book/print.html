@@ -168,7 +168,7 @@ represent paths data can take through the program. A simple expression like,</p>
 <pre><code class="language-graphix">2 + 2
 </code></pre>
 <p>will compile to a graph like</p>
-<pre><code>         
+<pre><code class="language-text">         
 const(2) ──&gt; + &lt;── const(2)
          
 </code></pre>
@@ -179,7 +179,7 @@ such as,</p>
 x * 10
 </code></pre>
 <p>compiles to a graph like</p>
-<pre><code>                                  const(10)
+<pre><code class="language-text">                                  const(10)
                                       │
                                       │
                                       ▼
@@ -193,7 +193,7 @@ that happens the new value will flow through the graph and will be
 printed again (the shell prints a program's value each time it
 changes). If the published value of "/foo" is initially 10, and
 then the value of "/foo" changes to 5 then the program will print.</p>
-<pre><code>100
+<pre><code class="language-text">100
 50
 </code></pre>
 <p>It will keep running forever, if "/foo" changes again, it will print
@@ -351,7 +351,7 @@ automatically when the grammar is available.</li>
 (add-hook 'graphix-ts-mode-hook #'eglot-ensure)
 </code></pre>
 <p>To install the tree-sitter grammar:</p>
-<pre><code>M-x graphix-ts-mode-install-grammar
+<pre><code class="language-text">M-x graphix-ts-mode-install-grammar
 </code></pre>
 <p>This compiles the grammar from the GitHub repo via
 <code>treesit-install-language-grammar</code>. Once it succeeds, opening a <code>.gx</code>
@@ -511,12 +511,12 @@ using, plus a minimal <code>.gx</code> snippet that triggers the problem.</p>
 <pre><code class="language-bash">graphix
 </code></pre>
 <p>You'll see a prompt that looks like this:</p>
-<pre><code>Welcome to the graphix shell
+<pre><code class="language-text">Welcome to the graphix shell
 Press ctrl-c to get the prompt back, ctrl-\ to reset the session, ctrl-d to exit, and tab for help
 〉
 </code></pre>
 <p>The REPL evaluates expressions and shows you both the type and the value. The output format is:</p>
-<pre><code>-: Type
+<pre><code class="language-text">-: Type
 value
 </code></pre>
 <p>Let's try it!</p>
@@ -634,7 +634,7 @@ text(&amp;"Count: [counter]")
 <ul>
 <li><strong>The last value</strong> is what determines what the shell displays
 <ul>
-<li>If it's a <code>Tui</code> type (like our text example), then it is rendered as a TUI</li>
+<li>If a package provides a custom display for its type (<code>tui</code>'s <code>Tui</code> renders a TUI, <code>gui</code>'s <code>Array&lt;&amp;Window&gt;</code> opens <a href="./ui/gui/overview.html">GUI windows</a>), the shell hands the value to that display</li>
 <li>Otherwise, the value is printed to the console every time it updates</li>
 </ul>
 </li>
@@ -819,7 +819,7 @@ false
 error: in expr
 
 Caused by:
-    0: at: line: 1, column: 2, in: i64:1
+    0: at: line: 1, column: 2, in: 1
     1: type mismatch bool does not contain i64
 </code></pre>
 <h2 id="operator-precedence"><a class="header" href="#operator-precedence">Operator Precedence</a></h2>
@@ -947,19 +947,16 @@ awk '{ print "field:", $1 }'
 <p>Raw strings do not strip any newlines: the content is exactly what is
 between the delimiters.</p>
 <h2 id="any"><a class="header" href="#any">Any</a></h2>
-<!-- CR claude for claude: [readability/low] "Unifies with any other type" reads as
-two-way, and it is one-way. `Any` holds a value of every type, but no concrete type
-holds an `Any`: `let y: i64 = x` with `x: Any` is refused, "i64 does not contain Any",
-which is why the next sentences cast. Say "every value is an Any; to use an Any as a
-particular type, cast it or select on its type". probe:
-design/review-2026-11-16/repro/book-core-any-one-way.sh (book-core-12) -->
-<p>The <code>Any</code> type is a type that unifies with any other type, it corresponds to the
-underlying variant type that represents all values in Graphix (and netidx). It
-is not used very often, as it provides very few guarantees, however it has it's
-place. For example, <code>queue</code>'s <code>#clock</code> argument is <code>Any</code>: any value at all can
-tick it. Usually the first thing you do with a value of type <code>Any</code> is call
-<code>cast</code> to turn it into the type you expect (or an error), or use a <code>select</code>
-expression to match its type (more on select later). A cast keeps a
+<p>Every value is an <code>Any</code>, which corresponds to the underlying variant
+type that represents all values in Graphix (and netidx). The
+relationship is one-way: <code>Any</code> holds a value of any type, but no
+concrete type holds an <code>Any</code> (<code>let y: i64 = x</code> with <code>x: Any</code> is
+refused). It is not used very often, as it provides very few
+guarantees, however it has its place. For example, <code>queue</code>'s <code>#clock</code>
+argument is <code>Any</code>: any value at all can tick it. To use an <code>Any</code> as a
+particular type, cast it with <code>cast</code> (to turn it into the type you
+expect or an error) or use a <code>select</code> expression to match its type (more
+on select later). A cast keeps a
 value's kind: a number converts to another number (an integer type only
 when it holds the value exactly), and a union target takes a member of
 the value's own kind first, whatever another kind's member would keep, so
@@ -1076,7 +1073,7 @@ added,</p>
 <pre><code class="language-graphix">let l = [&lt;1, 2, 3&gt;];
 l
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 [&lt;1, 2, 3&gt;]
 </code></pre>
 <p>The empty list is <code>[&lt;&gt;]</code>. On its own it usually needs a type
@@ -1096,21 +1093,14 @@ cells are pooled like arrays, so building a list does not usually
 allocate. Indexed access (<code>list::nth</code>) walks the spine and is O(n);
 if you need random access, convert to an array.</p>
 <h3 id="lists-as-data"><a class="header" href="#lists-as-data">Lists as Data</a></h3>
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says pack writes a list as
-a flat array, so `pack::write_bytes([<1, 2, 3>])` is the same bytes as
-`pack::write_bytes([1, 2, 3])`. That is false: pack keeps the list's marked cells.
-Pack's `fc_write_bytes` goes through `to_marked_data`, pack.gxi says it preserves list
-kinds, and design/list_native.md and stdlib/pack.md agree, so the comparison is false.
-Only json, toml and netidx strip a list to a flat array. Say that, and give
-`json::write_str([<1, 2, 3>])` ("[1,2,3]") as the example. A pack read into `List<i64>`
-or `Array<i64>` accepts either form. probe:
-design/review-2026-11-16/repro/book-core-pack-list-cells.sh (book-core-01) -->
-<p>Data carries no list cells: every writer (<code>json</code>, <code>toml</code>, <code>pack</code>, netidx)
-writes a list as a flat array, so <code>pack::write_bytes([&lt;1, 2, 3&gt;])</code> is the
-same bytes as <code>pack::write_bytes([1, 2, 3])</code>. A typed read or a cast to a
-<code>List</code> builds the list from the array again, so what a writer emits reads
-back into its type, and a cast of an <code>Any</code> holding an array of rows reads
-the list directly:</p>
+<p>Text and netidx formats carry no list cells: <code>json</code>, <code>toml</code>, and
+<code>sys::net</code> write a list as a flat array, so
+<code>json::write_str([&lt;1, 2, 3&gt;])</code> is <code>"[1,2,3]"</code>. Binary <code>pack</code> preserves
+list cells (so <code>pack::write_bytes([&lt;1, 2, 3&gt;])</code> retains the list kind,
+while a <code>pack::read</code> into <code>List&lt;i64&gt;</code> or <code>Array&lt;i64&gt;</code> accepts either
+form). A typed read or a cast to a <code>List</code> builds the list from a flat
+array again, so what a writer emits reads back into its type, and a cast
+of an <code>Any</code> holding an array of rows reads the list directly:</p>
 <pre><code class="language-graphix">let v: Any = [[1, 2], [3, 4]];
 cast&lt;List&lt;Array&lt;i64&gt;&gt;&gt;(v)
 </code></pre>
@@ -1284,18 +1274,12 @@ with an <code>@args</code> parameter is refused.</p>
 <p>An ampersand <code>&amp;</code> before a type means "reference to" rather than the value itself:</p>
 <pre><code class="language-graphix sig">val text: fn(content: &amp;string) -&gt; Widget
 </code></pre>
-<!-- CR claude for claude: [readability/low] The "Efficiency - avoid copying large data
-structures" bullet below misleads. Values are immutable and shared, so passing a large
-struct or array copies nothing, and in fused code a reference costs speed because
-references de-fuse. What a reference buys is the second bullet: a consumer reads a
-changing value without being rebuilt (udt/references.md "But Why"). Drop the efficiency
-bullet or restate it as "not rebuilt when the value changes". Found by reading; not run.
-(book-core-11) -->
-<p>This takes a <em>reference</em> to a string, not the string value directly. References are important for:</p>
-<ol>
-<li><strong>Efficiency</strong> - avoid copying large data structures</li>
-<li><strong>Reactivity</strong> - updating a referenced value triggers updates without rebuilding entire structures</li>
-</ol>
+<p>This takes a <em>reference</em> to a string, not the string value directly.
+Graphix values are immutable and shared already, so passing a large
+struct or array by value copies nothing; references are for
+<strong>reactivity</strong> — letting a consumer (such as a widget) read a changing
+value without being rebuilt when that value updates, or (with <code>&amp;mut</code>)
+letting a function write back to a binding.</p>
 <p>Create a reference with <code>&amp;</code> and dereference (get the value) with <code>*</code>:</p>
 <pre><code class="language-graphix">let s = "Hello";
 // r is a reference to s
@@ -1531,7 +1515,7 @@ let x = 2 + 2 + x;
 // ok
 let y = x + 1
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -1553,7 +1537,7 @@ let x: [i64, null] = 1;
 // compile time type error: string does not contain [i64, null]
 let y: string = x;
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -1651,7 +1635,7 @@ x
 the <code>~</code> operator means, when the expression on the left updates return the
 current value of the expression on the right (called the sample operator). The
 graph we created looks like,</p>
-<pre><code>const("off") ────────────────&gt; "x" ──────&gt; output
+<pre><code class="language-text">const("off") ────────────────&gt; "x" ──────&gt; output
                                  ▲
                                  │
                                  │
@@ -1713,7 +1697,7 @@ count
 <p>This program creates a bind <code>count</code> that will update with the values 0 to 10. If
 you put it in a file <code>test.gx</code> and execute it using <code>graphix test.gx</code> it will
 print 0 to 10 and then wait.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 0
 1
 2
@@ -1759,7 +1743,7 @@ important_thing
 outside the block scope. Blocks are valid anywhere an expression is
 valid, and they are just expressions. They will become very important
 when we introduce lambda expressions.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -1870,7 +1854,7 @@ list
 map(list, |x| x * 2)
 </code></pre>
 <p>will not compile — the import is local to the block:</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file "test.gx"
 
 Caused by:
@@ -1903,7 +1887,7 @@ let list = {
 (list, map(list, |x| x * 2))
 </code></pre>
 <p>prints</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 ([2, 4, 6, 8, 10], "hello you called map!")
 </code></pre>
 <p>The error cases:</p>
@@ -1922,7 +1906,7 @@ reach the same item</li>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="select"><a class="header" href="#select">Select</a></h1>
 <p>Select lets us create a graph node with multiple possible output paths that
 will choose one path for each value based on a set of conditions. Kind of like,</p>
-<pre><code>                     ┌─────────────────────&gt; if foo &gt; 0 =&gt; ...
+<pre><code class="language-text">                     ┌─────────────────────&gt; if foo &gt; 0 =&gt; ...
                      │
                      │
 ref(foo) ──&gt; select ─┼─────────────────────&gt; if foo &lt; 0 =&gt; ...
@@ -2045,7 +2029,7 @@ select x {
 <p>This program will print 42, 15, 7 and then wait. The compiler will check that
 you have handled all the possible cases. If we remove the null case from this
 select we will get a compile error.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -2068,7 +2052,7 @@ select x {
 </code></pre>
 <p>Here we've added an <code>f64</code> match case, but the argument type can never contain an
 <code>f64</code> so we will get a compile error.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -2094,7 +2078,7 @@ select x {
 </code></pre>
 <p>This will fail with a missing match case because the <code>i64</code> pattern is guarded
 and no unguarded pattern exists that matches <code>i64</code>.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -2151,7 +2135,7 @@ select a {
 }
 </code></pre>
 <p>This program will print,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `Ok((1, 2, [3, 4]))
 `Short([1])
 `Ok((5, 6, []))
@@ -2246,7 +2230,7 @@ recursive walk over a list linear:</p>
 };
 sum([&lt;1, 2, 3, 4&gt;], 0)
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 10
 </code></pre>
 <p>There is no suffix form: <code>[&lt;init.., x&gt;]</code> is refused. Reaching the
@@ -2284,7 +2268,7 @@ select a {
 }
 </code></pre>
 <p>does some 2d bounds checking, and will output</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `VWall
 `HWall
 `VWall
@@ -2303,7 +2287,7 @@ select a {
   {x, y} =&gt; `Ok(x, y)
 }
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `VWall
 `HWall
 `VWall
@@ -2348,7 +2332,7 @@ refused:</p>
 <pre><code class="language-graphix refused">let f = |x| select (x, 0) { (`J, _) =&gt; 1, (`M, _) =&gt; 2 };
 f(`K)
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -2381,7 +2365,7 @@ select v {
 }
 </code></pre>
 <p>produces</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 "it's bare, no argument"
 "it has an arg 42"
 "it's big `MoreArg(\"hello world\", 42) with args \"hello world\" and 42"
@@ -2398,7 +2382,7 @@ select v {
 }
 </code></pre>
 <p>yields</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -2417,7 +2401,7 @@ the arm and delivers its bindings.</p>
     _ =&gt; -1
 }
 </code></pre>
-<pre><code>$ graphix or.gx
+<pre><code class="language-text">$ graphix or.gx
 5
 </code></pre>
 <p>The rules are the orthodox ones:</p>
@@ -2485,7 +2469,7 @@ select a {
 }
 </code></pre>
 <p>produces</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 5
 </code></pre>
 <p>This is not normally how we would get the length of an array in Graphix, or even
@@ -2619,21 +2603,13 @@ binding. The new binding can have a different type.</p>
 <p><strong><code>x &lt;- e;</code></strong> connects, as it does anywhere. The destination is the
 original variable outside the block, and the step completes when <code>e</code>
 produces. A later statement that reads <code>x</code> sees the write.</p>
-<!-- CR claude for claude: [doc-drift/low] "It cannot be the last statement of a body
-whose value is used" understates the rule. A seq body may never end in `until`, whether
-or not the seq's value is used (`seq go { let a = 1; until live(ready) }; 2` is refused:
-"until has no value"), because `Machine::lower_stmt` always gives the seq body's last
-statement the seq's sink. Only a `try` or `with` body whose value is unused may end in
-one. Use the error's own wording: "the last statement of a seq, or of a try or with body
-whose value is used". probe: design/review-2026-11-16/repro/book-core-until-last.sh
-(book-core-09) -->
 <p><strong><code>until cond;</code></strong> waits until the boolean <code>cond</code> is true. A step sees
 the world as it stood when it started (see <a href="core/seq.html#what-a-step-sees">What a step
 sees</a>), so the variable it waits on is written
 <code>live</code>: <code>until live(ready);</code>. An <code>until</code> whose condition reads nothing
 live and calls nothing could never change after it starts, and the
 compiler warns of it. It has no value, so it cannot be the last
-statement of a body whose value is used.</p>
+statement of a <code>seq</code>, or of a <code>try</code> or <code>with</code> body whose value is used.</p>
 <p><strong><code>{ s1; s2; ... }</code></strong> runs several statements together as one step.
 Every statement in the block is issued when the step starts, so two
 asynchronous calls in one block are in flight at once, where at the seq
@@ -2988,8 +2964,9 @@ for itself:</p>
 as it can, and <code>menu_sel &lt;- 0</code> is a constant, which acts once and never
 again.</p>
 <p>The check warns of a function that writes or performs an effect and
-reads none of its parameters, and a program that spins this way logs it
-once, but neither catches a single missing sample among several.</p>
+reads none of its parameters, and a program that spins this way with no
+other events waking the runtime logs it once, but neither catches a
+single missing sample among several.</p>
 <p>An <code>on</code> block states the clock once for everything in it:</p>
 <pre><code class="language-graphix fragment">let keys = |k| on k {
     select k.code {
@@ -3265,7 +3242,7 @@ indexing can produce an <code>ArrayIndexError</code>, and the checked addition <
 produce an <code>ArithError</code>. The compiler knows both, and if you were to omit one of
 them, then the example would not compile.
 Suppose we remove the pattern for ArrayIndexError, we would get,</p>
-<pre><code>Error: in file test.gx
+<pre><code class="language-text">Error: in file test.gx
 
 Caused by:
     0: at line: 2, column: 10 in file test.gx
@@ -3399,7 +3376,7 @@ let g = |#foo:i64, #bar: i64 = 0, x: i64| foo + bar + x;
 f(g, 42)
 </code></pre>
 <p>outputs</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 84
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="lexical-closures"><a class="header" href="#lexical-closures">Lexical Closures</a></h1>
@@ -3432,7 +3409,7 @@ let t = { count: 0, f: |t: T| {t with count: t.count + 1} };
 (t.f)(t)
 </code></pre>
 <p>when run this example will output,</p>
-<pre><code>{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
+<pre><code class="language-text">{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
 </code></pre>
 <p>A function value prints as its source.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="late-binding"><a class="header" href="#late-binding">Late Binding</a></h1>
@@ -3458,7 +3435,7 @@ let t = array::iter(ts);
 (t.f)(t)
 </code></pre>
 <p>when run this example will output,</p>
-<pre><code>{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
+<pre><code class="language-text">{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
 {count: -1, f: Abstract(|t: T| { t with count: t.count - 1 })}
 </code></pre>
 <p>You can see that <code>f</code> is bound to a different function in each struct,
@@ -3691,7 +3668,7 @@ has no bound, so the header lists nothing: <code>f</code> may throw anything, or
 nothing at all, and each call's <code>'e</code> is whatever its <code>f</code> throws.</p>
 <p>We can see a more practical example in the type of <code>array::map</code> (this
 implementation of which I will not repeat here), which is,</p>
-<pre><code>fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; 'b throws 'e) -&gt; Array&lt;'b&gt; throws 'e
+<pre><code class="language-graphix ignore">fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; 'b throws 'e) -&gt; Array&lt;'b&gt; throws 'e
 </code></pre>
 <p>So map takes an array of <code>'a</code>, and a function mapping <code>'a</code> to <code>'b</code> and possibly
 throwing <code>'e</code> and returns an array of <code>'b</code> possibly throwing <code>'e</code>.</p>
@@ -3703,7 +3680,7 @@ and are enforced at each call site. For example consider,</p>
 <pre><code class="language-graphix">let f = |x, y| x + y
 </code></pre>
 <p>The shell prints its type as</p>
-<pre><code>fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a
+<pre><code class="language-text">fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a
 </code></pre>
 <p>The compiler named the variable it inferred, and the header gives its
 bound.</p>
@@ -3727,16 +3704,6 @@ function's body, live, with its own state — its subscriptions, its
 timers, its <code>count</code>s, its own bindings. Each iteration of a recursion
 owns its state, exactly as each element owns its callback in
 <code>array::map</code>.</p>
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says "the things that keep
-a body out of native code" are a `*r` read, an outward `<-` and a builtin without a fast
-call. The list is incomplete. A `~` in the body (`sum_to(n - 1, n ~ acc + n)`) and an
-`Any` also keep `#[native] sum_to(..)` from building, and strict fusion
-(design/strict_fusion.md) also names connect, `catch` and stateful or effectful
-builtins. A reader who removes only the listed three still gets the node-walk, one
-activation per level. Take the list from design/strict_fusion.md, or call it a sample
-and point to the full rule. The book has no other page that says what fuses, though
-`#[native]` is the advertised performance model. probe:
-design/review-2026-11-16/repro/book-core-native-blockers.sh (book-core-02) -->
 <p>A recursive call in tail position whose body holds no state (no async
 operation, no stateful builtin such as <code>count</code> or <code>uniq</code>, no <code>&lt;-</code> to one
 of its own bindings) and compiles to native code runs as a native loop
@@ -3744,10 +3711,14 @@ instead: constant stack, any depth, answering exactly what the
 activations would. A body that does not compile keeps an activation per
 call, which costs memory and time for every call: one per level for a
 linear recursion, one per call in the whole call tree for a branching
-one like a naive <code>fib</code>. The things that
-keep a body out of native code are reading a reference (<code>*r</code>), a <code>&lt;-</code> to
-a variable outside the function, and a builtin without a fast call; move
-them out of the loop when the loop is deep. An effect such as <code>println</code>
+one like a naive <code>fib</code>. Only pure computation over fast-call builtins
+compiles to native code: reading or writing a reference (<code>*r</code>, <code>&amp;mut</code>),
+a connect (<code>&lt;-</code>) or any binding something writes to, sampling (<code>~</code>,
+<code>~!</code>), a <code>catch</code> handler, <code>Any</code>-typed values, and any async, stateful,
+or non-fastcall builtin (transitively through callees) all keep a body
+on the node-walk; move them out of the loop when the loop is deep, and
+use <code>#[native]</code> (or <code>#[tail_recursive]</code>) to verify at build time that
+nothing fell back. An effect such as <code>println</code>
 and a <code>?</code> raising to a handler compile and run in the loop, each pass
 performing or raising as its own call would: when what it reads fires
 (<code>println("n=[n]")</code>, <code>(acc +? n)?</code>), and never for a constant
@@ -3890,7 +3861,7 @@ this. Nevertheless, lets carry on</p>
 len(a)
 </code></pre>
 <p>and when we run this we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 5
 </code></pre>
 <p>However if we do,</p>
@@ -3900,7 +3871,7 @@ a &lt;- [1, 2];
 len(a)
 </code></pre>
 <p>this results in,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 4
 </code></pre>
 <p>This happens because connect (&lt;-) operates across multiple cycles,
@@ -3935,7 +3906,7 @@ a &lt;- [1, 2];
 len(a)
 </code></pre>
 <p>This will output</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 5
 3
 2
@@ -3975,7 +3946,7 @@ f(path)
 </tbody></table>
 </div>
 <p>This program will always return "baz2"</p>
-<pre><code>$ graphix text.gx
+<pre><code class="language-text">$ graphix text.gx
 "baz2"
 </code></pre>
 <p>This is because every time the argument to <code>sys::net::subscribe</code> updates it
@@ -4001,7 +3972,7 @@ path &lt;- "/local/baz2";
 f(path)
 </code></pre>
 <p>This will sequence the subscriptions and result in,</p>
-<pre><code>$ test.gx
+<pre><code class="language-text">$ test.gx
 "baz0"
 "baz1"
 "baz2"
@@ -4034,7 +4005,7 @@ an arm is not an event, so a constant such as <code>clock &lt;- null</code> woul
 never write, and <code>sum + 1</code> read on its own would fire only when <code>sum</code>
 does, which entering the arm does not make it do.</p>
 <p>Now we can see our very verbose and inefficient <code>len</code> is now correct</p>
-<pre><code>$ graphix cycle_iter.gx
+<pre><code class="language-text">$ graphix cycle_iter.gx
 5
 3
 2
@@ -4127,7 +4098,7 @@ pass it around just like any other data object. For example,</p>
 println("the struct s is [s]")
 </code></pre>
 <p>will print</p>
-<pre><code>the struct s is {bar: 42, foo: "I am foo"}
+<pre><code class="language-text">the struct s is {bar: 42, foo: "I am foo"}
 </code></pre>
 <h2 id="names-and-reserved-words"><a class="header" href="#names-and-reserved-words">Names and Reserved Words</a></h2>
 <p>Field names may be any lowercase identifier — including reserved words
@@ -4214,21 +4185,21 @@ network as long as the two sides agree on what the type is supposed to be.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="variants"><a class="header" href="#variants">Variants</a></h1>
 <p>Variants allow you to define a case that belongs to a set of possible cases a
 value is allowed to be. For example we might categorize foods,</p>
-<pre><code>[`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]
+<pre><code class="language-graphix ignore">[`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]
 </code></pre>
 <p>Here we've defined a set of variants that together cover all the cases we want
 to model. We can write a function that will only accept a member of this set,</p>
-<pre><code>let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| ...
+<pre><code class="language-graphix ignore">let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| ...
 </code></pre>
 <p>and the type checker will ensure that it is an error caught at compile time to
 pass any other type of value to this function. The most interesting variant in this set is probably</p>
-<pre><code>`Other(string)
+<pre><code class="language-graphix ignore">`Other(string)
 </code></pre>
 <p>Because it carries data with it. Variant cases can carry an zero or more values
 with them (types separated by commas, e.g. `Other(string, i64)). We can use
 pattern matching to extract these values at run time. Lets write the body of our
 food consuming function,</p>
-<pre><code>let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| select food {
+<pre><code class="language-graphix">let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| select food {
   `Vegetable =&gt; "it's a vegetable",
   `Fruit =&gt; "it's a fruit",
   `Meat =&gt; "it's meat",
@@ -4238,7 +4209,7 @@ food consuming function,</p>
 f(`Other("foo"))
 </code></pre>
 <p>If we copy the above into a file and run it we will get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 "it's a foo"
 </code></pre>
 <p>In this example the type checker will ensure that,</p>
@@ -4278,7 +4249,7 @@ is an alias for the full structure of the type it references, unless it is
 defined as <code>Abstract&lt;..&gt;</code> (see <a href="udt/named.html#nominal-types">nominal types</a> below). The
 fully written out type is the same as the alias and visa versa. Lets go back to
 our foods example from the section on variants.</p>
-<pre><code>type FoodKind = [
+<pre><code class="language-graphix ignore">type FoodKind = [
   `Vegetable,
   `Fruit,
   `Meat,
@@ -4340,7 +4311,7 @@ refused: <code>Box&lt;string&gt; does not contain Box&lt;i64&gt;</code>.</p>
 use them in the type definition in order to create type aliases with type
 parameters. For example, suppose in our foods example we wanted to specify that
 `Other could carry a value other than a string,</p>
-<pre><code>type FoodKind&lt;'a&gt; = [
+<pre><code class="language-graphix">type FoodKind&lt;'a&gt; = [
   `Vegetable,
   `Fruit,
   `Meat,
@@ -4351,40 +4322,30 @@ let v: FoodKind&lt;`Cookie&gt; = `Other(`Cookie);
 v
 </code></pre>
 <p>if we paste this program into a file and run it we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `Other(`Cookie)
 </code></pre>
-<!-- CR claude for claude: [doc-drift/low] The programs and outputs on this page sit in
-plain ``` fences, which examples_compile.rs never checks, and they have drifted. The
-Point3 run prints {x: 1.0, y: 1.0, z: 3.14} (a whole float prints with its point), not
-{x: 1, y: 1, z: 3.14}. The refusal reads "type mismatch Point3<'a: unbound within
-Number> does not contain { x: string, y: string, z: string }", not the [Int, Real] text
-shown. variants.md and named.md keep their programs in plain fences too. Tag the
-runnable ones ```graphix, the refusal ```graphix,refused with its transcript, and fences
-holding `...` ```graphix,ignore, so the gate holds them, then update the outputs. probe:
-design/review-2026-11-16/repro/book-modules-udt-polymorphic-stale-output.sh
-(book-modules-udt-09) -->
 <p>We can even place constraints on the type that a type variable can take. For example,</p>
-<pre><code>type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
-let f = |p: Point3&lt;'a&gt;, x: 'a| {p with x: p.x + x};
+<pre><code class="language-graphix">type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
+let f = 'a: Number + Singleton |p: Point3&lt;'a&gt;, x: 'a| {p with x: p.x + x};
 f({x: 0., y: 1., z: 3.14}, 1.)
 </code></pre>
 <p>Running this program we get,</p>
-<pre><code>$ graphix test.gx
-{x: 1, y: 1, z: 3.14}
+<pre><code class="language-text">$ graphix test.gx
+{x: 1.0, y: 1.0, z: 3.14}
 </code></pre>
 <p>However, consider,</p>
-<pre><code>type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
+<pre><code class="language-graphix refused">type Point3&lt;'a: Number&gt; = {x: 'a, y: 'a, z: 'a};
 let v: Point3&lt;'a&gt; = {x: "foo", y: "bar", z: "baz"};
 v
 </code></pre>
 <p>Running this, we can see that <code>'a</code> is indeed constrained, since we get</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file "test.gx"
 
 Caused by:
     0: at: line: 2, column: 21, in: { x: "foo", y: "bar", z: "baz" }
-    1: type mismatch Point3&lt;'a: [Int, Real]&gt; does not contain {x: string, y: string, z: string}
+    1: type mismatch Point3&lt;'a&gt; does not contain { x: string, y: string, z: string }
 </code></pre>
 <p>Indicating that we can't construct a Point3 with the type parameter of <code>string</code>,
 because the constraint is violated.</p>
@@ -4418,7 +4379,7 @@ refused where it is defined too.</p>
 let n: N&lt;i64&gt; = `Nil;
 n
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -4477,21 +4438,21 @@ reputation for being elegant and simple. Lets try them out,</p>
 l
 </code></pre>
 <p>running this we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `Cons(4, `Cons(3, `Cons(2, `Cons(1, `Nil))))
 </code></pre>
 <p>Lets try something more complex,</p>
 <pre><code class="language-graphix fragment">map(l, |x| x * x)
 </code></pre>
 <p>results in</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `Cons(16, `Cons(9, `Cons(4, `Cons(1, `Nil))))
 </code></pre>
 <p>as expected. Finally lets sum the list with fold,</p>
 <pre><code class="language-graphix fragment">fold(l, 0, |acc, v| acc + v)
 </code></pre>
 <p>and as expected we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 10
 </code></pre>
 <p>So with recursive types and recursive functions you can do some really powerful
@@ -4567,10 +4528,10 @@ reference, made with <code>&amp;mut</code> and typed <code>&amp;mut T</code>. Co
 <pre><code class="language-graphix">let f = |x: &amp;mut i64| *x &lt;- once(*x) + 1;
 let v = 0;
 f(&amp;mut v);
-println("[v]")
+v
 </code></pre>
 <p>Running this program will output,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 0
 1
 </code></pre>
@@ -4687,26 +4648,19 @@ Graphix's traits are Rust's, spelled in Graphix.</p>
     val twice: fn(self) -&gt; string = |s| "[show(s)] [show(s)]"
 };
 </code></pre>
-<!-- CR claude for claude: [doc-drift/low] This paragraph says a method naming `self`
-only in its result is accepted and only a call to it is refused ("called without its
-self argument"). The check refuses the trait declaration itself, with or without a call:
-traits::method_decl bails "trait method mk takes no `self` argument, so no call can
-dispatch it". Cast::from_value, the core example, is refused at the call by another rule
-("Cast::from_value is called by casts and writers, never by a program"). Rewrite: every
-method of a program's trait takes `self`, and only a core trait's runtime method may
-name it only in its result. Pin it with a ```graphix,cases fence. probe:
-design/review-2026-11-16/repro/book-modules-udt-self-only-in-result.sh
-(book-modules-udt-04) -->
 <p>Each item is a <code>val</code> with a function type. The type <code>self</code> is the
 receiver — the type implementing the trait — and a method takes it as
 a positional <code>self</code> parameter, written bare: <code>fn(self, n: u64) -&gt; bytes</code>
 is <code>self</code> followed by an ordinary named parameter. A method may use
-<code>self</code> anywhere in its signature (<code>fn(self) -&gt; self</code>). A method that
-names <code>self</code> only in its result (<code>fn(x: i64) -&gt; self</code>) is accepted, as
-is its implementation, but a call dispatches on its <code>self</code> argument, so
-no call can reach it: calling one is refused ("called without its self
-argument"). Core's <code>Cast::from_value</code> is one; the compiler calls it,
-never a program.</p>
+<code>self</code> anywhere in its signature (<code>fn(self) -&gt; self</code>), but every method
+of a program's trait must take a <code>self</code> argument so calls can dispatch
+on it: declaring a method that names <code>self</code> only in its result
+(<code>fn(x: i64) -&gt; self</code>) is refused at the trait declaration. Only a core
+trait's runtime method (such as <code>Cast::from_value</code>, which the runtime
+calls and a program never calls) may return <code>self</code> alone.</p>
+<pre><code class="language-graphix cases">no "takes no `self` argument" trait Make { val mk: fn(x: i64) -&gt; self }; 0
+no "called by casts and writers, never by a program" Cast::from_value(1)
+</code></pre>
 <p>A method with a <code>= default</code> body is inherited by implementors that
 do not override it. Inside a default body the trait's other methods
 are visible bare (<code>show(s)</code> above), as are the items of the declaring
@@ -4918,17 +4872,12 @@ let make = |x| Counter(x)
 compiles against the interface and calls <code>m::Show::show(m::make(9))</code>.
 A trait declared only in the <code>.gx</code> file is private to that module.</p>
 <h2 id="the-core-traits-eq-ord-and-display"><a class="header" href="#the-core-traits-eq-ord-and-display">The Core Traits: Eq, Ord and Display</a></h2>
-<!-- CR claude for claude: [doc-drift/low] The core trait declarations below leave out
-Eq's second method, `hash`. Core's mod.gxi declares `#[pure] val hash: fn(self) -> Any`,
-which the text further down introduces as something an implementation "can add". The
-Current limits bullet "`Hash` is not a trait: map keys hash structurally" is wrong on
-both counts. A Map is an ordered chunkmap keyed by Ord, as this page says above, never
-hashed, and a user type is hashed through Eq::hash (array::dedup). Show `hash` in the Eq
-declaration, and replace the bullet with "hashing is Eq::hash, not a trait of its own".
-Found by reading; not run. (book-modules-udt-08) -->
 <p>Three traits are built into core and consulted by the language
 itself:</p>
-<pre><code class="language-graphix">trait Eq { #[pure] val eq: fn(self, other: self) -&gt; bool };
+<pre><code class="language-graphix">trait Eq {
+    #[pure] val eq: fn(self, other: self) -&gt; bool;
+    #[pure] val hash: fn(self) -&gt; Any
+};
 type Ordering = [`Less, `Equal, `Greater];
 trait Ord { #[pure] val cmp: fn(self, other: self) -&gt; Ordering };
 trait Display { #[pure] val fmt: fn(self) -&gt; string };
@@ -4981,22 +4930,11 @@ println([red, red]);
 // {fg: #25500, n: 3}
 println({fg: red, n: 3})
 </code></pre>
-<!-- CR claude for claude: [doc-drift/low] The last sentence of this paragraph, "A
-method that produces no value makes the comparison produce none", contradicts
-design/traits.md and the code. Under THE BOTTOM-KEY RULE, `a == b` on a hooked type
-whose impl bottoms answers by the bottom-key rule instead of bottoming the operator.
-With an Ord impl that bottoms on K(0), `K(0) < K(2)` answers true. The paragraph further
-down ("If an implementation produces no value for some pair...") states the right rule,
-but reads as if it covers only maps and sorts. Delete the sentence and say the
-bottom-key rule holds for the operators too. probe:
-design/review-2026-11-16/repro/book-modules-udt-bottoming-ord-answers.gx
-(book-modules-udt-05) -->
 <p>Outside core only an abstract type may implement a core trait (the
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it <code>#[pure]</code>: a body that
-counts, prints or waits on a timer is a compile error. A method that
-produces no value makes the comparison produce none.</p>
+counts, prints or waits on a timer is a compile error.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
 user's <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;
@@ -5021,10 +4959,11 @@ total order — one that answers differently across cycles corrupts
 the maps keyed by it.</p>
 <p>If an implementation produces no value for some pair (an error
 dropped with <code>$</code>, say), the comparison still needs an answer that
-preserves the total order. The rule is per key, like NaN's: a key
-the implementation bottoms on sorts below every real key and equals
-its fellow bottom keys. A <code>fmt</code> that produces nothing prints the
-structural form and logs a warning.</p>
+preserves the total order — for the comparison operators (<code>==</code>, <code>!=</code>,
+<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) as well as maps and sorts. The rule is per key,
+like NaN's: a key the implementation bottoms on sorts below every real
+key and equals its fellow bottom keys. A <code>fmt</code> that produces nothing
+prints the structural form and logs a warning.</p>
 <p>Values compared where no Graphix code can run — on the wire, in the
 REPL's echo of a bare expression — compare and print structurally.</p>
 <h2 id="abstract-types-in-data-cast"><a class="header" href="#abstract-types-in-data-cast">Abstract Types in Data: Cast</a></h2>
@@ -5182,7 +5121,7 @@ is the element.</li>
 <li>A constructor trait decomposes its receiver on the outermost form
 only, and a union of collections has no implementation (dispatch
 over a union receiver is for plain traits).</li>
-<li><code>Hash</code> is not a trait: map keys hash structurally.</li>
+<li>Hashing is <code>Eq::hash</code>, not a trait of its own (<code>Map</code> is ordered by <code>Ord</code>).</li>
 <li>A <code>==</code> or <code>&lt;</code> whose implementation sits inside a composite (an
 <code>Array&lt;Key&gt;</code>) runs on the node-walk; one on the whole type is a
 static call and fuses like any call.</li>
@@ -5271,20 +5210,11 @@ defaults:</p>
 <pre><code class="language-graphix">// A program-defined linear structure with a full Collection
 // implementation: write the three required methods as natural
 // recursions over the constructors and every derived method (map,
-// filter, find, len, ...) comes for free. The tail-recursive fold
-// runs as a native loop; the value-building recursions are an
-// activation per element.
-// CR claude for claude: [doc-drift/low] The header above says the value-building
-// recursions are an activation per element, and book/src/udt/collection.md's paragraph
-// under this example says the same of `filter_map_l` and `append_l`. Under the JIT they
-// compile: `#[native] map(l, ..)` and `#[native] len(filter(l, ..))` over this `L`
-// build, and map plus fold over 5000 conses takes 3 ms fused against 1.7 s node-walked.
-// They recurse natively (a frame per element) where `fold_l` loops; only the node-walk
-// keeps an activation per element, for `fold_l` too. Say that here and in
-// collection.md, and drop the clause in design/tail_calls_are_calls.md's survey that
-// says `filter_map_l` does not fuse. probe:
-// design/review-2026-11-16/repro/examples-rest-cons-list-recursions-fuse.sh
-// (examples-rest-02)
+// filter, find, len, ...) comes for free. Under the JIT the
+// tail-recursive fold runs as a native loop and the value-building
+// recursions compile to native recursive calls (a frame per element);
+// only the node-walk keeps a retained activation per element, for fold
+// too.
 type L&lt;'a&gt; = [`C('a, L&lt;'a&gt;), `N];
 
 let rec fold_l = |l: L&lt;'a&gt;, acc: 'b, f: fn(acc: 'b, x: 'a) -&gt; 'b throws 'e|
@@ -5328,10 +5258,11 @@ let n = C::len(C::filter(l, |x| x &gt; 1));
 println("sum=[s] kept=[n]");
 sys::exit(s ~ 0)
 </code></pre>
-<p>The tail-recursive <code>fold_l</code> compiles to a native loop over the
-conses; the value-building recursions (<code>filter_map_l</code>, <code>append_l</code>)
-are an activation per element — see
-<a href="udt/../functions/recursion.html">Recursion</a>. This shape is not a toy: the
+<p>Under the JIT, the tail-recursive <code>fold_l</code> compiles to a native loop over
+the conses, and the value-building recursions (<code>filter_map_l</code>,
+<code>append_l</code>) compile to native recursive calls (a frame per element; only
+the node-walk keeps a retained activation per element, for <code>fold_l</code> too)
+— see <a href="udt/../functions/recursion.html">Recursion</a>. This shape is not a toy: the
 same spelling over the built-in <code>List</code> — written with list patterns,
 <code>[&lt;&gt;]</code> and <code>[&lt;x, rest..&gt;]</code> — runs <em>faster</em> than the list fold
 intrinsic at 100k elements (the intrinsic pays a
@@ -5369,7 +5300,7 @@ in <code>.gx</code> and interfaces end in <code>.gxi</code>. For example, to pub
 <code>strops</code>, you would publish the implementation at <code>/libs/graphix/strops.gx</code> and
 optionally the interface at <code>/libs/graphix/strops.gxi</code>.</p>
 <p>Here is a simple example,</p>
-<pre><code>$ ls
+<pre><code class="language-text">$ ls
 m.gx  test.gx
 </code></pre>
 <p><code>test.gx</code> is the program that we will run, <code>m.gx</code> is a module it will load.</p>
@@ -5382,16 +5313,19 @@ m::hello
 <pre><code class="language-graphix">let hello = "hello world"
 </code></pre>
 <p>running this we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 "hello world"
 </code></pre>
 <h2 id="module-load-path"><a class="header" href="#module-load-path">Module Load Path</a></h2>
 <p>The graphix shell reads the <code>GRAPHIX_MODPATH</code> environment variable at startup
 and searches its entries after the program's own directory and before the
-Graphix init directory. The syntax is a comma separated list of paths. Paths
-that start with <code>netidx:</code> are netidx paths, otherwise file paths are expected. The comma separator can be escaped with <code>\</code>.
+Graphix init directory. The syntax is a comma-separated list of entries:
+<code>netidx:</code> entries are netidx paths, <code>file:</code> entries and entries with no
+scheme are filesystem paths (prefix with <code>file:</code> if a path's first
+component looks like a scheme), and entries with an unregistered scheme
+are skipped with a warning. The comma separator can be escaped with <code>\</code>.
 For example,</p>
-<pre><code>GRAPHIX_MODPATH=netidx:/foo,/home/user/graphix-modules,/very/str\,ange/path
+<pre><code class="language-bash">GRAPHIX_MODPATH=netidx:/foo,/home/user/graphix-modules,/very/str\,ange/path
 </code></pre>
 <p>would add</p>
 <ul>
@@ -5422,7 +5356,7 @@ on. You can use this to load commonly used utilities in the repl automatically.<
 <h2 id="modules-in-netidx"><a class="header" href="#modules-in-netidx">Modules in Netidx</a></h2>
 <p>We can publish the same code as the files example in netidx and use it in
 Graphix directly. First lets publish it,</p>
-<pre><code>$ printf \
+<pre><code class="language-text">$ printf \
   "/local/graphix/test.gx|string|%s\n/local/graphix/m.gx|string|%s" \
   "$(tr \n ' ' &lt;test.gx)" "$(tr \n ' ' &lt;m.gx)" \
   | netidx publisher
@@ -5430,12 +5364,12 @@ Graphix directly. First lets publish it,</p>
 <p>Graphix doesn't care about whitespaces like newline, so we can just translate
 them to spaces to avoid confusing the command line publisher. Lets see if we
 published successfully.</p>
-<pre><code>$ netidx subscriber /local/graphix/test.gx
+<pre><code class="language-text">$ netidx subscriber /local/graphix/test.gx
 /local/graphix/test.gx|string|"mod m;  m::hello"
 </code></pre>
 <p>Looks good, now lets run the code. We need to add to the resolve path to tell
 the Graphix shell where it should look for modules.</p>
-<pre><code>$ GRAPHIX_MODPATH=netidx:/local/graphix graphix netidx:/local/graphix/test.gx
+<pre><code class="language-text">$ GRAPHIX_MODPATH=netidx:/local/graphix graphix netidx:/local/graphix/test.gx
 "hello world"
 </code></pre>
 <h2 id="module-hierarchies"><a class="header" href="#module-hierarchies">Module Hierarchies</a></h2>
@@ -5443,7 +5377,7 @@ the Graphix shell where it should look for modules.</p>
 create a directory <code>m</code> and in it a file called <code>mod.gx</code> and a file called <code>n.gx</code>.
 Optionally, you can add interface files (<code>mod.gxi</code>, <code>n.gxi</code>) to define the public
 API of each module.</p>
-<pre><code>$ find .
+<pre><code class="language-text">$ find .
 .
 ./m
 ./m/mod.gx
@@ -5464,13 +5398,13 @@ m::n::hello
 <pre><code class="language-graphix">let hello = "hello world"
 </code></pre>
 <p>if we run the program we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 "hello world"
 </code></pre>
 <h2 id="module-hierarchies-in-netidx"><a class="header" href="#module-hierarchies-in-netidx">Module Hierarchies in Netidx</a></h2>
 <p>Module hierarchies in netidx work the same as in the file system. To replicate
 the above example we'd publish,</p>
-<pre><code>/lib/graphix/test.gx     &lt;- the contents of test.gx
+<pre><code class="language-text">/lib/graphix/test.gx     &lt;- the contents of test.gx
 /lib/graphix/m/mod.gx    &lt;- the contents of m/mod.gx
 /lib/graphix/m/mod.gxi   &lt;- the contents of m/mod.gxi (optional)
 /lib/graphix/m/n.gx      &lt;- the contents of m/n.gx
@@ -5676,7 +5610,7 @@ or a setter function.</p>
 <h2 id="module-hierarchies-1"><a class="header" href="#module-hierarchies-1">Module Hierarchies</a></h2>
 <p>For module hierarchies, each level can have its own interface. Here's an example
 structure:</p>
-<pre><code>mylib/
+<pre><code class="language-text">mylib/
   mod.gx      # Root implementation
   mod.gxi     # Root interface
   utils.gx    # Sub-module implementation
@@ -5694,21 +5628,13 @@ mod utils;
 mod parser;
 </code></pre>
 <h2 id="sub-module-visibility"><a class="header" href="#sub-module-visibility">Sub-module Visibility</a></h2>
-<!-- CR claude for claude: [doc-drift/low] "Module and type names are visible whatever
-their order, but values are not" is only half true. It holds for a type the parent
-declares: a child reads a `type T` declared below its `mod child;`. It fails for a
-module: a sibling declared below `mod child;` can be imported (`use super::other;`
-checks), but nothing in it can be named, its types included ("undefined type other::Q in
-p::child", "other::w not defined"). Say that a child sees its parent's types whatever
-their order, and a sibling module's contents only when that sibling's `mod` stands above
-the child's. probe:
-design/review-2026-11-16/repro/book-modules-udt-later-module-invisible.sh
-(book-modules-udt-06) -->
 <p>A sub-module sees nothing of its parent implicitly — it imports what it
-needs with <code>use super::...</code>. Module and type names are visible whatever
-their order, but values are not: a module's body runs where its <code>mod</code>
-statement stands, so a value it imports from its parent must be bound
-above that <code>mod</code>. Place <code>mod</code> after the values the child imports, as the
+needs with <code>use super::...</code>. A child sees its parent's <code>type</code>
+declarations whatever their order, while a sibling module's contents
+(its types included) are visible only when that sibling's <code>mod</code> stands
+above the child's, and parent values must be bound above the child's
+<code>mod</code> (a module's body runs where its <code>mod</code> statement stands). Place
+<code>mod</code> after the values and sibling modules the child imports, as the
 example below does. A <code>mod</code> declared only in the <code>.gxi</code> stands in the
 body after the body's declarations of everything the interface lists
 before it, so a body statement above the last of those cannot read the
@@ -5737,44 +5663,39 @@ mod child;
 use super::{private_setup, public_helper};
 </code></pre>
 <h3 id="impls-between-siblings"><a class="header" href="#impls-between-siblings">Impls Between Siblings</a></h3>
-<!-- CR claude for claude: [doc-drift/medium] The rules in this section and the next
-hold only for a module that has its own .gxi, which is a unit of the check
-(design/parallel_compile.md, Module checks). The two rules are: an undeclared impl is
-hidden from siblings, and a module may not decide a type the code around it left open. A
-sibling without an interface sees the hidden impl, so b's `Show::show(1)` is accepted
-unless b has a b.gxi. The p.gx / p/c.gx example below shows no p/c.gxi, so as written
-the check accepts it, contrary to "The check refuses it". Say that both rules are about
-modules with interfaces, add `p/c.gxi` to the example, and drop the `use super::Show;`
-that a.gx repeats, which "Use Statements" above says not to repeat. probe:
-design/review-2026-11-16/repro/book-modules-udt-interface-rules-need-gxi.sh
-(book-modules-udt-03) -->
-<p>Siblings reach each other only through their interfaces, trait
-implementations included. An <code>impl</code> that a module with an interface
-adds in its body without declaring it in its <code>.gxi</code> is hidden while
-the module's siblings are checked; the code after the modules sees it.
-Declare it in the interface to make it visible to the siblings:</p>
+<p>The rule in this section and the one in the next apply to modules that
+have their own <code>.gxi</code> interface (which are checked as independent
+units). Siblings with interfaces reach each other only through their
+interfaces, trait implementations included. An <code>impl</code> that a module with
+an interface adds in its body without declaring it in its <code>.gxi</code> is
+hidden while siblings with interfaces are checked; the code after the
+modules (and any sibling without a <code>.gxi</code>) sees it. Declare it in the
+interface to make it visible to interfaced siblings:</p>
 <pre><code class="language-graphix sig">// a.gxi
 use super::Show;
 val x: i64;
 impl Show for i64;
 </code></pre>
 <pre><code class="language-graphix fragment">// a.gx
-use super::Show;
 impl Show for i64 { let show = |x| "int [x]" };
 let x = 1
 </code></pre>
-<p>Without the declaration, a sibling's <code>Show::show(1)</code> is refused: "i64
-does not implement Show here: the impl in module /a is not in its
-interface (declare <code>impl Show for i64;</code> there)".</p>
+<p>Without the declaration, a sibling with its own <code>.gxi</code> calling
+<code>Show::show(1)</code> is refused: "i64 does not implement Show here: the impl
+in module /a is not in its interface (declare <code>impl Show for i64;</code>
+there)".</p>
 <h3 id="a-module-decides-only-its-own-types"><a class="header" href="#a-module-decides-only-its-own-types">A Module Decides Only Its Own Types</a></h3>
 <p>A module with an interface is checked on its own, beside its
 siblings, so its check may not decide a type the code around it left
 open. Here the parent leaves the type of <code>cell</code> open and the child,
-which has an interface, would decide it by writing to it:</p>
+which has a <code>p/c.gxi</code> interface, would decide it by writing to it:</p>
 <pre><code class="language-graphix fragment">// p.gx
 let cell = never();
 let v = 1;
 mod c;
+</code></pre>
+<pre><code class="language-graphix sig">// p/c.gxi
+val w: i64;
 </code></pre>
 <pre><code class="language-graphix fragment">// p/c.gx
 use super::cell;
@@ -5990,7 +5911,7 @@ select status {
 }
 </code></pre>
 <p>running this we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 2
 </code></pre>
 <p>In the first part of this program we just publish a string containing the source
@@ -6010,9 +5931,11 @@ an example of a val statement, it need not be a function it can be any type</li>
 <li>a type statement defines a type in the loaded module, e.g. <code>type T = { foo: string, bar: string }</code> val statements that come after a type statement may
 use the defined type. The type statement is identical to the normal type
 statement in Graphix (so it can be polymorphic, recursive, etc).</li>
-<li>an abstract type statement declares a type without defining it, e.g. <code>type T;</code>
-The loaded module must provide a concrete definition, but that definition is
-hidden from the loading code. This provides encapsulation - see the
+<li>an abstract type statement declares an opaque type without exposing its
+representation, e.g. <code>type T;</code>. The loaded module defines it as
+<code>type T = Abstract&lt;..&gt;</code> when it constructs or unwraps values of <code>T</code> (the
+representation stays hidden from the loading code; a load that does not
+construct <code>T</code> may omit the definition) — see the
 <a href="modules/./interfaces.html#abstract-types">Abstract Types</a> section for details.</li>
 <li>a trait statement defines a trait, and an impl statement, <code>impl Show for T;</code>, declares an implementation the loaded module must provide.</li>
 <li>a use statement imports names, e.g. <code>use sys::io::Read;</code>. What the
@@ -6035,15 +5958,6 @@ above works even though it appears inside the <code>mod foo dynamic</code> block
 </ul>
 <p>The <code>mod foo dynamic ...</code> expression returns a value of type,</p>
 <p><code>[null, Error&lt;`DynamicLoadError(string)&gt;]</code></p>
-<!-- CR claude for claude: [doc-drift/low] This paragraph says the previous module is
-deleted whatever the outcome. A load that fails leaves the last good body running
-(`Module::put_back`); only a load that succeeds retires the one before it, and the code
-is the side that is right. Further up, the page says a `type T;` in the sig must be
-defined by the loaded module: a source that never defines T loads. probe:
-design/review-2026-11-16/repro/x-dyn-modules-failed-reload-keeps-body.gx
-(x-dyn-modules-12) -->
-<!-- 2026-12-01 claude: The failed-reload paragraph below is now fixed; only the
-missing `type T;` definition check remains. -->
 <p>The runtime tries to load the module every time the source updates. If
 compilation succeeds, the module updates with <code>null</code>, replaces and retires the
 previous load whole, and initializes the new load (updating any exported values
@@ -6160,8 +6074,8 @@ module's load is checked the same way, after the statements before it</li>
 <li>Completion is available via the Tab key</li>
 <li>The value and type of output expressions are
 <ul>
-<li>built into TUIs if they are of type Tui</li>
-<li>printed to stdout if they are not</li>
+<li>handed to a package's custom display when its type matches (<code>tui</code>'s <code>Tui</code> renders a TUI, <code>gui</code>'s <code>Array&lt;&amp;Window&gt;</code> opens GUI windows)</li>
+<li>printed to stdout otherwise</li>
 </ul>
 </li>
 <li><code>Ctrl+C</code> gives the prompt back: it leaves the value being shown (or
@@ -6183,13 +6097,9 @@ end of the input ends the shell once what its lines started has run (at
 most five seconds for a program that never goes idle), with the status a
 <code>sys::exit</code> among them asked for</li>
 </ul>
-<!-- CR claude for claude: [doc-drift/low] Only the unhandled-error warning is off in
-the REPL (`Mode::Repl` gets no `CFlag::WarnUnhandled`). The check's other warnings still
-print there: an `until` with no `live`, a constant write in an arm, a catch handler that
-never reads its binder. Say "it does not warn about a `?` no catch covers unless `-W
-unhandled` is given". probe: design/review-2026-11-16/repro/book-core-repl-warnings.sh
-(book-core-08) -->
-<p>REPL mode is designed for interactive exploration. It doesn't enable warnings by default to keep the experience lightweight.</p>
+<p>REPL mode is designed for interactive exploration. It does not warn
+about a <code>?</code> no catch covers unless <code>-W unhandled</code> is given; the
+checker's other warnings still print.</p>
 <h3 id="script-mode"><a class="header" href="#script-mode">Script Mode</a></h3>
 <p>When you pass a file path, directory path, or netidx url to <code>graphix</code>, it runs in script mode:</p>
 <pre><code class="language-bash">graphix ./myprogram.gx
@@ -6201,8 +6111,8 @@ graphix netidx:/path/to/my/program
 <li>The entire program source is loaded, compiled, and executed</li>
 <li>The value of the last expression is
 <ul>
-<li>built into a TUI if it is of type Tui</li>
-<li>printed to stdout as it updates if it is not</li>
+<li>handed to a package's custom display when its type matches (<code>tui</code>'s <code>Tui</code> renders a TUI, <code>gui</code>'s <code>Array&lt;&amp;Window&gt;</code> opens GUI windows)</li>
+<li>printed to stdout as it updates otherwise</li>
 </ul>
 </li>
 <li><code>Ctrl+C</code>, or the interrupt <code>Ctrl+\</code>, stops the program and exits
@@ -6212,7 +6122,7 @@ with status 130</li>
 <p>Script mode is for running complete programs. The shell stays running to
 handle the reactive graph's ongoing updates.</p>
 <h3 id="check-mode"><a class="header" href="#check-mode">Check Mode</a></h3>
-<p>Check mode compiles a program but doesn't execute it:</p>
+<p>Check mode parses and typechecks a program without building or executing it:</p>
 <pre><code class="language-bash">graphix --check ./myprogram
 </code></pre>
 <p>You can pass the same program sources to check mode as you can to script
@@ -6302,19 +6212,17 @@ output expression that the shell will print.</p>
 <li><code>print("Hello")</code> will print "Hello" as a side effect</li>
 <li>The shell will print the value of <code>x * y</code> (200) as the program output</li>
 </ul>
-<!-- CR claude for claude: [doc-drift/low] The shell has a second special output this
-chapter never names. A last expression of type `Array<&Window>` opens GUI windows (the
-gui package's `is_custom` and `init_custom` hooks), and any package may claim a type for
-a custom display (`Package::maybe_init_custom`). Here, in the REPL and Script Mode lists
-above ("built into TUIs if they are of type Tui, printed to stdout if they are not"),
-and in getting_started.md "Understanding the Output", a GUI program reads as one whose
-value prints. State the rule once: a package's display (tui's `Tui`, gui's
-`Array<&Window>`) takes the last value, and anything else prints. Link the GUI chapter.
-Found by reading; not run. (book-core-04) -->
-<h3 id="special-output-tuis"><a class="header" href="#special-output-tuis">Special Output TUIs</a></h3>
-<p>When the type of the output expression is a Tui then instead of
-printing the expression to stdout the Graphix shell will switch to TUI
-mode and will render the output expression as a tui. For example,</p>
+<h3 id="special-output-tuis-and-guis"><a class="header" href="#special-output-tuis-and-guis">Special Output: TUIs and GUIs</a></h3>
+<p>Any package may claim a type for a custom display
+(<code>Package::maybe_init_custom</code>). In the standard library, two packages do:</p>
+<ul>
+<li><strong><code>tui</code></strong>: an output expression of type <code>Tui</code> switches the shell into
+TUI mode and renders the widget in the terminal (see
+<a href="./ui/tui/overview.html">TUI Overview</a>).</li>
+<li><strong><code>gui</code></strong>: an output expression of type <code>Array&lt;&amp;Window&gt;</code> opens native
+GUI windows (see <a href="./ui/gui/overview.html">GUI Overview</a>).</li>
+</ul>
+<p>Anything else prints to stdout. For example, in the REPL:</p>
 <pre><code class="language-graphix">〉let count = 0
 〉count &lt;- sys::time::timer(duration:1.s, true) ~ count + 1
 〉tui::text::text(&amp;"count is [count]")
@@ -6333,7 +6241,7 @@ interactively.</p>
 </code></pre>
 <p>This automatically adds <code>/home/user/myproject/src</code> to the module path. Any <code>.gx</code> files in that directory can be loaded as modules.</p>
 <p>For example, if you have:</p>
-<pre><code>/home/user/myproject/src/
+<pre><code class="language-text">/home/user/myproject/src/
   main.gx
   utils.gx
   math.gx
@@ -6348,7 +6256,7 @@ utils::helper()
 <h3 id="running-a-local-directory"><a class="header" href="#running-a-local-directory">Running a Local Directory</a></h3>
 <p>When you run a local directory, the shell looks for <code>main.gx</code> in that directory and executes it. The directory is also added to the module search path.</p>
 <p>For example, with this structure:</p>
-<pre><code>/home/user/myproject/src/
+<pre><code class="language-text">/home/user/myproject/src/
   main.gx
   utils.gx
   math.gx
@@ -6397,12 +6305,15 @@ graphix myprogram.gx
 </code></pre>
 <p>The syntax is a comma-separated list of entries:</p>
 <ul>
-<li><code>file:</code> entries, and entries with no registered scheme, are
-filesystem paths (on Windows, the prefix keeps drive letters
-unambiguous: <code>file:C:\graphix\lib</code>)</li>
+<li><code>file:</code> entries, and entries with no scheme (a scheme is two or more
+ASCII letters followed by <code>:</code>, so Windows drive letters like <code>C:</code> are
+not schemes), are filesystem paths; prefix with <code>file:</code> to write a
+path whose first component looks like a scheme (e.g. <code>file:lib:mods</code>)
+or to make drive letters explicit (<code>file:C:\graphix\lib</code>)</li>
 <li><code>netidx:</code> entries are netidx paths (available when netidx is
 enabled)</li>
-<li>Other schemes can be registered by embedders</li>
+<li>Other schemes can be registered by embedders; an entry whose scheme no
+resolver reads is skipped with a warning</li>
 <li>Escape literal commas in paths with <code>\</code></li>
 <li>An entry a resolver refuses stops the shell at startup, naming it</li>
 </ul>
@@ -6419,7 +6330,7 @@ enabled)</li>
 <p>Understanding module resolution makes it straightforward to structure larger projects.</p>
 <h3 id="single-directory-projects"><a class="header" href="#single-directory-projects">Single-Directory Projects</a></h3>
 <p>For small to medium projects, keep all <code>.gx</code> files in a single directory:</p>
-<pre><code>myproject/
+<pre><code class="language-text">myproject/
   main.gx
   ui.gx
   logic.gx
@@ -6431,7 +6342,7 @@ enabled)</li>
 <p>The module resolution will automatically find the other <code>.gx</code> files in <code>myproject/</code>.</p>
 <h3 id="hierarchical-projects"><a class="header" href="#hierarchical-projects">Hierarchical Projects</a></h3>
 <p>For larger projects, use directory hierarchies:</p>
-<pre><code>myproject/
+<pre><code class="language-text">myproject/
   main.gx
   ui/
     mod.gx
@@ -6465,7 +6376,7 @@ ui::widgets::button("Click me")
 <p>To share code across multiple projects, use the init directory or <code>GRAPHIX_MODPATH</code>:</p>
 <p><strong>Option 1: Init Directory</strong></p>
 <p>Place shared modules in your platform's init directory (e.g., <code>~/.local/share/graphix</code> on Linux):</p>
-<pre><code>~/.local/share/graphix/
+<pre><code class="language-text">~/.local/share/graphix/
   common.gx
   mylib.gx
 </code></pre>
@@ -6578,13 +6489,9 @@ normally; the first refusal prints one line on stderr saying why, and
 <p>A <code>netidx:</code> script keeps no program entry, since nothing tells the cache
 its source changed: the program compiles at every start, and <code>--warm</code>
 refuses it.</p>
-<!-- CR claude for claude: [doc-drift/low] This is stale. The image records the warnings
-its compile printed, and a warm start replays them (`GXRt::restore_registration` calls
-`Env::replay_warnings`), so a restored program prints the same warnings and `--no-cache`
-is not needed to see them. Rewrite the sentence to say that. probe:
-design/review-2026-11-16/repro/book-core-warm-start-warnings.sh (book-core-03) -->
-<p>A restored program compiles nothing, so warnings printed while
-compiling appear only on a cold start: pass <code>--no-cache</code> to see them.
+<p>A cached program records the compile-time warnings its build printed,
+and a warm start replays them, so a restored program prints the same
+warnings as a cold start without needing <code>--no-cache</code>.
 <code>--fusion-stats</code> never starts from the cache's program entry, so it
 always prints its profile.</p>
 <h3 id="debugging-native-code"><a class="header" href="#debugging-native-code">Debugging Native Code</a></h3>
@@ -7133,15 +7040,10 @@ val count: fn(x: Any) -&gt; i64;
 /// arm of `select e { error as e =&gt; e, _ =&gt; never() }` does
 val filter_err: fn(e: Result&lt;'a, 'b&gt;) -&gt; Error&lt;'b&gt;;
 
-// CR claude for claude: [doc-drift/medium] 'return v if f(v) is true' does not hold for
-// a predicate whose answer does not read v. `filter(x, |v| en)` with en true passes
-// nothing, then one value when en is written, then nothing again: the predicate's
-// activation fires only when what it reads fires (the `|v| k` rule). A gate on a flag
-// is the natural use of filter, and it silently drops every element. Document it here:
-// f's answer must derive from v (`|v| v ~ en`, `|v| en &amp;&amp; v &gt; 0`). Say the same on
-// array::group's f, where `|n, v| true` never closes a group. probe:
-// design/review-2026-11-16/repro/gx-stdlib-filter-capture-pred.gx (gx-stdlib-04)
-/// return v if f(v) is true, otherwise return nothing
+/// return v if f(v) is true, otherwise return nothing.
+/// f's answer must derive from v (`|v| v ~ en`, `|v| en &amp;&amp; v &gt; 0`): a
+/// predicate whose answer does not read v fires only when what it reads
+/// fires, not when v updates.
 val filter: fn(v: 'a, f: fn(v: 'a) -&gt; bool throws 'e) -&gt; 'a throws 'e;
 
 /// return true if e is an error
@@ -7613,23 +7515,21 @@ val flat_map: fn(v: ['a, null], f: fn(x: 'a) -&gt; ['b, null] throws 'e) -&gt; [
 /// strict input-bool pairing.
 val filter: fn(v: ['a, null], f: fn(x: 'a) -&gt; bool throws 'e) -&gt; ['a, null] throws 'e;
 
-// CR claude for claude: [doc-drift/medium] This doc says f 'starts at v's first null',
-// but or_else calls f with no argument from a `null as _ =&gt; f()` arm. Under bind-driven
-// bodies, an effect or event source in f (a file read, a timer, an rpc) therefore acts
-// only where v is null in the program's first cycle. When v becomes null later, the
-// fallback never runs and the result is bottom, silently. A pure f is fine.
-// ok_or_else's doc ('as for or_else') has the same shape. State the rule in both docs
-// and show the effectful form, `select v { null as n =&gt; load(n ~ path), x =&gt; x }`
-// (checked: it performs at a later null), or give f the null as a parameter. probe:
-// design/review-2026-11-16/repro/gx-stdlib-opt-or-else-effect.gx (gx-stdlib-02)
 /// or_else(v, f): return v if non-null, otherwise return whatever f()
 /// produces. f runs only while v is null, as an arm of
-/// `select v { null as _ =&gt; f(), x =&gt; x }` does: it starts at v's first
-/// null, pauses while v is non-null, and resumes at the next null.
+/// `select v { null as _ =&gt; f(), x =&gt; x }` does. Because f takes no
+/// argument, a pure f works whenever v is null, whereas an effect or
+/// event source inside f (a file read, a timer, an rpc) only acts if v
+/// is null in the program's first cycle and stays bottom when v becomes
+/// null later. For an effectful fallback at a later null, sample on the
+/// null directly: `select v { null as n =&gt; load(n ~ path), x =&gt; x }`.
 val or_else: fn(v: ['a, null], f: fn() -&gt; ['a, null] throws 'e) -&gt; ['a, null] throws 'e;
 
 /// ok_or_else(v, f): return v if non-null, otherwise return
-/// error(f()). f runs only while v is null, as for or_else.
+/// error(f()). f runs only while v is null, with the same rule as
+/// or_else: for an effectful fallback when v becomes null after the
+/// first cycle, write
+/// `select v { null as n =&gt; error(load(n ~ path)), x =&gt; x }`.
 val ok_or_else: fn(v: ['a, null], f: fn() -&gt; 'e throws 'x) -&gt; Result&lt;'a, 'e&gt; throws 'x;
 
 /// is_some_and(v, pred): true when v is non-null and pred(v) is true,
@@ -7665,6 +7565,9 @@ val fold: fn(a: Array&lt;'a&gt;, init: 'b, f: fn(acc: 'b, x: 'a) -&gt; 'b throws
 /// and calls f with the length of the internal buffer and the value of v.
 /// If f returns true then group returns the internal buffer as an array
 /// otherwise group returns nothing.
+/// f's answer must derive from len or x (`|n, v| v ~ flag`, `|n, _| n &gt;= 4`):
+/// a predicate whose answer does not read either parameter (such as `|n, v| true`)
+/// never fires on an arrival and never closes a group.
 /// group waits for f's answer before it takes the next v, and queues
 /// the updates that arrive meanwhile. An f that answers nothing for an
 /// element, because it raised or read something with no value yet, holds
@@ -8353,22 +8256,8 @@ trait Read {
         let got: u64 = (s, n) ~ u64:0;
         let slot = &amp;mut chunks{count};
         let chunk = read(s, want);
-        // CR claude for claude: [bug/medium] The default read_exact's result is bottom
-        // while it waits for a later chunk: the `false` arm ends in `never()`, so
-        // between a request's first chunk and its last, every value built from the
-        // result blanks. The system streams' override (sys_io_read_exact) keeps the
-        // last answer standing until the next one arrives. read_all's and write_exact's
-        // defaults have the same `never()` arm, so a stream written in Graphix (the
-        // decoder, framer or test mock this trait's doc invites) behaves differently
-        // from a File or a TcpStream. Bind each default's select and return
-        // `hold(#clock: r, r)`, which keeps the last answer through the wait and passes
-        // each new one at once (checked in a local override). Pin the standing value
-        // beside lang::traits::graphix_defined_read_exact. `error as e =&gt; e` can
-        // replace `error as _ =&gt; filter_err(chunk)`. probe:
-        // design/review-2026-11-16/repro/gx-stdlib-read-exact-default-blanks.gx
-        // (gx-stdlib-01)
-        select chunk {
-            error as _ =&gt; filter_err(chunk),
+        let r = select chunk {
+            error as e =&gt; e,
             // the stream ended: what was read before its end, if anything
             e@ `Eof =&gt; on e {
                 select got == u64:0 {
@@ -8389,7 +8278,8 @@ trait Read {
                     }
                 }
             }
-        }
+        };
+        hold(#clock: r, r)
     };
 
     /// Read the stream to its end and return everything it produced as
@@ -8403,8 +8293,8 @@ trait Read {
         let count: u64 = s ~ u64:0;
         let slot = &amp;mut chunks{count};
         let chunk = read(s, want);
-        select chunk {
-            error as _ =&gt; filter_err(chunk),
+        let r = select chunk {
+            error as e =&gt; e,
             e@ `Eof =&gt; on e { buffer::concat(chunks) },
             bytes as b =&gt; on b {
                 *slot &lt;- b;
@@ -8412,7 +8302,8 @@ trait Read {
                 want &lt;- u64:65536;
                 never()
             }
-        }
+        };
+        hold(#clock: r, r)
     };
 
     /// Read the stream to its end and return everything it produced as
@@ -8421,7 +8312,7 @@ trait Read {
     val read_all_str: fn(self) -&gt; Result&lt;string, IOError&gt; = |s| {
         let all = read_all(s);
         select all {
-            error as _ =&gt; filter_err(all),
+            error as e =&gt; e,
             bytes as b =&gt; select buffer::to_string(b) {
                 error as _ =&gt; error(`IOError(`InvalidInput, "the stream is not valid UTF-8")),
                 string as t =&gt; t
@@ -8508,8 +8399,8 @@ trait Write {
     val write_exact: fn(self, data: bytes) -&gt; Result&lt;null, IOError&gt; = |s, data| {
         let rest: bytes = (s, data) ~ data;
         let written = write(s, rest);
-        select written {
-            error as _ =&gt; filter_err(written),
+        let r = select written {
+            error as e =&gt; e,
             u64 as n =&gt; on n {
                 select n &gt;= buffer::len(rest) {
                     true =&gt; null,
@@ -8519,7 +8410,8 @@ trait Write {
                     }
                 }
             }
-        }
+        };
+        hold(#clock: r, r)
     };
 
     /// Flush any buffered writes.
@@ -9452,14 +9344,18 @@ val abort_call: fn(id: RpcId) -&gt; null;
 /// - the argument to f ('args) must be a struct with the same fields as 'spec,
 ///   or null if 'spec is null
 /// - every field in 'args must contain the type of the corresponding default in 'spec
-/// Each call runs an instance of f of its own and is answered by its first
-/// value. One whose f raises is answered a generic `RpcError`, the error
-/// logged here (an error's chain names the server's source): an f that
-/// wants the caller to see details answers its own error value. A call runs
-/// to its answer whether or not the caller is still waiting; one f never
-/// answers holds the call. Past `#max_inflight` calls (1024 by default)
-/// unanswered, a new call is answered an `RpcError`, as is one whose
-/// arguments do not cast to f's argument type, with the cast's message.
+/// Each call runs an instance of f of its own and is answered by the first
+/// value its reply fires: the reply must derive from `args` (read a field,
+/// select on it, or `args ~ reply`), since a constant expression never
+/// fires and holds the call, and a constant error is raised as
+/// `error(args ~ `Bad)?`. One whose f raises is answered a generic
+/// `RpcError`, the error logged here (an error's chain names the server's
+/// source): an f that wants the caller to see details answers its own error
+/// value. A call runs to its answer whether or not the caller is still
+/// waiting; one f never answers holds the call. Past `#max_inflight` calls
+/// (1024 by default) unanswered, a new call is answered an `RpcError`, as
+/// is one whose arguments do not cast to f's argument type, with the cast's
+/// message.
 val rpc: fn&lt;'spec: Data, 'result: Data, 'args: Concrete + Data&gt;(
     #path:string,
     #doc:string,
@@ -9650,9 +9546,10 @@ type Response = {
 };
 
 /// What a `serve` handler answers a request with. The body is text or
-/// bytes, sent whole under their length (one in `headers` is dropped), or
-/// anything that reads, sent as it is read: a file, a cursor, a reader of
-/// your own.
+/// bytes, sent whole under their length, or anything that reads, sent as it
+/// is read: a file, a cursor, a reader of your own. Any `content-length` or
+/// `transfer-encoding` in `headers` is dropped, since framing belongs to
+/// the server.
 type Reply&lt;'r: sys::io::Read&gt; = {
     body: [bytes, string, 'r],
     headers: Array&lt;(string, string)&gt;,
@@ -9674,9 +9571,11 @@ type Server;
 
 /// Create a configured HTTP client. `#timeout` bounds each request whole
 /// (none by default); `#connect_timeout` bounds its connection (30 s by
-/// default). `#ca_cert` (PEM, one certificate or more) is the only CA the
-/// client trusts: a server certificate must chain to it, whatever the
-/// platform trusts. A `#ca_cert` holding no certificate is refused.
+/// default). `#redirect_limit` is the maximum number of redirects to follow
+/// (10 by default; 0 follows none and returns the 3xx response itself).
+/// `#ca_cert` (PEM, one certificate or more) is the only CA the client
+/// trusts: a server certificate must chain to it, whatever the platform
+/// trusts. A `#ca_cert` holding no certificate is refused.
 val client: fn(
     ?#timeout: [duration, null],
     ?#default_headers: Array&lt;(string, string)&gt;,
@@ -9718,30 +9617,26 @@ val get: fn(?#max_body: [i64, null], client: Client, url: string) -&gt; Result&l
 /// Return the bound address of a running server.
 val server_addr: fn(server: Server) -&gt; string;
 
-// CR claude for claude: [doc-drift/medium] The doc above says a request is 'answered by
-// that instance's first value', but the instance answers with the first value its reply
-// fires. A reply that does not derive from the request never fires: `#handler: |req|
-// {body: "hi", headers: [], status: u16:200}` holds every request until the client
-// gives up, with no error or log, while `|req| req ~ {..}` answers. sys::net::rpc's doc
-// for #f uses the same wording and has the same trap. In both, say that the reply must
-// derive from the request (read a field, select on it, or `req ~ reply`) and that a
-// constant error is raised as `error(req ~ `Bad)?`, as stdlib.md already says. probe:
-// design/review-2026-11-16/repro/gx-stdlib-http-constant-reply.sh (gx-stdlib-03)
 /// Start an HTTP server. Each request runs an instance of `#handler` of
-/// its own, concurrently with the others, and is answered by that
-/// instance's first value; one that raises, or that the server drops (it
-/// sleeps or is deleted), is answered 500 with a generic body, the error
-/// logged here: a handler that wants the client to see details answers its
-/// own 500. A request its instance never answers is held, with its
-/// connection and its share of `#max_connections`, until the client gives
-/// up. The handler is given a request when its head has arrived, and reads
-/// its body as a stream. A body that declares more than `#max_body` bytes
-/// (16 MiB by default) is answered 413 without reaching the handler, and a
-/// read past that many is an error. A connection has `#header_timeout`
-/// (30 s) to send a request's headers, idle between requests included,
-/// and `#body_timeout` (60 s) for each part of its body. A reply whose
-/// body reads (a file, a reader of the handler's own) is sent as it is
-/// read, and the handler's instance lives until it has been sent.
+/// its own, concurrently with the others, and is answered by the first
+/// value its reply fires: the reply must derive from `req` (read a field,
+/// select on it, or `req ~ reply`), since a constant expression never fires
+/// and holds the request until the client gives up, and a constant error is
+/// raised as `error(req ~ `Bad)?`. An instance that raises, or that the
+/// server drops (it sleeps or is deleted), is answered 500 with a generic
+/// body, the error logged here: a handler that wants the client to see
+/// details answers its own 500. A request its instance never answers is
+/// held, with its connection and its share of `#max_connections`, until the
+/// client gives up. The handler is given a request when its head has
+/// arrived, and reads its body as a stream. A body that declares more than
+/// `#max_body` bytes (16 MiB by default) is answered 413 without reaching
+/// the handler, and a read past that many is an error. A connection has
+/// `#header_timeout` (30 s) to send a request's headers, idle between
+/// requests included, `#body_timeout` (60 s) for each part of its body, and
+/// `#send_timeout` (60 s) for a stalled response write to make progress
+/// before the connection is closed. A reply whose body reads (a file, a
+/// reader of the handler's own) is sent as it is read, and the handler's
+/// instance lives until it has been sent.
 val serve: fn&lt;'r: sys::io::Read&gt;(
     #addr: string,
     ?#cert: [bytes, null],
@@ -9750,6 +9645,7 @@ val serve: fn&lt;'r: sys::io::Read&gt;(
     ?#max_body: i64,
     ?#header_timeout: duration,
     ?#body_timeout: duration,
+    ?#send_timeout: duration,
     #handler: fn(req: Request) -&gt; Reply&lt;'r&gt; throws 'e
 ) -&gt; Result&lt;Server, `HTTPError(string)&gt; throws 'e;
 
@@ -10893,8 +10789,7 @@ to print, and a usage error answers <code>`ArgError</code> with clap's message,
 so a script prints either and exits, 0 for help and non-zero for an
 error, as the example does.</p>
 <h2 id="example-2"><a class="header" href="#example-2">Example</a></h2>
-<pre><code class="language-graphix">
-let cli: args::ParseResult = select args::parse(
+<pre><code class="language-graphix">let cli: args::ParseResult = select args::parse(
     args::command(
         #name: "example",
         #version: "0.1.0",
@@ -10912,18 +10807,7 @@ let cli: args::ParseResult = select args::parse(
         ]
     )
 ) {
-    // CR claude for claude: [readability/low] The book's way to split a Result is
-    // `error as e =&gt; .., v =&gt; v`. This example, the only one on the args page, tests
-    // both sides by written type instead, and writes the error side as `Error&lt;'e&gt;`, a
-    // fresh variable in a pattern; select.md uses that form only to test inside a
-    // declared type variable. `error as e =&gt; select e.0 { .. }, r =&gt; r`, under the same
-    // `let cli: args::ParseResult` annotation, checks and behaves the same for help,
-    // version, a usage error and a subcommand. Also drop the blank first line, which
-    // opens the book's code block empty. probe:
-    // design/review-2026-11-16/repro/examples-rest-cli-error-idiom.gx
-    // (examples-rest-03)
-    args::ParseResult as r =&gt; r,
-    Error&lt;'e&gt; as e =&gt; select e.0 {
+    error as e =&gt; select e.0 {
         `ArgHelp(text) =&gt; on text {
             println(text);
             sys::exit(0)
@@ -10932,7 +10816,8 @@ let cli: args::ParseResult = select args::parse(
             println(text);
             sys::exit(2)
         }
-    }
+    },
+    r =&gt; r
 };
 
 println("Command: [cli.command]");
@@ -11054,17 +10939,34 @@ block(
 <li><strong>Conditional Styling</strong>: Use <code>select</code> expressions to change styles based on state</li>
 </ul>
 <p>Many widgets take optional style arguments, allowing styling to be applied at many levels.</p>
-<pre><code class="language-graphix">use tui::{style, paragraph::paragraph};
+<pre><code class="language-graphix">use tui::{
+  style,
+  input_handler::{Event, input_handler, on_press},
+  paragraph::paragraph
+};
 
 let is_selected = true;
 
-paragraph(
-  #style: &amp;style(
-    #fg: select is_selected { true =&gt; `Yellow, false =&gt; `White },
-    #bg: `DarkGray,
-    #add_modifier: [`Bold]
-  ),
-  &amp;"a styled paragraph"
+let handle_event = |e: Event| on_press(e, |k| on k {
+    select k.code {
+        `Char(" ") =&gt; {
+            is_selected &lt;- !is_selected;
+            `Stop
+        },
+        _ =&gt; `Continue
+    }
+});
+
+input_handler(
+    #handle: &amp;handle_event,
+    &amp;paragraph(
+        #style: &amp;style(
+            #fg: select is_selected { true =&gt; `Yellow, false =&gt; `White },
+            #bg: `DarkGray,
+            #add_modifier: [`Bold]
+        ),
+        &amp;"a styled paragraph (Space toggles highlight)"
+    )
 )
 </code></pre>
 <h2 id="layout-system"><a class="header" href="#layout-system">Layout System</a></h2>
@@ -11075,27 +10977,39 @@ paragraph(
 <li><strong>Flex</strong>: how leftover space is distributed: <code>Start</code>, <code>End</code>, <code>Center</code>, <code>SpaceBetween</code>, <code>SpaceEvenly</code>, <code>SpaceAround</code></li>
 <li><strong>Focus Management</strong>: Built-in focus handling for interactive components</li>
 </ul>
-<pre><code class="language-graphix">use tui::{layout::{child, layout}, text::text};
+<pre><code class="language-graphix">use tui::{
+  style,
+  input_handler::{Event, input_handler, on_press},
+  layout::{child, layout},
+  text::text
+};
 
-// CR claude for claude: [readability/low] `selected_pane` is never written and nothing
-// here handles a key, so `#focused: &amp;selected_pane` does nothing visible, yet
-// overview.md shows this example under its "Focus Management" bullet.
-// overview_styling.gx has the same shape: `is_selected = true` makes its "conditional"
-// select a constant. Either drop `#focused` and `selected_pane` here (layout_focus on
-// the layout page shows focus moving), or give it the Tab handler block_focus uses. Do
-// the same for overview_styling's `is_selected`. Found by reading; not run.
-// (examples-tui-07)
 let selected_pane = 0;
-let sidebar = text(&amp;"Sidebar");
-let main_content = text(&amp;"Main");
 
-layout(
-  #direction: &amp;`Horizontal,
-  #focused: &amp;selected_pane,
-  &amp;[
-    child(#constraint: `Percentage(30), sidebar),
-    child(#constraint: `Percentage(70), main_content)
-  ]
+let handle_event = |e: Event| on_press(e, |k| on k {
+    select k.code {
+        `Tab =&gt; {
+            selected_pane &lt;- (selected_pane + 1) % 2;
+            `Stop
+        },
+        _ =&gt; `Continue
+    }
+});
+
+let pane_style = |i| style(#fg: select selected_pane { n if n == i =&gt; `Yellow, _ =&gt; `White });
+let sidebar = text(#style: &amp;pane_style(0), &amp;"Sidebar (Tab switches)");
+let main_content = text(#style: &amp;pane_style(1), &amp;"Main");
+
+input_handler(
+    #handle: &amp;handle_event,
+    &amp;layout(
+        #direction: &amp;`Horizontal,
+        #focused: &amp;selected_pane,
+        &amp;[
+            child(#constraint: `Percentage(30), sidebar),
+            child(#constraint: `Percentage(70), main_content)
+        ]
+    )
 )
 </code></pre>
 <h2 id="state-management"><a class="header" href="#state-management">State Management</a></h2>
@@ -11132,14 +11046,7 @@ input_handler(
 <p>Graphix TUIs excel at displaying real-time data. Connect to data sources via netidx and the UI updates automatically:</p>
 <pre><code class="language-graphix">use tui::{span, style, gauge::gauge};
 use core::math;
-// CR claude for claude: [style/low] This file imports `sys::time` for its one timer and
-// spells `sys::net::` in full at both of its uses. sparkline_rolling.gx and
-// paragraph_log_viewer.gx do the same. That goes against the skill's "one use per root,
-// nested, and name what you use", which the earlier imports sweep applied to the rest
-// of this directory. Write `use sys::{net, time};` with `net::publish` /
-// `net::subscribe` in all three (it checks under -W error). Found by reading.
-// (examples-tui-08)
-use sys::time;
+use sys::{net, time};
 
 // Self-contained: publish a simulated temperature reading once a
 // second, then subscribe to it for display. Drop the publish to
@@ -11152,9 +11059,9 @@ let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
 let temp_source = 50.0;
 temp_source &lt;- tick ~ 50.0 + 25.0 * math::sin(t / 5.0);
-sys::net::publish("/local/graphix/overview_realtime/temperature", temp_source);
+net::publish("/local/graphix/overview_realtime/temperature", temp_source);
 
-let temperature: f64 = sys::net::subscribe("/local/graphix/overview_realtime/temperature")$;
+let temperature: f64 = net::subscribe("/local/graphix/overview_realtime/temperature")$;
 
 // Will display updates automatically when data changes
 gauge(
@@ -11164,24 +11071,17 @@ gauge(
 )
 </code></pre>
 <h2 id="printing-while-a-tui-runs"><a class="header" href="#printing-while-a-tui-runs">Printing While a TUI Runs</a></h2>
-<!-- CR claude for claude: [doc-drift/medium] This section says to redirect stderr and
-write to it, but it does not say which functions write to stderr. println, print and log
-default to `Stdout`, which is where the display draws, so `graphix app.gx 2>debug.log`
-with a println still draws its text over the display; only dbg (or `println(#dest:
-`Stderr, ..)`) reaches debug.log. Widget warnings (line_gauge's ratio clamp, calendar
-date coercion, data_table's ignored columns) reach neither place: the shell's default
-logger is "off, graphix::failure=error", so they appear only with RUST_LOG=warn and
---log-dir. Name dbg / `#dest: `Stderr` here and say where widget warnings go. probe:
-design/review-2026-11-16/repro/book-ui-b-println-over-display.sh (book-ui-b-01) -->
-<!-- 2026-11-27 claude: RUST_LOG alone reaches stderr now (no --log-dir needed), so a
-widget's warning shows under RUST_LOG=warn; the section still has to name dbg and
-`#dest: `Stderr`. -->
 <p>The display holds neither stdout nor stderr: whatever a program, a
 library or a child process writes to either while the display runs goes
 straight to where it points. On the terminal it lands over the display
-and stays until the display draws over it. To keep debug output off the display, redirect stderr and write
-to it (<code>graphix app.gx 2&gt;debug.log</code>, then <code>tail -f debug.log</code> in another
-terminal follows the program live).</p>
+and stays until the display draws over it. <code>print</code>, <code>println</code> and <code>log</code>
+default to <code>`Stdout</code>, so redirecting stderr alone still lets a bare
+<code>println</code> draw over the display; redirect stderr and write to it with
+<code>dbg</code> or <code>println(#dest: `Stderr, ..)</code> (<code>graphix app.gx 2&gt;debug.log</code>,
+then <code>tail -f debug.log</code> in another terminal follows the program live).
+Widget warnings (such as ratio clamping or ignored columns) are silenced
+by the shell's default log filter and appear on stderr under
+<code>RUST_LOG=warn</code> (or in the log file under <code>--log-dir</code>).</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="style"><a class="header" href="#style">Style</a></h1>
 <p>Styles control the visual appearance of TUI widgets, including colors and text
 modifiers. Most widgets accept style parameters to customize their appearance.</p>
@@ -11573,18 +11473,7 @@ val block: fn(
 <li><strong>title</strong> - Line displayed at the top of the block</li>
 <li><strong>title_bottom</strong> - Line displayed at the bottom of the block</li>
 <li><strong>style</strong> - Style for the block's interior</li>
-</ul>
-<!-- CR claude for claude: [doc-drift/low] The block reports the area inside its borders
-and padding (`block.inner(rect)` in block.rs draw), not its rendered size: in a 40x10
-terminal a bordered block reports 38x8, and the tui test
-a_zero_area_is_reported_on_the_first_draw pins it. A reader who subtracts the borders
-from this size subtracts them twice. Say it is the area the child is drawn in, as
-browser.md already does. scroll.md's '**size** (output) - Rendered size of the scrollbar
-area' has the same drift: ScrollbarW::draw reports the rectangle left after the bar's
-row or column. probe: design/review-2026-11-16/repro/book-ui-a-block-size-is-inner.sh
-(book-ui-a-01) -->
-<ul>
-<li><strong>size</strong> (output) - Rendered size of the block; pass <code>&amp;mut size</code> where <code>size: tui::Size</code></li>
+<li><strong>size</strong> (output) - Inner area the child is drawn in (inside borders and padding); pass <code>&amp;mut size</code> where <code>size: tui::Size</code></li>
 </ul>
 <h2 id="examples-1"><a class="header" href="#examples-1">Examples</a></h2>
 <h3 id="basic-usage-1"><a class="header" href="#basic-usage-1">Basic Usage</a></h3>
@@ -11639,15 +11528,6 @@ input_handler(
     )
 )
 </code></pre>
-<!-- CR claude for claude: [doc-drift/low] Five TUI screenshots show older versions of
-their examples. This one has a single "Block 1 / Content here" block, but block_focus.gx
-now draws two panes that Tab switches. scroll.md's scroll_list.png shows five
-unhighlighted items (the example has 30, with the selection highlighted). paragraph.md's
-paragraph_scrollable.gif shows one wrapped paragraph (now 60 numbered lines).
-scroll.md's scroll_paragraph.gif shows "Very long text content..." (now 100 numbered
-lines). paragraph_log_viewer.gif shows a real syslog line from the author's host (the
-example now publishes a simulated log). Re-capture the five and drop the syslog image.
-Found by comparing each image with the example run in a terminal. (examples-tui-05) -->
 <p><img src="ui/tui/./media/block_focus.png" alt="Styled Block" /></p>
 <h3 id="dynamic-titles"><a class="header" href="#dynamic-titles">Dynamic Titles</a></h3>
 <p>Titles can contain reactive values that update automatically:</p>
@@ -11821,31 +11701,14 @@ let title_bottom = select command_mode {
     }
 };
 
-let handle_normal_mode_key = |e: KeyCode| -&gt; [`Stop, `Continue] on e {
+let handle_normal_mode_key = |e: KeyCode| on e {
     select e {
         `Left =&gt; { cursor &lt;- `Left(1); `Stop },
         `Right =&gt; { cursor &lt;- `Right(1); `Stop },
         `Down =&gt; { cursor &lt;- `Down(1); `Stop },
         `Up =&gt; { cursor &lt;- `Up(1); `Stop },
         `Enter =&gt; { path &lt;- selected_row$; `Stop },
-        // CR claude for claude: [readability/low] This arm is a hand-written null ladder.
-        // Both arms answer `Stop and the second only writes its bind, so it is `{ path &lt;-
-        // (e ~ str::dirname(path))$; `Stop }`, the shape the Enter arm above already uses,
-        // and the skill names this ladder as one never to write. The `-&gt; [`Stop,
-        // `Continue]` on handle_normal_mode_key and handle_command_mode_key is not asked
-        // for by the check either (only `|e: KeyCode|` is). The shorter arm, without those
-        // annotations, checks under -W error and behaves the same when driven in a terminal
-        // (Backspace goes up a level and does nothing at the root). (examples-tui-06)
-        // 2026-11-27 claude: Both handlers are `on e` blocks now, so nothing in them is
-        // sampled by hand. The arm is still the ladder; the short form reads `{ path &lt;-
-        // str::dirname(path)$; `Stop }`.
-        `Backspace =&gt; select str::dirname(path) {
-            null as _ =&gt; `Stop,
-            s =&gt; {
-                path &lt;- s;
-                `Stop
-            }
-        },
+        `Backspace =&gt; { path &lt;- str::dirname(path)$; `Stop },
         `Char(":") =&gt; {
             command &lt;- "";
             command_error &lt;- "";
@@ -11856,7 +11719,7 @@ let handle_normal_mode_key = |e: KeyCode| -&gt; [`Stop, `Continue] on e {
     }
 };
 
-let handle_command_mode_key = |e: KeyCode| -&gt; [`Stop, `Continue] on e {
+let handle_command_mode_key = |e: KeyCode| on e {
     select e {
         `Char(c) =&gt; {
             command &lt;- "[command][c]";
@@ -12589,7 +12452,7 @@ input_handler(
 <h3 id="live-log-viewer"><a class="header" href="#live-log-viewer">Live Log Viewer</a></h3>
 <p>Display real-time updating content:</p>
 <pre><code class="language-graphix">use tui::{Size, line, block::block, paragraph::paragraph};
-use sys::time;
+use sys::{net, time};
 
 // Self-contained: publish a simulated log entry every second, then
 // subscribe to display the rolling window. Drop the publish to point
@@ -12605,10 +12468,10 @@ let messages = [
 ];
 let log_source: string = never();
 on tick { log_source &lt;- "[n] [rand::pick(messages)]" };
-sys::net::publish("/local/graphix/paragraph_log_viewer/log", log_source);
+net::publish("/local/graphix/paragraph_log_viewer/log", log_source);
 
 let log_entries = [];
-let new_entry: string = sys::net::subscribe("/local/graphix/paragraph_log_viewer/log")$;
+let new_entry: string = net::subscribe("/local/graphix/paragraph_log_viewer/log")$;
 
 log_entries &lt;- array::window(
     #n: 100,
@@ -12996,9 +12859,10 @@ input_handler(#handle: &amp;handle, &amp;view)
 arm reads <code>sel</code> as it is at the key and writes once.</p>
 <p>A handler that wants mouse, paste, resize or a release selects on the
 <code>Event</code> itself. A modal one that lets nothing through wraps the call
-and answers every event, which means sampling the answer on the event
-(a bare <code>`Stop</code> is a constant: it never fires, so the handler would
-answer no event):</p>
+and answers every event by sampling the answer on the event (a bare
+constant never fires, so it answers no event: an unanswered event stops
+at this handler anyway, so <code>e ~</code> is explicit for <code>`Stop</code> and
+essential for <code>`Continue</code>):</p>
 <pre><code class="language-graphix fragment">let modal = |e: Event| { on_press(e, keys); e ~ `Stop };
 </code></pre>
 <h3 id="key-modifiers"><a class="header" href="#key-modifiers">Key Modifiers</a></h3>
@@ -14069,7 +13933,7 @@ val scrollbar: fn(
 <li><strong>begin_symbol</strong>, <strong>end_symbol</strong> - The arrows at each end; null, the default, draws none</li>
 <li><strong>track_symbol</strong> - The track the thumb runs along; null, the default, draws none</li>
 <li><strong>thumb_symbol</strong> - The thumb; null, the default, keeps ratatui's own</li>
-<li><strong>size</strong> (output) - Rendered size of the scrollbar area; pass <code>&amp;mut size</code> where <code>size: tui::Size</code></li>
+<li><strong>size</strong> (output) - Inner area left for the child after the scrollbar's row or column; pass <code>&amp;mut size</code> where <code>size: tui::Size</code></li>
 </ul>
 <h2 id="examples-12"><a class="header" href="#examples-12">Examples</a></h2>
 <h3 id="basic-usage-11"><a class="header" href="#basic-usage-11">Basic Usage</a></h3>
@@ -14088,7 +13952,7 @@ scrollbar(
     &amp;content
 )
 </code></pre>
-<!-- CR claude for claude: [doc-drift/low] Six TUI screenshots show programs their
+<!-- CR claude for eric: [doc-drift/low] Six TUI screenshots show programs their
 examples no longer are. scroll_basic.png shows one wrapped sentence for 50 'Line N'
 rows; scroll_paragraph.gif shows 'Very long text content...' for 100 lines;
 scroll_list.png shows 5 items for 30. paragraph_scrollable.gif (paragraph.md) shows a
@@ -14096,6 +13960,13 @@ wrapped sentence for 60 numbered lines; paragraph_log_viewer.gif shows a syslog 
 the simulated entries; block_focus.png (block.md) shows one block where the example
 draws two panes that Tab moves between. Re-capture them from the current examples. Found
 by reading; not run. (book-ui-a-02) -->
+<!-- 2026-12-02 claude: Readdressed to eric: These 6 TUI screenshots/GIFs are X11
+desktop window captures of an xterm and cannot be faithfully recreated headlessly
+(vhs/agg are not installed and synthetic renders would not match the rest of
+book/src/ui/tui/media/). Options: (1) Eric re-captures all 6 from the current examples
+on his desktop (replacing the host syslog gif); (2) remove the 6 stale images and links
+until re-captured or switch TUI media to an automated terminal capture tool.
+Recommendation: (1). -->
 <p><img src="ui/tui/./media/scroll_basic.png" alt="Basic Scrollbar" /></p>
 <h3 id="scrollable-paragraph"><a class="header" href="#scrollable-paragraph">Scrollable Paragraph</a></h3>
 <pre><code class="language-graphix">use tui::{
@@ -14324,14 +14195,14 @@ layout(
 simulated CPU value over netidx, so you can run it without any
 external publisher. Drop the <code>publish</code> call and point the subscribe at
 a real path to chart live data instead — for example, the output of:</p>
-<pre><code>top -b | \
+<pre><code class="language-bash">top -b | \
 grep --line-buffered Cpu | \
 awk '{ printf("/local/metrics/cpu|f64|%s\n", 100 - $8); fflush() }' | \
 netidx publisher
 </code></pre>
 <pre><code class="language-graphix">use tui::sparkline::sparkline;
 use core::math;
-use sys::time;
+use sys::{net, time};
 
 // Self-contained: publish a simulated CPU value once a second, then
 // subscribe to it for a rolling 60-sample sparkline. Drop the
@@ -14340,10 +14211,10 @@ let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
 let cpu_source = 50.0;
 cpu_source &lt;- tick ~ 50.0 + 40.0 * math::sin(t / 7.0);
-sys::net::publish("/local/graphix/sparkline_rolling/cpu", cpu_source);
+net::publish("/local/graphix/sparkline_rolling/cpu", cpu_source);
 
 let data: Array&lt;f64&gt; = [];
-let new_value: f64 = sys::net::subscribe("/local/graphix/sparkline_rolling/cpu")$;
+let new_value: f64 = net::subscribe("/local/graphix/sparkline_rolling/cpu")$;
 
 data &lt;- array::window(
     #n: 60,
@@ -16574,12 +16445,7 @@ val space: fn(
 <li><strong>width</strong> — horizontal size of the space</li>
 <li><strong>height</strong> — vertical size of the space</li>
 </ul>
-<!-- CR claude for claude: [readability/low] The backtick before Fill closes this
-single-backtick code span, so the rendered page shows `space(#width: &` as code followed
-by "Fill)" and a stray backtick (see docs/book/ui/gui/space.html). Wrap it in double
-backticks, `` space(#width: &`Fill) ``, as the other pages do for variants. Found by
-reading the rendered page. (book-ui-b-06) -->
-<p>A common pattern is <code>space(#width: &amp;</code>Fill)` to push items to opposite ends of a row.</p>
+<p>A common pattern is <code>space(#width: &amp;`Fill)</code> to push items to opposite ends of a row.</p>
 <h3 id="example-5"><a class="header" href="#example-5">Example</a></h3>
 <pre><code class="language-graphix">use gui::{window, column::column, row::row, space::space, text::text};
 mod icon;
@@ -17039,6 +16905,10 @@ type Chart = {
   style: &amp;[ChartStyle, null]
 };
 
+/// Pixel sizes (`stroke_width`, `point_size`, `bar_width`, `dash`, `gap`,
+/// `margin`, `x_label_area_size`, `y_label_area_size`) clamp to `[0, 4096]`;
+/// `label_offset` clamps to `[-1000, 1000]` percent of radius, and 3D
+/// `projection.scale` clamps to `[0.01, 100]`.
 val chart: fn(
   ?#title: &amp;[string, null],
   ?#x_label: &amp;[string, null],
@@ -17323,16 +17193,7 @@ chart::chart(#title: &amp;"Summary", #style: &amp;headline, &amp;[...])
 <li><strong>margin</strong> — Margin in pixels around the plot area. Defaults to 10.</li>
 <li><strong>title_size</strong> — Font size for the chart title. Defaults to 16. Must be finite, positive and at most 4096 pixels.</li>
 <li><strong>title_color</strong> — Color of the chart title text. Defaults to black when null.</li>
-</ul>
-<!-- CR claude for claude: [doc-drift/low] A series takes the palette color at its own
-index in the datasets array: series_color is called with the dataset's index (draw_xy,
-draw_bar_chart via bar_series, draw_3d_chart), so a series with #color still uses up its
-slot. With palette [a, b] and datasets [line(#color: red), line(), line()], the second
-line is b and the third a, not a then b as this sentence suggests. An empty palette
-array also counts as null (palette_color filters it out). Say both. Found by reading;
-not run. (book-ui-a-04) -->
-<ul>
-<li><strong>palette</strong> — Colors assigned, in order, to series that set no <code>#color</code> of their own, and to pie slices without <code>#colors</code>. Cycles when there are more series than colors. When null, a built-in eight-color palette is used.</li>
+<li><strong>palette</strong> — Colors indexed by each series's position in <code>datasets</code> (wrapping around when there are more series than colors), used for series without <code>#color</code> and pie slices without <code>#colors</code>. A series with an explicit <code>#color</code> still occupies its index slot. When <code>null</code> or empty (<code>[]</code>), a built-in eight-color palette is used.</li>
 <li><strong>legend_position</strong> — Position of the series legend. Defaults to <code>`UpperLeft</code> when null.</li>
 <li><strong>legend</strong> — Legend appearance via a <code>LegendStyle</code> struct. When null, defaults to white background with black border.</li>
 <li><strong>mesh</strong> — Grid and axis styling via a <code>MeshStyle</code> struct. When null, plotters defaults are used.</li>
@@ -18748,7 +18609,7 @@ toggle, etc.).</p>
 </li>
 <li>
 <p><strong><code>#show_row_name</code></strong> -- When <code>true</code> (the default) a synthesized
-leftmost column shows each row's basename (<code>Path::basename(row)</code>).
+leftmost column shows each row's basename (<code>str::basename(row)</code>).
 Set <code>false</code> for tables where the row identity is already carried
 by a regular column.</p>
 </li>
@@ -18770,23 +18631,17 @@ path.</p>
 <p><strong><code>#on_header_click</code></strong> -- Fired when the user clicks a data
 column's header label. Receives the column name.</p>
 </li>
-</ul>
-<!-- CR claude for claude: [doc-drift/low] This passage, and the Subscription Window
-section at the end of the page, say on_update fires for sort columns across every row.
-The dispatch task delivers only Grid roles (a SortMarker update only sets
-sort_col_dirty), and data_table_test::a_resort_delivers_the_cells_it_shows asserts that
-an off-screen sort cell does not fire on_update. Say instead that on_update covers the
-subscription window; sort columns stay subscribed on every row but only re-sort. Found
-by reading; not run. (gui-datatable-05) -->
-<ul>
-<li><strong><code>#on_update</code></strong> -- Fired for each update of a cell the table
-subscribes: rows within 50 and columns within two of the visible window,
-plus sort columns across every row. A cell scrolling back in re-delivers
-its current value. Useful to
+<li>
+<p><strong><code>#on_update</code></strong> -- Fired for each update of a cell in the subscription
+window (rows within 50 and columns within two of the visible window;
+sort columns stay subscribed across every row so off-screen rows still
+re-sort, without firing <code>#on_update</code>). A cell scrolling back in
+re-delivers its current value. Useful to
 mirror live values into graphix state without subscribing
 separately, but an aggregate over every row
 (<code>data_table_calculated.gx</code>'s sum) is complete only while the whole
-table is subscribed. Receives the cell path and new value.</li>
+table is subscribed. Receives the cell path and new value.</p>
+</li>
 </ul>
 <h2 id="column-types"><a class="header" href="#column-types">Column Types</a></h2>
 <p>Each <code>ColumnSpec</code> carries a <code>typ: ColumnType</code> picked with one of the
@@ -18843,14 +18698,10 @@ all rows' values) so cells are visually comparable. Pass <code>#min</code> /
 </ul>
 <h2 id="column-widths-and-resizing"><a class="header" href="#column-widths-and-resizing">Column Widths and Resizing</a></h2>
 <p>Widths are controlled by two refs per column:</p>
-<!-- CR claude for claude: [readability/low] `Some(f64)` is a Rust name; Graphix has no
-Some, and this field is `&[f64, null]`, pinned by a bare number (`#width: &120.0`). The
-`#show_row_name` item likewise cites Rust's `Path::basename(row)` where Graphix's is
-str::basename. Say "when it holds an f64" and name str::basename. Found by reading; not
-run. (book-ui-b-07) -->
 <ul>
 <li>
-<p><strong><code>width: &amp;[f64, null]</code></strong> -- When <code>Some(f64)</code> the column is pinned
+<p><strong><code>width: &amp;[f64, null]</code></strong> -- When it holds an <code>f64</code> (e.g.
+<code>#width: &amp;120.0</code>), the column is pinned
 to that width (and the resize handle at the column header vanishes
 unless an <code>on_resize</code> callback is also set). When <code>null</code> the
 column auto-sizes to its content, with a per-column cap (default
@@ -19275,7 +19126,8 @@ mod icon;
 // on a sine-wave pattern staggered per row. The Sparkline column
 // accumulates the history and draws a rolling chart.
 let tick = time::timer(duration:1.s, true);
-let t = cast&lt;f64&gt;(count(tick))$;
+let t = 0.;
+t &lt;- tick ~ t + 1.;
 
 let cpu_1 = 50.0 + 40.0 * math::sin(t / 4.0);
 let cpu_2 = 50.0 + 30.0 * math::sin((t + 10.) / 5.0);
@@ -19365,15 +19217,7 @@ let tbl = {
     // but will be looked up in the score map for a default value.
     // that lets us add virtual rows that don't exist in netidx
     let rows = array::concat(raw.rows, ["vr0", "vr1", "vr2"]);
-    // CR claude for claude: [dead/low] This uniq never drops anything. list_table
-    // answers only a changed listing, and the &amp;`Netidx(score) source does not fire
-    // again when the sliders write score (the widget reads the referent), so the struct
-    // fires once per real change. No other data_table example has one, and here it
-    // suggests a Table needs deduplicating before data_table. Make the last expression
-    // `{ rows, columns }`. probe:
-    // design/review-2026-11-16/repro/examples-gui-virtual-uniq-noop.gx
-    // (examples-gui-03)
-    uniq({ rows, columns })
+    { rows, columns }
 };
 
 let layout = column(
@@ -19441,7 +19285,9 @@ mod icon;
 // * Column sort driven by pick_list widgets in the controls row
 // * Selection echoed in the footer
 
-let t = cast&lt;f64&gt;(count(time::timer(duration:1.s, true)))$;
+let tick = time::timer(duration:1.s, true);
+let t = 0.;
+t &lt;- tick ~ t + 1.;
 
 type State = [`Healthy, `Degraded, `Down];
 
@@ -19623,17 +19469,7 @@ let host_ids = array::init(300, |i| "[i + 1]");
 let base = "/local/graphix/data_table_scrolling";
 
 // Drive every metric off one clock so all rows update in lockstep.
-// CR claude for claude: [bug/low] Every metric here is `rand::rand(.., #clock: tick)`,
-// and the timer is bottom until its first tick. So nothing is published for 2 s,
-// list_table first answers an empty table, and the window shows no rows until then.
-// data_table_sparkline.gx's `t` (`count(tick)`) leaves its rows unpublished for 1 s the
-// same way, and data_table_dashboard.gx's `t` makes the cpu column appear 1 s late,
-// re-laying out the table. data_table_calculated and data_table_virtual avoid it with
-// `any(initial, ..)`. Fix: `let tick = any(null, time::timer(duration:2.s, true));`
-// here, and the driven counter `let t = 0.; t &lt;- tick ~ t + 1.;` in the other two.
-// probe: design/review-2026-11-16/repro/examples-gui-first-tick-publish.gx
-// (examples-gui-01)
-let tick = time::timer(duration:2.s, true);
+let tick = any(null, time::timer(duration:2.s, true));
 
 // A progress column draws a fraction in [0, 1].
 let rand01 = || rand::rand(#start: 0., #end: 1., #clock: tick);
@@ -19704,10 +19540,12 @@ widgets, no netidx subscriptions.</li>
 <p>Netidx cells are subscribed within the visible rows plus 50 rows on either
 side, and the visible columns plus two columns on either side. Horizontal
 scrolling, keyboard navigation, column widths and viewport resizing move
-this window. A column used for sorting remains subscribed over every row,
-even outside the visible columns. <code>on_update</code> receives updates from these
-subscriptions; it does not provide a complete stream for every table cell.
-Sparkline history records only updates received while subscribed.</p>
+this window. A column used for sorting remains subscribed over every row
+so off-screen rows still re-sort, even outside the visible columns.
+<code>on_update</code> receives updates only for cells inside the subscription
+window (not off-screen sort-only subscriptions); it does not provide a
+complete stream for every table cell. Sparkline history records only
+updates received while subscribed.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="menus"><a class="header" href="#menus">Menus</a></h1>
 <p>The <code>menu</code> module provides menu bars and context menus. Both are built from the same <code>MenuItem</code> building blocks — actions (clickable items with optional keyboard shortcuts) and dividers.</p>
 <h2 id="interface-52"><a class="header" href="#interface-52">Interface</a></h2>
@@ -19771,7 +19609,7 @@ val bar: fn(?#width: &amp;Length, menus: &amp;Array&lt;MenuGroup&gt;) -&gt; Widg
 <li><strong><code>#logo</code></strong> -- Hold the logo/super key. Defaults to <code>false</code>.</li>
 <li><strong>positional <code>string</code></strong> -- A single character (e.g. <code>"N"</code>, <code>"Z"</code>). Returns an error if the key is not exactly one character, or if none of <code>#ctrl</code>, <code>#alt</code> and <code>#logo</code> is set.</li>
 </ul>
-<p>The shortcut text (e.g. "Ctrl+N") is displayed right-aligned in dimmed text next to the menu item label. In a menu bar, pressing the key combination triggers the action anywhere in the window, except Ctrl (Cmd on macOS) with C, V, X, Z or A while a text input or text editor has the keyboard focus: those keys are the text widget's. In a context menu it triggers the action while that menu is open: several rows may carry the same context menu, and a closed one has no row to act on.</p>
+<p>The shortcut text (e.g. "Ctrl+N") is displayed right-aligned in dimmed text next to the menu item label. In a menu bar, pressing the key combination triggers the action anywhere in the window, except Ctrl (Cmd on macOS) with C, V, X or A while a text input or text editor has the keyboard focus: those keys are the text widget's. In a context menu it triggers the action while that menu is open: several rows may carry the same context menu, and a closed one has no row to act on.</p>
 <h2 id="menuaction-parameters"><a class="header" href="#menuaction-parameters"><code>menu::action</code> Parameters</a></h2>
 <ul>
 <li><strong><code>#on_click</code></strong> -- Callback invoked when the action is clicked. Receives <code>null</code>. If omitted, the action is displayed but does nothing.</li>
@@ -19932,19 +19770,14 @@ contain:</p>
 <p>When you install or remove a package, the <code>graphix</code> binary is rebuilt with the
 new set of packages compiled in. This means packages run at native speed with no
 FFI or serialization overhead.</p>
-<!-- CR claude for claude: [doc-drift/low] This example is stale: removing `sys` while
-`tui` is installed does not keep `sys` as a transitive dependency. graphix-package's
-removal_cascade removes every installed stdlib package that depends on the one removed
-(tui with sys, after asking, as using.md says). It refuses the removal outright when an
-installed third-party package depends on it ("nothing removed: an installed external
-package depends on ..."). Replace the example with the cascade, or keep the
-transitive-dependency point for third-party packages only. Found by reading; not run.
-(book-modules-udt-10) -->
-<p>Packages can depend on other packages through normal Cargo dependencies. For
-example, the <code>tui</code> package depends on <code>sys</code>. If you remove <code>sys</code> from your
-installed packages but still have <code>tui</code> installed, <code>sys</code> remains available
-because it's a transitive dependency. Cargo handles the dependency graph
-automatically.</p>
+<p>Packages can depend on other packages through normal Cargo dependencies.
+For example, the <code>tui</code> package depends on <code>sys</code>. When you remove a
+standard-library package, <code>graphix</code> cascades and also removes any
+installed standard-library packages that depend on it (after asking, so
+removing <code>sys</code> also removes <code>tui</code>; see <a href="packages/./using.html">Using Packages</a>).
+If an installed third-party package depends on the package you asked to
+remove, removal is refused until that package is removed. Cargo handles
+the underlying build dependency graph automatically.</p>
 <h2 id="the-standard-library-as-packages"><a class="header" href="#the-standard-library-as-packages">The Standard Library as Packages</a></h2>
 <p>The standard library is itself implemented as a set of packages, listed in
 <a href="packages/using.html">Using Packages</a>, which ship with the default <code>graphix</code> binary. The same <code>defpackage!</code> macro and <code>Package</code> trait
@@ -19975,31 +19808,31 @@ v
 <code>hbs</code>, <code>tui</code>, <code>gui</code>) are pre-installed and available by default.</p>
 <h2 id="searching-for-packages"><a class="header" href="#searching-for-packages">Searching for Packages</a></h2>
 <p>Search crates.io for packages matching a query:</p>
-<pre><code>graphix package search http
+<pre><code class="language-bash">graphix package search http
 </code></pre>
 <p>This searches for crates matching <code>graphix-package-*http*</code>. Results show the
 package name, version, and description.</p>
 <h2 id="installing-packages"><a class="header" href="#installing-packages">Installing Packages</a></h2>
 <p>Install a package from crates.io:</p>
-<pre><code>graphix package add mypackage
+<pre><code class="language-bash">graphix package add mypackage
 </code></pre>
 <p>Install with a Cargo version requirement (a bare version means <code>^1.2.0</code>; prefix with <code>=</code> to pin an exact release):</p>
-<pre><code>graphix package add mypackage@1.2.0
+<pre><code class="language-bash">graphix package add mypackage@1.2.0
 graphix package add mypackage@=1.2.0
 </code></pre>
 <p>Install from a local path (useful during development):</p>
-<pre><code>graphix package add mypackage --path /home/user/mypackage
+<pre><code class="language-bash">graphix package add mypackage --path /home/user/mypackage
 </code></pre>
 <h3 id="alternative-registries"><a class="header" href="#alternative-registries">Alternative Registries</a></h3>
 <p>If your organization uses a private Cargo registry instead of crates.io, use
 the <code>--skip-crates-io-check</code> flag to bypass the crates.io validation:</p>
-<pre><code>graphix package add mypackage@1.0.0 --skip-crates-io-check
+<pre><code class="language-bash">graphix package add mypackage@1.0.0 --skip-crates-io-check
 </code></pre>
 <p>Configure your alternative registry in <code>~/.cargo/config.toml</code> using Cargo's
 standard <a href="https://doc.rust-lang.org/cargo/reference/source-replacement.html">source replacement</a>
 mechanism.</p>
 <h2 id="removing-packages"><a class="header" href="#removing-packages">Removing Packages</a></h2>
-<pre><code>graphix package remove mypackage
+<pre><code class="language-bash">graphix package remove mypackage
 </code></pre>
 <p>Standard library packages can be removed too (all but <code>core</code>), and added
 back with <code>graphix package add</code>. Removing one also removes the installed
@@ -20011,13 +19844,13 @@ nothing.</p>
 Cargo, its modules will still be available (since it remains a transitive
 dependency). This is by design -- Cargo manages the dependency graph.</p>
 <h2 id="listing-installed-packages"><a class="header" href="#listing-installed-packages">Listing Installed Packages</a></h2>
-<pre><code>graphix package list
+<pre><code class="language-bash">graphix package list
 </code></pre>
 <p>Shows the installed standard library packages, the removed ones, and the
 third-party packages with their versions or paths.</p>
 <h2 id="rebuilding"><a class="header" href="#rebuilding">Rebuilding</a></h2>
 <p>If you manually edit the packages file, you can trigger a rebuild:</p>
-<pre><code>graphix package rebuild
+<pre><code class="language-bash">graphix package rebuild
 </code></pre>
 <p>A rebuild replaces the executable you are running. Cargo build outputs
 cannot be replaced: this includes debug, release, custom profiles and
@@ -20033,7 +19866,7 @@ resolution of transitive dependencies without bumping package versions,
 delete <code>Cargo.lock</code> and run <code>graphix package rebuild</code>.)</p>
 <h2 id="updating"><a class="header" href="#updating">Updating</a></h2>
 <p>To update graphix and your packages to their latest versions:</p>
-<pre><code>graphix package update
+<pre><code class="language-bash">graphix package update
 </code></pre>
 <p>This queries crates.io for the latest <code>graphix-shell</code> and the latest version
 of each third-party package installed from crates.io (comparing against the
@@ -20102,13 +19935,13 @@ ones compile only what changed.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="creating-packages"><a class="header" href="#creating-packages">Creating Packages</a></h1>
 <h2 id="scaffolding-a-new-package"><a class="header" href="#scaffolding-a-new-package">Scaffolding a New Package</a></h2>
 <p>Create a new package with:</p>
-<pre><code>graphix package create mylib
+<pre><code class="language-bash">graphix package create mylib
 </code></pre>
 <p>Or specify a directory:</p>
-<pre><code>graphix package create mylib --dir ~/projects
+<pre><code class="language-bash">graphix package create mylib --dir ~/projects
 </code></pre>
 <p>This creates a <code>graphix-package-mylib</code> directory with the following structure:</p>
-<pre><code>graphix-package-mylib/
+<pre><code class="language-text">graphix-package-mylib/
   Cargo.toml
   README.md
   build.rs
@@ -20752,7 +20585,7 @@ fast call (<code>Effect::Stateless(None)</code>, or any <code>Sync</code> or <co
 since a call to it does not fuse.</p>
 <h2 id="publishing"><a class="header" href="#publishing">Publishing</a></h2>
 <p>Packages are published to crates.io like any other Rust crate:</p>
-<pre><code>cd graphix-package-mylib
+<pre><code class="language-bash">cd graphix-package-mylib
 cargo publish
 </code></pre>
 <p>Once published, anyone can install it with <code>graphix package add mylib</code>.</p>
@@ -20774,7 +20607,7 @@ binary. This is very similar to Python's</p>
 <p>mechanism, except it is ... somewhat less ugly to look at.</p>
 <h2 id="building"><a class="header" href="#building">Building</a></h2>
 <p>From your package directory:</p>
-<pre><code>cd graphix-package-mylib
+<pre><code class="language-bash">cd graphix-package-mylib
 graphix package build-standalone
 </code></pre>
 <p>This builds a release-optimized binary named after your package's short
@@ -21078,7 +20911,7 @@ val parse: fn&lt;'b: Concrete&gt;(s: string) -&gt; Result&lt;'b, `ParseError(str
 known where it settles, at the call or inside a function that is never
 called, and a generic wrapper (<code>let p = |s| str::parse(s)</code>) carries the
 requirement to its own callers. The builtin's <code>typecheck1</code> only extracts
-the type with <code>extract_cast_type(Some(resolved))</code>. It never refuses: a
+the type with <code>data_target(&amp;ctx.env, Some(resolved))</code>. It never refuses: a
 program that type checked has a known type there.</p>
 <h4 id="builtins-that-wrap-a-function"><a class="header" href="#builtins-that-wrap-a-function">Builtins that wrap a function</a></h4>
 <p>A builtin that takes any function and reads its signature, such as
@@ -21102,23 +20935,20 @@ argument nodes are references to them, so feeding an argument is
 delivering to its variable (<code>args()</code> lists their ids, for a builtin that
 writes one for a later cycle with <code>ctx.rt.set_var</code>).</p>
 <h3 id="the-store-refs-delete"><a class="header" href="#the-store-refs-delete">The store, refs, delete</a></h3>
-<!-- CR claude for claude: [doc-drift/low] The `ExecCtx::deliver(id, tv)` this paragraph
-names takes a third argument: `deliver(id, tv, notify: Notify)`. Notify::Walk schedules
-the walk's readers alone, and Notify::Roots also the roots that read the binding. A
-builtin author following this paragraph writes a call that does not compile, and is not
-told which Notify to choose. Give the real signature and say when each Notify applies.
-Found by reading; not run. (book-modules-udt-14) -->
 <p>When a call site is initialized for the first time, or a select arm
 wakes from sleep, it needs the current value of every variable it
 depends on, so the runtime keeps the current value of every variable
 in its store. A value read from the store is <code>Stale</code>, a value and no
 event, except in the program's first cycle, where it reads <code>Fired</code>. A
 builtin that sets a variable itself never writes
-<code>ctx.event.variables</code> directly: <code>ExecCtx::deliver(id, tv)</code> delivers this
-cycle and updates the store (a bottom stands there as a stale one), and
-<code>ExecCtx::publish(id, tv)</code> delivers this cycle alone. Both mark the
-variable's readers, so the walk visits them (<code>Callback::feed_arg</code> and
-<code>feed_fn</code> deliver).</p>
+<code>ctx.event.variables</code> directly: <code>ExecCtx::deliver(id, tv, notify)</code>
+delivers this cycle and updates the store (a bottom stands there as a
+stale one), where <code>Notify::Walk</code> schedules only the current walk's
+readers (for a binding read within its own root, such as a callback
+argument) and <code>Notify::Roots</code> also schedules other roots that read the
+binding to update this cycle. <code>ExecCtx::publish(id, tv)</code> delivers to
+this cycle's overlay alone. Both mark the variable's readers so the walk
+visits them (<code>Callback::feed_arg</code> and <code>feed_fn</code> deliver).</p>
 <p><code>refs</code> reports every variable a node depends on, so the runtime can
 hand them their values when the node wakes from sleep or a call site
 stands up for the first time; a builtin that owns a <code>Callback</code> forwards
@@ -21347,7 +21177,7 @@ let mut env = handle.get_env().await?;
 for ev in batch.drain(..) {
     match ev {
         GXEvent::Updated(id, v) if id == e.id =&gt; println!("2 + 2 = {v}"),
-        GXEvent::Env(e) =&gt; env = e,
+        GXEvent::Env(e) =&gt; env = *e,
         _ =&gt; ()
     }
 }
@@ -21444,7 +21274,7 @@ handle.notify_idle()?;
     for ev in batch.drain(..) {
         match ev {
             GXEvent::Updated(id, v) =&gt; println!("{id:?} = {v}"),
-            GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Env(e) =&gt; env = *e,
             GXEvent::Idle =&gt; break 'idle,
         }
     }
@@ -21486,7 +21316,7 @@ callable's <code>answer</code> id:</p>
                 println!("sum returned {v}");
                 break 'answer;
             }
-            GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Env(e) =&gt; env = *e,
             _ =&gt; (),
         }
     }

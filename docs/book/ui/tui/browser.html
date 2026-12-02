@@ -306,31 +306,14 @@ let title_bottom = select command_mode {
     }
 };
 
-let handle_normal_mode_key = |e: KeyCode| -&gt; [`Stop, `Continue] on e {
+let handle_normal_mode_key = |e: KeyCode| on e {
     select e {
         `Left =&gt; { cursor &lt;- `Left(1); `Stop },
         `Right =&gt; { cursor &lt;- `Right(1); `Stop },
         `Down =&gt; { cursor &lt;- `Down(1); `Stop },
         `Up =&gt; { cursor &lt;- `Up(1); `Stop },
         `Enter =&gt; { path &lt;- selected_row$; `Stop },
-        // CR claude for claude: [readability/low] This arm is a hand-written null ladder.
-        // Both arms answer `Stop and the second only writes its bind, so it is `{ path &lt;-
-        // (e ~ str::dirname(path))$; `Stop }`, the shape the Enter arm above already uses,
-        // and the skill names this ladder as one never to write. The `-&gt; [`Stop,
-        // `Continue]` on handle_normal_mode_key and handle_command_mode_key is not asked
-        // for by the check either (only `|e: KeyCode|` is). The shorter arm, without those
-        // annotations, checks under -W error and behaves the same when driven in a terminal
-        // (Backspace goes up a level and does nothing at the root). (examples-tui-06)
-        // 2026-11-27 claude: Both handlers are `on e` blocks now, so nothing in them is
-        // sampled by hand. The arm is still the ladder; the short form reads `{ path &lt;-
-        // str::dirname(path)$; `Stop }`.
-        `Backspace =&gt; select str::dirname(path) {
-            null as _ =&gt; `Stop,
-            s =&gt; {
-                path &lt;- s;
-                `Stop
-            }
-        },
+        `Backspace =&gt; { path &lt;- str::dirname(path)$; `Stop },
         `Char(":") =&gt; {
             command &lt;- "";
             command_error &lt;- "";
@@ -341,7 +324,7 @@ let handle_normal_mode_key = |e: KeyCode| -&gt; [`Stop, `Continue] on e {
     }
 };
 
-let handle_command_mode_key = |e: KeyCode| -&gt; [`Stop, `Continue] on e {
+let handle_command_mode_key = |e: KeyCode| on e {
     select e {
         `Char(c) =&gt; {
             command &lt;- "[command][c]";

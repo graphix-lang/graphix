@@ -218,7 +218,7 @@ val bar: fn(?#width: &amp;Length, menus: &amp;Array&lt;MenuGroup&gt;) -&gt; Widg
 <li><strong><code>#logo</code></strong> -- Hold the logo/super key. Defaults to <code>false</code>.</li>
 <li><strong>positional <code>string</code></strong> -- A single character (e.g. <code>"N"</code>, <code>"Z"</code>). Returns an error if the key is not exactly one character, or if none of <code>#ctrl</code>, <code>#alt</code> and <code>#logo</code> is set.</li>
 </ul>
-<p>The shortcut text (e.g. "Ctrl+N") is displayed right-aligned in dimmed text next to the menu item label. In a menu bar, pressing the key combination triggers the action anywhere in the window, except Ctrl (Cmd on macOS) with C, V, X, Z or A while a text input or text editor has the keyboard focus: those keys are the text widget's. In a context menu it triggers the action while that menu is open: several rows may carry the same context menu, and a closed one has no row to act on.</p>
+<p>The shortcut text (e.g. "Ctrl+N") is displayed right-aligned in dimmed text next to the menu item label. In a menu bar, pressing the key combination triggers the action anywhere in the window, except Ctrl (Cmd on macOS) with C, V, X or A while a text input or text editor has the keyboard focus: those keys are the text widget's. In a context menu it triggers the action while that menu is open: several rows may carry the same context menu, and a closed one has no row to act on.</p>
 <h2 id="menuaction-parameters"><a class="header" href="#menuaction-parameters"><code>menu::action</code> Parameters</a></h2>
 <ul>
 <li><strong><code>#on_click</code></strong> -- Callback invoked when the action is clicked. Receives <code>null</code>. If omitted, the action is displayed but does nothing.</li>

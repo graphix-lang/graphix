@@ -225,10 +225,10 @@ reference, made with <code>&amp;mut</code> and typed <code>&amp;mut T</code>. Co
 <pre><code class="language-graphix">let f = |x: &amp;mut i64| *x &lt;- once(*x) + 1;
 let v = 0;
 f(&amp;mut v);
-println("[v]")
+v
 </code></pre>
 <p>Running this program will output,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 0
 1
 </code></pre>

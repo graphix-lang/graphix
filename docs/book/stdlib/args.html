@@ -215,8 +215,7 @@ to print, and a usage error answers <code>`ArgError</code> with clap's message,
 so a script prints either and exits, 0 for help and non-zero for an
 error, as the example does.</p>
 <h2 id="example"><a class="header" href="#example">Example</a></h2>
-<pre><code class="language-graphix">
-let cli: args::ParseResult = select args::parse(
+<pre><code class="language-graphix">let cli: args::ParseResult = select args::parse(
     args::command(
         #name: "example",
         #version: "0.1.0",
@@ -234,18 +233,7 @@ let cli: args::ParseResult = select args::parse(
         ]
     )
 ) {
-    // CR claude for claude: [readability/low] The book's way to split a Result is
-    // `error as e =&gt; .., v =&gt; v`. This example, the only one on the args page, tests
-    // both sides by written type instead, and writes the error side as `Error&lt;'e&gt;`, a
-    // fresh variable in a pattern; select.md uses that form only to test inside a
-    // declared type variable. `error as e =&gt; select e.0 { .. }, r =&gt; r`, under the same
-    // `let cli: args::ParseResult` annotation, checks and behaves the same for help,
-    // version, a usage error and a subcommand. Also drop the blank first line, which
-    // opens the book's code block empty. probe:
-    // design/review-2026-11-16/repro/examples-rest-cli-error-idiom.gx
-    // (examples-rest-03)
-    args::ParseResult as r =&gt; r,
-    Error&lt;'e&gt; as e =&gt; select e.0 {
+    error as e =&gt; select e.0 {
         `ArgHelp(text) =&gt; on text {
             println(text);
             sys::exit(0)
@@ -254,7 +242,8 @@ let cli: args::ParseResult = select args::parse(
             println(text);
             sys::exit(2)
         }
-    }
+    },
+    r =&gt; r
 };
 
 println("Command: [cli.command]");

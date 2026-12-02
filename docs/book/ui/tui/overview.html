@@ -213,17 +213,34 @@ block(
 <li><strong>Conditional Styling</strong>: Use <code>select</code> expressions to change styles based on state</li>
 </ul>
 <p>Many widgets take optional style arguments, allowing styling to be applied at many levels.</p>
-<pre><code class="language-graphix">use tui::{style, paragraph::paragraph};
+<pre><code class="language-graphix">use tui::{
+  style,
+  input_handler::{Event, input_handler, on_press},
+  paragraph::paragraph
+};
 
 let is_selected = true;
 
-paragraph(
-  #style: &amp;style(
-    #fg: select is_selected { true =&gt; `Yellow, false =&gt; `White },
-    #bg: `DarkGray,
-    #add_modifier: [`Bold]
-  ),
-  &amp;"a styled paragraph"
+let handle_event = |e: Event| on_press(e, |k| on k {
+    select k.code {
+        `Char(" ") =&gt; {
+            is_selected &lt;- !is_selected;
+            `Stop
+        },
+        _ =&gt; `Continue
+    }
+});
+
+input_handler(
+    #handle: &amp;handle_event,
+    &amp;paragraph(
+        #style: &amp;style(
+            #fg: select is_selected { true =&gt; `Yellow, false =&gt; `White },
+            #bg: `DarkGray,
+            #add_modifier: [`Bold]
+        ),
+        &amp;"a styled paragraph (Space toggles highlight)"
+    )
 )
 </code></pre>
 <h2 id="layout-system"><a class="header" href="#layout-system">Layout System</a></h2>
@@ -234,27 +251,39 @@ paragraph(
 <li><strong>Flex</strong>: how leftover space is distributed: <code>Start</code>, <code>End</code>, <code>Center</code>, <code>SpaceBetween</code>, <code>SpaceEvenly</code>, <code>SpaceAround</code></li>
 <li><strong>Focus Management</strong>: Built-in focus handling for interactive components</li>
 </ul>
-<pre><code class="language-graphix">use tui::{layout::{child, layout}, text::text};
+<pre><code class="language-graphix">use tui::{
+  style,
+  input_handler::{Event, input_handler, on_press},
+  layout::{child, layout},
+  text::text
+};
 
-// CR claude for claude: [readability/low] `selected_pane` is never written and nothing
-// here handles a key, so `#focused: &amp;selected_pane` does nothing visible, yet
-// overview.md shows this example under its "Focus Management" bullet.
-// overview_styling.gx has the same shape: `is_selected = true` makes its "conditional"
-// select a constant. Either drop `#focused` and `selected_pane` here (layout_focus on
-// the layout page shows focus moving), or give it the Tab handler block_focus uses. Do
-// the same for overview_styling's `is_selected`. Found by reading; not run.
-// (examples-tui-07)
 let selected_pane = 0;
-let sidebar = text(&amp;"Sidebar");
-let main_content = text(&amp;"Main");
 
-layout(
-  #direction: &amp;`Horizontal,
-  #focused: &amp;selected_pane,
-  &amp;[
-    child(#constraint: `Percentage(30), sidebar),
-    child(#constraint: `Percentage(70), main_content)
-  ]
+let handle_event = |e: Event| on_press(e, |k| on k {
+    select k.code {
+        `Tab =&gt; {
+            selected_pane &lt;- (selected_pane + 1) % 2;
+            `Stop
+        },
+        _ =&gt; `Continue
+    }
+});
+
+let pane_style = |i| style(#fg: select selected_pane { n if n == i =&gt; `Yellow, _ =&gt; `White });
+let sidebar = text(#style: &amp;pane_style(0), &amp;"Sidebar (Tab switches)");
+let main_content = text(#style: &amp;pane_style(1), &amp;"Main");
+
+input_handler(
+    #handle: &amp;handle_event,
+    &amp;layout(
+        #direction: &amp;`Horizontal,
+        #focused: &amp;selected_pane,
+        &amp;[
+            child(#constraint: `Percentage(30), sidebar),
+            child(#constraint: `Percentage(70), main_content)
+        ]
+    )
 )
 </code></pre>
 <h2 id="state-management"><a class="header" href="#state-management">State Management</a></h2>
@@ -291,14 +320,7 @@ input_handler(
 <p>Graphix TUIs excel at displaying real-time data. Connect to data sources via netidx and the UI updates automatically:</p>
 <pre><code class="language-graphix">use tui::{span, style, gauge::gauge};
 use core::math;
-// CR claude for claude: [style/low] This file imports `sys::time` for its one timer and
-// spells `sys::net::` in full at both of its uses. sparkline_rolling.gx and
-// paragraph_log_viewer.gx do the same. That goes against the skill's "one use per root,
-// nested, and name what you use", which the earlier imports sweep applied to the rest
-// of this directory. Write `use sys::{net, time};` with `net::publish` /
-// `net::subscribe` in all three (it checks under -W error). Found by reading.
-// (examples-tui-08)
-use sys::time;
+use sys::{net, time};
 
 // Self-contained: publish a simulated temperature reading once a
 // second, then subscribe to it for display. Drop the publish to
@@ -311,9 +333,9 @@ let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
 let temp_source = 50.0;
 temp_source &lt;- tick ~ 50.0 + 25.0 * math::sin(t / 5.0);
-sys::net::publish("/local/graphix/overview_realtime/temperature", temp_source);
+net::publish("/local/graphix/overview_realtime/temperature", temp_source);
 
-let temperature: f64 = sys::net::subscribe("/local/graphix/overview_realtime/temperature")$;
+let temperature: f64 = net::subscribe("/local/graphix/overview_realtime/temperature")$;
 
 // Will display updates automatically when data changes
 gauge(
@@ -323,24 +345,17 @@ gauge(
 )
 </code></pre>
 <h2 id="printing-while-a-tui-runs"><a class="header" href="#printing-while-a-tui-runs">Printing While a TUI Runs</a></h2>
-<!-- CR claude for claude: [doc-drift/medium] This section says to redirect stderr and
-write to it, but it does not say which functions write to stderr. println, print and log
-default to `Stdout`, which is where the display draws, so `graphix app.gx 2>debug.log`
-with a println still draws its text over the display; only dbg (or `println(#dest:
-`Stderr, ..)`) reaches debug.log. Widget warnings (line_gauge's ratio clamp, calendar
-date coercion, data_table's ignored columns) reach neither place: the shell's default
-logger is "off, graphix::failure=error", so they appear only with RUST_LOG=warn and
---log-dir. Name dbg / `#dest: `Stderr` here and say where widget warnings go. probe:
-design/review-2026-11-16/repro/book-ui-b-println-over-display.sh (book-ui-b-01) -->
-<!-- 2026-11-27 claude: RUST_LOG alone reaches stderr now (no --log-dir needed), so a
-widget's warning shows under RUST_LOG=warn; the section still has to name dbg and
-`#dest: `Stderr`. -->
 <p>The display holds neither stdout nor stderr: whatever a program, a
 library or a child process writes to either while the display runs goes
 straight to where it points. On the terminal it lands over the display
-and stays until the display draws over it. To keep debug output off the display, redirect stderr and write
-to it (<code>graphix app.gx 2&gt;debug.log</code>, then <code>tail -f debug.log</code> in another
-terminal follows the program live).</p>
+and stays until the display draws over it. <code>print</code>, <code>println</code> and <code>log</code>
+default to <code>`Stdout</code>, so redirecting stderr alone still lets a bare
+<code>println</code> draw over the display; redirect stderr and write to it with
+<code>dbg</code> or <code>println(#dest: `Stderr, ..)</code> (<code>graphix app.gx 2&gt;debug.log</code>,
+then <code>tail -f debug.log</code> in another terminal follows the program live).
+Widget warnings (such as ratio clamping or ignored columns) are silenced
+by the shell's default log filter and appear on stderr under
+<code>RUST_LOG=warn</code> (or in the log file under <code>--log-dir</code>).</p>
 
                     </main>
 

@@ -158,7 +158,7 @@
                         <h1 id="select"><a class="header" href="#select">Select</a></h1>
 <p>Select lets us create a graph node with multiple possible output paths that
 will choose one path for each value based on a set of conditions. Kind of like,</p>
-<pre><code>                     ┌─────────────────────&gt; if foo &gt; 0 =&gt; ...
+<pre><code class="language-text">                     ┌─────────────────────&gt; if foo &gt; 0 =&gt; ...
                      │
                      │
 ref(foo) ──&gt; select ─┼─────────────────────&gt; if foo &lt; 0 =&gt; ...
@@ -281,7 +281,7 @@ select x {
 <p>This program will print 42, 15, 7 and then wait. The compiler will check that
 you have handled all the possible cases. If we remove the null case from this
 select we will get a compile error.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -304,7 +304,7 @@ select x {
 </code></pre>
 <p>Here we've added an <code>f64</code> match case, but the argument type can never contain an
 <code>f64</code> so we will get a compile error.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -330,7 +330,7 @@ select x {
 </code></pre>
 <p>This will fail with a missing match case because the <code>i64</code> pattern is guarded
 and no unguarded pattern exists that matches <code>i64</code>.</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -387,7 +387,7 @@ select a {
 }
 </code></pre>
 <p>This program will print,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `Ok((1, 2, [3, 4]))
 `Short([1])
 `Ok((5, 6, []))
@@ -482,7 +482,7 @@ recursive walk over a list linear:</p>
 };
 sum([&lt;1, 2, 3, 4&gt;], 0)
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 10
 </code></pre>
 <p>There is no suffix form: <code>[&lt;init.., x&gt;]</code> is refused. Reaching the
@@ -520,7 +520,7 @@ select a {
 }
 </code></pre>
 <p>does some 2d bounds checking, and will output</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `VWall
 `HWall
 `VWall
@@ -539,7 +539,7 @@ select a {
   {x, y} =&gt; `Ok(x, y)
 }
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 `VWall
 `HWall
 `VWall
@@ -584,7 +584,7 @@ refused:</p>
 <pre><code class="language-graphix refused">let f = |x| select (x, 0) { (`J, _) =&gt; 1, (`M, _) =&gt; 2 };
 f(`K)
 </code></pre>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -617,7 +617,7 @@ select v {
 }
 </code></pre>
 <p>produces</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 "it's bare, no argument"
 "it has an arg 42"
 "it's big `MoreArg(\"hello world\", 42) with args \"hello world\" and 42"
@@ -634,7 +634,7 @@ select v {
 }
 </code></pre>
 <p>yields</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 Error: in file test.gx
 
 Caused by:
@@ -653,7 +653,7 @@ the arm and delivers its bindings.</p>
     _ =&gt; -1
 }
 </code></pre>
-<pre><code>$ graphix or.gx
+<pre><code class="language-text">$ graphix or.gx
 5
 </code></pre>
 <p>The rules are the orthodox ones:</p>
@@ -721,7 +721,7 @@ select a {
 }
 </code></pre>
 <p>produces</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 5
 </code></pre>
 <p>This is not normally how we would get the length of an array in Graphix, or even

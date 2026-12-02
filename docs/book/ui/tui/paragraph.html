@@ -236,7 +236,7 @@ input_handler(
 <h3 id="live-log-viewer"><a class="header" href="#live-log-viewer">Live Log Viewer</a></h3>
 <p>Display real-time updating content:</p>
 <pre><code class="language-graphix">use tui::{Size, line, block::block, paragraph::paragraph};
-use sys::time;
+use sys::{net, time};
 
 // Self-contained: publish a simulated log entry every second, then
 // subscribe to display the rolling window. Drop the publish to point
@@ -252,10 +252,10 @@ let messages = [
 ];
 let log_source: string = never();
 on tick { log_source &lt;- "[n] [rand::pick(messages)]" };
-sys::net::publish("/local/graphix/paragraph_log_viewer/log", log_source);
+net::publish("/local/graphix/paragraph_log_viewer/log", log_source);
 
 let log_entries = [];
-let new_entry: string = sys::net::subscribe("/local/graphix/paragraph_log_viewer/log")$;
+let new_entry: string = net::subscribe("/local/graphix/paragraph_log_viewer/log")$;
 
 log_entries &lt;- array::window(
     #n: 100,

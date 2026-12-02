@@ -217,7 +217,7 @@ this. Nevertheless, lets carry on</p>
 len(a)
 </code></pre>
 <p>and when we run this we get,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 5
 </code></pre>
 <p>However if we do,</p>
@@ -227,7 +227,7 @@ a &lt;- [1, 2];
 len(a)
 </code></pre>
 <p>this results in,</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 4
 </code></pre>
 <p>This happens because connect (&lt;-) operates across multiple cycles,
@@ -262,7 +262,7 @@ a &lt;- [1, 2];
 len(a)
 </code></pre>
 <p>This will output</p>
-<pre><code>$ graphix test.gx
+<pre><code class="language-text">$ graphix test.gx
 5
 3
 2
@@ -302,7 +302,7 @@ f(path)
 </tbody></table>
 </div>
 <p>This program will always return "baz2"</p>
-<pre><code>$ graphix text.gx
+<pre><code class="language-text">$ graphix text.gx
 "baz2"
 </code></pre>
 <p>This is because every time the argument to <code>sys::net::subscribe</code> updates it
@@ -328,7 +328,7 @@ path &lt;- "/local/baz2";
 f(path)
 </code></pre>
 <p>This will sequence the subscriptions and result in,</p>
-<pre><code>$ test.gx
+<pre><code class="language-text">$ test.gx
 "baz0"
 "baz1"
 "baz2"
@@ -361,7 +361,7 @@ an arm is not an event, so a constant such as <code>clock &lt;- null</code> woul
 never write, and <code>sum + 1</code> read on its own would fire only when <code>sum</code>
 does, which entering the arm does not make it do.</p>
 <p>Now we can see our very verbose and inefficient <code>len</code> is now correct</p>
-<pre><code>$ graphix cycle_iter.gx
+<pre><code class="language-text">$ graphix cycle_iter.gx
 5
 3
 2
