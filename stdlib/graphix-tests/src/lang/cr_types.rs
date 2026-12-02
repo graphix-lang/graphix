@@ -110,3 +110,180 @@ run!(
     ));
     FuseExpect::Jit
 );
+
+// A seqq capture reads quiet changes across sleep and wake.
+const SEQQ_CAPTURE_AFTER_WAKE: &str = r#"
+{
+    let step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let is_on = select step { 4 | 5 | 6 => false, _ => true };
+    let go = select step { 2 | 9 => step, _ => never() };
+    let x = 0;
+    x <- select step { 1 => 10, 5 => 50, _ => never() };
+    let qv: Array<i64> = [];
+    let pv: Array<i64> = [];
+    select is_on {
+        true => {
+            let q = seqq go { [go, x] };
+            let p = seq go { [go, x] };
+            qv <- q;
+            pv <- p;
+            0
+        },
+        false => 1
+    };
+    select step { 14 => (qv, pv), _ => never() }
+}
+"#;
+
+run!(
+    seqq_capture_after_wake,
+    SEQQ_CAPTURE_AFTER_WAKE,
+    is(Value::Array(
+        [
+            Value::Array([Value::I64(9), Value::I64(50)].into_iter().collect()),
+            Value::Array([Value::I64(9), Value::I64(50)].into_iter().collect()),
+        ]
+        .into_iter()
+        .collect()
+    ));
+    FuseExpect::Jit
+);
+
+// A component holding a seqq inside a select arm reads derived captures updated
+// while the arm slept rather than holding the pre-sleep value.
+const SEQQ_CAPTURE_COMPONENT_AFTER_WAKE: &str = r#"
+{
+    let step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let is_on = select step { 4 | 5 | 6 => false, _ => true };
+    let go = select step { 2 | 9 => step, _ => never() };
+    let x = 0;
+    x <- select step { 1 => 10, 5 => 50, _ => never() };
+    let qv: Array<i64> = [];
+    let pv: Array<i64> = [];
+    let editor = |save: i64, known: i64| {
+        let q = seqq save { [save, known] };
+        let p = seq save { [save, known] };
+        qv <- q;
+        pv <- p;
+        0
+    };
+    select is_on {
+        true => editor(go, x + 1),
+        false => 1
+    };
+    select step { 14 => (qv, pv), _ => never() }
+}
+"#;
+
+run!(
+    seqq_capture_component_after_wake,
+    SEQQ_CAPTURE_COMPONENT_AFTER_WAKE,
+    is(Value::Array(
+        [
+            Value::Array([Value::I64(9), Value::I64(51)].into_iter().collect()),
+            Value::Array([Value::I64(9), Value::I64(51)].into_iter().collect()),
+        ]
+        .into_iter()
+        .collect()
+    ));
+    FuseExpect::Jit
+);
+
+// Place indices, map keys, and non-place operands inside `&` read snapshots
+// and captures while the place root reaches the variable.
+const SEQ_REF_INDEX_SEQQ: &str = r#"
+{
+    let step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let rows = [0, 0, 0];
+    let sel = 0;
+    sel <- select step { 3 => 1, 5 => 2, _ => never() };
+    let go = select step { 2 | 4 => step, _ => never() };
+    let ready = false;
+    ready <- select step { 10 => true, _ => never() };
+    let _ = seqq go {
+        until live(ready);
+        let r = &mut rows[sel];
+        *r <- go;
+        go
+    };
+    select step { 30 => rows, _ => never() }
+}
+"#;
+
+run!(
+    seq_ref_index_seqq,
+    SEQ_REF_INDEX_SEQQ,
+    is(Value::Array(
+        [Value::I64(2), Value::I64(4), Value::I64(0)].into_iter().collect()
+    ));
+    FuseExpect::Jit
+);
+
+const SEQ_REF_INDEX_TRIGGER: &str = r#"
+{
+    let step = 0;
+    step <- select step { n if n < 20 => n + 1, _ => never() };
+    let vals = [10, 20, 30, 40];
+    let i = select step { 2 => 0, 8 => 2, _ => never() };
+    let a = seq i { let r = &vals[i]; *r };
+    let aq = seqq i { let r = &vals[i]; *r };
+    let b = seq i { vals[i]$ };
+    let log_a: Array<i64> = [];
+    let log_aq: Array<i64> = [];
+    let log_b: Array<i64> = [];
+    log_a <- a ~ array::push(log_a, a);
+    log_aq <- aq ~ array::push(log_aq, aq);
+    log_b <- b ~ array::push(log_b, b);
+    select step { 20 => (log_a, log_aq, log_b), _ => never() }
+}
+"#;
+
+run!(
+    seq_ref_index_trigger,
+    SEQ_REF_INDEX_TRIGGER,
+    is(Value::Array(
+        [
+            Value::Array([Value::I64(10), Value::I64(30)].into_iter().collect()),
+            Value::Array([Value::I64(10), Value::I64(30)].into_iter().collect()),
+            Value::Array([Value::I64(10), Value::I64(30)].into_iter().collect()),
+        ]
+        .into_iter()
+        .collect()
+    ));
+    FuseExpect::Jit
+);
+
+const SEQ_REF_MAP_KEY_AND_NON_PLACE: &str = r#"
+{
+    let step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let m = {"a" => 0, "b" => 0, "c" => 0};
+    let k = "a";
+    k <- select step { 3 => "b", 5 => "c", _ => never() };
+    let x = 10;
+    x <- select step { 3 => 20, 5 => 99, _ => never() };
+    let go = select step { 2 | 4 => step, _ => never() };
+    let ready = false;
+    ready <- select step { 10 => true, _ => never() };
+    let _ = seqq go {
+        until live(ready);
+        let rv = &(x + go);
+        let r = &mut m{k};
+        *r <- *rv;
+        go
+    };
+    select step { 30 => (m{"a"}$, m{"b"}$, m{"c"}$), _ => never() }
+}
+"#;
+
+run!(
+    seq_ref_map_key_and_non_place,
+    SEQ_REF_MAP_KEY_AND_NON_PLACE,
+    is(Value::Array(
+        [Value::I64(12), Value::I64(24), Value::I64(0)].into_iter().collect()
+    ));
+    FuseExpect::Jit
+);

@@ -1738,19 +1738,6 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
             args.push(expr.clone());
         }
     }
-    // CR claude for claude: [bug/high] A seqq capture built here takes a new value only
-    // when its variable fires (`any(x, activation ~ x)` under `core::hold`), and a wake
-    // fires nothing. So a seqq in a select arm queues every request after a wake with
-    // the value its captures had before the arm slept, until each fires again: with `x`
-    // written 10 -> 50 during the sleep, `seqq go { [go, x] }` answers [9, 10] three
-    // cycles after the wake while `seq go { [go, x] }` and `go ~ [go, x]` beside it
-    // answer [9, 50]. A screen arm calling a component that holds a seqq saves stale
-    // state this way, and a top-level seqq over a holder that moved at an arm's wake
-    // does too. Fix: give `BinOp::BankedSample` the plain tuple of the captured reads,
-    // whose `Held` argument follows quiet productions, and drop the seed and hold lets.
-    // probe:
-    // design/review-2026-11-16/repro/x-seq-sampling-seqq-capture-stale-after-wake.gx
-    // (x-seq-sampling-01)
     for (i, arg) in args.iter_mut().enumerate() {
         let name = format_compact!("{SEED}{id}_{i}");
         prelude.push(let_bind(
@@ -1761,6 +1748,7 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
                 args: Arc::from_iter([
                     arg.clone(),
                     sample(pos, r#ref(pos, &activation), arg.clone()),
+                    strict_sample(pos, r#ref(pos, &request), arg.clone()),
                 ]),
             }
             .to_expr(pos),
@@ -2475,23 +2463,18 @@ fn rewrite_with_inner(e: &Expr, map: &Names, mode: Rewrite<'_>) -> Expr {
             let written = (arg != original).then_some(original);
             ExprKind::Qop { arg, written }
         }
-        // a reference is to the variable, never to a snapshot of it
-        // CR claude for claude: [bug/high] Only Cell redirects are kept for the whole
-        // operand of `&`, so a place's index or key (`&rows[sel]`, `&m{k}`, a slice
-        // bound) reads its variables live. It bypasses the step's entry snapshot, the
-        // seqq request's capture and the run's trigger snapshot. Under seqq, `let r =
-        // &mut rows[sel]; *r <- v` writes the row selected when the run executes, not
-        // the one the request captured. Under seq, `&vals[t]` with a bare event trigger
-        // waits for the next trigger and binds that trigger's index, and under seqq
-        // that run stalls. Only the place's root should reach the variable: keep the
-        // cells-only map for the root chain and rewrite every index, key and slice
-        // bound (and an operand that is not a place) with the full map. probe:
-        // design/review-2026-11-16/repro/t-seq-ref-index-seqq.gx and
-        // design/review-2026-11-16/repro/t-seq-ref-index-reads-live.gx (t-seq-01)
+        // a place's root reaches the variable itself; its indices, keys,
+        // dereferenced roots and any non-place operand read through the full map
         ExprKind::ByRef(m, x) => {
-            let cells = only(map, |r| matches!(r, Redirect::Cell(_)));
-            let cells = cells.as_deref().unwrap_or(map);
-            ExprKind::ByRef(*m, Arc::new(rewrite_with(x, cells, mode.deferred())))
+            let inner = match x.place() {
+                Some(_) => {
+                    let cells = only(map, |r| matches!(r, Redirect::Cell(_)));
+                    let cells = cells.as_deref().unwrap_or(map);
+                    rewrite_place(x, cells, map, mode)
+                }
+                None => rewrite_with(x, map, mode),
+            };
+            ExprKind::ByRef(*m, Arc::new(inner))
         }
         ExprKind::Block { exprs } => {
             ExprKind::Block { exprs: rewrite_stmts(exprs, map, mode) }
@@ -2639,8 +2622,45 @@ fn integer(pos: SourcePosition, value: i64) -> Expr {
     ExprKind::Constant(Value::I64(value)).to_expr(pos)
 }
 
+fn rewrite_place(e: &Expr, cells: &Names, map: &Names, mode: Rewrite<'_>) -> Expr {
+    ensure_sufficient(|| {
+        let kind = match &e.kind {
+            ExprKind::ExplicitParens(inner) => {
+                ExprKind::ExplicitParens(Arc::new(rewrite_place(inner, cells, map, mode)))
+            }
+            ExprKind::ArrayRef { source, i } => ExprKind::ArrayRef {
+                source: Arc::new(rewrite_place(source, cells, map, mode)),
+                i: Arc::new(rewrite_with(i, map, mode)),
+            },
+            ExprKind::MapRef { source, key } => ExprKind::MapRef {
+                source: Arc::new(rewrite_place(source, cells, map, mode)),
+                key: Arc::new(rewrite_with(key, map, mode)),
+            },
+            ExprKind::TupleRef { source, field } => ExprKind::TupleRef {
+                source: Arc::new(rewrite_place(source, cells, map, mode)),
+                field: *field,
+            },
+            ExprKind::StructRef { source, field } => ExprKind::StructRef {
+                source: Arc::new(rewrite_place(source, cells, map, mode)),
+                field: field.clone(),
+            },
+            ExprKind::Ref { .. } => return rewrite_with(e, cells, mode.deferred()),
+            ExprKind::Deref(inner) => {
+                ExprKind::Deref(Arc::new(rewrite_with(inner, map, mode)))
+            }
+            _ => return rewrite_with(e, map, mode),
+        };
+        e.with_kind(kind)
+    })
+}
+
 fn sample(pos: SourcePosition, lhs: Expr, rhs: Expr) -> Expr {
     ExprKind::BinOp { op: BinOp::Sample, lhs: Arc::new(lhs), rhs: Arc::new(rhs) }
+        .to_expr(pos)
+}
+
+fn strict_sample(pos: SourcePosition, lhs: Expr, rhs: Expr) -> Expr {
+    ExprKind::BinOp { op: BinOp::StrictSample, lhs: Arc::new(lhs), rhs: Arc::new(rhs) }
         .to_expr(pos)
 }
 
@@ -2893,6 +2913,11 @@ mod test {
             ("x <- x + 1", "cx <- cx + 1", bindings),
             ("{ let q = &t; *q <- 10 }", "{ let q = &t; *q <- 10 }", bindings),
             ("{ let q = &x; *q <- t }", "{ let q = &cx; *q <- st }", bindings),
+            ("&x[t]", "&cx[st]", bindings),
+            ("&mut x[t]{c}", "&mut cx[st]{sc}", bindings),
+            ("&mut (*t)[c]", "&mut (*st)[sc]", bindings),
+            ("&(t + c)", "&(st + sc)", bindings),
+            ("&x[t..c]", "&cx[st..sc]", bindings),
             ("seq let (f, y) = t { f + x }", "seq let (f, y) = st { f + cx }", bindings),
             ("c(c, f(x))", "c(sc, cf(cx))", bindings),
             (
