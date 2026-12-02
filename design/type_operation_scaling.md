@@ -226,7 +226,7 @@ structure is returned SHARED, never copied.
   (`resolve_tvars` of the instance's type, `ContainsHist::closure`,
   `FnType::held_at`), and fusion asks of each node's resolved type
   (`meets_abstract`, `TypeMemo`, `unfolds_past`), so `--expand` still
-  grows quadratically (call-dag-arg-walk-01).
+  grows quadratically.
 
 - A chain of OPEN cells (a signature's bounds, each naming the next
   variable) has no ground mark to stop at, and every bind or merge of

@@ -5,7 +5,7 @@ The checker solves by bounds. This is the model and the rules as built; the skil
 are checked by the gate. Rulings behind the rules: `~/ptmp/cr-discuss.md`, D47 to D53.
 
 Pins: `stdlib/graphix-tests/src/lang/{types,select,select_undecided,quantified,traits,repl_inputs,interfaces}.rs`,
-`graphix-shell/tests/lsp/`, `graphix-shell/tests/deep_nesting.rs` (cost),
+`graphix-shell/tests/shell/lsp/`, `graphix-shell/tests/deep_nesting.rs` (cost),
 `graphix-fuzz/src/mustreject.rs` (`design/must_reject.md`).
 
 ## The model

@@ -1,7 +1,7 @@
 # The language server
 
 Status: current principle.
-Pins: `graphix-shell/tests/lsp/`.
+Pins: `graphix-shell/tests/shell/lsp/`.
 
 Roots, lazy checks, the last successful check, queries by target.
 
@@ -62,6 +62,6 @@ input's decision about another's type, an operator's remedy, the binding
 a met default names) is an `expr::Told` (`Told::over`), every `Told` in
 the chain a line, outermost first; any other context is a frame (`in
 the instance of ..`, `compiling module m`), which the message drops.
-Pins: `graphix-shell/tests/lsp/` (the real
+Pins: `graphix-shell/tests/shell/lsp/` (the real
 server over `Connection::memory()`; positions are `"let y = |x + 1"`
 markers).

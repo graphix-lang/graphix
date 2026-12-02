@@ -441,7 +441,7 @@ that builds an `Expr` gives it its end (`Expr::ending`). Errors take
 context by `.at(&spec)`, `wrap!` or `bailat!`, never `ErrorContext(..)` by
 hand; a context saying why a refusal was made or what to annotate is
 `Told::over`, never a bare `.context`: the editor shows the leaf and what
-is told, no other context. Pins: `graphix-shell/tests/lsp/`.
+is told, no other context. Pins: `graphix-shell/tests/shell/lsp/`.
 
 **Types** (`graphix-types/src/typ/`, `design/tvar_constraints.md`): `Type`
 (structural), `TVar` (inference cells), `FnType`. `contains` expands

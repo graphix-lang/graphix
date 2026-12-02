@@ -464,7 +464,7 @@ the modules they reach) are load 0.
 Pins: `graphix-shell/tests/shell/block_type_image.rs`,
 `lang::image::a_restored_block_type_outlives_its_activation`,
 `lang::image::a_restored_block_trait_dispatches`,
-`graphix-shell/tests/lsp`'s `a_module_block_type_follows_each_check`.
+`graphix-shell/tests/shell/lsp`'s `a_module_block_type_follows_each_check`.
 
 The regions are what keep a chain of restores small. With one region, a
 restored runtime's IDs sit in its block while the ones it mints later
