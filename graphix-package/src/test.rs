@@ -341,8 +341,114 @@ fn reduced_feature_build_drops_packages() {
     assert!(!check("use sqlite;\n1\n"), "use sqlite should fail (feature dropped)");
 }
 
+fn target_dir(ws: &Path) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version=1", "--no-deps"])
+        .current_dir(ws)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    meta["target_directory"].as_str().map(std::path::PathBuf::from)
+}
+
+fn entry_references_vendor(dir: &Path, vendor_prefix: &str) -> bool {
+    let contains =
+        |p: &Path| std::fs::read_to_string(p).is_ok_and(|s| s.contains(vendor_prefix));
+    if contains(&dir.join("run").join("stdout")) || contains(&dir.join("output")) {
+        return true;
+    }
+    std::fs::read_dir(dir.join("out")).ok().into_iter().flatten().flatten().any(|e| {
+        let p = e.path();
+        p.extension().is_some_and(|x| x == "d") && contains(&p)
+    })
+}
+
+fn is_vendored_workspace_crate(name: &str) -> bool {
+    name.starts_with("graphix-")
+        || name.starts_with("netidx")
+        || name.starts_with("tree-sitter-graphix")
+}
+
+/// Remove cached artifacts built from `ws/vendor` for our own crates so
+/// Cargo never reuses a stale vendored build across workspace edits
+/// (directory sources carry empty checksums and keep the same version).
+fn clear_vendored_target_crates(ws: &Path) {
+    let Some(target) = target_dir(ws) else { return };
+    let vendor_dir = ws.join("vendor");
+    let vendor_dir = vendor_dir.canonicalize().unwrap_or(vendor_dir);
+    let Some(vendor_prefix) = vendor_dir.to_str() else { return };
+    for profile in std::fs::read_dir(&target).ok().into_iter().flatten().flatten() {
+        let p = profile.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if let Ok(builds) = std::fs::read_dir(p.join("build")) {
+            for entry in builds.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !is_vendored_workspace_crate(&name) {
+                    continue;
+                }
+                let ep = entry.path();
+                if entry_references_vendor(&ep, vendor_prefix) {
+                    let _ = std::fs::remove_dir_all(&ep);
+                    continue;
+                }
+                for hash in std::fs::read_dir(&ep).ok().into_iter().flatten().flatten() {
+                    if entry_references_vendor(&hash.path(), vendor_prefix) {
+                        let _ = std::fs::remove_dir_all(hash.path());
+                    }
+                }
+            }
+        }
+        if let Ok(deps) = std::fs::read_dir(p.join("deps")) {
+            let mut stems = Vec::new();
+            for entry in deps.flatten() {
+                let ep = entry.path();
+                if ep.extension().is_none_or(|x| x != "d") {
+                    continue;
+                }
+                let Some(stem) = ep.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let stripped = stem.strip_prefix("lib").unwrap_or(stem);
+                if !(stripped.starts_with("graphix_")
+                    || stripped.starts_with("netidx")
+                    || stripped.starts_with("tree_sitter_graphix"))
+                {
+                    continue;
+                }
+                if std::fs::read_to_string(&ep).is_ok_and(|s| s.contains(vendor_prefix)) {
+                    stems.push(stripped.to_owned());
+                }
+            }
+            if !stems.is_empty()
+                && let Ok(deps) = std::fs::read_dir(p.join("deps"))
+            {
+                for entry in deps.flatten() {
+                    let fname = entry.file_name();
+                    let Some(s) = fname.to_str() else { continue };
+                    let bare = s.strip_prefix("lib").unwrap_or(s);
+                    if stems.iter().any(|st| {
+                        bare.strip_prefix(st.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                    }) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn vendor(ws: &Path) {
     VENDOR_ONCE.call_once(|| {
+        let _lock = build_lock();
+        clear_vendored_target_crates(ws);
         let status = std::process::Command::new("python3")
             .arg(ws.join("vendor.py"))
             .current_dir(ws)
