@@ -10,6 +10,7 @@ mod cast_trait;
 mod collection;
 pub mod cr_compiler_fusion;
 pub mod cr_compiler_node;
+pub mod cr_compiler_rt;
 pub mod cr_types;
 mod datetime;
 mod delivery;

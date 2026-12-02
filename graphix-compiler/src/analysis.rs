@@ -14,12 +14,15 @@ use crate::{
     dbgenv::{gxdbg_effect, gxdbg_seqplan},
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::Env,
-    expr::{At, Expr, ExprKind, ModuleKind, NOP},
+    expr::{
+        At, BinOp, CatchRole, Expr, ExprKind, LambdaBody, ModPath, ModuleKind, NOP,
+        StructurePattern,
+    },
     fusion::{self, lowering},
     node::{
         Runs,
         callsite::{ArgKey, CallSite, lambda_literal},
-        collection::MapQBase,
+        collection::{CollectionIntrinsic, Flavor, MapQBase},
         fork_control::{ForkControl, ForkKind},
         lambda::{DefBody, DefOrigin, GXLambda, LambdaDef, ParamCalls, SelfCall},
         module::Module,
@@ -31,9 +34,13 @@ use crate::{
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow};
+use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use compact_str::{CompactString, format_compact};
-use netidx_core::pack::{Pack, PackError};
+use netidx_core::{
+    pack::{Pack, PackError},
+    path::Path,
+};
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -1075,7 +1082,8 @@ impl Unresolved<'_> {
         Unresolved { params: &|_| false, facts: LambdaFacts::ASYNC };
 }
 
-/// The definition `cs` calls, where the check resolved it.
+/// The definition `cs` calls, where the check resolved it and nothing
+/// writes the binding.
 fn callee_def<'a>(cs: &CallSite, ctx: &'a CompileCtx) -> Option<&'a LambdaDef> {
     let lid = cs
         .static_target()
@@ -1086,6 +1094,9 @@ fn callee_def<'a>(cs: &CallSite, ctx: &'a CompileCtx) -> Option<&'a LambdaDef> {
         })
         .or_else(|| {
             let NodeView::Ref(r) = cs.fnode().view() else { return None };
+            if ctx.var_written(r.id) {
+                return None;
+            }
             let v = ctx.bind_to_lambda.get(&r.id)?;
             v.downcast_ref::<LambdaDef>().map(|d| d.id)
         })?;
@@ -1098,103 +1109,195 @@ fn calls_builtin(cs: &CallSite, ctx: &CompileCtx) -> bool {
     match callee_def(cs, ctx) {
         Some(d) => d.is_builtin(),
         None => match cs.fnode().view() {
-            NodeView::Ref(r) => ctx.builtin_bindings.contains_key(&r.id),
+            NodeView::Ref(r) => {
+                !ctx.var_written(r.id) && ctx.builtin_bindings.contains_key(&r.id)
+            }
             _ => false,
         },
     }
 }
 
-/// What a builtin call can reach through its arguments, the most of any
-/// one's.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Reach {
-    Nothing,
-    /// It calls back functions whose source writes nothing; what they
-    /// read (their captures, a core-trait impl's) is not followed.
-    Reads,
-    /// Anything: through a reference, an `Any`, or a function that may
-    /// write.
-    All,
+/// Whether a formal parameter type `t` in `ft` can carry a reference,
+/// function, `Any`, or a bounded type variable that a builtin may reach
+/// through.
+fn formal_reaches(ft: &FnType, t: &Type, env: &Env) -> bool {
+    if t.reaches_out(env) {
+        return true;
+    }
+    let bounds = ft.constraint_view();
+    if bounds.is_empty() {
+        return false;
+    }
+    let mut tvs: LPooled<AHashMap<ArcStr, _>> = LPooled::take();
+    t.collect_tvars(&mut tvs);
+    bounds.iter().any(|(tv, _)| tvs.contains_key(&tv.name))
 }
 
-/// What a builtin call can read or write through an argument: one whose
-/// value can hold a reference or a function, at a parameter its declared
-/// signature types as one, as `Any` or by a bounded variable (a builtin
-/// has nothing else to reach through).
-// CR claude for claude: [bug/high] A builtin handed a callback whose source holds any
-// call (even `str::len`) or any `<-` answers Reach::All here, because writes_nothing
-// counts every Apply and Connect. The step then reads and writes everything, and every
-// seqq capture turns live. In `seqq t { until live(step) > 5; let y = filter(t, |v|
-// str::len("[v]") > 0); x }` the run reads x as it stands (6) instead of at enqueue
-// (0). The same callback handed to array::map, an intrinsic summarized through its
-// instance, keeps the snapshot. Nothing in the seqq writes x, and the language rule
-// says seqq captures what the body only reads. Summarize a callback literal through its
-// definition's own reads and writes and its callees', as instance_summaries does,
-// instead of collapsing to All. design/dependency_summaries.md's builtin bullet changes
-// with it. probe:
-// design/review-2026-11-16/repro/x-rerun-5-seqq-writing-callback-live.gx (x-rerun-5-01)
-fn builtin_reach(cs: &CallSite, ctx: &CompileCtx) -> Reach {
-    let env = &ctx.env;
-    let ft = callee_def(cs, ctx).map(|d| &d.typ);
-    let formal = |ft: &FnType, key: &ArgKey| -> Option<Type> {
+/// What a builtin call can read or write through its arguments: each
+/// argument whose value can hold a reference or function, at a parameter
+/// its declared signature types as one, as `Any`, or by a bounded variable.
+/// A statically known callback definition whose result does not reach out
+/// is summarized from its own body and callees instead of collapsing to
+/// opaque.
+fn builtin_access(cs: &CallSite, ctx: &CompileCtx, detail: Detail, s: &mut Summary) {
+    fn formal<'a>(ft: &'a FnType, key: &ArgKey) -> Option<&'a Type> {
         let mut formals = ArgKey::of_formals(&ft.args).zip(ft.args.iter());
         match formals.find(|(k, _)| k == key) {
-            Some((_, a)) => Some(a.typ.clone()),
-            None => ft.vargs.clone(),
+            Some((_, a)) => Some(&a.typ),
+            None => ft.vargs.as_ref(),
         }
-    };
-    let reaches = |ft: &FnType, t: &Type| {
-        if t.reaches_out(env) {
-            return true;
+    }
+    let env = &ctx.env;
+    let ft = callee_def(cs, ctx).map(|d| &d.typ);
+    let mut seen: LPooled<IntMap<LambdaId, u8>> = LPooled::take();
+    for (key, a) in cs.args.iter() {
+        let Some(n) = a.node.as_ref() else { continue };
+        if !n.typ().reaches_out(env) {
+            continue;
         }
-        let bounds = ft.constraint_view();
-        if bounds.is_empty() {
-            return false;
+        if !ft.is_none_or(|ft| formal(ft, key).is_none_or(|t| formal_reaches(ft, t, env)))
+        {
+            continue;
         }
-        let mut tvs = AHashMap::new();
-        t.collect_tvars(&mut tvs);
-        bounds.iter().any(|(tv, _)| tvs.contains_key(&tv.name))
-    };
-    // a function handed back to the builtin, or a reference, may be
-    // called or written through there
-    let handed = |n: &Node| {
-        let source = handed_def(n, ctx).and_then(|d| match &d.origin {
-            DefOrigin::Source { spec, body: DefBody::Expr(_), .. }
-                if !d.typ.rtype.reaches_out(env) =>
-            {
-                Some(spec)
-            }
-            DefOrigin::Source { .. } | DefOrigin::Runtime => None,
+        let Some(def) = handed_def(n, ctx) else {
+            s.opaque();
+            return;
+        };
+        let inst = n.typ().with_deref(|t| match t {
+            Some(Type::Fn(ft)) => Some(ft.clone()),
+            _ => None,
         });
-        match source {
-            Some(spec) if writes_nothing(spec) => Reach::Reads,
-            _ => Reach::All,
+        let cb_ft = inst.as_deref().unwrap_or(&def.typ);
+        if cb_ft.rtype.reaches_out(env) || def.typ.rtype.reaches_out(env) {
+            s.opaque();
+            return;
         }
-    };
-    cs.args
-        .iter()
-        .filter_map(|(key, a)| Some((key, a.node.as_ref()?)))
-        .filter(|(_, n)| n.typ().reaches_out(env))
-        .filter(|(key, _)| {
-            ft.is_none_or(|ft| formal(ft, key).is_none_or(|t| reaches(ft, &t)))
-        })
-        .map(|(_, n)| handed(n))
-        .max()
-        .unwrap_or(Reach::Nothing)
+        summarize_def(def, Some(cb_ft), false, false, ctx, detail, &mut seen, s);
+        if s.reads.all && s.writes.all && s.ordered && s.makes_refs {
+            return;
+        }
+    }
 }
 
-/// Whether `e` writes no variable, makes no reference and calls nothing:
-/// a function whose source this holds of reads, and does nothing else.
-fn writes_nothing(e: &Expr) -> bool {
-    use ExprKind::*;
+fn is_local_name(name: &ModPath, locals: &[ArcStr]) -> bool {
+    let mut parts = Path::parts(&name.0);
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(s), None) if locals.iter().any(|l| l.as_str() == s)
+    )
+}
+
+fn pattern_has_literal(pat: &StructurePattern) -> bool {
+    if matches!(pat, StructurePattern::Literal { .. }) {
+        return true;
+    }
+    let mut found = false;
     crate::stack::ensure_sufficient(|| {
-        let own = match &e.kind {
-            Connect { .. }
-            | Apply(_)
-            | ByRef(..)
+        pat.for_each_sub(&mut |p| {
+            if !found && pattern_has_literal(p) {
+                found = true;
+            }
+        });
+    });
+    found
+}
+
+/// Summarize a callback definition's reads, writes, ordering, and
+/// reference creation from its source body and statically resolved
+/// callees.
+fn summarize_def(
+    def: &LambdaDef,
+    inst_ft: Option<&FnType>,
+    caller_may_abstract: bool,
+    caller_may_ref: bool,
+    ctx: &CompileCtx,
+    detail: Detail,
+    seen: &mut IntMap<LambdaId, u8>,
+    s: &mut Summary,
+) {
+    let env = &ctx.env;
+    let ft = inst_ft.unwrap_or(&def.typ);
+    let may_abstract = caller_may_abstract
+        || ft.args.iter().any(|a| a.typ.holds_abstract(env) || a.typ.holds_unknown(env))
+        || ft
+            .vargs
+            .as_ref()
+            .is_some_and(|t| t.holds_abstract(env) || t.holds_unknown(env));
+    let may_ref = caller_may_ref
+        || ft.args.iter().any(|a| a.typ.reaches_out(env))
+        || ft.vargs.as_ref().is_some_and(|t| t.reaches_out(env));
+    let bits = (may_abstract as u8) | ((may_ref as u8) << 1) | 4;
+    let prev = seen.get(&def.id).copied().unwrap_or(0);
+    if prev & bits == bits {
+        return;
+    }
+    seen.insert(def.id, prev | bits);
+    match &def.origin {
+        DefOrigin::Runtime | DefOrigin::Source { body: DefBody::Collection(_), .. } => {
+            s.opaque();
+        }
+        DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
+            s.ordered |= ctx.builtin_ordered(bname);
+            let reaches = ft.rtype.reaches_out(env)
+                || ft.args.iter().any(|a| formal_reaches(ft, &a.typ, env))
+                || ft.vargs.as_ref().is_some_and(|t| formal_reaches(ft, t, env));
+            if reaches || may_abstract {
+                s.opaque();
+            }
+        }
+        DefOrigin::Source { body: DefBody::Expr(body), .. } => {
+            let mut def_env = env.clone();
+            def_env.lexical = def.env.clone();
+            let mut walker = DefWalker {
+                ctx,
+                env: def_env,
+                scope: def.scope.lexical.clone(),
+                detail,
+                seen,
+                may_abstract,
+                may_ref,
+                saw_hook_op: false,
+                saw_eq_op: false,
+            };
+            let mut locals: LPooled<Vec<ArcStr>> = LPooled::take();
+            for arg in def.argspec.iter() {
+                if let Some(d) = arg.kind.default() {
+                    walker.walk(d, &mut locals, s);
+                }
+                arg.pattern.with_names(&mut |n| locals.push(n.clone()));
+            }
+            walker.walk(body, &mut locals, s);
+            if walker.saw_hook_op && walker.may_abstract {
+                s.opaque();
+            }
+            if walker.saw_eq_op && walker.may_ref {
+                s.reads.refs = true;
+            }
+        }
+    }
+}
+
+struct DefWalker<'a> {
+    ctx: &'a CompileCtx,
+    env: Env,
+    scope: ModPath,
+    detail: Detail,
+    seen: &'a mut IntMap<LambdaId, u8>,
+    may_abstract: bool,
+    may_ref: bool,
+    saw_hook_op: bool,
+    saw_eq_op: bool,
+}
+
+impl DefWalker<'_> {
+    fn walk(&mut self, e: &Expr, locals: &mut LPooled<Vec<ArcStr>>, s: &mut Summary) {
+        use ExprKind::*;
+        crate::stack::ensure_sufficient(|| match &e.kind {
+            NoOp | Constant(_) | TypeDef(_) | Builtin(_) => (),
+            Use { .. }
             | Module { .. }
-            | Impl(_)
             | Trait(_)
+            | Impl(_)
             | Seq(_)
             | Until(_)
             | Live(_)
@@ -1205,48 +1308,402 @@ fn writes_nothing(e: &Expr) -> bool {
             | Fresh(_)
             | SeqAwait(_)
             | SeqMachine(_)
-            | SeqCapture(_) => false,
-            NoOp
-            | Constant(_)
-            | ExplicitParens(_)
-            | Block { .. }
-            | Use { .. }
-            | Bind(_)
-            | Ref { .. }
-            | StringInterpolate { .. }
+            | SeqCapture(_) => s.opaque(),
+            Ref { name } => self.read_name(name, locals, s, true),
+            Connect { name, value, deref, .. } => {
+                self.walk(value, locals, s);
+                if *deref {
+                    s.reads.refs = true;
+                    s.writes.refs = true;
+                    self.read_name(name, locals, s, false);
+                } else if !is_local_name(name, locals) {
+                    match self.env.lookup_bind(&self.scope, name) {
+                        Ok(Some((_, bind))) => {
+                            if self.detail == Detail::Ids {
+                                s.writes.ids.insert(bind.id);
+                            }
+                        }
+                        Ok(None) | Err(_) => s.writes.all = true,
+                    }
+                }
+            }
+            Deref(inner) => {
+                s.reads.refs = true;
+                self.walk(inner, locals, s);
+            }
+            ByRef(_, inner) => {
+                s.makes_refs = true;
+                self.may_ref = true;
+                self.walk(inner, locals, s);
+            }
+            Bind(b) => {
+                if b.rec {
+                    b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                    self.walk(&b.value, locals, s);
+                } else {
+                    self.walk(&b.value, locals, s);
+                    b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                }
+            }
+            Block { exprs } => {
+                let mark = locals.len();
+                for stmt in exprs.iter() {
+                    self.walk(stmt, locals, s);
+                }
+                locals.truncate(mark);
+            }
+            Select(sel) => {
+                self.walk(&sel.arg, locals, s);
+                for (pat, arm) in sel.arms.iter() {
+                    if pattern_has_literal(&pat.structure_predicate) {
+                        self.saw_hook_op = true;
+                    }
+                    let mark = locals.len();
+                    pat.structure_predicate.with_names(&mut |n| locals.push(n.clone()));
+                    if let Some(g) = &pat.guard {
+                        self.walk(g, locals, s);
+                    }
+                    self.walk(arm, locals, s);
+                    locals.truncate(mark);
+                }
+            }
+            Catch(c) => {
+                let mark = locals.len();
+                locals.push(c.bind.name.clone());
+                self.walk(&c.handler, locals, s);
+                if let CatchRole::Machine { action, .. } = &c.role {
+                    self.walk(action, locals, s);
+                }
+                locals.truncate(mark);
+            }
+            Lambda(_) => (),
+            Apply(app) => self.walk_apply(app, locals, s),
+            StringInterpolate { args } => {
+                self.saw_hook_op = true;
+                for a in args.iter() {
+                    self.walk(a, locals, s);
+                }
+            }
+            BinOp { op, lhs, rhs } => {
+                use crate::expr::BinOp::*;
+                match op {
+                    Eq | Ne => {
+                        self.saw_hook_op = true;
+                        self.saw_eq_op = true;
+                    }
+                    Lt | Gt | Lte | Gte => self.saw_hook_op = true,
+                    _ => (),
+                }
+                self.walk(lhs, locals, s);
+                self.walk(rhs, locals, s);
+            }
+            Map { .. } | MapRef { .. } => {
+                self.saw_hook_op = true;
+                e.for_each_child(&mut |c| self.walk(c, locals, s));
+            }
+            Construct { .. } | TypeCast { .. } => {
+                self.may_abstract = true;
+                e.for_each_child(&mut |c| self.walk(c, locals, s));
+            }
+            ExplicitParens(_)
             | StructRef { .. }
             | TupleRef { .. }
             | ArrayRef { .. }
             | ArraySlice { .. }
-            | MapRef { .. }
             | StructWith(_)
-            | Lambda(_)
-            | Builtin(_)
-            | TypeDef(_)
-            | TypeCast { .. }
             | Never { .. }
             | Any { .. }
             | Array { .. }
             | List { .. }
-            | Map { .. }
             | Tuple { .. }
             | Variant { .. }
-            | Construct { .. }
             | Struct(_)
-            | Select(_)
             | Qop { .. }
             | Rethrow(_)
             | OrNever(_)
-            | Catch(_)
-            | Deref(_)
             | Neg(_)
-            | BinOp { .. }
-            | Not { .. } => true,
-        };
-        let mut nothing = own;
-        e.for_each_child(&mut |c| nothing = nothing && writes_nothing(c));
-        nothing
-    })
+            | Not { .. } => e.for_each_child(&mut |c| self.walk(c, locals, s)),
+        });
+    }
+
+    fn read_name(
+        &mut self,
+        name: &ModPath,
+        locals: &[ArcStr],
+        s: &mut Summary,
+        check_types: bool,
+    ) {
+        if is_local_name(name, locals) {
+            return;
+        }
+        match self.env.lookup_bind(&self.scope, name) {
+            Ok(Some((_, bind))) => {
+                if self.detail == Detail::Ids {
+                    s.reads.ids.insert(bind.id);
+                }
+                if check_types && !bind.typ.is_function(&self.ctx.env) {
+                    if bind.typ.holds_abstract(&self.ctx.env)
+                        || bind.typ.holds_unknown(&self.ctx.env)
+                    {
+                        self.may_abstract = true;
+                    }
+                    if bind.typ.reaches_out(&self.ctx.env) {
+                        self.may_ref = true;
+                    }
+                }
+            }
+            Ok(None) | Err(_) => s.reads.all = true,
+        }
+    }
+
+    fn walk_inline_lambda(
+        &mut self,
+        lam: &crate::expr::LambdaExpr,
+        locals: &mut LPooled<Vec<ArcStr>>,
+        s: &mut Summary,
+    ) {
+        match &lam.body {
+            LambdaBody::Builtin(_) => s.opaque(),
+            LambdaBody::Expr(lbody) => {
+                let mark = locals.len();
+                for arg in lam.args.iter() {
+                    if let Some(d) = arg.kind.default() {
+                        self.walk(d, locals, s);
+                    }
+                    arg.pattern.with_names(&mut |n| locals.push(n.clone()));
+                }
+                self.walk(lbody, locals, s);
+                locals.truncate(mark);
+            }
+        }
+    }
+
+    fn walk_apply(
+        &mut self,
+        app: &crate::expr::ApplyExpr,
+        locals: &mut LPooled<Vec<ArcStr>>,
+        s: &mut Summary,
+    ) {
+        for (_, a) in app.args.iter() {
+            self.walk(a, locals, s);
+        }
+        let mut f = &*app.function;
+        loop {
+            match &f.kind {
+                ExprKind::ExplicitParens(inner) => f = inner,
+                ExprKind::BinOp {
+                    op: BinOp::Sample | BinOp::StrictSample | BinOp::BankedSample,
+                    lhs,
+                    rhs,
+                } => {
+                    self.walk(lhs, locals, s);
+                    f = rhs;
+                }
+                _ => break,
+            }
+        }
+        match &f.kind {
+            ExprKind::Lambda(lam) => self.walk_inline_lambda(lam, locals, s),
+            ExprKind::Builtin(_) => s.opaque(),
+            ExprKind::Ref { name } if !is_local_name(name, locals) => {
+                let Ok(Some((_, bind))) = self.env.lookup_bind(&self.scope, name) else {
+                    s.opaque();
+                    return;
+                };
+                if self.detail == Detail::Ids {
+                    s.reads.ids.insert(bind.id);
+                }
+                if self.ctx.env.trait_methods.contains_key(&bind.id)
+                    || self.ctx.var_written(bind.id)
+                {
+                    s.opaque();
+                    return;
+                }
+                let callee = self
+                    .ctx
+                    .bind_to_lambda
+                    .get(&bind.id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .or_else(|| {
+                        self.ctx
+                            .fn_forward_resolutions
+                            .get(&bind.id)
+                            .and_then(|lid| lambda_def(self.ctx, *lid))
+                    });
+                let Some(callee) = callee else {
+                    s.opaque();
+                    return;
+                };
+                let env = &self.ctx.env;
+                let cft = &callee.typ;
+                if cft.rtype.holds_abstract(env)
+                    || (cft.rtype.holds_unknown(env) && self.may_abstract)
+                {
+                    self.may_abstract = true;
+                }
+                if cft.rtype.reaches_out(env)
+                    || (cft.rtype.holds_unknown(env) && self.may_ref)
+                {
+                    self.may_ref = true;
+                }
+                match &callee.origin {
+                    DefOrigin::Runtime => s.opaque(),
+                    DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
+                        s.ordered |= self.ctx.builtin_ordered(bname);
+                        let reaches =
+                            cft.args.iter().any(|a| formal_reaches(cft, &a.typ, env))
+                                || cft
+                                    .vargs
+                                    .as_ref()
+                                    .is_some_and(|t| formal_reaches(cft, t, env));
+                        let hooks = cft.args.iter().any(|a| {
+                            a.typ.holds_abstract(env)
+                                || (a.typ.holds_unknown(env) && self.may_abstract)
+                        }) || cft.vargs.as_ref().is_some_and(|t| {
+                            t.holds_abstract(env)
+                                || (t.holds_unknown(env) && self.may_abstract)
+                        });
+                        if reaches || hooks {
+                            s.opaque();
+                        }
+                    }
+                    DefOrigin::Source { body: DefBody::Expr(_), .. } => {
+                        let pass_abstract = self.may_abstract
+                            && (cft.args.iter().any(|a| a.typ.holds_unknown(env))
+                                || cft
+                                    .vargs
+                                    .as_ref()
+                                    .is_some_and(|t| t.holds_unknown(env)));
+                        let pass_ref = self.may_ref
+                            && (cft.args.iter().any(|a| a.typ.holds_unknown(env))
+                                || cft
+                                    .vargs
+                                    .as_ref()
+                                    .is_some_and(|t| t.holds_unknown(env)));
+                        summarize_def(
+                            callee,
+                            None,
+                            pass_abstract,
+                            pass_ref,
+                            self.ctx,
+                            self.detail,
+                            self.seen,
+                            s,
+                        );
+                    }
+                    DefOrigin::Source {
+                        body: DefBody::Collection(intrinsic), ..
+                    } => {
+                        if matches!(intrinsic, CollectionIntrinsic::Map(_, Flavor::CMap))
+                        {
+                            self.saw_hook_op = true;
+                        }
+                        // A collection intrinsic invokes its function argument(s) over
+                        // element values; summarize any inline/known callback args.
+                        let mut pos = 0usize;
+                        let pos_formals: SmallVec<[&Type; 4]> = cft
+                            .args
+                            .iter()
+                            .filter(|a| a.is_positional())
+                            .map(|a| &a.typ)
+                            .collect();
+                        for (label, arg_expr) in app.args.iter() {
+                            let ftyp = match label {
+                                Some(l) => cft
+                                    .args
+                                    .iter()
+                                    .find(|a| a.label() == Some(l))
+                                    .map(|a| &a.typ),
+                                None => {
+                                    let t = pos_formals
+                                        .get(pos)
+                                        .copied()
+                                        .or(cft.vargs.as_ref());
+                                    pos += 1;
+                                    t
+                                }
+                            };
+                            if !ftyp.is_none_or(|t| formal_reaches(cft, t, env)) {
+                                continue;
+                            }
+                            let mut a = arg_expr;
+                            loop {
+                                match &a.kind {
+                                    ExprKind::ExplicitParens(inner) => a = inner,
+                                    ExprKind::BinOp {
+                                        op:
+                                            BinOp::Sample
+                                            | BinOp::StrictSample
+                                            | BinOp::BankedSample,
+                                        rhs,
+                                        ..
+                                    } => a = rhs,
+                                    _ => break,
+                                }
+                            }
+                            match &a.kind {
+                                ExprKind::Lambda(lam) => {
+                                    self.walk_inline_lambda(lam, locals, s)
+                                }
+                                ExprKind::Ref { name }
+                                    if !is_local_name(name, locals) =>
+                                {
+                                    let resolved = self
+                                        .env
+                                        .lookup_bind(&self.scope, name)
+                                        .ok()
+                                        .flatten()
+                                        .map(|(_, b)| b.id)
+                                        .filter(|id| {
+                                            !self.ctx.var_written(*id)
+                                                && !self
+                                                    .ctx
+                                                    .env
+                                                    .trait_methods
+                                                    .contains_key(id)
+                                        })
+                                        .and_then(|id| {
+                                            self.ctx
+                                                .bind_to_lambda
+                                                .get(&id)
+                                                .and_then(|v| {
+                                                    v.downcast_ref::<LambdaDef>()
+                                                })
+                                                .or_else(|| {
+                                                    self.ctx
+                                                        .fn_forward_resolutions
+                                                        .get(&id)
+                                                        .and_then(|lid| {
+                                                            lambda_def(self.ctx, *lid)
+                                                        })
+                                                })
+                                        });
+                                    match resolved {
+                                        Some(cb) => summarize_def(
+                                            cb,
+                                            None,
+                                            self.may_abstract,
+                                            self.may_ref,
+                                            self.ctx,
+                                            self.detail,
+                                            self.seen,
+                                            s,
+                                        ),
+                                        None => s.opaque(),
+                                    }
+                                }
+                                _ => s.opaque(),
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.walk(f, locals, s);
+                s.opaque();
+            }
+        }
+    }
 }
 
 /// The facts of the functions a builtin call is handed: each argument of
@@ -1265,6 +1722,7 @@ fn callback_facts(
         // caller's to judge
         let captured = |id: &BindId| match (unresolved.params)(*id) {
             true => LambdaFacts::PURE,
+            false if ctx.var_written(*id) => unresolved.facts,
             false => ctx
                 .fn_forward_resolutions
                 .get(id)
@@ -1292,26 +1750,14 @@ fn callback_facts(
 }
 
 /// The definition a function argument `n` is: a lambda literal, bare or
-/// sampled (a seq step's inline callback), or a binding resolved to one.
+/// sampled (a seq step's inline callback), or an unwritten binding
+/// resolved to one.
 fn handed_def<'a>(n: &'a Node, ctx: &'a CompileCtx) -> Option<&'a LambdaDef> {
     if let Some(l) = lambda_literal(n) {
         return l.def_value().downcast_ref::<LambdaDef>();
     }
     let lid = match n.view() {
-        // CR claude for claude: [bug/medium] `bind_to_lambda` keeps a binding's first
-        // lambda when a `<-` writes the binding, and the call site's readers of the
-        // table (`static_builtin`, `fn_arg_identity`, `Bind::aliased_lambda`) ask
-        // `CompileCtx::rebinds` before trusting it; this one does not. A builtin handed
-        // a written function variable is so judged by the variable's first value: `seq
-        // go { filter(5, cb); let s = b; s }`, with `cb` rewritten to a lambda that
-        // writes `b`, is planned "reads all, writes nothing", the next step enters in
-        // the same cycle and reads the old `b` (0, where the twin whose `cb` is never
-        // written prints 5). A `seqq` capture of `b` stays the queued snapshot the same
-        // way. Return `None` for a binding `CompileCtx::var_written` names, so the call
-        // is opaque. probe:
-        // design/review-2026-11-16/repro/c-analysis-branch-seq-written-callback.gx
-        // (c-analysis-branch-04)
-        NodeView::Ref(r) => ctx
+        NodeView::Ref(r) if !ctx.var_written(r.id) => ctx
             .bind_to_lambda
             .get(&r.id)
             .and_then(|v| v.downcast_ref::<LambdaDef>())
@@ -1351,27 +1797,18 @@ fn callee_own_facts(
             ids.iter().for_each(|iid| pending(*iid));
             return LambdaFacts::PURE;
         }
-        // CR claude for claude: [bug/medium] A call with no static target through a
-        // binding a `<-` writes takes the facts of the binding's first lambda here,
-        // which `bind_to_lambda` still names, so its caller is inferred by a function
-        // the variable may no longer hold. `#[sync] let g = |n| f(n)` passes while `f
-        // <- .. ~ |n| throttle(..)` makes `g` async at run time, and `#[pure]` passes
-        // over a `count` the same way; with `f` async from its `let` the same `g` is
-        // refused, and nothing is reported when the write lands. `callee_def` reads the
-        // table the same way. Answer `unresolved` where `CompileCtx::var_written` holds
-        // of the binding. probe:
-        // design/review-2026-11-16/repro/c-analysis-branch-sync-written-callee.gx
-        // (c-analysis-branch-05)
-        if let Some(d) =
-            ctx.bind_to_lambda.get(&r.id).and_then(|v| v.downcast_ref::<LambdaDef>())
-        {
-            return of_def(d.id);
-        }
-        if let Some(lid) = ctx.fn_forward_resolutions.get(&r.id) {
-            return of_def(*lid);
-        }
-        if let Some(info) = ctx.builtin_binding(r.id) {
-            return ctx.builtin_effect(info.name.as_str()).facts();
+        if !ctx.var_written(r.id) {
+            if let Some(d) =
+                ctx.bind_to_lambda.get(&r.id).and_then(|v| v.downcast_ref::<LambdaDef>())
+            {
+                return of_def(d.id);
+            }
+            if let Some(lid) = ctx.fn_forward_resolutions.get(&r.id) {
+                return of_def(*lid);
+            }
+            if let Some(info) = ctx.builtin_binding(r.id) {
+                return ctx.builtin_effect(info.name.as_str()).facts();
+            }
         }
     }
     if gxdbg_effect() {
@@ -1856,21 +2293,9 @@ fn own_access(
                 }
                 Some(ApplyView::BuiltIn(name)) if current || cs.bound_statically() => {
                     s.ordered |= ctx.builtin_ordered(name);
-                    let reach = builtin_reach(cs, ctx);
-                    if reach != Reach::Nothing && gxdbg_seqplan() {
-                        let what = match reach {
-                            Reach::Reads => "reading",
-                            _ => "opaque",
-                        };
-                        eprintln!("SEQPLAN   {what} builtin {}", cs.fnode().spec());
-                    }
-                    match reach {
-                        Reach::Nothing => (),
-                        Reach::Reads => {
-                            s.reads.all = true;
-                            s.ordered = true;
-                        }
-                        Reach::All => s.opaque(),
+                    builtin_access(cs, ctx, detail, s);
+                    if (s.reads.all || s.writes.all) && gxdbg_seqplan() {
+                        eprintln!("SEQPLAN   opaque builtin {}", cs.fnode().spec());
                     }
                     return;
                 }
