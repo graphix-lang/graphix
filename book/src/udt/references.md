@@ -90,7 +90,7 @@ reference, made with `&mut` and typed `&mut T`. Consider,
 let f = |x: &mut i64| *x <- once(*x) + 1;
 let v = 0;
 f(&mut v);
-println("[v]")
+v
 ```
 
 Running this program will output,
