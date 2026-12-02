@@ -54,27 +54,6 @@ pub(super) struct TailRebind {
     pub(super) source: CompositeSource,
 }
 
-/// Resolve a tail-rebind target slot's `ValueVar` among the params
-/// (the locals below `mark`), by BindId first: a carried formal and a
-/// capture can share a basename, and a name-only lookup finds the
-/// later-bound capture.
-fn lookup_slot(
-    env: &JitEnv,
-    mark: usize,
-    slot: &kernel_abi::KernelParam,
-    id: Option<BindId>,
-) -> Option<ValueVar> {
-    let params = &env.locals[..mark];
-    let by_id = id.and_then(|id| params.iter().rev().find(|l| l.bind_id == Some(id)));
-    by_id
-        .or_else(|| {
-            params.iter().rev().find(|l| {
-                (slot.bind_id.is_none() || l.bind_id.is_none()) && l.name == slot.name
-            })
-        })
-        .map(|l| l.words)
-}
-
 /// The rebind-and-jump core of a self tail-call. Rebinds the leading
 /// formal slots, writing both the payload and the disc (the
 /// terminating arm returns a formal, whose disc must be the last
@@ -91,6 +70,7 @@ pub(super) fn emit_tail_rebind_jump(
         anyhow!("kernel malformed: TailCall in kernel without has_tail_loop")
     })?;
     let slots = ctx.tail.call_slots;
+    debug_assert_eq!(ctx.tail.param_mark, slots.len());
     debug_assert!(rebinds.len() <= slots.len());
     // Every new value is owned before any old one drops: a Borrowed new
     // value may be another formal's old payload.
@@ -98,28 +78,16 @@ pub(super) fn emit_tail_rebind_jump(
         SmallVec::new();
     for r in rebinds {
         let slot = &slots[r.slot];
-        let id = param_id(ctx.tail.params, slot.bind_id);
-        // CR claude for claude: [bug/critical] A tail loop rebinds a formal whose
-        // pattern binds nothing into whatever capture shares its declared name.
-        // lowering::formal_slots names a `_` formal after the declared fn type's
-        // parameter and gives it no bind id, so lookup_slot falls back to a name search
-        // over the params from the end, where the captures sit after the formals. The
-        // rebind then drops the capture under the formal's kind and defines it with the
-        // new argument. `let a = 100; let rec f: fn(a: i64, n: i64) -> i64 = |_, n|
-        // select n { 0 => a, k => f(k * 1000, k - 1) }` gives 1000 fused and 100
-        // node-walked
-        // (design/review-2026-11-16/repro/f-call-flow-tail-rebind-capture-name.gx).
-        // With the formal declared `a: string`, the i64 capture is dropped as an ArcStr
-        // and the run aborts; a release build frees a wild pointer. Fix:
-        // compile_into_function binds the params first, in KernelSig::params order, so
-        // take `env.locals[r.slot]` and delete lookup_slot's id and name search; pin
-        // both programs in lang::fusion. probe:
-        // design/review-2026-11-16/repro/f-call-flow-tail-rebind-capture-drop.gx
-        // (f-call-flow-01)
-        let vv = lookup_slot(env, ctx.tail.param_mark, slot, id)
+        // compile_into_function binds KernelSig::params first in slot order.
+        let local = env
+            .locals
+            .get(r.slot)
+            .filter(|_| r.slot < ctx.tail.param_mark)
             .ok_or_else(|| anyhow!("TailCall: slot `{}` not in env", slot.name))?;
-        let borrowed = r.source == CompositeSource::Borrowed;
         let kind = LocalKind::of_param(&slot.kind);
+        debug_assert_eq!(local.kind, kind);
+        let vv = local.words;
+        let borrowed = r.source == CompositeSource::Borrowed;
         let (disc, payload) = match kind {
             LocalKind::Scalar(_) | LocalKind::String => (r.val.disc, r.val.payload),
             LocalKind::Composite => {

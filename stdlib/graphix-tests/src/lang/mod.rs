@@ -8,6 +8,7 @@ mod block_types;
 mod byref;
 mod cast_trait;
 mod collection;
+pub mod cr_compiler_fusion;
 mod datetime;
 mod delivery;
 mod dense_deltas;

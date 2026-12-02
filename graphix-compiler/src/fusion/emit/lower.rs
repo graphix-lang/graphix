@@ -160,7 +160,6 @@ pub(super) fn compile_into_function<'a>(
             loop_head: loop_head.map(|(head, _)| head),
             param_mark,
             call_slots: &kernel.params,
-            params: spec.params,
             tail_scrut_stale_acc,
         },
         born_flag,
@@ -521,8 +520,6 @@ pub(super) struct TailCtx<'a> {
     pub(super) param_mark: usize,
     /// The params a tail-call rebinds, by slot index.
     pub(super) call_slots: &'a [kernel_abi::KernelParam],
-    /// The body's own ids for the params' ([`BodySpec::params`]).
-    pub(super) params: &'a [(BindId, BindId)],
     /// The fold of every tail-position select scrutinee and consulted
     /// guard on the executed path (`body::CONSUMED_NONE`: STALE ANDs,
     /// MOVED ORs); `emit_kernel_return` folds it into the returned disc.
