@@ -617,4 +617,27 @@ mod test {
         }"#,
         graphix_package_core::testing::prints(r#"["17280000.000000001", true, true]"#)
     );
+
+    graphix_package_core::run!(
+        abstract_cast_form_inside_uses_instantiation_impl,
+        r#"{
+            type Inner = Abstract<i64>;
+            impl Cast for Inner {};
+            type Box<'a> = Abstract<'a>;
+            impl Cast for Box<Array<Inner>> {
+                let to_value = |b| b.0;
+                let from_value = |v| select cast<Array<Inner>>(v) {
+                    error as e => e,
+                    a => Box(a)
+                }
+            };
+            impl Cast for Box<Inner> {};
+            let j = json::write_str(Box([Inner(5), Inner(6)]))$;
+            let r: Box<Array<Inner>> = json::read(j)$;
+            let a = (r.0)[0]$;
+            let b = (r.0)[1]$;
+            (j, a.0, b.0)
+        }"#,
+        graphix_package_core::testing::prints(r#"["{\"Box\":[5,6]}", i64:5, i64:6]"#)
+    );
 }

@@ -713,11 +713,11 @@ fn data_of(env: &Env, v: &Value, depth: usize) -> Result<(Option<Type>, Value)> 
     })
 }
 
-/// The form the data of a text's abstract value of type `id` is written
-/// in: as its reader reads it, text where it reads the representation,
+/// The form the data of a text's abstract value of type `id` at `params` is
+/// written in: as its reader reads it, text where it reads the representation,
 /// else data, which `from_value` casts.
-fn form_inside(env: &Env, id: AbstractId) -> Form {
-    match env.read_as_representation(id) {
+fn form_inside(env: &Env, id: AbstractId, params: &triomphe::Arc<[Type]>) -> Form {
+    match env.read_as_representation_type(id, params) {
         true => Form::Text,
         false => Form::Data,
     }
@@ -753,7 +753,7 @@ fn written<'a>(
                 }
                 match abstract_value::get(&g.payload) {
                     Some(p) => {
-                        form = form_inside(env, p.id);
+                        form = form_inside(env, p.id, &p.params);
                         data_of(env, &g.payload, depth)?
                     }
                     None => (g.params.first().cloned(), g.payload.clone()),
@@ -761,7 +761,7 @@ fn written<'a>(
             }
             (Form::Text, g) => {
                 let wrapper = g.map(|g| g.name.clone());
-                let form = g.map_or(Form::Text, |g| form_inside(env, g.id));
+                let form = g.map_or(Form::Text, |g| form_inside(env, g.id, &g.params));
                 let (t, d) = data_of(env, &v, depth)?;
                 return Ok(Written { t, v: Cow::Owned(d), wrapper, form });
             }
