@@ -70,27 +70,46 @@ def rust_line_states(lines):
     return states
 
 
-# CR claude for claude: [bug/low] A CR anchored at a markdown table row is inserted
-# between rows. An HTML block ends a GFM table, so mdbook renders every row below the
-# comment as a paragraph of literal pipes; this affects book pages, bench/README.md and
-# design docs with tables. Fix: give table lines (a `|` line followed by a `|---|`
-# delimiter row, and the `|` lines after it) a ('table', header_line) state, so the CR
-# moves above the table header as it does above a code fence. probe:
-# design/review-2026-11-16/repro/ide-tooling-insert-crs-md-table.sh (ide-tooling-03)
+TABLE_DELIM = re.compile(
+    r'^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$'
+)
+
+
 def md_line_states(lines):
     """For each line, ('fence', open_line) inside a code fence, ('front',
-    last_line) inside front matter (the CR goes below it), else None."""
-    states, fence = [], None
+    last_line) inside front matter (the CR goes below it), ('table',
+    header_line) on a GFM table row (the CR goes above the table), else None."""
+    states, fence, table = [], None, None
     front = lines[:1] == ['---'] and next((i for i in range(1, len(lines)) if lines[i].strip() == '---'), None)
     for ln, line in enumerate(lines):
         if front and ln <= front:
             states.append(('front', front + 1)); continue
-        states.append(None if fence is None else ('fence', fence))
         t = line.lstrip()
-        if t.startswith('```') and fence is None and '`' in t.lstrip('`'):
-            continue  # ```code``` on one line is inline code, not a fence
-        if t.startswith(('```', '~~~')):
-            fence = ln if fence is None else None
+        is_fence = (
+            (t.startswith('```') and not (fence is None and '`' in t.lstrip('`')))
+            or t.startswith('~~~')
+        )
+        if fence is not None:
+            states.append(('fence', fence))
+            if is_fence:
+                fence = None
+            continue
+        if is_fence:
+            table = None
+            states.append(None)
+            fence = ln
+            continue
+        if table is not None:
+            if line.strip() and '|' in line and not t.startswith('#'):
+                states.append(('table', table))
+                continue
+            table = None
+        if ('|' in line and not t.startswith('#') and ln + 1 < len(lines)
+                and TABLE_DELIM.match(lines[ln + 1])):
+            table = ln
+            states.append(('table', ln))
+        else:
+            states.append(None)
     return states
 
 

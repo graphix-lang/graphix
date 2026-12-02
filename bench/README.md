@@ -96,7 +96,7 @@ with `GRAPHIX_PAR=off`:
 | `tail_sum`        | 0.16 ms  | 2.47 s    | 15368x  | 0.16 ms     |
 | `mandelbrot`      | 0.52 ms  | 5.73 s    | 11025x  | 0.80 ms     |
 | `leibniz_pi`      | 0.60 ms  | 3.56 s    | 5931x   | 0.49 ms     |
-| `fold_floatmath`  | 2.20 ms  | 3.27 s    | 1487x   | 2.20 ms     |
+| `fold_floatmath`  | 0.30 ms  | 1.70 s    | 5607x   | 0.30 ms     |
 | `filter_fold`     | 3.17 ms  | 1.98 s    | 626x    | 3.32 ms     |
 | `fold_sum`        | 2.19 ms  | 1.29 s    | 592x    | 2.74 ms     |
 | `symbolic`        | 16.8 ms  | 8.26 s    | 491x    | 9.79 ms     |

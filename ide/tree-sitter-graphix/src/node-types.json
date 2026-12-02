@@ -8666,10 +8666,6 @@
           "named": true
         },
         {
-          "type": "binary_expression",
-          "named": true
-        },
-        {
           "type": "block",
           "named": true
         },
@@ -8775,10 +8771,6 @@
         },
         {
           "type": "type_ascription",
-          "named": true
-        },
-        {
-          "type": "unary_expression",
           "named": true
         },
         {
@@ -9432,10 +9424,6 @@
           "named": true
         },
         {
-          "type": "binary_expression",
-          "named": true
-        },
-        {
           "type": "block",
           "named": true
         },
@@ -9541,10 +9529,6 @@
         },
         {
           "type": "type_ascription",
-          "named": true
-        },
-        {
-          "type": "unary_expression",
           "named": true
         },
         {

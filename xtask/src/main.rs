@@ -80,7 +80,7 @@ fn main() -> Result<ExitCode> {
         None => (rest, &[][..]),
     };
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let Some(binaries) = build(&cargo, cargo_args)? else {
+    let Some((binaries, has_lib)) = build(&cargo, cargo_args)? else {
         return Ok(ExitCode::FAILURE);
     };
     let times_path = binaries
@@ -92,19 +92,14 @@ fn main() -> Result<ExitCode> {
         .iter()
         .map(|b| (last.get(&b.label).copied(), b.job(bin_args, &library_path)))
         .collect();
-    // CR claude for claude: [bug/low] The doc job receives every cargo arg, so `cargo
-    // xtest --test shared`, `--lib`, `--bins` or `-p` of a package without a library
-    // makes cargo refuse --doc ("can't mix --doc with other target selecting options" /
-    // "no library targets found in package"). xtest then reports a failed `doc tests`
-    // binary and exits 1 though every selected test passed. Fix: add the doc job only
-    // when cargo_args hold no target selector and the --no-run build produced a lib
-    // artifact. Found by reading; not run. (ide-tooling-04)
-    let mut doc = Command::new(&cargo);
-    doc.arg("test").arg("--doc").args(cargo_args).arg("--").args(bin_args);
-    jobs.push((
-        last.get("doc tests").copied(),
-        Job { label: "doc tests".into(), command: doc },
-    ));
+    if has_lib && !has_target_selector(cargo_args) {
+        let mut doc = Command::new(&cargo);
+        doc.arg("test").arg("--doc").args(cargo_args).arg("--").args(bin_args);
+        jobs.push((
+            last.get("doc tests").copied(),
+            Job { label: "doc tests".into(), command: doc },
+        ));
+    }
     // a binary the last run did not time may be the longest: it goes first
     jobs.sort_by(|(a, _), (b, _)| {
         b.unwrap_or(f64::MAX).total_cmp(&a.unwrap_or(f64::MAX))
@@ -195,9 +190,47 @@ impl Binary {
     }
 }
 
+/// Whether `cargo_args` include a target-selecting option that cannot be
+/// combined with `--doc`.
+fn has_target_selector(cargo_args: &[String]) -> bool {
+    cargo_args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--lib"
+                | "--bins"
+                | "--bin"
+                | "--examples"
+                | "--example"
+                | "--tests"
+                | "--test"
+                | "--benches"
+                | "--bench"
+                | "--all-targets"
+                | "--doc"
+        ) || a.starts_with("--bin=")
+            || a.starts_with("--example=")
+            || a.starts_with("--test=")
+            || a.starts_with("--bench=")
+    })
+}
+
+fn is_lib_artifact(m: &Json) -> bool {
+    m["target"]["kind"].as_array().is_some_and(|kinds| {
+        kinds.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")
+            )
+        })
+    })
+}
+
 /// Build the test binaries, cargo's diagnostics on stderr; `None` when the
 /// build failed.
-fn build(cargo: &std::ffi::OsStr, cargo_args: &[String]) -> Result<Option<Vec<Binary>>> {
+fn build(
+    cargo: &std::ffi::OsStr,
+    cargo_args: &[String],
+) -> Result<Option<(Vec<Binary>, bool)>> {
     let mut child = Command::new(cargo)
         .args(["test", "--no-run", "--message-format=json-render-diagnostics"])
         .args(cargo_args)
@@ -205,12 +238,16 @@ fn build(cargo: &std::ffi::OsStr, cargo_args: &[String]) -> Result<Option<Vec<Bi
         .spawn()
         .context("cargo")?;
     let mut binaries = Vec::new();
+    let mut has_lib = false;
     let stdout = child.stdout.take().context("cargo's stdout")?;
     for line in BufReader::new(stdout).lines() {
         let line = line?;
         let Ok(m) = serde_json::from_str::<Json>(&line) else { continue };
         match m["reason"].as_str() {
             Some("compiler-artifact") if m["profile"]["test"] == true => {
+                if is_lib_artifact(&m) {
+                    has_lib = true;
+                }
                 let Some(exe) = m["executable"].as_str() else { continue };
                 let target = m["target"]["name"].as_str().unwrap_or("?");
                 let kind = m["target"]["kind"][0].as_str().unwrap_or("?");
@@ -234,7 +271,7 @@ fn build(cargo: &std::ffi::OsStr, cargo_args: &[String]) -> Result<Option<Vec<Bi
             _ => (),
         }
     }
-    Ok(child.wait()?.success().then_some(binaries))
+    Ok(child.wait()?.success().then_some((binaries, has_lib)))
 }
 
 /// A package's name and version from its id: `path+file:///…/dir#name@1.0`, or
@@ -330,4 +367,45 @@ fn run(jobs: Vec<Job>, limit: usize) -> Vec<Done> {
         done.push(d);
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_target_selector, is_lib_artifact};
+    use serde_json::json;
+
+    #[test]
+    fn target_selector_detection() {
+        let s = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(!has_target_selector(&s(&[])));
+        assert!(!has_target_selector(&s(&["-p", "graphix-types", "--features", "foo"])));
+        for args in [
+            &["--lib"][..],
+            &["--bins"][..],
+            &["--bin", "graphix"][..],
+            &["--bin=graphix"][..],
+            &["--test", "shared"][..],
+            &["--test=shared"][..],
+            &["--tests"][..],
+            &["--examples"][..],
+            &["--example", "gxfmt"][..],
+            &["--example=gxfmt"][..],
+            &["--benches"][..],
+            &["--bench", "foo"][..],
+            &["--bench=foo"][..],
+            &["--all-targets"][..],
+            &["--doc"][..],
+        ] {
+            assert!(has_target_selector(&s(args)), "expected selector in {args:?}");
+        }
+    }
+
+    #[test]
+    fn lib_artifact_detection() {
+        assert!(is_lib_artifact(&json!({"target": {"kind": ["lib"]}})));
+        assert!(is_lib_artifact(&json!({"target": {"kind": ["proc-macro"]}})));
+        assert!(is_lib_artifact(&json!({"target": {"kind": ["rlib"]}})));
+        assert!(!is_lib_artifact(&json!({"target": {"kind": ["bin"]}})));
+        assert!(!is_lib_artifact(&json!({"target": {"kind": ["test"]}})));
+    }
 }

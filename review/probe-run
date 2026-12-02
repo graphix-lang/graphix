@@ -14,21 +14,13 @@ if [ ! -f "$UNIT" ]; then
   systemctl --user daemon-reload; systemctl --user start review-probes.slice
 fi
 SL=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/review.slice/review-probes.slice
-kills() { awk '$1=="oom_kill"{print $2}' "$1" 2>/dev/null || echo 0; }
-b=$(kills $SL/memory.events); bl=$(kills $SL/memory.events.local)
+ev() { awk -v k="$1" '$1==k{print $2}' "$2" 2>/dev/null || echo 0; }
+b=$(ev oom_kill "$SL/memory.events"); bl=$(ev oom "$SL/memory.events.local")
 systemd-run --user --scope --quiet --collect --slice=review-probes.slice \
   -p MemoryMax=$CAP -p MemorySwapMax=0 -p OOMPolicy=continue -- /usr/bin/setpriv --pdeathsig KILL -- "$REAL" "$@"
 rc=$?
-a=$(kills $SL/memory.events); al=$(kills $SL/memory.events.local)
+a=$(ev oom_kill "$SL/memory.events"); al=$(ev oom "$SL/memory.events.local")
 if [ "$rc" -eq 137 ] && [ "$a" != "$b" ]; then
-  # CR claude for claude: [bug/medium] This branch can never be taken, so a shared-pool
-  # OOM is reported as the run blowing its own cap. The kernel counts oom_kill locally
-  # on the victim's cgroup (the run's scope), never on review-probes.slice, which holds
-  # no processes; the pool's own limit shows in the slice's LOCAL `oom`/`max` counters.
-  # A reviewer whose reasonable probe was killed because other probes filled the 40G
-  # pool is then told the program ran away and that this is a finding. Fix: compare the
-  # slice's memory.events.local `oom` before and after, instead of `oom_kill`. probe:
-  # design/review-2026-11-16/repro/ide-tooling-probe-run-pool-oom.sh (ide-tooling-02)
   if [ "$al" != "$bl" ]; then
     why="the shared $POOL probe pool ran out (several probes at once, maybe not this one's fault): rerun it alone"
   else

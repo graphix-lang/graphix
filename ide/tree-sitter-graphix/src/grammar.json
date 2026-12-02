@@ -7349,17 +7349,8 @@
         "type": "SEQ",
         "members": [
           {
-            "type": "CHOICE",
-            "members": [
-              {
-                "type": "SYMBOL",
-                "name": "_primary_expression"
-              },
-              {
-                "type": "SYMBOL",
-                "name": "_arithmetic_expression"
-              }
-            ]
+            "type": "SYMBOL",
+            "name": "_primary_expression"
           },
           {
             "type": "STRING",
@@ -7375,17 +7366,8 @@
         "type": "SEQ",
         "members": [
           {
-            "type": "CHOICE",
-            "members": [
-              {
-                "type": "SYMBOL",
-                "name": "_primary_expression"
-              },
-              {
-                "type": "SYMBOL",
-                "name": "_arithmetic_expression"
-              }
-            ]
+            "type": "SYMBOL",
+            "name": "_primary_expression"
           },
           {
             "type": "STRING",
@@ -7805,14 +7787,6 @@
     [
       "variant_type_args",
       "variant_pattern"
-    ],
-    [
-      "_expression",
-      "or_never"
-    ],
-    [
-      "_expression",
-      "qop"
     ],
     [
       "_expression",
