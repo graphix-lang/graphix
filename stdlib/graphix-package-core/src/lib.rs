@@ -2422,17 +2422,6 @@ impl<T> CachedArgs<T> {
             }
             // a bottom eval already gave over these slots stands
             Some(_) if cached.evaluated.0 => last_result.ride(),
-            // CR claude for eric: [doc-drift/low] This arm evaluates once over standing
-            // arguments for every effect class, so a `Sync` builtin on this wrapper
-            // (the stdio handles, `http::client`, `http::default_client`, the db cursor
-            // constructors) has a value in an arm entered after the first cycle:
-            // `sys::io::stdout(null)` there stands a handle where `count(null)` gives
-            // nothing. bind_driven_bodies.md rule 5 says every `Sync` builtin gives
-            // nothing until an input fires and that `EFFECT` is the split. Either ride
-            // here when `!of_args`, or state in the doc that these constructors stand
-            // their value at entry. probe:
-            // design/review-2026-11-16/repro/x-sleep-wake-sync-ctor-in-late-arm.gx
-            // (x-sleep-wake-07)
             Some(t) => {
                 // Nothing to re-surface yet: compute the value once to
                 // establish the value channel, quiet.
