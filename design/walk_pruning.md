@@ -58,14 +58,15 @@ skipped call.
 
 Each boundary is a `BoundaryRef` (`graphix-compiler/src/prune.rs`), an
 `Arc` holding its parent boundary, an atomic `stamp` (the last cycle it
-was marked), and an atomic `visited` stamp (the last cycle a walk reached
-it, skipped or not). No slab is used, so compiling makes boundaries
-without reaching the runtime and no boundary is reused.
+was marked), an atomic `visited` stamp (the last cycle a walk reached
+it, skipped or not), and an atomic `dormant` flag. No slab is used, so
+compiling makes boundaries without reaching the runtime and no boundary
+is reused.
 
 A boundary is dirty in cycle `c` iff `stamp == c` (`RtView::dirty`).
 Marking stamps the boundary and walks up its parents, stopping at the
-first ancestor already stamped in `c`, so marking is O(new ancestors) and
-a cycle needs no clear pass.
+first ancestor already stamped in `c` or marked dormant, so marking is
+O(new ancestors) and a cycle needs no clear pass.
 
 The current boundary is tracked by traversal: `CompileCtx::boundary` and
 `ExecCtx::boundary` are set by `in_boundary` around every traversal of a
@@ -106,7 +107,7 @@ A boundary runs in cycle `c` when:
    same branch is marked (`design/parallel_eval.md`). Nodes publish
    through `ExecCtx::publish`/`try_publish` rather than inserting into
    `event.variables` directly (`Event::variables` remains `pub` for
-   `PatternNode::bind_tentative` and `wake::inject`).
+   `wake::inject` and `SeqMachine`'s same-cycle `pc` handoff).
 2. **The view is not `Cycle`.** `Birth`, `Step`, and `Wake` views never
    skip a boundary.
 3. **Polled shared state changed.** Error handlers record the boundaries
@@ -118,10 +119,16 @@ A boundary runs in cycle `c` when:
 ## Sleep and wake
 
 Registration covers every node a statement holds, selected or not. A
-sleeping arm's reads are registered against the arm's boundary, whose
-ancestors include the select's boundary, so a fire marks the select's
-boundary and the select runs. The arm boundary itself is stamped and not
-walked while asleep; when it wakes it runs under `Wake` regardless.
+tracker-less body select (`!seq_world(flags)`) marks every untaken or
+deselected arm's body boundary dormant (`BoundaryRef::set_dormant(true)`
+at construction, `deselect`, `sleep`, and `reset_for_reuse`) and clears
+it before running the arm. `BoundaryRef::mark` stamps a dormant boundary
+and stops climbing to its parent, so fires read only by sleeping arms
+never mark the enclosing select, statement, or collection slot (keeping
+`skip_idle_slot` active); when an arm wakes it runs under `Wake`
+regardless. Guards and seq-world selects (which track sleeping arms'
+fires) stay non-dormant so their reads keep climbing to the select's
+boundary.
 
 ## Order within a cycle
 
@@ -173,8 +180,9 @@ only walks a boundary with the same result as the serial walk.
   default): `off` walks every boundary; `audit` walks every boundary and
   panics where a boundary it would have skipped delivered anything other
   than its ridden resident, published an entry that fires or differs from
-  the store, or queued a runtime call (run on a branch of its own,
-  `branch::alone`, whose log catches queued effects).
+  the store, mutated a store entry or reference path, or queued a runtime
+  call (run on a branch of its own, `branch::alone_audited`, which
+  compares against the pre-branch parent view and catches queued effects).
 - **Fuzzer**: `Pair::Prune` compares the pruned node-walk with
   `Mode::Unpruned`, per-cycle trace, bit for bit; the other pairs run
   pruned.
@@ -198,7 +206,7 @@ boundary from the traversal (`CompileCtx`/`ExecCtx::boundary`, set by
 every `Prune` method and copied into the compile view by `ExecCtx`'s
 `DerefMut`; discards and pending references keep theirs). Every
 this-cycle write marks its readers' boundaries and their ancestors: a
-stamped `store_insert` or a standing `store_insert_standing` (except a
+stamped `store_insert` or a standing `store_insert_standing_var` (except a
 guard's bind of the leaves it held at the select's last run,
 `store_restand_var`), `notify_set`, `ExecCtx::publish`/`try_publish`
 (never `event.variables.insert` from a node), and the cycle's deliveries;
