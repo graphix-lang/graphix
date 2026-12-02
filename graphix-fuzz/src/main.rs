@@ -310,17 +310,541 @@ fn takes_path(cmd: &str) -> bool {
     matches!(cmd, "check" | "run" | "minimize")
 }
 
+/// Parse `[n] [seed]` positional arguments starting at `args[2]`.
+fn parse_count_seed(
+    args: &[String],
+    default_n: usize,
+    default_seed: u64,
+) -> (usize, u64) {
+    let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(default_n);
+    let seed = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(default_seed);
+    (n, seed)
+}
+
+fn gen_one(rng: &mut graphix_fuzz::mutate::Rng, reactive: bool) -> String {
+    if reactive {
+        graphix_fuzz::generate::reactive::gen_reactive_program(rng)
+    } else {
+        graphix_fuzz::generate::gen_program(rng)
+    }
+}
+
+/// The regression corpus by name, followed by `n` generated subjects.
+fn corpus_and_generated(n: usize, seed: u64, reactive: bool) -> Vec<(String, String)> {
+    let mut rng = graphix_fuzz::mutate::Rng::new(seed);
+    graphix_fuzz::corpus::REGRESSION_CORPUS
+        .iter()
+        .map(|(name, prog)| (name.to_string(), prog.to_string()))
+        .chain((0..n).map(|i| (format!("gen#{i}"), gen_one(&mut rng, reactive))))
+        .collect()
+}
+
+/// Generator health: compile rate + reject reasons; the generator is
+/// type-correct by construction.
+async fn cmd_gen_check(args: &[String], reactive: bool) -> ExitCode {
+    let (n, seed) = parse_count_seed(args, 500, 1);
+    let progs: Vec<String> = {
+        let mut rng = graphix_fuzz::mutate::Rng::new(seed);
+        (0..n).map(|_| gen_one(&mut rng, reactive)).collect()
+    };
+    let par = std::thread::available_parallelism().map(|n| n.get() * 2).unwrap_or(8);
+    let mut compiled = 0usize;
+    let mut rejects: std::collections::BTreeMap<String, (usize, String)> =
+        std::collections::BTreeMap::new();
+    let dump_dir = std::env::var_os("GRAPHIX_FUZZ_DUMP_REJECTS");
+    let mut ok = vec![false; progs.len()];
+    let job = |i: usize| {
+        let p = progs[i].clone();
+        async move { graphix_fuzz::compile_program(&p, Mode::Interp).await }
+    };
+    graphix_fuzz::windowed(n, par, job, |i, res| {
+        let res = res.expect("worker panicked under abort-on-panic hook");
+        match res {
+            None => {
+                compiled += 1;
+                ok[i] = true;
+            }
+            Some(err) => {
+                if let Some(dir) = &dump_dir {
+                    let p = std::path::Path::new(dir).join(format!("reject_{i:06}.gx"));
+                    let body = format!(
+                        "{}\n// gen-check reject:\n// {}\n",
+                        progs[i],
+                        err.replace('\n', "\n// ")
+                    );
+                    let _ = std::fs::write(p, body);
+                }
+                rejects
+                    .entry(reject_key(&err))
+                    .or_insert_with(|| (0, progs[i].clone()))
+                    .0 += 1;
+            }
+        }
+    })
+    .await;
+    let rate = compiled as f64 * 100.0 / n as f64;
+    println!("gen-check: seed={seed}: {compiled}/{n} compiled ({rate:.1}%)");
+    feature_report(&progs, &ok, false);
+    let mut buckets: Vec<(usize, String, String)> =
+        rejects.into_iter().map(|(k, (c, ex))| (c, k, ex)).collect();
+    buckets.sort_by(|a, b| b.0.cmp(&a.0));
+    for (count, msg, example) in buckets.iter().take(15) {
+        println!("  {count:>4}  {msg}");
+        println!("        e.g. {example}");
+    }
+    if buckets.len() > 15 {
+        println!("  … {} more reject buckets", buckets.len() - 15);
+    }
+    if rate < GEN_CHECK_FLOOR {
+        println!("gen-check: below the {GEN_CHECK_FLOOR}% floor");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Record every pin's verdict, retrying each untrusted one alone.
+async fn cmd_regress_bless(orig_cwd: &std::path::Path) -> ExitCode {
+    let r = regress(true).await;
+    if !r.regressions.is_empty() {
+        eprintln!(
+            "regress --bless: {} pin(s) regress; fix them before blessing, or \
+             their rows would be dropped",
+            r.regressions.len()
+        );
+        return ExitCode::FAILURE;
+    }
+    let out: String = r.verdicts.iter().map(|(n, v)| format!("{v}\t{n}\n")).collect();
+    let path = orig_cwd.join("graphix-fuzz/outcome.manifest");
+    std::fs::write(&path, out).unwrap_or_else(|e| {
+        panic!("writing {} (run from the repo root): {e}", path.display())
+    });
+    println!("regress: blessed {} verdicts — rebuild to embed", r.verdicts.len());
+    ExitCode::SUCCESS
+}
+
+/// RSS leak lane: check each witness first, then run under both modes on the
+/// given shell binary and require the fused RSS slope within headroom of the
+/// interp slope. Linux only (`/proc`).
+fn cmd_leakcheck(args: &[String]) -> Result<ExitCode> {
+    let Some(bin) = args.get(2).cloned() else {
+        eprintln!("usage: graphix-fuzz leakcheck <graphix-bin> [secs]");
+        return Ok(ExitCode::from(2));
+    };
+    let secs: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(60);
+    let mut bad = 0usize;
+    for (name, prog) in LEAK_WITNESSES {
+        let dir = tempfile::tempdir()?;
+        let f = dir.path().join("w.gx");
+        std::fs::write(&f, prog)?;
+        let check = std::process::Command::new(&bin)
+            .args(["--no-cache", "--check"])
+            .arg(&f)
+            .output()?;
+        if !check.status.success() {
+            let err = String::from_utf8_lossy(&check.stderr);
+            let msg = err.trim();
+            println!("  {name}: REFUSED — {msg}");
+            bad += 1;
+            continue;
+        }
+        let mut slopes = [0f64; 2];
+        let mut died = false;
+        for (i, mode_args) in [&["--no-fusion"][..], &[][..]].iter().enumerate() {
+            let mut child = std::process::Command::new(&bin)
+                .arg("--no-cache")
+                .args(*mode_args)
+                .arg(&f)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            let pid = child.id();
+            std::thread::sleep(Duration::from_secs(5));
+            let a = vm_rss_kb(pid);
+            std::thread::sleep(Duration::from_secs(secs));
+            let b = vm_rss_kb(pid);
+            let exited = child.try_wait()?;
+            let _ = child.kill();
+            let _ = child.wait();
+            match (a, b, exited) {
+                (Some(a), Some(b), None) => {
+                    slopes[i] = (b as f64 - a as f64) / secs as f64
+                }
+                (.., status) => {
+                    let mode = if i == 0 { "interp" } else { "jit" };
+                    println!("  {name}: {mode} child died early ({status:?})  <-- DIED");
+                    died = true;
+                }
+            }
+        }
+        if died {
+            bad += 1;
+            continue;
+        }
+        let [interp, jit] = slopes;
+        // 50 kB/s of slack rides load noise without hiding a
+        // real leak at 60s; the node-walk's own bound leaves room
+        // for its allocator warming over the first minute
+        let ok = jit <= interp + 50.0 && interp <= 1024.0;
+        if !ok {
+            bad += 1;
+        }
+        println!(
+            "  {name}: interp {interp:.1} kB/s, jit {jit:.1} kB/s{}",
+            if ok { "" } else { "  <-- LEAK" }
+        );
+    }
+    println!("leakcheck: {} witnesses, {bad} leaks or deaths", LEAK_WITNESSES.len());
+    Ok(if bad > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+async fn cmd_fusecheck(args: &[String], orig_cwd: &std::path::Path) -> ExitCode {
+    if args.iter().any(|a| a == "--bless") {
+        let counts = on_all_cores(graphix_fuzz::run_fusecheck(fusecheck_timeout())).await;
+        let mut unreadable = 0usize;
+        let mut out = String::new();
+        for (n, c) in &counts {
+            match c {
+                Ok(c) => out.push_str(&format!("{c}\t{n}\n")),
+                Err(e) => {
+                    unreadable += 1;
+                    println!("  unreadable: {n}: {}", first_line(e));
+                }
+            }
+        }
+        if unreadable > 0 {
+            eprintln!("fusecheck: refusing to bless — {unreadable} unreadable counts");
+            return ExitCode::FAILURE;
+        }
+        let path = orig_cwd.join("graphix-fuzz/fusecheck.manifest");
+        std::fs::write(&path, out).unwrap_or_else(|e| {
+            panic!("writing {} (run from the repo root): {e}", path.display())
+        });
+        println!("fusecheck: blessed {} entries — rebuild to embed", counts.len());
+    } else if print_fusecheck().await > 0 {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Reactive-generator health: programs must quiesce within their trace budget
+/// and injection epochs must advance the trace. Interp only.
+async fn cmd_reactive_check(args: &[String]) {
+    let (n, seed) = parse_count_seed(args, 200, 1);
+    let progs: Vec<String> = {
+        let mut rng = graphix_fuzz::mutate::Rng::new(seed);
+        (0..n)
+            .map(|_| graphix_fuzz::generate::reactive::gen_reactive_program(&mut rng))
+            .collect()
+    };
+    let par = std::thread::available_parallelism().map(|n| n.get() * 2).unwrap_or(8);
+    let (mut compiled, mut quiesced, mut advanced, mut wedged) = (0, 0, 0, 0);
+    let (mut ceremonies, mut unrun) = (0, 0);
+    let mut ok = vec![false; progs.len()];
+    let mut rejects: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let job = |i: usize| {
+        let p = progs[i].clone();
+        async move { graphix_fuzz::run_program(&p, Mode::Interp, timeout()).await }
+    };
+    graphix_fuzz::windowed(n, par, job, |i, res| {
+        let out = res.expect("worker panicked under abort-on-panic hook");
+        if !matches!(
+            out,
+            Outcome::CompileErr(_)
+                | Outcome::RuntimeErr(_)
+                | Outcome::HarnessErr(_)
+                | Outcome::TypeViolation(_)
+        ) {
+            ok[i] = true;
+        }
+        match out {
+            Outcome::CompileErr(e) => *rejects.entry(reject_key(&e)).or_default() += 1,
+            Outcome::RuntimeErr(e) => {
+                *rejects
+                    .entry(reject_key(&format!("RUNTIME: {}", first_line(&e))))
+                    .or_default() += 1
+            }
+            Outcome::HarnessErr(e) => {
+                *rejects
+                    .entry(reject_key(&format!("HARNESS: {}", first_line(&e))))
+                    .or_default() += 1
+            }
+            Outcome::TypeViolation(e) => {
+                *rejects
+                    .entry(reject_key(&format!("TYPE: {}", first_line(&e))))
+                    .or_default() += 1
+            }
+            Outcome::Timeout(_) => {
+                compiled += 1;
+                wedged += 1;
+            }
+            Outcome::Checked => unreachable!("a run never answers Checked"),
+            Outcome::Trace(t) => {
+                compiled += 1;
+                if progs[i].contains("println(\"run [") {
+                    ceremonies += 1;
+                    if !t.stdout.iter().any(|l| l.text.starts_with("run ")) {
+                        unrun += 1;
+                    }
+                }
+                if !t.epochs.iter().any(|e| e.capped) {
+                    quiesced += 1;
+                }
+                let has_inj = t.epochs.len() > 1;
+                if !has_inj || t.epochs[1..].iter().any(|e| !e.events.is_empty()) {
+                    advanced += 1;
+                }
+            }
+        }
+    })
+    .await;
+    let pct = |x: usize| x as f64 * 100.0 / n as f64;
+    println!(
+        "reactive-check: seed={seed}: {compiled}/{n} compiled ({:.1}%), \
+         quiesced {quiesced} ({:.1}%), epochs-advanced {advanced} ({:.1}%), \
+         wedged {wedged}, ceremonies {ceremonies} ({unrun} never completed a run)",
+        pct(compiled),
+        pct(quiesced),
+        pct(advanced),
+    );
+    feature_report(&progs, &ok, true);
+    let mut buckets: Vec<(usize, String)> =
+        rejects.into_iter().map(|(k, c)| (c, k)).collect();
+    buckets.sort_by(|a, b| b.0.cmp(&a.0));
+    for (count, msg) in buckets.iter().take(15) {
+        println!("  {count:>4}  {msg}");
+    }
+}
+
+async fn cmd_selfcheck(args: &[String]) -> ExitCode {
+    let (iters, seed) = parse_count_seed(args, 1000, 1);
+    let total = regression_corpus_len();
+    println!(
+        "selfcheck: {iters} generated (seed={seed}) + corpus \
+         (≥{total} seeds), twice per mode"
+    );
+    let flaky = graphix_fuzz::selfcheck(iters, seed, timeout()).await;
+    if flaky.is_empty() {
+        println!("selfcheck OK — every trace deterministic in both modes");
+        ExitCode::SUCCESS
+    } else {
+        for (prog, mode) in &flaky {
+            println!("FLAKY under {mode}: {}", prog.replace('\n', "\\n"));
+        }
+        println!("selfcheck FAILED — {} flaky traces", flaky.len());
+        ExitCode::FAILURE
+    }
+}
+
+async fn cmd_typemorph_scan(args: &[String], reactive: bool) -> ExitCode {
+    let (n, seed) = parse_count_seed(args, 100, 1);
+    let programs = corpus_and_generated(n, seed, reactive);
+    let total = programs.len();
+    let corpus_n = total - n;
+    let generated: AHashMap<String, String> =
+        programs[corpus_n..].iter().cloned().collect();
+    let flips = graphix_fuzz::typemorph_scan(programs, timeout()).await;
+    for (name, detail) in &flips {
+        println!("TYPEFLIP {name}: {detail}");
+        let subject = name.split(':').next().unwrap_or(name);
+        if let Some(prog) = generated.get(subject) {
+            println!("    subject: {}", prog.replace('\n', "\\n"));
+        }
+    }
+    println!(
+        "typemorph-scan: {total} programs ({corpus_n} corpus + {n} generated), {} flips",
+        flips.len()
+    );
+    if flips.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+async fn cmd_detcheck(args: &[String], reactive: bool) -> ExitCode {
+    let (n, seed) = parse_count_seed(args, 200, 1);
+    let mut programs = corpus_and_generated(n, seed, reactive);
+    let total = programs.len();
+    programs.retain(|(_, prog)| {
+        graphix_fuzz::oracle_tier(prog) == graphix_fuzz::OracleTier::Exact
+    });
+    let skipped = total - programs.len();
+    let flaps = graphix_fuzz::detcheck(programs, timeout()).await;
+    for (name, detail) in &flaps {
+        println!("FLAP {name}: {detail}");
+    }
+    println!(
+        "detcheck: {total} programs ({} corpus + {n} generated, \
+         {skipped} non-Exact skipped), {} flaps",
+        total - n,
+        flaps.len()
+    );
+    if flaps.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+async fn cmd_campaign(
+    cmd: &str,
+    args: &[String],
+    orig_cwd: &std::path::Path,
+    reactive: bool,
+) -> ExitCode {
+    let iters = parse_iters(args.get(2), if cmd == "fuzz" { 50 } else { 100 });
+    let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let out = corpus_dir(orig_cwd);
+    let corpus = Arc::new(Corpus::load(&out));
+    println!(
+        "corpus: {} existing divergences loaded from {}/",
+        corpus.len(),
+        out.display()
+    );
+    let regressions = print_regression().await;
+    let before = corpus.len();
+    println!("{cmd}: iters={} seed={seed} → {}/", fmt_iters(iters), out.display());
+    let stats = if cmd == "fuzz" {
+        fuzz(iters, seed, campaign_timeout(), &corpus).await
+    } else {
+        generate_campaign(iters, seed, campaign_timeout(), &corpus, reactive).await
+    };
+    let new = corpus.len() - before;
+    println!(
+        "done: {} programs ({} refused), {} divergences, {} crashes \
+         ({new} new, {} total in corpus), {} novel shapes",
+        stats.run,
+        stats.refused,
+        stats.divergences,
+        stats.crashes,
+        corpus.len(),
+        stats.novel
+    );
+    if new > 0 || regressions > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+async fn cmd_soak(args: &[String], orig_cwd: &std::path::Path) -> Result<ExitCode> {
+    let iters = parse_iters(args.get(2), 100);
+    let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mix = args.get(4).map(String::as_str).unwrap_or(DEFAULT_MIX).to_string();
+    let w = parse_mix(&mix)?;
+    let out = corpus_dir(orig_cwd);
+    let corpus = Arc::new(Corpus::load(&out));
+    println!(
+        "corpus: {} existing divergences loaded from {}/",
+        corpus.len(),
+        out.display()
+    );
+    let regressions = match std::env::var_os("GRAPHIX_FUZZ_GATED") {
+        Some(_) => 0,
+        None => print_regression().await,
+    };
+    let before = corpus.len();
+    println!(
+        "soak: iters={} seed={seed} mix={mix} → {}/",
+        fmt_iters(iters),
+        out.display()
+    );
+    let per_source =
+        graphix_fuzz::run_aggregator(&corpus, seed, iters, campaign_timeout(), w).await;
+    let new = corpus.len() - before;
+    let total: f64 = per_source.iter().map(|(_, _, c)| c.as_secs_f64()).sum();
+    for (name, stats, cpu) in &per_source {
+        let pct = if total > 0.0 { cpu.as_secs_f64() * 100.0 / total } else { 0.0 };
+        let findings =
+            graphix_fuzz::SourceKind::parse(name).map_or("divergences", |k| k.findings());
+        println!(
+            "done {name}: {} programs ({} refused), {} {findings}, {} crashes, \
+             {} novel shapes, {:.0}% cpu",
+            stats.run, stats.refused, stats.divergences, stats.crashes, stats.novel, pct
+        );
+    }
+    println!("{new} new, {} total in corpus", corpus.len());
+    Ok(if new > 0 || regressions > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+async fn cmd_run_or_check(cmd: &str, args: &[String]) -> Result<ExitCode> {
+    let path = match args.get(2) {
+        Some(p) => p,
+        None => bail!("usage: graphix-fuzz {cmd} <file>"),
+    };
+    let code = std::fs::read_to_string(path)?;
+    let code = code.trim();
+    match cmd {
+        "run" => {
+            let routes = graphix_fuzz::session_routes(code);
+            for (mode, &route) in [Mode::Interp, Mode::Jit]
+                .into_iter()
+                .flat_map(|m| routes.iter().map(move |r| (m, r)))
+            {
+                let (o, stats) = graphix_fuzz::run_program_with_stats_routed(
+                    code,
+                    mode,
+                    route,
+                    timeout(),
+                )
+                .await;
+                println!("{mode:?}/{route:?}: {}", render(&o));
+                match stats {
+                    _ if matches!(mode, Mode::Interp) => (),
+                    None => println!("  fusion: the runtime did not answer"),
+                    Some(stats) => {
+                        println!(
+                            "  fusion: attempted={} fused={} jit_generations={}",
+                            stats.attempted, stats.fused, stats.jit_generations
+                        );
+                        for failure in &stats.failed {
+                            println!("  failed {:?}: {}", failure.id, failure.reason);
+                        }
+                    }
+                }
+            }
+            for (mode, &route) in [Mode::Interp, Mode::Jit]
+                .into_iter()
+                .flat_map(|m| routes.iter().map(move |r| (m, r)))
+            {
+                let (cold, warm) =
+                    graphix_fuzz::cold_warm(code, mode, route, timeout()).await;
+                for (name, o) in [("cold", &cold), ("warm", &warm)] {
+                    println!("{mode:?}/{route:?}/{name}: {}", render(o));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "check" => match graphix_fuzz::check_outcome(code, timeout()).await {
+            graphix_fuzz::CheckOutcome::Agree(r) if r.verdict == Verdict::Excluded => {
+                println!(
+                    "EXCLUDED — the oracle compares no values of this program; its \
+                     sessions agree in kind"
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            graphix_fuzz::CheckOutcome::Agree(r) if r.verdict == Verdict::Unsure => {
+                println!(
+                    "UNSURE — no divergence, but a retry, slowness, containment or \
+                     nondeterminism decided it (see above)"
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            graphix_fuzz::CheckOutcome::Agree(r) => {
+                println!(
+                    "AGREE ({}) — every comparison the program owes holds",
+                    r.verdict
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            graphix_fuzz::CheckOutcome::Harness(e) => {
+                println!("HARNESS — {e}");
+                Ok(ExitCode::FAILURE)
+            }
+            graphix_fuzz::CheckOutcome::Diverge(d) => {
+                let (la, lb) = d.pair.labels();
+                println!("DIVERGENCE — {}", d.bisect());
+                println!("  {la}: {}", render(&d.reference));
+                println!("  {lb}: {}", render(&d.tested));
+                Ok(ExitCode::FAILURE)
+            }
+        },
+        _ => unreachable!(),
+    }
+}
+
 // Two worker threads on purpose: the work is in the children, each
 // with its own runtime, and every parent thread is one stolen from them
 // (measured: per-core sizing was a 7.5x throughput regression).
-// CR claude for claude: [structure/low] main is one function of about 770 lines
-// covering twenty-odd subcommands. gen-check, reactive-check, leakcheck, fusecheck and
-// soak have their bodies inline, and the `[n] [seed]` parse is repeated in seven arms.
-// The `Err(e)` arms of gen-check's and reactive-check's `windowed` callbacks cannot
-// run: both subcommands install the abort-on-panic hook, so a worker panic aborts the
-// process before the JoinSet sees it. Fix: give each subcommand body its own function
-// called from the match, add one helper for the count and seed arguments, and delete
-// the two dead arms. Found by reading; not run. (fuzz-main-aux-08)
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<ExitCode> {
     // Before anything allocates: the child half of the sandbox's
@@ -372,365 +896,33 @@ async fn main() -> Result<ExitCode> {
     } else {
         None
     };
-    let gen_one = move |rng: &mut graphix_fuzz::mutate::Rng| {
-        if reactive {
-            graphix_fuzz::generate::reactive::gen_reactive_program(rng)
-        } else {
-            graphix_fuzz::generate::gen_program(rng)
-        }
-    };
-    // the regression corpus by name, then `n` generated subjects
-    let corpus_and_generated = |n: usize, seed: u64| -> Vec<(String, String)> {
-        let mut rng = graphix_fuzz::mutate::Rng::new(seed);
-        graphix_fuzz::corpus::REGRESSION_CORPUS
-            .iter()
-            .map(|(name, prog)| (name.to_string(), prog.to_string()))
-            .chain((0..n).map(|i| (format!("gen#{i}"), gen_one(&mut rng))))
-            .collect()
-    };
     match args.get(1).map(String::as_str) {
         Some("gen") => {
-            // print N generated programs, no oracle
-            let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let (n, seed) = parse_count_seed(&args, 10, 1);
             let mut rng = graphix_fuzz::mutate::Rng::new(seed);
             for _ in 0..n {
-                println!("{}\n", gen_one(&mut rng));
+                println!("{}\n", gen_one(&mut rng, reactive));
             }
+            Ok(ExitCode::SUCCESS)
         }
-        Some("gen-check") => {
-            // generator health: compile rate + reject reasons; the
-            // generator is type-correct by construction
-            let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(500);
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let progs: Vec<String> = {
-                let mut rng = graphix_fuzz::mutate::Rng::new(seed);
-                (0..n).map(|_| gen_one(&mut rng)).collect()
-            };
-            let par =
-                std::thread::available_parallelism().map(|n| n.get() * 2).unwrap_or(8);
-            let mut compiled = 0usize;
-            // bucket by the innermost cause, with one example program per
-            // bucket
-            let mut rejects: std::collections::BTreeMap<String, (usize, String)> =
-                std::collections::BTreeMap::new();
-            // `GRAPHIX_FUZZ_DUMP_REJECTS=<dir>`: write each rejected
-            // program with its full error to `<dir>/reject_<i>.gx`
-            let dump_dir = std::env::var_os("GRAPHIX_FUZZ_DUMP_REJECTS");
-            let mut ok = vec![false; progs.len()];
-            let job = |i: usize| {
-                let p = progs[i].clone();
-                async move { graphix_fuzz::compile_program(&p, Mode::Interp).await }
-            };
-            graphix_fuzz::windowed(n, par, job, |i, res| match res {
-                Ok(None) => {
-                    compiled += 1;
-                    ok[i] = true;
-                }
-                Ok(Some(err)) => {
-                    if let Some(dir) = &dump_dir {
-                        let p =
-                            std::path::Path::new(dir).join(format!("reject_{i:06}.gx"));
-                        let body = format!(
-                            "{}\n// gen-check reject:\n// {}\n",
-                            progs[i],
-                            err.replace('\n', "\n// ")
-                        );
-                        let _ = std::fs::write(p, body);
-                    }
-                    rejects
-                        .entry(reject_key(&err))
-                        .or_insert_with(|| (0, progs[i].clone()))
-                        .0 += 1;
-                }
-                Err(e) => {
-                    rejects
-                        .entry(format!("worker panicked: {}", reject_key(&e)))
-                        .or_insert_with(|| (0, progs[i].clone()))
-                        .0 += 1;
-                }
-            })
-            .await;
-            let rate = compiled as f64 * 100.0 / n as f64;
-            println!("gen-check: seed={seed}: {compiled}/{n} compiled ({rate:.1}%)");
-            feature_report(&progs, &ok, false);
-            let mut buckets: Vec<(usize, String, String)> =
-                rejects.into_iter().map(|(k, (c, ex))| (c, k, ex)).collect();
-            buckets.sort_by(|a, b| b.0.cmp(&a.0));
-            for (count, msg, example) in buckets.iter().take(15) {
-                println!("  {count:>4}  {msg}");
-                println!("        e.g. {example}");
-            }
-            if buckets.len() > 15 {
-                println!("  … {} more reject buckets", buckets.len() - 15);
-            }
-            if rate < GEN_CHECK_FLOOR {
-                println!("gen-check: below the {GEN_CHECK_FLOOR}% floor");
-                return Ok(ExitCode::FAILURE);
-            }
-        }
+        Some("gen-check") => Ok(cmd_gen_check(&args, reactive).await),
         Some("regress") if args.iter().any(|a| a == "--bless") => {
-            // records every pin's verdict, each untrusted one retried
-            // alone (rebuild afterward: the compare reads the embedded copy)
-            let r = regress(true).await;
-            if !r.regressions.is_empty() {
-                eprintln!(
-                    "regress --bless: {} pin(s) regress; fix them before blessing, or \
-                     their rows would be dropped",
-                    r.regressions.len()
-                );
-                return Ok(ExitCode::FAILURE);
-            }
-            let out: String =
-                r.verdicts.iter().map(|(n, v)| format!("{v}\t{n}\n")).collect();
-            let path = orig_cwd.join("graphix-fuzz/outcome.manifest");
-            std::fs::write(&path, out).unwrap_or_else(|e| {
-                panic!("writing {} (run from the repo root): {e}", path.display())
-            });
-            println!("regress: blessed {} verdicts — rebuild to embed", r.verdicts.len());
+            Ok(cmd_regress_bless(&orig_cwd).await)
         }
         Some("regress") => {
             let n = print_regression().await + print_fusecheck().await;
-            if n > 0 {
-                return Ok(ExitCode::FAILURE);
-            }
+            Ok(if n > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
-        Some("leakcheck") => {
-            // RSS leak lane: run each witness under both modes on the
-            // given shell binary and require the fused RSS slope within
-            // headroom of the interp slope. Linux only (/proc).
-            let Some(bin) = args.get(2).cloned() else {
-                eprintln!("usage: graphix-fuzz leakcheck <graphix-bin> [secs]");
-                return Ok(ExitCode::from(2));
-            };
-            let secs: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(60);
-            let mut bad = 0usize;
-            for (name, prog) in LEAK_WITNESSES {
-                let dir = tempfile::tempdir()?;
-                let f = dir.path().join("w.gx");
-                std::fs::write(&f, prog)?;
-                let mut slopes = [0f64; 2];
-                let mut died = false;
-                for (i, mode_args) in [&["--no-fusion"][..], &[][..]].iter().enumerate() {
-                    let mut child = std::process::Command::new(&bin)
-                        .arg("--no-cache")
-                        .args(*mode_args)
-                        .arg(&f)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()?;
-                    let pid = child.id();
-                    std::thread::sleep(Duration::from_secs(5));
-                    let a = vm_rss_kb(pid);
-                    std::thread::sleep(Duration::from_secs(secs));
-                    let b = vm_rss_kb(pid);
-                    let exited = child.try_wait()?;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    match (a, b, exited) {
-                        (Some(a), Some(b), None) => {
-                            slopes[i] = (b as f64 - a as f64) / secs as f64
-                        }
-                        (.., status) => {
-                            let mode = if i == 0 { "interp" } else { "jit" };
-                            println!(
-                                "  {name}: {mode} child died early ({status:?})  <-- DIED"
-                            );
-                            died = true;
-                        }
-                    }
-                }
-                if died {
-                    bad += 1;
-                    continue;
-                }
-                let [interp, jit] = slopes;
-                // 50 kB/s of slack rides load noise without hiding a
-                // real leak at 60s; the node-walk's own bound leaves room
-                // for its allocator warming over the first minute
-                let ok = jit <= interp + 50.0 && interp <= 1024.0;
-                if !ok {
-                    bad += 1;
-                }
-                println!(
-                    "  {name}: interp {interp:.1} kB/s, jit {jit:.1} kB/s{}",
-                    if ok { "" } else { "  <-- LEAK" }
-                );
-            }
-            println!(
-                "leakcheck: {} witnesses, {bad} leaks or deaths",
-                LEAK_WITNESSES.len()
-            );
-            if bad > 0 {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
-        Some("fusecheck") => {
-            // `--bless` rewrites the manifest from the live counts
-            // (rebuild afterward: the compare reads the embedded copy);
-            // without it this is the fusion half of `regress`.
-            if args.iter().any(|a| a == "--bless") {
-                let counts =
-                    on_all_cores(graphix_fuzz::run_fusecheck(fusecheck_timeout())).await;
-                let mut unreadable = 0usize;
-                let mut out = String::new();
-                for (n, c) in &counts {
-                    match c {
-                        Ok(c) => out.push_str(&format!("{c}\t{n}\n")),
-                        Err(e) => {
-                            unreadable += 1;
-                            println!("  unreadable: {n}: {}", first_line(e));
-                        }
-                    }
-                }
-                if unreadable > 0 {
-                    eprintln!(
-                        "fusecheck: refusing to bless — {unreadable} unreadable counts"
-                    );
-                    return Ok(ExitCode::FAILURE);
-                }
-                let path = orig_cwd.join("graphix-fuzz/fusecheck.manifest");
-                std::fs::write(&path, out).unwrap_or_else(|e| {
-                    panic!("writing {} (run from the repo root): {e}", path.display())
-                });
-                println!(
-                    "fusecheck: blessed {} entries — rebuild to embed",
-                    counts.len()
-                );
-            } else if print_fusecheck().await > 0 {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
+        Some("leakcheck") => cmd_leakcheck(&args),
+        Some("fusecheck") => Ok(cmd_fusecheck(&args, &orig_cwd).await),
         Some("reactive-check") => {
-            // reactive-generator health: programs must quiesce within
-            // their trace budget and injection epochs must advance the
-            // trace. Interp only.
-            let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let progs: Vec<String> = {
-                let mut rng = graphix_fuzz::mutate::Rng::new(seed);
-                (0..n)
-                    .map(|_| {
-                        graphix_fuzz::generate::reactive::gen_reactive_program(&mut rng)
-                    })
-                    .collect()
-            };
-            let par =
-                std::thread::available_parallelism().map(|n| n.get() * 2).unwrap_or(8);
-            let (mut compiled, mut quiesced, mut advanced, mut wedged) = (0, 0, 0, 0);
-            // programs with a ceremony, and those whose ceremonies never
-            // completed a run (every completed run prints `run ..`)
-            let (mut ceremonies, mut unrun) = (0, 0);
-            let mut ok = vec![false; progs.len()];
-            let mut rejects: std::collections::BTreeMap<String, usize> =
-                std::collections::BTreeMap::new();
-            let job = |i: usize| {
-                let p = progs[i].clone();
-                async move { graphix_fuzz::run_program(&p, Mode::Interp, timeout()).await }
-            };
-            graphix_fuzz::windowed(n, par, job, |i, res| {
-                let out = match res {
-                    Ok(out) => out,
-                    Err(e) => Outcome::RuntimeErr(format!("worker panicked: {e}")),
-                };
-                if !matches!(
-                    out,
-                    Outcome::CompileErr(_)
-                        | Outcome::RuntimeErr(_)
-                        | Outcome::HarnessErr(_)
-                        | Outcome::TypeViolation(_)
-                ) {
-                    ok[i] = true;
-                }
-                match out {
-                    Outcome::CompileErr(e) => {
-                        *rejects.entry(reject_key(&e)).or_default() += 1
-                    }
-                    Outcome::RuntimeErr(e) => {
-                        *rejects
-                            .entry(reject_key(&format!("RUNTIME: {}", first_line(&e))))
-                            .or_default() += 1
-                    }
-                    Outcome::HarnessErr(e) => {
-                        *rejects
-                            .entry(reject_key(&format!("HARNESS: {}", first_line(&e))))
-                            .or_default() += 1
-                    }
-                    Outcome::TypeViolation(e) => {
-                        *rejects
-                            .entry(reject_key(&format!("TYPE: {}", first_line(&e))))
-                            .or_default() += 1
-                    }
-                    Outcome::Timeout(_) => {
-                        compiled += 1;
-                        wedged += 1;
-                    }
-                    Outcome::Checked => unreachable!("a run never answers Checked"),
-                    Outcome::Trace(t) => {
-                        compiled += 1;
-                        if progs[i].contains("println(\"run [") {
-                            ceremonies += 1;
-                            if !t.stdout.iter().any(|l| l.text.starts_with("run ")) {
-                                unrun += 1;
-                            }
-                        }
-                        if !t.epochs.iter().any(|e| e.capped) {
-                            quiesced += 1;
-                        }
-                        // advanced iff any epoch past the compile
-                        // burst produced events
-                        let has_inj = t.epochs.len() > 1;
-                        if !has_inj || t.epochs[1..].iter().any(|e| !e.events.is_empty())
-                        {
-                            advanced += 1;
-                        }
-                    }
-                }
-            })
-            .await;
-            let pct = |x: usize| x as f64 * 100.0 / n as f64;
-            println!(
-                "reactive-check: seed={seed}: {compiled}/{n} compiled ({:.1}%), \
-                 quiesced {quiesced} ({:.1}%), epochs-advanced {advanced} ({:.1}%), \
-                 wedged {wedged}, ceremonies {ceremonies} ({unrun} never completed a run)",
-                pct(compiled),
-                pct(quiesced),
-                pct(advanced),
-            );
-            feature_report(&progs, &ok, true);
-            let mut buckets: Vec<(usize, String)> =
-                rejects.into_iter().map(|(k, c)| (c, k)).collect();
-            buckets.sort_by(|a, b| b.0.cmp(&a.0));
-            for (count, msg) in buckets.iter().take(15) {
-                println!("  {count:>4}  {msg}");
-            }
+            cmd_reactive_check(&args).await;
+            Ok(ExitCode::SUCCESS)
         }
-        Some("selfcheck") => {
-            // oracle-soundness gate: per-mode trace determinism; must be
-            // 100% before any interp-vs-jit finding is trusted
-            let iters = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let total = regression_corpus_len();
-            println!(
-                "selfcheck: {iters} generated (seed={seed}) + corpus \
-                 (≥{total} seeds), twice per mode"
-            );
-            let flaky = graphix_fuzz::selfcheck(iters, seed, timeout()).await;
-            if flaky.is_empty() {
-                println!("selfcheck OK — every trace deterministic in both modes");
-            } else {
-                for (prog, mode) in &flaky {
-                    println!("FLAKY under {mode}: {}", prog.replace('\n', "\\n"));
-                }
-                println!("selfcheck FAILED — {} flaky traces", flaky.len());
-                return Ok(ExitCode::FAILURE);
-            }
-        }
+        Some("selfcheck") => Ok(cmd_selfcheck(&args).await),
         // Hidden workers. The verdict rides a file the parent names,
         // never stdout or the exit status: the program under test can
-        // write to stdout and call sys::exit. detcheck-one drives the
-        // program to quiescence so the lazily compiled per-slot kernels
-        // all appear in the CLIF dump: `ran`, `reject` or `timeout`.
+        // write to stdout and call sys::exit.
         Some("detcheck-one") => {
             let code = read_stdin()?;
             let verdict = match graphix_fuzz::run_program(
@@ -752,9 +944,8 @@ async fn main() -> Result<ExitCode> {
                 Outcome::Checked => unreachable!("a run never answers Checked"),
             };
             finish_child(&args, verdict)?;
+            Ok(ExitCode::SUCCESS)
         }
-        // typemorph child: base program on stdin, verdict lines to the
-        // file named by argv[2]
         Some("typemorph-one") => {
             let per_check = parent_budget(&args, timeout);
             let code = read_stdin()?;
@@ -769,9 +960,8 @@ async fn main() -> Result<ExitCode> {
                 Err(e) => format!("HARNESS {e}\n"),
             };
             finish_child(&args, &text)?;
+            Ok(ExitCode::SUCCESS)
         }
-        // one-shot triage: every applicable transform on <file>, flips
-        // confirmed in a fresh child
         Some("typemorph") => {
             let f = args
                 .get(2)
@@ -785,62 +975,13 @@ async fn main() -> Result<ExitCode> {
             }
             if flips.is_empty() {
                 println!("typemorph: no flips");
+                Ok(ExitCode::SUCCESS)
             } else {
-                return Ok(ExitCode::FAILURE);
+                Ok(ExitCode::FAILURE)
             }
         }
-        // the acceptance-plane gate: corpus + n generated subjects
-        Some("typemorph-scan") => {
-            let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let programs = corpus_and_generated(n, seed);
-            let total = programs.len();
-            let corpus_n = total - n;
-            let generated: AHashMap<String, String> =
-                programs[corpus_n..].iter().cloned().collect();
-            let flips = graphix_fuzz::typemorph_scan(programs, timeout()).await;
-            for (name, detail) in &flips {
-                println!("TYPEFLIP {name}: {detail}");
-                let subject = name.split(':').next().unwrap_or(name);
-                if let Some(prog) = generated.get(subject) {
-                    println!("    subject: {}", prog.replace('\n', "\\n"));
-                }
-            }
-            println!(
-                "typemorph-scan: {total} programs ({corpus_n} corpus + {n} generated), {} flips",
-                flips.len()
-            );
-            if !flips.is_empty() {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
-        // the determinism gate: every Exact-tier program in two fresh
-        // child processes, normalized CLIF dumps compared. Non-Exact
-        // tiers are skipped: IO pacing varies which slots populate.
-        Some("detcheck") => {
-            let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let mut programs = corpus_and_generated(n, seed);
-            let total = programs.len();
-            programs.retain(|(_, prog)| {
-                graphix_fuzz::oracle_tier(prog) == graphix_fuzz::OracleTier::Exact
-            });
-            let skipped = total - programs.len();
-            let flaps = graphix_fuzz::detcheck(programs, timeout()).await;
-            for (name, detail) in &flaps {
-                println!("FLAP {name}: {detail}");
-            }
-            println!(
-                "detcheck: {total} programs ({} corpus + {n} generated, \
-                 {skipped} non-Exact skipped), {} flaps",
-                total - n,
-                flaps.len()
-            );
-            if !flaps.is_empty() {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
-        // the aggregator's worker: told what to make, not what to run
+        Some("typemorph-scan") => Ok(cmd_typemorph_scan(&args, reactive).await),
+        Some("detcheck") => Ok(cmd_detcheck(&args, reactive).await),
         Some("gen-batch") => {
             let out_path = args
                 .get(2)
@@ -849,9 +990,8 @@ async fn main() -> Result<ExitCode> {
             let order = graphix_fuzz::WorkOrder::decode(&read_stdin()?)?;
             let mut out = std::fs::File::create(&out_path)?;
             graphix_fuzz::run_work_order(&order, campaign_timeout(), &mut out).await;
+            Ok(ExitCode::SUCCESS)
         }
-        // isolated check: program on stdin, verdict written to the file
-        // named by argv[2] (the exit status is the subject's to set)
         Some("check-one") => {
             let code = read_stdin()?;
             let verdict = match graphix_fuzz::check_outcome(
@@ -867,9 +1007,8 @@ async fn main() -> Result<ExitCode> {
                 graphix_fuzz::CheckOutcome::Harness(e) => format!("harness\n{e}\n"),
             };
             finish_child(&args, &verdict)?;
+            Ok(ExitCode::SUCCESS)
         }
-        // one mode alone: `trace` in the file named by argv[2] when it
-        // produced one
         Some("run-one") => {
             let run = args.get(4..7).map(|a| a.join(" ")).unwrap_or_default();
             let code = read_stdin()?;
@@ -879,9 +1018,8 @@ async fn main() -> Result<ExitCode> {
                 &args,
                 if matches!(o, Outcome::Trace(_)) { "trace" } else { "other" },
             )?;
+            Ok(ExitCode::SUCCESS)
         }
-        // isolated selfcheck worker: the flaky modes, one per line, in the
-        // file named by argv[2]
         Some("selfcheck-one") => {
             let code = read_stdin()?;
             let modes = graphix_fuzz::selfcheck_one(code.trim(), timeout()).await;
@@ -889,12 +1027,9 @@ async fn main() -> Result<ExitCode> {
                 &args,
                 &modes.iter().map(|m| format!("{m}\n")).collect::<String>(),
             )?;
+            Ok(ExitCode::SUCCESS)
         }
-        // isolated minimizer: program on stdin, reduced program written
-        // to the file named by argv[2]
         Some("minimize-one") => {
-            // the best so far is the verdict, so a child killed at its
-            // deadline still returns a partial minimum
             let code = read_stdin()?;
             let path = args.get(2).cloned().unwrap_or_default();
             let progress = |text: &str| {
@@ -913,103 +1048,12 @@ async fn main() -> Result<ExitCode> {
             )
             .await;
             finish_child(&args, &min)?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(cmd @ ("generate" | "fuzz")) => {
-            // `forever`/`0` runs until killed; the corpus is loaded up
-            // front so a finding is never re-reported
-            let iters = parse_iters(args.get(2), if cmd == "fuzz" { 50 } else { 100 });
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let out = corpus_dir(&orig_cwd);
-            let corpus = Arc::new(Corpus::load(&out));
-            println!(
-                "corpus: {} existing divergences loaded from {}/",
-                corpus.len(),
-                out.display()
-            );
-            // regression gate first
-            let regressions = print_regression().await;
-            let before = corpus.len();
-            println!(
-                "{cmd}: iters={} seed={seed} → {}/",
-                fmt_iters(iters),
-                out.display()
-            );
-            let stats = if cmd == "fuzz" {
-                fuzz(iters, seed, campaign_timeout(), &corpus).await
-            } else {
-                generate_campaign(iters, seed, campaign_timeout(), &corpus, reactive)
-                    .await
-            };
-            let new = corpus.len() - before;
-            println!(
-                "done: {} programs ({} refused), {} divergences, {} crashes \
-                 ({new} new, {} total in corpus), {} novel shapes",
-                stats.run,
-                stats.refused,
-                stats.divergences,
-                stats.crashes,
-                corpus.len(),
-                stats.novel
-            );
-            if new > 0 || regressions > 0 {
-                return Ok(ExitCode::FAILURE);
-            }
+            Ok(cmd_campaign(cmd, &args, &orig_cwd, reactive).await)
         }
-        // a whole campaign in one process: all three sources through one
-        // pool, divided by measured CPU
-        Some("soak") => {
-            let iters = parse_iters(args.get(2), 100);
-            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let mix = args.get(4).map(String::as_str).unwrap_or(DEFAULT_MIX).to_string();
-            let w = parse_mix(&mix)?;
-            let out = corpus_dir(&orig_cwd);
-            let corpus = Arc::new(Corpus::load(&out));
-            println!(
-                "corpus: {} existing divergences loaded from {}/",
-                corpus.len(),
-                out.display()
-            );
-            // soak.sh gates the campaign before it launches the soak
-            let regressions = match std::env::var_os("GRAPHIX_FUZZ_GATED") {
-                Some(_) => 0,
-                None => print_regression().await,
-            };
-            let before = corpus.len();
-            println!(
-                "soak: iters={} seed={seed} mix={mix} → {}/",
-                fmt_iters(iters),
-                out.display()
-            );
-            // per-source seed streams stay separate so a subject is
-            // reproducible from its source and seed
-            let per_source =
-                graphix_fuzz::run_aggregator(&corpus, seed, iters, campaign_timeout(), w)
-                    .await;
-            let new = corpus.len() - before;
-            let total: f64 = per_source.iter().map(|(_, _, c)| c.as_secs_f64()).sum();
-            for (name, stats, cpu) in &per_source {
-                let pct =
-                    if total > 0.0 { cpu.as_secs_f64() * 100.0 / total } else { 0.0 };
-                let findings = graphix_fuzz::SourceKind::parse(name)
-                    .map_or("divergences", |k| k.findings());
-                println!(
-                    "done {name}: {} programs ({} refused), {} {findings}, {} crashes, \
-                     {} novel shapes, {:.0}% cpu",
-                    stats.run,
-                    stats.refused,
-                    stats.divergences,
-                    stats.crashes,
-                    stats.novel,
-                    pct
-                );
-            }
-            println!("{new} new, {} total in corpus", corpus.len());
-            if new > 0 || regressions > 0 {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
-        // the campaign's view of a program: checked in a child as a
-        // suspect is, crash and containment rules included
+        Some("soak") => cmd_soak(&args, &orig_cwd).await,
         Some("check-isolated") => {
             let path = args.get(2).ok_or_else(|| {
                 anyhow::anyhow!("usage: graphix-fuzz check-isolated <file>")
@@ -1020,109 +1064,22 @@ async fn main() -> Result<ExitCode> {
                 graphix_fuzz::check_isolated_report(code.trim(), campaign_timeout())
                     .await
             );
+            Ok(ExitCode::SUCCESS)
         }
         Some("minimize") => {
             let path = match args.get(2) {
                 Some(p) => p,
                 None => bail!("usage: graphix-fuzz minimize <file> [budget]"),
             };
-            // the budget is oracle checks; interactive, so generous
             let budget = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4000);
             let code = std::fs::read_to_string(path)?;
-            // each candidate in a child: a reduction may crash
             let judge = graphix_fuzz::Judge::Isolated(timeout());
             let (min, calls) = minimize(code.trim(), judge, budget, None, &|_| ()).await;
             println!("minimized ({calls} checks):\n{min}");
             println!("{}", graphix_fuzz::check_isolated_report(&min, timeout()).await);
+            Ok(ExitCode::SUCCESS)
         }
-        Some(cmd @ ("check" | "run")) => {
-            let path = match args.get(2) {
-                Some(p) => p,
-                None => bail!("usage: graphix-fuzz {cmd} <file>"),
-            };
-            let code = std::fs::read_to_string(path)?;
-            let code = code.trim();
-            match cmd {
-                "run" => {
-                    let routes = graphix_fuzz::session_routes(code);
-                    for (mode, &route) in [Mode::Interp, Mode::Jit]
-                        .into_iter()
-                        .flat_map(|m| routes.iter().map(move |r| (m, r)))
-                    {
-                        let (o, stats) = graphix_fuzz::run_program_with_stats_routed(
-                            code,
-                            mode,
-                            route,
-                            timeout(),
-                        )
-                        .await;
-                        println!("{mode:?}/{route:?}: {}", render(&o));
-                        match stats {
-                            _ if matches!(mode, Mode::Interp) => (),
-                            None => println!("  fusion: the runtime did not answer"),
-                            Some(stats) => {
-                                println!(
-                                    "  fusion: attempted={} fused={} jit_generations={}",
-                                    stats.attempted, stats.fused, stats.jit_generations
-                                );
-                                for failure in &stats.failed {
-                                    println!(
-                                        "  failed {:?}: {}",
-                                        failure.id, failure.reason
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    for (mode, &route) in [Mode::Interp, Mode::Jit]
-                        .into_iter()
-                        .flat_map(|m| routes.iter().map(move |r| (m, r)))
-                    {
-                        let (cold, warm) =
-                            graphix_fuzz::cold_warm(code, mode, route, timeout()).await;
-                        for (name, o) in [("cold", &cold), ("warm", &warm)] {
-                            println!("{mode:?}/{route:?}/{name}: {}", render(o));
-                        }
-                    }
-                }
-                "check" => match graphix_fuzz::check_outcome(code, timeout()).await {
-                    graphix_fuzz::CheckOutcome::Agree(r)
-                        if r.verdict == Verdict::Excluded =>
-                    {
-                        println!(
-                            "EXCLUDED — the oracle compares no values of this program; its \
-                             sessions agree in kind"
-                        )
-                    }
-                    graphix_fuzz::CheckOutcome::Agree(r)
-                        if r.verdict == Verdict::Unsure =>
-                    {
-                        println!(
-                            "UNSURE — no divergence, but a retry, slowness, containment or \
-                             nondeterminism decided it (see above)"
-                        )
-                    }
-                    graphix_fuzz::CheckOutcome::Agree(r) => {
-                        println!(
-                            "AGREE ({}) — every comparison the program owes holds",
-                            r.verdict
-                        )
-                    }
-                    graphix_fuzz::CheckOutcome::Harness(e) => {
-                        println!("HARNESS — {e}");
-                        return Ok(ExitCode::FAILURE);
-                    }
-                    graphix_fuzz::CheckOutcome::Diverge(d) => {
-                        let (la, lb) = d.pair.labels();
-                        println!("DIVERGENCE — {}", d.bisect());
-                        println!("  {la}: {}", render(&d.reference));
-                        println!("  {lb}: {}", render(&d.tested));
-                        return Ok(ExitCode::FAILURE);
-                    }
-                },
-                _ => unreachable!(),
-            }
-        }
+        Some(cmd @ ("check" | "run")) => cmd_run_or_check(cmd, &args).await,
         _ => bail!(
             "usage: graphix-fuzz <check|run|minimize|typemorph> <file>  |  \
              graphix-fuzz soak [iters] [seed] [fuzz:generate:reactive:typemorph]  |  \
@@ -1134,7 +1091,6 @@ async fn main() -> Result<ExitCode> {
              graphix-fuzz <regress|fusecheck> [--bless]"
         ),
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 /// `VmRSS` of `pid` in kB (Linux `/proc`).
@@ -1416,25 +1372,14 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
     (
         // a written test's binds read at another kind than their local's:
         // a string local as a value, a value local as a string
-        // CR claude for claude: [bug/medium] The check refuses this witness. The
-        // literal in `[(i64, string), (f64, i64)] as (i64:0, s)` narrows `s` to string,
-        // so the `i64 as n` arm of `select s` is unreachable. The shell exits 1 at
-        // once, so `leakcheck` reports the witness DIED and exits FAILURE on every run,
-        // and the leak it was written for is not measured. CLAUDE.md asks for a
-        // leakcheck run when an owned-local class is added. Fix the witness so the
-        // literal does not narrow `s` to one member (replacing `(f64, i64)` with `(i64,
-        // i64)` in `f` checks). Also have leakcheck check each witness before timing it
-        // and report a refusal as REFUSED with its error. probe:
-        // design/review-2026-11-16/repro/fuzz-main-aux-leak-witness-refused.gx
-        // (fuzz-main-aux-04)
         "select-written-test-binds",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
          let x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let pad = \"pppppppppppppppppppppppppppppppppppppppppppppppppp\";\n\
          let big = \"[pad][pad][pad][pad][pad][pad][pad][pad]\";\n\
-         let f = |v: [(i64, string), (f64, i64)]| select v {\n\
-             [(i64, string), (f64, i64)] as (i64:0, s) => select s {\n\
+         let f = |v: [(i64, string), (i64, i64)]| select v {\n\
+             [(i64, string), (i64, i64)] as (i64:0, s) => select s {\n\
                  string as t => str::len(t),\n\
                  i64 as n => n\n\
              },\n\
@@ -1490,3 +1435,17 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
          d::f(x) + app(i64:3) + array::len(slots)\n",
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn all_leak_witnesses_compile() {
+        for (name, prog) in LEAK_WITNESSES {
+            if let Some(err) = graphix_fuzz::compile_program(prog, Mode::Interp).await {
+                panic!("leak witness {name} refused: {err}");
+            }
+        }
+    }
+}

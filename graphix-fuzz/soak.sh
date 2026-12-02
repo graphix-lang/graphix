@@ -33,6 +33,23 @@ usage() {
 
 ncpu() { getconf _NPROCESSORS_ONLN; }
 
+mem_mb() {
+    if [[ -r /proc/meminfo ]]; then
+        awk '/^MemTotal:/ { print int($2 / 1024); exit }' /proc/meminfo
+    elif command -v sysctl >/dev/null 2>&1; then
+        echo $(( $(sysctl -n hw.memsize) / 1048576 ))
+    else
+        echo 16384
+    fi
+}
+
+default_workers() {
+    local by_cpu=$(( $(ncpu) * 8 ))
+    local by_mem=$(( $(mem_mb) / 575 ))
+    local w=$(( by_cpu < by_mem ? by_cpu : by_mem ))
+    echo $(( w < 2 ? 2 : w ))
+}
+
 # A box in the rustc-dist build farm runs profile `soak` while a campaign
 # holds its cores and `default` once none does.
 farm_profile() {
@@ -208,17 +225,9 @@ start() {
         echo "campaign directory already exists: $dir" >&2
         exit 1
     }
-    # The WHOLE box: one pool, so the 8x oversubscription is claimed once.
-    # CR claude for claude: [risk/medium] Without a workers argument this runs `ncpu *
-    # 8` workers, and `parallelism()` in lib.rs uses the same default for `graphix-fuzz
-    # soak`, `fuzz` and `generate`. fleet.sh measures a worker at about 375 MB on
-    # average and 575 MB at the top. A hand launch on a 16-thread box therefore runs 128
-    # workers: about 48 GB on average and 74 GB at the top. design/graphix_fuzz.md says
-    # soak.sh sets the memory-sized worker count; it does not. Fix: default to the
-    # lesser of `ncpu * 8` and the box's memory over a per-worker figure (as
-    # `regress_parallelism` bounds the in-process gate by MemTotal), or require the
-    # argument. Found by reading; not run. (fuzz-main-aux-05)
-    workers=${2:-$(( $(ncpu) * 8 ))}
+    # The WHOLE box: one pool, bounded by memory (~575 MB peak per worker)
+    # and 8x core oversubscription.
+    workers=${2:-$(default_workers)}
     seed=${3:-$(date +%s)}
     mix=${4:-}
     [[ $workers =~ ^[1-9][0-9]*$ ]] || {
@@ -295,17 +304,8 @@ start() {
     # the launched soak skips its own (GRAPHIX_FUZZ_GATED). Then the
     # generator's compile rate, which no finding would reveal.
     "$binary" regress
-    # CR claude for claude: [test-gap/medium] This gate compiles only gen_program's
-    # output. The reactive lane (ceremonies, schedule and callable twins, queue twins,
-    # callable ceremonies: about a quarter of the nov16b mix) has no compile-rate floor
-    # anywhere. reactive-check prints its rate but never fails, and no test compiles a
-    # schedule or callable twin or a callable ceremony. So a language change that makes
-    # one of those templates ill-typed wastes its slice of every soak, and shows only as
-    # a rising `refused` count in the progress lines. gen-check already honours
-    # `--reactive`, so the fix is one more gate line, `"$binary" gen-check --reactive
-    # 200 1`, plus a mention in the gate sentence of design/graphix_fuzz.md §7. Found by
-    # reading; not run. (fuzz-gen-b-01)
     "$binary" gen-check 200 1
+    "$binary" gen-check --reactive 200 1
 
     mkdir -p "$dir/state" "$dir/corpus"
     cp "$binary" "$dir/graphix-fuzz"

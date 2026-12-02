@@ -10,8 +10,8 @@
 //! every mode runs under identical budgets), then one section per epoch
 //! of simultaneous `name=type:literal` injections. No header means a
 //! single-burst program with default caps. The driver declares each
-//! input at the compile-text top level as `let in0: i64 = 0; in0 <-
-//! never(0);` (the `<-` keeps the binding unstable so fusion binds a
+//! input in the `inputs` module as `let in0: i64 = i64:0; in0 <-
+//! never(i64:0);` (the `<-` keeps the binding unstable so fusion binds a
 //! kernel input); epoch 0 observes the canonical default.
 
 use netidx_value::Value;
@@ -148,7 +148,7 @@ pub struct Schedule {
     pub epochs: Vec<Vec<(String, Lit)>>,
     /// Per-segment active-cycle budget (see `GXHandle::trace_start`).
     pub max_cycles: u64,
-    /// Total trace event budget.
+    /// Per-segment trace event budget.
     pub max_events: usize,
 }
 

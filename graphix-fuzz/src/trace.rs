@@ -9,7 +9,7 @@
 //! classifies what the JIT did wrong and is part of the bug bucket.
 
 use arcstr::{ArcStr, literal};
-use compact_str::format_compact;
+use compact_str::{CompactString, format_compact};
 use graphix_compiler::rt::{TraceEvent, TraceSegment};
 use graphix_compiler::{
     BindId, abstract_value,
@@ -21,18 +21,8 @@ use netidx_value::Value;
 use std::fmt;
 
 /// Default trace budgets (see [`graphix_compiler::rt::GXHandle::trace_start`]):
-/// total recorded events per trace, and active cycles per segment. A
+/// recorded events per segment, and active cycles per segment. A
 /// schedule header overrides them per program.
-// CR claude for claude: [doc-drift/low] The doc calls this the total events per trace,
-// as `Schedule::max_events` and graphix-rt's `TraceSegment::capped_events` do. The
-// runtime bounds events per segment (`TraceState::resolve` replaces the vector;
-// `GXHandle::trace_start`'s doc says per segment). So a schedule of N epochs records up
-// to N times `events`, and a FinalValues epoch gets one budget per settle round. Two
-// more stale docs: `Trace::stdout` says Exact tier only, while `drive_inner` captures
-// prints for every tier but Excluded. schedule.rs's module doc says inputs are declared
-// at the compile-text top level as `let in0: i64 = 0`, while `Subject::parse` declares
-// them in the `inputs` module as `let in0: i64 = i64:0`. Fix the three docs. Found by
-// reading; not run. (fuzz-main-aux-07)
 pub const MAX_EVENTS: usize = 512;
 pub const MAX_CYCLES: u64 = 64;
 
@@ -49,9 +39,10 @@ pub struct Epoch {
 /// What a trace has seen of the values whose equality is their run's
 /// identity, numbered by first sight across the trace.
 #[derive(Default)]
-struct RunIds {
+pub(crate) struct RunIds {
     refs: Vec<BindId>,
     handles: Vec<Value>,
+    names: Vec<CompactString>,
 }
 
 /// A Rust-backed abstract (a file, a socket, a process, a db handle):
@@ -142,17 +133,9 @@ fn rewrite(v: &Value, ids: &mut RunIds, naming: Naming) -> Value {
                 let i = sight(&mut ids.refs, c, keep);
                 out.push(Value::String(ArcStr::from(format_compact!("&ref{i}").as_str())))
             }
-            // CR claude for claude: [test-gap/medium] Every string a program produces
-            // goes through `fresh_cells`, whose `run_names` takes `#` and digits with
-            // no letter between, and `#` with lowercase letters and digits, for a run's
-            // id. So "item #1", "item #2" and "item #3" are all "item #0" in the
-            // compared trace, "#ff0000" and "#ff0001" are one string, and a divergence
-            // that shows only there is AGREE. Match only the shapes lowerings and cells
-            // mint, or rewrite only error payloads and printed functions; pin that a
-            // plain "#1" is kept. probe:
-            // design/review-2026-11-16/repro/x-traits-abstract-fuzz-trace-renumbers-program-strings.gx
-            // (x-traits-abstract-08)
-            Task::Visit(Value::String(t)) if let Some(n) = fresh_cells(t) => {
+            Task::Visit(Value::String(t))
+                if let Some(n) = rewrite_run_names(t, &mut ids.names, keep) =>
+            {
                 out.push(Value::String(ArcStr::from(n)))
             }
             Task::Visit(v) if is_handle(v) => {
@@ -164,7 +147,9 @@ fn rewrite(v: &Value, ids: &mut RunIds, naming: Naming) -> Value {
             Task::Visit(v) => out.push(match v.downcast_ref::<LambdaDef>() {
                 Some(def) => match &def.origin {
                     DefOrigin::Source { spec, .. } => {
-                        Value::String(ArcStr::from(spec.to_string()))
+                        let s = spec.to_string();
+                        let s = rewrite_run_names(&s, &mut ids.names, keep).unwrap_or(s);
+                        Value::String(ArcStr::from(s))
                     }
                     DefOrigin::Runtime => Value::String(literal!("<runtime>")),
                 },
@@ -206,32 +191,19 @@ fn rewrite(v: &Value, ids: &mut RunIds, naming: Naming) -> Value {
     out.pop().expect("normalize: empty result stack")
 }
 
-/// `text` with each name holding a run's id numbered by first sight in the
-/// text instead, or `None` where it names none: a fresh cell (`'_` and digits,
-/// as a type error prints an unbound cell) and a name a lowering binds (`#`,
-/// lowercase and digits, as a printed function reads a seq's). An error a
-/// program reads holds the ids of the compile that raised it, a run's.
-// CR claude for claude: [bug/medium] `rewrite` applies this to every string in a trace,
-// and `drive_inner` applies it to every printed line. `run_names` matches any `#`
-// followed by optional lowercase letters and then digits, or `'_` and digits, so user
-// text is renumbered: "row #7" and "row #42" both become "row #0". Each string is
-// numbered on its own, so distinct keys collide: the map {"#1" => 10, "#2" => 20}
-// normalizes to {"#0" => 10} and loses an entry. A JIT that computed a different number
-// there agrees with the node-walk. This is the kind of canonicalization the design
-// rules out. Fix: match only compiler-minted names (`'_` cells, and `#` names with a
-// lowercase prefix and a long digit run, like the lowering's
-// `#seqt4611686018427390981_y`). Number them across the trace in `RunIds`, as
-// references and handles are, so distinct names stay distinct. `normalize_diag` in
-// lib.rs scans the same forms and could share the scanner. probes:
-// design/review-2026-11-16/repro/fuzz-main-aux-fresh-cells-hide-digits.gx,
-// design/review-2026-11-16/repro/fuzz-main-aux-fresh-cells-map-collapse.gx
-// (fuzz-main-aux-01)
-pub fn fresh_cells(text: &str) -> Option<String> {
-    run_names(text).next()?;
-    let (mut out, mut seen, mut last) =
-        (String::with_capacity(text.len()), Vec::new(), 0);
-    for (i, head, end) in run_names(text) {
-        let n = sight(&mut seen, &text[i..end], true);
+/// `text` with each compiler-minted run-id name numbered by first sight in
+/// `seen` instead, or `None` where it names none. When `keep` is false,
+/// unseen names share the next number without mutating `seen`
+/// ([`Naming::Blank`]).
+fn rewrite_run_names(
+    text: &str,
+    seen: &mut Vec<CompactString>,
+    keep: bool,
+) -> Option<String> {
+    scan_run_ids(text, false).next()?;
+    let (mut out, mut last) = (String::with_capacity(text.len()), 0);
+    for (i, head, end) in scan_run_ids(text, false) {
+        let n = sight(seen, CompactString::new(&text[i..end]), keep);
         out.push_str(&text[last..i]);
         out.push_str(&text[i..head]);
         out.push_str(&format_compact!(
@@ -244,26 +216,107 @@ pub fn fresh_cells(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Where `s` names a run's id: each `'_` or `#` and lowercase followed by
-/// digits, its start, where the digits start, and its end.
-fn run_names(s: &str) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+/// `text` with each compiler-minted run-id name numbered by first sight in
+/// `ids`, or `None` when none appear.
+pub(crate) fn normalize_text(text: &str, ids: &mut RunIds) -> Option<String> {
+    rewrite_run_names(text, &mut ids.names, true)
+}
+
+/// `text` with each compiler-minted run-id name numbered by first sight in
+/// the text instead, or `None` where it names none: a fresh cell (`'_` and
+/// digits, as a type error prints an unbound cell) and a compiler-minted
+/// `#` name (a lowering's `#seq*`/`#seam`/`#proto` name, a long minted id,
+/// `<abstract#N>`, or a place-named block scope).
+pub fn fresh_cells(text: &str) -> Option<String> {
+    rewrite_run_names(text, &mut Vec::new(), true)
+}
+
+/// Lowering and scope prefixes the compiler mints under `#`.
+const LOWERING_PREFIXES: &[&str] = &["seq", "seam", "proto"];
+const SCOPE_PREFIXES: &[&str] = &["do", "fn", "sel", "ca", "impl", "trait"];
+
+/// Minimum digit count for an arbitrary `#<lowercase><digits>` token in a
+/// trace string to count as a minted id (`ExprId` starts at `1 << 62`,
+/// 19 digits; short tokens like hex colors `#ff0000` are untouched).
+const MINTED_ID_MIN_DIGITS: usize = 10;
+
+/// Where `s` names a compiler-minted id: `(start, digits_start, end)`.
+///
+/// With `diag == true` (compiler diagnostics only), matches any `'_<digits>`,
+/// `#<lowercase>*<digits>` (including `<abstract#12>`, `#do123`, `#fn45`,
+/// `#seqpc12`) and place-named scopes (`#do3.5.1~9fa2`).
+///
+/// With `diag == false` (runtime trace strings and captured stdout), matches
+/// only compiler-minted forms so user text (`"item #1"`, `"#ff0000"`,
+/// `{"#1" => 10}`) is preserved untouched.
+pub(crate) fn scan_run_ids(
+    s: &str,
+    diag: bool,
+) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
     let b = s.as_bytes();
     let mut at = 0;
     std::iter::from_fn(move || {
         loop {
             let i = at + b[at..].iter().position(|c| matches!(c, b'\'' | b'#'))?;
             at = i + 1;
-            let head = match b[i] {
-                b'\'' if b.get(i + 1) == Some(&b'_') => i + 2,
-                b'#' => {
-                    i + 1
-                        + b[i + 1..].iter().take_while(|c| c.is_ascii_lowercase()).count()
+            if b[i] == b'\'' {
+                if b.get(i + 1) != Some(&b'_') {
+                    continue;
                 }
-                _ => continue,
-            };
+                let head = i + 2;
+                let digits = b[head..].iter().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 {
+                    at = head + digits;
+                    return Some((i, head, at));
+                }
+                continue;
+            }
+            let prefix_len =
+                b[i + 1..].iter().take_while(|c| c.is_ascii_lowercase()).count();
+            let head = i + 1 + prefix_len;
             let digits = b[head..].iter().take_while(|c| c.is_ascii_digit()).count();
-            if digits > 0 {
-                at = head + digits;
+            if digits == 0 {
+                continue;
+            }
+            let mut end = head + digits;
+            let mut has_place = false;
+            while b.get(end) == Some(&b'.')
+                && b.get(end + 1).is_some_and(u8::is_ascii_digit)
+            {
+                has_place = true;
+                end += 2;
+                while b.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+            }
+            let mut has_tag = false;
+            if b.get(end) == Some(&b'~')
+                && b.get(end + 1).is_some_and(u8::is_ascii_hexdigit)
+            {
+                has_tag = true;
+                end += 2;
+                while b.get(end).is_some_and(u8::is_ascii_hexdigit) {
+                    end += 1;
+                }
+            }
+            if diag {
+                at = end;
+                return Some((i, head, at));
+            }
+            let prefix = &s[i + 1..head];
+            let is_abstract = prefix.is_empty()
+                && !has_place
+                && !has_tag
+                && s[..i].ends_with("<abstract")
+                && b.get(end) == Some(&b'>');
+            let is_lowering = !prefix.is_empty()
+                && !has_place
+                && !has_tag
+                && (digits >= MINTED_ID_MIN_DIGITS
+                    || LOWERING_PREFIXES.iter().any(|p| prefix.starts_with(p)));
+            let is_place_scope = has_place && has_tag && SCOPE_PREFIXES.contains(&prefix);
+            if is_abstract || is_lowering || is_place_scope {
+                at = end;
                 return Some((i, head, at));
             }
         }
@@ -281,10 +334,10 @@ fn sight<T: PartialEq>(seen: &mut Vec<T>, x: T, keep: bool) -> usize {
 }
 
 /// What [`rewrite`] rewrites: a lambda, a reference, a handle or a string
-/// naming a fresh cell.
+/// naming a compiler-minted run id.
 fn run_id(v: &Value) -> bool {
     match v {
-        Value::String(t) => fresh_cells(t).is_some(),
+        Value::String(t) => scan_run_ids(t, false).next().is_some(),
         v => {
             reference::cell(v).is_some()
                 || matches!(v, Value::Abstract(_)) && rep::marker_kind(v).is_none()
@@ -407,8 +460,8 @@ impl fmt::Display for Printed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trace {
     pub epochs: Vec<Epoch>,
-    /// The run's captured print-family calls, Exact tier only, sorted:
-    /// within one cycle the order is the evaluation's (forked branches
+    /// The run's captured print-family calls (every tier except `Excluded`),
+    /// sorted: within one cycle the order is the evaluation's (forked branches
     /// print as they run), so a cycle's calls are a multiset.
     pub stdout: Vec<Printed>,
     /// The code the program asked `sys::exit` to end with.
@@ -417,11 +470,16 @@ pub struct Trace {
 
 impl Trace {
     pub fn from_segments(segs: &[TraceSegment], eid: ExprId) -> Self {
+        Self::from_segments_with_ids(segs, eid, &mut RunIds::default())
+    }
+
+    pub(crate) fn from_segments_with_ids(
+        segs: &[TraceSegment],
+        eid: ExprId,
+        ids: &mut RunIds,
+    ) -> Self {
         Trace {
-            epochs: {
-                let mut ids = RunIds::default();
-                segs.iter().map(|s| Epoch::from_segment(s, eid, &mut ids)).collect()
-            },
+            epochs: segs.iter().map(|s| Epoch::from_segment(s, eid, ids)).collect(),
             stdout: Vec::new(),
             exit: None,
         }
@@ -714,6 +772,54 @@ mod tests {
         assert_eq!(fresh_cells(c).as_deref(), Some("|x| x + #seqt0_y + #seqt0_y"));
         assert_ne!(fresh_cells(c), fresh_cells("|x| x + #seqt1_y + #seqt2_y"));
         assert_eq!(fresh_cells("# a header #tag and it's"), None);
+        // user text with plain `#N` or hex colors is untouched
+        for user in ["item #1", "item #2", "row #7", "#ff0000", "#ff0001", "#1", "#2"] {
+            assert_eq!(fresh_cells(user), None, "must keep user string {user:?}");
+        }
+        assert_eq!(fresh_cells("<abstract#12>"), Some("<abstract#0>".into()));
+        assert_eq!(
+            fresh_cells("#do3.5~9fa2::#sel7.1.2~9fa2"),
+            Some("#do0::#sel1".into())
+        );
+    }
+
+    /// Plain `#N` map keys stay distinct and untouched, and distinct
+    /// compiler-minted names across separate strings stay distinct through
+    /// shared `RunIds`.
+    #[test]
+    fn trace_normalization_preserves_user_strings_and_tracks_minted_names_across_values()
+    {
+        let s = |t: &str| Value::String(ArcStr::from(t));
+        let mut ids = RunIds::default();
+        let user_map = Value::Map(
+            [(s("#1"), Value::I64(10)), (s("#2"), Value::I64(20))].into_iter().collect(),
+        );
+        assert_eq!(normalize(&user_map, &mut ids), user_map);
+        assert_ne!(
+            normalize(&s("item #1"), &mut ids),
+            normalize(&s("item #2"), &mut ids)
+        );
+        assert_ne!(
+            normalize(&s("#ff0000"), &mut ids),
+            normalize(&s("#ff0001"), &mut ids)
+        );
+        let minted_map = Value::Map(
+            [
+                (s("#seqt4611686018427390981_a"), Value::I64(1)),
+                (s("#seqt4611686018427390982_a"), Value::I64(2)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let norm_map = normalize(&minted_map, &mut ids);
+        let expected_map = Value::Map(
+            [(s("#seqt0_a"), Value::I64(1)), (s("#seqt1_a"), Value::I64(2))]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(norm_map, expected_map);
+        // a later string naming the second id reuses its trace-wide index
+        assert_eq!(normalize(&s("#seqt4611686018427390982_a"), &mut ids), s("#seqt1_a"));
     }
 
     /// At final strength an epoch's prints are a set: a print fired

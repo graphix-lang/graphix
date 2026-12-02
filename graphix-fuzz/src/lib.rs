@@ -218,47 +218,12 @@ impl Containment {
 /// `#seqvN_1`), a place-named scope's whole place (`#do3.5.1~9fa2` ->
 /// `#doN`).
 fn normalize_diag(s: &str) -> String {
-    let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let (mut i, mut flushed) = (0, 0);
-    while i < b.len() {
-        let head = match b[i] {
-            b'#' => 1,
-            b'\'' if b.get(i + 1) == Some(&b'_') => 2,
-            _ => 0,
-        };
-        if head > 0 {
-            let mut j = i + head;
-            while b.get(j).is_some_and(u8::is_ascii_lowercase) {
-                j += 1;
-            }
-            if b.get(j).is_some_and(u8::is_ascii_digit) {
-                out.push_str(&s[flushed..j]);
-                while b.get(j).is_some_and(u8::is_ascii_digit) {
-                    j += 1;
-                }
-                while b.get(j) == Some(&b'.')
-                    && b.get(j + 1).is_some_and(u8::is_ascii_digit)
-                {
-                    j += 2;
-                    while b.get(j).is_some_and(u8::is_ascii_digit) {
-                        j += 1;
-                    }
-                }
-                if b.get(j) == Some(&b'~')
-                    && b.get(j + 1).is_some_and(u8::is_ascii_hexdigit)
-                {
-                    j += 2;
-                    while b.get(j).is_some_and(u8::is_ascii_hexdigit) {
-                        j += 1;
-                    }
-                }
-                out.push('N');
-                (flushed, i) = (j, j);
-                continue;
-            }
-        }
-        i += 1;
+    let mut flushed = 0;
+    for (_, head, end) in trace::scan_run_ids(s, true) {
+        out.push_str(&s[flushed..head]);
+        out.push('N');
+        flushed = end;
     }
     out.push_str(&s[flushed..]);
     out
@@ -924,7 +889,8 @@ async fn drive_inner(
     if let Some(err) = check_traced_types(&segs, eid, &last.typ, &compiled.env) {
         return Outcome::TypeViolation(err);
     }
-    let mut trace = trace::Trace::from_segments(&segs, eid);
+    let mut run_ids = trace::RunIds::default();
+    let mut trace = trace::Trace::from_segments_with_ids(&segs, eid, &mut run_ids);
     // Every tier that compares (FinalValues as a per-epoch set). The
     // runtime runs on past a capped trace, so the capture stops at the last
     // segment's cycle.
@@ -946,7 +912,7 @@ async fn drive_inner(
                 lines.push(trace::Printed {
                     epoch: epoch as u32,
                     offset: cycle as i64 - base as i64,
-                    text: trace::fresh_cells(&text).unwrap_or(text),
+                    text: trace::normalize_text(&text, &mut run_ids).unwrap_or(text),
                 });
             }
         }
@@ -5188,8 +5154,19 @@ pub async fn windowed<T, Fut>(
     }
 }
 
+/// Per-worker peak memory allowance for default pool sizing (~375 MB
+/// average, ~575 MB peak in fleet runs).
+const WORKER_MEM_BYTES: u64 = 575 << 20;
+
+fn default_parallelism(ncpus: usize, mem_bytes: Option<u64>) -> usize {
+    let by_cpu = ncpus.saturating_mul(8);
+    let by_mem = (mem_bytes.unwrap_or(16 << 30) / WORKER_MEM_BYTES) as usize;
+    by_cpu.min(by_mem).max(2)
+}
+
 /// How many checks to keep in flight. The oracle is mostly wait
-/// (runtime spin-up, quiescence), so the cores are oversubscribed 8x.
+/// (runtime spin-up, quiescence), so the cores are oversubscribed 8x,
+/// bounded by memory against [`WORKER_MEM_BYTES`] per worker.
 fn parallelism() -> usize {
     // `GRAPHIX_FUZZ_PAR` sets the checks in flight, so concurrent
     // campaigns can share a box
@@ -5200,7 +5177,8 @@ fn parallelism() -> usize {
     {
         return n;
     }
-    std::thread::available_parallelism().map(|n| n.get() * 8).unwrap_or(16)
+    let ncpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    default_parallelism(ncpus, total_memory_bytes())
 }
 
 /// Physical memory, best effort. `None` on an unreadable platform —
@@ -6695,6 +6673,16 @@ mod tests {
         assert_eq!(n("'_6070 <abstract#12> #do123 #fn45"), "'_N <abstract#N> #doN #fnN");
         assert_eq!(n("`#do3.5~9fa2::#sel7.1.2~9fa2` x"), "`#doN::#selN` x");
         assert_eq!(n("myseqv12 seq x2 'a1 s3"), "myseqv12 seq x2 'a1 s3");
+    }
+
+    #[test]
+    fn default_parallelism_bounds_by_memory() {
+        // 16-thread, 16 GB box: memory caps well below 16*8 = 128
+        assert_eq!(default_parallelism(16, Some(16 << 30)), 28);
+        // 4-thread, 64 GB box: CPU 8x caps below memory
+        assert_eq!(default_parallelism(4, Some(64 << 30)), 32);
+        // tiny memory still floors at 2
+        assert_eq!(default_parallelism(8, Some(512 << 20)), 2);
     }
 
     #[test]
