@@ -379,17 +379,6 @@ async fn earlier_value_is_decided_by_no_later_use() -> Result<()> {
 /// writes holds one instance of the generic function it reads, which its
 /// input's end leaves at the function's bound: a later input reads it at
 /// no narrower type, and the binding's annotation gives it one.
-// CR claude for claude: [readability/medium] The refusal here is the bare mismatch
-// `fn(x: i64) -> i64 does not contain fn(x: 'q: Number) -> 'q: Number`. It says
-// neither that `'q` was left at its bound when the input that made it ended nor
-// what to declare; before the check by bounds it ended "annotate `a` (line 1,
-// column 20 in `let (k, w) = ..`) as `Array<fn(x: i64) -> i64>`". The note
-// `tvar::settled_note` gives is for a cell settled at bottom alone
-// (`TVar::settled_bottom`). Mark a cell an input's end fixes with nothing flowing
-// in (bounds `fix_cell`), and have `settled_cause` take such a cell on the value's
-// side where the other side does not hold its bound, so the note names `a` here.
-// (repl-settled-at-bound-01)
-// 2026-12-02 claude: blocked on graphix-types (`bounds::fix_cell` / `tvar::settled_cause`).
 #[tokio::test(flavor = "current_thread")]
 async fn written_instance_is_left_at_its_bound() -> Result<()> {
     session(&[
@@ -398,9 +387,16 @@ async fn written_instance_is_left_at_its_bound() -> Result<()> {
         Accept("let r = &j"),
         Accept("let (k, w) = { let a = [g, g]; (a, |f| { a <- f; null }) }"),
         Produce("array::map([1.5], j[0]$)", Value::Array([Value::F64(1.5)].into())),
-        Refuse(
+        RefuseEnding(
             "let z: fn(x: i64) -> i64 = k[0]$",
-            "type mismatch fn(x: i64) -> i64 does not contain fn(x: 'q: Number) -> 'q: Number",
+            "type mismatch fn(x: i64) -> i64 does not contain fn(x: 'q: Number) -> 'q: Number: \
+             it holds the type of `a` (line 1, column 20 in \
+             `let (k, w) = { let a = [g, g]; (a, |f| {..`), \
+             settled when its input ended; declare a's type where it is bound",
+        ),
+        RefuseEnding(
+            "let z: fn(x: string) -> string = k[0]$",
+            "type mismatch fn(x: string) -> string does not contain fn(x: 'q: Number) -> 'q: Number",
         ),
         Produce("array::len(j)", Value::I64(2)),
     ])
