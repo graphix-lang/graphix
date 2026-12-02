@@ -1,10 +1,10 @@
 let style = |
-  #fg: [Color, null] = null,
-  #bg: [Color, null] = null,
-  #underline_color: [Color, null] = null,
-  #add_modifier: [Array<Modifier>, null] = null,
-  #sub_modifier: [Array<Modifier>, null] = null
-| -> Style {
+  #fg = null,
+  #bg = null,
+  #underline_color = null,
+  #add_modifier = null,
+  #sub_modifier = null
+| {
   fg,
   bg,
   underline_color,
@@ -12,20 +12,20 @@ let style = |
   sub_modifier
 };
 
-let span = |#style: Style = style(), content: string| -> Span {
+let span = |#style = style(), content| {
   style,
   content
 };
 
 let line = |
-  #style: Style = style(),
-  #alignment: [Alignment, null] = null,
-  spans: [Array<Span>, string]
-| -> Line { style, alignment, spans };
+  #style = style(),
+  #alignment = null,
+  spans
+| { style, alignment, spans };
 
-let size: Size = never();
-let event: input_handler::Event = never();
+let size = never();
+let event = never();
 let mouse_enabled: bool = never();
-let mouse: &mut bool = &mut mouse_enabled;
+let mouse = &mut mouse_enabled;
 let exit = 'tui_exit;
 let suspend = 'tui_suspend

@@ -20,17 +20,17 @@ let send = 'r: sys::io::Read |method: Method, bearer: [string, null], headers: A
     )
 };
 
-let get = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, client, url|
+let get = |#bearer = null, #headers = [], #max_body = null, client, url|
     send(`GET, bearer, headers, max_body, null, client, url);
 
-let post = 'r: sys::io::Read |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: [bytes, string, 'r], client, url|
+let post = |#bearer = null, #headers = [], #max_body = null, #body, client, url|
     send(`POST, bearer, headers, max_body, body, client, url);
 
-let put = 'r: sys::io::Read |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: [bytes, string, 'r], client, url|
+let put = |#bearer = null, #headers = [], #max_body = null, #body, client, url|
     send(`PUT, bearer, headers, max_body, body, client, url);
 
-let delete = |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, client, url|
+let delete = |#bearer = null, #headers = [], #max_body = null, client, url|
     send(`DELETE, bearer, headers, max_body, null, client, url);
 
-let patch = 'r: sys::io::Read |#bearer: [string, null] = null, #headers: Array<(string, string)> = [], #max_body: [i64, null] = null, #body: [bytes, string, 'r], client, url|
+let patch = |#bearer = null, #headers = [], #max_body = null, #body, client, url|
     send(`PATCH, bearer, headers, max_body, body, client, url)

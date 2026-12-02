@@ -1,7 +1,7 @@
 let horizontal_rule = |
-  #height: &f64 = &1.0
-| -> Widget `HorizontalRule({ height });
+  #height = &1.0
+| `HorizontalRule({ height });
 
 let vertical_rule = |
-  #width: &f64 = &1.0
-| -> Widget `VerticalRule({ width })
+  #width = &1.0
+| `VerticalRule({ width })

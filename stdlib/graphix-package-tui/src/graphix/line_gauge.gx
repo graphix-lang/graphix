@@ -1,12 +1,12 @@
 let line_gauge = |
-  #filled_style: &[Style, null] = &null,
-  #filled_symbol: &[string, null] = &null,
-  #label: &[Line, null] = &null,
-  #style: &[Style, null] = &null,
-  #unfilled_style: &[Style, null] = &null,
-  #unfilled_symbol: &[string, null] = &null,
-  ratio: &f64
-| -> Tui `LineGauge({
+  #filled_style = &null,
+  #filled_symbol = &null,
+  #label = &null,
+  #style = &null,
+  #unfilled_style = &null,
+  #unfilled_symbol = &null,
+  ratio
+| `LineGauge({
     filled_style,
     filled_symbol,
     label,

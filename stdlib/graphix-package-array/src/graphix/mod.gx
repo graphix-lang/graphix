@@ -24,20 +24,20 @@ let fold = 'array_fold;
 let rotate = |#n = 1, a| 'array_rotate;
 let reverse = 'array_reverse;
 let sort_keyed = 'k: Ordered |#dir: Direction, #numeric: bool, keys: Array<'k>, a: Array<'a>| -> Array<'a> 'array_sort_keyed;
-let sort_by = 'k: Ordered |#dir: Direction = `Ascending, #numeric: bool = false, a: Array<'a>, f: fn(x: 'a) -> 'k throws 'e| -> Array<'a> throws 'e {
+let sort_by = |#dir = `Ascending, #numeric = false, a, f| {
     let (keys, rows) = unzip(map(a, |x| (f(x), x)));
     sort_keyed(#dir, #numeric, keys, rows)
 };
-let is_empty = |a: Array<'a>| -> bool Collection::is_empty(a);
-let contains = 'a: Discernible |a: Array<'a>, x: 'a| -> bool Collection::contains(a, x);
-let all = |a: Array<'a>, f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e Collection::all(a, f);
-let exists = |a: Array<'a>, f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e Collection::exists(a, f);
-let count = |a: Array<'a>, f: fn(x: 'a) -> bool throws 'e| -> i64 throws 'e Collection::count(a, f);
-let sum = 'a: Number + Singleton |a: Array<'a>| -> 'a Collection::sum(a);
-let product = 'a: Number + Singleton |a: Array<'a>| -> 'a Collection::product(a);
-let min = 'a: Ordered |a: Array<'a>| -> Option<'a> Collection::min(a);
-let max = 'a: Ordered |a: Array<'a>| -> Option<'a> Collection::max(a);
-let position = |a: Array<'a>, f: fn(x: 'a) -> bool throws 'e| -> Option<i64> throws 'e {
+let is_empty = |a| Collection::is_empty(a);
+let contains = |a, x| Collection::contains(a, x);
+let all = |a, f| Collection::all(a, f);
+let exists = |a, f| Collection::exists(a, f);
+let count = |a, f| Collection::count(a, f);
+let sum = |a| Collection::sum(a);
+let product = |a| Collection::product(a);
+let min = |a| Collection::min(a);
+let max = |a| Collection::max(a);
+let position = |a, f| {
     // while nothing is found, the count of elements passed, as -(count + 1)
     let at = fold(a, -1, |at, x| select at >= 0 {
         true => at,

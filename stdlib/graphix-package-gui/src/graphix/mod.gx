@@ -4,8 +4,7 @@ let invalid_color = |name: string, v: f64|
   -> Error<`InvalidColor(string)>
   error(`InvalidColor("[name] must be in \[0, 1\], got [v]"));
 
-let color = |#r: f64 = 0.0, #g: f64 = 0.0, #b: f64 = 0.0, #a: f64 = 1.0|
-  -> [Color, Error<`InvalidColor(string)>]
+let color = |#r = 0.0, #g = 0.0, #b = 0.0, #a = 1.0|
   select true {
     _ if r < 0.0 || r > 1.0 => invalid_color("r", r),
     _ if g < 0.0 || g > 1.0 => invalid_color("g", g),
@@ -15,9 +14,9 @@ let color = |#r: f64 = 0.0, #g: f64 = 0.0, #b: f64 = 0.0, #a: f64 = 1.0|
   };
 
 let window = |
-  #title: &string = &"Graphix",
-  #size: &mut Size = &mut { width: 800.0, height: 600.0 },
-  #theme: &Theme = &`Dark,
-  #icon: &ImageSource = &"",
-  content: &Widget
-| -> Window { title, size, theme, icon, content };
+  #title = &"Graphix",
+  #size = &mut { width: 800.0, height: 600.0 },
+  #theme = &`Dark,
+  #icon = &"",
+  content
+| { title, size, theme, icon, content };

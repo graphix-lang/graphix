@@ -33,7 +33,7 @@ let sprintf = 'str_sprintf;
 let len = 'str_len;
 let char_len = 'str_char_len;
 let sub = 'str_sub;
-let is_empty = |s: string| -> bool len(s) == 0;
+let is_empty = |s| len(s) == 0;
 let repeat = 'str_repeat;
 let pad_start = |#fill = " ", s, width| 'str_pad_start;
 let pad_end = |#fill = " ", s, width| 'str_pad_end;

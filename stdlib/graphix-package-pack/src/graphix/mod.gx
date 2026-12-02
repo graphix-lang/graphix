@@ -4,7 +4,7 @@ let read = |#strict = false, #buf_size = sys::io::default_buf_size, #limit = sys
 let read_many = |#strict = false, #buf_size = sys::io::default_buf_size, #limit = sys::io::default_limit, #batch = 1024, #clock = `Free, s| 'pack_read_many;
 let write_bytes = 'pack_write_bytes;
 let many = 'a: Data |values: Array<'a>| -> Result<bytes, `PackError(string)> 'pack_write_many;
-let write = 'a: Data, 'w: Write |s: 'w, value: 'a| -> Result<null, WriteError>
+let write = |s, value|
     sys::io::write_result(s, write_bytes(value));
-let write_many = 'a: Data, 'w: Write |s: 'w, values: CoreCollection<'a>| -> Result<null, WriteError>
+let write_many = |s, values|
     sys::io::write_result(s, many(Collection::to_array(values)))

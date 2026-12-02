@@ -1,6 +1,6 @@
 let is_some = 'core_opt_is_some;
 let is_none = 'core_opt_is_none;
-let contains = 'a: Discernible |v: ['a, null], x: 'a| -> bool select v {
+let contains = |v, x| select v {
     null as _ => false,
     v => v == x
 };
@@ -11,31 +11,31 @@ let xor = 'core_opt_xor;
 let ok_or = 'core_opt_ok_or;
 let zip = 'core_opt_zip;
 let unzip = 'core_opt_unzip;
-let map = |v: ['a, null], f: fn(x: 'a) -> 'b throws 'e| -> ['b, null] throws 'e select v {
+let map = |v, f| select v {
     null as _ => null,
     x => f(x)
 };
-let flat_map = |v: ['a, null], f: fn(x: 'a) -> ['b, null] throws 'e| -> ['b, null] throws 'e select v {
+let flat_map = |v, f| select v {
     null as _ => null,
     x => f(x)
 };
-let filter = |v: ['a, null], f: fn(x: 'a) -> bool throws 'e| -> ['a, null] throws 'e select v {
+let filter = |v, f| select v {
     null as _ => null,
     x => select f(x) { true => x, false => null }
 };
-let or_else = |v: ['a, null], f: fn() -> ['a, null] throws 'e| -> ['a, null] throws 'e select v {
+let or_else = |v, f| select v {
     null as _ => f(),
     x => x
 };
-let ok_or_else = |v: ['a, null], f: fn() -> 'e throws 'x| -> Result<'a, 'e> throws 'x select v {
+let ok_or_else = |v, f| select v {
     null as _ => error(f()),
     x => x
 };
-let is_some_and = |v: ['a, null], f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e select v {
+let is_some_and = |v, f| select v {
     null as _ => false,
     x => f(x)
 };
-let is_none_or = |v: ['a, null], f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e select v {
+let is_none_or = |v, f| select v {
     null as _ => true,
     x => f(x)
 }

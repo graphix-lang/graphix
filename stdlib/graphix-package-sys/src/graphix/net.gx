@@ -13,8 +13,8 @@ let every_second = |update: Any, path: string| -> Any select update {
     null as _ => sys::time::timer(once(update ~ path) ~ duration:1.s, true),
     u => u
 };
-let list = |#trigger: Any = null, path: string| -> Result<Array<string>, `ListError(string)>
+let list = |#trigger = null, path|
     list_at(every_second(trigger, path), path);
-let list_table = |#trigger: Any = null, path: string| -> Result<Table, `ListError(string)>
+let list_table = |#trigger = null, path|
     list_table_at(every_second(trigger, path), path);
 let publish = |#on_write = null, #strict = false, path, v| 'sys_net_publish

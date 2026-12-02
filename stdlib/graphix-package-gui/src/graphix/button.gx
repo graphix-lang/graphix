@@ -1,8 +1,8 @@
 let button = |
-  #on_press: [fn(e: null) -> Any, null] = null,
-  #width: &Length = &`Shrink,
-  #height: &Length = &`Shrink,
-  #padding: &Padding = &`All(5.0),
-  #disabled: &bool = &false,
-  child: &Widget
-| -> Widget `Button({ child, on_press: &on_press, width, height, padding, disabled })
+  #on_press = null,
+  #width = &`Shrink,
+  #height = &`Shrink,
+  #padding = &`All(5.0),
+  #disabled = &false,
+  child
+| `Button({ child, on_press: &on_press, width, height, padding, disabled })

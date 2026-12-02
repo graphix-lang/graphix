@@ -19,22 +19,22 @@ let find_kv = 'map_find;
 let find_map_kv = 'map_find_map;
 let flat_map_kv = 'map_flat_map;
 
-let map = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> 'c throws 'e| -> Map<'a, 'c> throws 'e Collection::map(m, f);
-let filter = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> bool throws 'e| -> Map<'a, 'b> throws 'e Collection::filter(m, f);
-let filter_map = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> [`Keep('c), null] throws 'e| -> Map<'a, 'c> throws 'e Collection::filter_map(m, f);
-let fold = 'a: Ordered |m: Map<'a, 'b>, init: 'c, f: fn(acc: 'c, v: 'b) -> 'c throws 'e| -> 'c throws 'e Collection::fold(m, init, f);
-let find = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> bool throws 'e| -> Option<'b> throws 'e Collection::find(m, f);
-let find_map = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> Option<'c> throws 'e| -> Option<'c> throws 'e Collection::find_map(m, f);
-let flat_map = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> Map<'a, 'c> throws 'e| -> Map<'a, 'c> throws 'e Collection::flat_map(m, f);
-let is_empty = |m: Map<'a, 'b>| -> bool len(m) == 0;
-let contains = 'a: Ordered, 'b: Discernible |m: Map<'a, 'b>, x: 'b| -> bool Collection::contains(m, x);
-let all = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> bool throws 'e| -> bool throws 'e Collection::all(m, f);
-let exists = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> bool throws 'e| -> bool throws 'e Collection::exists(m, f);
-let count = 'a: Ordered |m: Map<'a, 'b>, f: fn(v: 'b) -> bool throws 'e| -> i64 throws 'e Collection::count(m, f);
-let sum = 'a: Ordered, 'b: Number + Singleton |m: Map<'a, 'b>| -> 'b Collection::sum(m);
-let product = 'a: Ordered, 'b: Number + Singleton |m: Map<'a, 'b>| -> 'b Collection::product(m);
-let min = 'a: Ordered, 'b: Ordered |m: Map<'a, 'b>| -> Option<'b> Collection::min(m);
-let max = 'a: Ordered, 'b: Ordered |m: Map<'a, 'b>| -> Option<'b> Collection::max(m);
+let map = |m, f| Collection::map(m, f);
+let filter = |m, f| Collection::filter(m, f);
+let filter_map = |m, f| Collection::filter_map(m, f);
+let fold = |m, init, f| Collection::fold(m, init, f);
+let find = |m, f| Collection::find(m, f);
+let find_map = |m, f| Collection::find_map(m, f);
+let flat_map = |m, f| Collection::flat_map(m, f);
+let is_empty = |m| len(m) == 0;
+let contains = |m, x| Collection::contains(m, x);
+let all = |m, f| Collection::all(m, f);
+let exists = |m, f| Collection::exists(m, f);
+let count = |m, f| Collection::count(m, f);
+let sum = |m| Collection::sum(m);
+let product = |m| Collection::product(m);
+let min = |m| Collection::min(m);
+let max = |m| Collection::max(m);
 
-let change = 'a: Ordered |m: Map<'a, 'b>, k: 'a, default: 'b, f: fn(v: 'b) -> 'b throws 'e| -> Map<'a, 'b> throws 'e
+let change = |m, k, default, f|
   insert(m, k, f(get_or(m, k, default)))

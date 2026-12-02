@@ -1,8 +1,7 @@
 
 type Shortcut = Abstract<{alt: bool, ctrl: bool, key: string, logo: bool, shift: bool}>;
 
-let shortcut = |#ctrl = false, #shift = false, #alt = false, #logo = false, key: string|
-    -> [Shortcut, Error<`InvalidKey(string)>]
+let shortcut = |#ctrl = false, #shift = false, #alt = false, #logo = false, key|
     select (str::char_len(key), ctrl || alt || logo) {
         (1, true) => Shortcut({alt, ctrl, key, logo, shift}),
         (1, false) => error(`InvalidKey("a shortcut needs Ctrl, Alt or Super: [key] alone is typed text")),
@@ -10,23 +9,22 @@ let shortcut = |#ctrl = false, #shift = false, #alt = false, #logo = false, key:
     };
 
 let action = |
-  #on_click: [fn(e: null) -> Any, null] = null,
-  #shortcut: &[Shortcut, null] = &null,
-  #disabled: &bool = &false,
-  label: &string
-| -> MenuItem `Action({ label, shortcut, on_click: &on_click, disabled });
+  #on_click = null,
+  #shortcut = &null,
+  #disabled = &false,
+  label
+| `Action({ label, shortcut, on_click: &on_click, disabled });
 
-let divider = || -> MenuItem `Divider;
+let divider = || `Divider;
 
 let menu = |
-  label: &string,
-  items: &Array<MenuItem>
-| -> MenuGroup { label, items };
+  label,
+  items
+| { label, items };
 
-let context_menu = |items: &Array<MenuItem>, child: &Widget|
-    -> Widget `ContextMenu({ child, items });
+let context_menu = |items, child| `ContextMenu({ child, items });
 
 let bar = |
-  #width: &Length = &`Shrink,
-  menus: &Array<MenuGroup>
-| -> Widget `MenuBar({ menus, width })
+  #width = &`Shrink,
+  menus
+| `MenuBar({ menus, width })

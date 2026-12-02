@@ -10,4 +10,4 @@ let scale = 'sys_time_scale;
 let format = 'sys_time_format;
 let parse = 'sys_time_parse;
 let parts = 'sys_time_parts;
-let unix = |t: datetime| -> i64 cast<i64>(t)$
+let unix = |t| cast<i64>(t)$

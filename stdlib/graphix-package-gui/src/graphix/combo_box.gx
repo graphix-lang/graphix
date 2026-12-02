@@ -1,8 +1,8 @@
 let combo_box = |
-  #selected: &[string, null] = &null,
-  #on_select: [fn(s: string) -> Any, null] = null,
-  #placeholder: &string = &"Type to search...",
-  #width: &Length = &`Fill,
-  #disabled: &bool = &false,
-  options: &Array<string>
-| -> Widget `ComboBox({ on_select: &on_select, options, selected, placeholder, width, disabled })
+  #selected = &null,
+  #on_select = null,
+  #placeholder = &"Type to search...",
+  #width = &`Fill,
+  #disabled = &false,
+  options
+| `ComboBox({ on_select: &on_select, options, selected, placeholder, width, disabled })

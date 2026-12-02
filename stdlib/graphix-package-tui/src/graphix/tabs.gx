@@ -1,13 +1,13 @@
 let tabs = |
-  #divider: &[Span, null] = &null,
-  #highlight_style: &[Style, null] = &null,
-  #padding_left: &[Line, null] = &null,
-  #padding_right: &[Line, null] = &null,
-  #selected: &[i64, null] = &null,
-  #size: [&mut Size, null] = null,
-  #style: &[Style, null] = &null,
-  tabs: &Array<(Line, Tui)>
-| -> Tui `Tabs({
+  #divider = &null,
+  #highlight_style = &null,
+  #padding_left = &null,
+  #padding_right = &null,
+  #selected = &null,
+  #size = null,
+  #style = &null,
+  tabs
+| `Tabs({
   divider,
   highlight_style,
   padding_left,

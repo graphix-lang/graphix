@@ -30,15 +30,15 @@ let flat_map = 'list_flat_map;
 let find = 'list_find;
 let find_map = 'list_find_map;
 let fold = 'list_fold;
-let contains = 'a: Discernible |l: List<'a>, x: 'a| -> bool Collection::contains(l, x);
-let all = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e Collection::all(l, f);
-let exists = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> bool throws 'e Collection::exists(l, f);
-let count = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> i64 throws 'e Collection::count(l, f);
-let sum = 'a: Number + Singleton |l: List<'a>| -> 'a Collection::sum(l);
-let product = 'a: Number + Singleton |l: List<'a>| -> 'a Collection::product(l);
-let min = 'a: Ordered |l: List<'a>| -> Option<'a> Collection::min(l);
-let max = 'a: Ordered |l: List<'a>| -> Option<'a> Collection::max(l);
-let position = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> Option<i64> throws 'e {
+let contains = |l, x| Collection::contains(l, x);
+let all = |l, f| Collection::all(l, f);
+let exists = |l, f| Collection::exists(l, f);
+let count = |l, f| Collection::count(l, f);
+let sum = |l| Collection::sum(l);
+let product = |l| Collection::product(l);
+let min = |l| Collection::min(l);
+let max = |l| Collection::max(l);
+let position = |l, f| {
     // while nothing is found, the count of elements passed, as -(count + 1)
     let at = fold(l, -1, |at, x| select at >= 0 {
         true => at,
@@ -46,7 +46,7 @@ let position = |l: List<'a>, f: fn(x: 'a) -> bool throws 'e| -> Option<i64> thro
     });
     select at >= 0 { true => at, false => null }
 };
-let last = |l: List<'a>| -> Option<'a> {
+let last = |l| {
     let init: Option<'a> = null;
     fold(l, init, |_, x| x)
 };

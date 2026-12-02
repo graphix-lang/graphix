@@ -1,8 +1,8 @@
 let row = |
-  #spacing: &f64 = &0.0,
-  #padding: &Padding = &`All(0.0),
-  #width: &Length = &`Shrink,
-  #height: &Length = &`Shrink,
-  #valign: &VAlign = &`Top,
-  children: &Array<Widget>
-| -> Widget `Row({ children, spacing, padding, width, height, valign })
+  #spacing = &0.0,
+  #padding = &`All(0.0),
+  #width = &`Shrink,
+  #height = &`Shrink,
+  #valign = &`Top,
+  children
+| `Row({ children, spacing, padding, width, height, valign })

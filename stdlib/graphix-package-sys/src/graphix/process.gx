@@ -1,18 +1,18 @@
 let stdio = |
-  #stdin: Redirect = `Inherit,
-  #stdout: Redirect = `Inherit,
-  #stderr: Redirect = `Inherit
-| -> StdioConfig { stdin, stdout, stderr };
+  #stdin = `Inherit,
+  #stdout = `Inherit,
+  #stderr = `Inherit
+| { stdin, stdout, stderr };
 
 let options = |
-  #args: Array<string> = [],
-  #cwd: [string, null] = null,
-  #clear_env: bool = false,
-  #env: Map<string, [string, null]> = {},
-  #stdio: StdioConfig = stdio(),
-  #kill_on_drop: bool = false,
-  command: string
-| -> SpawnOptions {
+  #args = [],
+  #cwd = null,
+  #clear_env = false,
+  #env = {},
+  #stdio = stdio(),
+  #kill_on_drop = false,
+  command
+| {
   command,
   args,
   cwd,

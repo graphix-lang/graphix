@@ -5,7 +5,7 @@ let read_many = |#strict = false, #buf_size = sys::io::default_buf_size, #limit 
 let write_str = |#pretty = false, value| 'json_write_str;
 let write_bytes = |#pretty = false, value| 'json_write_bytes;
 let lines = 'a: Data |#pretty: bool, values: Array<'a>| -> Result<bytes, `JsonError(string)> 'json_write_lines;
-let write = 'a: Data, 'w: Write |#pretty: bool = false, s: 'w, value: 'a| -> Result<null, WriteError>
+let write = |#pretty = false, s, value|
     sys::io::write_result(s, lines(#pretty, [value]));
-let write_many = 'a: Data, 'w: Write |#pretty: bool = false, s: 'w, values: CoreCollection<'a>| -> Result<null, WriteError>
+let write_many = |#pretty = false, s, values|
     sys::io::write_result(s, lines(#pretty, Collection::to_array(values)))

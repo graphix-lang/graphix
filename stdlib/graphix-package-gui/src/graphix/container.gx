@@ -1,8 +1,8 @@
 let container = |
-  #padding: &Padding = &`All(0.0),
-  #width: &Length = &`Shrink,
-  #height: &Length = &`Shrink,
-  #halign: &HAlign = &`Left,
-  #valign: &VAlign = &`Top,
-  child: &Widget
-| -> Widget `Container({ child, padding, width, height, halign, valign })
+  #padding = &`All(0.0),
+  #width = &`Shrink,
+  #height = &`Shrink,
+  #halign = &`Left,
+  #valign = &`Top,
+  child
+| `Container({ child, padding, width, height, halign, valign })

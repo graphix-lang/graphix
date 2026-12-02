@@ -1,8 +1,8 @@
 let paragraph = |
-  #style: &Style = &style(),
-  #alignment: &[Alignment, null] = &null,
-  #scroll: &{x: i64, y: i64} = &{x: 0, y: 0},
-  #wrap: &bool = &true,
-  #trim: &bool = &true,
-  lines: &[Array<Line>, string]
-| -> Tui `Paragraph({ style, alignment, scroll, wrap, trim, lines })
+  #style = &style(),
+  #alignment = &null,
+  #scroll = &{x: 0, y: 0},
+  #wrap = &true,
+  #trim = &true,
+  lines
+| `Paragraph({ style, alignment, scroll, wrap, trim, lines })

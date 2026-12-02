@@ -7,17 +7,17 @@ use super::{
 };
 
 let form = |
-  #title: string,
-  #help: [string, null] = null,
-  #hint: [string, null] = null,
-  #on_submit: fn(values: Array<string>) -> null,
-  #on_cancel: [fn(e: Any) -> null, null] = null,
-  #title_style: Style = style(),
-  #hint_style: Style = style(#fg: `DarkGray),
-  #field_style: Style = style(),
-  #style: Style = style(),
-  fields: Array<Field>
-| -> Form fresh fields {
+  #title,
+  #help = null,
+  #hint = null,
+  #on_submit,
+  #on_cancel = null,
+  #title_style = style(),
+  #hint_style = style(#fg: `DarkGray),
+  #field_style = style(),
+  #style = style(),
+  fields
+| fresh fields {
   let n = array::len(fields);
   let vals: Array<line_edit::State> = array::map(fields, |f: Field| line_edit::state(f.value));
   let focus = 0;

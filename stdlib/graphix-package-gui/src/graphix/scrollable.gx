@@ -1,7 +1,7 @@
 let scrollable = |
-  #direction: &ScrollDirection = &`Vertical,
-  #on_scroll: [fn(pos: {x: f64, y: f64}) -> Any, null] = null,
-  #width: &Length = &`Fill,
-  #height: &Length = &`Fill,
-  child: &Widget
-| -> Widget `Scrollable({ child, direction, on_scroll: &on_scroll, width, height })
+  #direction = &`Vertical,
+  #on_scroll = null,
+  #width = &`Fill,
+  #height = &`Fill,
+  child
+| `Scrollable({ child, direction, on_scroll: &on_scroll, width, height })

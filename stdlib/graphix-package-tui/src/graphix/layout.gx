@@ -1,23 +1,23 @@
 let child = |
-  #size: [&mut Size, null] = null,
-  #constraint: Constraint,
-  child: Tui
-| -> Child {
+  #size = null,
+  #constraint,
+  child
+| {
   child,
   constraint,
   size
 };
 
 let layout = |
-  #direction: &[Direction, null] = &null,
-  #flex: &[Flex, null] = &null,
-  #focused: &[i64, null] = &null,
-  #horizontal_margin: &[i64, null] = &null,
-  #margin: &[i64, null] = &null,
-  #spacing: &[Spacing, null] = &null,
-  #vertical_margin: &[i64, null] = &null,
-  children: &Array<Child>
-| -> Tui `Layout({
+  #direction = &null,
+  #flex = &null,
+  #focused = &null,
+  #horizontal_margin = &null,
+  #margin = &null,
+  #spacing = &null,
+  #vertical_margin = &null,
+  children
+| `Layout({
   direction,
   flex,
   focused,

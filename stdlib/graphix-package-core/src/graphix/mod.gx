@@ -1,7 +1,7 @@
 let all = 'core_all;
 let and = 'core_and;
 let count = 'core_count;
-let filter_err = |e: Result<'a, 'b>| -> Error<'b> select e {
+let filter_err = |e| select e {
     error as e => e,
     _ => never()
 };

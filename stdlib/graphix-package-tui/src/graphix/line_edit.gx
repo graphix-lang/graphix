@@ -1,4 +1,4 @@
-let state = |initial: string| -> State {
+let state = |initial| {
     value: initial,
     cursor: str::char_len(initial)
 };
@@ -22,7 +22,7 @@ let types = |mods: Array<input_handler::KeyModifier>| -> bool {
             && only(|m| select m { `Shift | `Control | `Alt => true, _ => false }))
 };
 
-let step = |st: State, e: input_handler::Event| -> [State, null] {
+let step = |st, e| {
     let st = { st with cursor: max(0, min(st.cursor, str::char_len(st.value))) };
     select e {
     `Paste(text) => {
@@ -64,18 +64,18 @@ let step = |st: State, e: input_handler::Event| -> [State, null] {
     }
 };
 
-let handle = |st: &mut State, e: input_handler::Event| -> [`Stop, `Continue]
+let handle = |st, e|
     select step(e ~ *st, e) {
         null as _ => `Continue,
         s => { *st <- s; `Stop }
     };
 
 let view = |
-    #mask: [string, null] = null,
-    #style: [Style, null] = null,
-    #focused: bool = true,
-    st: &State
-| -> Line {
+    #mask = null,
+    #style = null,
+    #focused = true,
+    st
+| {
     let s = *st;
     let shown = select mask {
         null as _ => s.value,

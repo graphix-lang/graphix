@@ -1,11 +1,11 @@
 let vertical_slider = |
-  #min: &f64 = &0.0,
-  #max: &f64 = &100.0,
-  #step: &[f64, null] = &null,
-  #on_change: [fn(v: f64) -> Any, null] = null,
-  #on_release: [fn(e: null) -> Any, null] = null,
-  #width: &[f64, null] = &null,
-  #height: &Length = &`Fill,
-  #disabled: &bool = &false,
-  value: &f64
-| -> Widget `VerticalSlider({ value, min, max, step, on_change: &on_change, on_release: &on_release, width, height, disabled })
+  #min = &0.0,
+  #max = &100.0,
+  #step = &null,
+  #on_change = null,
+  #on_release = null,
+  #width = &null,
+  #height = &`Fill,
+  #disabled = &false,
+  value
+| `VerticalSlider({ value, min, max, step, on_change: &on_change, on_release: &on_release, width, height, disabled })

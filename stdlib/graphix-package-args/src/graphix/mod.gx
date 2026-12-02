@@ -1,5 +1,4 @@
-let positional = |#name: string, #help: [string, null] = null, #required: [bool, null] = null|
-    -> Arg {
+let positional = |#name, #help = null, #required = null| {
         name,
         help,
         required,
@@ -8,9 +7,8 @@ let positional = |#name: string, #help: [string, null] = null, #required: [bool,
         default: null,
     };
 
-let option = |#name: string, #short: [string, null] = null, #help: [string, null] = null,
-              #default: [string, null] = null, #required: [bool, null] = null|
-    -> Arg {
+let option = |#name, #short = null, #help = null,
+              #default = null, #required = null| {
         name,
         kind: `Option,
         short,
@@ -19,8 +17,7 @@ let option = |#name: string, #short: [string, null] = null, #help: [string, null
         required
     };
 
-let flag = |#name: string, #short: [string, null] = null, #help: [string, null] = null|
-    -> Arg {
+let flag = |#name, #short = null, #help = null| {
         name,
         kind: `Flag,
         short,
@@ -29,9 +26,8 @@ let flag = |#name: string, #short: [string, null] = null, #help: [string, null] 
         required: null
     };
 
-let command = |#name: string, #version: [string, null] = null, #about: [string, null] = null,
-               #subcommands: Array<Command> = [], args: Array<Arg>|
-    -> Command {
+let command = |#name, #version = null, #about = null,
+               #subcommands = [], args| {
         name,
         version,
         about,
