@@ -1646,18 +1646,24 @@ pub(crate) fn alone<T>(
     (t, effects)
 }
 
+#[inline]
+fn maybe_with_control<T>(in_cycle: bool, control: &Control, f: impl FnOnce() -> T) -> T {
+    if in_cycle { with_control(control, f) } else { f() }
+}
+
 /// Run `f`, one part of a fork, on a thread of the pool: under the
-/// runtime's control, the caller's tokio runtime and the forking
-/// thread's compile context, its share of `live` given back when it
-/// ends, or unwinds. Clears any kernel environment and parallel loan
-/// inherited from an enclosing kernel worker frame.
+/// runtime's control (when the caller was inside a cycle), the caller's
+/// tokio runtime and the forking thread's compile context, its share of
+/// `live` given back when it ends, or unwinds. Clears any kernel
+/// environment and parallel loan inherited from an enclosing kernel
+/// worker frame.
 pub(crate) fn as_part<T>(
     control: &Control,
     tokio: Option<&tokio::runtime::Handle>,
     live: &Live,
     f: impl FnOnce() -> T,
 ) -> T {
-    with_control(control, || {
+    maybe_with_control(live.in_cycle, control, || {
         let _env = crate::Restore::replace(
             &crate::fusion::emit_helpers::KERNEL_ENV,
             std::ptr::null(),
@@ -1948,12 +1954,18 @@ pub(crate) struct Live<'a> {
     control: &'a Control,
     n: AtomicUsize,
     cx: TaskContext,
+    in_cycle: bool,
 }
 
 impl<'a> Live<'a> {
     pub(crate) fn start(control: &'a Control, n: usize) -> Self {
         control.add_live_parts(n as isize);
-        Live { control, n: AtomicUsize::new(n), cx: TaskContext::current() }
+        Live {
+            control,
+            n: AtomicUsize::new(n),
+            cx: TaskContext::current(),
+            in_cycle: with_current_control(|c| c.is_some()),
+        }
     }
 
     /// One part's share, given back when it drops.
@@ -1990,10 +2002,11 @@ pub(crate) fn on_pool<T: Send>(
     if pool.on_worker() {
         return f(pool);
     }
+    let in_cycle = with_current_control(|c| c.is_some());
     let tokio = tokio::runtime::Handle::try_current().ok();
     let cx = TaskContext::current();
     pool.install(|| {
-        with_control(control, || {
+        maybe_with_control(in_cycle, control, || {
             let _tokio = tokio.as_ref().map(|h| h.enter());
             let _cx = cx.enter();
             f(pool)
@@ -2461,5 +2474,52 @@ mod tests {
         assert_eq!(ctx.rt.store_value(&x), Some(Value::I64(2)));
         assert_eq!(ctx.rt.store_value(&y), Some(Value::I64(10)));
         assert_eq!(ctx.rt.ref_path(&new_cell), Some(&RefPath::At(y, Path::default())));
+    }
+
+    #[test]
+    fn on_pool_and_as_part_preserve_cycle_control_state() {
+        let state = crate::rt::GXRt::new_state().expect("new_state");
+        let control = state.control.clone();
+        assert!(with_current_control(|c| c.is_none()));
+
+        let live = Live::start(&control, 1);
+        as_part(&control, None, &live, || {
+            assert!(with_current_control(|c| c.is_none()));
+        });
+        if control.eval_pool().is_some() {
+            let seen_pool = on_pool(&control, |pool| {
+                let live = Live::start(&control, 2);
+                let mut items = [0u8, 1];
+                let mut parts = Vec::new();
+                pool.map(&mut items, &mut parts, |_| {
+                    as_part(&control, None, &live, || {
+                        with_current_control(|c| c.is_some())
+                    })
+                });
+                (with_current_control(|c| c.is_some()), parts)
+            });
+            assert_eq!(seen_pool, (false, vec![false, false]));
+        }
+
+        with_control(&control, || {
+            let live = Live::start(&control, 1);
+            as_part(&control, None, &live, || {
+                assert!(with_current_control(|c| c.is_some()));
+            });
+            if control.eval_pool().is_some() {
+                let seen_pool = on_pool(&control, |pool| {
+                    let live = Live::start(&control, 2);
+                    let mut items = [0u8, 1];
+                    let mut parts = Vec::new();
+                    pool.map(&mut items, &mut parts, |_| {
+                        as_part(&control, None, &live, || {
+                            with_current_control(|c| c.is_some())
+                        })
+                    });
+                    (with_current_control(|c| c.is_some()), parts)
+                });
+                assert_eq!(seen_pool, (true, vec![true, true]));
+            }
+        });
     }
 }
