@@ -279,20 +279,6 @@ fn checked_default(
         // a check outside the definition reads its scheme, whose cells it
         // may not decide: it compiles among generic cells, and the copy
         // below is what it judges
-        // CR claude for claude: [bug/high] Under `Judge::Check` outside the definition
-        // the default is checked against the enclosing definitions' own scheme cells
-        // (only the node's top type is copied below), so a call inside the default
-        // aliases its cell to the factory's declared variable and pushes a
-        // `PendingSettle::Site` that keeps nothing of it: the statement's settle binds
-        // that variable to bottom. `let mk = |x: 'a| |#pre: i64 = len([x]), y: i64|
-        // (pre, y); let a = mk(1); a(2)` passes the check and the build refuses `mk(1)`
-        // ("an instance at fn(x: i64) .. of a definition typed fn(x: 'a: _)"); the same
-        // where a formal or a `let` annotation hides the label. Give the settles the
-        // default's check pushes the signatures of the closed definitions around `f` to
-        // keep, as `DefGate::close` gives its frame its own, or check the default over
-        // a copy of those cells. probe:
-        // design/review-2026-11-16/repro/c-lambda-omitted-default-bottoms-scheme.gx
-        // (c-lambda-02)
         let _level = (matches!(judge, Judge::Check(_)) && !ctx.rec_defs.contains(&f.id))
             .then(|| AtLevel::enter(Level::GENERIC));
         let mut node = f.in_signature(ctx, types.clone(), |ctx| {
@@ -3942,28 +3928,6 @@ impl CallSite {
     // of its own. Eric ruled 11-17 (D47 follow-up 5, the rule review) that the
     // argument-order rules are cut, so this is likely moot.
 
-    // CR claude for claude: [bug/high] The variable is rebound to the wider
-    // argument's type after two probes, and the old binding is dropped
-    // unrelated to it. An earlier argument that held an open cell inside a
-    // function type (decided by `has_free_in_data`: `(1, h)` over `let h = |q|
-    // { st <- q; st }`) is then tied to nothing: `array::push([(1, h)], (n,
-    // g))` with `g: fn(q: i64) -> i64`, then `st <- "s"`, passes the check and
-    // the build refuses the instance; over a user function the run-time bind
-    // fails (ELAB-AUDIT instance-signature). Written `(h, 1)` and `(g, n)` the
-    // failed `formal.contains` in `join` happens to bind the cell first and the
-    // check refuses correctly. Relate the old binding into the new one for real
-    // after the bind (`new.check_contains(env, &old)`), undoing the widening
-    // where that fails, and pin both element orders. probe:
-    // design/review-2026-11-16/repro/x-typecheck-order-widen-drops-open-fn-cells.gx
-    // (and ..-build.gx) (x-typecheck-order-02)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker
-    // notes) is deleted with the old check: a call is checked by
-    // CallSite::check_by_bounds, and a call the build makes by the same in a check
-    // of its own. Re-probe under the new check before closing. Eric ruled 11-17
-    // (D47 follow-up 5, the rule review) that the argument-order rules are cut, so
-    // this is likely moot.
-
     // CR claude for claude: [bug/low] An argument neither wider nor narrower than
     // what the variable holds ends as `check_contains`'s bare mismatch:
     // `array::push([`Red, `Green], `Blue)` says only "'a: [`Green, `Red] does not
@@ -3999,30 +3963,6 @@ impl CallSite {
     // and a call the build makes by the same in a check of its own. Re-probe under the
     // new check before closing. Eric ruled 11-17 (D47 follow-up 5, the rule review)
     // that the argument-order rules are cut, so this is likely moot.
-
-    // CR claude for claude: [bug/critical] This filter takes a variable for a fresh
-    // instance's when the definition's cell is unbound, but `FnType::instantiate`
-    // shares every cell it does not copy: the cell of a binding the function writes
-    // (`let st = never(); let h = |x: 'a, y: 'a| -> 'a { st <- y; st }`) or of a
-    // one-instance function is the same cell in `def` and `inst`. `Widening::cells` is
-    // computed before the first argument is checked, so in `h(g(h(1, 1)), n)` the inner
-    // call binds the shared cell to i64, `g(v: i64)` accepts it, and `n` then widens it
-    // to [i64, null]: the check passes and the run panics in `fusion::kernel` ("runtime
-    // Null does not match the compiled Scalar(I64) slot"), or with --no-fusion adds to
-    // a null. Keep a variable only where the instance's cell is a copy
-    // (`!d.same_cell(tv)`), and pin the program as refused at `n`. probe:
-    // design/review-2026-11-16/repro/x-typecheck-order-widen-shared-cell.gx
-    // (x-typecheck-order-01)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker notes)
-    // is deleted with the old check: a call is checked by CallSite::check_by_bounds,
-    // and a call the build makes by the same in a check of its own. Re-probe under the
-    // new check before closing. Eric ruled 11-17 (D47 follow-up 5, the rule review)
-    // that the argument-order rules are cut, so this is likely moot.
-    // 2026-11-21 claude: FnType::instantiate now copies exactly the cells no definition
-    // owns (bounds::instantiate, Eric's one-rule ruling of 11-21) and shares every
-    // other, the same sharing this CR describes, by rule. Re-probe under the bounds
-    // check before closing.
 
     // CR claude for claude: [readability/low] Two common refusals reach here with no
     // note: `let h = mk(0); (h(1), h("s"))`, where h is one instance, and `f("s")`

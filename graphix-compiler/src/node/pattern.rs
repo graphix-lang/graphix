@@ -3020,20 +3020,6 @@ impl PatternNode {
         // inferred predicate is checked permissively (an abstract's
         // hidden rep cannot be verified); an explicit one strictly.
         let t = shallow.unwrap_or(&self.type_predicate);
-        // CR claude for claude: [bug/high] An inferred predicate is tested with
-        // `MatchAbstract`, which compares no parameter of a Graphix abstract and passes
-        // every Rust-backed abstract value for any abstract type. A constructor pattern
-        // tests the id itself, but a cell the arm's body decides over an `Any` part has
-        // no other test. `|x: Any| select x { (a, b) => { let q: W<i64> = a; q.0 + 1 },
-        // _ => 0 }` binds a `W<string>`: the JIT answers 1 and the node-walk logs an
-        // arith error. With `let q: sys::io::Stdout = a`, a Stdin, a reference and a
-        // function each take the arm. Fix: once the arm is checked, refuse an abstract
-        // type it decided at or inside an `Any` part, naming the written test
-        // (`(W<i64>, i64) as (a, b)` tests strictly), or test such an arm strictly; pin
-        // both. probes:
-        // design/review-2026-11-16/repro/x-typecheck-patterns-any-arm-decides-abstract.gx,
-        // design/review-2026-11-16/repro/x-typecheck-patterns-any-arm-decides-rust-abstract.gx
-        // (x-typecheck-patterns-04)
         let typed = if self.explicit_type_predicate {
             t.is_a(env, v)
         } else {

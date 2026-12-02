@@ -9,6 +9,7 @@ mod byref;
 mod cast_trait;
 mod collection;
 pub mod cr_compiler_fusion;
+pub mod cr_compiler_node;
 mod datetime;
 mod delivery;
 mod dense_deltas;

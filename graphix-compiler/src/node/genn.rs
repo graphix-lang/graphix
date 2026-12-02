@@ -426,6 +426,10 @@ impl Callback {
     }
 
     pub fn refs(&self, refs: &mut Refs) {
+        if let Function::Own(fid) = self.function {
+            refs.bound.insert(fid);
+        }
+        refs.bound.extend(self.args.iter().copied());
         self.call.refs(refs)
     }
 

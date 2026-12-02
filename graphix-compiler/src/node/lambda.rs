@@ -919,8 +919,8 @@ impl Restored {
 /// as its enclosing definition's check left them.
 #[derive(Debug)]
 pub(crate) struct Held {
-    id: LambdaId,
-    binds: Vec<Arc<Bind>>,
+    pub(crate) id: LambdaId,
+    pub(crate) binds: Vec<Arc<Bind>>,
 }
 
 #[derive(Debug, Default)]

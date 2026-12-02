@@ -1460,44 +1460,6 @@ impl Select {
     // over an untyped parameter binds it. Likely obsolete with that rule (step
     // 4).
 
-    // CR claude for claude: [bug/critical] Once the arm's guard and body are
-    // checked, only a function type inside an `Any` part is refused.
-    // `ref_over_any` ran before them, and only on a written test, so a part the
-    // arm decides a reference stands, and every reference passes the run-time
-    // test. `|x: Any| select x { (r, n) => { *r <- n + 1; 0 }, _ => 0 }` checks
-    // and writes an i64 into a string variable, and the next kernel that reads
-    // it panics the runtime thread; `let q: &i64 = r`, a guard and a written
-    // test's own variable pass the check the same way. Fix: refuse here a
-    // predicate, written or inferred, that holds a reference at or inside an
-    // `Any` part of what reaches the arm, as the written test `(&mut i64, i64)
-    // as (r, n)` is refused, and pin it. probe:
-    // design/review-2026-11-16/repro/x-typecheck-patterns-any-arm-decides-ref.gx
-    // (x-typecheck-patterns-02)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with), deleted on bounds-spike. Under check_by_bounds
-    // the probe is refused: 'expected a reference not Any' (--check exit 1), so
-    // the write of an i64 into a string variable is closed, though not in the
-    // words proposed above. Pin:
-    // lang::select::arm_over_any_deciding_a_reference_is_refused.
-
-    // CR claude for claude: [bug/critical] A name a written test types at `_` is
-    // refused only here, where the scrutinee holds a declared variable. Elsewhere
-    // the arm is refused only when the whole test can match nothing, so a `_`
-    // beside a live member of a written union, or over `Any`, stands and its bind
-    // is bottom, which every type holds, while the run-time test passes every value
-    // there (`blind_bottoms`). `|x: [`A(i64), `B]| select x { [`A(_), `B] as `A(a)
-    // => str::len(a), _ => 1 }` checks, and f(`A(7)) hands 7 to str::len and panics
-    // the runtime thread at the kernel boundary; `(_, i64) as (a, b)` over `Any`
-    // does the same. Fix: refuse every bind whose type under a written test holds
-    // the test's bottom, whatever the scrutinee, with the message
-    // `type_inside_rigid` has, and pin both cases. probe:
-    // design/review-2026-11-16/repro/x-typecheck-patterns-bottom-test-bind.gx
-    // (x-typecheck-patterns-01)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the
-    // pattern helpers only it used), deleted on bounds-spike once every definition
-    // is checked by the solver; re-probe under check_by_bounds before closing.
-
     // CR claude for claude: [readability/low] This function does three jobs in 150
     // lines and rebinds its names as it goes: `own` is a bool, then the predicate's
     // element type, then a slice of `members`, then one name's parts, then an
