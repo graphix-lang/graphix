@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::{AbortHandle, JoinSet},
 };
 
@@ -198,6 +198,70 @@ impl Conns {
     }
 }
 
+/// A resizable connection permit pool shared across restarts on one socket.
+/// Invariant: `sem.available_permits() + in_flight - state.debt == state.limit`.
+#[derive(Debug)]
+struct PermitPool {
+    sem: Arc<Semaphore>,
+    state: Mutex<LimitState>,
+}
+
+#[derive(Debug)]
+struct LimitState {
+    limit: usize,
+    debt: usize,
+}
+
+struct ConnPermit {
+    pool: Arc<PermitPool>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else { return };
+        let mut state = self.pool.state.lock();
+        if state.debt > 0 {
+            state.debt -= 1;
+            permit.forget();
+        } else {
+            drop(permit);
+        }
+    }
+}
+
+impl PermitPool {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            sem: Arc::new(Semaphore::new(limit)),
+            state: Mutex::new(LimitState { limit, debt: 0 }),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>) -> Option<ConnPermit> {
+        let permit = self.sem.clone().acquire_owned().await.ok()?;
+        Some(ConnPermit { pool: self.clone(), permit: Some(permit) })
+    }
+
+    fn resize(&self, new_limit: usize) {
+        let mut state = self.state.lock();
+        if new_limit > state.limit {
+            let add = new_limit - state.limit;
+            let cancel = add.min(state.debt);
+            state.debt -= cancel;
+            let extra = add - cancel;
+            if extra > 0 {
+                self.sem.add_permits(extra);
+            }
+        } else if new_limit < state.limit {
+            let sub = state.limit - new_limit;
+            let forgot = self.sem.forget_permits(sub);
+            state.debt += sub - forgot;
+        }
+        state.limit = new_limit;
+    }
+}
+
 /// How long the server waits after a failed accept before the next.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
@@ -206,12 +270,12 @@ async fn serve_loop<S: Service>(
     listener: TcpListener,
     conns: Conns,
     post: Post<S::Asker>,
-    max_connections: Arc<Semaphore>,
+    permits: Arc<PermitPool>,
     settings: S::Settings,
 ) {
     loop {
         conns.reap();
-        let Ok(permit) = max_connections.clone().acquire_owned().await else { return };
+        let Some(permit) = permits.acquire().await else { return };
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(e) => {
@@ -237,6 +301,7 @@ struct Listening {
     addr: ArcStr,
     socket: std::net::TcpListener,
     conns: Conns,
+    permits: Arc<PermitPool>,
 }
 
 impl Drop for Listening {
@@ -318,17 +383,22 @@ impl<S: Service> Serve<S> {
     ) -> std::result::Result<Value, Value> {
         self.stop();
         let l = match &mut self.listening {
-            Some(l) if l.addr == *addr => l,
+            Some(l) if l.addr == *addr => {
+                l.permits.resize(max_connections);
+                l
+            }
             slot => {
                 *slot = None;
                 let socket = std::net::TcpListener::bind(&**addr)
                     .and_then(|l| l.set_nonblocking(true).map(|()| l))
                     .map_err(|e| errf!(S::TAG, "bind to {addr} failed: {e}"))?;
                 let conns = Conns::default();
-                slot.insert(Listening { addr: addr.clone(), socket, conns })
+                let permits = PermitPool::new(max_connections);
+                slot.insert(Listening { addr: addr.clone(), socket, conns, permits })
             }
         };
         let conns = l.conns.clone();
+        let permits = l.permits.clone();
         let std_listener = l
             .socket
             .try_clone()
@@ -341,24 +411,8 @@ impl<S: Service> Serve<S> {
             .map_err(|e| errf!(S::TAG, "tokio listener failed: {e}"))?;
         let (tx, rx) = mpsc::channel(100);
         ctx.rt.watch(rx);
-        // CR claude for claude: [bug/medium] Each start makes a new semaphore with
-        // max_connections permits, but connections accepted before a restart on the
-        // same socket live on, holding permits of the old one. After a restart (any
-        // change of cert, key, limits or max_connections) the server therefore admits
-        // max_connections more on top of those still open, and those keep their old
-        // Limits too. With #max_connections: 1 and a silent connection, a restart for a
-        // new #max_body lets a second connection be served at once. Fix: keep the
-        // semaphore in Listening beside the socket and conns, and on restart grow it
-        // with add_permits or shrink it with forget_permits instead of replacing it.
-        // probe:
-        // design/review-2026-11-16/repro/http-sqlite-db1-max-connections-restart.gx
-        // (http-sqlite-db1-04)
-        // 2026-11-29 claude: Moved here unchanged from the http package with the server
-        // node, which is now generic over its service (`Serve<S>` in sys, serving
-        // http and `sys::tcp::serve`): the finding holds for both.
-        let semaphore = Arc::new(Semaphore::new(max_connections));
         let post = Post::new(tx, self.var.id, self.inbox.clone());
-        let serve = serve_loop::<S>(listener, conns, post, semaphore, settings);
+        let serve = serve_loop::<S>(listener, conns, post, permits, settings);
         let abort = tokio::spawn(serve).abort_handle();
         self.abort = Some(abort.clone());
         Ok(S::value(Arc::new(Running { abort, addr })))
@@ -460,5 +514,47 @@ impl<S: Service> Apply for Serve<S> {
         }
         self.slept.set();
         self.out = TagValue::phantom();
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn permit_pool_preserves_inflight_across_restart_and_resize() {
+        let pool = PermitPool::new(1);
+        let p1 = pool.acquire().await.unwrap();
+        // Same-limit restart keeps the in-flight permit counted.
+        pool.resize(1);
+        assert!(pool.acquire().now_or_never().is_none());
+        // Grow by 2: two more permits immediately available.
+        pool.resize(3);
+        let p2 = pool.acquire().await.unwrap();
+        let p3 = pool.acquire().await.unwrap();
+        assert!(pool.acquire().now_or_never().is_none());
+        // Shrink to 1 while 3 are active: dropping 2 forgets them; only the 3rd frees one.
+        pool.resize(1);
+        drop(p1);
+        assert!(pool.acquire().now_or_never().is_none());
+        drop(p2);
+        assert!(pool.acquire().now_or_never().is_none());
+        drop(p3);
+        let p4 = pool.acquire().now_or_never().flatten().expect("one permit available");
+        assert!(pool.acquire().now_or_never().is_none());
+        // Shrink to 1 -> 0? Test grow cancelling debt while active.
+        pool.resize(2);
+        let p5 = pool.acquire().now_or_never().flatten().expect("second permit");
+        pool.resize(1);
+        pool.resize(2);
+        drop(p4);
+        let p6 = pool
+            .acquire()
+            .now_or_never()
+            .flatten()
+            .expect("cancelled debt returns permit");
+        drop((p5, p6));
+        assert_eq!(pool.sem.available_permits(), 2);
     }
 }

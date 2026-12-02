@@ -62,14 +62,17 @@ struct Started(Weak<Halves>);
 
 impl Started {
     /// The stream argument at `stream`, when it is one this site has not
-    /// started on.
-    fn take_new(&mut self, cached: &CachedVals, stream: usize) -> Option<Arc<Halves>> {
+    /// started on, without recording it yet.
+    fn peek_new(&self, cached: &CachedVals, stream: usize) -> Option<Arc<Halves>> {
         let sv = get_stream(cached, stream)?;
         if ptr::eq(self.0.as_ptr(), Arc::as_ptr(&sv)) {
             return None;
         }
-        self.0 = Arc::downgrade(&sv);
         Some(sv)
+    }
+
+    fn record(&mut self, sv: &Arc<Halves>) {
+        self.0 = Arc::downgrade(sv);
     }
 }
 
@@ -161,7 +164,10 @@ fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value>
 }
 
 impl EvalCachedAsync for TlsConnectEv {
-    type Args = Result<(Arc<rustls::ClientConfig>, ArcStr, Arc<Halves>), Value>;
+    type Args = Result<
+        (Arc<rustls::ClientConfig>, rustls::pki_types::ServerName<'static>, Arc<Halves>),
+        Value,
+    >;
 
     const NAME: &str = crate::sig::sys_tls_connect::NAME;
     const CANCEL_SAFE: bool = false;
@@ -177,38 +183,27 @@ impl EvalCachedAsync for TlsConnectEv {
             }
         };
         let hostname = cached.get::<ArcStr>(a::hostname)?;
-        // CR claude for claude: [bug/medium] take_new records the stream as started
-        // before the config is built and before eval parses the hostname. An upgrade
-        // refused before the handshake (a #ca_cert PEM with no certificate, an invalid
-        // hostname; in TlsAcceptEv::prepare_args a bad cert or key) does leave the
-        // stream untouched, as tls.gxi promises, but this site never starts on it
-        // again: the corrected CA, hostname or key starts nothing, and the program
-        // waits forever. Fix: test `started` without committing, build the config and
-        // parse the ServerName here, and record the stream only when both succeed (the
-        // same in TlsAcceptEv). The pin invalid_ca_does_not_consume_stream covers only
-        // a non-bytes CA, which the [bytes, null] type makes unreachable; pin the
-        // reachable case. probe:
-        // design/review-2026-11-16/repro/sys-io-tls-bad-ca-no-retry.gx Also reported as
-        // (x-async-io-07). (sys-io-03)
-        let sv = self.started.take_new(cached, a::stream)?;
-        Some(built(&mut self.config, ca_cert, client_config).map(|c| (c, hostname, sv)))
+        let sv = self.started.peek_new(cached, a::stream)?;
+        let config = match built(&mut self.config, ca_cert, client_config) {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        let server_name =
+            match rustls::pki_types::ServerName::try_from(hostname.as_str().to_owned()) {
+                Ok(sn) => sn,
+                Err(e) => return Some(Err(errf!("TLSError", "invalid hostname: {e}"))),
+            };
+        self.started.record(&sv);
+        Some(Ok((config, server_name, sv)))
     }
 
     fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
-            let (config, hostname, sv) = match args {
+            let (config, server_name, sv) = match args {
                 Ok(args) => args,
                 Err(error) => return error,
             };
             let connector = TlsConnector::from(config);
-            let server_name = match rustls::pki_types::ServerName::try_from(
-                hostname.as_str().to_owned(),
-            ) {
-                Ok(sn) => sn,
-                Err(e) => {
-                    return errf!("TLSError", "invalid hostname: {e}");
-                }
-            };
             match handshake(&sv, TLS_HANDSHAKE_TIMEOUT, |tcp| async move {
                 connector
                     .connect(server_name, tcp)
@@ -254,7 +249,7 @@ fn server_config(
 }
 
 impl EvalCachedAsync for TlsAcceptEv {
-    type Args = (Result<Arc<rustls::ServerConfig>, Value>, Arc<Halves>);
+    type Args = Result<(Arc<rustls::ServerConfig>, Arc<Halves>), Value>;
 
     const NAME: &str = crate::sig::sys_tls_accept::NAME;
     const CANCEL_SAFE: bool = false;
@@ -264,16 +259,22 @@ impl EvalCachedAsync for TlsAcceptEv {
         use crate::sig::sys_tls_accept::index as a;
         let cert = cached.get::<Bytes>(a::cert)?;
         let key = cached.get::<Bytes>(a::key)?;
-        let sv = self.started.take_new(cached, a::stream)?;
-        Some((built(&mut self.config, (cert, key), server_config), sv))
+        let sv = self.started.peek_new(cached, a::stream)?;
+        let config = match built(&mut self.config, (cert, key), server_config) {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        self.started.record(&sv);
+        Some(Ok((config, sv)))
     }
 
-    fn eval((config, sv): Self::Args) -> impl Future<Output = Value> + Send {
+    fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
         async move {
-            let acceptor = match config {
-                Ok(config) => TlsAcceptor::from(config),
+            let (config, sv) = match args {
+                Ok(args) => args,
                 Err(error) => return error,
             };
+            let acceptor = TlsAcceptor::from(config);
             match handshake(&sv, TLS_HANDSHAKE_TIMEOUT, |tcp| async move {
                 acceptor
                     .accept(tcp)
@@ -358,5 +359,54 @@ mod test {
         .await
         .expect("stream acquisition exceeded the handshake deadline");
         assert_eq!(result.unwrap_err(), timed_out());
+    }
+
+    #[tokio::test]
+    async fn bad_ca_or_hostname_allows_retry_on_same_stream() {
+        let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let stream = crate::wrap_tcp(StreamKind::duplex(file));
+        let host = Value::String(literal!("localhost"));
+        let mut connect = TlsConnectEv::default();
+        // Empty PEM bytes is reachable under [bytes, null] and must not consume the stream.
+        let bad_ca = CachedVals::from_values([
+            Some(Value::Bytes(Bytes::new().into())),
+            Some(host.clone()),
+            Some(stream.clone()),
+        ]);
+        let err = TlsConnectEv::eval(connect.prepare_args(&bad_ca).unwrap()).await;
+        assert!(matches!(err, Value::Error(_)), "expected TLSError, got {err}");
+        // Invalid hostname must also leave the stream retryable.
+        let bad_host = CachedVals::from_values([
+            Some(Value::Null),
+            Some(Value::String(literal!(""))),
+            Some(stream.clone()),
+        ]);
+        let err = TlsConnectEv::eval(connect.prepare_args(&bad_host).unwrap()).await;
+        assert!(matches!(err, Value::Error(_)), "expected TLSError, got {err}");
+        // Corrected arguments now succeed in prepare_args and record the stream.
+        let good = CachedVals::from_values([
+            Some(Value::Null),
+            Some(host.clone()),
+            Some(stream.clone()),
+        ]);
+        assert!(connect.prepare_args(&good).unwrap().is_ok());
+        // Once started, the same stream is not started again.
+        assert!(connect.prepare_args(&good).is_none());
+    }
+
+    #[tokio::test]
+    async fn bad_server_cert_allows_retry_on_same_stream() {
+        let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let stream = crate::wrap_tcp(StreamKind::duplex(file));
+        let mut accept = TlsAcceptEv::default();
+        let bad = CachedVals::from_values([
+            Some(Value::Bytes(Bytes::new().into())),
+            Some(Value::Bytes(Bytes::new().into())),
+            Some(stream.clone()),
+        ]);
+        let err = TlsAcceptEv::eval(accept.prepare_args(&bad).unwrap()).await;
+        assert!(matches!(err, Value::Error(_)), "expected TLSError, got {err}");
+        // Retrying on the same stream is still accepted by prepare_args.
+        assert!(accept.prepare_args(&bad).is_some());
     }
 }

@@ -143,13 +143,6 @@ impl Write {
     }
 }
 
-// CR claude for claude: [bug/medium] Write has no reborn. The values it queued while
-// the path was bottom (dv Right) survive the sleep between seq runs and are written by
-// a later run once its path is valid. Apply::reborn says a builtin entering a step's
-// next run forgets what its last run left. Add reborn: release a connected target,
-// reset dv to an empty queue and out to phantom. probe:
-// design/review-2026-11-16/repro/sys-net-write-queue-survives-seq-run.gx (runs 1-3
-// queue under a bottom path, run 4 writes [1, 2, 3, 4], not [4]) (sys-net-02)
 impl Apply for Write {
     /// A live subscription and queued values exist only once a cycle ran.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -167,62 +160,55 @@ impl Apply for Write {
         let (val, val_fired) = seam_arg(ctx, &mut from[a::value]);
         // the standing value goes to a new path when nothing queued is newer
         let mut standing = val_fired;
+        let mut err = None;
         if (woke || path_fired)
             && let Some(path) = &path
             && let p = as_path(path.clone())
             && (woke || !self.same_path(p.as_ref()))
         {
             self.release(ctx);
-            // CR claude for claude: [bug/low] This return, and the write_target error
-            // return below, leave update before the block that queues `val`. A value
-            // that fires in the same cycle as an invalid path is dropped, though
-            // write's doc says values that fire while the path is invalid queue and are
-            // written when a valid one arrives. A later value under the same invalid
-            // path does queue. Hold the error in a local, fall through to the queueing
-            // block (dv is already Right after release), and return the error at the
-            // end. probe:
-            // design/review-2026-11-16/repro/sys-net-write-invalid-path-drops-value.gx
-            // (handler gets [1, 3], not [1, 2, 3]) (sys-net-03)
-            let Some(p) = p else {
-                let e = errf!(literal!("WriteError"), "invalid path {path}");
-                return self.out.set(TagValue::fired(e));
-            };
-            let dv = match NetState::get(ctx).write_target(ctx, p.clone()) {
-                Ok(dv) => dv,
-                Err(e) => {
-                    let e = errf!(literal!("WriteError"), "{e:#}");
-                    return self.out.set(TagValue::fired(e));
+            match p {
+                None => {
+                    err = Some(errf!(literal!("WriteError"), "invalid path {path}"));
                 }
-            };
-            if let Either::Right(q) = &mut self.dv {
-                standing |= q.is_empty() && path_fired;
-                for v in q.drain(..) {
-                    dv.write(v);
-                }
+                Some(p) => match NetState::get(ctx).write_target(ctx, p.clone()) {
+                    Ok(dv) => {
+                        if let Either::Right(q) = &mut self.dv {
+                            standing |= q.is_empty() && path_fired;
+                            for v in q.drain(..) {
+                                dv.write(v);
+                            }
+                        }
+                        self.dv = Either::Left((p, dv));
+                    }
+                    Err(e) => {
+                        err = Some(errf!(literal!("WriteError"), "{e:#}"));
+                    }
+                },
             }
-            self.dv = Either::Left((p, dv));
         }
         if standing && let Some(val) = val {
-            let val = match write_data(ctx, &val) {
-                Ok(val) => val,
-                Err(e) => {
-                    let e = errf!(literal!("WriteError"), "{e:#}");
-                    return self.out.set(TagValue::fired(e));
-                }
-            };
-            match &mut self.dv {
-                Either::Right(q) => {
-                    if q.len() == WRITE_QUEUE {
-                        q.pop_front();
+            match write_data(ctx, &val) {
+                Ok(val) => match &mut self.dv {
+                    Either::Right(q) => {
+                        if q.len() == WRITE_QUEUE {
+                            q.pop_front();
+                        }
+                        q.push_back(val)
                     }
-                    q.push_back(val)
-                }
-                Either::Left((_, dv)) => {
-                    dv.write(val);
+                    Either::Left((_, dv)) => {
+                        dv.write(val);
+                    }
+                },
+                Err(e) => {
+                    err.get_or_insert_with(|| errf!(literal!("WriteError"), "{e:#}"));
                 }
             }
         }
-        self.out.ride()
+        match err {
+            Some(e) => self.out.set(TagValue::fired(e)),
+            None => self.out.ride(),
+        }
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
@@ -233,6 +219,12 @@ impl Apply for Write {
         self.out = TagValue::phantom();
         self.slept.set();
         self.release(ctx)
+    }
+
+    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.release(ctx);
+        self.dv = Either::Right(VecDeque::new());
+        self.out = TagValue::phantom();
     }
 }
 
@@ -1029,13 +1021,8 @@ fn write_type(env: &Env, resolved: Option<&FnType>) -> Option<Type> {
 
 #[derive(Debug)]
 pub(crate) struct Publish {
-    /// Wake catch-up: `sleep()` unpublishes, so the first update after
-    /// must republish from the present path/value.
-    // CR claude for claude: [readability/low] This field's doc, and PublishRpc's slept
-    // doc, open with "Wake catch-up:", the name of the deleted rule. What the bit does
-    // is re-attach the publication at the wake, as Subscribe's slept describes without
-    // that label. Drop the prefix in both places. Found by reading; not run.
-    // (sys-net-06)
+    /// `sleep()` unpublishes, so the first update after must republish from
+    /// the present path/value.
     slept: WakeBit,
     current: Option<(Path, Val)>,
     top_id: ExprId,
@@ -1130,31 +1117,6 @@ impl Apply for Publish {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        // CR claude for claude: [bug/medium] The publish! error arm and the write_data
-        // error arm below both return from update before `self.on_write.update(ctx)`
-        // and before the NetWrite take. So in a cycle where the publication fails, a
-        // running handler instance loses the fires of its captures, and a write
-        // delivered in that cycle is dropped while its writer is told success. Keep the
-        // error in a local the way PublishRpc::update keeps `failed`, let control reach
-        // the write handling and on_write.update, and return the error at the end.
-        // probe: design/review-2026-11-16/repro/sys-net-publish-error-skips-handler.gx
-        // (sys-net-01)
-        macro_rules! publish {
-            ($path:expr, $v:expr) => {{
-                let path = Path::from($path.clone());
-                let net = NetState::get(ctx);
-                let writes = self.write_typ.as_ref().map(|_| self.wid);
-                match net.publish(ctx, path.clone(), $v.clone(), writes) {
-                    Err(e) => {
-                        let e = errf!("PublishError", "{e:#}");
-                        return self.out.set(TagValue::fired(e));
-                    }
-                    Ok(id) => {
-                        self.current = Some((path, id));
-                    }
-                }
-            }};
-        }
         use crate::sig::sys_net_publish::index as a;
         let woke = self.slept.take();
         let (fv, f_fired) = seam_arg(ctx, &mut from[a::on_write]);
@@ -1176,61 +1138,70 @@ impl Apply for Publish {
         {
             NetState::get(ctx).unpublish(id);
         }
+        let mut failed = None;
         let published = val.filter(|_| path_fired || val_fired || woke);
         let val = match published.map(|v| write_data(ctx, &v)).transpose() {
             Ok(val) => val,
             Err(e) => {
-                let e = errf!(literal!("PublishError"), "{e:#}");
-                return self.out.set(TagValue::fired(e));
+                failed = Some(errf!(literal!("PublishError"), "{e:#}"));
+                None
             }
         };
         if let (Some(Value::String(path)), Some(v)) = (&pathv, &val) {
             match &self.current {
-                None if path_fired || val_fired || woke => publish!(path, v),
+                None if path_fired || val_fired || woke => {
+                    let path = Path::from(path.clone());
+                    let net = NetState::get(ctx);
+                    let writes = self.write_typ.as_ref().map(|_| self.wid);
+                    match net.publish(ctx, path.clone(), v.clone(), writes) {
+                        Err(e) => {
+                            failed = Some(errf!("PublishError", "{e:#}"));
+                        }
+                        Ok(id) => {
+                            self.current = Some((path, id));
+                        }
+                    }
+                }
                 Some((_, id)) if val_fired => {
                     NetState::get(ctx).update_val(id, v.clone())
                 }
                 None | Some(_) => (),
             }
         }
-        if let Some((path, _)) = &self.current {
-            if let Some(mut cbt) = ctx.event.take_custom(&self.wid) {
-                if let Some(w) = (&mut *cbt as &mut dyn Any).downcast_mut::<NetWrite>() {
-                    let req = &mut w.0;
-
-                    // a write the handler cannot take is the writer's error
-                    let taken = match &self.write_typ {
-                        Some(typ) if self.handler => {
-                            let (v, unnamed) = (req.value.clone(), unnamed(self.strict));
-                            coretraits::with_display_hooks(ctx, |env| {
-                                typ.cast_with(
-                                    env,
-                                    None,
-                                    v,
-                                    CastInput::Data,
-                                    true,
-                                    unnamed,
-                                )
-                            })
-                            .map_err(|e| refusal(&e))
-                        }
-                        Some(_) | None => Err(remote_failure(format_args!(
-                            "{path} has no write handler"
-                        ))),
-                    };
-                    match taken {
-                        Ok(v) => self.on_write.feed_arg(ctx, 0, TagValue::fired(v)),
-                        Err(e) => {
-                            if let Some(reply) = req.send_result.take() {
-                                reply.send(e)
-                            }
-                        }
+        if let Some(mut cbt) = ctx.event.take_custom(&self.wid)
+            && let Some(w) = (&mut *cbt as &mut dyn Any).downcast_mut::<NetWrite>()
+        {
+            let req = &mut w.0;
+            // a write the handler cannot take is the writer's error
+            let taken = match &self.write_typ {
+                Some(typ) if self.handler => {
+                    let (v, unnamed) = (req.value.clone(), unnamed(self.strict));
+                    coretraits::with_display_hooks(ctx, |env| {
+                        typ.cast_with(env, None, v, CastInput::Data, true, unnamed)
+                    })
+                    .map_err(|e| refusal(&e))
+                }
+                Some(_) | None => match &self.current {
+                    Some((path, _)) => {
+                        Err(remote_failure(format_args!("{path} has no write handler")))
+                    }
+                    None => Err(remote_failure("publication has no write handler")),
+                },
+            };
+            match taken {
+                Ok(v) => self.on_write.feed_arg(ctx, 0, TagValue::fired(v)),
+                Err(e) => {
+                    if let Some(reply) = req.send_result.take() {
+                        reply.send(e)
                     }
                 }
             }
         }
         self.on_write.update(ctx);
-        self.out.ride()
+        match failed {
+            Some(e) => self.out.set(TagValue::fired(e)),
+            None => self.out.ride(),
+        }
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
@@ -1356,8 +1327,8 @@ impl Published {
 
 #[derive(Debug)]
 pub(crate) struct PublishRpc {
-    /// Wake catch-up: `sleep()` drops the published proc, so the first
-    /// update after must republish from the present path/doc/spec.
+    /// `sleep()` drops the published proc, so the first update after must
+    /// republish from the present path/doc/spec.
     slept: WakeBit,
     var: RtVar,
     handler: Handler<RpcReply>,
@@ -1618,4 +1589,74 @@ mod test {
         assert_eq!(list_response(&error), Some(expected));
         assert_eq!(list_response(&Value::Null), None);
     }
+
+    graphix_package_core::run!(
+        write_reborn_drops_queued_values_between_seq_runs,
+        r#"{
+            let got: Array<i64> = [];
+            let _ = sys::net::publish(
+                #on_write: |x: i64| got <- x ~ array::push(got, x),
+                "/local/write_reborn",
+                0
+            );
+            let sub: i64 = sys::net::subscribe("/local/write_reborn")$;
+            let r = sub ~ 1;
+            let put = |n: i64| {
+                let path = select n { 4 => "/local/write_reborn", _ => never() };
+                let _ = sys::net::write(path, n);
+                select n {
+                    4 => select got { xs if array::len(xs) >= 1 => 4, _ => never() },
+                    _ => n
+                }
+            };
+            let done = seq let n = r { put(n); n };
+            r <- select done { n if n < 4 => n + 1, _ => never() };
+            select got { xs if array::len(xs) >= 1 => xs, _ => never() }
+        }"#,
+        graphix_package_core::testing::prints("[i64:4]")
+    );
+
+    graphix_package_core::run!(
+        write_invalid_path_queues_value_in_same_cycle,
+        r#"{
+            let got: Array<i64> = [];
+            let _ = sys::net::publish(
+                #on_write: |x: i64| got <- x ~ array::push(got, x),
+                "/local/write_inv",
+                0
+            );
+            let sub: i64 = sys::net::subscribe("/local/write_inv")$;
+            let v = array::iter(sub ~ [1, 2, 3]);
+            let p: string = never();
+            p <- select v { 1 => "relative", 3 => "/local/write_inv", _ => never() };
+            let _ = sys::net::write(p, v);
+            select got { xs if array::len(xs) >= 3 => xs, _ => never() }
+        }"#,
+        graphix_package_core::testing::prints("[i64:1, i64:2, i64:3]")
+    );
+
+    graphix_package_core::run!(
+        publish_error_cycle_still_runs_on_write_handler,
+        r#"{
+            let seen: Array<i64> = [];
+            let started = false;
+            let tick = 0;
+            let path = "/local/pub_err_handler";
+            let _ = sys::net::publish(
+                #on_write: |w: i64| {
+                    started <- w ~ true;
+                    seen <- tick ~ array::push(seen, w + tick)
+                },
+                path,
+                0
+            );
+            let sub: i64 = sys::net::subscribe("/local/pub_err_handler")$;
+            let _ = sys::net::write("/local/pub_err_handler", sub ~ 100);
+            tick <- select started { true => 1, _ => never() };
+            tick <- select tick { n if n >= 1 && n < 4 => n + 1, _ => never() };
+            path <- select tick { 2 => "relative", _ => never() };
+            select tick { 4 => seen, _ => never() }
+        }"#,
+        |v: Result<&Value>| matches!(v, Ok(Value::Array(xs)) if xs.contains(&Value::I64(102)))
+    );
 }

@@ -153,13 +153,6 @@ impl Apply for AfterIdle {
 }
 
 /// How many fires a timer's `repeat` asks for: `None` forever.
-// CR claude for claude: [bug/low] fires refuses a negative repeat only for the integer
-// variants. A negative or NaN f32, f64 or decimal goes to cast_to::<u64>, which yields
-// 0, a run with no fires. So timer(d, -1.0) and a NaN repeat silently never fire,
-// instead of returning the TimerError that time.gxi promises for an invalid repeat
-// (timer(d, -1) does return it). Fix: refuse a float or decimal repeat that is negative
-// or NaN here, before the cast. probe:
-// design/review-2026-11-16/repro/sys-io-timer-float-repeat.gx (sys-io-06)
 fn fires(repeat: &Value) -> Option<Option<u64>> {
     match repeat {
         Value::Bool(true) => Some(None),
@@ -168,6 +161,9 @@ fn fires(repeat: &Value) -> Option<Option<u64>> {
         Value::I16(n) if *n < 0 => None,
         Value::I32(n) | Value::Z32(n) if *n < 0 => None,
         Value::I64(n) | Value::Z64(n) if *n < 0 => None,
+        Value::F32(f) if !f.is_finite() || *f < 0.0 => None,
+        Value::F64(f) if !f.is_finite() || *f < 0.0 => None,
+        Value::Decimal(d) if d.is_sign_negative() && !d.is_zero() => None,
         v => v.clone().cast_to::<u64>().ok().map(Some),
     }
 }
@@ -347,19 +343,11 @@ impl Apply for Now {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        // CR claude for claude: [bug/medium] `now` keeps re-delivering its last reading
-        // while its trigger is bottom: `seam_tick` gives `None` for a bottom and the
-        // update falls to `self.out.ride()`. Every other builtin bottoms on a bottomed
-        // argument (design/dense_delivery.md R3 and ruled delta 13; `count`,
-        // `rand::pick`, every `CachedArgs` builtin). So `(n, now(10 / (n % 2)))` shows
-        // a stale datetime at each even `n` where it should be bottom. `args::parse`'s
-        // `Parse::update` has the same shape. Fix: check for bottom first, as
-        // `Pick::update` does: `if tv.tag().is_bottom() { return
-        // self.out.set_bottom(tv.tag().triggers()) }`. probe:
-        // design/review-2026-11-16/repro/x-builtin-effects-now-rides-bottom.gx Also
-        // reported as (x-node-contract-03). (x-builtin-effects-03)
-        if seam_tick(from[crate::sig::sys_time_now::index::trigger].update(ctx)).is_some()
-        {
+        let tv = from[crate::sig::sys_time_now::index::trigger].update(ctx);
+        if tv.tag().is_bottom() {
+            return self.out.set_bottom(tv.tag().triggers());
+        }
+        if seam_tick(tv).is_some() {
             self.out.set(TagValue::fired(Value::from(Utc::now())))
         } else {
             self.out.ride()
@@ -516,4 +504,47 @@ pub(crate) fn sys_time_parts(t: DateTime<Utc>) -> Parts {
         weekday: t.weekday().into(),
         year: t.year() as i64,
     }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use graphix_package_core::{run, testing::prints};
+
+    #[test]
+    fn fires_rejects_negative_and_non_finite_floats() {
+        assert_eq!(fires(&Value::F64(-1.0)), None);
+        assert_eq!(fires(&Value::F64(f64::NAN)), None);
+        assert_eq!(fires(&Value::F64(f64::INFINITY)), None);
+        assert_eq!(fires(&Value::F64(f64::NEG_INFINITY)), None);
+        assert_eq!(fires(&Value::F32(-0.5)), None);
+        assert_eq!(fires(&Value::F32(f32::NAN)), None);
+        assert_eq!(fires(&Value::F64(3.0)), Some(Some(3)));
+        assert_eq!(fires(&Value::F64(-0.0)), Some(Some(0)));
+    }
+
+    run!(
+        timer_rejects_negative_and_nan_float_repeat,
+        r#"{
+            let a = is_err(sys::time::timer(duration:1.ms, -1.0));
+            let b = is_err(sys::time::timer(duration:1.ms, f32:-1.0));
+            let c = is_err(sys::time::timer(duration:1.ms, f64:0.0 / 0.0));
+            let d = is_err(sys::time::timer(duration:1.ms, decimal:-1.0));
+            (a, b, c, d)
+        }"#,
+        prints("[true, true, true, true]")
+    );
+
+    run!(
+        now_bottoms_when_trigger_is_bottom,
+        r#"{
+            let n = 1;
+            n <- select n { k if k < 4 => k + 1, _ => never() };
+            let t = sys::time::now(10 / (n % 2));
+            let seen: Array<i64> = [];
+            seen <- (n, t) ~ array::push(seen, n);
+            select n { 4 => seen, _ => never() }
+        }"#,
+        prints("[i64:1, i64:3]")
+    );
 }

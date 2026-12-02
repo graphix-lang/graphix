@@ -66,11 +66,14 @@ pub struct BufferedRead<S> {
     shown: Bytes,
     pending: GPooled<Vec<u8>>,
     consumed: usize,
+    /// Bytes at the front of `pending[consumed..]` already scanned and known
+    /// to contain no `b'\n'`.
+    scanned: usize,
 }
 
 impl<S> BufferedRead<S> {
     fn new(stream: S, pending: GPooled<Vec<u8>>) -> Self {
-        Self { stream, shown: Bytes::new(), pending, consumed: 0 }
+        Self { stream, shown: Bytes::new(), pending, consumed: 0, scanned: 0 }
     }
 
     fn compact(&mut self) {
@@ -90,6 +93,7 @@ impl<S> BufferedRead<S> {
         if !self.shown.is_empty() {
             let shown = mem::take(&mut self.shown);
             self.pending.splice(0..0, shown.iter().copied());
+            self.scanned = 0;
         }
     }
 
@@ -100,6 +104,7 @@ impl<S> BufferedRead<S> {
         self.compact();
         if !self.pending.is_empty() {
             let pending = mem::take(&mut *self.pending);
+            self.scanned = 0;
             self.shown = match self.shown.is_empty() {
                 true => Bytes::from(pending),
                 false => {
@@ -122,7 +127,9 @@ impl<S> BufferedRead<S> {
         }
         let shown = n.min(self.shown.len());
         self.take_shown(shown);
-        self.consumed += n - shown;
+        let take_pending = n - shown;
+        self.consumed += take_pending;
+        self.scanned = self.scanned.saturating_sub(take_pending);
         true
     }
 
@@ -138,6 +145,7 @@ impl<S> BufferedRead<S> {
     fn unread(&mut self, bytes: &[u8]) {
         self.settle();
         self.pending.splice(0..0, bytes.iter().copied());
+        self.scanned = 0;
     }
 
     fn into_parts(mut self) -> (S, GPooled<Vec<u8>>) {
@@ -173,9 +181,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for BufferedRead<S> {
             let n = buf.remaining().min(this.pending.len() - this.consumed);
             buf.put_slice(&this.pending[this.consumed..this.consumed + n]);
             this.consumed += n;
+            this.scanned = this.scanned.saturating_sub(n);
             if this.consumed == this.pending.len() {
                 this.pending.clear();
                 this.consumed = 0;
+                this.scanned = 0;
             }
             Poll::Ready(Ok(()))
         } else {

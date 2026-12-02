@@ -65,22 +65,8 @@ trait Read {
         let got: u64 = (s, n) ~ u64:0;
         let slot = &mut chunks{count};
         let chunk = read(s, want);
-        // CR claude for claude: [bug/medium] The default read_exact's result is bottom
-        // while it waits for a later chunk: the `false` arm ends in `never()`, so
-        // between a request's first chunk and its last, every value built from the
-        // result blanks. The system streams' override (sys_io_read_exact) keeps the
-        // last answer standing until the next one arrives. read_all's and write_exact's
-        // defaults have the same `never()` arm, so a stream written in Graphix (the
-        // decoder, framer or test mock this trait's doc invites) behaves differently
-        // from a File or a TcpStream. Bind each default's select and return
-        // `hold(#clock: r, r)`, which keeps the last answer through the wait and passes
-        // each new one at once (checked in a local override). Pin the standing value
-        // beside lang::traits::graphix_defined_read_exact. `error as e => e` can
-        // replace `error as _ => filter_err(chunk)`. probe:
-        // design/review-2026-11-16/repro/gx-stdlib-read-exact-default-blanks.gx
-        // (gx-stdlib-01)
-        select chunk {
-            error as _ => filter_err(chunk),
+        let r = select chunk {
+            error as e => e,
             // the stream ended: what was read before its end, if anything
             e@ `Eof => on e {
                 select got == u64:0 {
@@ -101,7 +87,8 @@ trait Read {
                     }
                 }
             }
-        }
+        };
+        hold(#clock: r, r)
     };
 
     /// Read the stream to its end and return everything it produced as
@@ -115,8 +102,8 @@ trait Read {
         let count: u64 = s ~ u64:0;
         let slot = &mut chunks{count};
         let chunk = read(s, want);
-        select chunk {
-            error as _ => filter_err(chunk),
+        let r = select chunk {
+            error as e => e,
             e@ `Eof => on e { buffer::concat(chunks) },
             bytes as b => on b {
                 *slot <- b;
@@ -124,7 +111,8 @@ trait Read {
                 want <- u64:65536;
                 never()
             }
-        }
+        };
+        hold(#clock: r, r)
     };
 
     /// Read the stream to its end and return everything it produced as
@@ -133,7 +121,7 @@ trait Read {
     val read_all_str: fn(self) -> Result<string, IOError> = |s| {
         let all = read_all(s);
         select all {
-            error as _ => filter_err(all),
+            error as e => e,
             bytes as b => select buffer::to_string(b) {
                 error as _ => error(`IOError(`InvalidInput, "the stream is not valid UTF-8")),
                 string as t => t
@@ -220,8 +208,8 @@ trait Write {
     val write_exact: fn(self, data: bytes) -> Result<null, IOError> = |s, data| {
         let rest: bytes = (s, data) ~ data;
         let written = write(s, rest);
-        select written {
-            error as _ => filter_err(written),
+        let r = select written {
+            error as e => e,
             u64 as n => on n {
                 select n >= buffer::len(rest) {
                     true => null,
@@ -231,7 +219,8 @@ trait Write {
                     }
                 }
             }
-        }
+        };
+        hold(#clock: r, r)
     };
 
     /// Flush any buffered writes.

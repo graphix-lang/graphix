@@ -15,6 +15,7 @@ use graphix_compiler::{
     effects::Effect,
     expr::ExprId,
     image::{self, ImageBuf},
+    node::WakeBit,
     typ::FnType,
 };
 use graphix_derive::builtin;
@@ -124,6 +125,10 @@ impl LineQueue {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.pending.lock().is_empty()
+    }
+
     fn pop(&self) -> Option<(Value, bool)> {
         let (value, more) = {
             let mut pending = self.pending.lock();
@@ -188,23 +193,21 @@ fn line_reader(
                 let mut guard = stream.reader().await;
                 let Some(s) = guard.as_mut() else { break };
                 s.settle();
-                // CR claude for claude: [bug/medium] The scan for newlines starts at
-                // pending.len(), which assumes pending holds only this reader's own
-                // leftover partial line. But Halves::reader splices into its front the
-                // bytes a read gave back when its site slept (ReadTicket::settle ->
-                // unread), and their newlines are never searched. A read that slept
-                // holding "a\nb\n", followed by lines on the same stream, delivers one
-                // line "a\nb\nc" instead of "a", "b", "c". Fix: keep a scanned mark in
-                // BufferedRead beside pending; BufferedRead::unread resets it to 0,
-                // compact subtracts what it drains, and line_reader reads the mark and
-                // stores held.len() back after draining. probe:
-                // design/review-2026-11-16/repro/sys-io-lines-skip-unread-newlines.gx
-                // Also reported as (x-async-io-02). (sys-io-02)
-                let scanned = s.pending.len();
-                s.pending.reserve(65536);
-                let read = stream
-                    .until_closed(s.stream.read_buf(&mut (&mut *s.pending).limit(65536)))
-                    .await;
+                let has_unread_nl = s.scanned < s.pending.len()
+                    && s.pending[s.scanned..].contains(&b'\n');
+                let (scanned, read) = if has_unread_nl {
+                    (s.scanned, stream.until_closed(std::future::ready(Ok(1))).await)
+                } else {
+                    s.scanned = s.pending.len();
+                    let scanned = s.scanned;
+                    s.pending.reserve(65536);
+                    let read = stream
+                        .until_closed(
+                            s.stream.read_buf(&mut (&mut *s.pending).limit(65536)),
+                        )
+                        .await;
+                    (scanned, read)
+                };
                 let mut out = LBATCH.take();
                 let done = match read {
                     Err(e) => {
@@ -239,6 +242,7 @@ fn line_reader(
                             from = start;
                         }
                         held.drain(..start);
+                        s.scanned = held.len();
                         if held.len() > MAX_LINE {
                             out.push((
                                 id,
@@ -260,6 +264,7 @@ fn line_reader(
                                     out.push((id, line));
                                 }
                                 held.clear();
+                                s.scanned = 0;
                             }
                             if batched && !lines.is_empty() {
                                 out.push((
@@ -321,12 +326,13 @@ pub(crate) struct IoLines<const BATCHED: bool> {
     var: RtVar,
     /// The stream being read and its reader.
     reading: Option<Reading>,
+    slept: WakeBit,
     out: TagValue,
 }
 
 impl<const BATCHED: bool> IoLines<BATCHED> {
     fn with(var: RtVar) -> Self {
-        Self { var, reading: None, out: TagValue::phantom() }
+        Self { var, reading: None, slept: WakeBit::default(), out: TagValue::phantom() }
     }
 
     const S: usize = if BATCHED {
@@ -376,21 +382,24 @@ impl<const BATCHED: bool> Apply for IoLines<BATCHED> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        let woke = self.slept.take();
+        let mut carry_over = false;
         if let Some(tv) = seam_value(from[Self::S].update(ctx))
             && tv.is_fired()
             && let Some(stream) = stream_of(&tv.value_cloned())
             && !self.reading.as_ref().is_some_and(|r| r.active_for(&stream))
         {
             let previous = self.reading.take();
-            let queue = previous
-                .as_ref()
-                .filter(|r| r.current_for(&stream))
-                .map(|r| r.queue.clone())
-                .unwrap_or_else(|| Arc::new(LineQueue::new()));
+            let (queue, reused) =
+                match previous.as_ref().filter(|r| r.current_for(&stream)) {
+                    Some(r) => (r.queue.clone(), true),
+                    None => (Arc::new(LineQueue::new()), false),
+                };
             if previous.is_some() {
                 self.var.remint(ctx);
             }
             drop(previous);
+            carry_over = reused && !queue.is_empty();
             let (tx, rx) = mpsc::channel(3);
             ctx.rt.watch_var(rx);
             let stopped = stream.lines_stopped();
@@ -405,30 +414,23 @@ impl<const BATCHED: bool> Apply for IoLines<BATCHED> {
             let task = tokio::spawn(reader).abort_handle();
             self.reading = Some(Reading { stream, task, queue, stopped });
         }
-        // CR claude for claude: [bug/medium] This pops a line from the queue the tokio
-        // reader fills whenever the node is walked, not only when its reply variable
-        // fired. So what a cycle delivers depends on whether the boundary was walked
-        // and on when the task last pushed: a clock tick that walks the statement
-        // (pruning off or audit, or any input of the enclosing body firing) delivers a
-        // line a cycle before the reader's wake would, and the wake walk of a sleeping
-        // arm fires a queued line, though a wake fires nothing. Fix: pop only in a
-        // cycle where `self.var.id` was delivered, and where a queue carries over to a
-        // new reader or the node wakes with lines queued, call
-        // `ctx.rt.set_var(self.var.id, Value::Null)` so the next line arrives as an
-        // event. probe:
-        // design/review-2026-11-16/repro/x-concurrency-lines-prune-audit.gx panics
-        // under GRAPHIX_PRUNE=audit ("a boundary nothing marked changed ...
-        // `Lines::lines(child.stdout$)`"), 8 of 10 runs, with GRAPHIX_PAR off or force.
-        // (x-concurrency-02)
-        match self.reading.as_ref().and_then(|r| r.queue.pop()) {
-            Some((value, more)) => {
-                if more {
-                    ctx.rt.set_var(self.var.id, Value::Null);
+        if !woke && ctx.event.variables.contains_key(&self.var.id) {
+            match self.reading.as_ref().and_then(|r| r.queue.pop()) {
+                Some((value, more)) => {
+                    if more {
+                        ctx.rt.set_var(self.var.id, Value::Null);
+                    }
+                    return self.out.set(TagValue::fired(value));
                 }
-                self.out.set(TagValue::fired(value))
+                None => return self.out.ride(),
             }
-            None => self.out.ride(),
         }
+        if (woke || carry_over)
+            && self.reading.as_ref().is_some_and(|r| !r.queue.is_empty())
+        {
+            ctx.rt.set_var(self.var.id, Value::Null);
+        }
+        self.out.ride()
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
@@ -438,6 +440,7 @@ impl<const BATCHED: bool> Apply for IoLines<BATCHED> {
 
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
+        self.slept.set();
     }
 }
 
@@ -534,32 +537,14 @@ pub(crate) async fn sys_io_flush(s: AnyStream) -> Result<(), IoError> {
     s.on_writer(io_error, "flush", async |w| w.flush().await).await
 }
 
-// CR claude for claude: [risk/low] Close is cancel-safe by default, but Halves::close
-// sets `closing` before it awaits the locks and the writer's shutdown, which can take
-// up to CLOSE_SHUTDOWN (a TLS close_notify to a peer that does not read, a File flush).
-// A close aborted in that window by its arm's sleep or its site's delete leaves a
-// stream that refuses every read and write (BrokenPipe) but whose read half and fd are
-// never released, so a child's stdin never sees EOF until the handle drops. Fix: const
-// CANCEL_SAFE: bool = false here; the close is bounded by CLOSE_SHUTDOWN. Found by
-// reading; not run. (sys-io-08)
-// 2026-12-01 claude: IoCloseEv is the function sys_io_close since 2026-12-01, an async
-// fn under #[builtin] with the default CANCEL_SAFE, as before. The fix this asks for is
-// now #[builtin(cancel_safe = false)] on it.
-// CR claude for claude: [bug/medium] A close is aborted by its arm's sleep (CANCEL_SAFE
-// is the default true), and Halves::close is not safe to drop: it sets closing first,
-// then waits for the read half, which a waiting line reader or read holds for a moment.
-// Aborted there the stream is neither closed nor usable: reads fail with broken pipe,
-// the descriptor stays open and the peer never sees end of stream (13 of 25 runs). Mark
-// this eval not cancel-safe, and let a begun close finish under a delete too (run it in
-// its own task). probe:
-// design/review-2026-11-16/repro/x-async-io-close-aborted-half-closed.gx
-// (x-async-io-03)
-// 2026-12-01 claude: IoCloseEv is the function sys_io_close since 2026-12-01, an async
-// fn under #[builtin] with the default CANCEL_SAFE, as before. Marking it not
-// cancel-safe is now #[builtin(cancel_safe = false)] on it.
-#[builtin]
+/// A begun close runs in its own task so sleeping or deleting the site
+/// never leaves the stream half-closed (`closing` set, fd still held).
+#[builtin(cancel_safe = false)]
 pub(crate) async fn sys_io_close(s: AnyStream) -> Result<(), IoError> {
-    s.close().await.map_err(|e| io_failed(format_args!("close failed"), &e))
+    tokio::spawn(async move { s.close().await })
+        .await
+        .map_err(|e| ioerr!(Other, "close task failed: {e}"))?
+        .map_err(|e| io_failed(format_args!("close failed"), &e))
 }
 
 /// The most one `fill` reads, whatever it asks for: the request must not
@@ -1147,4 +1132,131 @@ mod test {
         timeout(Duration::from_secs(1), reader).await.unwrap().unwrap();
         child.kill().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn line_reader_scans_unread_newlines() {
+        use futures::StreamExt;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let stream = Arc::new(Halves::new(StreamKind::reader(std::io::Cursor::new(
+            b"c\n".to_vec(),
+        ))));
+        {
+            let mut guard = stream.reader().await;
+            guard.as_mut().unwrap().unread(b"a\nb\n");
+        }
+        let (tx, mut rx) = mpsc::channel(3);
+        let queue = Arc::new(LineQueue::new());
+        let reader = tokio::spawn(line_reader(
+            stream.clone(),
+            BindId::new(),
+            false,
+            queue.clone(),
+            tx,
+            stream.lines_stopped(),
+        ));
+        let mut got = Vec::new();
+        while timeout(Duration::from_secs(1), rx.next()).await.unwrap().is_some() {
+            while let Some((v, _)) = queue.pop() {
+                got.push(v);
+            }
+        }
+        timeout(Duration::from_secs(1), reader).await.unwrap().unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Value::String("a".into()),
+                Value::String("b".into()),
+                Value::String("c".into()),
+                eof(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_close_still_finishes_closing_stream() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let halves = Arc::new(Halves::new(StreamKind::duplex(file)));
+        let reader_guard = halves.reader().await;
+        let close_fut = Box::pin(sys_io_close(crate::AnyStream(halves.clone())));
+        let mut close_fut = close_fut;
+        // Poll once so sys_io_close spawns its detached close task and parks on the lock.
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(close_fut.as_mut(), &mut cx).is_pending());
+        drop(close_fut);
+        drop(reader_guard);
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if halves.reader().await.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached close task did not finish after caller dropped");
+    }
+
+    graphix_package_core::run!(
+        default_read_exact_keeps_last_answer_standing,
+        r#"{
+            use sys::io::Read;
+            type Src = Abstract<bytes>;
+            impl Read for Src {
+                let read = |s, n| -> Result<[bytes, `Eof], sys::io::IOError> {
+                    let pos: u64 = u64:0;
+                    let data = s.0;
+                    let avail = buffer::len(data) - pos;
+                    let k = min(n, avail, u64:3);
+                    let chunk = (s, n) ~ data[pos..(pos + k)]$;
+                    pos <- chunk ~ pos + k;
+                    chunk
+                }
+            };
+            let src = Src(buffer::from_string("abcdefghij"));
+            let x = 0;
+            x <- select x < 12 { true => x + 1, false => never() };
+            let n = u64:4;
+            n <- select x { 6 => u64:4, _ => never() };
+            let a = Read::read_exact(src, n);
+            let s = select a$ {
+                bytes as b => buffer::to_string(b)$,
+                `Eof => "eof"
+            };
+            let seen: Array<(i64, string)> = [];
+            seen <- x ~ array::push(seen, (x, s));
+            select x { 12 => array::len(seen), _ => never() }
+        }"#,
+        graphix_package_core::testing::prints("i64:11")
+    );
+
+    graphix_package_core::run!(
+        lines_wake_does_not_fire_on_wake_cycle,
+        r#"{
+            let cur = sys::io::cursor(buffer::from_string("one\ntwo\nthree\n"));
+            let mode: [`On, `Off] = `On;
+            let out = select mode {
+                `On => sys::io::Lines::lines(cur)$,
+                `Off => never()
+            };
+            mode <- select out { "one" => `Off, _ => never() };
+            mode <- select mode { `Off => `On, _ => never() };
+            let wake_tag = 0;
+            wake_tag <- select mode { m@ `On => m ~ (wake_tag + 1), _ => never() };
+            let two_tag = -1;
+            two_tag <- select out { s@ "two" => s ~ wake_tag, _ => never() };
+            let log = "";
+            log <- select out {
+                string as s => s ~ "[log][s],",
+                `Eof => never()
+            };
+            select out { e@ `Eof => e ~ (two_tag, log), _ => never() }
+        }"#,
+        graphix_package_core::testing::prints(r#"[i64:2, "one,two,three,"]"#)
+    );
 }

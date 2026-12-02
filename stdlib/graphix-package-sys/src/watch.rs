@@ -1,4 +1,4 @@
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use enumflags2::BitFlags;
@@ -457,17 +457,11 @@ impl Apply for WatchApply {
 
 /// The watches `v` holds, a watch or an array or map of them, onto
 /// `out` in the order `v` holds them, each once.
-// CR claude for claude: [perf/low] The dedup by out.contains makes this quadratic in
-// the watches an argument holds, and WatchStream::update runs it over every argument at
-// each fire. A map of watches that grows one at a time (a tree watcher) costs O(n^3)
-// over the program's life. Fix: track the ids already seen in an
-// LPooled<AHashSet<BindId>> (or poolshark IntSet) and push only on first insert, which
-// keeps argument order. Found by reading; not run. (sys-io-09)
-fn extract_bind_ids(v: &Value, out: &mut Vec<BindId>) {
+fn extract_bind_ids(v: &Value, seen: &mut AHashSet<BindId>, out: &mut Vec<BindId>) {
     let add = |v: &Value| {
         if let Value::Abstract(a) = v
             && let Some(wv) = a.downcast_ref::<WatchValue>()
-            && !out.contains(&wv.bind_id)
+            && seen.insert(wv.bind_id)
         {
             out.push(wv.bind_id)
         }
@@ -597,8 +591,9 @@ impl<K: WatchKind> Apply for WatchStream<K> {
         let woke = self.slept.take();
         if invocation == Invocation::Fired || woke {
             self.unwatch(ctx);
+            let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
             for v in self.cached.values().flatten() {
-                extract_bind_ids(v, &mut self.bind_ids);
+                extract_bind_ids(v, &mut seen, &mut self.bind_ids);
             }
             for bid in &self.bind_ids {
                 ctx.ref_var(*bid, self.var.top_id());
