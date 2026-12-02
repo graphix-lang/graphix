@@ -1576,7 +1576,6 @@ fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Bran
 
 /// What an [`alone_audited`] branch changed against the parent view it
 /// forked from, captured before the merge.
-#[allow(dead_code)]
 pub(crate) struct AloneAudit {
     pub(crate) effects: SmallVec<[&'static str; 4]>,
     pub(crate) own: LPooled<Vec<(BindId, TagValue, Option<TagValue>)>>,
@@ -1585,9 +1584,10 @@ pub(crate) struct AloneAudit {
     pub(crate) paths_changed: LPooled<Vec<BindId>>,
 }
 
-/// [`alone`], capturing every publication, store delta, and reference-path
-/// change against the parent view before merging back into `ctx`.
-#[allow(dead_code)]
+/// Run `f` on a branch of its own forked from `ctx`, on this thread, and
+/// merge it back: the event `f` sees holds as its own entries only what
+/// `f` published. Captures every runtime effect, publication, store delta,
+/// and reference-path change against the parent view before the merge.
 pub(crate) fn alone_audited<T>(
     ctx: &mut ExecCtx<'_>,
     f: impl FnOnce(&mut ExecCtx<'_>) -> T,
@@ -1625,25 +1625,6 @@ pub(crate) fn alone_audited<T>(
             .collect();
     merge_in_order(ctx, [b]);
     (t, AloneAudit { effects, own, store_deltas, paths_changed })
-}
-
-/// Run `f` on a branch of its own forked from `ctx`, on this thread, and
-/// merge it back: the event `f` sees holds as its own entries only what
-/// `f` published. With `f`'s result, every runtime call `f` queued that
-/// does more than register or drop a reader, by name.
-pub(crate) fn alone<T>(
-    ctx: &mut ExecCtx<'_>,
-    f: impl FnOnce(&mut ExecCtx<'_>) -> T,
-) -> (T, SmallVec<[&'static str; 4]>) {
-    // SAFETY: `ctx` is borrowed for this call and used again only after
-    // the branch merged, below
-    let mut b = unsafe { Branch::new(ctx) };
-    // a branch alone is no fork level
-    let shared = Shared { fork_depth: ctx.fork_depth, ..Shared::of(ctx) };
-    let t = f(&mut shared.ctx(&mut b));
-    let effects = b.rt.log.iter().filter_map(RtOp::effect).collect();
-    merge_in_order(ctx, [b]);
-    (t, effects)
 }
 
 #[inline]
