@@ -161,11 +161,23 @@ struct Walk<'a> {
     /// Each named type expanded, by what it names, whether it is in data
     /// a `from_value` reads, and its arguments.
     seen: LPooled<AHashSet<(Named, bool, Arc<[Type]>)>>,
+    /// Structural nodes already walked cleanly under the current `read_by`
+    /// mode, keyed by node address so shared DAGs are walked once.
+    walked: LPooled<AHashSet<(usize, bool)>>,
+    /// Expanded bodies kept alive for the duration of the walk so addresses
+    /// in `walked` are never reused.
+    built: LPooled<Vec<Type>>,
 }
 
 impl<'a> Walk<'a> {
     fn new(env: &'a Env) -> Self {
-        Walk { env, read_by: None, seen: LPooled::take() }
+        Walk {
+            env,
+            read_by: None,
+            seen: LPooled::take(),
+            walked: LPooled::take(),
+            built: LPooled::take(),
+        }
     }
 
     /// The walk of `body`, the expansion of the named type `named` at
@@ -183,6 +195,7 @@ impl<'a> Walk<'a> {
         }
         let outer = std::mem::replace(&mut self.read_by, read_by);
         let r = self.walk(&body);
+        self.built.push(body);
         self.read_by = outer;
         r
     }
@@ -209,18 +222,23 @@ impl<'a> Walk<'a> {
         }
     }
 
-    // CR claude for claude: [perf/low] walk remembers only named types (Walk::named's
-    // `seen`), so its Tuple, Variant, Struct, Array and Map arms walk a shared type DAG
-    // as a tree. json::write_str or toml::write_str over a value typed (x, x) nested N
-    // deep checks in 2^N time (N=24/26/28: 168/565/2141 ms), and a typedef pair DAG 24
-    // deep takes 936 ms. `x == x`, uniq, sort and pack::write_bytes stay at about 40 ms
-    // since the c-lib-02 and t-typ-mod-03 fixes; this walk, reached through site_bounds
-    // and Type::text_refusal, is the site those fixes missed. Fix: remember each
-    // structural node walked (by address, with read_by, as Verdicts does for
-    // Type::holds) and skip it on a second visit. probe:
-    // design/review-2026-11-16/repro/x-rerun-1-textdata-dag-exponential.sh
-    // (x-rerun-1-03)
     fn walk(&mut self, t: &Type) -> Result<(), TextRefusal> {
+        #[cfg(test)]
+        WALK_STEPS.with(|n| n.set(n.get() + 1));
+        if let Some(addr) = match t {
+            Type::TVar(tv) => Some(tv.cell_addr()),
+            Type::Tuple(_)
+            | Type::Struct(_)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Set(_) => super::node_addr(t),
+            Type::Variant(_, ts, _) if !ts.is_empty() => super::node_addr(t),
+            _ => None,
+        } && !self.walked.insert((addr, self.read_by.is_some()))
+        {
+            return Ok(());
+        }
         crate::stack::ensure_sufficient(|| match t {
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.walk(&b),
@@ -280,8 +298,8 @@ impl<'a> Walk<'a> {
             }
         } else {
             match (
-                self.env.written_as_representation(id),
-                self.env.read_as_representation(id),
+                self.env.written_as_representation_type(id, params),
+                self.env.read_as_representation_type(id, params),
             ) {
                 (false, false) => return Ok(()),
                 (_, true) => self.read_by.clone(),
@@ -632,4 +650,23 @@ mod test {
         let (env, t) = crate::typ::cast::tests::typed_chain("O", 8);
         assert!(t.text_refusal(&env).is_none());
     }
+
+    // A shared structural DAG is walked once per node rather than once per path.
+    #[test]
+    fn shared_dag_walks_linearly() {
+        let mut t = Type::Primitive(Typ::I64.into());
+        for _ in 0..30 {
+            t = Type::Tuple(Arc::from_iter([t.clone(), t]));
+        }
+        let env = Env::default();
+        WALK_STEPS.with(|n| n.set(0));
+        assert!(t.text_refusal(&env).is_none());
+        let steps = WALK_STEPS.with(|n| n.get());
+        assert!(steps <= 128, "{steps} walk steps over a depth-30 shared DAG");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

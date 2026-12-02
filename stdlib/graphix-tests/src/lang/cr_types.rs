@@ -1,6 +1,9 @@
+use anyhow::Result;
+use arcstr::ArcStr;
+use graphix_compiler::expr::Load;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, is, prints, refused},
+    testing::{FuseExpect, TestCtx, config, is, prints, refused},
 };
 use netidx::publisher::Value;
 
@@ -433,3 +436,98 @@ run!(
     prints("true");
     FuseExpect::Jit
 );
+
+// Repeated applications of a typedef with different arguments in a trait method
+// return type still detect `self` taken in contravariantly.
+run!(
+    trait_self_taken_in_second_typedef_application_refused,
+    r#"{
+        type F<'a> = { cb: fn(d: 'a) -> string };
+        trait T { val mk: fn(self) -> (F<i64>, F<self>) };
+        impl T for i64 { let mk = |s| ({ cb: |d: i64| "[d]" }, { cb: |d: i64| "[s + d]" }) };
+        impl T for string { let mk = |s| ({ cb: |d: i64| "[d]" }, { cb: |d: string| "[s][d]" }) };
+        let v: [i64, string] = 1;
+        T::mk(v)
+    }"#,
+    refused("type mismatch T does not contain [i64, string]");
+    FuseExpect::None
+);
+
+// Specialized Cast impls on a parametric abstract type admit only matching
+// instantiations and refuse non-matching instantiations at check time.
+run!(
+    specialized_cast_impl_refuses_other_instantiation_in_cast,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        impl Cast for Box<i64> {};
+        cast<Box<string>>("hi")
+    }"#,
+    refused("can't cast to Box<string>: it holds an abstract type with no Cast implementation");
+    FuseExpect::None
+);
+
+run!(
+    specialized_cast_impl_refuses_other_instantiation_in_json,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        impl Cast for Box<i64> {};
+        json::write_str(Box("hi"))
+    }"#,
+    refused("Box<string> has no Cast implementation, so no read, cast or writer reaches it");
+    FuseExpect::None
+);
+
+run!(
+    specialized_cast_impl_allows_matching_instantiation_in_json,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        impl Cast for Box<i64> {};
+        json::write_str(Box(42))
+    }"#,
+    prints(r#""{\"Box\":42}""#);
+    FuseExpect::None
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_distinct_block_inputs_sweep_block_names_and_abstract_reps() -> Result<()>
+{
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let base = ctx.rt.get_env().await?;
+    let base_blocks = base.lexical.block_names.len();
+    let base_reps = base.abstract_reps.len();
+    for i in 0..80 {
+        let src = ArcStr::from(format!("{{ type C = Abstract<i64>; C({i}).0 }}"));
+        let compiled = ctx.rt.compile(src).await?;
+        drop(compiled);
+    }
+    // One more compile triggers sweep_names for the final dropped input.
+    let done = ctx.rt.compile(ArcStr::from("0")).await?;
+    drop(done);
+    let after = ctx.rt.get_env().await?;
+    assert_eq!(after.lexical.block_names.len(), base_blocks);
+    assert_eq!(after.abstract_reps.len(), base_reps);
+    // An escaped block-local abstract type survives dropping its declaring
+    // input while a later binding holds a value of it, and survives a check rollback.
+    let a = ctx.rt.compile(ArcStr::from("{ type Esc = Abstract<i64>; Esc(42) }")).await?;
+    let a2 = ctx
+        .rt
+        .compile(ArcStr::from("let a = { type Esc2 = Abstract<i64>; Esc2(42) }"))
+        .await?;
+    let b = ctx.rt.compile(ArcStr::from("let b = a")).await?;
+    drop(a);
+    drop(a2);
+    let _ = ctx.rt.check(Load::Text(ArcStr::from("0")), None).await?;
+    let s = ctx.rt.compile(ArcStr::from(r#""[b]""#)).await?;
+    let mid_env = ctx.rt.get_env().await?;
+    assert_eq!(mid_env.abstract_reps.len(), base_reps + 1);
+    drop(s);
+    drop(b);
+    let done2 = ctx.rt.compile(ArcStr::from("0")).await?;
+    drop(done2);
+    let final_env = ctx.rt.get_env().await?;
+    assert_eq!(final_env.lexical.block_names.len(), base_blocks);
+    assert_eq!(final_env.abstract_reps.len(), base_reps);
+    ctx.shutdown().await;
+    Ok(())
+}

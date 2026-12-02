@@ -2,7 +2,7 @@
 //! no number and no other type's value can pass for, and what keeps the
 //! cell and the place it names alive while the reference does.
 
-use crate::{BindId, abstract_value, list, stack::ensure_sufficient};
+use crate::{AddrMap, AddrSet, BindId, abstract_value, list, stack::ensure_sufficient};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError};
@@ -40,8 +40,8 @@ struct LivesState {
     holds: IntMap<BindId, SmallVec<[BindId; 4]>>,
     /// Cells, and orphans unpinned, whose values may go.
     released: Vec<BindId>,
-    /// An orphan was made or lost a pin since the last collection.
-    dirty: bool,
+    /// Orphans made or unpinned since the last collection.
+    dirty: IntSet<BindId>,
     /// Cycles until an orphan a collection kept is looked at again, and
     /// the wait after that one, doubled at each collection that keeps
     /// one with nothing changed.
@@ -55,11 +55,12 @@ impl LivesState {
             *n -= 1;
             if *n == 0 {
                 self.pins.remove(&t);
+                self.dirty.remove(&t);
                 if self.orphaned.remove(&t) {
                     self.released.push(t);
                 }
             } else if self.orphaned.contains(&t) {
-                self.dirty = true;
+                self.dirty.insert(t);
             }
         }
     }
@@ -121,7 +122,7 @@ impl Lives {
     /// one was made or lost a pin since the last.
     pub fn changed(&self) -> bool {
         let st = self.0.lock();
-        st.dirty && !st.orphaned.is_empty()
+        !st.dirty.is_empty() && !st.orphaned.is_empty()
     }
 
     /// Whether a reference, a function value or a holder names `id`.
@@ -136,7 +137,7 @@ impl Lives {
         let pinned = st.pins.contains_key(&id);
         if pinned {
             st.orphaned.insert(id);
-            st.dirty = true;
+            st.dirty.insert(id);
         } else {
             st.unhold(id)
         }
@@ -157,36 +158,53 @@ impl Lives {
         mut stored: impl FnMut(BindId, &mut dyn FnMut(&Value)),
         captures: impl Fn(&Abstract) -> Option<&Captures>,
     ) {
-        let orphans: LPooled<Vec<(BindId, u32)>> = {
+        let (dirty_sweep, seeds): (bool, LPooled<Vec<BindId>>) = {
             let mut st = self.0.lock();
+            let st = &mut *st;
             if st.orphaned.is_empty() {
                 return;
             }
-            if !st.dirty && st.countdown > 0 {
+            if !st.dirty.is_empty() {
+                let mut seeds: LPooled<Vec<BindId>> = LPooled::take();
+                for id in st.dirty.drain() {
+                    if st.orphaned.contains(&id) {
+                        seeds.push(id);
+                    }
+                }
+                if seeds.is_empty() {
+                    return;
+                }
+                (true, seeds)
+            } else if st.countdown > 0 {
                 st.countdown -= 1;
                 return;
+            } else {
+                (false, st.orphaned.iter().copied().collect())
             }
-            st.orphaned
-                .iter()
-                .map(|id| (*id, st.pins.get(id).copied().unwrap_or(0)))
-                .collect()
         };
-        // CR claude for claude: [perf/medium] Whenever any orphan is made or loses a
-        // pin, this walks the allocation graph under the value of every orphan, the
-        // ones nothing touched included: `dirty` is one flag for the runtime. A closure
-        // from a deleted slot that keeps a 200,000-element array of tuples makes each
-        // cycle in which an unrelated escaping slot is born or deleted cost about 42 ms
-        // (debug) where it costs 0.3 ms without the standing orphan, linear in what
-        // orphans hold. Keep the set of orphans made or unpinned since the last
-        // collection in place of the flag and start the walk from those, following pins
-        // into other orphans; an orphan the walk does not reach keeps its verdict.
-        // probe: design/review-2026-11-16/repro/x-recursion-orphan-collect-rewalks.gx
-        // (x-recursion-03)
         let mut g = Graph::default();
-        let mut pending: LPooled<Vec<BindId>> =
-            orphans.iter().map(|(id, _)| *id).collect();
+        let mut pending: LPooled<Vec<BindId>> = LPooled::take();
+        let mut orphans: LPooled<Vec<(BindId, u32)>> = LPooled::take();
+        let mut orphan_seen: IntSet<BindId> = IntSet::default();
+        {
+            let st = self.0.lock();
+            for id in seeds.iter() {
+                if st.orphaned.contains(id) && orphan_seen.insert(*id) {
+                    orphans.push((*id, st.pins.get(id).copied().unwrap_or(0)));
+                    pending.push(*id);
+                }
+            }
+        }
         while let Some(id) = pending.pop() {
-            g.walk_bind(id, &mut stored, &captures, self, &mut pending);
+            g.walk_bind(
+                id,
+                &mut stored,
+                &captures,
+                self,
+                &mut pending,
+                &mut orphans,
+                &mut orphan_seen,
+            );
         }
         let live = g.live(&orphans);
         let mut st = self.0.lock();
@@ -195,6 +213,7 @@ impl Lives {
             if live.binds.contains(id) {
                 kept = true;
             } else if st.orphaned.remove(id) {
+                st.dirty.remove(id);
                 st.released.push(*id);
             }
         }
@@ -205,15 +224,18 @@ impl Lives {
                 st.released.push(*id);
             }
         }
-        st.wait = if !kept {
-            0
-        } else if st.dirty {
-            1
+        if st.orphaned.is_empty() {
+            st.wait = 0;
+            st.countdown = 0;
+        } else if dirty_sweep {
+            if kept {
+                st.wait = 1;
+                st.countdown = 1;
+            }
         } else {
-            (st.wait * 2).clamp(1, 1024)
-        };
-        st.countdown = st.wait;
-        st.dirty = false;
+            st.wait = (st.wait * 2).clamp(1, 1024);
+            st.countdown = st.wait;
+        }
     }
 
     /// How many reference cells are alive: what a leak of them shows.
@@ -245,15 +267,7 @@ impl Lives {
 /// The allocations under the orphans' values, for [`Lives::collect`].
 #[derive(Default)]
 struct Graph {
-    // CR claude for claude: [perf/low] This map and Live.allocs are keyed by an
-    // allocation's address (Edge::id is Arc::as_ptr) but hash it as itself (nohash).
-    // Every user-space pointer has its top bits zero and its low bits aligned, so
-    // hashbrown's 7-bit tag filters nothing and each probe compares keys one by one
-    // (2.3-6.2x per op in the x-rerun-5-11 bench). ids::AddrMap/AddrSet exist for
-    // exactly this. Use them here, in Live, and for contains.rs's Expanded, which is
-    // keyed by ResolvedRef::def_key, also an address. Found by reading; not run.
-    // (x-rerun-4-05)
-    allocs: IntMap<usize, Alloc>,
+    allocs: AddrMap<Alloc>,
     /// Per binding walked (an orphan, or a cell a reference owns), the
     /// allocations its value holds.
     binds: IntMap<BindId, SmallVec<[usize; 2]>>,
@@ -279,8 +293,21 @@ struct Alloc {
 
 #[derive(Default)]
 struct Live {
-    allocs: IntSet<usize>,
+    allocs: AddrSet,
     binds: IntSet<BindId>,
+}
+
+fn follow_orphan(
+    t: BindId,
+    st: &LivesState,
+    pending: &mut Vec<BindId>,
+    orphans: &mut Vec<(BindId, u32)>,
+    orphan_seen: &mut IntSet<BindId>,
+) {
+    if st.orphaned.contains(&t) && orphan_seen.insert(t) {
+        orphans.push((t, st.pins.get(&t).copied().unwrap_or(0)));
+        pending.push(t);
+    }
 }
 
 impl Graph {
@@ -290,17 +317,23 @@ impl Graph {
         stored: &mut impl FnMut(BindId, &mut dyn FnMut(&Value)),
         captures: &impl Fn(&Abstract) -> Option<&Captures>,
         lives: &Lives,
-        cells: &mut Vec<BindId>,
+        pending: &mut Vec<BindId>,
+        orphans: &mut Vec<(BindId, u32)>,
+        orphan_seen: &mut IntSet<BindId>,
     ) {
         if self.binds.contains_key(&id) {
             return;
         }
         self.binds.insert(id, SmallVec::new());
-        if let Some(held) = lives.0.lock().holds.get(&id) {
-            for t in held.iter() {
-                *self.found.entry(*t).or_default() += 1;
+        {
+            let st = lives.0.lock();
+            if let Some(held) = st.holds.get(&id) {
+                for t in held.iter() {
+                    *self.found.entry(*t).or_default() += 1;
+                    follow_orphan(*t, &st, pending, orphans, orphan_seen);
+                }
+                self.holds.insert(id, held.clone());
             }
-            self.holds.insert(id, held.clone());
         }
         stored(id, &mut |v| {
             let mut stack: LPooled<Vec<(Option<usize>, Edge<'_>)>> = LPooled::take();
@@ -323,7 +356,7 @@ impl Graph {
                             if let Some(k) = &r._keep {
                                 let kid = Arc::as_ptr(k) as usize;
                                 n.children.push(kid);
-                                self.keep(kid, k, lives, cells);
+                                self.keep(kid, k, lives, pending, orphans, orphan_seen);
                             }
                         } else if let Some(x) =
                             abs.downcast_ref::<abstract_value::GxAbstract>()
@@ -331,8 +364,10 @@ impl Graph {
                             x.payload.edges(|c| stack.push((Some(a), c)));
                         } else if let Some(c) = captures(abs) {
                             n.pins.extend(c.ids.iter().copied());
+                            let st = lives.0.lock();
                             for t in c.ids.iter() {
                                 *self.found.entry(*t).or_default() += 1;
+                                follow_orphan(*t, &st, pending, orphans, orphan_seen);
                             }
                         }
                     }
@@ -348,7 +383,9 @@ impl Graph {
         kid: usize,
         k: &Arc<Keep>,
         lives: &Lives,
-        cells: &mut Vec<BindId>,
+        pending: &mut Vec<BindId>,
+        orphans: &mut Vec<(BindId, u32)>,
+        orphan_seen: &mut IntSet<BindId>,
     ) {
         if let Some(n) = self.allocs.get_mut(&kid) {
             n.internal += 1;
@@ -357,10 +394,12 @@ impl Graph {
         let mut n = Alloc { strong: Arc::count(k), internal: 1, ..Alloc::default() };
         n.owns.push(k.cell);
         self.cells.insert(k.cell);
-        cells.push(k.cell);
-        if let Some(t) = lives.0.lock().targets.get(&k.cell).copied() {
+        pending.push(k.cell);
+        let st = lives.0.lock();
+        if let Some(t) = st.targets.get(&k.cell).copied() {
             n.pins.push(t);
             *self.found.entry(t).or_default() += 1;
+            follow_orphan(t, &st, pending, orphans, orphan_seen);
         }
         self.allocs.insert(kid, n);
     }
@@ -641,6 +680,80 @@ mod test {
         drop(keep);
         lives.released(|id| released.push(id));
         assert_eq!(released, [cell, b]);
+    }
+
+    #[test]
+    fn dirty_collect_skips_unrelated_standing_orphan_and_follows_cycles() {
+        let lives = Arc::new(Lives::default());
+        // standing orphan `s` kept alive by an external keep
+        let (s_cell, s_bind) = (BindId::new(), BindId::new());
+        let s_ext = Lives::keep(&lives, s_cell, Some(s_bind));
+        assert!(lives.orphan_if_pinned(s_bind));
+        let mut walked = Vec::new();
+        lives.collect(|id, _| walked.push(id), |_| None);
+        assert_eq!(walked, [s_bind]);
+        // now make an unrelated self-referencing dead orphan `a`: collect must
+        // walk `a` (and its cell) without touching `s_bind`
+        let (a_cell, a_bind) = (BindId::new(), BindId::new());
+        let a_ref = reference(a_cell, Some(Lives::keep(&lives, a_cell, Some(a_bind))));
+        assert!(lives.orphan_if_pinned(a_bind));
+        walked.clear();
+        lives.collect(
+            |id, f| {
+                walked.push(id);
+                if id == a_bind {
+                    f(&a_ref);
+                }
+            },
+            |_| None,
+        );
+        assert!(
+            !walked.contains(&s_bind),
+            "unrelated standing orphan walked: {walked:?}"
+        );
+        assert!(walked.contains(&a_bind));
+        let mut released = Vec::new();
+        lives.released(|id| released.push(id));
+        assert!(released.contains(&a_bind));
+        assert!(!released.contains(&s_bind));
+        // a dirty orphan `b` pointing into standing orphan `c` (cycle b <-> c)
+        // follows the pin into `c` and collects both
+        let (b_cell, b_bind, c_cell, c_bind) =
+            (BindId::new(), BindId::new(), BindId::new(), BindId::new());
+        let b_to_c = reference(c_cell, Some(Lives::keep(&lives, c_cell, Some(c_bind))));
+        let c_to_b = reference(b_cell, Some(Lives::keep(&lives, b_cell, Some(b_bind))));
+        let ext_b = Lives::keep(&lives, BindId::new(), Some(b_bind));
+        assert!(lives.orphan_if_pinned(c_bind));
+        assert!(lives.orphan_if_pinned(b_bind));
+        lives.collect(
+            |id, f| {
+                if id == b_bind {
+                    f(&b_to_c);
+                } else if id == c_bind {
+                    f(&c_to_b);
+                }
+            },
+            |_| None,
+        );
+        // both kept while ext_b lives; dropping ext_b marks only b_bind dirty
+        drop(ext_b);
+        walked.clear();
+        lives.collect(
+            |id, f| {
+                walked.push(id);
+                if id == b_bind {
+                    f(&b_to_c);
+                } else if id == c_bind {
+                    f(&c_to_b);
+                }
+            },
+            |_| None,
+        );
+        assert!(!walked.contains(&s_bind), "standing orphan walked: {walked:?}");
+        released.clear();
+        lives.released(|id| released.push(id));
+        assert!(released.contains(&b_bind) && released.contains(&c_bind));
+        drop(s_ext);
     }
 }
 

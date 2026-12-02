@@ -23,12 +23,12 @@ use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
-use imhm::{Contents, NodeRef, SlotRef};
 use netidx_core::{
     pack::{Pack, PackError},
     path::Path,
 };
 use netidx_derive::Pack;
+use nohash::IntSet;
 use parking_lot::RwLock;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -52,102 +52,7 @@ pub type Hasher = imhm::FxBuildHasher;
 pub type Map<K, V> = imhm::Map<K, V, Hasher>;
 pub type Set<K> = imhm::Set<K, Hasher>;
 
-/// Each pair of `of` outside the subtrees its tree shares with `with`'s
-/// that the node of `with` in its place does not hold: every pair `of`
-/// holds that `with` lacks or holds another value for is among them, and
-/// no pair of a shared subtree is.
-// CR claude for claude: [structure/low] `each_unshared`, `unshared` and `holds` diff
-// two imhm tries and know nothing of the environment; their one caller is
-// graphix-compiler's `branch.rs`. Move them and their test to `shared_map.rs`, which
-// already walks imhm's node API (`NodeRef`, `Contents`, `SlotRef`), so env.rs drops
-// those imports and 130 lines that are not about names. Found by reading; not run.
-// (t-env-04)
-pub fn each_unshared<K: Eq, V: Eq>(
-    of: &Map<K, V>,
-    with: &Map<K, V>,
-    mut f: impl FnMut(&K, &V),
-) {
-    if let Some(root) = of.root() {
-        unshared(root, with.root(), &mut f)
-    }
-}
-
-/// [`each_unshared`] under `of`, a node at the depth of `with`. An inner
-/// node's children are in fragment order and a leaf's pairs in hash
-/// order, so the children of `of` that `with` lacks between two it shares
-/// are compared, in order, with the children of `with` between those two:
-/// their counterparts, unless a fragment there was filled or emptied.
-fn unshared<'a, K: Eq, V: Eq>(
-    of: NodeRef<'a, K, V>,
-    with: Option<NodeRef<'_, K, V>>,
-    f: &mut impl FnMut(&'a K, &'a V),
-) {
-    if with.is_some_and(|w| w.identity() == of.identity()) {
-        return;
-    }
-    let mut nodes: SmallVec<[NodeRef<'_, K, V>; 32]> = SmallVec::new();
-    let mut pairs: SmallVec<[(&K, &V); 32]> = SmallVec::new();
-    match with.map(|w| w.contents()) {
-        Some(Contents::Leaf(theirs)) => pairs.extend(theirs),
-        Some(Contents::Inner(theirs)) => {
-            for slot in theirs {
-                match slot {
-                    SlotRef::Entry(k, v) => pairs.push((k, v)),
-                    SlotRef::Node(n) => nodes.push(n),
-                }
-            }
-        }
-        None => (),
-    }
-    let mut held = 0;
-    match of.contents() {
-        Contents::Leaf(mine) => {
-            for (k, v) in mine {
-                if !holds(&pairs, &mut held, k, v) {
-                    f(k, v)
-                }
-            }
-        }
-        Contents::Inner(slots) => {
-            let (mut next, mut counterpart) = (0, 0);
-            for slot in slots {
-                match slot {
-                    SlotRef::Entry(k, v) => {
-                        if !holds(&pairs, &mut held, k, v) {
-                            f(k, v)
-                        }
-                    }
-                    SlotRef::Node(n) => {
-                        match nodes[next..]
-                            .iter()
-                            .position(|t| t.identity() == n.identity())
-                        {
-                            Some(at) => {
-                                next += at + 1;
-                                counterpart = next
-                            }
-                            None => {
-                                unshared(n, nodes.get(counterpart).copied(), f);
-                                counterpart += 1
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Whether `pairs`, from `next` on, hold `k` at `v`, then past it.
-fn holds<K: Eq, V: Eq>(pairs: &[(&K, &V)], next: &mut usize, k: &K, v: &V) -> bool {
-    match pairs[*next..].iter().position(|(tk, tv)| *tk == k && *tv == v) {
-        Some(at) => {
-            *next += at + 1;
-            true
-        }
-        None => false,
-    }
-}
+pub use crate::shared_map::each_unshared;
 
 #[derive(Clone)]
 pub struct Bind {
@@ -186,6 +91,67 @@ impl fmt::Debug for Bind {
     }
 }
 
+#[derive(Debug)]
+struct AbstractOwner {
+    def: Weak<ResolvedRef>,
+    input: Weak<InputTables>,
+}
+
+impl AbstractOwner {
+    fn alive(&self) -> bool {
+        self.def.strong_count() > 0 || self.input.strong_count() > 0
+    }
+}
+
+/// Ownership and RAII `ABSTRACT_NAMES` guard for a block-scoped abstract type:
+/// lives on `AbstractRep` itself so `Env::clone` / `Saved::restore` rollbacks
+/// share the guard atomically and call `AbstractId::load_gone` once when the
+/// last `Arc<AbstractRep>` actually drops.
+#[derive(Debug)]
+pub(crate) struct EphemeralAbstract {
+    id: AbstractId,
+    owners: RwLock<SmallVec<[AbstractOwner; 1]>>,
+}
+
+impl EphemeralAbstract {
+    fn new(id: AbstractId, name: &str, owner: AbstractOwner) -> Arc<Self> {
+        id.named_by_load(name);
+        let eph =
+            Arc::new(Self { id, owners: RwLock::new(SmallVec::from_iter([owner])) });
+        if let Some(arena) = crate::typ::tvar::current_arena() {
+            arena.keep_abstract(eph.clone());
+        }
+        eph
+    }
+
+    pub(crate) fn id(&self) -> AbstractId {
+        self.id
+    }
+
+    fn add_owner(&self, owner: AbstractOwner) {
+        let mut owners = self.owners.write();
+        let (dp, ip) = (Weak::as_ptr(&owner.def), Weak::as_ptr(&owner.input));
+        if !owners
+            .iter()
+            .any(|o| Weak::as_ptr(&o.def) == dp && Weak::as_ptr(&o.input) == ip)
+        {
+            owners.push(owner);
+        }
+    }
+
+    fn alive(&self) -> bool {
+        let mut owners = self.owners.write();
+        owners.retain(|o| o.alive());
+        !owners.is_empty()
+    }
+}
+
+impl Drop for EphemeralAbstract {
+    fn drop(&mut self) {
+        self.id.load_gone();
+    }
+}
+
 #[derive(Debug, Clone)]
 /// The representation of a Graphix-minted abstract type (`type T =
 /// Abstract<rep>`), registered globally but consulted only where the
@@ -202,6 +168,9 @@ pub struct AbstractRep {
     /// The typedefs `rep` and the bounds name, owned from the check of
     /// the definition that registered it ([`Env::own_abstract_rep`]).
     pub(crate) named: Arc<OnceLock<Box<[std::sync::Arc<ResolvedRef>]>>>,
+    /// Present for block-scoped declarations made inside an input; swept by
+    /// [`Env::sweep_names`] once every owner and live reference is gone.
+    pub(crate) ephemeral: Option<Arc<EphemeralAbstract>>,
 }
 
 impl AbstractRep {
@@ -324,6 +293,8 @@ struct BlockRegistry {
     /// The loads of each dynamic module made so far, by the module's
     /// place ([`Env::load_key`]).
     module_loads: AHashMap<CompactString, u32>,
+    /// Inputs owning a body-crossing dynamic module's `module_loads` key.
+    module_load_owners: AHashMap<CompactString, SmallVec<[Weak<InputTables>; 1]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -427,6 +398,29 @@ impl BlockTypes {
         let n = reg.module_loads.entry(CompactString::from(place)).or_default();
         *n += 1;
         *n
+    }
+
+    fn own_module_load(&self, place: CompactString, input: &InputHold) {
+        let mut reg = self.0.write();
+        let ptr = std::sync::Arc::as_ptr(&input.0);
+        let owners = reg.module_load_owners.entry(place).or_default();
+        if !owners.iter().any(|w| Weak::as_ptr(w) == ptr) {
+            owners.push(std::sync::Arc::downgrade(&input.0));
+        }
+    }
+
+    fn sweep_module_loads(&self) {
+        let mut reg = self.0.write();
+        let reg = &mut *reg;
+        reg.module_load_owners.retain(|place, owners| {
+            owners.retain(|w| w.strong_count() > 0);
+            if owners.is_empty() {
+                reg.module_loads.remove(place);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Every live entry at `scope` or below, with its name.
@@ -921,7 +915,7 @@ pub fn scope_kind(scope: &str) -> &'static str {
 
 /// Whether `scope` names a body: a path with a generated component, which
 /// one compile names and no other.
-fn crosses_body(scope: &str) -> bool {
+pub(crate) fn crosses_body(scope: &str) -> bool {
     Path::parts(scope).any(crate::is_block_component)
 }
 
@@ -990,6 +984,65 @@ pub fn scope_params(
     )
 }
 
+fn collect_candidate_abstracts(
+    t: &Type,
+    candidates: &IntSet<AbstractId>,
+    pinned: &mut IntSet<AbstractId>,
+    seen: &mut AddrSet,
+) {
+    if pinned.len() == candidates.len() {
+        return;
+    }
+    crate::stack::ensure_sufficient(|| match t {
+        Type::Abstract { id, params } => {
+            if candidates.contains(id) {
+                pinned.insert(*id);
+            }
+            for p in params.iter() {
+                collect_candidate_abstracts(p, candidates, pinned, seen);
+            }
+        }
+        Type::TVar(tv) => {
+            if seen.insert(tv.cell_addr()) {
+                if let Some(b) = tv.binding() {
+                    collect_candidate_abstracts(&b, candidates, pinned, seen);
+                }
+                for c in tv.cell_above().iter() {
+                    collect_candidate_abstracts(c, candidates, pinned, seen);
+                }
+                for l in tv.cell_lower().iter() {
+                    collect_candidate_abstracts(l, candidates, pinned, seen);
+                }
+            }
+        }
+        Type::Ref(tr) => {
+            if let Some(r) = tr.resolved()
+                && seen.insert(r.def_key())
+            {
+                collect_candidate_abstracts(r.typ(), candidates, pinned, seen);
+                for (_, c) in r.params().iter() {
+                    if let Some(c) = c {
+                        collect_candidate_abstracts(c, candidates, pinned, seen);
+                    }
+                }
+            }
+            for p in tr.params.iter() {
+                collect_candidate_abstracts(p, candidates, pinned, seen);
+            }
+        }
+        other => {
+            if let Some(n) = other.shared_identity()
+                && !seen.insert(n)
+            {
+                return;
+            }
+            other.for_each_child(&mut |c| {
+                collect_candidate_abstracts(c, candidates, pinned, seen)
+            });
+        }
+    })
+}
+
 /// `m` without the entries `keep` refuses.
 fn retain<K: Hash + Eq + Clone, V: Clone>(
     m: &Map<K, V>,
@@ -1009,6 +1062,14 @@ fn retain_set<K: Hash + Eq + Clone>(
     if gone.is_empty() { s.clone() } else { s.remove_many(gone.iter().cloned()) }
 }
 
+/// Type names declared in a statement list together with the inputs that
+/// opened it (empty when untracked, e.g. non-block scopes or decoded images).
+#[derive(Clone, Debug, Default)]
+pub struct BlockNames {
+    pub names: Map<CompactString, ()>,
+    pub(crate) owners: SmallVec<[Weak<InputTables>; 1]>,
+}
+
 /// What a name means where it is written: the bindings, modules, types
 /// and traits each scope declares. A definition and a module keep a
 /// snapshot, which [`Env::swap_lexical`] puts in place to compile under.
@@ -1024,7 +1085,7 @@ pub struct Lexical {
     /// earlier compile declared it, else it is refused, never an outer
     /// type of the name or one a `use` or a prelude brings. A module's and
     /// a script's are held only while their statements compile.
-    pub block_names: Map<ModPath, Map<CompactString, ()>>,
+    pub block_names: Map<ModPath, Arc<BlockNames>>,
     /// The active dynamic module loads this view is inside.
     pub load: ActiveLoads,
     /// The top-level input this view was made in.
@@ -1239,20 +1300,20 @@ impl LoadToken {
 
     /// The id `id` of the abstract type `name` declared at `scope` takes
     /// in this view: the key of the innermost load around `scope` whose
-    /// interface does not declare it, else `id`.
-    fn own_id(&self, scope: &ModPath, name: &str, id: AbstractId) -> AbstractId {
+    /// interface does not declare it (with `true`), else `(id, false)`.
+    fn own_id(&self, scope: &ModPath, name: &str, id: AbstractId) -> (AbstractId, bool) {
         let owner = self.chain().find(|b| {
             scope_is_under(scope, &b.scope)
                 && !(b.scope == *scope && b.interface.iter().any(|n| n.as_str() == name))
         });
-        let Some(b) = owner else { return id };
+        let Some(b) = owner else { return (id, false) };
         let id = id.in_load(&b.key);
         let mut st = b.state.write();
         if !st.types.contains(&id) {
             st.types.push(id);
             id.named_by_load(name);
         }
-        id
+        (id, true)
     }
 
     /// Retire this load, forget its private abstract type names and import
@@ -1388,6 +1449,12 @@ impl Arenas {
 
     pub fn join(&mut self, other: &Arenas) {
         other.0.iter().for_each(|a| self.hold(a))
+    }
+
+    pub(crate) fn sweep_abstracts(&self, keep: impl Fn(AbstractId) -> bool) {
+        for a in self.0.iter() {
+            a.sweep_abstracts(&keep);
+        }
     }
 }
 
@@ -1848,7 +1915,9 @@ impl Env {
             only(&mut t.lexical.binds, l, ns);
             only(&mut t.lexical.typedefs, l, ns);
             only(&mut t.lexical.traits, l, ns);
-            only(&mut t.lexical.block_names, l, ns);
+            if let Some(bn) = t.lexical.block_names.get_mut_cow(l) {
+                Arc::make_mut(bn).names = retain(&bn.names, |n, _| ns.contains(n));
+            }
         }
         for m in under.iter().chain(globbed.iter()).chain(names.keys()) {
             t.keep_module_path(mod_root(m), self.lexical.modules.contains(mod_root(m)));
@@ -1863,7 +1932,10 @@ impl Env {
                 let brought =
                     |n: &CompactString| names.get(&at).is_some_and(|ns| ns.contains(n));
                 let listed = match self.lexical.block_names.get(l) {
-                    Some(declared) => retain(declared, |n, _| brought(n)),
+                    Some(declared) => BlockNames {
+                        names: retain(&declared.names, |n, _| brought(n)),
+                        owners: declared.owners.clone(),
+                    },
                     None => {
                         let mut listed = Map::new();
                         for n in names.get(&at).into_iter().flat_map(|ns| ns.iter()) {
@@ -1871,10 +1943,10 @@ impl Env {
                                 listed.insert_cow(n.clone(), ());
                             }
                         }
-                        listed
+                        BlockNames { names: listed, owners: SmallVec::new() }
                     }
                 };
-                t.lexical.block_names.insert_cow(at, listed);
+                t.lexical.block_names.insert_cow(at, Arc::new(listed));
             }
             around = Path::dirname(l);
         }
@@ -2409,7 +2481,7 @@ impl Env {
             return Some(Ok(TypeName::Trait(*id)));
         }
         let later = match self.lexical.block_names.get(s) {
-            Some(names) if names.get(n).is_none() => return None,
+            Some(bn) if bn.names.get(n).is_none() => return None,
             Some(_) => Some(Err(Unseen::Later)),
             None => None,
         };
@@ -2878,22 +2950,19 @@ impl Env {
                 {
                     return Ok(Some(other.clone()));
                 }
-                // CR claude for claude: [bug/low] The refusal prints the earlier impl's
-                // position without its origin, so for an impl in another file it reads
-                // as a line of the file the error is reported in: `b.gx` 1:1 is refused
-                // and told `at line: 3, column: 1`, which is in `a.gx`. Name
-                // `other.ori.source` where it is not `im.ori`'s, as
-                // `later_block_type_note` does. probe:
-                // design/review-2026-11-16/repro/t-env-conflicting-impl-other-file.sh
-                // (t-env-03)
+                let elsewhere = match same_origin(&other.ori, &im.ori) {
+                    true => CompactString::default(),
+                    false => format_compact!(" in {}", other.ori.source),
+                };
                 bail!(
-                    "conflicting implementation: {} is already implemented for {} at {}",
+                    "conflicting implementation: {} is already implemented for {} at {}{}",
                     self.trait_defs
                         .get(&im.trait_id)
                         .map(|d| d.name.clone())
                         .unwrap_or_else(|| arcstr::literal!("?")),
                     other.target,
-                    other.pos
+                    other.pos,
+                    elsewhere
                 )
             }
         }
@@ -2951,16 +3020,64 @@ impl Env {
         self.implements(CoreTrait::Cast, id)
     }
 
+    /// Whether the abstract type `id` at `params` has a `Cast`
+    /// implementation. While `params` holds an open cell, admits if any
+    /// `Cast` impl on `id` overlaps it.
+    pub fn casts_type(&self, id: AbstractId, params: &Arc<[Type]>) -> bool {
+        let t = Type::Abstract { id, params: params.clone() };
+        if !t.has_free() {
+            return self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten().is_some();
+        }
+        let Some(list) = self.impls_of(CoreTrait::Cast.id()) else { return false };
+        list.iter().any(|im| {
+            self.head_abstract(&im.target) == Some(id)
+                && self.heads_overlap(&im.target, &t).unwrap_or(false)
+        })
+    }
+
     /// Whether the abstract type `id` is written as its representation:
     /// its `Cast` implementation leaves `to_value` out.
     pub fn written_as_representation(&self, id: AbstractId) -> bool {
         self.cast_leaves_out(id, "to_value")
     }
 
+    /// Whether the abstract type `id` at `params` is written as its
+    /// representation: its matching `Cast` implementation leaves `to_value`
+    /// out.
+    pub fn written_as_representation_type(
+        &self,
+        id: AbstractId,
+        params: &Arc<[Type]>,
+    ) -> bool {
+        self.cast_impl_for(id, params)
+            .is_some_and(|im| !im.methods.contains_key("to_value"))
+    }
+
     /// Whether the abstract type `id` is read as its representation: its
     /// `Cast` implementation leaves `from_value` out.
     pub fn read_as_representation(&self, id: AbstractId) -> bool {
         self.cast_leaves_out(id, "from_value")
+    }
+
+    /// Whether the abstract type `id` at `params` is read as its
+    /// representation: its matching `Cast` implementation leaves
+    /// `from_value` out.
+    pub fn read_as_representation_type(
+        &self,
+        id: AbstractId,
+        params: &Arc<[Type]>,
+    ) -> bool {
+        self.cast_impl_for(id, params)
+            .is_some_and(|im| !im.methods.contains_key("from_value"))
+    }
+
+    fn cast_impl_for(
+        &self,
+        id: AbstractId,
+        params: &Arc<[Type]>,
+    ) -> Option<Arc<ImplDef>> {
+        let t = Type::Abstract { id, params: params.clone() };
+        self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten()
     }
 
     // CR claude for claude: [bug/medium] This answers for an abstract id if any impl of
@@ -2973,6 +3090,11 @@ impl Env {
     // `coretraits::impl_for` does. probe:
     // design/review-2026-11-16/repro/x-traits-abstract-cast-facts-by-id.gx and
     // x-traits-abstract-cast-impl-by-id-not-instantiation.gx (x-traits-abstract-07)
+    // 2026-12-02 claude: Added `casts_type`, `written_as_representation_type`, and
+    // `read_as_representation_type` and migrated `graphix-types` callers (`cast.rs`,
+    // `textdata.rs`); delete the by-id helpers and close this CR once
+    // `stdlib/graphix-package-core/src/lib.rs` switches `form_inside` to
+    // `read_as_representation_type(g.id, &g.params)`.
     fn cast_leaves_out(&self, id: AbstractId, method: &str) -> bool {
         self.impls_of(CoreTrait::Cast.id()).is_some_and(|l| {
             l.iter().any(|im| {
@@ -3316,7 +3438,7 @@ impl Env {
                     .lexical
                     .block_names
                     .get(scope)
-                    .is_some_and(|m| m.get(key).is_some());
+                    .is_some_and(|bn| bn.names.get(key).is_some());
             if declared {
                 return Err(anyhow!(Redeclared(format_compact!(
                     "`{key}` is already defined in this scope; use `as` to rename"
@@ -3373,6 +3495,22 @@ impl Env {
         view
     }
 
+    fn module_load_place(
+        scope: &ModPath,
+        ori: &Origin,
+        pos: SourcePosition,
+    ) -> CompactString {
+        match crosses_body(scope) {
+            false => format_compact!("{scope}"),
+            true => {
+                let stable: ModPath = Path::parts(&scope.0)
+                    .filter(|p| !crate::is_block_component(p))
+                    .collect();
+                format_compact!("{stable}#{}", crate::typ::declaration_place(ori, pos))
+            }
+        }
+    }
+
     /// Record where the dynamic module at `scope` is declared, when its
     /// path crosses a body (`#`) component.
     pub fn declare_module_site(
@@ -3384,6 +3522,10 @@ impl Env {
         if crosses_body(scope) {
             let place = crate::typ::declaration_place(ori, pos);
             self.names_mut(scope).site = Some(place.as_str().into());
+            if let Some(input) = &self.lexical.input {
+                self.block_types
+                    .own_module_load(Self::module_load_place(scope, ori, pos), input);
+            }
         }
     }
 
@@ -3391,14 +3533,12 @@ impl Env {
     /// declared at `pos` in `ori`: no two loads share it, and a run makes
     /// each one again cold or warm.
     pub fn load_key(&self, scope: &ModPath, ori: &Origin, pos: SourcePosition) -> ArcStr {
-        let place = match crosses_body(scope) {
-            false => format_compact!("{scope}"),
-            true => {
-                let stable: ModPath =
-                    Path::parts(&scope.0).filter(|p| !p.starts_with('#')).collect();
-                format_compact!("{stable}#{}", crate::typ::declaration_place(ori, pos))
-            }
-        };
+        let place = Self::module_load_place(scope, ori, pos);
+        if crosses_body(scope)
+            && let Some(input) = &self.lexical.input
+        {
+            self.block_types.own_module_load(place.clone(), input);
+        }
         let n = self.block_types.next_module_load(&place);
         format_compact!("{place}#{n}").as_str().into()
     }
@@ -3498,11 +3638,85 @@ impl Env {
         self.lexical.input = outer
     }
 
-    /// Drop the import tables of every input no lexical view holds: a
-    /// definition and a module keep a view, so nothing can compile in
-    /// the scopes such an input's bodies name.
+    /// Drop per-input registrations whose owning inputs and definitions
+    /// are gone: import tables, block type-name lists, block-scoped
+    /// abstract representations/names (retaining any still referenced by
+    /// live bindings, typedefs, or impls), and body-crossing dynamic module
+    /// load counters.
     pub fn sweep_names(&mut self) {
-        self.names.retain(|_, sn| sn.input.as_ref().is_none_or(|i| i.strong_count() > 0))
+        self.names.retain(|_, sn| sn.input.as_ref().is_none_or(|i| i.strong_count() > 0));
+        let mut dead_blocks: LPooled<Vec<ModPath>> = LPooled::take();
+        for (scope, bn) in (&self.lexical.block_names).into_iter() {
+            if !bn.owners.is_empty() && !bn.owners.iter().any(|w| w.strong_count() > 0) {
+                dead_blocks.push(scope.clone());
+            }
+        }
+        for scope in dead_blocks.iter() {
+            self.lexical.block_names.remove_cow(scope);
+        }
+        let mut candidates: LPooled<IntSet<AbstractId>> = LPooled::take();
+        for (id, r) in self.abstract_reps.iter() {
+            if r.ephemeral.as_ref().is_some_and(|e| !e.alive()) {
+                candidates.insert(*id);
+            }
+        }
+        if !candidates.is_empty() {
+            let mut pinned: LPooled<IntSet<AbstractId>> = LPooled::take();
+            let mut seen: LPooled<AddrSet> = LPooled::take();
+            for (_, bind) in self.by_id.iter() {
+                if pinned.len() == candidates.len() {
+                    break;
+                }
+                collect_candidate_abstracts(
+                    &bind.typ,
+                    &candidates,
+                    &mut pinned,
+                    &mut seen,
+                );
+            }
+            if pinned.len() < candidates.len() {
+                for (_, defs) in self.lexical.typedefs.into_iter() {
+                    for (_, td) in defs.into_iter() {
+                        collect_candidate_abstracts(
+                            td.typ(),
+                            &candidates,
+                            &mut pinned,
+                            &mut seen,
+                        );
+                        if let Some(rep) = &td.rep {
+                            collect_candidate_abstracts(
+                                rep,
+                                &candidates,
+                                &mut pinned,
+                                &mut seen,
+                            );
+                        }
+                    }
+                }
+            }
+            if pinned.len() < candidates.len() {
+                for (_, list) in self.impls.iter() {
+                    for im in list.iter() {
+                        collect_candidate_abstracts(
+                            &im.target,
+                            &candidates,
+                            &mut pinned,
+                            &mut seen,
+                        );
+                    }
+                }
+            }
+            let mut swept = false;
+            for id in candidates.iter() {
+                if !pinned.contains(id) && self.abstract_reps.remove(id).is_some() {
+                    swept = true;
+                }
+            }
+            if swept {
+                self.arenas.sweep_abstracts(|id| self.abstract_reps.contains_key(&id));
+            }
+        }
+        self.block_types.sweep_module_loads();
     }
 
     /// Whether `level` itself declares `name`: a binding, a type or a
@@ -3544,7 +3758,7 @@ impl Env {
                     .lexical
                     .block_names
                     .get(lvl)
-                    .is_some_and(|names| names.get(e.name.as_str()).is_some())
+                    .is_some_and(|bn| bn.names.get(e.name.as_str()).is_some())
         };
         self.import_target_exists(e)
             || match e.keyword_anchored {
@@ -3648,18 +3862,26 @@ impl Env {
         for (tv, _) in params.iter() {
             known.entry(tv.name.clone()).or_insert_with(|| tv.clone());
         }
-        let (typ, rep) = match body {
-            TypeDefBody::Alias(typ) => {
-                (typ.scope_refs_named(scope, &mut known).rewrite_trait_args(self)?, None)
-            }
+        let (typ, rep, own_of_load) = match body {
+            TypeDefBody::Alias(typ) => (
+                typ.scope_refs_named(scope, &mut known).rewrite_trait_args(self)?,
+                None,
+                false,
+            ),
             TypeDefBody::Abstract(rep) => {
                 let formals =
                     Arc::from_iter(params.iter().map(|(tv, _)| Type::TVar(tv.clone())));
                 let site = self.module_site(scope);
-                let id = AbstractId::declared(scope, name, decl, &ori, site.as_deref());
-                let id = match &self.lexical.load.own {
+                let id = AbstractId::declared_unnamed(
+                    scope,
+                    name,
+                    decl,
+                    &ori,
+                    site.as_deref(),
+                );
+                let (id, own_of_load) = match &self.lexical.load.own {
                     Some(load) => load.own_id(scope, name, id),
-                    None => id,
+                    None => (id, false),
                 };
                 let typ = Type::Abstract { id, params: formals };
                 let rep = match rep {
@@ -3668,7 +3890,7 @@ impl Env {
                         r.scope_refs_named(scope, &mut known).rewrite_trait_args(self)?,
                     ),
                 };
-                (typ, rep)
+                (typ, rep, own_of_load)
             }
         };
         let params: Arc<[(TVar, Option<Type>)]> =
@@ -3754,33 +3976,73 @@ impl Env {
                 bail!("{}", rep_changed(name, &old.rep))
             }
         }
+        let mut inserted_rep = None;
         if let (Type::Abstract { id, .. }, Some(rep)) = (&typ, &rep) {
             // A re-registration never hides a published definition.
-            let public =
-                public || self.abstract_reps.get(id).map(|r| r.public).unwrap_or(false);
-            let r = AbstractRep {
-                scope: scope.clone(),
-                name: ArcStr::from(name),
-                params: params.clone(),
-                rep: rep.clone(),
-                public,
-                named: Arc::default(),
+            let old = self.abstract_reps.get(id).cloned();
+            let public = public || old.as_ref().map(|r| r.public).unwrap_or(false);
+            let ephemeral =
+                match (own_of_load, crosses_body(scope), &self.lexical.input, &old) {
+                    (false, true, Some(input), Some(old)) => {
+                        let owner = AbstractOwner {
+                            def: std::sync::Arc::downgrade(&td_def),
+                            input: std::sync::Arc::downgrade(&input.0),
+                        };
+                        if let Some(eph) = &old.ephemeral {
+                            eph.add_owner(owner);
+                        }
+                        old.ephemeral.clone()
+                    }
+                    (false, true, Some(input), None) => Some(EphemeralAbstract::new(
+                        *id,
+                        name,
+                        AbstractOwner {
+                            def: std::sync::Arc::downgrade(&td_def),
+                            input: std::sync::Arc::downgrade(&input.0),
+                        },
+                    )),
+                    _ => None,
+                };
+            let need_write = match &old {
+                None => true,
+                Some(old) => {
+                    old.public != public
+                        || (old.ephemeral.is_some() && ephemeral.is_none())
+                }
             };
-
-            // the check above refused a changed representation, or left it
-            // to `check_abstract_rep`, so an entry of the same publicity is
-            // this one: writing it again would be a second write a parallel
-            // task's join refuses
-            if self.abstract_reps.get(id).is_none_or(|old| old.public != public) {
+            if need_write {
+                let r = AbstractRep {
+                    scope: scope.clone(),
+                    name: ArcStr::from(name),
+                    params: params.clone(),
+                    rep: rep.clone(),
+                    public,
+                    named: old.as_ref().map(|o| o.named.clone()).unwrap_or_default(),
+                    ephemeral,
+                };
+                if old.is_none() {
+                    inserted_rep = Some(*id);
+                }
                 self.abstract_reps.insert(*id, Arc::new(r));
             }
         }
         match self.typedef_shape(name, &typ, &td_def) {
             Err(e) => {
+                if let Some(id) = inserted_rep {
+                    self.abstract_reps.remove(&id);
+                }
                 self.undeftype(scope, name);
                 Err(e)
             }
             Ok(u) => {
+                if let Type::Abstract { id, .. } = &typ
+                    && !own_of_load
+                    && (rep.is_none()
+                        || !crosses_body(scope)
+                        || self.lexical.input.is_none())
+                {
+                    id.named(name);
+                }
                 if let Some(td) = ide_td {
                     self.with_ide(|ide| {
                         ide.typedefs.push((scope.clone(), CompactString::from(name), td))
@@ -3983,6 +4245,7 @@ impl Env {
     /// a module's own, in the module's env.
     pub fn seed_typedef_refs_under(&self, scope: &ModPath) {
         let _profile = profile::phase(Phase::SeedTypes);
+        let mut memo = crate::typ::SeedMemo::new();
         let under =
             self.lexical.typedefs.into_iter().filter(|(s, _)| scope_is_under(s, scope));
         for (_, defs) in under {
@@ -3990,19 +4253,10 @@ impl Env {
                 if td.seeded.load(Ordering::Relaxed) {
                     continue;
                 }
-                // CR claude for claude: [perf/low] Each unseeded typedef walks every
-                // body its refs reach with a fresh seen set, and a typedef an earlier
-                // walk already reached is walked again from scratch. A chain of N
-                // typedefs is therefore quadratic: the build takes 0.45 s at N=2500,
-                // 5.5 s at 10000 and 24 s at 20000, with SeedTypes at 99% of Compile,
-                // while --check stays at about 150 ms. Fix: share one seen set across
-                // this loop (seed_refs_seen), and mark seeded every typedef a completed
-                // walk reached, keeping unseeded only one whose own reach hit an
-                // unresolved ref. probe:
-                // design/review-2026-11-16/repro/x-panics-seed-types-quadratic.sh
-                // (x-panics-04)
-                let complete = td.typ().seed_refs(self)
-                    & td.rep.as_ref().is_none_or(|rep| rep.seed_refs(self));
+                let complete = memo.visit_def(&td.def, self)
+                    & td.rep
+                        .as_ref()
+                        .is_none_or(|rep| rep.seed_refs_memo(self, &mut memo));
                 if complete {
                     td.seeded.store(true, Ordering::Relaxed);
                 }
@@ -4013,7 +4267,7 @@ impl Env {
                 continue;
             }
             if let Some(def) = bt.def.upgrade()
-                && def.typ().seed_refs(self)
+                && memo.visit_def(&def, self)
             {
                 bt.seeded.store(true, Ordering::Relaxed);
             }
@@ -4081,9 +4335,21 @@ impl Env {
     ) {
         let mut names = names.into_iter().peekable();
         if names.peek().is_some() {
-            let m = self.lexical.block_names.get_or_default_cow(scope.clone());
+            let entry =
+                Arc::make_mut(self.lexical.block_names.get_or_default_cow(scope.clone()));
             for n in names {
-                m.insert_cow(CompactString::from(n), ());
+                entry.names.insert_cow(CompactString::from(n), ());
+            }
+            if is_block_scope(scope) {
+                match &self.lexical.input {
+                    Some(input) => {
+                        let ptr = std::sync::Arc::as_ptr(&input.0);
+                        if !entry.owners.iter().any(|w| Weak::as_ptr(w) == ptr) {
+                            entry.owners.push(std::sync::Arc::downgrade(&input.0));
+                        }
+                    }
+                    None => entry.owners.clear(),
+                }
             }
         }
     }
@@ -4120,20 +4386,8 @@ impl Env {
     /// Forget the names [`Self::open_block`] recorded for the module's
     /// body or script at `scope`, whose statements have compiled: the
     /// lexical maps hold what it declares, and a name they lose (one its
-    /// interface hides, one deleted) is no longer its own. A block's stay.
-    // CR claude for claude: [bug/low] A block's names stay in `lexical.block_names`
-    // after the block's input is dropped. Three other per-input registrations are not
-    // swept either: `abstract_reps` (`undeftype` keeps a representation), the static
-    // `ABSTRACT_NAMES` entry `AbstractId::named` makes, and
-    // `BlockRegistry::module_loads` for a dynamic module's place. Each REPL input or
-    // embedder compile with distinct text that declares a type in a block adds one of
-    // each for the session. 3000 dropped `{ type C = Abstract<i64>; C(i).0 }` take
-    // `abstract_reps` and `block_names` from 21 to 3020, about 400 bytes per input.
-    // leaks.rs `compiled_and_dropped` compiles one text, which reuses one id, so it
-    // cannot see this. Sweep these by the input that made them, as `Env::sweep_names`
-    // does for import tables. probe:
-    // design/review-2026-11-16/repro/x-leaks-registry-counts.rs (repl_inputs)
-    // (x-leaks-06)
+    /// interface hides, one deleted) is no longer its own. A block's stay
+    /// until [`Self::sweep_names`] drops them with their input.
     pub fn close_block(&mut self, scope: &ModPath) {
         if !is_block_scope(scope) {
             self.lexical.block_names.remove_cow(scope);
@@ -4172,7 +4426,8 @@ impl Env {
         }
         self.lexical.modules =
             retain_set(&self.lexical.modules, |s| !scope_is_under(s, scope));
-        drop_scopes(&mut self.lexical.block_names, scope);
+        self.lexical.block_names =
+            retain(&self.lexical.block_names, |s, _| !scope_is_under(s, scope));
         drop_scopes(&mut self.lexical.binds, scope)
             + drop_scopes(&mut self.lexical.typedefs, scope)
             + drop_scopes(&mut self.lexical.traits, scope)
@@ -4414,54 +4669,305 @@ impl Env {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::is_block_component;
+    use crate::{expr::parser::parse_type, is_block_component};
 
     #[test]
-    fn unshared_pairs_hold_every_difference_and_little_else() {
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut below = move |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % n as u64) as usize
-        };
-        for n in [16, 64, 4096] {
-            let keys: Vec<BindId> = (0..n).map(|_| BindId::new()).collect();
-            let mut base: Map<BindId, BindId> = Map::default();
-            for k in keys.iter() {
-                base.insert_cow(*k, BindId::new());
-            }
-            for _ in 0..20 {
-                let [mut first, mut second] = [base.clone(), base.clone()];
-                let mut changes = 0;
-                for map in [&mut first, &mut second] {
-                    for _ in 0..=below(6) {
-                        changes += 1;
-                        match below(3) {
-                            0 => drop(map.remove_cow(&keys[below(n)])),
-                            1 => drop(map.insert_cow(BindId::new(), BindId::new())),
-                            _ => drop(map.insert_cow(keys[below(n)], BindId::new())),
-                        }
-                    }
-                }
-                for (of, with) in [(&first, &second), (&second, &first), (&base, &first)]
-                {
-                    let mut seen: Vec<(BindId, BindId)> = vec![];
-                    each_unshared(of, with, |k, v| seen.push((*k, *v)));
-                    for (k, v) in of.iter() {
-                        if with.get(k) != Some(v) {
-                            assert!(seen.contains(&(*k, *v)), "{k:?} missed");
-                        }
-                    }
-                    assert!(seen.len() <= (changes * 64).min(of.len()));
-                }
-            }
-            let rebuilt: Map<BindId, BindId> =
-                base.iter().map(|(k, v)| (*k, *v)).collect();
-            for (of, with) in [(&rebuilt, &base), (&base, &base.clone())] {
-                each_unshared(of, with, |k, _| panic!("{k:?} named"));
-            }
+    fn seed_typedef_refs_chain_is_linear_and_tracks_incomplete_cycles() {
+        let root = ModPath::root();
+        let mut env = Env::default();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        const N: usize = 5000;
+        for i in 0..N {
+            let name = format_compact!("T{i}");
+            let body = if i == 0 {
+                parse_type("i64").unwrap()
+            } else {
+                parse_type(&format_compact!("[T{}, i64]", i - 1)).unwrap()
+            };
+            env.deftype(
+                &root,
+                &name,
+                Arc::from_iter([]),
+                &TypeDefBody::Alias(body),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
         }
+        // A two-node cycle where one side reaches an unresolved name: neither
+        // typedef in the cycle may be marked seeded until Missing is defined.
+        for (name, ty) in [("CycA", "`A(CycB)"), ("CycB", "`B(CycA, Missing)")] {
+            env.deftype(
+                &root,
+                name,
+                Arc::from_iter([]),
+                &TypeDefBody::Alias(parse_type(ty).unwrap()),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        }
+        let st = std::time::Instant::now();
+        env.seed_typedef_refs();
+        assert!(
+            st.elapsed().as_secs() < 5,
+            "seeding 5000-typedef chain took {:?}",
+            st.elapsed()
+        );
+        let defs = env.lexical.typedefs.get(&root).unwrap();
+        assert!(defs.get("T0").unwrap().seeded.load(Ordering::Relaxed));
+        assert!(
+            defs.get(&format_compact!("T{}", N - 1))
+                .unwrap()
+                .seeded
+                .load(Ordering::Relaxed)
+        );
+        assert!(!defs.get("CycA").unwrap().seeded.load(Ordering::Relaxed));
+        assert!(!defs.get("CycB").unwrap().seeded.load(Ordering::Relaxed));
+        env.deftype(
+            &root,
+            "Missing",
+            Arc::from_iter([]),
+            &TypeDefBody::Alias(parse_type("string").unwrap()),
+            true,
+            None,
+            pos,
+            pos,
+            ori,
+        )
+        .unwrap();
+        env.seed_typedef_refs();
+        let defs = env.lexical.typedefs.get(&root).unwrap();
+        assert!(defs.get("CycA").unwrap().seeded.load(Ordering::Relaxed));
+        assert!(defs.get("CycB").unwrap().seeded.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn sweep_names_drops_dead_block_registrations() {
+        let mut env = Env::default();
+        let pos = SourcePosition::default();
+        let mut dead_ids = Vec::new();
+        for i in 0..64u32 {
+            let outer = env.enter_input();
+            let block = ModPath::from([format_compact!("#do{i}")]);
+            let mod_scope =
+                ModPath::from([format_compact!("#do{i}"), CompactString::const_new("d")]);
+            let ori = Arc::new(Origin::new(
+                None,
+                Source::Program,
+                ArcStr::from(format!("{{ type C = Abstract<i64>; C({i}).0 }}").as_str()),
+            ));
+            env.open_block(&block, ["C"]);
+            env.deftype_in_block(
+                &block,
+                "C",
+                Arc::from_iter([]),
+                &TypeDefBody::Abstract(Some(Type::Any)),
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+            let id = match env
+                .lexical
+                .typedefs
+                .get(&block)
+                .and_then(|m| m.get("C"))
+                .unwrap()
+                .typ()
+            {
+                Type::Abstract { id, .. } => *id,
+                _ => unreachable!(),
+            };
+            dead_ids.push(id);
+            env.declare_module_site(&mod_scope, &ori, pos);
+            let _ = env.load_key(&mod_scope, &ori, pos);
+            env.undeftype(&block, "C");
+            env.close_block(&block);
+            env.leave_input(outer);
+        }
+        // Keep one live input with a saved lexical snapshot and typedef definition.
+        let outer = env.enter_input();
+        let live_block = ModPath::from(["#do_live"]);
+        let live_mod = ModPath::from(["#do_live", "d"]);
+        let live_ori = Arc::new(Origin::new(
+            None,
+            Source::Program,
+            arcstr::literal!("{ type LiveC = Abstract<i64>; LiveC(0).0 }"),
+        ));
+        env.open_block(&live_block, ["LiveC"]);
+        env.deftype_in_block(
+            &live_block,
+            "LiveC",
+            Arc::from_iter([]),
+            &TypeDefBody::Abstract(Some(Type::Any)),
+            pos,
+            pos,
+            live_ori.clone(),
+        )
+        .unwrap();
+        let live_id = match env
+            .lexical
+            .typedefs
+            .get(&live_block)
+            .and_then(|m| m.get("LiveC"))
+            .unwrap()
+            .typ()
+        {
+            Type::Abstract { id, .. } => *id,
+            _ => unreachable!(),
+        };
+        let live_def = env.typedef_definition(&live_block, "LiveC").unwrap();
+        env.declare_module_site(&live_mod, &live_ori, pos);
+        let _ = env.load_key(&live_mod, &live_ori, pos);
+        let held_lexical = env.lexical();
+        env.undeftype(&live_block, "LiveC");
+        env.close_block(&live_block);
+        env.leave_input(outer);
+
+        env.sweep_names();
+        assert_eq!(env.lexical.block_names.len(), 1);
+        assert!(env.lexical.block_names.get(&live_block).is_some());
+        assert_eq!(env.abstract_reps.len(), 1);
+        assert!(env.abstract_minted(live_id));
+        assert_eq!(live_id.name().as_deref(), Some("LiveC"));
+        assert_eq!(env.block_types.0.read().module_loads.len(), 1);
+        for id in &dead_ids {
+            assert!(!env.abstract_minted(*id));
+            assert!(id.name().is_none());
+        }
+
+        drop(live_def);
+        drop(held_lexical);
+        env.sweep_names();
+        assert_eq!(env.lexical.block_names.len(), 0);
+        assert_eq!(env.abstract_reps.len(), 0);
+        assert!(live_id.name().is_none());
+        assert_eq!(env.block_types.0.read().module_loads.len(), 0);
+    }
+
+    #[test]
+    fn sweep_names_rollback_and_escaped_binding_pin() {
+        let mut env = Env::default();
+        let pos = SourcePosition::default();
+        let outer = env.enter_input();
+        let block = ModPath::from(["#do_rb"]);
+        let ori = Arc::new(Origin::new(
+            None,
+            Source::Program,
+            arcstr::literal!("{ type Esc = Abstract<i64>; Esc(42) }"),
+        ));
+        env.open_block(&block, ["Esc"]);
+        env.deftype_in_block(
+            &block,
+            "Esc",
+            Arc::from_iter([]),
+            &TypeDefBody::Abstract(Some(Type::Any)),
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        let id = match env
+            .lexical
+            .typedefs
+            .get(&block)
+            .and_then(|m| m.get("Esc"))
+            .unwrap()
+            .typ()
+        {
+            Type::Abstract { id, .. } => *id,
+            _ => unreachable!(),
+        };
+        env.undeftype(&block, "Esc");
+        env.close_block(&block);
+        env.leave_input(outer);
+
+        // Sweeping a cloned Env (as GXRt::check or a rolled-back compile does)
+        // must neither lose the original's name nor leave its entries unsweepable.
+        let mut check_clone = env.clone();
+        check_clone.sweep_names();
+        assert_eq!(check_clone.lexical.block_names.len(), 0);
+        assert_eq!(check_clone.abstract_reps.len(), 0);
+        assert_eq!(env.lexical.block_names.len(), 1);
+        assert!(env.abstract_minted(id));
+        assert_eq!(id.name().as_deref(), Some("Esc"));
+
+        // An escaped live binding referencing `id` keeps its rep and name alive
+        // across sweeps even after the declaring input and typedef drop.
+        let root = ModPath::root();
+        let escaped_bind = env
+            .bind_variable(
+                &root,
+                "b",
+                Type::Abstract { id, params: Arc::from_iter([]) },
+                pos,
+                ori,
+            )
+            .id;
+        env.sweep_names();
+        assert_eq!(env.lexical.block_names.len(), 0);
+        assert!(env.abstract_minted(id));
+        assert_eq!(id.name().as_deref(), Some("Esc"));
+
+        // Once the surviving binding is unbound, the next sweep drops both.
+        env.unbind_variable(escaped_bind);
+        env.sweep_names();
+        assert!(!env.abstract_minted(id));
+        assert!(id.name().is_none());
+
+        // A rolled-back compile whose error retains the epoch's Arena keeps the
+        // ephemeral abstract name alive until the Arena drops, then releases it.
+        let arena = crate::typ::tvar::Arena::new();
+        let rolled_id = {
+            let _in_arena = crate::typ::tvar::InArena::enter(arena.clone());
+            let mut rolled = Env::default();
+            let outer = rolled.enter_input();
+            let block = ModPath::from(["#do_rb_err"]);
+            let ori = Arc::new(Origin::new(
+                None,
+                Source::Program,
+                arcstr::literal!(
+                    "{ type ErrAbs = Abstract<i64>; let x: string = ErrAbs(1) }"
+                ),
+            ));
+            rolled.open_block(&block, ["ErrAbs"]);
+            rolled
+                .deftype_in_block(
+                    &block,
+                    "ErrAbs",
+                    Arc::from_iter([]),
+                    &TypeDefBody::Abstract(Some(Type::Any)),
+                    pos,
+                    pos,
+                    ori,
+                )
+                .unwrap();
+            let id = match rolled
+                .lexical
+                .typedefs
+                .get(&block)
+                .and_then(|m| m.get("ErrAbs"))
+                .unwrap()
+                .typ()
+            {
+                Type::Abstract { id, .. } => *id,
+                _ => unreachable!(),
+            };
+            rolled.leave_input(outer);
+            // Dropping `rolled` simulates Saved::restore dropping Env's AbstractRep.
+            id
+        };
+        assert_eq!(rolled_id.name().as_deref(), Some("ErrAbs"));
+        drop(arena);
+        assert!(rolled_id.name().is_none());
     }
 
     #[test]

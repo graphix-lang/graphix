@@ -722,7 +722,7 @@ impl Type {
         self.holds(env, &mut Verdicts::new(), &|t| match t {
             Type::ByRef(..) => Some(true),
             Type::Fn(_) => Some(false),
-            Type::Abstract { id, .. } if !env.casts(*id) => Some(false),
+            Type::Abstract { id, params } if !env.casts_type(*id, params) => Some(false),
             _ => None,
         })
     }
@@ -869,7 +869,7 @@ impl Type {
         self.holds(env, &mut Verdicts::new(), &|t| match t {
             Type::ByRef(..) | Type::Fn(_) => Some(true),
             Type::Bottom => bottom.then_some(true),
-            Type::Abstract { id, .. } if !env.casts(*id) => Some(true),
+            Type::Abstract { id, params } if !env.casts_type(*id, params) => Some(true),
             _ => None,
         })
     }
@@ -898,7 +898,9 @@ impl Type {
     ) -> Option<Type> {
         let found = std::cell::RefCell::new(None);
         self.holds(env, &mut Verdicts::new(), &|t| match t {
-            Type::Abstract { id, .. } if !env.casts(*id) && !skip(*id) => {
+            Type::Abstract { id, params }
+                if !env.casts_type(*id, params) && !skip(*id) =>
+            {
                 *found.borrow_mut() = Some(t.clone());
                 Some(true)
             }

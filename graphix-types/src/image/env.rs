@@ -9,8 +9,8 @@ use super::{
 use crate::{
     BindId,
     env::{
-        AbstractRep, ActiveLoads, Bind, BlockType, BlockTypes, Env, ImplDef, ImportEntry,
-        Lexical, Map, TraitDef, TypeDef,
+        AbstractRep, ActiveLoads, Bind, BlockNames, BlockType, BlockTypes, Env, ImplDef,
+        ImportEntry, Lexical, Map, TraitDef, TypeDef,
     },
     expr::ModPath,
     shared_map::{self, RelocatedMap, RelocatedSet, SharedMap, SharedSet},
@@ -139,7 +139,7 @@ impl Pack for BlockTypes {
 /// one keeps its names resolved.
 impl Pack for AbstractRep {
     fn encoded_len(&self) -> usize {
-        let AbstractRep { scope, name, params, rep, public, named } = self;
+        let AbstractRep { scope, name, params, rep, public, named, ephemeral: _ } = self;
         let named = named.get().map(|n| &n[..]).unwrap_or(&[]);
         scope.encoded_len()
             + name.encoded_len()
@@ -151,7 +151,7 @@ impl Pack for AbstractRep {
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let AbstractRep { scope, name, params, rep, public, named } = self;
+        let AbstractRep { scope, name, params, rep, public, named, ephemeral: _ } = self;
         let named = named.get().map(|n| &n[..]).unwrap_or(&[]);
         scope.encode(buf)?;
         name.encode(buf)?;
@@ -177,7 +177,15 @@ impl Pack for AbstractRep {
             true => OnceLock::new(),
             false => OnceLock::from(named),
         };
-        Ok(AbstractRep { scope, name, params, rep, public, named: Arc::new(named) })
+        Ok(AbstractRep {
+            scope,
+            name,
+            params,
+            rep,
+            public,
+            named: Arc::new(named),
+            ephemeral: None,
+        })
     }
 }
 
@@ -434,7 +442,13 @@ pub fn lexical_encode(lex: &Lexical, buf: &mut impl BufMut) -> Result<(), PackEr
     SharedSet(modules.clone()).encode(buf)?;
     nested_encode(typedefs, buf)?;
     nested_encode(traits, buf)?;
-    nested_encode(block_names, buf)
+    shared_map::map_encode(block_names, buf, &mut |scope, bn, buf| {
+        scope.encode(buf)?;
+        shared_map::map_encode(&bn.names, buf, &mut |name, v, buf| {
+            name.encode(buf)?;
+            v.encode(buf)
+        })
+    })
 }
 
 #[doc(hidden)]
@@ -448,7 +462,13 @@ pub fn lexical_decode(buf: &mut impl Buf) -> Result<Lexical, PackError> {
             }
         })?,
         traits: nested_decode(buf, &|_, _| ())?,
-        block_names: nested_decode(buf, &|_, _| ())?,
+        block_names: shared_map::map_decode(buf, &mut |buf| {
+            let scope = ModPath::decode(buf)?;
+            let names = shared_map::map_decode(buf, &mut |buf| {
+                Ok((CompactString::decode(buf)?, <()>::decode(buf)?))
+            })?;
+            Ok((scope, Arc::new(BlockNames { names, owners: smallvec::SmallVec::new() })))
+        })?,
         load: ActiveLoads::default(),
         input: None,
         open: Map::default(),

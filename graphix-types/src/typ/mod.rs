@@ -1006,12 +1006,40 @@ static ABSTRACT_NAMES: LazyLock<Mutex<IntMap<AbstractId, (ArcStr, NamedBy)>>> =
     LazyLock::new(|| Mutex::new(IntMap::default()));
 
 impl AbstractId {
+    fn of_unnamed(scope: &ModPath, name: &str) -> Self {
+        let path = format_compact!("{scope}::{name}");
+        let (_, lo) = abstract_uuid(&path).as_u64_pair();
+        AbstractId(lo)
+    }
+
     /// The identity of the abstract type `name` defined in `scope`:
     /// the low 64 bits of [`abstract_uuid`] of its canonical path.
     pub fn of(scope: &ModPath, name: &str) -> Self {
-        let path = format_compact!("{scope}::{name}");
-        let (_, lo) = abstract_uuid(&path).as_u64_pair();
-        AbstractId(lo).named(name)
+        Self::of_unnamed(scope, name).named(name)
+    }
+
+    /// [`Self::declared`] without recording the name in [`ABSTRACT_NAMES`].
+    pub(crate) fn declared_unnamed(
+        scope: &ModPath,
+        name: &str,
+        pos: SourcePosition,
+        ori: &Origin,
+        site: Option<&str>,
+    ) -> Self {
+        if !crate::env::crosses_body(&scope.0) {
+            return Self::of_unnamed(scope, name);
+        }
+        let stable: ModPath =
+            Path::parts(&scope.0).filter(|p| !crate::is_block_component(p)).collect();
+        let place = match (crate::env::is_block_scope(&scope.0), site) {
+            (true, _) => {
+                format_compact!("{stable}::#{}::{name}", declaration_place(ori, pos))
+            }
+            (false, Some(site)) => format_compact!("{stable}::#{site}::{name}"),
+            (false, None) => return Self::of_unnamed(&stable, name),
+        };
+        let (_, lo) = abstract_uuid(&place).as_u64_pair();
+        AbstractId(lo)
     }
 
     /// The identity of the abstract type `name` declared at `pos` in
@@ -1031,31 +1059,7 @@ impl AbstractId {
         ori: &Origin,
         site: Option<&str>,
     ) -> Self {
-        // CR claude for claude: [structure/low] These lines are `env::crosses_body`
-        // (any component generated), `env::is_block_scope` (the last one is) and the
-        // block-component filter of `crate::written_scope`, written again with
-        // `starts_with('#')`; `Env::own_types` and `UnresolvableRef`'s Display do the
-        // same. So what makes a scope component generated is decided by
-        // `is_block_component` and by five inline copies. Two of those copies key an
-        // abstract type's identity and a load's types across processes and images. Fix:
-        // call `crosses_body` (made pub(crate)), `is_block_scope` and
-        // `is_block_component` instead of the inline tests. Found by reading; not run.
-        // (x-dup-07)
-        let parts = || Path::parts(&scope.0);
-        if !parts().any(|p| p.starts_with('#')) {
-            return Self::of(scope, name);
-        }
-        let stable: ModPath = parts().filter(|p| !p.starts_with('#')).collect();
-        let in_body = parts().last().is_some_and(|p| p.starts_with('#'));
-        let place = match (in_body, site) {
-            (true, _) => {
-                format_compact!("{stable}::#{}::{name}", declaration_place(ori, pos))
-            }
-            (false, Some(site)) => format_compact!("{stable}::#{site}::{name}"),
-            (false, None) => return Self::of(&stable, name),
-        };
-        let (_, lo) = abstract_uuid(&place).as_u64_pair();
-        AbstractId(lo).named(name)
+        Self::declared_unnamed(scope, name, pos, ori, site).named(name)
     }
 
     /// This id, of a type `name` that the load `key` of a dynamic
@@ -2453,15 +2457,7 @@ impl PackTrait for Type {
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        // outside bytes reach this (a value's abstract params): one level
-        // per byte
-        // CR claude for claude: [doc-drift/low] The comment above says outside bytes
-        // reach this decode through a value's abstract params, but `GxAbstract::decode`
-        // refuses outside an image session (pin
-        // `abstract_value_decodes_only_under_an_image`), so only an image's bytes and a
-        // packed AST's reach here. The guard is still needed, since depth follows the
-        // bytes; the comment names a path that no longer exists. Delete it or say what
-        // does reach the decode. Found by reading; not run. (t-typ-mod-05)
+        // depth follows the encoded bytes (an image or packed AST)
         ensure_sufficient(|| {
             if image::is_decoding() {
                 image::object_decode(buf, |b| Self::shape_decode(b), |b| Self::decode(b))
@@ -2840,8 +2836,7 @@ impl UnresolvableRef {
 impl std::fmt::Display for UnresolvableRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "undefined type {}", self.name)?;
-        let minted =
-            netidx_core::path::Path::parts(&self.scope.0).any(|p| p.starts_with('#'));
+        let minted = crate::env::crosses_body(&self.scope.0);
         if !minted && &*self.scope.0 != "/" {
             write!(f, " in {}", self.scope)?;
         }
@@ -2853,6 +2848,139 @@ impl std::fmt::Display for UnresolvableRef {
             }
         }
         Ok(())
+    }
+}
+
+/// Tarjan SCC memo for [`Type::seed_refs_memo`]: caches exact reach
+/// completeness across definitions, composite nodes, and cells in one pass.
+pub(crate) struct SeedMemo {
+    index: LPooled<AddrMap<u32>>,
+    done: LPooled<AddrMap<bool>>,
+    stack: LPooled<Vec<(usize, bool)>>,
+    next_index: u32,
+}
+
+impl SeedMemo {
+    pub(crate) fn new() -> Self {
+        Self {
+            index: LPooled::take(),
+            done: LPooled::take(),
+            stack: LPooled::take(),
+            next_index: 0,
+        }
+    }
+
+    pub(crate) fn visit_def(&mut self, r: &ResolvedRef, env: &Env) -> bool {
+        self.visit_def_inner(r, env).0
+    }
+
+    fn visit_def_inner(&mut self, r: &ResolvedRef, env: &Env) -> (bool, u32) {
+        self.visit_node(r.def_key(), |memo| {
+            let (mut ok, mut low) = (true, u32::MAX);
+            for (_, c) in r.params.iter() {
+                if let Some(c) = c {
+                    let (co, cl) = memo.visit_type(c, env);
+                    ok &= co;
+                    low = low.min(cl);
+                }
+            }
+            let (co, cl) = memo.visit_type(&r.typ, env);
+            (ok & co, low.min(cl))
+        })
+    }
+
+    fn visit_node(
+        &mut self,
+        key: usize,
+        body: impl FnOnce(&mut Self) -> (bool, u32),
+    ) -> (bool, u32) {
+        if let Some(&ok) = self.done.get(&key) {
+            return (ok, u32::MAX);
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            return (true, idx);
+        }
+        let idx = self.next_index;
+        self.next_index += 1;
+        self.index.insert(key, idx);
+        let base = self.stack.len();
+        self.stack.push((key, true));
+        let (ok, child_low) = body(self);
+        self.stack[base].1 = ok;
+        let low = idx.min(child_low);
+        if low == idx {
+            let scc_ok = self.stack[base..].iter().all(|&(_, o)| o);
+            for (k, _) in self.stack.drain(base..) {
+                self.done.insert(k, scc_ok);
+            }
+            (scc_ok, u32::MAX)
+        } else {
+            (ok, low)
+        }
+    }
+
+    fn visit_type(&mut self, t: &Type, env: &Env) -> (bool, u32) {
+        ensure_sufficient(|| match t {
+            Type::Bottom
+            | Type::Any
+            | Type::Primitive(_)
+            | Type::Hole
+            | Type::Bound(_) => (true, u32::MAX),
+            Type::TVar(tv) => {
+                let cell = tv.cell();
+                self.visit_node(cell.data_ptr().addr(), |memo| {
+                    let (binding, cons, lower) = {
+                        let cell = cell.read();
+                        (
+                            cell.binding.clone(),
+                            SmallVec::<[Type; 1]>::from(cell.above.all()),
+                            cell.lower.clone(),
+                        )
+                    };
+                    let (mut ok, mut low) = (true, u32::MAX);
+                    for c in binding.iter().chain(cons.iter()).chain(lower.iter()) {
+                        let (co, cl) = memo.visit_type(c, env);
+                        ok &= co;
+                        low = low.min(cl);
+                    }
+                    (ok, low)
+                })
+            }
+            Type::Ref(tr) => {
+                let step = |memo: &mut Self| {
+                    let (mut ok, mut low) = match tr.resolve_in(env) {
+                        None if tr.resolve_trait_in(env).is_some() => (true, u32::MAX),
+                        None => (false, u32::MAX),
+                        Some(r) => memo.visit_def_inner(&r, env),
+                    };
+                    for p in tr.params.iter() {
+                        let (co, cl) = memo.visit_type(p, env);
+                        ok &= co;
+                        low = low.min(cl);
+                    }
+                    (ok, low)
+                };
+                match node_addr(t) {
+                    Some(node) => self.visit_node(node, step),
+                    None => step(self),
+                }
+            }
+            t => {
+                let children = |memo: &mut Self| {
+                    let (mut ok, mut low) = (true, u32::MAX);
+                    t.for_each_child(&mut |c| {
+                        let (co, cl) = memo.visit_type(c, env);
+                        ok &= co;
+                        low = low.min(cl);
+                    });
+                    (ok, low)
+                };
+                match node_addr(t) {
+                    Some(node) => self.visit_node(node, children),
+                    None => children(self),
+                }
+            }
+        })
     }
 }
 
@@ -3008,7 +3136,7 @@ impl Type {
         &self,
         env: &Env,
         taken: bool,
-        seen: &mut SmallVec<[(usize, bool); 4]>,
+        seen: &mut SmallVec<[(usize, bool, Arc<[Type]>); 4]>,
     ) -> bool {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => taken && &*tv.name == "self",
@@ -3024,22 +3152,11 @@ impl Type {
             }
             Type::ByRef(Mutability::Mut, t) => t.mentions_self(),
             Type::Abstract { params, .. } => params.iter().any(Type::mentions_self),
-            // CR claude for claude: [bug/medium] `seen` keys a typedef by its
-            // definition and polarity, not by the application, so a second application
-            // of one typedef is never walked: over `type F<'a> = {cb: fn(d: 'a) ->
-            // string}` the result `(F<i64>, F<self>)` answers that `self` is not taken
-            // in, and `TraitDef::self_beyond_receiver` lets a union self call through.
-            // The check accepts `T::mk(v)` over `v: [i64, string]` and the build then
-            // refuses it with a type mismatch; with another typedef of the same body in
-            // the first slot the check refuses as intended. Key `seen` by the
-            // definition, the polarity and the parameters, as `Type::reaches_unguarded`
-            // keys its own. probe:
-            // design/review-2026-11-16/repro/t-typ-mod-self-taken-in-seen.gx
-            // (t-typ-mod-02)
             Type::Ref(tr) => match self.lookup_ref_probe(env) {
                 Some((key, body)) => {
-                    !seen.contains(&(key, taken)) && {
-                        seen.push((key, taken));
+                    let visit = (key, taken, tr.params.clone());
+                    !seen.contains(&visit) && {
+                        seen.push(visit);
                         body.self_taken_in(env, taken, seen)
                     }
                 }
@@ -3492,20 +3609,26 @@ impl Type {
     /// result false. Recurses through filled snapshot bodies and
     /// through cells' bindings and bounds.
     pub fn seed_refs(&self, env: &Env) -> bool {
-        self.seed_refs_seen(env, &mut LPooled::take())
+        self.seed_refs_memo(env, &mut SeedMemo::new())
+    }
+
+    /// [`Self::seed_refs`] sharing Tarjan SCC completeness verdicts across
+    /// one pass over an `env` ([`Env::seed_typedef_refs_under`]).
+    pub(crate) fn seed_refs_memo(&self, env: &Env, memo: &mut SeedMemo) -> bool {
+        memo.visit_type(self, env).0
     }
 
     /// [`Self::seed_refs`] over types that share `seen`, the cells and
     /// nodes already walked.
     #[doc(hidden)]
-    pub fn seed_refs_seen(&self, env: &Env, seen: &mut AddrSet) -> bool {
+    pub fn seed_refs_seen(&self, env: &Env, seen: &mut AddrSet) {
         self.seed_walk(env, seen, true)
     }
 
     /// [`Self::seed_refs_seen`] but for the bodies of the definitions
     /// the names fill to, which [`Env::seed_typedef_refs`] seeds.
     #[doc(hidden)]
-    pub fn seed_names_seen(&self, env: &Env, seen: &mut AddrSet) -> bool {
+    pub fn seed_names_seen(&self, env: &Env, seen: &mut AddrSet) {
         self.seed_walk(env, seen, false)
     }
 
@@ -3519,7 +3642,7 @@ impl Type {
         });
     }
 
-    fn seed_walk(&self, env: &Env, seen: &mut AddrSet, bodies: bool) -> bool {
+    fn seed_walk(&self, env: &Env, seen: &mut AddrSet, bodies: bool) {
         self.seed_walk_where(env, seen, bodies, &|_| true)
     }
 
@@ -3529,56 +3652,44 @@ impl Type {
         seen: &mut AddrSet,
         bodies: bool,
         fills: &dyn Fn(&TypeRef) -> bool,
-    ) -> bool {
+    ) {
         fn go(
             t: &Type,
             env: &Env,
             seen: &mut AddrSet,
             bodies: bool,
             fills: &dyn Fn(&TypeRef) -> bool,
-        ) -> bool {
+        ) {
             ensure_sufficient(|| {
-                // CR claude for claude: [risk/low] A node or resolution cell already in
-                // `seen` answers true here, so the result is right only for the first
-                // walk over a `seen`: a later type sharing a node that holds a name
-                // `env` does not see gets true from `Type::seed_refs_seen` or
-                // `Type::seed_names_seen`, whose `seen` the caller shares across types.
-                // Every caller of those two discards the result today, and
-                // `Env::seed_typedef_refs_under`, which sets `seeded` from it, uses
-                // `Type::seed_refs` with a set of its own, so nothing is wrong yet; a
-                // caller that set a `seeded` flag from the shared form would skip an
-                // unseeded definition for good. Return `()` from the two `_seen` forms
-                // and keep the bool on `seed_refs` alone. Found by reading; not run.
-                // (t-typ-mod-04)
                 if let Some(node) = node_addr(t)
                     && !seen.insert(node)
                 {
-                    return true;
+                    return;
                 }
-                let mut all = true;
                 match t {
                     // Keyed on the cell: with_params clones share it.
                     Type::Ref(tr)
                         if fills(tr) && seen.insert(Arc::as_ptr(&tr.resolved).addr()) =>
                     {
                         match tr.resolve_in(env) {
-                            None if tr.resolve_trait_in(env).is_some() => (),
-                            None => all = false,
+                            None => {
+                                let _ = tr.resolve_trait_in(env);
+                            }
                             Some(_) if !bodies => (),
                             Some(r) => {
                                 for (_, c) in r.params.iter() {
                                     if let Some(c) = c {
-                                        all &= go(c, env, seen, bodies, fills);
+                                        go(c, env, seen, bodies, fills);
                                     }
                                 }
-                                all &= go(&r.typ, env, seen, bodies, fills);
+                                go(&r.typ, env, seen, bodies, fills);
                             }
                         }
                     }
                     Type::TVar(tv) => {
                         let cell = tv.cell();
                         if !seen.insert(cell.data_ptr().addr()) {
-                            return true;
+                            return;
                         }
                         let (binding, cons, lower) = {
                             let cell = cell.read();
@@ -3589,13 +3700,12 @@ impl Type {
                             )
                         };
                         for t in binding.iter().chain(cons.iter()).chain(lower.iter()) {
-                            all &= go(t, env, seen, bodies, fills);
+                            go(t, env, seen, bodies, fills);
                         }
                     }
                     _ => (),
                 }
-                t.for_each_child(&mut |c| all &= go(c, env, seen, bodies, fills));
-                all
+                t.for_each_child(&mut |c| go(c, env, seen, bodies, fills));
             })
         }
         go(self, env, seen, bodies, fills)

@@ -31,8 +31,8 @@ use std::{
     mem::{self, ManuallyDrop},
     ops::{ControlFlow, Deref},
     sync::{
-        self,
-        atomic::{self, AtomicU64},
+        self, LazyLock,
+        atomic::{self, AtomicU64, AtomicUsize},
     },
 };
 use triomphe::Arc;
@@ -92,15 +92,74 @@ pub(crate) fn bind_epoch() -> u64 {
 /// their bounds form cost nothing. What keeps the epoch's work (the env
 /// it made, the function values it made) keeps the arena, and the cells
 /// go with it.
+/// Out-of-line ephemeral abstract guards keyed by `Arena` address so `Arena`
+/// stays one `Mutex<Vec<_>>` wide for the common case with no block abstracts.
+static ARENA_ABSTRACTS: LazyLock<
+    Mutex<AddrMap<Vec<Arc<crate::env::EphemeralAbstract>>>>,
+> = LazyLock::new(|| Mutex::new(AddrMap::default()));
+static LIVE_ARENA_ABSTRACTS: AtomicUsize = AtomicUsize::new(0);
+
 pub struct Arena {
     cells: Mutex<Vec<sync::Arc<CellLock>>>,
 }
 
 pub type ArenaRef = sync::Arc<Arena>;
 
+impl Drop for Arena {
+    fn drop(&mut self) {
+        if LIVE_ARENA_ABSTRACTS.load(atomic::Ordering::Acquire) != 0 {
+            let removed = {
+                let mut map = ARENA_ABSTRACTS.lock();
+                let removed = map.remove(&(self as *const Self as usize));
+                if removed.is_some() {
+                    LIVE_ARENA_ABSTRACTS.fetch_sub(1, atomic::Ordering::AcqRel);
+                }
+                removed
+            };
+            drop(removed);
+        }
+    }
+}
+
 impl Arena {
     pub fn new() -> ArenaRef {
         ArenaRef::new(Arena { cells: Mutex::new(Vec::new()) })
+    }
+
+    pub(crate) fn keep_abstract(&self, eph: Arc<crate::env::EphemeralAbstract>) {
+        let mut map = ARENA_ABSTRACTS.lock();
+        let entry = map.entry(self as *const Self as usize);
+        if matches!(entry, Entry::Vacant(_)) {
+            LIVE_ARENA_ABSTRACTS.fetch_add(1, atomic::Ordering::Release);
+        }
+        entry.or_default().push(eph);
+    }
+
+    pub(crate) fn sweep_abstracts(&self, keep: impl Fn(crate::typ::AbstractId) -> bool) {
+        if LIVE_ARENA_ABSTRACTS.load(atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut dropped: LPooled<Vec<Arc<crate::env::EphemeralAbstract>>> =
+            LPooled::take();
+        {
+            let mut map = ARENA_ABSTRACTS.lock();
+            let key = self as *const Self as usize;
+            if let Some(list) = map.get_mut(&key) {
+                let mut i = 0;
+                while i < list.len() {
+                    if keep(list[i].id()) {
+                        i += 1;
+                    } else {
+                        dropped.push(list.swap_remove(i));
+                    }
+                }
+                if list.is_empty() {
+                    map.remove(&key);
+                    LIVE_ARENA_ABSTRACTS.fetch_sub(1, atomic::Ordering::AcqRel);
+                }
+            }
+        }
+        drop(dropped);
     }
 
     /// Drop the cells nothing links to: what counting references would

@@ -1,5 +1,5 @@
 use crate::{
-    AddrSet, PrintFlag, SourcePosition,
+    AddrMap, AddrSet, PrintFlag, SourcePosition,
     dbgenv::{graphix_dbg_bind, graphix_dbg_cycle_bt},
     env::{Env, ImplDef},
     expr::{ModPath, Told},
@@ -22,7 +22,6 @@ use anyhow::Result;
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use netidx_value::Typ;
-use nohash::IntMap;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
@@ -46,7 +45,7 @@ impl std::error::Error for InfiniteType {}
 
 /// The named types a member walk expanded: each definition's parameter
 /// lists, told apart by [`strictly_identical`], so two open cells are two.
-type Expanded = IntMap<usize, SmallVec<[Arc<[Type]>; 1]>>;
+type Expanded = AddrMap<SmallVec<[Arc<[Type]>; 1]>>;
 
 /// Whether `params` of `def` is not in `seen` yet; adds it.
 fn first_expansion(seen: &mut Expanded, def: usize, params: &Arc<[Type]>) -> bool {
@@ -601,6 +600,9 @@ pub struct AmbiguousMember {
     /// The definitions being checked where the refusal was made, whose
     /// variables it names after their gates close.
     declared: Declared,
+    /// The arena of the epoch that refused: keeps its cells and ephemeral
+    /// abstract names alive until the message formats.
+    _arena: Option<ArenaRef>,
 }
 
 impl AmbiguousMember {
@@ -619,6 +621,7 @@ impl AmbiguousMember {
             typ: t.clone(),
             members: members.iter().map(|m| (*m).clone()).collect(),
             declared: Declared::current(),
+            _arena: current_arena(),
         })
     }
 
