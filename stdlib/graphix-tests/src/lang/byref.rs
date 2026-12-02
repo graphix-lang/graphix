@@ -319,8 +319,7 @@ run!(place_key_evaluated_once, PLACE_KEY_EVALUATED_ONCE, prints("[i64:2, i64:10]
 
 // An undetermined key is a bottom reference: a write through it does not
 // happen, as no operation with a bottom input does; when the key returns
-// the reference retargets, and nothing written meanwhile lands there
-// (tests-lang-rest-b-03).
+// the reference retargets, and nothing written meanwhile lands there.
 const PLACE_BOTTOM_KEY: &str = r#"
 {
   let step = 0;
@@ -920,24 +919,35 @@ run!(write_through_aliased_reference_union, r#"{
 
 // A reference never equals an array of numbers, its root's bind id
 // among them: its comparison form holds the root as a reference.
-// CR claude for claude: [test-gap/low] The scan covers bind ids MINT_BASE to MINT_BASE
-// + 100000, which pins ref_targets only if `x` was minted among the process's first
-// 100000 ids. The counter is process-wide (ids.rs): the root image's minted extent,
-// every earlier fixture in this shared test binary and every collection slot they ran
-// all advance it before `x` is bound. In the gate, whether the window holds `x` depends
-// on test order, so the pin may miss a ref_targets that writes the root as a number
-// again. Pin ExecCtx::ref_targets in a graphix-compiler unit test instead (the form of
-// a reference to a known BindId against `[U64(id)]`) and drop the 100000-element scan.
-// Found by reading; not run. (tests-lang-rest-d-07)
-run!(reference_never_equals_an_array, r#"{
-  let x = 1;
-  let a: [&i64, Array<u64>] = &x;
-  let base = cast<u64>(4611686018427387904)$;
-  array::len(array::filter(array::init(100000, |k| k), |k| {
-    let b: [&i64, Array<u64>] = [base + cast<u64>(k)$];
-    a == b
-  }))
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::I64(0))); FuseExpect::Jit);
+async fn reference_never_equals_an_array(mode: Mode) -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::{Scope, expr::ModPath};
+    use graphix_package_core::testing::{fixture_runtime, next_update};
+    let (ctx, mut rx) = fixture_runtime([], &crate::TEST_REGISTER, mode, |_| ()).await?;
+    let _x = ctx.rt.compile(ArcStr::from("let x = 1")).await?;
+    let env = ctx.rt.get_env().await?;
+    let (_, bind) = env
+        .lookup_bind(&Scope::root().lexical, &ModPath::from_iter(["x"]))?
+        .expect("x is bound");
+    let bid = bind.id.inner();
+    let eq = ctx
+        .rt
+        .compile(ArcStr::from(format!(
+            "{{ let a: [&i64, Array<u64>] = &x; let b: [&i64, Array<u64>] = [u64:{bid}]; (a == b, b == a) }}"
+        )))
+        .await?;
+    let v = next_update(&ctx.rt, &mut rx, eq.exprs[0].id).await?;
+    assert_eq!(
+        v,
+        Value::Array([Value::Bool(false), Value::Bool(false)].into()),
+        "{mode:?}"
+    );
+    drop((eq, _x));
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(reference_never_equals_an_array);
 
 // A write through an escaped `&mut` that lands while its `let` sleeps
 // reaches the reader outside in the cycle it lands, once, and stands at

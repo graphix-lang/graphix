@@ -409,16 +409,10 @@ async fn parallel_where_nothing_forks() {
 #[tokio::test(flavor = "current_thread")]
 async fn fork_keeps_the_other_attributes() {
     let e = refusal("{ let g = #[serial] #[tail_recursive] |x: i64| x + 1; g(1) }").await;
-    // CR claude for claude: [test-gap/low] Any refusal that names the attribute passes
-    // this, including one that refused a fork attribute beside #[tail_recursive]
-    // without checking the assertion, which is the regression the test exists to catch.
-    // Both programs get '#[tail_recursive]: this function is not recursive' today
-    // (graphix --expand). Pin that message here and in the assert below.
-    // (tests-lang-rest-d-08)
-    assert!(e.contains("#[tail_recursive]"), "{e}");
+    assert!(e.contains("#[tail_recursive]: this function is not recursive"), "{e}");
     let e =
         refusal("{ #[serial] let f = #[tail_recursive] (|x: i64| x + 1); f(1) }").await;
-    assert!(e.contains("#[tail_recursive]"), "{e}");
+    assert!(e.contains("#[tail_recursive]: this function is not recursive"), "{e}");
 }
 
 // A block of self-calls is planned with its instance in the graph: the
@@ -441,8 +435,7 @@ async fn self_calls_in_a_block_fork() -> Result<()> {
 
 // An activation's fork points are decided at its bind, its call to the
 // next activation a self-call: the update after an argument changes
-// works nothing out at the chain's operators. Asked there, each operator
-// walked every activation below it, cubic in the depth.
+// works nothing out at the chain's operators.
 #[tokio::test(flavor = "current_thread")]
 async fn activations_decide_their_fork_points_at_bind() -> Result<()> {
     let code = r#"{

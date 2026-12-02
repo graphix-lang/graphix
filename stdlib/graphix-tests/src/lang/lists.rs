@@ -1,5 +1,6 @@
 // Native List literals and list-slice patterns (design/list_native.md).
 
+use super::i64s;
 use anyhow::Result;
 use graphix_package_core::{
     run,
@@ -155,9 +156,12 @@ const CAST_OF_A_COLLECTION_PARAM: &str = r#"
 }
 "#;
 
-run!(cast_of_a_collection_param, CAST_OF_A_COLLECTION_PARAM, |v: Result<&Value>| {
-    matches!(v, Ok(Value::Array(a)) if a.len() == 3)
-}; FuseExpect::Jit);
+run!(
+    cast_of_a_collection_param,
+    CAST_OF_A_COLLECTION_PARAM,
+    i64s(&[1, 2, 3]);
+    FuseExpect::Jit
+);
 
 // A union source decides per value: the member the value has the form of
 // is its source, so a string from [List<i64>, string] is no list, a null

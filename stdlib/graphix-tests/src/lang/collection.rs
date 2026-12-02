@@ -2,11 +2,11 @@
 // constructor applied to the element type; `use Collection::*` makes
 // `map(c, f)` mean the same thing whatever `c` is.
 
+use super::dense_deltas::run_delta;
 use anyhow::Result;
-
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, Mode, is, prints, refused},
+    testing::{FuseExpect, Mode, as_i64s, is, prints, refused},
 };
 use netidx::publisher::Value;
 
@@ -483,14 +483,6 @@ run!(collection_returned_function_is_one_instance, r#"{
 // nothing, so the sample on it stands at its last value, in the fused loop
 // as in the node-walk.
 async fn collection_is_quiet_on_a_stale_resize(mode: Mode) -> Result<()> {
-    // CR claude for claude: [style/low] `use super::dense_deltas::run_delta;` is
-    // repeated in seven functions of this file and `use
-    // graphix_package_core::testing::as_i64s;` in two. Import each once at the top:
-    // `run_delta` beside the other `use`s, and `as_i64s` in the existing
-    // `graphix_package_core::testing` group. Found by reading; not run.
-    // (tests-lang-rest-a-09)
-    use super::dense_deltas::run_delta;
-    use graphix_package_core::testing::as_i64s;
     let (values, _) = run_delta(
         r#"{
             let n = 0;
@@ -500,7 +492,7 @@ async fn collection_is_quiet_on_a_stale_resize(mode: Mode) -> Result<()> {
             let xs = select k { 0 => [1, 2, 3], _ => [1] };
             select s {
                 0 => array::len(xs) - 100,
-                _ => { let m = array::map(xs, |x| x); array::len(m) * 100 + (m ~ n) }
+                _ => { let m = #[native] array::map(xs, |x| x); array::len(m) * 100 + (m ~ n) }
             }
         }"#,
         mode,
@@ -514,8 +506,6 @@ async fn collection_is_quiet_on_a_stale_resize(mode: Mode) -> Result<()> {
 // that calls through a callback never produced is deleted where its reads
 // were registered when the source shrinks.
 async fn shrinking_slots_over_an_absent_callback(mode: Mode) -> Result<()> {
-    use super::dense_deltas::run_delta;
-    use graphix_package_core::testing::as_i64s;
     let (values, _) = run_delta(
         r#"{
             let n = 0;
@@ -540,7 +530,6 @@ async fn shrinking_slots_over_an_absent_callback(mode: Mode) -> Result<()> {
 // n = 7, which the arm slept through, is not kept: at n = 9 the sample
 // stands.
 async fn slot_callback_capture_fires_only_when_delivered(mode: Mode) -> Result<()> {
-    use super::dense_deltas::run_delta;
     let (values, _) = run_delta(
         r#"{
             let a = 0;
@@ -565,17 +554,7 @@ async fn slot_callback_capture_fires_only_when_delivered(mode: Mode) -> Result<(
 // a kernel runs no phantom slot over the source's placeholder in the
 // root's first cycle, where a slot's constant error would raise. The real
 // slots are entered after it, so theirs never fires.
-// CR claude for claude: [test-gap/low] This fixture is about the kernel ("a kernel runs
-// no phantom slot over the source's placeholder"), and
-// collection_is_quiet_on_a_stale_resize claims the same "in the fused loop as in the
-// node-walk". But run_delta asserts nothing about fusion: if these maps stopped fusing,
-// the jit modes would node-walk them and both fixtures would still pass. All three maps
-// build under `#[native]` today, so write `#[native]` on the two `array::map` calls
-// here and on `array::map(xs, |x| x)` there. probe:
-// design/review-2026-11-16/repro/tests-lang-rest-a-collection-kernel-unpinned.sh
-// (tests-lang-rest-a-06)
 async fn bottom_source_runs_no_slot(mode: Mode) -> Result<()> {
-    use super::dense_deltas::run_delta;
     let (values, _) = run_delta(
         r#"{
             let t = array::iter([0, 1, 2]);
@@ -583,7 +562,7 @@ async fn bottom_source_runs_no_slot(mode: Mode) -> Result<()> {
             let retained = 0;
             let a = {
                 catch(e) phantom <- e ~ phantom + 1;
-                array::map(array::map([1, 2], |z| z + t), |x| {
+                #[native] array::map(array::map([1, 2], |z| z + t), |x| {
                     let e: [i64, Error<`E>] = error(`E);
                     e? + x
                 })
@@ -591,7 +570,7 @@ async fn bottom_source_runs_no_slot(mode: Mode) -> Result<()> {
             let b = {
                 catch(e) retained <- e ~ retained + 1;
                 let src = select t { 1 => never<Array<i64>>(), _ => [1, 2] };
-                array::map(src, |x| {
+                #[native] array::map(src, |x| {
                     let e: [i64, Error<`E>] = select t { 1 => error(`E), n => n };
                     e? + x
                 })
@@ -611,7 +590,6 @@ async fn bottom_source_runs_no_slot(mode: Mode) -> Result<()> {
 // fire at n = 7, under the bottom source, is not kept, so at n = 9 the
 // standing slot's sample stands and the fresh slot has none.
 async fn bottom_source_slots_are_owed_nothing_at_the_return(mode: Mode) -> Result<()> {
-    use super::dense_deltas::run_delta;
     let (values, _) = run_delta(
         r#"{
             let a = 0;
@@ -637,7 +615,6 @@ async fn bottom_source_slots_are_owed_nothing_at_the_return(mode: Mode) -> Resul
 // while the slot was paused, so the new callee's sample on it has nothing
 // to take and the map stays bottom after the return.
 async fn bottom_source_fresh_callee_is_owed_nothing(mode: Mode) -> Result<()> {
-    use super::dense_deltas::run_delta;
     let (values, _) = run_delta(
         r#"{
             let a = 0;
@@ -661,7 +638,6 @@ async fn bottom_source_fresh_callee_is_owed_nothing(mode: Mode) -> Result<()> {
 // return the accumulator stands, the slot's sample on it takes nothing, and
 // the fold fires what it stood at, once, for its source's return.
 async fn bottom_source_fold_init_is_not_kept(mode: Mode) -> Result<()> {
-    use super::dense_deltas::run_delta;
     let (values, _) = run_delta(
         r#"{
             let n = 0;
