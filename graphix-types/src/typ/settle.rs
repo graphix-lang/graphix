@@ -225,6 +225,30 @@ pub fn settle_input(
             reach_new(&b, i, &mut seen, &mut nodes, &mut reached);
         }
     }
+    let mut bottom_td: LPooled<AddrSet> = LPooled::take();
+    for (_, tv) in reached.iter() {
+        if tv.level() == Level::Top
+            && !tv.earlier_task()
+            && !quantifiers.contains_key(&tv.cell_addr())
+            && tv
+                .cell_above()
+                .iter()
+                .any(|p| matches!(p, Type::Bound(Bound::Concrete | Bound::Function)))
+            && tv
+                .binding()
+                .is_some_and(|b| b.with_deref(|t| matches!(t, Some(Type::Bottom))))
+        {
+            bottom_td.insert(tv.cell_addr());
+        }
+    }
+    if !bottom_td.is_empty() {
+        let mut fn_seen: LPooled<AddrSet> = LPooled::take();
+        let empty: LPooled<AddrSet> = LPooled::take();
+        for (i, t) in types.iter().enumerate() {
+            check_settled_fn_returns(t, &empty, &bottom_td, &mut fn_seen)
+                .map_err(|e| (i, e))?;
+        }
+    }
     for (_, tv) in reached.iter() {
         if tv.level() == Level::Top
             && !tv.earlier_task()
@@ -234,6 +258,166 @@ pub fn settle_input(
         }
     }
     Ok(())
+}
+
+/// Refuse any top-level `Concrete`/`Function` cell settled to ⊥ in the return
+/// type of a monomorphic function that survives this input (and absent from
+/// that function's own parameters): a later call through that binding would
+/// execute the type-directed read at ⊥.
+fn check_settled_fn_returns(
+    t: &Type,
+    param_cells: &AddrSet,
+    bottom_td: &AddrSet,
+    seen: &mut AddrSet,
+) -> anyhow::Result<()> {
+    fn collect_cells(
+        t: &Type,
+        bottom_td: &AddrSet,
+        out: &mut AddrSet,
+        visited: &mut AddrSet,
+    ) {
+        if t.tvar_free() {
+            return;
+        }
+        crate::stack::ensure_sufficient(|| match t {
+            Type::TVar(v) => {
+                let addr = v.cell_addr();
+                if !visited.insert(addr) {
+                    return;
+                }
+                if bottom_td.contains(&addr) {
+                    out.insert(addr);
+                }
+                if let Some(b) = v.binding() {
+                    collect_cells(&b, bottom_td, out, visited)
+                }
+            }
+            other => {
+                if let Some(n) = other.shared_identity()
+                    && !visited.insert(n)
+                {
+                    return;
+                }
+                other.for_each_child(&mut |c| collect_cells(c, bottom_td, out, visited))
+            }
+        })
+    }
+    fn check_return(
+        t: &Type,
+        param_cells: &AddrSet,
+        bottom_td: &AddrSet,
+        ret_seen: &mut AddrSet,
+        fn_seen: &mut AddrSet,
+    ) -> anyhow::Result<()> {
+        if t.tvar_free() {
+            return Ok(());
+        }
+        crate::stack::ensure_sufficient(|| match t {
+            Type::TVar(v) => {
+                let addr = v.cell_addr();
+                if !ret_seen.insert(addr) {
+                    return Ok(());
+                }
+                if bottom_td.contains(&addr) && !param_cells.contains(&addr) {
+                    super::bounds::refuse_bottom_type_directed(v, true)?;
+                }
+                if let Some(b) = v.binding() {
+                    check_return(&b, param_cells, bottom_td, ret_seen, fn_seen)?;
+                }
+                Ok(())
+            }
+            Type::Fn(_) => check_settled_fn_returns(t, param_cells, bottom_td, fn_seen),
+            other => {
+                if let Some(n) = other.shared_identity()
+                    && !ret_seen.insert(n)
+                {
+                    return Ok(());
+                }
+                let mut err = Ok(());
+                other.for_each_child(&mut |c| {
+                    if err.is_ok() {
+                        err = check_return(c, param_cells, bottom_td, ret_seen, fn_seen);
+                    }
+                });
+                err
+            }
+        })
+    }
+    if t.tvar_free() {
+        return Ok(());
+    }
+    crate::stack::ensure_sufficient(|| match t {
+        Type::TVar(v) => {
+            if !seen.insert(v.cell_addr()) {
+                return Ok(());
+            }
+            if let Some(b) = v.binding() {
+                check_settled_fn_returns(&b, param_cells, bottom_td, seen)?;
+            }
+            Ok(())
+        }
+        Type::Fn(ft) => {
+            if let Some(n) = t.shared_identity()
+                && !seen.insert(n)
+            {
+                return Ok(());
+            }
+            let mut params: LPooled<AddrSet> = LPooled::take();
+            params.extend(param_cells.iter().copied());
+            if params.len() < bottom_td.len() {
+                let mut visited: LPooled<AddrSet> = LPooled::take();
+                for a in ft.args.iter() {
+                    collect_cells(&a.typ, bottom_td, &mut params, &mut visited);
+                }
+                if let Some(v) = ft.vargs.as_ref() {
+                    collect_cells(v, bottom_td, &mut params, &mut visited);
+                }
+            }
+            if params.len() < bottom_td.len() {
+                let mut ret_seen: LPooled<AddrSet> = LPooled::take();
+                if params.len() == param_cells.len() {
+                    check_return(&ft.rtype, &params, bottom_td, &mut ret_seen, seen)?;
+                } else {
+                    let mut sub_seen: LPooled<AddrSet> = LPooled::take();
+                    check_return(
+                        &ft.rtype,
+                        &params,
+                        bottom_td,
+                        &mut ret_seen,
+                        &mut sub_seen,
+                    )?;
+                }
+            }
+            for a in ft.args.iter() {
+                check_settled_fn_returns(&a.typ, param_cells, bottom_td, seen)?;
+                if let super::FnArgKind::Labeled {
+                    default: Some(super::DefaultType::Of(d)),
+                    ..
+                } = &a.kind
+                {
+                    check_settled_fn_returns(d, param_cells, bottom_td, seen)?;
+                }
+            }
+            if let Some(v) = ft.vargs.as_ref() {
+                check_settled_fn_returns(v, param_cells, bottom_td, seen)?;
+            }
+            check_settled_fn_returns(&ft.throws, param_cells, bottom_td, seen)
+        }
+        other => {
+            if let Some(n) = other.shared_identity()
+                && !seen.insert(n)
+            {
+                return Ok(());
+            }
+            let mut err = Ok(());
+            other.for_each_child(&mut |c| {
+                if err.is_ok() {
+                    err = check_settled_fn_returns(c, param_cells, bottom_td, seen);
+                }
+            });
+            err
+        }
+    })
 }
 
 /// Visits every cell `t` reaches, through bindings, conjuncts and lower
@@ -521,5 +705,53 @@ mod tests {
         };
         assert!(!copy1.same_cell(&gen1));
         assert!(!gen1.is_bound());
+    }
+
+    #[test]
+    fn settled_fn_return_shared_across_param_and_top_level_is_refused() {
+        use crate::typ::{Bound, FnArgKind, FnArgType, FnType};
+        let env = Env::default();
+        let a = TVar::empty_named(literal!("a"));
+        a.set_level(Level::Top);
+        a.add_cell_constraint(Type::Bound(Bound::Concrete));
+        let b = TVar::empty_named(literal!("b"));
+        b.set_level(Level::Top);
+        b.add_cell_constraint(Type::Bound(Bound::Concrete));
+
+        let shared_g = Type::Fn(Arc::new(FnType {
+            args: Arc::from_iter([]),
+            vargs: None,
+            rtype: Type::TVar(a.clone()),
+            quantifiers: Arc::from_iter([]),
+            throws: Type::Bottom,
+            explicit_throws: false,
+            lambda_ids: Default::default(),
+        }));
+        let wrapper = Type::Fn(Arc::new(FnType {
+            args: Arc::from_iter([FnArgType {
+                kind: FnArgKind::Positional { name: Some(literal!("y")) },
+                typ: Type::TVar(a.clone()),
+            }]),
+            vargs: None,
+            rtype: shared_g.clone(),
+            quantifiers: Arc::from_iter([]),
+            throws: Type::Bottom,
+            explicit_throws: false,
+            lambda_ids: Default::default(),
+        }));
+        let keep_b = Type::Fn(Arc::new(FnType {
+            args: Arc::from_iter([FnArgType {
+                kind: FnArgKind::Positional { name: Some(literal!("z")) },
+                typ: Type::TVar(b.clone()),
+            }]),
+            vargs: None,
+            rtype: Type::TVar(b.clone()),
+            quantifiers: Arc::from_iter([]),
+            throws: Type::Bottom,
+            explicit_throws: false,
+            lambda_ids: Default::default(),
+        }));
+        let pair = Type::Tuple(Arc::from_iter([wrapper, shared_g, keep_b]));
+        assert!(settle_input(&env, &[&pair]).is_err());
     }
 }

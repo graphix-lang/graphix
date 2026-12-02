@@ -2393,6 +2393,9 @@ impl Env {
     pub(crate) fn is_core_errchain(&self, r: &ResolvedRef) -> bool {
         static CORE: std::sync::LazyLock<ModPath> =
             std::sync::LazyLock::new(|| ModPath::from(["core"]));
+        if r.canonical_scope() != &*CORE {
+            return false;
+        }
         self.lexical
             .typedefs
             .get(&*CORE)

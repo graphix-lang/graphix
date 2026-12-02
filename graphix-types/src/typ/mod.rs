@@ -3930,53 +3930,6 @@ impl Type {
                 JUDGING.with_borrow_mut(|j| j.pop());
             }
         }
-        // CR claude for claude: [bug/high] Whether a raised payload is an error chain is
-        // decided here while its variables are open, and the answer changes once an
-        // instance decides them. A bare variable is no chain, so in `|x: 'a| { catch(e)
-        // r <- e ~ e.0.error; error(x)?; r }` the binder is `ErrChain<'a>` and
-        // `e.0.error` is `'a`; called with a chain, the instance's raise extends that
-        // chain and `e.0.error` is the chain's own error, handed back as an `ErrChain`.
-        // A struct of the four field names over variables is judged a chain by the
-        // probe in the `Type::Struct` arm below, and an instance whose fields make it
-        // no chain is wrapped whole, so a result typed `string` holds the struct. The
-        // check accepts both; the JIT yields the mistyped value and the node-walk logs
-        // `a coverage hole in the check` (graphix-fuzz: DIVERGENCE). Needs a rule:
-        // refuse a read of a chain whose payload's chain-ness is undecided at the
-        // definition, naming the annotation, or decide the wrap from the definition's
-        // type for every instance. No pin has the catch inside the generic function
-        // (`generic_reraise_keeps_the_chain` catches outside). probe:
-        // design/review-2026-11-16/repro/t-typ-mod-generic-chain-payload.gx and
-        // design/review-2026-11-16/repro/t-typ-mod-generic-chain-lookalike.gx
-        // (t-typ-mod-01)
-        // 2026-11-20 claude: Eric ruled (2026-11-20, Q-K): flatten error chains as the
-        // run time does: a chain over a chain is that chain, a read of the error of a
-        // chain over a still-generic payload inside its definition is refused naming an
-        // annotation, the printer prints a chain of a chain as the chain, and no user
-        // type may be named ErrChain.
-        // 2026-11-20 claude: Fixed on bounds-spike: a .error read or a relation meeting
-        // core's ErrChain over a payload not decided yet waits in the fixing loop until
-        // the payload is (Solving::chains, Chained); a .error read over ErrChain<'a>, 'a
-        // a declared variable whose bounds admit a chain, is refused
-        // (Solving::chain_read); a raise of a struct of a chain's four fields whose
-        // cause, ori or pos is a variable is refused (bounds::strip,
-        // chain_shaped_over_variables). Both probes are refused. Pins:
-        // lang::errors::chain_error_over_a_declared_variable_is_refused,
-        // chain_error_over_a_variable_no_chain_meets,
-        // raise_of_a_chain_shaped_struct_over_variables_is_refused,
-        // generic_reraise_keeps_the_chain, generic_reraise_reads_the_first_error,
-        // generic_reraise_error_is_not_a_chain.
-        // 2026-12-01 claude: A second look (2026-12-01): both probes are refused and the
-        // six pins are real, but the hole is still reachable where an INSTANCE decides
-        // whether a payload is a chain, which neither Solving::chain_read (a payload that
-        // is itself a declared variable) nor bounds::strip (a struct raised directly)
-        // sees. Two programs pass --check: a declared variable inside a union of chains
-        // ('|x: ['a, ErrChain<`Foo>]|' raising error(x)? under a catch that reads
-        // e.0.error: both engines log 'no arm matches .. a coverage hole in the check'),
-        // and a chain-shaped struct over variables raised through a generic helper
-        // ('must(error(x))' with 'let must = |r: Result<i64, 'e>| -> i64 r?': the JIT
-        // prints the ArithError where --no-fusion logs the coverage hole, the original
-        // divergence). Programs: /home/eric/ptmp/d69/xcr-review-12-01/chain/v11.gx and
-        // v10.gx.
         if let Type::TVar(tv) = self {
             return match tv.binding() {
                 Some(t) => t.chain_error_type(env),
@@ -4010,19 +3963,36 @@ impl Type {
                 {
                     return Ok(None);
                 }
+                if fields[0].1.has_free()
+                    || fields[2].1.has_free()
+                    || fields[3].1.has_free()
+                {
+                    return Ok(None);
+                }
                 let error = fields[1].1.clone();
                 let fits = Type::err_chain(error.clone()).decided_holds(env, self)?;
                 Ok(fits.then_some(error))
             }
+            Type::App(c, x) => match Type::app_filled(c, x) {
+                Some(t) => t.chain_error_type(env),
+                None => Ok(None),
+            },
             Type::Set(ts) if !ts.is_empty() => {
                 let mut errors: LPooled<Vec<Type>> = LPooled::take();
                 for t in ts.iter() {
+                    if t.with_deref(|u| matches!(u, Some(Type::Bottom))) {
+                        continue;
+                    }
                     match t.chain_error_type(env)? {
                         Some(e) => errors.push(e),
                         None => return Ok(None),
                     }
                 }
-                Ok(Some(Type::Set(Arc::from_iter(errors.drain(..)))))
+                match errors.len() {
+                    0 => Ok(None),
+                    1 => Ok(errors.pop()),
+                    _ => Ok(Some(Type::Set(Arc::from_iter(errors.drain(..))))),
+                }
             }
             _ => Ok(None),
         }

@@ -531,3 +531,262 @@ async fn dropped_distinct_block_inputs_sweep_block_names_and_abstract_reps() -> 
     ctx.shutdown().await;
     Ok(())
 }
+
+// Reading or expanding an error chain whose payload's chain-ness depends on an
+// instance's instantiation is refused inside its definition.
+run!(
+    chain_error_over_union_with_declared_var_refused,
+    r#"{
+        let f = |x: ['a, ErrChain<`Foo>]| -> ['a, ErrChain<`Foo>, null] {
+            let r: ['a, ErrChain<`Foo>, null] = null;
+            catch(e) r <- e ~ e.0.error;
+            error(x)?;
+            r
+        };
+        f(`Foo)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_error_over_union_with_concrete_non_chain_accepted,
+    r#"{
+        let f = |x: ['a, `Bar]| -> ['a, `Bar] {
+            let r: ['a, `Bar] = never();
+            catch(e) r <- e ~ e.0.error;
+            error(x)?;
+            r
+        };
+        f(`Bar)
+    }"#,
+    prints(r#""Bar""#);
+    FuseExpect::None
+);
+
+run!(
+    chain_error_over_union_with_bounded_var_and_chain_refused,
+    r#"{
+        let f = 'b: Number |x: ['b, ErrChain<`Foo>]| -> ['b, ErrChain<`Foo>, null] {
+            let r: ['b, ErrChain<`Foo>, null] = null;
+            catch(e) r <- e ~ e.0.error;
+            error(x)?;
+            r
+        };
+        f(1)
+    }"#,
+    refused("the error of a chain raised over 'b is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_struct_raised_through_generic_helper_refused,
+    r#"{
+        let must = |r: Result<i64, 'e>| -> i64 r?;
+        let relay = |x: {cause: 'c, error: 'a, ori: 'o, pos: 'p}| -> ['a, {cause: 'c, error: 'a, ori: 'o, pos: 'p}, null] {
+            let r: ['a, {cause: 'c, error: 'a, ori: 'o, pos: 'p}, null] = null;
+            catch(e) r <- e ~ e.0.error;
+            must(error(x));
+            r
+        };
+        relay({cause: 5, error: "e", ori: true, pos: null})
+    }"#,
+    refused("whether this raises an error chain is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_error_read_via_select_refused,
+    r#"{
+        let f = |x: 'a| -> ['a, null] {
+            let r: ['a, null] = null;
+            catch(e) r <- select e.0 { s => s.error };
+            error(x)?;
+            r
+        };
+        f(1)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_error_read_via_nested_select_refused,
+    r#"{
+        let f = |x: 'a| -> ['a, null] {
+            let r: ['a, null] = null;
+            catch(e) r <- select (e.0, 1) { ({ error, .. }, _) => error };
+            error(x)?;
+            r
+        };
+        f(1)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_error_read_via_type_test_inner_pattern_refused,
+    r#"{
+        let f = |x: 'a| -> ['a, null] {
+            let r: ['a, null] = null;
+            catch(e) r <- select (e.0, 1) { (Any, i64) as ({ error, .. }, _) => error, _ => null };
+            error(x)?;
+            r
+        };
+        f(1)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_error_read_via_type_test_error_chain_refused,
+    r#"{
+        let f = |x: 'a| -> [i64, null] {
+            let r: [i64, null] = null;
+            catch(e) r <- select e { Error<ErrChain<`Foo>> as _ => 1, _ => 2 };
+            error(x)?;
+            r
+        };
+        f(1)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_error_read_via_abstract_wrapper_pattern_refused,
+    r#"{
+        type Wrap<'t> = Abstract<'t>;
+        let f = |x: 'a| -> ['a, null] {
+            let r: ['a, null] = null;
+            catch(e) r <- select Wrap(e.0) { Wrap({ error, .. }) => error };
+            error(x)?;
+            r
+        };
+        f(1)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_widening_to_non_flattening_union_refused,
+    r#"{
+        let f = |x: 'a| -> [Error<ErrChain<['a, `Bar]>>, null] {
+            let r: [Error<ErrChain<['a, `Bar]>>, null] = null;
+            catch(e) r <- e;
+            error(x)?;
+            r
+        };
+        f(1)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    chain_struct_with_variable_error_refused,
+    r#"{
+        let f = |x: {cause: null, error: 'a, ori: Ori, pos: Pos}| -> ['a, {cause: null, error: 'a, ori: Ori, pos: Pos}, null] {
+            let r: ['a, {cause: null, error: 'a, ori: Ori, pos: Pos}, null] = null;
+            catch(e) r <- e ~ e.0.error;
+            error(x)?;
+            r
+        };
+        1
+    }"#,
+    refused("whether this raises an error chain is not known here");
+    FuseExpect::None
+);
+
+run!(
+    generic_reraise_select_reads_first_error,
+    r#"{
+        let must = |r: Result<i64, 'e>| -> i64 r?;
+        let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
+        let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
+            let r: [i64, Error<ErrChain<`Zero>>] = never();
+            catch(e) r <- e;
+            r <- inner(x);
+            r
+        };
+        let out = never();
+        catch(e) out <- select e.0 { { error: `Zero, .. } => "zero" };
+        must(relay(0));
+        out
+    }"#,
+    prints(r#""zero""#)
+);
+
+// Extruded and settled function return types preserve type-directed bounds
+// (Concrete, NoError) and made marks, so unannotated calls or error-only
+// annotations are refused at check time rather than settling the target to _.
+run!(
+    concrete_parse_in_array_of_lambdas_unannotated_refused,
+    r#"{ let fs = [|| str::parse("42"), || str::parse("43")]; fs[0]$() }"#,
+    refused("the type 'b must be known here, an operation reads it to know what to make");
+    FuseExpect::None
+);
+
+run!(
+    concrete_parse_in_array_of_lambdas_error_annotation_refused,
+    r#"{
+        let fs = [|| str::parse("42"), || str::parse("43")];
+        let e: Error<`ParseError(string)> = fs[0]$();
+        e
+    }"#,
+    refused("must be NoError here");
+    FuseExpect::None
+);
+
+run!(
+    concrete_parse_in_array_of_lambdas_annotated_succeeds,
+    r#"{
+        let fs = [|| str::parse("42"), || str::parse("43")];
+        let a: Result<i64, `ParseError(string)> = fs[0]$();
+        let b: Result<f64, `ParseError(string)> = fs[1]$();
+        (a$, b$)
+    }"#,
+    prints("[i64:42, f64:43.]");
+    FuseExpect::Jit
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn concrete_parse_in_array_of_lambdas_repl() -> Result<()> {
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let h = ctx
+        .rt
+        .compile(ArcStr::from(r#"let fs = [|| str::parse("42"), || str::parse("43")]"#))
+        .await?;
+    for (input, needle) in [
+        (r#"let e: Error<`ParseError(string)> = fs[0]$()"#, "must be NoError here"),
+        (r#"fs[0]$()"#, "the type 'b must be known here"),
+        (
+            r#"let (m, set) = { let a = [str::parse]; (a, |f| { a <- f; null }) }"#,
+            "the type 'b must be known here",
+        ),
+    ] {
+        let chk = ctx.rt.check(Load::Text(ArcStr::from(input)), None).await;
+        let chk_err = chk.expect_err(&format!("check accepted {input}"));
+        let chk_msg = format!("{chk_err:#}");
+        assert!(chk_msg.contains(needle), "check for {input}: {chk_msg}");
+        let cmp = ctx.rt.compile(ArcStr::from(input)).await;
+        let cmp_err = cmp.expect_err(&format!("compile accepted {input}"));
+        let cmp_msg = format!("{cmp_err:#}");
+        assert!(cmp_msg.contains(needle), "compile for {input}: {cmp_msg}");
+    }
+    let _ok = ctx
+        .rt
+        .compile(ArcStr::from(r#"let n: Result<i64, `ParseError(string)> = fs[0]$()"#))
+        .await?;
+    drop(h);
+    // Aliasing a polymorphic deserializer at top level or in a block stays polymorphic.
+    let d = ctx.rt.compile(ArcStr::from("let decoder = json::read")).await?;
+    let _ok2 = ctx.rt.compile(ArcStr::from(r#"let v: i64 = decoder("42")?; v"#)).await?;
+    drop(d);
+    ctx.shutdown().await;
+    Ok(())
+}
