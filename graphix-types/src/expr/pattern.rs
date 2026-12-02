@@ -95,22 +95,17 @@ impl StructurePattern {
     }
 
     /// Whether a struct pattern that leaves fields out (`{x, ..}`) is
-    /// here or in a sub-pattern.
-    // CR claude for claude: [bug/medium] This counts a partial struct pattern inside an
-    // abstract type's payload, which completes against the declared representation when
-    // the pattern compiles, never against the scrutinee. Its three callers take such a
-    // pattern for one the value must complete: `Bind::compile` defers `let W({a, ..}) =
-    // w` and `complete_partial` refuses it, "match error W can't be matched by W"; the
-    // select refuses `W({a, ..})` over `Any`, "has no struct type to complete it"; and
-    // `Deciding::new` refuses it over an unannotated parameter, "a type not decided at
-    // this select". Each checks with `b: _` in place of `..`. Stop at `Abstract` here.
-    // probe: design/review-2026-11-16/repro/c-pattern-partial-struct-under-abstract.sh
-    // (c-pattern-03)
+    /// here or in a sub-pattern outside an abstract payload (which
+    /// completes against its declared representation).
     pub fn has_partial_struct(&self) -> bool {
-        crate::stack::ensure_sufficient(|| {
-            let mut partial = matches!(self, Self::Struct { exhaustive: false, .. });
-            self.for_each_sub(&mut |p| partial |= p.has_partial_struct());
-            partial
+        crate::stack::ensure_sufficient(|| match self {
+            Self::Abstract { .. } => false,
+            Self::Struct { exhaustive: false, .. } => true,
+            _ => {
+                let mut partial = false;
+                self.for_each_sub(&mut |p| partial |= p.has_partial_struct());
+                partial
+            }
         })
     }
 
@@ -192,6 +187,26 @@ impl StructurePattern {
             let et = view.map(Arc::new).unwrap_or_else(|| et.clone());
             Some(if list { Type::List(et) } else { Type::Array(et) })
         }
+        fn push_unique(out: &mut SmallVec<[Type; 8]>, t: Type) {
+            if let Type::Set(ms) = &t {
+                for m in ms.iter() {
+                    push_unique(out, m.clone());
+                }
+            } else if !out.iter().any(|seen| strictly_identical(seen, &t)) {
+                out.push(t);
+            }
+        }
+        fn union_views(ts: impl IntoIterator<Item = Type>) -> Option<Type> {
+            let mut out: SmallVec<[Type; 8]> = SmallVec::new();
+            for t in ts {
+                push_unique(&mut out, t);
+            }
+            match out.len() {
+                0 => None,
+                1 => out.pop(),
+                _ => Some(Type::Set(Arc::from_iter(out))),
+            }
+        }
         use StructurePattern as P;
         crate::stack::ensure_sufficient(|| match (self, t) {
             (P::Ignore | P::Bind(_) | P::Literal { .. } | P::Abstract { .. }, _) => None,
@@ -199,21 +214,12 @@ impl StructurePattern {
             (_, Type::Ref(_)) => {
                 self.collection_view_inner(env, &t.lookup_ref(env).ok()?)
             }
-            (_, Type::Set(ts)) => parts(env, ts.iter().map(|m| (Some(self), m)))
-                .map(|ts| Type::Set(Arc::from_iter(ts))),
-            // CR claude for claude: [bug/high] An Or's alternatives must not share one
-            // view. `seq` hands the first alternative's view of an open constructor
-            // `'c<'a>` to the next, so in `[h, t..] | [<h, t..>]` the list alternative
-            // is typed against `Array<'a>` and the or-name `t` becomes `Array<'a>`
-            // while it binds a List at run time (swapping the order makes it List). The
-            // check then accepts `array::len(t)` over a list: the engines diverge, and
-            // the JIT reads the list cell's marker word as an i64 (a heap address).
-            // Compute each alternative's view against `t` on its own and return the
-            // union of the differing views, so each alternative narrows against its own
-            // member as a separate arm does. Pin both orders. probe:
-            // design/review-2026-11-16/repro/t-parser-b-or-slice-collection-view.gx
-            // (t-parser-b-01)
-            (P::Or(alts), _) => seq(env, alts.iter(), t),
+            (_, Type::Set(ts)) => {
+                parts(env, ts.iter().map(|m| (Some(self), m))).and_then(union_views)
+            }
+            (P::Or(alts), _) => {
+                union_views(alts.iter().filter_map(|p| p.collection_view_inner(env, t)))
+            }
             (_, Type::App(c, a)) if let Some(f) = Type::app_filled(c, a) => {
                 Some(self.collection_view_inner(env, &f).unwrap_or(f))
             }
@@ -661,27 +667,24 @@ impl StructurePattern {
         elems: &[Self],
         over_any: &mut OverAny,
     ) -> Result<Option<Type>> {
-        // CR claude for claude: [bug/high] This reads a member's element type only from
-        // Array or List. Over an applied constructor (`c: 'c<{a: i64, b: i64}>`, which
-        // select completes against) no member has the slice's shape, so `{a, ..}`
-        // inside `[{a, ..}, ..]` or `[<{a, ..}, ..>]` is never completed. It stays the
-        // exact struct `{a}`, and the arm silently never matches: `fa([{a: 1, b: 2}])`
-        // gives 0 instead of 1 in every engine. parts_over and collection_view_inner
-        // already read `Type::App(_, elem)`; do the same here (or complete against the
-        // arm's collection view), and pin the array, list and tuple-nested forms.
-        // probe:
-        // design/review-2026-11-16/repro/t-parser-b-partial-struct-in-constructor-slice.gx
-        // (t-parser-b-02)
-        let elem = |t: &Type| match (list, t) {
-            (true, Type::List(t)) | (false, Type::Array(t)) => Some(t.clone()),
-            _ => None,
-        };
-        let pts = match elem(ptype).as_deref() {
+        fn slice_elem(env: &Env, list: bool, t: &Type) -> Option<Arc<Type>> {
+            crate::stack::ensure_sufficient(|| match (list, t) {
+                (true, Type::List(t)) | (false, Type::Array(t)) => Some(t.clone()),
+                (_, Type::App(c, a)) => match Type::app_filled(c, a) {
+                    Some(f) => slice_elem(env, list, &f),
+                    None => Some(a.clone()),
+                },
+                (_, Type::Ref(_)) => slice_elem(env, list, &t.lookup_ref(env).ok()?),
+                (_, Type::TVar(tv)) => slice_elem(env, list, &tv.binding()?),
+                _ => None,
+            })
+        }
+        let pts = match slice_elem(env, list, ptype).as_deref() {
             Some(Type::Set(pts)) if pts.len() >= elems.len() => pts.clone(),
             _ => return Ok(None),
         };
         self.unique_completion(env, ptype, scrutinee, over_any, |m, over_any| {
-            let Some(st) = elem(m) else { return Ok(None) };
+            let Some(st) = slice_elem(env, list, m) else { return Ok(None) };
             let mut changed = false;
             let mut ts: SmallVec<[Type; 8]> = SmallVec::new();
             for (i, pt) in pts.iter().enumerate() {
@@ -1421,4 +1424,121 @@ pub struct Pattern {
     pub pos: WrittenAt,
     /// Where it ends (exclusive), if it was parsed.
     pub end: WrittenAt,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::ExprKind;
+    use arcstr::literal;
+    use netidx_value::Typ;
+
+    fn parse_pat(pat: &str) -> StructurePattern {
+        let src = format!("select x {{ {pat} => 0 }}");
+        let e = parser::parse_one(&src).expect("parse select");
+        let ExprKind::Select(s) = &e.kind else { panic!("expected select") };
+        s.arms[0].0.structure_predicate.clone()
+    }
+
+    #[test]
+    fn or_slice_collection_view_unions_both_orders() {
+        let env = Env::default();
+        let elem = Type::TVar(TVar::empty_named(literal!("a")));
+        let ctor = Type::App(
+            Arc::new(Type::TVar(TVar::empty_named(literal!("c")))),
+            Arc::new(elem.clone()),
+        );
+        let arr = Type::Array(Arc::new(elem.clone()));
+        let lst = Type::List(Arc::new(elem));
+
+        let arr_first = parse_pat("[h, t..] | [<h, t..>]");
+        let v1 = arr_first.collection_view(&env, &ctor).expect("view arr first");
+        assert!(matches!(&v1, Type::Set(ms) if ms.len() == 2));
+        let Type::Set(ms1) = &v1 else { unreachable!() };
+        assert!(ms1.iter().any(|m| strictly_identical(m, &arr)));
+        assert!(ms1.iter().any(|m| strictly_identical(m, &lst)));
+
+        let lst_first = parse_pat("[<h, t..>] | [h, t..]");
+        let v2 = lst_first.collection_view(&env, &ctor).expect("view list first");
+        assert!(matches!(&v2, Type::Set(ms) if ms.len() == 2));
+        let Type::Set(ms2) = &v2 else { unreachable!() };
+        assert!(ms2.iter().any(|m| strictly_identical(m, &arr)));
+        assert!(ms2.iter().any(|m| strictly_identical(m, &lst)));
+
+        let same = parse_pat("[1] | [2]");
+        let v3 = same.collection_view(&env, &ctor).expect("view same");
+        assert!(strictly_identical(&v3, &arr));
+    }
+
+    #[test]
+    fn complete_slice_reads_applied_constructor_elem() {
+        let env = Env::default();
+        let i64_t = Type::Primitive(Typ::I64.into());
+        let st = Type::Struct(Arc::from_iter([
+            (literal!("a"), i64_t.clone(), WrittenAt::NOWHERE),
+            (literal!("b"), i64_t.clone(), WrittenAt::NOWHERE),
+        ]));
+        let open_ctor = Type::App(
+            Arc::new(Type::TVar(TVar::empty_named(literal!("c")))),
+            Arc::new(st.clone()),
+        );
+        let scope = ModPath::root();
+
+        let arr_pat = parse_pat("[{a, ..}, ..]");
+        let ptype = arr_pat.infer_type_predicate(&env, &scope).unwrap();
+        let completed = arr_pat
+            .complete_type_predicate(&env, &ptype, &open_ctor)
+            .unwrap()
+            .expect("array slice completed over open constructor");
+        let Type::Array(el) = &completed else {
+            panic!("expected Array, got {completed}")
+        };
+        let Type::Set(parts) = el.as_ref() else { panic!("expected Set, got {el}") };
+        let Type::Struct(fs) = &parts[0] else { panic!("expected Struct") };
+        assert_eq!(fs.len(), 2);
+        assert_eq!(fs[0].0, "a");
+        assert_eq!(fs[1].0, "b");
+
+        let list_pat = parse_pat("[<{a, ..}, ..>]");
+        let ptype = list_pat.infer_type_predicate(&env, &scope).unwrap();
+        let completed = list_pat
+            .complete_type_predicate(&env, &ptype, &open_ctor)
+            .unwrap()
+            .expect("list slice completed over open constructor");
+        let Type::List(el) = &completed else { panic!("expected List, got {completed}") };
+        let Type::Set(parts) = el.as_ref() else { panic!("expected Set, got {el}") };
+        let Type::Struct(fs) = &parts[0] else { panic!("expected Struct") };
+        assert_eq!(fs.len(), 2);
+
+        let tup_pat = parse_pat("([{a, ..}, ..], _)");
+        let tup_scrut = Type::Tuple(Arc::from_iter([open_ctor, i64_t]));
+        let ptype = tup_pat.infer_type_predicate(&env, &scope).unwrap();
+        let completed = tup_pat
+            .complete_type_predicate(&env, &ptype, &tup_scrut)
+            .unwrap()
+            .expect("tuple-nested slice completed over open constructor");
+        let Type::Tuple(ts) = &completed else { panic!("expected Tuple") };
+        let Type::Array(el) = &ts[0] else { panic!("expected Array") };
+        let Type::Set(parts) = el.as_ref() else { panic!("expected Set") };
+        let Type::Struct(fs) = &parts[0] else { panic!("expected Struct") };
+        assert_eq!(fs.len(), 2);
+
+        let filled_list =
+            Type::App(Arc::new(Type::List(Arc::new(Type::Hole))), Arc::new(st));
+        let ptype = arr_pat.infer_type_predicate(&env, &scope).unwrap();
+        assert!(
+            arr_pat
+                .complete_type_predicate(&env, &ptype, &filled_list)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn has_partial_struct_stops_at_abstract() {
+        assert!(!parse_pat("W({a, ..})").has_partial_struct());
+        assert!(!parse_pat("(W({a, ..}), _)").has_partial_struct());
+        assert!(parse_pat("(W({a, ..}), {b, ..})").has_partial_struct());
+        assert!(parse_pat("{a, ..}").has_partial_struct());
+    }
 }
