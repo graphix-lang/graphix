@@ -1574,6 +1574,59 @@ fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Bran
     ctx.event.variables.set_aliases(aliases)
 }
 
+/// What an [`alone_audited`] branch changed against the parent view it
+/// forked from, captured before the merge.
+#[allow(dead_code)]
+pub(crate) struct AloneAudit {
+    pub(crate) effects: SmallVec<[&'static str; 4]>,
+    pub(crate) own: LPooled<Vec<(BindId, TagValue, Option<TagValue>)>>,
+    pub(crate) store_deltas:
+        LPooled<Vec<(BindId, Option<(TagValue, u64)>, Option<(TagValue, u64)>)>>,
+    pub(crate) paths_changed: LPooled<Vec<BindId>>,
+}
+
+/// [`alone`], capturing every publication, store delta, and reference-path
+/// change against the parent view before merging back into `ctx`.
+#[allow(dead_code)]
+pub(crate) fn alone_audited<T>(
+    ctx: &mut ExecCtx<'_>,
+    f: impl FnOnce(&mut ExecCtx<'_>) -> T,
+) -> (T, AloneAudit) {
+    // SAFETY: `ctx` is borrowed for this call and used again only after
+    // the branch finishes running, below
+    let mut b = unsafe { Branch::new(ctx) };
+    // a branch alone is no fork level
+    let shared = Shared { fork_depth: ctx.fork_depth, ..Shared::of(ctx) };
+    let t = f(&mut shared.ctx(&mut b));
+    let effects = b.rt.log.iter().filter_map(RtOp::effect).collect();
+    let own = b
+        .event
+        .variables
+        .map
+        .iter()
+        .map(|(&id, tv)| {
+            let pre = ctx.rt.store_get(&id).map(|(s, _)| s.clone());
+            (id, tv.clone(), pre)
+        })
+        .collect();
+    let store_deltas =
+        b.rt.store
+            .iter()
+            .map(|(&var, post)| {
+                let pre = ctx.rt.store_get_var(Var(var)).cloned();
+                (var, pre, post.clone())
+            })
+            .collect();
+    let paths_changed =
+        b.rt.ref_paths
+            .iter()
+            .filter(|(id, post)| ctx.rt.ref_path(id) != post.as_ref())
+            .map(|(&id, _)| id)
+            .collect();
+    merge_in_order(ctx, [b]);
+    (t, AloneAudit { effects, own, store_deltas, paths_changed })
+}
+
 /// Run `f` on a branch of its own forked from `ctx`, on this thread, and
 /// merge it back: the event `f` sees holds as its own entries only what
 /// `f` published. With `f`'s result, every runtime call `f` queued that
@@ -2365,5 +2418,48 @@ mod tests {
             assert!(crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()).is_null());
         });
         assert_eq!(crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()), env_ptr);
+    }
+
+    #[test]
+    fn alone_audited_captures_pre_branch_store_and_paths() {
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let x = BindId::new();
+        let y = BindId::new();
+        let z = BindId::new();
+        let same_cell = BindId::new();
+        let new_cell = BindId::new();
+        let mut ctx = state.view();
+        ctx.rt.store_insert(x, TagValue::stale(Value::I64(1)));
+        ctx.rt.set_ref_path(same_cell, RefPath::At(x, Path::default()));
+
+        let (ret, audit) = alone_audited(&mut ctx, |ctx| {
+            ctx.rt.store_insert(x, TagValue::stale(Value::I64(2)));
+            ctx.event.variables.insert(x, TagValue::stale(Value::I64(2)));
+            ctx.rt.store_insert(y, TagValue::stale(Value::I64(10)));
+            ctx.rt.set_ref_path(same_cell, RefPath::At(x, Path::default()));
+            ctx.rt.set_ref_path(new_cell, RefPath::At(y, Path::default()));
+            ctx.rt.set_var(z, Value::I64(99));
+            42
+        });
+
+        assert_eq!(ret, 42);
+        assert_eq!(audit.effects.as_slice(), &["set_var"]);
+        assert_eq!(audit.own.len(), 1);
+        assert_eq!(audit.own[0].0, x);
+        assert_eq!(audit.own[0].1.clone().value(), Value::I64(2));
+        assert_eq!(
+            audit.own[0].2.as_ref().map(|t| t.clone().value()),
+            Some(Value::I64(1))
+        );
+        let dx = audit.store_deltas.iter().find(|(id, _, _)| *id == x).expect("x delta");
+        assert_eq!(dx.1.as_ref().map(|(t, _)| t.clone().value()), Some(Value::I64(1)));
+        assert_eq!(dx.2.as_ref().map(|(t, _)| t.clone().value()), Some(Value::I64(2)));
+        let dy = audit.store_deltas.iter().find(|(id, _, _)| *id == y).expect("y delta");
+        assert!(dy.1.is_none());
+        assert_eq!(dy.2.as_ref().map(|(t, _)| t.clone().value()), Some(Value::I64(10)));
+        assert_eq!(audit.paths_changed.as_slice(), &[new_cell]);
+        assert_eq!(ctx.rt.store_value(&x), Some(Value::I64(2)));
+        assert_eq!(ctx.rt.store_value(&y), Some(Value::I64(10)));
+        assert_eq!(ctx.rt.ref_path(&new_cell), Some(&RefPath::At(y, Path::default())));
     }
 }

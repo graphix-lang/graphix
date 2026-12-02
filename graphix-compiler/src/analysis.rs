@@ -177,8 +177,8 @@ fn walk_static_graph<'a>(
                 NodeView::Block(b) if b.children.len() > 1 => {
                     return graph.blocks.push((&b.children, &b.catches, &b.runs));
                 }
-                NodeView::Module(m) if m.nodes.len() > 1 => {
-                    return graph.blocks.push((&m.nodes, &m.catches, &m.runs));
+                NodeView::Module(m) if m.nodes().len() > 1 => {
+                    return graph.blocks.push((m.nodes(), m.catches(), m.runs()));
                 }
                 NodeView::ForkControl(f) if matches!(f.kind, ForkKind::Parallel(_)) => {
                     return graph.parallels.push(f);
@@ -542,9 +542,6 @@ fn walked_call<'a>(
         }
         let mut callees: LPooled<Vec<(&'a Node, Option<&'a Expr>)>> = LPooled::take();
         fusion::for_each_emitted_node(body, &mut |n| match n.view() {
-            NodeView::FusedKernel(k) => {
-                callees.extend(k.feeders().iter().map(|f| (f, by)))
-            }
             NodeView::CallSite(cs) => {
                 let Some(ApplyView::Lambda(g)) = cs.resolved_apply() else { return };
                 let call = by.or_else(|| written(cs.spec()));
@@ -1969,9 +1966,6 @@ fn arm_sleeps(ctx: &CompileCtx, node: &Node, sleeps: &mut bool) {
             NodeView::FusedKernel(k) => {
                 let f = k.facts();
                 *sleeps = f.raises || f.recurses || f.io;
-                for feeder in k.feeders() {
-                    arm_sleeps(ctx, feeder, &mut *sleeps)
-                }
             }
             _ => {
                 let facts = node_facts(n, OwnTargets::All, &mut |cs| {
@@ -2212,11 +2206,6 @@ fn local_summary(
 ) {
     fusion::for_each_node(n, &mut |x| {
         own_access(x, current, graph, ctx, detail, s, callees);
-        if let NodeView::FusedKernel(k) = x.view() {
-            k.feeders()
-                .iter()
-                .for_each(|f| local_summary(f, None, graph, ctx, detail, s, callees))
-        }
     })
 }
 
@@ -2261,10 +2250,18 @@ fn own_access(
                 s.reads.ids.insert(r.id);
             }
         }
-        // through the core-trait impls its region may run
+        // through the core-trait impls its region may run, and bare Ref feeders
+        // that `fusion::for_each_child` omits
         NodeView::FusedKernel(k) => {
             if k.facts().hooks {
                 s.opaque()
+            }
+            if ids {
+                for f in k.feeders() {
+                    if let NodeView::Ref(r) = f.view() {
+                        s.reads.ids.insert(r.id);
+                    }
+                }
             }
         }
         NodeView::Connect(c) => {
