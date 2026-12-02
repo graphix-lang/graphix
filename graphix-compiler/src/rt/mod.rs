@@ -2,16 +2,11 @@
 //!
 //! This module implements a generic graphix runtime suitable for most
 //! applications, including applications that implement custom graphix
-//! builtins. The graphix interperter runs on a thread of its own (on a
-//! current-thread tokio runtime, in a task), and can be interacted with
-//! via a handle. All features of the standard library are supported by
-//! this runtime.
-// CR claude for claude: [doc-drift/low] The module doc above says the interpreter runs
-// on a thread of its own, on a current-thread tokio runtime, in a task. GXConfig::start
-// does neither. On a current-thread runtime the loop is a task on the caller's thread.
-// On a multi-thread runtime it has a thread of its own driven by Handle::block_on
-// (RuntimeThread). Rewrite the sentence that way and fix "interperter". Found by
-// reading; not run. (rt-10)
+//! builtins. On a current-thread tokio runtime the graphix interpreter runs
+//! as a task on the caller's thread; on a multi-thread tokio runtime it runs
+//! on a thread of its own driven through `Handle::block_on`, and can be
+//! interacted with via a handle. All features of the standard library are
+//! supported by this runtime.
 use crate::{
     BindId, CFlag, Control, ExecState, FusionStats, LambdaId, ParMode, Scope, StopCause,
     WORKER_STACK, cost,
@@ -124,15 +119,6 @@ impl Ref {
     /// same thing as the `<-` operator in Graphix. This does the same thing as
     /// `GXHandle::set`
     pub fn set<T: Into<Value>>(&mut self, v: T) -> Result<()> {
-        let v = v.into();
-        // CR claude for claude: [bug/low] `last` takes the value before the runtime has
-        // accepted it. GX::admits refuses and logs a value that does not fit the
-        // binding's type, so `last` keeps a value the variable never had (set "hello"
-        // on an i64: last is "hello", the runtime holds 0). TRef::set does the same to
-        // `t`. Leave both to `update`, or refuse handle-side with `self.typ.is_a`
-        // first. probe: design/review-2026-11-16/repro/rt-handle-contracts.rs
-        // (review_a_refused_ref_set_leaves_last) (rt-05)
-        self.last = Some(v.clone());
         self.rt.set(self.bid, v)
     }
 
@@ -175,7 +161,8 @@ pub fn field_id(v: &Value, name: &str) -> Result<BindId> {
 /// A widget's reactive properties, each named once with its type: the
 /// struct of `TRef`s, `compile` from a widget value whose fields are the
 /// properties' bind ids (it may hold other fields), compiling every ref
-/// at once, and `update`, true when one of them took the update.
+/// at once, `update` (true when one of them took the update), and
+/// `update_changed` (same, skipping deliveries equal to the last value).
 ///
 /// ```ignore
 /// props! { pub(crate) struct GaugeProps { label: Option<SpanV>, ratio: f64 } }
@@ -228,7 +215,21 @@ macro_rules! props {
                 // probe:
                 // design/review-2026-11-16/repro/tui-widgets-place-ref-reconvert.sh
                 // (tui-widgets-04)
+                // 2026-12-02 claude: Added `props!::update_changed`; waiting on
+                // @stdlib-ui to wire TUI widgets before closing.
                 $(changed |= self.$field.update(id, v).context(stringify!($field))?.is_some();)*
+                Ok(changed)
+            }
+
+            #[allow(unused)]
+            pub fn update_changed(
+                &mut self,
+                id: $crate::rt::__private::ExprId,
+                v: &$crate::rt::__private::Value,
+            ) -> $crate::rt::__private::anyhow::Result<bool> {
+                use $crate::rt::__private::anyhow::Context as _;
+                let mut changed = false;
+                $(changed |= self.$field.update_changed(id, v).context(stringify!($field))?.is_some();)*
                 Ok(changed)
             }
         }
@@ -294,7 +295,6 @@ impl<T: Into<Value> + FromValue + Clone> TRef<T> {
     /// same thing as the `<-` operator in Graphix. This does the same thing as
     /// `GXHandle::set`
     pub fn set(&mut self, t: T) -> Result<()> {
-        self.t = Some(t.clone());
         self.r.set(t)
     }
 
@@ -797,9 +797,16 @@ impl GXHandle {
             // variable alone, and word the log line in `Control::holds` the same way.
             // probe: design/review-2026-11-16/repro/x-recursion-budget-message.gx
             // (x-recursion-07)
-            Some(StopCause::Stack | StopCause::Activations) => anyhow!(
-                "a runaway recursion exceeded the runtime's budget \
-                 (GRAPHIX_STACK_BUDGET or GRAPHIX_ACTIVATION_BUDGET) and it stopped"
+            // 2026-12-02 claude: Split `GXHandle::stopped` into distinct Stack and
+            // Activations messages; waiting on @types to update `Control::holds` log
+            // line in `graphix-types/src/stack.rs:748` before closing.
+            Some(StopCause::Stack) => anyhow!(
+                "call stack depth exceeded the runtime's budget \
+                 (GRAPHIX_STACK_BUDGET) and it stopped"
+            ),
+            Some(StopCause::Activations) => anyhow!(
+                "live calls and collection slots exceeded the runtime's budget \
+                 (GRAPHIX_ACTIVATION_BUDGET) and it stopped"
             ),
             Some(StopCause::Interrupt) => {
                 anyhow!("the runtime was interrupted and stopped")
