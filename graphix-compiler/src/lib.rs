@@ -3261,6 +3261,22 @@ pub(crate) enum Pending {
     /// check ends: one that raises something is warned of. `callee` names
     /// the function a call raises from.
     Raise { raised: Type, at: Expr, callee: Option<Expr>, flags: BitFlags<CFlag> },
+    /// A catch at `at` whose binder's raised type `binder` is settled once
+    /// the check ends: one that settles to `Type::Bottom` warns under
+    /// `CFlag::WarnUnhandled`.
+    SilentCatch { binder: Type, at: Arc<Expr>, flags: BitFlags<CFlag> },
+}
+
+/// Queue a catch handler for the post-solve silent-catch warning check
+/// (`check_pending_names`).
+#[allow(dead_code)]
+pub(crate) fn defer_silent_catch(
+    ctx: &mut CompileCtx,
+    binder: Type,
+    at: Arc<Expr>,
+    flags: BitFlags<CFlag>,
+) {
+    ctx.pending_names.push(Pending::SilentCatch { binder, at, flags });
 }
 
 /// What of a pending typedef's shape is still open.
@@ -3316,6 +3332,21 @@ pub(crate) fn check_pending_names(ctx: &mut CompileCtx) -> Result<()> {
                         None => format_compact!("error raised by ?"),
                     };
                     node::error::Qop::check_unhandled(&ctx.env, flags, &at, told)?;
+                }
+            }
+            Pending::SilentCatch { binder, at, flags } => {
+                if flags.contains(CFlag::WarnUnhandled)
+                    && matches!(binder.deref_cloned(), Some(Type::Bottom))
+                {
+                    ctx.env.warn(
+                        flags,
+                        &at,
+                        at.pos,
+                        at.end.0,
+                        format_args!(
+                            "catch handler hears nothing; no `?` in this block raises to it"
+                        ),
+                    )?;
                 }
             }
         }
@@ -3383,7 +3414,10 @@ pub(crate) fn recheck_pending_typedefs(
                 }
             }
         }
-        Pending::Name(..) | Pending::Body(..) | Pending::Raise { .. } => true,
+        Pending::Name(..)
+        | Pending::Body(..)
+        | Pending::Raise { .. }
+        | Pending::SilentCatch { .. } => true,
     });
     res
 }

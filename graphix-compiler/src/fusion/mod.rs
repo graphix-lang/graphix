@@ -1803,21 +1803,23 @@ pub(crate) fn fuse_each<'a>(
         })
         .collect();
     drop(emission);
-    let cx = crate::typ::tvar::TaskContext::current();
+    let control = ctx.control.clone();
+    let control = &*control;
+    let tokio = tokio::runtime::Handle::try_current().ok();
+    let live = crate::branch::Live::start(control, work.len());
     let mut results: Vec<(usize, anyhow::Result<()>)> = Vec::new();
-    ctx.control.eval_pool().expect("a pool before forking").map(
-        &mut work,
-        &mut results,
-        |(i, n, task)| {
-            let _cx = cx.clone().enter();
-            (
-                *i,
-                task.run_task(|task| {
-                    TypeMemo::enter(memo.clone(), || visit(n, Some(true), task))
-                }),
-            )
-        },
-    );
+    crate::branch::on_pool(control, |pool| {
+        pool.map(&mut work, &mut results, |(i, n, task)| {
+            crate::branch::as_part(control, tokio.as_ref(), &live, || {
+                (
+                    *i,
+                    task.run_task(|task| {
+                        TypeMemo::enter(memo.clone(), || visit(n, Some(true), task))
+                    }),
+                )
+            })
+        })
+    });
     for (_, _, task) in work.drain(..) {
         task.attr_census.lock().clear();
         ctx.join(task);
