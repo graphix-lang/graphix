@@ -931,3 +931,75 @@ run!(
     refused("trait Sh used as a type above its declaration");
     FuseExpect::None
 );
+
+run!(
+    bare_trait_above_decl_names_trait,
+    r#"{
+        let x: Sh = 1;
+        trait Sh { val show: fn(self) -> string };
+        impl Sh for i64 { let show = |i| "i" };
+        x
+    }"#,
+    refused("trait Sh used as a type above its declaration");
+    FuseExpect::None
+);
+
+run!(
+    fused_map_literal_uses_shared_build_map,
+    r#"{
+        let f = |a: i64, b: i64| #[native] {
+            let m = { "k" => a, "k" => b, "other" => a + b };
+            (m{"k"}$, m{"other"}$)
+        };
+        f(10, 25)
+    }"#,
+    prints("[i64:25, i64:35]");
+    FuseExpect::Jit
+);
+
+run!(
+    fused_parametric_abstract_construct_shares_params_key,
+    r#"{
+        type Wrap<'a> = Abstract<'a>;
+        let f = |xs: Array<i64>| #[native] {
+            let ws = array::map(xs, |x| Wrap(x));
+            (ws[0]$ == Wrap(1), ws[0]$ == ws[1]$, ws[2]$ == Wrap(3))
+        };
+        f([1, 2, 3])
+    }"#,
+    prints("[true, false, true]");
+    FuseExpect::Jit
+);
+
+#[tokio::test]
+async fn warm_image_roundtrips_construct_site() -> Result<()> {
+    let program = r#"
+        type Wrap<'a> = Abstract<'a>;
+        let make = |x: i64| #[native] Wrap(x + 1);
+        (make(4) == Wrap(5), make(4) == Wrap(6))
+    "#;
+    let (tx, mut rx) = mpsc::channel(16);
+    let (reg_tx, _reg_rx) = oneshot::channel();
+    let (prog_tx, prog_rx) = oneshot::channel();
+    let cold_cfg = config(tx, crate::TEST_REGISTER, vec![], |_| {})?
+        .program(Load::Text(program.into()))
+        .registration(RegistrationImage::save(reg_tx))
+        .program_image(prog_tx);
+    let ctx = TestCtx::start(cold_cfg).await?;
+    let image = prog_rx.await??.image;
+    let compiled = ctx.rt.program().await?.expect("program compiled");
+    let cold = next_update(&ctx.rt, &mut rx, compiled.exprs.last().unwrap().id).await?;
+    ctx.shutdown().await;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let warm_cfg = config(tx, crate::TEST_REGISTER, vec![], |_| {})?
+        .registration(RegistrationImage::load(image));
+    let ctx = TestCtx::start(warm_cfg).await?;
+    assert!(ctx.rt.env_stats().await?.restored, "warm run must restore image");
+    let compiled = ctx.rt.program().await?.expect("program restored");
+    let warm = next_update(&ctx.rt, &mut rx, compiled.exprs.last().unwrap().id).await?;
+    assert_eq!(warm, cold);
+    assert_eq!(format_compact!("{warm}"), "[true, false]");
+    ctx.shutdown().await;
+    Ok(())
+}

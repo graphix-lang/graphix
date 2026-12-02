@@ -1484,13 +1484,11 @@ pub(crate) fn emit_construct_node(
 ) -> Result<CompiledExpr> {
     let cv = emit_owned_value_operand_node(cx, arg)?;
     // the type as Construct::update stores it: its params frozen
-    let typ_ptr =
-        cx.interned_type(&resolve_node_typ(cx.ctx, typ).frozen(cx.ctx.type_env))?;
-    let name_ptr = cx.interned_str(name)?;
-    let call = cx.call_helper(
-        "graphix_abstract_wrap",
-        &[typ_ptr, name_ptr, cv.disc, cv.payload],
+    let site = cx.interned_construct_site(
+        &resolve_node_typ(cx.ctx, typ).frozen(cx.ctx.type_env),
+        name,
     )?;
+    let call = cx.call_helper("graphix_abstract_wrap", &[site, cv.disc, cv.payload])?;
     let (rdisc, rpay) = (call[0], call[1]);
     let disc = propagate_flags(cx.b, rdisc, &[cv.disc]);
     Ok(CompiledExpr::new(disc, rpay))

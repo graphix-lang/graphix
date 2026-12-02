@@ -10,9 +10,9 @@ compile_error!("graphix supports little-endian targets only");
 pub use graphix_types::{
     AbstractTypeRegistry, BindId, CFlag, LambdaId, LambdaInstanceId, LibState, MINT_BASE,
     PrintFlag, SourcePosition, abstract_value, arg, block_component, dbg_flag, defetyp,
-    env, err, errf, expr, format_with_flags, ide, is_block_component, is_do_block,
-    is_fn_block, is_lowered, is_method_block, list, mod_root, place_component, reference,
-    rep, shared_map, tracked, typ, valarray_of,
+    env, err, errf, expr, format_with_flags, ide, is_block_component, is_fn_block,
+    is_lowered, is_method_block, list, mod_root, place_component, reference, rep,
+    shared_map, tracked, typ, valarray_of,
 };
 pub(crate) use graphix_types::{
     AddrMap, AddrSet, CAST_ERR, CAST_ERR_TAG, Restore, profile, stack,
@@ -3088,9 +3088,10 @@ fn check_and_fuse_inner(
     ctx.env.seed_typedef_refs();
     let _audit = typ::bounds::Build::begin();
     let p = profile::phase(Phase::Typecheck1);
-    if let Err(e) = node.typecheck1(ctx) {
-        return Err(e);
-    }
+    node::lambda::elab_audit::enter();
+    let res = node.typecheck1(ctx);
+    node::lambda::elab_audit::leave(0, "typecheck1", node.spec(), &res);
+    res?;
     drop(p);
     info!("typecheck time {:?}", st.elapsed());
     let tail_loops = analysis::analyze(node, ctx)?;

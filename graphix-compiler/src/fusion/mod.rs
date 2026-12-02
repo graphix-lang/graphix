@@ -1126,7 +1126,8 @@ pub(crate) fn for_each_tail_leaf<'a>(
 
 /// Visit `node` and every reachable descendant, pre-order. The
 /// `NodeView` match is exhaustive on purpose. Lambda bodies are not
-/// descended (a body compiles per call site) and `FusedKernel` is opaque.
+/// descended (a body compiles per call site) and `FusedKernel` descends
+/// into its non-`Ref` feeders.
 pub(crate) fn for_each_node<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     crate::stack::ensure_sufficient(|| for_each_node_inner(node, f))
 }

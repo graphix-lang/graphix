@@ -40,7 +40,7 @@ use super::{
         StateWord, TruncAnchor, TruncLeaf, TruncRec, freeze_node_typ,
     },
     nodes::{emit_owned_value_operand_node, narrow_value_to_composite},
-    record::{EmitConst, KernelConst, KernelType},
+    record::{ConstructSite, EmitConst, KernelConst, KernelType},
     scalar::scalar_to_payload_i64,
 };
 
@@ -937,6 +937,19 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     /// The address of a cast site's destination type.
     pub fn interned_type(&mut self, t: &Type) -> Result<ClifValue> {
         self.const_ptr(KernelConst::Type(Box::new(KernelType::new(t))))
+    }
+
+    /// The address of an abstract construction site (`T(v)`), sharing one
+    /// parameter-key cell across values minted by this site.
+    pub(crate) fn interned_construct_site(
+        &mut self,
+        t: &Type,
+        name: &ArcStr,
+    ) -> Result<ClifValue> {
+        self.const_ptr(KernelConst::ConstructSite(Box::new(ConstructSite::new(
+            t,
+            name.clone(),
+        ))))
     }
 
     /// The address of a handler-ful `?` site, the delivery drain's key

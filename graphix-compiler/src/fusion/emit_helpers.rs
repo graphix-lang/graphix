@@ -17,15 +17,18 @@
 
 use crate::{
     FastFn, Tag,
-    fusion::kernel_abi::{
-        ActivationLayout, KEY_FREE, KEY_LIVE, KEY_SPENT, KEY_STRIDE, SiteLeaf,
+    fusion::{
+        emit::ConstructSite,
+        kernel_abi::{
+            ActivationLayout, KEY_FREE, KEY_LIVE, KEY_SPENT, KEY_STRIDE, SiteLeaf,
+        },
     },
     node::{
         array::{array_index, array_slice, index_i64, value_index},
         collection::{self, Flavor},
         error::{QopSite, report_failure, report_ignored, unhandled_msg},
         list,
-        map::map_get,
+        map::{build_map, map_get},
         op::{ArithOp, arith, neg},
     },
     rep,
@@ -907,25 +910,30 @@ fn graphix_value_clone_from_static(ptr: *const Value) -> TagValue {
     TagValue::fired(unsafe { (*ptr).clone() })
 }
 
-/// The abstract constructor `T(v)`: box `tv` under the abstract type
-/// `typ` (a `Type::Abstract` constant of the kernel's record). Consumes
-/// `tv`. A bottom `tv` stays the placeholder: a value of `T` built from
-/// one would reach `T`'s core-trait impls, which run only on values that
-/// exist.
-fn graphix_abstract_wrap(
-    typ: *const Type,
-    name: *const arcstr::ArcStr,
-    tv: TagValue,
-) -> TagValue {
+/// The abstract constructor `T(v)`: box `tv` under the abstract type of
+/// `site` (a `ConstructSite` constant of the kernel's record, sharing
+/// one regular-tree parameter key cell across values minted at this
+/// site). Consumes `tv`. A bottom `tv` stays the placeholder: a value of
+/// `T` built from one would reach `T`'s core-trait impls, which run only
+/// on values that exist.
+fn graphix_abstract_wrap(site: *const ConstructSite, tv: TagValue) -> TagValue {
     if tv.is_bottom() {
         return tv;
     }
-    let name = unsafe { (*name).clone() };
-    let (id, params) = match unsafe { &*typ } {
+    let site = unsafe { &*site };
+    let (id, params) = match &site.typ.typ {
         Type::Abstract { id, params } => (*id, params.clone()),
-        t => panic!("graphix_abstract_wrap: {t} is not an abstract type — JIT codegen bug"),
+        t => {
+            panic!("graphix_abstract_wrap: {t} is not an abstract type — JIT codegen bug")
+        }
     };
-    TagValue::fired(crate::abstract_value::wrap(id, name, params, tv.value()))
+    TagValue::fired(crate::abstract_value::wrap_with_key(
+        id,
+        site.name.clone(),
+        params,
+        site.params_key.clone(),
+        tv.value(),
+    ))
 }
 
 fn graphix_abstract_get_arcstr(tv: ManuallyDrop<TagValue>) -> u64 {
@@ -1798,23 +1806,12 @@ fn graphix_list_finalize(buf: *mut LPooled<Vec<Value>>) -> TagValue {
 /// trait's under the kernel's loaned hooks.
 fn graphix_map_finalize(buf: *mut LPooled<Vec<Value>>, check_keys: u64) -> TagValue {
     let map = guard_panic(TagValue::phantom(), || {
-        let mut m = netidx_value::Map::new();
-        let mut entries = unsafe { (*buf).drain(..) };
-        // CR claude for claude: [structure/low] This loop is MapNew::update's
-        // (node/map.rs) line for line: pairs taken in written order, a refused key
-        // making the whole literal bottom, insert_cow so a later key wins. The two
-        // engines must agree bit-for-bit here, and map_get and pairs_to_map already
-        // live once in the node-walk for exactly that reason. Move the loop into
-        // node/map.rs as one shared function (an entries iterator and check_keys in,
-        // Option<Value> out) and call it from both. Found by reading; not run.
-        // (f-helpers-03)
-        while let (Some(k), Some(v)) = (entries.next(), entries.next()) {
-            if check_keys != 0 && !crate::node::coretraits::ordered(&k) {
-                return TagValue::phantom();
-            }
-            m.insert_cow(k, v);
+        let mut drained = unsafe { (*buf).drain(..) };
+        let entries = std::iter::from_fn(|| Some((drained.next()?, drained.next()?)));
+        match build_map(entries, check_keys != 0, None) {
+            Some(v) => TagValue::fired(v),
+            None => TagValue::phantom(),
         }
-        TagValue::fired(Value::Map(m))
     });
     unsafe { buf_give(buf) };
     map
@@ -1944,7 +1941,7 @@ pub(crate) unsafe fn free_self_block_tree(root: u64, layout: &ActivationLayout) 
         }
         let v = unsafe { Box::from_raw(p as *mut Vec<u64>) };
         freed += 1;
-        crate::stack::record_self_blocks(-1);
+        crate::stack::self_block_freed();
         let word = |rel: u32| v.get(rel as usize).copied().unwrap_or(0);
         for a in l.anchors.iter() {
             unsafe {
@@ -2467,7 +2464,7 @@ fn graphix_site_child_block(
     if *word == 0 {
         // Index `words`, past the emitted layout, holds the generation stamp.
         *word = Box::into_raw(Box::new(vec![0u64; words + 1])) as u64;
-        crate::stack::record_self_blocks(1);
+        crate::stack::self_block_born();
         SELF_BLOCK_MADE.set(SELF_BLOCK_MADE.get() + 1);
     }
     let v = unsafe { &mut *(*word as *mut Vec<u64>) };

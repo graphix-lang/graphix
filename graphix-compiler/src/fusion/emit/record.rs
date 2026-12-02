@@ -6,6 +6,7 @@
 
 use crate::{
     FastCall, FastFn, TypedFastFn,
+    abstract_value::ParamsKey,
     cost::LoopSite,
     expr::{Expr, ExprId},
     fusion::{
@@ -28,7 +29,10 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::Value;
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
-use std::{fmt, sync::atomic::AtomicBool};
+use std::{
+    fmt,
+    sync::{OnceLock, atomic::AtomicBool},
+};
 use triomphe::Arc;
 
 /// The addresses the module resolves imported constant symbols to,
@@ -90,6 +94,23 @@ pub enum KernelConst {
     LoopSite(Arc<LoopSite>),
     /// A select's coverage-hole report, said once per site.
     NoMatchSite(Box<NoMatchSite>),
+    /// An abstract construction site (`T(v)`), sharing one `ParamsKey` cell.
+    ConstructSite(Box<ConstructSite>),
+}
+
+/// One abstract construction site (`T(v)`): its frozen `Type::Abstract`,
+/// its display name, and the shared regular-tree parameter key cell so
+/// values minted at this site compute their key once.
+pub(crate) struct ConstructSite {
+    pub(crate) typ: KernelType,
+    pub(crate) name: ArcStr,
+    pub(crate) params_key: ParamsKey,
+}
+
+impl ConstructSite {
+    pub(crate) fn new(typ: &Type, name: ArcStr) -> Self {
+        Self { typ: KernelType::new(typ), name, params_key: Arc::new(OnceLock::new()) }
+    }
 }
 
 /// Where a fused select matched no arm, and whether that was said.
@@ -122,6 +143,7 @@ impl KernelConst {
             }
             KernelConst::LoopSite(l) => Arc::as_ptr(l) as usize,
             KernelConst::NoMatchSite(b) => &**b as *const NoMatchSite as usize,
+            KernelConst::ConstructSite(b) => &**b as *const ConstructSite as usize,
         }
     }
 
@@ -286,6 +308,7 @@ mod tag {
     pub const LOOP_SITE: u8 = 9;
     pub const IO_SITE: u8 = 10;
     pub const NO_MATCH_SITE: u8 = 11;
+    pub const CONSTRUCT_SITE: u8 = 12;
 
     pub const HELPER: u8 = 0;
     pub const CALLEE: u8 = 1;
@@ -479,6 +502,9 @@ impl Pack for KernelConst {
             | KernelConst::SiteBlockWords
             | KernelConst::LoopSite(_) => 0,
             KernelConst::NoMatchSite(s) => s.spec.encoded_len(),
+            KernelConst::ConstructSite(s) => {
+                s.typ.typ.encoded_len() + s.name.encoded_len()
+            }
             KernelConst::SiteLeaf(l) => kernel_abi::site_leaf_len(l),
         }
     }
@@ -528,6 +554,11 @@ impl Pack for KernelConst {
             KernelConst::NoMatchSite(s) => {
                 buf.put_u8(tag::NO_MATCH_SITE);
                 s.spec.encode(buf)
+            }
+            KernelConst::ConstructSite(s) => {
+                buf.put_u8(tag::CONSTRUCT_SITE);
+                s.typ.typ.encode(buf)?;
+                s.name.encode(buf)
             }
         }
     }
@@ -579,6 +610,11 @@ impl Pack for KernelConst {
             tag::NO_MATCH_SITE => KernelConst::NoMatchSite(Box::new(NoMatchSite::new(
                 Arc::new(Expr::decode(buf)?),
             ))),
+            tag::CONSTRUCT_SITE => {
+                let typ = Type::decode(buf)?;
+                let name = ArcStr::decode(buf)?;
+                KernelConst::ConstructSite(Box::new(ConstructSite::new(&typ, name)))
+            }
             _ => return Err(PackError::UnknownTag),
         })
     }
