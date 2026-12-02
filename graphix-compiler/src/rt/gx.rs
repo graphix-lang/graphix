@@ -1,12 +1,7 @@
-use crate::{JitUnavailable, ProgramImage, RegistrationImage};
-use anyhow::{Context, Result, anyhow, bail};
-use arcstr::ArcStr;
-use bytes::Bytes;
-use enumflags2::BitFlags;
-use futures::{FutureExt, Stream, StreamExt, stream::SelectAll};
-use graphix_compiler::{
+use crate::rt::{JitUnavailable, ProgramImage, RegistrationImage};
+use crate::{
     BindId, CFlag, CustomBuiltinType, ExecState, FAILURE_TARGET, FusionStats, Late, Node,
-    Rt, Saved, Scope, TagValue, View, WriteTarget, diagnostic_site,
+    Saved, Scope, TagValue, View, WriteTarget, diagnostic_site,
     expr::{
         self, Expr, ExprId, ExprKind, Load, ModPath, Origin, Probes, ResolverRef,
         Resolvers, RootFile, Sig, Source, join_in_order,
@@ -22,6 +17,11 @@ use graphix_compiler::{
     shown_type,
     typ::{FnType, Type, tvar::current_level},
 };
+use anyhow::{Context, Result, anyhow, bail};
+use arcstr::ArcStr;
+use bytes::Bytes;
+use enumflags2::BitFlags;
+use futures::{FutureExt, Stream, StreamExt, stream::SelectAll};
 use log::{debug, error, info, warn};
 use netidx_value::{ValArray, Value};
 use nohash::IntMap;
@@ -50,9 +50,9 @@ use tokio::{
 };
 use triomphe::Arc;
 
-use crate::{
-    Callable, CallableId, CompExp, CompRes, GXConfig, GXEvent, GXHandle, GXRt, Ref,
-    Settle, ToGX, TraceEvent, TraceSegment, rt::Via,
+use crate::rt::{
+    Callable, CallableId, CompExp, CompRes, GXConfig, GXEvent, GXHandle, Ref, Settle,
+    ToGX, TraceEvent, TraceSegment, gxrt::Via,
 };
 
 static TRACE_EVENTS: std::sync::LazyLock<Pool<Vec<TraceEvent>>> =
@@ -363,8 +363,8 @@ impl<N> Roots<N> {
 pub(crate) mod debug;
 
 pub(super) struct GX {
-    ctx: ExecState<GXRt>,
-    nodes: Roots<Node<GXRt>>,
+    ctx: ExecState,
+    nodes: Roots<Node>,
     callables: IntMap<CallableId, CallableInt>,
     /// Calls whose arguments have not landed, oldest first: a call is
     /// made in the cycle its first argument is delivered, which a write
@@ -428,7 +428,7 @@ impl GX {
 
     pub(super) async fn new(mut cfg: GXConfig) -> Result<Self> {
         let st_new = Instant::now();
-        cfg.resolvers.extend(crate::search_path(
+        cfg.resolvers.extend(crate::rt::search_path(
             &cfg.resolver_factories,
             &mut cfg.ctx.libstate,
             None,
@@ -547,7 +547,7 @@ impl GX {
     }
 
     fn registration_image(&self) -> Result<Bytes> {
-        let nodes: Vec<(ExprId, &Node<GXRt>)> = self.nodes.iter().collect();
+        let nodes: Vec<(ExprId, &Node)> = self.nodes.iter().collect();
         self.ctx
             .write_registration(
                 &nodes,
@@ -581,7 +581,7 @@ impl GX {
     /// `batch`.
     fn update_nodes(&mut self, batch: &mut GPooled<Vec<GXEvent>>) {
         // the scheduled roots past `after`, the next last; a root's update
-        // may schedule a later one this cycle (`Rt::notify_set`)
+        // may schedule a later one this cycle (`GXRt::notify_set`)
         let scheduled = |gx: &Self, after: Option<u64>| {
             let mut due: LPooled<Vec<(u64, bool)>> = gx
                 .ctx
@@ -771,7 +771,7 @@ impl GX {
             || !self.ctx.event.variables.is_empty()
             || !self.ctx.event.custom.lock().is_empty();
         let control = self.ctx.control.clone();
-        graphix_compiler::with_control(&control, || {
+        crate::with_control(&control, || {
             self.update_nodes(&mut batch);
             if !quiet {
                 for (answer, v) in self.held_answers.drain(..) {
@@ -987,7 +987,7 @@ impl GX {
                 }
             }
         };
-        self.ctx.view().deliver(id, TagValue::fired(v), graphix_compiler::Notify::Roots)
+        self.ctx.view().deliver(id, TagValue::fired(v), crate::Notify::Roots)
     }
 
     /// `id`'s delivery this cycle, or its wait behind what `id` has waiting
@@ -1108,14 +1108,11 @@ impl GX {
                     let outcome = self
                         .nodes
                         .get(&id)
-                        .map(|n| graphix_compiler::node_shape::match_node(n, &spec));
+                        .map(|n| crate::node_shape::match_node(n, &spec));
                     let _ = res.send(outcome);
                 }
                 ToGX::DescribeShape { id, res } => {
-                    let desc = self
-                        .nodes
-                        .get(&id)
-                        .map(graphix_compiler::node_shape::describe_node);
+                    let desc = self.nodes.get(&id).map(crate::node_shape::describe_node);
                     let _ = res.send(desc);
                 }
                 // the root's owner deletes the program: it is handed out once
@@ -1144,7 +1141,7 @@ impl GX {
                         .values()
                         .map(|m| m.iter().map(|(_, n)| n as usize).sum::<usize>())
                         .sum();
-                    let _ = res.send(crate::EnvStats {
+                    let _ = res.send(crate::rt::EnvStats {
                         by_id_len,
                         ref_var_keys,
                         ref_var_total,
@@ -1216,14 +1213,10 @@ impl GX {
         self.ctx.batch_connect_targets.clear();
         let mut nodes: LPooled<Vec<_>> = LPooled::take();
         for e in exprs.iter() {
-            let (n, advanced) = graphix_compiler::compile_stmt(
-                &mut self.ctx.view(),
-                flags,
-                &self.scope,
-                e.clone(),
-            )
-            .with_context(|| format!("compiling root expression {e}"))
-            .with_context(|| ori.clone())?;
+            let (n, advanced) =
+                crate::compile_stmt(&mut self.ctx.view(), flags, &self.scope, e.clone())
+                    .with_context(|| format!("compiling root expression {e}"))
+                    .with_context(|| ori.clone())?;
             self.scope = advanced;
             nodes.push(n);
         }
@@ -1250,7 +1243,7 @@ impl GX {
         let mut nodes: LPooled<Vec<_>> = LPooled::take();
         let mut failed = None;
         for e in exprs.iter() {
-            let stmt = graphix_compiler::compile_stmt(
+            let stmt = crate::compile_stmt(
                 &mut self.ctx.view(),
                 self.flags,
                 &self.scope,
@@ -1340,7 +1333,7 @@ impl GX {
         resolver_override: Option<Vec<ResolverRef>>,
         initial_scope: Option<ArcStr>,
         expr_types: bool,
-    ) -> Result<crate::CheckResult> {
+    ) -> Result<crate::rt::CheckResult> {
         let env = self.ctx.env.clone();
         let load = self.ctx.env.block_types.next_load();
         // a check runs nothing: everything it compiled is rolled back
@@ -1352,7 +1345,7 @@ impl GX {
             Some(v) => std::sync::Arc::from(v),
             None => self.resolvers.clone(),
         };
-        let mut nodes: LPooled<Vec<Node<GXRt>>> = LPooled::take();
+        let mut nodes: LPooled<Vec<Node>> = LPooled::take();
         let go = async {
             let st = Instant::now();
             // A package root is the body of `mod <package>`, recompiled
@@ -1415,7 +1408,7 @@ impl GX {
             };
             let res = match as_module {
                 true => exprs.iter().try_for_each(|e| {
-                    let (n, _) = graphix_compiler::compile_stmt(
+                    let (n, _) = crate::compile_stmt(
                         &mut self.ctx.view(),
                         flags,
                         &Scope::root(),
@@ -1428,7 +1421,7 @@ impl GX {
                 false => {
                     let stmts = Arc::from_iter(exprs.iter().cloned());
                     let spec = wrap_file_in_block(stmts.clone(), Arc::new(ori.clone()));
-                    graphix_compiler::compile_script(
+                    crate::compile_script(
                         &mut self.ctx.view(),
                         flags,
                         &Scope::root(),
@@ -1452,12 +1445,12 @@ impl GX {
                 Some(ide) => mem::replace(&mut *ide.lock(), Ide::new()),
             };
             if expr_types {
-                graphix_compiler::record_expr_types(&nodes, &mut ide.expr_types);
+                crate::record_expr_types(&nodes, &mut ide.expr_types);
             }
             for mut n in nodes.drain(..) {
                 n.delete(&mut self.ctx.view());
             }
-            Ok(crate::CheckResult { env, ide })
+            Ok(crate::rt::CheckResult { env, ide })
         };
         // a checker bug in one buffer must not end the runtime: the check
         // answers the panic and the session is put back
@@ -1494,7 +1487,7 @@ impl GX {
     /// went through, the check and the run alike.
     fn warn_unused_imports(
         &self,
-        since: &graphix_compiler::env::Env,
+        since: &crate::env::Env,
         flags: BitFlags<CFlag>,
     ) -> Result<()> {
         self.ctx.env.unused_imports_since(since).try_for_each(|(key, e)| {
@@ -1536,7 +1529,7 @@ impl GX {
         self.prune_static_resolution();
         self.ctx.batch_connect_targets.clear();
         let before = self.ctx.env.clone();
-        let mut n = graphix_compiler::compile_script(
+        let mut n = crate::compile_script(
             &mut self.ctx.view(),
             self.flags,
             &scope,
@@ -1556,9 +1549,8 @@ impl GX {
     }
 
     fn compile_callable(&mut self, v: Value, rt: GXHandle) -> Result<Callable> {
-        let lb = v
-            .downcast_ref::<LambdaDef<GXRt>>()
-            .ok_or_else(|| anyhow!("invalid lambda {v}"))?;
+        let lb =
+            v.downcast_ref::<LambdaDef>().ok_or_else(|| anyhow!("invalid lambda {v}"))?;
         let eid = ExprId::new();
         // the call's own instance: typing the argument references with the
         // definition's cells would merge this site's copy into them. A
@@ -1594,9 +1586,7 @@ impl GX {
         let fnode = genn::constant(v.clone(), Type::Fn(Arc::new(callee)));
         let mut n = genn::apply(fnode, Scope::root(), argn, &ftype, eid)?;
         self.ctx.view().open_compile_frame(eid);
-        if let Err(e) =
-            graphix_compiler::check_and_fuse(&mut self.ctx.view(), self.flags, &mut n)
-        {
+        if let Err(e) = crate::check_and_fuse(&mut self.ctx.view(), self.flags, &mut n) {
             let mut ctx = self.ctx.view();
             n.delete(&mut ctx);
             ctx.drop_deferred();
@@ -1643,7 +1633,7 @@ impl GX {
     ) -> Result<()> {
         let c =
             self.callables.get(&id).ok_or_else(|| anyhow!("unknown callable {id:?}"))?;
-        crate::check_args(&c.typ, &self.ctx.env, &args)?;
+        crate::rt::check_args(&c.typ, &self.ctx.env, &args)?;
         self.calls.push_back(CallInFlight {
             arg: c.args.first().copied(),
             expr: c.expr,

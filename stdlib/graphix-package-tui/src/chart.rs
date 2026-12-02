@@ -5,8 +5,8 @@ use super::{
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use graphix_compiler::rt::{GXHandle, Ref};
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;
@@ -95,7 +95,7 @@ struct HLConstraintsV {
     width: ConstraintV,
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct DatasetProps {
         graph_type: Option<GraphTypeV>,
         marker: Option<MarkerV>,
@@ -279,7 +279,7 @@ impl DatasetW {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         hidden_legend_constraints: Option<HLConstraintsV>,
         legend_position: Option<LegendPositionV>,

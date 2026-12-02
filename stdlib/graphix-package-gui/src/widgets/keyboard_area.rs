@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use arcstr::literal;
 use compact_str::format_compact;
 use futures::try_join;
+use graphix_compiler::rt::GXHandle;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::GXHandle;
 use iced_core::keyboard;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 

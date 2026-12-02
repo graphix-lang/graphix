@@ -9,7 +9,7 @@ use extended_notify::{
 use futures::{SinkExt, TryFutureExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
-    Rt, Scope, TagValue,
+    Scope, TagValue,
     effects::Effect,
     errf,
     expr::ExprId,
@@ -236,39 +236,39 @@ impl CreateWatcher {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for CreateWatcher {
+impl BuiltIn for CreateWatcher {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_watch_create::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _fntyp: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _args: &'c [Node<R>],
+        _args: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::with(None, None)))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let poll_interval = Pack::decode(buf)?;
         let batch_size = Pack::decode(buf)?;
         Ok(Box::new(Self::with(poll_interval, batch_size)))
     }
 }
 
-impl<R: Rt> Apply<R> for CreateWatcher {
+impl Apply for CreateWatcher {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.poll_interval.encode(buf)?;
         self.batch_size.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_watch_create::index as a;
         let (poll_interval, pi_fired) = seam_arg(ctx, &mut from[a::poll_interval]);
         let (batch_size, bs_fired) = seam_arg(ctx, &mut from[a::poll_batch_size]);
@@ -327,7 +327,7 @@ impl<R: Rt> Apply<R> for CreateWatcher {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 #[derive(Debug)]
@@ -351,33 +351,33 @@ impl WatchApply {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for WatchApply {
+impl BuiltIn for WatchApply {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_watch_watch::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::with(None, None)))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let interest = Pack::decode(buf)?;
         let path = Pack::decode(buf)?;
         Ok(Box::new(Self::with(interest, path)))
     }
 }
 
-impl<R: Rt> Apply<R> for WatchApply {
+impl Apply for WatchApply {
     /// `watcher_val` holds a live OS watcher.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.watcher_val.is_some() {
@@ -387,7 +387,7 @@ impl<R: Rt> Apply<R> for WatchApply {
         self.path.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // CR claude for eric: [bug/low] At the wake this update builds a new Watch over
         // the standing arguments and outputs it fired in the wake cycle itself. So
         // count(watch::watch(w, p)$) in an arm that sleeps and wakes goes from 1 to 2
@@ -446,7 +446,7 @@ impl<R: Rt> Apply<R> for WatchApply {
         self.out.ride()
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
         self.slept.set();
         self.interest = None;
@@ -534,26 +534,26 @@ pub(crate) struct WatchStream<K: WatchKind> {
     kind: PhantomData<K>,
 }
 
-impl<R: Rt, K: WatchKind> BuiltIn<R> for WatchStream<K> {
+impl<K: WatchKind> BuiltIn for WatchStream<K> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = K::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::with(RtVar::new(ctx, top_id), CachedVals::new(from))))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         let cached = CachedVals::image_decode(buf)?;
         Ok(Box::new(Self::with(var, cached)))
@@ -572,14 +572,14 @@ impl<K: WatchKind> WatchStream<K> {
         }
     }
 
-    fn unwatch<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn unwatch(&mut self, ctx: &mut ExecCtx<'_>) {
         for bid in self.bind_ids.drain(..) {
             ctx.unref_var(bid, self.var.top_id());
         }
     }
 }
 
-impl<R: Rt, K: WatchKind> Apply<R> for WatchStream<K> {
+impl<K: WatchKind> Apply for WatchStream<K> {
     /// `bind_ids` are registered watches on live OS watchers.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if !self.bind_ids.is_empty() {
@@ -589,7 +589,7 @@ impl<R: Rt, K: WatchKind> Apply<R> for WatchStream<K> {
         self.cached.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let invocation = self.cached.update(ctx, from);
         if let Invocation::Bottom { fresh } = invocation {
             return self.out.set_bottom(fresh);
@@ -623,14 +623,14 @@ impl<R: Rt, K: WatchKind> Apply<R> for WatchStream<K> {
         }
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
         self.unwatch(ctx);
         self.slept.set();
         self.var.remint(ctx);
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.unwatch(ctx);
         self.var.release(ctx);
     }

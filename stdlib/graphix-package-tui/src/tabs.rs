@@ -4,13 +4,13 @@ use super::{
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use graphix_compiler::rt::{GXHandle, Ref};
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{GXHandle, Ref};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::local::LPooled;
 use ratatui::{Frame, layout::Rect, widgets::Tabs};
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         divider: Option<SpanV>,
         highlight_style: Option<StyleV>,

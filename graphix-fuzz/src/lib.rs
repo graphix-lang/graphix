@@ -24,6 +24,7 @@ use ahash::AHashMap;
 use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
+use graphix_compiler::rt::{CompRes, GXConfigBuilder, GXEvent, RegistrationImage};
 use graphix_compiler::{
     FusionStats, ParMode, Scope,
     env::Env,
@@ -32,7 +33,6 @@ use graphix_compiler::{
 };
 use graphix_package::Package;
 use graphix_package_core::testing::{TestCtx, TestState, config};
-use graphix_rt::{CompRes, GXConfigBuilder, GXEvent, RegistrationImage};
 // CR claude for claude: [structure/low] The fuzzer depends on the networking `netidx`
 // crate only for these re-exports (here, schedule.rs, trace.rs); mutate.rs already uses
 // `netidx_value::Value`. Import `netidx_value::{Value, ValArray}` and drop `netidx`
@@ -541,7 +541,9 @@ async fn start_session(
     mode: Mode,
     registration: RegistrationImage,
     program: Option<graphix_compiler::expr::Load>,
-    program_image: Option<oneshot::Sender<anyhow::Result<graphix_rt::ProgramImage>>>,
+    program_image: Option<
+        oneshot::Sender<anyhow::Result<graphix_compiler::rt::ProgramImage>>,
+    >,
     limits: Limits,
     held: bool,
     timeout: Duration,
@@ -828,7 +830,7 @@ async fn drive_inner(
     // `sched.inputs()` and, on `Route::InLanguage`, `c.args()`, keyed by the owned
     // names, and run one loop over `sched.epochs` chained with `c.epochs`. Found by
     // reading; not run. (fuzz-lib-a-06)
-    let mut refs: AHashMap<&str, graphix_rt::Ref> = AHashMap::new();
+    let mut refs: AHashMap<&str, graphix_compiler::rt::Ref> = AHashMap::new();
     for (name, _) in sched.inputs() {
         let scope = input_scope(&compiled.env, &name);
         let path = graphix_compiler::expr::ModPath::from([name.as_str()]);
@@ -860,7 +862,8 @@ async fn drive_inner(
     if let Some(c) = spec {
         match route {
             Route::InLanguage => {
-                let mut arefs: AHashMap<String, graphix_rt::Ref> = AHashMap::new();
+                let mut arefs: AHashMap<String, graphix_compiler::rt::Ref> =
+                    AHashMap::new();
                 for (name, _) in c.args() {
                     let scope = input_scope(&compiled.env, &name);
                     let path = graphix_compiler::expr::ModPath::from([name.as_str()]);
@@ -1573,7 +1576,9 @@ async fn run_subject(
         None => no_image(),
         Some(irx) => match tokio::time::timeout(grace, irx).await {
             Ok(Ok(Ok(p))) => Ok(p.image),
-            Ok(Ok(Err(e))) if e.is::<graphix_rt::JitUnavailable>() => Err(NoImage::NoJit),
+            Ok(Ok(Err(e))) if e.is::<graphix_compiler::rt::JitUnavailable>() => {
+                Err(NoImage::NoJit)
+            }
             Ok(Ok(Err(e))) => Err(NoImage::Failed(format!("{e:#}"))),
             Ok(Err(_)) | Err(_) => no_image(),
         },
@@ -3967,7 +3972,7 @@ enum TmCheck {
     /// The check outlived its budget; the runtime is still busy with it.
     Hung,
     /// The check's answer.
-    Done(anyhow::Result<graphix_rt::CheckResult>),
+    Done(anyhow::Result<graphix_compiler::rt::CheckResult>),
 }
 
 /// Check `full` on `ctx`, recording its types when `types`.
@@ -8220,8 +8225,8 @@ mod tests {
 #[cfg(test)]
 mod trace_probes {
     use super::*;
+    use graphix_compiler::rt::{TraceEvent, TraceSegment};
     use graphix_compiler::{Scope, expr::ModPath};
-    use graphix_rt::{TraceEvent, TraceSegment};
 
     /// Drive one traced run: `trace_start`, compile (`prelude` top-level
     /// decls, then the `{ mod test; test::result }` wrap over `program`),

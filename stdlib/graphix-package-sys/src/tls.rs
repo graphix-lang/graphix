@@ -2,7 +2,7 @@ use crate::{BufferedRead, Halves, StreamKind, get_stream, wrap_tls};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use graphix_compiler::{
-    ExecCtx, Rt, errf,
+    ExecCtx, errf,
     image::{self, ImageBuf},
 };
 use graphix_package_core::{
@@ -106,8 +106,8 @@ macro_rules! started_image_state {
                 Ok(())
             }
 
-            fn image_decode<R: Rt>(
-                _ctx: &mut ExecCtx<'_, R>,
+            fn image_decode(
+                _ctx: &mut ExecCtx<'_>,
                 _buf: &mut &[u8],
             ) -> Result<Self, PackError> {
                 Ok(Self::default())

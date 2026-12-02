@@ -4,7 +4,7 @@ use crate::{
     uri::uri_to_path,
 };
 use anyhow::Result;
-use graphix_compiler::expr::{
+use graphix_types::expr::{
     format::{FormatConfig, Refused, SourceKind, format_source},
     parser::lines,
 };

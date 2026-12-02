@@ -5,7 +5,7 @@ Pins: `stdlib/graphix-tests/src/lib_tests/`.
 
 How a builtin is written and classified, and what an async call site does with its invocations.
 
-**Builtins** implement `BuiltIn<R>` (`NAME`, `init()`, `EFFECT`) and
+**Builtins** implement `BuiltIn` (`NAME`, `init()`, `EFFECT`) and
 register with `ExecCtx::register_builtin::<T>()`. A builtin's Graphix
 signature is written once, as the `val` its module's interface declares
 for the name it is bound to. The binding names the builtin alone (`let

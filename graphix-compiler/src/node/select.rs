@@ -13,7 +13,7 @@ use super::{
 // `written_tests_undecided`), which `open_cells` and `open_among` below already are:
 // call them. Found by reading; not run. (c-select-seq-09)
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Refs, Rt, Scope, Tag, TagValue,
+    BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Refs, Scope, Tag, TagValue,
     Update, View,
     env::Env,
     explain::{self, Because, Explain, Note},
@@ -57,11 +57,11 @@ fn pattern_site(pat: &Pattern, body: &Expr) -> Expr {
 }
 
 #[derive(Debug)]
-pub struct Select<R: Rt> {
+pub struct Select {
     /// The selected arm. Semantic state: survives sleep.
     selected: Option<usize>,
-    pub arg: Held<R>,
-    pub arms: Vec<(PatternNode<R>, Node<R>)>,
+    pub arg: Held,
+    pub arms: Vec<(PatternNode, Node)>,
     pub typ: Type,
     pub(crate) spec: Arc<Expr>,
     /// Bit i = arm i's guard was consulted by the last re-match. Quiet
@@ -135,16 +135,18 @@ fn seq_world(flags: BitFlags<CFlag>) -> bool {
     flags.intersects(CFlag::RunEvent | CFlag::SeqStep)
 }
 
-fn guard_refs<R: Rt>(pat: &PatternNode<R>, r: &mut Refs) {
+fn guard_refs(pat: &PatternNode, r: &mut Refs) {
     if let Some(g) = &pat.guard {
         g.node.refs(r)
     }
 }
 
 impl LazyArmFacts {
-    fn build<R: Rt>(
-        ctx: &ExecCtx<'_, R>,
-        arms: &[(PatternNode<R>, Node<R>)],
+    #[cold]
+    #[inline(never)]
+    fn build(
+        ctx: &ExecCtx<'_>,
+        arms: &[(PatternNode, Node)],
         discriminants: Arc<ArmDiscriminants>,
         run_event: bool,
     ) -> Self {
@@ -255,42 +257,53 @@ impl EmissionPlanes {
 // cycle, and nothing but reading the copies shows they agree. Make it one method of
 // `TrackedFires` that takes the consumer, its refs and the update as a closure and
 // returns the update's result. Found by reading; not run. (c-select-seq-06)
-fn evaluate_arm<R: Rt>(
+fn evaluate_arm(
     tracked: &mut Option<TrackedFires>,
-    arm: &mut (PatternNode<R>, Node<R>),
+    arm: &mut (PatternNode, Node),
     i: usize,
-    ctx: &mut ExecCtx<'_, R>,
+    ctx: &mut ExecCtx<'_>,
 ) -> (Tag, Option<Value>) {
-    let produce = |ctx: &mut ExecCtx<'_, R>, body: &mut Node<R>| {
-        let tv = body.update(ctx);
-        let t = tv.tag();
-        (t, if t.is_bottom() { None } else { Some(tv.value_cloned()) })
-    };
     let Some(tracked) = tracked else {
-        return wake::in_body(ctx, |ctx| produce(ctx, &mut arm.1));
+        return wake::in_body(ctx, |ctx| {
+            let tv = arm.1.update(ctx);
+            let t = tv.tag();
+            (t, if t.is_bottom() { None } else { Some(tv.value_cloned()) })
+        });
     };
+    evaluate_tracked_arm(tracked, arm, i, ctx)
+}
+
+#[inline(never)]
+fn evaluate_tracked_arm(
+    tracked: &mut TrackedFires,
+    arm: &mut (PatternNode, Node),
+    i: usize,
+    ctx: &mut ExecCtx<'_>,
+) -> (Tag, Option<Value>) {
     let injected = tracked.deliver(ctx, i);
     let scope = tracked.open(ctx, i);
-    let r = produce(ctx, &mut arm.1);
+    let tv = arm.1.update(ctx);
+    let t = tv.tag();
+    let r = (t, if t.is_bottom() { None } else { Some(tv.value_cloned()) });
     let changed = tracked.ran(ctx, i, scope);
     TrackedFires::restore(ctx.event, injected);
     tracked.evaluated(ctx, i, changed, |r| arm_refs(arm, r));
     r
 }
 
-impl<R: Rt> Select<R> {
+impl Select {
     /// Whether this is a trait call's dispatch ([`CFlag::Dispatch`]).
     pub(crate) fn is_dispatch(&self) -> bool {
         self.flags.contains(CFlag::Dispatch)
     }
 
     fn new(
-        arg: Held<R>,
-        arms: Vec<(PatternNode<R>, Node<R>)>,
+        arg: Held,
+        arms: Vec<(PatternNode, Node)>,
         typ: Type,
         spec: Arc<Expr>,
         flags: BitFlags<CFlag>,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             selected: None,
             arg,
@@ -307,9 +320,9 @@ impl<R: Rt> Select<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let arg = Held::image_decode(ctx, buf)?;
         let n = crate::image::count_decode(buf)?;
         let mut arms = Vec::with_capacity(n);
@@ -334,14 +347,14 @@ impl<R: Rt> Select<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         arg: &Expr,
         arms: &[(Pattern, Expr)],
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let own = flags & (CFlag::RunEvent | CFlag::Dispatch);
         let flags = flags & !own;
         let arg = Held::new(compile(ctx, flags, arg.clone(), scope, top_id)?);
@@ -391,12 +404,12 @@ impl<R: Rt> Select<R> {
 // after the first cycle? A constant source has every slot born then, so warning there
 // would be noise. probe:
 // design/review-2026-11-16/repro/x-rerun-4-slot-constant-no-warning.gx (x-rerun-4-04)
-fn warn_constant_action<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn warn_constant_action(
+    ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
-    n: &Node<R>,
+    n: &Node,
 ) -> Result<()> {
-    let reads_nothing = |n: &Node<R>| {
+    let reads_nothing = |n: &Node| {
         let mut refs = Refs::default();
         n.refs(&mut refs);
         let mut any = false;
@@ -468,9 +481,9 @@ fn warn_constant_action<R: Rt>(
 /// until one of them fires. What an entry fires is the scrutinee's reads
 /// and whatever the arm binds, a `let` in it included, for the arm and
 /// every arm `outer` around it.
-fn warn_stale_consumers<R: Rt>(
-    ctx: &CompileCtx<R>,
-    sel: &Select<R>,
+fn warn_stale_consumers(
+    ctx: &CompileCtx,
+    sel: &Select,
     outer: &IntSet<BindId>,
 ) -> Result<()> {
     let mut scrutinee = Refs::default();
@@ -491,14 +504,14 @@ fn warn_stale_consumers<R: Rt>(
     Ok(())
 }
 
-fn warn_stale_consumer<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn warn_stale_consumer(
+    ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
-    n: &Node<R>,
+    n: &Node,
     entry: &IntSet<BindId>,
 ) -> Result<()> {
     crate::stack::ensure_sufficient(|| {
-        let walk = |n: &Node<R>| {
+        let walk = |n: &Node| {
             let mut r = Ok(());
             n.for_each_child(&mut |c| {
                 if r.is_ok() {
@@ -606,8 +619,8 @@ fn undriven(l: &crate::expr::LambdaExpr) -> Option<bool> {
 /// itself, or acts as soon as its inputs allow). Warned of where the
 /// function's own text writes a binding and names none of its
 /// parameters; `|_|` says the call is not what it acts on.
-pub(super) fn warn_undriven_writes<R: Rt>(
-    ctx: &CompileCtx<R>,
+pub(super) fn warn_undriven_writes(
+    ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     spec: &Expr,
     l: &crate::expr::LambdaExpr,
@@ -631,11 +644,11 @@ pub(super) fn warn_undriven_writes<R: Rt>(
 /// `g` makes a call that acts ([`acts_on_the_world`]) and whose text names
 /// none of its parameters acts as its own inputs fire, once as it is born
 /// where they are constants, and never because it was called.
-pub(super) fn warn_undriven_effect<R: Rt>(
-    ctx: &CompileCtx<R>,
+pub(super) fn warn_undriven_effect(
+    ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     spec: &Expr,
-    g: &super::lambda::GXLambda<R>,
+    g: &super::lambda::GXLambda,
 ) -> Result<()> {
     let ExprKind::Lambda(l) = &spec.kind else { return Ok(()) };
     if undriven(l) != Some(false) {
@@ -662,10 +675,7 @@ pub(super) fn warn_undriven_effect<R: Rt>(
 /// Whether the call acts: an async or Io builtin given an argument (one
 /// given none has a value that stands), or a function whose body performs
 /// Io, raises or writes a binding it does not own.
-fn acts_on_the_world<R: Rt>(
-    ctx: &CompileCtx<R>,
-    cs: &super::callsite::CallSite<R>,
-) -> bool {
+fn acts_on_the_world(ctx: &CompileCtx, cs: &super::callsite::CallSite) -> bool {
     if let Some(b) = super::callsite::static_builtin(ctx, cs) {
         return cs.arg_nodes().next().is_some()
             && matches!(
@@ -676,7 +686,7 @@ fn acts_on_the_world<R: Rt>(
     let NodeView::Ref(r) = cs.fnode().view() else { return false };
     ctx.bind_to_lambda
         .get(&r.id)
-        .and_then(|v| v.downcast_ref::<super::lambda::LambdaDef<R>>())
+        .and_then(|v| v.downcast_ref::<super::lambda::LambdaDef>())
         .is_some_and(|d| {
             let facts = d.facts.lock();
             facts.io || facts.event
@@ -686,8 +696,8 @@ fn acts_on_the_world<R: Rt>(
 /// Warn where an arm holds a `seq` or `seqq` with no trigger, or one that
 /// names no variable: it runs only where the arm is taken in its root's
 /// first cycle.
-fn warn_triggerless_seq<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn warn_triggerless_seq(
+    ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     e: &Expr,
 ) -> Result<()> {
@@ -738,7 +748,7 @@ fn names_nothing(e: &Expr) -> bool {
 /// delivers: its triggering free refs (a level under a sample's right
 /// side is banked, never fired through), with a pattern bind among
 /// them standing for its own inputs.
-fn scrutinee_inputs<R: Rt>(env: &Env, arg: &Node<R>) -> Arc<[BindId]> {
+fn scrutinee_inputs(env: &Env, arg: &Node) -> Arc<[BindId]> {
     let mut r = Refs::default();
     arg.refs(&mut r);
     let mut out: LPooled<IntSet<BindId>> = LPooled::take();
@@ -758,11 +768,11 @@ fn scrutinee_inputs<R: Rt>(env: &Env, arg: &Node<R>) -> Arc<[BindId]> {
 /// deleted (`CallSite::sleep`). The arm did not run this cycle, so the
 /// cycle's fires are observed again once the tracker has spent what
 /// joined the arm.
-fn deselect<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+fn deselect(
+    ctx: &mut ExecCtx<'_>,
     tracked: &mut Option<TrackedFires>,
     j: usize,
-    arm: &mut (PatternNode<R>, Node<R>),
+    arm: &mut (PatternNode, Node),
     sleep: bool,
 ) {
     if sleep {
@@ -776,23 +786,23 @@ fn deselect<R: Rt>(
 }
 
 /// The walk-pruning boundary around an arm's body.
-fn arm_boundary<R: Rt>(arm: &(PatternNode<R>, Node<R>)) -> Option<&BoundaryRef> {
+fn arm_boundary(arm: &(PatternNode, Node)) -> Option<&BoundaryRef> {
     arm.1.as_prune().map(|p| p.boundary_ref())
 }
 
 /// An arm's free reads: its body's refs less its pattern's binds.
-fn arm_refs<R: Rt>((pat, body): &(PatternNode<R>, Node<R>), r: &mut Refs) {
+fn arm_refs((pat, body): &(PatternNode, Node), r: &mut Refs) {
     body.refs(r);
     bound_by(pat, r)
 }
 
-fn bound_by<R: Rt>(pat: &PatternNode<R>, r: &mut Refs) {
+fn bound_by(pat: &PatternNode, r: &mut Refs) {
     pat.structure_predicate.ids(&mut |id| {
         r.bound.insert(id);
     });
 }
 
-impl<R: Rt> Select<R> {
+impl Select {
     /// Which arm the select holds, over what its argument reads: why a
     /// name another arm's pattern binds has no value.
     fn holds(&self) -> Vec<Because> {
@@ -804,7 +814,7 @@ impl<R: Rt> Select<R> {
 
     /// Why the select has no value: its argument has none, the arm it
     /// holds has none, or no arm is decided.
-    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a, R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
         if explain::valued(&self.resident) {
             return;
         }
@@ -823,8 +833,8 @@ impl<R: Rt> Select<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Select<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Select {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.arg.node);
         for (pat, body) in self.arms.iter() {
             if let Some(g) = &pat.guard {
@@ -834,7 +844,7 @@ impl<R: Rt> Update<R> for Select<R> {
         }
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.arg.node);
         for (pat, body) in self.arms.iter_mut() {
             if let Some(g) = &mut pat.guard {
@@ -864,7 +874,7 @@ impl<R: Rt> Update<R> for Select<R> {
         self.flags.contains(CFlag::Dispatch).encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         if self.arm_facts.is_none() {
             let discriminants = self.discriminants.take().unwrap_or_else(|| {
                 Arc::new(ArmDiscriminants::new(
@@ -976,7 +986,7 @@ impl<R: Rt> Update<R> for Select<R> {
             guard_ran.set(i);
             let held = ran && !woke && !arg_prod.triggers() && !arg_prod.moved();
             let saved = pat.bind_tentative(ctx, v, arg_prod, held);
-            let mut run = |ctx: &mut ExecCtx<'_, R>| match tracked {
+            let mut run = |ctx: &mut ExecCtx<'_>| match tracked {
                 None => wake::in_body(ctx, |ctx| pat.update(ctx)),
                 Some(tracked) => {
                     let scope = tracked.open(ctx, consumer);
@@ -1162,7 +1172,7 @@ impl<R: Rt> Update<R> for Select<R> {
         resident.set(tv)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let Self {
             selected: _,
             arg,
@@ -1183,7 +1193,7 @@ impl<R: Rt> Update<R> for Select<R> {
         }
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         let Self {
             selected: _,
             arg,
@@ -1246,7 +1256,7 @@ impl<R: Rt> Update<R> for Select<R> {
         }
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.check_by_bounds(ctx)?;
         if self.flags.intersects(CFlag::SeqStep | CFlag::RunEvent) {
             return Ok(());
@@ -1267,7 +1277,7 @@ impl<R: Rt> Update<R> for Select<R> {
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         match types.aux(self.spec.id) {
@@ -1281,7 +1291,7 @@ impl<R: Rt> Update<R> for Select<R> {
         }
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.arg.node.typecheck1(ctx)?;
         // the check decided what reaches each arm after the patterns were
         // built: they take their places from what the arm tests for now
@@ -1317,7 +1327,7 @@ impl<R: Rt> Update<R> for Select<R> {
         &self.spec
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Select(self)
     }
 
@@ -1325,7 +1335,7 @@ impl<R: Rt> Update<R> for Select<R> {
         emit_select_node(cx, self)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         // Reached only when no enclosing region fused this select whole.
         // The scrutinee, each guard and each arm body get their own
         // region passes; constant bodies are skipped.
@@ -1344,7 +1354,7 @@ impl<R: Rt> Update<R> for Select<R> {
     }
 }
 
-impl<R: Rt> Select<R> {
+impl Select {
     /// The check by bounds: the select is one use of its scrutinee. Each
     /// arm's guard and body are checked with the pattern's names as cells,
     /// and the solver routes each type that reaches the scrutinee down the
@@ -1622,7 +1632,7 @@ impl<R: Rt> Select<R> {
     // helpers only it used), deleted on bounds-spike once every definition is
     // checked by the solver; re-probe under check_by_bounds before closing.
 
-    fn check_by_bounds(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.arg.node, self.arg.node.typecheck0(ctx))?;
         let bool = Type::Primitive(Typ::Bool.into());
         let mut arms = Vec::with_capacity(self.arms.len());
@@ -1749,7 +1759,7 @@ impl<R: Rt> Select<R> {
     /// recorded: the arms' predicates and binds are read, not narrowed.
     fn typecheck0_rows(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
         rows: &[Type],
     ) -> Result<()> {

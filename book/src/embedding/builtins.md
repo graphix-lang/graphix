@@ -62,7 +62,7 @@ and `println` does not print.
 ```rust
 use anyhow::Result;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Rt, Scope, TagValue,
+    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue,
     expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_package_core::{bottom_of, seam_tick};
@@ -76,41 +76,41 @@ struct Once {
     out: TagValue,
 }
 
-impl<R: Rt> BuiltIn<R> for Once {
+impl BuiltIn for Once {
     const NAME: &str = crate::sig::core_once::NAME;
     // it keeps state across invocations
     const EFFECT: Effect = Effect::Sync;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved_typ: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Once::default()))
     }
 
     // restore what `image_encode` wrote; the result slot is never imaged
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Once { done: bool::decode(buf)?, out: TagValue::phantom() }))
     }
 }
 
-impl<R: Rt> Apply<R> for Once {
+impl Apply for Once {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.done.encode(buf)
     }
 
     fn update(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        from: &mut [Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &mut [Node],
     ) -> &TagValue {
         let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
         let x = v.update(ctx);
@@ -127,10 +127,10 @@ impl<R: Rt> Apply<R> for Once {
     }
 
     // sleep is a pause: the latch is kept across it
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
     // a seq step entered for its next run is a birth: forget the update
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.done = false;
         self.out = TagValue::phantom()
     }

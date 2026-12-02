@@ -5,7 +5,7 @@
 //! and a `$` add what they know of themselves. The leaves are the
 //! bindings read, which a debugger looks up and follows in turn.
 
-use crate::{BindId, Node, NodeView, Rt, TagValue, stack, typ::Type};
+use crate::{BindId, Node, NodeView, TagValue, stack, typ::Type};
 use graphix_types::expr::Expr;
 use netidx_value::Value;
 use nohash::{IntMap, IntSet};
@@ -76,10 +76,10 @@ pub(crate) fn valued(tv: &TagValue) -> bool {
 }
 
 /// One account in the making.
-pub struct Explain<'a, R: Rt> {
+pub struct Explain<'a> {
     /// The lets a lowering wrote inside the expression, by what they
     /// bind: a read of one is accounted for by its value.
-    lowered: IntMap<BindId, &'a Node<R>>,
+    lowered: IntMap<BindId, &'a Node>,
     /// The lowered lets accounted for: each says its piece once.
     told: IntSet<BindId>,
     /// The parameters of the calls the walk is inside: each call accounts
@@ -88,9 +88,9 @@ pub struct Explain<'a, R: Rt> {
     calls: usize,
 }
 
-impl<'a, R: Rt> Explain<'a, R> {
+impl<'a> Explain<'a> {
     /// Why `node` has no value.
-    pub fn of(node: &'a Node<R>) -> Vec<Because> {
+    pub fn of(node: &'a Node) -> Vec<Because> {
         let mut cx = Self {
             lowered: IntMap::default(),
             told: IntSet::default(),
@@ -103,7 +103,7 @@ impl<'a, R: Rt> Explain<'a, R> {
     }
 
     /// Note the lets a lowering wrote among `nodes`.
-    pub(crate) fn lets(&mut self, nodes: impl Iterator<Item = &'a Node<R>>) {
+    pub(crate) fn lets(&mut self, nodes: impl Iterator<Item = &'a Node>) {
         for n in nodes {
             if let NodeView::Bind(b) = n.view()
                 && b.spec.is_lowered()
@@ -139,7 +139,7 @@ impl<'a, R: Rt> Explain<'a, R> {
         }
     }
 
-    pub(crate) fn explain(&mut self, n: &'a Node<R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain(&mut self, n: &'a Node, out: &mut Vec<Because>) {
         stack::ensure_sufficient(|| match n.view() {
             NodeView::Ref(r) => self.read(r.id, out),
             NodeView::Bind(b) => self.explain(&b.node, out),

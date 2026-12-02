@@ -2,8 +2,8 @@ use super::{Child, GuiW, GuiWidget, Handler, IcedElement, Message};
 use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use futures::try_join;
+use graphix_compiler::rt::{CallableId, GXHandle};
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{CallableId, GXHandle};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 

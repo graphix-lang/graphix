@@ -5,7 +5,7 @@
 use ahash::AHashSet;
 use anyhow::{Result, bail};
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, LambdaId, Node, Refs, Rt, Scope, TagValue,
+    Apply, BuiltIn, CompileCtx, ExecCtx, LambdaId, Node, Refs, Scope, TagValue,
     effects::Effect,
     expr::ExprId,
     image::{self, ImageBuf},
@@ -15,7 +15,6 @@ use graphix_compiler::{
 };
 use graphix_derive::builtin;
 use graphix_package_core::{bottom_of, seam_tick, seam_value, sort_by_key};
-use graphix_rt::GXRt;
 use netidx::subscriber::Value;
 use netidx_core::pack::PackError;
 use netidx_derive::IntoValue;
@@ -145,16 +144,16 @@ fn array_unzip(a: &ValArray) -> Unzip {
 }
 
 #[derive(Debug)]
-struct Group<R: Rt> {
+struct Group {
     queue: VecDeque<Value>,
     buf: SmallVec<[Value; 16]>,
-    pred: genn::Callback<R>,
+    pred: genn::Callback,
     ready: bool,
     out: TagValue,
 }
 
-impl<R: Rt> Group<R> {
-    fn with(pred: genn::Callback<R>) -> Self {
+impl Group {
+    fn with(pred: genn::Callback) -> Self {
         Self {
             queue: VecDeque::new(),
             buf: smallvec![],
@@ -165,18 +164,18 @@ impl<R: Rt> Group<R> {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Group<R> {
+impl BuiltIn for Group {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::array_group::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a FnType,
         resolved: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         use crate::sig::array_group::{ARITY, index as a};
         match from.len() {
             ARITY => {
@@ -193,16 +192,16 @@ impl<R: Rt> BuiltIn<R> for Group<R> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let pred = genn::Callback::image_decode(ctx, buf)?;
         Ok(Box::new(Self::with(pred)))
     }
 }
 
-impl<R: Rt> Apply<R> for Group<R> {
+impl Apply for Group {
     /// The queue, the group being built and the wait for an answer
     /// exist only once a cycle has run.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -212,7 +211,7 @@ impl<R: Rt> Apply<R> for Group<R> {
         self.pred.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::array_group::index as a;
         let x = from[a::v].update(ctx);
         let x_tag = x.tag();
@@ -270,8 +269,8 @@ impl<R: Rt> Apply<R> for Group<R> {
 
     fn typecheck0(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
     ) -> anyhow::Result<()> {
         self.pred.typecheck0(ctx)
     }
@@ -280,7 +279,7 @@ impl<R: Rt> Apply<R> for Group<R> {
         self.pred.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pred.delete(ctx);
     }
 
@@ -305,11 +304,11 @@ impl<R: Rt> Apply<R> for Group<R> {
     // add group to that doc's audit table with a pin. probe:
     // design/review-2026-11-16/repro/collections-str-group-sleep-stuck.gx
     // (collections-str-01)
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pred.sleep(ctx);
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.queue.clear();
         self.buf.clear();
         self.ready = true;
@@ -369,7 +368,7 @@ graphix_derive::defpackage! {
         array_zip,
         array_unzip,
         array_flatten,
-        Group as Group<GXRt>,
+        Group,
         Iter,
         IterQ,
         array_push_back,

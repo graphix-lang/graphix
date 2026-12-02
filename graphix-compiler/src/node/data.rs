@@ -6,8 +6,8 @@ use super::{
 };
 use crate::cost::ForkSite;
 use crate::{
-    CFlag, CompileCtx, ExecCtx, Node, NodeView, Rt, Scope, TagValue, Update,
-    abstract_value, bailat, deref_typ,
+    CFlag, CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, Update, abstract_value,
+    bailat, deref_typ,
     expr::{At, Expr, ExprId, ExprKind, ModPath, WrittenAt},
     fusion::{
         self,
@@ -47,24 +47,24 @@ macro_rules! composite_plumbing {
             &self.typ
         }
 
-        fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+        fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
             self.n.iter().for_each(f)
         }
 
-        fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+        fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
             self.n.iter_mut().for_each(f)
         }
 
-        fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+        fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
             self.slept.set();
             self.n.iter_mut().for_each(|n| n.sleep(ctx))
         }
 
-        fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+        fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
             fusion::fuse_parts(self.n.iter_mut(), ctx)
         }
 
-        fn view(&self) -> NodeView<'_, R> {
+        fn view(&self) -> NodeView<'_> {
             NodeView::$name(self)
         }
     };
@@ -97,25 +97,25 @@ pub(super) use {composite_plumbing, gathered};
 // ArrayRef, ArraySlice and SeqLit in array.rs; two in op.rs and one in lambda.rs.
 // Delete them. Found by reading; not run. Also reported as (x-dup-09). (c-data-map-03)
 #[derive(Debug)]
-pub struct Struct<R: Rt> {
+pub struct Struct {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub names: Box<[ArcStr]>,
-    pub n: Box<[Node<R>]>,
+    pub n: Box<[Node]>,
     resident: TagValue,
     pub(crate) fork: ForkSite,
 }
 
-impl<R: Rt> Struct<R> {
+impl Struct {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
         names: Box<[ArcStr]>,
-        n: Box<[Node<R>]>,
+        n: Box<[Node]>,
         fork: ForkSite,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -128,13 +128,13 @@ impl<R: Rt> Struct<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         args: &[(ArcStr, Expr)],
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let names: Box<[ArcStr]> = args.iter().map(|(n, _)| ctx.tag(n)).collect();
         let n = args
             .iter()
@@ -149,11 +149,11 @@ impl<R: Rt> Struct<R> {
     }
 }
 
-impl<R: Rt> Struct<R> {
+impl Struct {
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let names: Box<[ArcStr]> =
@@ -163,7 +163,7 @@ impl<R: Rt> Struct<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Struct<R> {
+impl Update for Struct {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         put_tag(NodeTag::Struct, buf);
         self.spec.encode(buf)?;
@@ -175,7 +175,7 @@ impl<R: Rt> Update<R> for Struct<R> {
 
     composite_plumbing!(Struct);
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let fields = self.n.len();
         let (tag, prods) = super::gather(ctx, &mut self.n, &mut self.fork);
         let woke = self.slept.take();
@@ -210,16 +210,16 @@ impl<R: Rt> Update<R> for Struct<R> {
 }
 
 #[derive(Debug)]
-pub struct Replace<R: Rt> {
+pub struct Replace {
     /// The field's position in the struct's sorted layout, resolved by
     /// typecheck0.
     pub(crate) index: Option<usize>,
     pub name: ArcStr,
-    pub n: Node<R>,
+    pub n: Node,
 }
 
-impl<R: Rt> Replace<R> {
-    fn with(index: Option<usize>, name: ArcStr, n: Node<R>) -> Self {
+impl Replace {
+    fn with(index: Option<usize>, name: ArcStr, n: Node) -> Self {
         Self { index, name, n }
     }
 
@@ -229,10 +229,7 @@ impl<R: Rt> Replace<R> {
         self.n.image_encode(buf)
     }
 
-    fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         let index = Option::<usize>::decode(buf)?;
         let name = ArcStr::decode(buf)?;
         let n = decode_node(ctx, buf)?;
@@ -241,23 +238,18 @@ impl<R: Rt> Replace<R> {
 }
 
 #[derive(Debug)]
-pub struct StructWith<R: Rt> {
+pub struct StructWith {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub source: Node<R>,
-    pub replace: Box<[Replace<R>]>,
+    pub source: Node,
+    pub replace: Box<[Replace]>,
     resident: TagValue,
 }
 
-impl<R: Rt> StructWith<R> {
-    fn with(
-        spec: Arc<Expr>,
-        typ: Type,
-        source: Node<R>,
-        replace: Box<[Replace<R>]>,
-    ) -> Node<R> {
+impl StructWith {
+    fn with(spec: Arc<Expr>, typ: Type, source: Node, replace: Box<[Replace]>) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             spec,
@@ -269,9 +261,9 @@ impl<R: Rt> StructWith<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let source = decode_node(ctx, buf)?;
@@ -284,14 +276,14 @@ impl<R: Rt> StructWith<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         source: &Expr,
         replace: &[(ArcStr, Expr)],
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let source = compile(ctx, flags, source.clone(), scope, top_id)?;
         let replace = replace
             .iter()
@@ -304,18 +296,18 @@ impl<R: Rt> StructWith<R> {
     }
 }
 
-impl<R: Rt> Update<R> for StructWith<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for StructWith {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.source);
         self.replace.iter().for_each(|r| f(&r.n))
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.source);
         self.replace.iter_mut().for_each(|r| f(&mut r.n))
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.source, self.source.typecheck1(ctx))?;
         for rep in self.replace.iter_mut() {
             wrap!(rep.n, rep.n.typecheck1(ctx))?
@@ -341,7 +333,7 @@ impl<R: Rt> Update<R> for StructWith<R> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let src = self.source.update(ctx);
         let index: SmallVec<[Option<usize>; 8]> = src.with_value(|v| {
             let fields = rep::struct_fields(v);
@@ -381,13 +373,13 @@ impl<R: Rt> Update<R> for StructWith<R> {
         &self.typ
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.source.sleep(ctx);
         self.replace.iter_mut().for_each(|r| r.n.sleep(ctx))
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts(
             iter::once(&mut self.source).chain(self.replace.iter_mut().map(|r| &mut r.n)),
             ctx,
@@ -396,7 +388,7 @@ impl<R: Rt> Update<R> for StructWith<R> {
 
     super::typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::StructWith(self)
     }
 
@@ -406,23 +398,23 @@ impl<R: Rt> Update<R> for StructWith<R> {
 }
 
 #[derive(Debug)]
-pub struct StructRef<R: Rt> {
+pub struct StructRef {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub source: Node<R>,
+    pub source: Node,
     pub sorted_field_idx: Option<usize>,
     pub field_name: ArcStr,
     resident: TagValue,
 }
 
-impl<R: Rt> StructRef<R> {
+impl StructRef {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
-        source: Node<R>,
+        source: Node,
         sorted_field_idx: Option<usize>,
         field_name: ArcStr,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -434,9 +426,9 @@ impl<R: Rt> StructRef<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let source = decode_node(ctx, buf)?;
@@ -446,30 +438,30 @@ impl<R: Rt> StructRef<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         source: &Expr,
         field_name: &ArcStr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let source = compile(ctx, flags, source.clone(), scope, top_id)?;
         let field_name = field_name.clone();
         Ok(Self::with(spec, Type::empty_tvar(), source, None, field_name))
     }
 }
 
-impl<R: Rt> Update<R> for StructRef<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for StructRef {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.source)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.source)
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.source, self.source.typecheck1(ctx))?;
         // the check decides the struct after the read is checked: the
         // field's place is known only now
@@ -490,7 +482,7 @@ impl<R: Rt> Update<R> for StructRef<R> {
         self.field_name.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.source.update(ctx);
         let tag = tv.tag();
         if tag.is_bottom() {
@@ -511,7 +503,7 @@ impl<R: Rt> Update<R> for StructRef<R> {
         }
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.source], ctx)
     }
 
@@ -525,7 +517,7 @@ impl<R: Rt> Update<R> for StructRef<R> {
 
     super::typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::StructRef(self)
     }
 
@@ -549,18 +541,18 @@ impl<R: Rt> Update<R> for StructRef<R> {
 }
 
 #[derive(Debug)]
-pub struct Tuple<R: Rt> {
+pub struct Tuple {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub n: Box<[Node<R>]>,
+    pub n: Box<[Node]>,
     resident: TagValue,
     pub(crate) fork: ForkSite,
 }
 
-impl<R: Rt> Tuple<R> {
-    fn with(spec: Arc<Expr>, typ: Type, n: Box<[Node<R>]>, fork: ForkSite) -> Node<R> {
+impl Tuple {
+    fn with(spec: Arc<Expr>, typ: Type, n: Box<[Node]>, fork: ForkSite) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -572,13 +564,13 @@ impl<R: Rt> Tuple<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         args: &[Expr],
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = args
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
@@ -588,11 +580,11 @@ impl<R: Rt> Tuple<R> {
     }
 }
 
-impl<R: Rt> Tuple<R> {
+impl Tuple {
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = decode_nodes(ctx, buf)?.into_boxed_slice();
@@ -600,7 +592,7 @@ impl<R: Rt> Tuple<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Tuple<R> {
+impl Update for Tuple {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         put_tag(NodeTag::Tuple, buf);
         self.spec.encode(buf)?;
@@ -610,7 +602,7 @@ impl<R: Rt> Update<R> for Tuple<R> {
     }
     composite_plumbing!(Tuple);
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let (vals, tag) = gathered!(self, ctx, rep::tuple([]));
         let v = rep::tuple(vals);
         self.resident.set(TagValue::tagged(v, tag))
@@ -624,25 +616,25 @@ impl<R: Rt> Update<R> for Tuple<R> {
 }
 
 #[derive(Debug)]
-pub struct Variant<R: Rt> {
+pub struct Variant {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub tag: ArcStr,
-    pub n: Box<[Node<R>]>,
+    pub n: Box<[Node]>,
     resident: TagValue,
     pub(crate) fork: ForkSite,
 }
 
-impl<R: Rt> Variant<R> {
+impl Variant {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
         tag: ArcStr,
-        n: Box<[Node<R>]>,
+        n: Box<[Node]>,
         fork: ForkSite,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -655,14 +647,14 @@ impl<R: Rt> Variant<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         tag: &ArcStr,
         args: &[Expr],
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = args
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
@@ -674,11 +666,11 @@ impl<R: Rt> Variant<R> {
     }
 }
 
-impl<R: Rt> Variant<R> {
+impl Variant {
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let tag = ctx.tag(&ArcStr::decode(buf)?);
@@ -687,7 +679,7 @@ impl<R: Rt> Variant<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Variant<R> {
+impl Update for Variant {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         put_tag(NodeTag::Variant, buf);
         self.spec.encode(buf)?;
@@ -698,7 +690,7 @@ impl<R: Rt> Update<R> for Variant<R> {
     }
     composite_plumbing!(Variant);
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let (vals, tag) = gathered!(self, ctx, rep::make_variant(self.tag.clone(), []));
         let v = rep::make_variant(self.tag.clone(), vals);
         self.resident.set(TagValue::tagged(v, tag))
@@ -714,7 +706,7 @@ impl<R: Rt> Update<R> for Variant<R> {
 /// `T(v)`: the constructor of an abstract type — boxes its argument with
 /// the type's tag. Compiles only where the definition is visible.
 #[derive(Debug)]
-pub struct Construct<R: Rt> {
+pub struct Construct {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub id: AbstractId,
@@ -722,7 +714,7 @@ pub struct Construct<R: Rt> {
     /// The representation at this instance's parameters — what `arg`
     /// must be contained by.
     pub rep: Type,
-    pub arg: Node<R>,
+    pub arg: Node,
     /// `typ`'s parameters as the checker left them, taken at the first
     /// construction: what every value minted here carries.
     params: Option<Arc<[Type]>>,
@@ -731,15 +723,15 @@ pub struct Construct<R: Rt> {
     slept: WakeBit,
 }
 
-impl<R: Rt> Construct<R> {
+impl Construct {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
         id: AbstractId,
         name: ArcStr,
         rep: Type,
-        arg: Node<R>,
-    ) -> Node<R> {
+        arg: Node,
+    ) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -754,9 +746,9 @@ impl<R: Rt> Construct<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let id = AbstractId::decode(buf)?;
@@ -767,14 +759,14 @@ impl<R: Rt> Construct<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         name: &ModPath,
         arg: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let arg = compile(ctx, flags, arg.clone(), scope, top_id)?;
         let td = ctx
             .env
@@ -798,12 +790,12 @@ impl<R: Rt> Construct<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Construct<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Construct {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.arg)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.arg)
     }
 
@@ -817,7 +809,7 @@ impl<R: Rt> Update<R> for Construct<R> {
         self.arg.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.arg.update(ctx);
         let tag = tv.tag();
         dense_gate!(self, tag, tag.is_bottom());
@@ -843,18 +835,18 @@ impl<R: Rt> Update<R> for Construct<R> {
         &self.typ
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.arg.sleep(ctx)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.arg], ctx)
     }
 
     super::typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Construct(self)
     }
 
@@ -866,8 +858,8 @@ impl<R: Rt> Update<R> for Construct<R> {
 /// The field's sorted position, when every member of a union source agrees
 /// on it, and its type in each member (one type for any other source):
 /// what a write through the field must fit, each of them.
-pub(crate) fn struct_field_types<R: Rt>(
-    ctx: &CompileCtx<R>,
+pub(crate) fn struct_field_types(
+    ctx: &CompileCtx,
     source: &Type,
     name: &ArcStr,
 ) -> Result<(Option<usize>, LPooled<Vec<Type>>)> {
@@ -900,11 +892,7 @@ pub(crate) fn struct_field_types<R: Rt>(
 /// The sorted place of the field `name` in the struct the check decided
 /// `source` to be ([`struct_field_types`]). `None` too where the check
 /// decided nothing of it: no value reaches what reads it.
-fn field_place<R: Rt>(
-    ctx: &CompileCtx<R>,
-    source: &Type,
-    name: &ArcStr,
-) -> Result<Option<usize>> {
+fn field_place(ctx: &CompileCtx, source: &Type, name: &ArcStr) -> Result<Option<usize>> {
     match source {
         Type::Bottom => Ok(None),
         source => Ok(struct_field_types(ctx, source, name)?.0),
@@ -914,8 +902,8 @@ fn field_place<R: Rt>(
 /// The members of `t`, a union once expanded, each expanded (an open cell
 /// through its one bound, as [`deref_typ!`] reads one) and taken apart by
 /// `part`, when every one of them is that.
-fn union_of<R: Rt, T>(
-    ctx: &CompileCtx<R>,
+fn union_of<T>(
+    ctx: &CompileCtx,
     t: &Type,
     part: impl Fn(&Type) -> Option<T>,
 ) -> Result<Option<LPooled<Vec<T>>>> {
@@ -954,30 +942,30 @@ fn union_of<R: Rt, T>(
 }
 
 #[derive(Debug)]
-pub struct TupleRef<R: Rt> {
+pub struct TupleRef {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub source: Node<R>,
+    pub source: Node,
     pub field: usize,
     scope: ModPath,
     resident: TagValue,
 }
 
-impl<R: Rt> TupleRef<R> {
+impl TupleRef {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
-        source: Node<R>,
+        source: Node,
         field: usize,
         scope: ModPath,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self { spec, typ, source, field, scope, resident: TagValue::phantom() })
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let source = decode_node(ctx, buf)?;
@@ -987,14 +975,14 @@ impl<R: Rt> TupleRef<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         source: &Expr,
         field: &usize,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let source = compile(ctx, flags, source.clone(), scope, top_id)?;
         let field = *field;
         let typ = Type::empty_tvar();
@@ -1003,12 +991,12 @@ impl<R: Rt> TupleRef<R> {
     }
 }
 
-impl<R: Rt> Update<R> for TupleRef<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for TupleRef {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.source)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.source)
     }
 
@@ -1021,7 +1009,7 @@ impl<R: Rt> Update<R> for TupleRef<R> {
         self.scope.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.source.update(ctx);
         let tag = tv.tag();
         if tag.is_bottom() {
@@ -1052,13 +1040,13 @@ impl<R: Rt> Update<R> for TupleRef<R> {
         &self.typ
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.source], ctx)
     }
 
     super::typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::TupleRef(self)
     }
 
@@ -1083,11 +1071,11 @@ impl<R: Rt> Update<R> for TupleRef<R> {
 // reassigns it. Keep one loop, a free fn over (typs, nodes) the three call with their
 // part types, and drop the length, tag and BUG checks. Found by reading; not run.
 // (c-data-map-04)
-impl<R: Rt> Struct<R> {
+impl Struct {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         for n in self.n.iter_mut() {
@@ -1115,13 +1103,13 @@ impl<R: Rt> Struct<R> {
     }
 }
 
-impl<R: Rt> StructWith<R> {
+impl StructWith {
     /// An instance's types are its rows, and typecheck1 finds each
     /// field's place.
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.source, child(&mut self.source, ctx))?;
@@ -1137,12 +1125,12 @@ impl<R: Rt> StructWith<R> {
     }
 }
 
-impl<R: Rt> StructRef<R> {
+impl StructRef {
     /// The field's index is state: an instance finds it too.
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.source, child(&mut self.source, ctx))?;
@@ -1172,11 +1160,11 @@ impl<R: Rt> StructRef<R> {
     }
 }
 
-impl<R: Rt> Tuple<R> {
+impl Tuple {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         for n in self.n.iter_mut() {
@@ -1200,11 +1188,11 @@ impl<R: Rt> Tuple<R> {
     }
 }
 
-impl<R: Rt> Variant<R> {
+impl Variant {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         for n in self.n.iter_mut() {
@@ -1231,11 +1219,11 @@ impl<R: Rt> Variant<R> {
     }
 }
 
-impl<R: Rt> Construct<R> {
+impl Construct {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.arg, child(&mut self.arg, ctx))?;
@@ -1258,11 +1246,11 @@ impl<R: Rt> Construct<R> {
     }
 }
 
-impl<R: Rt> TupleRef<R> {
+impl TupleRef {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.source, child(&mut self.source, ctx))?;

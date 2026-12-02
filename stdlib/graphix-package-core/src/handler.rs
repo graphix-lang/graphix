@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use graphix_compiler::{
-    BindId, CompileCtx, ExecCtx, LambdaId, Node, Notify, Refs, Rt, Scope, TagValue,
-    TagView, branch,
+    BindId, CompileCtx, ExecCtx, LambdaId, Node, Notify, Refs, Scope, TagValue, TagView,
+    branch,
     cost::SlotSite,
     errf,
     expr::ExprId,
@@ -168,9 +168,9 @@ impl<T> Inbox<T> {
 /// request whose asker stopped waiting is dropped with its instance
 /// ([`Handler::drop_abandoned`]).
 #[derive(Debug)]
-pub struct Handler<R: Rt, Q> {
+pub struct Handler<Q> {
     /// The call the check types; requests run in instances like it.
-    proto: Request<R>,
+    proto: Request,
     /// The function's value.
     pid: BindId,
     ftyp: Arc<FnType>,
@@ -178,7 +178,7 @@ pub struct Handler<R: Rt, Q> {
     top_id: ExprId,
     /// Requests not yet given an instance.
     pending: Vec<(Value, Q)>,
-    running: Vec<(Request<R>, Asker<Q>)>,
+    running: Vec<(Request, Asker<Q>)>,
     /// Whether the running instances may run apart, once decided (a new
     /// function decides again), and when forking them pays.
     fork: SlotSite,
@@ -192,16 +192,16 @@ enum Answer {
 
 /// One call of the function over its own request binding.
 #[derive(Debug)]
-struct Request<R: Rt> {
-    call: genn::Callback<R>,
+struct Request {
+    call: genn::Callback,
     relay: ErrorRelay,
 }
 
-impl<R: Rt> Request<R> {
+impl Request {
     /// A call of the function, the binding `pid`'s value, or the value `f`
     /// it holds now.
     fn new(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         function: Result<BindId, Value>,
         ftyp: &Arc<FnType>,
         scope: &Scope,
@@ -216,7 +216,7 @@ impl<R: Rt> Request<R> {
         Request::with(call, relay)
     }
 
-    fn with(call: genn::Callback<R>, relay: ErrorRelay) -> Self {
+    fn with(call: genn::Callback, relay: ErrorRelay) -> Self {
         Request { call, relay }
     }
 
@@ -226,7 +226,7 @@ impl<R: Rt> Request<R> {
     }
 
     /// The answer this cycle: the call's first fire, or what it raised.
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> Option<Answer> {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Option<Answer> {
         let out = match self.call.update(ctx).view() {
             TagView::Fired(tv) => Some(Answer::Fired(tv.value_cloned())),
             _ => None,
@@ -235,19 +235,19 @@ impl<R: Rt> Request<R> {
         out.or(raised)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.call.delete(ctx);
         self.relay.delete(ctx);
     }
 }
 
-fn call_of<R: Rt, Q>(running: &mut (Request<R>, Asker<Q>)) -> &mut Node<R> {
+fn call_of<Q>(running: &mut (Request, Asker<Q>)) -> &mut Node {
     running.0.call.call_mut()
 }
 
-impl<R: Rt, Q: Reply> Handler<R, Q> {
+impl<Q: Reply> Handler<Q> {
     fn with(
-        proto: Request<R>,
+        proto: Request,
         pid: BindId,
         ftyp: Arc<FnType>,
         scope: Scope,
@@ -267,7 +267,7 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
 
     /// A handler of type `ftyp` (a one-argument function type).
     pub fn new(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         ftyp: &Type,
         scope: &Scope,
         top_id: ExprId,
@@ -283,7 +283,7 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
     }
 
     /// Take the function's value when its argument fires.
-    pub fn set_fn(&mut self, ctx: &mut ExecCtx<'_, R>, f: Option<Value>, fired: bool) {
+    pub fn set_fn(&mut self, ctx: &mut ExecCtx<'_>, f: Option<Value>, fired: bool) {
         if fired && let Some(v) = f {
             ctx.deliver(self.pid, TagValue::fired(v), Notify::Walk);
             self.fork.redecide();
@@ -297,14 +297,14 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
     /// The requests taken and not yet answered.
     pub fn in_flight(&self) -> usize {
         let waiting =
-            |(_, asker): &&(Request<R>, Asker<Q>)| matches!(asker, Asker::Waiting(_));
+            |(_, asker): &&(Request, Asker<Q>)| matches!(asker, Asker::Waiting(_));
         self.pending.len() + self.running.iter().filter(waiting).count()
     }
 
     /// Start an instance of the function for each new request, then
     /// answer each request whose instance fired or raised. The instances
     /// run on branches of their own where they are independent.
-    pub fn update(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn update(&mut self, ctx: &mut ExecCtx<'_>) {
         let standing = self.running.len();
         if !self.pending.is_empty()
             && let Some(function) = ctx.rt.store_value(&self.pid)
@@ -377,7 +377,7 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
     /// whose answers' holds are over, in a cycle the builtin's wake
     /// starts: neither changes anything a walk sees until it wakes the
     /// builtin.
-    pub fn drop_abandoned(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn drop_abandoned(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pending.retain(|(_, q)| !q.abandoned());
         self.running.retain_mut(|(r, asker)| match asker.over() {
             true => {
@@ -388,7 +388,7 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
         });
     }
 
-    pub fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    pub fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.proto.call.typecheck0(ctx)
     }
 
@@ -397,14 +397,14 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
     }
 
     /// Requests pending are dropped unanswered.
-    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pending.clear();
         for (mut r, _) in self.running.drain(..) {
             r.delete(ctx)
         }
     }
 
-    pub fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.sleep(ctx);
         self.proto.delete(ctx);
         ctx.rt.store_remove(&self.pid);
@@ -424,7 +424,7 @@ impl<R: Rt, Q: Reply> Handler<R, Q> {
     }
 
     pub fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let call = genn::Callback::image_decode(ctx, buf)?;

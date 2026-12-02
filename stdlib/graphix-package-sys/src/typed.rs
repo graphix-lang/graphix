@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
-    Rt, Scope, TagValue,
+    Scope, TagValue,
     effects::Effect,
     expr::ExprId,
     image::{self, ImageBuf},
@@ -189,10 +189,7 @@ impl Site {
         self.target.encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         use netidx_core::pack::Pack;
         let var = RtVar::image_decode(ctx, buf)?;
         let target = CastTarget::decode(buf)?;
@@ -201,12 +198,7 @@ impl Site {
 
     /// `#strict`, `#buf_size` and `#limit`, which every reader takes
     /// where `at` says.
-    fn labels<R: Rt>(
-        &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        from: &mut [Node<R>],
-        at: Labels,
-    ) {
+    fn labels(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node], at: Labels) {
         if let (Some(Value::Bool(strict)), _) = seam_arg(ctx, &mut from[at.strict]) {
             self.strict = strict
         }
@@ -219,11 +211,7 @@ impl Site {
     }
 
     /// Start a read of `stream`.
-    fn launch<R: Rt>(
-        &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        stream: Arc<Halves>,
-    ) -> AbortHandle {
+    fn launch(&mut self, ctx: &mut ExecCtx<'_>, stream: Arc<Halves>) -> AbortHandle {
         let tx = self.tx.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel(3);
             ctx.rt.watch(rx);
@@ -239,9 +227,9 @@ impl Site {
     /// what to take. A value over the limit is refused: after the values
     /// before it, and taken where it is whole, or as soon as the read
     /// holds more than the limit of it, nothing taken.
-    fn found<R: Rt, F: FrontFormat>(
+    fn found<F: FrontFormat>(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         max: usize,
     ) -> Option<std::result::Result<LPooled<Vec<Value>>, Value>> {
         let held: Box<dyn Any> = ctx.event.take_custom(&self.var.id)?;
@@ -317,33 +305,33 @@ impl<S> ReadOne<S> {
     }
 }
 
-impl<R: Rt, S: StreamFormat> BuiltIn<R> for ReadOne<S> {
+impl<S: StreamFormat> BuiltIn for ReadOne<S> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = S::READ;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let var = RtVar::new(ctx, top_id);
         let target = CastTarget::of(&ctx.env, resolved);
         Ok(Box::new(Self::with(Site::new(&ctx.env, var, target))))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::with(Site::image_decode(ctx, buf)?)))
     }
 }
 
-impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
+impl<S: StreamFormat> Apply for ReadOne<S> {
     /// A read in flight, asked or answered exists only once a cycle ran.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.reading.is_some() || !self.asked.is_empty() || !self.ready.is_empty() {
@@ -352,7 +340,7 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
         self.site.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         self.site.labels(ctx, from, S::READ_LABELS);
         if let (Some(input), true) = seam_arg(ctx, &mut from[S::READ_INPUT]) {
             match stream_of(&input) {
@@ -369,7 +357,7 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
                 }
             }
         }
-        if let Some(read) = self.site.found::<R, S::Front>(ctx, 1) {
+        if let Some(read) = self.site.found::<S::Front>(ctx, 1) {
             self.reading = None;
             self.ready.push_back(match read {
                 Err(e) => e,
@@ -392,32 +380,28 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadOne<S> {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.site.retarget(&ctx.env, CastTarget::of(&ctx.env, Some(resolved)));
         Ok(())
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.stop();
         self.site.var.release(ctx)
     }
 
     /// A read in flight is aborted with nothing taken from its stream,
     /// and what was asked or answered and not delivered is dropped.
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.stop();
         self.site.var.remint(ctx);
         self.out = TagValue::phantom()
@@ -464,7 +448,7 @@ impl<S> ReadMany<S> {
 
     /// End the run: a read in flight is aborted with nothing taken, and
     /// what it posts lands nowhere.
-    fn end<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn end(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(run) = self.run.take() {
             if let Some(reading) = run.reading {
                 reading.abort()
@@ -474,33 +458,33 @@ impl<S> ReadMany<S> {
     }
 }
 
-impl<R: Rt, S: StreamFormat> BuiltIn<R> for ReadMany<S> {
+impl<S: StreamFormat> BuiltIn for ReadMany<S> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = S::READ_MANY;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let var = RtVar::new(ctx, top_id);
         let target = CastTarget::of_batch(&ctx.env, resolved);
         Ok(Box::new(Self::with(Site::new(&ctx.env, var, target))))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::with(Site::image_decode(ctx, buf)?)))
     }
 }
 
-impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
+impl<S: StreamFormat> Apply for ReadMany<S> {
     /// A run exists only once a cycle ran.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.run.is_some() {
@@ -509,7 +493,7 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
         self.site.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         self.site.labels(ctx, from, S::MANY_LABELS);
         match seam_arg(ctx, &mut from[S::MANY_BATCH]) {
             (Some(Value::I64(n)), _) => {
@@ -539,7 +523,7 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
             }
         }
         let mut out = None;
-        if let Some(read) = self.site.found::<R, S::Front>(ctx, self.batch)
+        if let Some(read) = self.site.found::<S::Front>(ctx, self.batch)
             && let Some(run) = &mut self.run
         {
             run.reading = None;
@@ -572,32 +556,28 @@ impl<R: Rt, S: StreamFormat> Apply<R> for ReadMany<S> {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.site.retarget(&ctx.env, CastTarget::of_batch(&ctx.env, Some(resolved)));
         Ok(())
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.end(ctx);
         self.site.var.release(ctx)
     }
 
     /// A sleep ends the run: its read is aborted with nothing taken, and
     /// the stream delivered after the wake starts another.
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.end(ctx);
         self.out = TagValue::phantom()
     }

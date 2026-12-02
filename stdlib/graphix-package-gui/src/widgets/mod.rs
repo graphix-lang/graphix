@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
 use compact_str::CompactString;
+use graphix_compiler::rt::{Callable, CallableId, GXHandle, Ref, reconcile};
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{Callable, CallableId, GXHandle, Ref, reconcile};
 use graphix_types::stack::{StackGuarded, ensure_sufficient};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::local::LPooled;
@@ -763,7 +763,7 @@ impl GuiWidget for EmptyW {
 macro_rules! flex_widget {
     ($name:ident, $props:ident, $label:literal, $align_ty:ty, $align:ident, $Widget:ident,
      $align_set:ident) => {
-        graphix_rt::props! {
+        graphix_compiler::rt::props! {
             struct $props {
                 height: LengthV,
                 padding: PaddingV,

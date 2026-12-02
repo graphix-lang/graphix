@@ -7,7 +7,7 @@
 
 use super::lower::OwnCall;
 use crate::{
-    LambdaId, Node, Rt,
+    LambdaId, Node,
     env::Env,
     expr::ExprId,
     fusion::{
@@ -1844,15 +1844,15 @@ struct CachedBody {
 /// callee emits from its `callee_bodies` entry with its own lambda and
 /// builtin sites. A callee without a recorded body fails the whole
 /// region.
-pub(crate) fn compile_kernel_with_callees_direct<R: Rt>(
+pub(crate) fn compile_kernel_with_callees_direct(
     em: &mut Emission,
     kernel: &Arc<KernelSig>,
     callees: &[(KernelKey, Arc<KernelSig>)],
-    root: &Node<R>,
+    root: &Node,
     apply_sites: &nohash::IntMap<ExprId, BuiltinCallSiteInfo>,
     lambda_sites: &LambdaSites,
-    callee_bodies: &BTreeMap<KernelKey, CalleeBody<'_, R>>,
-    loops: &Loops<'_, R>,
+    callee_bodies: &BTreeMap<KernelKey, CalleeBody<'_>>,
+    loops: &Loops<'_>,
     type_env: &Env,
 ) -> Result<WrappedKernel> {
     let loops: ErasedLoops = loops.iter().map(|(id, g)| (*id, *g as &dyn Any)).collect();
@@ -1868,25 +1868,24 @@ pub(crate) fn compile_kernel_with_callees_direct<R: Rt>(
         },
         hook: &parent,
     };
-    let callee_emitters: LPooled<Vec<(KernelKey, NodeBodyEmitter<R>, BodySpec)>> =
-        callees
-            .iter()
-            .filter_map(|(key, k)| {
-                let cb = callee_bodies.get(key)?;
-                Some((
-                    *key,
-                    NodeBodyEmitter { root: cb.body, return_type: &k.return_type },
-                    BodySpec {
-                        builtin_apply_sites: &cb.apply_sites,
-                        lambda_call_sites: &cb.sites,
-                        type_env,
-                        role: BodyRole::Callee(cb.self_call.as_ref()),
-                        params: &cb.params,
-                        loops: &loops,
-                    },
-                ))
-            })
-            .collect();
+    let callee_emitters: LPooled<Vec<(KernelKey, NodeBodyEmitter, BodySpec)>> = callees
+        .iter()
+        .filter_map(|(key, k)| {
+            let cb = callee_bodies.get(key)?;
+            Some((
+                *key,
+                NodeBodyEmitter { root: cb.body, return_type: &k.return_type },
+                BodySpec {
+                    builtin_apply_sites: &cb.apply_sites,
+                    lambda_call_sites: &cb.sites,
+                    type_env,
+                    role: BodyRole::Callee(cb.self_call.as_ref()),
+                    params: &cb.params,
+                    loops: &loops,
+                },
+            ))
+        })
+        .collect();
     let emitters: LPooled<AHashMap<KernelKey, BodySource>> = callee_emitters
         .iter()
         .map(|(key, em, spec)| (*key, BodySource { spec: *spec, hook: em }))

@@ -272,7 +272,7 @@ A builtin that keeps something between calls is a struct implementing
 reads the cached arguments by name through the same module:
 
 ```rust
-fn eval(&mut self, _: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+fn eval(&mut self, _: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
     use crate::sig::mylib_peak::index as a;
     let (floor, v) = (from.get::<i64>(a::floor)?, from.get::<i64>(a::v)?);
     ..

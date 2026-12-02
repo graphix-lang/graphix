@@ -8,7 +8,7 @@ use super::dense_deltas::run_delta_with;
 use anyhow::Result;
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, Effect, ExecCtx, Node, PruneMode, Rt, Scope,
+    Apply, BindId, BuiltIn, CompileCtx, Effect, ExecCtx, Node, PruneMode, Scope,
     TagValue, TagView, expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_package_core::{
@@ -79,11 +79,11 @@ pub(super) struct Note;
 
 graphix_package_core::unit_image_state!(Note);
 
-impl<R: Rt> EvalCached<R> for Note {
+impl EvalCached for Note {
     const NAME: &str = "test_note";
     const EFFECT: Effect = Effect::Stateless(None);
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         let v = from.value(0)?;
         if let (Some(notes), Value::String(s)) = (ctx.libstate.get::<Notes>(), v) {
             notes.0.lock().push(s.to_string());
@@ -122,32 +122,32 @@ fast_builtin!(
 #[derive(Debug, Default)]
 pub(super) struct RawStateless(TagValue);
 
-impl<R: Rt> BuiltIn<R> for RawStateless {
+impl BuiltIn for RawStateless {
     const NAME: &str = "test_raw_stateless";
     const EFFECT: Effect = Effect::Stateless(None);
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::default()))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> std::result::Result<Box<dyn Apply<R>>, PackError> {
+    ) -> std::result::Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::default()))
     }
 }
 
-impl<R: Rt> Apply<R> for RawStateless {
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+impl Apply for RawStateless {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         match from[0].update(ctx).view() {
             TagView::Fired(tv) => self.0.set(TagValue::fired(tv.value_cloned())),
             TagView::Stale(tv) => self.0.set(TagValue::stale(tv.value_cloned())),
@@ -160,7 +160,7 @@ impl<R: Rt> Apply<R> for RawStateless {
         Ok(())
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 /// `test_unmarked_effect(x)` is `x`, and queues a runtime call at every
@@ -178,32 +178,32 @@ impl UnmarkedEffect {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for UnmarkedEffect {
+impl BuiltIn for UnmarkedEffect {
     const NAME: &str = "test_unmarked_effect";
     const EFFECT: Effect = Effect::Sync;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Self::new())
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> std::result::Result<Box<dyn Apply<R>>, PackError> {
+    ) -> std::result::Result<Box<dyn Apply>, PackError> {
         Ok(Self::new())
     }
 }
 
-impl<R: Rt> Apply<R> for UnmarkedEffect {
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+impl Apply for UnmarkedEffect {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let tv = from[0].update(ctx).clone();
         ctx.rt.cancel_timer(self.id);
         self.out.set(tv)
@@ -213,7 +213,7 @@ impl<R: Rt> Apply<R> for UnmarkedEffect {
         Ok(())
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 async fn run(code: &str, mode: Mode) -> Result<Vec<Value>> {

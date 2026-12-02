@@ -15,7 +15,7 @@ use graphix_package_core::testing::{
 };
 use netidx::publisher::Value;
 use tokio::sync::mpsc;
-type Compiled = graphix_rt::CompRes;
+type Compiled = graphix_compiler::rt::CompRes;
 
 /// Wait for `eid`'s next update satisfying `done`.
 async fn await_update(
@@ -1305,7 +1305,7 @@ async fn await_without(
         };
         let mut saw_bar = false;
         for ev in batch.iter() {
-            if let graphix_rt::GXEvent::Updated(id, v) = ev {
+            if let graphix_compiler::rt::GXEvent::Updated(id, v) = ev {
                 if *id == quiet {
                     bail!("retired call {quiet:?} unexpectedly produced {v:?}");
                 }

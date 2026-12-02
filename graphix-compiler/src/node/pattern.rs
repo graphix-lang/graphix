@@ -7,7 +7,7 @@
 use crate::SourcePosition;
 use crate::image::ImageBuf;
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Notify, PrintFlag, Rt, Scope, Tag, TagValue,
+    BindId, CFlag, CompileCtx, ExecCtx, Notify, PrintFlag, Scope, Tag, TagValue,
     env::{ChangesLater, Env, scope_kind},
     expr::{
         AbstractOf, Apart, ExprId, ManyMembers, Name, Origin, Pattern, StructurePattern,
@@ -207,8 +207,8 @@ struct PatCx<'a> {
     whole: &'a StructurePattern,
 }
 
-fn leaf_bind<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn leaf_bind(
+    ctx: &mut CompileCtx,
     cx: PatCx,
     name: &Name,
     typ: &Type,
@@ -216,7 +216,7 @@ fn leaf_bind<R: Rt>(
 ) -> Result<BindId> {
     let pos = name.pos_or(cx.pos);
     let name = &name.name;
-    let fresh = |ctx: &mut CompileCtx<R>| {
+    let fresh = |ctx: &mut CompileCtx| {
         ctx.env
             .bind_variable(&cx.scope.lexical, name, typ.clone(), pos, cx.ori.clone())
             .id
@@ -252,8 +252,8 @@ fn leaf_bind<R: Rt>(
 }
 
 /// Bind a `name@` capture: the whole value at this position.
-fn bind_all<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn bind_all(
+    ctx: &mut CompileCtx,
     cx: PatCx,
     all: &Option<Name>,
     typ: &Type,
@@ -958,8 +958,8 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
 
 /// Bind a pattern's names to the parts of a value of type `t`: a select of
 /// one arm, so the pattern must take every value.
-pub(crate) fn destructure<R: Rt>(
-    ctx: &CompileCtx<R>,
+pub(crate) fn destructure(
+    ctx: &CompileCtx,
     pat: Pat,
     t: &Type,
     pos: SourcePosition,
@@ -980,7 +980,7 @@ pub(crate) fn destructure<R: Rt>(
 impl StructPatternNode {
     /// The pattern as the solver routes values through it: each name the
     /// cell its binding is typed by.
-    pub(crate) fn by_bounds<R: Rt>(&self, ctx: &CompileCtx<R>) -> Result<Pat> {
+    pub(crate) fn by_bounds(&self, ctx: &CompileCtx) -> Result<Pat> {
         let cell = |id: &BindId| match ctx.env.by_id.get(id).map(|b| &b.typ) {
             Some(Type::TVar(tv)) => Ok(tv.clone()),
             _ => bail!("BUG: a pattern's name {id:?} has no cell"),
@@ -1638,8 +1638,8 @@ impl StructPatternNode {
 
     /// Compile `spec` against the explicit type `type_predicate` (a
     /// `let` or lambda parameter's type).
-    pub(super) fn compile<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    pub(super) fn compile(
+        ctx: &mut CompileCtx,
         type_predicate: &Type,
         spec: &StructurePattern,
         holder: Holder,
@@ -1662,7 +1662,7 @@ impl StructPatternNode {
     /// A written type a pattern takes apart names no type a later
     /// statement of its block declares or may import: the name would
     /// mean that one where the pattern is checked.
-    pub(super) fn named_before<R: Rt>(ctx: &CompileCtx<R>, written: &Type) -> Result<()> {
+    pub(super) fn named_before(ctx: &CompileCtx, written: &Type) -> Result<()> {
         let mut t = written.clone();
         while let Type::Ref(tr) = &t {
             if super::later_typedef(ctx, tr) {
@@ -1676,8 +1676,8 @@ impl StructPatternNode {
     /// Under a check by bounds, the pattern compiled by its own shape,
     /// each name a cell of its own: the check routes the value it stands
     /// over to them ([`destructure`]).
-    pub(super) fn compile_shape<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    pub(super) fn compile_shape(
+        ctx: &mut CompileCtx,
         spec: &StructurePattern,
         holder: Holder,
         scope: &Scope,
@@ -1702,8 +1702,8 @@ impl StructPatternNode {
         Ok(pattern)
     }
 
-    fn compile_with<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn compile_with(
+        ctx: &mut CompileCtx,
         cx: PatCx,
         type_predicate: &Type,
         spec: &StructurePattern,
@@ -1714,8 +1714,8 @@ impl StructPatternNode {
         Self::compile_int(ctx, cx, type_predicate, spec, BindMode::Fresh)
     }
 
-    fn compile_int<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn compile_int(
+        ctx: &mut CompileCtx,
         cx: PatCx,
         type_predicate: &Type,
         spec: &StructurePattern,
@@ -1729,8 +1729,8 @@ impl StructPatternNode {
     /// A slice pattern's parts against an `Array`/`List` type: the
     /// `all@` capture, the `rest..` bind (array-typed) and the elements,
     /// each against its own member of an inferred element Set.
-    fn compile_slice<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn compile_slice(
+        ctx: &mut CompileCtx,
         cx: PatCx,
         typ: &Type,
         list: bool,
@@ -1774,8 +1774,8 @@ impl StructPatternNode {
         Ok((all, rest, elems))
     }
 
-    fn compile_int_inner<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn compile_int_inner(
+        ctx: &mut CompileCtx,
         cx: PatCx,
         type_predicate: &Type,
         spec: &StructurePattern,
@@ -2698,7 +2698,7 @@ impl StructPatternNode {
         }
     }
 
-    pub fn delete<R: Rt>(&self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn delete(&self, ctx: &mut ExecCtx<'_>) {
         self.ids(&mut |id| ctx.delete_binding(id))
     }
 }
@@ -2716,19 +2716,19 @@ pub(super) enum ArmMatch {
 }
 
 #[derive(Debug)]
-pub struct PatternNode<R: Rt> {
+pub struct PatternNode {
     pub explicit_type_predicate: bool,
     pub type_predicate: Type,
     pub structure_predicate: StructPatternNode,
-    pub guard: Option<Held<R>>,
+    pub guard: Option<Held>,
 }
 
-impl<R: Rt> PatternNode<R> {
+impl PatternNode {
     fn with(
         explicit_type_predicate: bool,
         type_predicate: Type,
         structure_predicate: StructPatternNode,
-        guard: Option<Held<R>>,
+        guard: Option<Held>,
     ) -> Self {
         Self { explicit_type_predicate, type_predicate, structure_predicate, guard }
     }
@@ -2745,7 +2745,7 @@ impl<R: Rt> PatternNode<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let explicit_type_predicate = bool::decode(buf)?;
@@ -2764,7 +2764,7 @@ impl<R: Rt> PatternNode<R> {
     }
 
     pub(super) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: &Pattern,
         scope: &Scope,
@@ -2865,12 +2865,7 @@ impl<R: Rt> PatternNode<R> {
     /// stale leaves, never fired ones. The walk passes no reader inside
     /// the guard: the guard reads the binds through its own consult,
     /// [`Self::bind_tentative`], whenever it runs.
-    pub(super) fn bind_event(
-        &self,
-        ctx: &mut ExecCtx<'_, R>,
-        v: &Value,
-        tag: crate::Tag,
-    ) {
+    pub(super) fn bind_event(&self, ctx: &mut ExecCtx<'_>, v: &Value, tag: crate::Tag) {
         let took = self.guard_boundary();
         self.structure_predicate.bind(v, &mut |id, v| {
             ctx.deliver_took(id, TagValue::tagged(v, tag), Notify::Walk, took)
@@ -2902,7 +2897,7 @@ impl<R: Rt> PatternNode<R> {
     // (c-select-seq-01)
     pub(super) fn bind_tentative(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         v: &Value,
         tag: crate::Tag,
         held: bool,
@@ -2954,7 +2949,7 @@ impl<R: Rt> PatternNode<R> {
     /// they were, so an arm not taken leaves no value behind.
     pub(super) fn retract(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         saved: SmallVec<[(BindId, Option<(TagValue, u64)>); 4]>,
     ) {
         for (id, prev) in saved {
@@ -2966,7 +2961,7 @@ impl<R: Rt> PatternNode<R> {
     /// Update the guard, which the chain reaches, and return its
     /// production tag (`None` = no guard). The caller reads channel
     /// bottomness off `guard.tag`.
-    pub(super) fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> Option<Tag> {
+    pub(super) fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Option<Tag> {
         match &mut self.guard {
             None => None,
             Some(g) => Some(g.update(ctx)),
@@ -2974,7 +2969,7 @@ impl<R: Rt> PatternNode<R> {
     }
 
     /// The chain no longer reaches the guard: it sleeps.
-    pub(super) fn sleep_guard(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub(super) fn sleep_guard(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(g) = &mut self.guard {
             g.sleep(ctx)
         }
@@ -3068,7 +3063,7 @@ impl<R: Rt> PatternNode<R> {
         }
     }
 
-    pub(super) fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub(super) fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(n) = &mut self.guard {
             n.node.delete(ctx)
         }

@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use compact_str::CompactString;
 use futures::channel::mpsc;
+use graphix_compiler::rt::{GXHandle, Ref, TRef};
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXHandle, Ref, TRef};
 use indexmap::IndexMap;
 use log::warn;
 use netidx::{

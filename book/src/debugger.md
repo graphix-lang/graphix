@@ -273,6 +273,6 @@ program's own memory.
 
 The debugger speaks lines of JSON over the socket, so another program can
 drive it. An application that embeds Graphix offers it over any byte
-stream with `graphix_rt::debug::Debugger`.
+stream with `graphix_compiler::rt::debug::Debugger`.
 
 `help` lists the commands.

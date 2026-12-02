@@ -3,8 +3,8 @@
 
 use anyhow::{Context, Result};
 use arcstr::literal;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{BindId, Scope, expr::ModPath, rep};
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::Value;
 use poolshark::global::GPooled;
 use std::time::Duration;

@@ -10,17 +10,14 @@ pub mod proto;
 
 pub use client::Client;
 
-use crate::{
+use crate::rt::{
     CompExp, CompRes, GXHandle, ToGX,
     gx::debug::{
         Fired, Fused, Held, Logged, Named, Op, Paused, State, Stop, Watching, Why,
         authored, held,
     },
 };
-use anyhow::{Context, Result, anyhow, bail};
-use arcstr::{ArcStr, literal};
-use compact_str::{CompactString, format_compact};
-use graphix_compiler::{
+use crate::{
     BindId, MINT_BASE, PrintFlag, SourcePosition,
     env::{Bind, Env},
     explain::{Because, Note, Reached},
@@ -29,6 +26,9 @@ use graphix_compiler::{
     seek::{BindSource, BoundBy},
     typ::{Naked, TVal, Type},
 };
+use anyhow::{Context, Result, anyhow, bail};
+use arcstr::{ArcStr, literal};
+use compact_str::{CompactString, format_compact};
 use log::warn;
 use netidx_core::atomic_id;
 use netidx_value::Value;

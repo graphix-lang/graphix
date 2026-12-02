@@ -1,7 +1,3 @@
-#![doc(
-    html_logo_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg",
-    html_favicon_url = "https://graphix-lang.github.io/graphix/graphix-icon.svg"
-)]
 //! A general purpose graphix runtime
 //!
 //! This module implements a generic graphix runtime suitable for most
@@ -16,13 +12,7 @@
 // On a multi-thread runtime it has a thread of its own driven by Handle::block_on
 // (RuntimeThread). Rewrite the sentence that way and fix "interperter". Found by
 // reading; not run. (rt-10)
-use anyhow::{Context, Result, anyhow, bail};
-use arcstr::ArcStr;
-use bytes::Bytes;
-use derive_builder::Builder;
-use enumflags2::BitFlags;
-use futures::FutureExt;
-use graphix_compiler::{
+use crate::{
     BindId, CFlag, Control, ExecState, FusionStats, LambdaId, ParMode, Scope, StopCause,
     WORKER_STACK, cost,
     env::Env,
@@ -32,16 +22,18 @@ use graphix_compiler::{
     node::lambda::LambdaDef,
     typ::{FnType, Type},
 };
+use anyhow::{Context, Result, anyhow, bail};
+use arcstr::ArcStr;
+use bytes::Bytes;
+use derive_builder::Builder;
+use enumflags2::BitFlags;
+use futures::FutureExt;
 use log::error;
 use netidx_core::atomic_id;
 use netidx_value::FromValue;
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::global::GPooled;
-// CR claude for claude: [dead/low] No derive in this crate uses these. With this import
-// gone, Cargo.toml's serde_derive, serde, compact_str, immutable-chunkmap, rand and
-// regex (and the dev-deps proptest and env_logger) have no user in src/ or tests/.
-// Delete the import and those entries. Found by reading; not run. (rt-09)
 use serde_derive::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use std::{fmt, panic::AssertUnwindSafe, path::PathBuf, sync::Arc};
@@ -58,11 +50,11 @@ use tokio::{
 
 pub mod debug;
 mod gx;
+mod gxrt;
 mod reconcile;
-mod rt;
 use gx::GX;
+pub use gxrt::GXRt;
 pub use reconcile::{keep_equal, reconcile};
-pub use rt::GXRt;
 
 /// Why a program image was not written: fusion is on and the JIT cannot
 /// be built, so the program has no kernels to image. The program runs
@@ -171,7 +163,7 @@ impl Ref {
 /// The bind id a widget value's struct holds in the field `name`.
 #[doc(hidden)]
 pub fn field_id(v: &Value, name: &str) -> Result<BindId> {
-    use graphix_compiler::rep;
+    use crate::rep;
     match rep::struct_fields(v) {
         Some(fields) => rep::field_named(fields, name)
             .and_then(|(_, v)| v.clone().cast_to::<BindId>().ok())
@@ -192,23 +184,23 @@ pub fn field_id(v: &Value, name: &str) -> Result<BindId> {
 macro_rules! props {
     ($vis:vis struct $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
         $vis struct $name {
-            $(pub $field: $crate::TRef<$ty>,)*
+            $(pub $field: $crate::rt::TRef<$ty>,)*
         }
 
         impl $name {
             pub async fn compile(
-                gx: &$crate::GXHandle,
-                v: &$crate::__private::Value,
-            ) -> $crate::__private::anyhow::Result<Self> {
-                use $crate::__private::anyhow::Context as _;
+                gx: &$crate::rt::GXHandle,
+                v: &$crate::rt::__private::Value,
+            ) -> $crate::rt::__private::anyhow::Result<Self> {
+                use $crate::rt::__private::anyhow::Context as _;
                 let names = [$(stringify!($field)),*];
-                let refs = $crate::__private::try_join_all(
+                let refs = $crate::rt::__private::try_join_all(
                     names.into_iter().map(|name| gx.compile_field(v, name)),
                 )
                 .await?;
                 let mut refs = refs.into_iter();
                 Ok(Self {
-                    $($field: $crate::TRef::new(refs.next().expect("one ref a field"))
+                    $($field: $crate::rt::TRef::new(refs.next().expect("one ref a field"))
                         .context(stringify!($field))?,)*
                 })
             }
@@ -216,10 +208,10 @@ macro_rules! props {
             #[allow(unused)]
             pub fn update(
                 &mut self,
-                id: $crate::__private::ExprId,
-                v: &$crate::__private::Value,
-            ) -> $crate::__private::anyhow::Result<bool> {
-                use $crate::__private::anyhow::Context as _;
+                id: $crate::rt::__private::ExprId,
+                v: &$crate::rt::__private::Value,
+            ) -> $crate::rt::__private::anyhow::Result<bool> {
+                use $crate::rt::__private::anyhow::Context as _;
                 let mut changed = false;
                 // CR claude for claude: [perf/medium] Every TUI widget property is
                 // converted again at each delivery, equal or not. A place reference
@@ -243,12 +235,14 @@ macro_rules! props {
     };
 }
 
+pub use crate::props;
+
 /// What `props!` expands to names, so a caller needs none of it.
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::expr::ExprId;
     pub use anyhow;
     pub use futures::future::try_join_all;
-    pub use graphix_compiler::expr::ExprId;
     pub use netidx_value::Value;
 }
 
@@ -352,7 +346,7 @@ impl Callable {
 
     /// Whether this call site was compiled for the lambda `v`
     pub fn is_for(&self, v: &Value) -> bool {
-        v.downcast_ref::<LambdaDef<GXRt>>().is_some_and(|l| l.id == self.lambda)
+        v.downcast_ref::<LambdaDef>().is_some_and(|l| l.id == self.lambda)
     }
 
     /// Call the lambda with args
@@ -414,7 +408,7 @@ enum ToGX {
     /// Run a closure with the runtime's ExecState; the bridge for
     /// handle-side consumers that need `ctx.libstate`.
     WithCtx {
-        f: Box<dyn FnOnce(&mut ExecState<GXRt>) + Send>,
+        f: Box<dyn FnOnce(&mut ExecState) + Send>,
     },
     Delete {
         id: ExprId,
@@ -476,7 +470,7 @@ enum ToGX {
     /// `None` if no node is registered for `id`.
     MatchShape {
         id: ExprId,
-        spec: graphix_compiler::node_shape::NodeShape,
+        spec: crate::node_shape::NodeShape,
         res: oneshot::Sender<Option<Result<()>>>,
     },
     /// Render the compiled root node for `id` as an indented text tree.
@@ -495,7 +489,7 @@ enum ToGX {
         res: oneshot::Sender<EnvStats>,
     },
     /// Snapshot the fusion outcome counters. See
-    /// [`graphix_compiler::FusionStats`].
+    /// [`crate::FusionStats`].
     FusionStats {
         res: oneshot::Sender<FusionStats>,
     },
@@ -705,7 +699,7 @@ impl GXHandle {
     pub async fn with_ctx<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&mut ExecState<GXRt>) -> T + Send + 'static,
+        F: FnOnce(&mut ExecState) -> T + Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
         self.0
@@ -755,7 +749,7 @@ impl GXHandle {
         &self.0.control
     }
 
-    /// True if a budget, the stack's (`graphix_compiler::set_stack_budget`)
+    /// True if a budget, the stack's (`crate::set_stack_budget`)
     /// or the activations' (`Control::set_activation_budget`), stopped this
     /// runtime; `Control::stopped_by` says which.
     pub fn budget_aborted(&self) -> bool {
@@ -826,9 +820,9 @@ impl GXHandle {
     ///
     /// Compile and parse failures carry structured context on the
     /// `anyhow::Error`: `downcast_ref` to
-    /// [`graphix_compiler::expr::ErrorContext`] (compile-time failures,
+    /// [`crate::expr::ErrorContext`] (compile-time failures,
     /// carrying the failing `Expr`) or
-    /// [`graphix_compiler::expr::ParserContext`] (`Origin` +
+    /// [`crate::expr::ParserContext`] (`Origin` +
     /// `SourcePosition`) rather than scraping messages.
     ///
     /// The `CheckResult` IDE side-channels are populated only when
@@ -912,13 +906,13 @@ impl GXHandle {
     }
 
     /// Check the root node registered for `id` against a
-    /// [`NodeShape`](graphix_compiler::node_shape::NodeShape) spec, on the
+    /// [`NodeShape`](crate::node_shape::NodeShape) spec, on the
     /// live post-fusion graph. Errors with the mismatch reason or
     /// "no node registered".
     pub async fn match_shape(
         &self,
         id: ExprId,
-        spec: graphix_compiler::node_shape::NodeShape,
+        spec: crate::node_shape::NodeShape,
     ) -> Result<()> {
         match self.exec(|res| ToGX::MatchShape { id, spec, res }).await? {
             None => bail!("no node registered for {id:?}"),
@@ -965,7 +959,7 @@ impl GXHandle {
     /// Snapshot the fusion outcome counters accumulated by every
     /// `compile()` this runtime has dispatched, and every run-time bind
     /// its cycles fused since ([`CompRes::fused`] is a compile's own). See
-    /// [`graphix_compiler::FusionStats`].
+    /// [`crate::FusionStats`].
     pub async fn fusion_stats(&self) -> Result<FusionStats> {
         self.exec(|res| ToGX::FusionStats { res }).await
     }
@@ -1146,18 +1140,16 @@ impl GXHandle {
 /// read through `overrides`.
 pub fn search_path(
     factories: &ahash::AHashMap<ArcStr, ResolverFactory>,
-    libstate: &mut graphix_compiler::LibState,
+    libstate: &mut crate::LibState,
     overrides: Option<&BufferOverrides>,
 ) -> Result<Vec<ResolverRef>> {
     let mut res = match std::env::var("GRAPHIX_MODPATH") {
-        Ok(mp) => {
-            graphix_compiler::expr::parse_modpath(factories, libstate, overrides, &mp)
-                .map_err(|e| e.context("GRAPHIX_MODPATH"))?
-        }
+        Ok(mp) => crate::expr::parse_modpath(factories, libstate, overrides, &mp)
+            .map_err(|e| e.context("GRAPHIX_MODPATH"))?,
         Err(_) => vec![],
     };
     if let Some(dd) = data_dir() {
-        res.push(graphix_compiler::expr::FilesResolver::new(dd, overrides.cloned()));
+        res.push(crate::expr::FilesResolver::new(dd, overrides.cloned()));
     }
     Ok(res)
 }
@@ -1172,7 +1164,7 @@ pub fn data_dir() -> Option<PathBuf> {
 /// entries.
 pub fn search_dirs() -> Vec<PathBuf> {
     let mp = std::env::var("GRAPHIX_MODPATH").unwrap_or_default();
-    let mut res: Vec<PathBuf> = graphix_compiler::expr::modpath_dirs(&mp).collect();
+    let mut res: Vec<PathBuf> = crate::expr::modpath_dirs(&mp).collect();
     res.extend(data_dir());
     res
 }
@@ -1226,7 +1218,7 @@ pub struct GXConfig {
     #[builder(setter(strip_option), default)]
     trace: Option<(usize, u64)>,
     /// The execution context with any builtins already registered
-    ctx: ExecState<GXRt>,
+    ctx: ExecState,
     /// The text of the root module
     #[builder(setter(strip_option), default)]
     root: Option<ArcStr>,
@@ -1260,7 +1252,7 @@ pub struct GXConfig {
 impl GXConfig {
     /// Create a new config
     pub fn builder(
-        ctx: ExecState<GXRt>,
+        ctx: ExecState,
         sub: tmpsc::Sender<GPooled<Vec<GXEvent>>>,
     ) -> GXConfigBuilder {
         GXConfigBuilder::default().ctx(ctx).sub(sub)

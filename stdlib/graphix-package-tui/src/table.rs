@@ -7,8 +7,8 @@ use super::{
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
+use graphix_compiler::rt::{GXHandle, Ref};
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -66,7 +66,7 @@ impl RowV {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         cell_highlight_style: Option<StyleV>,
         column_highlight_style: Option<StyleV>,
@@ -82,7 +82,7 @@ graphix_rt::props! {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Selection {
         selected: Option<Index>,
         selected_cell: Option<SelectedV>,

@@ -2,7 +2,7 @@ use super::{StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXHandle, Ref};
+use graphix_compiler::rt::{GXHandle, Ref};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -58,7 +58,7 @@ struct EventV {
     style: StyleV,
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         default_style: Option<StyleV>,
         display_date: DateV,

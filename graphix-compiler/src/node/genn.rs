@@ -5,7 +5,7 @@ use super::{
 };
 use crate::SourcePosition;
 use crate::{
-    BindId, CompileCtx, ExecCtx, Node, Notify, Refs, Rt, Scope, TagValue,
+    BindId, CompileCtx, ExecCtx, Node, Notify, Refs, Scope, TagValue,
     expr::{ApplyExpr, Expr, ExprId, ExprKind, ModPath, Origin},
     image::ImageBuf,
     typ::{FnType, Type, bounds, tvar::current_level},
@@ -26,13 +26,13 @@ pub(crate) static SYNTHETIC: LazyLock<Arc<Origin>> =
     LazyLock::new(|| Arc::new(Origin::default()));
 
 /// bind a variable and return a node referencing it
-pub fn bind<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub fn bind(
+    ctx: &mut CompileCtx,
     scope: &ModPath,
     name: &str,
     typ: Type,
     top_id: ExprId,
-) -> (BindId, Node<R>) {
+) -> (BindId, Node) {
     let id = ctx
         .env
         .bind_variable(
@@ -56,40 +56,35 @@ pub(crate) fn name_spec(name: &str, pos: SourcePosition, ori: Arc<Origin>) -> Ex
 }
 
 /// generate a reference to a bind id
-pub fn reference<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    id: BindId,
-    typ: Type,
-    top_id: ExprId,
-) -> Node<R> {
+pub fn reference(ctx: &mut CompileCtx, id: BindId, typ: Type, top_id: ExprId) -> Node {
     Ref::new(ctx, id, typ, top_id, NOP.clone())
 }
 
 /// A constant `v` of the Graphix type `typ`.
-pub fn constant<R: Rt>(v: Value, typ: Type) -> Node<R> {
+pub fn constant(v: Value, typ: Type) -> Node {
     Constant::new(v, typ, NOP.clone())
 }
 
 /// generate and return an apply node for the given lambda
-pub fn apply<R: Rt>(
-    fnode: Node<R>,
+pub fn apply(
+    fnode: Node,
     scope: Scope,
-    args: SmallVec<[Node<R>; 2]>,
+    args: SmallVec<[Node; 2]>,
     typ: &FnType,
     top_id: ExprId,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     apply_slot(fnode, scope, args, typ, top_id, &OnceLock::new())
 }
 
 /// A call of the function value `f` over `args`: bound at its first
 /// update, or ahead of it by [`crate::branch::fork_instances`].
-pub fn apply_value<R: Rt>(
+pub fn apply_value(
     f: Value,
     scope: Scope,
-    args: SmallVec<[Node<R>; 2]>,
+    args: SmallVec<[Node; 2]>,
     typ: &Arc<FnType>,
     top_id: ExprId,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     apply_constant(f, NOP.clone(), scope, args, typ, top_id)
 }
 
@@ -97,28 +92,28 @@ pub fn apply_value<R: Rt>(
 // CR claude for claude: [dead/low] `apply_constant` has one caller, `apply_value`,
 // which passes `NOP` for `spec`: the function and its parameter are a layer nothing
 // uses. Fold it into `apply_value`. Found by reading; not run. (c-pattern-09)
-pub(crate) fn apply_constant<R: Rt>(
+pub(crate) fn apply_constant(
     f: Value,
     spec: Arc<Expr>,
     scope: Scope,
-    args: SmallVec<[Node<R>; 2]>,
+    args: SmallVec<[Node; 2]>,
     typ: &Arc<FnType>,
     top_id: ExprId,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     let fnode = Constant::new(f, Type::Fn(typ.clone()), spec);
     apply(fnode, scope, args, typ, top_id)
 }
 
 /// A call whose dispatch its typecheck resolves; `id` is its expression's,
 /// which every compile of the body it is in shares.
-pub(crate) fn apply_prototype<R: Rt>(
-    fnode: Node<R>,
+pub(crate) fn apply_prototype(
+    fnode: Node,
     scope: Scope,
-    args: SmallVec<[Node<R>; 2]>,
+    args: SmallVec<[Node; 2]>,
     typ: &FnType,
     top_id: ExprId,
     id: ExprId,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     apply_inner(fnode, scope, args, typ, None, Type::empty_tvar(), top_id, Some(id), None)
 }
 
@@ -145,12 +140,7 @@ impl CallSpec {
         &apply.function
     }
 
-    fn new<R: Rt>(
-        fnode: &Node<R>,
-        args: &[Node<R>],
-        typ: &FnType,
-        id: Option<ExprId>,
-    ) -> Self {
+    fn new(fnode: &Node, args: &[Node], typ: &FnType, id: Option<ExprId>) -> Self {
         let args: SmallVec<[Arc<Expr>; 2]> =
             args.iter().map(|n| Arc::new(n.spec().clone())).collect();
         let mut expr = ExprKind::Apply(ApplyExpr {
@@ -170,14 +160,14 @@ impl CallSpec {
     }
 }
 
-pub(crate) fn apply_slot<R: Rt>(
-    fnode: Node<R>,
+pub(crate) fn apply_slot(
+    fnode: Node,
     scope: Scope,
-    args: SmallVec<[Node<R>; 2]>,
+    args: SmallVec<[Node; 2]>,
     typ: &FnType,
     top_id: ExprId,
     shared: &OnceLock<CallSpec>,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     debug_assert!(
         bounds::undecided_owned(&Type::Fn(Arc::new(typ.clone()))).is_empty(),
         "a slot would share what its callback's check left undecided: {typ}"
@@ -196,17 +186,17 @@ pub(crate) fn apply_slot<R: Rt>(
     )
 }
 
-fn apply_inner<R: Rt>(
-    fnode: Node<R>,
+fn apply_inner(
+    fnode: Node,
     scope: Scope,
-    args: SmallVec<[Node<R>; 2]>,
+    args: SmallVec<[Node; 2]>,
     typ: &FnType,
     ftype: Option<FnType>,
     rtype: Type,
     top_id: ExprId,
     id: Option<ExprId>,
     shared: Option<&OnceLock<CallSpec>>,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     check_arity(args.len(), typ)?;
     let owned;
     let spec = match shared {
@@ -216,7 +206,7 @@ fn apply_inner<R: Rt>(
             &owned
         }
     };
-    let args: ArgMap<R> = ArgKey::of_formals(&typ.args)
+    let args: ArgMap = ArgKey::of_formals(&typ.args)
         .zip(args)
         .zip(spec.args.iter())
         .map(|((key, node), spec)| {
@@ -238,16 +228,16 @@ fn apply_inner<R: Rt>(
 /// A static call to the function binding `bind` over argument bindings
 /// synthesized for it, each written by whoever drives the call.
 #[derive(Debug)]
-pub(crate) struct SynthCall<R: Rt> {
-    pub(crate) site: Node<R>,
+pub(crate) struct SynthCall {
+    pub(crate) site: Node,
     pub(crate) args: SmallVec<[BindId; 2]>,
 }
 
-impl<R: Rt> SynthCall<R> {
+impl SynthCall {
     /// Bind one argument per type in `arg_types`, named `{prefix}_{k}`
     /// in `scope`, and typecheck the call through both passes.
     pub(crate) fn build(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         prefix: &str,
         bind: BindId,
@@ -256,7 +246,7 @@ impl<R: Rt> SynthCall<R> {
         top_id: ExprId,
     ) -> Result<Self> {
         let mut args: SmallVec<[BindId; 2]> = SmallVec::new();
-        let mut nodes: SmallVec<[Node<R>; 2]> = SmallVec::new();
+        let mut nodes: SmallVec<[Node; 2]> = SmallVec::new();
         for (k, typ) in arg_types.into_iter().enumerate() {
             let name = format_compact!("{prefix}_{k}");
             let id = ctx.env.bind_synthetic(
@@ -300,7 +290,7 @@ impl<R: Rt> SynthCall<R> {
     }
 
     /// Delete the site and its argument bindings.
-    pub(crate) fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub(crate) fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.site.delete(ctx);
         for id in self.args.drain(..) {
             ctx.env.unbind_variable(id);
@@ -313,8 +303,8 @@ impl<R: Rt> SynthCall<R> {
 /// privately. The owner feeds them (with the tag its own policy gives
 /// them) and updates the call; delete drops every binding it owns.
 #[derive(Debug)]
-pub struct Callback<R: Rt> {
-    call: Node<R>,
+pub struct Callback {
+    call: Node,
     function: Function,
     args: SmallVec<[BindId; 2]>,
 }
@@ -330,15 +320,15 @@ enum Function {
     Value,
 }
 
-impl<R: Rt> Callback<R> {
-    fn with(call: Node<R>, function: Function, args: SmallVec<[BindId; 2]>) -> Self {
+impl Callback {
+    fn with(call: Node, function: Function, args: SmallVec<[BindId; 2]>) -> Self {
         Self { call, function, args }
     }
 
     /// A call of a function of type `typ`, its arguments named `names`,
     /// through a binding of its own.
     pub fn new(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         typ: &Arc<FnType>,
         names: &[&str],
@@ -358,7 +348,7 @@ impl<R: Rt> Callback<R> {
     /// [`Self::new`] through the binding `fid`, which its owner holds and
     /// releases.
     pub fn through(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         typ: &Arc<FnType>,
         names: &[&str],
@@ -370,7 +360,7 @@ impl<R: Rt> Callback<R> {
 
     /// [`Self::new`] of the function value `f`.
     pub fn of_value(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         typ: &Arc<FnType>,
         names: &[&str],
@@ -383,7 +373,7 @@ impl<R: Rt> Callback<R> {
     }
 
     fn through_binding(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         typ: &Arc<FnType>,
         names: &[&str],
@@ -398,12 +388,12 @@ impl<R: Rt> Callback<R> {
     }
 
     fn bind_args(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         typ: &Arc<FnType>,
         names: &[&str],
         top_id: ExprId,
-    ) -> Result<(SmallVec<[BindId; 2]>, SmallVec<[Node<R>; 2]>)> {
+    ) -> Result<(SmallVec<[BindId; 2]>, SmallVec<[Node; 2]>)> {
         check_arity(names.len(), typ)?;
         let mut args = SmallVec::new();
         let mut nodes = SmallVec::new();
@@ -417,21 +407,21 @@ impl<R: Rt> Callback<R> {
 
     /// Feed the function the call's binding holds; a call of a value has
     /// none.
-    pub fn feed_fn(&self, ctx: &mut ExecCtx<'_, R>, f: TagValue) {
+    pub fn feed_fn(&self, ctx: &mut ExecCtx<'_>, f: TagValue) {
         if let Function::Own(fid) | Function::Shared(fid) = self.function {
             ctx.deliver(fid, f, Notify::Walk)
         }
     }
 
-    pub fn feed_arg(&self, ctx: &mut ExecCtx<'_, R>, i: usize, v: TagValue) {
+    pub fn feed_arg(&self, ctx: &mut ExecCtx<'_>, i: usize, v: TagValue) {
         ctx.deliver(self.args[i], v, Notify::Walk)
     }
 
-    pub fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    pub fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         self.call.update(ctx)
     }
 
-    pub fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    pub fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.call.typecheck0(ctx)
     }
 
@@ -439,7 +429,7 @@ impl<R: Rt> Callback<R> {
         self.call.refs(refs)
     }
 
-    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.call.sleep(ctx)
     }
 
@@ -450,13 +440,13 @@ impl<R: Rt> Callback<R> {
     }
 
     /// The call, for an owner that walks it (a fork of instances).
-    pub fn call_mut(&mut self) -> &mut Node<R> {
+    pub fn call_mut(&mut self) -> &mut Node {
         &mut self.call
     }
 
     /// Drop the call and every binding it owns, writes queued to them
     /// included.
-    pub fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.call.delete(ctx);
         if let Function::Own(fid) = self.function {
             ctx.rt.store_release(&fid);
@@ -485,7 +475,7 @@ impl<R: Rt> Callback<R> {
     }
 
     pub fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let call = crate::image::decode_node(ctx, buf)?;

@@ -3,12 +3,12 @@ use crate::types::{HAlignV, LengthV, VAlignV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 use poolshark::local::LPooled;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct ColumnProps {
         halign: HAlignV,
         valign: VAlignV,
@@ -21,7 +21,7 @@ struct CompiledColumn {
     p: ColumnProps,
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         padding: Option<f64>,
         separator: Option<f64>,

@@ -6,8 +6,8 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode,
     ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
+use graphix_compiler::rt::{Callable, GXHandle, Ref};
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::{Callable, GXHandle, Ref};
 use log::{debug, error};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use netidx_derive::IntoValue;
@@ -338,7 +338,7 @@ pub(super) fn event_to_value(e: &Event) -> Value {
 /// dropped, so a handler that falls behind loses input, not memory.
 const MAX_QUEUED: usize = 256;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         enabled: Option<bool>,
     }

@@ -4,7 +4,7 @@
 use super::dense_deltas::run_delta_with;
 use anyhow::Result;
 use compact_str::format_compact;
-use graphix_compiler::{Effect, ExecCtx, Rt};
+use graphix_compiler::{Effect, ExecCtx};
 use graphix_package_core::{
     CachedArgs, CachedVals, EvalCached, run,
     testing::{Collect, Mode, as_i64s, is},
@@ -16,11 +16,11 @@ struct LiveBindings;
 
 graphix_package_core::unit_image_state!(LiveBindings);
 
-impl<R: Rt> EvalCached<R> for LiveBindings {
+impl EvalCached for LiveBindings {
     const NAME: &str = "test_live_bindings";
     const EFFECT: Effect = Effect::Sync;
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, _: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, _: &CachedVals) -> Option<Value> {
         Some(Value::I64((ctx.env.by_id.len() + ctx.control.lives().cells()) as i64))
     }
 }

@@ -1,6 +1,6 @@
 use super::{CFlag, WakeBit, compiler::compile, coretraits, dense_gate};
 use crate::{
-    CompileCtx, ExecCtx, Node, NodeView, Rt, Scope, TagValue, Update, defetyp,
+    CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, Update, defetyp,
     env::Env,
     expr::{Expr, ExprId, Told, union_members},
     fusion::{
@@ -61,11 +61,11 @@ pub enum BoolOp {
 macro_rules! binary_node {
     ($name:ident, $typ:expr, $(state: $state:ty,)? $(settles: $settles:literal,)? { $($methods:tt)* }) => {
         #[derive(Debug)]
-        pub struct $name<R: Rt> {
+        pub struct $name {
             pub(crate) spec: Arc<Expr>,
             pub typ: Type,
-            pub lhs: Node<R>,
-            pub rhs: Node<R>,
+            pub lhs: Node,
+            pub rhs: Node,
             resident: TagValue,
             /// wake catch-up: set by `sleep()`, taken by the next update
             // CR claude for claude: [doc-drift/low] The doc above, "wake catch-up: set
@@ -83,16 +83,16 @@ macro_rules! binary_node {
             )?
         }
 
-        impl<R: Rt> $name<R> {
+        impl $name {
             pub(crate) fn compile(
-                ctx: &mut CompileCtx<R>,
+                ctx: &mut CompileCtx,
                 flags: BitFlags<CFlag>,
                 spec: Arc<Expr>,
                 scope: &Scope,
                 top_id: ExprId,
                 lhs: &Expr,
                 rhs: &Expr,
-            ) -> Result<Node<R>> {
+            ) -> Result<Node> {
                 let lhs = compile(ctx, flags, lhs.clone(), scope, top_id)?;
                 let rhs = compile(ctx, flags, rhs.clone(), scope, top_id)?;
                 let typ = ctx.instance_node_type(spec.id).unwrap_or_else(|| $typ);
@@ -100,9 +100,9 @@ macro_rules! binary_node {
             }
 
             pub(crate) fn image_decode(
-                ctx: &mut ExecCtx<'_, R>,
+                ctx: &mut ExecCtx<'_>,
                 buf: &mut &[u8],
-            ) -> Result<Node<R>, PackError> {
+            ) -> Result<Node, PackError> {
                 let spec = Arc::new(Expr::decode(buf)?);
                 let typ = Type::decode(buf)?;
                 let lhs = decode_node(ctx, buf)?;
@@ -114,10 +114,10 @@ macro_rules! binary_node {
             fn node(
                 spec: Arc<Expr>,
                 typ: Type,
-                lhs: Node<R>,
-                rhs: Node<R>,
+                lhs: Node,
+                rhs: Node,
                 fork: crate::cost::ForkSite,
-            ) -> Node<R> {
+            ) -> Node {
                 Node::new(Self {
                     spec,
                     typ,
@@ -131,7 +131,7 @@ macro_rules! binary_node {
             }
         }
 
-        impl<R: Rt> Update<R> for $name<R> {
+        impl Update for $name {
             fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
                 put_tag(NodeTag::$name, buf);
                 self.spec.encode(buf)?;
@@ -149,7 +149,7 @@ macro_rules! binary_node {
                 &self.typ
             }
 
-            fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+            fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
                 wrap!(self.lhs, self.lhs.typecheck0(ctx))?;
                 wrap!(self.rhs, self.rhs.typecheck0(ctx))?;
                 self.typecheck_own(ctx)
@@ -157,7 +157,7 @@ macro_rules! binary_node {
 
             fn typecheck0_instance(
                 &mut self,
-                ctx: &mut CompileCtx<R>,
+                ctx: &mut CompileCtx,
                 types: &mut super::lambda::InstanceTypes,
             ) -> Result<()> {
                 wrap!(self.lhs, self.lhs.typecheck0_instance(ctx, types))?;
@@ -168,27 +168,27 @@ macro_rules! binary_node {
                 Ok(())
             }
 
-            fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+            fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
                 f(&self.lhs);
                 f(&self.rhs)
             }
 
-            fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+            fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
                 f(&mut self.lhs);
                 f(&mut self.rhs)
             }
 
-            fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+            fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
                 self.slept.set();
                 self.lhs.sleep(ctx);
                 self.rhs.sleep(ctx);
             }
 
-            fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+            fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
                 fusion::fuse_parts([&mut self.lhs, &mut self.rhs], ctx)
             }
 
-            fn view(&self) -> NodeView<'_, R> {
+            fn view(&self) -> NodeView<'_> {
                 NodeView::$name(self)
             }
 
@@ -255,7 +255,7 @@ fn compared_by_bounds(env: &Env, lt: &Type, rt: &Type, holds: Bound) -> Result<(
 macro_rules! compare_op {
     ($name:ident, $op:tt, $ordered:literal) => {
         binary_node!($name, Type::boolean(), state: Equality, {
-            fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+            fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
                 if matches!(self.state, Equality::Undecided) {
                     self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), $ordered);
                 }
@@ -314,8 +314,8 @@ macro_rules! compare_op {
             }
         });
 
-        impl<R: Rt> $name<R> {
-            fn typecheck_own(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+        impl $name {
+            fn typecheck_own(&mut self, ctx: &mut CompileCtx) -> Result<()> {
                 let (lt, rt) = (self.lhs.typ(), self.rhs.typ());
                 let holds = match $ordered {
                     true => Bound::Ordered,
@@ -382,7 +382,7 @@ macro_rules! bool_op {
     ($name:ident, $op:tt) => {
         binary_node!($name, Type::boolean(), {
             // Strict, not short-circuit: `false && ⊥ = ⊥`.
-            fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+            fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
                 let (l, r, _, tag) = gated_operands!(self, ctx);
                 let v = l.with_value(|lv| {
                     r.with_value(|rv| match (lv, rv) {
@@ -401,8 +401,8 @@ macro_rules! bool_op {
             }
         });
 
-        impl<R: Rt> $name<R> {
-            fn typecheck_own(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+        impl $name {
+            fn typecheck_own(&mut self, ctx: &mut CompileCtx) -> Result<()> {
                 let bt = Type::boolean();
                 wrap!(self.lhs, bt.check_contains(&ctx.env, self.lhs.typ()))?;
                 wrap!(self.rhs, bt.check_contains(&ctx.env, self.rhs.typ()))
@@ -422,26 +422,26 @@ pub enum UnaryOp {
 }
 
 #[derive(Debug)]
-pub struct Unary<R: Rt> {
+pub struct Unary {
     pub op: UnaryOp,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub n: Node<R>,
+    pub n: Node,
     resident: TagValue,
     /// wake catch-up: set by `sleep()`, taken by the next update
     slept: WakeBit,
 }
 
-impl<R: Rt> Unary<R> {
+impl Unary {
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         n: &Expr,
         op: UnaryOp,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = compile(ctx, flags, n.clone(), scope, top_id)?;
         let typ = match op {
             UnaryOp::Not => Type::boolean(),
@@ -451,17 +451,17 @@ impl<R: Rt> Unary<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
         op: UnaryOp,
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = decode_node(ctx, buf)?;
         Ok(Self::node(op, spec, typ, n))
     }
 
-    fn node(op: UnaryOp, spec: Arc<Expr>, typ: Type, n: Node<R>) -> Node<R> {
+    fn node(op: UnaryOp, spec: Arc<Expr>, typ: Type, n: Node) -> Node {
         Node::new(Self {
             op,
             spec,
@@ -477,7 +477,7 @@ impl<R: Rt> Unary<R> {
     }
 
     /// The operand is a bool, or negatable once the check settles its cell.
-    fn typecheck_own(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck_own(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         match self.op {
             UnaryOp::Not => {
                 wrap!(self.n, Type::boolean().check_contains(&ctx.env, self.n.typ()))
@@ -491,12 +491,12 @@ impl<R: Rt> Unary<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Unary<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Unary {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.n)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.n)
     }
 
@@ -513,7 +513,7 @@ impl<R: Rt> Update<R> for Unary<R> {
         self.n.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.n.update(ctx);
         let tag = tv.tag();
         dense_gate!(self, tag, tag.is_bottom());
@@ -537,23 +537,23 @@ impl<R: Rt> Update<R> for Unary<R> {
         &self.typ
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.n.sleep(ctx);
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.n], ctx)
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.n, self.n.typecheck0(ctx))?;
         self.typecheck_own(ctx)
     }
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         wrap!(self.n, self.n.typecheck0_instance(ctx, types))?;
@@ -563,7 +563,7 @@ impl<R: Rt> Update<R> for Unary<R> {
         }
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         match self.op {
             UnaryOp::Not => NodeView::Not(self),
             UnaryOp::Neg => NodeView::Neg(self),
@@ -831,7 +831,7 @@ macro_rules! arith_op {
         binary_node!($name, Type::empty_tvar(), settles: true, {
             arith_emit_clif!($checked, $base);
 
-            fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+            fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
                 let (l, r, trig, tag) = gated_operands!(self, ctx);
                 let v = l.with_value(|lv| {
                     r.with_value(|rv| {
@@ -855,8 +855,8 @@ macro_rules! arith_op {
 
         });
 
-        impl<R: Rt> $name<R> {
-            fn typecheck_own(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+        impl $name {
+            fn typecheck_own(&mut self, ctx: &mut CompileCtx) -> Result<()> {
                 let (lt, rt) = (self.lhs.typ(), self.rhs.typ());
                 wrap!(
                     self,

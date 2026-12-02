@@ -10,17 +10,17 @@
 
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
+use graphix_compiler::rt::{TraceEvent, TraceSegment};
 use graphix_compiler::{
     BindId, abstract_value,
     expr::ExprId,
     node::lambda::{DefOrigin, LambdaDef},
     reference, rep,
 };
-use graphix_rt::{GXRt, TraceEvent, TraceSegment};
 use netidx::publisher::Value;
 use std::fmt;
 
-/// Default trace budgets (see [`graphix_rt::GXHandle::trace_start`]):
+/// Default trace budgets (see [`graphix_compiler::rt::GXHandle::trace_start`]):
 /// total recorded events per trace, and active cycles per segment. A
 /// schedule header overrides them per program.
 // CR claude for claude: [doc-drift/low] The doc calls this the total events per trace,
@@ -59,7 +59,7 @@ struct RunIds {
 fn is_handle(v: &Value) -> bool {
     matches!(v, Value::Abstract(_))
         && rep::marker_kind(v).is_none()
-        && v.downcast_ref::<LambdaDef<GXRt>>().is_none()
+        && v.downcast_ref::<LambdaDef>().is_none()
 }
 
 /// Fn values normalize to the lambda's printed source (`LambdaDef::src`)
@@ -161,7 +161,7 @@ fn rewrite(v: &Value, ids: &mut RunIds, naming: Naming) -> Value {
                     format_compact!("&handle{i}").as_str(),
                 )))
             }
-            Task::Visit(v) => out.push(match v.downcast_ref::<LambdaDef<GXRt>>() {
+            Task::Visit(v) => out.push(match v.downcast_ref::<LambdaDef>() {
                 Some(def) => match &def.origin {
                     DefOrigin::Source { spec, .. } => {
                         Value::String(ArcStr::from(spec.to_string()))

@@ -3,11 +3,11 @@ use crate::types::TooltipPositionV;
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use iced_widget as widget;
 use netidx::publisher::Value;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         gap: Option<f64>,
         position: TooltipPositionV,

@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -14,7 +14,7 @@ use ratatui::{
     widgets::{List, ListState},
 };
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         highlight_spacing: Option<HighlightSpacingV>,
         highlight_style: Option<StyleV>,

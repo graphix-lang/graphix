@@ -7,7 +7,7 @@
 #[cfg(debug_assertions)]
 use crate::fusion::emit_helpers::record_fusion_invocation;
 use crate::{
-    BindId, CompileCtx, ExecCtx, Node, NodeView, Refs, Rt, StaticHold, Update,
+    BindId, CompileCtx, ExecCtx, Node, NodeView, Refs, StaticHold, Update,
     analysis::RegionFacts,
     cost::ForkSite,
     explain::{self, Because, Explain, Note},
@@ -42,7 +42,7 @@ static EMPTY_ARRAY: LazyLock<Value> = LazyLock::new(|| Value::Array(EMPTY_ARR.cl
 static EMPTY_STRING: Value = Value::String(arcstr::literal!(""));
 
 /// An `Update` node over a compiled kernel and its input feeders.
-pub struct FusedKernel<R: Rt> {
+pub struct FusedKernel {
     spec: Expr,
     /// Owns the typedefs it names: one the replaced region declared is
     /// deleted with it.
@@ -50,7 +50,7 @@ pub struct FusedKernel<R: Rt> {
     /// What the region it replaced did (`analysis::region_facts`).
     facts: RegionFacts,
     /// One feeder Node per kernel input slot.
-    feeders: Box<[Node<R>]>,
+    feeders: Box<[Node]>,
     pub(crate) fork: ForkSite,
     /// Set by `sleep()`, taken by the next update; feeds wire slot 0 bit 1.
     slept: WakeBit,
@@ -87,13 +87,13 @@ pub struct FusedKernel<R: Rt> {
     static_holds: Box<[StaticHold]>,
 }
 
-impl<R: Rt> Drop for FusedKernel<R> {
+impl Drop for FusedKernel {
     fn drop(&mut self) {
         self.free_state();
     }
 }
 
-impl<R: Rt> std::fmt::Debug for FusedKernel<R> {
+impl std::fmt::Debug for FusedKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FusedKernel")
             .field("fn_name", &self.kernel.fn_name)
@@ -102,7 +102,7 @@ impl<R: Rt> std::fmt::Debug for FusedKernel<R> {
     }
 }
 
-impl<R: Rt> FusedKernel<R> {
+impl FusedKernel {
     fn free_state(&mut self) {
         // Instance death and a rebirth free the slot chains and activation
         // trees; `sleep` does not touch them.
@@ -124,9 +124,9 @@ impl<R: Rt> FusedKernel<R> {
         facts: RegionFacts,
         kernel: Arc<KernelSig>,
         jit: WrappedKernel,
-        feeders: Box<[Node<R>]>,
+        feeders: Box<[Node]>,
         static_holds: Box<[StaticHold]>,
-    ) -> Node<R> {
+    ) -> Node {
         debug_assert_eq!(feeders.len(), kernel.params.len(), "one feeder per param");
         let state = vec![0u64; jit.state_words].into_boxed_slice();
         Node::new(Self {
@@ -179,22 +179,22 @@ impl<R: Rt> FusedKernel<R> {
 
     /// Feed the input a read of `id` feeds ([`Self::has_input`]) from
     /// `node` instead.
-    pub(crate) fn feed(&mut self, ctx: &mut CompileCtx<R>, id: BindId, node: Node<R>) {
+    pub(crate) fn feed(&mut self, ctx: &mut CompileCtx, id: BindId, node: Node) {
         let i = self.input(id).expect("an input read from the id");
         ctx.discard(std::mem::replace(&mut self.feeders[i], node));
     }
 
     /// The feeder nodes, one per kernel input slot.
-    pub fn feeders(&self) -> &[Node<R>] {
+    pub fn feeders(&self) -> &[Node] {
         &self.feeders
     }
 
     /// Rebuild a region from an image: the wrapper record installs into
     /// the context's module and the node allocates fresh state.
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Expr::decode(buf)?;
         let typ = Type::decode(buf)?;
         let facts = RegionFacts::decode(buf)?;
@@ -279,9 +279,9 @@ impl<R: Rt> FusedKernel<R> {
     }
 }
 
-impl<R: Rt> FusedKernel<R> {
+impl FusedKernel {
     /// Why the block has no value: fused code is a box, so what it reads.
-    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a, R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
         if explain::valued(&self.resident) {
             return;
         }
@@ -292,21 +292,21 @@ impl<R: Rt> FusedKernel<R> {
     }
 }
 
-impl<R: Rt> Update<R> for FusedKernel<R> {
+impl Update for FusedKernel {
     /// An instance checks this node as its definition's check did.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         _types: &mut crate::node::lambda::InstanceTypes,
     ) -> Result<()> {
         self.typecheck0(ctx)
     }
 
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.feeders.iter().for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.feeders.iter_mut().for_each(f)
     }
 
@@ -326,7 +326,7 @@ impl<R: Rt> Update<R> for FusedKernel<R> {
         self.feeders.iter().for_each(|n| n.refs(refs))
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         crate::stack::with_control(&ctx.control, || self.free_state());
         self.for_each_child_mut(&mut |node| node.delete(ctx));
     }
@@ -347,7 +347,7 @@ impl<R: Rt> Update<R> for FusedKernel<R> {
         held.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         // born again (a seq step's next run): its interior memory starts
         // afresh, as a call site's builtins are reborn
@@ -584,7 +584,7 @@ impl<R: Rt> Update<R> for FusedKernel<R> {
         self.resident.set(TagValue::tagged(v, tag))
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         if crate::dbgenv::gxdbg_kernel_sleep() {
             eprintln!("FUSED-KERNEL-SLEEP {:?}", self.spec.id);
         }
@@ -595,11 +595,11 @@ impl<R: Rt> Update<R> for FusedKernel<R> {
         }
     }
 
-    fn typecheck0(&mut self, _ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx) -> Result<()> {
         Ok(())
     }
 
-    fn typecheck1(&mut self, _ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, _ctx: &mut CompileCtx) -> Result<()> {
         Ok(())
     }
 
@@ -611,7 +611,7 @@ impl<R: Rt> Update<R> for FusedKernel<R> {
         &self.spec
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::FusedKernel(self)
     }
 }

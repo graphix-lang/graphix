@@ -6,8 +6,9 @@ use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use arcstr::{ArcStr, literal};
 use enumflags2::BitFlags;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Rt, Scope,
+    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope,
     expr::{
         Load, ModPath, ModuleResolver, Origin, Probes, Resolution, ResolverRef, VfsEntry,
         VfsResolver,
@@ -15,7 +16,6 @@ use graphix_compiler::{
     rep,
     typ::FnType,
 };
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_core::{pack::PackError, path::Path};
 use netidx_value::Value;
 use poolshark::global::GPooled;
@@ -156,26 +156,26 @@ async fn a_panicking_check_leaves_the_runtime_checking() -> Result<()> {
 /// body.
 struct PanicsAtBind;
 
-impl<R: Rt> BuiltIn<R> for PanicsAtBind {
+impl BuiltIn for PanicsAtBind {
     const NAME: &str = "test_panics_at_bind";
     const EFFECT: Effect = Effect::Sync;
 
     fn init<'a, 'b, 'c, 'd>(
-        _: &'a mut CompileCtx<R>,
+        _: &'a mut CompileCtx,
         _: &'a FnType,
         _: Option<&'d FnType>,
         _: &'b Scope,
-        _: &'c [Node<R>],
+        _: &'c [Node],
         _: graphix_compiler::expr::ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         panic!("a builtin bug")
     }
 
     fn image_decode(
-        _: &mut ExecCtx<'_, R>,
-        _: &[Node<R>],
+        _: &mut ExecCtx<'_>,
+        _: &[Node],
         _: &mut &[u8],
-    ) -> std::result::Result<Box<dyn Apply<R>>, PackError> {
+    ) -> std::result::Result<Box<dyn Apply>, PackError> {
         Err(PackError::InvalidFormat)
     }
 }

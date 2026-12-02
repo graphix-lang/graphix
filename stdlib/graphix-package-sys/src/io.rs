@@ -11,7 +11,7 @@ use bytes::{BufMut, Bytes};
 use compact_str::format_compact;
 use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
+    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue,
     effects::Effect,
     expr::ExprId,
     image::{self, ImageBuf},
@@ -336,7 +336,7 @@ impl<const BATCHED: bool> IoLines<BATCHED> {
     };
 }
 
-impl<R: Rt, const BATCHED: bool> BuiltIn<R> for IoLines<BATCHED> {
+impl<const BATCHED: bool> BuiltIn for IoLines<BATCHED> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = if BATCHED {
         crate::sig::sys_io_lines_batched::NAME
@@ -345,28 +345,28 @@ impl<R: Rt, const BATCHED: bool> BuiltIn<R> for IoLines<BATCHED> {
     };
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let var = RtVar::new(ctx, top_id);
         Ok(Box::new(Self::with(var)))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         Ok(Box::new(Self::with(var)))
     }
 }
 
-impl<R: Rt, const BATCHED: bool> Apply<R> for IoLines<BATCHED> {
+impl<const BATCHED: bool> Apply for IoLines<BATCHED> {
     /// A started instance has a reader task holding the stream.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.reading.is_some() {
@@ -375,7 +375,7 @@ impl<R: Rt, const BATCHED: bool> Apply<R> for IoLines<BATCHED> {
         self.var.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         if let Some(tv) = seam_value(from[Self::S].update(ctx))
             && tv.is_fired()
             && let Some(stream) = stream_of(&tv.value_cloned())
@@ -431,12 +431,12 @@ impl<R: Rt, const BATCHED: bool> Apply<R> for IoLines<BATCHED> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.reading = None;
         self.var.release(ctx);
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
     }
 }
@@ -599,14 +599,14 @@ pub(crate) async fn sys_io_consume(s: AnyStream, n: u64) -> Result<(), IoError> 
 #[derive(Debug, Default)]
 pub(crate) struct IoFedEv;
 
-impl<R: Rt> EvalCached<R> for IoFedEv {
+impl EvalCached for IoFedEv {
     const NAME: &str = crate::sig::sys_io_fed::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     /// A stream for each reader delivered: the reader's own where it is a
     /// stream of the runtime's already, which nothing need feed, else a
     /// new fed one.
-    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
         Some(match stream_of(cached.value(crate::sig::sys_io_fed::index::r)?) {
             Some(stream) => crate::BUFFERED_WRAPPER.wrap(crate::Stream::of(stream)),
             None => {
@@ -622,12 +622,12 @@ pub(crate) type IoFed = CachedArgs<IoFedEv>;
 #[derive(Debug, Default)]
 pub(crate) struct IoFeedEv;
 
-impl<R: Rt> EvalCached<R> for IoFeedEv {
+impl EvalCached for IoFeedEv {
     const NAME: &str = crate::sig::sys_io_feed::NAME;
     const EFFECT: Effect = Effect::Sync;
 
     /// Feed a stream what its reader read: bytes, its end, or its error.
-    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
         use crate::sig::sys_io_feed::index as a;
         let stream = get_stream(cached, a::b)?;
         let chunk = match cached.value(a::chunk)? {
@@ -650,37 +650,37 @@ pub(crate) struct IoStarved {
     out: TagValue,
 }
 
-impl<R: Rt> BuiltIn<R> for IoStarved {
+impl BuiltIn for IoStarved {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_io_starved::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self { var: RtVar::new(ctx, top_id), out: TagValue::phantom() }))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         Ok(Box::new(Self { var, out: TagValue::phantom() }))
     }
 }
 
-impl<R: Rt> Apply<R> for IoStarved {
+impl Apply for IoStarved {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.var.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         if let Some(tv) =
             seam_value(from[crate::sig::sys_io_starved::index::b].update(ctx))
             && tv.is_fired()
@@ -698,11 +698,11 @@ impl<R: Rt> Apply<R> for IoStarved {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx)
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom()
     }
 }
@@ -719,11 +719,11 @@ fn shared_bytes(v: &Value) -> Option<Bytes> {
 #[derive(Debug, Default)]
 pub(crate) struct IoCursorEv;
 
-impl<R: Rt> EvalCached<R> for IoCursorEv {
+impl EvalCached for IoCursorEv {
     const NAME: &str = crate::sig::sys_io_cursor::NAME;
     const EFFECT: Effect = Effect::Sync;
 
-    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
         let data = shared_bytes(cached.value(crate::sig::sys_io_cursor::index::data)?)?;
         Some(wrap_cursor(StreamKind::duplex(Memory::fixed(data))))
     }
@@ -734,11 +734,11 @@ pub(crate) type IoCursor = CachedArgs<IoCursorEv>;
 #[derive(Debug, Default)]
 pub(crate) struct IoCursorMutEv;
 
-impl<R: Rt> EvalCached<R> for IoCursorMutEv {
+impl EvalCached for IoCursorMutEv {
     const NAME: &str = crate::sig::sys_io_cursor_mut::NAME;
     const EFFECT: Effect = Effect::Sync;
 
-    fn eval(&mut self, _ctx: &mut ExecCtx<'_, R>, cached: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, _ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
         let data =
             shared_bytes(cached.value(crate::sig::sys_io_cursor_mut::index::data)?)?;
         Some(wrap_cursor_mut(StreamKind::duplex(Memory::growable(&data))))
@@ -764,13 +764,13 @@ macro_rules! stdio {
         #[derive(Debug, Default)]
         pub(crate) struct $ev;
 
-        impl<R: Rt> EvalCached<R> for $ev {
+        impl EvalCached for $ev {
             const NAME: &str = crate::sig::$sig::NAME;
             const EFFECT: Effect = Effect::Sync;
 
             fn eval(
                 &mut self,
-                _ctx: &mut ExecCtx<'_, R>,
+                _ctx: &mut ExecCtx<'_>,
                 cached: &CachedVals,
             ) -> Option<Value> {
                 cached.value(crate::sig::$sig::index::trigger)?;

@@ -2,12 +2,12 @@ use super::{AlignmentV, LinesV, StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{Frame, layout::Rect, style::Style, text::Text};
 use std::mem;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         alignment: Option<AlignmentV>,
         lines: LinesV,

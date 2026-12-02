@@ -56,7 +56,6 @@ hbs = ["dep:graphix-package-hbs", "json"]
 tui = ["dep:graphix-package-tui", "array", "str", "sys"]
 krb5_iov = [
     "graphix-compiler/krb5_iov",
-    "graphix-rt/krb5_iov",
     "graphix-package-sys?/krb5_iov",
     "graphix-package-http?/krb5_iov",
     "netidx/krb5_iov",
@@ -104,7 +103,6 @@ graphix-package-toml = { version = "0.9.0", path = "../stdlib/graphix-package-to
 graphix-package-xls = { version = "0.9.0", path = "../stdlib/graphix-package-xls", optional = true }
 graphix-package-tui = { version = "0.9.0", path = "../stdlib/graphix-package-tui", optional = true }
 graphix-package-gui = { version = "0.9.0", path = "../stdlib/graphix-package-gui", optional = true }
-graphix-rt = { version = "0.9.0", path = "../graphix-rt" }
 graphix-lsp = { version = "0.9.0", path = "../graphix-lsp" }
 log = { workspace = true }
 lsp-types = { workspace = true }

@@ -63,11 +63,11 @@ refusal a settled ⊥ causes names the binding that holds it
 Key types: `Expr`/`ExprKind` (immutable AST; `Expr::for_each_child` /
 `map_children` are the ONE child enumeration — `fold`, the seq rewrite and
 the fuzzer's preorder all ride them, so a new `ExprKind` child is added
-there and nowhere else), `Node<R>` (a newtype over `Box<dyn Update>`;
-construct with `Node::new`), `ExecState<R>` (what an embedder owns: a
+there and nowhere else), `Node` (a newtype over `Box<dyn Update>`;
+construct with `Node::new`), `ExecState` (what an embedder owns: a
 `CompileCtx` (the registry, the program's state and the compile's scratch,
 which it derefs to), the runtime `rt`, `libstate`, `control` and the
-cycle's `Event`), `ExecCtx<'a, R>` (the view `update`, `delete`,
+cycle's `Event`), `ExecCtx<'a>` (the view `update`, `delete`,
 `sleep` and image decode take, `ExecState::view`: borrows of those
 fields, derefs to the `CompileCtx`; the event is `ctx.event`, and
 `with_event` runs a subtree over another event),
@@ -116,7 +116,7 @@ either, `var_written`); a reload's replaced body holds nothing against
 its replacement, and its marks go with its binding
 (`design/program_image.md`).
 
-**Runtime.** `graphix-rt` implements `Rt`: variables, timers, spawned
+**Runtime.** `graphix_compiler::rt::GXRt` is the runtime: variables, timers, spawned
 tasks and watch channels (`spawn`, `spawn_var`, `watch`, `watch_var`)
 that packages use to feed external events in. On a multi-thread tokio
 runtime a runtime runs on a thread of its own, driven through
@@ -129,7 +129,7 @@ driver stops (`RuntimeThread`). The last handle's drop
 stops it too. On a current-thread tokio runtime it is a task. Event
 processing is batched: all simultaneous events form one `Event`
 delivered in one cycle; several writes to one variable in a cycle queue
-for the next, except a level's (`Rt::set_level`), which replaces its
+for the next, except a level's (`GXRt::set_level`), which replaces its
 pending write. A node's production to a binding is delivered through
 `ExecCtx::deliver`: into the event; a fire stored as delivered, stamped
 this cycle, a quiet production standing with its old stamp, so the seq

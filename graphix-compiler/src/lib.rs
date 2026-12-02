@@ -31,6 +31,7 @@ pub mod node;
 pub mod node_shape;
 pub(crate) mod perfdbg;
 pub mod prune;
+pub mod rt;
 pub mod seek;
 
 pub use node::{WriteTarget, error::diagnostic_site, module::check_script_sig};
@@ -64,16 +65,12 @@ use anyhow::{Result, bail};
 use arcstr::ArcStr;
 pub use enumflags2::BitFlags;
 use expr::{Attr, Expr, ExprKind, Told};
-use futures::channel::mpsc;
 use log::{info, warn};
 use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
 use node::compiler;
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
-use poolshark::{
-    global::{GPooled, Pool},
-    local::LPooled,
-};
+use poolshark::{global::Pool, local::LPooled};
 use smallvec::SmallVec;
 use std::{
     any::Any,
@@ -85,7 +82,6 @@ use std::{
         self, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use tokio::time::Instant;
 use tracked::{TrackedMap, TrackedSet};
@@ -204,7 +200,7 @@ pub enum Notify {
 pub struct Event {
     pub view: View,
     /// The overlay: this cycle's transient deliveries. Not the value
-    /// store: reads fall through to [`Rt::store_get`].
+    /// store: reads fall through to [`rt::GXRt::store_get`].
     pub variables: branch::Layered<TagValue>,
     /// The cycle's custom deliveries, each taken by its consumer; one
     /// map for every branch of the cycle.
@@ -212,7 +208,7 @@ pub struct Event {
     /// The root the runtime is updating.
     pub root: Option<ExprId>,
     /// Last cycle's fires each delivered now to the readers the walk had
-    /// passed when it was made ([`Rt::late`]).
+    /// passed when it was made ([`rt::GXRt::late`]).
     pub late: Option<Arc<Late>>,
     /// What the evaluation in progress reads changed: a call bound a
     /// callee, a reference took a target, or a reader was dropped
@@ -458,37 +454,37 @@ impl Refs {
 /// by an inherent method that runs the vtable call under
 /// [`stack::ensure_sufficient`]; the rest reach the trait through
 /// `Deref`.
-pub struct Node<R: Rt>(std::mem::ManuallyDrop<Box<dyn Update<R>>>);
+pub struct Node(std::mem::ManuallyDrop<Box<dyn Update>>);
 
 /// `ManuallyDrop` moves the recursive teardown inside the stack guard;
 /// field glue would run after `drop` returns.
-impl<R: Rt> Drop for Node<R> {
+impl Drop for Node {
     fn drop(&mut self) {
         stack::ensure_sufficient(|| unsafe { std::mem::ManuallyDrop::drop(&mut self.0) })
     }
 }
 
-impl<R: Rt> Node<R> {
-    pub fn new<T: Update<R> + 'static>(node: T) -> Self {
+impl Node {
+    pub fn new<T: Update + 'static>(node: T) -> Self {
         Self(std::mem::ManuallyDrop::new(Box::new(node)))
     }
 
     #[inline]
-    pub fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    pub fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         stack::ensure_sufficient(|| self.0.update(ctx))
     }
 
     #[inline]
-    pub fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         stack::ensure_sufficient(|| self.0.delete(ctx))
     }
 
     #[inline]
-    pub fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         stack::ensure_sufficient(|| self.0.unregister(ctx))
     }
 
-    pub fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    pub fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let _site = typ::bounds::Site::enter(self.0.spec());
         let _outside = node::bind::outside(self.0.spec()).map(typ::tvar::AtLevel::enter);
         stack::ensure_sufficient(|| self.0.typecheck0(ctx))
@@ -496,13 +492,13 @@ impl<R: Rt> Node<R> {
 
     pub fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut node::lambda::InstanceTypes,
     ) -> Result<()> {
         stack::ensure_sufficient(|| self.0.typecheck0_instance(ctx, types))
     }
 
-    pub fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    pub fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         stack::ensure_sufficient(|| self.0.typecheck1(ctx))
     }
 
@@ -511,7 +507,7 @@ impl<R: Rt> Node<R> {
     }
 
     #[inline]
-    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         stack::ensure_sufficient(|| self.0.sleep(ctx))
     }
 
@@ -519,33 +515,33 @@ impl<R: Rt> Node<R> {
         stack::ensure_sufficient(|| self.0.emit_clif(cx))
     }
 
-    pub fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    pub fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         stack::ensure_sufficient(|| self.0.fuse(ctx))
     }
 
-    pub(crate) fn as_prune(&self) -> Option<&node::prune::Prune<R>> {
-        (&**self.0 as &dyn Any).downcast_ref::<node::prune::Prune<R>>()
+    pub(crate) fn as_prune(&self) -> Option<&node::prune::Prune> {
+        (&**self.0 as &dyn Any).downcast_ref::<node::prune::Prune>()
     }
 
     /// The node, if it is a pruning boundary.
-    pub(crate) fn as_prune_mut(&mut self) -> Option<&mut node::prune::Prune<R>> {
-        (&mut **self.0 as &mut dyn Any).downcast_mut::<node::prune::Prune<R>>()
+    pub(crate) fn as_prune_mut(&mut self) -> Option<&mut node::prune::Prune> {
+        (&mut **self.0 as &mut dyn Any).downcast_mut::<node::prune::Prune>()
     }
 
     /// The node as a `T`, seeing through a pruning boundary.
-    pub(crate) fn downcast_ref<T: Update<R>>(&self) -> Option<&T> {
+    pub(crate) fn downcast_ref<T: Update>(&self) -> Option<&T> {
         let node: &dyn Any = &**self.0;
-        match node.downcast_ref::<node::prune::Prune<R>>() {
+        match node.downcast_ref::<node::prune::Prune>() {
             Some(p) => p.child().downcast_ref::<T>(),
             None => node.downcast_ref::<T>(),
         }
     }
 
     /// The node as a `T`, seeing through a pruning boundary.
-    pub(crate) fn downcast_mut<T: Update<R>>(&mut self) -> Option<&mut T> {
+    pub(crate) fn downcast_mut<T: Update>(&mut self) -> Option<&mut T> {
         let node: &mut dyn Any = &mut **self.0;
-        if node.is::<node::prune::Prune<R>>() {
-            let p = node.downcast_mut::<node::prune::Prune<R>>().expect("checked");
+        if node.is::<node::prune::Prune>() {
+            let p = node.downcast_mut::<node::prune::Prune>().expect("checked");
             return p.child_mut().downcast_mut::<T>();
         }
         node.downcast_mut::<T>()
@@ -559,21 +555,21 @@ impl<R: Rt> Node<R> {
     }
 }
 
-impl<R: Rt> Debug for Node<R> {
+impl Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl<R: Rt> std::ops::Deref for Node<R> {
-    type Target = dyn Update<R>;
+impl std::ops::Deref for Node {
+    type Target = dyn Update;
 
     fn deref(&self) -> &Self::Target {
         &**self.0
     }
 }
 
-impl<R: Rt> std::ops::DerefMut for Node<R> {
+impl std::ops::DerefMut for Node {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut **self.0
     }
@@ -593,14 +589,14 @@ pub enum BindMode<'a> {
     },
 }
 
-pub type InitFn<R> = sync::Arc<
+pub type InitFn = sync::Arc<
     dyn for<'a, 'b, 'c, 'd> Fn(
             &'a Scope,
-            &'b mut CompileCtx<R>,
-            &'c mut [Node<R>],
+            &'b mut CompileCtx,
+            &'c mut [Node],
             BindMode<'d>,
             ExprId,
-        ) -> Result<Box<dyn Apply<R>>>
+        ) -> Result<Box<dyn Apply>>
         + Send
         + Sync
         + 'static,
@@ -608,15 +604,15 @@ pub type InitFn<R> = sync::Arc<
 
 /// A function application. Its arguments are owned by the `CallSite`,
 /// so the function can change at runtime without recompiling them.
-pub trait Apply<R: Rt>: Debug + Send + Sync + Any {
+pub trait Apply: Debug + Send + Sync + Any {
     /// Typed view for analysis code. The default is `Opaque`.
-    fn view(&self) -> ApplyView<'_, R> {
+    fn view(&self) -> ApplyView<'_> {
         ApplyView::Opaque
     }
 
     /// Same borrowed-production contract as [`Update::update`]: the
     /// returned `&TagValue` is the builtin's resident result slot.
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue;
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue;
 
     /// Delete any internally generated nodes.
     /// Each node of the body, when the application has one.
@@ -624,7 +620,7 @@ pub trait Apply<R: Rt>: Debug + Send + Sync + Any {
     // internally generated nodes.", is Apply::delete's: this method visits the body's
     // nodes and deletes nothing, and delete below has no doc. Move the line down onto
     // delete. Found by reading; not run. (c-lib-05)
-    fn for_each_body_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_body_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
 
@@ -639,25 +635,21 @@ pub trait Apply<R: Rt>: Debug + Send + Sync + Any {
     // `Group` and `queuefn` break. Move the line here, state the release contract, and
     // give `sleep` the output and take-back rules. Found by reading; not run.
     // (x-node-contract-04)
-    fn delete(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {
         ()
     }
 
     /// First typecheck pass: the call's arguments against the
     /// lambda's own FnType.
-    fn typecheck0(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
     /// Second typecheck pass.
     fn typecheck1(
         &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        _ctx: &mut CompileCtx,
+        _from: &mut [Node],
         _resolved: &FnType,
     ) -> Result<()> {
         Ok(())
@@ -693,12 +685,12 @@ pub trait Apply<R: Rt>: Debug + Send + Sync + Any {
     // and `Throttle` in graphix-package-core set `out` to the phantom at sleep, as the
     // timers and subscriptions do. Say that state is kept, and that an event source's
     // last event is not. Found by reading; not run. (core-lib-07)
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>);
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>);
 
     /// Start afresh: the update after a sleep is a birth (a seq step
     /// entered for its next run), so the builtin forgets what its last
     /// run left, as a new one would hold nothing.
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
     /// Emit this call site into the open JIT kernel as CLIF.
     /// `Ok(Some(cv))`: emitted. `Ok(None)`: shape not handled, and no
@@ -708,7 +700,7 @@ pub trait Apply<R: Rt>: Debug + Send + Sync + Any {
     /// discovery de-fuses the region before emission otherwise.
     fn emit_clif(
         &self,
-        _callsite: &CallSite<R>,
+        _callsite: &CallSite,
         _cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
         Ok(None)
@@ -717,15 +709,15 @@ pub trait Apply<R: Rt>: Debug + Send + Sync + Any {
     /// Fuse inside this apply when its call site did not fuse
     /// (`GXLambda` fuses its instance body's sync regions in place).
     /// Build errors must be swallowed, never fail the compile.
-    fn fuse(&mut self, _ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn fuse(&mut self, _ctx: &mut CompileCtx) -> Result<()> {
         Ok(())
     }
 }
 
 /// Typed view of an [`Apply`], symmetric to [`NodeView`]: a Graphix
 /// lambda with a walkable body, or an opaque builtin.
-pub enum ApplyView<'a, R: Rt> {
-    Lambda(&'a GXLambda<R>),
+pub enum ApplyView<'a> {
+    Lambda(&'a GXLambda),
     /// A builtin, by its registered name.
     BuiltIn(&'a str),
     /// An application nothing names (a builtin below the wrapper that
@@ -739,90 +731,90 @@ pub enum ApplyView<'a, R: Rt> {
 /// a new node type must pick a variant, and a new variant must be
 /// handled by every exhaustive match.
 #[allow(missing_docs)]
-pub enum NodeView<'a, R: Rt> {
-    Bind(&'a node::bind::Bind<R>),
+pub enum NodeView<'a> {
+    Bind(&'a node::bind::Bind),
     Lambda(&'a node::lambda::Lambda),
-    Block(&'a node::Block<R>),
-    Module(&'a node::module::Module<R>),
-    CallSite(&'a CallSite<R>),
-    MapQ(&'a node::collection::MapQBase<R>),
-    FoldQ(&'a node::collection::FoldQBase<R>),
-    Select(&'a node::select::Select<R>),
-    Catch(&'a node::error::Catch<R>),
-    SeqGuard(&'a node::error::SeqGuard<R>),
-    SeqAbort(&'a node::error::SeqAbort<R>),
-    SeqMachine(&'a node::seq_machine::SeqMachine<R>),
-    SeqCapture(&'a node::seq_machine::SeqCapture<R>),
-    Qop(&'a node::error::Qop<R>),
-    ExplicitParens(&'a node::ExplicitParens<R>),
-    ForkControl(&'a node::fork_control::ForkControl<R>),
-    TypeCast(&'a node::TypeCast<R>),
-    Connect(&'a node::Connect<R>),
-    ConnectDeref(&'a node::ConnectDeref<R>),
-    StringInterpolate(&'a node::StringInterpolate<R>),
-    Any(&'a node::Any<R>),
-    Never(&'a node::Never<R>),
-    Sample(&'a node::Sample<R>),
-    Struct(&'a node::data::Struct<R>),
-    StructWith(&'a node::data::StructWith<R>),
-    Tuple(&'a node::data::Tuple<R>),
-    Variant(&'a node::data::Variant<R>),
-    Construct(&'a node::data::Construct<R>),
-    Array(&'a node::array::Array<R>),
-    ListLit(&'a node::array::ListLit<R>),
-    Map(&'a node::map::Map<R>),
-    StructRef(&'a node::data::StructRef<R>),
-    TupleRef(&'a node::data::TupleRef<R>),
-    ArrayRef(&'a node::array::ArrayRef<R>),
-    ArraySlice(&'a node::array::ArraySlice<R>),
-    MapRef(&'a node::map::MapRef<R>),
+    Block(&'a node::Block),
+    Module(&'a node::module::Module),
+    CallSite(&'a CallSite),
+    MapQ(&'a node::collection::MapQBase),
+    FoldQ(&'a node::collection::FoldQBase),
+    Select(&'a node::select::Select),
+    Catch(&'a node::error::Catch),
+    SeqGuard(&'a node::error::SeqGuard),
+    SeqAbort(&'a node::error::SeqAbort),
+    SeqMachine(&'a node::seq_machine::SeqMachine),
+    SeqCapture(&'a node::seq_machine::SeqCapture),
+    Qop(&'a node::error::Qop),
+    ExplicitParens(&'a node::ExplicitParens),
+    ForkControl(&'a node::fork_control::ForkControl),
+    TypeCast(&'a node::TypeCast),
+    Connect(&'a node::Connect),
+    ConnectDeref(&'a node::ConnectDeref),
+    StringInterpolate(&'a node::StringInterpolate),
+    Any(&'a node::Any),
+    Never(&'a node::Never),
+    Sample(&'a node::Sample),
+    Struct(&'a node::data::Struct),
+    StructWith(&'a node::data::StructWith),
+    Tuple(&'a node::data::Tuple),
+    Variant(&'a node::data::Variant),
+    Construct(&'a node::data::Construct),
+    Array(&'a node::array::Array),
+    ListLit(&'a node::array::ListLit),
+    Map(&'a node::map::Map),
+    StructRef(&'a node::data::StructRef),
+    TupleRef(&'a node::data::TupleRef),
+    ArrayRef(&'a node::array::ArrayRef),
+    ArraySlice(&'a node::array::ArraySlice),
+    MapRef(&'a node::map::MapRef),
     Ref(&'a node::bind::Ref),
-    ByRef(&'a node::bind::ByRef<R>),
-    Deref(&'a node::bind::Deref<R>),
-    Add(&'a node::op::Add<R>),
-    Sub(&'a node::op::Sub<R>),
-    Mul(&'a node::op::Mul<R>),
-    Div(&'a node::op::Div<R>),
-    Mod(&'a node::op::Mod<R>),
-    CheckedAdd(&'a node::op::CheckedAdd<R>),
-    CheckedSub(&'a node::op::CheckedSub<R>),
-    CheckedMul(&'a node::op::CheckedMul<R>),
-    CheckedDiv(&'a node::op::CheckedDiv<R>),
-    CheckedMod(&'a node::op::CheckedMod<R>),
-    Eq(&'a node::op::Eq<R>),
-    Ne(&'a node::op::Ne<R>),
-    Lt(&'a node::op::Lt<R>),
-    Gt(&'a node::op::Gt<R>),
-    Lte(&'a node::op::Lte<R>),
-    Gte(&'a node::op::Gte<R>),
-    And(&'a node::op::And<R>),
-    Or(&'a node::op::Or<R>),
-    Not(&'a node::op::Unary<R>),
-    Neg(&'a node::op::Unary<R>),
+    ByRef(&'a node::bind::ByRef),
+    Deref(&'a node::bind::Deref),
+    Add(&'a node::op::Add),
+    Sub(&'a node::op::Sub),
+    Mul(&'a node::op::Mul),
+    Div(&'a node::op::Div),
+    Mod(&'a node::op::Mod),
+    CheckedAdd(&'a node::op::CheckedAdd),
+    CheckedSub(&'a node::op::CheckedSub),
+    CheckedMul(&'a node::op::CheckedMul),
+    CheckedDiv(&'a node::op::CheckedDiv),
+    CheckedMod(&'a node::op::CheckedMod),
+    Eq(&'a node::op::Eq),
+    Ne(&'a node::op::Ne),
+    Lt(&'a node::op::Lt),
+    Gt(&'a node::op::Gt),
+    Lte(&'a node::op::Lte),
+    Gte(&'a node::op::Gte),
+    And(&'a node::op::And),
+    Or(&'a node::op::Or),
+    Not(&'a node::op::Unary),
+    Neg(&'a node::op::Unary),
     Constant(&'a node::Constant),
     TypeDef(&'a node::TypeDef),
-    Impl(&'a node::traits::Impl<R>),
+    Impl(&'a node::traits::Impl),
     Nop(&'a node::Nop),
-    FusedKernel(&'a fusion::FusedKernel<R>),
+    FusedKernel(&'a fusion::FusedKernel),
 }
 
 /// A regular graph node, as opposed to a function application (Apply).
-pub trait Update<R: Rt>: Debug + Send + Sync + Any + 'static {
+pub trait Update: Debug + Send + Sync + Any + 'static {
     /// Update the node with the event and return its production,
     /// borrowed from the node's own resident slot. Every awake node
     /// delivers every cycle; a quiet cycle rides the resident. See
     /// [`TagView`].
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue;
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue;
 
     /// Every child node, the one child enumeration: a callee's instance
     /// and a lambda's body are not children (each is per call site).
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>));
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node));
 
     /// [`Self::for_each_child`], mutably.
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>));
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node));
 
     /// Delete the node and its children from the context.
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.delete(ctx))
     }
 
@@ -831,13 +823,13 @@ pub trait Update<R: Rt>: Debug + Send + Sync + Any + 'static {
     /// replaces so the new source registers afresh; what a node
     /// registered is its own to give back, so its later `delete` finds
     /// nothing of its own left and leaves the replacement alone.
-    fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.unregister(ctx))
     }
 
     /// First typecheck pass: structural checking. Each node checks
     /// itself and recurses into its children.
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let mut res = Ok(());
         self.for_each_child_mut(&mut |c| {
             if res.is_ok() {
@@ -853,7 +845,7 @@ pub trait Update<R: Rt>: Debug + Send + Sync + Any + 'static {
     /// is state.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut node::lambda::InstanceTypes,
     ) -> Result<()> {
         let mut res = Ok(());
@@ -868,7 +860,7 @@ pub trait Update<R: Rt>: Debug + Send + Sync + Any + 'static {
     /// Second typecheck pass, after `typecheck0` finished the whole
     /// tree: `lambda_ids` are final, so call sites can resolve
     /// statically.
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let mut res = Ok(());
         self.for_each_child_mut(&mut |c| {
             if res.is_ok() {
@@ -891,12 +883,12 @@ pub trait Update<R: Rt>: Debug + Send + Sync + Any + 'static {
     fn spec(&self) -> &Expr;
 
     /// Pause the node (an unselected arm).
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.sleep(ctx))
     }
 
     /// The node's typed view for compile-time analysis.
-    fn view(&self) -> NodeView<'_, R>;
+    fn view(&self) -> NodeView<'_>;
 
     /// The node's last production, where it is a kind whose production a
     /// debugger reads to say what a `$` over it dropped.
@@ -931,28 +923,28 @@ pub trait Update<R: Rt>: Debug + Send + Sync + Any + 'static {
     /// recursed into its children via [`fusion::fuse`]. The default is
     /// `Ok(None)` with no recursion; only the containers fusion
     /// descends through override it.
-    fn fuse(&mut self, _ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, _ctx: &mut CompileCtx) -> Result<Option<Node>> {
         Ok(None)
     }
 }
 
 /// Decode a builtin's application from its image over the restored
 /// argument references.
-pub type BuiltInDecodeFn<R> =
+pub type BuiltInDecodeFn =
     fn(
-        &mut ExecCtx<'_, R>,
-        &[Node<R>],
+        &mut ExecCtx<'_>,
+        &[Node],
         &mut &[u8],
-    ) -> std::result::Result<Box<dyn Apply<R>>, netidx_core::pack::PackError>;
+    ) -> std::result::Result<Box<dyn Apply>, netidx_core::pack::PackError>;
 
-pub type BuiltInInitFn<R> = for<'a, 'b, 'c, 'd> fn(
-    &'a mut CompileCtx<R>,
+pub type BuiltInInitFn = for<'a, 'b, 'c, 'd> fn(
+    &'a mut CompileCtx,
     &'a FnType,
     Option<&'d FnType>,
     &'b Scope,
-    &'c [Node<R>],
+    &'c [Node],
     ExprId,
-) -> Result<Box<dyn Apply<R>>>;
+) -> Result<Box<dyn Apply>>;
 
 /// A builtin's direct-call entry (see [`FastCall`]): a pure function
 /// over present argument values; `None` is bottom this cycle.
@@ -995,14 +987,14 @@ impl IoSite {
     }
 }
 
-pub type BuiltInPerformFn<R> = fn(&mut ExecCtx<'_, R>, &IoSite, &[Value]);
+pub type BuiltInPerformFn = fn(&mut ExecCtx<'_>, &IoSite, &[Value]);
 
 /// A builtin's check of a call's argument types beyond its signature
 /// ([`BuiltIn::check`]).
 pub type BuiltInCheckFn = fn(&env::Env, &[Type]) -> Result<()>;
 
 /// A Graphix builtin implemented in Rust.
-pub trait BuiltIn<R: Rt> {
+pub trait BuiltIn {
     /// The builtin's name, `package::unique_name` for a package builtin.
     const NAME: &str;
     /// The builtin's classification; see [`Effect`]. Default `Async`.
@@ -1021,27 +1013,27 @@ pub trait BuiltIn<R: Rt> {
     const BUILT: Option<arg::Built> = None;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a FnType,
         resolved_type: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>>;
+    ) -> Result<Box<dyn Apply>>;
 
     /// Restore an application `image_encode` wrote, over the restored
     /// argument references (`from`, as `init` saw them).
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &[Node],
         buf: &mut &[u8],
-    ) -> std::result::Result<Box<dyn Apply<R>>, netidx_core::pack::PackError>;
+    ) -> std::result::Result<Box<dyn Apply>, netidx_core::pack::PackError>;
 
     /// An [`Effect::Io`] builtin's effect at a fused call: the kernel
     /// queued the arguments when the trigger fired, and its wrapper
     /// performs the call after the kernel returns, as the node-walk's
     /// application would have.
-    fn perform(_ctx: &mut ExecCtx<'_, R>, _site: &IoSite, _args: &[Value]) {
+    fn perform(_ctx: &mut ExecCtx<'_>, _site: &IoSite, _args: &[Value]) {
         unreachable!("{} is not an Effect::Io builtin", Self::NAME)
     }
 
@@ -1059,12 +1051,12 @@ pub trait BuiltIn<R: Rt> {
 /// error. Registered via [`ExecCtx::register_attribute`]. The
 /// definition assertions (`#[tail_recursive]`/`#[sync]`/`#[async]`)
 /// are compiler-reserved, not registry attributes.
-pub type AttributeCheckFn<R> = fn(&CompileCtx<R>, &Attr, &Node<R>) -> Result<()>;
+pub type AttributeCheckFn = fn(&CompileCtx, &Attr, &Node) -> Result<()>;
 
 /// What an attribute demands of its target whatever fusion made of it:
 /// it also runs on a node absorbed into a larger kernel, where
 /// [`AttributeCheckFn`] never does.
-pub type AttributeTargetFn<R> = fn(&Attr, &Node<R>) -> Result<()>;
+pub type AttributeTargetFn = fn(&Attr, &Node) -> Result<()>;
 
 /// A definition assertion (`#[tail_recursive]` / `#[sync]` /
 /// `#[async]` / `#[pure]`), verified at the tail of `analysis::analyze` once the
@@ -1113,13 +1105,13 @@ pub(crate) struct DefAssertion {
 }
 
 /// Trait implemented by graphix attributes (`#[name]`; arguments are refused).
-pub trait Attribute<R: Rt> {
+pub trait Attribute {
     /// The bare attribute name (`native` for `#[native]`); a flat
     /// global namespace.
     const NAME: &str;
-    fn check(ctx: &CompileCtx<R>, attr: &Attr, node: &Node<R>) -> Result<()>;
+    fn check(ctx: &CompileCtx, attr: &Attr, node: &Node) -> Result<()>;
     /// See [`AttributeTargetFn`].
-    fn check_target(_attr: &Attr, _node: &Node<R>) -> Result<()> {
+    fn check_target(_attr: &Attr, _node: &Node) -> Result<()> {
         Ok(())
     }
 }
@@ -1129,10 +1121,10 @@ pub trait Attribute<R: Rt> {
 /// the requirement belongs at the use site.
 pub struct Native;
 
-impl<R: Rt> Attribute<R> for Native {
+impl Attribute for Native {
     const NAME: &str = "native";
 
-    fn check_target(_attr: &Attr, node: &Node<R>) -> Result<()> {
+    fn check_target(_attr: &Attr, node: &Node) -> Result<()> {
         if let Type::Fn(_) = node.typ() {
             crate::bailat!(
                 node.spec(),
@@ -1153,8 +1145,8 @@ impl<R: Rt> Attribute<R> for Native {
         Ok(())
     }
 
-    fn check(ctx: &CompileCtx<R>, attr: &Attr, node: &Node<R>) -> Result<()> {
-        <Self as Attribute<R>>::check_target(attr, node)?;
+    fn check(ctx: &CompileCtx, attr: &Attr, node: &Node) -> Result<()> {
+        <Self as Attribute>::check_target(attr, node)?;
         // a literal is its value: nothing to fuse and nothing node-walks
         if fusion::is_constant(node) {
             return Ok(());
@@ -1201,9 +1193,9 @@ impl<R: Rt> Attribute<R> for Native {
 /// The failures behind the node-walk residue under `node`, into `report`;
 /// the residue that has none recorded, into `walked`. A kernel's feeder that
 /// is more than a variable read is an argument the node-walk computes for it.
-fn native_residue<'a, 'n, R: Rt>(
-    ctx: &'a CompileCtx<R>,
-    node: &'n Node<R>,
+fn native_residue<'a, 'n>(
+    ctx: &'a CompileCtx,
+    node: &'n Node,
     report: &mut Vec<&'a fusion::FusionFailure>,
     walked: &mut Vec<&'n Expr>,
 ) {
@@ -1288,153 +1280,6 @@ pub const FAILURE_TARGET: &str = "graphix::failure";
 /// the cause when nothing happens, so the shell shows it by default.
 pub const DROPPED_TARGET: &str = "graphix::dropped";
 
-// CR claude for eric: [structure/medium] `Rt` has one implementation (`GXRt<X>`), and
-// its parameter `GXExt` has one in production (`NoExt`, whose only method never
-// returns) and one in a test. Yet `R: Rt` is written on 1,113 lines here and in the
-// stdlib, every node, builtin and package type carries it, and none of that code can be
-// compiled in this crate: 23,572 functions (7.3 MB of 49.9 MB of text in the debug
-// `graphix`) are instantiated downstream for `GXRt<NoExt>`. Hold the extension as a
-// boxed trait object in the runtime (it is polled once a wake of the run loop) and make
-// the runtime concrete, or move the variable store the branch views already wrap
-// (`branch::RtView`) into this crate and leave timers and tasks behind a `dyn` handle:
-// `Node` loses its parameter. The cost is a mechanical edit of those lines and an API
-// break for external packages. probe:
-// design/review-2026-11-16/repro/a-compiler-rt-generic.sh (a-compiler-05)
-pub trait Rt: Debug + Any + Send + Sync {
-    /// Called whenever a bound variable (or lambda) is referenced; `by`
-    /// names the toplevel expression containing the reference, which must
-    /// be updated when the variable changes, and the boundary around it,
-    /// which a delivery marks (`design/walk_pruning.md`).
-    fn ref_var(&mut self, id: BindId, by: prune::Reader);
-    fn unref_var(&mut self, id: BindId, by: prune::Reader);
-
-    /// Each reader `var` has.
-    fn readers(&self, var: branch::Var, f: &mut dyn FnMut(&prune::Reader));
-
-    /// Queue a variable write for the next cycle. Writes to distinct
-    /// variables are delivered in one event; a second write to the same
-    /// variable waits a cycle. The event must not change mid-cycle.
-    fn set_var(&mut self, id: BindId, value: Value);
-    /// The writes to `id` queued and not delivered yet.
-    fn waiting_writes(&self, id: &BindId) -> usize;
-    /// [`Self::set_var`] for a level whose intermediate values nobody
-    /// needs: it replaces the variable's last waiting level write, so the
-    /// changes a cycle makes cost one delivery.
-    fn set_level(&mut self, id: BindId, value: Value);
-    /// Queue a write through a path: at delivery the variable's value as
-    /// it then stands is rebuilt along `path` with `value` at the end.
-    /// Deferred exactly like `set_var`.
-    fn patch_var(
-        &mut self,
-        id: BindId,
-        path: node::place::Path,
-        value: Value,
-        writer: Option<Arc<Expr>>,
-    );
-    /// [`Self::patch_var`] for a level kept at a place: it replaces the
-    /// variable's last waiting level write when that patches the same
-    /// path, as [`Self::set_level`] does for the whole variable.
-    fn patch_level(&mut self, id: BindId, path: node::place::Path, value: Value);
-    /// Register the place a reference cell stands for (`&root[i].f`), so
-    /// `*r` reads through the root and `*r <- v` patches it.
-    fn set_ref_path(&mut self, cell: BindId, to: node::place::RefPath);
-    fn ref_path(&self, cell: &BindId) -> Option<&node::place::RefPath>;
-    fn clear_ref_path(&mut self, cell: &BindId);
-
-    /// The persistent store: the (production, cycle stamp) of a bound
-    /// variable's last delivery. `stamp == cycle()` reads as delivered
-    /// this cycle, an older stamp as standing (Stale; Fired under an
-    /// init view), absence as the phantom. Maintained at delivery, never
-    /// ahead of it.
-    fn store_get(&self, var: branch::Var) -> Option<&(TagValue, u64)>;
-
-    /// The last delivered value of a bind; `None` if the last delivery
-    /// was a bottom.
-    fn store_value(&self, var: branch::Var) -> Option<Value> {
-        branch::stored_value(self.store_get(var))
-    }
-
-    /// Insert a production into the store, stamped with the current
-    /// cycle.
-    fn store_insert(&mut self, var: branch::Var, tv: TagValue);
-
-    /// Remove a bind from the store.
-    fn store_remove(&mut self, var: branch::Var);
-
-    /// Drop the writes waiting for `id`: its binding is gone, and a write
-    /// that landed now would leave a store entry nothing removes. Of a
-    /// binding that is another's variable, only the writes made through
-    /// it.
-    fn forget_writes(&mut self, id: BindId);
-
-    /// The bindings that are another's variable at run time; every call
-    /// here naming one by its `BindId` acts on that variable, and a call
-    /// taking a [`branch::Var`] is given the variable.
-    fn var_aliases(&self) -> &branch::VarAliases;
-    fn set_var_aliases(&mut self, aliases: branch::VarAliases);
-
-    /// The variable `id` names.
-    fn var_of(&self, id: BindId) -> branch::Var {
-        self.var_aliases().var_of(id)
-    }
-
-    /// Insert a standing entry: no delivery, so it keeps the stamp of
-    /// the last one, and a same-cycle reader never sees it as delivered
-    /// ([`branch::standing_stamp`]).
-    fn store_insert_standing(&mut self, var: branch::Var, tv: TagValue) {
-        let stamp = branch::standing_stamp(self.store_get(var), self.cycle());
-        self.store_put(var, Some((tv, stamp)))
-    }
-
-    /// Put back an entry [`Self::store_get`] read, stamp and all, or
-    /// remove it when it was absent.
-    fn store_put(&mut self, var: branch::Var, entry: Option<(TagValue, u64)>);
-
-    /// The current cycle number.
-    fn cycle(&self) -> u64;
-
-    /// A variable was set within the current cycle; dependent toplevel
-    /// nodes must be updated.
-    fn notify_set(&mut self, var: branch::Var);
-
-    /// `reader` meets this cycle's fire `tv` of `var` after the walk
-    /// passed it: deliver the fire to it alone next cycle
-    /// ([`Event::late`]).
-    fn late(&mut self, var: branch::Var, tv: TagValue, reader: prune::Reader);
-
-    /// The root being updated fired `var`, which a reader in another root
-    /// reads: one in a root the cycle passed reads it next cycle
-    /// ([`Self::late`]), one in a later root this cycle.
-    fn produced(&mut self, var: branch::Var);
-
-    /// Deliver a variable event for `id` carrying the current time after
-    /// `timeout`.
-    fn set_timer(&mut self, id: BindId, timeout: Duration);
-
-    /// Stop the timer `set_timer` started for `id`, if it has not fired.
-    fn cancel_timer(&mut self, id: BindId);
-
-    /// Spawn a task whose output is delivered as a custom event for the
-    /// returned `BindId`.
-    fn spawn<F: Future<Output = (BindId, Box<dyn CustomBuiltinType>)> + Send + 'static>(
-        &mut self,
-        f: F,
-    );
-
-    /// Spawn a task whose output is delivered as a variable event for
-    /// the returned `BindId`.
-    fn spawn_var<F: Future<Output = (BindId, Value)> + Send + 'static>(&mut self, f: F);
-
-    /// Deliver batches arriving on the channel as custom updates.
-    fn watch(
-        &mut self,
-        s: mpsc::Receiver<GPooled<Vec<(BindId, Box<dyn CustomBuiltinType>)>>>,
-    );
-
-    /// Deliver batches arriving on the channel as variable updates.
-    fn watch_var(&mut self, s: mpsc::Receiver<GPooled<Vec<(BindId, Value)>>>);
-}
-
 /// A call site's instantiation identity: per argument, sorted by its
 /// key, the source lambda ([`node::lambda::LambdaDef::source`]) it
 /// statically resolves to, or `None`. Two sites reaching one def with the same identity are
@@ -1495,7 +1340,7 @@ impl Resolving {
     }
 }
 
-impl<R: Rt> CompileCtx<R> {
+impl CompileCtx {
     pub(crate) fn instance_node_type(&mut self, id: ExprId) -> Option<Type> {
         self.body.as_mut()?.types.as_mut()?.typ(id)
     }
@@ -1549,10 +1394,10 @@ impl<R: Rt> CompileCtx<R> {
 
 /// A registered builtin: how its application is built, how an image
 /// restores it, and its classification.
-struct BuiltinEntry<R: Rt> {
-    init: BuiltInInitFn<R>,
-    decode: BuiltInDecodeFn<R>,
-    perform: BuiltInPerformFn<R>,
+struct BuiltinEntry {
+    init: BuiltInInitFn,
+    decode: BuiltInDecodeFn,
+    perform: BuiltInPerformFn,
     check: BuiltInCheckFn,
     effect: Effect,
     ordered: bool,
@@ -1589,17 +1434,17 @@ macro_rules! env_restore_methods {
 
 /// What registration fills and compiling only reads, shared by every
 /// compile task.
-struct Registry<R: Rt> {
-    lambdawrap: AbstractWrapper<LambdaDef<R>>,
-    builtins: AHashMap<&'static str, BuiltinEntry<R>>,
-    attributes: AHashMap<&'static str, (AttributeCheckFn<R>, AttributeTargetFn<R>)>,
+struct Registry {
+    lambdawrap: AbstractWrapper<LambdaDef>,
+    builtins: AHashMap<&'static str, BuiltinEntry>,
+    attributes: AHashMap<&'static str, (AttributeCheckFn, AttributeTargetFn)>,
 }
 
 /// Everything compiling and typechecking read and write: the builtin
 /// and attribute registry, the program's state, and the scratch of the
 /// compile in progress. The runtime half is [`ExecCtx`].
-pub struct CompileCtx<R: Rt> {
-    registry: Arc<Registry<R>>,
+pub struct CompileCtx {
+    registry: Arc<Registry>,
     /// Stop control, shared with the runtime handle, and the
     /// runtime's evaluation pool, which its compile tasks fork onto too.
     /// See [`Control`].
@@ -1703,7 +1548,7 @@ pub struct CompileCtx<R: Rt> {
     pub(crate) pending_refs: AHashMap<(BindId, prune::Reader), usize>,
     /// What compiling abandoned, for the runtime to delete, each with the
     /// boundary it was compiled in.
-    discarded: Vec<(Discarded<R>, Option<prune::BoundaryRef>)>,
+    discarded: Vec<(Discarded, Option<prune::BoundaryRef>)>,
     /// The boundary the compile is inside (`design/walk_pruning.md`).
     pub(crate) boundary: Option<prune::BoundaryRef>,
     /// This task's share of the compile's profile ([`profile::Task`]).
@@ -1712,53 +1557,53 @@ pub struct CompileCtx<R: Rt> {
     pub fusion: fusion::FusionCtx,
 }
 
-enum Discarded<R: Rt> {
-    Node(Node<R>),
-    Apply(Box<dyn Apply<R>>),
+enum Discarded {
+    Node(Node),
+    Apply(Box<dyn Apply>),
     Stored(BindId),
     Reader(BindId, prune::Reader),
 }
 
 /// The compile context, the runtime and the cycle's event: what an
 /// embedder owns. Nodes see it through an [`ExecCtx`].
-pub struct ExecState<R: Rt> {
-    pub cx: CompileCtx<R>,
+pub struct ExecState {
+    pub cx: CompileCtx,
     /// The tables of the image this session was restored from, for
     /// anything decoded later.
     pub(crate) image_decoder: std::sync::OnceLock<image::SharedDecoder>,
     /// Library state for builtins.
     pub libstate: LibState,
     /// The runtime.
-    pub rt: R,
+    pub rt: rt::GXRt,
     /// The call sites through which `Value` comparison and printing
     /// reach core-trait implementations, built on first use.
-    pub(crate) core_hook_sites: Mutex<node::coretraits::CoreHookSites<R>>,
+    pub(crate) core_hook_sites: Mutex<node::coretraits::CoreHookSites>,
     /// The cycle's event.
     pub event: Event,
 }
 
-impl<R: Rt> std::ops::Deref for ExecState<R> {
-    type Target = CompileCtx<R>;
+impl std::ops::Deref for ExecState {
+    type Target = CompileCtx;
 
-    fn deref(&self) -> &CompileCtx<R> {
+    fn deref(&self) -> &CompileCtx {
         &self.cx
     }
 }
 
-impl<R: Rt> std::ops::DerefMut for ExecState<R> {
-    fn deref_mut(&mut self) -> &mut CompileCtx<R> {
+impl std::ops::DerefMut for ExecState {
+    fn deref_mut(&mut self) -> &mut CompileCtx {
         &mut self.cx
     }
 }
 
 /// What a node's update, delete and sleep read and write: a view of an
 /// [`ExecState`].
-pub struct ExecCtx<'a, R: Rt> {
-    pub cx: branch::CxView<'a, R>,
+pub struct ExecCtx<'a> {
+    pub cx: branch::CxView<'a>,
     pub(crate) image_decoder: &'a std::sync::OnceLock<image::SharedDecoder>,
     pub libstate: &'a LibState,
-    pub rt: branch::RtView<'a, R>,
-    pub(crate) core_hook_sites: &'a Mutex<node::coretraits::CoreHookSites<R>>,
+    pub rt: branch::RtView<'a>,
+    pub(crate) core_hook_sites: &'a Mutex<node::coretraits::CoreHookSites>,
     pub event: &'a mut Event,
     /// How many forks this branch is below the cycle's root.
     pub(crate) fork_depth: u8,
@@ -1776,18 +1621,18 @@ pub struct ExecCtx<'a, R: Rt> {
     pub(crate) catch_up: Option<triomphe::Arc<node::wake::CatchUp>>,
 }
 
-impl<'a, R: Rt> std::ops::Deref for ExecCtx<'a, R> {
-    type Target = CompileCtx<R>;
+impl<'a> std::ops::Deref for ExecCtx<'a> {
+    type Target = CompileCtx;
 
     #[inline]
-    fn deref(&self) -> &CompileCtx<R> {
+    fn deref(&self) -> &CompileCtx {
         &self.cx
     }
 }
 
-impl<'a, R: Rt> std::ops::DerefMut for ExecCtx<'a, R> {
+impl<'a> std::ops::DerefMut for ExecCtx<'a> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut CompileCtx<R> {
+    fn deref_mut(&mut self) -> &mut CompileCtx {
         let cx = &mut *self.cx;
         if cx.boundary != self.boundary {
             cx.boundary = self.boundary.clone();
@@ -1796,7 +1641,7 @@ impl<'a, R: Rt> std::ops::DerefMut for ExecCtx<'a, R> {
     }
 }
 
-impl<R: Rt> CompileCtx<R> {
+impl CompileCtx {
     /// `spec` in an `Arc` a node holds: an instance's node takes the one
     /// its definition's check made of the same expression, so instances
     /// share their specs; the check records each it makes.
@@ -1820,7 +1665,7 @@ impl<R: Rt> CompileCtx<R> {
         let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
         let mut n = 0;
         for (_, v) in self.lambda_defs.iter() {
-            if let Some(d) = v.downcast_ref::<LambdaDef<R>>() {
+            if let Some(d) = v.downcast_ref::<LambdaDef>() {
                 node::lambda::BodyShared::visit(&d.shared, &mut seen, &mut |l| {
                     n += l.lowerings.len()
                 })
@@ -2011,12 +1856,12 @@ impl<R: Rt> CompileCtx<R> {
 
     /// Abandon a node compiling built: it is deleted, with the runtime,
     /// at the next [`ExecCtx::apply_deferred`].
-    pub fn discard(&mut self, node: Node<R>) {
+    pub fn discard(&mut self, node: Node) {
         self.discarded.push((Discarded::Node(node), self.boundary.clone()));
     }
 
     /// [`Self::discard`] for an application.
-    pub fn discard_apply(&mut self, apply: Box<dyn Apply<R>>) {
+    pub fn discard_apply(&mut self, apply: Box<dyn Apply>) {
         self.discarded.push((Discarded::Apply(apply), self.boundary.clone()));
     }
 
@@ -2135,7 +1980,7 @@ impl<R: Rt> CompileCtx<R> {
         self.env.by_id.get(&id).is_some_and(|b| holds_generic(&b.typ))
     }
 
-    pub fn register_builtin<T: BuiltIn<R>>(&mut self) -> Result<()> {
+    pub fn register_builtin<T: BuiltIn>(&mut self) -> Result<()> {
         if node::collection::CollectionIntrinsic::from_name(T::NAME).is_some() {
             bail!("{} is a collection intrinsic reserved by the compiler", T::NAME)
         }
@@ -2166,11 +2011,11 @@ impl<R: Rt> CompileCtx<R> {
     }
 
     /// The image decoder of a registered builtin.
-    pub fn builtin_decoder(&self, name: &str) -> Option<BuiltInDecodeFn<R>> {
+    pub fn builtin_decoder(&self, name: &str) -> Option<BuiltInDecodeFn> {
         self.registry.builtins.get(name).map(|b| b.decode)
     }
 
-    pub fn register_attribute<T: Attribute<R>>(&mut self) -> Result<()> {
+    pub fn register_attribute<T: Attribute>(&mut self) -> Result<()> {
         let registry =
             Arc::get_mut(&mut self.registry).expect("registration precedes every fork");
         match registry.attributes.entry(T::NAME) {
@@ -2185,12 +2030,12 @@ impl<R: Rt> CompileCtx<R> {
     }
 
     /// The check fn for a registered attribute.
-    pub fn lookup_attribute(&self, name: &str) -> Option<AttributeCheckFn<R>> {
+    pub fn lookup_attribute(&self, name: &str) -> Option<AttributeCheckFn> {
         self.registry.attributes.get(name).map(|(check, _)| *check)
     }
 
     /// The target check for a registered attribute.
-    pub fn lookup_attribute_target(&self, name: &str) -> Option<AttributeTargetFn<R>> {
+    pub fn lookup_attribute_target(&self, name: &str) -> Option<AttributeTargetFn> {
         self.registry.attributes.get(name).map(|(_, target)| *target)
     }
 
@@ -2200,7 +2045,7 @@ impl<R: Rt> CompileCtx<R> {
     }
 
     /// A registered [`Effect::Io`] builtin's [`BuiltIn::perform`].
-    pub fn builtin_perform(&self, name: &str) -> Option<BuiltInPerformFn<R>> {
+    pub fn builtin_perform(&self, name: &str) -> Option<BuiltInPerformFn> {
         self.registry
             .builtins
             .get(name)
@@ -2219,7 +2064,7 @@ impl<R: Rt> CompileCtx<R> {
 
     /// Wrap a `LambdaDef` into a first-class function `Value` and
     /// register it in `lambda_defs`.
-    pub fn wrap_lambda(&mut self, def: LambdaDef<R>) -> Value {
+    pub fn wrap_lambda(&mut self, def: LambdaDef) -> Value {
         let id = def.id;
         let v = self.registry.lambdawrap.wrap(def);
         self.lambda_defs.insert(id, v.clone());
@@ -2237,14 +2082,13 @@ impl<R: Rt> CompileCtx<R> {
     }
 }
 
-impl<R: Rt> ExecState<R> {
-    /// Build a new execution state over the runtime `rt`. A low-level
-    /// interface for custom runtimes; most embedders want `graphix-rt`.
-    pub fn new(rt: R) -> Result<Self> {
+impl ExecState {
+    /// Build a new execution state over the runtime `rt`.
+    pub fn new(rt: rt::GXRt) -> Result<Self> {
         graphix_types::abstract_value::register();
         reference::register();
         crate::rep::register();
-        let id = AbstractTypeRegistry::uuid::<LambdaDef<R>>("lambda");
+        let id = AbstractTypeRegistry::uuid::<LambdaDef>("lambda");
         let mut this = Self {
             cx: CompileCtx {
                 registry: Arc::new(Registry {
@@ -2298,7 +2142,7 @@ impl<R: Rt> ExecState<R> {
     }
 
     /// The view nodes run under.
-    pub fn view(&mut self) -> ExecCtx<'_, R> {
+    pub fn view(&mut self) -> ExecCtx<'_> {
         let Self { cx, image_decoder, libstate, rt, core_hook_sites, event } = self;
         let (par, prune) = (cx.control.par_mode(), cx.control.prune_mode());
         let rt = branch::RtView::Root(rt);
@@ -2320,7 +2164,7 @@ impl<R: Rt> ExecState<R> {
     }
 }
 
-impl<'a, R: Rt> ExecCtx<'a, R> {
+impl<'a> ExecCtx<'a> {
     /// `f` under `view` joined with the view already in force
     /// ([`View::join`]): a birth inside a wake is a step.
     #[inline]
@@ -2579,7 +2423,7 @@ impl<'a, R: Rt> ExecCtx<'a, R> {
                     f(v)
                 }
             },
-            |a| a.downcast_ref::<LambdaDef<R>>().and_then(|d| d.captures.get()),
+            |a| a.downcast_ref::<LambdaDef>().and_then(|d| d.captures.get()),
         );
         lives.released(|id| {
             self.cx.env.byref_chain.remove(&id);
@@ -2594,7 +2438,7 @@ impl<'a, R: Rt> ExecCtx<'a, R> {
     }
 
     /// The same view, borrowed for a shorter time, over `event`.
-    pub fn with_event<'b>(&'b mut self, event: &'b mut Event) -> ExecCtx<'b, R> {
+    pub fn with_event<'b>(&'b mut self, event: &'b mut Event) -> ExecCtx<'b> {
         event.variables.set_aliases(self.event.variables.aliases().clone());
         ExecCtx {
             cx: self.cx.reborrow(),
@@ -3298,12 +3142,12 @@ impl Drop for DynNode {
 
 /// Compile the expression into a node graph in the given context and
 /// scope, returning the root node.
-pub fn compile<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn compile(
+    ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     spec: Expr,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     compile_stmt(ctx, flags, scope, spec).map(|(n, _)| n)
 }
 
@@ -3314,10 +3158,10 @@ pub fn compile<R: Rt>(
 /// [`CFlag::CheckOnly`]. On `Err` the caller unwinds: it deletes the
 /// node, whose references cancel what the compile deferred, then
 /// [`ExecCtx::drop_deferred`], then restores its env.
-pub fn check_and_fuse<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn check_and_fuse(
+    ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
-    node: &mut Node<R>,
+    node: &mut Node,
 ) -> Result<()> {
     check_and_fuse_inner(ctx, flags, node, &|_, _| Ok(()))?;
     ctx.apply_deferred();
@@ -3325,13 +3169,13 @@ pub fn check_and_fuse<R: Rt>(
 }
 
 /// What `verify` asks of the checked program, before it elaborates.
-type Verify<'a, R> = &'a dyn Fn(&CompileCtx<R>, &Node<R>) -> Result<()>;
+type Verify<'a> = &'a dyn Fn(&CompileCtx, &Node) -> Result<()>;
 
-fn check_and_fuse_inner<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+fn check_and_fuse_inner(
+    ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
-    node: &mut Node<R>,
-    verify: Verify<R>,
+    node: &mut Node,
+    verify: Verify,
 ) -> Result<()> {
     let st = Instant::now();
     let _level = typ::tvar::AtLevel::enter(typ::tvar::Level::TOP);
@@ -3381,7 +3225,7 @@ fn check_and_fuse_inner<R: Rt>(
 /// seeds its body's rows (`DefTable::record`): a value carries the types
 /// it was built at (`typ::regular`). A module's statements are seeded
 /// under the module's own env (`Module::typecheck1_nodes`).
-pub(crate) fn seed_node_types<R: Rt>(env: &Env, node: &Node<R>, seen: &mut AddrSet) {
+pub(crate) fn seed_node_types(env: &Env, node: &Node, seen: &mut AddrSet) {
     stack::ensure_sufficient(|| {
         if let NodeView::Module(_) = node.view() {
             return;
@@ -3440,7 +3284,7 @@ pub(crate) enum Completed {
 
 /// A written type name that did not resolve at its definition's check
 /// must name something once the check ends, applied rightly.
-pub(crate) fn check_pending_names<R: Rt>(ctx: &mut CompileCtx<R>) -> Result<()> {
+pub(crate) fn check_pending_names(ctx: &mut CompileCtx) -> Result<()> {
     use expr::At;
     for p in mem::take(&mut ctx.pending_names) {
         match p {
@@ -3467,7 +3311,7 @@ pub(crate) fn check_pending_names<R: Rt>(ctx: &mut CompileCtx<R>) -> Result<()> 
                         ),
                         None => format_compact!("error raised by ?"),
                     };
-                    node::error::Qop::<R>::check_unhandled(&ctx.env, flags, &at, told)?;
+                    node::error::Qop::check_unhandled(&ctx.env, flags, &at, told)?;
                 }
             }
         }
@@ -3477,10 +3321,7 @@ pub(crate) fn check_pending_names<R: Rt>(ctx: &mut CompileCtx<R>) -> Result<()> 
 
 /// A check that failed on a type name a definition deferred (a later
 /// call expanded its signature first) is placed at the definition.
-pub(crate) fn resite_pending_name<R: Rt>(
-    ctx: &CompileCtx<R>,
-    e: anyhow::Error,
-) -> anyhow::Error {
+pub(crate) fn resite_pending_name(ctx: &CompileCtx, e: anyhow::Error) -> anyhow::Error {
     use expr::At;
     let Some(u) = e.downcast_ref::<typ::UnresolvableRef>() else { return e };
     let deferred = ctx.pending_names.iter().find_map(|p| match p {
@@ -3500,8 +3341,8 @@ pub(crate) fn resite_pending_name<R: Rt>(
 /// Refuse now each deferred typedef what just `completed` makes
 /// unsound, before anything later in the run expands it, and forget
 /// those it settled.
-pub(crate) fn recheck_pending_typedefs<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn recheck_pending_typedefs(
+    ctx: &mut CompileCtx,
     completed: Completed,
 ) -> Result<()> {
     use expr::At;
@@ -3546,8 +3387,8 @@ pub(crate) fn recheck_pending_typedefs<R: Rt>(
 /// Record the names `t`, written at `spec`, holds that do not resolve
 /// yet ([`CompileCtx::pending_names`]); refuse one that resolves and is
 /// applied wrongly. True when some name in `t` means a trait.
-pub(crate) fn defer_unresolved_names<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn defer_unresolved_names(
+    ctx: &mut CompileCtx,
     t: &Type,
     spec: &Expr,
 ) -> Result<bool> {
@@ -3562,8 +3403,8 @@ pub(crate) fn defer_unresolved_names<R: Rt>(
 /// every name its block declares is registered: a name that means a
 /// trait outside a variable's bounds meant nothing where it was written,
 /// so nothing made a bound of it ([`Type::rewrite_trait_args`]).
-pub(crate) fn defer_written_names<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn defer_written_names(
+    ctx: &mut CompileCtx,
     t: &Type,
     spec: &Expr,
 ) -> Result<()> {
@@ -3592,8 +3433,8 @@ pub(crate) fn defer_written_names<R: Rt>(
 /// block declares below it while another of the name is in view there
 /// ([`env::Env::later_block_type_note`]): in a definition's check, never
 /// again in an instance's body.
-pub(crate) fn warn_later_block_names<R: Rt>(
-    ctx: &CompileCtx<R>,
+pub(crate) fn warn_later_block_names(
+    ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     t: &Type,
 ) -> Result<()> {
@@ -3605,8 +3446,8 @@ pub(crate) fn warn_later_block_names<R: Rt>(
     res
 }
 
-fn warn_later_block_name<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn warn_later_block_name(
+    ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     tr: &typ::TypeRef,
     res: &mut Result<()>,
@@ -3623,7 +3464,7 @@ fn warn_later_block_name<R: Rt>(
 
 /// A `use` whose name did not exist at its compile position must name
 /// something by the end of the compile that deferred it.
-pub(crate) fn check_pending_imports<R: Rt>(ctx: &mut ExecCtx<'_, R>) -> Result<()> {
+pub(crate) fn check_pending_imports(ctx: &mut ExecCtx<'_>) -> Result<()> {
     for p in mem::take(&mut ctx.pending_imports) {
         let Some(e) = ctx.env.names.get(&p.scope).and_then(|sn| sn.imports.get(&p.key))
         else {
@@ -3640,7 +3481,7 @@ pub(crate) fn check_pending_imports<R: Rt>(ctx: &mut ExecCtx<'_, R>) -> Result<(
 /// The type a driver shows for the value of the top-level expression `n`,
 /// compiled under `scope`: a bare name shows its binding's, a generic one
 /// with its header, where the read itself is an instance nothing decided.
-pub fn shown_type<R: Rt>(env: &Env, scope: &Scope, n: &Node<R>) -> Type {
+pub fn shown_type(env: &Env, scope: &Scope, n: &Node) -> Type {
     match &n.spec().kind {
         ExprKind::Ref { name } => match env.lookup_bind(&scope.lexical, name) {
             Ok(Some((_, b))) => b.typ.clone(),
@@ -3654,12 +3495,12 @@ pub fn shown_type<R: Rt>(env: &Env, scope: &Scope, n: &Node<R>) -> Type {
 /// time (REPL, checker). A top-level `catch(e) expr` advances the scope
 /// for the statements that follow: thread the returned scope into the
 /// next compile, or later statements escape the catch's coverage.
-pub fn compile_stmt<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn compile_stmt(
+    ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     spec: Expr,
-) -> Result<(Node<R>, Scope)> {
+) -> Result<(Node, Scope)> {
     compile_top(ctx, flags, spec, &|_, _| Ok(()), |ctx, spec, top_id| {
         let (n, scope) = node::compile_statement(
             ctx,
@@ -3700,15 +3541,15 @@ fn script_may_be_trait(env: &Env, sig: &expr::Sig, t: &Type) -> bool {
 /// is checked, so a `let` takes its type from the writers below it.
 /// `spec` is the block's expression; `sig`, its interface, is checked
 /// over its names once the script is.
-pub fn compile_script<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn compile_script(
+    ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     spec: Expr,
     exprs: &Arc<[Expr]>,
     sig: Option<&expr::Sig>,
-) -> Result<Node<R>> {
-    let verify = |cx: &CompileCtx<R>, block: &Node<R>| match (sig, block.view()) {
+) -> Result<Node> {
+    let verify = |cx: &CompileCtx, block: &Node| match (sig, block.view()) {
         (Some(sig), NodeView::Block(b)) => {
             check_script_sig(cx, sig, &scope.lexical, &b.children)
         }
@@ -3769,7 +3610,7 @@ pub fn compile_script<R: Rt>(
 /// bodies are not visited (a body compiles per call site, so a site in it
 /// has no one type) and a fused region is opaque: record from a check
 /// with fusion off.
-pub fn record_expr_types<R: Rt>(nodes: &[Node<R>], out: &mut Vec<ide::ExprTypeSite>) {
+pub fn record_expr_types(nodes: &[Node], out: &mut Vec<ide::ExprTypeSite>) {
     for n in nodes {
         fusion::for_each_node(n, &mut |n| {
             let spec = n.spec();
@@ -4128,7 +3969,7 @@ pub struct Saved {
 impl Saved {
     /// Takes the mutable view: a branch's snapshot must be its own, the
     /// one [`Self::restore`] writes, never the parent's it reads through.
-    pub fn take<R: Rt>(ctx: &mut CompileCtx<R>) -> Self {
+    pub fn take(ctx: &mut CompileCtx) -> Self {
         // every field is named, so a new one is decided here: program
         // state a failed compile rolls back, or scratch
         let CompileCtx {
@@ -4180,7 +4021,7 @@ impl Saved {
         }
     }
 
-    pub fn restore<R: Rt>(self, ctx: &mut CompileCtx<R>) {
+    pub fn restore(self, ctx: &mut CompileCtx) {
         let Saved {
             env,
             lambda_defs,
@@ -4204,13 +4045,13 @@ impl Saved {
 
 /// Build the top-level node `spec` with `build`, then check and fuse it,
 /// unwinding what it registered on failure.
-fn compile_top<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+fn compile_top(
+    ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     spec: Expr,
-    verify: Verify<R>,
-    build: impl FnOnce(&mut ExecCtx<'_, R>, &Expr, ExprId) -> Result<(Node<R>, Scope)>,
-) -> Result<(Node<R>, Scope)> {
+    verify: Verify,
+    build: impl FnOnce(&mut ExecCtx<'_>, &Expr, ExprId) -> Result<(Node, Scope)>,
+) -> Result<(Node, Scope)> {
     let _profile = profile::phase(Phase::Compile);
     let _bounds = typ::bounds::Check::begin();
     let input = Input::enter();
@@ -4301,9 +4142,9 @@ impl Input {
     /// value `typ`, settles ([`settle_input`]); a decision it would have
     /// made about an earlier input's type refuses it, naming the bindings
     /// that hold the type.
-    pub(crate) fn end<R: Rt>(
+    pub(crate) fn end(
         &self,
-        ctx: &CompileCtx<R>,
+        ctx: &CompileCtx,
         named: &env::Lexical,
         typ: Option<&Type>,
     ) -> Result<()> {
@@ -4317,18 +4158,14 @@ impl Input {
     /// `e`, a refusal of the input, first told as the decision about an
     /// earlier input's type it would have made, where it tried one: not
     /// made, it may be what the check then missed.
-    pub(crate) fn refused<R: Rt>(
-        &self,
-        ctx: &CompileCtx<R>,
-        e: anyhow::Error,
-    ) -> anyhow::Error {
+    pub(crate) fn refused(&self, ctx: &CompileCtx, e: anyhow::Error) -> anyhow::Error {
         match self.earlier_decision(ctx) {
             None => e,
             Some(m) => Told::over(e, &m),
         }
     }
 
-    fn earlier_decision<R: Rt>(&self, ctx: &CompileCtx<R>) -> Option<CompactString> {
+    fn earlier_decision(&self, ctx: &CompileCtx) -> Option<CompactString> {
         let writes = self.writes.foreigns();
         (!writes.is_empty()).then(|| {
             format_compact!(
@@ -4351,8 +4188,8 @@ impl Drop for Input {
 /// them, each with the type it would have taken where every cell it holds
 /// is told and the type can be written. A later binding holding the cell
 /// derives it, and its annotation would decide the cell again.
-fn earlier_binds<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn earlier_binds(
+    ctx: &CompileCtx,
     since: BindId,
     writes: &[typ::tvar::ForeignWrite],
 ) -> CompactString {
@@ -4427,8 +4264,8 @@ fn annotatable(b: &env::Bind) -> bool {
 /// ([`typ::settle::settle_input`]). A binding inside a definition's body
 /// or an instance, and one a lowering made, is reached only through what
 /// names it.
-fn settle_input<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn settle_input(
+    ctx: &CompileCtx,
     named: &env::Lexical,
     since: BindId,
     typ: Option<&Type>,
@@ -4458,14 +4295,14 @@ fn settle_input<R: Rt>(
     })
 }
 
-pub(crate) fn check_attribute_census<R: Rt>(ctx: &CompileCtx<R>) -> Result<()> {
+pub(crate) fn check_attribute_census(ctx: &CompileCtx) -> Result<()> {
     let census = ctx.attr_census.lock();
     // with no JIT no walk ran: `#[native]` cannot hold, the others
     // assert nothing
     if !census.is_empty()
         && let Err(e) = ctx.fusion.jit().map(|_| ())
     {
-        let native = <Native as Attribute<R>>::NAME;
+        let native = <Native as Attribute>::NAME;
         let spec = census.iter().find(|spec| {
             let attrs = spec.dec.as_ref().map(|d| &*d.attrs).unwrap_or(&[]);
             attrs.iter().any(|a| a.name == native)
@@ -4496,9 +4333,9 @@ pub(crate) fn check_attribute_census<R: Rt>(ctx: &CompileCtx<R>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn with_attribute_frame<R: Rt, T>(
-    ctx: &mut CompileCtx<R>,
-    f: impl FnOnce(&mut CompileCtx<R>) -> T,
+pub(crate) fn with_attribute_frame<T>(
+    ctx: &mut CompileCtx,
+    f: impl FnOnce(&mut CompileCtx) -> T,
 ) -> T {
     let census = mem::take(ctx.attr_census.get_mut());
     let dispatched = mem::take(ctx.attr_dispatched.get_mut());
@@ -4513,9 +4350,9 @@ pub(crate) fn with_attribute_frame<R: Rt, T>(
 /// Unwind a statement that was built but failed its checks: delete what
 /// it registered (runtime refs, lambda and `<-` target entries), then
 /// restore the environment it started from.
-fn abandon_stmt<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    mut node: Node<R>,
+fn abandon_stmt(
+    ctx: &mut ExecCtx<'_>,
+    mut node: Node,
     saved: Saved,
     e: anyhow::Error,
 ) -> anyhow::Error {

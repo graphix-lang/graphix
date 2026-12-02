@@ -4,11 +4,11 @@
 
 use anyhow::{Context, Result};
 use arcstr::literal;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Rt, Scope,
-    TagValue, expr::ExprId, image::ImageBuf, typ::FnType,
+    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue,
+    expr::ExprId, image::ImageBuf, typ::FnType,
 };
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_core::pack::PackError;
 use poolshark::global::GPooled;
 use std::{
@@ -63,32 +63,32 @@ struct Entered(smpsc::Sender<()>);
 #[derive(Debug)]
 struct Wedge(TagValue);
 
-impl<R: Rt> BuiltIn<R> for Wedge {
+impl BuiltIn for Wedge {
     const NAME: &str = "test_wedge";
     const EFFECT: Effect = Effect::Sync;
 
     fn init<'a, 'b, 'c, 'd>(
-        _: &'a mut CompileCtx<R>,
+        _: &'a mut CompileCtx,
         _: &'a FnType,
         _: Option<&'d FnType>,
         _: &'b Scope,
-        _: &'c [Node<R>],
+        _: &'c [Node],
         _: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Wedge(TagValue::phantom())))
     }
 
     fn image_decode(
-        _: &mut ExecCtx<'_, R>,
-        _: &[Node<R>],
+        _: &mut ExecCtx<'_>,
+        _: &[Node],
         _: &mut &[u8],
-    ) -> std::result::Result<Box<dyn Apply<R>>, PackError> {
+    ) -> std::result::Result<Box<dyn Apply>, PackError> {
         Err(PackError::InvalidFormat)
     }
 }
 
-impl<R: Rt> Apply<R> for Wedge {
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+impl Apply for Wedge {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let tv = from[0].update(ctx).clone();
         if let Some(Entered(tx)) = ctx.libstate.get::<Entered>() {
             let _ = tx.send(());
@@ -103,7 +103,7 @@ impl<R: Rt> Apply<R> for Wedge {
         Ok(())
     }
 
-    fn sleep(&mut self, _: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
 }
 
 /// A runtime with an armed timer and a drop probe in `libstate`.

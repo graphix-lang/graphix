@@ -5,8 +5,8 @@
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use graphix_compiler::{
-    CompileCtx, ExecCtx, Node, Rt, Scope, expr::ExprId, image::ImageBuf,
-    node::coretraits, typ::FnType,
+    CompileCtx, ExecCtx, Node, Scope, expr::ExprId, image::ImageBuf, node::coretraits,
+    typ::FnType,
 };
 use graphix_derive::builtin;
 use graphix_package_core::{
@@ -190,10 +190,7 @@ impl ImageState for QueryEv {
         self.target.encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        _ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(_ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         Ok(Self { target: CastTarget::decode(buf)? })
     }
 }
@@ -203,21 +200,21 @@ impl EvalCachedAsync for QueryEv {
     const CANCEL_SAFE: bool = false;
     type Args = (bool, ConnectionValue, ArcStr, ValArray);
 
-    fn init<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn init(
+        ctx: &mut CompileCtx,
         _typ: &FnType,
         resolved: Option<&FnType>,
         _scope: &Scope,
-        _from: &[Node<R>],
+        _from: &[Node],
         _top_id: ExprId,
     ) -> Self {
         Self { target: CastTarget::of(&ctx.env, resolved) }
     }
 
-    fn typecheck1<R: Rt>(
+    fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> anyhow::Result<()> {
         self.target.refresh(&ctx.env, resolved);
@@ -225,7 +222,7 @@ impl EvalCachedAsync for QueryEv {
     }
 
     /// `eval` answers the rows beside its call's `#strict`.
-    fn map_value<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, v: Value) -> Option<Value> {
+    fn map_value(&mut self, ctx: &mut ExecCtx<'_>, v: Value) -> Option<Value> {
         let Value::Array(a) = &v else { return Some(v) };
         let [Value::Bool(strict), rows] = &a[..] else { return Some(v) };
         Some(coretraits::with_display_hooks(ctx, |env| {

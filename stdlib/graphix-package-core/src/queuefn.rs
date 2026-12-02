@@ -3,7 +3,7 @@ use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
     Apply, BindId, BindMode, BuiltIn, CompileCtx, Effect, ExecCtx, InitFn, LambdaId,
-    Node, Notify, Refs, Rt, Scope, Tag, TagValue, TagView, WriteTarget,
+    Node, Notify, Refs, Scope, Tag, TagValue, TagView, WriteTarget,
     env::Env,
     expr::{Arg, ArgKind, ExprId, StructurePattern, WrittenAt},
     image::{self, ImageBuf},
@@ -15,7 +15,7 @@ use netidx_core::pack::{Pack, PackError};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{collections::VecDeque, fmt::Debug, marker::PhantomData, sync::Arc as SArc};
+use std::{collections::VecDeque, fmt::Debug, sync::Arc as SArc};
 use triomphe::Arc;
 
 use crate::{bottom_of, seam_tick, seam_value};
@@ -161,7 +161,7 @@ impl QueueState {
     }
 }
 
-fn write_count<R: Rt>(ctx: &mut ExecCtx<'_, R>, w: Option<(BindId, i64)>) {
+fn write_count(ctx: &mut ExecCtx<'_>, w: Option<(BindId, i64)>) {
     if let Some((r, depth)) = w {
         let v = Value::I64(depth);
         match ctx.write_target(r) {
@@ -172,7 +172,7 @@ fn write_count<R: Rt>(ctx: &mut ExecCtx<'_, R>, w: Option<(BindId, i64)>) {
     }
 }
 
-fn release<R: Rt>(ctx: &mut ExecCtx<'_, R>, e: Option<QueueEntry>) {
+fn release(ctx: &mut ExecCtx<'_>, e: Option<QueueEntry>) {
     if let Some(mut e) = e {
         for (bid, v) in e.updates.drain(..) {
             ctx.rt.set_var(bid, v);
@@ -186,24 +186,24 @@ type StateRef = Arc<Mutex<QueueState>>;
 /// wrapper at a user call site goes through this. Push/pop coordination is
 /// done via `state` shared with the owning `QueueFn` node.
 #[derive(Debug)]
-struct WrapperApply<R: Rt> {
+struct WrapperApply {
     site: SiteId,
     state: StateRef,
     /// The call of `f`, through the queuefn's binding of it, over one
     /// binding per argument of this site's (`from[i]` feeds the `i`th).
-    call: genn::Callback<R>,
+    call: genn::Callback,
     typ: Arc<FnType>,
     out: TagValue,
 }
 
-impl<R: Rt> Apply<R> for WrapperApply<R> {
+impl Apply for WrapperApply {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         // the wrapper lambda is a runtime definition, built once a cycle ran
         let _ = buf;
         Err(PackError::Application(image::NOT_QUIESCENT))
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // a site's paid calls are released one a cycle, each once the one
         // before lands; at a wake the credit banked while it slept pays its
         // calls, and a call it makes meanwhile queues behind them
@@ -313,11 +313,7 @@ impl<R: Rt> Apply<R> for WrapperApply<R> {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         self.call.typecheck0(ctx)
     }
 
@@ -330,7 +326,7 @@ impl<R: Rt> Apply<R> for WrapperApply<R> {
     }
 
     /// The site's queued calls go with it, and so do its bindings.
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.call.delete(ctx);
         self.forget(ctx);
     }
@@ -345,7 +341,7 @@ impl<R: Rt> Apply<R> for WrapperApply<R> {
     // front of the queue here, as Queue::sleep takes back its InFlight. probe:
     // design/review-2026-11-16/repro/x-async-io-queuefn-release-lost-at-sleep.gx Also
     // reported as (x-engine-seq-errors-02). (x-async-io-01)
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         // CR claude for claude: [bug/high] A call the trigger releases into this site
         // is lost if the site sleeps before the release lands, and the trigger fire
         // that paid for it is used up. QueueFn::update runs QueueState::trigger above
@@ -381,13 +377,13 @@ impl<R: Rt> Apply<R> for WrapperApply<R> {
     // seq; add one with the fix. probe:
     // design/review-2026-11-16/repro/tests-lib-a-queuefn-seq-step-answers-previous-call.gx
     // (tests-lib-a-01)
-    fn reborn(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
         self.forget(ctx);
     }
 }
 
-impl<R: Rt> WrapperApply<R> {
-    fn forget(&mut self, ctx: &mut ExecCtx<'_, R>) {
+impl WrapperApply {
+    fn forget(&mut self, ctx: &mut ExecCtx<'_>) {
         let count_write = {
             let mut s = self.state.lock();
             s.drop_site(self.site);
@@ -401,7 +397,7 @@ impl<R: Rt> WrapperApply<R> {
 /// is known, emits it as the call site's value, and on `#clock` updates
 /// pops queued invocations.
 #[derive(Debug)]
-pub(crate) struct QueueFn<R: Rt> {
+pub(crate) struct QueueFn {
     state: StateRef,
     /// BindId holding the most recent value of `f`. The wrapper LambdaDef's
     /// preds reference this so they always call the current `f`.
@@ -415,16 +411,14 @@ pub(crate) struct QueueFn<R: Rt> {
     top_id: ExprId,
     scope: Scope,
     out: TagValue,
-    /// `fn() ->` makes the PhantomData unconditionally Send + Sync.
-    _phantom: PhantomData<fn() -> R>,
 }
 
-impl<R: Rt> BuiltIn<R> for QueueFn<R> {
+impl BuiltIn for QueueFn {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let pop_count = i64::decode(buf)?;
         let count_ref = Option::<BindId>::decode(buf)?.map(|c| (c, ctx.write_target(c)));
         let last_written_depth = i64::decode(buf)?;
@@ -446,13 +440,13 @@ impl<R: Rt> BuiltIn<R> for QueueFn<R> {
     const ORDERED: bool = true;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         resolved: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         use crate::sig::core_queuefn::{ARITY, index as a};
         if from.len() != ARITY {
             bail!("queuefn: expected three arguments (#count, #clock, f)")
@@ -465,7 +459,7 @@ impl<R: Rt> BuiltIn<R> for QueueFn<R> {
     }
 }
 
-impl<R: Rt> QueueFn<R> {
+impl QueueFn {
     fn with(
         state: StateRef,
         fid: BindId,
@@ -473,19 +467,10 @@ impl<R: Rt> QueueFn<R> {
         top_id: ExprId,
         scope: Scope,
     ) -> Self {
-        Self {
-            state,
-            fid,
-            ftyp,
-            lambda: None,
-            top_id,
-            scope,
-            out: TagValue::phantom(),
-            _phantom: PhantomData,
-        }
+        Self { state, fid, ftyp, lambda: None, top_id, scope, out: TagValue::phantom() }
     }
 
-    fn build_lambda(&mut self, ctx: &mut ExecCtx<'_, R>) -> Result<Value> {
+    fn build_lambda(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Value> {
         let ftyp = self
             .ftyp
             .clone()
@@ -516,10 +501,10 @@ impl<R: Rt> QueueFn<R> {
         let lambda_typ = ftyp.clone();
         let state = self.state.clone();
         let fid = self.fid;
-        let init: InitFn<R> = SArc::new(
+        let init: InitFn = SArc::new(
             move |scope: &Scope,
-                  ctx: &mut CompileCtx<R>,
-                  args: &mut [Node<R>],
+                  ctx: &mut CompileCtx,
+                  args: &mut [Node],
                   _mode: BindMode<'_>,
                   tid: ExprId| {
                 build_wrapper_apply(
@@ -546,13 +531,13 @@ impl<R: Rt> QueueFn<R> {
         Ok(ctx.wrap_lambda(def))
     }
 
-    fn maybe_write_count(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn maybe_write_count(&mut self, ctx: &mut ExecCtx<'_>) {
         let w = self.state.lock().count_write();
         write_count(ctx, w);
     }
 }
 
-impl<R: Rt> Apply<R> for QueueFn<R> {
+impl Apply for QueueFn {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         let s = self.state.lock();
         // the wrapper lambda and queued invocations exist only once a cycle ran
@@ -568,7 +553,7 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
         image::scope_encode(&self.scope, buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_queuefn::index as a;
         if let Some(v) =
             seam_value(from[a::count].update(ctx)).map(|tv| tv.value_cloned())
@@ -589,7 +574,7 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
             // A lazily-built instance never saw typecheck1; the runtime
             // `f` value carries the LambdaDef to derive the type from.
             if self.ftyp.is_none() {
-                if let Some(def) = v.downcast_ref::<LambdaDef<R>>() {
+                if let Some(def) = v.downcast_ref::<LambdaDef>() {
                     self.ftyp = Some(Arc::new(def.typ.reset_tvars()));
                 }
             }
@@ -627,8 +612,8 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         let Some(ft) =
@@ -642,19 +627,19 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
 
     fn refs(&self, _refs: &mut Refs) {}
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         ctx.release_var(self.fid, self.top_id);
         if let Some(def) =
-            self.lambda.as_ref().and_then(|l| l.downcast_ref::<LambdaDef<R>>())
+            self.lambda.as_ref().and_then(|l| l.downcast_ref::<LambdaDef>())
         {
             ctx.lambda_defs.remove(&def.id);
         }
     }
 
     /// A pause: the queued calls and the credit stay.
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn reborn(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
         let w = {
             let mut s = self.state.lock();
             s.queue.clear();
@@ -667,15 +652,15 @@ impl<R: Rt> Apply<R> for QueueFn<R> {
     }
 }
 
-fn build_wrapper_apply<R: Rt>(
+fn build_wrapper_apply(
     scope: &Scope,
-    ctx: &mut CompileCtx<R>,
-    _args: &mut [Node<R>],
+    ctx: &mut CompileCtx,
+    _args: &mut [Node],
     state: StateRef,
     fid: BindId,
     ftyp: Arc<FnType>,
     tid: ExprId,
-) -> Result<Box<dyn Apply<R>>> {
+) -> Result<Box<dyn Apply>> {
     let scope = scope.append(&format_compact!("qfn{}", LambdaId::new().inner()));
     let names: LPooled<Vec<CompactString>> =
         (0..ftyp.args.len()).map(|i| format_compact!("qa{i}")).collect();

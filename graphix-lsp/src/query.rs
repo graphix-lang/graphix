@@ -12,7 +12,7 @@ use crate::{
 };
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
-use graphix_compiler::{
+use graphix_types::{
     BindId, PrintFlag, SourcePosition,
     env::{Bind, TraitDef, TypeDef},
     expr::{ModPath, Origin, Source},

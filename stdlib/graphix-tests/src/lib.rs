@@ -9,7 +9,9 @@ pub(crate) const TEST_REGISTER: &[&dyn graphix_package::Package] =
 
 #[cfg(test)]
 pub(crate) async fn init(
-    sub: tokio::sync::mpsc::Sender<poolshark::global::GPooled<Vec<graphix_rt::GXEvent>>>,
+    sub: tokio::sync::mpsc::Sender<
+        poolshark::global::GPooled<Vec<graphix_compiler::rt::GXEvent>>,
+    >,
 ) -> anyhow::Result<graphix_package_core::testing::TestCtx> {
     graphix_package_core::testing::init(sub, TEST_REGISTER).await
 }

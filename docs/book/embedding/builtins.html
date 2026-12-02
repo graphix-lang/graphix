@@ -216,7 +216,7 @@ and <code>println</code> does not print.</p>
 </span><span class="boring">fn main() {
 </span>use anyhow::Result;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Rt, Scope, TagValue,
+    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue,
     expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_package_core::{bottom_of, seam_tick};
@@ -230,41 +230,41 @@ struct Once {
     out: TagValue,
 }
 
-impl&lt;R: Rt&gt; BuiltIn&lt;R&gt; for Once {
+impl BuiltIn for Once {
     const NAME: &amp;str = crate::sig::core_once::NAME;
     // it keeps state across invocations
     const EFFECT: Effect = Effect::Sync;
 
     fn init&lt;'a, 'b, 'c, 'd&gt;(
-        _ctx: &amp;'a mut CompileCtx&lt;R&gt;,
+        _ctx: &amp;'a mut CompileCtx,
         _typ: &amp;'a FnType,
         _resolved_typ: Option&lt;&amp;'d FnType&gt;,
         _scope: &amp;'b Scope,
-        _from: &amp;'c [Node&lt;R&gt;],
+        _from: &amp;'c [Node],
         _top_id: ExprId,
-    ) -&gt; Result&lt;Box&lt;dyn Apply&lt;R&gt;&gt;&gt; {
+    ) -&gt; Result&lt;Box&lt;dyn Apply&gt;&gt; {
         Ok(Box::new(Once::default()))
     }
 
     // restore what `image_encode` wrote; the result slot is never imaged
     fn image_decode(
-        _ctx: &amp;mut ExecCtx&lt;'_, R&gt;,
-        _from: &amp;[Node&lt;R&gt;],
+        _ctx: &amp;mut ExecCtx&lt;'_&gt;,
+        _from: &amp;[Node],
         buf: &amp;mut &amp;[u8],
-    ) -&gt; Result&lt;Box&lt;dyn Apply&lt;R&gt;&gt;, PackError&gt; {
+    ) -&gt; Result&lt;Box&lt;dyn Apply&gt;, PackError&gt; {
         Ok(Box::new(Once { done: bool::decode(buf)?, out: TagValue::phantom() }))
     }
 }
 
-impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
+impl Apply for Once {
     fn image_encode(&amp;self, buf: &amp;mut ImageBuf) -&gt; Result&lt;(), PackError&gt; {
         self.done.encode(buf)
     }
 
     fn update(
         &amp;mut self,
-        ctx: &amp;mut ExecCtx&lt;'_, R&gt;,
-        from: &amp;mut [Node&lt;R&gt;],
+        ctx: &amp;mut ExecCtx&lt;'_&gt;,
+        from: &amp;mut [Node],
     ) -&gt; &amp;TagValue {
         let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
         let x = v.update(ctx);
@@ -281,10 +281,10 @@ impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
     }
 
     // sleep is a pause: the latch is kept across it
-    fn sleep(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_, R&gt;) {}
+    fn sleep(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_&gt;) {}
 
     // a seq step entered for its next run is a birth: forget the update
-    fn reborn(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_, R&gt;) {
+    fn reborn(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_&gt;) {
         self.done = false;
         self.out = TagValue::phantom()
     }

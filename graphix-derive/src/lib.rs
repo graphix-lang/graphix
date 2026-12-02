@@ -87,7 +87,6 @@ defpackage! {
     builtins => [
         Foo,
         submod::Bar,
-        Baz as Baz<R>,
     ],
     is_custom => |gx, env, e| {
         todo!()
@@ -101,25 +100,14 @@ defpackage! {
 }
 */
 
-/// A builtin entry: either a simple path (used for both NAME access and
-/// registration), or `Path as Type` where Path is used for `::NAME` access
-/// and Type is used for `register_builtin::<Type>()`.
 struct BuiltinEntry {
     reg_type: syn::Type,
 }
 
 impl syn::parse::Parse for BuiltinEntry {
     fn parse(input: syn::parse::ParseStream) -> Result<Self> {
-        let name_path: syn::Path = input.parse()?;
-        if input.peek(Token![as]) {
-            let _as: Token![as] = input.parse()?;
-            let reg_type: syn::Type = input.parse()?;
-            Ok(BuiltinEntry { reg_type })
-        } else {
-            let reg_type =
-                syn::Type::Path(syn::TypePath { qself: None, path: name_path.clone() });
-            Ok(BuiltinEntry { reg_type })
-        }
+        let reg_type: syn::Type = input.parse()?;
+        Ok(BuiltinEntry { reg_type })
     }
 }
 
@@ -332,7 +320,7 @@ fn register_builtins(c: &Crate, builtins: &[BuiltinEntry]) -> Vec<TokenStream> {
         let reg_type = &entry.reg_type;
         quote! {
             {
-                let name: &str = <#reg_type as #p::graphix_compiler::BuiltIn<#p::graphix_rt::GXRt>>::NAME;
+                let name: &str = <#reg_type as #p::graphix_compiler::BuiltIn>::NAME;
                 if name.contains(|c: char| c != '_' && !c.is_ascii_alphanumeric()) {
                     #p::anyhow::bail!("invalid builtin name {}, must contain only ascii alphanumeric and _", name)
                 }
@@ -403,19 +391,19 @@ fn custom(
             // `maybe_init_custom` orchestrates them.
             #[allow(unused)]
             fn __is_custom(
-                gx: &#p::graphix_rt::GXHandle,
+                gx: &#p::graphix_compiler::rt::GXHandle,
                 env: &#p::graphix_compiler::env::Env,
-                e: &#p::graphix_rt::CompExp,
+                e: &#p::graphix_compiler::rt::CompExp,
             ) -> bool {
                 #is
             }
 
             #[allow(unused)]
             async fn __init_custom(
-                gx: &#p::graphix_rt::GXHandle,
+                gx: &#p::graphix_compiler::rt::GXHandle,
                 env: &#p::graphix_compiler::env::Env,
                 stop: ::graphix_package::Stop,
-                e: #p::graphix_rt::CompExp,
+                e: #p::graphix_compiler::rt::CompExp,
                 run_on_main: ::graphix_package::MainThreadHandle,
             ) -> #p::anyhow::Result<Box<dyn ::graphix_package::CustomDisplay>> {
                 #init
@@ -466,7 +454,7 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         quote! {
             fn output_chosen<'a>(
                 &'a self,
-                gx: &'a #p::graphix_rt::GXHandle,
+                gx: &'a #p::graphix_compiler::rt::GXHandle,
                 mine: bool,
             ) -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = ()> + 'a>> {
                 Box::pin(async move { #body })
@@ -496,7 +484,7 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         impl ::graphix_package::Package for P {
             fn register(
                 &self,
-                ctx: &mut #p::graphix_compiler::ExecState<#p::graphix_rt::GXRt>,
+                ctx: &mut #p::graphix_compiler::ExecState,
                 modules: &mut #p::ahash::AHashMap<
                     #p::netidx_core::path::Path,
                     #p::graphix_compiler::expr::VfsEntry,
@@ -519,9 +507,9 @@ pub fn defpackage(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
             fn maybe_init_custom<'a>(
                 &'a self,
-                gx: &'a #p::graphix_rt::GXHandle,
+                gx: &'a #p::graphix_compiler::rt::GXHandle,
                 env: &'a #p::graphix_compiler::env::Env,
-                e: #p::graphix_rt::CompExp,
+                e: #p::graphix_compiler::rt::CompExp,
                 run_on_main: &'a ::graphix_package::MainThreadHandle,
             ) -> ::std::pin::Pin<
                 Box<

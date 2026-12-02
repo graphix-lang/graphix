@@ -1,6 +1,6 @@
 use super::{WakeBit, compiler::compile, dense_gate, gather, list, produce_constant};
 use crate::{
-    CFlag, CompileCtx, ExecCtx, Node, NodeView, Rt, Scope, TagValue, Update, defetyp,
+    CFlag, CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, Update, defetyp,
     env::Env,
     err,
     expr::{Expr, ExprId},
@@ -35,12 +35,12 @@ use triomphe::Arc;
 defetyp!(ERR, ERR_TAG, "ArrayIndexError", "Error<`{}(string)>");
 
 /// An array index or slice bound: any integer.
-pub(super) fn check_index<R: Rt>(env: &Env, i: &Node<R>) -> Result<()> {
+pub(super) fn check_index(env: &Env, i: &Node) -> Result<()> {
     wrap!(i, Type::Primitive(Typ::integer()).check_contains(env, i.typ()))
 }
 
 #[derive(Debug)]
-pub struct ArrayRef<R: Rt> {
+pub struct ArrayRef {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     // CR claude for claude: [readability/low] The doc above names a mechanism the tree
     // no longer has: wake catch-up went with bind-driven bodies, and what this bit does
@@ -50,22 +50,16 @@ pub struct ArrayRef<R: Rt> {
     // macro say it, or write what the bit does. Found by reading; not run.
     // (a-compiler-10)
     slept: WakeBit,
-    pub source: Node<R>,
-    pub i: Node<R>,
+    pub source: Node,
+    pub i: Node,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub etyp: Type,
     resident: TagValue,
 }
 
-impl<R: Rt> ArrayRef<R> {
-    fn with(
-        spec: Arc<Expr>,
-        typ: Type,
-        etyp: Type,
-        source: Node<R>,
-        i: Node<R>,
-    ) -> Node<R> {
+impl ArrayRef {
+    fn with(spec: Arc<Expr>, typ: Type, etyp: Type, source: Node, i: Node) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             source,
@@ -78,9 +72,9 @@ impl<R: Rt> ArrayRef<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let source = decode_node(ctx, buf)?;
         let i = decode_node(ctx, buf)?;
         let spec = Arc::new(Expr::decode(buf)?);
@@ -90,14 +84,14 @@ impl<R: Rt> ArrayRef<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         source: &Expr,
         i: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let source = compile(ctx, flags, source.clone(), scope, top_id)?;
         let i = compile(ctx, flags, i.clone(), scope, top_id)?;
         let etyp = match &source.typ() {
@@ -188,13 +182,13 @@ pub(crate) fn array_slice(src: &Value, start: Option<i64>, end: Option<i64>) -> 
     v.unwrap_or_else(|| err!(ERR_TAG, "slice out of bounds"))
 }
 
-impl<R: Rt> Update<R> for ArrayRef<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for ArrayRef {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.source);
         f(&self.i)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.source);
         f(&mut self.i)
     }
@@ -208,7 +202,7 @@ impl<R: Rt> Update<R> for ArrayRef<R> {
         self.etyp.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let s = self.source.update(ctx);
         let i = self.i.update(ctx);
         let tag = s.tag().join(i.tag());
@@ -230,17 +224,17 @@ impl<R: Rt> Update<R> for ArrayRef<R> {
         &self.spec
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.source.sleep(ctx);
         self.i.sleep(ctx);
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.source, &mut self.i], ctx)
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::ArrayRef(self)
     }
 
@@ -254,25 +248,25 @@ impl<R: Rt> Update<R> for ArrayRef<R> {
 }
 
 #[derive(Debug)]
-pub struct ArraySlice<R: Rt> {
+pub struct ArraySlice {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
-    pub source: Node<R>,
-    pub start: Option<Node<R>>,
-    pub end: Option<Node<R>>,
+    pub source: Node,
+    pub start: Option<Node>,
+    pub end: Option<Node>,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     resident: TagValue,
 }
 
-impl<R: Rt> ArraySlice<R> {
+impl ArraySlice {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
-        source: Node<R>,
-        start: Option<Node<R>>,
-        end: Option<Node<R>>,
-    ) -> Node<R> {
+        source: Node,
+        start: Option<Node>,
+        end: Option<Node>,
+    ) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             source,
@@ -285,9 +279,9 @@ impl<R: Rt> ArraySlice<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let source = decode_node(ctx, buf)?;
         let start = opt_node_decode(ctx, buf)?;
         let end = opt_node_decode(ctx, buf)?;
@@ -297,7 +291,7 @@ impl<R: Rt> ArraySlice<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
@@ -305,7 +299,7 @@ impl<R: Rt> ArraySlice<R> {
         source: &Expr,
         start: &Option<Arc<Expr>>,
         end: &Option<Arc<Expr>>,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let source = compile(ctx, flags, source.clone(), scope, top_id)?;
         let start = start
             .as_ref()
@@ -320,13 +314,13 @@ impl<R: Rt> ArraySlice<R> {
     }
 }
 
-impl<R: Rt> Update<R> for ArraySlice<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for ArraySlice {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.source);
         self.start.iter().chain(self.end.iter()).for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.source);
         self.start.iter_mut().chain(self.end.iter_mut()).for_each(f)
     }
@@ -340,7 +334,7 @@ impl<R: Rt> Update<R> for ArraySlice<R> {
         self.typ.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let s = self.source.update(ctx);
         let start = self.start.as_mut().map(|n| n.update(ctx));
         let end = self.end.as_mut().map(|n| n.update(ctx));
@@ -358,7 +352,7 @@ impl<R: Rt> Update<R> for ArraySlice<R> {
 
     super::typed_by_row!();
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.source.sleep(ctx);
         if let Some(start) = &mut self.start {
@@ -369,7 +363,7 @@ impl<R: Rt> Update<R> for ArraySlice<R> {
         }
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts(
             iter::once(&mut self.source)
                 .chain(self.start.as_mut())
@@ -386,7 +380,7 @@ impl<R: Rt> Update<R> for ArraySlice<R> {
         &self.spec
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::ArraySlice(self)
     }
 
@@ -412,11 +406,11 @@ pub trait SeqKind: Debug + Send + Sync + 'static {
 
     fn empty() -> Value;
 
-    fn view<R: Rt>(n: &SeqLit<R, Self>) -> NodeView<'_, R>
+    fn view(n: &SeqLit<Self>) -> NodeView<'_>
     where
         Self: Sized;
 
-    fn emit<R: Rt>(cx: &mut BodyCx, n: &[Node<R>]) -> Result<CompiledExpr>;
+    fn emit(cx: &mut BodyCx, n: &[Node]) -> Result<CompiledExpr>;
 }
 
 #[derive(Debug)]
@@ -437,11 +431,11 @@ impl SeqKind for ArrayKind {
         Value::Array(ValArray::from([]))
     }
 
-    fn view<R: Rt>(n: &Array<R>) -> NodeView<'_, R> {
+    fn view(n: &Array) -> NodeView<'_> {
         NodeView::Array(n)
     }
 
-    fn emit<R: Rt>(cx: &mut BodyCx, n: &[Node<R>]) -> Result<CompiledExpr> {
+    fn emit(cx: &mut BodyCx, n: &[Node]) -> Result<CompiledExpr> {
         emit_seq_new_node(cx, None, n)
     }
 }
@@ -464,38 +458,38 @@ impl SeqKind for ListKind {
         list::nil()
     }
 
-    fn view<R: Rt>(n: &ListLit<R>) -> NodeView<'_, R> {
+    fn view(n: &ListLit) -> NodeView<'_> {
         NodeView::ListLit(n)
     }
 
-    fn emit<R: Rt>(cx: &mut BodyCx, n: &[Node<R>]) -> Result<CompiledExpr> {
+    fn emit(cx: &mut BodyCx, n: &[Node]) -> Result<CompiledExpr> {
         emit_list_new_node(cx, n)
     }
 }
 
-pub type Array<R> = SeqLit<R, ArrayKind>;
-pub type ListLit<R> = SeqLit<R, ListKind>;
+pub type Array = SeqLit<ArrayKind>;
+pub type ListLit = SeqLit<ListKind>;
 
 /// An array or list literal, `[a, b]` or `[<a, b>]`.
 #[derive(Debug)]
-pub struct SeqLit<R: Rt, K: SeqKind> {
+pub struct SeqLit<K: SeqKind> {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub n: Box<[Node<R>]>,
+    pub n: Box<[Node]>,
     resident: TagValue,
     kind: PhantomData<K>,
     pub(crate) fork: crate::cost::ForkSite,
 }
 
-impl<R: Rt, K: SeqKind> SeqLit<R, K> {
+impl<K: SeqKind> SeqLit<K> {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
-        n: Box<[Node<R>]>,
+        n: Box<[Node]>,
         fork: crate::cost::ForkSite,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             spec,
@@ -508,13 +502,13 @@ impl<R: Rt, K: SeqKind> SeqLit<R, K> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         args: &Arc<[Expr]>,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = args
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
@@ -523,9 +517,9 @@ impl<R: Rt, K: SeqKind> SeqLit<R, K> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = decode_nodes(ctx, buf)?.into_boxed_slice();
@@ -533,12 +527,12 @@ impl<R: Rt, K: SeqKind> SeqLit<R, K> {
     }
 }
 
-impl<R: Rt, K: SeqKind> Update<R> for SeqLit<R, K> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl<K: SeqKind> Update for SeqLit<K> {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.n.iter().for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.n.iter_mut().for_each(f)
     }
 
@@ -550,7 +544,7 @@ impl<R: Rt, K: SeqKind> Update<R> for SeqLit<R, K> {
         self.fork.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         if self.n.is_empty() {
             return produce_constant(ctx.event, &mut self.resident, K::empty);
         }
@@ -568,18 +562,18 @@ impl<R: Rt, K: SeqKind> Update<R> for SeqLit<R, K> {
         &self.typ
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.n.iter_mut().for_each(|n| n.sleep(ctx))
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts(self.n.iter_mut(), ctx)
     }
 
     super::typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         K::view(self)
     }
 
@@ -588,11 +582,11 @@ impl<R: Rt, K: SeqKind> Update<R> for SeqLit<R, K> {
     }
 }
 
-impl<R: Rt> ArrayRef<R> {
+impl ArrayRef {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.source, child(&mut self.source, ctx))?;
@@ -614,11 +608,11 @@ impl<R: Rt> ArrayRef<R> {
     }
 }
 
-impl<R: Rt> ArraySlice<R> {
+impl ArraySlice {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.source, child(&mut self.source, ctx))?;
@@ -651,11 +645,11 @@ impl<R: Rt> ArraySlice<R> {
     }
 }
 
-impl<R: Rt, K: SeqKind> SeqLit<R, K> {
+impl<K: SeqKind> SeqLit<K> {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         for n in &mut self.n {

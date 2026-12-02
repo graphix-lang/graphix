@@ -13,7 +13,7 @@ use crate::{
 };
 use ahash::AHashSet;
 use compact_str::CompactString;
-use graphix_compiler::{
+use graphix_types::{
     env::{Bind, Env},
     expr::ModPath,
     ide::ScopeMapEntry,

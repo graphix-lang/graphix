@@ -4,7 +4,7 @@ use super::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXHandle, Ref};
+use graphix_compiler::rt::{GXHandle, Ref};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -13,7 +13,7 @@ use ratatui::{
     widgets::Clear,
 };
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct LayerProps {
         height: ConstraintV,
         width: ConstraintV,

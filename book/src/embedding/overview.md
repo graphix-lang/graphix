@@ -36,7 +36,7 @@ Embedded Applications](./shell.md) for details.
 
 ## Embedding Graphix in Your Application
 
-Using the `graphix-rt` crate you can embed the Graphix compiler and runtime in
+Using the `graphix-compiler` crate's `rt` module (`graphix_compiler::rt`) you can embed the Graphix compiler and runtime in
 your application. Then you can:
 
 - compile and run Graphix code

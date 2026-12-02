@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXHandle, Ref, TRef};
+use graphix_compiler::rt::{GXHandle, Ref, TRef};
 use iced_core::{mouse, touch};
 use iced_runtime::user_interface::Cache;
 use netidx::publisher::Value;

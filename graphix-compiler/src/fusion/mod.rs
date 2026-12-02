@@ -21,7 +21,7 @@ pub use kernel::FusedKernel;
 
 use crate::{
     AddrSet, ApplyView, BindId, CompileCtx, LambdaDef, LambdaId, LambdaInstanceId, Node,
-    NodeView, PrintFlag, Refs, Rt, Update,
+    NodeView, PrintFlag, Refs, Update,
     env::Env,
     expr::{Expr, ExprId, ExprKind, ModPath, Origin},
     format_with_flags,
@@ -396,7 +396,7 @@ pub(crate) struct BoundKey {
 }
 
 impl BoundKey {
-    fn of<R: Rt>(def: &LambdaDef<R>, g: &GXLambda<R>, ctx: &CompileCtx<R>) -> Self {
+    fn of(def: &LambdaDef, g: &GXLambda, ctx: &CompileCtx) -> Self {
         let enclosing = match &def.origin {
             DefOrigin::Source { enclosing, .. } => {
                 enclosing.instances.iter().map(|t| t.resolve_tvars()).collect()
@@ -507,10 +507,10 @@ struct Fingerprints {
 impl FusionCtx {
     /// The fingerprint of the instance `g`'s body ([`lowering::body_fingerprint`]),
     /// walked once until a kernel is spliced.
-    pub(crate) fn fingerprint<R: Rt>(
+    pub(crate) fn fingerprint(
         &self,
-        g: &GXLambda<R>,
-        ec: &CompileCtx<R>,
+        g: &GXLambda,
+        ec: &CompileCtx,
     ) -> (lowering::QopCoverage, lowering::FnResolutions) {
         let generation = {
             let f = self.fingerprints.lock();
@@ -833,9 +833,9 @@ pub(crate) struct FreeVarInput {
 /// which is what makes capture forwarding automatic. Slots with no
 /// kernel-input representation are skipped; emitting such a Ref later
 /// fails the build.
-pub(crate) fn collect_region_inputs<R: Rt>(
-    subtree: &dyn Update<R>,
-    ctx: &CompileCtx<R>,
+pub(crate) fn collect_region_inputs(
+    subtree: &dyn Update,
+    ctx: &CompileCtx,
 ) -> LPooled<Vec<FreeVarInput>> {
     let mut refs = Refs::default();
     subtree.refs(&mut refs);
@@ -858,10 +858,7 @@ pub(crate) fn collect_region_inputs<R: Rt>(
 
 /// Resolve binding `id` to its [`FreeVarInput`], or `None` if its type
 /// has no kernel-input representation.
-pub(crate) fn free_var_input<R: Rt>(
-    id: BindId,
-    ctx: &CompileCtx<R>,
-) -> Option<FreeVarInput> {
+pub(crate) fn free_var_input(id: BindId, ctx: &CompileCtx) -> Option<FreeVarInput> {
     let b = ctx.env.by_id.get(&id)?;
     // The feeder keeps the unresolved type; only the slot classification
     // needs the concrete rep.
@@ -880,14 +877,14 @@ pub(crate) fn free_var_input<R: Rt>(
 /// a `catch` covers it), an `ExplicitParens`' inner node and every
 /// `Select` arm body, and stops at a `Leaf`. The analysis walks and the kernel emitter must agree on
 /// this set, so all of them match on this enum.
-pub(crate) enum TailPosition<'a, R: Rt> {
-    Block(&'a node::Block<R>),
-    Parens(&'a node::ExplicitParens<R>),
-    Select(&'a node::select::Select<R>),
-    Leaf(&'a Node<R>),
+pub(crate) enum TailPosition<'a> {
+    Block(&'a node::Block),
+    Parens(&'a node::ExplicitParens),
+    Select(&'a node::select::Select),
+    Leaf(&'a Node),
 }
 
-pub(crate) fn tail_position<'a, R: Rt>(node: &'a Node<R>) -> TailPosition<'a, R> {
+pub(crate) fn tail_position<'a>(node: &'a Node) -> TailPosition<'a> {
     match node.view() {
         NodeView::Block(b) if !b.value_is_caught() => TailPosition::Block(b),
         NodeView::ExplicitParens(ep) => TailPosition::Parens(ep),
@@ -898,9 +895,9 @@ pub(crate) fn tail_position<'a, R: Rt>(node: &'a Node<R>) -> TailPosition<'a, R>
 
 /// Call `f` on each tail-position leaf of `node`; returns whether any
 /// call returned true. Every Select arm is visited (no short-circuit).
-pub(crate) fn for_each_tail_leaf<'a, R: Rt>(
-    node: &'a Node<R>,
-    f: &mut impl FnMut(&'a Node<R>) -> bool,
+pub(crate) fn for_each_tail_leaf<'a>(
+    node: &'a Node,
+    f: &mut impl FnMut(&'a Node) -> bool,
 ) -> bool {
     match tail_position(node) {
         TailPosition::Block(b) => {
@@ -921,22 +918,19 @@ pub(crate) fn for_each_tail_leaf<'a, R: Rt>(
 /// Visit `node` and every reachable descendant, pre-order. The
 /// `NodeView` match is exhaustive on purpose. Lambda bodies are not
 /// descended (a body compiles per call site) and `FusedKernel` is opaque.
-pub(crate) fn for_each_node<'a, R: Rt>(
-    node: &'a Node<R>,
-    f: &mut dyn FnMut(&'a Node<R>),
-) {
+pub(crate) fn for_each_node<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     crate::stack::ensure_sufficient(|| for_each_node_inner(node, f))
 }
 
-fn for_each_node_inner<'a, R: Rt>(node: &'a Node<R>, f: &mut dyn FnMut(&'a Node<R>)) {
+fn for_each_node_inner<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     f(node);
-    for_each_child(node, &mut |c| for_each_node::<R>(c, f));
+    for_each_child(node, &mut |c| for_each_node(c, f));
 }
 
 /// A binary operator's operands and the fork point over them.
-pub(crate) fn binary_operands<'a, R: Rt>(
-    view: &NodeView<'a, R>,
-) -> Option<(&'a Node<R>, &'a Node<R>, &'a crate::cost::ForkSite)> {
+pub(crate) fn binary_operands<'a>(
+    view: &NodeView<'a>,
+) -> Option<(&'a Node, &'a Node, &'a crate::cost::ForkSite)> {
     use NodeView as V;
     Some(match view {
         V::Add(n) => (&n.lhs, &n.rhs, &n.fork),
@@ -975,37 +969,31 @@ pub(crate) fn binary_operands<'a, R: Rt>(
 // rests on `local_summary` alone for what a fed argument publishes or hands out. Visit
 // a kernel's feeders that are not bare reads here and delete the four special cases.
 // Found by reading; not run. (f-mod-lowering-05)
-pub(crate) fn for_each_child<'a, R: Rt>(
-    node: &'a Node<R>,
-    f: &mut dyn FnMut(&'a Node<R>),
-) {
+pub(crate) fn for_each_child<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     if let NodeView::FusedKernel(_) = node.view() {
         return;
     }
     node.for_each_child(f)
 }
 
-pub(crate) fn for_each_emitted_node<'a, R: Rt>(
-    node: &'a Node<R>,
-    f: &mut dyn FnMut(&'a Node<R>),
-) {
+pub(crate) fn for_each_emitted_node<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     for_each_emitted_node_in(node, &mut |n, _| f(n))
 }
 
 /// The collection callback instances whose bodies hold a node a kernel
 /// runs inline, outermost first.
-type Owners<'a, R> = SmallVec<[&'a GXLambda<R>; 4]>;
+type Owners<'a> = SmallVec<[&'a GXLambda; 4]>;
 
 /// [`for_each_emitted_node`], each node with the collection callback
 /// instances whose bodies hold it, outermost first, none for `node`'s own.
-pub(crate) fn for_each_emitted_node_in<'a, R: Rt>(
-    node: &'a Node<R>,
-    f: &mut dyn FnMut(&'a Node<R>, &[&'a GXLambda<R>]),
+pub(crate) fn for_each_emitted_node_in<'a>(
+    node: &'a Node,
+    f: &mut dyn FnMut(&'a Node, &[&'a GXLambda]),
 ) {
-    let mut stack: LPooled<Vec<(&'a Node<R>, Owners<'a, R>)>> = LPooled::take();
+    let mut stack: LPooled<Vec<(&'a Node, Owners<'a>)>> = LPooled::take();
     stack.push((node, SmallVec::new()));
     while let Some((node, owners)) = stack.pop() {
-        let mut inline: LPooled<Vec<(&'a Node<R>, Owners<'a, R>)>> = LPooled::take();
+        let mut inline: LPooled<Vec<(&'a Node, Owners<'a>)>> = LPooled::take();
         for_each_node(node, &mut |node| {
             f(node, &owners);
             if let Some(callback) = inline_callback(node) {
@@ -1021,7 +1009,7 @@ pub(crate) fn for_each_emitted_node_in<'a, R: Rt>(
 /// The collection callback a kernel emitting `node` runs inline: the
 /// loop's at a region rooted at a collection-bodied lambda's body, or the
 /// loop's of the lambda a call resolves to.
-fn inline_callback<'a, R: Rt>(node: &'a Node<R>) -> Option<&'a GXLambda<R>> {
+fn inline_callback<'a>(node: &'a Node) -> Option<&'a GXLambda> {
     match node.view() {
         NodeView::CallSite(callsite) => match callsite.resolved_apply()? {
             ApplyView::Lambda(lambda) => lambda.inline_callback(),
@@ -1034,18 +1022,15 @@ fn inline_callback<'a, R: Rt>(node: &'a Node<R>) -> Option<&'a GXLambda<R>> {
 /// Every node a kernel built from `node` would run: the emitted nodes
 /// and, through each statically-resolved lambda call, the callee's
 /// body, each body once.
-pub(crate) fn for_each_reachable_node<'a, R: Rt>(
-    node: &'a Node<R>,
-    f: &mut dyn FnMut(&'a Node<R>),
-) {
+pub(crate) fn for_each_reachable_node<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     let mut seen: LPooled<AddrSet> = LPooled::take();
-    let mut stack: LPooled<Vec<&'a Node<R>>> = LPooled::take();
+    let mut stack: LPooled<Vec<&'a Node>> = LPooled::take();
     stack.push(node);
     while let Some(body) = stack.pop() {
-        if !seen.insert(body as *const Node<R> as usize) {
+        if !seen.insert(body as *const Node as usize) {
             continue;
         }
-        let mut callees: LPooled<Vec<&'a Node<R>>> = LPooled::take();
+        let mut callees: LPooled<Vec<&'a Node>> = LPooled::take();
         for_each_emitted_node(body, &mut |n| {
             f(n);
             let NodeView::CallSite(cs) = n.view() else { return };
@@ -1058,7 +1043,7 @@ pub(crate) fn for_each_reachable_node<'a, R: Rt>(
 }
 
 /// A `?` under a handler.
-pub(crate) fn raises_to_handler<R: Rt>(n: &Node<R>) -> bool {
+pub(crate) fn raises_to_handler(n: &Node) -> bool {
     matches!(n.view(), NodeView::Qop(q) if q.handler().is_some())
 }
 
@@ -1076,7 +1061,7 @@ pub(crate) fn raises_to_handler<R: Rt>(n: &Node<R>) -> bool {
 // pin in fusion_review.rs. probe:
 // design/review-2026-11-16/repro/f-mod-lowering-fed-arg-raise-order.gx
 // (f-mod-lowering-02)
-pub(crate) fn may_raise_to_handler<R: Rt>(node: &Node<R>) -> bool {
+pub(crate) fn may_raise_to_handler(node: &Node) -> bool {
     let mut any = false;
     for_each_reachable_node(node, &mut |n| {
         any |= raises_to_handler(n)
@@ -1134,8 +1119,8 @@ impl LambdaSites {
 /// A discovered callee's body Node + self-call info. The body reference
 /// is live through this region's resolved `GXLambda` for the duration
 /// of `try_fuse`.
-pub struct CalleeBody<'n, R: Rt> {
-    pub body: &'n Node<R>,
+pub struct CalleeBody<'n> {
+    pub body: &'n Node,
     /// `Some((self_bind, info))` for a self-recursive callee: non-tail
     /// self-calls emit through the lambda-call path against the
     /// kernel's own FuncRef; tail-position ones become the rebind loop.
@@ -1151,7 +1136,7 @@ pub struct CalleeBody<'n, R: Rt> {
 }
 
 /// What [`discover_lambda_calls`] found in a region.
-pub(crate) struct Discovery<'n, R: Rt> {
+pub(crate) struct Discovery<'n> {
     /// The root's call sites.
     pub(crate) sites: LambdaSites,
     /// Every callee in the closure, in discovery order, by kernel
@@ -1159,9 +1144,9 @@ pub(crate) struct Discovery<'n, R: Rt> {
     pub(crate) callees: LPooled<Vec<(kernel_abi::KernelKey, Arc<KernelSig>)>>,
     /// Each callee's body, self-call info and own call sites, by kernel
     /// identity.
-    pub(crate) bodies: BTreeMap<kernel_abi::KernelKey, CalleeBody<'n, R>>,
+    pub(crate) bodies: BTreeMap<kernel_abi::KernelKey, CalleeBody<'n>>,
     /// The decorated nodes a successful build absorbs.
-    pub(crate) decorated: LPooled<Vec<&'n Node<R>>>,
+    pub(crate) decorated: LPooled<Vec<&'n Node>>,
     /// Call sites whose lambda has no kernel, with the reason.
     pub(crate) refused: LPooled<Vec<(&'n Expr, CompactString)>>,
     /// A site two instances of one callback in the region call with
@@ -1169,12 +1154,12 @@ pub(crate) struct Discovery<'n, R: Rt> {
     /// refuses.
     pub(crate) collided: Option<&'n Expr>,
     /// The collection-bodied instances the region runs as loops.
-    pub(crate) loops: Loops<'n, R>,
+    pub(crate) loops: Loops<'n>,
 }
 
 /// Collection-bodied instances by instance: the loop a call sharing one
 /// (`CallSite::shared_loop_callback`) runs.
-pub(crate) type Loops<'n, R> = nohash::IntMap<LambdaInstanceId, &'n GXLambda<R>>;
+pub(crate) type Loops<'n> = nohash::IntMap<LambdaInstanceId, &'n GXLambda>;
 
 /// Walk the region collecting every statically-resolved lambda call
 /// site, building (or cache-hitting) each callee's kernel signature
@@ -1190,11 +1175,11 @@ pub(crate) type Loops<'n, R> = nohash::IntMap<LambdaInstanceId, &'n GXLambda<R>>
 /// a recursion's bare name makes its prototype's call, through that name,
 /// recorded under the prototype's id, as does a call sharing the instance
 /// of a loop the region runs around it.
-pub(crate) fn discover_lambda_calls<'n, R: Rt>(
-    root: &'n Node<R>,
-    own: Option<&'n GXLambda<R>>,
-    ctx: &CompileCtx<R>,
-) -> Discovery<'n, R> {
+pub(crate) fn discover_lambda_calls<'n>(
+    root: &'n Node,
+    own: Option<&'n GXLambda>,
+    ctx: &CompileCtx,
+) -> Discovery<'n> {
     let collect_decorated = !ctx.attr_census.lock().is_empty();
     let mut d = Discovery {
         sites: LambdaSites::default(),
@@ -1207,14 +1192,14 @@ pub(crate) fn discover_lambda_calls<'n, R: Rt>(
     };
     // The second field says where a body's discovered sites land:
     // `None` = the root, `Some(ptr)` = that callee's `CalleeBody.sites`.
-    let mut worklist: LPooled<Vec<(&'n Node<R>, Option<kernel_abi::KernelKey>)>> =
+    let mut worklist: LPooled<Vec<(&'n Node, Option<kernel_abi::KernelKey>)>> =
         LPooled::take();
     worklist.push((root, None));
     let mut reads = lowering::ReadsMemo::default();
     let own = own.and_then(|g| Some((g, g.self_bind()?, &**g.typ())));
     while let Some((body, target)) = worklist.pop() {
         let mut local_sites = LambdaSites::default();
-        let mut enqueue: LPooled<Vec<(&'n Node<R>, kernel_abi::KernelKey)>> =
+        let mut enqueue: LPooled<Vec<(&'n Node, kernel_abi::KernelKey)>> =
             LPooled::take();
         for_each_emitted_node_in(body, &mut |n, owners| {
             if collect_decorated
@@ -1321,7 +1306,7 @@ pub(crate) fn discover_lambda_calls<'n, R: Rt>(
 /// replace itself behind `&mut self`. Top-down order gives maximality:
 /// the highest subtree that fuses is spliced and nothing below it is
 /// attempted. `FusionDisabled` is checked once in [`crate::compile`].
-pub fn fuse<R: Rt>(child: &mut Node<R>, ctx: &mut CompileCtx<R>) -> anyhow::Result<()> {
+pub fn fuse(child: &mut Node, ctx: &mut CompileCtx) -> anyhow::Result<()> {
     // a pruning boundary keeps its place: what fuses is its child, in it
     if let Some(p) = child.as_prune_mut() {
         return p.fuse_child(ctx);
@@ -1334,9 +1319,9 @@ pub fn fuse<R: Rt>(child: &mut Node<R>, ctx: &mut CompileCtx<R>) -> anyhow::Resu
 /// body is tried as a region whose self-calls call `g`'s own kernel, so
 /// one kernel runs the recursion of an instance bound at run time, as it
 /// does a call that names the definition.
-pub(crate) fn fuse_instance_body<R: Rt>(
-    g: &mut GXLambda<R>,
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn fuse_instance_body(
+    g: &mut GXLambda,
+    ctx: &mut CompileCtx,
 ) -> anyhow::Result<()> {
     if g.self_bind().is_none() {
         return fuse(g.body_mut(), ctx);
@@ -1347,10 +1332,7 @@ pub(crate) fn fuse_instance_body<R: Rt>(
     }
 }
 
-fn fuse_own_body<R: Rt>(
-    g: &mut GXLambda<R>,
-    ctx: &mut CompileCtx<R>,
-) -> anyhow::Result<()> {
+fn fuse_own_body(g: &mut GXLambda, ctx: &mut CompileCtx) -> anyhow::Result<()> {
     let attempt = {
         let body = g.body();
         let root = body.as_prune().map_or(body, |p| p.child());
@@ -1366,10 +1348,10 @@ fn fuse_own_body<R: Rt>(
 
 /// Splice the kernel `attempt` built in for `child`, else fuse `child`
 /// with its arguments fed, else by its parts.
-fn take_attempt<R: Rt>(
-    child: &mut Node<R>,
-    attempt: FusionAttempt<R>,
-    ctx: &mut CompileCtx<R>,
+fn take_attempt(
+    child: &mut Node,
+    attempt: FusionAttempt,
+    ctx: &mut CompileCtx,
 ) -> anyhow::Result<()> {
     let blocker = match attempt {
         FusionAttempt::Fused(new) => {
@@ -1398,14 +1380,13 @@ static FED_ARGS: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["#fed"]));
 /// refuses it or it holds the blocker an attempt names; the call is
 /// tried again while each refusal names a blocker in an argument not fed
 /// yet.
-fn try_fuse_feeding_args<R: Rt>(
-    child: &mut Node<R>,
-    ctx: &mut CompileCtx<R>,
+fn try_fuse_feeding_args(
+    child: &mut Node,
+    ctx: &mut CompileCtx,
     mut blocker: Option<ExprId>,
-) -> anyhow::Result<Option<Node<R>>> {
+) -> anyhow::Result<Option<Node>> {
     let top_id = ctx.fusion.top_id.unwrap_or(child.spec().id);
-    let Some(cs) = child.downcast_mut::<CallNode<R>>().and_then(CallNode::call_mut)
-    else {
+    let Some(cs) = child.downcast_mut::<CallNode>().and_then(CallNode::call_mut) else {
         return Ok(None);
     };
     if !matches!(cs.resolved_apply(), Some(ApplyView::Lambda(_))) {
@@ -1424,7 +1405,7 @@ fn try_fuse_feeding_args<R: Rt>(
     let mut tried = false;
     loop {
         let cs = child
-            .downcast_mut::<CallNode<R>>()
+            .downcast_mut::<CallNode>()
             .and_then(CallNode::call_mut)
             .expect("still the call");
         let mut grew = false;
@@ -1457,7 +1438,7 @@ fn try_fuse_feeding_args<R: Rt>(
                 _ => (),
             }
         }
-        let mut fed: LPooled<Vec<(BindId, Node<R>)>> = LPooled::take();
+        let mut fed: LPooled<Vec<(BindId, Node)>> = LPooled::take();
         for (arg, feed) in cs.args.values_mut().zip(feeds.iter()) {
             let Some(node) = arg.node.as_mut().filter(|_| *feed) else { continue };
             let typ = node.typ().clone();
@@ -1488,17 +1469,16 @@ fn try_fuse_feeding_args<R: Rt>(
 
 /// One attempt at the call with its fed arguments bound; a refusal
 /// restores them and names its blocker.
-fn fuse_fed<R: Rt>(
-    child: &mut Node<R>,
-    ctx: &mut CompileCtx<R>,
-    fed: &mut Vec<(BindId, Node<R>)>,
-) -> anyhow::Result<FusionAttempt<R>> {
+fn fuse_fed(
+    child: &mut Node,
+    ctx: &mut CompileCtx,
+    fed: &mut Vec<(BindId, Node)>,
+) -> anyhow::Result<FusionAttempt> {
     // Every fed argument must be an input: an argument the kernel skips
     // would drop its effect.
     let attempt = match try_fuse(child, None, ctx)? {
         FusionAttempt::Fused(mut new) => {
-            let k =
-                new.downcast_mut::<FusedKernel<R>>().expect("try_fuse builds a kernel");
+            let k = new.downcast_mut::<FusedKernel>().expect("try_fuse builds a kernel");
             if fed.iter().all(|(id, _)| k.has_input(*id)) {
                 FusionAttempt::Fused(new)
             } else {
@@ -1510,7 +1490,7 @@ fn fuse_fed<R: Rt>(
     };
     match attempt {
         FusionAttempt::Fused(mut new) => {
-            let kernel = new.downcast_mut::<FusedKernel<R>>().expect("checked above");
+            let kernel = new.downcast_mut::<FusedKernel>().expect("checked above");
             for (id, mut node) in fed.drain(..) {
                 fuse_parts([&mut node], ctx)?;
                 kernel.feed(ctx, id, node);
@@ -1519,7 +1499,7 @@ fn fuse_fed<R: Rt>(
         }
         refused @ FusionAttempt::Refused(_) => {
             let cs = child
-                .downcast_mut::<CallNode<R>>()
+                .downcast_mut::<CallNode>()
                 .and_then(CallNode::call_mut)
                 .expect("still the call");
             for arg in cs.args.values_mut() {
@@ -1536,10 +1516,7 @@ fn fuse_fed<R: Rt>(
     }
 }
 
-pub(crate) fn descend<R: Rt>(
-    child: &mut Node<R>,
-    ctx: &mut CompileCtx<R>,
-) -> anyhow::Result<()> {
+pub(crate) fn descend(child: &mut Node, ctx: &mut CompileCtx) -> anyhow::Result<()> {
     if let Some(new) = child.fuse(ctx)? {
         ctx.discard(std::mem::replace(child, new));
     }
@@ -1551,10 +1528,10 @@ pub(crate) fn descend<R: Rt>(
 /// other part only descends (arithmetic over a leaf is not worth a
 /// kernel). The `fuse` of every node with children that is not a
 /// container ends here.
-pub(crate) fn fuse_parts<'a, R: Rt + 'a>(
-    parts: impl IntoIterator<Item = &'a mut Node<R>>,
-    ctx: &mut CompileCtx<R>,
-) -> anyhow::Result<Option<Node<R>>> {
+pub(crate) fn fuse_parts<'a>(
+    parts: impl IntoIterator<Item = &'a mut Node>,
+    ctx: &mut CompileCtx,
+) -> anyhow::Result<Option<Node>> {
     fuse_each(ctx, parts, |part, calls, ctx| {
         if calls.unwrap_or_else(|| calls_a_function(part)) || asserted_native(part) {
             fuse(part, ctx)
@@ -1580,12 +1557,12 @@ pub(crate) fn fuse_parts<'a, R: Rt + 'a>(
 // target of its own that compiles a corpus under both settings in child processes and
 // compares `FusionStats` (attempted, fused, failures by source and reason). Found by
 // reading; not run. (f-mod-lowering-06)
-pub(crate) fn fuse_each<'a, R: Rt + 'a>(
-    ctx: &mut CompileCtx<R>,
-    parts: impl IntoIterator<Item = &'a mut Node<R>>,
-    visit: fn(&mut Node<R>, Option<bool>, &mut CompileCtx<R>) -> anyhow::Result<()>,
+pub(crate) fn fuse_each<'a>(
+    ctx: &mut CompileCtx,
+    parts: impl IntoIterator<Item = &'a mut Node>,
+    visit: fn(&mut Node, Option<bool>, &mut CompileCtx) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let mut parts: LPooled<Vec<&'a mut Node<R>>> = parts.into_iter().collect();
+    let mut parts: LPooled<Vec<&'a mut Node>> = parts.into_iter().collect();
     if parts.len() < 2
         || ctx.fusion.share.is_some()
         || crate::dbgenv::graphix_fuse_serial()
@@ -1623,7 +1600,7 @@ pub(crate) fn fuse_each<'a, R: Rt + 'a>(
     let census = ctx.attr_census.lock().clone();
     let memo = TypeMemo::current();
     let mut emission = ctx.fusion.emission()?;
-    let mut work: LPooled<Vec<(usize, &mut Node<R>, CompileCtx<R>)>> = parts
+    let mut work: LPooled<Vec<(usize, &mut Node, CompileCtx)>> = parts
         .drain(..)
         .map(|(i, p)| {
             let task = ctx.fork();
@@ -1661,16 +1638,16 @@ pub(crate) fn fuse_each<'a, R: Rt + 'a>(
 
 /// A part `#[native]` decorates is a region of its own, as a `let`
 /// initializer is, whatever it calls.
-fn asserted_native<R: Rt>(node: &Node<R>) -> bool {
-    let native = <crate::Native as crate::Attribute<R>>::NAME;
+fn asserted_native(node: &Node) -> bool {
+    let native = <crate::Native as crate::Attribute>::NAME;
     let attrs = node.spec().dec.as_ref().map(|d| &*d.attrs).unwrap_or(&[]);
     attrs.iter().any(|a| a.name == native)
 }
 
 /// Does the subtree call a lambda or run a collection operation, the
 /// computations that can loop?
-fn calls_a_function<R: Rt>(node: &Node<R>) -> bool {
-    fn walk<R: Rt>(n: &Node<R>, calls: &mut bool) {
+fn calls_a_function(node: &Node) -> bool {
+    fn walk(n: &Node, calls: &mut bool) {
         *calls = match n.view() {
             NodeView::CallSite(cs) => {
                 matches!(cs.resolved_apply(), Some(ApplyView::Lambda(_)))
@@ -1709,11 +1686,11 @@ fn calls_a_function<R: Rt>(node: &Node<R>) -> bool {
 // to a callee that is not installed a panic. probe:
 // design/review-2026-11-16/repro/x-dyn-modules-warm-par-segv.sh (and
 // x-dyn-modules-warm-par-segv-fuzz.gx under graphix-fuzz check) (x-dyn-modules-01)
-pub(crate) fn fuse_instance<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn fuse_instance(
+    ctx: &mut CompileCtx,
     top_id: ExprId,
-    def: &LambdaDef<R>,
-    apply: &mut dyn crate::Apply<R>,
+    def: &LambdaDef,
+    apply: &mut dyn crate::Apply,
     asserted: bool,
 ) -> anyhow::Result<()> {
     let key = match apply.view() {
@@ -1805,10 +1782,7 @@ pub(crate) fn fuse_instance<R: Rt>(
 /// `#[native]` passes; a node absorbed into a larger kernel is never
 /// visited, which is also a pass. Definition assertions
 /// (`#[tail_recursive]`/`#[sync]`/`#[async]`) verify in `analysis::analyze`.
-fn check_node_attributes<R: Rt>(
-    node: &Node<R>,
-    ctx: &CompileCtx<R>,
-) -> anyhow::Result<()> {
+fn check_node_attributes(node: &Node, ctx: &CompileCtx) -> anyhow::Result<()> {
     if let Some(dec) = &node.spec().dec {
         let mut any = false;
         for attr in dec.attrs.iter() {
@@ -1826,10 +1800,7 @@ fn check_node_attributes<R: Rt>(
 
 /// The target half of the attribute checks on a node absorbed into a
 /// kernel ([`crate::AttributeTargetFn`]).
-fn check_attribute_targets<R: Rt>(
-    node: &Node<R>,
-    ctx: &CompileCtx<R>,
-) -> anyhow::Result<()> {
+fn check_attribute_targets(node: &Node, ctx: &CompileCtx) -> anyhow::Result<()> {
     if let Some(dec) = &node.spec().dec {
         for attr in dec.attrs.iter() {
             if let Some(check) = ctx.lookup_attribute_target(&attr.name) {
@@ -1840,8 +1811,8 @@ fn check_attribute_targets<R: Rt>(
     Ok(())
 }
 
-pub(crate) enum FusionAttempt<R: Rt> {
-    Fused(Node<R>),
+pub(crate) enum FusionAttempt {
+    Fused(Node),
     Refused(Option<ExprId>),
 }
 
@@ -1855,11 +1826,11 @@ pub(crate) enum FusionAttempt<R: Rt> {
 /// is an identity passthrough, or some node does not emit CLIF, with the
 /// argument whose blocker a feeder retry may take, if any. Discovery
 /// rejects known effects; emission validates the remaining shapes.
-fn try_fuse<R: Rt>(
-    node: &Node<R>,
-    own: Option<&GXLambda<R>>,
-    ctx: &mut CompileCtx<R>,
-) -> anyhow::Result<FusionAttempt<R>> {
+fn try_fuse(
+    node: &Node,
+    own: Option<&GXLambda>,
+    ctx: &mut CompileCtx,
+) -> anyhow::Result<FusionAttempt> {
     if !region_is_candidate(node) {
         return Ok(FusionAttempt::Refused(None));
     }
@@ -1891,23 +1862,23 @@ fn try_fuse<R: Rt>(
 /// input. Feeders register under the real top id: `Rt::ref_var` is keyed
 /// `(BindId, top_id)`, and the region's interior id would strand the top
 /// expression at ref count zero.
-pub(crate) fn kernel_node<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    node: &Node<R>,
+pub(crate) fn kernel_node(
+    ctx: &mut CompileCtx,
+    node: &Node,
     facts: crate::analysis::RegionFacts,
     inputs: &[FreeVarInput],
     kernel: Arc<KernelSig>,
     jit: emit::WrappedKernel,
-) -> Node<R> {
+) -> Node {
     {
         let mut f = ctx.fusion.fingerprints.lock();
         f.generation += 1;
         f.by_instance.clear();
     }
     let top = ctx.fusion.top_id.unwrap_or(node.spec().id);
-    let feeders: Box<[Node<R>]> = inputs
+    let feeders: Box<[Node]> = inputs
         .iter()
-        .map(|fv| genn::reference::<R>(ctx, fv.bind_id, fv.typ.clone(), top))
+        .map(|fv| genn::reference(ctx, fv.bind_id, fv.typ.clone(), top))
         .collect();
     let mut region = Refs::holding();
     node.refs(&mut region);
@@ -1927,12 +1898,12 @@ pub(crate) fn kernel_node<R: Rt>(
     )
 }
 
-fn build_region<R: Rt>(
-    node: &Node<R>,
-    own: Option<&GXLambda<R>>,
-    ctx: &mut CompileCtx<R>,
+fn build_region(
+    node: &Node,
+    own: Option<&GXLambda>,
+    ctx: &mut CompileCtx,
     return_type: Type,
-) -> anyhow::Result<FusionAttempt<R>> {
+) -> anyhow::Result<FusionAttempt> {
     ctx.fusion.stats.attempted += 1;
     let phase = profile::phase(Phase::Builtins);
     // `apply_sites` lets `CallSite::emit_clif` lower a registered site
@@ -2058,11 +2029,11 @@ fn build_region<R: Rt>(
 
 /// De-fuse the region, recording the reason so `attempted` and
 /// `failed` agree.
-fn refuse<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn refuse(
+    ctx: &mut CompileCtx,
     spec: &Expr,
     reason: &str,
-) -> anyhow::Result<FusionAttempt<R>> {
+) -> anyhow::Result<FusionAttempt> {
     ctx.fusion.stats.record_failure(spec, reason);
     Ok(FusionAttempt::Refused(Some(spec.id)))
 }
@@ -2086,7 +2057,7 @@ pub(crate) fn freeze_region_return(typ: &Type, env: &Env) -> Option<Type> {
 /// Why a node can never be inside a kernel: an effect or a declaration.
 /// Block emission keeps every statement containing one, and discovery
 /// rejects a region containing one before collecting inputs.
-pub(crate) fn effect_blocker<R: Rt>(node: &Node<R>) -> Option<&'static str> {
+pub(crate) fn effect_blocker(node: &Node) -> Option<&'static str> {
     match node.view() {
         NodeView::Connect(_) | NodeView::ConnectDeref(_) => Some("connect is an effect"),
         NodeView::Catch(_) => Some("catch installs an error handler"),
@@ -2110,8 +2081,8 @@ pub(crate) fn effect_blocker<R: Rt>(node: &Node<R>) -> Option<&'static str> {
 }
 
 /// Whether `node`, under any parentheses, is a constant.
-pub(crate) fn is_constant<R: Rt>(node: &Node<R>) -> bool {
-    let mut n: &dyn Update<R> = &**node;
+pub(crate) fn is_constant(node: &Node) -> bool {
+    let mut n: &dyn Update = &**node;
     loop {
         match n.view() {
             NodeView::ExplicitParens(p) => n = &*p.n,
@@ -2124,8 +2095,8 @@ pub(crate) fn is_constant<R: Rt>(node: &Node<R>) -> bool {
 /// A region root must emit a value. Declarations stay in the graph;
 /// a bare binding read forwards an input and a constant holds its value,
 /// neither computing anything.
-pub(crate) fn region_is_candidate<R: Rt>(node: &Node<R>) -> bool {
-    let mut n: &dyn Update<R> = &**node;
+pub(crate) fn region_is_candidate(node: &Node) -> bool {
+    let mut n: &dyn Update = &**node;
     loop {
         match n.view() {
             NodeView::Ref(_)

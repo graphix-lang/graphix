@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     BindId, BuiltinBindInfo, CompileCtx, DefAssertion, ExecCtx, ExecState, LambdaId,
-    LambdaInstanceId, Node, Rt, Saved, Scope,
+    LambdaInstanceId, Node, Saved, Scope,
     env::Env,
     expr::ExprId,
     image,
@@ -84,16 +84,16 @@ impl Pack for ProgramRoot {
 
 /// The root nodes and scope a restored registration hands back to the
 /// runtime, which owns them exactly as it owns compiled ones.
-pub struct Registration<R: Rt> {
-    pub nodes: Vec<(ExprId, Node<R>)>,
+pub struct Registration {
+    pub nodes: Vec<(ExprId, Node)>,
     pub scope: Scope,
     pub program: Option<ProgramRoot>,
 }
 
 /// The context's tables that registration fills and later compiles
 /// read; each is a plain list on the wire.
-struct Tables<'a, R: Rt> {
-    defs: Vec<&'a LambdaDef<R>>,
+struct Tables<'a> {
+    defs: Vec<&'a LambdaDef>,
     bind_to_lambda: Vec<(BindId, LambdaId)>,
     builtin_bindings: Vec<(BindId, BuiltinBindInfo)>,
     fn_forward_resolutions: Vec<(BindId, LambdaId)>,
@@ -105,22 +105,19 @@ struct Tables<'a, R: Rt> {
     def_assertions: Vec<DefAssertion>,
 }
 
-impl<'a, R: Rt> Tables<'a, R> {
-    fn collect(ctx: &'a CompileCtx<R>) -> Result<Self, PackError> {
-        let mut defs: Vec<&LambdaDef<R>> = ctx
+impl<'a> Tables<'a> {
+    fn collect(ctx: &'a CompileCtx) -> Result<Self, PackError> {
+        let mut defs: Vec<&LambdaDef> = ctx
             .lambda_defs
             .iter()
-            .map(|(_, v)| {
-                v.downcast_ref::<LambdaDef<R>>().ok_or(PackError::InvalidFormat)
-            })
+            .map(|(_, v)| v.downcast_ref::<LambdaDef>().ok_or(PackError::InvalidFormat))
             .collect::<Result<_, _>>()?;
         defs.sort_by_key(|d| d.id);
         let mut bind_to_lambda: Vec<(BindId, LambdaId)> = ctx
             .bind_to_lambda
             .iter()
             .map(|(b, v)| {
-                let d =
-                    v.downcast_ref::<LambdaDef<R>>().ok_or(PackError::InvalidFormat)?;
+                let d = v.downcast_ref::<LambdaDef>().ok_or(PackError::InvalidFormat)?;
                 Ok((*b, d.id))
             })
             .collect::<Result<_, PackError>>()?;
@@ -166,10 +163,7 @@ impl<'a, R: Rt> Tables<'a, R> {
     }
 }
 
-fn restore_tables<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    buf: &mut impl Buf,
-) -> Result<(), PackError> {
+fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackError> {
     let n = decode_varint(buf)? as usize;
     for _ in 0..n {
         // CR claude for eric: [perf/medium] The restore decodes every definition whole
@@ -204,12 +198,12 @@ fn restore_tables<R: Rt>(
     Ok(())
 }
 
-impl<R: Rt> ExecState<R> {
+impl ExecState {
     /// The registration image of this session with `nodes` as the root
     /// nodes, or an error naming what the image cannot carry.
     pub fn write_registration(
         &self,
-        nodes: &[(ExprId, &Node<R>)],
+        nodes: &[(ExprId, &Node)],
         scope: &Scope,
         program: Option<&ProgramRoot>,
     ) -> Result<Bytes, PackError> {
@@ -313,16 +307,13 @@ impl<R: Rt> ExecState<R> {
     }
 }
 
-impl<R: Rt> ExecCtx<'_, R> {
+impl ExecCtx<'_> {
     /// Restore a registration image into this session, which must have
     /// its builtins registered and nothing compiled. The decoder stays
     /// with the session for anything decoded later. A bad image fails
     /// the read and leaves the session as it was, so it can compile
     /// cold.
-    pub fn read_registration(
-        &mut self,
-        image: Bytes,
-    ) -> Result<Registration<R>, PackError> {
+    pub fn read_registration(&mut self, image: Bytes) -> Result<Registration, PackError> {
         let saved = Saved::take(self);
         let mark = self.fusion.restored_mark();
         let mut nodes = Vec::new();
@@ -357,7 +348,7 @@ impl<R: Rt> ExecCtx<'_, R> {
     fn decode_registration(
         &mut self,
         image: Bytes,
-        nodes: &mut Vec<(ExprId, Node<R>)>,
+        nodes: &mut Vec<(ExprId, Node)>,
     ) -> Result<(SharedDecoder, Scope, Option<ProgramRoot>), PackError> {
         let mut bytes: &[u8] = &image;
         if bytes.len() < MAGIC.len() + 1 || &bytes[..MAGIC.len()] != MAGIC {

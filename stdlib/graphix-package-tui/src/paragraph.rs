@@ -5,7 +5,7 @@ use super::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -14,7 +14,7 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         alignment: Option<AlignmentV>,
         lines: LinesV,

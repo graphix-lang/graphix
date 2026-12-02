@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXHandle, Ref};
+use graphix_compiler::rt::{GXHandle, Ref};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -17,7 +17,7 @@ use ratatui::{
 };
 use smallvec::SmallVec;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct BarProps {
         label: Option<LineV>,
         style: Option<StyleV>,
@@ -72,7 +72,7 @@ impl BarGroupW {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         bar_gap: Option<Dim>,
         bar_style: Option<StyleV>,

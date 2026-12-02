@@ -6,7 +6,7 @@
 //! compile performed. A kind without a codec fails the write with
 //! [`NOT_IMAGED`]; nothing is skipped.
 
-use crate::{ExecCtx, Node, Rt, image::ImageBuf, node};
+use crate::{ExecCtx, Node, image::ImageBuf, node};
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{PackError, encode_varint};
 
@@ -43,10 +43,7 @@ pub(crate) fn put_tag(tag: NodeTag, buf: &mut ImageBuf) {
     buf.put_u8(tag as u8)
 }
 
-pub fn encode_nodes<R: Rt>(
-    nodes: &[Node<R>],
-    buf: &mut ImageBuf,
-) -> Result<(), PackError> {
+pub fn encode_nodes(nodes: &[Node], buf: &mut ImageBuf) -> Result<(), PackError> {
     encode_varint(nodes.len() as u64, buf);
     for n in nodes {
         n.image_encode(buf)?;
@@ -54,8 +51,8 @@ pub fn encode_nodes<R: Rt>(
     Ok(())
 }
 
-pub(crate) fn opt_node_encode<R: Rt>(
-    node: Option<&Node<R>>,
+pub(crate) fn opt_node_encode(
+    node: Option<&Node>,
     buf: &mut ImageBuf,
 ) -> Result<(), PackError> {
     match node {
@@ -70,10 +67,10 @@ pub(crate) fn opt_node_encode<R: Rt>(
     }
 }
 
-pub(crate) fn opt_node_decode<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn opt_node_decode(
+    ctx: &mut ExecCtx<'_>,
     buf: &mut &[u8],
-) -> Result<Option<Node<R>>, PackError> {
+) -> Result<Option<Node>, PackError> {
     if !buf.has_remaining() {
         return Err(PackError::BufferShort);
     }
@@ -84,10 +81,10 @@ pub(crate) fn opt_node_decode<R: Rt>(
     }
 }
 
-pub fn decode_nodes<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn decode_nodes(
+    ctx: &mut ExecCtx<'_>,
     buf: &mut &[u8],
-) -> Result<Vec<Node<R>>, PackError> {
+) -> Result<Vec<Node>, PackError> {
     // every node is one tag byte at least
     let n = crate::image::count_decode(buf)?;
     let mut out = Vec::with_capacity(n);
@@ -99,17 +96,11 @@ pub fn decode_nodes<R: Rt>(
 
 /// Decode one node: its tag, then its kind's codec. Recurses once per
 /// node level, under the stack guard like every other node walk.
-pub fn decode_node<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    buf: &mut &[u8],
-) -> Result<Node<R>, PackError> {
+pub fn decode_node(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Node, PackError> {
     crate::stack::ensure_sufficient(|| decode_tagged(ctx, buf))
 }
 
-fn decode_tagged<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    buf: &mut &[u8],
-) -> Result<Node<R>, PackError> {
+fn decode_tagged(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Node, PackError> {
     use node::{
         array::{Array, ArrayRef, ArraySlice, ListLit},
         bind::{Bind, ByRef, Deref, Ref},

@@ -1,5 +1,5 @@
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Node, Notify, PendingImport, PrintFlag, Refs, Rt,
+    BindId, CFlag, CompileCtx, ExecCtx, Node, Notify, PendingImport, PrintFlag, Refs,
     Saved, Scope, StaticCallees, Tag, TagValue, Update, View,
     compiler::compile,
     env::{
@@ -128,8 +128,8 @@ pub(crate) fn declares_module(e: &Expr) -> bool {
 // list's module-kind imports first, or refuse a path whose first segment a
 // later `use` of the list imports. Found by reading; not run.
 // (rust-scoping-use-prefix-01)
-pub(crate) fn install_uses<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn install_uses(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     exprs: &[&Expr],
@@ -171,7 +171,7 @@ pub(crate) fn install_uses<R: Rt>(
 /// whose target exists now. The view at a list's end sees what the list
 /// declares, a module of its own included, which the check at the end of
 /// the top-level statement does not.
-pub(crate) fn settle_list_imports<R: Rt>(ctx: &mut CompileCtx<R>, mark: usize) {
+pub(crate) fn settle_list_imports(ctx: &mut CompileCtx, mark: usize) {
     let mut i = mark;
     while i < ctx.pending_imports.len() {
         let p = &ctx.pending_imports[i];
@@ -311,14 +311,14 @@ pub(crate) fn compile_use_items(
 
 /// Compile a `use` statement: every item registers in the namespace
 /// table; the graph gets a [`Nop`].
-pub(crate) fn compile_use<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn compile_use(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     spec: Arc<Expr>,
     scope: &Scope,
     reexport: bool,
     items: &Arc<[UseItem]>,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     compile_use_items(
         &mut ctx.env,
         &mut ctx.pending_imports,
@@ -572,7 +572,7 @@ impl Proxy {
     /// A private inner binding is the outer one's variable at run time
     /// ([`crate::branch::VarAliases`]), and one `<-` target with it: a
     /// static call through either binds only where neither is written.
-    fn join<R: Rt>(&self, ctx: &mut CompileCtx<R>) {
+    fn join(&self, ctx: &mut CompileCtx) {
         if self.private_inner {
             ctx.join_interface_pair(self.inner, self.outer)
         }
@@ -695,10 +695,10 @@ fn check_impl_head(
 /// already, spliced into its body from the interface: the body's own
 /// definition of one is refused, but for a hidden type's, an abstract with
 /// the declared parameters.
-fn check_redefinition<R: Rt>(
+fn check_redefinition(
     scope: &ModPath,
     si: &crate::expr::SigItem,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) -> Result<()> {
     // a spliced item shares the interface item's origin
     let own = |name: &dyn Fn(&ExprKind) -> bool| {
@@ -840,13 +840,13 @@ fn check_interface_names(
 /// interface's own scope gives it, and two types written alike in one
 /// scope are taken for one: a body compiled for its own would be handed
 /// the interface's.
-fn check_one_meaning<R: Rt>(
+fn check_one_meaning(
     view: &Env,
     scope: &ModPath,
     sig: &Sig,
     si: &SigItem,
     val: Option<&Type>,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) -> Result<()> {
     let own = |name: &ModPath| {
         let declared = |n: &str| {
@@ -955,20 +955,17 @@ fn sig_binds(env: &Env, scope: &Scope) -> Map<CompactString, BindId> {
 /// Each binding of the body that implements an interface `val`: the
 /// index of its `let` in `nodes`, the binding, and the interface's
 /// binding of its name.
-fn implemented_vals<R: Rt>(
+fn implemented_vals(
     env: &Env,
     sig_binds: &Map<CompactString, BindId>,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) -> LPooled<Vec<(usize, BindId, BindId)>> {
     let mut vals: LPooled<Vec<(usize, BindId, BindId)>> = LPooled::take();
     if sig_binds.is_empty() {
         return vals;
     }
     let binds = || {
-        nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| Some((i, n.downcast_ref::<Bind<R>>()?)))
+        nodes.iter().enumerate().filter_map(|(i, n)| Some((i, n.downcast_ref::<Bind>()?)))
     };
     // a name a later `let` shadows is not the one the interface exports
     let mut effective: LPooled<AHashMap<CompactString, BindId>> = LPooled::take();
@@ -995,10 +992,7 @@ fn implemented_vals<R: Rt>(
 
 /// The type of `inner`, a binding of the `let` `bind` implementing a
 /// `val`: a single name's type is the whole pattern's.
-fn implementation_type<'a, R: Rt>(
-    bind: &'a Bind<R>,
-    inner: &'a crate::env::Bind,
-) -> &'a Type {
+fn implementation_type<'a>(bind: &'a Bind, inner: &'a crate::env::Bind) -> &'a Type {
     match bind.pattern.single_bind_id() {
         Some(_) => bind.typ(),
         None => &inner.typ,
@@ -1009,10 +1003,10 @@ fn implementation_type<'a, R: Rt>(
 /// the body's check resolves a call through either: a `<-` compiled
 /// before the module's check, the root's or the body's own, is a write
 /// to both.
-fn join_implemented_vals<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn join_implemented_vals(
+    ctx: &mut CompileCtx,
     sig_binds: &Map<CompactString, BindId>,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) {
     for (_, inner, outer) in implemented_vals(&ctx.env, sig_binds, nodes).drain(..) {
         ctx.join_interface_pair(inner, outer)
@@ -1022,14 +1016,14 @@ fn join_implemented_vals<R: Rt>(
 /// Check the implementation against `sig`, adding the proxies it links;
 /// their references are recorded once every item matched, and a refused
 /// check adds none.
-fn check_sig<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn check_sig(
+    ctx: &mut CompileCtx,
     top_id: ExprId,
     proxy: &mut Vec<Proxy>,
     scope: &Scope,
     sig: &Sig,
     sig_binds: &Map<CompactString, BindId>,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) -> Result<()> {
     let _profile = profile::phase(Phase::ModuleSignature);
     let first_proxy = proxy.len();
@@ -1050,12 +1044,12 @@ fn check_sig<R: Rt>(
 /// function type, each name an item writes is one the interface imports
 /// or declares, and `nodes`, the implementation's statements, redefine
 /// none of its types and traits.
-fn check_sig_decls<R: Rt>(
+fn check_sig_decls(
     env: &Env,
     scope: &ModPath,
     sig: &Sig,
     sig_binds: &Map<CompactString, BindId>,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) -> Result<()> {
     // the interface's types and traits first: a val's type names them
     let view = interface_env(env, scope, sig)?;
@@ -1076,20 +1070,20 @@ fn check_sig_decls<R: Rt>(
     Ok(())
 }
 
-fn check_sig_items<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn check_sig_items(
+    ctx: &mut CompileCtx,
     proxy: &mut Vec<Proxy>,
     scope: &Scope,
     sig: &Sig,
     sig_binds: &Map<CompactString, BindId>,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) -> Result<()> {
     check_sig_decls(&ctx.env, &scope.lexical, sig, sig_binds, nodes)?;
     let mut has_bind: LPooled<AHashSet<CompactString>> = LPooled::take();
     for (i, id, proxy_id) in implemented_vals(&ctx.env, sig_binds, nodes).drain(..) {
         let n = &nodes[i];
         let checked = || -> Result<CompactString> {
-            let bind = n.downcast_ref::<Bind<R>>().expect("an implemented val's let");
+            let bind = n.downcast_ref::<Bind>().expect("an implemented val's let");
             let (Some(inner), Some(proxy_bind)) =
                 (ctx.env.by_id.get(&id), ctx.env.by_id.get(&proxy_id))
             else {
@@ -1125,7 +1119,7 @@ fn check_sig_items<R: Rt>(
                 let declared =
                     ctx.env.impl_entry(trait_id, &target)?.expect("bound by bind_sig");
                 let mut fulfilled = nodes.iter().filter_map(|n| {
-                    n.downcast_ref::<traits::Impl<R>>().filter(|i| {
+                    n.downcast_ref::<traits::Impl>().filter(|i| {
                         i.fulfils.as_ref().is_some_and(|f| Arc::ptr_eq(&f.entry, &declared))
                     })
                 });
@@ -1201,11 +1195,11 @@ fn check_sig_items<R: Rt>(
 /// implemented, under the declared head; and the script's own types and
 /// traits agree with the declared ones, as a module's do (the
 /// interface's others were spliced into the script).
-pub fn check_script_sig<R: Rt>(
-    ctx: &CompileCtx<R>,
+pub fn check_script_sig(
+    ctx: &CompileCtx,
     sig: &Sig,
     scope: &ModPath,
-    nodes: &[Node<R>],
+    nodes: &[Node],
 ) -> Result<()> {
     let view = interface_env(&ctx.env, scope, sig)?;
     for si in sig.items.iter() {
@@ -1301,18 +1295,18 @@ static DYNAMIC_TYP: LazyLock<Type> = LazyLock::new(|| {
 
 /// Where a module's body comes from.
 #[derive(Debug)]
-enum Body<R: Rt> {
+enum Body {
     /// Compiled with the program.
     Static,
     /// Loaded at run time from the text `source` produces. The program's
     /// check of the signature and each load's run in `sig_env`: a dynamic
     /// module not exported from its parent would otherwise lose its bound
     /// signature.
-    Dynamic { source: Node<R>, sig_env: Lexical, reload_var: BindId },
+    Dynamic { source: Node, sig_env: Lexical, reload_var: BindId },
 }
 
-impl<R: Rt> Body<R> {
-    fn dynamic(source: Node<R>, sig_env: Lexical) -> Self {
+impl Body {
+    fn dynamic(source: Node, sig_env: Lexical) -> Self {
         Body::Dynamic { source, sig_env, reload_var: BindId::new() }
     }
 }
@@ -1326,10 +1320,10 @@ struct DeclaredCheck {
 }
 
 #[derive(Debug)]
-pub struct Module<R: Rt> {
+pub struct Module {
     spec: Arc<Expr>,
     flags: BitFlags<CFlag>,
-    body: Body<R>,
+    body: Body,
     env: Lexical,
     /// What `env` was before any body compiled: the names the module
     /// statement made. A load compiles into a copy of it, so the body it
@@ -1344,7 +1338,7 @@ pub struct Module<R: Rt> {
     sig: Sig,
     pub(crate) scope: Scope,
     proxy: Vec<Proxy>,
-    pub(crate) nodes: Box<[Node<R>]>,
+    pub(crate) nodes: Box<[Node]>,
     /// catch-statement indices in `nodes` (see `Block::catches`).
     pub(crate) catches: Box<[usize]>,
     /// The statements as runs for forking, as a block's are.
@@ -1370,9 +1364,9 @@ pub struct Module<R: Rt> {
 
 /// A module's compiled body, set aside while its replacement compiles:
 /// put back if the new source does not check, retired when it does.
-struct SetAside<R: Rt> {
+struct SetAside {
     env: Lexical,
-    nodes: Box<[Node<R>]>,
+    nodes: Box<[Node]>,
     lets: Option<node::Lets>,
     catches: Box<[usize]>,
     proxy: Vec<Proxy>,
@@ -1397,18 +1391,18 @@ enum Retire {
     Rollback,
 }
 
-impl<R: Rt> Module<R> {
+impl Module {
     fn with(
         spec: Arc<Expr>,
         flags: BitFlags<CFlag>,
-        body: Body<R>,
+        body: Body,
         env: Lexical,
         sig_binds: Map<CompactString, BindId>,
         sig_decls: SigDecls,
         sig: Sig,
         scope: Scope,
         proxy: Vec<Proxy>,
-        mut nodes: Box<[Node<R>]>,
+        mut nodes: Box<[Node]>,
         catches: Box<[usize]>,
         runs: Runs,
         top_id: ExprId,
@@ -1446,16 +1440,16 @@ impl<R: Rt> Module<R> {
 
     /// Take back what a wake re-raised to the `let`s among the statements
     /// (`node::take_back_reraised`).
-    pub(crate) fn take_back_reraised(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub(crate) fn take_back_reraised(&mut self, ctx: &mut ExecCtx<'_>) {
         self.reraised = false;
         let Self { lets: Some(lets), nodes, .. } = self else { return };
         lets.iter().for_each(|i| node::take_back_reraised(&mut nodes[i], ctx))
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let flags = image::flags_decode(buf)?;
         let body = match u8::decode(buf)? {
@@ -1501,7 +1495,7 @@ impl<R: Rt> Module<R> {
     }
 
     pub(super) fn compile_dynamic(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         enclosing: &Scope,
@@ -1509,7 +1503,7 @@ impl<R: Rt> Module<R> {
         sig: Sig,
         source: Arc<Expr>,
         top_id: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         if let Some(si) =
             sig.items.iter().find(|si| matches!(si.kind, SigKind::Module(_)))
         {
@@ -1601,14 +1595,14 @@ impl<R: Rt> Module<R> {
     }
 
     pub(super) fn compile_static(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         sig: Sig,
         exprs: Arc<[Expr]>,
         top_id: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let task = new_task();
         let _task = InTask::enter(task);
         let mut env = ctx.env.lexical();
@@ -1651,9 +1645,9 @@ impl<R: Rt> Module<R> {
     /// puts those registrations back when the new source does not check.
     fn compile_source(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         text: ArcStr,
-        replaced: &mut SetAside<R>,
+        replaced: &mut SetAside,
     ) -> Result<()> {
         let load = ctx.env.block_types.next_load();
         let ori = Arc::new(Origin::new(None, Source::Unspecified, text).loaded(load));
@@ -1759,7 +1753,7 @@ impl<R: Rt> Module<R> {
 
     /// Compile the body. A static body is checked with its module
     /// statement (`typecheck0`), a loaded one here.
-    fn compile_inner(&mut self, ctx: &mut CompileCtx<R>, exprs: &[Expr]) -> Result<()> {
+    fn compile_inner(&mut self, ctx: &mut CompileCtx, exprs: &[Expr]) -> Result<()> {
         let allow_builtins = matches!(self.body, Body::Static);
         let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
         let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
@@ -1843,7 +1837,7 @@ impl<R: Rt> Module<R> {
 
     /// Check the body's statements under the module's env, then the body
     /// against the signature.
-    fn check_body(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn check_body(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let _profile = profile::phase(Phase::ModuleCheck);
         let Self {
             env,
@@ -1960,7 +1954,7 @@ impl<R: Rt> Module<R> {
 
     /// Map each signature `BindId` to its impl binding's `LambdaDef`, and
     /// to the builtin it names, so cross-module calls resolve statically.
-    pub(crate) fn proxy_lambda_defs(&self, ctx: &mut CompileCtx<R>) {
+    pub(crate) fn proxy_lambda_defs(&self, ctx: &mut CompileCtx) {
         // a dynamic body's outer bindings are rebound at each load, so a
         // call through one dispatches dynamically
         if let Body::Dynamic { .. } = self.body {
@@ -1983,7 +1977,7 @@ impl<R: Rt> Module<R> {
     /// Run the children's `typecheck1` under the module's private env,
     /// its typedefs seeded there before (the check has ended) and after
     /// (for what elaboration defined), as the root's are.
-    fn typecheck1_nodes(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1_nodes(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let Self { env, nodes, catches, scope, .. } = self;
         let _module = profile::module(&scope.lexical);
         ctx.with_restored_mut(env, |ctx| {
@@ -1996,7 +1990,7 @@ impl<R: Rt> Module<R> {
         })
     }
 
-    fn clear_compiled(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn clear_compiled(&mut self, ctx: &mut ExecCtx<'_>) {
         let set_aside = self.set_aside();
         self.retire(ctx, set_aside, Retire::Delete)
     }
@@ -2005,7 +1999,7 @@ impl<R: Rt> Module<R> {
     /// from the module statement's own: a replacement compiles into
     /// fresh names, as the first load did, while a failed compile lets
     /// the previous body be put back intact.
-    fn set_aside(&mut self) -> SetAside<R> {
+    fn set_aside(&mut self) -> SetAside {
         // CR claude for claude: [structure/low] A loaded body is six loose fields of
         // `Module` (`env`, `nodes`, `lets`, `catches`, `proxy`, `runs`) mirrored by
         // `SetAside` and moved one by one here and in `put_back`. A per-body field
@@ -2028,7 +2022,7 @@ impl<R: Rt> Module<R> {
 
     /// Put a set-aside body back where it was: the load that would
     /// replace it failed, so it runs on.
-    fn put_back(&mut self, body: SetAside<R>) {
+    fn put_back(&mut self, body: SetAside) {
         let SetAside { env, nodes, lets, catches, proxy, runs } = body;
         self.env = env;
         self.nodes = nodes;
@@ -2043,7 +2037,7 @@ impl<R: Rt> Module<R> {
     /// load retires whole: its private abstract types and core hook sites
     /// are unregistered immediately, and `reload_var` wakes any standing
     /// call sites bound to its functions so they tear down too.
-    fn retire(&self, ctx: &mut ExecCtx<'_, R>, body: SetAside<R>, kind: Retire) {
+    fn retire(&self, ctx: &mut ExecCtx<'_>, body: SetAside, kind: Retire) {
         let SetAside { mut env, nodes, proxy, .. } = body;
         let dynamic = matches!(self.body, Body::Dynamic { .. });
         let load = own_load(&self.base, &env).cloned();
@@ -2093,7 +2087,7 @@ impl<R: Rt> Module<R> {
         ctx.sync_var_aliases()
     }
 
-    fn sleep_nodes(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep_nodes(&mut self, ctx: &mut ExecCtx<'_>) {
         ctx.with_restored_mut(&mut self.env, |ctx| {
             for n in &mut self.nodes {
                 n.sleep(ctx);
@@ -2102,12 +2096,12 @@ impl<R: Rt> Module<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Module<R> {
+impl Update for Module {
     /// A static body's statements take their definition's types, as a
     /// block's do; its signature is checked against them again.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut crate::node::lambda::InstanceTypes,
     ) -> Result<()> {
         // the check judged a dynamic module's signature and source: an
@@ -2129,14 +2123,14 @@ impl<R: Rt> Update<R> for Module<R> {
         Ok(())
     }
 
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         if let Body::Dynamic { source, .. } = &self.body {
             f(source)
         }
         self.nodes.iter().for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         if let Body::Dynamic { source, .. } = &mut self.body {
             f(source)
         }
@@ -2176,7 +2170,7 @@ impl<R: Rt> Update<R> for Module<R> {
         self.top_id.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let mut compiled = false;
         let mut primed: LPooled<Vec<BindId>> = LPooled::take();
         let mut src_tag = Tag::FIRED;
@@ -2283,7 +2277,7 @@ impl<R: Rt> Update<R> for Module<R> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let reload_var = match &mut self.body {
             Body::Static => None,
             Body::Dynamic { source, reload_var, .. } => {
@@ -2316,12 +2310,12 @@ impl<R: Rt> Update<R> for Module<R> {
         ctx.env.unbind_lexical_under(&self.scope.lexical);
     }
 
-    fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.unregister(ctx));
         self.sig_decls.unregister(&mut ctx.env)
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Body::Dynamic { source, .. } = &mut self.body {
             source.sleep(ctx);
         }
@@ -2339,7 +2333,7 @@ impl<R: Rt> Update<R> for Module<R> {
         }
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         match &mut self.body {
             Body::Dynamic { source, sig_env, .. } => {
                 ctx.with_restored_mut(sig_env, |ctx| {
@@ -2397,7 +2391,7 @@ impl<R: Rt> Update<R> for Module<R> {
         Ok(())
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.declared = None;
         if let Body::Dynamic { source, .. } = &mut self.body {
             wrap!(source, source.typecheck1(ctx))?;
@@ -2405,11 +2399,11 @@ impl<R: Rt> Update<R> for Module<R> {
         self.typecheck1_nodes(ctx)
     }
 
-    fn view(&self) -> crate::NodeView<'_, R> {
+    fn view(&self) -> crate::NodeView<'_> {
         crate::NodeView::Module(self)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         // A dynamic module's body compiles at run time (`compile_source`),
         // after fusion, and is never fused; its loader is not fused here.
         let _module = profile::module(&self.scope.lexical);
@@ -2433,8 +2427,8 @@ fn shown_in(e: &anyhow::Error) -> Option<&Arc<Origin>> {
 /// by position, for a refusal reported in `at`: each named with its file
 /// where that is not `at`'s. A binding a lowering made (a definition's
 /// own throws) is never named.
-fn decided_binds<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn decided_binds(
+    ctx: &CompileCtx,
     module: &ModPath,
     at: &Origin,
     w: &ForeignWrite,

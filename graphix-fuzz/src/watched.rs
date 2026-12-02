@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use compact_str::format_compact;
-use graphix_rt::{
+use graphix_compiler::rt::{
     GXHandle,
     debug::{
         Client, Debugger,

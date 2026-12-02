@@ -8,7 +8,7 @@ use super::{
 use crate::widgets::TableKeyAction;
 use arcstr::ArcStr;
 use compact_str::CompactString;
-use graphix_rt::CallableId;
+use graphix_compiler::rt::CallableId;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::local::LPooled;
 use std::time::Instant;

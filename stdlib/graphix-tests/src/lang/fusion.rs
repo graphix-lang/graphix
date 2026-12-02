@@ -3,6 +3,7 @@
 use crate::init;
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
+use graphix_compiler::rt::EnvStats;
 use graphix_compiler::{
     BitFlags, CFlag, Scope,
     expr::{ExprId, Load, ModPath},
@@ -11,7 +12,6 @@ use graphix_package_core::{
     run,
     testing::{Events, FuseExpect, TestCtx, config, is, next_update, prints, refused},
 };
-use graphix_rt::EnvStats;
 use netidx::publisher::Value;
 use tokio::sync::mpsc;
 

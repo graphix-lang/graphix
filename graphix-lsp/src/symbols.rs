@@ -11,7 +11,7 @@ use crate::{
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
-use graphix_compiler::{
+use graphix_types::{
     SourcePosition,
     expr::{ExprKind, Name, SigKind, StructurePattern},
     typ::Type,
@@ -45,8 +45,8 @@ fn sym(
 }
 
 /// The top-level declarations of a parsed `.gxi`.
-pub(crate) fn of_sig(sig: &graphix_compiler::expr::Sig) -> Vec<Symbol> {
-    let item = |si: &graphix_compiler::expr::SigItem| match &si.kind {
+pub(crate) fn of_sig(sig: &graphix_types::expr::Sig) -> Vec<Symbol> {
+    let item = |si: &graphix_types::expr::SigItem| match &si.kind {
         SigKind::Bind(b) if matches!(b.typ, Type::Fn(_)) => {
             Some(sym(&b.name, SymbolKind::FUNCTION, si.pos, None))
         }
@@ -62,8 +62,8 @@ pub(crate) fn of_sig(sig: &graphix_compiler::expr::Sig) -> Vec<Symbol> {
 }
 
 /// The top-level declarations of a parsed `.gx`.
-pub(crate) fn of_exprs(exprs: &[graphix_compiler::expr::Expr]) -> Vec<Symbol> {
-    let item = |e: &graphix_compiler::expr::Expr| {
+pub(crate) fn of_exprs(exprs: &[graphix_types::expr::Expr]) -> Vec<Symbol> {
+    let item = |e: &graphix_types::expr::Expr| {
         let end = e.end.get();
         match &e.kind {
             ExprKind::Bind(b) => match (&b.pattern, &b.value.kind) {

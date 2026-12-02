@@ -5,7 +5,7 @@ authors = ["Eric Stokes <eestokes@pm.me>"]
 edition = "2024"
 homepage = "https://graphix-lang.github.io/graphix"
 repository = "https://github.com/graphix-lang/graphix"
-description = "A dataflow language for UIs and network programming, compiler"
+description = "A dataflow language for UIs and network programming, compiler and runtime"
 documentation = "https://docs.rs/graphix-compiler"
 readme = "../README.md"
 license = "MIT"
@@ -21,6 +21,9 @@ graphix-types = { version = "0.9.0", path = "../graphix-types" }
 anyhow = { workspace = true }
 arcstr = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
+derive_builder = { workspace = true }
+dirs = { workspace = true }
 dashmap = { workspace = true }
 compact_str = { workspace = true }
 cranelift-codegen = { workspace = true }
@@ -41,6 +44,9 @@ netidx-value = { workspace = true }
 parking_lot = { workspace = true }
 poolshark = { workspace = true }
 region = { workspace = true }
+serde = { workspace = true }
+serde_derive = { workspace = true }
+serde_json = { workspace = true }
 smallvec = { workspace = true }
 stacker = { workspace = true }
 tokio = { workspace = true }

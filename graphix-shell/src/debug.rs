@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
-use graphix_rt::{
+use graphix_compiler::rt::{
     GXHandle,
     debug::{
         Client, Debugger,

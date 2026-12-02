@@ -3,8 +3,8 @@
 
 use anyhow::Result;
 use arcstr::literal;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXRt};
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXRt};
 use poolshark::global::GPooled;
 use std::time::Duration;
 use tokio::sync::mpsc;

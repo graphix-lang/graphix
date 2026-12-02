@@ -5,7 +5,7 @@ use iced_core::{
 
 use super::{Message, Renderer, measure_text};
 use crate::{theme::GraphixTheme, types::ShortcutV};
-use graphix_rt::CallableId;
+use graphix_compiler::rt::CallableId;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use std::cell::Cell;
 

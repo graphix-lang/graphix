@@ -2,12 +2,12 @@ use super::{GuiW, IcedElement};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use iced_widget as widget;
 use log::error;
 use netidx::publisher::Value;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         cell_size: Option<f64>,
         data: ArcStr,

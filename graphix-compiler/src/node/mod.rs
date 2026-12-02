@@ -1,6 +1,6 @@
 use crate::{
     BindId, CAST_ERR, CAST_ERR_TAG, CFlag, CompileCtx, Event, ExecCtx, Node, NodeView,
-    ParMode, PrintFlag, Refs, Restore, Rt, Scope, Tag, TagValue, Update, View,
+    ParMode, PrintFlag, Refs, Restore, Scope, Tag, TagValue, Update, View,
     branch::{fork_point, timed},
     cost::{ForkSite, Meter},
     defer_unresolved_names, env, errf,
@@ -101,9 +101,9 @@ impl<'a> VarRead<'a> {
     /// stands: stamped in an earlier cycle, or, to a resume or a step,
     /// stood again quietly in this one ([`wake::stands_since`]).
     #[inline(always)]
-    pub(crate) fn standing<R: Rt>(
+    pub(crate) fn standing(
         &self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         id: &BindId,
     ) -> Option<(&'a TagValue, u64)> {
         match *self {
@@ -116,11 +116,7 @@ impl<'a> VarRead<'a> {
     /// The production a reader of `id` under `ctx`'s view takes from the
     /// read.
     #[inline(always)]
-    pub(crate) fn production<R: Rt>(
-        &self,
-        ctx: &ExecCtx<'_, R>,
-        id: &BindId,
-    ) -> TagValue {
+    pub(crate) fn production(&self, ctx: &ExecCtx<'_>, id: &BindId) -> TagValue {
         match *self {
             VarRead::Late(tv) => tv.clone(),
             VarRead::Delivered(tv) | VarRead::Standing((tv, _)) => {
@@ -142,10 +138,7 @@ impl<'a> VarRead<'a> {
 
 /// Read a variable: the overlay, then the persistent store. `None`
 /// means the bind has never delivered.
-pub(crate) fn read_var<'a, R: Rt>(
-    ctx: &'a ExecCtx<'_, R>,
-    id: &BindId,
-) -> Option<VarRead<'a>> {
+pub(crate) fn read_var<'a>(ctx: &'a ExecCtx<'_>, id: &BindId) -> Option<VarRead<'a>> {
     if let crate::branch::RtView::Fork(f) = &ctx.rt {
         f.note_read(*id);
     }
@@ -163,8 +156,8 @@ pub(crate) fn read_var<'a, R: Rt>(
 /// boundary, keeping the read stamp `read`: a fire made last cycle after
 /// the walk passed it is delivered to it now ([`crate::Event::late`]).
 #[inline]
-pub(crate) fn read_var_by<'a, R: Rt>(
-    ctx: &'a ExecCtx<'_, R>,
+pub(crate) fn read_var_by<'a>(
+    ctx: &'a ExecCtx<'_>,
     id: &BindId,
     root: ExprId,
     read: Option<&ReadStamp>,
@@ -180,8 +173,8 @@ pub(crate) fn read_var_by<'a, R: Rt>(
 /// The fire of `id` made last cycle after the walk passed a reader at the
 /// root `root`, inside the walk's boundary, keeping the read stamp `read`,
 /// delivered to it now ([`crate::Event::late`]).
-fn late_fire<'a, R: Rt>(
-    ctx: &'a ExecCtx<'_, R>,
+fn late_fire<'a>(
+    ctx: &'a ExecCtx<'_>,
     id: &BindId,
     root: ExprId,
     read: Option<&ReadStamp>,
@@ -218,8 +211,8 @@ fn late_fire<'a, R: Rt>(
 /// the reader with nothing telling it to recompute. A seq machine's own
 /// names are read by steps it runs one at a time, which is no sleep.
 #[inline]
-pub(crate) fn audit_quiet<R: Rt>(
-    ctx: &ExecCtx<'_, R>,
+pub(crate) fn audit_quiet(
+    ctx: &ExecCtx<'_>,
     id: &BindId,
     resident: &TagValue,
     standing: &TagValue,
@@ -231,8 +224,8 @@ pub(crate) fn audit_quiet<R: Rt>(
 }
 
 #[cold]
-fn audit_standing<R: Rt>(
-    ctx: &ExecCtx<'_, R>,
+fn audit_standing(
+    ctx: &ExecCtx<'_>,
     id: &BindId,
     resident: &TagValue,
     standing: &TagValue,
@@ -512,26 +505,26 @@ pub struct Nop {
 }
 
 impl Nop {
-    pub(crate) fn new<R: Rt>(typ: Type) -> Node<R> {
+    pub(crate) fn new(typ: Type) -> Node {
         Node::new(Nop { typ })
     }
 }
 
 impl Nop {
-    pub(crate) fn image_decode<R: Rt>(
-        _ctx: &mut ExecCtx<'_, R>,
+    pub(crate) fn image_decode(
+        _ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         Ok(Self::new(Type::decode(buf)?))
     }
 }
 
-impl<R: Rt> Update<R> for Nop {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Nop {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         let _ = f;
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
 
@@ -540,7 +533,7 @@ impl<R: Rt> Update<R> for Nop {
         self.typ.encode(buf)
     }
 
-    fn update(&mut self, _ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, _ctx: &mut ExecCtx<'_>) -> &TagValue {
         TagValue::phantom_ref()
     }
 
@@ -552,39 +545,39 @@ impl<R: Rt> Update<R> for Nop {
         &self.typ
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Nop(self)
     }
 }
 
 #[derive(Debug)]
-pub struct ExplicitParens<R: Rt> {
+pub struct ExplicitParens {
     pub(crate) spec: Arc<Expr>,
-    pub n: Node<R>,
+    pub n: Node,
 }
 
-impl<R: Rt> ExplicitParens<R> {
-    fn with(spec: Arc<Expr>, n: Node<R>) -> Node<R> {
+impl ExplicitParens {
+    fn with(spec: Arc<Expr>, n: Node) -> Node {
         Node::new(Self { spec, n })
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let n = decode_node(ctx, buf)?;
         Ok(Self::with(spec, n))
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         inner: Expr,
         scope: &Scope,
         top_id: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         // `spec` is the outer parens expression: it carries the position
         // and any `#[..]` decorations, so the node must own it
         let n = compile(ctx, flags, inner, scope, top_id)?;
@@ -592,12 +585,12 @@ impl<R: Rt> ExplicitParens<R> {
     }
 }
 
-impl<R: Rt> Update<R> for ExplicitParens<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for ExplicitParens {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.n)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.n)
     }
 
@@ -607,7 +600,7 @@ impl<R: Rt> Update<R> for ExplicitParens<R> {
         self.n.image_encode(buf)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         // parens mean nothing to fusion, unless an attribute they carry
         // names the expression a region (`#[native] (e)`)
         match self.spec.dec.as_ref().is_some_and(|d| !d.attrs.is_empty()) {
@@ -616,7 +609,7 @@ impl<R: Rt> Update<R> for ExplicitParens<R> {
         }
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         self.n.update(ctx)
     }
 
@@ -630,7 +623,7 @@ impl<R: Rt> Update<R> for ExplicitParens<R> {
         &self.n.typ()
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::ExplicitParens(self)
     }
 
@@ -645,7 +638,7 @@ impl<R: Rt> Update<R> for ExplicitParens<R> {
 /// select scrutinee, a pattern guard's truth, and `~`'s held arg.
 /// Everything else reads its children's productions directly.
 #[derive(Debug)]
-pub struct Held<R: Rt> {
+pub struct Held {
     /// The last value-bearing production (`Some` = there was once a
     /// real value; a bottom's placeholder never lands here).
     pub value: Option<Value>,
@@ -653,28 +646,28 @@ pub struct Held<R: Rt> {
     /// meaningful at rest; firedness belongs to a production, not to
     /// held memory.
     pub tag: Tag,
-    pub node: Node<R>,
+    pub node: Node,
 }
 
-impl<R: Rt> Held<R> {
+impl Held {
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.node.image_encode(buf)
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         Ok(Self::new(decode_node(ctx, buf)?))
     }
 
-    pub fn new(node: Node<R>) -> Self {
+    pub fn new(node: Node) -> Self {
         Self { value: None, tag: Tag::FIRED, node }
     }
 
     /// Update the node, returning the production's tag. A bottom
     /// production poisons the tag but never overwrites the value.
-    pub fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> Tag {
+    pub fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Tag {
         let tv = self.node.update(ctx);
         let tag = tv.tag();
         if !tag.is_bottom() {
@@ -686,7 +679,7 @@ impl<R: Rt> Held<R> {
 
     /// Sleep is pause, not reset: the held value and its at-rest taint
     /// survive.
-    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.node.sleep(ctx)
     }
 }
@@ -696,9 +689,9 @@ impl<R: Rt> Held<R> {
 /// when a child is; past the caller's [`dense_gate!`] it is the
 /// composite's own tag. The productions stay borrowed, so a value is
 /// cloned only once the gate let it through.
-pub(crate) fn gather<'a, R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    nodes: &'a mut [Node<R>],
+pub(crate) fn gather<'a>(
+    ctx: &mut ExecCtx<'_>,
+    nodes: &'a mut [Node],
     site: &mut ForkSite,
 ) -> (Tag, SmallVec<[&'a TagValue; 32]>) {
     let n = nodes.len();
@@ -709,9 +702,9 @@ pub(crate) fn gather<'a, R: Rt>(
     })
 }
 
-fn gather_in_order<'a, R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    nodes: &'a mut [Node<R>],
+fn gather_in_order<'a>(
+    ctx: &mut ExecCtx<'_>,
+    nodes: &'a mut [Node],
     mut meter: Option<&mut Meter<'_>>,
 ) -> (Tag, SmallVec<[&'a TagValue; 32]>) {
     let mut tag = Tag::STALE;
@@ -758,13 +751,13 @@ pub(crate) use dense_gate;
 /// or over its children alone (`children`).
 macro_rules! typed_by_row {
     () => {
-        fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+        fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
             self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx), true)
         }
 
         fn typecheck0_instance(
             &mut self,
-            ctx: &mut CompileCtx<R>,
+            ctx: &mut CompileCtx,
             types: &mut $crate::node::lambda::InstanceTypes,
         ) -> Result<()> {
             let row = types.settle(ctx, &self.spec, &self.typ)?;
@@ -776,13 +769,13 @@ macro_rules! typed_by_row {
         }
     };
     (source) => {
-        fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+        fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
             self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx), true)
         }
 
         fn typecheck0_instance(
             &mut self,
-            ctx: &mut CompileCtx<R>,
+            ctx: &mut CompileCtx,
             types: &mut $crate::node::lambda::InstanceTypes,
         ) -> Result<()> {
             self.typecheck0_with(
@@ -793,13 +786,13 @@ macro_rules! typed_by_row {
         }
     };
     (children) => {
-        fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+        fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
             self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx))
         }
 
         fn typecheck0_instance(
             &mut self,
-            ctx: &mut CompileCtx<R>,
+            ctx: &mut CompileCtx,
             types: &mut $crate::node::lambda::InstanceTypes,
         ) -> Result<()> {
             self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0_instance(ctx, types))
@@ -822,33 +815,33 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
-    fn with<R: Rt>(
+    fn with(
         spec: Arc<Expr>,
         scope: ModPath,
         name: ArcStr,
         unchanged_from: Option<Arc<env::AbstractRep>>,
         definition: Option<std::sync::Arc<crate::typ::ResolvedRef>>,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self { spec, scope, name, unchanged_from, definition })
     }
 
     /// A registration this definition made owns what its representation
     /// names; one another made is compared with this definition's.
-    fn check_unchanged<R: Rt>(&self, ctx: &CompileCtx<R>) -> Result<()> {
+    fn check_unchanged(&self, ctx: &CompileCtx) -> Result<()> {
         match &self.unchanged_from {
             None => Ok(ctx.env.own_abstract_rep(&self.scope, &self.name)),
             Some(old) => ctx.env.check_abstract_rep(&self.scope, &self.name, old),
         }
     }
 
-    pub(crate) fn compile<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    pub(crate) fn compile(
+        ctx: &mut CompileCtx,
         spec: Arc<Expr>,
         scope: &Scope,
         name: &Name,
         params: &Arc<[(TVar, Option<Type>)]>,
         body: &TypeDefBody,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let (params, body) = Type::reset_typedef_tvars(params, body);
         let parametric = !params.is_empty();
         let (verdict, unchanged_from) = ctx
@@ -884,10 +877,10 @@ impl TypeDef {
 }
 
 impl TypeDef {
-    pub(crate) fn image_decode<R: Rt>(
-        _ctx: &mut ExecCtx<'_, R>,
+    pub(crate) fn image_decode(
+        _ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let scope = ModPath::decode(buf)?;
         let name = ArcStr::decode(buf)?;
@@ -899,22 +892,22 @@ impl TypeDef {
     }
 }
 
-impl<R: Rt> Update<R> for TypeDef {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for TypeDef {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         let _ = f;
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.check_unchanged(ctx)
     }
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         _types: &mut lambda::InstanceTypes,
     ) -> Result<()> {
         self.check_unchanged(ctx)
@@ -932,7 +925,7 @@ impl<R: Rt> Update<R> for TypeDef {
         }
     }
 
-    fn update(&mut self, _ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, _ctx: &mut ExecCtx<'_>) -> &TagValue {
         TagValue::phantom_ref()
     }
 
@@ -940,7 +933,7 @@ impl<R: Rt> Update<R> for TypeDef {
         &self.spec
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         ctx.env.undeftype(&self.scope, &self.name)
     }
 
@@ -948,7 +941,7 @@ impl<R: Rt> Update<R> for TypeDef {
         Type::BOTTOM
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::TypeDef(self)
     }
 }
@@ -963,7 +956,7 @@ pub struct Constant {
 
 impl Constant {
     /// Construct a `Constant` node from its final components.
-    pub fn new<R: Rt>(value: Value, typ: Type, spec: Arc<Expr>) -> Node<R> {
+    pub fn new(value: Value, typ: Type, spec: Arc<Expr>) -> Node {
         // the resident starts Stale so an instance bound outside a birth
         // still computes; it fires only where it is born
         let resident = TagValue::stale(value.clone());
@@ -972,10 +965,10 @@ impl Constant {
 }
 
 impl Constant {
-    pub(crate) fn image_decode<R: Rt>(
-        _ctx: &mut ExecCtx<'_, R>,
+    pub(crate) fn image_decode(
+        _ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let value = Value::decode(buf)?;
         let typ = Type::decode(buf)?;
@@ -1001,12 +994,12 @@ pub(crate) fn produce_constant<'a>(
     }
 }
 
-impl<R: Rt> Update<R> for Constant {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Constant {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         let _ = f;
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
 
@@ -1017,7 +1010,7 @@ impl<R: Rt> Update<R> for Constant {
         self.typ.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         produce_constant(ctx.event, &mut self.resident, || self.value.clone())
     }
 
@@ -1029,7 +1022,7 @@ impl<R: Rt> Update<R> for Constant {
         &self.spec
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Constant(self)
     }
 
@@ -1039,7 +1032,7 @@ impl<R: Rt> Update<R> for Constant {
 }
 
 #[derive(Debug)]
-pub struct Block<R: Rt> {
+pub struct Block {
     pub(crate) module: bool,
     /// A file module's path, which its delete unbinds from the lexical
     /// maps.
@@ -1052,7 +1045,7 @@ pub struct Block<R: Rt> {
     /// notes a re-raise.
     around: Option<Lets>,
     pub(crate) spec: Arc<Expr>,
-    pub(crate) children: Box<[Node<R>]>,
+    pub(crate) children: Box<[Node]>,
     /// Indices of `catch(e) expr` children, in syntactic order.
     /// update/typecheck run the covered children first, then catches in
     /// reverse syntactic order: an inner handler's rethrow delivers to
@@ -1092,7 +1085,7 @@ impl Runs {
     }
 
     /// Whether a block of `len` statements updates run by run.
-    fn forks<R: Rt>(ctx: &ExecCtx<'_, R>, len: usize) -> bool {
+    fn forks(ctx: &ExecCtx<'_>, len: usize) -> bool {
         len > 1 && ctx.fork_mode() != ParMode::Off
     }
 
@@ -1100,10 +1093,10 @@ impl Runs {
     /// site says, when the runtime forks, else in order; the catches last,
     /// in reverse syntactic order. The last child's production (a block
     /// never ends in a catch); `None` when there are no children.
-    pub(crate) fn update<R: Rt>(
+    pub(crate) fn update(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        children: &mut [Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        children: &mut [Node],
         catches: &[usize],
     ) -> Option<TagValue> {
         let last = children.len();
@@ -1142,7 +1135,7 @@ impl Runs {
 
 /// Whether the `let` or module `n` holds what a wake re-raised and its
 /// block has not taken back: a module notes it as its update ends.
-pub(crate) fn holds_reraised<R: Rt>(n: &Node<R>) -> bool {
+pub(crate) fn holds_reraised(n: &Node) -> bool {
     match n.view() {
         NodeView::Bind(b) => b.holds_reraised(),
         NodeView::Block(b) => b.reraised,
@@ -1153,17 +1146,17 @@ pub(crate) fn holds_reraised<R: Rt>(n: &Node<R>) -> bool {
 
 /// Take back what a wake re-raised to the `let` `n`, or to the `let`s of
 /// the module `n`, whose names the block around it reads.
-pub(crate) fn take_back_reraised<R: Rt>(n: &mut Node<R>, ctx: &mut ExecCtx<'_, R>) {
+pub(crate) fn take_back_reraised(n: &mut Node, ctx: &mut ExecCtx<'_>) {
     if !holds_reraised(n) {
         return;
     }
-    if let Some(b) = n.downcast_mut::<bind::Bind<R>>() {
+    if let Some(b) = n.downcast_mut::<bind::Bind>() {
         return b.take_back_reraised(ctx);
     }
     crate::stack::ensure_sufficient(|| {
-        if let Some(b) = n.downcast_mut::<Block<R>>() {
+        if let Some(b) = n.downcast_mut::<Block>() {
             b.take_back_reraised(ctx)
-        } else if let Some(m) = n.downcast_mut::<module::Module<R>>() {
+        } else if let Some(m) = n.downcast_mut::<module::Module>() {
             m.take_back_reraised(ctx)
         }
     })
@@ -1181,7 +1174,7 @@ impl Lets {
     /// mark; `None` when there are none. A module's names are the block
     /// around it to read, so that block takes back what its `let`s
     /// re-raise.
-    pub(crate) fn wire<R: Rt>(children: &mut [Node<R>]) -> Option<Self> {
+    pub(crate) fn wire(children: &mut [Node]) -> Option<Self> {
         let mut at: SmallVec<[u32; 8]> = SmallVec::new();
         for (i, n) in children.iter().enumerate() {
             match n.view() {
@@ -1200,11 +1193,11 @@ impl Lets {
         for i in lets.iter() {
             let n = &mut children[i];
             let around = Some(lets.clone());
-            if let Some(b) = n.downcast_mut::<bind::Bind<R>>() {
+            if let Some(b) = n.downcast_mut::<bind::Bind>() {
                 b.around = around
-            } else if let Some(b) = n.downcast_mut::<Block<R>>() {
+            } else if let Some(b) = n.downcast_mut::<Block>() {
                 b.around = around
-            } else if let Some(m) = n.downcast_mut::<module::Module<R>>() {
+            } else if let Some(m) = n.downcast_mut::<module::Module>() {
                 m.around = around
             }
         }
@@ -1226,10 +1219,10 @@ impl Lets {
     }
 }
 
-impl<R: Rt> Block<R> {
+impl Block {
     /// Take back what a wake re-raised to the `let`s among the children,
     /// those of the modules among them included.
-    fn take_back_reraised(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn take_back_reraised(&mut self, ctx: &mut ExecCtx<'_>) {
         self.reraised = false;
         let Self { lets: Some(lets), children, .. } = self else { return };
         for i in lets.iter() {
@@ -1239,7 +1232,7 @@ impl<R: Rt> Block<R> {
 
     /// Build a `Block` from compiled children. A module produces no
     /// value; a non-module block's value is its last child's.
-    pub fn new(module: bool, children: Box<[Node<R>]>, spec: Arc<Expr>) -> Node<R> {
+    pub fn new(module: bool, children: Box<[Node]>, spec: Arc<Expr>) -> Node {
         Self::with(module, None, spec, children, Box::default(), Runs::default())
     }
 
@@ -1247,10 +1240,10 @@ impl<R: Rt> Block<R> {
         module: bool,
         declared: Option<ModPath>,
         spec: Arc<Expr>,
-        mut children: Box<[Node<R>]>,
+        mut children: Box<[Node]>,
         catches: Box<[usize]>,
         runs: Runs,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             module,
             declared,
@@ -1266,7 +1259,7 @@ impl<R: Rt> Block<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
@@ -1274,7 +1267,7 @@ impl<R: Rt> Block<R> {
         module: bool,
         declared: Option<ModPath>,
         exprs: &Arc<[Expr]>,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let (children, catches) = compile_block_children(
             ctx,
             flags,
@@ -1290,10 +1283,7 @@ impl<R: Rt> Block<R> {
 
 /// A module's top block's path below its package root, which its
 /// statements' `self::` writes name; `None` for any other block.
-pub(crate) fn block_top<R: Rt>(
-    ctx: &CompileCtx<R>,
-    scope: &Scope,
-) -> Option<CompactString> {
+pub(crate) fn block_top(ctx: &CompileCtx, scope: &Scope) -> Option<CompactString> {
     let lexical: &str = &scope.lexical;
     (crate::mod_root(lexical) == lexical).then(|| {
         let below = &lexical[ctx.env.package_root(lexical).len()..];
@@ -1307,15 +1297,15 @@ pub(crate) fn block_top<R: Rt>(
 /// plus the catch indices. The lets something writes are found among the
 /// list's own statements where `own_writers`, else the caller entered the
 /// statements its lets are visible to ([`BlockWrites::enter`]).
-pub(crate) fn compile_block_children<'a, R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn compile_block_children<'a>(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     top_id: ExprId,
     module: bool,
     exprs: impl Iterator<Item = &'a Expr>,
     own_writers: bool,
-) -> Result<(Box<[Node<R>]>, Box<[usize]>)> {
+) -> Result<(Box<[Node]>, Box<[usize]>)> {
     let exprs: SmallVec<[&'a Expr; 32]> = exprs.collect();
     // pre-register the block's `mod` names so resolution is independent
     // of declaration order; the `Module` arm is told, so its own
@@ -1367,13 +1357,13 @@ pub(crate) fn compile_block_children<'a, R: Rt>(
     let brings = !later.is_empty();
     let reopened = ctx.env.open_list(list, later);
     let mut scope = scope.clone();
-    let mut children: LPooled<Vec<Node<R>>> = LPooled::take();
+    let mut children: LPooled<Vec<Node>> = LPooled::take();
     let mut catches: LPooled<Vec<usize>> = LPooled::take();
     if own_writers {
         let top = block_top(ctx, &scope);
         ctx.written.enter(&exprs, top);
     }
-    let statement = |ctx: &mut CompileCtx<R>, scope: &Scope, i: usize, e: &Expr| {
+    let statement = |ctx: &mut CompileCtx, scope: &Scope, i: usize, e: &Expr| {
         let at = StmtAt::Block { value: !module && i + 1 == n, last: i + 1 == n };
         let boundary = prune::Prune::boundary(ctx);
         let (node, next) = ctx.in_boundary(Some(&boundary), |ctx| {
@@ -1388,7 +1378,7 @@ pub(crate) fn compile_block_children<'a, R: Rt>(
     let declares = |(i, e): &(usize, &Expr)| {
         matches!(e.kind, ExprKind::TypeDef(_)) && (module || i + 1 < n)
     };
-    let mut types: SmallVec<[(usize, Node<R>); 4]> = SmallVec::new();
+    let mut types: SmallVec<[(usize, Node); 4]> = SmallVec::new();
     let mut waiting: SmallVec<[(usize, &Expr); 4]> =
         exprs.iter().copied().enumerate().filter(declares).collect();
     let declared = installed.and_then(|()| {
@@ -1454,7 +1444,7 @@ pub(crate) fn compile_block_children<'a, R: Rt>(
 /// a later statement of a block being compiled declares: the block declares
 /// it and has not yet, and no scope between declares it either. What the
 /// name means now is not what it will mean.
-pub(crate) fn later_typedef<R: Rt>(ctx: &CompileCtx<R>, tr: &TypeRef) -> bool {
+pub(crate) fn later_typedef(ctx: &CompileCtx, tr: &TypeRef) -> bool {
     let (1, Some(name)) = (Path::levels(&*tr.name), Path::basename(&*tr.name)) else {
         return false;
     };
@@ -1782,10 +1772,7 @@ impl Writes {
 
 /// Defer the names a type definition's body writes (`defer_unresolved_names`),
 /// once every name its statement list declares is registered.
-pub(crate) fn defer_typedef_names<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    n: &Node<R>,
-) -> Result<()> {
+pub(crate) fn defer_typedef_names(ctx: &mut CompileCtx, n: &Node) -> Result<()> {
     let NodeView::TypeDef(td) = n.view() else { return Ok(()) };
     let Some(def) = ctx
         .env
@@ -1834,14 +1821,14 @@ pub(crate) enum StmtAt {
 /// which a `catch` covers. In a block's value slot a declaration other
 /// than a `let` compiles as an expression, which refuses it; a dynamic
 /// module is an expression.
-pub(crate) fn compile_statement<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn compile_statement(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     e: &Expr,
     scope: &Scope,
     top_id: ExprId,
     at: StmtAt,
-) -> Result<(Node<R>, Scope)> {
+) -> Result<(Node, Scope)> {
     let predeclared = matches!(at, StmtAt::Block { .. });
     // an attribute decorates a computation; a declaration has none
     let declaration = match &e.kind {
@@ -1911,17 +1898,17 @@ pub(crate) fn compile_statement<R: Rt>(
 
 /// Update a run of independent statements in order, or forked where
 /// its site's plan says: the last statement's production.
-fn update_run<'a, R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    nodes: &'a mut [Node<R>],
+fn update_run<'a>(
+    ctx: &mut ExecCtx<'_>,
+    nodes: &'a mut [Node],
     site: &mut ForkSite,
 ) -> &'a TagValue {
     fork_point(ctx, nodes, site, update_in_order, |_, last| last)
 }
 
-fn update_in_order<'a, R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    nodes: &'a mut [Node<R>],
+fn update_in_order<'a>(
+    ctx: &mut ExecCtx<'_>,
+    nodes: &'a mut [Node],
     mut meter: Option<&mut Meter<'_>>,
 ) -> &'a TagValue {
     nodes
@@ -1946,8 +1933,7 @@ pub(crate) fn evaluation_order(
 /// How a node's check visits a child: `typecheck0`, or an instance's
 /// `typecheck0_instance`. A node whose check is the same either way
 /// writes it once over this.
-pub(crate) type Child<'a, R> =
-    dyn FnMut(&mut Node<R>, &mut CompileCtx<R>) -> Result<()> + 'a;
+pub(crate) type Child<'a> = dyn FnMut(&mut Node, &mut CompileCtx) -> Result<()> + 'a;
 
 /// The solver of the check by bounds this thread is running.
 pub(crate) fn solving<T>(f: impl FnOnce(&mut Solving) -> T) -> T {
@@ -1956,7 +1942,7 @@ pub(crate) fn solving<T>(f: impl FnOnce(&mut Solving) -> T) -> T {
 
 /// A statement's check result: its errors carry the statement, and in a
 /// module's body the module's origin.
-fn statement_result<R: Rt>(r: Result<()>, n: &Node<R>, module: bool) -> Result<()> {
+fn statement_result(r: Result<()>, n: &Node, module: bool) -> Result<()> {
     let r = wrap!(n, r);
     match module {
         // CR claude for claude: [readability/low] This adds a frame that prints as "in
@@ -1977,16 +1963,16 @@ fn statement_result<R: Rt>(r: Result<()>, n: &Node<R>, module: bool) -> Result<(
 /// Run `check` over each statement of `work` in its compile task, in
 /// parallel, and join the tasks in order: the first error in order is
 /// the body's.
-fn check_in_tasks<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    mut work: LPooled<Vec<(&mut Node<R>, CompileCtx<R>, TaskId)>>,
+fn check_in_tasks(
+    ctx: &mut CompileCtx,
+    mut work: LPooled<Vec<(&mut Node, CompileCtx, TaskId)>>,
     module: bool,
-    check: impl Fn(&mut Node<R>, &mut CompileCtx<R>) -> Result<()> + Sync,
+    check: impl Fn(&mut Node, &mut CompileCtx) -> Result<()> + Sync,
 ) -> Result<()> {
     let cx = TaskContext::current();
     let by_bounds = bounds::checking();
     let mut results: LPooled<Vec<(Result<()>, Option<bounds::Tasked>)>> = LPooled::take();
-    let check_task = |(n, task, id): &mut (&mut Node<R>, CompileCtx<R>, TaskId)| {
+    let check_task = |(n, task, id): &mut (&mut Node, CompileCtx, TaskId)| {
         let _cx = cx.clone().with_task(*id).enter();
         let (r, solved) = bounds::in_task(by_bounds, Keeps::All, || {
             task.run_task(|task| check(n, task))
@@ -2017,12 +2003,12 @@ fn check_in_tasks<R: Rt>(
 
 /// Run a typecheck `pass` over `nodes` in [`evaluation_order`]. A module
 /// body's errors also carry each statement's origin, the file it is in.
-pub(crate) fn typecheck_in_order<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    nodes: &mut [Node<R>],
+pub(crate) fn typecheck_in_order(
+    ctx: &mut CompileCtx,
+    nodes: &mut [Node],
     catches: &[usize],
     module: bool,
-    mut pass: impl FnMut(&mut Node<R>, &mut CompileCtx<R>) -> Result<()>,
+    mut pass: impl FnMut(&mut Node, &mut CompileCtx) -> Result<()>,
 ) -> Result<()> {
     for i in evaluation_order(nodes.len(), catches) {
         let n = &mut nodes[i];
@@ -2038,9 +2024,9 @@ pub(crate) fn typecheck_in_order<R: Rt>(
 /// interfaces (an impl a sibling's body adds undeclared is hidden from
 /// it, `Env::hidden_impls`), so no module's check reads another's. The
 /// tasks join in order; the first error in order is the block's.
-pub(crate) fn typecheck0_statements<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    nodes: &mut [Node<R>],
+pub(crate) fn typecheck0_statements(
+    ctx: &mut CompileCtx,
+    nodes: &mut [Node],
     catches: &[usize],
     module: bool,
 ) -> Result<()> {
@@ -2050,9 +2036,8 @@ pub(crate) fn typecheck0_statements<R: Rt>(
         }
     }
     let order: LPooled<Vec<usize>> = evaluation_order(nodes.len(), catches).collect();
-    let mut slots: LPooled<Vec<Option<&mut Node<R>>>> =
-        nodes.iter_mut().map(Some).collect();
-    let is_static_module = |n: &Option<&mut Node<R>>| {
+    let mut slots: LPooled<Vec<Option<&mut Node>>> = nodes.iter_mut().map(Some).collect();
+    let is_static_module = |n: &Option<&mut Node>| {
         n.as_deref().is_some_and(|n| match n.view() {
             NodeView::Module(m) => m.static_task().is_some(),
             _ => false,
@@ -2097,7 +2082,7 @@ pub(crate) fn typecheck0_statements<R: Rt>(
 }
 
 /// The scope of a module statement.
-fn module_path<R: Rt>(n: &Node<R>) -> Option<ModPath> {
+fn module_path(n: &Node) -> Option<ModPath> {
     match n.view() {
         NodeView::Module(m) => Some(m.scope.lexical.clone()),
         _ => None,
@@ -2114,14 +2099,14 @@ fn hide_siblings(
 }
 
 /// Check each module of a run in a compile task forked before any runs.
-fn typecheck0_modules<'a, R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    run: impl Iterator<Item = &'a mut Node<R>>,
+fn typecheck0_modules<'a>(
+    ctx: &mut CompileCtx,
+    run: impl Iterator<Item = &'a mut Node>,
     siblings: &[ModPath],
     module: bool,
 ) -> Result<()> {
-    let mut run: LPooled<Vec<&mut Node<R>>> = run.collect();
-    let mut work: LPooled<Vec<(&mut Node<R>, CompileCtx<R>, TaskId)>> =
+    let mut run: LPooled<Vec<&mut Node>> = run.collect();
+    let mut work: LPooled<Vec<(&mut Node, CompileCtx, TaskId)>> =
         run.iter_mut().map(|n| (&mut **n, ctx.fork(), current_task())).collect();
     for (n, task, _) in work.iter_mut() {
         let own = module_path(n).expect("a run is of modules");
@@ -2144,9 +2129,9 @@ fn typecheck0_modules<'a, R: Rt>(
 /// concurrently: one that changes a cell the program's compile created is
 /// a race. It is a compile epoch of its own: the caller keeps the arena
 /// with what the bind built.
-pub(crate) fn as_runtime_bind<R: Rt, T>(
-    ctx: &mut CompileCtx<R>,
-    f: impl FnOnce(&mut CompileCtx<R>) -> Result<T>,
+pub(crate) fn as_runtime_bind<T>(
+    ctx: &mut CompileCtx,
+    f: impl FnOnce(&mut CompileCtx) -> Result<T>,
 ) -> Result<(T, ArenaRef)> {
     let names = ctx.pending_names.len();
     let _task = InTask::enter(new_task());
@@ -2164,7 +2149,7 @@ pub(crate) fn as_runtime_bind<R: Rt, T>(
 }
 
 /// A statement's `typecheck1`.
-fn typecheck1_statement<R: Rt>(n: &mut Node<R>, ctx: &mut CompileCtx<R>) -> Result<()> {
+fn typecheck1_statement(n: &mut Node, ctx: &mut CompileCtx) -> Result<()> {
     n.typecheck1(ctx)
 }
 
@@ -2175,9 +2160,9 @@ fn typecheck1_statement<R: Rt>(n: &mut Node<R>, ctx: &mut CompileCtx<R>) -> Resu
 /// body's. A bind at run time elaborates them in order on its own
 /// thread: an activation's body is small, and waking the pool for it
 /// costs more than its work.
-pub(crate) fn typecheck1_statements<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    nodes: &mut [Node<R>],
+pub(crate) fn typecheck1_statements(
+    ctx: &mut CompileCtx,
+    nodes: &mut [Node],
     catches: &[usize],
     module: bool,
 ) -> Result<()> {
@@ -2185,9 +2170,8 @@ pub(crate) fn typecheck1_statements<R: Rt>(
     if order.len() < 2 || RUNTIME_BIND.get() {
         return typecheck_in_order(ctx, nodes, catches, module, typecheck1_statement);
     }
-    let mut slots: LPooled<Vec<Option<&mut Node<R>>>> =
-        nodes.iter_mut().map(Some).collect();
-    let work: LPooled<Vec<(&mut Node<R>, CompileCtx<R>, TaskId)>> = order
+    let mut slots: LPooled<Vec<Option<&mut Node>>> = nodes.iter_mut().map(Some).collect();
+    let work: LPooled<Vec<(&mut Node, CompileCtx, TaskId)>> = order
         .iter()
         .map(|i| {
             let n = slots[*i].take().expect("an order visits each once");
@@ -2197,16 +2181,16 @@ pub(crate) fn typecheck1_statements<R: Rt>(
     check_in_tasks(ctx, work, module, typecheck1_statement)
 }
 
-impl<R: Rt> Block<R> {
+impl Block {
     /// Whether a `catch` covers the block's value, its last child.
     pub(crate) fn value_is_caught(&self) -> bool {
         !self.catches.is_empty()
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let module = bool::decode(buf)?;
         let declared = Option::<ModPath>::decode(buf)?;
         let spec = Arc::new(Expr::decode(buf)?);
@@ -2217,10 +2201,10 @@ impl<R: Rt> Block<R> {
     }
 }
 
-impl<R: Rt> Block<R> {
+impl Block {
     /// Why the block has no value: its last statement's account, or,
     /// where it is what a seq lowered to, its machine's.
-    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a, R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
         cx.lets(self.children.iter());
         let machine = self.children.iter().find_map(|c| match c.view() {
             NodeView::SeqMachine(m) => Some(m),
@@ -2234,12 +2218,12 @@ impl<R: Rt> Block<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Block<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Block {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.children.iter().for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.children.iter_mut().for_each(f)
     }
 
@@ -2253,14 +2237,14 @@ impl<R: Rt> Update<R> for Block<R> {
         self.runs.image_encode(buf)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.delete(ctx));
         if let Some(scope) = &self.declared {
             ctx.env.unbind_lexical_under(scope);
         }
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         if self.catches.is_empty()
             && self.lets.is_none()
             && !Runs::forks(ctx, self.children.len())
@@ -2291,13 +2275,13 @@ impl<R: Rt> Update<R> for Block<R> {
         self.children.last().map(|n| n.typ()).unwrap_or(Type::BOTTOM)
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         typecheck0_statements(ctx, &mut self.children, &self.catches, self.module)
     }
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut lambda::InstanceTypes,
     ) -> Result<()> {
         typecheck_in_order(
@@ -2309,7 +2293,7 @@ impl<R: Rt> Update<R> for Block<R> {
         )
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         typecheck1_statements(ctx, &mut self.children, &self.catches, self.module)
     }
 
@@ -2317,7 +2301,7 @@ impl<R: Rt> Update<R> for Block<R> {
         &self.spec
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Block(self)
     }
 
@@ -2330,32 +2314,32 @@ impl<R: Rt> Update<R> for Block<R> {
         emit_block_node(cx, &self.children)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_each(ctx, self.children.iter_mut(), |n, _, ctx| fuse(n, ctx))?;
         Ok(None)
     }
 }
 
 #[derive(Debug)]
-pub struct StringInterpolate<R: Rt> {
+pub struct StringInterpolate {
     /// set by `sleep()`, taken by the next update
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub(crate) typs: Box<[Type]>,
-    pub args: Box<[Node<R>]>,
+    pub args: Box<[Node]>,
     resident: TagValue,
     pub(crate) fork: ForkSite,
 }
 
-impl<R: Rt> StringInterpolate<R> {
+impl StringInterpolate {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
         typs: Box<[Type]>,
-        args: Box<[Node<R>]>,
+        args: Box<[Node]>,
         fork: ForkSite,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -2368,9 +2352,9 @@ impl<R: Rt> StringInterpolate<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let typs = Vec::<Type>::decode(buf)?.into_boxed_slice();
@@ -2380,14 +2364,14 @@ impl<R: Rt> StringInterpolate<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         args: &[Expr],
-    ) -> Result<Node<R>> {
-        let args: Box<[Node<R>]> = args
+    ) -> Result<Node> {
+        let args: Box<[Node]> = args
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<_>>()?;
@@ -2397,12 +2381,12 @@ impl<R: Rt> StringInterpolate<R> {
     }
 }
 
-impl<R: Rt> Update<R> for StringInterpolate<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for StringInterpolate {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.args.iter().for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.args.iter_mut().for_each(f)
     }
 
@@ -2415,7 +2399,7 @@ impl<R: Rt> Update<R> for StringInterpolate<R> {
         self.fork.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         use std::fmt::Write;
         // rendered under the value-hook loan so a core `Display` impl on
         // an abstract part applies (`coretraits::with_display_hooks`)
@@ -2442,20 +2426,20 @@ impl<R: Rt> Update<R> for StringInterpolate<R> {
         &self.typ
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         for n in &mut self.args {
             n.sleep(ctx);
         }
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts(self.args.iter_mut(), ctx)
     }
 
     typed_by_row!(children);
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         for (i, a) in self.args.iter_mut().enumerate() {
             wrap!(a, a.typecheck1(ctx))?;
             // a cell still open at tc0 is bound by now
@@ -2464,7 +2448,7 @@ impl<R: Rt> Update<R> for StringInterpolate<R> {
         Ok(())
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::StringInterpolate(self)
     }
 
@@ -2483,9 +2467,9 @@ fn part_type(t: &Type) -> Type {
 }
 
 #[derive(Debug)]
-pub struct Connect<R: Rt> {
+pub struct Connect {
     pub(crate) spec: Arc<Expr>,
-    pub(super) node: Node<R>,
+    pub(super) node: Node,
     pub(crate) id: BindId,
 }
 
@@ -2534,15 +2518,15 @@ pub(crate) fn check_same_module_write(
     )
 }
 
-impl<R: Rt> Connect<R> {
-    fn with(spec: Arc<Expr>, node: Node<R>, id: BindId) -> Node<R> {
+impl Connect {
+    fn with(spec: Arc<Expr>, node: Node, id: BindId) -> Node {
         Node::new(Self { spec, node, id })
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let node = decode_node(ctx, buf)?;
         let id = BindId::decode(buf)?;
@@ -2550,14 +2534,14 @@ impl<R: Rt> Connect<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         name: &ModPath,
         value: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let id =
             match ctx.env.lookup_bind(&scope.lexical, name).map_err(|e| e.at(&spec))? {
                 None => bailat!(spec, "{name} is undefined"),
@@ -2586,12 +2570,12 @@ impl<R: Rt> Connect<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Connect<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Connect {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.node)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.node)
     }
 
@@ -2602,7 +2586,7 @@ impl<R: Rt> Update<R> for Connect<R> {
         self.id.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // only a fired RHS writes
         let tv = self.node.update(ctx);
         if tv.is_fired() {
@@ -2619,7 +2603,7 @@ impl<R: Rt> Update<R> for Connect<R> {
         Type::BOTTOM
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.node], ctx)
     }
 
@@ -2627,7 +2611,7 @@ impl<R: Rt> Update<R> for Connect<R> {
     // the check.
     typed_by_row!(source);
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Connect(self)
     }
 
@@ -3179,9 +3163,9 @@ pub enum WriteTarget {
 }
 
 #[derive(Debug)]
-pub struct ConnectDeref<R: Rt> {
+pub struct ConnectDeref {
     pub(crate) spec: Arc<Expr>,
-    pub(super) rhs: Node<R>,
+    pub(super) rhs: Node,
     pub(crate) src_id: BindId,
     /// The reference's cell; where it writes is resolved at each write,
     /// so a moving place writes where its key names then.
@@ -3195,8 +3179,8 @@ pub struct ConnectDeref<R: Rt> {
     slept: WakeBit,
 }
 
-impl<R: Rt> ConnectDeref<R> {
-    fn with(spec: Arc<Expr>, rhs: Node<R>, src_id: BindId, top_id: ExprId) -> Node<R> {
+impl ConnectDeref {
+    fn with(spec: Arc<Expr>, rhs: Node, src_id: BindId, top_id: ExprId) -> Node {
         Node::new(Self {
             spec,
             rhs,
@@ -3209,9 +3193,9 @@ impl<R: Rt> ConnectDeref<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let rhs = decode_node(ctx, buf)?;
         let src_id = BindId::decode(buf)?;
@@ -3222,14 +3206,14 @@ impl<R: Rt> ConnectDeref<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         name: &ModPath,
         value: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let src_id =
             match ctx.env.lookup_bind(&scope.lexical, name).map_err(|e| e.at(&spec))? {
                 None => bailat!(spec, "{name} is undefined"),
@@ -3257,12 +3241,12 @@ impl<R: Rt> ConnectDeref<R> {
     }
 }
 
-impl<R: Rt> Update<R> for ConnectDeref<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for ConnectDeref {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.rhs)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.rhs)
     }
 
@@ -3278,7 +3262,7 @@ impl<R: Rt> Update<R> for ConnectDeref<R> {
         self.top_id.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // a fired RHS writes; a write before the reference arrived lands at
         // its first target; a bottom RHS or address never writes
         // CR claude for eric: [bug/low] A write kept in `pending` because the reference
@@ -3386,18 +3370,18 @@ impl<R: Rt> Update<R> for ConnectDeref<R> {
         self.rhs.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let reader = ctx.late_reader(self.top_id);
         ctx.unref_reader(self.src_id, reader);
         self.rhs.delete(ctx)
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.rhs.sleep(ctx);
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.rhs], ctx)
     }
 
@@ -3405,18 +3389,18 @@ impl<R: Rt> Update<R> for ConnectDeref<R> {
     // the check.
     typed_by_row!(source);
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::ConnectDeref(self)
     }
 }
 
 #[derive(Debug)]
-pub struct TypeCast<R: Rt> {
+pub struct TypeCast {
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub target: Type,
-    pub n: Node<R>,
+    pub n: Node,
     /// The source can hold a reference: every value casts to the cast
     /// error. Known only once the source's type is, so the check refuses
     /// what it can see and an instance of a generic body fails here.
@@ -3425,15 +3409,15 @@ pub struct TypeCast<R: Rt> {
     resident: TagValue,
 }
 
-impl<R: Rt> TypeCast<R> {
+impl TypeCast {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
         target: Type,
-        n: Node<R>,
+        n: Node,
         src_ref: bool,
         check_keys: bool,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             spec,
@@ -3447,9 +3431,9 @@ impl<R: Rt> TypeCast<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let target = Type::decode(buf)?;
@@ -3460,14 +3444,14 @@ impl<R: Rt> TypeCast<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         expr: &Expr,
         typ: &Type,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = compile(ctx, flags, expr.clone(), scope, top_id)?;
         let target = typ.scope_refs(&scope.lexical);
         crate::warn_later_block_names(ctx, flags, &target)?;
@@ -3478,12 +3462,12 @@ impl<R: Rt> TypeCast<R> {
     }
 }
 
-impl<R: Rt> Update<R> for TypeCast<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for TypeCast {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.n)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.n)
     }
 
@@ -3495,7 +3479,7 @@ impl<R: Rt> Update<R> for TypeCast<R> {
         self.n.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.n.update(ctx);
         let tag = tv.tag();
         dense_gate!(self, tag, tag.is_bottom());
@@ -3540,16 +3524,16 @@ impl<R: Rt> Update<R> for TypeCast<R> {
         &self.typ
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.n.sleep(ctx);
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.n], ctx)
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx))?;
         if self.n.typ().holds_ref(&ctx.env) {
             bailat!(self.spec, "can't cast a reference")
@@ -3566,20 +3550,20 @@ impl<R: Rt> Update<R> for TypeCast<R> {
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut lambda::InstanceTypes,
     ) -> Result<()> {
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0_instance(ctx, types))
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.n, self.n.typecheck1(ctx))?;
         self.src_ref = self.n.typ().holds_ref(&ctx.env);
         self.check_keys = self.target.holds_abstract(&ctx.env);
         Ok(())
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::TypeCast(self)
     }
 
@@ -3600,26 +3584,26 @@ impl<R: Rt> Update<R> for TypeCast<R> {
 /// compile time, so a select unions it away and a field or argument
 /// carries the declared shape.
 #[derive(Debug)]
-pub struct Never<R: Rt> {
+pub struct Never {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub n: Box<[Node<R>]>,
+    pub n: Box<[Node]>,
 }
 
-impl<R: Rt> Never<R> {
-    fn with(spec: Arc<Expr>, typ: Type, n: Box<[Node<R>]>) -> Node<R> {
+impl Never {
+    fn with(spec: Arc<Expr>, typ: Type, n: Box<[Node]>) -> Node {
         Node::new(Self { spec, typ, n })
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         typ: &Option<Arc<Type>>,
         args: &[Expr],
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = args
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
@@ -3636,11 +3620,11 @@ impl<R: Rt> Never<R> {
     }
 }
 
-impl<R: Rt> Never<R> {
+impl Never {
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = decode_nodes(ctx, buf)?.into_boxed_slice();
@@ -3648,12 +3632,12 @@ impl<R: Rt> Never<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Never<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Never {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.n.iter().for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.n.iter_mut().for_each(f)
     }
 
@@ -3664,7 +3648,7 @@ impl<R: Rt> Update<R> for Never<R> {
         encode_nodes(&self.n, buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         for n in self.n.iter_mut() {
             n.update(ctx);
         }
@@ -3679,11 +3663,11 @@ impl<R: Rt> Update<R> for Never<R> {
         &self.typ
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts(self.n.iter_mut(), ctx)
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         defer_unresolved_names(ctx, &self.typ, &self.spec)?;
         // each application of a definition T names holds its parameter
         // bounds, as where a contains expands it
@@ -3708,30 +3692,30 @@ impl<R: Rt> Update<R> for Never<R> {
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut lambda::InstanceTypes,
     ) -> Result<()> {
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0_instance(ctx, types))
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Never(self)
     }
 }
 
 #[derive(Debug)]
-pub struct Any<R: Rt> {
+pub struct Any {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub n: Box<[Node<R>]>,
+    pub n: Box<[Node]>,
     resident: TagValue,
     /// The child whose production the resident is.
     from: Option<usize>,
     slept: WakeBit,
 }
 
-impl<R: Rt> Any<R> {
-    fn with(spec: Arc<Expr>, typ: Type, n: Box<[Node<R>]>) -> Node<R> {
+impl Any {
+    fn with(spec: Arc<Expr>, typ: Type, n: Box<[Node]>) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -3743,9 +3727,9 @@ impl<R: Rt> Any<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = decode_nodes(ctx, buf)?.into_boxed_slice();
@@ -3753,13 +3737,13 @@ impl<R: Rt> Any<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         args: &[Expr],
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = args
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
@@ -3768,12 +3752,12 @@ impl<R: Rt> Any<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Any<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Any {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.n.iter().for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.n.iter_mut().for_each(f)
     }
 
@@ -3784,7 +3768,7 @@ impl<R: Rt> Update<R> for Any<R> {
         encode_nodes(&self.n, buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // the first triggering value-bearing production wins; a
         // triggering bottom never beats one (`any(risky?, default)`); at a
         // wake, the child the resident came from standing bottom now
@@ -3833,18 +3817,18 @@ impl<R: Rt> Update<R> for Any<R> {
         &self.typ
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.n.iter_mut().for_each(|n| n.sleep(ctx))
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts(self.n.iter_mut(), ctx)
     }
 
     typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Any(self)
     }
 }
@@ -3883,9 +3867,9 @@ impl Payments {
         Self { id, sent: 0, pending: LPooled::take() }
     }
 
-    fn update<R: Rt>(
+    fn update(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         trigger: &TagValue,
         arg: Option<&Value>,
     ) -> Option<TagValue> {
@@ -3923,11 +3907,7 @@ impl Payments {
 impl Banking {
     /// A sample's banking: strict (`None`), one answer owed, or each paid
     /// through the variable `pay`, which the sample at `top_id` reads.
-    fn new<R: Rt>(
-        ctx: &mut CompileCtx<R>,
-        owed: Option<Option<BindId>>,
-        top_id: ExprId,
-    ) -> Self {
+    fn new(ctx: &mut CompileCtx, owed: Option<Option<BindId>>, top_id: ExprId) -> Self {
         match owed {
             None => Banking::Strict,
             Some(None) => Banking::One { owed: false },
@@ -3956,26 +3936,26 @@ pub(crate) enum Owed {
 }
 
 #[derive(Debug)]
-pub struct Sample<R: Rt> {
+pub struct Sample {
     pub(crate) spec: Arc<Expr>,
     banking: Banking,
     pub typ: Type,
     top_id: ExprId,
-    pub trigger: Node<R>,
-    pub arg: Held<R>,
+    pub trigger: Node,
+    pub arg: Held,
     resident: TagValue,
     slept: WakeBit,
 }
 
-impl<R: Rt> Sample<R> {
+impl Sample {
     fn with(
         spec: Arc<Expr>,
         banking: Banking,
         typ: Type,
         top_id: ExprId,
-        trigger: Node<R>,
-        arg: Held<R>,
-    ) -> Node<R> {
+        trigger: Node,
+        arg: Held,
+    ) -> Node {
         Node::new(Self {
             spec,
             banking,
@@ -3989,9 +3969,9 @@ impl<R: Rt> Sample<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let top_id = ExprId::decode(buf)?;
@@ -4002,7 +3982,7 @@ impl<R: Rt> Sample<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
@@ -4010,7 +3990,7 @@ impl<R: Rt> Sample<R> {
         lhs: &Arc<Expr>,
         rhs: &Arc<Expr>,
         owed: Option<Owed>,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let pay = owed.map(|owed| match owed {
             Owed::One => None,
             Owed::Each => Some(BindId::new()),
@@ -4031,10 +4011,10 @@ impl<R: Rt> Sample<R> {
     }
 }
 
-impl<R: Rt> Sample<R> {
+impl Sample {
     /// Why the sample has no value: its trigger has not fired, or what
     /// it samples has none. One a lowering wrote says nothing of itself.
-    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a, R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
         if explain::valued(&self.resident) {
             return;
         }
@@ -4054,13 +4034,13 @@ impl<R: Rt> Sample<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Sample<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Sample {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.trigger);
         f(&self.arg.node)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.trigger);
         f(&mut self.arg.node)
     }
@@ -4085,7 +4065,7 @@ impl<R: Rt> Update<R> for Sample<R> {
         self.arg.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // CR claude for claude: [bug/high] A sample's rebirth clears its bank and keeps
         // its last output: `resident` rides into the step's next run, so a step, or a
         // callee a step calls, whose `~` is not triggered in that run completes on the
@@ -4193,7 +4173,7 @@ impl<R: Rt> Update<R> for Sample<R> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(id) = self.pay_id() {
             ctx.release_var(id, self.top_id);
         }
@@ -4201,7 +4181,7 @@ impl<R: Rt> Update<R> for Sample<R> {
         self.trigger.delete(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         if let Banking::Each(pay) = &mut self.banking
             && pay.sent > 0
@@ -4215,7 +4195,7 @@ impl<R: Rt> Update<R> for Sample<R> {
         self.trigger.sleep(ctx);
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.trigger, &mut self.arg.node], ctx)
     }
 
@@ -4239,26 +4219,26 @@ impl<R: Rt> Update<R> for Sample<R> {
 
     typed_by_row!(children);
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Sample(self)
     }
 }
 
-impl<R: Rt> ExplicitParens<R> {
+impl ExplicitParens {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
     ) -> Result<()> {
         wrap!(self.n, child(&mut self.n, ctx))
     }
 }
 
-impl<R: Rt> StringInterpolate<R> {
+impl StringInterpolate {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
     ) -> Result<()> {
         for (i, a) in self.args.iter_mut().enumerate() {
             wrap!(a, child(a, ctx))?;
@@ -4268,11 +4248,11 @@ impl<R: Rt> StringInterpolate<R> {
     }
 }
 
-impl<R: Rt> Connect<R> {
+impl Connect {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.node, child(&mut self.node, ctx))?;
@@ -4409,11 +4389,11 @@ fn held_cells(held: &Type, out: &mut AHashMap<usize, TVar>) {
     out.retain(|_, tv| !tv.is_bound());
 }
 
-impl<R: Rt> ConnectDeref<R> {
+impl ConnectDeref {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.rhs, child(&mut self.rhs, ctx))?;
@@ -4430,21 +4410,21 @@ impl<R: Rt> ConnectDeref<R> {
     }
 }
 
-impl<R: Rt> TypeCast<R> {
+impl TypeCast {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
     ) -> Result<()> {
         Ok(wrap!(self.n, child(&mut self.n, ctx))?)
     }
 }
 
-impl<R: Rt> Never<R> {
+impl Never {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
     ) -> Result<()> {
         for n in self.n.iter_mut() {
             wrap!(n, child(n, ctx))?
@@ -4453,11 +4433,11 @@ impl<R: Rt> Never<R> {
     }
 }
 
-impl<R: Rt> Any<R> {
+impl Any {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
         check: bool,
     ) -> Result<()> {
         for n in self.n.iter_mut() {
@@ -4475,11 +4455,11 @@ impl<R: Rt> Any<R> {
     }
 }
 
-impl<R: Rt> Sample<R> {
+impl Sample {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut Child<'_>,
     ) -> Result<()> {
         wrap!(self.trigger, child(&mut self.trigger, ctx))?;
         wrap!(self.arg.node, child(&mut self.arg.node, ctx))?;

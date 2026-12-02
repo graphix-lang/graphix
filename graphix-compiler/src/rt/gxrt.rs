@@ -1,13 +1,13 @@
-use ahash::AHashMap;
-use chrono::prelude::*;
-use futures::{FutureExt, channel::mpsc, stream::SelectAll};
-use graphix_compiler::{
-    BindId, CustomBuiltinType, ExecState, Rt, TagValue,
+use crate::{
+    BindId, CustomBuiltinType, ExecState, TagValue,
     branch::{Var, VarAliases},
     expr::{Expr, ExprId},
     node::place::{Path, RefPath, VarUpdate},
     prune::Reader,
 };
+use ahash::AHashMap;
+use chrono::prelude::*;
+use futures::{FutureExt, channel::mpsc, stream::SelectAll};
 use netidx_value::Value;
 use nohash::{IntMap, IntSet};
 use poolshark::global::GPooled;
@@ -19,7 +19,7 @@ use tokio::{
 };
 use triomphe::Arc;
 
-graphix_compiler::dbg_flag!(
+crate::dbg_flag!(
     /// `GRAPHIX_DBG_VARS=1` prints every runtime variable event:
     /// `REF_VAR`/`UNREF_VAR` (wake-interest refcounts), `SET_VAR` (queued
     /// cross-cycle writes) and `NOTIFY_SET` (same-cycle bind delivery).
@@ -35,7 +35,7 @@ pub(super) enum Via {
     /// A task's or a watch's reply, dropped when nothing references its
     /// variable any more.
     Reply,
-    /// A level's write ([`Rt::set_level`]): a later one replaces it while
+    /// A level's write ([`GXRt::set_level`]): a later one replaces it while
     /// it waits.
     Level,
     /// A member of a set that lands in one cycle (`set_many`, a
@@ -335,7 +335,7 @@ impl Readers {
 #[derive(Debug)]
 pub struct GXRt {
     /// The (production, cycle-stamp) of every bound variable's last
-    /// delivery; the cross-cycle read is [`Rt::store`].
+    /// delivery; the cross-cycle read is [`GXRt::store`].
     pub(super) store: IntMap<BindId, (TagValue, u64)>,
     /// Bumped after each cycle's nodes ran; also the trace
     /// recorder's cycle number.
@@ -344,7 +344,7 @@ pub struct GXRt {
     /// around the read) and how many times each reads it.
     pub(super) by_ref: IntMap<BindId, Readers>,
     pub(super) var_updates: Waiting<VarUpdate>,
-    /// The place each place-reference cell stands for (`Rt::set_ref_path`).
+    /// The place each place-reference cell stands for (`GXRt::set_ref_path`).
     pub(super) ref_paths: IntMap<BindId, RefPath>,
     pub(super) custom_updates: Waiting<Box<dyn CustomBuiltinType>>,
     pub(super) tasks: JoinSet<(BindId, Value)>,
@@ -361,11 +361,11 @@ pub struct GXRt {
     /// Whether a root is being updated: what it fires goes in `produced`.
     pub(super) running: bool,
     /// The variables the root being updated fired that a reader in
-    /// another root reads ([`Rt::produced`]).
+    /// another root reads ([`GXRt::produced`]).
     pub(super) produced: Vec<BindId>,
     /// The fires to deliver next cycle to readers that met them late.
     pub(super) late: Vec<(BindId, TagValue, Reader)>,
-    /// The bindings that are another's variable ([`Rt::var_aliases`]): the
+    /// The bindings that are another's variable ([`GXRt::var_aliases`]): the
     /// compile's joins.
     pub(super) aliases: VarAliases,
     /// The readers registered through each binding in `aliases`, which
@@ -403,7 +403,7 @@ impl GXRt {
     }
 
     /// An execution state over a new runtime.
-    pub fn new_state() -> anyhow::Result<ExecState<Self>> {
+    pub fn new_state() -> anyhow::Result<ExecState> {
         ExecState::new(Self::new())
     }
 
@@ -448,16 +448,24 @@ impl Default for GXRt {
     }
 }
 
-impl Rt for GXRt {
-    fn store_get(&self, var: Var) -> Option<&(TagValue, u64)> {
+impl GXRt {
+    pub fn store_get(&self, var: Var) -> Option<&(TagValue, u64)> {
         self.store.get(&var.id())
     }
 
-    fn var_aliases(&self) -> &VarAliases {
+    pub fn store_value(&self, var: Var) -> Option<Value> {
+        crate::branch::stored_value(self.store_get(var))
+    }
+
+    pub fn var_aliases(&self) -> &VarAliases {
         &self.aliases
     }
 
-    fn set_var_aliases(&mut self, aliases: VarAliases) {
+    pub fn var_of(&self, id: BindId) -> Var {
+        self.var_aliases().var_of(id)
+    }
+
+    pub fn set_var_aliases(&mut self, aliases: VarAliases) {
         let Self { aliases: held, alias_reads, by_ref, late, var_updates, .. } = self;
         if aliases.older_than(held) {
             return;
@@ -486,15 +494,20 @@ impl Rt for GXRt {
         *held = aliases
     }
 
-    fn store_insert(&mut self, var: Var, tv: TagValue) {
+    pub fn store_insert(&mut self, var: Var, tv: TagValue) {
         self.store.insert(var.id(), (tv, self.cycle));
     }
 
-    fn store_remove(&mut self, var: Var) {
+    pub fn store_insert_standing(&mut self, var: Var, tv: TagValue) {
+        let stamp = crate::branch::standing_stamp(self.store_get(var), self.cycle());
+        self.store_put(var, Some((tv, stamp)))
+    }
+
+    pub fn store_remove(&mut self, var: Var) {
         self.store.remove(&var.id());
     }
 
-    fn forget_writes(&mut self, id: BindId) {
+    pub fn forget_writes(&mut self, id: BindId) {
         match self.aliases.var(id) {
             var if var == id => {
                 self.var_updates.forget(&id);
@@ -504,7 +517,7 @@ impl Rt for GXRt {
         }
     }
 
-    fn store_put(&mut self, var: Var, entry: Option<(TagValue, u64)>) {
+    pub fn store_put(&mut self, var: Var, entry: Option<(TagValue, u64)>) {
         let id = var.id();
         match entry {
             None => self.store.remove(&id),
@@ -512,11 +525,11 @@ impl Rt for GXRt {
         };
     }
 
-    fn cycle(&self) -> u64 {
+    pub fn cycle(&self) -> u64 {
         self.cycle
     }
 
-    fn set_timer(&mut self, id: BindId, timeout: Duration) {
+    pub fn set_timer(&mut self, id: BindId, timeout: Duration) {
         let h = self.tasks.spawn(
             time::sleep(timeout)
                 .map(move |()| (id, Value::DateTime(Arc::new(Utc::now())))),
@@ -524,13 +537,13 @@ impl Rt for GXRt {
         self.timers.insert(id, h);
     }
 
-    fn cancel_timer(&mut self, id: BindId) {
+    pub fn cancel_timer(&mut self, id: BindId) {
         if let Some(h) = self.timers.remove(&id) {
             h.abort();
         }
     }
 
-    fn ref_var(&mut self, id: BindId, ref_by: Reader) {
+    pub fn ref_var(&mut self, id: BindId, ref_by: Reader) {
         if dbg_vars() {
             eprintln!("REF_VAR {id:?} by {ref_by:?}");
         }
@@ -541,13 +554,13 @@ impl Rt for GXRt {
         self.by_ref.entry(var).or_default().add(ref_by, 1)
     }
 
-    fn readers(&self, var: Var, f: &mut dyn FnMut(&Reader)) {
+    pub fn readers(&self, var: Var, f: &mut dyn FnMut(&Reader)) {
         if let Some(readers) = self.by_ref.get(&var.id()) {
             readers.iter().for_each(|(r, _)| f(r))
         }
     }
 
-    fn unref_var(&mut self, id: BindId, ref_by: Reader) {
+    pub fn unref_var(&mut self, id: BindId, ref_by: Reader) {
         if dbg_vars() {
             eprintln!("UNREF_VAR {id:?} by {ref_by:?}");
         }
@@ -575,7 +588,7 @@ impl Rt for GXRt {
         }
     }
 
-    fn set_var(&mut self, id: BindId, value: Value) {
+    pub fn set_var(&mut self, id: BindId, value: Value) {
         if dbg_vars() {
             eprintln!("SET_VAR {id:?} = {value}");
         }
@@ -583,11 +596,11 @@ impl Rt for GXRt {
         self.var_updates.push_from(var, id, VarUpdate::Set(value), Via::Write);
     }
 
-    fn waiting_writes(&self, id: &BindId) -> usize {
+    pub fn waiting_writes(&self, id: &BindId) -> usize {
         self.var_updates.waiting(&self.aliases.var(*id))
     }
 
-    fn set_level(&mut self, id: BindId, value: Value) {
+    pub fn set_level(&mut self, id: BindId, value: Value) {
         if dbg_vars() {
             eprintln!("SET_LEVEL {id:?} = {value}");
         }
@@ -595,7 +608,13 @@ impl Rt for GXRt {
         self.var_updates.push_level(var, id, VarUpdate::Set(value), |_| true);
     }
 
-    fn patch_var(&mut self, id: BindId, path: Path, value: Value, w: Option<Arc<Expr>>) {
+    pub fn patch_var(
+        &mut self,
+        id: BindId,
+        path: Path,
+        value: Value,
+        w: Option<Arc<Expr>>,
+    ) {
         if dbg_vars() {
             eprintln!("PATCH_VAR {id:?} {path:?} = {value}");
         }
@@ -603,7 +622,7 @@ impl Rt for GXRt {
         self.var_updates.push_from(var, id, VarUpdate::Patch(path, value, w), Via::Write);
     }
 
-    fn patch_level(&mut self, id: BindId, path: Path, value: Value) {
+    pub fn patch_level(&mut self, id: BindId, path: Path, value: Value) {
         if dbg_vars() {
             eprintln!("PATCH_LEVEL {id:?} {path:?} = {value}");
         }
@@ -614,19 +633,19 @@ impl Rt for GXRt {
         self.var_updates.push_level(var, id, update, same);
     }
 
-    fn set_ref_path(&mut self, cell: BindId, to: RefPath) {
+    pub fn set_ref_path(&mut self, cell: BindId, to: RefPath) {
         self.ref_paths.insert(cell, to);
     }
 
-    fn ref_path(&self, cell: &BindId) -> Option<&RefPath> {
+    pub fn ref_path(&self, cell: &BindId) -> Option<&RefPath> {
         self.ref_paths.get(cell)
     }
 
-    fn clear_ref_path(&mut self, cell: &BindId) {
+    pub fn clear_ref_path(&mut self, cell: &BindId) {
         self.ref_paths.remove(cell);
     }
 
-    fn notify_set(&mut self, var: Var) {
+    pub fn notify_set(&mut self, var: Var) {
         let id = var.id();
         if dbg_vars() {
             eprintln!("NOTIFY_SET {id:?} -> {:?}", self.by_ref.get(&id));
@@ -638,17 +657,17 @@ impl Rt for GXRt {
         }
     }
 
-    fn late(&mut self, var: Var, tv: TagValue, reader: Reader) {
+    pub fn late(&mut self, var: Var, tv: TagValue, reader: Reader) {
         self.late.push((var.id(), tv, reader))
     }
 
-    fn produced(&mut self, var: Var) {
+    pub fn produced(&mut self, var: Var) {
         if self.running {
             self.produced.push(var.id())
         }
     }
 
-    fn spawn<
+    pub fn spawn<
         F: Future<Output = (BindId, Box<dyn CustomBuiltinType>)> + Send + 'static,
     >(
         &mut self,
@@ -657,18 +676,21 @@ impl Rt for GXRt {
         self.custom_tasks.spawn(f);
     }
 
-    fn spawn_var<F: Future<Output = (BindId, Value)> + Send + 'static>(&mut self, f: F) {
+    pub fn spawn_var<F: Future<Output = (BindId, Value)> + Send + 'static>(
+        &mut self,
+        f: F,
+    ) {
         self.tasks.spawn(f);
     }
 
-    fn watch(
+    pub fn watch(
         &mut self,
         s: mpsc::Receiver<GPooled<Vec<(BindId, Box<dyn CustomBuiltinType>)>>>,
     ) {
         self.watches.push(s)
     }
 
-    fn watch_var(&mut self, s: mpsc::Receiver<GPooled<Vec<(BindId, Value)>>>) {
+    pub fn watch_var(&mut self, s: mpsc::Receiver<GPooled<Vec<(BindId, Value)>>>) {
         self.var_watches.push(s)
     }
 }

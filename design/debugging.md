@@ -51,7 +51,7 @@ or read it with env_mode as GRAPHIX_PRUNE is read. Found by reading; not run.
 | `GRAPHIX_DBG_INVOKE=1` | each fused-kernel invocation with per-input fired/present |
 | `GRAPHIX_DBG_REGION=1` / `_FREEZE=1` | fused-region input wiring / freeze outcomes |
 | `GRAPHIX_DUMP_CLIF=1` | every linked function's CLIF, at link in join order (`u0:N` = helper registration order in `emit_helpers.rs`) |
-| `GRAPHIX_DBG_VARS=1` | runtime variable events (ref/unref, set, same-cycle notify) — graphix-rt |
+| `GRAPHIX_DBG_VARS=1` | runtime variable events (ref/unref, set, same-cycle notify) — `graphix_compiler::rt` |
 | `GRAPHIX_DBG_PERF=1` | interp lazy-bind phase counters every 250ms |
 | `GRAPHIX_PROFILE=1` | nested compiler phase accounting per root (`bench/profile.py` reads it; `design/jit_startup.md`) |
 | `GRAPHIX_PROFILE_INSTANCES=1` | with `GRAPHIX_PROFILE`, per-instance construction/check costs (`bench/instances.py`) |

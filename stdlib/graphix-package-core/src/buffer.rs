@@ -1,7 +1,7 @@
 use ::bytes::{BufMut, Bytes, BytesMut};
 use arcstr::ArcStr;
 use compact_str::format_compact;
-use graphix_compiler::{BindId, ExecCtx, Rt, effects::Effect, errf, rep};
+use graphix_compiler::{BindId, ExecCtx, effects::Effect, errf, rep};
 use graphix_derive::builtin;
 use netidx_derive::IntoValue;
 use netidx_value::{PBytes, ValArray, Value};
@@ -165,11 +165,7 @@ fn reference(r: &Value) -> Result<BindId, Value> {
 impl<'a> Decoder<'a> {
     /// The length a reference holds: this pass's write first, else the
     /// store; `None` when it has not arrived.
-    fn len<R: Rt>(
-        &self,
-        ctx: &ExecCtx<'_, R>,
-        r: &Value,
-    ) -> Result<Option<usize>, Value> {
+    fn len(&self, ctx: &ExecCtx<'_>, r: &Value) -> Result<Option<usize>, Value> {
         let Some(target) = ctx.write_target(reference(r)?) else { return Ok(None) };
         let written =
             self.written.iter().rev().find(|(_, t, _)| t.as_ref() == Some(&target));
@@ -210,20 +206,15 @@ impl<'a> Decoder<'a> {
     }
 
     /// A write through `r`, to where `*r <- v` would land.
-    fn put<R: Rt>(
-        &mut self,
-        ctx: &ExecCtx<'_, R>,
-        r: &Value,
-        v: Value,
-    ) -> Result<(), Value> {
+    fn put(&mut self, ctx: &ExecCtx<'_>, r: &Value, v: Value) -> Result<(), Value> {
         let r = reference(r)?;
         self.written.push((r, ctx.write_target(r), v));
         Ok(())
     }
 
-    fn fixed<const N: usize, R: Rt>(
+    fn fixed<const N: usize>(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         r: &Value,
         from: fn([u8; N]) -> Value,
     ) -> Result<(), Value> {
@@ -241,9 +232,9 @@ impl<'a> Decoder<'a> {
 
     /// Decode one spec element: `Ok(None)` when a length it needs has
     /// not arrived.
-    fn element<R: Rt>(
+    fn element(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         tag: &str,
         a: &[Value],
     ) -> Result<Option<()>, Value> {
@@ -306,26 +297,22 @@ impl<'a> Decoder<'a> {
 pub(crate) struct DecodeEv;
 crate::unit_image_state!(DecodeEv);
 
-impl<R: Rt> EvalCached<R> for DecodeEv {
+impl EvalCached for DecodeEv {
     const EFFECT: Effect = Effect::Io(None);
     const NAME: &str = crate::sig::core_buffer_decode::NAME;
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         decode(ctx, from, true)
     }
 
-    fn quiet(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn quiet(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         decode(ctx, from, false)
     }
 }
 
 /// Decode `from`'s buffer by its spec, and when `commit`, write what the
 /// whole spec decoded to its references.
-fn decode<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    from: &CachedVals,
-    commit: bool,
-) -> Option<Value> {
+fn decode(ctx: &mut ExecCtx<'_>, from: &CachedVals, commit: bool) -> Option<Value> {
     use crate::sig::core_buffer_decode::index as a;
     let buf = from.get::<Bytes>(a::buf)?;
     let mut d = Decoder { buf: &buf, pos: 0, written: Default::default() };

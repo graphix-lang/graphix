@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::expr::ExprId;
+use graphix_compiler::rt::{CallableId, GXEvent, GXHandle};
 use graphix_package_core::testing::{self, Fixture, find_bind_id};
-use graphix_rt::{CallableId, GXEvent, GXHandle};
 use iced_core::{Event, Point, Size, clipboard, keyboard, mouse, window};
 use iced_runtime::user_interface;
 use iced_wgpu::{

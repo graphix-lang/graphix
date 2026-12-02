@@ -25,13 +25,12 @@ and pump the main-thread queue from `main`:
 use anyhow::Result;
 use graphix_compiler::expr::Load;
 use graphix_package::MainThreadHandle;
-use graphix_rt::NoExt;
 use graphix_shell::{Mode, ShellBuilder};
 use std::path::PathBuf;
 
 // the exit code a script asked for with `sys::exit`, if any
 async fn tokio_main(run_on_main: MainThreadHandle) -> Result<Option<i32>> {
-    ShellBuilder::<NoExt>::default()
+    ShellBuilder::default()
         .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
         .no_init(true)
         .build()?
@@ -83,7 +82,7 @@ use graphix_package_core::NetConfig;
 use netidx::publisher::DesiredAuth;
 
 let config = netidx::config::Config::load_default()?;
-ShellBuilder::<NoExt>::default()
+ShellBuilder::default()
     .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
     .setup_context(Box::new(move |ctx| {
         ctx.libstate.set(NetConfig::Config {
@@ -121,7 +120,7 @@ fn my_modules() -> ResolverRef {
     ]))
 }
 
-ShellBuilder::<NoExt>::default()
+ShellBuilder::default()
     .module_resolvers(vec![my_modules()])
     .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
     .build()?
@@ -154,7 +153,7 @@ You can build a REPL with pre-loaded modules by setting the mode to
 `Mode::Repl`:
 
 ```rust
-ShellBuilder::<NoExt>::default()
+ShellBuilder::default()
     .module_resolvers(vec![my_modules()])
     .mode(Mode::Repl)
     .build()?
@@ -172,7 +171,7 @@ You can enable or disable compiler flags:
 ```rust
 use graphix_compiler::CFlag;
 
-ShellBuilder::<NoExt>::default()
+ShellBuilder::default()
     .enable_flags(CFlag::WarnUnhandled | CFlag::WarningsAreErrors)
     .mode(Mode::Repl)
     // ...

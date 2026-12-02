@@ -153,7 +153,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_completion_describes_a_binding_as_a_hover_does() -> anyhow::Result<()> {
         use super::BComplete;
-        use graphix_rt::{GXConfig, GXRt};
+        use graphix_compiler::rt::{GXConfig, GXRt};
         use reedline::Completer;
         use tokio::sync::mpsc;
         let mut ctx = GXRt::new_state()?;

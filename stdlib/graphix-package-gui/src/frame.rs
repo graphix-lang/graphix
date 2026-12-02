@@ -6,7 +6,7 @@ use crate::{
     theme::{GraphixTheme, with_view_theme},
     widgets::{GuiW, Message, Renderer, WidgetOp, menu_bar_widget::with_text_focus},
 };
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use iced_core::{
     Event, Rectangle, Size,
     clipboard::Clipboard,

@@ -3,8 +3,8 @@ use super::{
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use graphix_compiler::rt::{GXHandle, Ref, TRef};
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXHandle, Ref, TRef};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -160,7 +160,7 @@ impl ShapeV {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         background_color: Option<ColorV>,
         marker: Option<MarkerV>,

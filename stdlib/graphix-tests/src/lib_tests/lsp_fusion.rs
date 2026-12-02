@@ -4,8 +4,8 @@
 use anyhow::Result;
 use arcstr::literal;
 use graphix_compiler::expr::Load;
+use graphix_compiler::rt::GXEvent;
 use graphix_package_core::testing::{TestCtx, config};
-use graphix_rt::GXEvent;
 use poolshark::global::GPooled;
 use tokio::sync::mpsc;
 

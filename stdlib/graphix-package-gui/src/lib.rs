@@ -4,13 +4,13 @@
 )]
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use graphix_compiler::rt::{CompExp, GXHandle};
 use graphix_compiler::{
     env::Env,
     expr::ExprId,
     typ::{Mutability, Type},
 };
 use graphix_package::{CustomDisplay, Stop};
-use graphix_rt::{CompExp, GXHandle};
 use log::error;
 use netidx::publisher::Value;
 use tokio::sync::oneshot;

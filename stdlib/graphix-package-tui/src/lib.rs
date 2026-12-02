@@ -19,8 +19,9 @@ use crossterm::{
 };
 use futures::{SinkExt, StreamExt, channel::mpsc};
 use gauge::GaugeW;
+use graphix_compiler::rt::{CompExp, GXHandle, TRef, reconcile};
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue,
+    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue,
     effects::Effect,
     env::Env,
     errf,
@@ -33,7 +34,6 @@ use graphix_package::{CustomDisplay, Ended, Stop};
 use graphix_package_core::{
     CachedArgsAsync, CachedVals, EvalCachedAsync, ImageState, seam_tick,
 };
-use graphix_rt::{CompExp, GXHandle, TRef, reconcile};
 use graphix_types::stack::{StackGuarded, ensure_sufficient};
 use input_handler::{InputHandlerW, event_to_value};
 use layout::LayoutW;
@@ -549,7 +549,7 @@ impl TuiWidget for EmptyW {
 /// A widget the struct field `name` refers to, rebuilt when the
 /// reference changes.
 struct ChildW {
-    r: graphix_rt::Ref,
+    r: graphix_compiler::rt::Ref,
     w: TuiW,
 }
 
@@ -587,7 +587,7 @@ impl ChildW {
 /// Where a widget tells the program the size its content draws in: the
 /// struct field `size`, written when the size changes.
 struct SizeReport {
-    r: Option<graphix_rt::Ref>,
+    r: Option<graphix_compiler::rt::Ref>,
     last: Option<SizeV>,
 }
 
@@ -771,7 +771,7 @@ impl EvalCachedAsync for SuspendEv {
 
     const NAME: &str = crate::sig::tui_suspend::NAME;
 
-    fn attach<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn attach(&mut self, ctx: &mut ExecCtx<'_>) {
         if self.control.is_none() {
             self.control = Some(ctx.libstate.get_or_default::<TuiControl>().clone());
         }
@@ -824,10 +824,7 @@ impl ImageState for SuspendEv {
         Ok(())
     }
 
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        _buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, _buf: &mut &[u8]) -> Result<Self, PackError> {
         let mut this = Self::default();
         this.attach(ctx);
         Ok(this)
@@ -839,36 +836,36 @@ type SuspendB = CachedArgsAsync<SuspendEv>;
 #[derive(Debug)]
 struct Exit;
 
-impl<R: Rt> BuiltIn<R> for Exit {
+impl BuiltIn for Exit {
     const EFFECT: Effect = Effect::Io(None);
     const NAME: &str = crate::sig::tui_exit::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self))
     }
 }
 
-impl<R: Rt> Apply<R> for Exit {
+impl Apply for Exit {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         if let Some(n) = from.get_mut(crate::sig::tui_exit::index::trigger)
             && seam_tick(n.update(ctx)).is_some()
         {
@@ -877,7 +874,7 @@ impl<R: Rt> Apply<R> for Exit {
         TagValue::phantom_ref()
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 struct Tui {

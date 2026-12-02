@@ -5,7 +5,7 @@
 
 use super::{VarRead, read_var};
 use crate::{
-    BindId, Event, ExecCtx, Refs, Rt, TagValue, View,
+    BindId, Event, ExecCtx, Refs, TagValue, View,
     branch::Prior,
     env::Env,
     prune::{BoundaryRef, Reader},
@@ -31,7 +31,7 @@ pub(crate) fn asleep_since(cycle: u64, sleep: impl FnOnce()) {
 
 /// The cycle the body being put to sleep stopped running in: this one,
 /// unless it is slept late ([`asleep_since`]).
-pub(crate) fn stopped<R: Rt>(ctx: &ExecCtx<'_, R>) -> u64 {
+pub(crate) fn stopped(ctx: &ExecCtx<'_>) -> u64 {
     STOPPED.get().unwrap_or_else(|| ctx.rt.cycle())
 }
 
@@ -98,9 +98,9 @@ impl CatchUp {
 
 /// Run `f`, the evaluation of a body: a body is driven by its binds, so
 /// the catch-up scope around it owes what it learns as it runs nothing.
-pub(crate) fn in_body<R: Rt, T>(
-    ctx: &mut ExecCtx<'_, R>,
-    f: impl FnOnce(&mut ExecCtx<'_, R>) -> T,
+pub(crate) fn in_body<T>(
+    ctx: &mut ExecCtx<'_>,
+    f: impl FnOnce(&mut ExecCtx<'_>) -> T,
 ) -> T {
     let outer = match &ctx.catch_up {
         Some(outer) if ctx.event.init() => outer.clone(),
@@ -132,10 +132,7 @@ pub(crate) struct FreshFrame {
 
 impl FreshFrame {
     /// Open the frame around the update of the call `fill` collects.
-    pub(crate) fn open<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        fill: impl FnOnce(&mut Refs),
-    ) -> Self {
+    pub(crate) fn open(ctx: &mut ExecCtx<'_>, fill: impl FnOnce(&mut Refs)) -> Self {
         let scope = CatchUp {
             unseen: 0,
             tracked: Arc::default(),
@@ -151,14 +148,14 @@ impl FreshFrame {
     }
 
     /// Close the frame once the call has updated.
-    pub(crate) fn close<R: Rt>(self, ctx: &mut ExecCtx<'_, R>) {
+    pub(crate) fn close(self, ctx: &mut ExecCtx<'_>) {
         TrackedFires::restore(ctx.event, self.injected);
         ctx.catch_up = self.outer;
     }
 }
 
 /// Whether the evaluation runs inside a call a seq step issues.
-pub(crate) fn in_fresh_frame<R: Rt>(ctx: &ExecCtx<'_, R>) -> bool {
+pub(crate) fn in_fresh_frame(ctx: &ExecCtx<'_>) -> bool {
     let mut scope = ctx.catch_up.as_deref();
     while let Some(s) = scope {
         if s.fresh {
@@ -174,7 +171,7 @@ pub(crate) fn in_fresh_frame<R: Rt>(ctx: &ExecCtx<'_, R>) -> bool {
 /// What a wake stood again ([`crate::Tag::moved`]) is stamped as a write
 /// is, and is one to a step: the stand replaced the entry of whatever
 /// fire the step missed.
-pub(crate) fn owed<R: Rt>(ctx: &ExecCtx<'_, R>, id: &BindId) -> bool {
+pub(crate) fn owed(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
     let Some(scope) = &ctx.catch_up else { return false };
     ctx.event
         .variables
@@ -191,7 +188,7 @@ pub(crate) fn owed<R: Rt>(ctx: &ExecCtx<'_, R>, id: &BindId) -> bool {
 /// stands may have changed since the body last ran, so what it computes
 /// from it moved ([`crate::Tag::moved`]).
 #[inline]
-pub(crate) fn resumes<R: Rt>(ctx: &ExecCtx<'_, R>) -> bool {
+pub(crate) fn resumes(ctx: &ExecCtx<'_>) -> bool {
     ctx.event.view == View::Wake
 }
 
@@ -200,8 +197,8 @@ pub(crate) fn resumes<R: Rt>(ctx: &ExecCtx<'_, R>) -> bool {
 /// again (a `let` republished at its wake) is no write, so the stamp of
 /// its last one says whether the reader slept through it or is owed it.
 #[inline]
-pub(crate) fn stands_since<R: Rt>(
-    ctx: &ExecCtx<'_, R>,
+pub(crate) fn stands_since(
+    ctx: &ExecCtx<'_>,
     id: &BindId,
     delivered: &TagValue,
 ) -> Option<u64> {
@@ -215,8 +212,8 @@ pub(crate) fn stands_since<R: Rt>(
 
 /// Deliver, fired at its standing value, each input `fill` names that the
 /// catch-up scope owes; the deliveries are for [`TrackedFires::restore`].
-pub(crate) fn deliver_owed<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn deliver_owed(
+    ctx: &mut ExecCtx<'_>,
     fill: impl FnOnce(&mut Refs),
 ) -> Injected {
     let mut injected = Injected::new();
@@ -237,11 +234,7 @@ pub(crate) fn deliver_owed<R: Rt>(
 /// `injected`, unless it fires live this cycle (a live fire delivers
 /// itself), is bottom (a bottom input is bottom at the wake) or never
 /// delivered.
-pub(crate) fn inject<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    id: BindId,
-    injected: &mut Injected,
-) {
+pub(crate) fn inject(ctx: &mut ExecCtx<'_>, id: BindId, injected: &mut Injected) {
     let v = match read_var(ctx, &id) {
         Some(VarRead::Delivered(tv)) if tv.tag().triggers() => return,
         Some(VarRead::Delivered(tv) | VarRead::Standing((tv, _)))
@@ -311,7 +304,7 @@ pub(crate) struct Opened {
 }
 
 /// Whether `id` is delivered fired this cycle.
-fn fires<R: Rt>(ctx: &ExecCtx<'_, R>, id: &BindId) -> bool {
+fn fires(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
     matches!(
         read_var(ctx, id),
         Some(VarRead::Delivered(tv)) if super::delivered_view(ctx.event, tv).is_fired()
@@ -494,9 +487,9 @@ impl TrackedFires {
     /// it learned as it ran joins them as it stands. Any other input
     /// that joins them, written since the arm woke, the arm read as it
     /// ran: it consumes its fire.
-    pub(crate) fn deselect<R: Rt>(
+    pub(crate) fn deselect(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         i: usize,
         fill: impl FnOnce(&mut Refs),
     ) {
@@ -554,9 +547,9 @@ impl TrackedFires {
     /// learns it read as it stood, so a fire of it from before stays
     /// owed, and one delivered this cycle it read; an input it reads no
     /// more is not its own from this cycle on.
-    pub(crate) fn evaluated<R: Rt>(
+    pub(crate) fn evaluated(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         i: usize,
         changed: bool,
         fill: impl Fn(&mut Refs),
@@ -624,7 +617,7 @@ impl TrackedFires {
     /// Record this cycle's sound fires of tracked inputs. Runs before
     /// routing, so the taken arm consumes same-cycle fires immediately
     /// and no-arm cycles accumulate them for a future waker.
-    pub(crate) fn observe<R: Rt>(&mut self, ctx: &ExecCtx<'_, R>) {
+    pub(crate) fn observe(&mut self, ctx: &ExecCtx<'_>) {
         self.observe_except(ctx, &[], None)
     }
 
@@ -633,9 +626,9 @@ impl TrackedFires {
     /// run; what an evaluated arm reads it saw, except the `carried`
     /// inputs (a seq step's `let`s), whose fire is also the entry of the
     /// first arm to read them in a later cycle.
-    pub(crate) fn observe_except<R: Rt>(
+    pub(crate) fn observe_except(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         evaluated: &[usize],
         carried: Option<&IntSet<BindId>>,
     ) {
@@ -660,9 +653,9 @@ impl TrackedFires {
     /// boundary `holds(i, b)` says arm `i` holds: the walk passed the arm
     /// when the fire was made, so the arm owes it if it does not run this
     /// cycle. `holds` answers false for an arm awake this cycle.
-    pub(crate) fn observe_late<R: Rt>(
+    pub(crate) fn observe_late(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         mut holds: impl FnMut(usize, Option<&BoundaryRef>) -> bool,
     ) {
         let (Some(late), Some(root)) = (&ctx.event.late, ctx.event.root) else {
@@ -695,7 +688,7 @@ impl TrackedFires {
 
     /// Arm `i` runs: under a wake or step view, open the catch-up scope
     /// for what it learns as it runs; what to put back, for [`Self::ran`].
-    pub(crate) fn open<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, i: usize) -> Opened {
+    pub(crate) fn open(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Opened {
         let learned = mem::take(&mut ctx.event.learned);
         if !ctx.event.init() {
             return Opened { scope: None, learned };
@@ -721,9 +714,9 @@ impl TrackedFires {
     /// Arm `i` ran this cycle: close the scope [`Self::open`] opened.
     /// Whether the evaluation changed what the arm reads
     /// ([`Event::learned`]).
-    pub(crate) fn ran<R: Rt>(
+    pub(crate) fn ran(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         i: usize,
         opened: Opened,
     ) -> bool {
@@ -783,11 +776,7 @@ impl TrackedFires {
     /// [`Self::restore`]; a bottomed or vanished input spends its bit
     /// and injects nothing. An input the arm learned as it ran spends
     /// its bit where it fires this cycle, and is delivered nothing.
-    pub(crate) fn deliver<R: Rt>(
-        &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        i: usize,
-    ) -> Injected {
+    pub(crate) fn deliver(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
         let mut injected = Injected::new();
         if self.pending.is_empty() {
             return injected;
@@ -827,9 +816,9 @@ impl TrackedFires {
 
     /// Forget the fires of `inputs` made before the cycle `since`: a run
     /// that starts owes what it awaits nothing from before it.
-    pub(crate) fn forget_before<R: Rt>(
+    pub(crate) fn forget_before(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         inputs: &IntSet<BindId>,
         since: u64,
     ) {

@@ -1,8 +1,7 @@
 use super::{VarRead, read_var, wake::FreshFrame};
 use crate::{
     BindId, CFlag, CompileCtx, ErrorHandler, ExecCtx, HandlerKind, Node, NodeView,
-    Notify, PrintFlag, Refs, Rt, Scope, SourcePosition, Tag, TagValue, Update, View,
-    bailat,
+    Notify, PrintFlag, Refs, Scope, SourcePosition, Tag, TagValue, Update, View, bailat,
     compiler::compile,
     defetyp,
     env::{Bind, Env},
@@ -103,10 +102,10 @@ impl SiteValues {
 }
 
 #[derive(Debug)]
-pub struct Catch<R: Rt> {
+pub struct Catch {
     pub(crate) spec: Arc<Expr>,
-    pub handler: Node<R>,
-    pub(crate) action: Option<CatchAction<R>>,
+    pub handler: Node,
+    pub(crate) action: Option<CatchAction>,
     own_handler: ErrorHandler,
     receipts: Receipts,
     unused_warning: Option<BitFlags<CFlag>>,
@@ -119,21 +118,21 @@ pub struct Catch<R: Rt> {
 /// A seq machine's handler, or a `try` body arm's jump: the action run
 /// once every error of a failure has arrived.
 #[derive(Debug)]
-pub(crate) struct CatchAction<R: Rt> {
-    pub(crate) node: Node<R>,
-    role: AbortRole<R>,
+pub(crate) struct CatchAction {
+    pub(crate) node: Node,
+    role: AbortRole,
     /// A failure is being collected: the abort stamp of the covering
     /// seq machine when it began ([`ErrorHandler::abort_stamp`]).
     pending: Option<u64>,
 }
 
 #[derive(Debug)]
-enum AbortRole<R: Rt> {
+enum AbortRole {
     Machine {
         /// The `abort(..)` event, which a [`SeqAbort`] counted into
         /// the handler's generation before the machine updated: a fired
         /// production runs `node` with no error in flight.
-        manual: Option<Node<R>>,
+        manual: Option<Node>,
         /// The step variable, written idle when the machine sleeps.
         pc: BindId,
         /// A `seqq`'s queue clock, and whether a sleep aborted a run
@@ -145,19 +144,19 @@ enum AbortRole<R: Rt> {
     Try { capture: BindId },
 }
 
-impl<R: Rt> CatchAction<R> {
-    fn with(node: Node<R>, role: AbortRole<R>) -> Self {
+impl CatchAction {
+    fn with(node: Node, role: AbortRole) -> Self {
         Self { node, role, pending: None }
     }
 
-    pub(crate) fn manual(&self) -> Option<&Node<R>> {
+    pub(crate) fn manual(&self) -> Option<&Node> {
         match &self.role {
             AbortRole::Machine { manual, .. } => manual.as_ref(),
             AbortRole::Try { .. } => None,
         }
     }
 
-    fn manual_mut(&mut self) -> Option<&mut Node<R>> {
+    fn manual_mut(&mut self) -> Option<&mut Node> {
         match &mut self.role {
             AbortRole::Machine { manual, .. } => manual.as_mut(),
             AbortRole::Try { .. } => None,
@@ -172,8 +171,8 @@ impl<R: Rt> CatchAction<R> {
     }
 }
 
-impl<R: Rt> AbortRole<R> {
-    fn machine(manual: Option<Node<R>>, pc: BindId, clock: Option<BindId>) -> Self {
+impl AbortRole {
+    fn machine(manual: Option<Node>, pc: BindId, clock: Option<BindId>) -> Self {
         AbortRole::Machine { manual, pc, clock: clock.map(|c| (c, false)) }
     }
 }
@@ -184,7 +183,7 @@ pub(crate) struct RaiseProbe(BindId);
 
 impl RaiseProbe {
     /// The probe, and `scope` with it installed as the innermost handler.
-    pub(crate) fn open<R: Rt>(ctx: &mut CompileCtx<R>, scope: &Scope) -> (Self, Scope) {
+    pub(crate) fn open(ctx: &mut CompileCtx, scope: &Scope) -> (Self, Scope) {
         let id = BindId::new();
         ctx.env.by_id.insert(
             id,
@@ -203,11 +202,11 @@ impl RaiseProbe {
     }
 
     /// What was raised: the cell the raises joined into.
-    pub(crate) fn raised<R: Rt>(&self, ctx: &CompileCtx<R>) -> Type {
+    pub(crate) fn raised(&self, ctx: &CompileCtx) -> Type {
         ctx.env.by_id.get(&self.0).map_or(Type::Bottom, |b| b.typ.clone())
     }
 
-    pub(crate) fn close<R: Rt>(&self, ctx: &mut CompileCtx<R>) {
+    pub(crate) fn close(&self, ctx: &mut CompileCtx) {
         ctx.env.by_id.remove(&self.0);
     }
 }
@@ -239,17 +238,17 @@ pub(crate) fn join_raised(env: &Env, handler: &ErrorHandler, etyp: &Type) -> Res
     }
 }
 
-impl<R: Rt> Catch<R> {
+impl Catch {
     fn with(
         spec: Arc<Expr>,
-        handler: Node<R>,
-        action: Option<CatchAction<R>>,
+        handler: Node,
+        action: Option<CatchAction>,
         own_handler: ErrorHandler,
         unused_warning: Option<BitFlags<CFlag>>,
         bind_id: BindId,
         top_id: ExprId,
         polled: Option<BoundaryRef>,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             spec,
             handler,
@@ -273,7 +272,7 @@ impl<R: Rt> Catch<R> {
     /// before the region the catch covers, which is checked ahead of the
     /// catch, so its raises meet what is written; the catch's own check
     /// holds it where no block did (an input that is one catch).
-    pub(crate) fn hold_written(&self, ctx: &CompileCtx<R>) -> Result<()> {
+    pub(crate) fn hold_written(&self, ctx: &CompileCtx) -> Result<()> {
         match self.written() {
             Some(written) => {
                 let binder = self.binder(ctx)?;
@@ -293,7 +292,7 @@ impl<R: Rt> Catch<R> {
     }
 
     /// The type of the catch's binding.
-    fn binder(&self, ctx: &CompileCtx<R>) -> Result<Type> {
+    fn binder(&self, ctx: &CompileCtx) -> Result<Type> {
         match ctx.env.by_id.get(&self.bind_id) {
             Some(b) => Ok(b.typ.clone()),
             None => bail!("BUG: catch bind vanished"),
@@ -301,9 +300,9 @@ impl<R: Rt> Catch<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let handler = decode_node(ctx, buf)?;
         let action = match opt_node_decode(ctx, buf)? {
@@ -331,13 +330,13 @@ impl<R: Rt> Catch<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         c: &Arc<expr::CatchExpr>,
-    ) -> Result<(Node<R>, Scope)> {
+    ) -> Result<(Node, Scope)> {
         if let Some(t) = &c.constraint {
             t.refuse_quantified_fns(&ctx.env).at(&spec)?;
         }
@@ -364,7 +363,7 @@ impl<R: Rt> Catch<R> {
                 CatchRole::Machine { .. } => HandlerKind::Machine,
             },
         );
-        let lookup = |ctx: &CompileCtx<R>, name: &ArcStr| {
+        let lookup = |ctx: &CompileCtx, name: &ArcStr| {
             let path = ModPath::from([name.as_str()]);
             match ctx.env.lookup_bind(&scope.lexical, &path)? {
                 Some((_, b)) => Ok(b.id),
@@ -414,8 +413,8 @@ impl<R: Rt> Catch<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Catch<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Catch {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.handler);
         if let Some(abort) = &self.action {
             f(&abort.node);
@@ -423,7 +422,7 @@ impl<R: Rt> Update<R> for Catch<R> {
         }
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.handler);
         if let Some(abort) = &mut self.action {
             f(&mut abort.node);
@@ -454,7 +453,7 @@ impl<R: Rt> Update<R> for Catch<R> {
         self.top_id.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let taken = match self.receipts.take(ctx, &self.own_handler) {
             Receipt::Passed(standing) => {
                 let prior = ctx.event.variables.put(self.bind_id, standing);
@@ -517,7 +516,7 @@ impl<R: Rt> Update<R> for Catch<R> {
         TagValue::phantom_ref()
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.give_up_in_flight(ctx.rt.cycle());
         self.own_handler.unpolled_by(&self.polled);
         ctx.release_var(self.bind_id, self.top_id);
@@ -529,7 +528,7 @@ impl<R: Rt> Update<R> for Catch<R> {
         }
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.give_up_in_flight(ctx.rt.cycle());
         self.handler.sleep(ctx);
         if let Some(abort) = &mut self.action {
@@ -550,7 +549,7 @@ impl<R: Rt> Update<R> for Catch<R> {
         }
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self, self.hold_written(ctx))?;
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx), true)
     }
@@ -561,7 +560,7 @@ impl<R: Rt> Update<R> for Catch<R> {
     /// is written of it, or nothing.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         self.unused_warning = None;
@@ -610,11 +609,11 @@ impl<R: Rt> Update<R> for Catch<R> {
         }
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Catch(self)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         // a catch is a fusion boundary; the handler's own subtrees fuse
         fuse(&mut self.handler, ctx)?;
         if let Some(abort) = &mut self.action {
@@ -638,7 +637,7 @@ pub(crate) enum Strip {
 }
 
 impl Strip {
-    fn of<R: Rt>(ctx: &CompileCtx<R>, op: char, typ: &Type) -> Result<Self> {
+    fn of(ctx: &CompileCtx, op: char, typ: &Type) -> Result<Self> {
         // an open operand would take the strip here before what it holds
         // is decided: its type must be known. An open member beside one
         // that holds an error leaves the strip decided (errors come off
@@ -830,8 +829,8 @@ impl Strip {
 /// never produces: bottom, which a select absorbs, not an empty union
 /// no pattern could match. An instance strips what its definition
 /// decided, whatever its operand became.
-fn strip_typ<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn strip_typ(
+    ctx: &CompileCtx,
     op: char,
     operand: &Type,
     decided: Option<Strip>,
@@ -927,8 +926,8 @@ pub(crate) use report_ignored;
 /// stored as any write is: a same-top delivery lands in this cycle's
 /// event, a cross-top one or a second one this cycle goes through
 /// `rt.set_var`.
-pub(crate) fn deliver_error<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn deliver_error(
+    ctx: &mut ExecCtx<'_>,
     handler: &ErrorHandler,
     own_top: ExprId,
     spec: &Expr,
@@ -1046,10 +1045,10 @@ impl QopMode {
 /// `?` and `$`: the operand less what `strip` takes, which goes where
 /// `mode` says.
 #[derive(Debug)]
-pub struct Qop<R: Rt> {
+pub struct Qop {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub n: Node<R>,
+    pub n: Node,
     pub(crate) strip: Strip,
     pub(crate) mode: QopMode,
     /// What a raise carries ([`Self::raised_typ`]).
@@ -1059,14 +1058,8 @@ pub struct Qop<R: Rt> {
     resident: TagValue,
 }
 
-impl<R: Rt> Qop<R> {
-    fn with(
-        spec: Arc<Expr>,
-        typ: Type,
-        n: Node<R>,
-        strip: Strip,
-        mode: QopMode,
-    ) -> Node<R> {
+impl Qop {
+    fn with(spec: Arc<Expr>, typ: Type, n: Node, strip: Strip, mode: QopMode) -> Node {
         let raised = Self::raised_typ(strip, &n);
         Node::new(Self {
             spec,
@@ -1081,9 +1074,9 @@ impl<R: Rt> Qop<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = decode_node(ctx, buf)?;
@@ -1093,13 +1086,13 @@ impl<R: Rt> Qop<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         e: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = compile(ctx, flags, e.clone(), scope, top_id)?;
         let mode = match spec.kind {
             ExprKind::OrNever(_) => QopMode::Ignore,
@@ -1152,7 +1145,7 @@ impl<R: Rt> Qop<R> {
     }
 
     /// The type of what a raise here carries.
-    fn raised_typ(strip: Strip, n: &Node<R>) -> Type {
+    fn raised_typ(strip: Strip, n: &Node) -> Type {
         match strip {
             Strip::Error => n.typ().clone(),
             Strip::Null => NULL_ERR.clone(),
@@ -1168,10 +1161,10 @@ impl<R: Rt> Qop<R> {
     }
 }
 
-impl<R: Rt> Qop<R> {
+impl Qop {
     /// Why the `$` or `?` has no value: its operand is an error, or a
     /// null it strips, or has none itself.
-    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a, R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
         if explain::valued(&self.resident) {
             return;
         }
@@ -1191,16 +1184,16 @@ impl<R: Rt> Qop<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Qop<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Qop {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.n)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.n)
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.n, self.n.typecheck1(ctx))?;
         // an operand the check decided after this node was checked says
         // what goes only now
@@ -1220,7 +1213,7 @@ impl<R: Rt> Update<R> for Qop<R> {
         self.mode.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.n.update(ctx);
         let (spec, mode, raised) = (&self.spec, &self.mode, &self.raised);
         strip_production(self.strip, tv, &mut self.resident, |v| match mode {
@@ -1254,11 +1247,11 @@ impl<R: Rt> Update<R> for Qop<R> {
         &self.spec
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.n], ctx)
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.n, self.n.typecheck0(ctx))?;
         // warned once, at the definition's check: an instance compiles
         // under its call site's handlers, which raise_throws judges
@@ -1302,7 +1295,7 @@ impl<R: Rt> Update<R> for Qop<R> {
     /// state: an instance computes it too.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         let row = types.settle(ctx, &self.spec, &self.typ)?;
@@ -1332,7 +1325,7 @@ impl<R: Rt> Update<R> for Qop<R> {
         Ok(())
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Qop(self)
     }
 
@@ -1385,9 +1378,9 @@ enum GuardState {
 }
 
 #[derive(Debug)]
-pub struct SeqGuard<R: Rt> {
+pub struct SeqGuard {
     spec: Arc<Expr>,
-    pub(crate) n: Node<R>,
+    pub(crate) n: Node,
     handler: ErrorHandler,
     /// The machine's handler: an `abort(..)` fails the run there, and a
     /// try-body arm's nearest handler is its jump.
@@ -1401,14 +1394,14 @@ pub struct SeqGuard<R: Rt> {
     polled: Option<BoundaryRef>,
 }
 
-impl<R: Rt> SeqGuard<R> {
+impl SeqGuard {
     fn with(
         spec: Arc<Expr>,
-        n: Node<R>,
+        n: Node,
         handler: ErrorHandler,
         machine: ErrorHandler,
         polled: Option<BoundaryRef>,
-    ) -> Node<R> {
+    ) -> Node {
         handler.polled_by(&polled);
         let call = matches!(&spec.kind, ExprKind::SeqGuard(e)
             if matches!(e.kind, ExprKind::Apply(_)));
@@ -1425,9 +1418,9 @@ impl<R: Rt> SeqGuard<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let n = decode_node(ctx, buf)?;
         let handler = image::handler_decode(buf)?;
@@ -1437,13 +1430,13 @@ impl<R: Rt> SeqGuard<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         e: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let handler =
             scope.dynamic.handler().ok_or_else(|| anyhow!("BUG: seq handler"))?;
         let machine = handler.machine().ok_or_else(|| anyhow!("BUG: seq machine"))?;
@@ -1453,16 +1446,16 @@ impl<R: Rt> SeqGuard<R> {
     }
 }
 
-impl<R: Rt> Update<R> for SeqGuard<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for SeqGuard {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.n)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.n)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.handler.unpolled_by(&self.polled);
         self.n.delete(ctx)
     }
@@ -1475,7 +1468,7 @@ impl<R: Rt> Update<R> for SeqGuard<R> {
         image::handler_encode(&self.machine, buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let current = (self.handler.generation(), self.machine.generation());
         let (generation, passed, owed, issue) = match self.state {
             GuardState::Sleeping if self.machine.aborted_in(ctx.rt.cycle()) => {
@@ -1538,7 +1531,7 @@ impl<R: Rt> Update<R> for SeqGuard<R> {
         self.resident.set_bottom(true)
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.state = GuardState::Sleeping;
         self.n.sleep(ctx);
     }
@@ -1553,11 +1546,11 @@ impl<R: Rt> Update<R> for SeqGuard<R> {
         self.n.typ()
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::SeqGuard(self)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fuse(&mut self.n, ctx)?;
         Ok(None)
     }
@@ -1568,21 +1561,21 @@ impl<R: Rt> Update<R> for SeqGuard<R> {
 /// under the machine passes a completion that cycle. A block updates its
 /// catches after their covered children, which is too late for that.
 #[derive(Debug)]
-pub struct SeqAbort<R: Rt> {
+pub struct SeqAbort {
     spec: Arc<Expr>,
-    pub(crate) n: Node<R>,
+    pub(crate) n: Node,
     machine: ErrorHandler,
 }
 
-impl<R: Rt> SeqAbort<R> {
-    fn with(spec: Arc<Expr>, n: Node<R>, machine: ErrorHandler) -> Node<R> {
+impl SeqAbort {
+    fn with(spec: Arc<Expr>, n: Node, machine: ErrorHandler) -> Node {
         Node::new(Self { spec, n, machine })
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let n = decode_node(ctx, buf)?;
         let machine = image::handler_decode(buf)?;
@@ -1590,13 +1583,13 @@ impl<R: Rt> SeqAbort<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         e: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let machine = scope
             .dynamic
             .handler()
@@ -1607,12 +1600,12 @@ impl<R: Rt> SeqAbort<R> {
     }
 }
 
-impl<R: Rt> Update<R> for SeqAbort<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for SeqAbort {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.n)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.n)
     }
 
@@ -1623,7 +1616,7 @@ impl<R: Rt> Update<R> for SeqAbort<R> {
         image::handler_encode(&self.machine, buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         if self.n.update(ctx).is_fired() {
             self.machine.abort(ctx.rt.cycle());
         }
@@ -1640,19 +1633,19 @@ impl<R: Rt> Update<R> for SeqAbort<R> {
         Type::BOTTOM
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::SeqAbort(self)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fuse(&mut self.n, ctx)?;
         Ok(None)
     }
 }
 
-impl<R: Rt> Catch<R> {
+impl Catch {
     /// The error bind, then a `try` arm's capture cell.
-    fn bind_ids(&self) -> impl Iterator<Item = BindId> + use<R> {
+    fn bind_ids(&self) -> impl Iterator<Item = BindId> + use<> {
         let capture = self.action.as_ref().and_then(|a| a.capture());
         std::iter::once(self.bind_id).chain(capture)
     }
@@ -1667,8 +1660,8 @@ impl<R: Rt> Catch<R> {
 
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         // CR claude for claude: [bug/low] A handler that reads its binder's parts over
@@ -1746,7 +1739,7 @@ impl<R: Rt> Catch<R> {
     }
 }
 
-impl<R: Rt> Qop<R> {
+impl Qop {
     /// The refusal of a raise that a sealed catch, whose handler was
     /// checked before it, cannot take: one naming the annotation where the
     /// catch saw no error.
@@ -1817,7 +1810,7 @@ impl<R: Rt> Qop<R> {
     /// where its type is decided enough to say which; else the strip
     /// waits for it. What a `?` raises reaches the handler as a chain over
     /// the payloads of the errors taken off.
-    fn check_by_bounds(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let env = &ctx.env;
         let handler =
             self.handler().and_then(|h| env.by_id.get(&h.id().0)).map(|b| b.typ.clone());
@@ -1871,21 +1864,21 @@ impl<R: Rt> Qop<R> {
     }
 }
 
-impl<R: Rt> SeqGuard<R> {
+impl SeqGuard {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
     ) -> Result<()> {
         child(&mut self.n, ctx)
     }
 }
 
-impl<R: Rt> SeqAbort<R> {
+impl SeqAbort {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
     ) -> Result<()> {
         child(&mut self.n, ctx)
     }
@@ -1929,7 +1922,7 @@ enum Receipt {
 
 impl Receipts {
     /// This cycle's delivery of `handler`'s raises.
-    fn take<R: Rt>(&mut self, ctx: &ExecCtx<'_, R>, handler: &ErrorHandler) -> Receipt {
+    fn take(&mut self, ctx: &ExecCtx<'_>, handler: &ErrorHandler) -> Receipt {
         let (bind_id, _) = handler.id();
         let cycle = ctx.rt.cycle();
         if std::mem::take(&mut self.gave_up) {
@@ -1966,12 +1959,7 @@ impl Receipts {
     /// while the catch slept, unread: those owed less those still on their
     /// way (queued, or delivered this cycle), ahead of the deliveries of the
     /// raises made since.
-    fn landed_asleep<R: Rt>(
-        &mut self,
-        ctx: &ExecCtx<'_, R>,
-        handler: &ErrorHandler,
-        id: &BindId,
-    ) {
+    fn landed_asleep(&mut self, ctx: &ExecCtx<'_>, handler: &ErrorHandler, id: &BindId) {
         let owed = self.acked - self.arrived;
         let now = matches!(read_var(ctx, id), Some(VarRead::Delivered(tv)) if tv.tag().is_fired());
         let coming = ctx.rt.waiting_writes(id) as u64 + now as u64;
@@ -2001,11 +1989,7 @@ impl ErrorRelay {
     }
 
     /// The relay, and the scope the function it covers compiles under.
-    pub fn new<R: Rt>(
-        ctx: &mut CompileCtx<R>,
-        scope: &Scope,
-        top_id: ExprId,
-    ) -> (Self, Scope) {
+    pub fn new(ctx: &mut CompileCtx, scope: &Scope, top_id: ExprId) -> (Self, Scope) {
         // the check gives the cell what the function raises as it flows in
         let typ = Type::empty_tvar();
         let lexical = scope.append_block("ca", top_id.inner()).lexical;
@@ -2026,7 +2010,7 @@ impl ErrorRelay {
     }
 
     /// The error the function raised this cycle, which also goes on.
-    pub fn update<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) -> Option<Value> {
+    pub fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Option<Value> {
         let Receipt::Taken(e) = self.receipts.take(ctx, &self.handler) else {
             return None;
         };
@@ -2059,7 +2043,7 @@ impl ErrorRelay {
         self.receipts.give_up(&self.handler, cycle)
     }
 
-    pub fn delete<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.give_up_in_flight(ctx.rt.cycle());
         let (bind_id, top_id) = self.handler.id();
         ctx.release_var(bind_id, top_id);
@@ -2070,8 +2054,8 @@ impl ErrorRelay {
         image::handler_encode(&self.handler, buf)
     }
 
-    pub fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
+    pub fn image_decode(
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let handler = image::handler_decode(buf)?;

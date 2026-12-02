@@ -171,7 +171,7 @@ async fn context_menu_forwards_widget_operations() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn captured_menu_events_publish_nothing() {
     use crate::widgets::menu_bar_widget::{MenuItemDesc, MenuOverlay};
-    use graphix_rt::CallableId;
+    use graphix_compiler::rt::CallableId;
     use iced_core::{Layout, Overlay, Shell};
 
     let renderer = headless_gpu().await.create_renderer();

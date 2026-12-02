@@ -7,12 +7,12 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXHandle, TRef};
+use graphix_compiler::rt::{GXHandle, TRef};
 use iced_core::Length;
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     pub(crate) struct ActionProps {
         disabled: bool,
         label: ArcStr,

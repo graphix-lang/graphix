@@ -4,12 +4,12 @@
 // unwind aborts the process.
 
 use anyhow::{Result, bail};
-use graphix_compiler::{Effect, ExecCtx, FastCall, Rt};
+use graphix_compiler::rt::GXEvent;
+use graphix_compiler::{Effect, ExecCtx, FastCall};
 use graphix_package_core::{
     CachedArgs, CachedVals, EvalCached, fast_eval,
     testing::{HANG_GUARD, Mode, TestCtx, config},
 };
-use graphix_rt::GXEvent;
 use netidx_value::Value;
 
 fn fc_panic_at_three(args: &[Value]) -> Option<Value> {
@@ -25,11 +25,11 @@ struct PanicProbe;
 
 graphix_package_core::unit_image_state!(PanicProbe);
 
-impl<R: Rt> EvalCached<R> for PanicProbe {
+impl EvalCached for PanicProbe {
     const NAME: &str = "panic_probe";
     const EFFECT: Effect = Effect::Stateless(Some(FastCall::Plain(fc_panic_at_three)));
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         fast_eval(ctx, fc_panic_at_three, from)
     }
 }

@@ -1,10 +1,10 @@
 use anyhow::Result;
 use arcstr::ArcStr;
+use graphix_compiler::rt::GXEvent;
 use graphix_package_core::{
     run,
     testing::{FuseExpect, HANG_GUARD, escape_path},
 };
-use graphix_rt::GXEvent;
 use netidx::subscriber::Value;
 use poolshark::global::GPooled;
 use tokio::{fs, sync::mpsc, time::Duration};

@@ -3,7 +3,7 @@ use crate::types::{ContentFitV, ImageSourceV, LengthV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXHandle, TRef};
+use graphix_compiler::rt::{GXHandle, TRef};
 use iced_core::{image, svg};
 use iced_widget as widget;
 use netidx::publisher::Value;
@@ -32,7 +32,7 @@ impl ImageHandle {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         content_fit: ContentFitV,
         height: LengthV,

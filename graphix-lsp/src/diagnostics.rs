@@ -3,7 +3,7 @@
 //! arose in) under any number of `ErrorContext`s.
 
 use crate::text::zero_based;
-use graphix_compiler::{
+use graphix_types::{
     SourcePosition,
     expr::{ErrorContext, ErrorSite, ParserContext, Source, Told, WrittenAt, parser},
 };
@@ -73,7 +73,7 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use arcstr::literal;
-    use graphix_compiler::{
+    use graphix_types::{
         SourcePosition,
         expr::{At, Expr, ExprKind, Origin},
     };

@@ -2,12 +2,12 @@ use super::{Child, GuiW, GuiWidget, Handler, IcedElement, Message};
 use crate::types::{LengthV, ScrollDirectionV};
 use anyhow::{Context, Result};
 use futures::try_join;
+use graphix_compiler::rt::GXHandle;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::GXHandle;
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         direction: ScrollDirectionV,
         height: LengthV,

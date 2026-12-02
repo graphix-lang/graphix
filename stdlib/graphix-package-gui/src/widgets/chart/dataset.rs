@@ -3,7 +3,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use graphix_compiler::BindId;
-use graphix_rt::{GXHandle, TRef};
+use graphix_compiler::rt::{GXHandle, TRef};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;

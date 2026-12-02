@@ -6,6 +6,7 @@ use crate::{TEST_REGISTER, init};
 use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
+use graphix_compiler::rt::{CompRes, GXEvent, GXHandle, RegistrationImage};
 use graphix_compiler::{
     CFlag, ParMode, PrintFlag,
     env::Env,
@@ -17,7 +18,6 @@ use graphix_compiler::{
 use graphix_package_core::testing::{
     self, Mode, PackageRef, Root, TestCtx, config, fixture_runtime,
 };
-use graphix_rt::{CompRes, GXEvent, GXHandle, RegistrationImage};
 use netidx::publisher::Value;
 use netidx_core::pack::Pack;
 use poolshark::global::GPooled;
@@ -1439,13 +1439,15 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
 /// each carry their holds.
 #[tokio::test]
 async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> {
-    let cfg_with_f = |tx| -> Result<graphix_rt::GXConfigBuilder> {
-        let mut ctx = graphix_rt::GXRt::new_state()?;
+    let cfg_with_f = |tx| -> Result<graphix_compiler::rt::GXConfigBuilder> {
+        let mut ctx = graphix_compiler::rt::GXRt::new_state()?;
         let (modules, root) =
             graphix_package::register_packages(&mut ctx, TEST_REGISTER.iter().copied())?;
         let root: ArcStr =
             format!("{root};\nlet f = |s: string| -> i64 str::len(s)").into();
-        Ok(graphix_rt::GXConfig::builder(ctx, tx).root(root).resolvers(vec![modules]))
+        Ok(graphix_compiler::rt::GXConfig::builder(ctx, tx)
+            .root(root)
+            .resolvers(vec![modules]))
     };
     let fused = graphix_compiler::BitFlags::empty();
     let walked = CFlag::FusionDisabled.into();

@@ -3,7 +3,7 @@ use crate::types::{ColorV, Finite, LengthV, SizeV, TextSizeV};
 use anyhow::{Context, Result};
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use iced_core::{Point, Rectangle, mouse};
 use netidx::{
     protocol::valarray::ValArray,
@@ -226,7 +226,7 @@ impl FromValue for ShapeVec {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         background: Option<ColorV>,
         height: LengthV,

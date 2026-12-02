@@ -11,8 +11,8 @@ use super::{
     typecheck1_statements, wake::TrackedFires,
 };
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Rt, Scope,
-    TagValue, Update, View,
+    BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Scope, TagValue,
+    Update, View,
     explain::{self, Because, Explain, Note},
     expr::{Expr, ExprId, SeqCaptureExpr, SeqMachineExpr},
     fusion::{
@@ -41,12 +41,12 @@ use std::{
 use triomphe::Arc;
 
 #[derive(Debug)]
-pub(crate) struct Step<R: Rt> {
+pub(crate) struct Step {
     label: ArcStr,
     until: bool,
     /// The statement's items: its handlers, a lambda a step's `let`
     /// names, the `let` of its value, then what completion writes.
-    pub(crate) nodes: Box<[Node<R>]>,
+    pub(crate) nodes: Box<[Node]>,
     catches: Box<[usize]>,
     /// The index of the value's `let` in `nodes`.
     value: usize,
@@ -57,7 +57,7 @@ pub(crate) struct Step<R: Rt> {
     pub(crate) same_cycle: AtomicBool,
 }
 
-impl<R: Rt> Step<R> {
+impl Step {
     fn refs(&self, refs: &mut Refs) {
         for n in self.nodes.iter() {
             n.refs(refs)
@@ -78,7 +78,7 @@ impl<R: Rt> Step<R> {
     fn new(
         label: ArcStr,
         until: bool,
-        nodes: Box<[Node<R>]>,
+        nodes: Box<[Node]>,
         catches: Box<[usize]>,
         value: usize,
         next: Option<usize>,
@@ -106,13 +106,13 @@ impl<R: Rt> Step<R> {
 }
 
 #[derive(Debug)]
-pub struct SeqMachine<R: Rt> {
+pub struct SeqMachine {
     spec: Arc<Expr>,
     /// The seq's id, which its `seqq` captures name.
     pub(crate) id: ExprId,
-    pub(crate) pc: Node<R>,
+    pub(crate) pc: Node,
     pub(crate) pc_id: BindId,
-    pub(crate) steps: Box<[Step<R>]>,
+    pub(crate) steps: Box<[Step]>,
     /// The awake step. A sleeping machine is reset.
     current: Option<usize>,
     /// A run is under way: a step has been entered since `pc` last was
@@ -135,7 +135,7 @@ struct Tracking {
 }
 
 /// What the `await`s under `n` read.
-fn awaited<R: Rt>(n: &Node<R>, out: &mut IntSet<BindId>) {
+fn awaited(n: &Node, out: &mut IntSet<BindId>) {
     crate::stack::ensure_sufficient(|| match n.view() {
         NodeView::CallSite(c) if c.is_await() => {
             let mut refs = Refs::default();
@@ -148,22 +148,22 @@ fn awaited<R: Rt>(n: &Node<R>, out: &mut IntSet<BindId>) {
     })
 }
 
-fn pc_id<R: Rt>(pc: &Node<R>) -> Result<BindId> {
+fn pc_id(pc: &Node) -> Result<BindId> {
     match pc.view() {
         NodeView::Ref(r) => Ok(r.id),
         _ => bail!("BUG: a seq machine's pc is not a variable"),
     }
 }
 
-impl<R: Rt> SeqMachine<R> {
+impl SeqMachine {
     fn with(
         spec: Arc<Expr>,
         id: ExprId,
-        pc: Node<R>,
+        pc: Node,
         pc_id: BindId,
-        steps: Box<[Step<R>]>,
+        steps: Box<[Step]>,
         expand: bool,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             spec,
             id,
@@ -186,7 +186,7 @@ impl<R: Rt> SeqMachine<R> {
     // TrackedFires' enter, deliver, open, ran and deselect for each step. Fix: profile
     // a 3200-step run and make a transition cost O(the step's own inputs). probe:
     // design/review-2026-11-16/repro/x-rerun-1-seq-steps-quadratic.sh (x-rerun-1-04)
-    fn update_serial(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update_serial(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let Self {
             spec: _,
             id: _,
@@ -289,13 +289,13 @@ impl<R: Rt> SeqMachine<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         m: &SeqMachineExpr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let pc = compile(ctx, flags, (*m.pc).clone(), scope, top_id)?;
         let pc_id = pc_id(&pc)?;
         let mut scopes: SmallVec<[Scope; 2]> = SmallVec::new();
@@ -326,12 +326,12 @@ impl<R: Rt> SeqMachine<R> {
     }
 
     fn compile_steps(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         top_id: ExprId,
         m: &SeqMachineExpr,
         scopes: &[Scope],
-    ) -> Result<Vec<Step<R>>> {
+    ) -> Result<Vec<Step>> {
         let mut steps = Vec::with_capacity(m.steps.len());
         for s in m.steps.iter() {
             let scope = &scopes[s.scope as usize];
@@ -361,9 +361,9 @@ impl<R: Rt> SeqMachine<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let id = ExprId::decode(buf)?;
         let pc = decode_node(ctx, buf)?;
@@ -386,7 +386,7 @@ impl<R: Rt> SeqMachine<R> {
     }
 }
 
-impl<R: Rt> SeqMachine<R> {
+impl SeqMachine {
     /// Each step's boundary: `S0 -> S1 same`, `S1 -> S2 next`, `S2 -> end`.
     pub(crate) fn plan(&self) -> LPooled<String> {
         let mut out: LPooled<String> = LPooled::take();
@@ -408,11 +408,11 @@ impl<R: Rt> SeqMachine<R> {
 
 /// Put step `j` to sleep and re-collect what it reads, as a select
 /// deselects an arm (`select.rs::deselect`).
-fn deselect<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+fn deselect(
+    ctx: &mut ExecCtx<'_>,
     tracked: &mut TrackedFires,
     j: usize,
-    step: &mut Step<R>,
+    step: &mut Step,
 ) {
     super::deselecting_arm(true, || {
         for n in step.nodes.iter_mut() {
@@ -425,11 +425,11 @@ fn deselect<R: Rt>(
 /// Update step `k`, under the step view when it is being `entered` (a
 /// run's entry is its constants' birth), with its catch-up deliveries; its completion writes run only in the cycle
 /// it completes. Whether it completed.
-fn evaluate<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+fn evaluate(
+    ctx: &mut ExecCtx<'_>,
     tracked: &mut TrackedFires,
     k: usize,
-    step: &mut Step<R>,
+    step: &mut Step,
     entered: bool,
 ) -> bool {
     let view = if entered { View::Step } else { View::Cycle };
@@ -459,14 +459,14 @@ fn evaluate<R: Rt>(
     })
 }
 
-impl<R: Rt> SeqMachine<R> {
+impl SeqMachine {
     /// Why the seq has no value: the step it is at has none, or it is
     /// not running, when it waits on what the statements `around` it
     /// read, its trigger among them.
     pub(crate) fn explain<'a>(
         &'a self,
-        cx: &mut Explain<'a, R>,
-        around: impl Iterator<Item = &'a Node<R>>,
+        cx: &mut Explain<'a>,
+        around: impl Iterator<Item = &'a Node>,
         out: &mut Vec<Because>,
     ) {
         for s in self.steps.iter() {
@@ -498,13 +498,13 @@ impl<R: Rt> SeqMachine<R> {
     }
 }
 
-impl<R: Rt> Update<R> for SeqMachine<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for SeqMachine {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.pc);
         self.steps.iter().flat_map(|s| s.nodes.iter()).for_each(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.pc);
         self.steps.iter_mut().flat_map(|s| s.nodes.iter_mut()).for_each(f)
     }
@@ -531,12 +531,12 @@ impl<R: Rt> Update<R> for SeqMachine<R> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let flags = crate::branch::ForkFlags { seq: true, ..ctx.fork };
         ctx.with_fork_flags(flags, |ctx| self.update_serial(ctx))
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pc.sleep(ctx);
         for s in self.steps.iter_mut() {
             for n in s.nodes.iter_mut() {
@@ -561,7 +561,7 @@ impl<R: Rt> Update<R> for SeqMachine<R> {
         Type::BOTTOM
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.pc.typecheck0(ctx)?;
         for s in self.steps.iter_mut() {
             typecheck_in_order(ctx, &mut s.nodes, &s.catches, false, |n, ctx| {
@@ -573,7 +573,7 @@ impl<R: Rt> Update<R> for SeqMachine<R> {
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         self.pc.typecheck0_instance(ctx, types)?;
@@ -585,7 +585,7 @@ impl<R: Rt> Update<R> for SeqMachine<R> {
         Ok(())
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.pc.typecheck1(ctx)?;
         for s in self.steps.iter_mut() {
             typecheck1_statements(ctx, &mut s.nodes, &s.catches, false)?;
@@ -597,7 +597,7 @@ impl<R: Rt> Update<R> for SeqMachine<R> {
         &self.spec
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::SeqMachine(self)
     }
 
@@ -605,7 +605,7 @@ impl<R: Rt> Update<R> for SeqMachine<R> {
         bail!("emit_clif: a seq machine sequences across cycles")
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         for s in self.steps.iter_mut() {
             for n in s.nodes.iter_mut() {
                 fusion::fuse(n, ctx)?;
@@ -619,11 +619,11 @@ impl<R: Rt> Update<R> for SeqMachine<R> {
 /// or the variable itself when the analysis finds that a step of its
 /// machine writes it (`live`, set before the first update).
 #[derive(Debug)]
-pub struct SeqCapture<R: Rt> {
+pub struct SeqCapture {
     spec: Arc<Expr>,
     pub(crate) machine: ExprId,
-    pub(crate) snapshot: Node<R>,
-    pub(crate) live: Node<R>,
+    pub(crate) snapshot: Node,
+    pub(crate) live: Node,
     pub(crate) live_id: BindId,
     pub(crate) is_live: AtomicBool,
     /// The variable is a generalized binding, which nothing writes: the
@@ -632,16 +632,16 @@ pub struct SeqCapture<R: Rt> {
     pub(crate) scheme: bool,
 }
 
-impl<R: Rt> SeqCapture<R> {
+impl SeqCapture {
     fn with(
         spec: Arc<Expr>,
         machine: ExprId,
-        snapshot: Node<R>,
-        live: Node<R>,
+        snapshot: Node,
+        live: Node,
         live_id: BindId,
         is_live: bool,
         scheme: bool,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             spec,
             machine,
@@ -654,13 +654,13 @@ impl<R: Rt> SeqCapture<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         c: &SeqCaptureExpr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let snapshot = compile(ctx, flags, (*c.snapshot).clone(), scope, top_id)?;
         let live = compile(ctx, flags, (*c.live).clone(), scope, top_id)?;
         let live_id = pc_id(&live)?;
@@ -670,9 +670,9 @@ impl<R: Rt> SeqCapture<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let machine = ExprId::decode(buf)?;
         let snapshot = decode_node(ctx, buf)?;
@@ -683,18 +683,18 @@ impl<R: Rt> SeqCapture<R> {
         Ok(Self::with(spec, machine, snapshot, live, live_id, is_live, scheme))
     }
 
-    fn chosen(&mut self) -> &mut Node<R> {
+    fn chosen(&mut self) -> &mut Node {
         if self.is_live.load(Relaxed) { &mut self.live } else { &mut self.snapshot }
     }
 }
 
-impl<R: Rt> Update<R> for SeqCapture<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for SeqCapture {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.snapshot);
         f(&self.live)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.snapshot);
         f(&mut self.live)
     }
@@ -709,7 +709,7 @@ impl<R: Rt> Update<R> for SeqCapture<R> {
         self.scheme.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         self.chosen().update(ctx)
     }
 
@@ -720,7 +720,7 @@ impl<R: Rt> Update<R> for SeqCapture<R> {
         }
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.snapshot.typecheck0(ctx)?;
         self.live.typecheck0(ctx)
     }
@@ -729,7 +729,7 @@ impl<R: Rt> Update<R> for SeqCapture<R> {
         &self.spec
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::SeqCapture(self)
     }
 

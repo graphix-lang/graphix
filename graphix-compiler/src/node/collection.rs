@@ -11,7 +11,7 @@ use super::{
 };
 use crate::cost::{self, Parts, ProbeSite, SlotPlan, SlotSite};
 use crate::{
-    ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, PruneMode, Refs, Rt,
+    ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, PruneMode, Refs,
     Scope, SourcePosition, Tag, TagValue, Update, View,
     dbgenv::gxdbg_slot,
     expr::{Expr, ExprId},
@@ -85,17 +85,17 @@ pub enum CollectionIntrinsic {
 macro_rules! by_collection {
     ($intrinsic:expr, $f:ident($($arg:expr),*)) => {
         match $intrinsic {
-            CollectionIntrinsic::Map(MapOp::Init, _) => MapQ::<R, IndexRange>::$f($($arg),*),
-            CollectionIntrinsic::Map(_, Flavor::Array) => MapQ::<R, ValArray>::$f($($arg),*),
+            CollectionIntrinsic::Map(MapOp::Init, _) => MapQ::<IndexRange>::$f($($arg),*),
+            CollectionIntrinsic::Map(_, Flavor::Array) => MapQ::<ValArray>::$f($($arg),*),
             CollectionIntrinsic::Map(_, Flavor::List) => {
-                MapQ::<R, ListCollection>::$f($($arg),*)
+                MapQ::<ListCollection>::$f($($arg),*)
             }
-            CollectionIntrinsic::Map(_, Flavor::CMap) => MapQ::<R, ValueMap>::$f($($arg),*),
-            CollectionIntrinsic::Fold(Flavor::Array) => FoldQ::<R, ValArray>::$f($($arg),*),
+            CollectionIntrinsic::Map(_, Flavor::CMap) => MapQ::<ValueMap>::$f($($arg),*),
+            CollectionIntrinsic::Fold(Flavor::Array) => FoldQ::<ValArray>::$f($($arg),*),
             CollectionIntrinsic::Fold(Flavor::List) => {
-                FoldQ::<R, ListCollection>::$f($($arg),*)
+                FoldQ::<ListCollection>::$f($($arg),*)
             }
-            CollectionIntrinsic::Fold(Flavor::CMap) => FoldQ::<R, ValueMap>::$f($($arg),*),
+            CollectionIntrinsic::Fold(Flavor::CMap) => FoldQ::<ValueMap>::$f($($arg),*),
         }
     };
 }
@@ -129,23 +129,23 @@ impl CollectionIntrinsic {
         }
     }
 
-    pub(crate) fn build<R: Rt>(
+    pub(crate) fn build(
         self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         typ: &Arc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         by_collection!(self, new(self, ctx, spec, scope, top_id, typ, args, prototype))
     }
 
-    pub(crate) fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
+    pub(crate) fn image_decode(
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let intrinsic = Self::decode(buf)?;
         by_collection!(intrinsic, image_decode(intrinsic, ctx, buf))
     }
@@ -577,10 +577,7 @@ impl Callback {
         self.arg.as_deref().cloned().encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         let scope = scope_decode(buf)?;
         let id = BindId::decode(buf)?;
         let typ = Pack::decode(buf)?;
@@ -593,7 +590,7 @@ impl Callback {
         Ok(Self::with(scope, id, typ, top_id, share, arg))
     }
 
-    fn see_arg<R: Rt>(&mut self, ctx: &CompileCtx<R>) {
+    fn see_arg(&mut self, ctx: &CompileCtx) {
         if let Some(arg) = ctx.fn_param_args.get(&self.id) {
             self.arg = Some(arg.clone());
         }
@@ -601,13 +598,13 @@ impl Callback {
 
     /// A slot's argument: a variable only the slot's call reads, so no
     /// name in the environment.
-    fn slot_arg<R: Rt>(
+    fn slot_arg(
         &self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         index: usize,
         name: &str,
         typ: &Type,
-    ) -> (BindId, Node<R>) {
+    ) -> (BindId, Node) {
         let id = BindId::new();
         let spec = match self.slot_spec.iter().find_map(OnceLock::get) {
             Some(spec) => spec.args[index].clone(),
@@ -628,7 +625,7 @@ impl Callback {
 
     /// The callback parameter as written, the source a slot's call of a
     /// resolved definition reports.
-    fn spec<R: Rt>(&self, ctx: &CompileCtx<R>) -> Arc<Expr> {
+    fn spec(&self, ctx: &CompileCtx) -> Arc<Expr> {
         if let Some(spec) = self.slot_spec[1].get() {
             return spec.function().clone();
         }
@@ -641,12 +638,12 @@ impl Callback {
     /// A call of the callback over `args`: the prototype, whose dispatch
     /// the typecheck resolves, or a slot, which calls the definition the
     /// prototype resolved to when it resolved one.
-    fn call<R: Rt>(
+    fn call(
         &self,
-        ctx: &mut CompileCtx<R>,
-        args: SmallVec<[Node<R>; 2]>,
+        ctx: &mut CompileCtx,
+        args: SmallVec<[Node; 2]>,
         kind: CallKind,
-    ) -> Node<R> {
+    ) -> Node {
         let (Self { scope, id, typ, top_id, share, .. }, fty) =
             (self, Type::Fn(self.typ.clone()));
         let call = match kind {
@@ -677,9 +674,8 @@ impl Callback {
                 )
                 .map(|mut call| {
                     if resolved
-                        && let Some(cs) = call
-                            .downcast_mut::<CallNode<R>>()
-                            .and_then(CallNode::call_mut)
+                        && let Some(cs) =
+                            call.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
                     {
                         cs.share = share.clone();
                     }
@@ -703,7 +699,7 @@ enum CallKind {
 
 impl CallKind {
     /// The slot call a prototype settled on.
-    fn slot<R: Rt>(ctx: &ExecCtx<'_, R>, prototype: &Node<R>) -> Self {
+    fn slot(ctx: &ExecCtx<'_>, prototype: &Node) -> Self {
         let NodeView::CallSite(site) = prototype.view() else { return Self::Slot(None) };
         let def = site
             .static_target
@@ -715,12 +711,12 @@ impl CallKind {
 
 /// Resize `slots` to `n`, deleting the excess and adding with `add`:
 /// true when the length changed.
-fn resize<R: Rt, S>(
-    ctx: &mut ExecCtx<'_, R>,
+fn resize<S>(
+    ctx: &mut ExecCtx<'_>,
     slots: &mut Vec<S>,
     n: usize,
-    delete: fn(&mut S, &mut ExecCtx<'_, R>),
-    mut add: impl FnMut(&mut ExecCtx<'_, R>) -> S,
+    delete: fn(&mut S, &mut ExecCtx<'_>),
+    mut add: impl FnMut(&mut ExecCtx<'_>) -> S,
 ) -> bool {
     let old = slots.len();
     for mut s in slots.drain(n.min(old)..) {
@@ -738,9 +734,9 @@ fn resize<R: Rt, S>(
 
 /// Run a check pass `f` over `nodes` in order, each error in its node's
 /// context.
-fn each<R: Rt, const N: usize>(
-    nodes: [&mut Node<R>; N],
-    mut f: impl FnMut(&mut Node<R>) -> Result<()>,
+fn each<const N: usize>(
+    nodes: [&mut Node; N],
+    mut f: impl FnMut(&mut Node) -> Result<()>,
 ) -> Result<()> {
     nodes.into_iter().try_for_each(|n| {
         let r = f(n);
@@ -779,9 +775,9 @@ enum SourceSeen {
 }
 
 /// What a collection's slots are to [`take_source`].
-struct SlotKind<R: Rt, S> {
-    delete: fn(&mut S, &mut ExecCtx<'_, R>),
-    call: fn(&mut S) -> &mut Node<R>,
+struct SlotKind<S> {
+    delete: fn(&mut S, &mut ExecCtx<'_>),
+    call: fn(&mut S) -> &mut Node,
     /// The variables its call reads of the collection ([`Args`]).
     elements: fn(&S) -> &[BindId],
 }
@@ -796,17 +792,17 @@ struct SlotKind<R: Rt, S> {
 /// paused when it turns bottom (`kind.call`'s sleep, as a deselected arm's)
 /// and resumed when it returns ([`SourceSeen::Paused`]).
 #[allow(clippy::too_many_arguments)]
-fn take_source<R: Rt, C: MapCollection, S: Send>(
-    ctx: &mut ExecCtx<'_, R>,
-    source: &mut Node<R>,
-    prototype: &Node<R>,
+fn take_source<C: MapCollection, S: Send>(
+    ctx: &mut ExecCtx<'_>,
+    source: &mut Node,
+    prototype: &Node,
     prev: &C,
     slots: &mut Vec<S>,
     seen: &mut SourceSeen,
     woke: bool,
     build: &mut ProbeSite,
-    kind: SlotKind<R, S>,
-    mut make: impl FnMut(&mut ExecCtx<'_, R>, CallKind) -> S,
+    kind: SlotKind<S>,
+    mut make: impl FnMut(&mut ExecCtx<'_>, CallKind) -> S,
 ) -> Sourced<C> {
     let old_len = slots.len();
     let (tag, sval) = {
@@ -844,11 +840,11 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
     };
     // what a slot calls, decided once a slot is added
     let mut call_kind = None;
-    let mut make = |ctx: &mut ExecCtx<'_, R>| {
+    let mut make = |ctx: &mut ExecCtx<'_>| {
         let k = call_kind.get_or_insert_with(|| CallKind::slot(ctx, prototype)).clone();
         make(ctx, k)
     };
-    let deliver = |ctx: &mut ExecCtx<'_, R>, slot: &S, args: Args| {
+    let deliver = |ctx: &mut ExecCtx<'_>, slot: &S, args: Args| {
         for (id, value) in (kind.elements)(slot).iter().zip(args) {
             ctx.deliver(*id, TagValue::tagged(value, tag), Notify::Walk);
         }
@@ -927,21 +923,21 @@ fn take_source<R: Rt, C: MapCollection, S: Send>(
 // design/collection_intrinsics.md either way. probe:
 // design/review-2026-11-16/repro/x-rerun-5-nodewalk-slot-memory.sh (x-rerun-5-05)
 #[derive(Debug)]
-struct Slot<R: Rt> {
+struct Slot {
     /// The variables its call reads of the collection ([`Args`]).
     ids: ArgIds,
-    call: Node<R>,
+    call: Node,
     state: SlotState,
 }
 
 /// The arguments a slot's call takes of its collection, from the
 /// callback's `first`: each variable and the node that reads it.
-fn element_args<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn element_args(
+    ctx: &mut CompileCtx,
     callback: &Callback,
     first: usize,
     element_types: &[Type],
-) -> (ArgIds, SmallVec<[Node<R>; 2]>) {
+) -> (ArgIds, SmallVec<[Node; 2]>) {
     let names: &[&str] = match element_types.len() {
         1 => &["collection_element"],
         _ => &["collection_key", "collection_value"],
@@ -955,9 +951,9 @@ fn element_args<R: Rt>(
     (ids, args)
 }
 
-impl<R: Rt> Slot<R> {
+impl Slot {
     fn new(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         callback: &Callback,
         element_types: &[Type],
         kind: CallKind,
@@ -984,7 +980,7 @@ impl<R: Rt> Slot<R> {
         self.state.value().expect("finish runs once every slot holds a value")
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.call.delete(ctx);
         for id in self.ids.iter() {
             ctx.rt.store_release(id);
@@ -1023,9 +1019,9 @@ fn decode_elements(buf: &mut &[u8]) -> Result<(ArgTypes, ArgIds), PackError> {
 }
 
 #[derive(Debug)]
-pub struct MapQBase<R: Rt> {
-    pub(crate) source: Node<R>,
-    pub(crate) prototype: Node<R>,
+pub struct MapQBase {
+    pub(crate) source: Node,
+    pub(crate) prototype: Node,
     op: MapOp,
     flavor: Flavor,
     /// What a slot's call takes of the collection ([`Args`]).
@@ -1036,10 +1032,10 @@ pub struct MapQBase<R: Rt> {
     check_keys: bool,
 }
 
-impl<R: Rt> MapQBase<R> {
+impl MapQBase {
     fn with(
-        source: Node<R>,
-        prototype: Node<R>,
+        source: Node,
+        prototype: Node,
         op: MapOp,
         flavor: Flavor,
         element_types: ArgTypes,
@@ -1062,7 +1058,7 @@ impl<R: Rt> MapQBase<R> {
     }
 
     /// The source and the prototype, in check order.
-    fn nodes_mut(&mut self) -> [&mut Node<R>; 2] {
+    fn nodes_mut(&mut self) -> [&mut Node; 2] {
         [&mut self.source, &mut self.prototype]
     }
 
@@ -1071,8 +1067,8 @@ impl<R: Rt> MapQBase<R> {
     /// where the call names it bare.
     pub(crate) fn emit_clif_call(
         &self,
-        callsite: &CallSite<R>,
-        recursion: Option<(&CallSite<R>, BindId)>,
+        callsite: &CallSite,
+        recursion: Option<(&CallSite, BindId)>,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
         let Some(source) = callsite.arg_positional(0) else {
@@ -1092,8 +1088,8 @@ impl<R: Rt> MapQBase<R> {
     /// each over its element.
     fn emit_recursion(
         &self,
-        source: &Node<R>,
-        call: &CallSite<R>,
+        source: &Node,
+        call: &CallSite,
         name: BindId,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
@@ -1109,7 +1105,7 @@ impl<R: Rt> MapQBase<R> {
 
     fn emit(
         &self,
-        source: &Node<R>,
+        source: &Node,
         spec: &Expr,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
@@ -1128,8 +1124,8 @@ impl<R: Rt> MapQBase<R> {
     /// with what it takes of the collection bound as `params`.
     fn emit_op(
         &self,
-        source: &Node<R>,
-        body: &Node<R>,
+        source: &Node,
+        body: &Node,
         params: &[CallbackParam],
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
@@ -1146,13 +1142,13 @@ impl<R: Rt> MapQBase<R> {
         }
     }
 
-    pub(crate) fn callback(&self) -> Option<&GXLambda<R>> {
+    pub(crate) fn callback(&self) -> Option<&GXLambda> {
         callback(&self.prototype)
     }
 
     /// The traversal's result once every slot holds a value.
-    fn finish<C: MapCollection>(&self, slots: &[Slot<R>], source: &C) -> Option<Value> {
-        let taken = |slot: &Slot<R>| matches!(slot.value(), Value::Bool(true));
+    fn finish<C: MapCollection>(&self, slots: &[Slot], source: &C) -> Option<Value> {
+        let taken = |slot: &Slot| matches!(slot.value(), Value::Bool(true));
         let not_null = |v: &&Value| !matches!(v, Value::Null);
         let mut elems: LPooled<Vec<Value>> = match self.op {
             MapOp::Init | MapOp::Map => slots.iter().map(|s| s.value().clone()).collect(),
@@ -1190,19 +1186,19 @@ impl<R: Rt> MapQBase<R> {
 }
 
 #[derive(Debug)]
-struct MapQ<R: Rt, C: MapCollection> {
+struct MapQ<C: MapCollection> {
     slept: WakeBit,
-    base: MapQBase<R>,
+    base: MapQBase,
     callback: Callback,
-    slots: LPooled<Vec<Slot<R>>>,
+    slots: LPooled<Vec<Slot>>,
     current: C,
     seen: SourceSeen,
     resident: TagValue,
     fork: SlotSite,
 }
 
-impl<R: Rt, C: MapCollection> MapQ<R, C> {
-    fn with(base: MapQBase<R>, callback: Callback) -> Node<R> {
+impl<C: MapCollection> MapQ<C> {
+    fn with(base: MapQBase, callback: Callback) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             base,
@@ -1217,14 +1213,14 @@ impl<R: Rt, C: MapCollection> MapQ<R, C> {
 
     fn new(
         intrinsic: CollectionIntrinsic,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         typ: &Arc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let CollectionIntrinsic::Map(op, flavor) = intrinsic else {
             bail!("{intrinsic:?} is not a map intrinsic")
         };
@@ -1253,9 +1249,9 @@ impl<R: Rt, C: MapCollection> MapQ<R, C> {
 
     fn image_decode(
         intrinsic: CollectionIntrinsic,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let CollectionIntrinsic::Map(op, flavor) = intrinsic else {
             return Err(PackError::InvalidFormat);
         };
@@ -1275,7 +1271,7 @@ impl<R: Rt, C: MapCollection> MapQ<R, C> {
         Ok(Self::with(base, Callback::image_decode(ctx, buf)?))
     }
 
-    fn finish(&self, ctx: &mut ExecCtx<'_, R>) -> Option<Value> {
+    fn finish(&self, ctx: &mut ExecCtx<'_>) -> Option<Value> {
         with_hooks(ctx, || self.base.finish(&self.slots, &self.current))
     }
 }
@@ -1302,9 +1298,9 @@ fn merge_tag(current: Option<Tag>, next: Tag) -> Option<Tag> {
 // and in ChildBlock's doc in fusion/emit_helpers.rs ('born with the init view'). Say
 // 'entered', or drop the clause, in all three. Found by reading; not run.
 // (c-collection-03)
-fn update_slots<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    slots: &mut [Slot<R>],
+fn update_slots(
+    ctx: &mut ExecCtx<'_>,
+    slots: &mut [Slot],
     site: &mut SlotSite,
     views: SlotViews,
     rebound: bool,
@@ -1361,12 +1357,12 @@ fn merge_tags(a: Option<Tag>, b: Option<Tag>) -> Option<Tag> {
 
 /// Run `update` over a collection's slots, `old_len` of them standing:
 /// when the source `paused` them, they resume.
-fn woken_slots<R: Rt, T>(
-    ctx: &mut ExecCtx<'_, R>,
+fn woken_slots<T>(
+    ctx: &mut ExecCtx<'_>,
     old_len: usize,
     born: Option<&[bool]>,
     paused: bool,
-    update: impl FnOnce(&mut ExecCtx<'_, R>, SlotViews) -> T,
+    update: impl FnOnce(&mut ExecCtx<'_>, SlotViews) -> T,
 ) -> T {
     if !paused {
         let views = SlotViews { old_len, born, standing: View::Cycle, skip_idle: false };
@@ -1399,11 +1395,11 @@ impl SlotViews<'_> {
 
     /// Run slot `i`'s update `f`: a fresh slot is a body entered, a
     /// standing one runs under the standing view.
-    fn run<R: Rt, T>(
+    fn run<T>(
         self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         i: usize,
-        f: impl FnOnce(&mut ExecCtx<'_, R>) -> T,
+        f: impl FnOnce(&mut ExecCtx<'_>) -> T,
     ) -> T {
         if self.fresh(i) { ctx.enter_body(f) } else { ctx.under(self.standing, f) }
     }
@@ -1415,9 +1411,9 @@ impl SlotViews<'_> {
 
 /// Update `slots`, the first at index `at`, in sibling branches of
 /// `grain` slots each, adding each branch's ticks to `timed`.
-fn update_ranges<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    slots: &mut [Slot<R>],
+fn update_ranges(
+    ctx: &mut ExecCtx<'_>,
+    slots: &mut [Slot],
     at: usize,
     views: SlotViews,
     grain: usize,
@@ -1464,16 +1460,16 @@ fn ranges(n: usize, grain: usize) -> LPooled<Vec<(usize, usize)>> {
 // the kernel loop and the tail driver do, and keep an instance per slot only for a body
 // that keeps state; or give those builtins fast-call entries. probe:
 // design/review-2026-11-16/repro/a-compiler-slot-cliff.sh (a-compiler-01)
-fn build_fresh<R: Rt, S: Send>(
-    ctx: &mut ExecCtx<'_, R>,
+fn build_fresh<S: Send>(
+    ctx: &mut ExecCtx<'_>,
     fresh: &mut [S],
     site: &mut ProbeSite,
-    call: fn(&mut S) -> &mut Node<R>,
+    call: fn(&mut S) -> &mut Node,
 ) {
     if fresh.is_empty() {
         return;
     }
-    let prebind = |ctx: &mut CompileCtx<R>, slots: &mut [S]| {
+    let prebind = |ctx: &mut CompileCtx, slots: &mut [S]| {
         // CR claude for claude: [bug/medium] The activation budget does not stop a
         // collection's growth. Each prebound instance is charged
         // (stack::activation_born), and the charge that passes the budget stops the
@@ -1488,7 +1484,7 @@ fn build_fresh<R: Rt, S: Send>(
         // design/review-2026-11-16/repro/x-rerun-4-budget-slot-growth.gx (x-rerun-4-01)
         for slot in slots {
             if let Some(cs) =
-                call(slot).downcast_mut::<CallNode<R>>().and_then(CallNode::call_mut)
+                call(slot).downcast_mut::<CallNode>().and_then(CallNode::call_mut)
             {
                 cs.prebind(ctx)
             }
@@ -1530,7 +1526,7 @@ fn build_fresh<R: Rt, S: Send>(
 // lang::prune. probe:
 // design/review-2026-11-16/repro/c-collection-prune-skips-moved-callback.gx
 // (c-collection-01)
-fn skip_idle_slot<R: Rt>(ctx: &mut ExecCtx<'_, R>, slot: &mut Slot<R>) -> bool {
+fn skip_idle_slot(ctx: &mut ExecCtx<'_>, slot: &mut Slot) -> bool {
     let NodeView::CallSite(site) = slot.call.view() else { return false };
     if site.slept.is_set() || site.is_retired() || site.args.len() != slot.ids.len() {
         return false;
@@ -1560,9 +1556,9 @@ fn skip_idle_slot<R: Rt>(ctx: &mut ExecCtx<'_, R>, slot: &mut Slot<R>) -> bool {
     true
 }
 
-fn update_slots_in_order<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    slots: &mut [Slot<R>],
+fn update_slots_in_order(
+    ctx: &mut ExecCtx<'_>,
+    slots: &mut [Slot],
     at: usize,
     views: SlotViews,
 ) -> Option<Option<Tag>> {
@@ -1594,13 +1590,13 @@ fn update_slots_in_order<R: Rt>(
     Some(production)
 }
 
-impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl<C: MapCollection> Update for MapQ<C> {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.base.source);
         f(&self.base.prototype)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.base.source);
         f(&mut self.base.prototype)
     }
@@ -1622,16 +1618,16 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         self.callback.image_encode(buf)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fuse_callback(ctx, &mut self.base.prototype, &mut self.callback)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         let old_len = self.slots.len();
         let mut production = None;
         let (callback, element_types) = (&self.callback, &self.base.element_types);
-        let sourced = take_source::<_, C, _>(
+        let sourced = take_source::<C, _>(
             ctx,
             &mut self.base.source,
             &self.base.prototype,
@@ -1751,7 +1747,7 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let Self { base, slots, .. } = self;
         base.source.delete(ctx);
         base.prototype.delete(ctx);
@@ -1763,11 +1759,11 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         }
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         each(self.base.nodes_mut(), |n| n.typecheck0(ctx))
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.callback.see_arg(ctx);
         each(self.base.nodes_mut(), |n| n.typecheck1(ctx))?;
         self.base.check_keys = self.base.typ.with_deref(|t| match t {
@@ -1797,7 +1793,7 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         &self.base.spec
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         // Slot values survive sleep: sleep is pause.
         self.base.source.sleep(ctx);
@@ -1806,7 +1802,7 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
         }
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::MapQ(&self.base)
     }
 
@@ -1818,16 +1814,16 @@ impl<R: Rt, C: MapCollection> Update<R> for MapQ<R, C> {
 }
 
 #[derive(Debug)]
-struct FoldSlot<R: Rt> {
+struct FoldSlot {
     acc_id: BindId,
     element_ids: ArgIds,
-    call: Node<R>,
+    call: Node,
     state: SlotState,
 }
 
-impl<R: Rt> FoldSlot<R> {
+impl FoldSlot {
     fn new(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         callback: &Callback,
         acc_type: &Type,
         element_types: &[Type],
@@ -1835,13 +1831,13 @@ impl<R: Rt> FoldSlot<R> {
     ) -> Self {
         let (acc_id, acc) = callback.slot_arg(ctx, 0, "collection_acc", acc_type);
         let (element_ids, elements) = element_args(ctx, callback, 1, element_types);
-        let mut args: SmallVec<[Node<R>; 2]> = smallvec![acc];
+        let mut args: SmallVec<[Node; 2]> = smallvec![acc];
         args.extend(elements);
         let call = callback.call(ctx, args, kind);
         Self { acc_id, element_ids, call, state: SlotState::Bottom }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.call.delete(ctx);
         ctx.rt.store_release(&self.acc_id);
         for id in self.element_ids.iter() {
@@ -1851,10 +1847,10 @@ impl<R: Rt> FoldSlot<R> {
 }
 
 #[derive(Debug)]
-pub struct FoldQBase<R: Rt> {
-    pub(crate) source: Node<R>,
-    pub(crate) init: Node<R>,
-    pub(crate) prototype: Node<R>,
+pub struct FoldQBase {
+    pub(crate) source: Node,
+    pub(crate) init: Node,
+    pub(crate) prototype: Node,
     flavor: Flavor,
     /// What a slot's call takes after its accumulator ([`Args`]).
     element_types: ArgTypes,
@@ -1864,11 +1860,11 @@ pub struct FoldQBase<R: Rt> {
     typ: Type,
 }
 
-impl<R: Rt> FoldQBase<R> {
+impl FoldQBase {
     fn with(
-        source: Node<R>,
-        init: Node<R>,
-        prototype: Node<R>,
+        source: Node,
+        init: Node,
+        prototype: Node,
         flavor: Flavor,
         element_types: ArgTypes,
         prototype_acc: BindId,
@@ -1890,7 +1886,7 @@ impl<R: Rt> FoldQBase<R> {
     }
 
     /// The source, the init and the prototype, in check order.
-    fn nodes_mut(&mut self) -> [&mut Node<R>; 3] {
+    fn nodes_mut(&mut self) -> [&mut Node; 3] {
         [&mut self.source, &mut self.init, &mut self.prototype]
     }
 
@@ -1898,8 +1894,8 @@ impl<R: Rt> FoldQBase<R> {
     /// [`MapQBase::emit_clif_call`]'s.
     pub(crate) fn emit_clif_call(
         &self,
-        callsite: &CallSite<R>,
-        recursion: Option<(&CallSite<R>, BindId)>,
+        callsite: &CallSite,
+        recursion: Option<(&CallSite, BindId)>,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
         let (Some(source), Some(init)) =
@@ -1921,9 +1917,9 @@ impl<R: Rt> FoldQBase<R> {
     /// each over the accumulator and its element.
     fn emit_recursion(
         &self,
-        source: &Node<R>,
-        init: &Node<R>,
-        call: &CallSite<R>,
+        source: &Node,
+        init: &Node,
+        call: &CallSite,
         name: BindId,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
@@ -1946,8 +1942,8 @@ impl<R: Rt> FoldQBase<R> {
 
     fn emit(
         &self,
-        source: &Node<R>,
-        init: &Node<R>,
+        source: &Node,
+        init: &Node,
         spec: &Expr,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
@@ -1967,26 +1963,26 @@ impl<R: Rt> FoldQBase<R> {
         emit_fold_kind(cx, source, fold, &callback.typ().rtype, self.flavor)
     }
 
-    pub(crate) fn callback(&self) -> Option<&GXLambda<R>> {
+    pub(crate) fn callback(&self) -> Option<&GXLambda> {
         callback(&self.prototype)
     }
 }
 
 #[derive(Debug)]
-struct FoldQ<R: Rt, C: MapCollection> {
+struct FoldQ<C: MapCollection> {
     slept: WakeBit,
-    base: FoldQBase<R>,
+    base: FoldQBase,
     callback: Callback,
     acc_type: Type,
-    slots: LPooled<Vec<FoldSlot<R>>>,
+    slots: LPooled<Vec<FoldSlot>>,
     current: C,
     seen: SourceSeen,
     resident: TagValue,
     build: ProbeSite,
 }
 
-impl<R: Rt, C: MapCollection> FoldQ<R, C> {
-    fn with(base: FoldQBase<R>, callback: Callback, acc_type: Type) -> Node<R> {
+impl<C: MapCollection> FoldQ<C> {
+    fn with(base: FoldQBase, callback: Callback, acc_type: Type) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             base,
@@ -2002,14 +1998,14 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
 
     fn new(
         intrinsic: CollectionIntrinsic,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         typ: &Arc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let CollectionIntrinsic::Fold(flavor) = intrinsic else {
             bail!("{intrinsic:?} is not a fold intrinsic")
         };
@@ -2048,9 +2044,9 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
 
     fn image_decode(
         intrinsic: CollectionIntrinsic,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let CollectionIntrinsic::Fold(flavor) = intrinsic else {
             return Err(PackError::InvalidFormat);
         };
@@ -2074,14 +2070,14 @@ impl<R: Rt, C: MapCollection> FoldQ<R, C> {
     }
 }
 
-impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl<C: MapCollection> Update for FoldQ<C> {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.base.source);
         f(&self.base.init);
         f(&self.base.prototype)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.base.source);
         f(&mut self.base.init);
         f(&mut self.base.prototype)
@@ -2105,16 +2101,16 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         self.acc_type.encode(buf)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fuse_callback(ctx, &mut self.base.prototype, &mut self.callback)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         let old_len = self.slots.len();
         let (callback, acc, elt) =
             (&self.callback, &self.acc_type, &self.base.element_types);
-        let sourced = take_source::<_, C, _>(
+        let sourced = take_source::<C, _>(
             ctx,
             &mut self.base.source,
             &self.base.prototype,
@@ -2145,7 +2141,7 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         // a slot kept with its element may follow another slot now: the
         // accumulator it reads moved, whatever fed it
         let reseated = born.is_some();
-        let pass_acc = |ctx: &mut ExecCtx<'_, R>, id, tv: TagValue| {
+        let pass_acc = |ctx: &mut ExecCtx<'_>, id, tv: TagValue| {
             let tv = match reseated && !tv.tag().is_bottom() {
                 true => TagValue::tagged(tv.value_cloned(), tv.tag().moved_if(true)),
                 false => tv,
@@ -2273,7 +2269,7 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let Self { base, slots, .. } = self;
         base.source.delete(ctx);
         base.init.delete(ctx);
@@ -2287,11 +2283,11 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         }
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         each(self.base.nodes_mut(), |n| n.typecheck0(ctx))
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.callback.see_arg(ctx);
         each(self.base.nodes_mut(), |n| n.typecheck1(ctx))
     }
@@ -2319,7 +2315,7 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         &self.base.spec
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         // The slot states survive sleep: sleep is pause.
         self.slept.set();
         self.base.source.sleep(ctx);
@@ -2329,7 +2325,7 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
         }
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::FoldQ(&self.base)
     }
 
@@ -2340,7 +2336,7 @@ impl<R: Rt, C: MapCollection> Update<R> for FoldQ<R, C> {
     }
 }
 
-fn callback<R: Rt>(prototype: &Node<R>) -> Option<&GXLambda<R>> {
+fn callback(prototype: &Node) -> Option<&GXLambda> {
     let NodeView::CallSite(site) = prototype.view() else { return None };
     let ApplyView::Lambda(callback) = site.resolved_apply()? else { return None };
     Some(callback)
@@ -2348,12 +2344,12 @@ fn callback<R: Rt>(prototype: &Node<R>) -> Option<&GXLambda<R>> {
 
 /// Fuse the prototype's instance of a statically resolved callback,
 /// whose kernels the slots' instances share.
-fn fuse_callback<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    prototype: &mut Node<R>,
+fn fuse_callback(
+    ctx: &mut CompileCtx,
+    prototype: &mut Node,
     callback: &mut Callback,
-) -> Result<Option<Node<R>>> {
-    let Some(site) = prototype.downcast_mut::<CallNode<R>>().and_then(CallNode::call_mut)
+) -> Result<Option<Node>> {
+    let Some(site) = prototype.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
     else {
         return Ok(None);
     };

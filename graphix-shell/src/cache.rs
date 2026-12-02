@@ -15,12 +15,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::format_compact;
+use graphix_compiler::rt::ProgramImage;
 use graphix_compiler::{
     expr::{Load, Probe, names_nothing},
     image,
 };
 use graphix_package::SourcePackage;
-use graphix_rt::ProgramImage;
 use log::{info, warn};
 use netidx_core::utils::make_sha3_token;
 use poolshark::local::LPooled;
@@ -387,7 +387,7 @@ impl RegistrationCache {
             // the search path decides which file a module name reaches
             // the whole module search path, the data dir's included
             let mut search = Vec::new();
-            for dir in graphix_rt::search_dirs() {
+            for dir in graphix_compiler::rt::search_dirs() {
                 let dir = dir.into_os_string();
                 search.extend_from_slice(&(dir.len() as u64).to_le_bytes());
                 search.extend_from_slice(dir.as_encoded_bytes());

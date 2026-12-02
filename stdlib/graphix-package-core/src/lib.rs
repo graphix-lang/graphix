@@ -15,8 +15,8 @@ use futures::{
     future::{self, FutureExt, Shared},
 };
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, FastFn, IoSite, Node, Refs, Rt, Scope,
-    Tag, TagValue, TagView, TypedFastFn, WriteTarget,
+    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, FastFn, IoSite, Node, Refs, Scope, Tag,
+    TagValue, TagView, TypedFastFn, WriteTarget,
     arg::Built,
     effects::{Effect, IoCall},
     env::Env,
@@ -28,7 +28,6 @@ use graphix_compiler::{
     typ::{AbstractId, CastInput, FnType, Naked, TVal, Type, Unnamed},
 };
 use graphix_derive::builtin;
-use graphix_rt::GXRt;
 use netidx::{path::Path, publisher::Typ, subscriber::Value};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::{FromValue, Num, ValArray};
@@ -409,24 +408,21 @@ impl<F> ImageState for TypedRead<F> {
         self.target.encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         Ok(Self::new(&ctx.env, CastTarget::decode(buf)?))
     }
 }
 
-impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
+impl<F: ReadFormat> EvalCached for TypedRead<F> {
     const NAME: &str = F::NAME;
     const EFFECT: Effect = Effect::Stateless(None);
 
     fn init(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         _typ: &FnType,
         resolved: Option<&FnType>,
         _scope: &Scope,
-        _from: &[Node<R>],
+        _from: &[Node],
         _top_id: ExprId,
     ) -> Self {
         Self::new(&ctx.env, CastTarget::of(&ctx.env, resolved))
@@ -434,8 +430,8 @@ impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.target.refresh(&ctx.env, resolved);
@@ -443,7 +439,7 @@ impl<R: Rt, F: ReadFormat> EvalCached<R> for TypedRead<F> {
         Ok(())
     }
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         let unnamed = unnamed(from.get::<bool>(F::STRICT)?);
         let parsed = F::parse(F::args(from.value(F::INPUT)?, self.exact)?);
         Some(coretraits::with_display_hooks(ctx, |env| {
@@ -867,13 +863,13 @@ pub fn shape(
 /// its data form, markers gone, and every abstract value in it the data
 /// its `Cast` implementation writes it as (`abstract_value::to_data`),
 /// under the hooks the implementation runs through.
-pub fn write_data<R: Rt>(ctx: &mut ExecCtx<'_, R>, v: &Value) -> Result<Value> {
+pub fn write_data(ctx: &mut ExecCtx<'_>, v: &Value) -> Result<Value> {
     coretraits::with_hooks(ctx, || graphix_compiler::abstract_value::to_data(v))
 }
 
 /// [`write_data`] with its tuples, structs, variants and lists kept as
 /// values ([`graphix_compiler::abstract_value::to_marked_data`]).
-pub fn write_marked_data<R: Rt>(ctx: &mut ExecCtx<'_, R>, v: &Value) -> Result<Value> {
+pub fn write_marked_data(ctx: &mut ExecCtx<'_>, v: &Value) -> Result<Value> {
     coretraits::with_hooks(ctx, || graphix_compiler::abstract_value::to_marked_data(v))
 }
 
@@ -1046,10 +1042,7 @@ pub fn seam_value<'a>(tv: &'a TagValue) -> Option<&'a TagValue> {
 /// return `(value, fired)` — `None` for bottoms, and whether this
 /// delivery is an event. Every arg must be read every cycle, so call
 /// this for each of `from` unconditionally before any early return.
-pub fn seam_arg<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    node: &mut Node<R>,
-) -> (Option<Value>, bool) {
+pub fn seam_arg(ctx: &mut ExecCtx<'_>, node: &mut Node) -> (Option<Value>, bool) {
     match seam_value(node.update(ctx)) {
         Some(tv) => {
             let fired = tv.is_fired();
@@ -1082,11 +1075,11 @@ pub struct RtVar {
 }
 
 impl RtVar {
-    pub fn new<R: Rt>(ctx: &mut CompileCtx<R>, top_id: ExprId) -> Self {
+    pub fn new(ctx: &mut CompileCtx, top_id: ExprId) -> Self {
         Self::recorded(ctx, BindId::new(), top_id)
     }
 
-    fn recorded<R: Rt>(ctx: &mut CompileCtx<R>, id: BindId, top_id: ExprId) -> Self {
+    fn recorded(ctx: &mut CompileCtx, id: BindId, top_id: ExprId) -> Self {
         ctx.record_ref(id, top_id);
         Self { id, top_id }
     }
@@ -1100,8 +1093,8 @@ impl RtVar {
         self.top_id.encode(buf)
     }
 
-    pub fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
+    pub fn image_decode(
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let id = BindId::decode(buf)?;
@@ -1111,20 +1104,20 @@ impl RtVar {
 
     /// Answer under a fresh id: what was sent under the old one lands
     /// nowhere.
-    pub fn remint<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn remint(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.fresh(ctx);
     }
 
     /// Answer under a fresh id and return the old one, still referenced:
     /// the caller releases it once what is owed under it has come.
-    pub fn fresh<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) -> BindId {
+    pub fn fresh(&mut self, ctx: &mut ExecCtx<'_>) -> BindId {
         let old = std::mem::replace(&mut self.id, BindId::new());
         ctx.ref_var(self.id, self.top_id);
         old
     }
 
-    pub fn release<R: Rt>(&self, ctx: &mut ExecCtx<'_, R>) {
+    pub fn release(&self, ctx: &mut ExecCtx<'_>) {
         ctx.release_var(self.id, self.top_id)
     }
 }
@@ -1143,11 +1136,7 @@ impl CachedVals {
 
     /// The slots with those at `idx` as data leaving the program, their
     /// forms kept ([`write_marked_data`]).
-    fn as_data<R: Rt>(
-        &self,
-        ctx: &mut ExecCtx<'_, R>,
-        idx: &[usize],
-    ) -> Result<CachedVals> {
+    fn as_data(&self, ctx: &mut ExecCtx<'_>, idx: &[usize]) -> Result<CachedVals> {
         let mut slots = self.slots.clone();
         for i in idx {
             if let Some((Some(v), _)) = slots.get_mut(*i) {
@@ -1170,16 +1159,13 @@ struct Evaluated(bool);
 /// one whose state is its `Pack` encoding.
 pub trait ImageState: Sized {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError>;
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError>;
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError>;
 }
 
 /// Write `v` through the reference `r`: a place reference (`&s.f`,
 /// `&a[i]`) patches its root at its path, any other writes the binding
 /// its reference chain names.
-pub(crate) fn write_through<R: Rt>(ctx: &mut ExecCtx<'_, R>, r: BindId, v: Value) {
+pub(crate) fn write_through(ctx: &mut ExecCtx<'_>, r: BindId, v: Value) {
     match ctx.write_target(r) {
         Some(WriteTarget::Place(root, path)) => ctx.rt.patch_var(root, path, v, None),
         Some(WriteTarget::Bind(target)) => ctx.rt.set_var(target, v),
@@ -1221,35 +1207,35 @@ impl<C> Iter<C> {
     }
 }
 
-impl<R: Rt, C: Elements> BuiltIn<R> for Iter<C> {
+impl<C: Elements> BuiltIn for Iter<C> {
     const NAME: &str = C::ITER;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new(RtVar::new(ctx, top_id))))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
     }
 }
 
-impl<R: Rt, C: Elements> Apply<R> for Iter<C> {
+impl<C: Elements> Apply for Iter<C> {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.var.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // an element owed to a collection that fired earlier delivers;
         // a bottom collection stands in place of a ride
         let x = from[C::ITER_SOURCE].update(ctx);
@@ -1273,16 +1259,16 @@ impl<R: Rt, C: Elements> Apply<R> for Iter<C> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx)
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
         self.out = TagValue::phantom();
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
     }
 }
@@ -1300,13 +1286,13 @@ impl<T> Default for InFlight<T> {
 }
 
 impl<T> InFlight<T> {
-    fn send<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, var: &RtVar, item: T, v: Value) {
+    fn send(&mut self, ctx: &mut ExecCtx<'_>, var: &RtVar, item: T, v: Value) {
         ctx.rt.set_var(var.id, v);
         self.0.push_back(item);
     }
 
     /// The delivery this cycle, if one arrived.
-    fn receive<R: Rt>(&mut self, ctx: &ExecCtx<'_, R>, var: &RtVar) -> Option<Value> {
+    fn receive(&mut self, ctx: &ExecCtx<'_>, var: &RtVar) -> Option<Value> {
         let v = ctx.event.variables.get(&var.id).map(|tv| tv.value_cloned())?;
         self.0.pop_front();
         Some(v)
@@ -1348,30 +1334,30 @@ impl<C: Elements> IterQ<C> {
     }
 }
 
-impl<R: Rt, C: Elements> BuiltIn<R> for IterQ<C> {
+impl<C: Elements> BuiltIn for IterQ<C> {
     const NAME: &str = C::ITERQ;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new(RtVar::new(ctx, top_id))))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
     }
 }
 
-impl<R: Rt, C: Elements> Apply<R> for IterQ<C> {
+impl<C: Elements> Apply for IterQ<C> {
     /// The queue and the banked fires exist only once a cycle has run.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.triggered > 0
@@ -1384,7 +1370,7 @@ impl<R: Rt, C: Elements> Apply<R> for IterQ<C> {
         self.var.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let fired = seam_tick(from[C::ITERQ_CLOCK].update(ctx)).is_some();
         let x = from[C::ITERQ_SOURCE].update(ctx);
         let x_tag = x.tag();
@@ -1428,7 +1414,7 @@ impl<R: Rt, C: Elements> Apply<R> for IterQ<C> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx)
     }
 
@@ -1456,7 +1442,7 @@ impl<R: Rt, C: Elements> Apply<R> for IterQ<C> {
     // TagValue::phantom()), fix the audit table to match, and pin it. probe:
     // design/review-2026-11-16/repro/collections-str-iterq-reentry-duplicate.gx
     // (collections-str-02)
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
         let back: SmallVec<[Value; 4]> = self.sent.take_back().collect();
         self.triggered += back.len();
@@ -1465,7 +1451,7 @@ impl<R: Rt, C: Elements> Apply<R> for IterQ<C> {
         }
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.queue.clear();
         self.returned.clear();
         self.triggered = 0;
@@ -1507,8 +1493,8 @@ macro_rules! fast_builtin {
         $vis struct $ev;
         $crate::unit_image_state!($ev);
 
-        impl<R: ::graphix_compiler::Rt>
-            $crate::EvalCached<R> for $ev
+        impl
+            $crate::EvalCached for $ev
         {
             const EFFECT: ::graphix_compiler::effects::Effect =
                 ::graphix_compiler::effects::Effect::Stateless($fast);
@@ -1517,7 +1503,7 @@ macro_rules! fast_builtin {
 
             fn eval(
                 &mut self,
-                ctx: &mut ::graphix_compiler::ExecCtx<'_, R>,
+                ctx: &mut ::graphix_compiler::ExecCtx<'_>,
                 from: &$crate::CachedVals,
             ) -> Option<::netidx_value::Value> {
                 $crate::fast_eval(ctx, $fc, from)
@@ -1559,16 +1545,13 @@ impl<T: ImageState, const START: usize, const END: usize> ImageState
         self.inner.image_encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         let check = bool::decode(buf)?;
         Ok(Self::with(T::image_decode(ctx, buf)?, check))
     }
 }
 
-impl<R: Rt, T: EvalCached<R>, const START: usize, const END: usize> EvalCached<R>
+impl<T: EvalCached, const START: usize, const END: usize> EvalCached
     for OrderChecked<T, START, END>
 {
     const NAME: &str = T::NAME;
@@ -1578,11 +1561,11 @@ impl<R: Rt, T: EvalCached<R>, const START: usize, const END: usize> EvalCached<R
     const BUILT: Option<Built> = T::BUILT;
 
     fn init(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         typ: &FnType,
         resolved: Option<&FnType>,
         scope: &Scope,
-        from: &[Node<R>],
+        from: &[Node],
         top_id: ExprId,
     ) -> Self {
         Self::with(
@@ -1591,18 +1574,14 @@ impl<R: Rt, T: EvalCached<R>, const START: usize, const END: usize> EvalCached<R
         )
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, from: &mut [Node]) -> Result<()> {
         self.inner.typecheck0(ctx, from)
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.inner.typecheck1(ctx, from, resolved)?;
@@ -1610,7 +1589,7 @@ impl<R: Rt, T: EvalCached<R>, const START: usize, const END: usize> EvalCached<R
         Ok(())
     }
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         if self.check
             && !coretraits::with_hooks(ctx, || {
                 from.values()
@@ -1656,16 +1635,16 @@ macro_rules! typed_fast_builtin {
                 ::netidx_core::pack::Pack::encode(&self.resolved, buf)
             }
 
-            fn image_decode<R: ::graphix_compiler::Rt>(
-                _ctx: &mut ::graphix_compiler::ExecCtx<'_, R>,
+            fn image_decode(
+                _ctx: &mut ::graphix_compiler::ExecCtx<'_>,
                 buf: &mut &[u8],
             ) -> ::std::result::Result<Self, ::netidx_core::pack::PackError> {
                 Ok(Self { resolved: ::netidx_core::pack::Pack::decode(buf)? })
             }
         }
 
-        impl<R: ::graphix_compiler::Rt>
-            $crate::EvalCached<R> for $ev
+        impl
+            $crate::EvalCached for $ev
         {
             const EFFECT: ::graphix_compiler::effects::Effect =
                 ::graphix_compiler::effects::Effect::Stateless($fast);
@@ -1673,11 +1652,11 @@ macro_rules! typed_fast_builtin {
             $(const BUILT: Option<::graphix_compiler::arg::Built> = Some($built);)?
 
             fn init(
-                _ctx: &mut ::graphix_compiler::CompileCtx<R>,
+                _ctx: &mut ::graphix_compiler::CompileCtx,
                 _typ: &::graphix_compiler::typ::FnType,
                 resolved: Option<&::graphix_compiler::typ::FnType>,
                 _scope: &::graphix_compiler::Scope,
-                _from: &[::graphix_compiler::Node<R>],
+                _from: &[::graphix_compiler::Node],
                 _top_id: ::graphix_compiler::expr::ExprId,
             ) -> Self {
                 Self { resolved: resolved.cloned() }
@@ -1685,8 +1664,8 @@ macro_rules! typed_fast_builtin {
 
             fn typecheck1(
                 &mut self,
-                _ctx: &mut ::graphix_compiler::CompileCtx<R>,
-                _from: &mut [::graphix_compiler::Node<R>],
+                _ctx: &mut ::graphix_compiler::CompileCtx,
+                _from: &mut [::graphix_compiler::Node],
                 resolved: &::graphix_compiler::typ::FnType,
             ) -> ::anyhow::Result<()> {
                 self.resolved = Some(resolved.clone());
@@ -1695,7 +1674,7 @@ macro_rules! typed_fast_builtin {
 
             fn eval(
                 &mut self,
-                ctx: &mut ::graphix_compiler::ExecCtx<'_, R>,
+                ctx: &mut ::graphix_compiler::ExecCtx<'_>,
                 from: &$crate::CachedVals,
             ) -> Option<::netidx_value::Value> {
                 $crate::fast_eval_typed(ctx, $fc, self.resolved.as_ref()?, from)
@@ -1721,8 +1700,8 @@ macro_rules! unit_image_state {
                 Ok(())
             }
 
-            fn image_decode<R: ::graphix_compiler::Rt>(
-                _ctx: &mut ::graphix_compiler::ExecCtx<'_, R>,
+            fn image_decode(
+                _ctx: &mut ::graphix_compiler::ExecCtx<'_>,
                 _buf: &mut &[u8],
             ) -> ::std::result::Result<Self, ::netidx_core::pack::PackError> {
                 Ok($t)
@@ -1744,8 +1723,8 @@ macro_rules! pack_image_state {
                 ::netidx_core::pack::Pack::encode(self, buf)
             }
 
-            fn image_decode<R: ::graphix_compiler::Rt>(
-                _ctx: &mut ::graphix_compiler::ExecCtx<'_, R>,
+            fn image_decode(
+                _ctx: &mut ::graphix_compiler::ExecCtx<'_>,
                 buf: &mut &[u8],
             ) -> ::std::result::Result<Self, ::netidx_core::pack::PackError> {
                 ::netidx_core::pack::Pack::decode(buf)
@@ -1779,7 +1758,7 @@ impl CachedVals {
         Ok(CachedVals::with(slots.into()))
     }
 
-    pub fn new<R: Rt>(from: &[Node<R>]) -> CachedVals {
+    pub fn new(from: &[Node]) -> CachedVals {
         Self::from_values(from.iter().map(|_| None))
     }
 
@@ -1829,11 +1808,7 @@ impl CachedVals {
     /// Update the slots from the arg nodes (a stale production refreshes
     /// its slot silently; a tainted one marks the slot's tag but keeps the
     /// value) and say what that means for the invocation.
-    pub fn update<R: Rt>(
-        &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        from: &mut [Node<R>],
-    ) -> Invocation {
+    pub fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> Invocation {
         let triggered = self.update_full(ctx, from).is_some_and(|t| t.triggers());
         if self.any_bottom() {
             Invocation::Bottom { fresh: triggered }
@@ -1847,10 +1822,10 @@ impl CachedVals {
     /// [`Self::update`] with the full production summary: `None` = no
     /// production; `Some(tag)` = TAINT if any tainted, else FIRED if any
     /// fired, else STALE.
-    pub fn update_full<R: Rt>(
+    pub fn update_full(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        from: &mut [Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &mut [Node],
     ) -> Option<Tag> {
         let mut prod: Option<Tag> = None;
         for (src, (slot, slot_tag)) in from.iter_mut().zip(self.slots.iter_mut()) {
@@ -1991,19 +1966,15 @@ fn fast_args(from: &CachedVals) -> Option<LPooled<Vec<Value>>> {
 /// Run a builtin's fast fn over the cached argument slots —
 /// the node-walk half of a fastcall builtin, so `eval` and the JIT share
 /// one implementation.
-pub fn fast_eval<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    f: FastFn,
-    from: &CachedVals,
-) -> Option<Value> {
+pub fn fast_eval(ctx: &mut ExecCtx<'_>, f: FastFn, from: &CachedVals) -> Option<Value> {
     let args = fast_args(from)?;
     coretraits::with_hooks(ctx, || f(&args))
 }
 
 /// [`fast_eval`] for a `FastCall::Typed` fn: `typ` is the call site's
 /// resolved function type (from `typecheck1`).
-pub fn fast_eval_typed<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn fast_eval_typed(
+    ctx: &mut ExecCtx<'_>,
     f: TypedFastFn,
     typ: &FnType,
     from: &CachedVals,
@@ -2091,9 +2062,7 @@ pub fn sort_by_key<T: Clone + 'static>(
 /// (`coretraits::with_hooks`, `with_display_hooks`) around
 /// that operation, with nothing of the context inside, so a core-trait
 /// implementation on an abstract value applies.
-pub trait EvalCached<R: Rt>:
-    Debug + Default + Send + Sync + ImageState + 'static
-{
+pub trait EvalCached: Debug + Default + Send + Sync + ImageState + 'static {
     const NAME: &str;
     /// The builtin's classification — see `graphix_compiler::Effect`.
     const EFFECT: Effect;
@@ -2104,17 +2073,17 @@ pub trait EvalCached<R: Rt>:
     const BUILT: Option<Built> = None;
 
     fn init(
-        _ctx: &mut CompileCtx<R>,
+        _ctx: &mut CompileCtx,
         _typ: &FnType,
         _resolved: Option<&FnType>,
         _scope: &Scope,
-        _from: &[Node<R>],
+        _from: &[Node],
         _top_id: ExprId,
     ) -> Self {
         Self::default()
     }
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value>;
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value>;
 
     /// See `graphix_compiler::BuiltIn::check`.
     fn check(_env: &Env, _args: &[Type]) -> Result<()> {
@@ -2123,22 +2092,18 @@ pub trait EvalCached<R: Rt>:
 
     /// The call's value over arguments that did not fire, without the
     /// effect an `Effect::Io` builtin's `eval` performs.
-    fn quiet(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn quiet(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         self.eval(ctx, from)
     }
 
-    fn typecheck0(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
     fn typecheck1(
         &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        _ctx: &mut CompileCtx,
+        _from: &mut [Node],
         _resolved: &FnType,
     ) -> Result<()> {
         Ok(())
@@ -2162,7 +2127,7 @@ impl<T> CachedArgs<T> {
     }
 }
 
-impl<R: Rt, T: EvalCached<R>> BuiltIn<R> for CachedArgs<T> {
+impl<T: EvalCached> BuiltIn for CachedArgs<T> {
     const EFFECT: Effect = T::EFFECT;
     const NAME: &str = T::NAME;
     const ORDERED: bool = T::ORDERED;
@@ -2170,13 +2135,13 @@ impl<R: Rt, T: EvalCached<R>> BuiltIn<R> for CachedArgs<T> {
     const BUILT: Option<Built> = T::BUILT;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a graphix_compiler::typ::FnType,
         resolved: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let t = CachedArgs::<T>::with(
             false,
             CachedVals::new(from),
@@ -2186,10 +2151,10 @@ impl<R: Rt, T: EvalCached<R>> BuiltIn<R> for CachedArgs<T> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let woke_pending = bool::decode(buf)?;
         let cached = CachedVals::image_decode(buf)?;
         let t = T::image_decode(ctx, buf)?;
@@ -2201,43 +2166,39 @@ impl<R: Rt, T: EvalCached<R>> BuiltIn<R> for CachedArgs<T> {
     }
 }
 
-impl<R: Rt, T: EvalCached<R>> Apply<R> for CachedArgs<T> {
+impl<T: EvalCached> Apply for CachedArgs<T> {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.woke_pending.encode(buf)?;
         self.cached.image_encode(buf)?;
         self.t.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let woke = std::mem::take(&mut self.woke_pending);
         let (ev, cached, last_result) =
             (&mut self.t, &mut self.cached, &mut self.last_result);
         Self::update_inner(ev, cached, last_result, woke, ctx, from)
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, from: &mut [Node]) -> Result<()> {
         self.t.typecheck0(ctx, from)
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.t.typecheck1(ctx, from, resolved)
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.woke_pending = true;
         self.cached.evaluated = Evaluated(false);
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.cached.evaluated = Evaluated(false);
     }
 }
@@ -2281,12 +2242,12 @@ pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static 
 
     type Args: Debug + Any + Send + Sync;
 
-    fn init<R: Rt>(
-        _ctx: &mut CompileCtx<R>,
+    fn init(
+        _ctx: &mut CompileCtx,
         _typ: &FnType,
         _resolved: Option<&FnType>,
         _scope: &Scope,
-        _from: &[Node<R>],
+        _from: &[Node],
         _top_id: ExprId,
     ) -> Self {
         Self::default()
@@ -2294,25 +2255,21 @@ pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static 
 
     /// Take runtime state `init` could not reach (it compiles, the
     /// runtime is not there); runs at each update, before `prepare_args`.
-    fn attach<R: Rt>(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn attach(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
     /// map the final value with access to self and ctx
-    fn map_value<R: Rt>(&mut self, _ctx: &mut ExecCtx<'_, R>, v: Value) -> Option<Value> {
+    fn map_value(&mut self, _ctx: &mut ExecCtx<'_>, v: Value) -> Option<Value> {
         Some(v)
     }
 
-    fn typecheck0<R: Rt>(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
-    fn typecheck1<R: Rt>(
+    fn typecheck1(
         &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        _ctx: &mut CompileCtx,
+        _from: &mut [Node],
         _resolved: &FnType,
     ) -> Result<()> {
         Ok(())
@@ -2323,16 +2280,16 @@ pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static 
 }
 
 impl<T> CachedArgs<T> {
-    fn update_inner<'a, R: Rt>(
+    fn update_inner<'a>(
         ev: &mut T,
         cached: &mut CachedVals,
         last_result: &'a mut TagValue,
         woke: bool,
-        ctx: &mut ExecCtx<'_, R>,
-        from: &mut [Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &mut [Node],
     ) -> &'a TagValue
     where
-        T: EvalCached<R>,
+        T: EvalCached,
     {
         // whether the arguments alone decide the value
         let of_args = matches!(T::EFFECT, Effect::Stateless(_) | Effect::Io(_));
@@ -2513,12 +2470,7 @@ pub fn data_target(env: &Env, resolved: Option<&FnType>) -> Option<Type> {
 
 /// Stored data `v` read back as `t` ([`data_target`]); data it can't be is
 /// an error tagged `tag`.
-pub fn read_back<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    t: &Type,
-    tag: &ArcStr,
-    v: Value,
-) -> Value {
+pub fn read_back(ctx: &mut ExecCtx<'_>, t: &Type, tag: &ArcStr, v: Value) -> Value {
     match coretraits::with_display_hooks(ctx, |env| t.cast_marked_value(env, v)) {
         Value::Error(e) => errf!(tag.clone(), "{}", ErrorText(&e)),
         v => v,
@@ -2613,13 +2565,13 @@ static ABORTED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
 impl<T: EvalCachedAsync> CachedArgsAsync<T> {
     /// Abort the calls in flight, drop those queued and release the reply
     /// ids, which are this call's alone, as is what was stored for them.
-    fn release<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn release(&mut self, ctx: &mut ExecCtx<'_>) {
         self.drop_calls(ctx);
         self.var.release(ctx);
     }
 
     /// `release`, then answer under a fresh reply id.
-    fn renew<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn renew(&mut self, ctx: &mut ExecCtx<'_>) {
         self.drop_calls(ctx);
         self.var.remint(ctx);
     }
@@ -2635,7 +2587,7 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
     // without the abort race, or record why delete differs from sleep. probe:
     // design/review-2026-11-16/repro/x-async-io-delete-aborts-read-exact.gx
     // (x-async-io-06)
-    fn drop_calls<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn drop_calls(&mut self, ctx: &mut ExecCtx<'_>) {
         self.abort = None;
         if let Some(kept) = &self.kept {
             kept.lock().reclaim_all(self.inflight)
@@ -2650,7 +2602,7 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
     /// Abort the calls in flight for a newer one, answering under a fresh
     /// reply id; the old id stays until its reply comes, since a call that
     /// completed before the abort reached it has already done its work.
-    fn replace<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn replace(&mut self, ctx: &mut ExecCtx<'_>) {
         self.abort = None;
         self.inflight = 0;
         self.queued.clear();
@@ -2666,7 +2618,7 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
     }
 
     /// Answer `v` as a call in flight would, in a later cycle.
-    fn answer_next_cycle<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, v: Value) {
+    fn answer_next_cycle(&mut self, ctx: &mut ExecCtx<'_>, v: Value) {
         self.inflight += 1;
         match &self.kept {
             None => ctx.rt.set_var(self.var.id, v),
@@ -2679,7 +2631,7 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
 
     /// The reply of the first replaced call that completed, its id
     /// released; another's waits for a later cycle under its own id.
-    fn replaced_reply<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) -> Option<Value> {
+    fn replaced_reply(&mut self, ctx: &mut ExecCtx<'_>) -> Option<Value> {
         let mut reply = None;
         let top_id = self.var.top_id();
         self.replaced.retain(|id| match ctx.event.variables.remove(id) {
@@ -2702,18 +2654,18 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
     }
 }
 
-impl<R: Rt, T: EvalCachedAsync> BuiltIn<R> for CachedArgsAsync<T> {
+impl<T: EvalCachedAsync> BuiltIn for CachedArgsAsync<T> {
     const NAME: &str = T::NAME;
     const BUILT: Option<Built> = T::BUILT;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a FnType,
         resolved: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         const {
             assert!(
                 T::CANCEL_SAFE || !matches!(T::CALLS, Calls::Latest),
@@ -2734,10 +2686,10 @@ impl<R: Rt, T: EvalCachedAsync> BuiltIn<R> for CachedArgsAsync<T> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let cached = CachedVals::image_decode(buf)?;
         let var = RtVar::image_decode(ctx, buf)?;
         let panic_tag = Pack::decode(buf)?;
@@ -2747,7 +2699,7 @@ impl<R: Rt, T: EvalCachedAsync> BuiltIn<R> for CachedArgsAsync<T> {
     }
 }
 
-impl<R: Rt, T: EvalCachedAsync> Apply<R> for CachedArgsAsync<T> {
+impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
     /// The queue holds arguments already prepared for `eval`, and a
     /// running eval is a task, which exist only once a cycle has run.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -2761,7 +2713,7 @@ impl<R: Rt, T: EvalCachedAsync> Apply<R> for CachedArgsAsync<T> {
         self.t.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         self.t.attach(ctx);
         let invocation = self.cached.update(ctx, from);
         let start = invocation == Invocation::Fired;
@@ -2890,18 +2842,14 @@ impl<R: Rt, T: EvalCachedAsync> Apply<R> for CachedArgsAsync<T> {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, from: &mut [Node]) -> Result<()> {
         self.t.typecheck0(ctx, from)
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.data_result = data_result::<T>(&ctx.env, Some(resolved));
@@ -2923,7 +2871,7 @@ impl<R: Rt, T: EvalCachedAsync> Apply<R> for CachedArgsAsync<T> {
     // so this needs a ruling. probe:
     // design/review-2026-11-16/repro/core-lib-delete-aborts-unsafe-read.gx Also
     // reported as (x-concurrency-01). (core-lib-01)
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.cached.clear();
     }
@@ -2932,7 +2880,7 @@ impl<R: Rt, T: EvalCachedAsync> Apply<R> for CachedArgsAsync<T> {
     /// are aborted and those queued dropped, under a fresh reply id. An
     /// eval not cancel-safe is let finish instead, its replies taken back
     /// ([`EvalCachedAsync::reclaim`]).
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         match &self.kept {
             None => self.renew(ctx),
             Some(kept) => {
@@ -2948,7 +2896,7 @@ impl<R: Rt, T: EvalCachedAsync> Apply<R> for CachedArgsAsync<T> {
 
     /// Born again, the site holds no answer: its last one was the last
     /// run's.
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
     }
 }
@@ -2975,12 +2923,12 @@ impl Once {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Once {
+impl BuiltIn for Once {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
         Ok(Box::new(Once::with(bool::decode(buf)?)))
     }
@@ -2989,23 +2937,23 @@ impl<R: Rt> BuiltIn<R> for Once {
     const NAME: &str = crate::sig::core_once::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Once::with(false)))
     }
 }
 
-impl<R: Rt> Apply<R> for Once {
+impl Apply for Once {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.val.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let res = match from.get_mut(crate::sig::core_once::index::v) {
             Some(v) => {
                 let x = v.update(ctx);
@@ -3044,9 +2992,9 @@ impl<R: Rt> Apply<R> for Once {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.val = false;
         self.out = TagValue::phantom();
     }
@@ -3093,12 +3041,12 @@ impl<const TAKE: bool> Counted<TAKE> {
 type Take = Counted<true>;
 type Skip = Counted<false>;
 
-impl<R: Rt, const TAKE: bool> BuiltIn<R> for Counted<TAKE> {
+impl<const TAKE: bool> BuiltIn for Counted<TAKE> {
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let n = Option::<u64>::decode(buf)?.map(|n| n as usize);
         Ok(Box::new(Self::with(n)))
     }
@@ -3108,23 +3056,23 @@ impl<R: Rt, const TAKE: bool> BuiltIn<R> for Counted<TAKE> {
         if TAKE { crate::sig::core_take::NAME } else { crate::sig::core_skip::NAME };
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::with(None)))
     }
 }
 
-impl<R: Rt, const TAKE: bool> Apply<R> for Counted<TAKE> {
+impl<const TAKE: bool> Apply for Counted<TAKE> {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.n.map(|n| n as u64).encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let n = from[Self::N].update(ctx);
         let n_tag = n.tag();
         seed_count(n, &mut self.n);
@@ -3149,9 +3097,9 @@ impl<R: Rt, const TAKE: bool> Apply<R> for Counted<TAKE> {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.n = None;
         self.out = TagValue::phantom();
     }
@@ -3175,10 +3123,7 @@ impl ImageState for AllEv {
         self.refs.encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        _ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(_ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         Ok(Self { refs: Pack::decode(buf)? })
     }
 }
@@ -3197,17 +3142,17 @@ impl ImageState for AllEv {
 // reaches a kernel. probe:
 // design/review-2026-11-16/repro/x-builtin-effects-all-refs-jit.gx
 // (x-builtin-effects-01)
-impl<R: Rt> EvalCached<R> for AllEv {
+impl EvalCached for AllEv {
     const EFFECT: Effect =
         Effect::Stateless(Some(graphix_compiler::FastCall::Plain(fc_all)));
     const NAME: &str = crate::sig::core_all::NAME;
 
     fn init(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         _typ: &FnType,
         _resolved: Option<&FnType>,
         _scope: &Scope,
-        from: &[Node<R>],
+        from: &[Node],
         _top_id: ExprId,
     ) -> Self {
         use crate::sig::core_all::index as a;
@@ -3215,7 +3160,7 @@ impl<R: Rt> EvalCached<R> for AllEv {
         Self { refs: refs.cloned() }
     }
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         use crate::sig::core_all::index as a;
         let Some(t) = &self.refs else { return fast_eval(ctx, fc_all, from) };
         let hd = from.value(a::a)?;
@@ -3352,30 +3297,30 @@ fn core_bit_not(a: &Value) -> Option<Value> {
 /// `true`. A new input arriving while `pred` is still working replaces
 /// the pending value; wrap with `queue` for strict pairing.
 #[derive(Debug)]
-struct Filter<R: Rt> {
-    pred: genn::Callback<R>,
+struct Filter {
+    pred: genn::Callback,
     pending: Option<Value>,
     out: TagValue,
 }
 
-impl<R: Rt> Filter<R> {
-    fn with(pred: genn::Callback<R>) -> Self {
+impl Filter {
+    fn with(pred: genn::Callback) -> Self {
         Self { pred, pending: None, out: TagValue::phantom() }
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Filter<R> {
+impl BuiltIn for Filter {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::core_filter::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a graphix_compiler::typ::FnType,
         resolved: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         use crate::sig::core_filter::{ARITY, index as a};
         match from.len() {
             ARITY => {
@@ -3391,16 +3336,16 @@ impl<R: Rt> BuiltIn<R> for Filter<R> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let pred = genn::Callback::image_decode(ctx, buf)?;
         Ok(Box::new(Self::with(pred)))
     }
 }
 
-impl<R: Rt> Apply<R> for Filter<R> {
+impl Apply for Filter {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.pending.is_some() {
             return Err(PackError::Application(image::NOT_QUIESCENT));
@@ -3408,7 +3353,7 @@ impl<R: Rt> Apply<R> for Filter<R> {
         self.pred.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_filter::index as a;
         if let Some(tv) = seam_value(from[a::f].update(ctx)) {
             self.pred.feed_fn(ctx, tv.clone());
@@ -3435,8 +3380,8 @@ impl<R: Rt> Apply<R> for Filter<R> {
 
     fn typecheck0(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
     ) -> anyhow::Result<()> {
         self.pred.typecheck0(ctx)
     }
@@ -3445,15 +3390,15 @@ impl<R: Rt> Apply<R> for Filter<R> {
         self.pred.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pred.delete(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pred.sleep(ctx);
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.pending = None;
     }
 }
@@ -3487,25 +3432,25 @@ impl Queue {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Queue {
+impl BuiltIn for Queue {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
     }
 
     const NAME: &str = crate::sig::core_queue::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         match from.len() {
             crate::sig::core_queue::ARITY => {
                 Ok(Box::new(Self::new(RtVar::new(ctx, top_id))))
@@ -3517,7 +3462,7 @@ impl<R: Rt> BuiltIn<R> for Queue {
     }
 }
 
-impl<R: Rt> Apply<R> for Queue {
+impl Apply for Queue {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         // banked fires and arrivals exist only once a cycle ran
         if self.triggered > 0 || self.pushed > 0 || !self.sent.is_empty() {
@@ -3526,7 +3471,7 @@ impl<R: Rt> Apply<R> for Queue {
         self.var.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_queue::index as a;
         let fired = seam_tick(from[a::clock].update(ctx)).is_some();
         let cleared = seam_tick(from[a::flush].update(ctx)).is_some();
@@ -3570,11 +3515,11 @@ impl<R: Rt> Apply<R> for Queue {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
         let back: SmallVec<[(u64, Value); 4]> = self.sent.take_back().collect();
         self.triggered += back.len();
@@ -3583,7 +3528,7 @@ impl<R: Rt> Apply<R> for Queue {
         }
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.queue.clear();
         self.triggered = 0;
         self.pushed = 0;
@@ -3605,12 +3550,12 @@ impl Hold {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Hold {
+impl BuiltIn for Hold {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
         let triggered = decode_varint(buf)? as usize;
         let current = Pack::decode(buf)?;
@@ -3621,13 +3566,13 @@ impl<R: Rt> BuiltIn<R> for Hold {
     const NAME: &str = crate::sig::core_hold::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         match from.len() {
             crate::sig::core_hold::ARITY => Ok(Box::new(Self::with(0, None))),
             _ => bail!("expected two arguments"),
@@ -3635,13 +3580,13 @@ impl<R: Rt> BuiltIn<R> for Hold {
     }
 }
 
-impl<R: Rt> Apply<R> for Hold {
+impl Apply for Hold {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         encode_varint(self.triggered as u64, buf);
         self.current.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_hold::index as a;
         let mut ticked = false;
         if seam_tick(from[a::clock].update(ctx)).is_some() {
@@ -3663,11 +3608,11 @@ impl<R: Rt> Apply<R> for Hold {
         }
     }
 
-    fn delete(&mut self, _: &mut ExecCtx<'_, R>) {}
+    fn delete(&mut self, _: &mut ExecCtx<'_>) {}
 
-    fn sleep(&mut self, _: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.triggered = 0;
         self.current = None;
         self.out = TagValue::phantom();
@@ -3687,12 +3632,12 @@ impl Range {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Range {
+impl BuiltIn for Range {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         let args = CachedVals::image_decode(buf)?;
         Ok(Box::new(Self::with(var, args)))
@@ -3701,13 +3646,13 @@ impl<R: Rt> BuiltIn<R> for Range {
     const NAME: &str = crate::sig::core_range::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let var = RtVar::new(ctx, top_id);
         let args = CachedVals::new(from);
         Ok(Box::new(Self::with(var, args)))
@@ -3720,13 +3665,13 @@ fn range_len_exceeds_cap(i: i64, j: i64) -> bool {
     j as i128 - i as i128 > graphix_compiler::node::MAX_ARRAY_INIT_LEN as i128
 }
 
-impl<R: Rt> Apply<R> for Range {
+impl Apply for Range {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.var.image_encode(buf)?;
         self.args.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_range::index as a;
         let invocation = self.args.update(ctx, from);
         if invocation == Invocation::Fired {
@@ -3785,16 +3730,16 @@ impl<R: Rt> Apply<R> for Range {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
         self.out = TagValue::phantom();
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
     }
 }
@@ -3828,12 +3773,12 @@ impl Throttle {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Throttle {
+impl BuiltIn for Throttle {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
         let wait = Duration::decode(buf)?;
         let top_id = ExprId::decode(buf)?;
@@ -3844,18 +3789,18 @@ impl<R: Rt> BuiltIn<R> for Throttle {
     const NAME: &str = crate::sig::core_throttle::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::with(Duration::ZERO, top_id, None)))
     }
 }
 
-impl<R: Rt> Apply<R> for Throttle {
+impl Apply for Throttle {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         // a running timer and its wall-clock mark exist only once a cycle ran
         if !matches!(self.run, Run::Idle) {
@@ -3866,7 +3811,7 @@ impl<R: Rt> Apply<R> for Throttle {
         self.last_v.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // A fired duration retunes the wait; any value-bearing delivery
         // of the throttled arg lands in `last_v`, but only a fired one
         // is an event to throttle.
@@ -3956,13 +3901,13 @@ impl<R: Rt> Apply<R> for Throttle {
         ride!()
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Run::Pending { tid, .. } = self.run {
             ctx.release_var(tid, self.top_id);
         }
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.delete(ctx);
         if let Run::Pending { last, .. } = self.run {
             self.run = Run::Held { last };
@@ -3970,7 +3915,7 @@ impl<R: Rt> Apply<R> for Throttle {
         self.out = TagValue::phantom();
     }
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.run = Run::Idle;
         self.last_v = None;
         self.out = TagValue::phantom();
@@ -3989,12 +3934,12 @@ impl Count {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Count {
+impl BuiltIn for Count {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
         Ok(Box::new(Count::with(i64::decode(buf)?)))
     }
@@ -4003,23 +3948,23 @@ impl<R: Rt> BuiltIn<R> for Count {
     const NAME: &str = crate::sig::core_count::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Count::with(0)))
     }
 }
 
-impl<R: Rt> Apply<R> for Count {
+impl Apply for Count {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.count.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let x = from[crate::sig::core_count::index::x].update(ctx);
         if let Some(bottom) = bottom_of([x.tag()]) {
             return bottom;
@@ -4033,9 +3978,9 @@ impl<R: Rt> Apply<R> for Count {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.count = 0;
         self.out = TagValue::phantom();
     }
@@ -4069,7 +4014,7 @@ fn core_mean(v: &Value, args: &[Value]) -> Result<f64, MeanError> {
 struct Uniq(Option<Value>, TagValue, Option<Type>);
 
 impl Uniq {
-    fn new<R: Rt>(ctx: &CompileCtx<R>, last: Option<Value>, from: &[Node<R>]) -> Self {
+    fn new(ctx: &CompileCtx, last: Option<Value>, from: &[Node]) -> Self {
         let refs = from
             .get(crate::sig::core_uniq::index::v)
             .map(|n| n.typ())
@@ -4078,12 +4023,12 @@ impl Uniq {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Uniq {
+impl BuiltIn for Uniq {
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Uniq::new(ctx, Pack::decode(buf)?, from)))
     }
 
@@ -4091,23 +4036,23 @@ impl<R: Rt> BuiltIn<R> for Uniq {
     const NAME: &str = crate::sig::core_uniq::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Uniq::new(ctx, None, from)))
     }
 }
 
-impl<R: Rt> Apply<R> for Uniq {
+impl Apply for Uniq {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.0.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let (last, out) = (&mut self.0, &mut self.1);
         let tv = from[crate::sig::core_uniq::index::v].update(ctx);
         // a bottom input is a bottom output, and what comes back from it
@@ -4137,9 +4082,9 @@ impl<R: Rt> Apply<R> for Uniq {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.0 = None;
         self.1 = TagValue::phantom();
     }
@@ -4268,9 +4213,9 @@ impl Printer {
         }
     }
 
-    fn emit<R: Rt>(
+    fn emit(
         self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         dest: LogDest,
         arg: &Expr,
         typ: &Type,
@@ -4300,13 +4245,7 @@ impl Printer {
     }
 
     /// A fused call's effect: the `#dest` and message its kernel queued.
-    fn perform<R: Rt>(
-        self,
-        ctx: &mut ExecCtx<'_, R>,
-        site: &IoSite,
-        dest: &Value,
-        msg: &Value,
-    ) {
+    fn perform(self, ctx: &mut ExecCtx<'_>, site: &IoSite, dest: &Value, msg: &Value) {
         let dest = dest.clone().cast_to::<LogDest>().unwrap_or(self.default_dest());
         self.emit(ctx, dest, &site.arg, site.typ(), msg)
     }
@@ -4336,12 +4275,12 @@ impl<const DEST: usize, const MSG: usize> PrintCall<DEST, MSG> {
     }
 }
 
-impl<R: Rt, const DEST: usize, const MSG: usize> Apply<R> for PrintCall<DEST, MSG> {
+impl<const DEST: usize, const MSG: usize> Apply for PrintCall<DEST, MSG> {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.dest.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let dest = from[DEST].update(ctx);
         let dest_bottom = dest.is_bottom();
         if let Some(d) =
@@ -4361,12 +4300,12 @@ impl<R: Rt, const DEST: usize, const MSG: usize> Apply<R> for PrintCall<DEST, MS
         self.out.set(TagValue::tagged(self.printer.result(&v), tag))
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 /// Where a print builtin's output goes this cycle, and the line it
 /// writes there.
-fn emit_line<R: Rt>(ctx: &mut ExecCtx<'_, R>, dest: LogDest, line: &str, suffix: &str) {
+fn emit_line(ctx: &mut ExecCtx<'_>, dest: LogDest, line: &str, suffix: &str) {
     use std::io::Write;
     let sink = match dest {
         LogDest::Stdout | LogDest::Stderr => ctx.libstate.get::<PrintSink>(),
@@ -4411,7 +4350,7 @@ macro_rules! printer {
             const MSG: usize = crate::sig::$sig::index::$msg;
         }
 
-        impl<R: Rt> BuiltIn<R> for $type {
+        impl BuiltIn for $type {
             const EFFECT: Effect = Effect::Io(Some(IoCall {
                 result: $result,
                 trigger: Self::MSG,
@@ -4420,13 +4359,13 @@ macro_rules! printer {
             const NAME: &str = crate::sig::$sig::NAME;
 
             fn init<'a, 'b, 'c, 'd>(
-                _ctx: &'a mut CompileCtx<R>,
+                _ctx: &'a mut CompileCtx,
                 _typ: &'a graphix_compiler::typ::FnType,
                 _resolved: Option<&'d FnType>,
                 _scope: &'b Scope,
-                _from: &'c [Node<R>],
+                _from: &'c [Node],
                 _top_id: ExprId,
-            ) -> Result<Box<dyn Apply<R>>> {
+            ) -> Result<Box<dyn Apply>> {
                 let printer = $printer;
                 let dest = printer.default_dest();
                 Ok(Box::new(PrintCall::<{ $type::DEST }, { $type::MSG }>::with(
@@ -4435,17 +4374,17 @@ macro_rules! printer {
             }
 
             fn image_decode(
-                _ctx: &mut ExecCtx<'_, R>,
-                _from: &[Node<R>],
+                _ctx: &mut ExecCtx<'_>,
+                _from: &[Node],
                 buf: &mut &[u8],
-            ) -> Result<Box<dyn Apply<R>>, PackError> {
+            ) -> Result<Box<dyn Apply>, PackError> {
                 let dest = LogDest::decode(buf)?;
                 Ok(Box::new(PrintCall::<{ $type::DEST }, { $type::MSG }>::with(
                     $printer, dest,
                 )))
             }
 
-            fn perform(ctx: &mut ExecCtx<'_, R>, site: &IoSite, args: &[Value]) {
+            fn perform(ctx: &mut ExecCtx<'_>, site: &IoSite, args: &[Value]) {
                 $printer.perform(ctx, site, &args[Self::DEST], &args[Self::MSG])
             }
         }
@@ -4542,9 +4481,9 @@ graphix_derive::defpackage! {
         core_bit_not,
         core_shl,
         core_shr,
-        Filter as Filter<GXRt>,
+        Filter,
         Queue,
-        queuefn::QueueFn as queuefn::QueueFn<GXRt>,
+        queuefn::QueueFn,
         Hold,
         Range,
         Throttle,
@@ -4943,8 +4882,7 @@ mod structural_eq_test {
 #[cfg(test)]
 mod order_check_test {
     use super::*;
-    use graphix_compiler::{BindId, expr::parser::parse_fn_type, reference};
-    use graphix_rt::GXRt;
+    use graphix_compiler::{BindId, expr::parser::parse_fn_type, reference, rt::GXRt};
 
     #[tokio::test]
     async fn ordered_builtin_checks_only_unknown_types() -> Result<()> {

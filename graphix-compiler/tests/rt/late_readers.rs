@@ -1,13 +1,13 @@
 //! A fire the walk meets after it passed a reader goes to that reader next
 //! cycle only if the reader takes late fires.
 
+use graphix_compiler::rt::GXRt;
 use graphix_compiler::{
-    BindId, Rt, TagValue,
+    BindId, TagValue,
     branch::RtView,
     expr::ExprId,
     prune::{BoundaryRef, Reader},
 };
-use graphix_rt::GXRt;
 use netidx_value::Value;
 
 #[test]

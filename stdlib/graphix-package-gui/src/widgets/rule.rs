@@ -1,11 +1,11 @@
 use super::{GuiW, GuiWidget, IcedElement};
 use anyhow::{Context, Result};
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use iced_widget::rule;
 use netidx::publisher::Value;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct HorizontalProps {
         height: f64,
     }
@@ -36,7 +36,7 @@ impl GuiWidget for HorizontalRuleW {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct VerticalProps {
         width: f64,
     }

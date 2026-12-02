@@ -5,7 +5,7 @@
 
 use crate::{
     ApplyView, BindId, CompileCtx, LambdaDef, LambdaId, LambdaInstanceId, Node, NodeView,
-    PrintFlag, Refs, Rt,
+    PrintFlag, Refs,
     effects::NoLoop,
     env::Env,
     expr::{Expr, ExprId, ExprKind, ModPath},
@@ -181,9 +181,9 @@ impl BuiltinCallDiscovery {
 /// anywhere, a [`root_blocker`] at the root, or a builtin without a
 /// fast-call entry rejects the region. Other unsupported sites are
 /// omitted and checked by emission.
-pub(crate) fn walk_node_for_builtin_calls<R: Rt>(
-    node: &Node<R>,
-    ctx: &CompileCtx<R>,
+pub(crate) fn walk_node_for_builtin_calls(
+    node: &Node,
+    ctx: &CompileCtx,
     out: &mut BuiltinCallDiscovery,
 ) -> Result<(), FusionBlocker> {
     let mut failure = None;
@@ -217,7 +217,7 @@ pub(crate) fn walk_node_for_builtin_calls<R: Rt>(
 
 /// Whether `b` binds a name something writes (a `<-` target, a `&mut`'s
 /// referent): its value is state, which a kernel local cannot hold.
-fn binds_written<R: Rt>(b: &Bind<R>, ctx: &CompileCtx<R>) -> bool {
+fn binds_written(b: &Bind, ctx: &CompileCtx) -> bool {
     let mut written = false;
     b.pattern.ids(&mut |id| written |= ctx.var_written(id));
     written
@@ -225,7 +225,7 @@ fn binds_written<R: Rt>(b: &Bind<R>, ctx: &CompileCtx<R>) -> bool {
 
 /// A root that can never emit a value. Nested, the same node may sit
 /// in a statement block emission discards, so only the root rejects.
-fn root_blocker<R: Rt>(node: &Node<R>) -> Option<&'static str> {
+fn root_blocker(node: &Node) -> Option<&'static str> {
     match node.view() {
         NodeView::Sample(_) => Some("sample keeps cross-cycle state"),
         NodeView::Any(_) => Some("any depends on partial argument delivery"),
@@ -294,8 +294,8 @@ fn frozen_or_blocked(t: &Type, spec: &Expr, what: &str) -> Result<Type, FusionBl
 }
 
 /// Register a cast that is not emitted inline.
-fn try_register_cast<R: Rt>(
-    tc: &crate::node::TypeCast<R>,
+fn try_register_cast(
+    tc: &crate::node::TypeCast,
     out: &mut BuiltinCallDiscovery,
 ) -> Result<(), FusionBlocker> {
     let source = tc.n.typ();
@@ -323,9 +323,9 @@ fn try_register_cast<R: Rt>(
 /// come from the CallSite's resolved FnType and its compiled arg and
 /// return nodes, never the AST, which is unresolved for generic
 /// builtins.
-fn try_register_builtin_call_from_callsite<R: Rt>(
-    cs: &CallSite<R>,
-    ctx: &CompileCtx<R>,
+fn try_register_builtin_call_from_callsite(
+    cs: &CallSite,
+    ctx: &CompileCtx,
     out: &mut BuiltinCallDiscovery,
 ) -> Option<FusionBlocker> {
     let apply_expr = cs.spec();
@@ -519,11 +519,11 @@ pub(crate) fn ident_of(path: &ModPath) -> Option<&str> {
 
 /// The constant `Value` of a node, seeing through `ExplicitParens`.
 /// `None` for anything that isn't a compile-time-known literal.
-pub(crate) fn node_const_value<R: Rt>(node: &Node<R>) -> Option<Value> {
+pub(crate) fn node_const_value(node: &Node) -> Option<Value> {
     crate::stack::ensure_sufficient(|| node_const_value_inner(node))
 }
 
-fn node_const_value_inner<R: Rt>(node: &Node<R>) -> Option<Value> {
+fn node_const_value_inner(node: &Node) -> Option<Value> {
     match node.view() {
         NodeView::Constant(c) => Some(c.value.clone()),
         NodeView::ExplicitParens(ep) => node_const_value(&ep.n),
@@ -552,13 +552,13 @@ fn node_const_value_inner<R: Rt>(node: &Node<R>) -> Option<Value> {
 
 /// Fold element nodes into a constant `Value::Array` (the runtime shape
 /// of array and tuple literals), or `None` if any element isn't constant.
-fn const_valarray<R: Rt>(elems: &[Node<R>]) -> Option<Value> {
+fn const_valarray(elems: &[Node]) -> Option<Value> {
     let mut vals = const_values(elems)?;
     Some(Value::Array(netidx_value::ValArray::from_iter_exact(vals.drain(..))))
 }
 
 /// The constant value of each node, or `None` if one isn't constant.
-fn const_values<R: Rt>(elems: &[Node<R>]) -> Option<LPooled<Vec<Value>>> {
+fn const_values(elems: &[Node]) -> Option<LPooled<Vec<Value>>> {
     let mut vals: LPooled<Vec<Value>> = LPooled::take();
     for c in elems.iter() {
         vals.push(node_const_value(c)?);
@@ -568,7 +568,7 @@ fn const_values<R: Rt>(elems: &[Node<R>]) -> Option<LPooled<Vec<Value>>> {
 
 /// Fold a map literal's entries (each key, then its value) into a
 /// constant `Value::Map`, or `None` if any entry isn't constant.
-pub(crate) fn const_map<R: Rt>(entries: &[Node<R>]) -> Option<Value> {
+pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
     let mut map = netidx_value::Map::new();
     for kv in entries.chunks_exact(2) {
         map.insert_cow(node_const_value(&kv[0])?, node_const_value(&kv[1])?);
@@ -590,7 +590,7 @@ pub(crate) fn const_map<R: Rt>(entries: &[Node<R>]) -> Option<Value> {
 // fast call, over a type holding an abstract or Any. Then pin that a kernel carrying an
 // abstract value forks. probe:
 // design/review-2026-11-16/repro/f-kernel-abstract-blocks-fork.sh (f-kernel-01)
-pub(crate) fn meets_abstract<R: Rt>(n: &Node<R>, env: &Env) -> bool {
+pub(crate) fn meets_abstract(n: &Node, env: &Env) -> bool {
     let mut meets = false;
     fusion::for_each_reachable_node(n, &mut |x| {
         meets = meets || x.typ().holds_abstract(env)
@@ -1055,9 +1055,9 @@ pub(crate) enum Naming {
 // memo and compared by pointer first, so each body is walked once. probe:
 // design/review-2026-11-16/repro/x-perf-compile-fingerprint-chain.py
 // (x-perf-compile-05)
-pub(crate) fn body_fingerprint<R: Rt>(
-    body: &Node<R>,
-    ec: &CompileCtx<R>,
+pub(crate) fn body_fingerprint(
+    body: &Node,
+    ec: &CompileCtx,
     naming: Naming,
 ) -> (QopCoverage, FnResolutions) {
     let mut cov = QopCoverage::new();
@@ -1068,7 +1068,7 @@ pub(crate) fn body_fingerprint<R: Rt>(
         Naming::Source => ec
             .lambda_defs
             .get(&id)
-            .and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+            .and_then(|v| v.downcast_ref::<LambdaDef>())
             .map_or(u64::MAX, |d| d.source.inner()),
     };
     fusion::for_each_reachable_node(body, &mut |n| match n.view() {
@@ -1091,16 +1091,16 @@ pub(crate) fn body_fingerprint<R: Rt>(
                 return;
             };
             res.push(def(callee.id()));
-            each_arg_node(cs, &mut |a: &Node<R>| {
+            each_arg_node(cs, &mut |a: &Node| {
                 if !a.typ().is_function(&ec.env) {
                     return;
                 }
                 let id = match a.view() {
-                    NodeView::Lambda(l) => l.lambda_id::<R>(),
+                    NodeView::Lambda(l) => l.lambda_id(),
                     NodeView::Ref(r) => ec
                         .bind_to_lambda
                         .get(&r.id)
-                        .and_then(|v| v.downcast_ref::<LambdaDef<R>>().map(|d| d.id))
+                        .and_then(|v| v.downcast_ref::<LambdaDef>().map(|d| d.id))
                         // A forwarded fn formal's `bind_to_lambda` entry
                         // is gone by fingerprint time; the snapshot keeps it.
                         .or_else(|| ec.fn_forward_resolutions.get(&r.id).copied()),
@@ -1115,7 +1115,7 @@ pub(crate) fn body_fingerprint<R: Rt>(
 }
 
 /// Visit a call site's arg nodes in source order.
-fn each_arg_node<R: Rt>(cs: &CallSite<R>, f: &mut impl FnMut(&Node<R>)) {
+fn each_arg_node(cs: &CallSite, f: &mut impl FnMut(&Node)) {
     let mut pos = 0usize;
     for (label, _) in cs.spec_args().clone().iter() {
         let n = match label {
@@ -1136,8 +1136,8 @@ fn each_arg_node<R: Rt>(cs: &CallSite<R>, f: &mut impl FnMut(&Node<R>)) {
 /// every self-call the body emits? Such a formal needs no rebind slot.
 /// Vacuously true with no self-calls; a destructured formal is never
 /// invariant.
-pub(crate) fn invariant_formals<R: Rt>(
-    g: &GXLambda<R>,
+pub(crate) fn invariant_formals(
+    g: &GXLambda,
     self_bind: Option<BindId>,
 ) -> SmallVec<[bool; 8]> {
     let ids: SmallVec<[Option<BindId>; 8]> =
@@ -1166,10 +1166,10 @@ pub(crate) fn invariant_formals<R: Rt>(
 /// Each self-call through `self_bind` the body emits: a call naming it,
 /// and the prototype call of a loop whose callback is its bare name
 /// (`CallSite::recursion_callback`), which each slot makes.
-fn for_each_self_call<'a, R: Rt>(
-    body: &'a Node<R>,
+fn for_each_self_call<'a>(
+    body: &'a Node,
     self_bind: BindId,
-    f: &mut dyn FnMut(&'a CallSite<R>),
+    f: &mut dyn FnMut(&'a CallSite),
 ) {
     fusion::for_each_emitted_node(body, &mut |n| {
         let NodeView::CallSite(cs) = n.view() else { return };
@@ -1185,11 +1185,11 @@ fn for_each_self_call<'a, R: Rt>(
 
 /// The argument a call passes formal `i` of `ftype`: a labeled one by
 /// its name, a positional one by its place among the positionals.
-pub(crate) fn formal_arg<'a, R: Rt>(
-    cs: &'a CallSite<R>,
+pub(crate) fn formal_arg<'a>(
+    cs: &'a CallSite,
     ftype: &FnType,
     i: usize,
-) -> Option<&'a Node<R>> {
+) -> Option<&'a Node> {
     match &ftype.args.get(i)?.kind {
         FnArgKind::Labeled { name, .. } => cs.arg_named(name),
         FnArgKind::Positional { .. } => {
@@ -1203,8 +1203,8 @@ pub(crate) fn formal_arg<'a, R: Rt>(
 /// `g`'s own ids for the formal parameters of `kernel`, which may have
 /// been built for another instance of `g`'s definition: each pair the
 /// kernel's id and `g`'s where they differ.
-pub(crate) fn rebound_formals<R: Rt>(
-    g: &GXLambda<R>,
+pub(crate) fn rebound_formals(
+    g: &GXLambda,
     kernel: &KernelSig,
 ) -> SmallVec<[(BindId, BindId); 4]> {
     let formals =
@@ -1225,11 +1225,11 @@ pub(crate) type Refusal = CompactString;
 /// lambda `g` at the call site's resolved type. Signature derivation
 /// only: the body is validated by the compile attempt. `kernel_name`
 /// labels a fresh kernel's symbols.
-pub(crate) fn build_lambda_kernel<R: Rt>(
-    g: &GXLambda<R>,
+pub(crate) fn build_lambda_kernel(
+    g: &GXLambda,
     site_ftype: &FnType,
     kernel_name: &ArcStr,
-    ec: &CompileCtx<R>,
+    ec: &CompileCtx,
     reads: &mut ReadsMemo,
 ) -> Result<triomphe::Arc<CachedKernel>, Refusal> {
     // The key is the site's type, not `g.typ()`: the instance shares
@@ -1304,11 +1304,7 @@ pub(crate) fn build_lambda_kernel<R: Rt>(
 /// disagrees with the site would emit a kernel whose CLIF types
 /// mismatch the call. Constraint lists differ benignly; compare only
 /// args, vargs and return.
-fn instance_agrees<R: Rt>(
-    g: &GXLambda<R>,
-    site: &FnType,
-    ec: &CompileCtx<R>,
-) -> Result<(), Refusal> {
+fn instance_agrees(g: &GXLambda, site: &FnType, ec: &CompileCtx) -> Result<(), Refusal> {
     let gt = g.typ().resolve_tvars();
     let args_agree = gt.args.len() == site.args.len()
         && gt.args.iter().zip(site.args.iter()).all(|(a, b)| {
@@ -1341,10 +1337,10 @@ struct FormalSlots {
 /// Slots carry the formal's BindId because a declared fn type's
 /// parameter names may differ from the lambda literal's own; body
 /// `Ref`s resolve by id first.
-fn formal_slots<R: Rt>(
-    g: &GXLambda<R>,
+fn formal_slots(
+    g: &GXLambda,
     self_bind: Option<BindId>,
-    ec: &CompileCtx<R>,
+    ec: &CompileCtx,
 ) -> Result<FormalSlots, Refusal> {
     let inv = invariant_formals(g, self_bind);
     let mut out = FormalSlots {
@@ -1420,7 +1416,7 @@ impl ReadsMemo {
     /// A function-valued binding is called, never captured, and an id
     /// with no binding (a banked `~`'s debt) is runtime state, not a
     /// value the caller could forward.
-    fn captured<R: Rt>(&mut self, id: BindId, ec: &CompileCtx<R>) -> bool {
+    fn captured(&mut self, id: BindId, ec: &CompileCtx) -> bool {
         *self.captured.entry(id).or_insert_with(|| {
             ec.env.by_id.get(&id).is_some_and(|b| !b.typ.is_function(&ec.env))
         })
@@ -1444,11 +1440,7 @@ impl ReadsMemo {
 // choice. probe:
 // design/review-2026-11-16/repro/x-perf-compile-transitive-capture-arity.py
 // (x-perf-compile-03)
-fn external_reads<R: Rt>(
-    g: &GXLambda<R>,
-    ec: &CompileCtx<R>,
-    memo: &mut ReadsMemo,
-) -> Arc<[BindId]> {
+fn external_reads(g: &GXLambda, ec: &CompileCtx, memo: &mut ReadsMemo) -> Arc<[BindId]> {
     if let Some(r) = memo.reads.get(&g.instance_id()) {
         return r.clone();
     }
@@ -1462,7 +1454,7 @@ fn external_reads<R: Rt>(
         let mut refs = Refs::stopping_at_callees();
         g.body().refs(&mut refs);
         let callees = refs.take_callees();
-        let mut by_id: LPooled<nohash::IntMap<LambdaInstanceId, &GXLambda<R>>> =
+        let mut by_id: LPooled<nohash::IntMap<LambdaInstanceId, &GXLambda>> =
             LPooled::take();
         if !callees.is_empty() {
             fusion::for_each_node(g.body(), &mut |n| {
@@ -1507,10 +1499,10 @@ fn external_reads<R: Rt>(
 /// params the caller forwards from its own env. A self-reference lowers
 /// as a call and a statically-resolved fn capture as a call, never as a
 /// value, so neither takes a slot.
-fn capture_slots<R: Rt>(
-    g: &GXLambda<R>,
+fn capture_slots(
+    g: &GXLambda,
     self_bind: Option<BindId>,
-    ec: &CompileCtx<R>,
+    ec: &CompileCtx,
     memo: &mut ReadsMemo,
 ) -> Result<LPooled<Vec<(CaptureSlot, ParamKind)>>, Refusal> {
     let mut external: LPooled<Vec<BindId>> = external_reads(g, ec, memo)
@@ -1537,10 +1529,10 @@ fn capture_slots<R: Rt>(
 /// variadic, every loop-carried formal is a kernel-encodable kind, and a
 /// self-call sits in tail position. Not sync-gated; the interpreter's
 /// `analyze` adds that gate.
-pub(crate) fn tail_loop_blocker<R: Rt>(
-    g: &GXLambda<R>,
+pub(crate) fn tail_loop_blocker(
+    g: &GXLambda,
     self_bind: BindId,
-    ec: &CompileCtx<R>,
+    ec: &CompileCtx,
 ) -> Option<NoLoop> {
     let mut refs = Refs::default();
     g.body().refs(&mut refs);
@@ -1581,12 +1573,12 @@ pub(crate) fn tail_loop_blocker<R: Rt>(
 /// call back into an instance on the `visiting` path (a cycle through
 /// another function), a callee whose body holds any; `None` when it holds none. Such
 /// a body recurses natively.
-fn site_memory<R: Rt>(
-    body: &Node<R>,
+fn site_memory(
+    body: &Node,
     self_bind: Option<BindId>,
     visiting: &mut LPooled<Vec<LambdaInstanceId>>,
 ) -> Option<NoLoop> {
-    let is_self = |cs: &CallSite<R>| {
+    let is_self = |cs: &CallSite| {
         self_bind
             .is_some_and(|sb| matches!(cs.fnode().view(), NodeView::Ref(r) if r.id == sb))
     };
@@ -1639,7 +1631,7 @@ fn site_memory<R: Rt>(
 /// [`fusion::for_each_tail_leaf`] defines it)? A tail call is emitted
 /// only when this said so, so a kernel never emits one without its loop
 /// head; a rejected tail call leaves a harmless vestigial head.
-pub(crate) fn body_has_self_tail_call<R: Rt>(node: &Node<R>, self_bind: BindId) -> bool {
+pub(crate) fn body_has_self_tail_call(node: &Node, self_bind: BindId) -> bool {
     fusion::for_each_tail_leaf(node, &mut |n| match n.view() {
         NodeView::CallSite(cs) => {
             matches!(cs.fnode().view(), NodeView::Ref(r) if r.id == self_bind)
@@ -1652,11 +1644,11 @@ pub(crate) fn body_has_self_tail_call<R: Rt>(node: &Node<R>, self_bind: BindId) 
 /// value whose frozen type fits that formal's slot type? Conservative:
 /// an unfreezable arg or a self-call that does not map 1:1 onto the
 /// formals counts as inconsistent.
-fn self_calls_abi_consistent<R: Rt>(
-    g: &GXLambda<R>,
+fn self_calls_abi_consistent(
+    g: &GXLambda,
     self_bind: BindId,
     formal_slot_types_by_position: &[(usize, Type)],
-    ec: &CompileCtx<R>,
+    ec: &CompileCtx,
 ) -> bool {
     let mut ok = true;
     let ftype = g.typ();

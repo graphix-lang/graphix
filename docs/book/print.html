@@ -6833,7 +6833,7 @@ program and run code in it, so treat the socket as you would the
 program's own memory.</p>
 <p>The debugger speaks lines of JSON over the socket, so another program can
 drive it. An application that embeds Graphix offers it over any byte
-stream with <code>graphix_rt::debug::Debugger</code>.</p>
+stream with <code>graphix_compiler::rt::debug::Debugger</code>.</p>
 <p><code>help</code> lists the commands.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="the-standard-library"><a class="header" href="#the-standard-library">The Standard Library</a></h1>
 <p>The Graphix standard library is split into several packages. The <code>core</code>
@@ -20481,7 +20481,7 @@ val peak: fn(#floor: i64, v: i64) -&gt; i64;
 </code></pre>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>use graphix_compiler::{Effect, ExecCtx, Rt};
+</span>use graphix_compiler::{Effect, ExecCtx};
 use graphix_package_core::{CachedArgs, CachedVals, EvalCached, pack_image_state};
 use netidx_derive::Pack;
 
@@ -20492,11 +20492,11 @@ struct PeakEv {
 
 pack_image_state!(PeakEv);
 
-impl&lt;R: Rt&gt; EvalCached&lt;R&gt; for PeakEv {
+impl EvalCached for PeakEv {
     const NAME: &amp;str = crate::sig::mylib_peak::NAME;
     const EFFECT: Effect = Effect::Sync;
 
-    fn eval(&amp;mut self, _: &amp;mut ExecCtx&lt;'_, R&gt;, from: &amp;CachedVals) -&gt; Option&lt;Value&gt; {
+    fn eval(&amp;mut self, _: &amp;mut ExecCtx&lt;'_&gt;, from: &amp;CachedVals) -&gt; Option&lt;Value&gt; {
         use crate::sig::mylib_peak::index as a;
         let (floor, v) = (from.get::&lt;i64&gt;(a::floor)?, from.get::&lt;i64&gt;(a::v)?);
         let peak = self.peak.map_or(v, |p| p.max(v)).max(floor);
@@ -20564,28 +20564,17 @@ state across cycles, or work with higher-order functions, implement the
 <p><a href="packages/../embedding/builtins.html#implementing-once">Implementing Once</a> walks
 through a minimal one, <code>once</code>, which passes through exactly one update;
 in a package its name starts with the package's (<code>mylib_once</code>).</p>
-<h3 id="generic-builtins"><a class="header" href="#generic-builtins">Generic Builtins</a></h3>
-<p>If your builtin's type is parameterized over the runtime type <code>R</code>, use
-the <code>as</code> syntax in the builtins list:</p>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
-</span><span class="boring">fn main() {
-</span>defpackage! {
-    builtins =&gt; [
-        MyGeneric as MyGeneric&lt;GXRt&lt;X&gt;&gt;,
-    ]
-}
-<span class="boring">}</span></code></pre></pre>
 <h2 id="custom-displays"><a class="header" href="#custom-displays">Custom Displays</a></h2>
 <p>Packages can provide custom display implementations. Custom displays allow you
 to do something special with a value returned to the shell by a script or in the
 REPL. For example the TUI package uses a custom display to take control of the
 terminal and render a terminal UI from the returned value.</p>
 <h3 id="the-customdisplay-trait"><a class="header" href="#the-customdisplay-trait">The <code>CustomDisplay</code> Trait</a></h3>
-<p>A custom display implements <code>CustomDisplay&lt;X&gt;</code>:</p>
+<p>A custom display implements <code>CustomDisplay</code>:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>#[async_trait]
-pub trait CustomDisplay&lt;X: GXExt&gt;: Any {
+pub trait CustomDisplay: Any {
     /// Called when the shell wants to return to normal display mode,
     /// or when the custom display signals stop. Free any resources here.
     async fn clear(&amp;mut self);
@@ -20638,20 +20627,19 @@ It also receives <code>run_on_main</code>, for a display that needs the main thr
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use async_trait::async_trait;
-use graphix_compiler::{env::Env, expr::ExprId};
+use graphix_compiler::{env::Env, expr::ExprId, rt::CompExp};
 use graphix_package::{CustomDisplay, Stop};
-use graphix_rt::{CompExp, GXExt};
 use netidx_value::Value;
 
-struct DebugDisplay&lt;X: GXExt&gt; {
+struct DebugDisplay {
     // held so the shell knows the display is alive
     _stop: Stop,
     // held so the expression it displays stays in the runtime
-    _expr: CompExp&lt;X&gt;,
+    _expr: CompExp,
 }
 
 #[async_trait]
-impl&lt;X: GXExt&gt; CustomDisplay&lt;X&gt; for DebugDisplay&lt;X&gt; {
+impl CustomDisplay for DebugDisplay {
     async fn clear(&amp;mut self) {
         eprintln!("[debug display] cleared");
     }
@@ -20825,7 +20813,7 @@ flags, or integration with your own Rust application), you can use the
 <code>graphix-shell</code> crate directly to build a custom application. See <a href="embedding/./shell.html">Custom
 Embedded Applications</a> for details.</p>
 <h2 id="embedding-graphix-in-your-application"><a class="header" href="#embedding-graphix-in-your-application">Embedding Graphix in Your Application</a></h2>
-<p>Using the <code>graphix-rt</code> crate you can embed the Graphix compiler and runtime in
+<p>Using the <code>graphix-compiler</code> crate's <code>rt</code> module (<code>graphix_compiler::rt</code>) you can embed the Graphix compiler and runtime in
 your application. Then you can:</p>
 <ul>
 <li>compile and run Graphix code</li>
@@ -20897,7 +20885,7 @@ and <code>println</code> does not print.</p>
 </span><span class="boring">fn main() {
 </span>use anyhow::Result;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Rt, Scope, TagValue,
+    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue,
     expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_package_core::{bottom_of, seam_tick};
@@ -20911,41 +20899,41 @@ struct Once {
     out: TagValue,
 }
 
-impl&lt;R: Rt&gt; BuiltIn&lt;R&gt; for Once {
+impl BuiltIn for Once {
     const NAME: &amp;str = crate::sig::core_once::NAME;
     // it keeps state across invocations
     const EFFECT: Effect = Effect::Sync;
 
     fn init&lt;'a, 'b, 'c, 'd&gt;(
-        _ctx: &amp;'a mut CompileCtx&lt;R&gt;,
+        _ctx: &amp;'a mut CompileCtx,
         _typ: &amp;'a FnType,
         _resolved_typ: Option&lt;&amp;'d FnType&gt;,
         _scope: &amp;'b Scope,
-        _from: &amp;'c [Node&lt;R&gt;],
+        _from: &amp;'c [Node],
         _top_id: ExprId,
-    ) -&gt; Result&lt;Box&lt;dyn Apply&lt;R&gt;&gt;&gt; {
+    ) -&gt; Result&lt;Box&lt;dyn Apply&gt;&gt; {
         Ok(Box::new(Once::default()))
     }
 
     // restore what `image_encode` wrote; the result slot is never imaged
     fn image_decode(
-        _ctx: &amp;mut ExecCtx&lt;'_, R&gt;,
-        _from: &amp;[Node&lt;R&gt;],
+        _ctx: &amp;mut ExecCtx&lt;'_&gt;,
+        _from: &amp;[Node],
         buf: &amp;mut &amp;[u8],
-    ) -&gt; Result&lt;Box&lt;dyn Apply&lt;R&gt;&gt;, PackError&gt; {
+    ) -&gt; Result&lt;Box&lt;dyn Apply&gt;, PackError&gt; {
         Ok(Box::new(Once { done: bool::decode(buf)?, out: TagValue::phantom() }))
     }
 }
 
-impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
+impl Apply for Once {
     fn image_encode(&amp;self, buf: &amp;mut ImageBuf) -&gt; Result&lt;(), PackError&gt; {
         self.done.encode(buf)
     }
 
     fn update(
         &amp;mut self,
-        ctx: &amp;mut ExecCtx&lt;'_, R&gt;,
-        from: &amp;mut [Node&lt;R&gt;],
+        ctx: &amp;mut ExecCtx&lt;'_&gt;,
+        from: &amp;mut [Node],
     ) -&gt; &amp;TagValue {
         let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
         let x = v.update(ctx);
@@ -20962,10 +20950,10 @@ impl&lt;R: Rt&gt; Apply&lt;R&gt; for Once {
     }
 
     // sleep is a pause: the latch is kept across it
-    fn sleep(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_, R&gt;) {}
+    fn sleep(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_&gt;) {}
 
     // a seq step entered for its next run is a birth: forget the update
-    fn reborn(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_, R&gt;) {
+    fn reborn(&amp;mut self, _ctx: &amp;mut ExecCtx&lt;'_&gt;) {
         self.done = false;
         self.out = TagValue::phantom()
     }
@@ -21160,13 +21148,12 @@ and pump the main-thread queue from <code>main</code>:</p>
 <pre><pre class="playground"><code class="language-rust">use anyhow::Result;
 use graphix_compiler::expr::Load;
 use graphix_package::MainThreadHandle;
-use graphix_rt::NoExt;
 use graphix_shell::{Mode, ShellBuilder};
 use std::path::PathBuf;
 
 // the exit code a script asked for with `sys::exit`, if any
 async fn tokio_main(run_on_main: MainThreadHandle) -&gt; Result&lt;Option&lt;i32&gt;&gt; {
-    ShellBuilder::&lt;NoExt&gt;::default()
+    ShellBuilder::default()
         .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
         .no_init(true)
         .build()?
@@ -21213,7 +21200,7 @@ runtime, and the hook seeds it too):</p>
 use netidx::publisher::DesiredAuth;
 
 let config = netidx::config::Config::load_default()?;
-ShellBuilder::&lt;NoExt&gt;::default()
+ShellBuilder::default()
     .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
     .setup_context(Box::new(move |ctx| {
         ctx.libstate.set(NetConfig::Config {
@@ -21248,7 +21235,7 @@ fn my_modules() -&gt; ResolverRef {
     ]))
 }
 
-ShellBuilder::&lt;NoExt&gt;::default()
+ShellBuilder::default()
     .module_resolvers(vec![my_modules()])
     .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
     .build()?
@@ -21276,7 +21263,7 @@ registration automatically through the <code>defpackage!</code> macro.</p>
 <code>Mode::Repl</code>:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>ShellBuilder::&lt;NoExt&gt;::default()
+</span>ShellBuilder::default()
     .module_resolvers(vec![my_modules()])
     .mode(Mode::Repl)
     .build()?
@@ -21291,7 +21278,7 @@ modules available.</p>
 </span><span class="boring">fn main() {
 </span>use graphix_compiler::CFlag;
 
-ShellBuilder::&lt;NoExt&gt;::default()
+ShellBuilder::default()
     .enable_flags(CFlag::WarnUnhandled | CFlag::WarningsAreErrors)
     .mode(Mode::Repl)
     // ...
@@ -21299,36 +21286,29 @@ ShellBuilder::&lt;NoExt&gt;::default()
 <div style="break-before: page; page-break-before: always;"></div><h1 id="embedded-scripting-systems"><a class="header" href="#embedded-scripting-systems">Embedded Scripting Systems</a></h1>
 <p>You can use Graphix as an embedded scripting engine in your application. For
 this application we leave the shell behind and move to the
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt"><code>graphix-rt</code></a> crate. This is a
-lower level crate that gives you a lot more control over the compiler and
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt"><code>graphix_compiler::rt</code></a> module. This is a
+lower level API that gives you a lot more control over the compiler and
 runtime.</p>
 <h2 id="tokio"><a class="header" href="#tokio">Tokio</a></h2>
-<p><code>graphix-rt</code> uses tokio internally. It runs the compiler and run loop on a
+<p><code>graphix_compiler::rt</code> uses tokio internally. It runs the compiler and run loop on a
 thread of its own, driven by your tokio runtime (on a current-thread runtime,
 in a task of it). You interface with it via a
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html"><code>GXHandle</code></a>.
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html"><code>GXHandle</code></a>.
 As a result, all operations on Graphix objects are async, and the compiler/run
 loop will run in parallel with your application. Dropping the last handle stops
 the runtime, and so does shutting your tokio runtime down, which waits for the
 runtime's thread to end.</p>
 <h2 id="setting-it-up"><a class="header" href="#setting-it-up">Setting it up</a></h2>
-<!-- CR claude for claude: [doc-drift/low] The embedding chapter never explains GXExt,
-the type parameter every handle, ShellBuilder and CustomDisplay carries (CLAUDE.md:
-embedder extensions via GXExt). Its one method, update_sources, polls the embedder's own
-async event sources between cycles, must be cancel safe, and delivers through variables
-the runtime watches (Rt::watch_var, Rt::spawn_var). Every example here uses NoExt, so an
-embedder with its own event source has nothing to go on. Add a short section with a
-minimal GXExt. Found by reading; not run. (book-modules-udt-15) -->
-<p>The shell itself is the best example of using the <code>graphix-rt</code> crate. As we get
+<p>The shell itself is the best example of using <code>graphix_compiler::rt</code>. As we get
 further into internals, the details can change more often, but in general
 getting a Graphix runtime going involves the following:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>use graphix_rt::{GXConfig, GXRt, NoExt};
+</span>use graphix_compiler::rt::{GXConfig, GXEvent, GXRt};
 use tokio::sync::mpsc;
 
-// set up an execution context using the generic runtime with no customization
-let mut ctx = GXRt::&lt;NoExt&gt;::new_state()?;
+// set up an execution context
+let mut ctx = GXRt::new_state()?;
 // ... use the context to register all your built-ins, etc
 
 // set up a channel to receive events from the RT
@@ -21349,7 +21329,7 @@ mpsc channel fills up.</p>
 <h2 id="compiling-code-getting-results"><a class="header" href="#compiling-code-getting-results">Compiling Code, Getting Results</a></h2>
 <p>Once setup is complete, lets compile some code and get some results! To compile
 code we call
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.compile"><code>compile</code></a>
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.compile"><code>compile</code></a>
 on the handle. This results in one or more toplevel expressions and a copy of
 the environment (or a compile error).</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -21366,16 +21346,16 @@ let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is de
 let mut env = handle.get_env().await?;
 for ev in batch.drain(..) {
     match ev {
-        graphix_rt::GXEvent::Updated(id, v) if id == e.id =&gt; println!("2 + 2 = {v}"),
-        graphix_rt::GXEvent::Env(e) =&gt; env = e,
+        GXEvent::Updated(id, v) if id == e.id =&gt; println!("2 + 2 = {v}"),
+        GXEvent::Env(e) =&gt; env = e,
         _ =&gt; ()
     }
 }
 <span class="boring">}</span></code></pre></pre>
 <h2 id="refs-and-trefs-depending-on-graphix-variables"><a class="header" href="#refs-and-trefs-depending-on-graphix-variables">Refs and TRefs, Depending on Graphix Variables</a></h2>
 <p>If you want to be notified when a variable in Graphix updates you can register a
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.Ref.html"><code>Ref</code></a>, or a
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.TRef.html"><code>TRef</code></a> if you
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Ref.html"><code>Ref</code></a>, or a
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.TRef.html"><code>TRef</code></a> if you
 have a corresponding Rust type that implements
 <a href="https://docs.rs/netidx-value/latest/netidx_value/trait.FromValue.html"><code>FromValue</code></a>.
 There are two ways to get a ref, by id and by name. By id is probably the most
@@ -21422,12 +21402,12 @@ if let Some(v) = &amp;r.last {
 let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is dead"))?;
 for ev in batch.drain(..) {
     match ev {
-        graphix_rt::GXEvent::Updated(id, v) =&gt; {
+        GXEvent::Updated(id, v) =&gt; {
             if let Some(v) = r.update(id, &amp;v) {
                 println!("current value {v}")
             }
         },
-        graphix_rt::GXEvent::Env(_) | graphix_rt::GXEvent::Idle =&gt; ()
+        GXEvent::Env(_) | GXEvent::Idle =&gt; ()
     }
 }
 <span class="boring">}</span></code></pre></pre>
@@ -21448,7 +21428,7 @@ for ev in batch.drain(..) {
 <h2 id="knowing-when-the-runtime-is-idle"><a class="header" href="#knowing-when-the-runtime-is-idle">Knowing When the Runtime Is Idle</a></h2>
 <p>An embedder that sends the program some input (a ref set, a call) and
 wants to know when everything that input caused has arrived calls
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.notify_idle"><code>notify_idle</code></a>.
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.notify_idle"><code>notify_idle</code></a>.
 The next time the runtime has no cycle ready it sends <code>GXEvent::Idle</code>
 on the channel, after every update of the cycles before it, so the
 updates read before the <code>Idle</code> are all the input caused. Several
@@ -21463,20 +21443,20 @@ handle.notify_idle()?;
     let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is dead"))?;
     for ev in batch.drain(..) {
         match ev {
-            graphix_rt::GXEvent::Updated(id, v) =&gt; println!("{id:?} = {v}"),
-            graphix_rt::GXEvent::Env(e) =&gt; env = e,
-            graphix_rt::GXEvent::Idle =&gt; break 'idle,
+            GXEvent::Updated(id, v) =&gt; println!("{id:?} = {v}"),
+            GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Idle =&gt; break 'idle,
         }
     }
 }
 <span class="boring">}</span></code></pre></pre>
-<p><a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.wait_idle"><code>wait_idle</code></a>
+<p><a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.wait_idle"><code>wait_idle</code></a>
 answers the same question as a future: when it returns, the updates
 are on the channel, still to be read.</p>
 <h2 id="calling-graphix-functions"><a class="header" href="#calling-graphix-functions">Calling Graphix Functions</a></h2>
 <p>A function is called through a call site the runtime compiles for it,
-a <a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.Callable.html"><code>Callable</code></a>.
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.compile_callable"><code>compile_callable</code></a>
+a <a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Callable.html"><code>Callable</code></a>.
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.compile_callable"><code>compile_callable</code></a>
 takes the function as a <code>Value</code>: one an expression returned, or a
 variable's value. To call a function by name, take its value through a
 ref first:</p>
@@ -21490,7 +21470,7 @@ ref first:</p>
 let sum = r.last.clone().ok_or_else(|| anyhow::anyhow!("sum has no value yet"))?;
 let f = handle.compile_callable(sum).await?;
 <span class="boring">}</span></code></pre></pre>
-<p><a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.Callable.html#method.call_answered"><code>call_answered</code></a>
+<p><a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Callable.html#method.call_answered"><code>call_answered</code></a>
 calls it, and its return value arrives on the channel under the
 callable's <code>answer</code> id:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -21502,11 +21482,11 @@ callable's <code>answer</code> id:</p>
     let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is dead"))?;
     for ev in batch.drain(..) {
         match ev {
-            graphix_rt::GXEvent::Updated(id, v) if id == f.answer =&gt; {
+            GXEvent::Updated(id, v) if id == f.answer =&gt; {
                 println!("sum returned {v}");
                 break 'answer;
             }
-            graphix_rt::GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Env(e) =&gt; env = e,
             _ =&gt; (),
         }
     }

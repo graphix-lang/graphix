@@ -13,9 +13,9 @@
 
 use anyhow::{Context, Result, bail};
 pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use graphix_compiler::rt::GXEvent;
 use graphix_package::Ended;
 use graphix_package_core::testing::{self, Fixture, PackageRef, TestState};
-use graphix_rt::GXEvent;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use poolshark::global::GPooled;
 pub use ratatui::style::Color;
@@ -323,13 +323,13 @@ impl TuiTestHarness {
     pub async fn compile_named_callable(
         &mut self,
         name: &str,
-    ) -> Result<graphix_rt::CallableId> {
+    ) -> Result<graphix_compiler::rt::CallableId> {
         self.f.compile_named_callable(name).await
     }
 
     pub async fn call_callback(
         &mut self,
-        id: graphix_rt::CallableId,
+        id: graphix_compiler::rt::CallableId,
         args: ValArray,
     ) -> Result<()> {
         self.f.gx.call(id, args)?;

@@ -5,8 +5,8 @@
 
 use anyhow::{Context, Result};
 use arcstr::literal;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::{
@@ -130,7 +130,7 @@ impl Rig {
         v
     }
 
-    async fn bind(&self, name: &str) -> Result<graphix_rt::Ref> {
+    async fn bind(&self, name: &str) -> Result<graphix_compiler::rt::Ref> {
         let env = self.gx.get_env().await?;
         self.gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from([name])).await
     }

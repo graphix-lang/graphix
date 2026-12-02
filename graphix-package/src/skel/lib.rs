@@ -1,7 +1,7 @@
 use anyhow::Result;
 use arcstr::ArcStr;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Rt, Scope, TagValue, TagView,
+    Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue, TagView,
     expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_derive::{builtin, defpackage};
@@ -55,7 +55,7 @@ struct Example {
     out: TagValue,
 }
 
-impl<R: Rt> BuiltIn<R> for Example {
+impl BuiltIn for Example {
     const NAME: &str = crate::sig::{{ident}}_example::NAME;
     // What a builtin's output depends on (graphix_compiler::effects):
     // - `Stateless(fast)`: its arguments alone, in the cycle they arrive; a
@@ -68,28 +68,28 @@ impl<R: Rt> BuiltIn<R> for Example {
     const EFFECT: Effect = Effect::Stateless(None);
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved_typ: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Example::default()))
     }
 
     // Restore what `image_encode` wrote; `from` is the argument list as
     // `init` saw it. The result slot is never imaged.
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Example::default()))
     }
 }
 
-impl<R: Rt> Apply<R> for Example {
+impl Apply for Example {
     // The image is written before any cycle runs: encode exactly the state
     // `init` built (bind ids, generated nodes, configuration).
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -98,8 +98,8 @@ impl<R: Rt> Apply<R> for Example {
 
     fn update(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
-        from: &mut [Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &mut [Node],
     ) -> &TagValue {
         let crate::sig::{{ident}}_example::Args { arg } =
             crate::sig::{{ident}}_example::args_mut(from);
@@ -120,7 +120,7 @@ impl<R: Rt> Apply<R> for Example {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 // List each builtin: a `#[builtin]` function by its name, a hand-written

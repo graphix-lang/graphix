@@ -5,8 +5,8 @@ use super::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use graphix_compiler::rt::GXHandle;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::GXHandle;
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -80,7 +80,7 @@ impl FromValue for PaddingV {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         border: Option<BordersV>,
         border_style: Option<StyleV>,

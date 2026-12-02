@@ -6,6 +6,7 @@
 use anyhow::{Context, Result, anyhow};
 use compact_str::{CompactString, format_compact};
 use futures::{StreamExt, stream};
+use graphix_compiler::rt::GXRt;
 use graphix_compiler::{
     CFlag, ExecState, Node, Saved, Scope, compile_stmt,
     expr::{Expr, Load, Origin, parser},
@@ -13,7 +14,6 @@ use graphix_compiler::{
 };
 use graphix_package::register_packages;
 use graphix_package_core::testing::renumbered;
-use graphix_rt::GXRt;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 use poolshark::local::LPooled;
 use std::{
@@ -250,9 +250,9 @@ impl Claim {
 }
 
 struct Repl {
-    ctx: ExecState<GXRt>,
+    ctx: ExecState,
     scope: Scope,
-    nodes: LPooled<Vec<Node<GXRt>>>,
+    nodes: LPooled<Vec<Node>>,
 }
 
 impl Repl {

@@ -3,16 +3,16 @@ use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
+use graphix_compiler::rt::{
+    Callable, CompRes, GXConfig, GXConfigBuilder, GXEvent, GXHandle, GXRt, Ref,
+    RegistrationImage,
+};
 use graphix_compiler::{
     BindId, CFlag, ParMode, PruneMode, WORKER_STACK,
     env::Env,
     expr::{ExprId, Load, Origin, ResolverRef, Source, VfsEntry, VfsResolver},
     rep,
     typ::Type,
-};
-use graphix_rt::{
-    Callable, CompRes, GXConfig, GXConfigBuilder, GXEvent, GXHandle, GXRt, Ref,
-    RegistrationImage,
 };
 use netidx::publisher::Value;
 use netidx_core::path::Path;
@@ -206,7 +206,7 @@ async fn start_rooted(
             if !ctx.rt.env_stats().await?.restored {
                 bail!(
                     "the package root's image did not restore, so the root compiled \
-                     (RUST_LOG=graphix_rt=warn says why)"
+                     (RUST_LOG=graphix_compiler::rt=warn says why)"
                 )
             }
             Ok(ctx)
@@ -955,7 +955,7 @@ pub async fn compile_named_callable(
 }
 
 /// The state a test's setup closure is handed before the runtime starts.
-pub type TestState = graphix_compiler::ExecState<GXRt>;
+pub type TestState = graphix_compiler::ExecState;
 
 /// What every widget harness holds beside its widget tree: the runtime, the
 /// program `/test.gx` compiled as `test::result`, its update channel, the
@@ -1027,7 +1027,7 @@ impl Fixture {
     pub async fn compile_named_callable(
         &mut self,
         name: &str,
-    ) -> Result<graphix_rt::CallableId> {
+    ) -> Result<graphix_compiler::rt::CallableId> {
         let (r, cb) = compile_named_callable(&self.gx, &self.compiled.env, name)
             .await
             .with_context(|| format!("compile_named_callable {name}"))?;
@@ -1042,7 +1042,7 @@ impl Fixture {
 /// their latest values.
 #[derive(Default)]
 pub struct Watches {
-    refs: Vec<graphix_rt::Ref>,
+    refs: Vec<graphix_compiler::rt::Ref>,
     values: nohash::IntMap<ExprId, Value>,
     names: ahash::AHashMap<String, ExprId>,
 }
@@ -1051,7 +1051,7 @@ impl Watches {
     /// Watch the module-qualified variable `name`; its value as it stands.
     pub async fn watch(
         &mut self,
-        gx: &graphix_rt::GXHandle,
+        gx: &graphix_compiler::rt::GXHandle,
         env: &Env,
         name: &str,
     ) -> Result<Value> {
@@ -1081,7 +1081,7 @@ impl Watches {
 /// with nothing left to deliver; answers whether `deliver` reported a
 /// change and when the last update came.
 pub async fn drain_idle(
-    gx: &graphix_rt::GXHandle,
+    gx: &graphix_compiler::rt::GXHandle,
     rx: &mut Events,
     mut deliver: impl AsyncFnMut(ExprId, Value) -> Result<bool>,
 ) -> Result<(bool, Option<Instant>)> {
@@ -1095,7 +1095,7 @@ pub async fn drain_idle(
 /// [`drain_idle`] handing `on_event` every event in order, a
 /// [`GXEvent::Idle`] included.
 pub async fn drain_events(
-    gx: &graphix_rt::GXHandle,
+    gx: &graphix_compiler::rt::GXHandle,
     rx: &mut Events,
     mut on_event: impl AsyncFnMut(GXEvent) -> Result<bool>,
 ) -> Result<(bool, Option<Instant>)> {

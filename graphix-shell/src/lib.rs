@@ -8,6 +8,9 @@ use arcstr::ArcStr;
 use bytes::Bytes;
 use derive_builder::Builder;
 use enumflags2::BitFlags;
+use graphix_compiler::rt::{
+    CompExp, GXConfig, GXEvent, GXHandle, GXRt, ProgramImage, RegistrationImage,
+};
 use graphix_compiler::{
     CFlag, ExecState, FusionStats, StopCause,
     env::Env,
@@ -22,9 +25,6 @@ use graphix_package::{
     register_packages_with_source,
 };
 use graphix_package_core::{ProgramArgs, await_reaps};
-use graphix_rt::{
-    CompExp, GXConfig, GXEvent, GXHandle, GXRt, ProgramImage, RegistrationImage,
-};
 use input::{InputReader, Read};
 use netidx::publisher::Value;
 use poolshark::{global::GPooled, local::LPooled};
@@ -541,7 +541,7 @@ impl Mode {
 /// and each one a REPL's interrupt starts. The place to seed package
 /// libstate entries (the CLI seeds sys::net's `NetConfig` and
 /// `NetTimeouts` here); embedders can do whatever they need.
-pub type SetupContext = Box<dyn FnMut(&mut ExecState<GXRt>) + Send + 'static>;
+pub type SetupContext = Box<dyn FnMut(&mut ExecState) + Send + 'static>;
 
 /// What a run does with the session image cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

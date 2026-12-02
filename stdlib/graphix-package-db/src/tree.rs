@@ -4,7 +4,7 @@ use arcstr::ArcStr;
 use compact_str::format_compact;
 use enumflags2::BitFlags;
 use graphix_compiler::{
-    CompileCtx, ExecCtx, Node, Rt, Scope,
+    CompileCtx, ExecCtx, Node, Scope,
     env::Env,
     expr::ExprId,
     image::ImageBuf,
@@ -407,10 +407,7 @@ impl ImageState for TreeTypes {
         self.val_str.encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        _ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(_ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         let key = <Option<u64>>::decode(buf)?
             .map(|bits| {
                 BitFlags::<Typ>::from_bits(bits)
@@ -1014,10 +1011,7 @@ impl<O: TreeOpener> ImageState for OpenTreeEv<O> {
         self.types.image_encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         Ok(Self::with(TreeTypes::image_decode(ctx, buf)?))
     }
 }
@@ -1028,21 +1022,21 @@ impl<O: TreeOpener> EvalCachedAsync for OpenTreeEv<O> {
     const NAME: &str = O::NAME;
     const CANCEL_SAFE: bool = false;
 
-    fn init<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn init(
+        ctx: &mut CompileCtx,
         _typ: &FnType,
         resolved: Option<&FnType>,
         _scope: &Scope,
-        _from: &[Node<R>],
+        _from: &[Node],
         _top_id: ExprId,
     ) -> Self {
         Self::with(TreeTypes::of(resolved, &ctx.env))
     }
 
-    fn typecheck1<R: Rt>(
+    fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.types = TreeTypes::of(Some(resolved), &ctx.env);

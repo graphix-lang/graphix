@@ -4,7 +4,7 @@
 )]
 use anyhow::Result;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
+    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue, effects::Effect,
     expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_package_core::{CachedVals, Invocation, seam_tick};
@@ -85,37 +85,37 @@ impl Rand {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Rand {
+impl BuiltIn for Rand {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::rand::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::with(CachedVals::new(from))))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let args = CachedVals::image_decode(buf)?;
         Ok(Box::new(Self::with(args)))
     }
 }
 
-impl<R: Rt> Apply<R> for Rand {
+impl Apply for Rand {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.args.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         macro_rules! gen_cases {
             ($start:expr, $end:expr; $($ftyp:ident),+; $($typ:ident),+) => {
                 match ($start, $end) {
@@ -154,7 +154,7 @@ impl<R: Rt> Apply<R> for Rand {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.args.clear()
     }
 }
@@ -170,36 +170,36 @@ impl Pick {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Pick {
+impl BuiltIn for Pick {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::rand_pick::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new()))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new()))
     }
 }
 
-impl<R: Rt> Apply<R> for Pick {
+impl Apply for Pick {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // a bottom input is a bottom output
         let tv = from[crate::sig::rand_pick::index::a].update(ctx);
         if tv.tag().is_bottom() {
@@ -217,7 +217,7 @@ impl<R: Rt> Apply<R> for Pick {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 #[derive(Debug)]
@@ -231,36 +231,36 @@ impl Shuffle {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Shuffle {
+impl BuiltIn for Shuffle {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::rand_shuffle::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new()))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new()))
     }
 }
 
-impl<R: Rt> Apply<R> for Shuffle {
+impl Apply for Shuffle {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // a bottom input is a bottom output
         let tv = from[crate::sig::rand_shuffle::index::a].update(ctx);
         if tv.tag().is_bottom() {
@@ -280,7 +280,7 @@ impl<R: Rt> Apply<R> for Shuffle {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 #[cfg(test)]

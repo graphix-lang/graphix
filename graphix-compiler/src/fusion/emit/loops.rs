@@ -8,7 +8,7 @@ use super::{
     scaffold::{self, Parts},
 };
 use crate::{
-    BindId, Node, NodeView, Rt,
+    BindId, Node, NodeView,
     expr::Expr,
     fusion::{
         self,
@@ -85,8 +85,8 @@ impl<'a> Elements<'a> {
 
 /// The callback's `n` positional parameters from `first`
 /// ([`callback_param`]).
-pub(crate) fn callback_params<'c, R: Rt>(
-    callback: &'c GXLambda<R>,
+pub(crate) fn callback_params<'c>(
+    callback: &'c GXLambda,
     first: usize,
     n: usize,
     spec: &Expr,
@@ -99,8 +99,8 @@ pub(crate) fn callback_params<'c, R: Rt>(
 /// The callback's `index`-th positional parameter. A callback with
 /// labeled parameters, which the collection interprets, is a blocker
 /// naming the first.
-pub(crate) fn callback_param<'c, R: Rt>(
-    callback: &'c GXLambda<R>,
+pub(crate) fn callback_param<'c>(
+    callback: &'c GXLambda,
     index: usize,
     fallback: ArcStr,
     spec: &Expr,
@@ -191,9 +191,9 @@ fn kept_element(t: &Type) -> Option<Type> {
 /// its slots from (`parts`): the collection to walk (`graphix_walk`), or
 /// a list's first cell (`graphix_list_cells`). The [`scaffold::ArraySrc`]
 /// owns it.
-fn emit_walked_source<R: Rt>(
+fn emit_walked_source(
     cx: &mut BodyCx,
-    source: &Node<R>,
+    source: &Node,
     helper: &'static str,
     parts: Parts,
 ) -> Result<scaffold::ArraySrc> {
@@ -223,11 +223,7 @@ fn convert_collection_result(
 impl Flavor {
     /// Emit the loop source as the scaffold's ValArray, whose disc drives
     /// the firing wrap.
-    fn emit_source<R: Rt>(
-        self,
-        cx: &mut BodyCx,
-        source: &Node<R>,
-    ) -> Result<scaffold::ArraySrc> {
+    fn emit_source(self, cx: &mut BodyCx, source: &Node) -> Result<scaffold::ArraySrc> {
         match self {
             Self::Array => {
                 let array = emit_into_slot(cx, source, LocalKind::Composite)?;
@@ -287,7 +283,7 @@ impl Flavor {
 }
 
 /// The filter/find gate: the callback must compile to a bool scalar.
-fn predicate_is_bool<R: Rt>(body: &Node<R>) -> bool {
+fn predicate_is_bool(body: &Node) -> bool {
     kernel_abi::freeze_for_abi_normalized(body.typ())
         .as_ref()
         .and_then(|typ| kernel_abi::scalar_prim(typ))
@@ -298,9 +294,9 @@ fn predicate_is_bool<R: Rt>(body: &Node<R>) -> bool {
 /// in place: a list whose body keeps no per-slot state (`facts`) by its
 /// cells alone, with no count; any other through a cursor, its length
 /// known before the loop. The source's firing folds into the result.
-fn emit_fold<'a, 'f, 'c, R: Rt>(
+fn emit_fold<'a, 'f, 'c>(
     cx: &mut BodyCx<'a, 'f, 'c>,
-    source: &Node<R>,
+    source: &Node,
     flavor: Flavor,
     facts: &scaffold::LoopBody,
     emit: impl FnOnce(
@@ -333,9 +329,9 @@ fn emit_fold<'a, 'f, 'c, R: Rt>(
 
 /// Emit a loop over `source` built by `emit`, which gets what its slots
 /// read; the source's firing folds into the loop's result.
-fn emit_loop<'a, 'f, 'c, R: Rt>(
+fn emit_loop<'a, 'f, 'c>(
     cx: &mut BodyCx<'a, 'f, 'c>,
-    source: &Node<R>,
+    source: &Node,
     flavor: Flavor,
     emit: impl FnOnce(
         &mut BodyCx<'a, 'f, 'c>,
@@ -348,10 +344,10 @@ fn emit_loop<'a, 'f, 'c, R: Rt>(
     Ok(Some(flags.apply(cx, result, disc)))
 }
 
-pub(crate) fn emit_init_kind<R: Rt>(
+pub(crate) fn emit_init_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    body: &Node<R>,
+    source: &Node,
+    body: &Node,
     elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -392,10 +388,10 @@ pub(crate) fn emit_init_kind<R: Rt>(
     Ok(Some(flags.apply(cx, result, count_disc)))
 }
 
-pub(crate) fn emit_map_kind<R: Rt>(
+pub(crate) fn emit_map_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    body: &Node<R>,
+    source: &Node,
+    body: &Node,
     elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -422,10 +418,10 @@ pub(crate) fn emit_map_kind<R: Rt>(
     })
 }
 
-pub(crate) fn emit_filter_kind<R: Rt>(
+pub(crate) fn emit_filter_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    body: &Node<R>,
+    source: &Node,
+    body: &Node,
     elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -446,10 +442,10 @@ pub(crate) fn emit_filter_kind<R: Rt>(
     })
 }
 
-pub(crate) fn emit_filter_map_kind<R: Rt>(
+pub(crate) fn emit_filter_map_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    body: &Node<R>,
+    source: &Node,
+    body: &Node,
     elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -479,10 +475,10 @@ pub(crate) fn emit_filter_map_kind<R: Rt>(
     })
 }
 
-pub(crate) fn emit_flat_map_kind<R: Rt>(
+pub(crate) fn emit_flat_map_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    body: &Node<R>,
+    source: &Node,
+    body: &Node,
     elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -529,10 +525,10 @@ pub(crate) fn emit_flat_map_kind<R: Rt>(
     })
 }
 
-pub(crate) fn emit_find_kind<R: Rt>(
+pub(crate) fn emit_find_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    body: &Node<R>,
+    source: &Node,
+    body: &Node,
     elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -549,10 +545,10 @@ pub(crate) fn emit_find_kind<R: Rt>(
     })
 }
 
-pub(crate) fn emit_find_map_kind<R: Rt>(
+pub(crate) fn emit_find_map_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    body: &Node<R>,
+    source: &Node,
+    body: &Node,
     elements: Elements,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -576,9 +572,9 @@ pub(crate) fn emit_find_map_kind<R: Rt>(
 }
 
 /// A fold's callback parts: its init, body and parameters.
-pub(crate) struct FoldParts<'a, R: Rt> {
-    pub(crate) init: &'a Node<R>,
-    pub(crate) body: &'a Node<R>,
+pub(crate) struct FoldParts<'a> {
+    pub(crate) init: &'a Node,
+    pub(crate) body: &'a Node,
     pub(crate) acc: &'a CallbackParam<'a>,
     /// What the callback takes after its accumulator.
     pub(crate) elements: Elements<'a>,
@@ -587,11 +583,11 @@ pub(crate) struct FoldParts<'a, R: Rt> {
 /// A fold's acc carried one register per field: a tuple of scalars
 /// built by a tuple literal, its parameter destructured into names or
 /// one name read only field by field (`p.0`).
-fn unpackable_acc<R: Rt>(
+fn unpackable_acc(
     cx: &BodyCx,
     acc_type: &Type,
     acc: &CallbackParam,
-    body: &Node<R>,
+    body: &Node,
 ) -> Option<(scaffold::AccNames, SmallVec<[PrimType; 4]>)> {
     let Type::Tuple(ts) = acc_type else { return None };
     let prims: SmallVec<[PrimType; 4]> = ts
@@ -630,10 +626,10 @@ fn unpackable_acc<R: Rt>(
 
 /// The fold kind. A List- or Map-valued accumulator has no `FoldAcc`
 /// carry and stays interpreted.
-pub(crate) fn emit_fold_kind<R: Rt>(
+pub(crate) fn emit_fold_kind(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    fold: FoldParts<R>,
+    source: &Node,
+    fold: FoldParts,
     acc_type: &Type,
     flavor: Flavor,
 ) -> Result<Option<CompiledExpr>> {
@@ -704,7 +700,7 @@ pub(crate) fn emit_fold_kind<R: Rt>(
         _ => return Ok(None),
     };
     let acc_kind = acc_shape.local_kind();
-    let operand = move |cx: &mut BodyCx, n: &Node<R>| match acc_kind {
+    let operand = move |cx: &mut BodyCx, n: &Node| match acc_kind {
         LocalKind::Value => {
             Ok((emit::emit_owned_value_operand_node(cx, n)?, CompositeSource::Owned))
         }

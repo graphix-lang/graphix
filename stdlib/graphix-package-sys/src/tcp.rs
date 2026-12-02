@@ -172,7 +172,7 @@ impl Service for Tcp {
     }
 }
 
-pub(crate) type TcpServe<R> = Serve<R, Tcp>;
+pub(crate) type TcpServe = Serve<Tcp>;
 
 #[builtin]
 pub(crate) fn sys_tcp_server_addr(server: &ServerValue) -> ArcStr {

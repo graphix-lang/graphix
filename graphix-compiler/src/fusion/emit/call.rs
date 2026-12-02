@@ -4,7 +4,7 @@
 
 use super::lower::OwnCall;
 use crate::{
-    Node, Rt,
+    Node,
     expr::ExprId,
     fusion::{
         LambdaCallInfo,
@@ -67,10 +67,10 @@ fn emit_constant_call(
 /// the production's tag from the arg taint/stale masks and returns it
 /// in-band on the disc: a bottomed or quiet result rides to its
 /// consumers as data, never as a whole-kernel abort.
-pub(crate) fn emit_builtin_call_node<R: Rt>(
+pub(crate) fn emit_builtin_call_node(
     cx: &mut BodyCx,
     info: &BuiltinCallSiteInfo,
-    args: &[&Node<R>],
+    args: &[&Node],
     order: &[usize],
 ) -> Result<CompiledExpr> {
     let ret_abi = kernel_abi::abi_kind(&info.return_type);
@@ -386,12 +386,12 @@ pub(super) fn release_owned(cx: &mut BodyCx, n: usize) {
 /// One entry in the flat formals+captures list [`emit_lambda_call_node`]
 /// marshals: a call-site arg Node or a capture read from the calling
 /// kernel's env.
-enum LambdaCallSlot<'a, R: Rt> {
-    Arg(&'a Node<R>, Type),
+enum LambdaCallSlot<'a> {
+    Arg(&'a Node, Type),
     Cap(&'a CaptureSlot),
 }
 
-impl<R: Rt> LambdaCallSlot<'_, R> {
+impl LambdaCallSlot<'_> {
     fn typ(&self) -> &Type {
         match self {
             LambdaCallSlot::Arg(_, t) => t,
@@ -672,10 +672,10 @@ fn callee_results(
 /// callee (`info.arg_types`): those types were resolved and frozen at
 /// build time, and env is unavailable at emit time to resolve the
 /// caller-side node type.
-fn call_slots<'a, R: Rt>(
-    cs: &'a CallSite<R>,
+fn call_slots<'a>(
+    cs: &'a CallSite,
     info: &'a LambdaCallInfo,
-) -> Result<LPooled<Vec<LambdaCallSlot<'a, R>>>> {
+) -> Result<LPooled<Vec<LambdaCallSlot<'a>>>> {
     let fn_name = &info.kernel.fn_name;
     let ftype = cs
         .resolved_ftype()
@@ -697,7 +697,7 @@ fn call_slots<'a, R: Rt>(
             skipped.len()
         ));
     }
-    let mut slots: LPooled<Vec<LambdaCallSlot<R>>> = LPooled::take();
+    let mut slots: LPooled<Vec<LambdaCallSlot>> = LPooled::take();
     let mut sig_idx = 0usize;
     for i in 0..ftype.args.len() {
         let node = formal_arg(cs, &ftype, i).ok_or_else(|| {
@@ -746,16 +746,16 @@ fn call_slots<'a, R: Rt>(
 /// Emit each slot as the pair the callee's param expects
 /// ([`emit_into_slot`]). Args pass borrowed, so the owned ones are
 /// returned to drop after the call.
-fn marshal_args<R: Rt>(
+fn marshal_args(
     cx: &mut BodyCx,
-    cs: &CallSite<R>,
-    slots: &[LambdaCallSlot<R>],
+    cs: &CallSite,
+    slots: &[LambdaCallSlot],
     fn_name: &str,
 ) -> Result<(SmallVec<[CompiledExpr; 12]>, SmallVec<[OwnedDrop; 8]>)> {
     let mut cvs: SmallVec<[Option<CompiledExpr>; 12]> =
         smallvec::smallvec![None; slots.len()];
     let mut drops: SmallVec<[OwnedDrop; 8]> = SmallVec::new();
-    let nodes: SmallVec<[Option<&Node<R>>; 12]> = slots
+    let nodes: SmallVec<[Option<&Node>; 12]> = slots
         .iter()
         .map(|s| match s {
             LambdaCallSlot::Arg(n, _) => Some(*n),
@@ -875,9 +875,9 @@ pub(crate) enum Called<'a> {
     Own(OwnCall<'a>),
 }
 
-pub(crate) fn emit_lambda_call_node<R: Rt>(
+pub(crate) fn emit_lambda_call_node(
     cx: &mut BodyCx,
-    cs: &CallSite<R>,
+    cs: &CallSite,
     called: Called<'_>,
 ) -> Result<CompiledExpr> {
     let (info, own) = match called {

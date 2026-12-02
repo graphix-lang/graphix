@@ -4,15 +4,15 @@
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use graphix_compiler::expr::ModPath;
-use graphix_package_core::testing::{
-    Events, Mode, TestCtx, fixture_runtime, next_update,
-};
-use graphix_rt::{
+use graphix_compiler::rt::{
     CompRes, GXEvent,
     debug::{
         Client, Debugger,
         proto::{self, Binding, Command, Event, Outcome, Reply, Why},
     },
+};
+use graphix_package_core::testing::{
+    Events, Mode, TestCtx, fixture_runtime, next_update,
 };
 use netidx_value::Value;
 use tokio::{io::DuplexStream, task::JoinHandle};

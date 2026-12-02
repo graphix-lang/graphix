@@ -3,7 +3,7 @@ use arcstr::literal;
 use futures::{channel::mpsc, future, prelude::*};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, Event, ExecCtx,
-    Node, Rt, Scope, Tag, TagValue,
+    Node, Scope, Tag, TagValue,
     effects::Effect,
     errf,
     expr::ExprId,
@@ -182,26 +182,26 @@ impl DbSubscribe {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for DbSubscribe {
+impl BuiltIn for DbSubscribe {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::db_subscription_new::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::with(CachedVals::new(from))))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let args = CachedVals::image_decode(buf)?;
         Ok(Box::new(Self::with(args)))
     }
@@ -217,7 +217,7 @@ impl DbSubscribe {
     /// Watch the cached tree under the cached prefix, reporting under the
     /// current bind id; a prefix no key can have watches nothing, and one
     /// that cannot be written as data is the error.
-    fn watch<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) -> Result<()> {
+    fn watch(&mut self, ctx: &mut ExecCtx<'_>) -> Result<()> {
         use crate::sig::db_subscription_new::index as a;
         self.stop();
         let Some(TreeValue { inner: tree }) = self.args.get::<TreeValue>(a::t) else {
@@ -237,7 +237,7 @@ impl DbSubscribe {
     }
 
     /// `e` as the subscription's one event.
-    fn report<R: Rt>(&self, ctx: &mut ExecCtx<'_, R>, e: anyhow::Error) {
+    fn report(&self, ctx: &mut ExecCtx<'_>, e: anyhow::Error) {
         let (mut tx, rx) = mpsc::channel(1);
         let mut events = EVENT_POOL.take();
         events.push(Err(e));
@@ -246,7 +246,7 @@ impl DbSubscribe {
     }
 }
 
-impl<R: Rt> Apply<R> for DbSubscribe {
+impl Apply for DbSubscribe {
     /// A running watch exists only once a cycle has run.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.abort.is_some() {
@@ -255,7 +255,7 @@ impl<R: Rt> Apply<R> for DbSubscribe {
         self.args.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::db_subscription_new::index as a;
         let prefix = self.args.value(a::prefix).cloned();
         let t = self.args.value(a::t).cloned();
@@ -302,12 +302,12 @@ impl<R: Rt> Apply<R> for DbSubscribe {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.stop();
         self.slept.set();
     }
 
-    fn delete(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.stop();
     }
 }
@@ -359,28 +359,28 @@ macro_rules! db_event_accessor {
             }
         }
 
-        impl<R: Rt> BuiltIn<R> for $name {
+        impl BuiltIn for $name {
             const EFFECT: Effect = Effect::Async;
             const NAME: &str = crate::sig::$sig::NAME;
 
             fn init<'a, 'b, 'c, 'd>(
-                ctx: &'a mut CompileCtx<R>,
+                ctx: &'a mut CompileCtx,
                 _typ: &'a FnType,
                 resolved: Option<&'d FnType>,
                 _scope: &'b Scope,
-                from: &'c [Node<R>],
+                from: &'c [Node],
                 top_id: ExprId,
-            ) -> Result<Box<dyn Apply<R>>> {
+            ) -> Result<Box<dyn Apply>> {
                 let cached = CachedVals::new(from);
                 let data = data_target(&ctx.env, resolved);
                 Ok(Box::new($name::with(top_id, cached, data)))
             }
 
             fn image_decode(
-                _ctx: &mut ExecCtx<'_, R>,
-                _from: &[Node<R>],
+                _ctx: &mut ExecCtx<'_>,
+                _from: &[Node],
                 buf: &mut &[u8],
-            ) -> Result<Box<dyn Apply<R>>, PackError> {
+            ) -> Result<Box<dyn Apply>, PackError> {
                 let top_id = ExprId::decode(buf)?;
                 let cached = CachedVals::image_decode(buf)?;
                 let data = <Option<Type>>::decode(buf)?;
@@ -388,7 +388,7 @@ macro_rules! db_event_accessor {
             }
         }
 
-        impl<R: Rt> Apply<R> for $name {
+        impl Apply for $name {
             fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
                 self.top_id.encode(buf)?;
                 // a subscription value, which a bind id follows, has no
@@ -399,19 +399,15 @@ macro_rules! db_event_accessor {
 
             fn typecheck1(
                 &mut self,
-                ctx: &mut CompileCtx<R>,
-                _from: &mut [Node<R>],
+                ctx: &mut CompileCtx,
+                _from: &mut [Node],
                 resolved: &FnType,
             ) -> Result<()> {
                 self.data = data_target(&ctx.env, Some(resolved));
                 Ok(())
             }
 
-            fn update(
-                &mut self,
-                ctx: &mut ExecCtx<'_, R>,
-                from: &mut [Node<R>],
-            ) -> &TagValue {
+            fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
                 match self.cached.update(ctx, from) {
                     Invocation::Bottom { fresh } => {
                         if let Some(bid) = self.bind_id.take() {
@@ -461,14 +457,14 @@ macro_rules! db_event_accessor {
                 }
             }
 
-            fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+            fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
                 self.out = TagValue::phantom();
                 if let Some(bid) = self.bind_id.take() {
                     ctx.release_var(bid, self.top_id);
                 }
             }
 
-            fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+            fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
                 if let Some(bid) = self.bind_id {
                     ctx.release_var(bid, self.top_id);
                 }

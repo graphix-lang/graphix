@@ -4,7 +4,7 @@
 
 use ahash::AHashMap;
 use arcstr::ArcStr;
-use graphix_compiler::expr::parser::lines;
+use graphix_types::expr::parser::lines;
 use lsp_types::{Position, PositionEncodingKind};
 use poolshark::local::LPooled;
 

@@ -4,8 +4,8 @@
 
 use anyhow::{Context, Result};
 use arcstr::literal;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXRt};
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::time::Duration;

@@ -6,7 +6,7 @@
 //! with fresh state, where the region bakes nothing that differs.
 
 use crate::{
-    ApplyView, CompileCtx, ErrorHandler, ExecCtx, Node, NodeView, Rt,
+    ApplyView, CompileCtx, ErrorHandler, ExecCtx, Node, NodeView,
     analysis::RegionFacts,
     expr::ExprId,
     fusion::{
@@ -30,7 +30,7 @@ struct RegionPrint {
 }
 
 impl RegionPrint {
-    fn of<R: Rt>(node: &Node<R>) -> Self {
+    fn of(node: &Node) -> Self {
         let mut print = Self { callees: Vec::new(), raises: Vec::new() };
         for_each_reachable_node(node, &mut |n| match n.view() {
             NodeView::CallSite(cs) => {
@@ -140,17 +140,12 @@ impl std::fmt::Debug for SlotShare {
 }
 
 /// Record a prototype walk's outcome at `node`.
-pub(crate) fn record<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    node: &Node<R>,
-    attempt: &mut FusionAttempt<R>,
-) {
+pub(crate) fn record(ctx: &mut CompileCtx, node: &Node, attempt: &mut FusionAttempt) {
     let Some(Share::Collect(attempts)) = &mut ctx.fusion.share else { return };
     let entry = match attempt {
         FusionAttempt::Fused(n) => {
-            let k = n
-                .downcast_mut::<FusedKernel<R>>()
-                .expect("a fused attempt builds a kernel");
+            let k =
+                n.downcast_mut::<FusedKernel>().expect("a fused attempt builds a kernel");
             SharedAttempt::Fused(SharedRegion::with(
                 node.spec().id,
                 k.kernel().clone(),
@@ -170,11 +165,11 @@ pub(crate) fn record<R: Rt>(
 /// the slot's own inputs, when the region is the one the prototype
 /// fused: the same root, inputs of the same names and kinds in the same
 /// order, the same return and the same print.
-pub(crate) fn reuse<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    node: &Node<R>,
+pub(crate) fn reuse(
+    ctx: &mut CompileCtx,
+    node: &Node,
     return_type: &Type,
-) -> FusionAttempt<R> {
+) -> FusionAttempt {
     let Some(Share::Reuse { table, next }) = &mut ctx.fusion.share else {
         return FusionAttempt::Refused(None);
     };
@@ -228,7 +223,7 @@ pub(crate) fn reuse<R: Rt>(
         entry.jit.clone(),
     );
     if !redirects.is_empty() {
-        let k = fused.downcast_mut::<FusedKernel<R>>().expect("a kernel");
+        let k = fused.downcast_mut::<FusedKernel>().expect("a kernel");
         k.redirect(redirects);
     }
     if !ctx.attr_census.lock().is_empty() {
@@ -241,9 +236,9 @@ pub(crate) fn reuse<R: Rt>(
 
 /// Fuse a collection's prototype through `f`: the table its slots
 /// share, or `None` when no slot would find a kernel in it.
-pub(crate) fn fuse_prototype<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    f: impl FnOnce(&mut CompileCtx<R>) -> Result<()>,
+pub(crate) fn fuse_prototype(
+    ctx: &mut CompileCtx,
+    f: impl FnOnce(&mut CompileCtx) -> Result<()>,
 ) -> Result<Option<SlotShare>> {
     match ctx.fusion.share.take() {
         None => {
@@ -276,11 +271,11 @@ pub(crate) fn fuse_prototype<R: Rt>(
 
 /// Fuse a slot's freshly bound instance through `f` from its
 /// collection's table. A region the table does not answer node-walks.
-pub(crate) fn fuse_slot<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn fuse_slot(
+    ctx: &mut CompileCtx,
     share: &SlotShare,
     top_id: ExprId,
-    f: impl FnOnce(&mut CompileCtx<R>) -> Result<()>,
+    f: impl FnOnce(&mut CompileCtx) -> Result<()>,
 ) -> Result<()> {
     let reuse = Share::Reuse { table: share.table.clone(), next: share.base };
     let saved = ctx.fusion.share.replace(reuse);
@@ -325,8 +320,8 @@ impl SlotShare {
     }
 
     /// Each kernel installs into the context's module from its record.
-    pub(crate) fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
+    pub(crate) fn image_decode(
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let base = decode_varint(buf)? as usize;

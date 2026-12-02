@@ -7,11 +7,11 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use iced_widget::{self as widget, combo_box};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         disabled: bool,
         options: StringVec,

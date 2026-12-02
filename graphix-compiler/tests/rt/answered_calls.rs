@@ -2,8 +2,8 @@
 //! that waits on the answer sees the handler's write first.
 
 use anyhow::{Context, Result};
+use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::time::Duration;

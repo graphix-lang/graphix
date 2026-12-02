@@ -176,13 +176,12 @@ and pump the main-thread queue from <code>main</code>:</p>
 <pre><pre class="playground"><code class="language-rust">use anyhow::Result;
 use graphix_compiler::expr::Load;
 use graphix_package::MainThreadHandle;
-use graphix_rt::NoExt;
 use graphix_shell::{Mode, ShellBuilder};
 use std::path::PathBuf;
 
 // the exit code a script asked for with `sys::exit`, if any
 async fn tokio_main(run_on_main: MainThreadHandle) -&gt; Result&lt;Option&lt;i32&gt;&gt; {
-    ShellBuilder::&lt;NoExt&gt;::default()
+    ShellBuilder::default()
         .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
         .no_init(true)
         .build()?
@@ -229,7 +228,7 @@ runtime, and the hook seeds it too):</p>
 use netidx::publisher::DesiredAuth;
 
 let config = netidx::config::Config::load_default()?;
-ShellBuilder::&lt;NoExt&gt;::default()
+ShellBuilder::default()
     .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
     .setup_context(Box::new(move |ctx| {
         ctx.libstate.set(NetConfig::Config {
@@ -264,7 +263,7 @@ fn my_modules() -&gt; ResolverRef {
     ]))
 }
 
-ShellBuilder::&lt;NoExt&gt;::default()
+ShellBuilder::default()
     .module_resolvers(vec![my_modules()])
     .mode(Mode::Script(Load::File(PathBuf::from("main.gx"))))
     .build()?
@@ -292,7 +291,7 @@ registration automatically through the <code>defpackage!</code> macro.</p>
 <code>Mode::Repl</code>:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>ShellBuilder::&lt;NoExt&gt;::default()
+</span>ShellBuilder::default()
     .module_resolvers(vec![my_modules()])
     .mode(Mode::Repl)
     .build()?
@@ -307,7 +306,7 @@ modules available.</p>
 </span><span class="boring">fn main() {
 </span>use graphix_compiler::CFlag;
 
-ShellBuilder::&lt;NoExt&gt;::default()
+ShellBuilder::default()
     .enable_flags(CFlag::WarnUnhandled | CFlag::WarningsAreErrors)
     .mode(Mode::Repl)
     // ...

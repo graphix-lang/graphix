@@ -1304,7 +1304,7 @@ version = \"1.0.95\"
 
 mod source_package {
     use super::super::{SourcePackage, register_packages_with_source};
-    use graphix_rt::GXRt;
+    use graphix_compiler::rt::GXRt;
     use std::fs;
 
     #[test]

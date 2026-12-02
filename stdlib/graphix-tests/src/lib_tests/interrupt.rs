@@ -8,9 +8,9 @@
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
 use enumflags2::BitFlags;
+use graphix_compiler::rt::GXEvent;
 use graphix_compiler::{CFlag, StopCause};
 use graphix_package_core::testing::{HANG_GUARD, TestCtx, config, next_update};
-use graphix_rt::GXEvent;
 use poolshark::global::GPooled;
 use tokio::{sync::mpsc, time::Duration};
 

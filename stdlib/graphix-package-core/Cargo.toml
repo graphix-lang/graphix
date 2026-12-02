@@ -30,7 +30,6 @@ immutable-chunkmap = { workspace = true }
 graphix-compiler = { version = "0.9.0", path = "../../graphix-compiler" }
 graphix-derive = { version = "0.9.0", path = "../../graphix-derive" }
 graphix-package = { version = "0.9.0", path = "../../graphix-package" }
-graphix-rt = { version = "0.9.0", path = "../../graphix-rt" }
 netidx-core = { workspace = true }
 netidx-derive = { workspace = true }
 netidx-value = { workspace = true }

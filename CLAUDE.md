@@ -34,11 +34,10 @@ Rust workspace:
   compiler and carries no cranelift; `graphix-ast-pack` (every package's
   build-dependency) depends on it alone.
 - **graphix-compiler**: compiler (`Expr` → node graph), elaboration,
-  fusion/JIT; re-exports graphix-types' modules (`graphix_compiler::
+  fusion/JIT, and the runtime (`rt`: executes node graphs on a thread of
+  its own, driven through `GXHandle`, plus the debugger's service
+  `rt::debug`); re-exports graphix-types' modules (`graphix_compiler::
   {expr, typ, env}`). Entry point `compile()` in `lib.rs`.
-- **graphix-rt**: the runtime that executes node graphs on a thread of
-  its own, driven through `GXHandle`; embedder extensions via `GXExt`;
-  the debugger's service (`debug`).
 - **graphix-package**: package manager (loading, vendoring, standalone
   builds). **graphix-derive**: proc macros (`defpackage!`, `#[builtin]`).
 - **graphix-shell**: REPL and CLI; the binary is `graphix`.
@@ -110,7 +109,7 @@ plain `cargo xtest` skips them (they show as ignored), the release gate
 runs them. Never gate a language-semantics test. A test that re-executes
 its own binary must pass `--include-ignored` to the child.
 
-**Integration tests share a binary.** graphix-shell's, graphix-rt's and
+**Integration tests share a binary.** graphix-shell's, graphix-compiler's and
 graphix-tests' integration tests are one target each
 (`tests/shell/main.rs`, `tests/rt/main.rs`, `tests/shared/main.rs`, a
 module per file), so they run side by side; a test that needs a process
@@ -155,7 +154,7 @@ The long form is `design/architecture.md`, and each subsystem's own doc.
 
 **Pipeline.** Parse (`graphix-types/src/expr/parser/`, recursive descent
 by hand) → `Expr` AST with positions → compile (`node/compiler.rs`) →
-`Node<R>` graph → typecheck (`typecheck0`/`typecheck1` on every node) →
+`Node` graph → typecheck (`typecheck0`/`typecheck1` on every node) →
 fuse (`fusion/`). The check is typecheck0, which relates types as bounds
 (`typ/bounds/`), and its end, which fixes every cell, before typecheck1
 elaborates; `--check` and the language server run it alone. **Elaboration refusing what the check
@@ -169,8 +168,8 @@ the binding to declare (`design/tvar_constraints.md`, Inputs).
 
 **Key types.** `Expr`/`ExprKind` (immutable AST; `Expr::for_each_child` /
 `map_children` are the ONE child enumeration, so a new `ExprKind` child is
-added there and nowhere else), `Node<R>` (construct with `Node::new`),
-`ExecState<R>` (what an embedder owns), `ExecCtx<'a, R>` (the view
+added there and nowhere else), `Node` (construct with `Node::new`),
+`ExecState` (what an embedder owns), `ExecCtx<'a>` (the view
 `update`, `delete`, `sleep` and image decode take), `CompileCtx` (what
 compile, `typecheck0`/`1`, fusion and `BuiltIn::init` take), `Scope`
 (lexical `ModPath` + `DynScope`, the chain of error handlers a `?` sees,
@@ -192,11 +191,11 @@ they defer (`CompileCtx::record_ref`, `discard`, `discard_apply`,
 `discard_stored`), and `ExecCtx::apply_deferred` does it. Every cycle
 asserts (debug) that nothing is left.
 
-**Runtime.** `graphix-rt` implements `Rt`: variables, timers, spawned
+**Runtime.** `graphix_compiler::rt::GXRt` is the runtime: variables, timers, spawned
 tasks and watch channels. Event processing is batched: all simultaneous
 events form one `Event` delivered in one cycle; several writes to one
 variable in a cycle queue for the next, except a level's
-(`Rt::set_level`). A production is delivered through `ExecCtx::deliver`,
+(`GXRt::set_level`). A production is delivered through `ExecCtx::deliver`,
 and a reader the walk has already passed takes a fire alone next cycle, so
 none runs twice in a cycle (`design/dense_delivery.md`). Every write marks
 its readers' boundaries (`design/walk_pruning.md`): publish through
@@ -242,7 +241,7 @@ an inferred type finite. Format type variables with
 `format_with_flags(PrintFlag::DerefTVars, ..)`. Casts:
 `design/abstract_cast.md`, `typ/cast.rs`.
 
-**Builtins** (`design/builtins.md`) implement `BuiltIn<R>` (`NAME`,
+**Builtins** (`design/builtins.md`) implement `BuiltIn` (`NAME`,
 `init()`, `EFFECT`) and register with `ExecCtx::register_builtin::<T>()`.
 The signature is written once, as the `val` in the package's `.gxi`: the
 `.gx` binds the builtin by name alone (`let trim = 'str_trim`; a lambda
@@ -449,8 +448,8 @@ binding with no value to where the nothing starts), and `pause`, `step`,
 (`GX::run`), only quiet ones for what a session evaluates. Its state (a
 hold, a break, a watch, the log, what an eval bound) is the program's and
 outlives the session that set it. The service is
-`graphix_rt::debug` (an embedder hands it a stream or a listener), its
-hooks `graphix-rt/src/gx/debug.rs`, and what it asks of the node graph
+`graphix_compiler::rt::debug` (an embedder hands it a stream or a listener), its
+hooks `graphix-compiler/src/rt/gx/debug.rs`, and what it asks of the node graph
 rides `Update::refs` (`graphix-compiler/src/seek.rs`). A debugger that
 changes what a program computes is a bug. It reads a type only as a
 snapshot made on the runtime's thread (`gx::debug::Named`): a type's

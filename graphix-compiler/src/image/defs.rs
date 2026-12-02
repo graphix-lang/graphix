@@ -9,7 +9,7 @@ use super::{
     scope_encode,
 };
 use crate::{
-    ExecCtx, LambdaId, Rt,
+    ExecCtx, LambdaId,
     effects::LambdaFacts,
     expr::{Arg, Expr, ExprId},
     node::lambda::{
@@ -126,8 +126,8 @@ fn shared_decode(buf: &mut impl Buf) -> Result<BodyShared, PackError> {
     Ok(shared)
 }
 
-pub(crate) fn def_encode<R: Rt>(
-    def: &LambdaDef<R>,
+pub(crate) fn def_encode(
+    def: &LambdaDef,
     buf: &mut impl BufMut,
 ) -> Result<(), PackError> {
     let LambdaDef {
@@ -173,8 +173,8 @@ pub(crate) fn def_encode<R: Rt>(
 }
 
 /// Rebuild a definition and register it in `ctx.lambda_defs`.
-pub(crate) fn def_decode<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn def_decode(
+    ctx: &mut ExecCtx<'_>,
     buf: &mut impl Buf,
 ) -> Result<LambdaId, PackError> {
     let id = LambdaId::decode(buf)?;

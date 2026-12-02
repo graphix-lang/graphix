@@ -1,15 +1,12 @@
 //! The runtime's side of the debugger (`design/debugger.md`): the
 //! sessions attached, what each watches, and the questions only the
 //! runtime's thread can answer. Typed data in and out; the service
-//! (`crate::debug`) owns the wire.
+//! (`crate::rt::debug`) owns the wire.
 
 use super::{EmbedderWrite, GX, SETS};
-use crate::{CompRes, GXEvent, GXHandle, GXRt, debug::SessionId};
-use anyhow::Result;
-use arcstr::ArcStr;
-use compact_str::CompactString;
-use graphix_compiler::{
-    BindId, ExecState, Refs, Rt, SourcePosition,
+use crate::rt::{CompRes, GXEvent, GXHandle, debug::SessionId};
+use crate::{
+    BindId, ExecState, Refs, SourcePosition,
     env::{Bind, Env},
     explain::{self, Because},
     expr::{ExprId, ModPath, Origin},
@@ -17,6 +14,9 @@ use graphix_compiler::{
     seek::{BindSource, covering, in_file},
     typ::Type,
 };
+use anyhow::Result;
+use arcstr::ArcStr;
+use compact_str::CompactString;
 use netidx_core::path::Path as NPath;
 use netidx_value::Value;
 use nohash::{IntMap, IntSet};
@@ -285,7 +285,7 @@ pub(crate) struct Watching {
 
 /// `bind` as it stands; `None` where its type can no longer be read
 /// ([`Named::of`]).
-pub(crate) fn held(ctx: &ExecState<GXRt>, bind: &Arc<Bind>) -> Option<Held> {
+pub(crate) fn held(ctx: &ExecState, bind: &Arc<Bind>) -> Option<Held> {
     let bind = Named::of(bind)?;
     let var = ctx.rt.var_of(bind.id());
     let entry = ctx.rt.store.get(&var.id());

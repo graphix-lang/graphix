@@ -3,7 +3,7 @@ use crate::{
     tree::{DbError, Entry, Reaped, Tree, TreeValue, blocking},
 };
 use anyhow::{Result, bail};
-use graphix_compiler::{ExecCtx, Rt, effects::Effect};
+use graphix_compiler::{ExecCtx, effects::Effect};
 use graphix_derive::builtin;
 use graphix_package_core::{CachedArgs, CachedVals, EvalCached, write_marked_data};
 use netidx::publisher::Typ;
@@ -64,11 +64,11 @@ fn wrap_cursor(iter: Result<Option<sled::Iter>>, tree: Tree) -> Value {
 #[derive(Debug, Default)]
 pub(crate) struct DbCursorNewEv;
 
-impl<R: Rt> EvalCached<R> for DbCursorNewEv {
+impl EvalCached for DbCursorNewEv {
     const NAME: &str = crate::sig::db_cursor_new::NAME;
     const EFFECT: Effect = Effect::Sync;
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         use crate::sig::db_cursor_new::index as a;
         let tree = from.get::<TreeValue>(a::t)?.inner;
         let iter =
@@ -103,11 +103,11 @@ fn parse_bound(key_typ: Option<Typ>, v: &Value) -> Option<Option<Bound<Vec<u8>>>
 #[derive(Debug, Default)]
 pub(crate) struct DbCursorRangeEv;
 
-impl<R: Rt> EvalCached<R> for DbCursorRangeEv {
+impl EvalCached for DbCursorRangeEv {
     const NAME: &str = crate::sig::db_cursor_range::NAME;
     const EFFECT: Effect = Effect::Sync;
 
-    fn eval(&mut self, ctx: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         use crate::sig::db_cursor_range::index as a;
         let tree = from.get::<TreeValue>(a::t)?.inner;
         let lo = write_marked_data(ctx, from.value(a::start)?);

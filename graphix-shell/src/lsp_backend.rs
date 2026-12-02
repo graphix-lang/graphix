@@ -5,6 +5,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use enumflags2::BitFlags;
+use graphix_compiler::rt::{CheckResult, GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{
     CFlag,
     env::Env,
@@ -12,7 +13,6 @@ use graphix_compiler::{
 };
 use graphix_lsp::{Checked, Connection, LspBackend};
 use graphix_package::{SourcePackage, register_packages_with_source};
-use graphix_rt::{CheckResult, GXConfig, GXEvent, GXHandle, GXRt};
 use parking_lot::Mutex;
 use poolshark::global::GPooled;
 use std::{path::Path, sync::Arc as StdArc};
@@ -69,7 +69,7 @@ async fn build_backend(
         base_resolvers.push(src);
     }
     base_resolvers.push(reg.vfs);
-    let search = graphix_rt::search_path(
+    let search = graphix_compiler::rt::search_path(
         &Default::default(),
         &mut ctx.libstate,
         Some(&buffer_overrides),

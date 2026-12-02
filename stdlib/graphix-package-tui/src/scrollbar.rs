@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -19,7 +19,7 @@ tag_newtype!(#[derive(Clone)] ScrollbarOrientationV(ScrollbarOrientation), "scro
     "HorizontalTop" => ScrollbarOrientation::HorizontalTop,
 });
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         begin_style: Option<StyleV>,
         begin_symbol: Option<ArcStr>,

@@ -5,7 +5,7 @@
 
 use super::lower::OwnCall;
 use crate::{
-    BindId, LambdaInstanceId, Node, NodeView, Rt, Update,
+    BindId, LambdaInstanceId, Node, NodeView, Update,
     env::Env,
     expr::{Expr, ExprId, ExprKind},
     fusion::{
@@ -281,12 +281,12 @@ pub(super) struct BodySource<'a> {
 /// Walks the region-root `Node` via `emit_clif` recursion and emits
 /// the kernel return. `return_type` comes from the `KernelSig` so the
 /// boundary marshalling agrees with the wrapper.
-pub(super) struct NodeBodyEmitter<'a, R: Rt> {
-    pub(super) root: &'a Node<R>,
+pub(super) struct NodeBodyEmitter<'a> {
+    pub(super) root: &'a Node,
     pub(super) return_type: &'a Type,
 }
 
-impl<R: Rt> BodyEmitter for NodeBodyEmitter<'_, R> {
+impl BodyEmitter for NodeBodyEmitter<'_> {
     fn emit(
         &self,
         b: &mut FunctionBuilder,
@@ -884,9 +884,9 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     /// (`CallSite::recursion_callback`): this body's own where `name` is
     /// its self binding, else the one discovery found for `call`, where
     /// that is the recursion `name` names.
-    pub(crate) fn recursion_kernel<R: Rt>(
+    pub(crate) fn recursion_kernel(
         &self,
-        call: &CallSite<R>,
+        call: &CallSite,
         name: BindId,
     ) -> Option<&'c LambdaCallInfo> {
         match self.ctx.self_call {
@@ -966,7 +966,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     /// calls the kernel's own FuncRef. A call names a binding by its
     /// function's Ref, and the prototype call of a loop under construction
     /// whose callback is a recursion's bare name by that name.
-    pub(crate) fn own_call<R: Rt>(&self, cs: &CallSite<R>) -> Option<OwnCall<'c>> {
+    pub(crate) fn own_call(&self, cs: &CallSite) -> Option<OwnCall<'c>> {
         match (self.ctx.recursion_call.get(), cs.fnode().view()) {
             (Some((id, _)), _) if id == cs.spec().id => self.loop_own_call(cs),
             (_, NodeView::Ref(r)) => self.ctx.self_call.filter(|own| own.bind == r.id),
@@ -977,7 +977,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     /// The kernel's own self-call where `cs` is the prototype call of a
     /// loop under construction whose slots call this kernel's recursion
     /// by its bare name.
-    pub(crate) fn loop_own_call<R: Rt>(&self, cs: &CallSite<R>) -> Option<OwnCall<'c>> {
+    pub(crate) fn loop_own_call(&self, cs: &CallSite) -> Option<OwnCall<'c>> {
         match self.ctx.recursion_call.get() {
             Some((id, name)) if id == cs.spec().id => {
                 self.ctx.self_call.filter(|own| own.bind == name)
@@ -988,20 +988,16 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
 
     /// The instance of the loop `cs` runs where it shares one the region
     /// runs around it (`CallSite::shared_loop_callback`).
-    pub(crate) fn shared_loop<R: Rt>(&self, cs: &CallSite<R>) -> Option<&'c GXLambda<R>> {
+    pub(crate) fn shared_loop(&self, cs: &CallSite) -> Option<&'c GXLambda> {
         let loops: &'c ErasedLoops<'c> = self.ctx.loops;
-        let g =
-            loops.get(&cs.static_target()?.instance)?.downcast_ref::<GXLambda<R>>()?;
+        let g = loops.get(&cs.static_target()?.instance)?.downcast_ref::<GXLambda>()?;
         cs.shared_loop_callback(g).is_some().then_some(g)
     }
 
     /// The kernel `cs` calls, where emission makes the call: its
     /// discovered callee's, else the kernel's own; for a collection whose
     /// callback is a recursion's bare name, the kernel its slots call.
-    pub(crate) fn called_kernel<R: Rt>(
-        &self,
-        cs: &CallSite<R>,
-    ) -> Option<&'c LambdaCallInfo> {
+    pub(crate) fn called_kernel(&self, cs: &CallSite) -> Option<&'c LambdaCallInfo> {
         self.lambda_site(cs.spec().id)
             .or_else(|| self.own_call(cs).map(|own| own.info))
             .or_else(|| {
@@ -1038,8 +1034,8 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
 /// (a String read clones), grouping is transparent to its tail,
 /// everything else hands out an owned ref. Decides whether a clone is
 /// needed before the source's scope drops.
-pub fn node_composite_source<R: Rt>(node: &Node<R>) -> CompositeSource {
-    let mut n: &dyn Update<R> = &**node;
+pub fn node_composite_source(node: &Node) -> CompositeSource {
+    let mut n: &dyn Update = &**node;
     loop {
         match n.view() {
             NodeView::Ref(_) => {
@@ -1059,7 +1055,7 @@ pub fn node_composite_source<R: Rt>(node: &Node<R>) -> CompositeSource {
 /// consumer typed from an external signature (HOF source, fold init,
 /// lambda-call arg) would read as a pointer; Bottom unifies with every
 /// signature type, so gate on the node itself and de-fuse.
-pub fn node_is_bottom<R: Rt>(node: &Node<R>) -> bool {
+pub fn node_is_bottom(node: &Node) -> bool {
     node.typ().with_deref(|t| matches!(t, Some(Type::Bottom)))
 }
 
@@ -1112,7 +1108,7 @@ enum SlotFit {
     Same,
 }
 
-fn slot_fit<R: Rt>(cx: &BodyCx, node: &Node<R>, slot: LocalKind) -> SlotFit {
+fn slot_fit(cx: &BodyCx, node: &Node, slot: LocalKind) -> SlotFit {
     match (cx.node_kind(node.typ()), slot) {
         (Some(AbiKind::Scalar(p)), LocalKind::Value) => SlotFit::Widen(p),
         (
@@ -1134,9 +1130,9 @@ pub(super) struct Slotted {
 
 /// Emit `node` into a slot of kind `slot`: an argument, a tail loop's
 /// rebind, a binding, a composite return or a fold's accumulator.
-pub(super) fn emit_into_slot<R: Rt>(
+pub(super) fn emit_into_slot(
     cx: &mut BodyCx,
-    node: &Node<R>,
+    node: &Node,
     slot: LocalKind,
 ) -> Result<Slotted> {
     let fit = slot_fit(cx, node, slot);
@@ -1196,10 +1192,10 @@ pub(super) fn emit_kernel_abort(cx: &mut BodyCx) -> Result<()> {
 /// through `emit_owned_value_operand_node`, since the body node's own
 /// shape may differ (a tuple-literal body under a `['b, null]`
 /// signature emits the composite convention).
-pub(super) fn emit_return_from_node<R: Rt>(
+pub(super) fn emit_return_from_node(
     cx: &mut BodyCx,
     return_type: &Type,
-    node: &Node<R>,
+    node: &Node,
 ) -> Result<()> {
     match kernel_abi::abi_kind(return_type) {
         Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value) => {

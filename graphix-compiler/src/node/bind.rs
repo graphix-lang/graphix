@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, LambdaId, Node, NodeView,
-    Notify, Refs, Rt, Scope, StaticHold, Tag, TagValue, Update, bailat,
+    Notify, Refs, Scope, StaticHold, Tag, TagValue, Update, bailat,
     compiler::compile,
     dbgenv,
     env::{self, Env},
@@ -122,7 +122,7 @@ fn holds_literally(e: &Expr) -> bool {
 /// Whether a `let` of `e` that nothing writes is a definition: a lambda,
 /// a generic name, a read of a part of one, a sample of one, or data, a
 /// block or an `any` that holds one of those.
-fn defines<R: Rt>(ctx: &CompileCtx<R>, scope: &Scope, e: &Expr) -> bool {
+fn defines(ctx: &CompileCtx, scope: &Scope, e: &Expr) -> bool {
     defines_among(ctx, scope, e, &mut SmallVec::new())
 }
 
@@ -137,8 +137,8 @@ type Written = AHashSet<(ExprId, CompactString)>;
 /// Whether `stmt`, a statement of a block that writes the lets `written`,
 /// binds one name to a definition: a write makes its let one value, which
 /// every instance of what the block defines shares.
-fn binds_definition<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn binds_definition(
+    ctx: &CompileCtx,
     scope: &Scope,
     stmt: &Expr,
     written: &Written,
@@ -154,8 +154,8 @@ fn binds_definition<R: Rt>(
 
 /// The names `stmts`, statements before the value of a block that writes
 /// the lets `written`, bind, after those `locals` holds.
-fn bind_locals<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn bind_locals(
+    ctx: &CompileCtx,
     scope: &Scope,
     stmts: &[Expr],
     written: &Written,
@@ -178,8 +178,8 @@ fn local_defines(locals: &[Local], name: &str) -> Option<bool> {
 
 /// [`defines`], where `locals` are the names the blocks around `e` have
 /// bound so far.
-fn defines_among<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn defines_among(
+    ctx: &CompileCtx,
     scope: &Scope,
     e: &Expr,
     locals: &mut SmallVec<[Local; 4]>,
@@ -281,8 +281,8 @@ pub(crate) fn outside(e: &Expr) -> Option<Level> {
 /// The parts of a definition's value `e` that are computed once, outside
 /// it: a part of the data it is built of that is no definition itself,
 /// and what a sample of one is sampled by.
-fn outside_parts<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn outside_parts(
+    ctx: &CompileCtx,
     scope: &Scope,
     e: &Expr,
     out: &mut SmallVec<[ExprId; 4]>,
@@ -292,8 +292,8 @@ fn outside_parts<R: Rt>(
 
 /// [`outside_parts`], where `locals` are the names the blocks around `e`
 /// have bound so far.
-fn outside_among<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn outside_among(
+    ctx: &CompileCtx,
     scope: &Scope,
     e: &Expr,
     locals: &mut SmallVec<[Local; 4]>,
@@ -439,11 +439,7 @@ fn expr_value(e: &Expr) -> &Expr {
 }
 
 /// The scheme of the generic binding `name` names, which nothing writes.
-fn scheme_named<R: Rt>(
-    ctx: &CompileCtx<R>,
-    scope: &Scope,
-    name: &ModPath,
-) -> Option<Type> {
+fn scheme_named(ctx: &CompileCtx, scope: &Scope, name: &ModPath) -> Option<Type> {
     let (_, bind) = ctx.env.lookup_bind(&scope.lexical, name).ok()??;
     let generic =
         ctx.env.poly_binds.contains(&bind.id) && !ctx.connect_targets.contains(&bind.id);
@@ -451,7 +447,7 @@ fn scheme_named<R: Rt>(
 }
 
 #[derive(Debug)]
-pub struct Bind<R: Rt> {
+pub struct Bind {
     slept: WakeBit,
     /// The last cycle its readers were walked before it slept: a write
     /// landing after it is a fire no reader saw, re-raised at the wake.
@@ -459,7 +455,7 @@ pub struct Bind<R: Rt> {
     pub(crate) spec: Arc<Expr>,
     pub(crate) typ: Type,
     pub(crate) pattern: StructPatternNode,
-    pub(crate) node: Node<R>,
+    pub(crate) node: Node,
     ever_published: bool,
     /// The ids a wake re-raised into this cycle's event, absent from it
     /// before: the enclosing block takes them back after its last
@@ -481,17 +477,17 @@ pub struct Bind<R: Rt> {
 /// `let <name> = <node>` binding (moved, never recompiled) and `body`,
 /// an expression over those names compiled under a block scope of its
 /// own below `scope`, is the value.
-pub(crate) fn lower_over_operands<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn lower_over_operands(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     spec: &Expr,
     top_id: ExprId,
-    operands: impl IntoIterator<Item = (ArcStr, Node<R>)>,
+    operands: impl IntoIterator<Item = (ArcStr, Node)>,
     body: Expr,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     let scope = scope.append_place("op", spec, None);
-    let mut children: Vec<Node<R>> = Vec::new();
+    let mut children: Vec<Node> = Vec::new();
     for (name, node) in operands {
         let typ = node.typ().clone();
         let pattern = StructPatternNode::compile(
@@ -534,13 +530,13 @@ pub(crate) fn lower_over_operands<R: Rt>(
 
 /// What `let name = |..| 'builtin` records of the builtin it binds;
 /// `None` for any other binding.
-fn builtin_binding<R: Rt>(node: &Node<R>, value: &Expr) -> Option<BuiltinBindInfo> {
+fn builtin_binding(node: &Node, value: &Expr) -> Option<BuiltinBindInfo> {
     let (Some(l), ExprKind::Lambda(lam), Type::Fn(typ)) =
         (lambda_value(node), &value.unparen().kind, node.typ())
     else {
         return None;
     };
-    let def = l.def_value().downcast_ref::<LambdaDef<R>>()?;
+    let def = l.def_value().downcast_ref::<LambdaDef>()?;
     let DefOrigin::Source { body: DefBody::BuiltIn(name), .. } = &def.origin else {
         return None;
     };
@@ -552,21 +548,13 @@ fn builtin_binding<R: Rt>(node: &Node<R>, value: &Expr) -> Option<BuiltinBindInf
 }
 
 /// The builtin a read of a binding the table names is.
-fn aliased_builtin<R: Rt>(
-    ctx: &CompileCtx<R>,
-    node: &Node<R>,
-) -> Option<BuiltinBindInfo> {
+fn aliased_builtin(ctx: &CompileCtx, node: &Node) -> Option<BuiltinBindInfo> {
     let NodeView::Ref(r) = value_of(node).view() else { return None };
     ctx.builtin_binding(r.id).cloned()
 }
 
-impl<R: Rt> Bind<R> {
-    fn with(
-        spec: Arc<Expr>,
-        typ: Type,
-        pattern: StructPatternNode,
-        node: Node<R>,
-    ) -> Node<R> {
+impl Bind {
+    fn with(spec: Arc<Expr>, typ: Type, pattern: StructPatternNode, node: Node) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             slept_at: 0,
@@ -589,7 +577,7 @@ impl<R: Rt> Bind<R> {
     /// outside (a `&mut` that escaped) saw it live, so the enclosing block
     /// takes the delivery back after its last statement. A birth owes nothing:
     /// such a write is the previous run's, which stands but does not fire.
-    fn reraise_writes_while_asleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn reraise_writes_while_asleep(&mut self, ctx: &mut ExecCtx<'_>) {
         let slept_at = self.slept_at;
         let mut late: SmallVec<[(BindId, TagValue); 2]> = SmallVec::new();
         self.pattern.ids(&mut |id| {
@@ -612,7 +600,7 @@ impl<R: Rt> Bind<R> {
     }
 
     /// Whether the binding is a lowering's (a seq machine's state).
-    fn binds_lowered(&self, ctx: &ExecCtx<'_, R>) -> bool {
+    fn binds_lowered(&self, ctx: &ExecCtx<'_>) -> bool {
         let mut lowered = false;
         self.pattern.ids(&mut |id| {
             lowered |= ctx.env.by_id.get(&id).is_some_and(|b| crate::is_lowered(&b.name))
@@ -625,20 +613,20 @@ impl<R: Rt> Bind<R> {
     }
 
     /// Take back what the wake re-raised ([`Self::reraised`]).
-    pub(crate) fn take_back_reraised(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub(crate) fn take_back_reraised(&mut self, ctx: &mut ExecCtx<'_>) {
         for id in self.reraised.drain(..) {
             ctx.event.variables.remove(&id);
         }
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         b: &expr::BindExpr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let expr::BindExpr { rec, pattern: pat, typ: annotation, value } = b;
         let declares_method = netidx_core::path::Path::basename(&*scope.lexical)
             .is_some_and(crate::is_method_block);
@@ -665,7 +653,7 @@ impl<R: Rt> Bind<R> {
             }
             None => None,
         };
-        let compile_pattern = |ctx: &mut CompileCtx<R>, typ: &Type| {
+        let compile_pattern = |ctx: &mut CompileCtx, typ: &Type| {
             let ori = spec.ori.clone();
             StructPatternNode::compile(ctx, typ, pat, Holder::Let, scope, spec.pos, ori)
                 .at(&spec)
@@ -883,7 +871,7 @@ impl<R: Rt> Bind<R> {
     /// definition's level becomes the binding's scheme.
     /// The check of the `let`. A written or annotated one's value reads
     /// copies of their own, inside a holder's literal too.
-    fn check_by_bounds(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let ExprKind::Bind(b) = &self.spec.kind else {
             bail!("BUG: a let without its expression")
         };
@@ -897,7 +885,7 @@ impl<R: Rt> Bind<R> {
         checked
     }
 
-    fn check_value(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn check_value(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let ExprKind::Bind(b) = &self.spec.kind else {
             bail!("BUG: a let without its expression")
         };
@@ -962,7 +950,7 @@ impl<R: Rt> Bind<R> {
             Held::Definition(level) if !written => {
                 let mark = solving(|s| s.mark());
                 let depth = level.depth() - 1;
-                let generalize = |ctx: &CompileCtx<R>, t: &Type| {
+                let generalize = |ctx: &CompileCtx, t: &Type| {
                     solving(|s| s.generalize(&ctx.env, t, depth, mark))
                 };
                 let _at = AtLevel::enter(level);
@@ -1074,7 +1062,7 @@ impl<R: Rt> Bind<R> {
 
     /// What the binding tells the rest of the check: the lambda a name
     /// binds.
-    fn publish(&mut self, ctx: &mut CompileCtx<R>) {
+    fn publish(&mut self, ctx: &mut CompileCtx) {
         self.settle_builtin_alias(ctx);
         if let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx)) {
             self.pattern.ids(&mut |id| {
@@ -1089,7 +1077,7 @@ impl<R: Rt> Bind<R> {
     /// Whether the builtin this binding names stands: a write to the
     /// binding it aliases, which compile had not seen, retracts it, and
     /// while it stands that binding is held static.
-    fn settle_builtin_alias(&mut self, ctx: &mut CompileCtx<R>) {
+    fn settle_builtin_alias(&mut self, ctx: &mut CompileCtx) {
         let Some(id) = self.pattern.single_bind_id() else { return };
         let NodeView::Ref(r) = value_of(&self.node).view() else { return };
         if !ctx.builtin_bindings.contains_key(&id) {
@@ -1109,7 +1097,7 @@ impl<R: Rt> Bind<R> {
     /// The LambdaDef `Value` of the binding this one aliases (`let h =
     /// f`), when `f` resolves statically and no `<-` writes it, which this
     /// one then holds.
-    fn aliased_lambda(&mut self, ctx: &mut CompileCtx<R>) -> Option<Value> {
+    fn aliased_lambda(&mut self, ctx: &mut CompileCtx) -> Option<Value> {
         let id = match value_of(&self.node).view() {
             NodeView::Ref(r) if !ctx.rebinds(r.id) => r.id,
             _ => return None,
@@ -1138,11 +1126,11 @@ impl<R: Rt> Bind<R> {
     }
 }
 
-impl<R: Rt> Bind<R> {
+impl Bind {
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let pattern = StructPatternNode::decode(buf)?;
@@ -1157,12 +1145,12 @@ impl<R: Rt> Bind<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Bind<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Bind {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.node)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.node)
     }
 
@@ -1175,7 +1163,7 @@ impl<R: Rt> Update<R> for Bind<R> {
         self.static_hold.as_ref().map(|h| h.id).encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         // a body catches nothing up: only a seq machine's own names (its
         // `pc`, reset while its arm slept) are re-raised, as built
@@ -1274,13 +1262,13 @@ impl<R: Rt> Update<R> for Bind<R> {
         self.node.refs(refs);
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pattern.ids(&mut |id| ctx.forget_binding(id));
         self.node.delete(ctx);
         self.pattern.delete(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         if !self.slept.is_set() {
             let cycle = ctx.rt.cycle();
             let walked = ctx.boundary.as_ref().is_some_and(|b| b.visited(cycle));
@@ -1298,7 +1286,7 @@ impl<R: Rt> Update<R> for Bind<R> {
         &self.spec
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         match (self.check_by_bounds(ctx), ctx.declared_vals.get(&self.spec.id)) {
             (Err(e), Some((name, typ))) => {
                 Err(Told::over(e, &format_compact!("val {name} is declared {typ}")))
@@ -1307,7 +1295,7 @@ impl<R: Rt> Update<R> for Bind<R> {
         }
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.node, self.node.typecheck1(ctx))?;
         // the check routed the value to the pattern's names by the
         // pattern's shape: it takes its places from the value's type now
@@ -1319,7 +1307,7 @@ impl<R: Rt> Update<R> for Bind<R> {
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         let node = &mut self.node;
@@ -1350,11 +1338,11 @@ impl<R: Rt> Update<R> for Bind<R> {
         Ok(())
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Bind(self)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         // The Bind stays live to publish the fused value to its BindId.
         fuse(&mut self.node, ctx)?;
         Ok(None)
@@ -1398,7 +1386,7 @@ pub(crate) enum Signature {
 
 /// Whether `node`, past grouping parentheses and a block's final
 /// expression, reads a generalized binding or a field or tuple of one.
-pub(super) fn reads_generic<R: Rt>(env: &Env, node: &Node<R>) -> bool {
+pub(super) fn reads_generic(env: &Env, node: &Node) -> bool {
     match value_of(node).view() {
         NodeView::Ref(r) => env.poly_binds.contains(&r.id),
         NodeView::StructRef(s) => reads_generic(env, &s.source),
@@ -1409,7 +1397,7 @@ pub(super) fn reads_generic<R: Rt>(env: &Env, node: &Node<R>) -> bool {
 
 /// The scheme [`reads_generic`]'s read names: the generalized binding's
 /// type, or its field or element; `None` where a part is not decided.
-pub(super) fn read_scheme<R: Rt>(env: &Env, node: &Node<R>) -> Option<Type> {
+pub(super) fn read_scheme(env: &Env, node: &Node) -> Option<Type> {
     let decided = |t: Type| -> Option<Type> {
         match t.deref_cloned()? {
             r @ Type::Ref(_) => r.lookup_ref(env).ok(),
@@ -1436,7 +1424,7 @@ pub(super) fn read_scheme<R: Rt>(env: &Env, node: &Node<R>) -> Option<Type> {
 
 /// What `node` evaluates to past grouping parentheses and a block's final
 /// expression.
-fn value_of<R: Rt>(node: &Node<R>) -> &Node<R> {
+fn value_of(node: &Node) -> &Node {
     match node.view() {
         NodeView::ExplicitParens(p) => value_of(&p.n),
         NodeView::Block(b) if !b.module => match b.children.last() {
@@ -1459,24 +1447,24 @@ fn synthesized_bind_ref(name: &ModPath) -> Option<BindId> {
 impl Ref {
     /// A reference to `id`, registered with the runtime; `delete`
     /// unregisters it.
-    pub(crate) fn new<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    pub(crate) fn new(
+        ctx: &mut CompileCtx,
         id: BindId,
         typ: Type,
         top_id: ExprId,
         spec: impl Into<Arc<Expr>>,
-    ) -> Node<R> {
+    ) -> Node {
         Self::with_signature(ctx, id, typ, Signature::Binding, top_id, spec)
     }
 
-    fn with_signature<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn with_signature(
+        ctx: &mut CompileCtx,
         id: BindId,
         typ: Type,
         signature: Signature,
         top_id: ExprId,
         spec: impl Into<Arc<Expr>>,
-    ) -> Node<R> {
+    ) -> Node {
         let reader = ctx.late_reader(top_id);
         ctx.record_reader(id, reader);
         Node::new(Self {
@@ -1491,37 +1479,37 @@ impl Ref {
     }
 
     /// A reference to `name`, as a call's own function names it.
-    pub(crate) fn compile<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    pub(crate) fn compile(
+        ctx: &mut CompileCtx,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         name: &ModPath,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         Self::compile_as(ctx, None, spec, scope, top_id, name)
     }
 
     /// A value occurrence of `name`: a trait method named is its
     /// eta-expansion, compiled under `flags`.
-    pub(crate) fn compile_value<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    pub(crate) fn compile_value(
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         name: &ModPath,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         Self::compile_as(ctx, Some(flags), spec, scope, top_id, name)
     }
 
-    fn compile_as<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    fn compile_as(
+        ctx: &mut CompileCtx,
         value: Option<BitFlags<CFlag>>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         name: &ModPath,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         // `#bind::N` is the compiler's spelling for a synthesized
         // reference; no source can write it.
         if let Some(id) = synthesized_bind_ref(name) {
@@ -1593,9 +1581,9 @@ impl Ref {
     /// binding's one type. The copy's cells, by the address of the
     /// scheme's cell each copies: a call through the read builds its
     /// instance at them.
-    pub(crate) fn copy_scheme<R: Rt>(
+    pub(crate) fn copy_scheme(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         shared: bool,
     ) -> Result<Option<AHashMap<usize, TVar>>> {
         let generic = ctx.env.poly_binds.contains(&self.id);
@@ -1646,10 +1634,10 @@ impl Ref {
     }
 
     /// Replays the reference registration `compile` made with the runtime.
-    pub(crate) fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
+    pub(crate) fn image_decode(
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let id = BindId::decode(buf)?;
@@ -1658,21 +1646,21 @@ impl Ref {
     }
 }
 
-impl<R: Rt> Update<R> for Ref {
+impl Update for Ref {
     /// An instance checks this node as its definition's check did.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         _types: &mut crate::node::lambda::InstanceTypes,
     ) -> Result<()> {
         self.typecheck0(ctx)
     }
 
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         let _ = f;
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
 
@@ -1684,7 +1672,7 @@ impl<R: Rt> Update<R> for Ref {
         self.top_id.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // Overlays first, then the store; a store miss rides the resident.
         let dbg = dbgenv::gxdbg_ref();
         let r = match read_var_by(ctx, &self.id, self.top_id, None) {
@@ -1734,7 +1722,7 @@ impl<R: Rt> Update<R> for Ref {
         refs.read(self.id);
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let reader = ctx.late_reader(self.top_id);
         ctx.unref_reader(self.id, reader)
     }
@@ -1754,7 +1742,7 @@ impl<R: Rt> Update<R> for Ref {
     /// definition's gate, a fn-typed parameter during its gate, and a
     /// reference to the instance being elaborated, which must share the
     /// definition's cells.
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         // outside a check (the build reading a call's arguments again) a
         // read decides nothing: the check took its copy
         if !bounds::active() {
@@ -1763,7 +1751,7 @@ impl<R: Rt> Update<R> for Ref {
         self.copy_scheme(ctx, true).map(|_| ())
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Ref(self)
     }
 
@@ -1783,11 +1771,11 @@ impl<R: Rt> Update<R> for Ref {
 // to place.rs so bind.rs keeps `Bind`, `Ref` and what generalizes them; nothing changes
 // but the module paths `NodeView`, the image decoder and `ExecCtx::ref_targets` name.
 // Found by reading; not run. (c-bind-12)
-enum PlaceStep<R: Rt> {
-    Index(Node<R>),
+enum PlaceStep {
+    Index(Node),
     Tuple(usize),
     Field(expr::Name),
-    Key(Node<R>, bool),
+    Key(Node, bool),
 }
 
 /// The place a `&root[i].f` reference stands for: the root node (a
@@ -1795,14 +1783,14 @@ enum PlaceStep<R: Rt> {
 /// (design/place_references.md), typed from `scope`. `path` is the path
 /// as last resolved.
 #[derive(Debug)]
-struct Place<R: Rt> {
-    root: Node<R>,
-    steps: Vec<PlaceStep<R>>,
+struct Place {
+    root: Node,
+    steps: Vec<PlaceStep>,
     scope: ModPath,
     path: Path,
 }
 
-impl<R: Rt> PlaceStep<R> {
+impl PlaceStep {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         match self {
             PlaceStep::Index(n) => {
@@ -1825,10 +1813,7 @@ impl<R: Rt> PlaceStep<R> {
         }
     }
 
-    fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         if !buf.has_remaining() {
             return Err(PackError::BufferShort);
         }
@@ -1850,7 +1835,7 @@ enum PlaceSpec {
 }
 
 /// Whether something writes a name `pattern` binds.
-fn written<R: Rt>(ctx: &CompileCtx<R>, pattern: &StructPatternNode) -> bool {
+fn written(ctx: &CompileCtx, pattern: &StructPatternNode) -> bool {
     let mut written = false;
     pattern.ids(&mut |id| written |= ctx.connect_targets.contains(&id));
     written
@@ -1860,23 +1845,23 @@ fn written<R: Rt>(ctx: &CompileCtx<R>, pattern: &StructPatternNode) -> bool {
 /// the value itself past parentheses and a block's final expression, the
 /// binding a field or tuple read reads, and where `data`, every part of the
 /// data literals it is built of ([`holds_function`]'s walk).
-pub(crate) fn name_value<R: Rt>(node: &mut Node<R>, data: bool) {
+pub(crate) fn name_value(node: &mut Node, data: bool) {
     mark_value(node, data, Naming::Named)
 }
 
 /// [`name_value`]'s walk, giving each reference it reaches `naming`; a
 /// lambda is named only by [`Naming::Named`].
-fn mark_value<R: Rt>(node: &mut Node<R>, data: bool, naming: Naming) {
+fn mark_value(node: &mut Node, data: bool, naming: Naming) {
     if let Some(l) = node.downcast_mut::<super::lambda::Lambda>() {
         return l.named |= naming == Naming::Named;
     }
     if let Some(r) = node.downcast_mut::<Ref>() {
         return r.naming = naming;
     }
-    if let Some(p) = node.downcast_mut::<super::ExplicitParens<R>>() {
+    if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
         return mark_value(&mut p.n, data, naming);
     }
-    if let Some(b) = node.downcast_mut::<super::Block<R>>() {
+    if let Some(b) = node.downcast_mut::<super::Block>() {
         if !b.module
             && let Some(last) = b.children.last_mut()
         {
@@ -1884,10 +1869,10 @@ fn mark_value<R: Rt>(node: &mut Node<R>, data: bool, naming: Naming) {
         }
         return;
     }
-    if let Some(s) = node.downcast_mut::<super::data::StructRef<R>>() {
+    if let Some(s) = node.downcast_mut::<super::data::StructRef>() {
         return mark_value(&mut s.source, false, naming);
     }
-    if let Some(t) = node.downcast_mut::<super::data::TupleRef<R>>() {
+    if let Some(t) = node.downcast_mut::<super::data::TupleRef>() {
         return mark_value(&mut t.source, false, naming);
     }
     // CR claude for claude: [structure/low] The data literal kinds are listed here and
@@ -1916,7 +1901,7 @@ fn mark_value<R: Rt>(node: &mut Node<R>, data: bool, naming: Naming) {
 }
 
 /// The lambda `node` is, seen through grouping parentheses.
-fn lambda_value<R: Rt>(node: &Node<R>) -> Option<&super::lambda::Lambda> {
+fn lambda_value(node: &Node) -> Option<&super::lambda::Lambda> {
     match ungrouped(node) {
         NodeView::Lambda(l) => Some(l),
         _ => None,
@@ -1924,7 +1909,7 @@ fn lambda_value<R: Rt>(node: &Node<R>) -> Option<&super::lambda::Lambda> {
 }
 
 /// What `node` is under its grouping parentheses.
-fn ungrouped<R: Rt>(node: &Node<R>) -> NodeView<'_, R> {
+fn ungrouped(node: &Node) -> NodeView<'_> {
     let mut view = node.view();
     while let NodeView::ExplicitParens(p) = view {
         view = p.n.view();
@@ -1956,19 +1941,19 @@ struct Resolved<'a> {
 /// The binding a place's root stands for and the path already under
 /// it (a dereferenced place reference composes); `None` while a
 /// dereferenced reference is bottom.
-fn root_place<R: Rt>(root: &Node<R>) -> Option<(BindId, &Path)> {
+fn root_place(root: &Node) -> Option<(BindId, &Path)> {
     let any = &**root as &dyn Any;
     match any.downcast_ref::<Ref>() {
         Some(r) => Some((r.id, Path::empty())),
         None => {
-            let a = any.downcast_ref::<Deref<R>>()?.addr.as_ref()?;
+            let a = any.downcast_ref::<Deref>()?.addr.as_ref()?;
             Some((a.id, &a.path))
         }
     }
 }
 
-impl<R: Rt> Place<R> {
-    fn with(root: Node<R>, steps: Vec<PlaceStep<R>>, scope: ModPath) -> Self {
+impl Place {
+    fn with(root: Node, steps: Vec<PlaceStep>, scope: ModPath) -> Self {
         Place { root, steps, scope, path: Path::new() }
     }
 
@@ -1981,10 +1966,7 @@ impl<R: Rt> Place<R> {
         self.scope.encode(buf)
     }
 
-    fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         let root = decode_node(ctx, buf)?;
         let n = crate::image::count_decode(buf)?;
         let mut steps = Vec::with_capacity(n);
@@ -2016,7 +1998,7 @@ impl<R: Rt> Place<R> {
     }
 
     fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         scope: &Scope,
         top_id: ExprId,
@@ -2042,7 +2024,7 @@ impl<R: Rt> Place<R> {
         Ok(Self::with(root, steps, scope.lexical.clone()))
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> Resolved<'_> {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Resolved<'_> {
         let root = self.root.update(ctx).clone();
         let mut moved = root.tag().triggers();
         let mut suffix: LPooled<Vec<place::Step>> = LPooled::take();
@@ -2093,7 +2075,7 @@ impl<R: Rt> Place<R> {
         Resolved { address, root, moved }
     }
 
-    fn each(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn each(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.root);
         for step in &mut self.steps {
             match step {
@@ -2103,7 +2085,7 @@ impl<R: Rt> Place<R> {
         }
     }
 
-    fn each_ref<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn each_ref<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.root);
         for step in &self.steps {
             match step {
@@ -2115,7 +2097,7 @@ impl<R: Rt> Place<R> {
 
     /// The keys fuse as parts; the root only descends, so it stays the
     /// variable or dereference `root_place` reads.
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         descend(&mut self.root, ctx)?;
         let keys = self.steps.iter_mut().filter_map(|s| match s {
             PlaceStep::Index(n) | PlaceStep::Key(n, _) => Some(n),
@@ -2127,7 +2109,7 @@ impl<R: Rt> Place<R> {
     /// Whether the part the steps reach in the type of the binding `r`
     /// names holds a variable a read of the binding copies; where a step
     /// does not resolve, whether what it stands on does.
-    fn part_holds_generic(&self, ctx: &CompileCtx<R>, r: &Ref) -> bool {
+    fn part_holds_generic(&self, ctx: &CompileCtx, r: &Ref) -> bool {
         let Some(bind) = ctx.env.by_id.get(&r.id) else { return true };
         let mut t = bind.typ.clone();
         for step in &self.steps {
@@ -2163,7 +2145,7 @@ impl<R: Rt> Place<R> {
     /// one type, so a write keeps the root in its own member.
     fn elem_type(
         &self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         spec: &Expr,
         writable: bool,
     ) -> Result<Type> {
@@ -2228,20 +2210,20 @@ impl<R: Rt> Place<R> {
 /// What a reference stands for: a binding's value channel (`&x`, or a
 /// derived channel for any other expression), or a place.
 #[derive(Debug)]
-enum Referent<R: Rt> {
-    Channel(Node<R>),
-    Place(Place<R>),
+enum Referent {
+    Channel(Node),
+    Place(Place),
 }
 
-impl<R: Rt> Referent<R> {
-    fn each(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+impl Referent {
+    fn each(&mut self, f: &mut dyn FnMut(&mut Node)) {
         match self {
             Referent::Channel(n) => f(n),
             Referent::Place(p) => p.each(f),
         }
     }
 
-    fn each_ref<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn each_ref<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         match self {
             Referent::Channel(n) => f(n),
             Referent::Place(p) => p.each_ref(f),
@@ -2250,10 +2232,10 @@ impl<R: Rt> Referent<R> {
 }
 
 #[derive(Debug)]
-pub struct ByRef<R: Rt> {
+pub struct ByRef {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    referent: Referent<R>,
+    referent: Referent,
     pub id: BindId,
     resident: TagValue,
     /// What the runtime holds the cell stands for, when it holds anything.
@@ -2263,8 +2245,8 @@ pub struct ByRef<R: Rt> {
     keep: Option<triomphe::Arc<crate::reference::Keep>>,
 }
 
-impl<R: Rt> ByRef<R> {
-    fn with(spec: Arc<Expr>, typ: Type, referent: Referent<R>, id: BindId) -> Node<R> {
+impl ByRef {
+    fn with(spec: Arc<Expr>, typ: Type, referent: Referent, id: BindId) -> Node {
         Node::new(Self {
             spec,
             typ,
@@ -2277,9 +2259,9 @@ impl<R: Rt> ByRef<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let id = BindId::decode(buf)?;
@@ -2291,18 +2273,18 @@ impl<R: Rt> ByRef<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         mutability: Mutability,
         expr: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let id = BindId::new();
         // A place reference types as a reference to the element and
         // still mints a cell so embedders keep reading the mirror.
-        let (referent, typ) = match Place::<R>::of(expr) {
+        let (referent, typ) = match Place::of(expr) {
             Some((root, specs)) => {
                 let mut place = Place::compile(ctx, flags, scope, top_id, root, specs)?;
                 // a writable place in a generalized binding is its scheme's
@@ -2376,7 +2358,7 @@ impl<R: Rt> ByRef<R> {
     /// embedders read directly: a fire this cycle, bottoms included, as a
     /// `let` publishes; a quiet production under an init view stands in
     /// it, so the cell exists from the reference's birth.
-    fn publish(&self, ctx: &mut ExecCtx<'_, R>, tv: TagValue) {
+    fn publish(&self, ctx: &mut ExecCtx<'_>, tv: TagValue) {
         // CR claude for claude: [bug/high] A `&mut e` over an unnamed expression is a
         // cell only the reference reaches, so the cell is the state, yet every quiet
         // production under an init view stands the initializer over it: a write through
@@ -2405,14 +2387,14 @@ impl<R: Rt> ByRef<R> {
     }
 
     /// Drop the place registration.
-    fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         if self.registered.take().is_some() {
             ctx.rt.clear_ref_path(&self.id);
         }
     }
 
     /// The cell when the place has no element: bottom.
-    fn bottom_mirror(&self, ctx: &mut ExecCtx<'_, R>) {
+    fn bottom_mirror(&self, ctx: &mut ExecCtx<'_>) {
         ctx.rt.store_insert(self.id, TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM));
     }
 }
@@ -2425,10 +2407,7 @@ pub(crate) fn ref_cell(v: &Value) -> Option<BindId> {
 /// What the reference `cell` names: its registered place, else the
 /// binding at the end of its byref chain, else the cell itself (a
 /// chainless reference's own cell is its only storage).
-pub(crate) fn ref_target<'a, R: Rt>(
-    ctx: &'a ExecCtx<'_, R>,
-    cell: BindId,
-) -> (BindId, &'a Path) {
+pub(crate) fn ref_target<'a>(ctx: &'a ExecCtx<'_>, cell: BindId) -> (BindId, &'a Path) {
     // CR claude for claude: [bug/medium] The binding returned is the one the reference
     // was written against, not its variable: an interface `val` and the binding
     // implementing it are one variable (`CompileCtx::join_interface_pair`) under two
@@ -2444,12 +2423,12 @@ pub(crate) fn ref_target<'a, R: Rt>(
     }
 }
 
-impl<R: Rt> Update<R> for ByRef<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for ByRef {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.referent.each_ref(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.referent.each(f)
     }
 
@@ -2470,7 +2449,7 @@ impl<R: Rt> Update<R> for ByRef<R> {
         }
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // the reference fires when its address changes; a write of its
         // root only refreshes the mirror
         let retargeted = match &mut self.referent {
@@ -2610,7 +2589,7 @@ impl<R: Rt> Update<R> for ByRef<R> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         match self.keep.take() {
             // the references it published keep the cell, its place and what
             // it names until the last one drops (ExecCtx::release_references)
@@ -2636,14 +2615,14 @@ impl<R: Rt> Update<R> for ByRef<R> {
         &self.typ
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         match &mut self.referent {
             Referent::Channel(n) => fuse_parts([n], ctx),
             Referent::Place(p) => p.fuse(ctx).map(|()| None),
         }
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let mut result = Ok(());
         self.referent.each(&mut |n| {
             if result.is_ok() {
@@ -2663,16 +2642,16 @@ impl<R: Rt> Update<R> for ByRef<R> {
 
     super::typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::ByRef(self)
     }
 }
 
 #[derive(Debug)]
-pub struct Deref<R: Rt> {
+pub struct Deref {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
-    pub child: Node<R>,
+    pub child: Node,
     pub(super) top_id: ExprId,
     resident: TagValue,
     /// Where the reference points; `None` while it is bottom.
@@ -2705,23 +2684,23 @@ enum Moved {
     First,
 }
 
-impl<R: Rt> Deref<R> {
+impl Deref {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
-        child: Node<R>,
+        child: Node,
         top_id: ExprId,
         addr: Option<Addr>,
         read: ReadStamp,
-    ) -> Node<R> {
+    ) -> Node {
         let resident = TagValue::phantom();
         Node::new(Self { spec, typ, child, top_id, resident, addr, read })
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let child = decode_node(ctx, buf)?;
@@ -2739,13 +2718,13 @@ impl<R: Rt> Deref<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         expr: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let child = compile(ctx, flags, expr.clone(), scope, top_id)?;
         let typ = Type::empty_tvar();
         Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default()))
@@ -2755,7 +2734,7 @@ impl<R: Rt> Deref<R> {
     /// binding at the end of its byref chain (`&x`'s cell mirrors x a
     /// cycle late, the referent does not; a chainless reference's own
     /// cell is its only storage). Returns the binding and how it moved.
-    fn address(&mut self, ctx: &mut ExecCtx<'_, R>, cell: BindId) -> (BindId, Moved) {
+    fn address(&mut self, ctx: &mut ExecCtx<'_>, cell: BindId) -> (BindId, Moved) {
         let (id, path) = ref_target(ctx, cell);
         let (same_id, same_path) = match &self.addr {
             Some(a) => (a.id == id, a.id == id && &a.path == path),
@@ -2807,7 +2786,7 @@ impl<R: Rt> Deref<R> {
 
     /// Follow another reference cell to the same binding.
     fn swap_cell(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         a: &mut Addr,
         cell: BindId,
         top_id: ExprId,
@@ -2827,7 +2806,7 @@ impl<R: Rt> Deref<R> {
         a.cell = cell;
     }
 
-    fn release(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn release(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(a) = self.addr.take() {
             let reader = ctx.stamped_reader(self.top_id, Some(&self.read));
             if a.cell != a.id {
@@ -2838,12 +2817,12 @@ impl<R: Rt> Deref<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Deref<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Deref {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.child)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.child)
     }
 
@@ -2862,7 +2841,7 @@ impl<R: Rt> Update<R> for Deref<R> {
         self.addr.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let tv = self.child.update(ctx);
         let addr = tv.tag();
         let cell = match addr.is_bottom() {
@@ -2989,7 +2968,7 @@ impl<R: Rt> Update<R> for Deref<R> {
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.child.delete(ctx);
     }
@@ -3010,24 +2989,24 @@ impl<R: Rt> Update<R> for Deref<R> {
         }
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fuse_parts([&mut self.child], ctx)
     }
 
     super::typed_by_row!();
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Deref(self)
     }
 }
 
 /// Whether a writable reference to `r` could narrow a binding generalized
 /// before the reference compiled.
-fn narrows_generic<R: Rt>(ctx: &CompileCtx<R>, r: &Ref) -> bool {
+fn narrows_generic(ctx: &CompileCtx, r: &Ref) -> bool {
     ctx.env.poly_binds.contains(&r.id) && ctx.generalized_earlier(r.id)
 }
 
-fn narrowing_refusal<R: Rt>(ctx: &CompileCtx<R>, r: &Ref) -> anyhow::Error {
+fn narrowing_refusal(ctx: &CompileCtx, r: &Ref) -> anyhow::Error {
     let (name, hint) = match ctx.env.by_id.get(&r.id) {
         Some(bind) => super::generic_target(&ctx.env, bind),
         None => (format_compact!("{}", r.spec), ""),
@@ -3038,11 +3017,11 @@ fn narrowing_refusal<R: Rt>(ctx: &CompileCtx<R>, r: &Ref) -> anyhow::Error {
     )
 }
 
-impl<R: Rt> ByRef<R> {
+impl ByRef {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         let mut res = Ok(());
@@ -3074,7 +3053,7 @@ impl<R: Rt> ByRef<R> {
                 // a writable place through `*r` writes through `r`: what
                 // `*r` reads is written back whole
                 if writable
-                    && let Some(d) = (&*p.root as &dyn Any).downcast_ref::<Deref<R>>()
+                    && let Some(d) = (&*p.root as &dyn Any).downcast_ref::<Deref>()
                 {
                     let write = Use::Write { value: d.typ.clone() };
                     wrap!(self, solving(|s| s.watch(&ctx.env, d.child.typ(), write)))?;
@@ -3087,11 +3066,11 @@ impl<R: Rt> ByRef<R> {
     }
 }
 
-impl<R: Rt> Deref<R> {
+impl Deref {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.child, child(&mut self.child, ctx))?;

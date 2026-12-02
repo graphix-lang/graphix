@@ -2,7 +2,7 @@
 //! what a fork point measures of its children under [`ParMode::Auto`],
 //! and where it forks.
 
-use crate::{ExecCtx, Node, Rt, analysis, branch::saturated};
+use crate::{ExecCtx, Node, analysis, branch::saturated};
 use bytes::{Buf, BufMut};
 use graphix_types::{eval_pool::EvalPool, stack::ParMode};
 use netidx_core::pack::{Pack, PackError};
@@ -318,11 +318,11 @@ impl Siblings {
 
     /// Decide whether `n` siblings are independent, unless that is
     /// decided, or open with nothing bound since it was asked.
-    pub(crate) fn decide<'a, R: Rt>(
+    pub(crate) fn decide<'a>(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         n: usize,
-        children: impl Iterator<Item = &'a Node<R>> + Clone,
+        children: impl Iterator<Item = &'a Node> + Clone,
         sites: analysis::Sites,
     ) {
         if self.decided() || n < 2 || ctx.fork_mode() == ParMode::Off {
@@ -389,11 +389,11 @@ impl ForkSite {
     /// Decide whether the site's `n` children are independent
     /// ([`Siblings::decide`]); dependent ones always run in order.
     #[inline]
-    pub fn decide_siblings<'a, R: Rt>(
+    pub fn decide_siblings<'a>(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         n: usize,
-        children: impl Iterator<Item = &'a Node<R>> + Clone,
+        children: impl Iterator<Item = &'a Node> + Clone,
     ) {
         self.1.decide(ctx, n, children, analysis::Sites::Statements)
     }
@@ -429,7 +429,7 @@ impl ForkSite {
     // for the three keeps them from drifting. Pin it with a one-worker Auto run that
     // forks nothing. probe:
     // design/review-2026-11-16/repro/c-cost-misc-one-worker-forks.sh (c-cost-misc-01)
-    pub fn plan<R: Rt>(&mut self, ctx: &ExecCtx<'_, R>, n: usize) -> Plan<'_> {
+    pub fn plan(&mut self, ctx: &ExecCtx<'_>, n: usize) -> Plan<'_> {
         match ctx.fork_mode() {
             ParMode::Off => Plan::Serial,
             _ if n < 2 || !self.1.independent() || ctx.control.eval_unavailable() => {
@@ -711,11 +711,11 @@ impl SlotSite {
     /// Decide, once, whether the slots are independent: they share one
     /// callback, so two of them stand for all; dependent slots always
     /// run in order.
-    pub fn decide_siblings<'a, R: Rt>(
+    pub fn decide_siblings<'a>(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         n: usize,
-        children: impl Iterator<Item = &'a Node<R>> + Clone,
+        children: impl Iterator<Item = &'a Node> + Clone,
     ) {
         self.siblings.decide(ctx, n, children, analysis::Sites::Slots)
     }
@@ -734,7 +734,7 @@ impl SlotSite {
 
     /// The plan for the `n` standing slots.
     #[inline]
-    pub fn plan<R: Rt>(&mut self, ctx: &ExecCtx<'_, R>, n: usize) -> SlotPlan {
+    pub fn plan(&mut self, ctx: &ExecCtx<'_>, n: usize) -> SlotPlan {
         match ctx.fork_mode() {
             ParMode::Off => SlotPlan::Serial,
             _ if n < 2
@@ -968,14 +968,14 @@ impl ProbeSite {
     /// items a probe left, forked in ranges of the size it is given, or
     /// in order without one. `None` when either returns `None` (an
     /// interrupt).
-    pub fn run<R: Rt, S, T>(
+    pub fn run<S, T>(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         items: &mut [S],
         at: usize,
         mut acc: T,
-        mut probe: impl FnMut(&mut ExecCtx<'_, R>, &mut S, usize) -> Option<T>,
-        rest: impl FnOnce(&mut ExecCtx<'_, R>, &mut [S], usize, Option<usize>) -> Option<T>,
+        mut probe: impl FnMut(&mut ExecCtx<'_>, &mut S, usize) -> Option<T>,
+        rest: impl FnOnce(&mut ExecCtx<'_>, &mut [S], usize, Option<usize>) -> Option<T>,
         join: impl Fn(T, T) -> T,
     ) -> Option<T> {
         let (mut items, mut at) = (items, at);

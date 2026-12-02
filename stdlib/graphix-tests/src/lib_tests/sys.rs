@@ -1,10 +1,10 @@
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
+use graphix_compiler::rt::GXEvent;
 use graphix_package_core::{
     ExitRequest, PrintSink, ProgramArgs, run,
     testing::{self, FuseExpect, HANG_GUARD, Mode, is, prints, refused},
 };
-use graphix_rt::GXEvent;
 use netidx::publisher::Value;
 use tokio::time::timeout;
 

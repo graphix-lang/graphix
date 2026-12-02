@@ -4,11 +4,11 @@
 
 use anyhow::{Context, Result};
 use arcstr::literal;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXRt};
 use graphix_compiler::{
-    Apply, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, ParMode, Rt, Scope,
-    TagValue, expr::ExprId, image::ImageBuf, typ::FnType,
+    Apply, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, ParMode, Scope, TagValue,
+    expr::ExprId, image::ImageBuf, typ::FnType,
 };
-use graphix_rt::{GXConfig, GXEvent, GXRt};
 use netidx_core::pack::PackError;
 use netidx_value::Value;
 use parking_lot::Mutex;
@@ -23,32 +23,32 @@ static RAN_ON: Mutex<Option<HashSet<ThreadId>>> = Mutex::new(None);
 #[derive(Debug)]
 struct PassThread(TagValue);
 
-impl<R: Rt> BuiltIn<R> for PassThread {
+impl BuiltIn for PassThread {
     const NAME: &str = "test_pass_thread";
     const EFFECT: Effect = Effect::Sync;
 
     fn init<'a, 'b, 'c, 'd>(
-        _: &'a mut CompileCtx<R>,
+        _: &'a mut CompileCtx,
         _: &'a FnType,
         _: Option<&'d FnType>,
         _: &'b Scope,
-        _: &'c [Node<R>],
+        _: &'c [Node],
         _: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(PassThread(TagValue::phantom())))
     }
 
     fn image_decode(
-        _: &mut ExecCtx<'_, R>,
-        _: &[Node<R>],
+        _: &mut ExecCtx<'_>,
+        _: &[Node],
         _: &mut &[u8],
-    ) -> std::result::Result<Box<dyn Apply<R>>, PackError> {
+    ) -> std::result::Result<Box<dyn Apply>, PackError> {
         Err(PackError::InvalidFormat)
     }
 }
 
-impl<R: Rt> Apply<R> for PassThread {
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+impl Apply for PassThread {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let tv = from[0].update(ctx).clone();
         RAN_ON.lock().get_or_insert_default().insert(std::thread::current().id());
         self.0.set(tv)
@@ -58,7 +58,7 @@ impl<R: Rt> Apply<R> for PassThread {
         Ok(())
     }
 
-    fn sleep(&mut self, _: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
 }
 
 const CYCLES: i64 = 2000;

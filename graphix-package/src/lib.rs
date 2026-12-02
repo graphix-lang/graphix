@@ -10,6 +10,7 @@ use chrono::Local;
 use compact_str::{CompactString, ToCompactString, format_compact};
 use crates_io_api::AsyncClient;
 use flate2::bufread::MultiGzDecoder;
+use graphix_compiler::rt::{CompExp, GXHandle};
 use graphix_compiler::{
     ExecState,
     env::Env,
@@ -22,7 +23,6 @@ use graphix_compiler::{
 /// both by scraping the calling crate's `Cargo.toml` for `graphix-package-*`
 /// deps. Re-exported here so callers use `graphix_package::packages!()`.
 pub use graphix_derive::{package_refs, packages};
-use graphix_rt::{CompExp, GXHandle, GXRt};
 use handlebars::Handlebars;
 pub use indexmap::IndexSet;
 
@@ -30,7 +30,7 @@ pub use indexmap::IndexSet;
 /// only through this crate.
 #[doc(hidden)]
 pub mod __private {
-    pub use {ahash, anyhow, arcstr, graphix_compiler, graphix_rt, netidx_core, tokio};
+    pub use {ahash, anyhow, arcstr, graphix_compiler, netidx_core, tokio};
 }
 use netidx_value::Value;
 use reqwest::Url;
@@ -177,7 +177,7 @@ pub trait Package: Send + Sync {
     /// package's dependency packages.
     fn register(
         &self,
-        ctx: &mut ExecState<GXRt>,
+        ctx: &mut ExecState,
         modules: &mut AHashMap<netidx_core::path::Path, VfsEntry>,
         root_mods: &mut IndexSet<ArcStr>,
     ) -> Result<()>;
@@ -372,7 +372,7 @@ fn mod_root_source<'a>(names: impl IntoIterator<Item = &'a ArcStr>) -> ArcStr {
 /// for files under its directory within its scope); any other source package
 /// is mounted as a pure-Graphix package with no builtin-binding authority.
 pub fn register_packages_with_source<'a>(
-    ctx: &mut ExecState<GXRt>,
+    ctx: &mut ExecState,
     packages: impl IntoIterator<Item = &'a dyn Package>,
     source_packages: &[SourcePackage],
     overrides: Option<BufferOverrides>,
@@ -425,7 +425,7 @@ pub fn register_packages_with_source<'a>(
 /// `use`, the compiler's core prelude makes its root items visible
 /// everywhere).
 pub fn register_packages<'a>(
-    ctx: &mut ExecState<GXRt>,
+    ctx: &mut ExecState,
     packages: impl IntoIterator<Item = &'a dyn Package>,
 ) -> Result<(ResolverRef, ArcStr)> {
     let reg = register_packages_with_source(ctx, packages, &[], None)?;
@@ -512,7 +512,7 @@ pub async fn create_package(base: &Path, name: &str) -> Result<()> {
 }
 
 fn graphix_data_dir() -> Result<PathBuf> {
-    graphix_rt::data_dir().ok_or_else(|| anyhow!("can't find your data dir"))
+    graphix_compiler::rt::data_dir().ok_or_else(|| anyhow!("can't find your data dir"))
 }
 
 /// The target directory the builds of the source the package manager

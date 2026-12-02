@@ -10,7 +10,7 @@
 
 use super::genn::SynthCall;
 use crate::{
-    BindId, Event, ExecCtx, Notify, Rt, Scope, TagValue,
+    BindId, Event, ExecCtx, Notify, Scope, TagValue,
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
     env::{Env, ImplDef},
@@ -213,8 +213,8 @@ pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<Arc<FnType>> {
 /// One hook call site: a static call to the implementation's method
 /// binding over synthesized argument bindings the dispatch writes
 /// before each call.
-struct HookSite<R: Rt> {
-    call: SynthCall<R>,
+struct HookSite {
+    call: SynthCall,
     first: bool,
     /// The arena of the bind that built `call`: last, so the call goes
     /// before its cells do.
@@ -224,21 +224,21 @@ struct HookSite<R: Rt> {
 /// The hook of one implementation and a pool of sites bound at one
 /// concrete instantiation; a re-entrant dispatch uses a fresh site. No
 /// hook is the representation.
-struct Candidate<R: Rt> {
+struct Candidate {
     hook: Option<Hook>,
-    pool: Vec<HookSite<R>>,
+    pool: Vec<HookSite>,
 }
 
 /// The state for one `(trait, AbstractId)` pair, valid while the
 /// trait's implementation list is the one it was resolved against:
 /// per concrete instantiation met, the implementation that applies
 /// (`None` = structural).
-struct SiteEntry<R: Rt> {
+struct SiteEntry {
     version: Version,
-    by_type: SmallVec<[(Type, Option<Candidate<R>>); 1]>,
+    by_type: SmallVec<[(Type, Option<Candidate>); 1]>,
 }
 
-impl<R: Rt> SiteEntry<R> {
+impl SiteEntry {
     /// The slot of the instantiation `typ`, resolved at its first sight.
     fn slot(&mut self, env: &Env, m: Method, typ: &Type) -> usize {
         match self.by_type.iter().position(|(seen, _)| seen == typ) {
@@ -259,7 +259,7 @@ impl<R: Rt> SiteEntry<R> {
         }
     }
 
-    fn candidate(&mut self, i: usize, typ: &Type) -> Option<&mut Candidate<R>> {
+    fn candidate(&mut self, i: usize, typ: &Type) -> Option<&mut Candidate> {
         match self.by_type.get_mut(i) {
             Some((seen, c)) if seen == typ => c.as_mut(),
             _ => None,
@@ -272,15 +272,15 @@ impl<R: Rt> SiteEntry<R> {
 /// changes or a dynamic module loads ([`Version`]). The seam runs its sites over events of
 /// its own (`spare`, the ones not in a dispatch), never the caller's,
 /// so a loan lends the context to nothing but the dispatch.
-pub struct CoreHookSites<R: Rt> {
-    sites: AHashMap<(Method, AbstractId), SiteEntry<R>>,
+pub struct CoreHookSites {
+    sites: AHashMap<(Method, AbstractId), SiteEntry>,
     spare: Vec<Event>,
     /// Bumped at each dynamic module load: a site built before it may
     /// call a method binding the load rebound.
     generation: u64,
 }
 
-impl<R: Rt> CoreHookSites<R> {
+impl CoreHookSites {
     pub(crate) fn is_empty(&self) -> bool {
         self.sites.is_empty()
     }
@@ -300,23 +300,19 @@ impl<R: Rt> CoreHookSites<R> {
     }
 }
 
-impl<R: Rt> Default for CoreHookSites<R> {
+impl Default for CoreHookSites {
     fn default() -> Self {
         Self { sites: AHashMap::new(), spare: Vec::new(), generation: 0 }
     }
 }
 
-impl<R: Rt> std::fmt::Debug for CoreHookSites<R> {
+impl std::fmt::Debug for CoreHookSites {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "CoreHookSites({})", self.sites.len())
     }
 }
 
-fn build_site<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    m: Method,
-    h: &Hook,
-) -> Result<HookSite<R>> {
+fn build_site(ctx: &mut ExecCtx<'_>, m: Method, h: &Hook) -> Result<HookSite> {
     let top_id = ExprId::new();
     let prefix = format_compact!("#seam{}", top_id.inner());
     let types = m.arg_types(&h.typ).into_iter();
@@ -371,12 +367,7 @@ impl Hooked {
 // trait's operator to a value of the impl's type, naming `a.0` as the fix; and hash the
 // payload when the part a hash hook returns is the value itself. probe:
 // design/review-2026-11-16/repro/x-panics-core-trait-self-recursion.gx (x-panics-03)
-fn call_hook<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    m: Method,
-    typ: &Type,
-    args: &[Value],
-) -> Hooked {
+fn call_hook(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type, args: &[Value]) -> Hooked {
     let mut event = ctx.core_hook_sites.lock().take_event();
     // a site outlives the walk that built it and runs on spare events
     // only: it registers, and so unregisters, under no boundary
@@ -391,21 +382,21 @@ fn call_hook<R: Rt>(
 /// branch alone until it merges, so a delivery made in another branch
 /// would mark none of them. The branch keeps them, and they go back to
 /// the view it forked from at its merge ([`adopt`]).
-pub(crate) struct BranchSites<R: Rt>(Vec<Loan<R>>);
+pub(crate) struct BranchSites(Vec<Loan>);
 
-impl<R: Rt> Default for BranchSites<R> {
+impl Default for BranchSites {
     fn default() -> Self {
         Self(Vec::new())
     }
 }
 
-impl<R: Rt> BranchSites<R> {
+impl BranchSites {
     fn take(
         &mut self,
         key: (Method, AbstractId),
         typ: &Type,
         version: &Version,
-    ) -> Option<Loan<R>> {
+    ) -> Option<Loan> {
         let i = self
             .0
             .iter()
@@ -416,7 +407,7 @@ impl<R: Rt> BranchSites<R> {
 
 /// Return the sites the merged branch ran to `ctx`, the view it forked
 /// from, which now holds their readers.
-pub(crate) fn adopt<R: Rt>(ctx: &mut ExecCtx<'_, R>, sites: BranchSites<R>) {
+pub(crate) fn adopt(ctx: &mut ExecCtx<'_>, sites: BranchSites) {
     // a site registered under no boundary ([`call_hook`]), so one the
     // registry no longer takes is deleted under none
     let boundary = ctx.boundary.take();
@@ -429,18 +420,18 @@ pub(crate) fn adopt<R: Rt>(ctx: &mut ExecCtx<'_, R>, sites: BranchSites<R>) {
 /// The site loaned out of the registry for one dispatch: its slot, so
 /// it returns to the pool it came from, or is deleted when the entry
 /// was rebuilt meanwhile.
-struct Loan<R: Rt> {
+struct Loan {
     key: (Method, AbstractId),
     version: Version,
     slot: usize,
     typ: Type,
-    site: HookSite<R>,
+    site: HookSite,
 }
 
-enum Taken<R: Rt> {
+enum Taken {
     None,
     Representation,
-    Site(Loan<R>),
+    Site(Loan),
 }
 
 /// Take a site for `typ` out of the registry, building one when the
@@ -448,7 +439,7 @@ enum Taken<R: Rt> {
 /// dispatch for the same tag finds it; a nested call takes another site.
 /// The registry is locked only while it is read or written: a site is
 /// built and run outside it.
-fn take_site<R: Rt>(ctx: &mut ExecCtx<'_, R>, m: Method, typ: &Type) -> Taken<R> {
+fn take_site(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type) -> Taken {
     let Type::Abstract { id, .. } = typ else { return Taken::None };
     let key = (m, *id);
     let impls = ctx.env.impls.get(&m.of().id()).cloned();
@@ -510,11 +501,11 @@ fn take_site<R: Rt>(ctx: &mut ExecCtx<'_, R>, m: Method, typ: &Type) -> Taken<R>
 }
 
 /// Delete the pooled sites `gone` picks, by their trait and abstract type.
-pub(crate) fn drop_sites<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn drop_sites(
+    ctx: &mut ExecCtx<'_>,
     gone: impl Fn(&Env, CoreTrait, AbstractId) -> bool,
 ) {
-    let mut dropped: LPooled<Vec<SiteEntry<R>>> = {
+    let mut dropped: LPooled<Vec<SiteEntry>> = {
         let mut reg = ctx.core_hook_sites.lock();
         let env = &ctx.cx.env;
         let keys: LPooled<Vec<(Method, AbstractId)>> =
@@ -536,7 +527,7 @@ pub(crate) fn drop_sites<R: Rt>(
     ctx.boundary = boundary;
 }
 
-fn return_site<R: Rt>(ctx: &mut ExecCtx<'_, R>, loan: Loan<R>) {
+fn return_site(ctx: &mut ExecCtx<'_>, loan: Loan) {
     if let RtView::Fork(f) = &mut ctx.rt {
         return f.hook_sites.0.push(loan);
     }
@@ -560,8 +551,8 @@ fn return_site<R: Rt>(ctx: &mut ExecCtx<'_, R>, loan: Loan<R>) {
     }
 }
 
-fn call_hook_over<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+fn call_hook_over(
+    ctx: &mut ExecCtx<'_>,
     m: Method,
     typ: &Type,
     args: &[Value],
@@ -577,7 +568,7 @@ fn call_hook_over<R: Rt>(
     }
     let first = std::mem::replace(&mut s.first, false);
     let site = &mut s.call.site;
-    let mut run = |ctx: &mut ExecCtx<'_, R>| {
+    let mut run = |ctx: &mut ExecCtx<'_>| {
         let tv = site.update(ctx);
         if tv.tag().is_bottom() { None } else { Some(tv.value_cloned()) }
     };
@@ -605,8 +596,8 @@ fn call_hook_over<R: Rt>(
 /// # Safety
 /// `state` is that frame's context, the frame is live, and nothing else
 /// uses the context while the dispatch runs.
-unsafe fn lent<'s, R: Rt>(state: *mut u8) -> &'s mut ExecCtx<'s, R> {
-    unsafe { &mut *(state as *mut ExecCtx<'s, R>) }
+unsafe fn lent<'s>(state: *mut u8) -> &'s mut ExecCtx<'s> {
+    unsafe { &mut *(state as *mut ExecCtx<'s>) }
 }
 
 /// Re-wrap a `GxAbstract` (received by reference inside the vtable
@@ -628,8 +619,8 @@ fn warn_pair_bottom(t: CoreTrait, a: &GxAbstract, answer: impl std::fmt::Display
 /// Run the method `m` on a pair of one abstract type: `None` = no
 /// implementation, or a pair constructed at two instantiations, which
 /// takes the structural case.
-fn pair<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+fn pair(
+    ctx: &mut ExecCtx<'_>,
     m: Method,
     a: &GxAbstract,
     b: &GxAbstract,
@@ -652,7 +643,7 @@ fn pair<R: Rt>(
 }
 
 /// Does the implementation bottom on the key `k`?
-fn key_bottoms<R: Rt>(ctx: &mut ExecCtx<'_, R>, m: Method, k: &GxAbstract) -> bool {
+fn key_bottoms(ctx: &mut ExecCtx<'_>, m: Method, k: &GxAbstract) -> bool {
     matches!(pair(ctx, m, k, k), Some(None))
 }
 
@@ -667,24 +658,24 @@ fn key_bottoms<R: Rt>(ctx: &mut ExecCtx<'_, R>, m: Method, k: &GxAbstract) -> bo
 // `hash` hook and drop `eq_applies`. probe:
 // design/review-2026-11-16/repro/c-module-traits-eq-applies-by-id-dedup.sh
 // (c-module-traits-05)
-fn dispatch_eq_applies<R: Rt>(state: *mut u8, a: &GxAbstract) -> bool {
+fn dispatch_eq_applies(state: *mut u8, a: &GxAbstract) -> bool {
     // SAFETY: with_hooks lent its context for this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     impls_on(&ctx.env, CoreTrait::Eq, a.id).next().is_some()
 }
 
-fn dispatch_cmp_applies<R: Rt>(state: *mut u8, a: &GxAbstract) -> bool {
+fn dispatch_cmp_applies(state: *mut u8, a: &GxAbstract) -> bool {
     // SAFETY: with_hooks lends its context exclusively to this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     let typ = a.typ();
     impl_for(&ctx.env, CoreTrait::Ord, &typ)
         .and_then(|(im, _)| method_bind(&ctx.env, Method::Cmp, &im).ok().flatten())
         .is_some()
 }
 
-fn dispatch_eq<R: Rt>(state: *mut u8, a: &GxAbstract, b: &GxAbstract) -> Option<bool> {
+fn dispatch_eq(state: *mut u8, a: &GxAbstract, b: &GxAbstract) -> Option<bool> {
     // SAFETY: with_hooks lent its context for this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     match pair(ctx, Method::Eq, a, b)? {
         Some(Value::Bool(x)) => Some(x),
         Some(v) => {
@@ -716,13 +707,9 @@ fn ordering_of(v: &Value) -> Option<Ordering> {
     }
 }
 
-fn dispatch_cmp<R: Rt>(
-    state: *mut u8,
-    a: &GxAbstract,
-    b: &GxAbstract,
-) -> Option<Ordering> {
+fn dispatch_cmp(state: *mut u8, a: &GxAbstract, b: &GxAbstract) -> Option<Ordering> {
     // SAFETY: with_hooks lent its context for this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     match pair(ctx, Method::Cmp, a, b)? {
         Some(v) => match ordering_of(&v) {
             Some(o) => Some(o),
@@ -750,15 +737,15 @@ fn dispatch_cmp<R: Rt>(
     }
 }
 
-fn dispatch_hash<R: Rt>(state: *mut u8, a: &GxAbstract) -> Option<Value> {
+fn dispatch_hash(state: *mut u8, a: &GxAbstract) -> Option<Value> {
     // SAFETY: with_hooks lent its context for this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     call_hook(ctx, Method::Hash, &a.typ(), &[as_value(a)]).ran()?
 }
 
-fn dispatch_fmt<R: Rt>(state: *mut u8, a: &GxAbstract) -> Option<ArcStr> {
+fn dispatch_fmt(state: *mut u8, a: &GxAbstract) -> Option<ArcStr> {
     // SAFETY: with_hooks lent its context for this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     match call_hook(ctx, Method::Fmt, &a.typ(), &[as_value(a)]).ran()? {
         Some(Value::String(s)) => Some(s),
         Some(v) => {
@@ -775,19 +762,15 @@ fn dispatch_fmt<R: Rt>(state: *mut u8, a: &GxAbstract) -> Option<ArcStr> {
     }
 }
 
-fn dispatch_to_value<R: Rt>(state: *mut u8, a: &GxAbstract) -> Option<CastHook> {
+fn dispatch_to_value(state: *mut u8, a: &GxAbstract) -> Option<CastHook> {
     // SAFETY: with_hooks lent its context for this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     call_hook(ctx, Method::ToValue, &a.typ(), &[as_value(a)]).cast()
 }
 
-fn dispatch_from_value<R: Rt>(
-    state: *mut u8,
-    target: &Type,
-    v: &Value,
-) -> Option<CastHook> {
+fn dispatch_from_value(state: *mut u8, target: &Type, v: &Value) -> Option<CastHook> {
     // SAFETY: with_hooks lent its context for this dispatch.
-    let ctx = unsafe { lent::<R>(state) };
+    let ctx = unsafe { lent(state) };
     call_hook(ctx, Method::FromValue, target, std::slice::from_ref(v)).cast()
 }
 
@@ -828,20 +811,20 @@ pub fn hooks_live(env: &Env) -> bool {
 /// implementation. `f` sees no context, so the loan is exclusive; a
 /// hook dispatches through the context over an event of the seam's
 /// own. Loans nest.
-pub fn with_hooks<R: Rt, T>(ctx: &mut ExecCtx<'_, R>, f: impl FnOnce() -> T) -> T {
+pub fn with_hooks<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce() -> T) -> T {
     if !hooks_live(&ctx.env) {
         return f();
     }
     let handle = ValueHookDispatch {
-        state: ctx as *mut ExecCtx<'_, R> as *mut u8,
-        eq: dispatch_eq::<R>,
-        eq_applies: dispatch_eq_applies::<R>,
-        hash: dispatch_hash::<R>,
-        cmp: dispatch_cmp::<R>,
-        cmp_applies: dispatch_cmp_applies::<R>,
-        fmt: dispatch_fmt::<R>,
-        to_value: dispatch_to_value::<R>,
-        from_value: dispatch_from_value::<R>,
+        state: ctx as *mut ExecCtx<'_> as *mut u8,
+        eq: dispatch_eq,
+        eq_applies: dispatch_eq_applies,
+        hash: dispatch_hash,
+        cmp: dispatch_cmp,
+        cmp_applies: dispatch_cmp_applies,
+        fmt: dispatch_fmt,
+        to_value: dispatch_to_value,
+        from_value: dispatch_from_value,
     };
     abstract_value::with_value_hooks(&handle, f)
 }
@@ -851,10 +834,7 @@ pub fn with_hooks<R: Rt, T>(ctx: &mut ExecCtx<'_, R>, f: impl FnOnce() -> T) -> 
 /// (the maps are persistent, so a clone shares every node), so a hook
 /// that builds or runs its site through the context invalidates
 /// nothing `f` reads.
-pub fn with_display_hooks<R: Rt, T>(
-    ctx: &mut ExecCtx<'_, R>,
-    f: impl FnOnce(&Env) -> T,
-) -> T {
+pub fn with_display_hooks<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce(&Env) -> T) -> T {
     if !hooks_live(&ctx.env) {
         return f(&ctx.env);
     }

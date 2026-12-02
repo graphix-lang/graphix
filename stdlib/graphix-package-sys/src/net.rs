@@ -3,7 +3,7 @@ use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, LambdaId, Node, Rt, Scope, TagValue,
+    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, LambdaId, Node, Scope, TagValue,
     effects::Effect,
     env::Env,
     err, errf,
@@ -91,26 +91,26 @@ pub(crate) struct Write {
     out: TagValue,
 }
 
-impl<R: Rt> BuiltIn<R> for Write {
+impl BuiltIn for Write {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_net_write::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new()))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let _ = buf;
         Ok(Box::new(Self::new()))
     }
@@ -133,7 +133,7 @@ impl Write {
     }
 
     /// Drop the target, if there is one; what fires next queues.
-    fn release<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn release(&mut self, ctx: &mut ExecCtx<'_>) {
         if self.dv.is_left()
             && let Either::Left((_, dv)) =
                 std::mem::replace(&mut self.dv, Either::Right(VecDeque::new()))
@@ -150,7 +150,7 @@ impl Write {
 // reset dv to an empty queue and out to phantom. probe:
 // design/review-2026-11-16/repro/sys-net-write-queue-survives-seq-run.gx (runs 1-3
 // queue under a bottom path, run 4 writes [1, 2, 3, 4], not [4]) (sys-net-02)
-impl<R: Rt> Apply<R> for Write {
+impl Apply for Write {
     /// A live subscription and queued values exist only once a cycle ran.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         let _ = buf;
@@ -160,7 +160,7 @@ impl<R: Rt> Apply<R> for Write {
         }
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_net_write::index as a;
         let woke = self.slept.take();
         let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
@@ -225,11 +225,11 @@ impl<R: Rt> Apply<R> for Write {
         self.out.ride()
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx)
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
         self.slept.set();
         self.release(ctx)
@@ -237,7 +237,7 @@ impl<R: Rt> Apply<R> for Write {
 }
 
 /// The `#strict` label at `node`, read every cycle as every argument is.
-fn strict_arg<R: Rt>(ctx: &mut ExecCtx<'_, R>, node: &mut Node<R>, strict: &mut bool) {
+fn strict_arg(ctx: &mut ExecCtx<'_>, node: &mut Node, strict: &mut bool) {
     if let (Some(Value::Bool(b)), _) = seam_arg(ctx, node) {
         *strict = b
     }
@@ -268,35 +268,35 @@ impl Subscribe {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Subscribe {
+impl BuiltIn for Subscribe {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_net_subscribe::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let _ = from;
         let var = RtVar::new(ctx, top_id);
         Ok(Box::new(Self::with(var, CastTarget::of(&ctx.env, resolved))))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         let target = CastTarget::decode(buf)?;
         Ok(Box::new(Self::with(var, target)))
     }
 }
 
-impl<R: Rt> Apply<R> for Subscribe {
+impl Apply for Subscribe {
     /// `cur` is a live subscription.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.cur.is_some() {
@@ -306,7 +306,7 @@ impl<R: Rt> Apply<R> for Subscribe {
         self.target.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         static ERR_TAG: ArcStr = literal!("SubscribeError");
         use crate::sig::sys_net_subscribe::index as a;
         let woke = self.slept.take();
@@ -379,30 +379,26 @@ impl<R: Rt> Apply<R> for Subscribe {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.target.refresh(&ctx.env, resolved);
         Ok(())
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx);
         self.cur = None;
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
         self.slept.set();
         self.cur = None;
@@ -434,38 +430,38 @@ impl CallId {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for CallId {
+impl BuiltIn for CallId {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::sys_net_call_id::NAME;
     /// Ids order as they are minted.
     const ORDERED: bool = true;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new()))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new()))
     }
 }
 
-impl<R: Rt> Apply<R> for CallId {
+impl Apply for CallId {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let tag = from[crate::sig::sys_net_call_id::index::e].update(ctx).tag();
         if tag.is_bottom() {
             self.out.set_bottom_as(tag)
@@ -476,7 +472,7 @@ impl<R: Rt> Apply<R> for CallId {
         }
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 /// `abort_call(id)`: the call in flight under `id`, if any, answers
@@ -492,38 +488,38 @@ impl AbortCall {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for AbortCall {
+impl BuiltIn for AbortCall {
     const EFFECT: Effect = Effect::Io(None);
     const NAME: &str = crate::sig::sys_net_abort_call::NAME;
     /// Calls and aborts under one id decide each other's answers.
     const ORDERED: bool = true;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new()))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new()))
     }
 }
 
-impl<R: Rt> Apply<R> for AbortCall {
+impl Apply for AbortCall {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let id = from[crate::sig::sys_net_abort_call::index::id].update(ctx);
         let tag = id.tag();
         let Some(id) = seam_value(id).map(|tv| tv.value_cloned()) else {
@@ -538,7 +534,7 @@ impl<R: Rt> Apply<R> for AbortCall {
         self.out.set(TagValue::tagged(Value::Null, tag))
     }
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 /// The reply's target: the success type of the second element of
@@ -591,23 +587,14 @@ impl RpcSite {
         self.target.encode(buf)
     }
 
-    fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
-        buf: &mut &[u8],
-    ) -> Result<Self, PackError> {
+    fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         let target = CastTarget::decode(buf)?;
         Ok(Self { var, target, strict: false })
     }
 
     /// Call the procedure at `path` with `args` as `id`, answering here.
-    fn issue<R: Rt>(
-        &self,
-        ctx: &mut ExecCtx<'_, R>,
-        id: RpcId,
-        path: &Value,
-        args: &Value,
-    ) {
+    fn issue(&self, ctx: &mut ExecCtx<'_>, id: RpcId, path: &Value, args: &Value) {
         let request = write_data(ctx, args).and_then(|args| rpc_request(path, &args));
         NetState::get(ctx).call_rpc(ctx, self.var.id, id, request);
     }
@@ -615,7 +602,7 @@ impl RpcSite {
     /// The call this cycle's answer settles and its result: the reply cast
     /// to the target or an `` `RpcError ``, `None` when the call was
     /// aborted or replaced first.
-    fn answer<R: Rt>(&self, ctx: &mut ExecCtx<'_, R>) -> Option<(RpcId, Option<Value>)> {
+    fn answer(&self, ctx: &mut ExecCtx<'_>) -> Option<(RpcId, Option<Value>)> {
         let answer: Box<dyn Any> = ctx.event.take_custom(&self.var.id)?;
         let answer = *answer.downcast::<RpcAnswer>().ok()?;
         let id = answer.id;
@@ -629,17 +616,17 @@ impl RpcSite {
     }
 
     /// Abandon the calls in flight here: none of them answers.
-    fn sleep<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.abandon(ctx);
         self.var.remint(ctx);
     }
 
-    fn delete<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.abandon(ctx);
         self.var.release(ctx);
     }
 
-    fn abandon<R: Rt>(&self, ctx: &mut ExecCtx<'_, R>) {
+    fn abandon(&self, ctx: &mut ExecCtx<'_>) {
         if let Some(net) = ctx.libstate.get::<NetState>() {
             net.abandon_calls(self.var.id);
         }
@@ -655,20 +642,20 @@ pub(crate) struct RpcCall {
     out: TagValue,
 }
 
-impl<R: Rt> BuiltIn<R> for RpcCall {
+impl BuiltIn for RpcCall {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_net_call::NAME;
     /// Calls and aborts under one id decide each other's answers.
     const ORDERED: bool = true;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let var = RtVar::new(ctx, top_id);
         let target = reply_target(&ctx.env, resolved);
         let site = RpcSite { var, target, strict: false };
@@ -676,21 +663,21 @@ impl<R: Rt> BuiltIn<R> for RpcCall {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let site = RpcSite::image_decode(ctx, buf)?;
         Ok(Box::new(Self { site, out: TagValue::phantom() }))
     }
 }
 
-impl<R: Rt> Apply<R> for RpcCall {
+impl Apply for RpcCall {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.site.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_net_call::index as a;
         let (id, id_fired) = seam_arg(ctx, &mut from[a::id]);
         strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
@@ -715,35 +702,31 @@ impl<R: Rt> Apply<R> for RpcCall {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.site.target = reply_target(&ctx.env, Some(resolved));
         Ok(())
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.site.delete(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.site.sleep(ctx);
     }
 
     /// Born again, the site holds no answer: its last one was the last
     /// run's, and the sleep before it abandoned the calls in flight.
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
     }
 }
@@ -767,33 +750,33 @@ impl RpcCallQ {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for RpcCallQ {
+impl BuiltIn for RpcCallQ {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_net_callq::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         let var = RtVar::new(ctx, top_id);
         let target = CastTarget::of(&ctx.env, resolved);
         Ok(Box::new(Self::new(RpcSite { var, target, strict: false })))
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new(RpcSite::image_decode(ctx, buf)?)))
     }
 }
 
-impl<R: Rt> Apply<R> for RpcCallQ {
+impl Apply for RpcCallQ {
     /// A call in flight exists only once a cycle ran.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if !self.calls.is_empty() {
@@ -802,7 +785,7 @@ impl<R: Rt> Apply<R> for RpcCallQ {
         self.site.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_net_callq::index as a;
         strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
         let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
@@ -834,38 +817,34 @@ impl<R: Rt> Apply<R> for RpcCallQ {
         self.out.set(TagValue::fired(v))
     }
 
-    fn typecheck0(
-        &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, _ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         Ok(())
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.site.target.refresh(&ctx.env, resolved);
         Ok(())
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.site.delete(ctx);
     }
 
     /// The answers held behind an abandoned call go with it: a later one
     /// alone would break call order.
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.site.sleep(ctx);
         self.calls.clear();
     }
 
     /// Born again, the site holds no answer and no call: both were the
     /// last run's.
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.calls.clear();
         self.out = TagValue::phantom();
     }
@@ -901,52 +880,52 @@ macro_rules! list {
                 }
             }
 
-            fn remint<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+            fn remint(&mut self, ctx: &mut ExecCtx<'_>) {
                 self.stop(ctx);
                 self.var.remint(ctx);
             }
 
             /// Stop the listing in progress, if one is.
-            fn stop<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>) {
+            fn stop(&mut self, ctx: &mut ExecCtx<'_>) {
                 if self.current.take().is_some() {
                     NetState::get(ctx).stop_list(self.var.id);
                 }
             }
 
-            fn list<R: Rt>(&mut self, ctx: &mut ExecCtx<'_, R>, path: Path) {
+            fn list(&mut self, ctx: &mut ExecCtx<'_>, path: Path) {
                 self.current = Some((path.clone(), Listing::InFlight));
                 NetState::get(ctx).list(ctx, self.var.id, path, $table);
             }
         }
 
-        impl<R: Rt> BuiltIn<R> for $name {
+        impl BuiltIn for $name {
             const EFFECT: Effect = Effect::Async;
             const NAME: &str = crate::sig::$sig::NAME;
 
             fn init<'a, 'b, 'c, 'd>(
-                ctx: &'a mut CompileCtx<R>,
+                ctx: &'a mut CompileCtx,
                 _typ: &'a FnType,
                 _resolved: Option<&'d FnType>,
                 _scope: &'b Scope,
-                from: &'c [Node<R>],
+                from: &'c [Node],
                 top_id: ExprId,
-            ) -> Result<Box<dyn Apply<R>>> {
+            ) -> Result<Box<dyn Apply>> {
                 let _ = from;
                 let var = RtVar::new(ctx, top_id);
                 Ok(Box::new(Self::with(var)))
             }
 
             fn image_decode(
-                ctx: &mut ExecCtx<'_, R>,
-                _from: &[Node<R>],
+                ctx: &mut ExecCtx<'_>,
+                _from: &[Node],
                 buf: &mut &[u8],
-            ) -> Result<Box<dyn Apply<R>>, PackError> {
+            ) -> Result<Box<dyn Apply>, PackError> {
                 let var = RtVar::image_decode(ctx, buf)?;
                 Ok(Box::new(Self::with(var)))
             }
         }
 
-        impl<R: Rt> Apply<R> for $name {
+        impl Apply for $name {
             /// `current` is a list the resolver is serving.
             fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
                 if self.current.is_some() {
@@ -955,11 +934,7 @@ macro_rules! list {
                 self.var.image_encode(buf)
             }
 
-            fn update(
-                &mut self,
-                ctx: &mut ExecCtx<'_, R>,
-                from: &mut [Node<R>],
-            ) -> &TagValue {
+            fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
                 let woke = self.slept.take();
                 use crate::sig::$sig::index as a;
                 let (_, trigger_fired) = seam_arg(ctx, &mut from[a::update]);
@@ -1010,12 +985,12 @@ macro_rules! list {
                 }
             }
 
-            fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+            fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
                 self.var.release(ctx);
                 self.stop(ctx);
             }
 
-            fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+            fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
                 self.out = TagValue::phantom();
                 self.slept.set();
                 self.remint(ctx);
@@ -1053,7 +1028,7 @@ fn write_type(env: &Env, resolved: Option<&FnType>) -> Option<Type> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Publish<R: Rt> {
+pub(crate) struct Publish {
     /// Wake catch-up: `sleep()` unpublishes, so the first update after
     /// must republish from the present path/value.
     // CR claude for claude: [readability/low] This field's doc, and PublishRpc's slept
@@ -1067,7 +1042,7 @@ pub(crate) struct Publish<R: Rt> {
     /// write requests on the published value arrive here as custom
     /// events (routed by the NetState pump)
     wid: BindId,
-    on_write: genn::Callback<R>,
+    on_write: genn::Callback,
     /// None when no handler can arrive: the publication takes no writes.
     write_typ: Option<Type>,
     /// The handler is a function now, not null.
@@ -1076,11 +1051,11 @@ pub(crate) struct Publish<R: Rt> {
     out: TagValue,
 }
 
-impl<R: Rt> Publish<R> {
+impl Publish {
     fn with(
         top_id: ExprId,
         wid: BindId,
-        on_write: genn::Callback<R>,
+        on_write: genn::Callback,
         write_typ: Option<Type>,
     ) -> Self {
         Self {
@@ -1097,18 +1072,18 @@ impl<R: Rt> Publish<R> {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Publish<R> {
+impl BuiltIn for Publish {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_net_publish::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a FnType,
         resolved: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         use crate::sig::sys_net_publish::{ARITY, index as a};
         match from.len() {
             ARITY => {
@@ -1128,10 +1103,10 @@ impl<R: Rt> BuiltIn<R> for Publish<R> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let top_id = ExprId::decode(buf)?;
         let wid = BindId::decode(buf)?;
         let on_write = genn::Callback::image_decode(ctx, buf)?;
@@ -1141,7 +1116,7 @@ impl<R: Rt> BuiltIn<R> for Publish<R> {
     }
 }
 
-impl<R: Rt> Apply<R> for Publish<R> {
+impl Apply for Publish {
     /// `current` is a live publication.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.current.is_some() {
@@ -1154,7 +1129,7 @@ impl<R: Rt> Apply<R> for Publish<R> {
         self.write_typ.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // CR claude for claude: [bug/medium] The publish! error arm and the write_data
         // error arm below both return from update before `self.on_write.update(ctx)`
         // and before the NetWrite take. So in a cycle where the publication fails, a
@@ -1258,19 +1233,15 @@ impl<R: Rt> Apply<R> for Publish<R> {
         self.out.ride()
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         self.on_write.typecheck0(ctx)?;
         Ok(())
     }
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.write_typ = write_type(&ctx.env, Some(resolved));
@@ -1281,7 +1252,7 @@ impl<R: Rt> Apply<R> for Publish<R> {
         self.on_write.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some((_, val)) = self.current.take() {
             NetState::get(ctx).unpublish(val);
         }
@@ -1289,7 +1260,7 @@ impl<R: Rt> Apply<R> for Publish<R> {
         self.on_write.delete(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
         self.slept.set();
         if let Some((_, val)) = self.current.take() {
@@ -1384,12 +1355,12 @@ impl Published {
 }
 
 #[derive(Debug)]
-pub(crate) struct PublishRpc<R: Rt> {
+pub(crate) struct PublishRpc {
     /// Wake catch-up: `sleep()` drops the published proc, so the first
     /// update after must republish from the present path/doc/spec.
     slept: WakeBit,
     var: RtVar,
-    handler: Handler<R, RpcReply>,
+    handler: Handler<RpcReply>,
     /// Calls posted under `id`, taken at each wake.
     inbox: std::sync::Arc<Inbox<server::RpcCall>>,
     current: Option<Published>,
@@ -1404,8 +1375,8 @@ pub(crate) struct PublishRpc<R: Rt> {
     out: TagValue,
 }
 
-impl<R: Rt> PublishRpc<R> {
-    fn with(var: RtVar, handler: Handler<R, RpcReply>, cast_typ: Option<Type>) -> Self {
+impl PublishRpc {
+    fn with(var: RtVar, handler: Handler<RpcReply>, cast_typ: Option<Type>) -> Self {
         Self {
             slept: WakeBit::default(),
             var,
@@ -1430,11 +1401,7 @@ impl<R: Rt> PublishRpc<R> {
     /// The call's arguments as the handler takes them: the spec's
     /// defaults under the arguments given, sorted into a struct and cast to
     /// its argument type; `Err` is the cast's refusal.
-    fn arg(
-        &self,
-        ctx: &mut ExecCtx<'_, R>,
-        call: &server::RpcCall,
-    ) -> Result<Value, Value> {
+    fn arg(&self, ctx: &mut ExecCtx<'_>, call: &server::RpcCall) -> Result<Value, Value> {
         let mut args: LPooled<Vec<(ArcStr, Value)>> = self
             .defaults
             .iter()
@@ -1456,7 +1423,7 @@ impl<R: Rt> PublishRpc<R> {
 
     fn publish(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         path: &Value,
         doc: &Value,
         spec: &Value,
@@ -1489,18 +1456,18 @@ impl<R: Rt> PublishRpc<R> {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for PublishRpc<R> {
+impl BuiltIn for PublishRpc {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_net_publish_rpc::NAME;
 
     fn init<'a, 'b, 'c>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a graphix_compiler::typ::FnType,
         resolved: Option<&FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         use crate::sig::sys_net_publish_rpc::{ARITY, index as a};
         if from.len() != ARITY {
             bail!("expected six arguments")
@@ -1513,10 +1480,10 @@ impl<R: Rt> BuiltIn<R> for PublishRpc<R> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         let handler = Handler::image_decode(ctx, buf)?;
         let cast_typ = Pack::decode(buf)?;
@@ -1524,7 +1491,7 @@ impl<R: Rt> BuiltIn<R> for PublishRpc<R> {
     }
 }
 
-impl<R: Rt> Apply<R> for PublishRpc<R> {
+impl Apply for PublishRpc {
     /// `current` is a live procedure.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.current.is_some() {
@@ -1535,7 +1502,7 @@ impl<R: Rt> Apply<R> for PublishRpc<R> {
         self.cast_typ.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_net_publish_rpc::index as a;
         let woke = self.slept.take();
         let (pathv, path_fired) = seam_arg(ctx, &mut from[a::path]);
@@ -1603,18 +1570,14 @@ impl<R: Rt> Apply<R> for PublishRpc<R> {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         self.handler.typecheck0(ctx)
     }
 
     fn typecheck1(
         &mut self,
-        _ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        _ctx: &mut CompileCtx,
+        _from: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.cast_typ = Self::handler_arg(resolved);
@@ -1625,13 +1588,13 @@ impl<R: Rt> Apply<R> for PublishRpc<R> {
         self.handler.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx);
         self.current = None;
         self.handler.delete(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.out = TagValue::phantom();
         self.slept.set();
         self.var.remint(ctx);

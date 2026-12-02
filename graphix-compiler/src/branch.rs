@@ -6,7 +6,7 @@
 //! a parent is suspended in the join until both of its branches return.
 
 use crate::{
-    BindId, CompileCtx, CustomBuiltinType, Event, ExecCtx, Node, Rt, TagValue,
+    BindId, CompileCtx, CustomBuiltinType, Event, ExecCtx, Node, TagValue,
     cost::{self, ForkSite, Meter, Parts, Plan, SlotPlan, SlotSite},
     env::{self, Map},
     expr::{Expr, ExprId},
@@ -436,8 +436,8 @@ impl RtOp {
 
 /// A forked branch's runtime: deltas over its parent's store and
 /// reference paths (`None` = removed), and the log of everything else.
-pub struct ForkRt<R: Rt> {
-    parent: *const RtView<'static, R>,
+pub struct ForkRt {
+    parent: *const RtView<'static>,
     cycle: u64,
     /// Under `GRAPHIX_PAR_AUDIT`, every variable this branch read.
     reads: Option<parking_lot::Mutex<IntSet<BindId>>>,
@@ -453,7 +453,7 @@ pub struct ForkRt<R: Rt> {
     left: SmallVec<[BindId; 2]>,
     /// The core-trait hook sites this branch ran, returned to the parent
     /// by [`merge_in_order`] once it holds their readers.
-    pub(crate) hook_sites: crate::node::coretraits::BranchSites<R>,
+    pub(crate) hook_sites: crate::node::coretraits::BranchSites,
 }
 
 // SAFETY: `parent` is only read, and only while the parent is suspended
@@ -470,10 +470,10 @@ pub struct ForkRt<R: Rt> {
 // variable in a map of its own, which `waiting_writes` reads (a lookup per layer, and
 // it then counts patches as the runtime does), and list here what a child does read.
 // Found by reading; not run. (c-analysis-branch-09)
-unsafe impl<R: Rt + Sync> Send for ForkRt<R> {}
-unsafe impl<R: Rt + Sync> Sync for ForkRt<R> {}
+unsafe impl Send for ForkRt {}
+unsafe impl Sync for ForkRt {}
 
-impl<R: Rt> ForkRt<R> {
+impl ForkRt {
     /// Under `GRAPHIX_PAR_AUDIT`, note that this branch read the
     /// variable `id` names.
     pub(crate) fn note_read(&self, id: BindId) {
@@ -498,9 +498,9 @@ impl<R: Rt> ForkRt<R> {
     /// The parent is read through a pointer whose lifetime is erased: it
     /// must outlive this branch and must not be used, by its owner or
     /// another branch's merge, until this branch has merged back.
-    pub(crate) unsafe fn new(parent: &RtView<'_, R>) -> Self {
+    pub(crate) unsafe fn new(parent: &RtView<'_>) -> Self {
         Self {
-            parent: parent as *const RtView<'_, R> as *const RtView<'static, R>,
+            parent: parent as *const RtView<'_> as *const RtView<'static>,
             cycle: parent.cycle(),
             reads: crate::dbgenv::graphix_par_audit()
                 .then(|| parking_lot::Mutex::new(IntSet::default())),
@@ -514,18 +514,18 @@ impl<R: Rt> ForkRt<R> {
         }
     }
 
-    fn parent(&self) -> &RtView<'_, R> {
+    fn parent(&self) -> &RtView<'_> {
         // SAFETY: see the type.
-        unsafe { &*(self.parent as *const RtView<'_, R>) }
+        unsafe { &*(self.parent as *const RtView<'_>) }
     }
 }
 
 /// The runtime as a branch sees it: the runtime itself at the root, a
-/// [`ForkRt`] in a forked branch. Its methods are the [`Rt`] calls a
+/// [`ForkRt`] in a forked branch. Its methods are the [`crate::rt::GXRt`] calls a
 /// node makes.
-pub enum RtView<'a, R: Rt> {
-    Root(&'a mut R),
-    Fork(&'a mut ForkRt<R>),
+pub enum RtView<'a> {
+    Root(&'a mut crate::rt::GXRt),
+    Fork(&'a mut ForkRt),
 }
 
 macro_rules! logged {
@@ -537,9 +537,9 @@ macro_rules! logged {
     };
 }
 
-impl<'a, R: Rt> RtView<'a, R> {
+impl<'a> RtView<'a> {
     /// The same view, borrowed for a shorter time.
-    pub fn reborrow(&mut self) -> RtView<'_, R> {
+    pub fn reborrow(&mut self) -> RtView<'_> {
         match self {
             Self::Root(r) => RtView::Root(r),
             Self::Fork(f) => RtView::Fork(f),
@@ -597,7 +597,7 @@ impl<'a, R: Rt> RtView<'a, R> {
     /// Each reader of `id`: the runtime's and those the branches above
     /// registered this cycle.
     pub(crate) fn each_reader(&self, var: Var, f: &mut dyn FnMut(&Reader)) {
-        let mut view: &RtView<'_, R> = self;
+        let mut view: &RtView<'_> = self;
         loop {
             match view {
                 RtView::Root(r) => return r.readers(var, f),
@@ -635,7 +635,7 @@ impl<'a, R: Rt> RtView<'a, R> {
     pub fn waiting_writes(&self, id: &BindId) -> usize {
         let id = &self.fork_var(*id);
         let mut n = 0;
-        let mut view: &RtView<'_, R> = self;
+        let mut view: &RtView<'_> = self;
         loop {
             match view {
                 RtView::Root(r) => return n + r.waiting_writes(id),
@@ -737,7 +737,7 @@ impl<'a, R: Rt> RtView<'a, R> {
     }
 
     /// The (production, cycle stamp) of `id`'s last delivery; see
-    /// [`Rt::store_get`].
+    /// [`crate::rt::GXRt::store_get`].
     #[inline]
     pub fn store_get(&self, id: &BindId) -> Option<&(TagValue, u64)> {
         self.store_get_var(self.var_of(*id))
@@ -745,7 +745,7 @@ impl<'a, R: Rt> RtView<'a, R> {
 
     #[inline]
     pub fn store_get_var(&self, var: Var) -> Option<&(TagValue, u64)> {
-        let mut view: &RtView<'_, R> = self;
+        let mut view: &RtView<'_> = self;
         loop {
             match view {
                 RtView::Root(r) => return r.store_get(var),
@@ -757,7 +757,7 @@ impl<'a, R: Rt> RtView<'a, R> {
         }
     }
 
-    /// See [`Rt::store_value`].
+    /// See [`crate::rt::GXRt::store_value`].
     #[inline]
     pub fn store_value(&self, id: &BindId) -> Option<Value> {
         stored_value(self.store_get(id))
@@ -813,7 +813,7 @@ impl<'a, R: Rt> RtView<'a, R> {
         elsewhere
     }
 
-    /// See [`Rt::store_insert_standing`].
+    /// See [`crate::rt::GXRt::store_insert_standing`].
     // CR claude for claude: [dead/low] No caller: every standing insert goes through
     // `store_insert_standing_var` or `store_restand_var`. The trait default this names,
     // `Rt::store_insert_standing`, has none either, and unlike `store_restand_var` it
@@ -843,7 +843,7 @@ impl<'a, R: Rt> RtView<'a, R> {
         self.store_put_var(var, Some((tv, stamp)));
     }
 
-    /// See [`Rt::store_put`].
+    /// See [`crate::rt::GXRt::store_put`].
     pub fn store_put(&mut self, id: BindId, entry: Option<(TagValue, u64)>) {
         self.store_put_var(self.var_of(id), entry)
     }
@@ -880,7 +880,7 @@ impl<'a, R: Rt> RtView<'a, R> {
         self.store_remove_var(Var(*id))
     }
 
-    /// See [`Rt::forget_writes`].
+    /// See [`crate::rt::GXRt::forget_writes`].
     pub fn forget_writes(&mut self, id: BindId) {
         logged!(self, forget_writes(id), RtOp::ForgetWrites(id))
     }
@@ -907,7 +907,7 @@ impl<'a, R: Rt> RtView<'a, R> {
         if let RtView::Fork(f) = self {
             f.note_read(*cell)
         }
-        let mut view: &RtView<'_, R> = self;
+        let mut view: &RtView<'_> = self;
         loop {
             match view {
                 RtView::Root(r) => return r.ref_path(cell),
@@ -939,7 +939,7 @@ impl<'a, R: Rt> RtView<'a, R> {
 
     /// Apply what the forked branch `child` did, after everything this
     /// view did before the fork and before anything it does after.
-    pub(crate) fn merge(&mut self, child: ForkRt<R>) {
+    pub(crate) fn merge(&mut self, child: ForkRt) {
         let ForkRt {
             parent: _,
             cycle: _,
@@ -1247,16 +1247,16 @@ impl<V: Clone> Layered<V> {
 /// A forked branch's compile state: its parent's, read through, until
 /// the branch first writes; then a compile fork of its own
 /// ([`CompileCtx::fork`]) that joins its parent's at the merge.
-pub struct ForkCx<R: Rt> {
-    parent: *const CxView<'static, R>,
-    own: Option<Box<CompileCtx<R>>>,
+pub struct ForkCx {
+    parent: *const CxView<'static>,
+    own: Option<Box<CompileCtx>>,
 }
 
 // SAFETY: `parent` is only read, and only while the parent is suspended
 // in the join that forked this branch.
-unsafe impl<R: Rt + Sync> Send for ForkCx<R> {}
+unsafe impl Send for ForkCx {}
 
-impl<R: Rt> ForkCx<R> {
+impl ForkCx {
     /// A branch forked from `parent`.
     ///
     /// # Safety
@@ -1264,28 +1264,25 @@ impl<R: Rt> ForkCx<R> {
     /// The parent is read through a pointer whose lifetime is erased: it
     /// must outlive this branch and must not be used, by its owner or
     /// another branch's merge, until this branch has merged back.
-    pub(crate) unsafe fn new(parent: &CxView<'_, R>) -> Self {
-        Self {
-            parent: parent as *const CxView<'_, R> as *const CxView<'static, R>,
-            own: None,
-        }
+    pub(crate) unsafe fn new(parent: &CxView<'_>) -> Self {
+        Self { parent: parent as *const CxView<'_> as *const CxView<'static>, own: None }
     }
 
-    fn parent(&self) -> &CxView<'_, R> {
+    fn parent(&self) -> &CxView<'_> {
         // SAFETY: see the type.
-        unsafe { &*(self.parent as *const CxView<'_, R>) }
+        unsafe { &*(self.parent as *const CxView<'_>) }
     }
 }
 
 /// The compile state as a branch sees it.
-pub enum CxView<'a, R: Rt> {
-    Root(&'a mut CompileCtx<R>),
-    Fork(&'a mut ForkCx<R>),
+pub enum CxView<'a> {
+    Root(&'a mut CompileCtx),
+    Fork(&'a mut ForkCx),
 }
 
-impl<'a, R: Rt> CxView<'a, R> {
+impl<'a> CxView<'a> {
     /// The same view, borrowed for a shorter time.
-    pub fn reborrow(&mut self) -> CxView<'_, R> {
+    pub fn reborrow(&mut self) -> CxView<'_> {
         match self {
             Self::Root(c) => CxView::Root(c),
             Self::Fork(f) => CxView::Fork(f),
@@ -1293,19 +1290,19 @@ impl<'a, R: Rt> CxView<'a, R> {
     }
 
     /// Take back what the forked branch `child` compiled.
-    pub(crate) fn merge(&mut self, child: ForkCx<R>) {
+    pub(crate) fn merge(&mut self, child: ForkCx) {
         if let Some(cx) = child.own {
             self.join(*cx)
         }
     }
 }
 
-impl<'a, R: Rt> Deref for CxView<'a, R> {
-    type Target = CompileCtx<R>;
+impl<'a> Deref for CxView<'a> {
+    type Target = CompileCtx;
 
     #[inline]
-    fn deref(&self) -> &CompileCtx<R> {
-        let mut view: &CxView<'_, R> = self;
+    fn deref(&self) -> &CompileCtx {
+        let mut view: &CxView<'_> = self;
         loop {
             match view {
                 CxView::Root(c) => return c,
@@ -1318,14 +1315,14 @@ impl<'a, R: Rt> Deref for CxView<'a, R> {
     }
 }
 
-impl<'a, R: Rt> DerefMut for CxView<'a, R> {
+impl<'a> DerefMut for CxView<'a> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut CompileCtx<R> {
+    fn deref_mut(&mut self) -> &mut CompileCtx {
         match self {
             Self::Root(c) => c,
             Self::Fork(f) => {
                 if f.own.is_none() {
-                    let parent: &CompileCtx<R> = f.parent();
+                    let parent: &CompileCtx = f.parent();
                     let mut own = Box::new(parent.fork());
                     own.def_assertions = parent.def_assertions.clone();
                     f.own = Some(own);
@@ -1379,15 +1376,14 @@ impl<K: Send, V: Send> Run for &mut indexmap::map::Slice<K, V> {
 /// says: in order, timed when it measures, or cut into the ranges it
 /// forks, each updated in order on a branch of its own, their results
 /// folded in order by `merge`.
-pub(crate) fn fork_point<R, S, T>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn fork_point<S, T>(
+    ctx: &mut ExecCtx<'_>,
     items: S,
     site: &mut ForkSite,
-    in_order: impl Fn(&mut ExecCtx<'_, R>, S, Option<&mut Meter<'_>>) -> T + Sync,
+    in_order: impl Fn(&mut ExecCtx<'_>, S, Option<&mut Meter<'_>>) -> T + Sync,
     merge: impl FnMut(T, T) -> T,
 ) -> T
 where
-    R: Rt,
     S: Run,
     T: Send,
 {
@@ -1438,13 +1434,13 @@ impl ForkFlags {
 
 /// A forked branch: its views of the compile state and the runtime, and
 /// its event.
-struct Branch<R: Rt> {
-    cx: ForkCx<R>,
-    rt: ForkRt<R>,
+struct Branch {
+    cx: ForkCx,
+    rt: ForkRt,
     event: Event,
 }
 
-impl<R: Rt> Branch<R> {
+impl Branch {
     /// A branch forked from `ctx`.
     ///
     /// # Safety
@@ -1452,7 +1448,7 @@ impl<R: Rt> Branch<R> {
     /// The parent is read through a pointer whose lifetime is erased: it
     /// must outlive this branch and must not be used, by its owner or
     /// another branch's merge, until this branch has merged back.
-    unsafe fn new(ctx: &ExecCtx<'_, R>) -> Self {
+    unsafe fn new(ctx: &ExecCtx<'_>) -> Self {
         // SAFETY: the caller's contract is each view's
         unsafe {
             Branch {
@@ -1472,10 +1468,10 @@ impl<R: Rt> Branch<R> {
 // `format_compact!` and `crate::expr::Expr`, all imported at the top of that file.
 // Import each once in the grouped `use` and write the short name. Found by reading; not
 // run. (c-analysis-branch-13)
-struct Shared<'a, R: Rt> {
+struct Shared<'a> {
     image_decoder: &'a std::sync::OnceLock<crate::image::SharedDecoder>,
     libstate: &'a crate::LibState,
-    core_hook_sites: &'a parking_lot::Mutex<crate::node::coretraits::CoreHookSites<R>>,
+    core_hook_sites: &'a parking_lot::Mutex<crate::node::coretraits::CoreHookSites>,
     fork_depth: u8,
     par: graphix_types::stack::ParMode,
     fork: ForkFlags,
@@ -1484,9 +1480,9 @@ struct Shared<'a, R: Rt> {
     catch_up: Option<triomphe::Arc<crate::node::wake::CatchUp>>,
 }
 
-impl<'a, R: Rt> Shared<'a, R> {
+impl<'a> Shared<'a> {
     /// What `ctx`'s branches share, one fork level down.
-    fn of(ctx: &ExecCtx<'a, R>) -> Self {
+    fn of(ctx: &ExecCtx<'a>) -> Self {
         Shared {
             image_decoder: ctx.image_decoder,
             libstate: ctx.libstate,
@@ -1501,7 +1497,7 @@ impl<'a, R: Rt> Shared<'a, R> {
     }
 
     /// The view the branch `b` runs under.
-    fn ctx<'b>(&self, b: &'b mut Branch<R>) -> ExecCtx<'b, R>
+    fn ctx<'b>(&self, b: &'b mut Branch) -> ExecCtx<'b>
     where
         'a: 'b,
     {
@@ -1533,7 +1529,7 @@ impl<'a, R: Rt> Shared<'a, R> {
 // design/review-2026-11-16/repro/c-analysis-branch-fork-builtin-callback-ref.gx
 // (GRAPHIX_PAR=force GRAPHIX_PAR_AUDIT=1) Also reported as (x-parallel-02).
 // (c-analysis-branch-06)
-fn audit_in_order<R: Rt>(branches: &[&Branch<R>]) {
+fn audit_in_order(branches: &[&Branch]) {
     for (i, b) in branches.iter().enumerate() {
         let Some(reads) = b.rt.reads.as_ref() else { continue };
         let reads = reads.lock();
@@ -1547,10 +1543,7 @@ fn audit_in_order<R: Rt>(branches: &[&Branch<R>]) {
 /// serial evaluation of the branches would leave it. What an earlier
 /// branch delivered first, a later one's delivery waits a cycle for,
 /// queued where serial evaluation would queue it.
-fn merge_in_order<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    branches: impl IntoIterator<Item = Branch<R>>,
-) {
+fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Branch>) {
     let mut delivered: LPooled<IntSet<BindId>> = LPooled::take();
     for Branch { cx, mut rt, mut event } in branches {
         let again: LPooled<Vec<BindId>> =
@@ -1580,9 +1573,9 @@ fn merge_in_order<R: Rt>(
 /// merge it back: the event `f` sees holds as its own entries only what
 /// `f` published. With `f`'s result, every runtime call `f` queued that
 /// does more than register or drop a reader, by name.
-pub(crate) fn alone<R: Rt, T>(
-    ctx: &mut ExecCtx<'_, R>,
-    f: impl FnOnce(&mut ExecCtx<'_, R>) -> T,
+pub(crate) fn alone<T>(
+    ctx: &mut ExecCtx<'_>,
+    f: impl FnOnce(&mut ExecCtx<'_>) -> T,
 ) -> (T, SmallVec<[&'static str; 4]>) {
     // SAFETY: `ctx` is borrowed for this call and used again only after
     // the branch merged, below
@@ -1627,8 +1620,8 @@ pub(crate) fn as_part<T>(
 }
 
 /// One part of a [`fork_each`]: its branch and its result.
-struct Part<R: Rt, P, T> {
-    branch: Branch<R>,
+struct Part<P, T> {
+    branch: Branch,
     part: Option<P>,
     out: Option<T>,
 }
@@ -1638,22 +1631,21 @@ struct Part<R: Rt, P, T> {
 /// order: no part sees what another did, and `ctx` ends as the serial
 /// evaluation of the parts in order would leave it. The results, in
 /// order.
-pub fn fork_each<R, P, T, F>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn fork_each<P, T, F>(
+    ctx: &mut ExecCtx<'_>,
     parts: impl IntoIterator<Item = P>,
     f: F,
 ) -> Vec<T>
 where
-    R: Rt,
     P: Send,
     T: Send,
-    F: Fn(&mut ExecCtx<'_, R>, P) -> T + Sync,
+    F: Fn(&mut ExecCtx<'_>, P) -> T + Sync,
 {
     if ctx.control.eval_pool().is_none() {
         return parts.into_iter().map(|p| f(ctx, p)).collect();
     }
     debug_assert!(!ctx.deferred_pending(), "a fork over unapplied compile work");
-    let mut branches: Vec<Part<R, P, T>> = parts
+    let mut branches: Vec<Part<P, T>> = parts
         .into_iter()
         // SAFETY: `ctx` is borrowed for this call and used again only after
         // every branch merged, in order, below
@@ -1675,8 +1667,7 @@ where
         })
     });
     if branches.first().is_some_and(|b| b.branch.rt.reads.is_some()) {
-        let all: SmallVec<[&Branch<R>; 16]> =
-            branches.iter().map(|b| &b.branch).collect();
+        let all: SmallVec<[&Branch; 16]> = branches.iter().map(|b| &b.branch).collect();
         audit_in_order(&all);
     }
     let mut out = Vec::with_capacity(branches.len());
@@ -1697,23 +1688,22 @@ where
 /// stand for each other. A fresh instance's call binds here first, so no
 /// branch compiles; `call` is an item's call. The results, in item
 /// order.
-pub fn fork_instances<R, T, O, F>(
-    ctx: &mut ExecCtx<'_, R>,
+pub fn fork_instances<T, O, F>(
+    ctx: &mut ExecCtx<'_>,
     site: &mut SlotSite,
     items: &mut [T],
     old_len: usize,
-    call: for<'a> fn(&'a mut T) -> &'a mut Node<R>,
+    call: for<'a> fn(&'a mut T) -> &'a mut Node,
     f: F,
 ) -> Vec<O>
 where
-    R: Rt,
     T: Send,
     O: Send,
-    F: Fn(&mut ExecCtx<'_, R>, &mut T) -> O + Sync,
+    F: Fn(&mut ExecCtx<'_>, &mut T) -> O + Sync,
 {
     for item in items.iter_mut() {
         if let Some(cs) =
-            call(item).downcast_mut::<CallNode<R>>().and_then(CallNode::call_mut)
+            call(item).downcast_mut::<CallNode>().and_then(CallNode::call_mut)
         {
             cs.prebind(ctx)
         }
@@ -1722,14 +1712,14 @@ where
         ctx.apply_deferred();
     }
     {
-        let calls: LPooled<Vec<&Node<R>>> = items.iter_mut().map(|i| &*call(i)).collect();
+        let calls: LPooled<Vec<&Node>> = items.iter_mut().map(|i| &*call(i)).collect();
         site.decide_siblings(ctx, calls.len(), calls.iter().copied());
     }
-    let in_order = |ctx: &mut ExecCtx<'_, R>, items: &mut [T]| -> Vec<O> {
+    let in_order = |ctx: &mut ExecCtx<'_>, items: &mut [T]| -> Vec<O> {
         items.iter_mut().map(|item| f(ctx, item)).collect()
     };
     let in_ranges =
-        |ctx: &mut ExecCtx<'_, R>, items: &mut [T], grain: usize, timed: &mut Parts| {
+        |ctx: &mut ExecCtx<'_>, items: &mut [T], grain: usize, timed: &mut Parts| {
             let grain = grain.max(1);
             if items.len() < 2 * grain {
                 return in_order(ctx, items);
@@ -1789,17 +1779,16 @@ where
 /// Run `f` over each of `parts` in a compile task of its own, every task
 /// forked from `ctx`'s compile state, on the evaluation pool, and join
 /// the tasks back in order. A task compiles; it evaluates nothing.
-pub(crate) fn compile_each<R, P, F>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn compile_each<P, F>(
+    ctx: &mut ExecCtx<'_>,
     parts: impl IntoIterator<Item = P>,
     f: F,
 ) where
-    R: Rt,
     P: Send,
-    F: Fn(&mut CompileCtx<R>, P) + Sync,
+    F: Fn(&mut CompileCtx, P) + Sync,
 {
-    let mut tasks: Vec<(CompileCtx<R>, Option<P>)> = {
-        let cx: &mut CompileCtx<R> = ctx;
+    let mut tasks: Vec<(CompileCtx, Option<P>)> = {
+        let cx: &mut CompileCtx = ctx;
         parts.into_iter().map(|p| (cx.fork(), Some(p))).collect()
     };
     let control = ctx.control.clone();
@@ -1807,7 +1796,7 @@ pub(crate) fn compile_each<R, P, F>(
     control.build_forked();
     let tokio = tokio::runtime::Handle::try_current().ok();
     let live = Live::start(control, tasks.len());
-    let run = |(task, p): &mut (CompileCtx<R>, Option<P>)| {
+    let run = |(task, p): &mut (CompileCtx, Option<P>)| {
         as_part(control, tokio.as_ref(), &live, || {
             task.run_task(|task| f(task, p.take().expect("a part")));
         })
@@ -1824,11 +1813,10 @@ pub(crate) fn compile_each<R, P, F>(
 /// Run `a` and `b` as two branches forked from `ctx` and merge them back,
 /// `a`'s first: neither sees what the other did, and `ctx` ends as the
 /// serial evaluation of `a` then `b` would leave it.
-pub fn fork_join<R, A, B, RA, RB>(ctx: &mut ExecCtx<'_, R>, a: A, b: B) -> (RA, RB)
+pub fn fork_join<A, B, RA, RB>(ctx: &mut ExecCtx<'_>, a: A, b: B) -> (RA, RB)
 where
-    R: Rt,
-    A: FnOnce(&mut ExecCtx<'_, R>) -> RA + Send,
-    B: FnOnce(&mut ExecCtx<'_, R>) -> RB + Send,
+    A: FnOnce(&mut ExecCtx<'_>) -> RA + Send,
+    B: FnOnce(&mut ExecCtx<'_>) -> RB + Send,
     RA: Send,
     RB: Send,
 {
@@ -1864,14 +1852,14 @@ where
 
 /// `GRAPHIX_PAR_AUDIT`: the right branch read nothing the left one
 /// published this cycle, which serial evaluation would have shown it.
-fn audit<R: Rt>(
+fn audit(
     right_reads: &IntSet<BindId>,
     left: &Event,
-    left_rt: &ForkRt<R>,
+    left_rt: &ForkRt,
     right: &Event,
-    right_rt: &ForkRt<R>,
+    right_rt: &ForkRt,
 ) {
-    let own = |ev: &Event, rt: &ForkRt<R>, id: &BindId| {
+    let own = |ev: &Event, rt: &ForkRt, id: &BindId| {
         ev.variables.map.contains_key(id)
             || rt.store.contains_key(id)
             || rt.ref_paths.contains_key(id)
@@ -1969,16 +1957,15 @@ pub const MAX_FORK_DEPTH: u8 = 16;
 /// Run `a` then `b`, the two children of `site`, or fork them where the
 /// site's plan says.
 #[inline]
-pub fn join2<R, A, B, RA, RB>(
+pub fn join2<A, B, RA, RB>(
     site: &mut ForkSite,
-    ctx: &mut ExecCtx<'_, R>,
+    ctx: &mut ExecCtx<'_>,
     a: A,
     b: B,
 ) -> (RA, RB)
 where
-    R: Rt,
-    A: FnOnce(&mut ExecCtx<'_, R>) -> RA + Send,
-    B: FnOnce(&mut ExecCtx<'_, R>) -> RB + Send,
+    A: FnOnce(&mut ExecCtx<'_>) -> RA + Send,
+    B: FnOnce(&mut ExecCtx<'_>) -> RB + Send,
     RA: Send,
     RB: Send,
 {
@@ -2011,11 +1998,11 @@ pub fn timed<T>(
 /// from several threads at once: the raw links bypass the compiler's own
 /// check, so it is made here.
 #[allow(dead_code)]
-fn shared_across_branches<R: Rt>() {
+fn shared_across_branches() {
     fn sync<T: Sync>() {}
-    sync::<CompileCtx<R>>();
+    sync::<CompileCtx>();
     sync::<Layered<TagValue>>();
-    sync::<RtView<'static, R>>();
+    sync::<RtView<'static>>();
     sync::<Event>();
 }
 

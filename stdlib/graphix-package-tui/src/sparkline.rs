@@ -3,8 +3,8 @@ use super::{StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
+use graphix_compiler::rt::GXHandle;
 use graphix_compiler::{expr::ExprId, rep};
-use graphix_rt::GXHandle;
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -64,7 +64,7 @@ impl FromValue for MaxV {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         absent_value_style: Option<StyleV>,
         absent_value_symbol: Option<ArcStr>,

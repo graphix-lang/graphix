@@ -5,9 +5,9 @@
 
 use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
+use graphix_compiler::rt::CompExp;
+use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use graphix_compiler::{Scope, expr::ModPath};
-use graphix_rt::CompExp;
-use graphix_rt::{GXConfig, GXEvent, GXHandle, GXRt};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
 use std::time::Duration;

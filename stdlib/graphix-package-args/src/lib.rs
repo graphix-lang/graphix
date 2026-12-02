@@ -6,8 +6,8 @@ use arcstr::ArcStr;
 use clap::error::ErrorKind;
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
-    errf, expr::ExprId, image::ImageBuf, typ::FnType,
+    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue, effects::Effect, errf,
+    expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_package_core::ProgramArgs;
 use immutable_chunkmap::map::Map as CMap;
@@ -229,36 +229,36 @@ impl Parse {
     }
 }
 
-impl<R: Rt> BuiltIn<R> for Parse {
+impl BuiltIn for Parse {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::args_parse::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> anyhow::Result<Box<dyn Apply<R>>> {
+    ) -> anyhow::Result<Box<dyn Apply>> {
         Ok(Box::new(Self::new()))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self::new()))
     }
 }
 
-impl<R: Rt> Apply<R> for Parse {
+impl Apply for Parse {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         // CR claude for claude: [bug/medium] A spec that is not fired rides the last
         // result, a bottom spec included. When the spec goes bottom, args::parse keeps
         // delivering its old ParseResult as a stale value instead of bottom, against
@@ -326,9 +326,9 @@ impl<R: Rt> Apply<R> for Parse {
         self.out.set(TagValue::fired(res))
     }
 
-    fn delete(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 graphix_derive::defpackage! {

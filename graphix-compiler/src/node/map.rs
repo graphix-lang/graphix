@@ -6,7 +6,7 @@ use super::{
     dense_gate,
 };
 use crate::{
-    CFlag, CompileCtx, ExecCtx, Node, NodeView, Rt, Scope, TagValue, Update,
+    CFlag, CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, Update,
     cost::ForkSite,
     defetyp, err, errf,
     expr::{Expr, ExprId},
@@ -32,27 +32,27 @@ use triomphe::Arc;
 defetyp!(ERR, ERR_TAG, "MapKeyError", "Error<`{}(string)>");
 
 #[derive(Debug)]
-pub struct Map<R: Rt> {
+pub struct Map {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     /// Each entry's key then its value, in written order: the order
     /// they update in.
-    pub n: Box<[Node<R>]>,
+    pub n: Box<[Node]>,
     resident: TagValue,
     check_keys: bool,
     pub(crate) fork: ForkSite,
 }
 
-impl<R: Rt> Map<R> {
+impl Map {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
-        n: Box<[Node<R>]>,
+        n: Box<[Node]>,
         fork: ForkSite,
         check_keys: bool,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             spec,
@@ -65,14 +65,14 @@ impl<R: Rt> Map<R> {
     }
 
     /// Each entry's key and value, in written order.
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Node<R>, &Node<R>)> {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Node, &Node)> {
         self.n.chunks_exact(2).map(|kv| (&kv[0], &kv[1]))
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = crate::image::count_decode(buf)?;
@@ -89,13 +89,13 @@ impl<R: Rt> Map<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         args: &Arc<[(Expr, Expr)]>,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let n = args
             .iter()
             .flat_map(|(k, v)| [k, v])
@@ -106,7 +106,7 @@ impl<R: Rt> Map<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Map<R> {
+impl Update for Map {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         put_tag(NodeTag::Map, buf);
         self.spec.encode(buf)?;
@@ -120,7 +120,7 @@ impl<R: Rt> Update<R> for Map<R> {
         self.check_keys.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let (mut vals, tag) = gathered!(self, ctx, Value::Map(CMap::new()));
         let m = with_hooks(ctx, || {
             let mut m = CMap::new();
@@ -138,7 +138,7 @@ impl<R: Rt> Update<R> for Map<R> {
         }
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         for n in &mut self.n {
             wrap!(n, n.typecheck1(ctx))?;
         }
@@ -156,11 +156,11 @@ impl<R: Rt> Update<R> for Map<R> {
     }
 }
 
-impl<R: Rt> Map<R> {
+impl Map {
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         for n in self.n.iter_mut() {
@@ -185,11 +185,11 @@ impl<R: Rt> Map<R> {
 }
 
 #[derive(Debug)]
-pub struct MapRef<R: Rt> {
+pub struct MapRef {
     /// wake catch-up: set by `sleep()`, taken by `dense_gate!`
     slept: WakeBit,
-    pub source: Node<R>,
-    pub key: Node<R>,
+    pub source: Node,
+    pub key: Node,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub vtyp: Type,
@@ -214,15 +214,15 @@ pub(crate) fn map_get(src: &Value, key: &Value, check_key: bool) -> Option<Value
     })
 }
 
-impl<R: Rt> MapRef<R> {
+impl MapRef {
     fn with(
         spec: Arc<Expr>,
         typ: Type,
         vtyp: Type,
-        source: Node<R>,
-        key: Node<R>,
+        source: Node,
+        key: Node,
         check_key: bool,
-    ) -> Node<R> {
+    ) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             source,
@@ -237,8 +237,8 @@ impl<R: Rt> MapRef<R> {
 
     fn typecheck0_with(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        child: &mut super::Child<'_, R>,
+        ctx: &mut CompileCtx,
+        child: &mut super::Child<'_>,
         check: bool,
     ) -> Result<()> {
         wrap!(self.source, child(&mut self.source, ctx))?;
@@ -256,9 +256,9 @@ impl<R: Rt> MapRef<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let source = decode_node(ctx, buf)?;
         let key = decode_node(ctx, buf)?;
         let spec = Arc::new(Expr::decode(buf)?);
@@ -268,14 +268,14 @@ impl<R: Rt> MapRef<R> {
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         source: &Expr,
         key: &Expr,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let source = compile(ctx, flags, source.clone(), scope, top_id)?;
         let key = compile(ctx, flags, key.clone(), scope, top_id)?;
         let vtyp = match &source.typ() {
@@ -287,13 +287,13 @@ impl<R: Rt> MapRef<R> {
     }
 }
 
-impl<R: Rt> Update<R> for MapRef<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for MapRef {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.source);
         f(&self.key)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.source);
         f(&mut self.key)
     }
@@ -308,7 +308,7 @@ impl<R: Rt> Update<R> for MapRef<R> {
         self.check_key.encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let s = self.source.update(ctx);
         let k = self.key.update(ctx);
         let tag = s.tag().join(k.tag());
@@ -324,7 +324,7 @@ impl<R: Rt> Update<R> for MapRef<R> {
 
     super::typed_by_row!();
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.source, self.source.typecheck1(ctx))?;
         wrap!(self.key, self.key.typecheck1(ctx))?;
         self.check_key = self.key.typ().orders_refs(&ctx.env);
@@ -339,17 +339,17 @@ impl<R: Rt> Update<R> for MapRef<R> {
         &self.spec
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.source.sleep(ctx);
         self.key.sleep(ctx);
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.source, &mut self.key], ctx)
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::MapRef(self)
     }
 

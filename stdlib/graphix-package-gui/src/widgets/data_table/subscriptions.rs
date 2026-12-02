@@ -19,7 +19,7 @@ use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use futures::channel::mpsc;
 use graphix_compiler::BindId;
-use graphix_rt::{CallableId, GXHandle};
+use graphix_compiler::rt::{CallableId, GXHandle};
 use log::warn;
 use netidx::{
     path::Path,

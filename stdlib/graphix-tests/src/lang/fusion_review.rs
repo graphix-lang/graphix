@@ -8,7 +8,7 @@ use netidx_value::Value;
 #[test]
 fn costly_builtins_keep_cached_arguments() -> Result<()> {
     use graphix_compiler::effects::Effect;
-    use graphix_rt::GXRt;
+    use graphix_compiler::rt::GXRt;
 
     let mut ctx = GXRt::new_state()?;
     graphix_package::register_packages(&mut ctx, crate::TEST_REGISTER.iter().copied())?;

@@ -7,7 +7,7 @@ use arcstr::ArcStr;
 use futures::channel::mpsc;
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
-    Refs, Rt, Scope, TagValue, errf,
+    Refs, Scope, TagValue, errf,
     expr::ExprId,
     image::{self, ImageBuf},
     node::WakeBit,
@@ -247,9 +247,9 @@ impl Drop for Listening {
 
 /// The server's node: `(addr, <settings>, handler)`.
 #[derive(Debug)]
-pub struct Serve<R: Rt, S: Service> {
+pub struct Serve<S: Service> {
     var: RtVar,
-    handler: Handler<R, S::Asker>,
+    handler: Handler<S::Asker>,
     /// Requests posted under `id`, taken at each wake.
     inbox: Arc<Inbox<(Value, S::Asker)>>,
     listening: Option<Listening>,
@@ -259,17 +259,17 @@ pub struct Serve<R: Rt, S: Service> {
     out: TagValue,
 }
 
-impl<R: Rt, S: Service> BuiltIn<R> for Serve<R, S> {
+impl<S: Service> BuiltIn for Serve<S> {
     const NAME: &str = S::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        ctx: &'a mut CompileCtx<R>,
+        ctx: &'a mut CompileCtx,
         typ: &'a FnType,
         resolved: Option<&'d FnType>,
         scope: &'b Scope,
-        from: &'c [Node<R>],
+        from: &'c [Node],
         top_id: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         if from.len() != S::ARITY {
             bail!("expected {} arguments", S::ARITY)
         }
@@ -280,18 +280,18 @@ impl<R: Rt, S: Service> BuiltIn<R> for Serve<R, S> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
         let handler = Handler::image_decode(ctx, buf)?;
         Ok(Box::new(Self::with(var, handler)))
     }
 }
 
-impl<R: Rt, S: Service> Serve<R, S> {
-    fn with(var: RtVar, handler: Handler<R, S::Asker>) -> Self {
+impl<S: Service> Serve<S> {
+    fn with(var: RtVar, handler: Handler<S::Asker>) -> Self {
         Self {
             var,
             handler,
@@ -311,7 +311,7 @@ impl<R: Rt, S: Service> Serve<R, S> {
 
     fn start(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         addr: &ArcStr,
         max_connections: usize,
         settings: S::Settings,
@@ -354,7 +354,7 @@ impl<R: Rt, S: Service> Serve<R, S> {
         // design/review-2026-11-16/repro/http-sqlite-db1-max-connections-restart.gx
         // (http-sqlite-db1-04)
         // 2026-11-29 claude: Moved here unchanged from the http package with the server
-        // node, which is now generic over its service (`Serve<R, S>` in sys, serving
+        // node, which is now generic over its service (`Serve<S>` in sys, serving
         // http and `sys::tcp::serve`): the finding holds for both.
         let semaphore = Arc::new(Semaphore::new(max_connections));
         let post = Post::new(tx, self.var.id, self.inbox.clone());
@@ -365,7 +365,7 @@ impl<R: Rt, S: Service> Serve<R, S> {
     }
 }
 
-impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
+impl<S: Service> Apply for Serve<S> {
     /// `abort` is a running server.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.abort.is_some() {
@@ -375,7 +375,7 @@ impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
         self.handler.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let woke = self.slept.take();
         let (addr, mut fired) = seam_arg(ctx, &mut from[S::ADDR]);
         // CR claude for eric: [bug/medium] A wake counts as an argument fire, so the
@@ -390,7 +390,7 @@ impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
         // design/review-2026-11-16/repro/http-sqlite-db1-serve-fires-at-wake.gx Also
         // reported as (x-async-io-08). (http-sqlite-db1-03)
         // 2026-11-29 claude: Moved here unchanged from the http package with the server
-        // node, now `Serve<R, S>` in sys: `sys::tcp::serve` restarts and fires at a
+        // node, now `Serve<S>` in sys: `sys::tcp::serve` restarts and fires at a
         // wake the same way, so a ruling covers both.
         fired |= woke;
         // a bottom argument bottoms the call, and no server runs
@@ -430,11 +430,7 @@ impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
         }
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, _from: &mut [Node]) -> Result<()> {
         self.handler.typecheck0(ctx)
     }
 
@@ -442,7 +438,7 @@ impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
         self.handler.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.release(ctx);
         self.stop();
         self.inbox.close();
@@ -453,7 +449,7 @@ impl<R: Rt, S: Service> Apply<R> for Serve<R, S> {
     /// The server stops, the requests it holds dropped with their askers
     /// and its connections closed, and starts again at the wake on the
     /// socket it keeps.
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
         self.stop();
         self.inbox.close();

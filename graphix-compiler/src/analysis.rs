@@ -9,7 +9,7 @@
 
 use crate::{
     AddrMap, AddrSet, ApplyView, BindId, CompileCtx, DefAssertion, DefAssertionKind,
-    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Rt, Update,
+    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Update,
     cost::{ForkSite, Siblings},
     dbgenv::{gxdbg_effect, gxdbg_seqplan},
     effects::{LambdaFacts, NoLoop, RecursionKind},
@@ -39,10 +39,10 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{cell::OnceCell, collections::hash_map::Entry, ptr, sync::atomic::Ordering};
 
-struct StaticEdge<'a, R: Rt> {
+struct StaticEdge<'a> {
     caller: Option<LambdaInstanceId>,
     callee: LambdaInstanceId,
-    site: &'a CallSite<R>,
+    site: &'a CallSite,
 }
 
 /// The instance a node belongs to; `None` outside every instance.
@@ -56,9 +56,9 @@ type Holder = Option<LambdaInstanceId>;
 /// the `seqq` captures by the id of their machine and the instance that
 /// holds them (every instance of a definition shares the machine's id),
 /// with the bind each is the value of.
-struct StaticCallGraph<'a, R: Rt> {
-    instances: LPooled<IntMap<LambdaInstanceId, &'a GXLambda<R>>>,
-    edges: LPooled<Vec<StaticEdge<'a, R>>>,
+struct StaticCallGraph<'a> {
+    instances: LPooled<IntMap<LambdaInstanceId, &'a GXLambda>>,
+    edges: LPooled<Vec<StaticEdge<'a>>>,
     /// Each instance a fused loop runs inline, by the holder of its
     /// collection's call: a collection callback's, and a collection's
     /// own where its slots call a recursion by its bare name
@@ -70,23 +70,20 @@ struct StaticCallGraph<'a, R: Rt> {
     /// (`CallSite::recursion_callback`), by the collection's instance.
     recursion_names: LPooled<IntMap<LambdaInstanceId, BindId>>,
     self_binds: LPooled<IntMap<BindId, SmallVec<[LambdaInstanceId; 2]>>>,
-    machines: LPooled<Vec<(&'a SeqMachine<R>, Holder)>>,
+    machines: LPooled<Vec<(&'a SeqMachine, Holder)>>,
     /// Statement lists of two or more statements (a block's, a module's)
     /// with their runs to plan.
-    blocks: LPooled<Vec<(&'a [Node<R>], &'a [usize], &'a Runs)>>,
+    blocks: LPooled<Vec<(&'a [Node], &'a [usize], &'a Runs)>>,
     /// The `#[parallel]` sites.
-    parallels: LPooled<Vec<&'a ForkControl<R>>>,
+    parallels: LPooled<Vec<&'a ForkControl>>,
     /// Fork points other than blocks whose siblings nothing decided yet.
-    forks: LPooled<Vec<(&'a Siblings, ForkKids<'a, R>)>>,
+    forks: LPooled<Vec<(&'a Siblings, ForkKids<'a>)>>,
     captures: LPooled<
-        AHashMap<
-            (crate::expr::ExprId, Holder),
-            SmallVec<[(BindId, &'a SeqCapture<R>); 4]>,
-        >,
+        AHashMap<(crate::expr::ExprId, Holder), SmallVec<[(BindId, &'a SeqCapture); 4]>>,
     >,
 }
 
-impl<'a, R: Rt> StaticCallGraph<'a, R> {
+impl<'a> StaticCallGraph<'a> {
     fn new() -> Self {
         StaticCallGraph {
             instances: LPooled::take(),
@@ -129,14 +126,13 @@ impl<'a, R: Rt> StaticCallGraph<'a, R> {
 
 /// Walk `root` (or `seed`'s body) and every resolved callee's instance
 /// body once.
-fn collect_static_graph<'a, R: Rt>(
-    root: &'a Node<R>,
-    seed: Option<&'a GXLambda<R>>,
-) -> StaticCallGraph<'a, R> {
+fn collect_static_graph<'a>(
+    root: &'a Node,
+    seed: Option<&'a GXLambda>,
+) -> StaticCallGraph<'a> {
     let _profile = profile::phase(Phase::CallGraph);
     let mut graph = StaticCallGraph::new();
-    let mut stack: LPooled<Vec<(&'a Node<R>, Option<LambdaInstanceId>)>> =
-        LPooled::take();
+    let mut stack: LPooled<Vec<(&'a Node, Option<LambdaInstanceId>)>> = LPooled::take();
     match seed {
         Some(g) => {
             graph.instances.insert(g.instance_id(), g);
@@ -149,17 +145,17 @@ fn collect_static_graph<'a, R: Rt>(
 }
 
 /// [`collect_static_graph`] from several roots.
-fn collect_static_graph_of<'a, R: Rt>(
-    roots: impl IntoIterator<Item = &'a Node<R>>,
-) -> StaticCallGraph<'a, R> {
+fn collect_static_graph_of<'a>(
+    roots: impl IntoIterator<Item = &'a Node>,
+) -> StaticCallGraph<'a> {
     let mut graph = StaticCallGraph::new();
     walk_static_graph(&mut graph, roots.into_iter().map(|r| (r, None)).collect());
     graph
 }
 
-fn walk_static_graph<'a, R: Rt>(
-    graph: &mut StaticCallGraph<'a, R>,
-    mut stack: LPooled<Vec<(&'a Node<R>, Option<LambdaInstanceId>)>>,
+fn walk_static_graph<'a>(
+    graph: &mut StaticCallGraph<'a>,
+    mut stack: LPooled<Vec<(&'a Node, Option<LambdaInstanceId>)>>,
 ) {
     while let Some((node, caller)) = stack.pop() {
         fusion::for_each_node(node, &mut |n| {
@@ -256,7 +252,7 @@ impl Components {
     }
 }
 
-fn strongly_connected<R: Rt>(graph: &StaticCallGraph<'_, R>) -> Components {
+fn strongly_connected(graph: &StaticCallGraph<'_>) -> Components {
     let mut forward: LPooled<IntMap<LambdaInstanceId, SmallVec<[LambdaInstanceId; 4]>>> =
         LPooled::take();
     for id in graph.instances.keys().copied() {
@@ -359,14 +355,14 @@ impl TailLoops {
     }
 
     /// The assertion over the definition `g` instantiates.
-    fn of<R: Rt>(&self, g: &GXLambda<R>) -> Option<&DefAssertion> {
+    fn of(&self, g: &GXLambda) -> Option<&DefAssertion> {
         self.due.iter().find(|a| a.id == g.id())
     }
 
     /// Owe `a` the loops of the instances of its definition `graph` reached.
-    fn owe<R: Rt>(&mut self, a: &DefAssertion, graph: &StaticCallGraph<'_, R>) {
+    fn owe(&mut self, a: &DefAssertion, graph: &StaticCallGraph<'_>) {
         if self.unlooped.is_none() {
-            let unlooped = |e: &&StaticEdge<'_, R>| {
+            let unlooped = |e: &&StaticEdge<'_>| {
                 e.caller != Some(e.callee)
                     && graph
                         .instances
@@ -384,9 +380,9 @@ impl TailLoops {
 
     /// The first instance of a `due` definition that runs no loop once
     /// `root` is fused: its assertion, the call to name and why.
-    fn unbuilt<'a, R: Rt>(
+    fn unbuilt<'a>(
         &'a self,
-        root: &'a Node<R>,
+        root: &'a Node,
     ) -> Option<(&'a DefAssertion, Option<&'a Expr>, NoLoopAt)> {
         match &self.unlooped {
             Some((i, call)) => Some((&self.due[*i], written(call), NoLoopAt::NotALoop)),
@@ -396,10 +392,7 @@ impl TailLoops {
 
     /// Report what `found` names as the program runs, once a definition:
     /// its assertion stays for the instances later compiles build.
-    fn report<R: Rt>(
-        ctx: &CompileCtx<R>,
-        found: (&DefAssertion, Option<&Expr>, NoLoopAt),
-    ) {
+    fn report(ctx: &CompileCtx, found: (&DefAssertion, Option<&Expr>, NoLoopAt)) {
         let (a, call, why) = found;
         let mut pending = ctx.def_assertions.lock();
         let Some(p) = pending
@@ -453,7 +446,7 @@ impl NoLoopAt {
 
 /// Run the analysis over the whole compiled program. Results land via
 /// interior mutability on the nodes reached.
-pub fn analyze<R: Rt>(root: &Node<R>, ctx: &CompileCtx<R>) -> Result<TailLoops> {
+pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     let _profile = profile::phase(Phase::Analysis);
     let graph = collect_static_graph(root, None);
     let facts = infer_effects(&graph, ctx);
@@ -474,7 +467,7 @@ pub fn analyze<R: Rt>(root: &Node<R>, ctx: &CompileCtx<R>) -> Result<TailLoops> 
 /// runs without a loop: its recursion is none, or its call is left in the
 /// node-walk once `root` is fused, and only a fused kernel runs a tail
 /// recursion as a loop.
-pub fn check_tail_loops<R: Rt>(due: TailLoops, root: &Node<R>) -> Result<()> {
+pub fn check_tail_loops(due: TailLoops, root: &Node) -> Result<()> {
     match due.unbuilt(root) {
         None => Ok(()),
         Some((a, call, why)) => Err(anyhow!("{}", why.message(call)).at(&a.spec)),
@@ -484,11 +477,11 @@ pub fn check_tail_loops<R: Rt>(due: TailLoops, root: &Node<R>) -> Result<()> {
 /// [`check_tail_loops`] for `g`, bound at run time at the call `call`,
 /// which dispatches it in the node-walk. The program already runs, so a
 /// failure is reported as an unhandled error is, once.
-pub(crate) fn check_bound_tail_loops<R: Rt>(
+pub(crate) fn check_bound_tail_loops(
     due: TailLoops,
     call: &Expr,
-    g: &GXLambda<R>,
-    ctx: &CompileCtx<R>,
+    g: &GXLambda,
+    ctx: &CompileCtx,
 ) {
     if !due.checking() {
         return;
@@ -509,7 +502,7 @@ pub(crate) fn check_bound_tail_loops<R: Rt>(
 
 /// Whether `g`'s body is one kernel that runs its tail recursion as a
 /// loop: a call dispatching `g` is no level of the recursion.
-fn loops_in_its_kernel<R: Rt>(g: &GXLambda<R>) -> bool {
+fn loops_in_its_kernel(g: &GXLambda) -> bool {
     g.tail_loop() && matches!(g.body().view(), NodeView::FusedKernel(_))
 }
 
@@ -525,22 +518,22 @@ fn written(call: &Expr) -> Option<&Expr> {
 /// the callees it binds and the feeders of its kernels, to an instance of
 /// a definition `due` asserts: that assertion and the call to name, a
 /// collection's own call for the calls of its callback it makes.
-fn walked_call<'a, R: Rt>(
-    root: &'a Node<R>,
+fn walked_call<'a>(
+    root: &'a Node,
     due: &'a TailLoops,
 ) -> Option<(&'a DefAssertion, Option<&'a Expr>)> {
     let mut seen: LPooled<AddrSet> = LPooled::take();
     // a body, and the call that names the calls it makes if a collection's
-    let mut bodies: LPooled<Vec<(&'a Node<R>, Option<&'a Expr>)>> = LPooled::take();
+    let mut bodies: LPooled<Vec<(&'a Node, Option<&'a Expr>)>> = LPooled::take();
     bodies.push((root, None));
     let mut found = None;
     while found.is_none()
         && let Some((body, by)) = bodies.pop()
     {
-        if !seen.insert(body as *const Node<R> as usize) {
+        if !seen.insert(body as *const Node as usize) {
             continue;
         }
-        let mut callees: LPooled<Vec<(&'a Node<R>, Option<&'a Expr>)>> = LPooled::take();
+        let mut callees: LPooled<Vec<(&'a Node, Option<&'a Expr>)>> = LPooled::take();
         fusion::for_each_emitted_node(body, &mut |n| match n.view() {
             NodeView::FusedKernel(k) => {
                 callees.extend(k.feeders().iter().map(|f| (f, by)))
@@ -570,10 +563,10 @@ fn walked_call<'a, R: Rt>(
 /// here is checked here; the program already runs, so a failure is
 /// reported as an unhandled error is. The passed `#[tail_recursive]`s
 /// are for [`check_bound_tail_loops`].
-pub(crate) fn analyze_bound_callee<R: Rt>(
-    g: &GXLambda<R>,
+pub(crate) fn analyze_bound_callee(
+    g: &GXLambda,
     self_bind: Option<BindId>,
-    ctx: &CompileCtx<R>,
+    ctx: &CompileCtx,
 ) -> TailLoops {
     let _profile = profile::phase(Phase::Analysis);
     let mut graph = collect_static_graph(g.body(), Some(g));
@@ -598,9 +591,9 @@ pub(crate) fn analyze_bound_callee<R: Rt>(
 /// A passed `#[tail_recursive]` is `due`, and stays as the loops the
 /// instances later analyses reach owe (`TailLoop`), its definition's check
 /// not run again. Stops at the first failure.
-fn check_def_assertions<R: Rt>(
-    graph: &StaticCallGraph<'_, R>,
-    ctx: &CompileCtx<R>,
+fn check_def_assertions(
+    graph: &StaticCallGraph<'_>,
+    ctx: &CompileCtx,
     due: &mut TailLoops,
 ) -> Result<()> {
     let mut pending = ctx.def_assertions.lock();
@@ -681,9 +674,9 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
-pub(crate) fn assertion_failure<R: Rt>(
+pub(crate) fn assertion_failure(
     kind: DefAssertionKind,
-    d: &LambdaDef<R>,
+    d: &LambdaDef,
 ) -> Option<CompactString> {
     let effect = d.facts.lock().effect;
     let said = |s: &str| Some(CompactString::from(s));
@@ -771,10 +764,7 @@ struct BodyFacts {
 /// until stable; a definition's stored facts are the join over its
 /// instances and never improve (an instance analyzed later is one more
 /// instance, not a better view of the definition).
-fn infer_effects<R: Rt>(
-    graph: &StaticCallGraph<'_, R>,
-    ctx: &CompileCtx<R>,
-) -> InstanceFacts {
+fn infer_effects(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) -> InstanceFacts {
     let _profile = profile::phase(Phase::Effects);
     let mut bodies: LPooled<IntMap<LambdaInstanceId, BodyFacts>> = LPooled::take();
     let mut callers: LPooled<IntMap<LambdaInstanceId, SmallVec<[LambdaInstanceId; 4]>>> =
@@ -808,18 +798,14 @@ fn infer_effects<R: Rt>(
     eff
 }
 
-fn def_facts<R: Rt>(d: &LambdaDef<R>) -> LambdaFacts {
+fn def_facts(d: &LambdaDef) -> LambdaFacts {
     *d.facts.lock()
 }
 
 /// Reduce one instance body (nested lambda bodies excluded) to its
 /// [`BodyFacts`]. A `<-` counts as state only when its target is one
 /// of the body's own bindings.
-fn body_facts<R: Rt>(
-    g: &GXLambda<R>,
-    graph: &StaticCallGraph<'_, R>,
-    ctx: &CompileCtx<R>,
-) -> BodyFacts {
+fn body_facts(g: &GXLambda, graph: &StaticCallGraph<'_>, ctx: &CompileCtx) -> BodyFacts {
     let mut callees = SmallVec::new();
     let known = walk_body(g, &mut |cs| {
         let unresolved = Unresolved::ASYNC;
@@ -833,9 +819,9 @@ fn body_facts<R: Rt>(
 /// function parameters, or a builtin handed one, contributes nothing,
 /// since the caller's argument joins at the call, nor does a call not
 /// resolved yet (a `let rec`'s own), which an instance's analysis judges.
-pub(crate) fn def_body_facts<R: Rt>(
-    g: &GXLambda<R>,
-    ctx: &CompileCtx<R>,
+pub(crate) fn def_body_facts(
+    g: &GXLambda,
+    ctx: &CompileCtx,
 ) -> (LambdaFacts, ParamCalls) {
     let mut params: LPooled<IntSet<BindId>> = LPooled::take();
     for p in g.args().iter() {
@@ -848,7 +834,7 @@ pub(crate) fn def_body_facts<R: Rt>(
     // caller's to judge, and a recursive call (to a definition whose check
     // is open) an instance's analysis judges; any other call it cannot
     // resolve may be async
-    let recursive = |cs: &CallSite<R>| {
+    let recursive = |cs: &CallSite| {
         cs.fnode().typ().with_deref(|t| match t {
             Some(Type::Fn(ft)) => {
                 ft.lambda_ids.own().is_some_and(|id| ctx.rec_defs.contains(&id))
@@ -905,7 +891,7 @@ pub(crate) fn def_body_facts<R: Rt>(
 }
 
 /// Each call a body makes, nested lambda bodies excluded.
-pub(crate) fn for_each_call<R: Rt>(g: &GXLambda<R>, f: &mut dyn FnMut(&CallSite<R>)) {
+pub(crate) fn for_each_call(g: &GXLambda, f: &mut dyn FnMut(&CallSite)) {
     walk_body(g, &mut |cs| {
         f(cs);
         LambdaFacts::PURE
@@ -915,9 +901,9 @@ pub(crate) fn for_each_call<R: Rt>(g: &GXLambda<R>, f: &mut dyn FnMut(&CallSite<
 /// One body's facts, nested lambda bodies excluded, a call's from
 /// `call`. A `<-` counts as state only when its target is one of the
 /// body's own bindings.
-fn walk_body<R: Rt>(
-    g: &GXLambda<R>,
-    call: &mut dyn FnMut(&CallSite<R>) -> LambdaFacts,
+fn walk_body(
+    g: &GXLambda,
+    call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
     let body = g.body();
     let local: OnceCell<LPooled<IntSet<BindId>>> = OnceCell::new();
@@ -953,7 +939,7 @@ fn walk_body<R: Rt>(
 
 /// A dynamic module runs code its source delivers at run time, whose
 /// effects nothing here can see.
-fn is_dynamic_module<R: Rt>(m: &Module<R>) -> bool {
+fn is_dynamic_module(m: &Module) -> bool {
     matches!(&m.spec().kind, ExprKind::Module { value, .. }
         if matches!(&**value, ModuleKind::Dynamic { .. }))
 }
@@ -971,10 +957,10 @@ enum OwnTargets<'a> {
 /// variable write is not async: the write happens this cycle and the
 /// cross-cycle boundary is the read. Exhaustive on purpose: a new node
 /// variant must decide.
-fn node_facts<R: Rt>(
-    n: &Node<R>,
+fn node_facts(
+    n: &Node,
     own: OwnTargets,
-    call: &mut dyn FnMut(&CallSite<R>) -> LambdaFacts,
+    call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
     match n.view() {
         NodeView::CallSite(cs) => call(cs),
@@ -1060,10 +1046,10 @@ fn node_facts<R: Rt>(
 /// facts, a builtin its declared `EFFECT` joined with its function
 /// arguments' facts (`callback_facts`), an unresolved callee
 /// `unresolved.facts`.
-fn callee_facts<R: Rt>(
-    cs: &CallSite<R>,
-    graph: Option<&StaticCallGraph<'_, R>>,
-    ctx: &CompileCtx<R>,
+fn callee_facts(
+    cs: &CallSite,
+    graph: Option<&StaticCallGraph<'_>>,
+    ctx: &CompileCtx,
     unresolved: &Unresolved,
     pending: &mut dyn FnMut(LambdaInstanceId),
 ) -> LambdaFacts {
@@ -1088,10 +1074,7 @@ impl Unresolved<'_> {
 }
 
 /// The definition `cs` calls, where the check resolved it.
-fn callee_def<'a, R: Rt>(
-    cs: &CallSite<R>,
-    ctx: &'a CompileCtx<R>,
-) -> Option<&'a LambdaDef<R>> {
+fn callee_def<'a>(cs: &CallSite, ctx: &'a CompileCtx) -> Option<&'a LambdaDef> {
     let lid = cs
         .static_target()
         .map(|t| t.definition)
@@ -1102,14 +1085,14 @@ fn callee_def<'a, R: Rt>(
         .or_else(|| {
             let NodeView::Ref(r) = cs.fnode().view() else { return None };
             let v = ctx.bind_to_lambda.get(&r.id)?;
-            v.downcast_ref::<LambdaDef<R>>().map(|d| d.id)
+            v.downcast_ref::<LambdaDef>().map(|d| d.id)
         })?;
     lambda_def(ctx, lid)
 }
 
 /// Whether `cs` calls a builtin, which calls back the functions it is
 /// handed at run time, where no analysis sees them.
-fn calls_builtin<R: Rt>(cs: &CallSite<R>, ctx: &CompileCtx<R>) -> bool {
+fn calls_builtin(cs: &CallSite, ctx: &CompileCtx) -> bool {
     match callee_def(cs, ctx) {
         Some(d) => d.is_builtin(),
         None => match cs.fnode().view() {
@@ -1148,7 +1131,7 @@ enum Reach {
 // instead of collapsing to All. design/dependency_summaries.md's builtin bullet changes
 // with it. probe:
 // design/review-2026-11-16/repro/x-rerun-5-seqq-writing-callback-live.gx (x-rerun-5-01)
-fn builtin_reach<R: Rt>(cs: &CallSite<R>, ctx: &CompileCtx<R>) -> Reach {
+fn builtin_reach(cs: &CallSite, ctx: &CompileCtx) -> Reach {
     let env = &ctx.env;
     let ft = callee_def(cs, ctx).map(|d| &d.typ);
     let formal = |ft: &FnType, key: &ArgKey| -> Option<Type> {
@@ -1172,7 +1155,7 @@ fn builtin_reach<R: Rt>(cs: &CallSite<R>, ctx: &CompileCtx<R>) -> Reach {
     };
     // a function handed back to the builtin, or a reference, may be
     // called or written through there
-    let handed = |n: &Node<R>| {
+    let handed = |n: &Node| {
         let source = handed_def(n, ctx).and_then(|d| match &d.origin {
             DefOrigin::Source { spec, body: DefBody::Expr(_), .. }
                 if !d.typ.rtype.reaches_out(env) =>
@@ -1266,14 +1249,14 @@ fn writes_nothing(e: &Expr) -> bool {
 
 /// The facts of the functions a builtin call is handed: each argument of
 /// function type, by the definition it is, else `unresolved`'s.
-fn callback_facts<R: Rt>(
-    cs: &CallSite<R>,
-    ctx: &CompileCtx<R>,
+fn callback_facts(
+    cs: &CallSite,
+    ctx: &CompileCtx,
     unresolved: &Unresolved,
 ) -> LambdaFacts {
     // a definition handed over: its own facts, joined with those of the
     // function parameters its body calls, which its check left open
-    let of_def = |d: &LambdaDef<R>| -> LambdaFacts {
+    let of_def = |d: &LambdaDef| -> LambdaFacts {
         let calls = d.param_calls.lock();
         // the builtin supplies the definition's own parameters from data;
         // an enclosing definition's resolve per instance, or are its
@@ -1293,7 +1276,7 @@ fn callback_facts<R: Rt>(
         let base = def_facts(d).join(own);
         calls.captured.iter().map(captured).fold(base, |a, f| a.join(f))
     };
-    let function = |n: &Node<R>| -> LambdaFacts {
+    let function = |n: &Node| -> LambdaFacts {
         match n.view() {
             NodeView::Ref(r) if (unresolved.params)(r.id) => LambdaFacts::PURE,
             _ => handed_def(n, ctx).map_or(unresolved.facts, of_def),
@@ -1308,12 +1291,9 @@ fn callback_facts<R: Rt>(
 
 /// The definition a function argument `n` is: a lambda literal, bare or
 /// sampled (a seq step's inline callback), or a binding resolved to one.
-fn handed_def<'a, R: Rt>(
-    n: &'a Node<R>,
-    ctx: &'a CompileCtx<R>,
-) -> Option<&'a LambdaDef<R>> {
+fn handed_def<'a>(n: &'a Node, ctx: &'a CompileCtx) -> Option<&'a LambdaDef> {
     if let Some(l) = lambda_literal(n) {
-        return l.def_value().downcast_ref::<LambdaDef<R>>();
+        return l.def_value().downcast_ref::<LambdaDef>();
     }
     let lid = match n.view() {
         // CR claude for claude: [bug/medium] `bind_to_lambda` keeps a binding's first
@@ -1332,7 +1312,7 @@ fn handed_def<'a, R: Rt>(
         NodeView::Ref(r) => ctx
             .bind_to_lambda
             .get(&r.id)
-            .and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+            .and_then(|v| v.downcast_ref::<LambdaDef>())
             .map(|d| d.id)
             .or_else(|| ctx.fn_forward_resolutions.get(&r.id).copied()),
         _ => None,
@@ -1341,10 +1321,10 @@ fn handed_def<'a, R: Rt>(
 }
 
 /// A call's facts by its callee alone.
-fn callee_own_facts<R: Rt>(
-    cs: &CallSite<R>,
-    graph: Option<&StaticCallGraph<'_, R>>,
-    ctx: &CompileCtx<R>,
+fn callee_own_facts(
+    cs: &CallSite,
+    graph: Option<&StaticCallGraph<'_>>,
+    ctx: &CompileCtx,
     unresolved: LambdaFacts,
     pending: &mut dyn FnMut(LambdaInstanceId),
 ) -> LambdaFacts {
@@ -1381,7 +1361,7 @@ fn callee_own_facts<R: Rt>(
         // design/review-2026-11-16/repro/c-analysis-branch-sync-written-callee.gx
         // (c-analysis-branch-05)
         if let Some(d) =
-            ctx.bind_to_lambda.get(&r.id).and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+            ctx.bind_to_lambda.get(&r.id).and_then(|v| v.downcast_ref::<LambdaDef>())
         {
             return of_def(d.id);
         }
@@ -1398,11 +1378,7 @@ fn callee_own_facts<R: Rt>(
     unresolved
 }
 
-fn mark_recursion<R: Rt>(
-    graph: &StaticCallGraph<'_, R>,
-    facts: &InstanceFacts,
-    ctx: &CompileCtx<R>,
-) {
+fn mark_recursion(graph: &StaticCallGraph<'_>, facts: &InstanceFacts, ctx: &CompileCtx) {
     let _profile = profile::phase(Phase::Recursion);
     let components = strongly_connected(graph);
     let mut self_info: LPooled<IntMap<LambdaInstanceId, Option<BindId>>> =
@@ -1477,12 +1453,12 @@ fn mark_recursion<R: Rt>(
 }
 
 /// An instance's self-calls in tail position ([`fusion::for_each_tail_leaf`]).
-struct TailSelfCalls<'a, R: Rt> {
-    sites: SmallVec<[&'a CallSite<R>; 4]>,
+struct TailSelfCalls<'a> {
+    sites: SmallVec<[&'a CallSite; 4]>,
 }
 
-impl<'a, R: Rt> TailSelfCalls<'a, R> {
-    fn collect(body: &'a Node<R>, instance: LambdaInstanceId) -> Self {
+impl<'a> TailSelfCalls<'a> {
+    fn collect(body: &'a Node, instance: LambdaInstanceId) -> Self {
         let mut res = Self { sites: SmallVec::new() };
         fusion::for_each_tail_leaf(body, &mut |n| match n.view() {
             NodeView::CallSite(cs) if is_call_to(cs, instance) => {
@@ -1495,7 +1471,7 @@ impl<'a, R: Rt> TailSelfCalls<'a, R> {
     }
 
     /// Whether a self-call sits outside tail position.
-    fn misses_one(&self, body: &Node<R>, instance: LambdaInstanceId) -> bool {
+    fn misses_one(&self, body: &Node, instance: LambdaInstanceId) -> bool {
         let mut missed = false;
         fusion::for_each_node(body, &mut |n| {
             if let NodeView::CallSite(cs) = n.view()
@@ -1509,21 +1485,21 @@ impl<'a, R: Rt> TailSelfCalls<'a, R> {
     }
 }
 
-fn is_call_to<R: Rt>(cs: &CallSite<R>, instance: LambdaInstanceId) -> bool {
+fn is_call_to(cs: &CallSite, instance: LambdaInstanceId) -> bool {
     cs.static_target().map(|target| target.instance) == Some(instance)
 }
 
-pub(crate) fn lambda_def<'a, R: Rt>(
-    ctx: &'a CompileCtx<R>,
+pub(crate) fn lambda_def<'a>(
+    ctx: &'a CompileCtx,
     lid: LambdaId,
-) -> Option<&'a LambdaDef<R>> {
-    ctx.lambda_defs.get(&lid).and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+) -> Option<&'a LambdaDef> {
+    ctx.lambda_defs.get(&lid).and_then(|v| v.downcast_ref::<LambdaDef>())
 }
 
 /// Whether an untaken arm must sleep: pure computation with no
 /// recursive call has nothing to pause. Anything [`node_facts`] calls
 /// stateful or async sleeps, every `<-` in the arm included.
-pub(crate) fn arm_sleeps_on_deselect<R: Rt>(ctx: &CompileCtx<R>, node: &Node<R>) -> bool {
+pub(crate) fn arm_sleeps_on_deselect(ctx: &CompileCtx, node: &Node) -> bool {
     let mut sleeps = false;
     arm_sleeps(ctx, node, &mut sleeps);
     sleeps
@@ -1532,7 +1508,7 @@ pub(crate) fn arm_sleeps_on_deselect<R: Rt>(ctx: &CompileCtx<R>, node: &Node<R>)
 /// An arm sleeps when it holds state, an effect, a raise to a handler (an
 /// event as a write is) or a recursive call; a kernel by the facts of the
 /// region it replaced and its feeders, so fusion decides nothing here.
-fn arm_sleeps<R: Rt>(ctx: &CompileCtx<R>, node: &Node<R>, sleeps: &mut bool) {
+fn arm_sleeps(ctx: &CompileCtx, node: &Node, sleeps: &mut bool) {
     fusion::for_each_node(node, &mut |n| {
         if *sleeps {
             return;
@@ -1679,8 +1655,8 @@ impl Summary {
 // literal or lookup keyed by one, opaque here as the operators are. probe:
 // design/review-2026-11-16/repro/c-analysis-branch-fork-builtin-hook-reads.gx
 // (c-analysis-branch-02)
-fn runs_hooks<R: Rt>(n: &Node<R>, env: &Env) -> bool {
-    let holds = |n: &Node<R>| n.typ().holds_abstract(env);
+fn runs_hooks(n: &Node, env: &Env) -> bool {
+    let holds = |n: &Node| n.typ().holds_abstract(env);
     match n.view() {
         NodeView::Eq(o) => holds(&o.lhs) || holds(&o.rhs),
         NodeView::Ne(o) => holds(&o.lhs) || holds(&o.rhs),
@@ -1696,7 +1672,7 @@ fn runs_hooks<R: Rt>(n: &Node<R>, env: &Env) -> bool {
 
 /// Whether `n` is an `==` or `!=` over references, which compares what
 /// each names where it stands this cycle.
-fn compares_places<R: Rt>(n: &Node<R>, env: &Env) -> bool {
+fn compares_places(n: &Node, env: &Env) -> bool {
     match n.view() {
         NodeView::Eq(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some(),
         NodeView::Ne(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some(),
@@ -1746,7 +1722,7 @@ impl Pack for RegionFacts {
 }
 
 /// The [`RegionFacts`] of the region `n`.
-pub(crate) fn region_facts<R: Rt>(n: &Node<R>, ctx: &CompileCtx<R>) -> RegionFacts {
+pub(crate) fn region_facts(n: &Node, ctx: &CompileCtx) -> RegionFacts {
     let mut f = RegionFacts::default();
     fusion::for_each_node(n, &mut |x| {
         f.hooks |= runs_hooks(x, &ctx.env);
@@ -1760,7 +1736,7 @@ pub(crate) fn region_facts<R: Rt>(n: &Node<R>, ctx: &CompileCtx<R>) -> RegionFac
     f
 }
 
-fn calls_recursive<R: Rt>(n: &Node<R>, ctx: &CompileCtx<R>) -> bool {
+fn calls_recursive(n: &Node, ctx: &CompileCtx) -> bool {
     let NodeView::CallSite(cs) = n.view() else { return false };
     callee_def(cs, ctx)
         .is_some_and(|d| *d.recursion.lock() != RecursionKind::NotRecursive)
@@ -1775,11 +1751,11 @@ fn calls_recursive<R: Rt>(n: &Node<R>, ctx: &CompileCtx<R>) -> bool {
 /// any bind. Only `current`, a slot site's own call, which the site
 /// decides again when its callback rebinds, counts as the instance it
 /// calls now.
-fn local_summary<R: Rt>(
-    n: &Node<R>,
-    current: Option<&Node<R>>,
-    graph: &StaticCallGraph<'_, R>,
-    ctx: &CompileCtx<R>,
+fn local_summary(
+    n: &Node,
+    current: Option<&Node>,
+    graph: &StaticCallGraph<'_>,
+    ctx: &CompileCtx,
     detail: Detail,
     s: &mut Summary,
     callees: &mut SmallVec<[LambdaInstanceId; 4]>,
@@ -1796,7 +1772,7 @@ fn local_summary<R: Rt>(
 
 /// The children an access summary walks: a kernel reads only through
 /// its feeders.
-fn access_children<'a, R: Rt>(n: &'a Node<R>, f: &mut dyn FnMut(&'a Node<R>)) {
+fn access_children<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     match n.view() {
         NodeView::FusedKernel(k) => k.feeders().iter().for_each(f),
         _ => fusion::for_each_child(n, f),
@@ -1813,11 +1789,11 @@ fn access_children<'a, R: Rt>(n: &'a Node<R>, f: &mut dyn FnMut(&'a Node<R>)) {
 // only if the fuzzer generates it under `GRAPHIX_PAR_AUDIT`. Replace each wildcard with
 // the list of kinds that touch nothing, as `node_facts` does. Found by reading; not
 // run. (a-compiler-07)
-fn own_access<R: Rt>(
-    x: &Node<R>,
-    current: Option<&Node<R>>,
-    graph: &StaticCallGraph<'_, R>,
-    ctx: &CompileCtx<R>,
+fn own_access(
+    x: &Node,
+    current: Option<&Node>,
+    graph: &StaticCallGraph<'_>,
+    ctx: &CompileCtx,
     detail: Detail,
     s: &mut Summary,
     callees: &mut SmallVec<[LambdaInstanceId; 4]>,
@@ -1951,9 +1927,9 @@ fn own_access<R: Rt>(
 /// what its body binds), which only a fresh activation of it reaches,
 /// except those a lambda in it captures: a closure it hands to a fresh
 /// activation of itself reads the caller's.
-fn instance_summaries<R: Rt>(
-    graph: &StaticCallGraph<'_, R>,
-    ctx: &CompileCtx<R>,
+fn instance_summaries(
+    graph: &StaticCallGraph<'_>,
+    ctx: &CompileCtx,
     detail: Detail,
     roots: impl IntoIterator<Item = LambdaInstanceId>,
 ) -> LPooled<IntMap<LambdaInstanceId, Summary>> {
@@ -2021,20 +1997,20 @@ fn instance_summaries<R: Rt>(
 /// dispatches to) no summary sees. A seq's abort and its machine are
 /// ordered: the abort fails the machine's guards through its handler,
 /// which no summary sees either.
-pub(crate) fn plan_block<R: Rt>(
-    children: &[Node<R>],
+pub(crate) fn plan_block(
+    children: &[Node],
     catches: &[usize],
-    ctx: &CompileCtx<R>,
+    ctx: &CompileCtx,
 ) -> Box<[(u32, u32)]> {
     plan_block_explained(children, catches, ctx, &mut |_, _| ())
 }
 
 /// What each of `children` reads, writes and calls, its callees
 /// included, over `graph`, theirs.
-fn accesses<'a, R: Rt>(
-    children: impl Iterator<Item = &'a Node<R>>,
-    graph: &StaticCallGraph<'a, R>,
-    ctx: &CompileCtx<R>,
+fn accesses<'a>(
+    children: impl Iterator<Item = &'a Node>,
+    graph: &StaticCallGraph<'a>,
+    ctx: &CompileCtx,
     detail: Detail,
     sites: Sites,
 ) -> LPooled<Vec<Summary>> {
@@ -2057,10 +2033,10 @@ pub(crate) enum Sites {
 }
 
 /// Each of `children`'s own reads, writes and calls, and its callees.
-fn local_summaries<'a, R: Rt>(
-    children: impl Iterator<Item = &'a Node<R>>,
-    graph: &StaticCallGraph<'_, R>,
-    ctx: &CompileCtx<R>,
+fn local_summaries<'a>(
+    children: impl Iterator<Item = &'a Node>,
+    graph: &StaticCallGraph<'_>,
+    ctx: &CompileCtx,
     detail: Detail,
     sites: Sites,
 ) -> LPooled<Vec<(Summary, SmallVec<[LambdaInstanceId; 4]>)>> {
@@ -2099,7 +2075,7 @@ fn with_callees(
 /// instance holding it (an activation's call to the next one is not
 /// bound yet), and a warm start, whose callees are still imaged; and
 /// each would walk everything below it again.
-fn plan_forks<R: Rt>(graph: &StaticCallGraph<'_, R>, ctx: &CompileCtx<R>) {
+fn plan_forks(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
     let mut cx = ForkCx::new(graph, ctx);
     for (children, catches, runs) in graph.blocks.iter() {
         if runs.planned.get().is_some() {
@@ -2112,7 +2088,7 @@ fn plan_forks<R: Rt>(graph: &StaticCallGraph<'_, R>, ctx: &CompileCtx<R>) {
         let plan = plan_runs(children, catches, &accesses, &mut |_, _| ());
         let _ = runs.planned.set(plan);
     }
-    let mut kids: SmallVec<[&Node<R>; 8]> = SmallVec::new();
+    let mut kids: SmallVec<[&Node; 8]> = SmallVec::new();
     for (siblings, of) in graph.forks.iter() {
         kids.clear();
         of.collect(&mut kids);
@@ -2122,16 +2098,16 @@ fn plan_forks<R: Rt>(graph: &StaticCallGraph<'_, R>, ctx: &CompileCtx<R>) {
 
 /// The instance summaries a [`plan_forks`] computes once, at each detail
 /// it needs, and each subtree's [`Shallow`] facts it needed.
-struct ForkCx<'g, 'a, R: Rt> {
-    graph: &'g StaticCallGraph<'a, R>,
-    ctx: &'g CompileCtx<R>,
+struct ForkCx<'g, 'a> {
+    graph: &'g StaticCallGraph<'a>,
+    ctx: &'g CompileCtx,
     ids: Option<LPooled<IntMap<LambdaInstanceId, Summary>>>,
     flags: Option<LPooled<IntMap<LambdaInstanceId, Summary>>>,
     shallow: LPooled<AddrMap<Shallow>>,
 }
 
-impl<'g, 'a, R: Rt> ForkCx<'g, 'a, R> {
-    fn new(graph: &'g StaticCallGraph<'a, R>, ctx: &'g CompileCtx<R>) -> Self {
+impl<'g, 'a> ForkCx<'g, 'a> {
+    fn new(graph: &'g StaticCallGraph<'a>, ctx: &'g CompileCtx) -> Self {
         Self { graph, ctx, ids: None, flags: None, shallow: LPooled::take() }
     }
 
@@ -2148,7 +2124,7 @@ impl<'g, 'a, R: Rt> ForkCx<'g, 'a, R> {
     }
 
     /// [`independent`] over the graph's summaries.
-    fn independent(&mut self, children: &[&'a Node<R>]) -> Option<bool> {
+    fn independent(&mut self, children: &[&'a Node]) -> Option<bool> {
         if !two_work(children.iter().copied()) {
             return Some(true);
         }
@@ -2173,7 +2149,7 @@ impl<'g, 'a, R: Rt> ForkCx<'g, 'a, R> {
 
     /// The [`Shallow`] facts of the subtree `n`, its callees included,
     /// each subtree's once.
-    fn shallow_of(&mut self, n: &'a Node<R>) -> Shallow {
+    fn shallow_of(&mut self, n: &'a Node) -> Shallow {
         let key = ptr::from_ref(n) as usize;
         if let Some(s) = self.shallow.get(&key) {
             return *s;
@@ -2214,7 +2190,7 @@ impl<'g, 'a, R: Rt> ForkCx<'g, 'a, R> {
 /// ids it binds, each module's signature bindings, and each reference's
 /// cell, which a reference (and a moving place its path) publishes in
 /// the cycle it fires for a later `*r` to read.
-fn publishes<R: Rt>(n: &Node<R>, published: &mut Vars) {
+fn publishes(n: &Node, published: &mut Vars) {
     let mut refs = Refs::without_callees();
     n.refs(&mut refs);
     refs.with_bound(|id| {
@@ -2236,7 +2212,7 @@ fn publishes<R: Rt>(n: &Node<R>, published: &mut Vars) {
 /// reference's cell, and each variable a lambda captures; any other `let`
 /// is named by its scope alone, which no earlier statement or sibling is
 /// in.
-fn escaping<'a, R: Rt>(children: impl Iterator<Item = &'a Node<R>>) -> Vars {
+fn escaping<'a>(children: impl Iterator<Item = &'a Node>) -> Vars {
     let mut esc = Vars::default();
     for n in children {
         fusion::for_each_node(n, &mut |x| match x.view() {
@@ -2255,13 +2231,9 @@ fn escaping<'a, R: Rt>(children: impl Iterator<Item = &'a Node<R>>) -> Vars {
 
 /// Add to `vars` what the lambda `x` captures, those `keep` takes, or
 /// every variable where its captures are not known yet.
-fn lambda_captures<R: Rt>(
-    x: &Node<R>,
-    vars: &mut Vars,
-    keep: &mut dyn FnMut(BindId) -> bool,
-) {
+fn lambda_captures(x: &Node, vars: &mut Vars, keep: &mut dyn FnMut(BindId) -> bool) {
     let NodeView::Lambda(l) = x.view() else { return };
-    match l.def_value().downcast_ref::<LambdaDef<R>>() {
+    match l.def_value().downcast_ref::<LambdaDef>() {
         Some(def) if def.table.get().is_some() => def.captured_ids(&mut |id| {
             if keep(id) {
                 vars.ids.insert(id);
@@ -2276,10 +2248,10 @@ fn lambda_captures<R: Rt>(
 /// shows: a callee body, a collection's callback included, that makes a
 /// reference or a lambda, or a call with no static target, whose body no
 /// walk sees.
-fn hands_out_callee_binds<R: Rt>(n: &Node<R>) -> bool {
+fn hands_out_callee_binds(n: &Node) -> bool {
     let opaque =
-        |cs: &CallSite<R>| matches!(cs.resolved_apply(), None | Some(ApplyView::Opaque));
-    let makes_handles = |body: &Node<R>| {
+        |cs: &CallSite| matches!(cs.resolved_apply(), None | Some(ApplyView::Opaque));
+    let makes_handles = |body: &Node| {
         let mut any = false;
         fusion::for_each_reachable_node(body, &mut |x| {
             any |= match x.view() {
@@ -2320,9 +2292,9 @@ fn hands_out_callee_binds<R: Rt>(n: &Node<R>) -> bool {
 /// this cycle, which reaches them only next cycle: a variable they name,
 /// or through a reference or an unresolved call (`None`) one in
 /// `escaping` or one a call in `n` hands out.
-fn read_before<R: Rt>(
+fn read_before(
     reads: &Vars,
-    n: &Node<R>,
+    n: &Node,
     publishing: &Vars,
     escaping: &Vars,
 ) -> Option<Option<BindId>> {
@@ -2358,9 +2330,9 @@ fn read_before<R: Rt>(
 /// one, to ask again once it is bound. A call site decides its arguments
 /// again at each bind (`CallSite::clear_prepared_bind`), a collection its
 /// slots once they are bound to a new callback (`update_slots`).
-pub(crate) fn independent<'a, R: Rt>(
-    children: impl Iterator<Item = &'a Node<R>> + Clone,
-    ctx: &CompileCtx<R>,
+pub(crate) fn independent<'a>(
+    children: impl Iterator<Item = &'a Node> + Clone,
+    ctx: &CompileCtx,
     sites: Sites,
 ) -> Option<bool> {
     if !two_work(children.clone()) {
@@ -2391,9 +2363,8 @@ pub(crate) fn independent<'a, R: Rt>(
 /// Whether two of `children` are more than a constant or a variable
 /// read, which publish nothing and call nothing: beside at most one child
 /// that is, there is nothing to decide.
-pub(crate) fn two_work<'a, R: Rt>(children: impl Iterator<Item = &'a Node<R>>) -> bool {
-    let inert =
-        |n: &&Node<R>| matches!(n.view(), NodeView::Constant(_) | NodeView::Ref(_));
+pub(crate) fn two_work<'a>(children: impl Iterator<Item = &'a Node>) -> bool {
+    let inert = |n: &&Node| matches!(n.view(), NodeView::Constant(_) | NodeView::Ref(_));
     children.filter(|n| !inert(n)).nth(1).is_some()
 }
 
@@ -2455,8 +2426,8 @@ fn shallow_verdict(siblings: &[Shallow]) -> Option<Option<bool>> {
 // and this calls to answer dependent at the first break; give `ForkCx::independent` the
 // `Sites` and have `independent` build its graph and call it. Found by reading; not
 // run. (c-analysis-branch-07)
-fn ids_verdict<'a, R: Rt>(
-    children: impl Iterator<Item = &'a Node<R>>,
+fn ids_verdict<'a>(
+    children: impl Iterator<Item = &'a Node>,
     accesses: &[Summary],
     escaping: &Vars,
 ) -> Option<bool> {
@@ -2502,14 +2473,14 @@ fn unbound_or_dependent(unbound: bool) -> Option<bool> {
 
 /// What a fork point other than a block's runs as siblings.
 #[derive(Clone, Copy)]
-enum ForkKids<'a, R: Rt> {
-    Args(&'a CallSite<R>),
-    Nodes(&'a [Node<R>]),
-    Pair(&'a Node<R>, &'a Node<R>),
+enum ForkKids<'a> {
+    Args(&'a CallSite),
+    Nodes(&'a [Node]),
+    Pair(&'a Node, &'a Node),
 }
 
-impl<'a, R: Rt> ForkKids<'a, R> {
-    fn collect(&self, out: &mut SmallVec<[&'a Node<R>; 8]>) {
+impl<'a> ForkKids<'a> {
+    fn collect(&self, out: &mut SmallVec<[&'a Node; 8]>) {
         match *self {
             Self::Args(cs) => {
                 out.extend(cs.args.values().filter_map(|a| a.node.as_ref()))
@@ -2522,7 +2493,7 @@ impl<'a, R: Rt> ForkKids<'a, R> {
 
 /// `n` as a fork point other than a block's: its siblings verdict and
 /// the children it decides it over.
-fn fork_point<'a, R: Rt>(n: &'a Node<R>) -> Option<(&'a Siblings, ForkKids<'a, R>)> {
+fn fork_point<'a>(n: &'a Node) -> Option<(&'a Siblings, ForkKids<'a>)> {
     use NodeView as V;
     let (site, kids): (&ForkSite, _) = match n.view() {
         V::CallSite(cs) => (&cs.fork, ForkKids::Args(cs)),
@@ -2562,10 +2533,10 @@ pub(crate) enum RunBreak {
 
 /// [`plan_block`], telling `explain` each statement that starts a run
 /// after another, and why.
-pub(crate) fn plan_block_explained<R: Rt>(
-    children: &[Node<R>],
+pub(crate) fn plan_block_explained(
+    children: &[Node],
     catches: &[usize],
-    ctx: &CompileCtx<R>,
+    ctx: &CompileCtx,
     explain: &mut dyn FnMut(usize, RunBreak),
 ) -> Box<[(u32, u32)]> {
     let graph = collect_static_graph_of(children.iter());
@@ -2574,8 +2545,8 @@ pub(crate) fn plan_block_explained<R: Rt>(
 }
 
 /// The runs of `children` given what each accesses.
-fn plan_runs<R: Rt>(
-    children: &[Node<R>],
+fn plan_runs(
+    children: &[Node],
     catches: &[usize],
     accesses: &[Summary],
     explain: &mut dyn FnMut(usize, RunBreak),
@@ -2651,7 +2622,7 @@ fn plan_runs<R: Rt>(
 /// (`design/dependency_summaries.md` §3), both bindings of an interface
 /// pair being one variable. A `seqq` capture of a variable some step
 /// writes is live (§4).
-fn plan_machines<R: Rt>(graph: &StaticCallGraph<'_, R>, ctx: &CompileCtx<R>) {
+fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
     let StaticCallGraph { machines, captures, .. } = graph;
     if machines.is_empty() {
         return;
@@ -2802,7 +2773,7 @@ fn plan_machines<R: Rt>(graph: &StaticCallGraph<'_, R>, ctx: &CompileCtx<R>) {
 
 /// Whether `n` is work to run beside something else: not a constant, a
 /// variable read, a function literal or a declaration.
-fn is_work<R: Rt>(n: &Node<R>) -> bool {
+fn is_work(n: &Node) -> bool {
     let n = match n.view() {
         NodeView::Bind(b) => &b.node,
         _ => n,
@@ -2819,12 +2790,8 @@ fn is_work<R: Rt>(n: &Node<R>) -> bool {
 
 /// Whether a fork point's siblings fork: two of them are work, and they
 /// are [`independent`].
-fn forks_two<'a, R: Rt>(
-    siblings: &Siblings,
-    of: ForkKids<'a, R>,
-    ctx: &CompileCtx<R>,
-) -> bool {
-    let mut kids: SmallVec<[&Node<R>; 8]> = SmallVec::new();
+fn forks_two<'a>(siblings: &Siblings, of: ForkKids<'a>, ctx: &CompileCtx) -> bool {
+    let mut kids: SmallVec<[&Node; 8]> = SmallVec::new();
     of.collect(&mut kids);
     kids.iter().filter(|n| is_work(n)).nth(1).is_some()
         && match siblings.decided() {
@@ -2837,13 +2804,13 @@ fn forks_two<'a, R: Rt>(
 
 /// Whether a run of `runs` over `children` holds two statements that
 /// are work.
-fn runs_fork<R: Rt>(children: &[Node<R>], runs: &[(u32, u32)]) -> bool {
+fn runs_fork(children: &[Node], runs: &[(u32, u32)]) -> bool {
     runs.iter()
         .any(|&(a, z)| (a..z).filter(|i| is_work(&children[*i as usize])).count() >= 2)
 }
 
 /// The collection loop `n` is, or the one its call runs.
-fn collection_of<R: Rt>(n: &Node<R>) -> Option<&MapQBase<R>> {
+fn collection_of(n: &Node) -> Option<&MapQBase> {
     match n.view() {
         NodeView::MapQ(m) => Some(m),
         NodeView::CallSite(cs) => match cs.resolved_apply() {
@@ -2859,7 +2826,7 @@ fn collection_of<R: Rt>(n: &Node<R>) -> Option<&MapQBase<R>> {
 
 /// Whether a collection's slots may fork: two of them, which call one
 /// callback, are not known dependent.
-fn slots_fork<R: Rt>(m: &MapQBase<R>, ctx: &CompileCtx<R>) -> bool {
+fn slots_fork(m: &MapQBase, ctx: &CompileCtx) -> bool {
     let slot = &m.prototype;
     independent([slot, slot].into_iter(), ctx, Sites::Slots) != Some(false)
 }
@@ -2869,10 +2836,10 @@ fn slots_fork<R: Rt>(m: &MapQBase<R>, ctx: &CompileCtx<R>) -> bool {
 /// a `let`'s value) needs a run of two statements, and the error names
 /// why its first break was made; anything else needs a fork point with
 /// two children that are more than a constant or a variable read.
-pub(crate) fn check_parallel<R: Rt>(
+pub(crate) fn check_parallel(
     spec: &crate::expr::Expr,
-    node: &Node<R>,
-    ctx: &CompileCtx<R>,
+    node: &Node,
+    ctx: &CompileCtx,
 ) -> Result<()> {
     let mut target = node;
     loop {

@@ -1,8 +1,8 @@
 use super::GuiTestHarness;
 use crate::widgets::{Child, Children};
 use anyhow::Result;
+use graphix_compiler::rt::Ref;
 use graphix_package_core::testing::find_bind_id;
-use graphix_rt::Ref;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
 async fn fixture() -> Result<GuiTestHarness> {

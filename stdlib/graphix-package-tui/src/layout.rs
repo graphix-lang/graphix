@@ -4,8 +4,8 @@ use super::{
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use graphix_compiler::rt::{GXHandle, Ref};
 use graphix_compiler::{BindId, expr::ExprId};
-use graphix_rt::{GXHandle, Ref};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;
@@ -78,7 +78,7 @@ struct Slot {
     child: TuiW,
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Props {
         direction: Option<DirectionV>,
         flex: Option<FlexV>,

@@ -530,7 +530,7 @@ async fn a_refused_update_does_not_drop_the_rest_of_the_batch() -> Result<()> {
     use crate::widgets::{GuiWidget, IcedElement};
     use anyhow::bail;
     use graphix_compiler::expr::ExprId;
-    use graphix_rt::GXEvent;
+    use graphix_compiler::rt::GXEvent;
     use poolshark::global::GPooled;
     use tokio::sync::mpsc;
 

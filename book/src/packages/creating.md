@@ -458,7 +458,7 @@ val peak: fn(#floor: i64, v: i64) -> i64;
 ```
 
 ```rust
-use graphix_compiler::{Effect, ExecCtx, Rt};
+use graphix_compiler::{Effect, ExecCtx};
 use graphix_package_core::{CachedArgs, CachedVals, EvalCached, pack_image_state};
 use netidx_derive::Pack;
 
@@ -469,11 +469,11 @@ struct PeakEv {
 
 pack_image_state!(PeakEv);
 
-impl<R: Rt> EvalCached<R> for PeakEv {
+impl EvalCached for PeakEv {
     const NAME: &str = crate::sig::mylib_peak::NAME;
     const EFFECT: Effect = Effect::Sync;
 
-    fn eval(&mut self, _: &mut ExecCtx<'_, R>, from: &CachedVals) -> Option<Value> {
+    fn eval(&mut self, _: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         use crate::sig::mylib_peak::index as a;
         let (floor, v) = (from.get::<i64>(a::floor)?, from.get::<i64>(a::v)?);
         let peak = self.peak.map_or(v, |p| p.max(v)).max(floor);
@@ -551,19 +551,6 @@ state across cycles, or work with higher-order functions, implement the
 through a minimal one, `once`, which passes through exactly one update;
 in a package its name starts with the package's (`mylib_once`).
 
-### Generic Builtins
-
-If your builtin's type is parameterized over the runtime type `R`, use
-the `as` syntax in the builtins list:
-
-```rust
-defpackage! {
-    builtins => [
-        MyGeneric as MyGeneric<GXRt<X>>,
-    ]
-}
-```
-
 ## Custom Displays
 
 Packages can provide custom display implementations. Custom displays allow you
@@ -573,11 +560,11 @@ terminal and render a terminal UI from the returned value.
 
 ### The `CustomDisplay` Trait
 
-A custom display implements `CustomDisplay<X>`:
+A custom display implements `CustomDisplay`:
 
 ```rust
 #[async_trait]
-pub trait CustomDisplay<X: GXExt>: Any {
+pub trait CustomDisplay: Any {
     /// Called when the shell wants to return to normal display mode,
     /// or when the custom display signals stop. Free any resources here.
     async fn clear(&mut self);
@@ -633,20 +620,19 @@ Here is a minimal example that prints every update to stderr:
 
 ```rust
 use async_trait::async_trait;
-use graphix_compiler::{env::Env, expr::ExprId};
+use graphix_compiler::{env::Env, expr::ExprId, rt::CompExp};
 use graphix_package::{CustomDisplay, Stop};
-use graphix_rt::{CompExp, GXExt};
 use netidx_value::Value;
 
-struct DebugDisplay<X: GXExt> {
+struct DebugDisplay {
     // held so the shell knows the display is alive
     _stop: Stop,
     // held so the expression it displays stays in the runtime
-    _expr: CompExp<X>,
+    _expr: CompExp,
 }
 
 #[async_trait]
-impl<X: GXExt> CustomDisplay<X> for DebugDisplay<X> {
+impl CustomDisplay for DebugDisplay {
     async fn clear(&mut self) {
         eprintln!("[debug display] cleared");
     }

@@ -2,7 +2,7 @@
 //! conditions, arm dispatch, and the merge-shape protocol.
 
 use crate::{
-    BindId, Node, NodeView, Refs, Rt, Update,
+    BindId, Node, NodeView, Refs, Update,
     env::Env,
     expr::{ExprId, union_members},
     fusion::{
@@ -249,10 +249,7 @@ fn retain_read(binds: &mut SmallVec<[SelectArmBind; 8]>, reads: &Refs) {
 /// explicit type predicate is tested; a guard runs after the pattern
 /// matches with its binds in scope, and a bottom guard stops the chain;
 /// the first matching arm wins.
-pub(crate) fn emit_select_node<R: Rt>(
-    cx: &mut BodyCx,
-    sel: &Select<R>,
-) -> Result<CompiledExpr> {
+pub(crate) fn emit_select_node(cx: &mut BodyCx, sel: &Select) -> Result<CompiledExpr> {
     if sel.arms.is_empty() {
         return Err(anyhow!("emit_clif: select with no arms"));
     }
@@ -356,9 +353,9 @@ pub(super) struct ScrutDrop {
 /// adopted as an env local, the returned [`ScrutDrop`]: every
 /// terminator drops the env, and a value-position select drops it at
 /// its merge.
-pub(super) fn classify_select_scrutinee<R: Rt>(
+pub(super) fn classify_select_scrutinee(
     cx: &mut BodyCx,
-    sel: &Select<R>,
+    sel: &Select,
 ) -> Result<(SelectScrut, Type, Option<ScrutDrop>)> {
     let typ = sel.arg.node.typ();
     let scrut_typ = kernel_abi::freeze_for_abi_normalized(typ).ok_or_else(|| {
@@ -372,11 +369,11 @@ pub(super) fn classify_select_scrutinee<R: Rt>(
 /// stays a block local, dropped with the block's others. The pattern is
 /// irrefutable, so its test fails only over a bottom value, whose flags
 /// the binds already carry: they install unmasked.
-pub(super) fn emit_let_binds<R: Rt>(
+pub(super) fn emit_let_binds(
     cx: &mut BodyCx,
     pattern: &StructPatternNode,
     typ: &Type,
-    value: &Node<R>,
+    value: &Node,
     id: ExprId,
 ) -> Result<()> {
     let typ = freeze_node_typ(cx.ctx, typ)
@@ -405,9 +402,9 @@ pub(super) fn emit_composite_binds(
 
 /// [`classify_select_scrutinee`] for the value `node`, of the frozen
 /// type `scrut_typ`, of the expression `id`.
-fn classify_scrutinee<R: Rt>(
+fn classify_scrutinee(
     cx: &mut BodyCx,
-    node: &Node<R>,
+    node: &Node,
     scrut_typ: Type,
     id: ExprId,
 ) -> Result<(SelectScrut, Type, Option<ScrutDrop>)> {
@@ -1110,9 +1107,9 @@ enum Tested {
 /// block ([`emit_or_chain`]): a miss goes to `nomatch`, else binds
 /// standing placeholders; `pre` holds every alternative's test when a
 /// block dominating this one emitted them ([`emit_alt_matches`]).
-fn emit_arm_condition<R: Rt>(
+fn emit_arm_condition(
     cx: &mut BodyCx,
-    pat: &PatternNode<R>,
+    pat: &PatternNode,
     scrut: SelectScrut,
     scrut_typ: &Type,
     nomatch: Option<Block>,
@@ -1161,18 +1158,12 @@ fn emit_arm_condition<R: Rt>(
 /// nothing). `emit_miss` handles a tainted scrutinee, which makes no
 /// selection and consults no guard; `emit_undet` the undecidable
 /// outcome (a bottom consulted guard), given its STALE and MOVED bits (0 = fresh).
-pub(super) fn emit_select_arms<R: Rt>(
+pub(super) fn emit_select_arms(
     cx: &mut BodyCx,
-    sel: &Select<R>,
+    sel: &Select,
     scrut: SelectScrut,
     scrut_typ: &Type,
-    emit_arm: &mut dyn FnMut(
-        &mut BodyCx,
-        &Node<R>,
-        usize,
-        usize,
-        ClifValue,
-    ) -> Result<()>,
+    emit_arm: &mut dyn FnMut(&mut BodyCx, &Node, usize, usize, ClifValue) -> Result<()>,
     emit_miss: &mut dyn FnMut(&mut BodyCx) -> Result<()>,
     emit_undet: &mut dyn FnMut(&mut BodyCx, ClifValue) -> Result<()>,
 ) -> Result<()> {
@@ -1507,7 +1498,7 @@ pub(super) fn emit_select_arms<R: Rt>(
 /// binds and constants (comparisons, logicals, not, scalar +/-/*/neg;
 /// no div, indexing, calls or state). Such a guard is evaluated lazily
 /// in the chain instead of in the prologue.
-fn guard_is_pure_of_binds<R: Rt>(pat: &PatternNode<R>, guard: &Node<R>) -> bool {
+fn guard_is_pure_of_binds(pat: &PatternNode, guard: &Node) -> bool {
     let mut bind_ids: SmallVec<[BindId; 8]> = SmallVec::new();
     pat.structure_predicate.ids(&mut |id| bind_ids.push(id));
     let mut ok = true;
@@ -1602,9 +1593,9 @@ fn holds_what_it_meets(env: &Env, pred: &Type, scrut_typ: &Type) -> bool {
 /// Emit arm `pat`'s pattern condition against `scrut`: the type
 /// predicate (`tcond`) and the structure condition (`scond`), pushing
 /// the pattern's binds onto `binds`.
-fn emit_arm_cond<R: Rt>(
+fn emit_arm_cond(
     cx: &mut BodyCx,
-    pat: &PatternNode<R>,
+    pat: &PatternNode,
     scrut: SelectScrut,
     scrut_typ: &Type,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
@@ -1642,9 +1633,9 @@ fn emit_arm_cond<R: Rt>(
 
 /// An arm's written type test against `scrut`: `None` for an inferred
 /// predicate, or one every value of the scrutinee's type passes.
-fn emit_type_test<R: Rt>(
+fn emit_type_test(
     cx: &mut BodyCx,
-    pat: &PatternNode<R>,
+    pat: &PatternNode,
     scrut: SelectScrut,
     scrut_typ: &Type,
 ) -> Result<Option<ClifValue>> {
@@ -1659,9 +1650,9 @@ fn emit_type_test<R: Rt>(
 /// passes, or every one the arm's structure admits. Over an option or a
 /// result the success type is "not null" or "not an error", whatever it
 /// is; over anything else it is the node-walk's shape test.
-fn emit_narrowed_test<R: Rt>(
+fn emit_narrowed_test(
     cx: &mut BodyCx,
-    pat: &PatternNode<R>,
+    pat: &PatternNode,
     scrut: SelectScrut,
     scrut_typ: &Type,
 ) -> Result<Option<ClifValue>> {
@@ -1688,9 +1679,9 @@ fn emit_narrowed_test<R: Rt>(
 
 /// The test of `scrut` against an arm's type predicate: `None` where
 /// every value of the scrutinee's type passes.
-fn emit_predicate_test<R: Rt>(
+fn emit_predicate_test(
     cx: &mut BodyCx,
-    pat: &PatternNode<R>,
+    pat: &PatternNode,
     scrut: SelectScrut,
     scrut_typ: &Type,
 ) -> Result<Option<ClifValue>> {
@@ -1835,11 +1826,7 @@ fn emit_predicate_test<R: Rt>(
 /// Whether every value of the scrutinee's type passes an arm's written
 /// type test: the test holds the type, which holds no abstract type
 /// (whose test is nominal).
-fn type_test_is_trivial<R: Rt>(
-    cx: &BodyCx,
-    pat: &PatternNode<R>,
-    scrut_typ: &Type,
-) -> bool {
+fn type_test_is_trivial(cx: &BodyCx, pat: &PatternNode, scrut_typ: &Type) -> bool {
     let env = cx.ctx.type_env;
     !scrut_typ.holds_abstract(env)
         && resolve_node_typ(cx.ctx, &pat.type_predicate)
@@ -2129,9 +2116,9 @@ fn install_arm_binds(
 /// Value-position arm-body emission: widen the arm's result to the
 /// select's merge shape and jump to the merge block. `guards_stale` is
 /// the consulted guards' fold at this arm ([`CONSUMED_NONE`]).
-fn emit_select_value_arm<R: Rt>(
+fn emit_select_value_arm(
     cx: &mut BodyCx,
-    body: &Node<R>,
+    body: &Node,
     mark: usize,
     drops_from: usize,
     merge_shape: SelectMerge,
@@ -2190,9 +2177,9 @@ fn emit_select_value_arm<R: Rt>(
 }
 
 /// An ordinary arm's result widened to the select's merge shape.
-fn emit_select_arm_value<R: Rt>(
+fn emit_select_arm_value(
     cx: &mut BodyCx,
-    body: &Node<R>,
+    body: &Node,
     body_frozen: &Type,
     merge_shape: SelectMerge,
 ) -> Result<(ClifValue, ClifValue)> {
@@ -2692,9 +2679,9 @@ enum AltSource {
 /// The [`OrArm`] of the or-pattern arm `pat`, whose alternatives are
 /// `alts`: each tests against the members of the arm's predicate its
 /// structure may admit. Its written test, if any, is emitted here.
-fn or_arm<R: Rt>(
+fn or_arm(
     cx: &mut BodyCx,
-    pat: &PatternNode<R>,
+    pat: &PatternNode,
     alts: &[StructPatternNode],
     scrut: SelectScrut,
     scrut_typ: &Type,
@@ -2754,9 +2741,9 @@ fn emit_alt_match(
 
 /// Every alternative's [`AltMatch`] of the or-pattern arm `pat`, all
 /// emitted in the current block: a structure test's reads are total.
-fn emit_alt_matches<R: Rt>(
+fn emit_alt_matches(
     cx: &mut BodyCx,
-    pat: &PatternNode<R>,
+    pat: &PatternNode,
     alts: &[StructPatternNode],
     scrut: SelectScrut,
     scrut_typ: &Type,

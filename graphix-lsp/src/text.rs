@@ -1,7 +1,7 @@
 //! Source text around a position. Columns are char counts here; the
 //! LSP encoding is translated at the boundary (`crate::position`).
 
-use graphix_compiler::{SourcePosition, expr::parser::lines};
+use graphix_types::{SourcePosition, expr::parser::lines};
 use lsp_types::Position;
 use poolshark::local::LPooled;
 

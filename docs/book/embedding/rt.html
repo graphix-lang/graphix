@@ -158,36 +158,29 @@
                         <h1 id="embedded-scripting-systems"><a class="header" href="#embedded-scripting-systems">Embedded Scripting Systems</a></h1>
 <p>You can use Graphix as an embedded scripting engine in your application. For
 this application we leave the shell behind and move to the
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt"><code>graphix-rt</code></a> crate. This is a
-lower level crate that gives you a lot more control over the compiler and
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt"><code>graphix_compiler::rt</code></a> module. This is a
+lower level API that gives you a lot more control over the compiler and
 runtime.</p>
 <h2 id="tokio"><a class="header" href="#tokio">Tokio</a></h2>
-<p><code>graphix-rt</code> uses tokio internally. It runs the compiler and run loop on a
+<p><code>graphix_compiler::rt</code> uses tokio internally. It runs the compiler and run loop on a
 thread of its own, driven by your tokio runtime (on a current-thread runtime,
 in a task of it). You interface with it via a
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html"><code>GXHandle</code></a>.
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html"><code>GXHandle</code></a>.
 As a result, all operations on Graphix objects are async, and the compiler/run
 loop will run in parallel with your application. Dropping the last handle stops
 the runtime, and so does shutting your tokio runtime down, which waits for the
 runtime's thread to end.</p>
 <h2 id="setting-it-up"><a class="header" href="#setting-it-up">Setting it up</a></h2>
-<!-- CR claude for claude: [doc-drift/low] The embedding chapter never explains GXExt,
-the type parameter every handle, ShellBuilder and CustomDisplay carries (CLAUDE.md:
-embedder extensions via GXExt). Its one method, update_sources, polls the embedder's own
-async event sources between cycles, must be cancel safe, and delivers through variables
-the runtime watches (Rt::watch_var, Rt::spawn_var). Every example here uses NoExt, so an
-embedder with its own event source has nothing to go on. Add a short section with a
-minimal GXExt. Found by reading; not run. (book-modules-udt-15) -->
-<p>The shell itself is the best example of using the <code>graphix-rt</code> crate. As we get
+<p>The shell itself is the best example of using <code>graphix_compiler::rt</code>. As we get
 further into internals, the details can change more often, but in general
 getting a Graphix runtime going involves the following:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>use graphix_rt::{GXConfig, GXRt, NoExt};
+</span>use graphix_compiler::rt::{GXConfig, GXEvent, GXRt};
 use tokio::sync::mpsc;
 
-// set up an execution context using the generic runtime with no customization
-let mut ctx = GXRt::&lt;NoExt&gt;::new_state()?;
+// set up an execution context
+let mut ctx = GXRt::new_state()?;
 // ... use the context to register all your built-ins, etc
 
 // set up a channel to receive events from the RT
@@ -208,7 +201,7 @@ mpsc channel fills up.</p>
 <h2 id="compiling-code-getting-results"><a class="header" href="#compiling-code-getting-results">Compiling Code, Getting Results</a></h2>
 <p>Once setup is complete, lets compile some code and get some results! To compile
 code we call
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.compile"><code>compile</code></a>
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.compile"><code>compile</code></a>
 on the handle. This results in one or more toplevel expressions and a copy of
 the environment (or a compile error).</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -225,16 +218,16 @@ let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is de
 let mut env = handle.get_env().await?;
 for ev in batch.drain(..) {
     match ev {
-        graphix_rt::GXEvent::Updated(id, v) if id == e.id =&gt; println!("2 + 2 = {v}"),
-        graphix_rt::GXEvent::Env(e) =&gt; env = e,
+        GXEvent::Updated(id, v) if id == e.id =&gt; println!("2 + 2 = {v}"),
+        GXEvent::Env(e) =&gt; env = e,
         _ =&gt; ()
     }
 }
 <span class="boring">}</span></code></pre></pre>
 <h2 id="refs-and-trefs-depending-on-graphix-variables"><a class="header" href="#refs-and-trefs-depending-on-graphix-variables">Refs and TRefs, Depending on Graphix Variables</a></h2>
 <p>If you want to be notified when a variable in Graphix updates you can register a
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.Ref.html"><code>Ref</code></a>, or a
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.TRef.html"><code>TRef</code></a> if you
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Ref.html"><code>Ref</code></a>, or a
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.TRef.html"><code>TRef</code></a> if you
 have a corresponding Rust type that implements
 <a href="https://docs.rs/netidx-value/latest/netidx_value/trait.FromValue.html"><code>FromValue</code></a>.
 There are two ways to get a ref, by id and by name. By id is probably the most
@@ -281,12 +274,12 @@ if let Some(v) = &amp;r.last {
 let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is dead"))?;
 for ev in batch.drain(..) {
     match ev {
-        graphix_rt::GXEvent::Updated(id, v) =&gt; {
+        GXEvent::Updated(id, v) =&gt; {
             if let Some(v) = r.update(id, &amp;v) {
                 println!("current value {v}")
             }
         },
-        graphix_rt::GXEvent::Env(_) | graphix_rt::GXEvent::Idle =&gt; ()
+        GXEvent::Env(_) | GXEvent::Idle =&gt; ()
     }
 }
 <span class="boring">}</span></code></pre></pre>
@@ -307,7 +300,7 @@ for ev in batch.drain(..) {
 <h2 id="knowing-when-the-runtime-is-idle"><a class="header" href="#knowing-when-the-runtime-is-idle">Knowing When the Runtime Is Idle</a></h2>
 <p>An embedder that sends the program some input (a ref set, a call) and
 wants to know when everything that input caused has arrived calls
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.notify_idle"><code>notify_idle</code></a>.
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.notify_idle"><code>notify_idle</code></a>.
 The next time the runtime has no cycle ready it sends <code>GXEvent::Idle</code>
 on the channel, after every update of the cycles before it, so the
 updates read before the <code>Idle</code> are all the input caused. Several
@@ -322,20 +315,20 @@ handle.notify_idle()?;
     let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is dead"))?;
     for ev in batch.drain(..) {
         match ev {
-            graphix_rt::GXEvent::Updated(id, v) =&gt; println!("{id:?} = {v}"),
-            graphix_rt::GXEvent::Env(e) =&gt; env = e,
-            graphix_rt::GXEvent::Idle =&gt; break 'idle,
+            GXEvent::Updated(id, v) =&gt; println!("{id:?} = {v}"),
+            GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Idle =&gt; break 'idle,
         }
     }
 }
 <span class="boring">}</span></code></pre></pre>
-<p><a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.wait_idle"><code>wait_idle</code></a>
+<p><a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.wait_idle"><code>wait_idle</code></a>
 answers the same question as a future: when it returns, the updates
 are on the channel, still to be read.</p>
 <h2 id="calling-graphix-functions"><a class="header" href="#calling-graphix-functions">Calling Graphix Functions</a></h2>
 <p>A function is called through a call site the runtime compiles for it,
-a <a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.Callable.html"><code>Callable</code></a>.
-<a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.GXHandle.html#method.compile_callable"><code>compile_callable</code></a>
+a <a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Callable.html"><code>Callable</code></a>.
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXHandle.html#method.compile_callable"><code>compile_callable</code></a>
 takes the function as a <code>Value</code>: one an expression returned, or a
 variable's value. To call a function by name, take its value through a
 ref first:</p>
@@ -349,7 +342,7 @@ ref first:</p>
 let sum = r.last.clone().ok_or_else(|| anyhow::anyhow!("sum has no value yet"))?;
 let f = handle.compile_callable(sum).await?;
 <span class="boring">}</span></code></pre></pre>
-<p><a href="https://docs.rs/graphix-rt/latest/graphix_rt/struct.Callable.html#method.call_answered"><code>call_answered</code></a>
+<p><a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Callable.html#method.call_answered"><code>call_answered</code></a>
 calls it, and its return value arrives on the channel under the
 callable's <code>answer</code> id:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -361,11 +354,11 @@ callable's <code>answer</code> id:</p>
     let mut batch = rx.recv().await.ok_or_else(|| anyhow::anyhow!("the runtime is dead"))?;
     for ev in batch.drain(..) {
         match ev {
-            graphix_rt::GXEvent::Updated(id, v) if id == f.answer =&gt; {
+            GXEvent::Updated(id, v) if id == f.answer =&gt; {
                 println!("sum returned {v}");
                 break 'answer;
             }
-            graphix_rt::GXEvent::Env(e) =&gt; env = e,
+            GXEvent::Env(e) =&gt; env = e,
             _ =&gt; (),
         }
     }

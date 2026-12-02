@@ -9,7 +9,7 @@
 // placeholders. Rewrite the list from the file's functions. Found by reading; not run.
 // (f-nodes-scalar-06)
 use crate::{
-    BindId, Node, NodeView, Rt,
+    BindId, Node, NodeView,
     expr::{Expr, ExprId},
     fusion::{
         kernel_abi::{self, AbiKind, PrimType},
@@ -116,9 +116,9 @@ pub(crate) fn emit_const_node(
 /// compile-time constant is built here and emitted as an interned Value
 /// constant; otherwise its keys and values, alternating, go into a value
 /// buf that `graphix_map_finalize` turns into the map.
-pub(crate) fn emit_map_new_node<R: Rt>(
+pub(crate) fn emit_map_new_node(
     cx: &mut BodyCx,
-    entries: &[Node<R>],
+    entries: &[Node],
     typ: &Type,
 ) -> Result<CompiledExpr> {
     if let Some(v) = lowering::const_map(entries) {
@@ -277,13 +277,13 @@ fn widen_to_declared_repr(
 /// Arithmetic: `compile_bin` on register scalars with the integer
 /// div/mod guard; a numeric type with no register form (a decimal, a
 /// varint) through the Value helpers.
-pub(crate) fn emit_arith_node<R: Rt>(
+pub(crate) fn emit_arith_node(
     cx: &mut BodyCx,
     op: ArithOp,
     spec: &Expr,
     out_typ: &Type,
-    lhs: &Node<R>,
-    rhs: &Node<R>,
+    lhs: &Node,
+    rhs: &Node,
 ) -> Result<CompiledExpr> {
     if cx.node_kind(lhs.typ()) == Some(AbiKind::Value) {
         return emit_value_arith_node(cx, op, false, lhs, rhs);
@@ -411,10 +411,7 @@ struct ValueOperand {
     owned: Option<LocalKind>,
 }
 
-fn emit_value_operand_node<R: Rt>(
-    cx: &mut BodyCx,
-    node: &Node<R>,
-) -> Result<ValueOperand> {
+fn emit_value_operand_node(cx: &mut BodyCx, node: &Node) -> Result<ValueOperand> {
     let kind = cx.node_kind(node.typ());
     let cv = match kind {
         Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value) => {
@@ -436,10 +433,10 @@ fn emit_value_operand_node<R: Rt>(
 
 /// Two operands for a borrowing helper, the first held while the
 /// second emits, so a pending exit there frees it.
-fn emit_value_pair<R: Rt>(
+fn emit_value_pair(
     cx: &mut BodyCx,
-    lhs: &Node<R>,
-    rhs: &Node<R>,
+    lhs: &Node,
+    rhs: &Node,
 ) -> Result<(ValueOperand, ValueOperand)> {
     let l = emit_value_operand_node(cx, lhs)?;
     let r = with_held(cx, l, |cx| emit_value_operand_node(cx, rhs))?;
@@ -484,11 +481,11 @@ fn drop_operands(cx: &mut BodyCx, ops: &[ValueOperand]) -> Result<()> {
 // fallback for shapes that neither `int_arith` nor `decimal_checked` take. A reader
 // checking parity against `Value::checked_*` checks the wrong function. Name
 // `node::op::arith` as the shared core. Found by reading; not run. (f-nodes-scalar-02)
-pub(crate) fn emit_checked_arith_node<R: Rt>(
+pub(crate) fn emit_checked_arith_node(
     cx: &mut BodyCx,
     op: ArithOp,
-    lhs: &Node<R>,
-    rhs: &Node<R>,
+    lhs: &Node,
+    rhs: &Node,
 ) -> Result<CompiledExpr> {
     match (cx.node_kind(lhs.typ()), cx.node_kind(rhs.typ())) {
         (Some(AbiKind::Scalar(p)), Some(AbiKind::Scalar(q)))
@@ -513,12 +510,12 @@ pub(crate) fn emit_checked_arith_node<R: Rt>(
 /// [`emit_checked_arith_node`] over two integers of `prim`: the operation
 /// and whether it fails (an overflow, a zero divisor, `MIN / -1`) in
 /// plain instructions every host lowers.
-fn emit_checked_int_arith<R: Rt>(
+fn emit_checked_int_arith(
     cx: &mut BodyCx,
     op: ArithOp,
     prim: PrimType,
-    lhs: &Node<R>,
-    rhs: &Node<R>,
+    lhs: &Node,
+    rhs: &Node,
 ) -> Result<CompiledExpr> {
     let lcv = lhs.emit_clif(cx)?;
     let rcv = rhs.emit_clif(cx)?;
@@ -630,12 +627,12 @@ fn emit_checked_int_arith<R: Rt>(
 }
 
 /// `lhs op rhs` through the Value helpers, which borrow both operands.
-fn emit_value_arith_node<R: Rt>(
+fn emit_value_arith_node(
     cx: &mut BodyCx,
     op: ArithOp,
     checked: bool,
-    lhs: &Node<R>,
-    rhs: &Node<R>,
+    lhs: &Node,
+    rhs: &Node,
 ) -> Result<CompiledExpr> {
     let (l, r) = emit_value_pair(cx, lhs, rhs)?;
     let helper = match (op, checked) {
@@ -661,11 +658,11 @@ fn emit_value_arith_node<R: Rt>(
 /// Comparison: `compile_cmp` on scalar operands; on others, `==`/`!=`
 /// by `Value` equality and the orderings by the total order of values,
 /// through helpers that borrow both operands.
-pub(crate) fn emit_cmp_node<R: Rt>(
+pub(crate) fn emit_cmp_node(
     cx: &mut BodyCx,
     op: CmpOp,
-    lhs: &Node<R>,
-    rhs: &Node<R>,
+    lhs: &Node,
+    rhs: &Node,
 ) -> Result<CompiledExpr> {
     if [lhs.typ(), rhs.typ()].iter().any(|t| match op {
         CmpOp::Eq | CmpOp::Ne => t.compares_refs(cx.ctx.type_env),
@@ -729,11 +726,11 @@ pub(crate) fn emit_cmp_node<R: Rt>(
 
 /// Strict `band`/`bor`: both operands always evaluated, like the
 /// node-walk's `bool_op!`.
-pub(crate) fn emit_bool_node<R: Rt>(
+pub(crate) fn emit_bool_node(
     cx: &mut BodyCx,
     op: BoolOp,
-    lhs: &Node<R>,
-    rhs: &Node<R>,
+    lhs: &Node,
+    rhs: &Node,
 ) -> Result<CompiledExpr> {
     let lcv = lhs.emit_clif(cx)?;
     let rcv = rhs.emit_clif(cx)?;
@@ -747,10 +744,7 @@ pub(crate) fn emit_bool_node<R: Rt>(
 }
 
 /// Logical NOT.
-pub(crate) fn emit_not_node<R: Rt>(
-    cx: &mut BodyCx,
-    inner: &Node<R>,
-) -> Result<CompiledExpr> {
+pub(crate) fn emit_not_node(cx: &mut BodyCx, inner: &Node) -> Result<CompiledExpr> {
     let cv = inner.emit_clif(cx)?;
     let one = cx.b.ins().iconst(types::I8, 1);
     let value = cx.b.ins().bxor(cv.payload, one);
@@ -760,9 +754,9 @@ pub(crate) fn emit_not_node<R: Rt>(
 }
 
 /// `-x` on a register scalar or a borrowed Value.
-pub(crate) fn emit_neg_node<R: Rt>(
+pub(crate) fn emit_neg_node(
     cx: &mut BodyCx,
-    inner: &Node<R>,
+    inner: &Node,
     out_typ: &Type,
 ) -> Result<CompiledExpr> {
     let Some(prim) = freeze_node_typ(cx.ctx, inner.typ())
@@ -789,9 +783,9 @@ pub(crate) fn emit_neg_node<R: Rt>(
 }
 
 /// `cast<T>(x)`.
-pub(crate) fn emit_cast_node<R: Rt>(
+pub(crate) fn emit_cast_node(
     cx: &mut BodyCx,
-    inner: &Node<R>,
+    inner: &Node,
     target: &Type,
     expr_id: ExprId,
 ) -> Result<CompiledExpr> {
@@ -825,9 +819,9 @@ pub(crate) fn emit_cast_node<R: Rt>(
 /// `String` (string parts consumed, scalars Display-rendered, any other
 /// part rendered at its type `typs[i]` as the node-walk renders it) and
 /// finalize to an owned ArcStr.
-pub(crate) fn emit_string_interpolate_node<R: Rt>(
+pub(crate) fn emit_string_interpolate_node(
     cx: &mut BodyCx,
-    args: &[Node<R>],
+    args: &[Node],
     typs: &[Type],
 ) -> Result<CompiledExpr> {
     let call = cx.call_helper("graphix_string_buf_new", &[])?;
@@ -878,9 +872,9 @@ pub(crate) fn emit_string_interpolate_node<R: Rt>(
 /// consuming helper. A scalar widens its payload (its disc is already
 /// the Value disc); String/composite bits are already the Value payload
 /// word, so only the disc is minted with the source's flags folded on.
-pub(crate) fn emit_owned_value_operand_node<R: Rt>(
+pub(crate) fn emit_owned_value_operand_node(
     cx: &mut BodyCx,
-    node: &Node<R>,
+    node: &Node,
 ) -> Result<CompiledExpr> {
     // Normalized: a select's type is its raw arm union, its emission
     // follows the normalized one.
@@ -1008,10 +1002,10 @@ pub(crate) fn call_result_needs_value_widening(
 
 /// Compile one producer field and push it into `buf`
 /// ([`scaffold::push_field`]); returns the field's disc.
-fn emit_push_field_node<R: Rt>(
+fn emit_push_field_node(
     cx: &mut BodyCx,
     buf: ClifValue,
-    field: &Node<R>,
+    field: &Node,
 ) -> Result<ClifValue> {
     let typ = freeze_node_typ(cx.ctx, field.typ()).ok_or_else(|| {
         anyhow!("emit_clif: producer field of type {} — not representable", field.typ())
@@ -1023,9 +1017,9 @@ fn emit_push_field_node<R: Rt>(
 
 /// Emit `fields` into a fresh registered value buf; returns the buf
 /// and the fields' discs.
-fn emit_fields_into_buf<R: Rt>(
+fn emit_fields_into_buf(
     cx: &mut BodyCx,
-    fields: &[Node<R>],
+    fields: &[Node],
 ) -> Result<(ClifValue, SmallVec<[ClifValue; 8]>)> {
     let cap = cx.b.ins().iconst(types::I64, fields.len() as i64);
     let buf = open_value_buf(cx, cap)?;
@@ -1053,9 +1047,9 @@ fn producer_disc(
 
 /// `[<a, b, c>]`: the elements are pushed into a value buf that
 /// `graphix_list_finalize` turns into the list.
-pub(crate) fn emit_list_new_node<R: Rt>(
+pub(crate) fn emit_list_new_node(
     cx: &mut BodyCx,
-    fields: &[Node<R>],
+    fields: &[Node],
 ) -> Result<CompiledExpr> {
     let (buf, field_discs) = emit_fields_into_buf(cx, fields)?;
     close_buf(cx);
@@ -1079,10 +1073,10 @@ pub(super) fn push_marker(
 
 /// Tuple literal (`kind` is the tuple marker) or array literal (none):
 /// push each field, finalize into an owned ValArray.
-pub(crate) fn emit_seq_new_node<R: Rt>(
+pub(crate) fn emit_seq_new_node(
     cx: &mut BodyCx,
     kind: Option<rep::Kind>,
-    fields: &[Node<R>],
+    fields: &[Node],
 ) -> Result<CompiledExpr> {
     let cap =
         cx.b.ins().iconst(types::I64, (fields.len() + kind.is_some() as usize) as i64);
@@ -1120,15 +1114,15 @@ fn push_struct_pair(
 
 /// Struct literal: an outer ValArray of `[name, value]` pairs sorted by
 /// name (the canonical struct layout).
-pub(crate) fn emit_struct_new_node<R: Rt>(
+pub(crate) fn emit_struct_new_node(
     cx: &mut BodyCx,
     names: &[ArcStr],
-    fields: &[Node<R>],
+    fields: &[Node],
 ) -> Result<CompiledExpr> {
     if names.len() != fields.len() {
         return Err(anyhow!("emit_clif: struct literal name/field arity mismatch"));
     }
-    let mut indexed: SmallVec<[(&ArcStr, &Node<R>); 8]> =
+    let mut indexed: SmallVec<[(&ArcStr, &Node); 8]> =
         names.iter().zip(fields.iter()).collect();
     indexed.sort_by(|a, b| a.0.cmp(b.0));
     let cap = cx.b.ins().iconst(types::I64, indexed.len() as i64 + 1);
@@ -1153,10 +1147,10 @@ pub(crate) fn emit_struct_new_node<R: Rt>(
 /// replacement. `Replace.index` is the field's sorted position. The bufs
 /// and an owned source are registered for pending-exit cleanup so a
 /// may-bottom replacement does not leak them.
-pub(crate) fn emit_struct_with_node<R: Rt>(
+pub(crate) fn emit_struct_with_node(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    replace: &[crate::node::data::Replace<R>],
+    source: &Node,
+    replace: &[crate::node::data::Replace],
 ) -> Result<CompiledExpr> {
     // Cloned out of the deref before emitting (lock discipline).
     let fields: poolshark::local::LPooled<Vec<(ArcStr, Type)>> =
@@ -1212,10 +1206,10 @@ pub(crate) fn emit_struct_with_node<R: Rt>(
 
 /// Variant constructor: `[marker, tag, p0, ...]`. With no payload it is
 /// a constant and fires at init only; else iff any payload fired.
-pub(crate) fn emit_variant_new_node<R: Rt>(
+pub(crate) fn emit_variant_new_node(
     cx: &mut BodyCx,
     tag: &ArcStr,
-    payloads: &[Node<R>],
+    payloads: &[Node],
 ) -> Result<CompiledExpr> {
     let tag_ptr = cx.interned_str(tag)?;
     let cap = cx.b.ins().iconst(types::I64, (payloads.len() + 2) as i64);
@@ -1232,9 +1226,9 @@ pub(crate) fn emit_variant_new_node<R: Rt>(
     Ok(CompiledExpr::new(disc, bits))
 }
 
-fn emit_accessor_source_node<R: Rt>(
+fn emit_accessor_source_node(
     cx: &mut BodyCx,
-    source: &Node<R>,
+    source: &Node,
     want: AbiKind,
 ) -> Result<ArraySrc> {
     // CR claude for claude: [perf/medium] A field read or functional update over a
@@ -1304,9 +1298,9 @@ pub(super) fn emit_bottom_placeholder_of_kind(
 /// `never(args)` as a value of ABI kind `kind`: its arguments run and
 /// are discarded, and it is a STALE bottom, so its fire is the
 /// enclosing select's scrutinee and consulted guards alone.
-pub(super) fn emit_never<R: Rt>(
+pub(super) fn emit_never(
     cx: &mut BodyCx,
-    args: &[Node<R>],
+    args: &[Node],
     kind: AbiKind,
 ) -> Result<CompiledExpr> {
     let cv = emit_bottom_of_kind(cx, kind)?;
@@ -1389,11 +1383,11 @@ pub(super) fn emit_taint_guarded_read(
 }
 
 /// `T(v)`: box an owned Value operand with the abstract type's tag.
-pub(crate) fn emit_construct_node<R: Rt>(
+pub(crate) fn emit_construct_node(
     cx: &mut BodyCx,
     typ: &Type,
     name: &ArcStr,
-    arg: &Node<R>,
+    arg: &Node,
 ) -> Result<CompiledExpr> {
     let cv = emit_owned_value_operand_node(cx, arg)?;
     // the type as Construct::update stores it: its params frozen
@@ -1412,9 +1406,9 @@ pub(crate) fn emit_construct_node<R: Rt>(
 /// `x.0` on a Graphix-minted abstract value: a taint-guarded read of the
 /// payload, of type `rep`, at the shape `rep` freezes to, that borrows the
 /// source and returns an owned clone.
-pub(crate) fn emit_abstract_ref_node<R: Rt>(
+pub(crate) fn emit_abstract_ref_node(
     cx: &mut BodyCx,
-    source: &Node<R>,
+    source: &Node,
     rep: &Type,
 ) -> Result<CompiledExpr> {
     let rep = freeze_node_typ(cx.ctx, rep).ok_or_else(|| {
@@ -1451,9 +1445,9 @@ pub(crate) enum FieldOf {
 
 /// `t.<idx>` and `s.field`: a field read of a tuple or a struct, at the
 /// shape the field's type `elem_typ` freezes to.
-pub(crate) fn emit_field_ref_node<R: Rt>(
+pub(crate) fn emit_field_ref_node(
     cx: &mut BodyCx,
-    source: &Node<R>,
+    source: &Node,
     idx: usize,
     elem_typ: &Type,
     of: FieldOf,
@@ -1488,10 +1482,10 @@ pub(crate) fn emit_field_ref_node<R: Rt>(
 /// `a[i]` / `bytes[i]`: always `Nullable<elem>` (out-of-bounds is the
 /// `ArrayIndexError` Value) via the bounds-checked helpers the
 /// node-walk shares.
-pub(crate) fn emit_array_ref_node<R: Rt>(
+pub(crate) fn emit_array_ref_node(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    idx: &Node<R>,
+    source: &Node,
+    idx: &Node,
 ) -> Result<CompiledExpr> {
     // CR claude for claude: [perf/low] A z32/z64/v32/v64 index has no PrimType, so this
     // refuses it as 'index of non-integer type z64', and emit_array_slice_node refuses
@@ -1548,10 +1542,10 @@ pub(crate) fn emit_array_ref_node<R: Rt>(
 
 /// `m{key}`: `graphix_map_ref` borrows both operands, shares
 /// `node::map::map_get` and returns `Nullable<V>`.
-pub(crate) fn emit_map_ref_node<R: Rt>(
+pub(crate) fn emit_map_ref_node(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    key: &Node<R>,
+    source: &Node,
+    key: &Node,
 ) -> Result<CompiledExpr> {
     if !lowering::is_map(source.typ()) {
         return Err(anyhow!(
@@ -1577,11 +1571,11 @@ pub(crate) fn emit_map_ref_node<R: Rt>(
 /// `a[i..j]` — the source as a Value the helper borrows, present bounds as integer scalars with a flag bit each, absent
 /// bounds pass 0 with the bit cleared. Result is `Nullable<source>`
 /// (shared `node::array::array_slice` semantics).
-pub(crate) fn emit_array_slice_node<R: Rt>(
+pub(crate) fn emit_array_slice_node(
     cx: &mut BodyCx,
-    source: &Node<R>,
-    start: Option<&Node<R>>,
-    end: Option<&Node<R>>,
+    source: &Node,
+    start: Option<&Node>,
+    end: Option<&Node>,
 ) -> Result<CompiledExpr> {
     if !(cx.node_kind(source.typ()) == Some(AbiKind::Array)
         || lowering::is_bytes(source.typ()))
@@ -1595,7 +1589,7 @@ pub(crate) fn emit_array_slice_node<R: Rt>(
     let scv = src.cv;
     let mut taint_discs: SmallVec<[ClifValue; 8]> = smallvec![scv.disc];
     let emit_bound = |cx: &mut BodyCx,
-                      n: Option<&Node<R>>,
+                      n: Option<&Node>,
                       flag: i64,
                       flags: &mut i64,
                       taint: &mut SmallVec<[ClifValue; 8]>|
@@ -1648,8 +1642,8 @@ pub(crate) fn emit_array_slice_node<R: Rt>(
 // guarded unless the dividend is a constant other than `prim.signed_int_min()`, and
 // anything else is not. The three helpers go. Found by reading; not run.
 // (f-nodes-scalar-03)
-fn node_int_div_may_bottom<R: Rt>(lhs: &Node<R>, rhs: &Node<R>) -> bool {
-    fn const_value<'a, R: Rt>(n: &'a Node<R>) -> Option<&'a Value> {
+fn node_int_div_may_bottom(lhs: &Node, rhs: &Node) -> bool {
+    fn const_value<'a>(n: &'a Node) -> Option<&'a Value> {
         match n.view() {
             NodeView::Constant(c) => Some(&c.value),
             NodeView::ExplicitParens(p) => const_value(&p.n),

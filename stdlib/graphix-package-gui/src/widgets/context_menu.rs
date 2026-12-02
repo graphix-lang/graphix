@@ -5,7 +5,7 @@ use super::{
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::GXHandle;
+use graphix_compiler::rt::GXHandle;
 use netidx::publisher::Value;
 
 pub(crate) struct ContextMenuW {

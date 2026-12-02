@@ -524,7 +524,6 @@ run!(place_index_is_an_integer, PLACE_INDEX_IS_AN_INTEGER, |v: Result<&Value>| {
 /// A composed place's cell, which an embedder reads, holds its element.
 #[tokio::test(flavor = "current_thread")]
 async fn place_through_deref_mirror() -> Result<()> {
-    use graphix_compiler::Rt;
     use graphix_package_core::testing::{
         compile_result, fixture_runtime, next_update, result_source,
     };
@@ -620,8 +619,7 @@ run!(place_payload, PLACE_PAYLOAD, prints("[[i64:5, i64:1], i64:7, i64:8, i64:7,
 /// reads, bottom.
 #[tokio::test(flavor = "current_thread")]
 async fn place_root_bottom_mirror() -> Result<()> {
-    use graphix_compiler::Rt;
-    use graphix_rt::GXEvent;
+    use graphix_compiler::rt::GXEvent;
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let ctx = crate::init(tx).await?;
     let compiled = ctx

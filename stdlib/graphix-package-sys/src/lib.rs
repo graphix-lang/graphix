@@ -6,12 +6,11 @@ use arcstr::ArcStr;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use compact_str::CompactString;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Rt, Scope, TagValue, effects::Effect,
+    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue, effects::Effect,
     expr::ExprId, image::ImageBuf, typ::FnType,
 };
 use graphix_derive::builtin;
 use graphix_package_core::{CachedVals, ProgramArgs, seam_tick};
-use graphix_rt::GXRt;
 use netidx_core::pack::{Pack, PackError};
 use netidx_derive::{FromValue, IntoValue};
 use netidx_value::{FromValue, PBytes, Value};
@@ -1206,36 +1205,36 @@ dirs_mod::born_builtin!(Args, sys_args, |ctx| {
 #[derive(Debug)]
 pub(crate) struct Exit;
 
-impl<R: Rt> BuiltIn<R> for Exit {
+impl BuiltIn for Exit {
     const EFFECT: Effect = Effect::Io(None);
     const NAME: &str = crate::sig::sys_exit::NAME;
 
     fn init<'a, 'b, 'c, 'd>(
-        _ctx: &'a mut CompileCtx<R>,
+        _ctx: &'a mut CompileCtx,
         _typ: &'a FnType,
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
-        _from: &'c [Node<R>],
+        _from: &'c [Node],
         _top_id: ExprId,
-    ) -> anyhow::Result<Box<dyn Apply<R>>> {
+    ) -> anyhow::Result<Box<dyn Apply>> {
         Ok(Box::new(Self))
     }
 
     fn image_decode(
-        _ctx: &mut ExecCtx<'_, R>,
-        _from: &[Node<R>],
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
         _buf: &mut &[u8],
-    ) -> Result<Box<dyn Apply<R>>, PackError> {
+    ) -> Result<Box<dyn Apply>, PackError> {
         Ok(Box::new(Self))
     }
 }
 
-impl<R: Rt> Apply<R> for Exit {
+impl Apply for Exit {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         if let Some(Value::I64(code)) = from
             .get_mut(crate::sig::sys_exit::index::code)
             .and_then(|n| seam_tick(n.update(ctx)))
@@ -1256,9 +1255,9 @@ impl<R: Rt> Apply<R> for Exit {
         TagValue::phantom_ref()
     }
 
-    fn delete(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn sleep(&mut self, _ctx: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 }
 
 // CR claude for eric: [structure/medium] An embedder confines a script only by the set
@@ -1339,7 +1338,7 @@ graphix_derive::defpackage! {
         io::IoStdout,
         io::IoStderr,
         tcp::sys_tcp_connect,
-        tcp::TcpServe as tcp::TcpServe<GXRt>,
+        tcp::TcpServe,
         tcp::sys_tcp_server_addr,
         tcp::sys_tcp_shutdown,
         tcp::sys_tcp_peer_addr,
@@ -1358,8 +1357,8 @@ graphix_derive::defpackage! {
         net::AbortCall,
         net::List,
         net::ListTable,
-        net::Publish as net::Publish<GXRt>,
-        net::PublishRpc as net::PublishRpc<GXRt>,
+        net::Publish,
+        net::PublishRpc,
         time::AfterIdle,
         time::Timer,
         time::Now,

@@ -3,7 +3,7 @@ use crate::{theme::GraphixTheme, types::LengthV};
 use anyhow::{Context, Result};
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{CallableId, GXHandle};
+use graphix_compiler::rt::{CallableId, GXHandle};
 use iced_core::{
     Clipboard, Element, Event, Length, Rectangle, Shell, Size, Vector, Widget,
     keyboard::{self, Key, Modifiers, key::Named},
@@ -42,7 +42,7 @@ macro_rules! slider_dim_set {
 macro_rules! slider_widget {
     ($name:ident, $props:ident, $label:literal, $Widget:ident,
      $dim1:ident: $kind1:tt, $dim2:ident: $kind2:tt) => {
-        graphix_rt::props! {
+        graphix_compiler::rt::props! {
             struct $props {
                 disabled: bool,
                 max: f64,

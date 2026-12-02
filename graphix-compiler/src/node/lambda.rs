@@ -12,8 +12,8 @@ use super::{
 use crate::SourcePosition;
 use crate::{
     AddrSet, Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, InitFn,
-    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Rt, Scope, TagValue, Update,
-    bailat, dbgenv,
+    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, Update, bailat,
+    dbgenv,
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::{Bind, Env, Lexical},
     explain::{Because, Explain},
@@ -265,8 +265,8 @@ impl DefTable {
     /// a name up by a scope only this check had (an image relocates the
     /// ids a block's scope is named by, never the names). The body's own
     /// binds are in `checked`, the check's environment.
-    fn record<R: Rt>(
-        body: &Node<R>,
+    fn record(
+        body: &Node,
         formals: &[StructPatternNode],
         def_env: &Lexical,
         checked: &Env,
@@ -326,12 +326,7 @@ impl DefTable {
     /// The rows of the definition's labeled defaults as its check
     /// compiled them: a call's bind types its default from them, as an
     /// instance types its body.
-    fn record_defaults<R: Rt>(
-        &mut self,
-        defaults: &[Node<R>],
-        def_env: &Lexical,
-        checked: &Env,
-    ) {
+    fn record_defaults(&mut self, defaults: &[Node], def_env: &Lexical, checked: &Env) {
         let mut ids: LPooled<AHashSet<ExprId>> = LPooled::take();
         for n in defaults {
             self.add_rows(n, checked, &mut |n| {
@@ -346,12 +341,7 @@ impl DefTable {
 
     /// A row for each node of the tree at `root`, `visit`ing each; an id
     /// two nodes share has none.
-    fn add_rows<R: Rt>(
-        &mut self,
-        root: &Node<R>,
-        checked: &Env,
-        visit: &mut impl FnMut(&Node<R>),
-    ) {
+    fn add_rows(&mut self, root: &Node, checked: &Env, visit: &mut impl FnMut(&Node)) {
         let mut shared: LPooled<AHashSet<ExprId>> = LPooled::take();
         fusion::for_each_node(root, &mut |n| {
             visit(n);
@@ -370,7 +360,7 @@ impl DefTable {
                     }
                 }
                 NodeView::Lambda(l) => {
-                    let def = l.def_value().downcast_ref::<LambdaDef<R>>();
+                    let def = l.def_value().downcast_ref::<LambdaDef>();
                     if let Some(t) = def.and_then(|d| d.table.get()) {
                         self.lambdas.insert(id, t.table.clone());
                     }
@@ -654,8 +644,8 @@ pub struct InstanceTypes {
 /// instance's type: a scheme's cells, or where no check made `def` generic
 /// the cells a definition owns ([`bounds::instance_of_owned`]). `None`
 /// when the instance's signature does not hold the definition's.
-fn instance_cells<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn instance_cells(
+    ctx: &CompileCtx,
     def: &FnType,
     instance: &FnType,
     leaves: &[ArcStr],
@@ -675,9 +665,9 @@ impl InstanceTypes {
     /// check recorded them, each open cell its definition owns copied.
     /// Where the check was by bounds they are the scheme's, and the
     /// default's are those of the instance `site` calls.
-    pub(crate) fn of_default<R: Rt>(
-        ctx: &CompileCtx<R>,
-        def: &LambdaDef<R>,
+    pub(crate) fn of_default(
+        ctx: &CompileCtx,
+        def: &LambdaDef,
         name: &ArcStr,
         root: ExprId,
         site: Option<&FnType>,
@@ -702,8 +692,8 @@ impl InstanceTypes {
 
     /// `None` when the instance's signature does not hold the
     /// definition's: a type-system bug, which `instance_types` refuses.
-    fn new<R: Rt>(
-        ctx: &CompileCtx<R>,
+    fn new(
+        ctx: &CompileCtx,
         tables: Tables,
         def: &FnType,
         instance: &FnType,
@@ -773,9 +763,9 @@ impl InstanceTypes {
     /// instance's knowledge stands where either holds the other, and the
     /// instance is refused where a closed born type and a closed row are
     /// disjoint.
-    pub(crate) fn settle<R: Rt>(
+    pub(crate) fn settle(
         &mut self,
-        ctx: &CompileCtx<R>,
+        ctx: &CompileCtx,
         spec: &Expr,
         typ: &Type,
     ) -> Result<bool> {
@@ -966,11 +956,7 @@ pub struct BodyShared {
 /// are one variable, and one a definition around the body declares (a
 /// nested fn type's own quantifiers are its own) is the innermost such
 /// definition's; any other is the written type's own (`Level::Written`).
-pub(crate) fn body_annotation<R: Rt>(
-    ctx: &CompileCtx<R>,
-    t: &Type,
-    scope: &ModPath,
-) -> Type {
+pub(crate) fn body_annotation(ctx: &CompileCtx, t: &Type, scope: &ModPath) -> Type {
     let mut names: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     enclosing_tvars(ctx, &mut names);
     let enclosing: LPooled<AHashSet<ArcStr>> = names.keys().cloned().collect();
@@ -983,10 +969,7 @@ pub(crate) fn body_annotation<R: Rt>(
 
 /// The variables the definitions around the body being compiled declare,
 /// by name, the innermost's where two share one ([`Around::declared`]).
-pub(super) fn enclosing_tvars<R: Rt>(
-    ctx: &CompileCtx<R>,
-    known: &mut AHashMap<ArcStr, TVar>,
-) {
+pub(super) fn enclosing_tvars(ctx: &CompileCtx, known: &mut AHashMap<ArcStr, TVar>) {
     if let Some(body) = &ctx.body {
         for tv in body.around.declared.iter().rev() {
             known.entry(tv.name.clone()).or_insert_with(|| tv.clone());
@@ -1078,7 +1061,7 @@ impl BodyShared {
     }
 }
 
-pub struct LambdaDef<R: Rt> {
+pub struct LambdaDef {
     pub id: LambdaId,
     /// The arena of the epoch that made the definition: a function value
     /// can outlive what else holds it (exported, stored in a variable).
@@ -1087,7 +1070,7 @@ pub struct LambdaDef<R: Rt> {
     pub scope: Scope,
     pub argspec: Arc<[Arg]>,
     pub typ: Arc<FnType>,
-    pub init: InitFn<R>,
+    pub init: InitFn,
     /// What the definition's check settled, for its instances; shared
     /// with `init`, which hands it to each instance.
     pub table: SArc<DefTables>,
@@ -1121,16 +1104,14 @@ pub struct LambdaDef<R: Rt> {
     pub captures: OnceLock<Captures>,
 }
 
-impl<R: Rt> LambdaDef<R> {
+impl LambdaDef {
     /// Keep registered each definition of a literal in this body that
     /// `rtype`, the type of what the body returns, names.
-    fn hold_returned(&self, ctx: &CompileCtx<R>, rtype: &Type) {
+    fn hold_returned(&self, ctx: &CompileCtx, rtype: &Type) {
         rtype.each_held_fn(&mut |ft| {
             for id in ft.lambda_ids.own().iter() {
-                let Some(inner) = ctx
-                    .lambda_defs
-                    .get(id)
-                    .and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+                let Some(inner) =
+                    ctx.lambda_defs.get(id).and_then(|v| v.downcast_ref::<LambdaDef>())
                 else {
                     continue;
                 };
@@ -1212,7 +1193,7 @@ impl<R: Rt> LambdaDef<R> {
         scope: Scope,
         argspec: Arc<[Arg]>,
         typ: Arc<FnType>,
-        init: InitFn<R>,
+        init: InitFn,
         source: ExprId,
         level: Level,
     ) -> Self {
@@ -1240,7 +1221,7 @@ impl<R: Rt> LambdaDef<R> {
         scope: Scope,
         argspec: Arc<[Arg]>,
         typ: Arc<FnType>,
-        init: InitFn<R>,
+        init: InitFn,
         table: SArc<DefTables>,
         shared: BodyShare,
         facts: LambdaFacts,
@@ -1321,7 +1302,7 @@ pub struct ParamCalls {
     pub captured: SmallVec<[BindId; 2]>,
 }
 
-impl<R: Rt> LambdaDef<R> {
+impl LambdaDef {
     /// The dispatchers of the traits the definition's signature names as
     /// a bound.
     fn bound_ids(&self, env: &Env, f: &mut impl FnMut(BindId)) {
@@ -1386,9 +1367,9 @@ impl<R: Rt> LambdaDef<R> {
     /// around this one, as the signature does.
     pub(crate) fn in_signature<T>(
         &self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: Option<InstanceTypes>,
-        f: impl FnOnce(&mut CompileCtx<R>) -> T,
+        f: impl FnOnce(&mut CompileCtx) -> T,
     ) -> T {
         let around = match &self.origin {
             DefOrigin::Source { enclosing, .. } => enclosing.clone(),
@@ -1406,7 +1387,7 @@ impl<R: Rt> LambdaDef<R> {
     }
 }
 
-impl<R: Rt> fmt::Debug for LambdaDef<R> {
+impl fmt::Debug for LambdaDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.origin {
             DefOrigin::Source { spec, .. } => write!(f, "{spec}"),
@@ -1415,35 +1396,35 @@ impl<R: Rt> fmt::Debug for LambdaDef<R> {
     }
 }
 
-impl<R: Rt> PartialEq for LambdaDef<R> {
+impl PartialEq for LambdaDef {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
     }
 }
 
-impl<R: Rt> Eq for LambdaDef<R> {}
+impl Eq for LambdaDef {}
 
 /// Functions have no order (`Ordered` refuses them); under `Any` one orders
 /// by its id, minted in run order, so such an order is nondeterministic.
-impl<R: Rt> PartialOrd for LambdaDef<R> {
+impl PartialOrd for LambdaDef {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.id.cmp(&other.id))
     }
 }
 
-impl<R: Rt> Ord for LambdaDef<R> {
+impl Ord for LambdaDef {
     fn cmp(&self, other: &Self) -> Ordering {
         self.id.cmp(&other.id)
     }
 }
 
-impl<R: Rt> Hash for LambdaDef<R> {
+impl Hash for LambdaDef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state)
     }
 }
 
-impl<R: Rt> Pack for LambdaDef<R> {
+impl Pack for LambdaDef {
     fn encoded_len(&self) -> usize {
         0
     }
@@ -1462,7 +1443,7 @@ impl<R: Rt> Pack for LambdaDef<R> {
 /// runtime or statically in `typecheck1`). Fusion reaches the body
 /// through [`ApplyView::Lambda`].
 #[derive(Debug)]
-pub struct GXLambda<R: Rt> {
+pub struct GXLambda {
     /// wake catch-up: set by `sleep()`, taken by the next update
     // CR claude for claude: [readability/low] The comment above calls this bit "wake
     // catch-up", a mechanism that no longer exists: all the bit does is make the
@@ -1474,7 +1455,7 @@ pub struct GXLambda<R: Rt> {
     id: LambdaId,
     instance_id: LambdaInstanceId,
     args: Box<[StructPatternNode]>,
-    body: Node<R>,
+    body: Node,
     typ: Arc<FnType>,
     /// How the body calls itself ([`SelfCall`]), when it does.
     self_call: Mutex<Option<SelfCall>>,
@@ -1494,7 +1475,7 @@ pub struct GXLambda<R: Rt> {
     charged: Option<usize>,
 }
 
-impl<R: Rt> GXLambda<R> {
+impl GXLambda {
     /// The index of the parameter whose pattern binds an id `sought`
     /// holds for.
     pub(crate) fn param(&self, sought: impl Fn(BindId) -> bool) -> Option<usize> {
@@ -1507,7 +1488,7 @@ impl<R: Rt> GXLambda<R> {
 
     /// Why the body has no value. Its parameters are the call's to
     /// account for.
-    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a, R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
         for pat in self.args.iter() {
             pat.ids(&mut |id| cx.param(id))
         }
@@ -1520,8 +1501,8 @@ impl<R: Rt> GXLambda<R> {
 /// parameter's pattern binds are. A site may pass less than the parameter
 /// takes, and a parameter nothing writes holds only what its site passes;
 /// one the body writes holds what is written too.
-fn written_formals<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn written_formals(
+    ctx: &CompileCtx,
     site: Arc<FnType>,
     def: &FnType,
     types: &InstanceTypes,
@@ -1566,7 +1547,7 @@ pub(crate) enum Typing {
 
 /// The callback instance whose body the collection loop at `node` (a
 /// collection-bodied lambda's body) runs, which a fused loop emits inline.
-pub(crate) fn loop_callback<R: Rt>(node: &Node<R>) -> Option<&GXLambda<R>> {
+pub(crate) fn loop_callback(node: &Node) -> Option<&GXLambda> {
     match node.view() {
         NodeView::MapQ(map) => map.callback(),
         NodeView::FoldQ(fold) => fold.callback(),
@@ -1574,7 +1555,7 @@ pub(crate) fn loop_callback<R: Rt>(node: &Node<R>) -> Option<&GXLambda<R>> {
     }
 }
 
-impl<R: Rt> GXLambda<R> {
+impl GXLambda {
     /// The definition's id, shared by every instance of it.
     pub fn id(&self) -> LambdaId {
         self.id
@@ -1585,11 +1566,11 @@ impl<R: Rt> GXLambda<R> {
     }
 
     /// The compiled body.
-    pub fn body(&self) -> &Node<R> {
+    pub fn body(&self) -> &Node {
         &self.body
     }
 
-    pub(crate) fn body_mut(&mut self) -> &mut Node<R> {
+    pub(crate) fn body_mut(&mut self) -> &mut Node {
         &mut self.body
     }
 
@@ -1600,7 +1581,7 @@ impl<R: Rt> GXLambda<R> {
 
     /// The callback instance of a collection-bodied lambda, whose body a
     /// fused loop emits inline.
-    pub(crate) fn inline_callback(&self) -> Option<&GXLambda<R>> {
+    pub(crate) fn inline_callback(&self) -> Option<&GXLambda> {
         loop_callback(&self.body)
     }
 
@@ -1641,11 +1622,11 @@ pub struct SelfCall {
     pub tail_loop: bool,
 }
 
-impl<R: Rt> GXLambda<R> {
+impl GXLambda {
     /// The types an instance takes from its definition's check; `None`
     /// for the definition's own check, which checks the body. An
     /// instance its definition's check cannot type is a compiler bug.
-    fn instance_types(&mut self, ctx: &CompileCtx<R>) -> Result<Option<InstanceTypes>> {
+    fn instance_types(&mut self, ctx: &CompileCtx) -> Result<Option<InstanceTypes>> {
         // CR claude for claude: [structure/low] `Typing::Prepared` wraps another
         // `Typing`, so a prepared `Prepared`, and a `Prepared` reaching
         // `Typing::instance_types`, are states the type allows and the code rules out
@@ -1671,9 +1652,9 @@ impl<R: Rt> GXLambda<R> {
 }
 
 impl Typing {
-    fn instance_types<R: Rt>(
+    fn instance_types(
         &self,
-        ctx: &CompileCtx<R>,
+        ctx: &CompileCtx,
         id: LambdaId,
         typ: &FnType,
     ) -> Result<Option<InstanceTypes>> {
@@ -1697,7 +1678,7 @@ impl Typing {
     }
 }
 
-impl<R: Rt> Apply<R> for GXLambda<R> {
+impl Apply for GXLambda {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.id.encode(buf)?;
         self.instance_id.encode(buf)?;
@@ -1708,15 +1689,15 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
         lexical_encode(&self.env, buf)
     }
 
-    fn view(&self) -> ApplyView<'_, R> {
+    fn view(&self) -> ApplyView<'_> {
         ApplyView::Lambda(self)
     }
 
-    fn for_each_body_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_body_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.body)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let woke = self.slept.take();
         let first = mem::replace(&mut self.first_dispatch, false);
         // the formals' value channel seeds from a quiet arg production on
@@ -1751,11 +1732,7 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
         self.resident.set(res)
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        args: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, args: &mut [Node]) -> Result<()> {
         let mut p = profile::phase(Phase::InstanceCheck);
         profile::instance(&mut p, self.instance_id, self.id, self.body.spec());
         elab_audit::enter();
@@ -1796,7 +1773,7 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
                         let declared_return = ctx
                             .lambda_defs
                             .get(&self.id)
-                            .and_then(|d| d.downcast_ref::<LambdaDef<R>>())
+                            .and_then(|d| d.downcast_ref::<LambdaDef>())
                             .is_some_and(|d| {
                                 method_value(&d.scope)
                                     || ctx.declared_returns.contains(&d.source)
@@ -1833,8 +1810,8 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
     /// already walked the args.
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        _from: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
         _resolved: &FnType,
     ) -> Result<()> {
         let _elaboration = profile::elaboration(self.instance_id);
@@ -1855,7 +1832,7 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
 
     fn emit_clif(
         &self,
-        callsite: &CallSite<R>,
+        callsite: &CallSite,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
         let recursion =
@@ -1881,7 +1858,7 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
         }
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         if dbgenv::gxdbg_instance_fusion() {
             let before = ctx.fusion.stats.failed.len();
             let fused_before = ctx.fusion.stats.fused;
@@ -1912,7 +1889,7 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
         self.body.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if self.charged.take() == Some(Arc::as_ptr(&ctx.control) as usize) {
             ctx.control.activation_died()
         }
@@ -1925,7 +1902,7 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
         }
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         // a recursion shrinking one level does not shrink the external
         // calls it made
@@ -1933,12 +1910,12 @@ impl<R: Rt> Apply<R> for GXLambda<R> {
     }
 }
 
-impl<R: Rt> GXLambda<R> {
+impl GXLambda {
     fn with(
         id: LambdaId,
         instance_id: LambdaInstanceId,
         args: Box<[StructPatternNode]>,
-        body: Node<R>,
+        body: Node,
         typ: Arc<FnType>,
         self_call: Option<SelfCall>,
         env: Lexical,
@@ -1962,13 +1939,13 @@ impl<R: Rt> GXLambda<R> {
     }
 
     pub(super) fn new(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         id: LambdaId,
         typ: Arc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
-        args: &[Node<R>],
+        args: &[Node],
         scope: &Scope,
         tid: ExprId,
         body: Expr,
@@ -2015,7 +1992,7 @@ impl<R: Rt> GXLambda<R> {
             (_, _) => written_tvars(&typ, None),
         };
         let own = typ.clone();
-        let build = |ctx: &mut CompileCtx<R>, _: &[StructPatternNode]| {
+        let build = |ctx: &mut CompileCtx, _: &[StructPatternNode]| {
             let outer = ctx.body.as_mut().map(|b| {
                 let around = &b.around;
                 let declared = match written.is_empty() {
@@ -2077,12 +2054,12 @@ impl<R: Rt> GXLambda<R> {
     // design/review-2026-11-16/repro/x-engine-collections-collection-call-instance-cost.py
     // (x-engine-collections-01)
     pub(super) fn new_collection(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         id: LambdaId,
         typ: Arc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
-        args: &[Node<R>],
+        args: &[Node],
         scope: &Scope,
         tid: ExprId,
         spec: Arc<Expr>,
@@ -2107,16 +2084,16 @@ impl<R: Rt> GXLambda<R> {
     }
 
     fn new_with_body(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         id: LambdaId,
         instance_id: LambdaInstanceId,
         typ: Arc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
-        args: &[Node<R>],
+        args: &[Node],
         scope: &Scope,
         origin: Arc<Origin>,
-        build_body: impl FnOnce(&mut CompileCtx<R>, &[StructPatternNode]) -> Result<Node<R>>,
+        build_body: impl FnOnce(&mut CompileCtx, &[StructPatternNode]) -> Result<Node>,
     ) -> Result<Self> {
         if args.len() != argspec.len() {
             bail!("arity mismatch, expected {} arguments", argspec.len())
@@ -2197,7 +2174,7 @@ impl<R: Rt> GXLambda<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let id = LambdaId::decode(buf)?;
@@ -2223,24 +2200,24 @@ impl<R: Rt> GXLambda<R> {
 }
 
 #[derive(Debug)]
-pub(crate) struct BuiltInLambda<R: Rt> {
+pub(crate) struct BuiltInLambda {
     typ: Arc<FnType>,
     name: ArcStr,
-    apply: Box<dyn Apply<R> + Send + Sync + 'static>,
+    apply: Box<dyn Apply + Send + Sync + 'static>,
 }
 
-impl<R: Rt> BuiltInLambda<R> {
+impl BuiltInLambda {
     fn with(
         typ: Arc<FnType>,
         name: ArcStr,
-        apply: Box<dyn Apply<R> + Send + Sync + 'static>,
+        apply: Box<dyn Apply + Send + Sync + 'static>,
     ) -> Self {
         Self { typ, name, apply }
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
-        from: &[Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
         let typ = Arc::new(FnType::decode(buf)?);
@@ -2262,20 +2239,20 @@ impl<R: Rt> BuiltInLambda<R> {
 struct UnknownBuiltIn(TagValue);
 
 impl UnknownBuiltIn {
-    fn init<R: Rt>(
-        _: &mut CompileCtx<R>,
+    fn init(
+        _: &mut CompileCtx,
         _: &FnType,
         _: Option<&FnType>,
         _: &Scope,
-        _: &[Node<R>],
+        _: &[Node],
         _: ExprId,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         Ok(Box::new(Self(TagValue::phantom())))
     }
 }
 
-impl<R: Rt> Apply<R> for UnknownBuiltIn {
-    fn update(&mut self, _: &mut ExecCtx<'_, R>, _: &mut [Node<R>]) -> &TagValue {
+impl Apply for UnknownBuiltIn {
+    fn update(&mut self, _: &mut ExecCtx<'_>, _: &mut [Node]) -> &TagValue {
         &self.0
     }
 
@@ -2283,10 +2260,10 @@ impl<R: Rt> Apply<R> for UnknownBuiltIn {
         Err(PackError::Application(crate::image::NOT_IMAGED))
     }
 
-    fn sleep(&mut self, _: &mut ExecCtx<'_, R>) {}
+    fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
 }
 
-impl<R: Rt> Apply<R> for BuiltInLambda<R> {
+impl Apply for BuiltInLambda {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.typ.encode(buf)?;
         self.name.encode(buf)?;
@@ -2294,7 +2271,7 @@ impl<R: Rt> Apply<R> for BuiltInLambda<R> {
     }
 
     /// Fusion sees the wrapped builtin's own view, named.
-    fn view(&self) -> ApplyView<'_, R> {
+    fn view(&self) -> ApplyView<'_> {
         match self.apply.view() {
             ApplyView::BuiltIn(_) | ApplyView::Opaque => ApplyView::BuiltIn(&self.name),
             v => v,
@@ -2303,26 +2280,22 @@ impl<R: Rt> Apply<R> for BuiltInLambda<R> {
 
     fn emit_clif(
         &self,
-        callsite: &CallSite<R>,
+        callsite: &CallSite,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
         // the trait default's `Ok(None)` would silently de-fuse every builtin
         self.apply.emit_clif(callsite, cx)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.apply.fuse(ctx)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>, from: &mut [Node<R>]) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         self.apply.update(ctx, from)
     }
 
-    fn typecheck0(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        args: &mut [Node<R>],
-    ) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, args: &mut [Node]) -> Result<()> {
         if args.len() < self.typ.args.len()
             || (args.len() > self.typ.args.len() && self.typ.vargs.is_none())
         {
@@ -2348,8 +2321,8 @@ impl<R: Rt> Apply<R> for BuiltInLambda<R> {
 
     fn typecheck1(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        args: &mut [Node<R>],
+        ctx: &mut CompileCtx,
+        args: &mut [Node],
         resolved: &FnType,
     ) -> Result<()> {
         self.apply.typecheck1(ctx, args, resolved)
@@ -2363,15 +2336,15 @@ impl<R: Rt> Apply<R> for BuiltInLambda<R> {
         self.apply.refs(refs)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.apply.delete(ctx)
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.apply.sleep(ctx);
     }
 
-    fn reborn(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
         self.apply.reborn(ctx);
     }
 }
@@ -2396,8 +2369,8 @@ pub struct Lambda {
 
 impl Lambda {
     /// The definition's `LambdaId`.
-    pub fn lambda_id<R: Rt>(&self) -> Option<LambdaId> {
-        self.def.downcast_ref::<LambdaDef<R>>().map(|d| d.id)
+    pub fn lambda_id(&self) -> Option<LambdaId> {
+        self.def.downcast_ref::<LambdaDef>().map(|d| d.id)
     }
 
     /// The wrapped `LambdaDef` `Value`, which this node emits at init.
@@ -2415,7 +2388,7 @@ impl Lambda {
 /// the source body (or a builtin) in the definition's environment and
 /// its `fn` block under `scope`, the definition's own. A function of
 /// its data, so an image can rebuild it.
-pub(crate) fn make_init<R: Rt>(
+pub(crate) fn make_init(
     id: LambdaId,
     flags: BitFlags<CFlag>,
     def_env: Lexical,
@@ -2427,7 +2400,7 @@ pub(crate) fn make_init<R: Rt>(
     enclosing: Around,
     table: SArc<DefTables>,
     shared: BodyShare,
-) -> InitFn<R> {
+) -> InitFn {
     let def_scope = scope.append_place("fn", &def_spec, None);
     SArc::new(move |scope, ctx, args, mode, tid| {
         let env = match mode {
@@ -2523,13 +2496,13 @@ pub(crate) fn same_parameters(a: &FnType, b: &FnType) -> bool {
 }
 
 /// Build an instance at the signature `mode` names ([`instance_type`]).
-fn instantiate<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn instantiate(
+    ctx: &mut CompileCtx,
     mode: BindMode<'_>,
     def_typ: &Arc<FnType>,
     table: &SArc<DefTables>,
-    build: impl FnOnce(&mut CompileCtx<R>, Arc<FnType>, Typing) -> Result<GXLambda<R>>,
-) -> Result<Box<dyn Apply<R>>> {
+    build: impl FnOnce(&mut CompileCtx, Arc<FnType>, Typing) -> Result<GXLambda>,
+) -> Result<Box<dyn Apply>> {
     let typing = match mode {
         BindMode::Definition => Typing::Definition,
         BindMode::Static { copies: Some(copies), .. }
@@ -2550,8 +2523,8 @@ fn instantiate<R: Rt>(
 /// bind's runtime callee lists other parameters than the site's view (a
 /// label the site omits, defaulted): then a call's copy of the
 /// definition's, fitted to the site's view as a call fits it.
-fn instance_type<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn instance_type(
+    ctx: &mut CompileCtx,
     mode: BindMode<'_>,
     def_typ: &Arc<FnType>,
 ) -> Result<Arc<FnType>> {
@@ -2566,8 +2539,8 @@ fn instance_type<R: Rt>(
 /// A call's copy of the definition's signature `def_typ`, fitted to the
 /// site's view `site` of it as a call fits it: the one rule a static and
 /// a dynamic bind both take when the views list other parameters.
-pub(crate) fn fit_callee<R: Rt>(
-    ctx: &CompileCtx<R>,
+pub(crate) fn fit_callee(
+    ctx: &CompileCtx,
     site: &FnType,
     def_typ: &FnType,
 ) -> Result<FnType> {
@@ -2589,14 +2562,14 @@ pub(crate) fn fit_callee<R: Rt>(
 }
 
 impl Lambda {
-    pub(crate) fn compile<R: Rt>(
-        ctx: &mut CompileCtx<R>,
+    pub(crate) fn compile(
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         l: &expr::LambdaExpr,
         _top_id: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let mut flags = flags;
         flags.remove(CFlag::SeqStep | CFlag::InArm);
         let mut s: LPooled<Vec<&ArcStr>> = LPooled::take();
@@ -2883,10 +2856,10 @@ impl Lambda {
 }
 
 impl Lambda {
-    pub(crate) fn image_decode<R: Rt>(
-        ctx: &mut ExecCtx<'_, R>,
+    pub(crate) fn image_decode(
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let id = LambdaId::decode(buf)?;
         let typ = Type::decode(buf)?;
@@ -2894,7 +2867,7 @@ impl Lambda {
         Ok(Self::with(spec, def, typ, Level::TOP))
     }
 
-    fn with<R: Rt>(spec: Arc<Expr>, def: Value, typ: Type, around: Level) -> Node<R> {
+    fn with(spec: Arc<Expr>, def: Value, typ: Type, around: Level) -> Node {
         Node::new(Self {
             spec,
             def: def.clone(),
@@ -2908,9 +2881,9 @@ impl Lambda {
     /// A literal an instance compiles with no row of its definition's
     /// check (a builtin, an id two nodes share) is checked as a program's
     /// are, in a check of its own.
-    fn check_alone<R: Rt>(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn check_alone(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let check = bounds::Check::begin();
-        Update::<R>::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env))
+        Update::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env))
     }
 }
 
@@ -2919,7 +2892,7 @@ impl Lambda {
 /// declared tvars are rigid (the body must be well-typed for any 'a;
 /// anonymous '_N inference cells stay bindable) and a self-call knots to
 /// its own cells (`CompileCtx::rec_defs`). Every path leaves by `close`.
-struct DefGate<R: Rt> {
+struct DefGate {
     def: LambdaId,
     depth: u32,
     /// The level the definition stands at, where an unnamed one's
@@ -2928,7 +2901,7 @@ struct DefGate<R: Rt> {
     _at: AtLevel,
     sig: Arc<FnType>,
     faux: RaiseProbe,
-    args: LPooled<Vec<Node<R>>>,
+    args: LPooled<Vec<Node>>,
     scope: Scope,
     rigid: LPooled<Vec<RigidGate>>,
     _declaring: Declaring,
@@ -2951,10 +2924,10 @@ enum Closing {
     Scheme { mark: usize, named: bool },
 }
 
-impl<R: Rt> DefGate<R> {
+impl DefGate {
     fn open(
-        ctx: &mut CompileCtx<R>,
-        def: &LambdaDef<R>,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
         binding_names: bool,
         around: Level,
     ) -> Self {
@@ -3004,7 +2977,7 @@ impl<R: Rt> DefGate<R> {
     }
 
     /// What the body raised.
-    fn thrown(&self, ctx: &CompileCtx<R>) -> Type {
+    fn thrown(&self, ctx: &CompileCtx) -> Type {
         self.faux.raised(ctx)
     }
 
@@ -3013,7 +2986,7 @@ impl<R: Rt> DefGate<R> {
     /// and its cell for each of the scheme's, by that cell's address.
     fn close(
         mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         spec: &Expr,
     ) -> Result<Option<(Type, AHashMap<usize, TVar>)>> {
         ctx.def_gate_depth -= 1;
@@ -3164,8 +3137,8 @@ fn capture_id(
 /// The methods of the impls of every trait `captures` names a dispatcher
 /// or the anchor of, or names as a bound in a type, which a call through
 /// it may reach once the impl is given back.
-fn capture_impls<R: Rt>(
-    def: &LambdaDef<R>,
+fn capture_impls(
+    def: &LambdaDef,
     checked: &Env,
     captures: &mut AHashSet<(ModPath, CompactString)>,
 ) {
@@ -3189,8 +3162,8 @@ fn capture_impls<R: Rt>(
     captures.extend(found.drain(..))
 }
 
-fn capture_names<R: Rt>(
-    node: &Node<R>,
+fn capture_names(
+    node: &Node,
     outer: &Lexical,
     checked: &Env,
     captures: &mut AHashSet<(ModPath, CompactString)>,
@@ -3201,7 +3174,7 @@ fn capture_names<R: Rt>(
         NodeView::Connect(c) => add(c.id),
         NodeView::ConnectDeref(c) => add(c.src_id),
         NodeView::Lambda(l) => {
-            if let Some(d) = l.def_value().downcast_ref::<LambdaDef<R>>() {
+            if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
                 d.captured_ids(&mut add);
             }
         }
@@ -3218,12 +3191,12 @@ fn capture_names<R: Rt>(
 /// variable fits its parameter whole: a call instantiates no variable of
 /// the definitions around it, and an omitting site outside them sees
 /// their schemes (`callsite::Judge`).
-fn check_defaults<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    def: &LambdaDef<R>,
+fn check_defaults(
+    ctx: &mut CompileCtx,
+    def: &LambdaDef,
     scope: &Scope,
     captures: &mut AHashSet<(ModPath, CompactString)>,
-    checked: &mut Vec<Node<R>>,
+    checked: &mut Vec<Node>,
 ) -> Result<()> {
     let flags = match &def.origin {
         DefOrigin::Source { flags, .. } => {
@@ -3273,11 +3246,7 @@ fn check_defaults<R: Rt>(
 
 /// The default `node` of the parameter `at` checked against it, in the
 /// lexical environment the default compiled in.
-fn judge_default<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    at: &FnArgType,
-    node: &mut Node<R>,
-) -> Result<()> {
+fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Result<()> {
     node.typecheck0(ctx).and_then(|()| {
         let typ = node.typ().clone();
         // the default's own type is what a call that leaves the label out
@@ -3296,25 +3265,25 @@ fn judge_default<R: Rt>(
     })
 }
 
-impl<R: Rt> Update<R> for Lambda {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for Lambda {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         let _ = f;
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
 
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         put_tag(NodeTag::Lambda, buf);
         self.spec.encode(buf)?;
-        self.lambda_id::<R>().ok_or(PackError::InvalidFormat)?.encode(buf)?;
+        self.lambda_id().ok_or(PackError::InvalidFormat)?.encode(buf)?;
         self.typ.encode(buf)
     }
 
     /// A lambda literal is a constant.
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
-        if let Some(def) = self.def.downcast_ref::<LambdaDef<R>>() {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
             def.captures.get_or_init(|| {
                 let mut ids: LPooled<Vec<BindId>> = LPooled::take();
                 def.captured_ids(&mut |id| ids.push(id));
@@ -3328,8 +3297,8 @@ impl<R: Rt> Update<R> for Lambda {
         &self.spec
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
-        if let Some(def) = self.def.downcast_ref::<LambdaDef<R>>() {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
             let (held, nested) = {
                 let shared = def.shared.lock();
                 (shared.held.as_ref().is_some_and(|h| h.id == def.id), shared.nested)
@@ -3352,10 +3321,10 @@ impl<R: Rt> Update<R> for Lambda {
         &self.typ
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let def = self
             .def
-            .downcast_ref::<LambdaDef<R>>()
+            .downcast_ref::<LambdaDef>()
             .ok_or_else(|| anyhow!("failed to unwrap lambda"))?;
         let spec: &Expr = &self.spec;
         crate::defer_written_names(ctx, &Type::Fn(def.typ.clone()), spec)?;
@@ -3366,7 +3335,7 @@ impl<R: Rt> Update<R> for Lambda {
         let mut gate = DefGate::open(ctx, def, self.named, self.around);
         let mut table = None;
         let mut captures: LPooled<AHashSet<(ModPath, CompactString)>> = LPooled::take();
-        let mut defaults: LPooled<Vec<Node<R>>> = LPooled::take();
+        let mut defaults: LPooled<Vec<Node>> = LPooled::take();
         let res = check_defaults(ctx, def, &gate.scope, &mut captures, &mut defaults);
         let res = res.and_then(|()| {
             (def.init)(
@@ -3480,12 +3449,12 @@ impl<R: Rt> Update<R> for Lambda {
     /// from there too.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut InstanceTypes,
     ) -> Result<()> {
         let def = self
             .def
-            .downcast_ref::<LambdaDef<R>>()
+            .downcast_ref::<LambdaDef>()
             .ok_or_else(|| anyhow!("failed to unwrap lambda"))?;
         let tables = match def.is_builtin() {
             false => types.lambda(self.spec.id),
@@ -3525,7 +3494,7 @@ impl<R: Rt> Update<R> for Lambda {
         Ok(())
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Lambda(self)
     }
 }

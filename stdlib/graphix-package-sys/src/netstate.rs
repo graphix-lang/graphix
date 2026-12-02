@@ -1,6 +1,6 @@
 //! Package-owned netidx state for the `sys::net` builtins: the subscriber and
-//! publisher, delivered into the graph through `Rt::watch_var`, `Rt::watch` +
-//! [`graphix_compiler::CustomBuiltinType`] and `Rt::spawn_var`. Lives in
+//! publisher, delivered into the graph through `GXRt::watch_var`, `GXRt::watch` +
+//! [`graphix_compiler::CustomBuiltinType`] and `GXRt::spawn_var`. Lives in
 //! `ctx.libstate`; materialized on first use from the embedder-seeded
 //! [`NetConfig`] (absent: a process-internal netidx on a dedicated side thread).
 use anyhow::{Error, Result, anyhow};
@@ -12,7 +12,7 @@ use futures::{
     future::{AbortHandle, Abortable},
     stream::{self, SelectAll},
 };
-use graphix_compiler::{BindId, CustomBuiltinType, ExecCtx, Rt, branch::RtView};
+use graphix_compiler::{BindId, CustomBuiltinType, ExecCtx, branch::RtView};
 use graphix_package_core::{Inbox, NetConfig, NetTimeouts};
 use netidx::{
     path::Path,
@@ -400,7 +400,7 @@ impl NetState {
     /// pump and flusher tasks spawn and their delivery channels
     /// register with the runtime — which is why this needs `ctx`.
     /// Branches of a cycle may ask at once: one creates it.
-    pub fn get<R: Rt>(ctx: &mut ExecCtx<'_, R>) -> NetState {
+    pub fn get(ctx: &mut ExecCtx<'_>) -> NetState {
         if let Some(st) = ctx.libstate.get::<NetState>() {
             return st;
         }
@@ -411,11 +411,7 @@ impl NetState {
         ctx.libstate.get_or_else(|| Self::create(rt, timeouts, handles))
     }
 
-    fn create<R: Rt>(
-        rt: &mut RtView<'_, R>,
-        timeouts: NetTimeouts,
-        handles: NetHandles,
-    ) -> Self {
+    fn create(rt: &mut RtView<'_>, timeouts: NetTimeouts, handles: NetHandles) -> Self {
         let (readers_tx, mut readers_rx) = mpsc::unbounded();
         let (writes_tx, mut writes_rx) = mpsc::channel(100);
         let (rpcs_tx, mut rpcs_rx) = mpsc::channel(100);
@@ -543,7 +539,7 @@ impl NetState {
     /// The netidx handles, materializing on first touch per [`NetConfig`].
     /// Self-hosted/config builds run on a dedicated side thread, so this is
     /// legal from sync builtin code; the caller blocks for the spinup once.
-    fn handles<R: Rt>(&self, ctx: &mut ExecCtx<'_, R>) -> Result<&Handles> {
+    fn handles(&self, ctx: &mut ExecCtx<'_>) -> Result<&Handles> {
         if let Some(handles) = self.0.handles.get() {
             return Ok(handles);
         }
@@ -552,9 +548,9 @@ impl NetState {
     }
 
     /// Subscribe `path` for the reader `id`, on a channel of its own.
-    pub(crate) fn subscribe<R: Rt>(
+    pub(crate) fn subscribe(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         flags: UpdatesFlags,
         path: Path,
         id: BindId,
@@ -567,11 +563,7 @@ impl NetState {
     }
 
     /// The path's Dval for writing alone: no updates.
-    pub(crate) fn write_target<R: Rt>(
-        &self,
-        ctx: &mut ExecCtx<'_, R>,
-        path: Path,
-    ) -> Result<Dval> {
+    pub(crate) fn write_target(&self, ctx: &mut ExecCtx<'_>, path: Path) -> Result<Dval> {
         Ok(self.handles(ctx)?.subscriber.subscribe(path))
     }
 
@@ -588,9 +580,9 @@ impl NetState {
         }
     }
 
-    pub(crate) fn publish<R: Rt>(
+    pub(crate) fn publish(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         path: Path,
         value: Value,
         write_id: Option<BindId>,
@@ -640,9 +632,9 @@ impl NetState {
         drop(val)
     }
 
-    fn spawn_request<R: Rt>(
+    fn spawn_request(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         id: BindId,
         future: impl Future<Output = Value> + Send + 'static,
     ) {
@@ -659,9 +651,9 @@ impl NetState {
 
     /// The client of the procedure at `path`, kept a minute past its last
     /// use.
-    fn rpc_client<R: Rt>(
+    fn rpc_client(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         path: &Path,
     ) -> Result<netidx_protocols::rpc::client::Proc> {
         use netidx_protocols::rpc::client::Proc;
@@ -686,9 +678,9 @@ impl NetState {
 
     /// Call the procedure `request` names as `id`, answering `site`: a
     /// call in flight under `id` is replaced, and answers aborted.
-    pub(crate) fn call_rpc<R: Rt>(
+    pub(crate) fn call_rpc(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         site: BindId,
         id: RpcId,
         request: Result<(Path, Vec<(arcstr::ArcStr, Value)>)>,
@@ -715,9 +707,9 @@ impl NetState {
         }
     }
 
-    fn start_call<R: Rt>(
+    fn start_call(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         site: BindId,
         id: RpcId,
         reply: impl Future<Output = Value> + Send + 'static,
@@ -760,9 +752,9 @@ impl NetState {
         self.0.rpc_calls.lock().abandon(site)
     }
 
-    pub(crate) fn publish_rpc<R: Rt>(
+    pub(crate) fn publish_rpc(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         path: Path,
         doc: Value,
         spec: Vec<netidx_protocols::rpc::server::ArgSpec>,
@@ -791,9 +783,9 @@ impl NetState {
     /// change number cannot tell (UPSTREAM.md). The `flushed` barrier is
     /// read-your-writes: this process's own publishes must be registered
     /// with the resolver before the list runs.
-    pub(crate) fn list<R: Rt>(
+    pub(crate) fn list(
         &self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         id: BindId,
         path: Path,
         table: bool,
@@ -861,7 +853,7 @@ impl NetState {
 
     /// The raw subscriber for embedder-side consumers (the gui
     /// data_table). Materializes on first call.
-    pub fn subscriber<R: Rt>(&self, ctx: &mut ExecCtx<'_, R>) -> Result<Subscriber> {
+    pub fn subscriber(&self, ctx: &mut ExecCtx<'_>) -> Result<Subscriber> {
         Ok(self.handles(ctx)?.subscriber.clone())
     }
 }
@@ -870,7 +862,7 @@ impl NetState {
 mod test {
     use super::*;
     use graphix_compiler::ExecState;
-    use graphix_rt::GXRt;
+    use graphix_compiler::rt::GXRt;
 
     #[test]
     fn error_values_have_stable_context_text() {
@@ -904,7 +896,7 @@ mod test {
         let state = NetState::get(&mut ctx.view());
         let (site, other) = (BindId::new(), BindId::new());
         let id = RpcId::new();
-        let call = |ctx: &mut ExecState<GXRt>, site, id| {
+        let call = |ctx: &mut ExecState, site, id| {
             state.start_call(&mut ctx.view(), site, id, std::future::pending());
             state.0.rpc_calls.lock().by_id[&id].call.serial
         };

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, FnArgIdentity,
-    LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs, ResolvingLambda, Rt, Scope,
+    LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs, ResolvingLambda, Scope,
     StaticHold, TagValue, Update, View, analysis, bailat, dbgenv,
     env::{Env, KeptView, LoadToken},
     explain::{self, Because, Explain, Note, Reached},
@@ -76,8 +76,8 @@ use triomphe::Arc as TArc;
 /// arguments (`str::concat()`, `and()`): the node has no data inputs and
 /// can never fire. Only a `Ref` to a binding that names the builtin is
 /// checkable.
-fn reject_dead_variadic_call<R: Rt>(
-    ctx: &CompileCtx<R>,
+fn reject_dead_variadic_call(
+    ctx: &CompileCtx,
     scope: &Scope,
     f: &Expr,
     args: &TArc<[(Option<ArcStr>, Expr)]>,
@@ -174,21 +174,21 @@ struct FnParams {
 /// The call's argument nodes, keyed for signature lookups and iterating
 /// in source order: the written arguments, then the defaults a bind
 /// added. A forked update merges its parts in that order.
-pub(crate) type ArgMap<R> = IndexMap<ArgKey, Arg<R>, ahash::RandomState>;
+pub(crate) type ArgMap = IndexMap<ArgKey, Arg, ahash::RandomState>;
 
 #[derive(Debug)]
-pub(crate) struct Arg<R: Rt> {
+pub(crate) struct Arg {
     pub id: BindId,
-    pub node: Option<Node<R>>,
+    pub node: Option<Node>,
     pub stage: ArgStage,
     /// The argument's expression, which a reference to it shows.
     pub spec: TArc<Expr>,
 }
 
-impl<R: Rt> Arg<R> {
+impl Arg {
     pub(crate) fn new(
         id: BindId,
-        node: Option<Node<R>>,
+        node: Option<Node>,
         stage: ArgStage,
         spec: TArc<Expr>,
     ) -> Self {
@@ -251,12 +251,12 @@ type Join<'a> =
 /// own parameter, and then against the label of `value`, the function as
 /// the site holds it, which it narrows.
 #[allow(clippy::too_many_arguments)]
-fn checked_default<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn checked_default(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     top_id: ExprId,
-    f: &LambdaDef<R>,
+    f: &LambdaDef,
     name: &ArcStr,
     expr: &Expr,
     defaults: &mut Refs,
@@ -264,7 +264,7 @@ fn checked_default<R: Rt>(
     value: Option<&FnType>,
     judge: Judge,
     join: Option<&mut Join<'_>>,
-) -> Result<Node<R>> {
+) -> Result<Node> {
     let restored = f.restore_captures(&mut ctx.env);
     let compiled = ctx.with_restored(f.env.clone(), |ctx| {
         let local_scope = Scope {
@@ -319,7 +319,7 @@ fn checked_default<R: Rt>(
         Judge::Check(_) | Judge::Bind => None,
     };
     let typ = copy.as_ref().unwrap_or(node.typ());
-    let hidden = |ctx: &mut CompileCtx<R>, t: &Type| match judge {
+    let hidden = |ctx: &mut CompileCtx, t: &Type| match judge {
         Judge::Check(narrowing) => {
             check_hidden_defaults(ctx, flags, scope, top_id, t, typ, narrowing)
         }
@@ -413,8 +413,8 @@ fn checked_default<R: Rt>(
 
 /// The labeled defaults of the lambdas `value` may hold that `formal`
 /// hides or makes optional, each judged at `formal`'s view.
-fn judge_hidden_defaults<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn judge_hidden_defaults(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     top_id: ExprId,
@@ -430,7 +430,7 @@ fn judge_hidden_defaults<R: Rt>(
          default: &Type,
          _: Option<CompactString>| { label.check_contains(env, default) };
     for def in def.iter() {
-        let Some(f) = def.downcast_ref::<LambdaDef<R>>() else { continue };
+        let Some(f) = def.downcast_ref::<LambdaDef>() else { continue };
         for (a, spec) in f.typ.args.iter().zip(f.argspec.iter()) {
             let (Some(name), Some(expr)) = (a.label(), spec.kind.default()) else {
                 continue;
@@ -550,8 +550,8 @@ struct HiddenWalk {
 /// in a union the one member built by the value's constructor.
 /// What a call's formal, a `let`'s annotation, a `<-` target, a declared
 /// return type and an abstract constructor's representation hold.
-pub(crate) fn check_hidden_defaults<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+pub(crate) fn check_hidden_defaults(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     top_id: ExprId,
@@ -596,18 +596,14 @@ pub(crate) fn may_hold_fn(t: &Type, seen: &mut AHashSet<usize>) -> bool {
 /// `t` as a part or as what a function of it returns, through bindings:
 /// what [`hidden_defaults_at`] can judge. Each shared node is asked once
 /// (`seen`).
-fn holds_defaulted<R: Rt>(
-    ctx: &CompileCtx<R>,
-    t: &Type,
-    seen: &mut AHashSet<usize>,
-) -> bool {
+fn holds_defaulted(ctx: &CompileCtx, t: &Type, seen: &mut AHashSet<usize>) -> bool {
     ensure_sufficient(|| match t {
         _ if t.shared_identity().is_some_and(|n| !seen.insert(n)) => false,
         Type::Fn(ft) => {
             let defaulted = ft.lambda_ids.own().iter().any(|id| {
                 ctx.lambda_defs
                     .get(id)
-                    .and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
                     .is_some_and(|f| f.argspec.iter().any(|a| a.kind.default().is_some()))
             });
             defaulted || holds_defaulted(ctx, &ft.rtype, seen)
@@ -630,8 +626,8 @@ const MAX_EXPANSIONS: u8 = 16;
 /// `expanded` counts the typedefs expanded on the way here; a type that
 /// shares a part is walked once per part ([`HiddenWalk::visited`]).
 #[allow(clippy::too_many_arguments)]
-fn hidden_defaults_at<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn hidden_defaults_at(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     top_id: ExprId,
@@ -679,12 +675,12 @@ fn hidden_defaults_at<R: Rt>(
             Entry::Vacant(e) => e.insert((d.clone(), v.clone())),
         };
     }
-    let at = |ctx: &mut CompileCtx<R>, walk: &mut HiddenWalk, d: &Type, v: &Type| {
+    let at = |ctx: &mut CompileCtx, walk: &mut HiddenWalk, d: &Type, v: &Type| {
         hidden_defaults_at(ctx, flags, scope, top_id, d, v, expanded, walk)
     };
     ensure_sufficient(|| match (&d, &v) {
         (Type::Fn(formal), Type::Fn(fv)) => {
-            let judge = |ctx: &mut CompileCtx<R>, formal: &FnType| {
+            let judge = |ctx: &mut CompileCtx, formal: &FnType| {
                 judge_hidden_defaults(
                     ctx,
                     flags,
@@ -793,14 +789,14 @@ fn union_members(
     }
 }
 
-fn compile_apply_args<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn compile_apply_args(
+    ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
     top_id: ExprId,
     spec: &Expr,
     args: &TArc<[(Option<ArcStr>, Expr)]>,
-) -> Result<ArgMap<R>> {
+) -> Result<ArgMap> {
     let mut res = ArgMap::with_capacity_and_hasher(args.len(), Default::default());
     for ((_, expr), key) in args.iter().zip(ArgKey::of_written(args)) {
         let arg_spec = ctx.shared_spec(expr.clone());
@@ -830,7 +826,7 @@ fn walk_step() {
 /// Fit a site's arguments to its signature: a placeholder for each
 /// defaulted label it omits; a missing or unknown label, or a wrong
 /// positional count, is refused.
-fn fill_omitted<R: Rt>(args: &mut ArgMap<R>, ftype: &FnType) -> Result<()> {
+fn fill_omitted(args: &mut ArgMap, ftype: &FnType) -> Result<()> {
     for arg in ftype.args.iter() {
         if let FnArgKind::Labeled { name, default } = &arg.kind {
             match args.entry(ArgKey::Named(name.clone())) {
@@ -879,9 +875,9 @@ fn fill_omitted<R: Rt>(args: &mut ArgMap<R>, ftype: &FnType) -> Result<()> {
 /// arguments of a copy of the site's, and whose result and throws fit
 /// the copy's, so a variable the site fixes through another parameter,
 /// its result or its throws fixes `name`'s.
-fn callee_instance<R: Rt>(
-    ctx: &CompileCtx<R>,
-    f: &LambdaDef<R>,
+fn callee_instance(
+    ctx: &CompileCtx,
+    f: &LambdaDef,
     name: &ArcStr,
     site: Option<&FnType>,
     gates: &mut LPooled<Vec<RigidGate>>,
@@ -1294,11 +1290,7 @@ pub(crate) fn carried_out(
 
 /// The bindings `n` reads whose types are undecided `at` the place that
 /// needs them, to annotate.
-fn undecided_binds<R: Rt>(
-    ctx: &CompileCtx<R>,
-    n: &Node<R>,
-    at: &str,
-) -> Option<CompactString> {
+fn undecided_binds(ctx: &CompileCtx, n: &Node, at: &str) -> Option<CompactString> {
     let mut refs = Refs::without_callees();
     n.refs(&mut refs);
     let mut binds: SmallVec<[_; 2]> = SmallVec::new();
@@ -1333,12 +1325,7 @@ fn undecided_binds<R: Rt>(
 }
 
 /// A `Ref` to `arg`'s id, typed and placed by its node, else by `typ`.
-fn arg_ref<R: Rt>(
-    ctx: &mut CompileCtx<R>,
-    top_id: ExprId,
-    arg: &Arg<R>,
-    typ: &Type,
-) -> Node<R> {
+fn arg_ref(ctx: &mut CompileCtx, top_id: ExprId, arg: &Arg, typ: &Type) -> Node {
     let (typ, spec) = match &arg.node {
         Some(n) => (n.typ().clone(), arg.spec.clone()),
         None => (typ.clone(), NOP.clone()),
@@ -1348,17 +1335,17 @@ fn arg_ref<R: Rt>(
 
 /// What a [`CallSite`] knows about its callee.
 #[derive(Debug)]
-pub(crate) enum Callee<R: Rt> {
+pub(crate) enum Callee {
     /// No callee bound yet. `fnode` is re-evaluated every cycle; the
     /// first cycle it yields a `LambdaDef`, `update()` binds.
     DynamicUnbound,
     /// Bound to a callee that may change cycle-to-cycle; `def` is kept
     /// for the per-cycle identity check against `fnode.update()`.
-    DynamicBound { def: Value, apply: Box<dyn Apply<R>> },
+    DynamicBound { def: Value, apply: Box<dyn Apply> },
     /// `def`'s instance, built before the first dispatch
     /// ([`CallSite::prebind`]), which primes `defaults`, the outer
     /// variables the defaults it compiled read, and binds it.
-    Prebound { def: Value, apply: Box<dyn Apply<R>>, defaults: SmallVec<[BindId; 2]> },
+    Prebound { def: Value, apply: Box<dyn Apply>, defaults: SmallVec<[BindId; 2]> },
     /// Binding `def` failed: the call is bottom until `fnode` yields
     /// another definition.
     Failed(Value),
@@ -1387,7 +1374,7 @@ pub(crate) enum Callee<R: Rt> {
     // over `|x: i64| count(x)` never counts. Say that `first_update` keeps every quiet
     // production for the bind to stand and enters the body. probe: run by hand, no
     // repro saved. (c-callsite-08)
-    Static { apply: Box<dyn Apply<R>>, first_update: bool },
+    Static { apply: Box<dyn Apply>, first_update: bool },
     /// A statically bound instance the image holds in its heap, decoded
     /// by the first dispatch; `refs` is the body's summary until then,
     /// whose reads the site holds registered while it is imaged.
@@ -1479,12 +1466,12 @@ pub(crate) struct StaticCallTarget {
     pub ftype: TArc<FnType>,
 }
 
-impl<R: Rt> Callee<R> {
-    fn to_static(apply: Box<dyn Apply<R>>, first_update: bool) -> Self {
+impl Callee {
+    fn to_static(apply: Box<dyn Apply>, first_update: bool) -> Self {
         Callee::Static { apply, first_update }
     }
 
-    fn apply(&self) -> Option<&dyn Apply<R>> {
+    fn apply(&self) -> Option<&dyn Apply> {
         match self {
             Callee::DynamicUnbound | Callee::Failed(_) | Callee::Imaged { .. } => None,
             Callee::DynamicBound { apply, .. }
@@ -1495,7 +1482,7 @@ impl<R: Rt> Callee<R> {
 
     /// Whether the callee is a builtin whose result its arguments alone
     /// decide ([`crate::Effect::Stateless`]).
-    fn stateless(&self, ctx: &ExecCtx<'_, R>) -> bool {
+    fn stateless(&self, ctx: &ExecCtx<'_>) -> bool {
         match self.apply().map(|f| f.view()) {
             Some(ApplyView::BuiltIn(name)) => {
                 matches!(ctx.builtin_effect(name), crate::Effect::Stateless(_))
@@ -1504,7 +1491,7 @@ impl<R: Rt> Callee<R> {
         }
     }
 
-    pub(crate) fn apply_mut(&mut self) -> Option<&mut (dyn Apply<R> + 'static)> {
+    pub(crate) fn apply_mut(&mut self) -> Option<&mut (dyn Apply + 'static)> {
         match self {
             Callee::DynamicUnbound | Callee::Failed(_) | Callee::Imaged { .. } => None,
             Callee::DynamicBound { apply, .. }
@@ -1515,7 +1502,7 @@ impl<R: Rt> Callee<R> {
 
     /// Reset to `DynamicUnbound`, returning the bound apply for deletion;
     /// an imaged instance has nothing to delete and stays imaged.
-    fn take_apply(&mut self) -> Option<Box<dyn Apply<R>>> {
+    fn take_apply(&mut self) -> Option<Box<dyn Apply>> {
         if matches!(self, Callee::Imaged { .. }) {
             return None;
         }
@@ -1529,15 +1516,15 @@ impl<R: Rt> Callee<R> {
 }
 
 #[derive(Debug)]
-pub struct CallSite<R: Rt> {
+pub struct CallSite {
     pub(super) slept: WakeBit,
     pub(super) spec: TArc<Expr>,
     pub(super) ftype: Option<TArc<FnType>>,
     pub(super) rtype: Type,
-    pub(crate) fnode: Node<R>,
-    pub(crate) args: ArgMap<R>,
-    pub(super) arg_refs: Vec<Node<R>>,
-    pub(crate) callee: Callee<R>,
+    pub(crate) fnode: Node,
+    pub(crate) args: ArgMap,
+    pub(super) arg_refs: Vec<Node>,
+    pub(crate) callee: Callee,
     pub(crate) static_target: Option<StaticCallTarget>,
     pub(crate) recursive_edge: AtomicBool,
     pub(super) flags: BitFlags<CFlag>,
@@ -1612,9 +1599,9 @@ impl SiteKind {
 /// The registered builtin a site calls by name: its function is a
 /// binding the index resolves to a builtin's definition, or one bound to
 /// the builtin directly.
-pub(crate) fn static_builtin<'a, R: Rt>(
-    ctx: &'a CompileCtx<R>,
-    cs: &CallSite<R>,
+pub(crate) fn static_builtin<'a>(
+    ctx: &'a CompileCtx,
+    cs: &CallSite,
 ) -> Option<&'a ArcStr> {
     let NodeView::Ref(r) = cs.fnode().view() else { return None };
     if ctx.rebinds(r.id) {
@@ -1623,22 +1610,22 @@ pub(crate) fn static_builtin<'a, R: Rt>(
     if let Some(d) = ctx
         .bind_to_lambda
         .get(&r.id)
-        .and_then(|v| v.downcast_ref::<super::lambda::LambdaDef<R>>())
+        .and_then(|v| v.downcast_ref::<super::lambda::LambdaDef>())
     {
         return d.builtin_name();
     }
     ctx.builtin_binding(r.id).map(|i| &i.name)
 }
 
-impl<R: Rt> CallSite<R> {
+impl CallSite {
     /// An unbound site over compiled parts; `ftype` is `None` until
     /// `typecheck0` instantiates it.
     pub(crate) fn unbound(
         spec: TArc<Expr>,
         ftype: Option<FnType>,
         rtype: Type,
-        fnode: Node<R>,
-        args: ArgMap<R>,
+        fnode: Node,
+        args: ArgMap,
         scope: Scope,
         flags: BitFlags<CFlag>,
         top_id: ExprId,
@@ -1687,14 +1674,14 @@ impl<R: Rt> CallSite<R> {
         self.load_watch.as_ref().is_some_and(|ws| ws.iter().any(|w| w.load.is_retired()))
     }
 
-    fn note_kept_view(&mut self, ctx: &CompileCtx<R>) {
+    fn note_kept_view(&mut self, ctx: &CompileCtx) {
         if self.kept.is_none() {
             self.kept = ctx.env.kept_view().map(Box::new)
         }
     }
 
     /// Hold `id`, a binding this call binds statically.
-    fn hold_static(&mut self, ctx: &CompileCtx<R>, id: BindId) {
+    fn hold_static(&mut self, ctx: &CompileCtx, id: BindId) {
         if !self.static_holds.iter().any(|h| h.id == id) {
             self.static_holds.push(ctx.hold_static(id, &self.spec))
         }
@@ -1727,7 +1714,7 @@ impl<R: Rt> CallSite<R> {
     /// of a recursion still checking here (`array::map(xs, t)` in `t`):
     /// the collection's prototype call, a self-call of that recursion,
     /// and the binding this call names it by.
-    pub(crate) fn recursion_callback(&self) -> Option<(&CallSite<R>, BindId)> {
+    pub(crate) fn recursion_callback(&self) -> Option<(&CallSite, BindId)> {
         let Some(ApplyView::Lambda(g)) = self.resolved_apply() else { return None };
         let (call, name) = self.loop_callback(g)?;
         call.shares_instance().then_some((call, name))
@@ -1740,8 +1727,8 @@ impl<R: Rt> CallSite<R> {
     /// names it by.
     pub(crate) fn shared_loop_callback<'a>(
         &'a self,
-        g: &'a GXLambda<R>,
-    ) -> Option<(&'a CallSite<R>, BindId)> {
+        g: &'a GXLambda,
+    ) -> Option<(&'a CallSite, BindId)> {
         let target = self.static_target.as_ref()?;
         if !self.shares_instance() || target.instance != g.instance_id() {
             return None;
@@ -1754,10 +1741,7 @@ impl<R: Rt> CallSite<R> {
     /// The prototype call of the loop of `g`, a collection-bodied
     /// instance, and the binding this call passes for the formal that
     /// call makes its call through.
-    fn loop_callback<'a>(
-        &'a self,
-        g: &'a GXLambda<R>,
-    ) -> Option<(&'a CallSite<R>, BindId)> {
+    fn loop_callback<'a>(&'a self, g: &'a GXLambda) -> Option<(&'a CallSite, BindId)> {
         let prototype = match g.body().view() {
             NodeView::MapQ(m) => &m.prototype,
             NodeView::FoldQ(f) => &f.prototype,
@@ -1799,12 +1783,12 @@ impl<R: Rt> CallSite<R> {
     }
 
     /// Look up a positional argument's compiled sub-Node.
-    pub fn arg_positional(&self, idx: usize) -> Option<&Node<R>> {
+    pub fn arg_positional(&self, idx: usize) -> Option<&Node> {
         self.arg(&ArgKey::Positional(idx))
     }
 
     /// Every argument the call wrote, compiled.
-    pub(crate) fn arg_nodes(&self) -> impl Iterator<Item = &Node<R>> {
+    pub(crate) fn arg_nodes(&self) -> impl Iterator<Item = &Node> {
         self.args.values().filter_map(|a| a.node.as_ref())
     }
 
@@ -1813,11 +1797,8 @@ impl<R: Rt> CallSite<R> {
     /// among the arguments, the written ones then the defaults a bind
     /// added; a node that is no argument goes last. It is the order their
     /// raises reach a handler.
-    pub(crate) fn update_order(
-        &self,
-        nodes: &[Option<&Node<R>>],
-    ) -> SmallVec<[usize; 12]> {
-        let rank = |n: Option<&Node<R>>| {
+    pub(crate) fn update_order(&self, nodes: &[Option<&Node>]) -> SmallVec<[usize; 12]> {
+        let rank = |n: Option<&Node>| {
             n.and_then(|n| self.arg_nodes().position(|a| std::ptr::eq(a, n)))
                 .unwrap_or(usize::MAX)
         };
@@ -1827,35 +1808,35 @@ impl<R: Rt> CallSite<R> {
     }
 
     /// Look up a labeled argument's compiled sub-Node.
-    pub fn arg_named(&self, name: &ArcStr) -> Option<&Node<R>> {
+    pub fn arg_named(&self, name: &ArcStr) -> Option<&Node> {
         self.arg(&ArgKey::Named(name.clone()))
     }
 
-    fn arg(&self, key: &ArgKey) -> Option<&Node<R>> {
+    fn arg(&self, key: &ArgKey) -> Option<&Node> {
         self.args.get(key).and_then(|a| a.node.as_ref())
     }
 
     /// The function expression's compiled Node.
-    pub fn fnode(&self) -> &Node<R> {
+    pub fn fnode(&self) -> &Node {
         &self.fnode
     }
 
     /// View the [`Apply`] this CallSite is bound to; `None` until a
     /// runtime bind or `try_static_resolve` has populated `self.callee`.
-    pub fn resolved_apply(&self) -> Option<ApplyView<'_, R>> {
+    pub fn resolved_apply(&self) -> Option<ApplyView<'_>> {
         self.callee.apply().map(|a| a.view())
     }
 
     /// The call `spec` compiled: its function and arguments, unbound.
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: TArc<Expr>,
         scope: &Scope,
         top_id: ExprId,
         args: &TArc<[(Option<ArcStr>, Expr)]>,
         f: &TArc<Expr>,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let mut f = f;
         while let ExprKind::ExplicitParens(inner) = &f.kind {
             f = inner;
@@ -1879,26 +1860,26 @@ impl<R: Rt> CallSite<R> {
     /// The call a lowering marks: a `fresh` block's `(|event| body)(event)`,
     /// an `await`'s `core::once(e)`.
     pub(crate) fn compile_marked(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         scope: &Scope,
         top_id: ExprId,
         call: &TArc<Expr>,
         kind: SiteKind,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let ExprKind::Apply(ApplyExpr { args, function }) = &call.kind else {
             bail!("BUG: a marked call is no call")
         };
         let mut node =
             Self::compile(ctx, flags, call.clone(), scope, top_id, args, function)?;
-        match node.downcast_mut::<CallNode<R>>().and_then(CallNode::call_mut) {
+        match node.downcast_mut::<CallNode>().and_then(CallNode::call_mut) {
             Some(site) => site.kind = kind,
             None => bail!("BUG: a marked call is no call site"),
         }
         Ok(node)
     }
 
-    fn clear_prepared_bind(&mut self, ctx: &mut CompileCtx<R>) {
+    fn clear_prepared_bind(&mut self, ctx: &mut CompileCtx) {
         if let Some(watches) = self.load_watch.take() {
             for watch in watches.into_iter() {
                 ctx.discard_reader(watch.load.reload_var(), watch.reader);
@@ -1929,10 +1910,10 @@ impl<R: Rt> CallSite<R> {
     /// defaults it omits; `defaults` collects what those read.
     fn prepare_bind(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         flags: BitFlags<CFlag>,
-        f: &LambdaDef<R>,
+        f: &LambdaDef,
         defaults: &mut Refs,
     ) -> Result<()> {
         let mut flags = flags;
@@ -1991,17 +1972,17 @@ impl<R: Rt> CallSite<R> {
     #[allow(clippy::too_many_arguments)]
     fn checked_default(
         &self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         scope: &Scope,
-        f: &LambdaDef<R>,
+        f: &LambdaDef,
         name: &ArcStr,
         expr: &Expr,
         defaults: &mut Refs,
         site: Option<&FnType>,
         judge: Judge,
         join: Option<&mut Join<'_>>,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let entered = ctx.enter_default(f.id, name);
         let node = checked_default(
             ctx,
@@ -2030,9 +2011,9 @@ impl<R: Rt> CallSite<R> {
     /// the functions that default holds.
     fn instance_signature(
         &self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         view: &FnType,
-        f: &LambdaDef<R>,
+        f: &LambdaDef,
     ) -> Result<Option<FnType>> {
         // an argument that is no value says nothing of its parameter: the
         // definition's own type for it stands, which a collection's
@@ -2063,11 +2044,11 @@ impl<R: Rt> CallSite<R> {
 
     fn init_prepared_bind(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
-        f: &LambdaDef<R>,
+        f: &LambdaDef,
         mode: BindMode<'_>,
-    ) -> Result<Box<dyn Apply<R>>> {
+    ) -> Result<Box<dyn Apply>> {
         (f.init)(scope, ctx, &mut self.arg_refs, mode, self.top_id)
     }
 
@@ -2075,11 +2056,11 @@ impl<R: Rt> CallSite<R> {
     /// variables the defaults it compiled read.
     fn setup_dynamic_bind(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         flags: BitFlags<CFlag>,
-        f: &LambdaDef<R>,
-    ) -> Result<(Box<dyn Apply<R>>, SmallVec<[BindId; 2]>, FnParams)> {
+        f: &LambdaDef,
+    ) -> Result<(Box<dyn Apply>, SmallVec<[BindId; 2]>, FnParams)> {
         let mut refs = Refs::default();
         self.prepare_bind(ctx, scope, flags, f, &mut refs)?;
         let mut defaults = SmallVec::new();
@@ -2112,8 +2093,8 @@ impl<R: Rt> CallSite<R> {
     /// Elaborate the omitted defaults in `env`, their definition's.
     fn typecheck_static_defaults(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        def: &LambdaDef<R>,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
     ) -> Result<()> {
         ctx.with_restored(def.env.clone(), |ctx| {
             for (key, arg) in self.args.iter_mut() {
@@ -2152,7 +2133,7 @@ impl<R: Rt> CallSite<R> {
 
     /// The resolution half of `typecheck1`, run under the caller's cell
     /// protection so it unwinds on every error path.
-    fn typecheck1_resolve(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn typecheck1_resolve(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         if let Some(lowered) = self.try_static_resolve(ctx)? {
             return Ok(Some(lowered));
         }
@@ -2162,11 +2143,11 @@ impl<R: Rt> CallSite<R> {
 
     fn setup_static_bind(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         scope: &Scope,
         flags: BitFlags<CFlag>,
-        f: &LambdaDef<R>,
-    ) -> Result<(Box<dyn Apply<R>>, FnType)> {
+        f: &LambdaDef,
+    ) -> Result<(Box<dyn Apply>, FnType)> {
         let _profile = profile::phase(Phase::StaticBind);
         self.prepare_bind(ctx, scope, flags, f, &mut Refs::default())?;
         if self.ftype.is_none() {
@@ -2194,9 +2175,9 @@ impl<R: Rt> CallSite<R> {
 
     fn bind(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         fv: Value,
-        f: &LambdaDef<R>,
+        f: &LambdaDef,
         set: &mut Published,
     ) -> Result<()> {
         // the previous binding leaves in a batch of its own, so the build's
@@ -2223,13 +2204,13 @@ impl<R: Rt> CallSite<R> {
     /// Build this site's instance of the slot callee its function is the
     /// constant of, in the compile task `ctx`, ahead of its first
     /// dispatch. A no-op for any other site.
-    pub(crate) fn prebind(&mut self, ctx: &mut CompileCtx<R>) {
+    pub(crate) fn prebind(&mut self, ctx: &mut CompileCtx) {
         if self.is_fresh() || !matches!(self.callee, Callee::DynamicUnbound) {
             return;
         }
         let NodeView::Constant(c) = self.fnode.view() else { return };
         let fv = c.value.clone();
-        let Some(f) = fv.downcast_ref::<LambdaDef<R>>() else { return };
+        let Some(f) = fv.downcast_ref::<LambdaDef>() else { return };
         if !ctx.lambda_defs.contains_key(&f.id) {
             return;
         }
@@ -2258,9 +2239,9 @@ impl<R: Rt> CallSite<R> {
     /// for [`Self::prime_bound`].
     fn build_bound(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         fv: Value,
-        f: &LambdaDef<R>,
+        f: &LambdaDef,
     ) -> Result<SmallVec<[BindId; 2]>> {
         let _bind_span = perfdbg::span(&perfdbg::BIND_NS);
         if perfdbg::enabled() {
@@ -2307,8 +2288,8 @@ impl<R: Rt> CallSite<R> {
     /// check the assertions the bind reaches.
     fn fuse_bound(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        f: &LambdaDef<R>,
+        ctx: &mut CompileCtx,
+        f: &LambdaDef,
         tail_loops: analysis::TailLoops,
     ) -> Result<()> {
         let asserted = !ctx.attr_census.lock().is_empty() || tail_loops.checking();
@@ -2334,10 +2315,10 @@ impl<R: Rt> CallSite<R> {
     /// passed.
     fn elaborate_bound(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         fv: Value,
-        f: &LambdaDef<R>,
-        apply: Box<dyn Apply<R>>,
+        f: &LambdaDef,
+        apply: Box<dyn Apply>,
     ) -> Result<analysis::TailLoops> {
         // its defaults are elaborated as a static bind's are: trait
         // dispatch resolves in typecheck1
@@ -2414,7 +2395,7 @@ impl<R: Rt> CallSite<R> {
     /// the first time, under the init view.
     fn prime_bound(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         defaults: &[BindId],
         set: &mut Published,
     ) {
@@ -2448,8 +2429,8 @@ impl<R: Rt> CallSite<R> {
     /// time, replacing the lazy bind `update()` would run. Idempotent.
     pub fn resolve_static(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        def: &LambdaDef<R>,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
     ) -> Result<()> {
         if matches!(self.callee, Callee::Static { .. }) || self.static_target.is_some() {
             return Ok(());
@@ -2467,8 +2448,8 @@ impl<R: Rt> CallSite<R> {
     /// defaults.
     fn resolve_static_entered(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        def: &LambdaDef<R>,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
     ) -> Result<()> {
         // A site reached while an instantiation with the same fn-arg
         // identity is resolving is a self-call and shares that instance;
@@ -2513,7 +2494,7 @@ impl<R: Rt> CallSite<R> {
     }
 
     /// The labels of `def` with a default this site does not pass.
-    fn omitted_labels(&self, def: &LambdaDef<R>) -> SmallVec<[ArcStr; 2]> {
+    fn omitted_labels(&self, def: &LambdaDef) -> SmallVec<[ArcStr; 2]> {
         def.typ
             .args
             .iter()
@@ -2533,8 +2514,8 @@ impl<R: Rt> CallSite<R> {
     /// identity is `identity`, in the compile task `ctx`.
     fn bind_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
-        def: &LambdaDef<R>,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
         identity: FnArgIdentity,
     ) -> Result<()> {
         let scope = self.scope.clone();
@@ -2623,7 +2604,7 @@ impl<R: Rt> CallSite<R> {
     /// known `LambdaDef` (a `Ref` to a non-`<-`-target lambda binding, or a
     /// lambda literal), or dispatch a trait method by its self type.
     /// No-op for dynamic call sites.
-    fn try_static_resolve(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn try_static_resolve(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         if self.is_fresh() || matches!(self.callee, Callee::Static { .. }) {
             return Ok(None);
         }
@@ -2665,7 +2646,7 @@ impl<R: Rt> CallSite<R> {
                 return Ok(None);
             }
         };
-        let Some(def) = fv.downcast_ref::<LambdaDef<R>>() else {
+        let Some(def) = fv.downcast_ref::<LambdaDef>() else {
             return Ok(None);
         };
         self.resolve_static(ctx, def).map(|()| None)
@@ -2676,7 +2657,7 @@ impl<R: Rt> CallSite<R> {
     /// its own source; a `Ref` goes through `bind_to_lambda`; a `<-`
     /// target is dynamic). A default is the definition's, not the site's,
     /// so it is left out wherever the bind has got to.
-    fn fn_arg_identity(&self, ctx: &CompileCtx<R>) -> FnArgIdentity {
+    fn fn_arg_identity(&self, ctx: &CompileCtx) -> FnArgIdentity {
         let mut identity: FnArgIdentity = self
             .args
             .iter()
@@ -2687,7 +2668,7 @@ impl<R: Rt> CallSite<R> {
                     NodeView::Ref(r) if !ctx.rebinds(r.id) => ctx
                         .bind_to_lambda
                         .get(&r.id)
-                        .and_then(|fv| fv.downcast_ref::<LambdaDef<R>>())
+                        .and_then(|fv| fv.downcast_ref::<LambdaDef>())
                         .map(|def| def.source),
                     _ => None,
                 });
@@ -2708,8 +2689,8 @@ impl<R: Rt> CallSite<R> {
     /// stay dynamic.
     fn register_fn_params(
         &self,
-        ctx: &mut CompileCtx<R>,
-        apply: &dyn Apply<R>,
+        ctx: &mut CompileCtx,
+        apply: &dyn Apply,
         ftype: &FnType,
         lid: LambdaId,
     ) -> FnParams {
@@ -2734,7 +2715,7 @@ impl<R: Rt> CallSite<R> {
             match arg_node.view() {
                 _ if let Some(l) = lambda_literal(arg_node) => {
                     let fv = l.def_value().clone();
-                    if let Some(def) = fv.downcast_ref::<LambdaDef<R>>() {
+                    if let Some(def) = fv.downcast_ref::<LambdaDef>() {
                         ctx.fn_forward_resolutions.insert(id, def.id);
                     }
                     ctx.bind_to_lambda.insert(id, fv);
@@ -2746,7 +2727,7 @@ impl<R: Rt> CallSite<R> {
                     }
                     if let Some(fv) = ctx.bind_to_lambda.get(&r.id).cloned() {
                         params.held.push(r.id);
-                        if let Some(def) = fv.downcast_ref::<LambdaDef<R>>() {
+                        if let Some(def) = fv.downcast_ref::<LambdaDef>() {
                             ctx.fn_forward_resolutions.insert(id, def.id);
                         }
                         ctx.bind_to_lambda.insert(id, fv);
@@ -2765,7 +2746,7 @@ impl<R: Rt> CallSite<R> {
 
     /// Undo [`Self::register_fn_params`]; the `fn_forward_resolutions`
     /// snapshot stays for the kernel cache fingerprint.
-    fn unregister_fn_params(ctx: &mut CompileCtx<R>, mut params: FnParams) {
+    fn unregister_fn_params(ctx: &mut CompileCtx, mut params: FnParams) {
         for id in params.binds.drain(..) {
             ctx.bind_to_lambda.remove(&id);
         }
@@ -2787,12 +2768,12 @@ impl<R: Rt> CallSite<R> {
     pub(super) fn take_operands(
         &mut self,
         self_key: Option<&ArgKey>,
-    ) -> Result<(LPooled<Vec<(ArcStr, Node<R>)>>, LPooled<Vec<(Option<ArcStr>, ArcStr)>>)>
+    ) -> Result<(LPooled<Vec<(ArcStr, Node)>>, LPooled<Vec<(Option<ArcStr>, ArcStr)>>)>
     {
         let ExprKind::Apply(ApplyExpr { args, .. }) = &self.spec.kind else {
             bail!("call site without an apply spec: {}", self.spec)
         };
-        let mut operands: LPooled<Vec<(ArcStr, Node<R>)>> = LPooled::take();
+        let mut operands: LPooled<Vec<(ArcStr, Node)>> = LPooled::take();
         let mut names: LPooled<Vec<(Option<ArcStr>, ArcStr)>> = LPooled::take();
         for (i, ((label, _), key)) in
             args.iter().zip(ArgKey::of_written(args)).enumerate()
@@ -2814,11 +2795,7 @@ impl<R: Rt> CallSite<R> {
     /// `node` as this call's lowering, which stands for it from now on
     /// ([`CallNode`]): the function node and any remaining argument
     /// nodes are discarded.
-    pub(super) fn lowering(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        node: Node<R>,
-    ) -> Result<Node<R>> {
+    pub(super) fn lowering(&mut self, ctx: &mut CompileCtx, node: Node) -> Result<Node> {
         wrap!(node, self.rtype.check_contains(&ctx.env, node.typ()))?;
         for arg in self.args.values_mut() {
             if let Some(n) = arg.node.take() {
@@ -2834,7 +2811,7 @@ impl<R: Rt> CallSite<R> {
     }
 
     /// Re-point this call's function node at binding `bind`.
-    pub(super) fn retarget(&mut self, ctx: &mut CompileCtx<R>, bind: BindId) {
+    pub(super) fn retarget(&mut self, ctx: &mut CompileCtx, bind: BindId) {
         let typ = ctx
             .env
             .by_id
@@ -2851,8 +2828,8 @@ impl<R: Rt> CallSite<R> {
     }
 }
 
-impl<R: Rt> CallSite<R> {
-    fn update_call(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+impl CallSite {
+    fn update_call(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         let reborn = woke && ctx.event.born();
         if reborn && let Some(f) = self.callee.apply_mut() {
@@ -2893,44 +2870,8 @@ impl<R: Rt> CallSite<R> {
             (tag, (!static_callee && !tag.is_bottom()).then(|| tv.value_cloned()))
         };
         if fnode_tag.is_bottom() && !static_callee {
-            // a bound instance sleeps while its callee is bottom and
-            // resumes when the same function returns, or is born then if a
-            // seq step's call was due a birth meanwhile; one whose dynamic
-            // module load retired tears down immediately
-            if self.is_retired() {
-                self.clear_prepared_bind(ctx);
-                ctx.apply_deferred();
-                self.absent = None;
-                self.callee = Callee::DynamicUnbound;
-            } else if let Some(f) = self.callee.apply_mut() {
-                let absent = self.absent.get_or_insert_with(|| {
-                    Box::new(Absent {
-                        // a call a seq step issues is the step's: as built
-                        step: super::wake::in_fresh_frame(ctx).then(|| {
-                            let captured =
-                                TrackedFires::new(&ctx.env, ctx.rt.cycle(), 1, |_, r| {
-                                    f.refs(r)
-                                });
-                            (SmallVec::new(), captured)
-                        }),
-                        unborn: None,
-                    })
-                });
-                if reborn {
-                    let view = ctx.event.view;
-                    let frame = super::wake::in_fresh_frame(ctx);
-                    absent.unborn = Some(Unborn { view, frame });
-                }
-                absent.observe(ctx, &set, instance_boundary(&*f));
-                f.sleep(ctx);
-                self.slept.set();
-            } else if super::wake::in_fresh_frame(ctx) {
-                self.step_due = true
-            }
-            for id in set.drain(..) {
-                ctx.event.variables.remove(&id);
-            }
-            return self.resident.set_bottom(fnode_tag.triggers() || arg_fired);
+            return self
+                .update_bottom_callee(ctx, fnode_tag, arg_fired, reborn, &mut set);
         }
         // the event with a value: one that goes bottom starts nothing over
         let fresh = self.is_fresh();
@@ -3075,13 +3016,64 @@ impl<R: Rt> CallSite<R> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn update_bottom_callee(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        fnode_tag: crate::Tag,
+        arg_fired: bool,
+        reborn: bool,
+        set: &mut Published,
+    ) -> &TagValue {
+        // a bound instance sleeps while its callee is bottom and
+        // resumes when the same function returns, or is born then if a
+        // seq step's call was due a birth meanwhile; one whose dynamic
+        // module load retired tears down immediately
+        if self.is_retired() {
+            self.clear_prepared_bind(ctx);
+            ctx.apply_deferred();
+            self.absent = None;
+            self.callee = Callee::DynamicUnbound;
+        } else if let Some(f) = self.callee.apply_mut() {
+            let absent = self.absent.get_or_insert_with(|| {
+                Box::new(Absent {
+                    // a call a seq step issues is the step's: as built
+                    step: super::wake::in_fresh_frame(ctx).then(|| {
+                        let captured =
+                            TrackedFires::new(&ctx.env, ctx.rt.cycle(), 1, |_, r| {
+                                f.refs(r)
+                            });
+                        (SmallVec::new(), captured)
+                    }),
+                    unborn: None,
+                })
+            });
+            if reborn {
+                let view = ctx.event.view;
+                let frame = super::wake::in_fresh_frame(ctx);
+                absent.unborn = Some(Unborn { view, frame });
+            }
+            absent.observe(ctx, set, instance_boundary(&*f));
+            f.sleep(ctx);
+            self.slept.set();
+        } else if super::wake::in_fresh_frame(ctx) {
+            self.step_due = true
+        }
+        for id in set.drain(..) {
+            ctx.event.variables.remove(&id);
+        }
+        self.resident.set_bottom(fnode_tag.triggers() || arg_fired)
+    }
+
     /// Bind the definition `v` unless it is the one bound (and still live),
     /// or the one whose bind failed; true when a fresh callee was bound.
     /// Under `renew` the one bound is bound again: its instance goes and a
     /// new one is built.
+    #[inline(never)]
     fn rebind(
         &mut self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         v: Value,
         set: &mut Published,
         renew: bool,
@@ -3104,7 +3096,7 @@ impl<R: Rt> CallSite<R> {
         if same && !renew {
             return false;
         }
-        let Some(lb) = v.downcast_ref::<LambdaDef<R>>() else {
+        let Some(lb) = v.downcast_ref::<LambdaDef>() else {
             panic!("value {v:?} is not a function")
         };
         match self.bind(ctx, v.clone(), lb, set) {
@@ -3127,7 +3119,7 @@ const CALLEE_UNBOUND: u8 = 0;
 const CALLEE_INSTANCE: u8 = 1;
 const CALLEE_BUILTIN: u8 = 2;
 
-impl<R: Rt> Arg<R> {
+impl Arg {
     fn image_encode(&self, key: &ArgKey, buf: &mut ImageBuf) -> Result<(), PackError> {
         key.encode(buf)?;
         self.id.encode(buf)?;
@@ -3142,7 +3134,7 @@ impl<R: Rt> Arg<R> {
     }
 
     fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<(ArgKey, Self), PackError> {
         let key = ArgKey::decode(buf)?;
@@ -3179,7 +3171,7 @@ impl RefsSummary {
     }
 }
 
-impl<R: Rt> CallSite<R> {
+impl CallSite {
     fn callee_mode(&self) -> Result<u8, PackError> {
         match &self.callee {
             Callee::DynamicUnbound => Ok(CALLEE_UNBOUND),
@@ -3197,7 +3189,7 @@ impl<R: Rt> CallSite<R> {
 
     /// Record what `apply`'s body reads, its callees by instance, once
     /// per instance however many sites write it.
-    fn record_instance_refs(apply: &dyn Apply<R>) -> Result<(), PackError> {
+    fn record_instance_refs(apply: &dyn Apply) -> Result<(), PackError> {
         let ApplyView::Lambda(g) = apply.view() else {
             return Err(PackError::Application(image::NOT_IMAGED));
         };
@@ -3222,7 +3214,7 @@ impl<R: Rt> CallSite<R> {
     }
 
     /// Release what this site registered for an imaged tree.
-    fn release_held(&self, ctx: &mut ExecCtx<'_, R>) {
+    fn release_held(&self, ctx: &mut ExecCtx<'_>) {
         if let Callee::Imaged { instance, refs, reader, held: true, .. } = &self.callee {
             for id in refs.flat(*instance).refed.iter() {
                 ctx.unref_reader(*id, reader.clone())
@@ -3232,10 +3224,10 @@ impl<R: Rt> CallSite<R> {
 
     /// Register the reads of every imaged site in `node` that holds none:
     /// the sites a just decoded instance's first update left imaged.
-    fn hold_imaged(ctx: &mut ExecCtx<'_, R>, node: &mut Node<R>) {
+    fn hold_imaged(ctx: &mut ExecCtx<'_>, node: &mut Node) {
         ensure_sufficient(|| {
             if let Some(site) =
-                node.downcast_mut::<CallNode<R>>().and_then(CallNode::call_mut)
+                node.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
                 && let Callee::Imaged { instance, refs, reader, held, .. } =
                     &mut site.callee
                 && !*held
@@ -3250,7 +3242,9 @@ impl<R: Rt> CallSite<R> {
     }
 
     /// Decode the instance the image holds for this site and bind it.
-    fn materialize(&mut self, ctx: &mut ExecCtx<'_, R>) -> Result<()> {
+    #[cold]
+    #[inline(never)]
+    fn materialize(&mut self, ctx: &mut ExecCtx<'_>) -> Result<()> {
         let Callee::Imaged { instance, .. } = &self.callee else { return Ok(()) };
         let instance = *instance;
         let shared =
@@ -3288,7 +3282,7 @@ impl<R: Rt> CallSite<R> {
             }
         });
         drop(dec);
-        let apply: Box<dyn Apply<R>> = match decoded {
+        let apply: Box<dyn Apply> = match decoded {
             Ok(g) => {
                 ctx.apply_deferred();
                 self.release_held(ctx);
@@ -3318,9 +3312,9 @@ impl<R: Rt> CallSite<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = TArc::new(Expr::decode(buf)?);
         let ftype = Option::<FnType>::decode(buf)?;
         let rtype = Type::decode(buf)?;
@@ -3341,7 +3335,7 @@ impl<R: Rt> CallSite<R> {
                 let arg_refs = decode_nodes(ctx, buf)?;
                 let callee = match bool::decode(buf)? {
                     false => {
-                        let apply: Box<dyn Apply<R>> =
+                        let apply: Box<dyn Apply> =
                             Box::new(GXLambda::image_decode(ctx, buf)?);
                         Callee::to_static(apply, bool::decode(buf)?)
                     }
@@ -3361,7 +3355,7 @@ impl<R: Rt> CallSite<R> {
             }
             CALLEE_BUILTIN => {
                 let arg_refs = decode_nodes(ctx, buf)?;
-                let apply: Box<dyn Apply<R>> =
+                let apply: Box<dyn Apply> =
                     Box::new(BuiltInLambda::image_decode(ctx, &arg_refs, buf)?);
                 (arg_refs, Callee::to_static(apply, bool::decode(buf)?))
             }
@@ -3421,16 +3415,16 @@ impl<R: Rt> CallSite<R> {
 /// trait call over a union self, a self never produced), the node that
 /// stands for it, with no call parts left to reach.
 #[derive(Debug)]
-pub(crate) enum CallNode<R: Rt> {
-    Call(CallSite<R>),
+pub(crate) enum CallNode {
+    Call(CallSite),
     /// The call's lowering, under the call's own spec: errors and the
     /// attribute walk name the user's call.
-    Lowered(Node<R>, TArc<Expr>),
+    Lowered(Node, TArc<Expr>),
 }
 
-impl<R: Rt> CallNode<R> {
+impl CallNode {
     /// The call, unless it was lowered.
-    pub(crate) fn call_mut(&mut self) -> Option<&mut CallSite<R>> {
+    pub(crate) fn call_mut(&mut self) -> Option<&mut CallSite> {
         match self {
             Self::Call(c) => Some(c),
             Self::Lowered(..) => None,
@@ -3438,8 +3432,8 @@ impl<R: Rt> CallNode<R> {
     }
 }
 
-impl<R: Rt> Update<R> for CallNode<R> {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+impl Update for CallNode {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         match self {
             Self::Call(c) => {
                 c.args.values().filter_map(|a| a.node.as_ref()).for_each(&mut *f);
@@ -3449,7 +3443,7 @@ impl<R: Rt> Update<R> for CallNode<R> {
         }
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         match self {
             Self::Call(c) => {
                 c.args.values_mut().filter_map(|a| a.node.as_mut()).for_each(&mut *f);
@@ -3467,21 +3461,21 @@ impl<R: Rt> Update<R> for CallNode<R> {
         }
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         match self {
             Self::Call(c) => c.update(ctx),
             Self::Lowered(n, _) => n.update(ctx),
         }
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         match self {
             Self::Call(c) => c.delete(ctx),
             Self::Lowered(n, _) => n.delete(ctx),
         }
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         match self {
             Self::Call(c) => c.sleep(ctx),
             Self::Lowered(n, _) => n.sleep(ctx),
@@ -3502,7 +3496,7 @@ impl<R: Rt> Update<R> for CallNode<R> {
         }
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         match self {
             Self::Call(c) => c.typecheck0(ctx),
             Self::Lowered(n, _) => n.typecheck0(ctx),
@@ -3511,7 +3505,7 @@ impl<R: Rt> Update<R> for CallNode<R> {
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut InstanceTypes,
     ) -> Result<()> {
         match self {
@@ -3521,7 +3515,7 @@ impl<R: Rt> Update<R> for CallNode<R> {
         }
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         match self {
             Self::Call(c) => {
                 if let Some(lowered) = c.typecheck1(ctx)? {
@@ -3541,7 +3535,7 @@ impl<R: Rt> Update<R> for CallNode<R> {
         }
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         match self {
             Self::Call(c) => c.view(),
             Self::Lowered(n, _) => n.view(),
@@ -3555,7 +3549,7 @@ impl<R: Rt> Update<R> for CallNode<R> {
         }
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         match self {
             Self::Call(c) => c.fuse(ctx),
             Self::Lowered(n, _) => n.fuse(ctx),
@@ -3570,10 +3564,10 @@ impl<R: Rt> Update<R> for CallNode<R> {
     }
 }
 
-impl<R: Rt> CallSite<R> {
+impl CallSite {
     /// The argument this call passes for the parameter the walk seeks,
     /// where its function's instance binds it.
-    fn passes(&self, refs: &Refs) -> Option<&Arg<R>> {
+    fn passes(&self, refs: &Refs) -> Option<&Arg> {
         if !refs.seeks_binding() {
             return None;
         }
@@ -3588,7 +3582,7 @@ impl<R: Rt> CallSite<R> {
 
     /// Why the call has no value: an argument has none, it has not been
     /// made, the function's body has none, or a builtin has not answered.
-    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a, R>, out: &mut Vec<Because>) {
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
         if explain::valued(&self.resident) {
             return;
         }
@@ -3617,7 +3611,7 @@ impl<R: Rt> CallSite<R> {
 }
 
 /// The call's half of [`CallNode`]'s `Update`.
-impl<R: Rt> CallSite<R> {
+impl CallSite {
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         let mode = self.callee_mode()?;
         put_tag(NodeTag::CallSite, buf);
@@ -3647,8 +3641,8 @@ impl<R: Rt> CallSite<R> {
                     Self::record_instance_refs(&**apply)?;
                     // The session borrows every node it encodes for its
                     // whole length; the heap is written before it ends.
-                    let body: &'static dyn Apply<R> =
-                        unsafe { mem::transmute::<&dyn Apply<R>, _>(&**apply) };
+                    let body: &'static dyn Apply =
+                        unsafe { mem::transmute::<&dyn Apply, _>(&**apply) };
                     image::encoding(|e| {
                         e.ext::<image::Compiled>()
                             .deferred
@@ -3677,11 +3671,11 @@ impl<R: Rt> CallSite<R> {
         self.static_holds.iter().try_for_each(|h| h.id.encode(buf))
     }
 
-    pub(crate) fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    pub(crate) fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         self.update_call(ctx)
     }
 
-    pub(crate) fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub(crate) fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(watches) = self.load_watch.take() {
             for watch in watches.into_iter() {
                 ctx.unref_reader(watch.load.reload_var(), watch.reader);
@@ -3718,7 +3712,7 @@ impl<R: Rt> CallSite<R> {
     // something was attached, as `AfterIdle::sleep` does), and pin the shape cold and
     // warm. probe: design/review-2026-11-16/repro/x-image-watch-never-run-wake.gx
     // (x-image-01)
-    pub(crate) fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    pub(crate) fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         // A recursive edge deselected by a shrink deletes its callee, so
         // re-reaching this depth binds a fresh activation.
@@ -3754,7 +3748,7 @@ impl<R: Rt> CallSite<R> {
     /// receiver.
     fn constructor_method(
         &self,
-        ctx: &CompileCtx<R>,
+        ctx: &CompileCtx,
     ) -> Option<(ArcStr, TArc<[Type]>, usize)> {
         let NodeView::Ref(r) = self.fnode.view() else { return None };
         let method = ctx.env.trait_methods.get(&r.id)?;
@@ -3784,7 +3778,7 @@ impl<R: Rt> CallSite<R> {
     /// parameter's type ([`Use::Defaults`]), on the receiver's type.
     fn method_defaults(
         &self,
-        ctx: &CompileCtx<R>,
+        ctx: &CompileCtx,
         ft: &FnType,
         args: &[bounds::Arg],
     ) -> Option<(Type, Use)> {
@@ -4060,11 +4054,7 @@ impl<R: Rt> CallSite<R> {
     /// arguments, or waits as a call for the type that reaches it.
     /// `in_program`: the call is the program's, not one the build makes,
     /// which no catch it could be warned of covers.
-    fn check_by_bounds(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-        in_program: bool,
-    ) -> Result<()> {
+    fn check_by_bounds(&mut self, ctx: &mut CompileCtx, in_program: bool) -> Result<()> {
         let mut args: SmallVec<[bounds::Arg; 4]> = SmallVec::new();
         for (key, arg) in self.args.iter_mut() {
             let (ArgStage::Given, Some(n)) = (arg.stage, arg.node.as_mut()) else {
@@ -4198,7 +4188,7 @@ impl<R: Rt> CallSite<R> {
         }
     }
 
-    pub(crate) fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    pub(crate) fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         // a call the build makes (a collection's callback, a lowering) is
         // checked as a program's are, in a check of its own
         let check = bounds::Check::begin();
@@ -4213,7 +4203,7 @@ impl<R: Rt> CallSite<R> {
 
     pub(crate) fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut InstanceTypes,
     ) -> Result<()> {
         self.note_kept_view(ctx);
@@ -4260,10 +4250,7 @@ impl<R: Rt> CallSite<R> {
     /// lambda dispatchable here (the callee and each fn-typed callback). A
     /// trait call it resolves may lower to another node, which then
     /// stands for the call.
-    pub(crate) fn typecheck1(
-        &mut self,
-        ctx: &mut CompileCtx<R>,
-    ) -> Result<Option<Node<R>>> {
+    pub(crate) fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         wrap!(self.fnode, self.fnode.typecheck1(ctx))?;
         for arg in self.args.values_mut() {
             if let Some(n) = arg.node.as_mut() {
@@ -4316,11 +4303,11 @@ impl<R: Rt> CallSite<R> {
         }
     }
 
-    pub(crate) fn view(&self) -> NodeView<'_, R> {
+    pub(crate) fn view(&self) -> NodeView<'_> {
         NodeView::CallSite(self)
     }
 
-    pub(crate) fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    pub(crate) fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         // Reached when this call did not inline: fuse its args in source
         // order, then give the callee its hook.
         fusion::fuse_parts(self.args.values_mut().filter_map(|a| a.node.as_mut()), ctx)?;
@@ -4400,7 +4387,7 @@ impl<R: Rt> CallSite<R> {
                 self.arg(&key)
                     .ok_or_else(|| anyhow!("emit_clif: missing call-site arg node"))
             })
-            .collect::<Result<SmallVec<[&Node<R>; 8]>>>()?;
+            .collect::<Result<SmallVec<[&Node; 8]>>>()?;
         let arg_nodes = info
             .marshal_args
             .iter()
@@ -4441,7 +4428,7 @@ struct ArgsOut {
 }
 
 /// The walk-pruning boundary around the body of the instance `f`.
-fn instance_boundary<R: Rt>(f: &dyn Apply<R>) -> Option<&BoundaryRef> {
+fn instance_boundary(f: &dyn Apply) -> Option<&BoundaryRef> {
     match f.view() {
         ApplyView::Lambda(l) => l.body_boundary(),
         ApplyView::BuiltIn(_) | ApplyView::Opaque => None,
@@ -4471,11 +4458,13 @@ struct Unborn {
 impl Absent {
     /// Dispatch `f` as the same function returns: the birth it was due,
     /// else a resume caught up.
-    fn dispatch<R: Rt>(
+    #[cold]
+    #[inline(never)]
+    fn dispatch(
         self,
-        ctx: &mut ExecCtx<'_, R>,
-        f: &mut dyn Apply<R>,
-        from: &mut [Node<R>],
+        ctx: &mut ExecCtx<'_>,
+        f: &mut dyn Apply,
+        from: &mut [Node],
     ) -> TagValue {
         match self.unborn {
             Some(Unborn { view, frame: true }) => {
@@ -4496,9 +4485,9 @@ impl Absent {
 
     /// Record this cycle's fires, for a call a seq step issued: the
     /// arguments published in `set`, and the captured inputs.
-    fn observe<R: Rt>(
+    fn observe(
         &mut self,
-        ctx: &ExecCtx<'_, R>,
+        ctx: &ExecCtx<'_>,
         set: &Published,
         body: Option<&BoundaryRef>,
     ) {
@@ -4517,11 +4506,11 @@ impl Absent {
     /// step issued, with one catch-up fire for each argument and captured
     /// input that fired unseen and is not delivered live this cycle, at
     /// its current value.
-    fn wake<R: Rt, T>(
+    fn wake<T>(
         self,
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         view: View,
-        update: impl FnOnce(&mut ExecCtx<'_, R>) -> T,
+        update: impl FnOnce(&mut ExecCtx<'_>) -> T,
     ) -> T {
         let Some((missed, mut captured)) = self.step else {
             return ctx.under(view, |ctx| super::wake::in_body(ctx, update));
@@ -4565,15 +4554,16 @@ struct Pass {
 
 /// Update `args` and publish each production on its argument's id into
 /// `out`, in order or forked where the site's plan says.
-fn update_args<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    args: &mut indexmap::map::Slice<ArgKey, Arg<R>>,
+#[inline(never)]
+fn update_args(
+    ctx: &mut ExecCtx<'_>,
+    args: &mut indexmap::map::Slice<ArgKey, Arg>,
     site: &mut ForkSite,
     pass: Pass,
 ) -> ArgsOut {
     let n = args.len();
     site.decide_siblings(ctx, n, args.values().filter_map(|a| a.node.as_ref()));
-    let in_order = |c: &mut ExecCtx<'_, R>, p, m: Option<&mut Meter<'_>>| {
+    let in_order = |c: &mut ExecCtx<'_>, p, m: Option<&mut Meter<'_>>| {
         update_args_in_order(c, p, m, pass)
     };
     crate::branch::fork_point(ctx, args, site, in_order, |mut a, b| {
@@ -4585,9 +4575,9 @@ fn update_args<R: Rt>(
     })
 }
 
-fn update_args_in_order<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
-    args: &mut indexmap::map::Slice<ArgKey, Arg<R>>,
+fn update_args_in_order(
+    ctx: &mut ExecCtx<'_>,
+    args: &mut indexmap::map::Slice<ArgKey, Arg>,
     mut meter: Option<&mut Meter<'_>>,
     pass: Pass,
 ) -> ArgsOut {
@@ -4629,8 +4619,8 @@ pub(crate) enum QuietAtRoot {
 /// dispatch. A fire (a value or a fresh bottom) is delivered
 /// ([`ExecCtx::deliver`]); a quiet one per `root`. Returns whether the
 /// overlay was written.
-pub(crate) fn publish_production<R: Rt>(
-    ctx: &mut ExecCtx<'_, R>,
+pub(crate) fn publish_production(
+    ctx: &mut ExecCtx<'_>,
     feeds: Feeds<'_>,
     tv: &TagValue,
     root: QuietAtRoot,
@@ -4665,7 +4655,7 @@ pub(crate) fn publish_production<R: Rt>(
 
 /// The lambda literal an argument is: bare, or sampled (a seq step's
 /// inline callback, `pc ~! |x| ..`), whose value is the literal's.
-pub(crate) fn lambda_literal<R: Rt>(node: &Node<R>) -> Option<&Lambda> {
+pub(crate) fn lambda_literal(node: &Node) -> Option<&Lambda> {
     match node.view() {
         NodeView::Lambda(l) => Some(l),
         NodeView::Sample(s) => match s.arg.node.view() {

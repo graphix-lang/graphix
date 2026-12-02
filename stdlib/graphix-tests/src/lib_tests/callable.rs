@@ -5,12 +5,12 @@
 
 use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
+use graphix_compiler::rt::{Callable, CompRes, GXEvent, Ref};
 use graphix_compiler::{expr::VfsEntry, rep};
 use graphix_package_core::testing::{
     Events, Mode, TestCtx, compile_named_callable, compile_result, find_bind_id,
     fixture_runtime,
 };
-use graphix_rt::{Callable, CompRes, GXEvent, Ref};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
 /// A program's runtime with its `result` compiled and the callables it

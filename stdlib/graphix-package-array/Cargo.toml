@@ -25,7 +25,6 @@ nohash = { workspace = true }
 ahash = { workspace = true }
 graphix-compiler = { version = "0.9.0", path = "../../graphix-compiler" }
 graphix-derive = { version = "0.9.0", path = "../../graphix-derive" }
-graphix-rt = { version = "0.9.0", path = "../../graphix-rt" }
 graphix-package = { version = "0.9.0", path = "../../graphix-package" }
 graphix-package-core = { version = "0.9.0", path = "../graphix-package-core" }
 netidx-core = { workspace = true }

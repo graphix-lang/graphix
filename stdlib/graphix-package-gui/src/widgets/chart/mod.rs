@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use futures::try_join;
 use graphix_compiler::expr::ExprId;
-use graphix_rt::{GXHandle, Ref};
+use graphix_compiler::rt::{GXHandle, Ref};
 use iced_widget::canvas as iced_canvas;
 use interact::ViewState;
 use log::error;
@@ -29,7 +29,7 @@ pub use interact::{ChartState, PlotInfo, SnapPoint};
 pub use ranges::*;
 pub use types::*;
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Drawn {
         projection: OptProjection3D,
         style: OptChartStyle,
@@ -43,7 +43,7 @@ graphix_rt::props! {
     }
 }
 
-graphix_rt::props! {
+graphix_compiler::rt::props! {
     struct Size {
         height: LengthV,
         width: LengthV,

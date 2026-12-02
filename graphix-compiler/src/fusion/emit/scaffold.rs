@@ -6,7 +6,7 @@
 //! caller supplies the body as a closure over the [`BodyCx`].
 
 use crate::{
-    ApplyView, BindId, Node, NodeView, Refs, Rt,
+    ApplyView, BindId, Node, NodeView, Refs,
     fusion::{
         self,
         emit_helpers::ROW_NEW,
@@ -1952,7 +1952,7 @@ impl LoopBody {
     }
 }
 
-pub(crate) fn loop_body<R: Rt>(cx: &BodyCx, node: &Node<R>) -> LoopBody {
+pub(crate) fn loop_body(cx: &BodyCx, node: &Node) -> LoopBody {
     let mut sites: LPooled<Vec<StateSite>> = LPooled::take();
     fusion::for_each_node(node, &mut |n| match n.view() {
         NodeView::CallSite(cs) => {

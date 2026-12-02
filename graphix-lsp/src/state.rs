@@ -15,7 +15,7 @@ use crate::{
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
-use graphix_compiler::{
+use graphix_types::{
     env::Env,
     expr::{BufferOverrides, Origin, Source, parser},
     ide::Ide,

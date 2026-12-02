@@ -6,7 +6,7 @@
 use crate::symbols::{self, Symbol};
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
-use graphix_compiler::expr::{
+use graphix_types::expr::{
     Expr, ExprKind, MODULE_LAYOUTS, ModuleKind, Origin, SigKind, Source, parser,
 };
 use std::{

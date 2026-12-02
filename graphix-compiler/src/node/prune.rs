@@ -4,8 +4,7 @@
 //! analysis: its view, children, spec and type are its child's.
 
 use crate::{
-    CompileCtx, ExecCtx, Node, NodeView, PruneMode, Refs, Rt, TagValue, Update, View,
-    branch,
+    CompileCtx, ExecCtx, Node, NodeView, PruneMode, Refs, TagValue, Update, View, branch,
     expr::Expr,
     fusion::emit::{BodyCx, CompiledExpr},
     image::{
@@ -22,53 +21,53 @@ use netidx_core::pack::PackError;
 use poolshark::local::LPooled;
 
 #[derive(Debug)]
-pub struct Prune<R: Rt> {
+pub struct Prune {
     boundary: BoundaryRef,
-    child: Node<R>,
+    child: Node,
     /// What a cycle that skips the boundary rides.
     resident: TagValue,
     /// Walked at least once: until then nothing stands to ride.
     walked: bool,
 }
 
-impl<R: Rt> Prune<R> {
+impl Prune {
     /// `child`, compiled by `f` inside a new boundary within the current one.
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
-        f: impl FnOnce(&mut CompileCtx<R>) -> Result<Node<R>>,
-    ) -> Result<Node<R>> {
+        ctx: &mut CompileCtx,
+        f: impl FnOnce(&mut CompileCtx) -> Result<Node>,
+    ) -> Result<Node> {
         let boundary = Self::boundary(ctx);
         let child = ctx.in_boundary(Some(&boundary), f)?;
         Ok(Self::wrap(boundary, child))
     }
 
     /// A new boundary inside the current one.
-    pub(crate) fn boundary(ctx: &CompileCtx<R>) -> BoundaryRef {
+    pub(crate) fn boundary(ctx: &CompileCtx) -> BoundaryRef {
         BoundaryRef::new(ctx.boundary.clone())
     }
 
     /// `child`, compiled inside `boundary`.
-    pub(crate) fn wrap(boundary: BoundaryRef, child: Node<R>) -> Node<R> {
+    pub(crate) fn wrap(boundary: BoundaryRef, child: Node) -> Node {
         Node::new(Self { boundary, child, resident: TagValue::phantom(), walked: false })
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let boundary = BoundaryRef::new(ctx.boundary.clone());
         let child = ctx.in_boundary(Some(&boundary), |ctx| decode_node(ctx, buf))?;
         Ok(Self::wrap(boundary, child))
     }
 
     /// Fuse the child, as a region or by its parts, inside the boundary.
-    pub(crate) fn fuse_child(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    pub(crate) fn fuse_child(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         ctx.in_boundary(Some(&self.boundary), |ctx| {
             crate::fusion::fuse(&mut self.child, ctx)
         })
     }
 
-    pub(crate) fn child(&self) -> &Node<R> {
+    pub(crate) fn child(&self) -> &Node {
         &self.child
     }
 
@@ -76,18 +75,18 @@ impl<R: Rt> Prune<R> {
         &self.boundary
     }
 
-    pub(crate) fn child_mut(&mut self) -> &mut Node<R> {
+    pub(crate) fn child_mut(&mut self) -> &mut Node {
         &mut self.child
     }
 
-    pub(crate) fn can_skip(&self, ctx: &ExecCtx<'_, R>) -> bool {
+    pub(crate) fn can_skip(&self, ctx: &ExecCtx<'_>) -> bool {
         ctx.prune != PruneMode::Off
             && self.walked
             && ctx.event.view == View::Cycle
             && !ctx.rt.dirty(&self.boundary)
     }
 
-    pub(crate) fn visit(&self, ctx: &ExecCtx<'_, R>) {
+    pub(crate) fn visit(&self, ctx: &ExecCtx<'_>) {
         self.boundary.visit(ctx.rt.cycle());
     }
 
@@ -95,8 +94,8 @@ impl<R: Rt> Prune<R> {
     /// skipped: it must deliver the ridden `resident`, publish nothing and
     /// queue no effect.
     pub(crate) fn audit(
-        child: &mut Node<R>,
-        ctx: &mut ExecCtx<'_, R>,
+        child: &mut Node,
+        ctx: &mut ExecCtx<'_>,
         resident: &TagValue,
     ) -> TagValue {
         let mut expected = resident.clone();
@@ -167,8 +166,8 @@ impl<R: Rt> Prune<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Prune<R> {
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+impl Update for Prune {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         self.visit(ctx);
         let skip = self.can_skip(ctx);
         let Self { boundary, child, resident, walked } = self;
@@ -187,34 +186,34 @@ impl<R: Rt> Update<R> for Prune<R> {
         resident.set(tv)
     }
 
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.child.for_each_child(f)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         self.child.for_each_child_mut(f)
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         ctx.in_boundary(Some(&self.boundary), |ctx| self.child.delete(ctx))
     }
 
-    fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         ctx.in_boundary(Some(&self.boundary), |ctx| self.child.unregister(ctx))
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.walked = false;
         ctx.in_boundary(Some(&self.boundary), |ctx| self.child.sleep(ctx))
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         ctx.in_boundary(Some(&self.boundary), |ctx| self.child.typecheck0(ctx))
     }
 
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         types: &mut InstanceTypes,
     ) -> Result<()> {
         ctx.in_boundary(Some(&self.boundary), |ctx| {
@@ -222,7 +221,7 @@ impl<R: Rt> Update<R> for Prune<R> {
         })
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         ctx.in_boundary(Some(&self.boundary), |ctx| self.child.typecheck1(ctx))
     }
 
@@ -238,7 +237,7 @@ impl<R: Rt> Update<R> for Prune<R> {
         self.child.spec()
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         self.child.view()
     }
 
@@ -251,7 +250,7 @@ impl<R: Rt> Update<R> for Prune<R> {
         self.child.emit_clif(cx)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         // reached through `descend`, which tries no region here
         ctx.in_boundary(Some(&self.boundary), |ctx| {
             crate::fusion::descend(&mut self.child, ctx)

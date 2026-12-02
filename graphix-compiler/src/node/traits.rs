@@ -16,7 +16,7 @@ use super::{
     lambda::LambdaDef,
 };
 use crate::{
-    BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Rt, Scope,
+    BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Scope,
     SourcePosition, TagValue, Update, bailat,
     env::{
         Env, Glob, ImplDef, Map, TraitDef, TraitMethodRef, TraitMethodSig, scope_is_under,
@@ -164,7 +164,7 @@ pub(crate) fn method_sig(
 /// declaration's variables stands for: one instance of the body fits the
 /// declaration with its variables held as constants. The variables the
 /// body's check held as constants are the scheme's from here on.
-fn fits_declared<R: Rt>(ctx: &CompileCtx<R>, made: &Type, declared: &Type) -> Result<()> {
+fn fits_declared(ctx: &CompileCtx, made: &Type, declared: &Type) -> Result<()> {
     bounds::fits(&ctx.env, made, declared, current_level(), true)
 }
 
@@ -471,25 +471,25 @@ pub(crate) fn trait_ref(
 }
 
 #[derive(Debug)]
-pub struct Trait<R: Rt> {
+pub struct Trait {
     spec: Arc<Expr>,
     def: Arc<TraitDef>,
-    defaults: Node<R>,
+    defaults: Node,
 }
 
-impl<R: Rt> Trait<R> {
-    fn with(spec: Arc<Expr>, def: Arc<TraitDef>, defaults: Node<R>) -> Node<R> {
+impl Trait {
+    fn with(spec: Arc<Expr>, def: Arc<TraitDef>, defaults: Node) -> Node {
         Node::new(Self { spec, def, defaults })
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         t: &TraitExpr,
         top_id: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         let supers = supertraits(&ctx.env, &scope.lexical, t).at(&spec)?;
         if netidx_core::path::Path::parts(&*scope.lexical).any(crate::is_fn_block) {
             bailat!(
@@ -567,7 +567,7 @@ impl<R: Rt> Trait<R> {
     }
 }
 
-impl<R: Rt> Trait<R> {
+impl Trait {
     /// Whether the default of method `name` took its value's type
     /// ([`signature_of`]).
     fn default_reads_binding(&self, name: &str) -> bool {
@@ -578,9 +578,9 @@ impl<R: Rt> Trait<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let def = Arc::<TraitDef>::decode(buf)?;
         let defaults = decode_node(ctx, buf)?;
@@ -588,21 +588,21 @@ impl<R: Rt> Trait<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Trait<R> {
+impl Update for Trait {
     /// An instance checks this node as its definition's check did.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         _types: &mut crate::node::lambda::InstanceTypes,
     ) -> Result<()> {
         self.typecheck0(ctx)
     }
 
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.defaults)
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.defaults)
     }
 
@@ -613,22 +613,20 @@ impl<R: Rt> Update<R> for Trait<R> {
         self.defaults.image_encode(buf)
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         self.defaults.update(ctx);
         TagValue::phantom_ref()
     }
 
     /// A default is held to its method's `#[pure]` or `#[sync]` whether
     /// or not an impl or a call takes it, as each impl's method is.
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.defaults, self.defaults.typecheck1(ctx))?;
         let Some(record) = ctx.env.trait_def(self.def.id) else { return Ok(()) };
         for m in record.methods.iter().filter(|m| !m.requires.is_empty()) {
             let Some(id) = m.default else { continue };
-            let Some(def) = ctx
-                .bind_to_lambda
-                .get(&id)
-                .and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+            let Some(def) =
+                ctx.bind_to_lambda.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>())
             else {
                 continue;
             };
@@ -642,7 +640,7 @@ impl<R: Rt> Update<R> for Trait<R> {
         Ok(())
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         // a default that took the declared signature ([`signature_of`])
         // decides none of its variables
         let declared = {
@@ -680,7 +678,7 @@ impl<R: Rt> Update<R> for Trait<R> {
         &self.spec
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if ctx.env.lexical.load.own.is_none() {
             ctx.keep_trait(&self.def, std::iter::empty());
         }
@@ -697,7 +695,7 @@ impl<R: Rt> Update<R> for Trait<R> {
     /// methods. The record is global, not lexical, and the delete that
     /// follows finds the replacement's record by its dispatchers and
     /// leaves it.
-    fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         self.defaults.unregister(ctx);
         ctx.env.unrecord_trait(&self.def);
     }
@@ -708,11 +706,11 @@ impl<R: Rt> Update<R> for Trait<R> {
 
     /// A declaration has nothing of its own to walk: every view walker
     /// treats a trait exactly as its defaults' module block.
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         self.defaults.view()
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         self.defaults.fuse(ctx)
     }
 }
@@ -731,16 +729,16 @@ pub(crate) struct Fulfils {
 }
 
 #[derive(Debug)]
-pub struct Impl<R: Rt> {
+pub struct Impl {
     spec: Arc<Expr>,
     pub(crate) def: Arc<ImplDef>,
     pub(crate) fulfils: Option<Fulfils>,
     trait_def: Arc<TraitDef>,
-    pub(crate) body: Node<R>,
+    pub(crate) body: Node,
     /// For a core trait, one never-run call site per method so the
     /// analysis reaches the method's body and verifies its implicit
     /// `#[sync]`.
-    pub(crate) prototypes: Vec<SynthCall<R>>,
+    pub(crate) prototypes: Vec<SynthCall>,
 }
 
 /// The orphan rule: an abstract type's impl belongs to the type's
@@ -1032,26 +1030,26 @@ pub(crate) fn impl_head(
     Ok((target, params))
 }
 
-impl<R: Rt> Impl<R> {
+impl Impl {
     fn with(
         spec: Arc<Expr>,
         def: Arc<ImplDef>,
         fulfils: Option<Fulfils>,
         trait_def: Arc<TraitDef>,
-        body: Node<R>,
-        prototypes: Vec<SynthCall<R>>,
-    ) -> Node<R> {
+        body: Node,
+        prototypes: Vec<SynthCall>,
+    ) -> Node {
         Node::new(Self { spec, def, fulfils, trait_def, body, prototypes })
     }
 
     pub(crate) fn compile(
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         spec: Arc<Expr>,
         scope: &Scope,
         im: &ImplExpr,
         top_id: ExprId,
-    ) -> Result<Node<R>> {
+    ) -> Result<Node> {
         impl_outside_functions(&scope.lexical, &im.head.trait_name).at(&spec)?;
         let trait_id =
             match ctx.env.lookup_trait(&scope.lexical, &im.head.trait_name).at(&spec)? {
@@ -1184,7 +1182,7 @@ impl<R: Rt> Impl<R> {
     /// The core-trait prototypes: a call site per method over
     /// synthesized argument bindings of the target type, typechecked
     /// and statically resolved like any call, never updated.
-    fn build_prototypes(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn build_prototypes(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         if CoreTrait::of_id(self.def.trait_id).is_none() {
             return Ok(());
         }
@@ -1210,8 +1208,8 @@ impl<R: Rt> Impl<R> {
 /// method it leaves out is the representation, an `Eq::hash` the type
 /// alone. Registered here, where the implementation registers, never in
 /// a module's check, which runs beside its siblings'.
-fn narrow_to_implementation<R: Rt>(
-    ctx: &mut CompileCtx<R>,
+fn narrow_to_implementation(
+    ctx: &mut CompileCtx,
     declared: Arc<ImplDef>,
     implementation: &ImplDef,
 ) -> Fulfils {
@@ -1239,7 +1237,7 @@ fn narrow_to_implementation<R: Rt>(
     Fulfils { entry, narrowed: Some(declared) }
 }
 
-impl<R: Rt> Impl<R> {
+impl Impl {
     /// Whether method `name` writes no annotation and its value reads a
     /// binding, or not, as `reads` says ([`reads_binding`]).
     fn unannotated_method(&self, name: &str, reads: bool) -> bool {
@@ -1296,7 +1294,7 @@ impl<R: Rt> Impl<R> {
     fn annotated_value(&self, id: BindId) -> Option<Type> {
         let mut value = None;
         self.body.for_each_child(&mut |n| {
-            if let Some(b) = n.downcast_ref::<Bind<R>>()
+            if let Some(b) = n.downcast_ref::<Bind>()
                 && b.pattern.single_bind_id() == Some(id)
                 && matches!(&b.spec.kind, ExprKind::Bind(e) if e.typ.is_some())
                 && bounds::scheme(b.node.typ())
@@ -1319,7 +1317,7 @@ impl<R: Rt> Impl<R> {
     /// reload that unregistered this body and registered a new one
     /// finds nothing to give back. The hook sites of a type left with no
     /// implementation of a core trait go with it.
-    fn give_back(&self, ctx: &mut ExecCtx<'_, R>) {
+    fn give_back(&self, ctx: &mut ExecCtx<'_>) {
         match &self.fulfils {
             None => {
                 if self.def.load.is_none() {
@@ -1340,9 +1338,9 @@ impl<R: Rt> Impl<R> {
     }
 
     pub(crate) fn image_decode(
-        ctx: &mut ExecCtx<'_, R>,
+        ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
-    ) -> Result<Node<R>, PackError> {
+    ) -> Result<Node, PackError> {
         let spec = Arc::new(Expr::decode(buf)?);
         let def = Arc::<ImplDef>::decode(buf)?;
         let fulfils = Option::<Fulfils>::decode(buf)?;
@@ -1359,22 +1357,22 @@ impl<R: Rt> Impl<R> {
     }
 }
 
-impl<R: Rt> Update<R> for Impl<R> {
+impl Update for Impl {
     /// An instance checks this node as its definition's check did.
     fn typecheck0_instance(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         _types: &mut crate::node::lambda::InstanceTypes,
     ) -> Result<()> {
         self.typecheck0(ctx)
     }
 
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node<R>)) {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.body);
         self.prototypes.iter().for_each(|p| f(&p.site))
     }
 
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node<R>)) {
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         f(&mut self.body);
         self.prototypes.iter_mut().for_each(|p| f(&mut p.site))
     }
@@ -1394,12 +1392,12 @@ impl<R: Rt> Update<R> for Impl<R> {
         Ok(())
     }
 
-    fn update(&mut self, ctx: &mut ExecCtx<'_, R>) -> &TagValue {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         self.body.update(ctx);
         TagValue::phantom_ref()
     }
 
-    fn typecheck0(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         // the head's variables are the impl's declared ones: no method
         // decides them
         let _gates: LPooled<Vec<_>> =
@@ -1440,14 +1438,14 @@ impl<R: Rt> Update<R> for Impl<R> {
         Ok(())
     }
 
-    fn typecheck1(&mut self, ctx: &mut CompileCtx<R>) -> Result<()> {
+    fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.body, self.body.typecheck1(ctx))?;
         for method in self.trait_def.methods.iter().filter(|m| !m.requires.is_empty()) {
             let Some(bind) = self.def.methods.get(method.name.as_str()) else { continue };
             let def = ctx
                 .bind_to_lambda
                 .get(bind)
-                .and_then(|v| v.downcast_ref::<LambdaDef<R>>())
+                .and_then(|v| v.downcast_ref::<LambdaDef>())
                 .ok_or_else(|| {
                     anyhow!("impl method {} has no checked definition", method.name)
                 })?;
@@ -1481,7 +1479,7 @@ impl<R: Rt> Update<R> for Impl<R> {
         &self.spec
     }
 
-    fn delete(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.body.delete(ctx);
         for p in self.prototypes.iter_mut() {
             p.delete(ctx)
@@ -1489,12 +1487,12 @@ impl<R: Rt> Update<R> for Impl<R> {
         self.give_back(ctx);
     }
 
-    fn unregister(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.unregister(ctx));
         self.give_back(ctx);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_, R>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.body.sleep(ctx)
     }
 
@@ -1502,25 +1500,25 @@ impl<R: Rt> Update<R> for Impl<R> {
         Type::BOTTOM
     }
 
-    fn view(&self) -> NodeView<'_, R> {
+    fn view(&self) -> NodeView<'_> {
         NodeView::Impl(self)
     }
 
-    fn fuse(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         self.body.fuse(ctx)
     }
 }
 
-impl<R: Rt> CallSite<R> {
+impl CallSite {
     /// Resolve a trait method call to an implementation by the self
     /// argument's type. A self type nothing produced into settles to ⊥
     /// and the call is a standing bottom; a union self type lowers to a
     /// select.
     pub(super) fn resolve_trait_call(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         tm: TraitMethodRef,
-    ) -> Result<Option<Node<R>>> {
+    ) -> Result<Option<Node>> {
         let Some(def) = ctx.env.trait_def(tm.trait_id) else {
             bailat!(self.spec, "trait method call through an unknown trait")
         };
@@ -1644,7 +1642,7 @@ impl<R: Rt> CallSite<R> {
         self.retarget(ctx, bind);
         let fv = ctx.bind_to_lambda.get(&bind).cloned();
         if let Some(fv) = fv
-            && let Some(ldef) = fv.downcast_ref::<LambdaDef<R>>()
+            && let Some(ldef) = fv.downcast_ref::<LambdaDef>()
         {
             self.resolve_static(ctx, ldef)?;
         }
@@ -1653,7 +1651,7 @@ impl<R: Rt> CallSite<R> {
 
     /// A call whose self argument is never produced: `never(<args>)`,
     /// its arguments still live.
-    fn lower_bottom_self(&mut self, ctx: &mut CompileCtx<R>) -> Result<Option<Node<R>>> {
+    fn lower_bottom_self(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         let (mut operands, names) = self.take_operands(None)?;
         let spec = (*self.spec).clone();
         let args = names.iter().map(|(_, n)| {
@@ -1679,9 +1677,9 @@ impl<R: Rt> CallSite<R> {
     /// `Ord::cmp(a, b)` tests `<` and `>`.
     fn lower_core_call(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         core: CoreTrait,
-    ) -> Result<Option<Node<R>>> {
+    ) -> Result<Option<Node>> {
         let (mut operands, names) = self.take_operands(None)?;
         let spec = (*self.spec).clone();
         let mk = |kind: ExprKind| Expr::synth(&spec, kind);
@@ -1774,11 +1772,11 @@ impl<R: Rt> CallSite<R> {
     /// it is a call, and emits what the method it takes emits.
     fn lower_trait_union(
         &mut self,
-        ctx: &mut CompileCtx<R>,
+        ctx: &mut CompileCtx,
         def: &TraitDef,
         index: usize,
         members: &[Type],
-    ) -> Result<Option<Node<R>>> {
+    ) -> Result<Option<Node>> {
         let m = &def.methods[index];
         let mut targets: LPooled<Vec<(Type, BindId)>> = LPooled::take();
         for mem in members.iter() {
