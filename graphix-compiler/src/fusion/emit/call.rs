@@ -7,7 +7,7 @@ use crate::{
     Node,
     expr::ExprId,
     fusion::{
-        LambdaCallInfo,
+        self, LambdaCallInfo,
         kernel_abi::{self, AbiKind},
         lowering::{BuiltinCallSiteInfo, CaptureSlot, SiteDispatch, formal_arg},
     },
@@ -15,6 +15,7 @@ use crate::{
     typ::Type,
 };
 use anyhow::{Result, anyhow};
+use compact_str::format_compact;
 use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::ir::{
     Block, BlockArg, FuncRef, Inst, InstBuilder, MemFlagsData, StackSlotData,
@@ -737,9 +738,12 @@ fn call_slots<'a>(
         if let LambdaCallSlot::Arg(n, _) = s
             && node_is_bottom(n)
         {
-            return Err(anyhow!(
-                "lambda call `{fn_name}`: Bottom-typed arg in value \
-                 position — subtree node-walks"
+            return Err(fusion::blocker(
+                n.spec(),
+                format_compact!(
+                    "lambda call `{fn_name}`: Bottom-typed arg in value \
+                     position — subtree node-walks"
+                ),
             ));
         }
         if matches!(kernel_abi::abi_kind(s.typ()), Some(AbiKind::Unit) | None) {

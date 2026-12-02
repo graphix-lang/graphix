@@ -1046,11 +1046,9 @@ impl Caches {
 
     fn note_key(referenced: &mut IntSet<u64>, key: &crate::fusion::KernelCacheKey) {
         referenced.insert(key.0.inner());
-        for &r in &key.3 {
-            if r != u64::MAX {
-                referenced.insert(r);
-            }
-        }
+        key.2.for_each_resolution(&mut |r| {
+            referenced.insert(r);
+        });
     }
 
     fn mentions(&self, raw: u64) -> bool {
@@ -1309,9 +1307,9 @@ impl Emission {
         let caches = &mut self.caches;
         if !dead.is_empty() {
             let mut kernels: LPooled<AHashSet<KernelKey>> = LPooled::take();
-            caches.kernels.retain(|(id, _, _, res), info| {
+            caches.kernels.retain(|(id, _, print), info| {
                 let gone = dead.contains(&id.inner())
-                    || res.iter().any(|&r| r != u64::MAX && dead.contains(&r));
+                    || print.any_resolution(&mut |r| dead.contains(&r));
                 if gone {
                     kernels.insert(kernel_abi::kernel_key(&info.kernel));
                 }

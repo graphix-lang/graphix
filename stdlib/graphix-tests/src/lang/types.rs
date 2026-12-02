@@ -18849,7 +18849,7 @@ run!(
     a_value_nothing_reaches_used_as_a_named_union_and_as_a_number_is_their_meet,
     "{ let x = never(); type T = [i64, null]; let p: T = x; let r = [10, 20][-x]$; 3 }",
     is(Value::I64(3));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 run!(

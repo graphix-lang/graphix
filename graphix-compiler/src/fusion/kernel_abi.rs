@@ -155,15 +155,7 @@ pub enum AbiKind {
     Value,
     /// `Type::Bottom`. Not a valid kernel parameter.
     Unit,
-    /// The `null` type. Not a valid kernel parameter.
-    // CR claude for claude: [doc-drift/low] Two docs in this file contradict the code.
-    // Null's doc says a bare null is not a valid kernel parameter, but
-    // lowering::param_kind maps AbiKind::Null to ParamKind::Value and it crosses as
-    // one. abi_kind's doc lists "a recursive named type" among the shapes with no
-    // encoding, but abi_kind_d classifies a recursive union of variants (`[`Nil,
-    // `Cons(i64, T)]`) as Variant and a recursive option as Nullable; it returns None
-    // only when a named type recurs inside a union member's own classification. Fix
-    // both docs. Found by reading; not run. (f-kernel-04)
+    /// The `null` type; crosses the kernel boundary as `ParamKind::Value`.
     Null,
 }
 
@@ -277,11 +269,13 @@ fn primitive_union(members: &[Type], folds: &mut Folds) -> Option<Type> {
 /// The top-level [`AbiKind`] of a `Type`; nested elements are not
 /// checked (see [`freeze_for_abi`]). A `Set` is one of: a union that
 /// folds to one primitive set ([`primitive_union`]), an option or a
-/// result (`Nullable`), all variants (`Variant`), or any other union of
+/// result (`Nullable`, recursive options included), all variants
+/// (`Variant`, recursive variant unions included), or any other union of
 /// encoded members (`Value`). `None` for shapes with no kernel encoding:
 /// an unbound TVar, `Fn`, `Any`, `ByRef`, a `Set` holding one of them or
-/// a `Set`, a `Ref` with an empty resolution cell, a recursive named
-/// type, or an application the deref cannot fill.
+/// a `Set`, a `Ref` with an empty resolution cell, a named type recurring
+/// inside a union member's own classification, or an application the
+/// deref cannot fill.
 pub fn abi_kind(t: &Type) -> Option<AbiKind> {
     abi_kind_d(t, &mut AbiWalk::default())
 }
@@ -777,7 +771,8 @@ impl Freeze {
                     Ok(Type::Array(Arc::new(inner)))
                 }
                 Type::List(inner) => {
-                    let inner = self.freeze(inner)?;
+                    let inner =
+                        self.freeze(inner).unwrap_or_else(|_| inner.resolve_tvars());
                     Ok(Type::List(Arc::new(inner)))
                 }
                 Type::Tuple(elems) => {
@@ -856,22 +851,11 @@ impl Freeze {
                         _ => Ok(flat),
                     }
                 }
-                // CR claude for claude: [perf/low] An Abstract's params, and a List's
-                // element in the Type::List arm, are frozen as structure, so a part
-                // with no kernel form (a function type) refuses the whole type. Yet
-                // abi_kind classifies both as an opaque Value, and the Map and Error
-                // arms keep their parts as found. A map whose slots carry a
-                // `List<fn(..)>` or a `Cb<fn(..)>` (`type Cb<'f> = Abstract<'f>`)
-                // therefore node-walks, while the same map over a `Map<string, fn(..)>`
-                // fuses. Keep a part that does not freeze as found, as the Map arm
-                // does. The value then crosses as the Value it is, and only a node that
-                // reads inside it (a payload read, a list pattern) refuses. probe:
-                // design/review-2026-11-16/repro/f-kernel-opaque-parts-defuse.gx
-                // (f-kernel-02)
                 Type::Abstract { id, params } => {
-                    let frozen: Result<LPooled<Vec<Type>>, FreezeError> =
-                        params.iter().map(|p| self.freeze(p)).collect();
-                    let mut frozen = frozen?;
+                    let mut frozen: LPooled<Vec<Type>> = LPooled::take();
+                    for p in params.iter() {
+                        frozen.push(self.freeze(p).unwrap_or_else(|_| p.resolve_tvars()));
+                    }
                     Ok(Type::Abstract {
                         id: *id,
                         params: Arc::from_iter(frozen.drain(..)),

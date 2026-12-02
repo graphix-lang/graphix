@@ -514,7 +514,10 @@ impl Node {
     }
 
     pub fn emit_clif(&self, cx: &mut BodyCx) -> Result<fusion::emit::CompiledExpr> {
-        stack::ensure_sufficient(|| self.0.emit_clif(cx))
+        stack::ensure_sufficient(|| match self.view() {
+            NodeView::Never(n) => fusion::emit::emit_never_node(cx, &n.n, self.0.typ()),
+            _ => self.0.emit_clif(cx),
+        })
     }
 
     pub fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
@@ -1203,12 +1206,10 @@ fn native_residue<'a, 'n>(
     report: &mut Vec<&'a fusion::FusionFailure>,
     walked: &mut Vec<&'n Expr>,
 ) {
-    if let NodeView::FusedKernel(k) = node.view() {
-        for feeder in k.feeders() {
-            if !matches!(feeder.view(), NodeView::Ref(_)) {
-                native_residue(ctx, feeder, report, walked)
-            }
-        }
+    if matches!(node.view(), NodeView::FusedKernel(_)) {
+        fusion::for_each_child(node, &mut |feeder| {
+            native_residue(ctx, feeder, report, walked)
+        });
         return;
     }
     // Report only the leaf-most failures: `try_fuse` records a failure

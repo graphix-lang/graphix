@@ -649,3 +649,202 @@ run!(
     prints("[[i64:20, [i64:20, i64:30]], [true, true], u8:101, [i64:10, i64:20]]");
     FuseExpect::Jit
 );
+
+run!(
+    written_type_test_over_lone_variant_native,
+    r#"{
+        let f = |x: `A([i64, null])| #[native] select x {
+            `A(null) => 0,
+            `A(i64) as `A(n) => n
+        };
+        (f(`A(null)), f(`A(42)))
+    }"#,
+    prints("[i64:0, i64:42]");
+    FuseExpect::Jit
+);
+
+run!(
+    never_in_block_and_parens_value_select_native,
+    r#"{
+        let v = |x: i64| #[native] select x {
+            0 => 1,
+            1 => (never()),
+            n if n > 5 => { let y = n * 2; never(y) },
+            n => n
+        };
+        let rec t = |x: i64, acc: i64| -> i64 #[native] select x {
+            0 => acc,
+            n if n > 50 => { let y = n * 2; never(y) },
+            n => t(n - 1, acc + n)
+        };
+        ((v(0), v(3)), (t(1, 0), t(2, 0)))
+    }"#,
+    prints("[[i64:1, i64:3], [i64:1, i64:3]]");
+    FuseExpect::Jit
+);
+
+run!(
+    never_bound_to_typed_locals_and_destructures_native,
+    r#"{
+        let f = |x: i64| #[native] {
+            let s: string = never();
+            let d: f64 = never();
+            let a: Array<i64> = never();
+            let (p, q): (i64, string) = never();
+            select x {
+                0 => "live",
+                1 => s,
+                2 => "[d][a][p][q]",
+                _ => "other"
+            }
+        };
+        (f(0), f(9))
+    }"#,
+    prints(r#"["live", "other"]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    opaque_list_and_abstract_holding_fn_fuse,
+    r#"{
+        type Cb<'f> = Abstract<'f>;
+        let c: Cb<fn(x: i64) -> i64> = Cb(|x| x + 1);
+        let fs = [<|x: i64| x + 1, |x: i64| x * 2>];
+        let g = |xs: Array<i64>, fs: List<fn(x: i64) -> i64>| #[native] array::map(xs, |x| (x * 2, fs));
+        let h = |xs: Array<i64>, c: Cb<fn(x: i64) -> i64>| #[native] array::map(xs, |x| (x * 2, c));
+        (array::len(g([1, 2, 3], fs)), array::len(h([1, 2, 3], c)))
+    }"#,
+    prints("[i64:3, i64:3]");
+    FuseExpect::Jit
+);
+
+#[tokio::test]
+async fn bound_callback_collection_reuses_prototype_kernels() -> Result<()> {
+    for par in [false, true] {
+        let (tx, mut rx) = mpsc::channel(16);
+        let ctx =
+            TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+        if par {
+            ctx.rt.control().set_par_mode(ParMode::Force);
+        }
+        let res = ctx
+            .rt
+            .compile(literal!(
+                r#"
+                let sq = |v: i64| v * v + 1;
+                let k: fn(xs: Array<i64>) -> Array<i64> = |xs: Array<i64>| [0];
+                let xs = [1, 2, 3, 4];
+                let trigger = never<i64>();
+                k <- trigger ~ (|xs: Array<i64>| array::map(xs, |v| (sq(v) + 1) + count(v)));
+                k(xs)
+                "#
+            ))
+            .await?;
+        let out_id = res.exprs.last().expect("output expr").id;
+        let _ = next_update(&ctx.rt, &mut rx, out_id).await?;
+        let before = ctx.rt.fusion_stats().await?;
+        let _trig = ctx.rt.compile(literal!("trigger <- 1")).await?;
+        let _fire = ctx.rt.compile(literal!("xs <- [1, 2, 3, 4]")).await?;
+        let updated = next_update(&ctx.rt, &mut rx, out_id).await?;
+        let Value::Array(arr) = updated else {
+            anyhow::bail!("expected array, got {updated:?}")
+        };
+        assert_eq!(
+            &arr[..],
+            &[Value::I64(4), Value::I64(7), Value::I64(12), Value::I64(19)]
+        );
+        let after = ctx.rt.fusion_stats().await?;
+        assert_eq!(
+            after.fused - before.fused,
+            1,
+            "par={par}: expected 1 fused prototype region, got {} (reused delta {})",
+            after.fused - before.fused,
+            after.reused - before.reused
+        );
+        assert_eq!(
+            after.reused - before.reused,
+            4,
+            "par={par}: expected all 4 collection slots to reuse the prototype kernel"
+        );
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_and_task_fusion_stats_match() -> Result<()> {
+    let corpus: &[ArcStr] = &[
+        literal!(
+            r#"{
+                let sq = |x: i64| x * x;
+                let cube = |x: i64| sq(x) * x;
+                let rec sum = |n: i64, acc: i64| -> i64 select n {
+                    0 => acc,
+                    k => sum(k - 1, acc + sq(k))
+                };
+                let xs = [1, 2, 3, 4];
+                (
+                    array::map(xs, |v| cube(v) + 1),
+                    array::fold(xs, 0, |a, v| a + sq(v)),
+                    sum(5, 0),
+                    (cube(3), sq(4))
+                )
+            }"#
+        ),
+        literal!(
+            r#"{
+                let f = |x: i64| x + 1;
+                let g = |x: i64| { let c = count(x); f(x) + c };
+                let h = |x: i64| { let y = x; y <- x + 1; f(y) };
+                (g(1), g(2), h(3), f(4) + f(5))
+            }"#
+        ),
+    ];
+    let run_corpus = |serial: bool| async move {
+        let mut out = Vec::new();
+        for src in corpus {
+            let (tx, mut rx) = mpsc::channel(16);
+            let ctx =
+                TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], move |ctx| {
+                    ctx.fusion.set_serial(serial)
+                })?)
+                .await?;
+            let res = ctx.rt.compile(src.clone()).await?;
+            let val = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+            let stats = ctx.rt.fusion_stats().await?;
+            let mut failed: Vec<(i32, i32, ArcStr)> = stats
+                .failed
+                .iter()
+                .map(|f| (f.pos().line, f.pos().column, f.reason.clone()))
+                .collect();
+            failed.sort();
+            out.push((val, stats.attempted, stats.fused, stats.reused, failed));
+            ctx.shutdown().await;
+        }
+        Ok::<_, anyhow::Error>(out)
+    };
+    let serial = run_corpus(true).await?;
+    let parallel = run_corpus(false).await?;
+    assert_eq!(serial, parallel);
+    assert!(serial[0].2 > 0, "corpus[0] should fuse regions");
+    assert!(!serial[1].4.is_empty(), "corpus[1] should record failures to compare");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deep_static_call_chain_fuses_native() -> Result<()> {
+    let depth = 200usize;
+    let mut src: LPooled<String> = LPooled::take();
+    src.push_str("{\n  let f0 = |x: i64| x + 1;\n");
+    for i in 1..depth {
+        let _ = writeln!(src, "  let f{i} = |x: i64| f{}(x) + 1;", i - 1);
+    }
+    let _ = writeln!(src, "  #[native] f{}(0)\n}}", depth - 1);
+    let (tx, mut rx) = mpsc::channel(16);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let res = ctx.rt.compile(ArcStr::from(src.as_str())).await?;
+    let val = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+    assert_eq!(val, Value::I64(depth as i64));
+    ctx.shutdown().await;
+    Ok(())
+}

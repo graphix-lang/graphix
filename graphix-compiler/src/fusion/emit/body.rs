@@ -1055,6 +1055,21 @@ pub(super) fn emit_into_slot(
     node: &Node,
     slot: LocalKind,
 ) -> Result<Slotted> {
+    if cx.node_kind(node.typ()) == Some(AbiKind::Unit) {
+        let want = match slot {
+            LocalKind::Scalar(p) => AbiKind::Scalar(p),
+            LocalKind::Composite => AbiKind::Array,
+            LocalKind::String => AbiKind::String,
+            LocalKind::Value => AbiKind::Value,
+        };
+        let produced = node.emit_clif(cx)?;
+        let cv = super::nodes::emit_bottom_placeholder_of_kind(cx, want, produced.disc)?;
+        return Ok(Slotted {
+            cv,
+            source: CompositeSource::Owned,
+            owns: owned_drop_kind(want, CompositeSource::Owned),
+        });
+    }
     let fit = slot_fit(cx, node, slot);
     let cv = node.emit_clif(cx)?;
     let source = node_composite_source(node);
@@ -1117,6 +1132,11 @@ pub(super) fn emit_return_from_node(
     return_type: &Type,
     node: &Node,
 ) -> Result<()> {
+    if cx.node_kind(node.typ()) == Some(AbiKind::Unit) {
+        let produced = node.emit_clif(cx)?;
+        let ph = super::nodes::emit_bottom_placeholder(cx, return_type, produced.disc)?;
+        return emit_kernel_return(cx, return_type, ph, CompositeSource::Owned);
+    }
     match kernel_abi::abi_kind(return_type) {
         Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value) => {
             let cv = emit_owned_value_operand_node(cx, node)?;

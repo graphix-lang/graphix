@@ -78,6 +78,10 @@ pub struct FusionFailure {
 }
 
 impl FusionFailure {
+    pub fn pos(&self) -> crate::SourcePosition {
+        self.source.pos
+    }
+
     pub(crate) fn matches(&self, spec: &Expr) -> bool {
         self.source.matches(spec)
     }
@@ -367,16 +371,15 @@ impl TypeMemo {
 /// functions held uncompiled.
 const LINK_BATCH: usize = 256;
 
-pub(crate) type KernelCacheKey =
-    (LambdaId, Arc<FnType>, lowering::QopCoverage, lowering::FnResolutions);
+pub(crate) type KernelCacheKey = (LambdaId, Arc<FnType>, lowering::BodyPrint);
 
 /// What a run-time bind's kernels are kept by among the definitions of
 /// its lambda expression ([`BoundKernels`]): its type, the signatures of
 /// the instances around the definition (a type the body writes names
 /// their variables), its captures' types and its body's fingerprint named
-/// by source ([`lowering::Naming::Source`]), so that the definition each
-/// instance of an enclosing body makes takes the kernels the first one's
-/// bind built.
+/// by source ([`lowering::body_fingerprint_bound`]), so that the
+/// definition each instance of an enclosing body makes takes the kernels
+/// the first one's bind built.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BoundKey {
     typ: FnType,
@@ -596,39 +599,78 @@ pub struct FusionCtx {
     /// ([`Self::keep_new_failures`]). Shared with the context's compile
     /// tasks.
     bound_failures: Arc<parking_lot::Mutex<AHashSet<(ExprId, ArcStr)>>>,
+    /// Force [`fuse_each`] onto its serial walk without touching process
+    /// environment variables.
+    serial: bool,
 }
 
 #[derive(Default)]
 struct Fingerprints {
     /// Bumped at every splice: a walk begun before one is not kept.
     generation: u64,
-    by_instance: ahash::AHashMap<
-        crate::LambdaInstanceId,
-        (lowering::QopCoverage, lowering::FnResolutions),
-    >,
+    by_instance: ahash::AHashMap<crate::LambdaInstanceId, lowering::BodyPrint>,
 }
 
 impl FusionCtx {
-    /// The fingerprint of the instance `g`'s body ([`lowering::body_fingerprint`]),
-    /// walked once until a kernel is spliced.
+    /// Override [`fuse_each`] to run serially (when `true`) or allow
+    /// compile tasks (when `false`, unless `GRAPHIX_FUSE_SERIAL` is set).
+    pub fn set_serial(&mut self, serial: bool) {
+        self.serial = serial;
+    }
+
+    /// The DAG-shared fingerprint of the instance `g`'s body
+    /// ([`lowering::BodyPrint`]), each body walked once until a kernel is
+    /// spliced.
     pub(crate) fn fingerprint(
         &self,
         g: &GXLambda,
         ec: &CompileCtx,
-    ) -> (lowering::QopCoverage, lowering::FnResolutions) {
-        let generation = {
-            let f = self.fingerprints.lock();
-            if let Some(known) = f.by_instance.get(&g.instance_id()) {
-                return known.clone();
+    ) -> lowering::BodyPrint {
+        let mut visiting: LPooled<Vec<crate::LambdaInstanceId>> = LPooled::take();
+        self.fingerprint_rec(g, ec, &mut visiting).0
+    }
+
+    fn fingerprint_rec(
+        &self,
+        g: &GXLambda,
+        ec: &CompileCtx,
+        visiting: &mut Vec<crate::LambdaInstanceId>,
+    ) -> (lowering::BodyPrint, usize) {
+        crate::stack::ensure_sufficient(|| {
+            let generation = {
+                let f = self.fingerprints.lock();
+                if let Some(known) = f.by_instance.get(&g.instance_id()) {
+                    return (known.clone(), usize::MAX);
+                }
+                f.generation
+            };
+            let my_depth = visiting.len();
+            visiting.push(g.instance_id());
+            let (cov, res, direct) = lowering::body_own_fingerprint(g.body(), ec);
+            let mut callees: SmallVec<[lowering::BodyPrint; 4]> =
+                SmallVec::with_capacity(direct.len());
+            let mut min_back = usize::MAX;
+            for callee in direct {
+                if let Some(pos) =
+                    visiting.iter().position(|id| *id == callee.instance_id())
+                {
+                    min_back = min_back.min(pos);
+                } else {
+                    let (child, child_back) = self.fingerprint_rec(callee, ec, visiting);
+                    min_back = min_back.min(child_back);
+                    callees.push(child);
+                }
             }
-            f.generation
-        };
-        let print = lowering::body_fingerprint(g.body(), ec, lowering::Naming::Instance);
-        let mut f = self.fingerprints.lock();
-        if f.generation == generation {
-            f.by_instance.insert(g.instance_id(), print.clone());
-        }
-        print
+            visiting.pop();
+            let print = lowering::BodyPrint::new(cov, res, callees);
+            if min_back >= my_depth {
+                let mut f = self.fingerprints.lock();
+                if f.generation == generation {
+                    f.by_instance.insert(g.instance_id(), print.clone());
+                }
+            }
+            (print, min_back)
+        })
     }
 
     /// A compile task's fusion state: the module shared, its own outcome
@@ -645,6 +687,7 @@ impl FusionCtx {
             failure_tops: IntSet::default(),
             fingerprints: self.fingerprints.clone(),
             bound_failures: self.bound_failures.clone(),
+            serial: self.serial,
         }
     }
 
@@ -977,6 +1020,7 @@ impl FusionCtx {
             failure_tops: IntSet::default(),
             fingerprints: Arc::new(parking_lot::Mutex::new(Fingerprints::default())),
             bound_failures: Arc::new(parking_lot::Mutex::new(AHashSet::default())),
+            serial: false,
         }
     }
 }
@@ -1121,21 +1165,16 @@ pub(crate) fn binary_operands<'a>(
 }
 
 /// The children of `node`, the one child step every walk takes, in a
-/// deterministic order. A kernel has none: its feeders are outside its
-/// region.
-// CR claude for claude: [risk/low] A kernel's feeders are no longer all reads:
-// `try_fuse_feeding_args` makes a feeder of any argument that does not fuse, a subtree
-// that can hold effects, references, lambdas and calls with no static target, so "its
-// feeders are outside its region" no longer makes a kernel a leaf. Every walk through
-// here skips those nodes; the walks that must not each add the feeders by hand
-// (`analysis::arm_sleeps`, `local_summary`, `walked_call`, `native_residue`), while
-// `analysis::publishes`, `escaping`, `hands_out_callee_binds`, the `makes_ref` walk of
-// `independent` and `walk_static_graph` do not, so a fork verdict decided after fusion
-// rests on `local_summary` alone for what a fed argument publishes or hands out. Visit
-// a kernel's feeders that are not bare reads here and delete the four special cases.
-// Found by reading; not run. (f-mod-lowering-05)
+/// deterministic order. For a fused kernel, only feeders that are not
+/// bare `Ref` reads are visited: fed subtrees can still hold effects,
+/// references, lambdas, or unfused calls.
 pub(crate) fn for_each_child<'a>(node: &'a Node, f: &mut dyn FnMut(&'a Node)) {
-    if let NodeView::FusedKernel(_) = node.view() {
+    if let NodeView::FusedKernel(k) = node.view() {
+        for feeder in k.feeders() {
+            if !matches!(feeder.view(), NodeView::Ref(_)) {
+                f(feeder);
+            }
+        }
         return;
     }
     node.for_each_child(f)
@@ -1709,15 +1748,6 @@ pub(crate) fn fuse_parts<'a>(
 /// in order the result. A collection's prototype or slot walk matches
 /// its kernels by attempt order, so it runs in order. `visit` is told
 /// whether its part calls a function when the partition decided it.
-// CR claude for claude: [test-gap/low] design/jit_memory.md says the task walk decides
-// and emits what the serial walk does and names GRAPHIX_FUSE_SERIAL as the A/B, but no
-// test, gate or fuzzer mode sets the flag: the fusecheck manifest pins the task walk
-// against itself. A change here or in `Emission::join` that fuses another set of
-// regions under tasks (a kernel a task no longer finds, a body the join drops) would
-// pass every gate and show only as fusion that depends on the host's cores. Add a test
-// target of its own that compiles a corpus under both settings in child processes and
-// compares `FusionStats` (attempted, fused, failures by source and reason). Found by
-// reading; not run. (f-mod-lowering-06)
 pub(crate) fn fuse_each<'a>(
     ctx: &mut CompileCtx,
     parts: impl IntoIterator<Item = &'a mut Node>,
@@ -1726,6 +1756,7 @@ pub(crate) fn fuse_each<'a>(
     let mut parts: LPooled<Vec<&'a mut Node>> = parts.into_iter().collect();
     if parts.len() < 2
         || ctx.fusion.share.is_some()
+        || ctx.fusion.serial
         || crate::dbgenv::graphix_fuse_serial()
     {
         return parts.drain(..).try_for_each(|p| visit(p, None, ctx));
@@ -1867,18 +1898,6 @@ pub(crate) fn fuse_instance(
         *ctx.fusion.emission.get_mut() = EmissionSlot::Local(None);
     }
     let top = ctx.fusion.top_id.replace(top_id);
-    // CR claude for claude: [perf/low] The bound instance is walked as a prototype
-    // (`Share::Collect`), so the prototype walk of each collection in its body nests in
-    // this one, and the nested arm of `share::fuse_prototype` answers `None`: this
-    // instance's slots get no share. Its first slot's bind then misses `BoundKernels`
-    // and fuses the callback again from nothing, a second emission and link inside the
-    // cycle, and under GRAPHIX_PAR=force every slot's prebind task does (eight slots,
-    // eight compiles); the kernels this walk built are run by none of this instance's
-    // slots. Let the nested arm answer a `SlotShare` over the table this walk is
-    // building, the table behind a cell the outer arm fills when the walk ends, so the
-    // instance's own collections take the kernels its walk built. probe:
-    // design/review-2026-11-16/repro/f-mod-lowering-bound-callback-fused-twice.gx
-    // (f-mod-lowering-04)
     let result = TypeMemo::scope(|| share::fuse_prototype(ctx, |ctx| apply.fuse(ctx)));
     ctx.fusion.top_id = top;
     if matches!(
@@ -2298,8 +2317,10 @@ mod tests {
         let key: KernelCacheKey = (
             cached_id,
             Arc::new(FnType::default()),
-            lowering::QopCoverage::new(),
-            lowering::FnResolutions::new(),
+            lowering::BodyPrint::from_parts(
+                lowering::QopCoverage::new(),
+                lowering::FnResolutions::new(),
+            ),
         );
         let dummy = Arc::new(lowering::CachedKernel {
             kernel: Arc::new(sig_from_params(
@@ -2344,8 +2365,11 @@ mod tests {
         let dead_callee = LambdaId::new();
         let mut res = lowering::FnResolutions::new();
         res.push(dead_callee.inner());
-        let key: KernelCacheKey =
-            (live_hof, Arc::new(FnType::default()), lowering::QopCoverage::new(), res);
+        let key: KernelCacheKey = (
+            live_hof,
+            Arc::new(FnType::default()),
+            lowering::BodyPrint::from_parts(lowering::QopCoverage::new(), res),
+        );
         let dummy = Arc::new(lowering::CachedKernel {
             kernel: Arc::new(sig_from_params(
                 literal!("hof_inst"),

@@ -13890,13 +13890,13 @@ run!(
     variant_bool_literals_beside_a_written_array_cover_the_payload,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(false) => 1, `A(Array<i64>) as `A(a) => 2 }; [f(`A(true)), f(`A(false)), f(`A([5]))] }",
     i64s(&[0, 1, 2]);
-    FuseExpect::None);
+    FuseExpect::Jit);
 
 run!(
     variant_written_array_before_bool_literals_cover_the_payload,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(Array<i64>) as `A(a) => 2, `A(true) => 0, `A(false) => 1 }; [f(`A(true)), f(`A(false)), f(`A([5]))] }",
     i64s(&[0, 1, 2]);
-    FuseExpect::None);
+    FuseExpect::Jit);
 
 run!(
     variant_bool_literals_beside_an_array_slice_ladder_cover_the_payload,
@@ -13915,7 +13915,7 @@ run!(
     variant_bool_literals_beside_a_written_map_and_a_number_cover_the_payload,
     "{ let f = |x: [`A([bool, Map<string, i64>, i64])]| select x { `A(true) => 0, `A(false) => 1, `A(Map<string, i64>) as `A(m) => 2, `A(i64) as `A(n) => n }; [f(`A(true)), f(`A(false)), f(`A({\"a\" => 1})), f(`A(7))] }",
     i64s(&[0, 1, 2, 7]);
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 run!(
@@ -13928,7 +13928,7 @@ run!(
     variant_bool_or_pattern_beside_a_written_array_covers_the_payload,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) | `A(false) => 0, `A(Array<i64>) as `A(a) => 2 }; [f(`A(true)), f(`A([1]))] }",
     i64s(&[0, 2]);
-    FuseExpect::None);
+    FuseExpect::Jit);
 
 run!(
     tuple_bool_literals_beside_an_array_slice_ladder_cover_the_member,

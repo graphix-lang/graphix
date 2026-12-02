@@ -348,6 +348,15 @@ fn emit_let_node(
     // un-normalized arm union) still classifies.
     let frozen = freeze_node_typ(cx.ctx, typ);
     let ak = frozen.as_ref().and_then(|t| kernel_abi::abi_kind(t));
+    if cx.node_kind(value.typ()) == Some(AbiKind::Unit)
+        && let Some(want) = ak
+        && let Some(local_kind) = LocalKind::of(want)
+    {
+        let produced = value.emit_clif(cx)?;
+        let cv = emit_bottom_placeholder_of_kind(cx, want, produced.disc)?;
+        bind_local(cx, name.clone(), cv.disc, cv.payload, local_kind, bind_id);
+        return Ok(());
+    }
     match ak {
         Some(AbiKind::Scalar(p)) => {
             // The disc carries the binding's taint; an unconsumed bottom is

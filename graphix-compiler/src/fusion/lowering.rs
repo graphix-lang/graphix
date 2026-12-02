@@ -37,18 +37,11 @@ use triomphe::Arc;
 
 pub use kernel_abi::PrimType;
 
-/// A lambda kernel, cached per monomorphization in
-/// `FusionCtx::kernels` and shared by every call site that reaches it.
+/// A lambda kernel, cached per monomorphization in the emission
+/// (`FusionCtx::kernel`, `FusionCtx::cache_kernel`) — one layer per
+/// context and compile task, rolled back if the enclosing region attempt
+/// fails — and shared by every call site that reaches it.
 #[derive(Debug)]
-// CR claude for claude: [doc-drift/low] The doc above names `FusionCtx::kernels`, which
-// does not exist: the signatures are cached in the emission (`FusionCtx::kernel`,
-// `cache_kernel`), a layer per context and per compile task, and a failed region's
-// attempt forgets what it cached; `build_lambda_kernel`'s doc calls it the
-// per-`ExecCtx` cache. `tail_loop_blocker`'s doc opens with two sentences run together
-// ("What keeps the structural tail-loop predicate from holding shared by ..") and lists
-// the conditions for a loop where the function returns the reason there is none. Say
-// where the cache lives in both docs and rewrite that sentence. Found by reading; not
-// run. (f-mod-lowering-07)
 pub struct CachedKernel {
     /// The kernel; calls resolve by its identity ([`kernel_abi::kernel_key`]).
     pub kernel: Arc<KernelSig>,
@@ -1121,148 +1114,235 @@ fn expand_ref_node<'a>(
 
 /// The catch-coverage fingerprint of a lambda instance's body: each
 /// `?`/`$` site's resolved handler in walk order (`u64::MAX` =
-/// handler-less), over every node its kernel runs, inline collection
-/// callbacks and statically called bodies included. Part of the kernel
-/// cache key, because a kernel bakes its handler ids into its deliver
-/// sites and links the callee kernels built with theirs.
+/// handler-less). Part of the kernel cache key, because a kernel bakes
+/// its handler ids into its deliver sites and links the callee kernels
+/// built with theirs.
 pub(crate) type QopCoverage = SmallVec<[u64; 4]>;
 
 /// The lambda-resolution fingerprint of a lambda instance's body: per
-/// statically-resolved call site its kernel runs, callee bodies
-/// included, the callee's definition and that of each fn-typed argument
-/// forwarded (`u64::MAX` when unresolvable). Part of the kernel cache
-/// key, because a kernel bakes those resolutions as CLIF calls.
+/// statically-resolved call site, the callee's definition and that of
+/// each fn-typed argument forwarded (`u64::MAX` when unresolvable). Part
+/// of the kernel cache key, because a kernel bakes those resolutions as
+/// CLIF calls.
 pub(crate) type FnResolutions = SmallVec<[u64; 4]>;
 
-/// What a fingerprint names a definition and a handler by.
-#[derive(Clone, Copy)]
-pub(crate) enum Naming {
-    /// The instance's own: a definition by its id, a handler by its bind
-    /// and top.
-    Instance,
-    /// What every compile of the body names alike: a definition by its
-    /// lambda expression, a handler by its order of first appearance
-    /// among the walk's raises.
-    Source,
+/// DAG-shared body fingerprint for [`crate::fusion::KernelCacheKey`]:
+/// one instance's own emitted Qop coverage and direct fn resolutions,
+/// plus shared references to each statically-resolved callee's
+/// fingerprint. Comparing two prints short-circuits on `Arc::ptr_eq`.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyPrint(Arc<BodyPrintNode>);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BodyPrintNode {
+    coverage: QopCoverage,
+    resolutions: FnResolutions,
+    callees: SmallVec<[BodyPrint; 4]>,
 }
 
-// CR claude for claude: [perf/low] This walks every body reachable from the callee, and
-// discovery fingerprints each callee it meets, so a region over a static call chain of
-// depth D walks D(D+1)/2 bodies. Callees takes 4.2 / 15.7 / 64.7 ms at D = 200 / 400 /
-// 800 in debug, the largest phase at 800. Build an instance's fingerprint from its own
-// emitted nodes plus its callees' fingerprints, held by reference from the Fingerprints
-// memo and compared by pointer first, so each body is walked once. probe:
-// design/review-2026-11-16/repro/x-perf-compile-fingerprint-chain.py
-// (x-perf-compile-05)
-pub(crate) fn body_fingerprint(
-    body: &Node,
+impl BodyPrint {
+    pub(crate) fn new(
+        coverage: QopCoverage,
+        resolutions: FnResolutions,
+        callees: SmallVec<[BodyPrint; 4]>,
+    ) -> Self {
+        Self(Arc::new(BodyPrintNode { coverage, resolutions, callees }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(coverage: QopCoverage, resolutions: FnResolutions) -> Self {
+        Self::new(coverage, resolutions, SmallVec::new())
+    }
+
+    /// Visit every resolved definition id (`!= u64::MAX`) across this
+    /// print and its callees, each shared node once.
+    pub(crate) fn for_each_resolution(&self, f: &mut impl FnMut(u64)) {
+        fn walk(
+            node: &BodyPrintNode,
+            seen: &mut crate::AddrSet,
+            f: &mut impl FnMut(u64),
+        ) {
+            if !seen.insert(node as *const BodyPrintNode as usize) {
+                return;
+            }
+            crate::stack::ensure_sufficient(|| {
+                for &r in &node.resolutions {
+                    if r != u64::MAX {
+                        f(r);
+                    }
+                }
+                for c in &node.callees {
+                    walk(&c.0, seen, f);
+                }
+            })
+        }
+        walk(&self.0, &mut LPooled::take(), f);
+    }
+
+    /// Whether any resolved definition id across this print or its
+    /// callees satisfies `pred`, visiting each shared node once.
+    pub(crate) fn any_resolution(&self, pred: &mut impl FnMut(u64) -> bool) -> bool {
+        fn walk(
+            node: &BodyPrintNode,
+            seen: &mut crate::AddrSet,
+            pred: &mut impl FnMut(u64) -> bool,
+        ) -> bool {
+            if !seen.insert(node as *const BodyPrintNode as usize) {
+                return false;
+            }
+            crate::stack::ensure_sufficient(|| {
+                node.resolutions.iter().any(|&r| r != u64::MAX && pred(r))
+                    || node.callees.iter().any(|c| walk(&c.0, seen, pred))
+            })
+        }
+        walk(&self.0, &mut LPooled::take(), pred)
+    }
+}
+
+impl PartialEq for BodyPrint {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || crate::stack::ensure_sufficient(|| self.0 == other.0)
+    }
+}
+
+impl Eq for BodyPrint {}
+
+impl PartialOrd for BodyPrint {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BodyPrint {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            std::cmp::Ordering::Equal
+        } else {
+            crate::stack::ensure_sufficient(|| self.0.cmp(&other.0))
+        }
+    }
+}
+
+fn fn_arg_lambda_id(a: &Node, ec: &CompileCtx) -> Option<LambdaId> {
+    match a.view() {
+        NodeView::Lambda(l) => l.lambda_id(),
+        NodeView::Ref(r) => ec
+            .bind_to_lambda
+            .get(&r.id)
+            .and_then(|v| v.downcast_ref::<LambdaDef>().map(|d| d.id))
+            // A forwarded fn formal's `bind_to_lambda` entry is gone by
+            // fingerprint time; the snapshot keeps it.
+            .or_else(|| ec.fn_forward_resolutions.get(&r.id).copied()),
+        _ => None,
+    }
+}
+
+/// Walk only `body`'s own emitted nodes (not its statically called
+/// bodies), returning its own Qop coverage, direct fn resolutions, and
+/// deduplicated direct callee instances so `FusionCtx::fingerprint` can
+/// build a DAG-shared [`BodyPrint`] in one pass per body.
+pub(crate) fn body_own_fingerprint<'a>(
+    body: &'a Node,
     ec: &CompileCtx,
-    naming: Naming,
-) -> (QopCoverage, FnResolutions) {
-    body_fingerprint_inner(body, ec, naming, None)
+) -> (QopCoverage, FnResolutions, SmallVec<[&'a GXLambda; 4]>) {
+    let mut cov = QopCoverage::new();
+    let mut res = FnResolutions::new();
+    let mut callees: SmallVec<[&'a GXLambda; 4]> = SmallVec::new();
+    fusion::for_each_emitted_node(body, &mut |n| match n.view() {
+        NodeView::Qop(q) if q.raises() => match q.handler().map(|h| h.id()) {
+            Some((bind, top)) => {
+                cov.push(bind.inner());
+                cov.push(top.inner());
+            }
+            None => cov.push(u64::MAX),
+        },
+        NodeView::CallSite(cs) => {
+            let Some(ApplyView::Lambda(callee)) = cs.resolved_apply() else {
+                return;
+            };
+            res.push(callee.id().inner());
+            if !callees.iter().any(|c| c.instance_id() == callee.instance_id()) {
+                callees.push(callee);
+            }
+            each_arg_node(cs, &mut |a: &Node| {
+                if !a.typ().is_function(&ec.env) {
+                    return;
+                }
+                res.push(fn_arg_lambda_id(a, ec).map_or(u64::MAX, |id| id.inner()));
+            });
+        }
+        _ => (),
+    });
+    (cov, res, callees)
 }
 
-/// [`body_fingerprint`] under [`Naming::Source`], also collecting every
-/// external statically resolved `LambdaId` (callees and forwarded fn args
-/// not defined within `body`) that lives in `ec.lambda_defs` so
+/// Fingerprint `body` by source identity (a definition by its lambda
+/// expression, a handler by order of first appearance), also collecting
+/// every external statically resolved `LambdaId` (callees and forwarded
+/// fn args not defined within `body`) that lives in `ec.lambda_defs` so
 /// `BoundKernels` can evict entries whose callees have been deleted.
 pub(crate) fn body_fingerprint_bound(
     body: &Node,
     ec: &CompileCtx,
     exclude: LambdaId,
 ) -> (QopCoverage, FnResolutions, SmallVec<[LambdaId; 2]>) {
-    let mut callees: SmallVec<[LambdaId; 2]> = SmallVec::new();
-    let mut own_lambdas: LPooled<IntSet<u64>> = LPooled::take();
-    let (cov, res) = body_fingerprint_inner(
-        body,
-        ec,
-        Naming::Source,
-        Some((&mut callees, &mut own_lambdas)),
-    );
-    callees.retain(|id| {
-        *id != exclude
-            && !own_lambdas.contains(&id.inner())
-            && ec.lambda_defs.contains_key(id)
-    });
-    (cov, res, callees)
-}
-
-fn body_fingerprint_inner(
-    body: &Node,
-    ec: &CompileCtx,
-    naming: Naming,
-    mut collect: Option<(&mut SmallVec<[LambdaId; 2]>, &mut IntSet<u64>)>,
-) -> (QopCoverage, FnResolutions) {
     let mut cov = QopCoverage::new();
     let mut res = FnResolutions::new();
+    let mut callees: SmallVec<[LambdaId; 2]> = SmallVec::new();
+    let mut own_lambdas: LPooled<IntSet<u64>> = LPooled::take();
     let mut handlers: LPooled<Vec<(BindId, ExprId)>> = LPooled::take();
-    let def = |id: LambdaId| match naming {
-        Naming::Instance => id.inner(),
-        Naming::Source => ec
-            .lambda_defs
+    let def = |id: LambdaId| {
+        ec.lambda_defs
             .get(&id)
             .and_then(|v| v.downcast_ref::<LambdaDef>())
-            .map_or(u64::MAX, |d| d.source.inner()),
+            .map_or(u64::MAX, |d| d.source.inner())
     };
     fusion::for_each_reachable_node(body, &mut |n| match n.view() {
         NodeView::Lambda(l) => {
-            if let Some((_, own)) = collect.as_deref_mut()
-                && let Some(id) = l.lambda_id()
-            {
-                own.insert(id.inner());
+            if let Some(id) = l.lambda_id() {
+                own_lambdas.insert(id.inner());
             }
         }
-        NodeView::Qop(q) if q.raises() => match (q.handler().map(|h| h.id()), naming) {
-            (Some((bind, top)), Naming::Instance) => {
-                cov.push(bind.inner());
-                cov.push(top.inner());
-            }
-            (Some(h), Naming::Source) => {
+        NodeView::Qop(q) if q.raises() => match q.handler().map(|h| h.id()) {
+            Some(h) => {
                 let first = handlers.iter().position(|k| *k == h).unwrap_or_else(|| {
                     handlers.push(h);
                     handlers.len() - 1
                 });
                 cov.push(first as u64)
             }
-            (None, _) => cov.push(u64::MAX),
+            None => cov.push(u64::MAX),
         },
         NodeView::CallSite(cs) => {
             let Some(ApplyView::Lambda(callee)) = cs.resolved_apply() else {
                 return;
             };
-            if let Some((out, _)) = collect.as_deref_mut()
-                && !out.contains(&callee.id())
-            {
-                out.push(callee.id());
+            if !callees.contains(&callee.id()) {
+                callees.push(callee.id());
             }
             res.push(def(callee.id()));
             each_arg_node(cs, &mut |a: &Node| {
                 if !a.typ().is_function(&ec.env) {
                     return;
                 }
-                let id = match a.view() {
-                    NodeView::Lambda(l) => l.lambda_id(),
-                    NodeView::Ref(r) => ec
-                        .bind_to_lambda
-                        .get(&r.id)
-                        .and_then(|v| v.downcast_ref::<LambdaDef>().map(|d| d.id))
-                        // A forwarded fn formal's `bind_to_lambda` entry
-                        // is gone by fingerprint time; the snapshot keeps it.
-                        .or_else(|| ec.fn_forward_resolutions.get(&r.id).copied()),
-                    _ => None,
-                };
+                let id = fn_arg_lambda_id(a, ec);
                 if let Some(id) = id
-                    && let Some((out, _)) = collect.as_deref_mut()
-                    && !out.contains(&id)
+                    && !callees.contains(&id)
                 {
-                    out.push(id);
+                    callees.push(id);
                 }
                 res.push(id.map_or(u64::MAX, def));
             });
         }
         _ => (),
     });
-    (cov, res)
+    callees.retain(|id| {
+        *id != exclude
+            && !own_lambdas.contains(&id.inner())
+            && ec.lambda_defs.contains_key(id)
+    });
+    (cov, res, callees)
 }
 
 /// Visit a call site's arg nodes in source order.
@@ -1372,10 +1452,10 @@ pub(crate) fn rebound_formals(
 /// Why a lambda has no kernel; its call sites node-walk.
 pub(crate) type Refusal = CompactString;
 
-/// Build, or fetch from the per-`ExecCtx` cache, the kernel for the
-/// lambda `g` at the call site's resolved type. Signature derivation
-/// only: the body is validated by the compile attempt. `kernel_name`
-/// labels a fresh kernel's symbols.
+/// Build, or fetch from the emission cache (`FusionCtx::kernel`,
+/// `FusionCtx::cache_kernel`), the kernel for the lambda `g` at the call
+/// site's resolved type. Signature derivation only: the body is validated
+/// by the compile attempt. `kernel_name` labels a fresh kernel's symbols.
 pub(crate) fn build_lambda_kernel(
     g: &GXLambda,
     site_ftype: &FnType,
@@ -1387,8 +1467,8 @@ pub(crate) fn build_lambda_kernel(
     // tvar cells with the def, so `g.typ()` reports whichever
     // monomorphization unified first.
     let resolved_typ = triomphe::Arc::new(site_ftype.resolve_tvars());
-    let (coverage, fn_resolutions) = ec.fusion.fingerprint(g, ec);
-    let key = (g.id(), resolved_typ, coverage, fn_resolutions);
+    let print = ec.fusion.fingerprint(g, ec);
+    let key = (g.id(), resolved_typ, print);
     if let Some(cached) = ec.fusion.kernel(&key) {
         return Ok(cached);
     }
@@ -1674,11 +1754,12 @@ fn capture_slots(
     Ok(out)
 }
 
-/// What keeps the structural tail-loop predicate from holding shared by the JIT's native-loop
-/// gate and the interpreter's `tail_loop` gate, so both backends loop
-/// the same lambdas: `g` is self-recursive through `self_bind`, takes no
-/// variadic, every loop-carried formal is a kernel-encodable kind, and a
-/// self-call sits in tail position. Not sync-gated; the interpreter's
+/// The reason `g` cannot run as a structural tail loop (`None` when it
+/// can), shared by the JIT's native-loop gate and the interpreter's
+/// `tail_loop` gate so both backends loop the same lambdas. A loop
+/// requires `g` to be self-recursive through `self_bind`, take no
+/// variadic, carry only kernel-encodable loop-carried formals, and place
+/// a self-call in tail position. Not sync-gated; the interpreter's
 /// `analyze` adds that gate.
 pub(crate) fn tail_loop_blocker(
     g: &GXLambda,

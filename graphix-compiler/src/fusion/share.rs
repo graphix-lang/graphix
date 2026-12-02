@@ -19,6 +19,7 @@ use crate::{
 use anyhow::Result;
 use bytes::BufMut;
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
+use std::sync::OnceLock;
 use triomphe::Arc;
 
 /// What a region's code bakes beyond its inputs: the callee bodies it
@@ -112,12 +113,15 @@ impl SharedAttempt {
     }
 }
 
-type Table = Arc<Vec<SharedAttempt>>;
+/// The attempt table of a prototype walk, filled when the outermost
+/// prototype finishes so nested collections share its slices directly.
+type Table = Arc<OnceLock<Vec<SharedAttempt>>>;
 
 /// What the fusion walk does with a region attempt beside building it.
 pub(crate) enum Share {
-    /// A prototype walk: record every attempt.
-    Collect(Vec<SharedAttempt>),
+    /// A prototype walk: record every attempt into `attempts`, then publish
+    /// them into `cell` when the outermost prototype ends.
+    Collect { attempts: Vec<SharedAttempt>, cell: Table },
     /// A slot walk: answer attempt `next` from the table, never build.
     Reuse { table: Table, next: usize },
 }
@@ -134,14 +138,14 @@ impl std::fmt::Debug for SlotShare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SlotShare")
             .field("base", &self.base)
-            .field("attempts", &self.table.len())
+            .field("attempts", &self.table.get().map(Vec::len))
             .finish()
     }
 }
 
 /// Record a prototype walk's outcome at `node`.
 pub(crate) fn record(ctx: &mut CompileCtx, node: &Node, attempt: &mut FusionAttempt) {
-    let Some(Share::Collect(attempts)) = &mut ctx.fusion.share else { return };
+    let Some(Share::Collect { attempts, .. }) = &mut ctx.fusion.share else { return };
     let entry = match attempt {
         FusionAttempt::Fused(n) => {
             let k =
@@ -175,7 +179,8 @@ pub(crate) fn reuse(
     };
     let (table, at) = (table.clone(), *next);
     *next += 1;
-    let entry = match table.get(at) {
+    let entries = table.get().expect("prototype walk fills its share table before reuse");
+    let entry = match entries.get(at) {
         Some(SharedAttempt::Fused(entry)) => entry,
         Some(SharedAttempt::Refused { root, blocker }) if *root == node.spec().id => {
             return FusionAttempt::Refused(*blocker);
@@ -242,28 +247,40 @@ pub(crate) fn fuse_prototype(
 ) -> Result<Option<SlotShare>> {
     match ctx.fusion.share.take() {
         None => {
-            ctx.fusion.share = Some(Share::Collect(Vec::new()));
+            let cell: Table = Arc::new(OnceLock::new());
+            ctx.fusion.share = Some(Share::Collect { attempts: Vec::new(), cell });
             let r = f(ctx);
-            let Some(Share::Collect(attempts)) = ctx.fusion.share.take() else {
+            let Some(Share::Collect { attempts, cell }) = ctx.fusion.share.take() else {
                 unreachable!("the walk restores its share")
             };
             r?;
             let any = attempts.iter().any(SharedAttempt::fused);
-            Ok(any.then(|| SlotShare::with(Arc::new(attempts), 0)))
+            let _ = cell.set(attempts);
+            Ok(any.then(|| SlotShare::with(cell, 0)))
         }
-        Some(Share::Collect(attempts)) => {
-            ctx.fusion.share = Some(Share::Collect(attempts));
+        Some(Share::Collect { attempts, cell }) => {
+            let base = attempts.len();
+            let shared_cell = cell.clone();
+            ctx.fusion.share = Some(Share::Collect { attempts, cell });
             f(ctx)?;
-            Ok(None)
+            let any = match &ctx.fusion.share {
+                Some(Share::Collect { attempts, .. }) => {
+                    attempts[base.min(attempts.len())..].iter().any(SharedAttempt::fused)
+                }
+                _ => false,
+            };
+            Ok(any.then(|| SlotShare::with(shared_cell, base)))
         }
         Some(Share::Reuse { table, next: base }) => {
             ctx.fusion.share = Some(Share::Reuse { table: table.clone(), next: base });
             f(ctx)?;
+            let entries =
+                table.get().expect("prototype walk fills its share table before reuse");
             let end = match &ctx.fusion.share {
-                Some(Share::Reuse { next, .. }) => (*next).min(table.len()),
+                Some(Share::Reuse { next, .. }) => (*next).min(entries.len()),
                 _ => base,
             };
-            let any = table[base.min(end)..end].iter().any(SharedAttempt::fused);
+            let any = entries[base.min(end)..end].iter().any(SharedAttempt::fused);
             Ok(any.then(|| SlotShare::with(table, base)))
         }
     }
@@ -292,9 +309,11 @@ impl SlotShare {
     }
 
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        let entries =
+            self.table.get().expect("prototype walk fills its share table before encode");
         encode_varint(self.base as u64, buf);
-        encode_varint(self.table.len() as u64, buf);
-        for e in self.table.iter() {
+        encode_varint(entries.len() as u64, buf);
+        for e in entries.iter() {
             let e = match e {
                 SharedAttempt::Fused(e) => e,
                 SharedAttempt::Refused { root, blocker } => {
@@ -354,6 +373,6 @@ impl SlotShare {
                 root, kernel, jit, facts, print,
             )));
         }
-        Ok(Self::with(Arc::new(table), base))
+        Ok(Self::with(Arc::new(OnceLock::from(table)), base))
     }
 }

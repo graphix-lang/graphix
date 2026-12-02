@@ -8,6 +8,7 @@ use crate::{
     BindId, Node, NodeView,
     expr::{Expr, ExprId},
     fusion::{
+        self,
         kernel_abi::{self, AbiKind, PrimType},
         lowering::{self},
     },
@@ -17,6 +18,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use cranelift_codegen::ir::{
     BlockArg, InstBuilder, Value as ClifValue, condcodes::IntCC, types,
 };
@@ -354,7 +356,7 @@ fn report_int_div(
 ) -> Result<()> {
     let site = crate::node::error::diagnostic_site(spec);
     let mut msg = |what: &str| {
-        let m = compact_str::format_compact!("arith error {site} \"{what}\"");
+        let m = format_compact!("arith error {site} \"{what}\"");
         cx.interned_str(&ArcStr::from(m.as_str()))
     };
     let by_zero = msg(match op {
@@ -402,7 +404,12 @@ fn emit_value_operand_node(cx: &mut BodyCx, node: &Node) -> Result<ValueOperand>
             let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
             CompiledExpr::new(propagate_flags(cx.b, base, &[cv.disc]), cv.payload)
         }
-        other => bail!("emit_clif: value operand has unexpected type {other:?}"),
+        other => {
+            return Err(fusion::blocker(
+                node.spec(),
+                format_compact!("emit_clif: value operand has unexpected type {other:?}"),
+            ));
+        }
     };
     let owned = kind.and_then(|k| owned_drop_kind(k, node_composite_source(node)));
     Ok(ValueOperand { cv, owned })
@@ -669,10 +676,14 @@ pub(crate) fn emit_cmp_node(
         let disc = propagate_flags(cx.b, base, &[lcv.disc, rcv.disc]);
         return Ok(CompiledExpr::new(disc, value));
     }
-    for t in [lhs.typ(), rhs.typ()] {
+    for n in [lhs, rhs] {
+        let t = n.typ();
         if matches!(cx.node_kind(t), Some(AbiKind::Unit) | None) {
-            return Err(anyhow!(
-                "emit_clif: operand of type {t} has no comparable runtime form"
+            return Err(fusion::blocker(
+                n.spec(),
+                format_compact!(
+                    "emit_clif: operand of type {t} has no comparable runtime form"
+                ),
             ));
         }
     }
@@ -713,6 +724,17 @@ pub(crate) fn emit_bool_node(
     lhs: &Node,
     rhs: &Node,
 ) -> Result<CompiledExpr> {
+    for n in [lhs, rhs] {
+        if cx.node_kind(n.typ()) != Some(AbiKind::Scalar(PrimType::Bool)) {
+            return Err(fusion::blocker(
+                n.spec(),
+                format_compact!(
+                    "emit_clif: boolean operand of non-bool type {}",
+                    n.typ()
+                ),
+            ));
+        }
+    }
     let lcv = lhs.emit_clif(cx)?;
     let rcv = rhs.emit_clif(cx)?;
     let value = match op {
@@ -726,6 +748,15 @@ pub(crate) fn emit_bool_node(
 
 /// Logical NOT.
 pub(crate) fn emit_not_node(cx: &mut BodyCx, inner: &Node) -> Result<CompiledExpr> {
+    if cx.node_kind(inner.typ()) != Some(AbiKind::Scalar(PrimType::Bool)) {
+        return Err(fusion::blocker(
+            inner.spec(),
+            format_compact!(
+                "emit_clif: logical not operand of non-bool type {}",
+                inner.typ()
+            ),
+        ));
+    }
     let cv = inner.emit_clif(cx)?;
     let one = cx.b.ins().iconst(types::I8, 1);
     let value = cx.b.ins().bxor(cv.payload, one);
@@ -898,7 +929,10 @@ pub(crate) fn emit_owned_value_operand_node(
         }
         // A Null node's raw pair is already a valid Value.
         Some(AbiKind::Null) => node.emit_clif(cx),
-        other => Err(anyhow!("emit_clif: value operand has unexpected type {other:?}")),
+        other => Err(fusion::blocker(
+            node.spec(),
+            format_compact!("emit_clif: value operand has unexpected type {other:?}"),
+        )),
     }
 }
 
@@ -989,8 +1023,23 @@ fn emit_push_field_node(
     field: &Node,
 ) -> Result<ClifValue> {
     let typ = freeze_node_typ(cx.ctx, field.typ()).ok_or_else(|| {
-        anyhow!("emit_clif: producer field of type {} — not representable", field.typ())
+        fusion::blocker(
+            field.spec(),
+            format_compact!(
+                "emit_clif: producer field of type {} — not representable",
+                field.typ()
+            ),
+        )
     })?;
+    if matches!(kernel_abi::abi_kind(&typ), Some(AbiKind::Unit) | None) {
+        return Err(fusion::blocker(
+            field.spec(),
+            format_compact!(
+                "emit_clif: producer field of type {} — not representable",
+                field.typ()
+            ),
+        ));
+    }
     let cv = field.emit_clif(cx)?;
     scaffold::push_field(cx, buf, cv, &typ, node_composite_source(field))?;
     Ok(cv.disc)
@@ -1322,6 +1371,21 @@ pub(super) fn emit_bottom_placeholder_of_kind(
     let cv = emit_bottom_of_kind(cx, kind)?;
     let disc = propagate_flags(cx.b, cv.disc, &[governing]);
     Ok(CompiledExpr::new(disc, cv.payload))
+}
+
+/// `never(args)` as an expression node: evaluates and discards its
+/// arguments and returns a STALE bottom placeholder of `typ`'s ABI kind
+/// (`Value` for `Type::Bottom`).
+pub(crate) fn emit_never_node(
+    cx: &mut BodyCx,
+    args: &[Node],
+    typ: &Type,
+) -> Result<CompiledExpr> {
+    let kind = match cx.node_kind(typ) {
+        Some(AbiKind::Unit) | None => AbiKind::Value,
+        Some(k) => k,
+    };
+    emit_never(cx, args, kind)
 }
 
 /// `never(args)` as a value of ABI kind `kind`: its arguments run and

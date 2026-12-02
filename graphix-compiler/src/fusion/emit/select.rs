@@ -40,7 +40,7 @@ use super::{
     call::{CompositeSource, emit_drop_local},
     flow::emit_scope_drops,
     lower::{freeze_node_typ, resolve_node_typ},
-    nodes::{emit_bottom_of_kind, emit_never, emit_owned_value_operand_node},
+    nodes::{emit_bottom_of_kind, emit_owned_value_operand_node},
     record::{KernelConst, NoMatchSite},
     scalar::{
         ElementRead, cast_u64_to_prim, compile_cmp, compile_const, element_read_helper,
@@ -428,8 +428,8 @@ fn classify_scrutinee(
     };
     let scrut = match scrut_kind {
         AbiKind::Scalar(p) => {
-            let cv = node.emit_clif(cx)?;
-            SelectScrut::Scalar { disc: cv.disc, value: cv.payload, prim: p }
+            let s = emit_into_slot(cx, node, LocalKind::Scalar(p))?;
+            SelectScrut::Scalar { disc: s.cv.disc, value: s.cv.payload, prim: p }
         }
         AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null => {
             let cv = node.emit_clif(cx)?;
@@ -452,14 +452,19 @@ fn classify_scrutinee(
         // A string is a value whose read is always owned: the select
         // keeps it until the merge.
         AbiKind::String => {
-            let cv = node.emit_clif(cx)?;
+            let s = emit_into_slot(cx, node, LocalKind::String)?;
             let base = cx.b.ins().iconst(types::I64, value_disc::STRING);
-            let disc = propagate_flags(cx.b, base, &[cv.disc]);
-            adopt(cx, LocalKind::String, disc, cv.payload, true);
-            SelectScrut::Value { kind: ValueKind::String, disc, payload: cv.payload }
+            let disc = propagate_flags(cx.b, base, &[s.cv.disc]);
+            adopt(cx, LocalKind::String, disc, s.cv.payload, true);
+            SelectScrut::Value { kind: ValueKind::String, disc, payload: s.cv.payload }
         }
         AbiKind::Unit => {
-            bail!("emit_clif: select scrutinee of shape {scrut_kind:?}");
+            return Err(fusion::blocker(
+                node.spec(),
+                compact_str::format_compact!(
+                    "emit_clif: select scrutinee of shape {scrut_kind:?}"
+                ),
+            ));
         }
     };
     Ok((scrut, scrut_typ, drop_ob))
@@ -1200,31 +1205,19 @@ pub(super) fn emit_select_arms(
     let Some(last) = live.iter().rposition(|l| *l) else {
         bail!("emit_clif: no select arm can match {scrut_typ}")
     };
-    // Prologue guard values dominate the arm chain. Bind masks carry
-    // reach and matching; only consulted guards contribute to `acc`.
+    // Prologue guard values dominate the arm chain. Bind masks carry the
+    // pattern condition and, below an unguarded arm, the narrowed test;
+    // only consulted guards contribute to `acc`.
     let mut guard_vals: SmallVec<[Option<GuardPlanes>; 8]> = smallvec::smallvec![None; n];
-    // the prologue's binds stay installed, masked by their arm's
-    // condition and reach, for the arm's body to read; every exit drops
-    // them
+    // the prologue's binds stay installed, masked by their arm's pattern
+    // condition and narrowed test, for the arm's body to read; every exit
+    // drops them
     let smark = cx.env.mark();
     // what the prologue, which dominates the chain, emitted of each arm
     let mut tested: SmallVec<[Option<Tested>; 8]> = (0..n).map(|_| None).collect();
     let impure = sel.arms.iter().rposition(|(pat, _)| {
         pat.guard.as_ref().is_some_and(|g| !guard_is_pure_of_binds(pat, &g.node))
     });
-    // CR claude for claude: [dead/low] `open`, and the `reached`, `mask`, `claims` and
-    // `still` computed from it, feed nothing. bind_mask is the pattern condition and
-    // bind_reach, the guard runs on bind_mask & clean, and the chain consults guards by
-    // its own control flow, so every prologue arm emits these instructions only for
-    // them to be deleted as dead code. The comments 'Bind masks carry reach and
-    // matching', 'masked by their arm's condition and reach', 'the chain stops at this
-    // arm when it takes it or its guard is bottom' and emit_or_chain's 'an arm the
-    // chain does not reach' describe this plane as if it gated something. Delete `open`
-    // and its uses, and say what the masks carry: the pattern condition and, below an
-    // unguarded arm, the narrowed test. Found by reading; not run. (f-select-05)
-    let open = cx.b.declare_var(types::I8);
-    let reaches_first = cx.b.ins().iconst(types::I8, 1);
-    cx.b.def_var(open, reaches_first);
     // an unguarded arm above narrows what the arms below it see
     let mut narrowed_above = false;
     for (i, (pat, body)) in sel.arms.iter().enumerate().take(impure.map_or(0, |l| l + 1))
@@ -1232,29 +1225,22 @@ pub(super) fn emit_select_arms(
         if !live[i] {
             continue;
         }
-        let reached = cx.b.use_var(open);
         let Some(g) = &pat.guard else {
             // an unguarded arm claims by its condition; its binds are the
             // chain's
-            let (cond, t) = match &pat.structure_predicate {
+            let t = match &pat.structure_predicate {
                 StructPatternNode::Or { alts } => {
-                    let m = emit_alt_matches(cx, pat, alts, scrut, scrut_typ)?;
-                    (or_of_alts(cx, m.iter().map(Option::as_ref)), Tested::Or(m))
+                    Tested::Or(emit_alt_matches(cx, pat, alts, scrut, scrut_typ)?)
                 }
                 _ => {
                     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
                     let cond = emit_arm_condition(
                         cx, pat, scrut, scrut_typ, None, None, None, &mut binds,
                     )?;
-                    (cond, Tested::Unguarded(cond, binds))
+                    Tested::Unguarded(cond, binds)
                 }
             };
             tested[i] = Some(t);
-            let still = match cond {
-                Some(c) => cx.b.ins().band_not(reached, c),
-                None => cx.b.ins().iconst(types::I8, 0),
-            };
-            cx.b.def_var(open, still);
             narrowed_above = true;
             continue;
         };
@@ -1280,10 +1266,6 @@ pub(super) fn emit_select_arms(
             None,
             &mut binds,
         )?;
-        let mask = match pcond {
-            Some(c) => cx.b.ins().band(c, reached),
-            None => reached,
-        };
         let bind_mask = match pcond {
             Some(c) => cx.b.ins().band(c, bind_reach),
             None => bind_reach,
@@ -1323,11 +1305,6 @@ pub(super) fn emit_select_arms(
         cx.b.switch_to_block(ran);
         cx.b.seal_block(ran);
         guard_vals[i] = Some(GuardPlanes { eff, gbot, disc });
-        // the chain stops at this arm when it takes it or its guard is bottom
-        let stops = cx.b.ins().bor(eff, gbot);
-        let claims = cx.b.ins().band(mask, stops);
-        let still = cx.b.ins().band_not(reached, claims);
-        cx.b.def_var(open, still);
         tested[i] = Some(Tested::Guarded(pcond));
     }
     // At any read this holds the fold over exactly the consultation
@@ -1431,13 +1408,7 @@ pub(super) fn emit_select_arms(
                 }
                 // Schedule-free: pure and never bottom, so no undetermined
                 // case; a consulted guard's fire still folds into the
-                // accumulator (a constant in it fires at an init or a wake)
-                // CR claude for claude: [readability/low] The comment above says a
-                // constant in a pure guard 'fires at an init or a wake'. There is no
-                // init rule: a constant fires only where it is born (const_stale_gate),
-                // and a wake fires nothing for anyone (bind_driven_bodies.md). Say 'a
-                // constant in it fires only where it is born', or drop the parenthesis.
-                // Found by reading; not run. (f-select-08)
+                // accumulator (a constant in it fires only where it is born)
                 None => {
                     let gcv = g.node.emit_clif(cx)?;
                     let cur = cx.b.use_var(acc);
@@ -1737,25 +1708,9 @@ fn emit_predicate_test(
             {
                 Some(emit_null_cond(cx, scrut, scrut_typ)?)
             }
-            // Over any other union, one of variants alone included, the
-            // value's own test against the predicate, as the node-walk tests
-            // a written one.
-            // CR claude for claude: [perf/low] A written test over a scrutinee that is
-            // one variant type falls to "type predicate ... not lowerable". `` |x:
-            // `A([i64, null])| #[native] select x { `A(null) => 0, `A(i64) as `A(n) =>
-            // n } `` is refused, while the same test over `` [`A([i64, null]), `C] ``,
-            // over a tuple and over a struct builds. This path asks for a Type::Set
-            // scrutinee; a ValueKind::Variant scrutinee whose type is a lone
-            // Type::Variant can take graphix_value_is_a too. If that is not wanted,
-            // design/strict_fusion.md's coverage list should say a written variant test
-            // needs a union.
-            // lang::select::variant_union_part_member_leaves_the_other_members (its
-            // FuseExpect::Jit holds through other regions) and
-            // variant_bool_literals_beside_a_written_array_cover_the_payload run this
-            // recommended idiom in the node-walk alone. probe:
-            // design/review-2026-11-16/repro/tests-select-c-written-test-over-lone-variant-defuses.sh
-            // (tests-select-c-04)
-            _ if matches!(scrut_typ, Type::Set(_))
+            // Over a union or a lone variant, the value's own test against
+            // the predicate, as the node-walk tests a written one.
+            _ if matches!(scrut_typ, Type::Set(_) | Type::Variant(..))
                 && matches!(
                     scrut,
                     SelectScrut::Value {
@@ -2157,31 +2112,13 @@ fn emit_select_value_arm(
     // A never arm's fire follows the scrutinee and consulted guards,
     // independent of its arguments' fires. Its arguments still run.
     // Any other bottom-typed body's production contributes its own fire.
-    // CR claude for claude: [perf/low] Only a body that is itself a Never node reaches
-    // emit_never. `(never())` or a block ending in `never(y)` falls to the Type::Bottom
-    // branch, whose body.emit_clif reaches Never's default emit_clif ('the node-walk
-    // computes'), and a block refuses a Bottom tail, so the whole select de-fuses in
-    // value position. The same arm fuses in tail position, because
-    // fusion::tail_position sees through blocks and parens. Give Never an emit_clif
-    // that emits and discards its args and returns the TAINT|STALE placeholder of its
-    // frozen kind (Value for Bottom), and let a block return a Bottom-typed tail. The
-    // Type::Bottom branch here then takes both shapes. probe:
-    // design/review-2026-11-16/repro/f-select-never-in-block-defuses.gx (f-select-03)
-    let never_args = match body.view() {
-        NodeView::Never(n) => Some(&n.n),
-        _ => None,
-    };
-    let (disc, payload) = match never_args {
-        Some(args) => {
-            let cv = emit_never(cx, args, merge_shape.abi_kind())?;
-            (cv.disc, cv.payload)
-        }
-        None if matches!(body_frozen, Type::Bottom) => {
-            let cv = emit_bottom_of_kind(cx, merge_shape.abi_kind())?;
+    let (disc, payload) = match body_frozen {
+        Type::Bottom => {
             let produced = body.emit_clif(cx)?;
+            let cv = emit_bottom_of_kind(cx, merge_shape.abi_kind())?;
             (propagate_flags(cx.b, cv.disc, &[produced.disc]), cv.payload)
         }
-        None => emit_select_arm_value(cx, body, &body_frozen, merge_shape)?,
+        _ => emit_select_arm_value(cx, body, &body_frozen, merge_shape)?,
     };
     // TAINT = OR(arm, scrutinee). Firing = OR(arm production, scrutinee
     // delivery, consulted guard productions), as the STALE AND-fold
@@ -2836,7 +2773,8 @@ fn or_of_alts<'m>(
 /// params bind the locals once under the shared BindIds, each at its
 /// alternatives' common kind, or as a Value where they differ (a shared
 /// name's type is the union of theirs). Where `mask` is false the binds
-/// read as bottom too (an arm the chain does not reach). Returns the
+/// read as bottom too (where the pattern condition or, below an unguarded
+/// arm, the narrowed test fails). Returns the
 /// matched i8 with the builder in `done` and the binds installed; the
 /// caller's env mark, taken before this, scopes the arm-exit drops over
 /// them.
