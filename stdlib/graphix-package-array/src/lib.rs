@@ -143,12 +143,20 @@ fn array_unzip(a: &ValArray) -> Unzip {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupInFlight {
+    None,
+    Sent,
+    Resend,
+}
+
 #[derive(Debug)]
 struct Group {
     queue: VecDeque<Value>,
     buf: SmallVec<[Value; 16]>,
     pred: genn::Callback,
     ready: bool,
+    in_flight: GroupInFlight,
     out: TagValue,
 }
 
@@ -159,6 +167,7 @@ impl Group {
             buf: smallvec![],
             pred,
             ready: true,
+            in_flight: GroupInFlight::None,
             out: TagValue::phantom(),
         }
     }
@@ -205,7 +214,11 @@ impl Apply for Group {
     /// The queue, the group being built and the wait for an answer
     /// exist only once a cycle has run.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if !self.queue.is_empty() || !self.buf.is_empty() || !self.ready {
+        if !self.queue.is_empty()
+            || !self.buf.is_empty()
+            || !self.ready
+            || self.in_flight != GroupInFlight::None
+        {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         self.pred.image_encode(buf)
@@ -220,6 +233,24 @@ impl Apply for Group {
         }
         if let Some(tv) = seam_value(from[a::f].update(ctx)) {
             self.pred.feed_fn(ctx, tv.clone());
+        }
+        let landed =
+            self.pred.args().iter().any(|id| ctx.event.variables.contains_key(id));
+        match self.in_flight {
+            GroupInFlight::None => (),
+            GroupInFlight::Sent => {
+                if landed {
+                    self.in_flight = GroupInFlight::None;
+                }
+            }
+            GroupInFlight::Resend => {
+                self.in_flight = GroupInFlight::None;
+                if !landed && let Some(v) = self.buf.last().cloned() {
+                    let len = Value::I64(self.buf.len() as i64);
+                    self.pred.feed_arg(ctx, 0, TagValue::fired(len));
+                    self.pred.feed_arg(ctx, 1, TagValue::fired(v));
+                }
+            }
         }
         if self.ready
             && let Some(v) = self.queue.pop_front()
@@ -248,6 +279,7 @@ impl Apply for Group {
                 // element
                 if let Some(v) = self.queue.pop_front() {
                     self.ready = false;
+                    self.in_flight = GroupInFlight::Sent;
                     self.buf.push(v.clone());
                     ctx.rt
                         .set_var(self.pred.args()[0], Value::I64(self.buf.len() as i64));
@@ -283,35 +315,18 @@ impl Apply for Group {
         self.pred.delete(ctx);
     }
 
-    // CR claude for claude: [bug/medium] A sleep loses the element `update` sent to the
-    // predicate through `set_var` for the next cycle. The delivery lands while the arm
-    // sleeps and `ready` stays false. The woken predicate recomputes without firing, so
-    // the group stalls until something else fires `f`, and that fire is then taken as
-    // the answer for the lost element. Keep the sent `(len, x)` until the predicate's
-    // argument ids are seen in the event, and send it again from the wake, as `Queue`
-    // and `IterQ` do with `InFlight`. List `group` beside them in
-    // design/sleep_and_wake.md. `queuefn`'s release has the same loss. probe:
-    // design/review-2026-11-16/repro/x-node-contract-group-element-lost-at-sleep.gx
-    // (x-node-contract-02)
-    // CR claude for claude: [bug/high] Group never answers again when its arm sleeps
-    // while it drains a backlog. The answer path feeds the next queued element to f
-    // through ctx.rt.set_var on pred.args() for the next cycle. If the arm sleeps in
-    // that cycle, the write lands on a sleeping call and the wake fires nothing, so
-    // `ready` stays false forever and every later v piles into `queue` without bound.
-    // Queue and IterQ take back what they sent at sleep and send it again from the wake
-    // (design/async_sleep_outputs.md, State); Group should too. When !ready at sleep,
-    // re-send buf's (len, last) through set_var at the first update after the wake, and
-    // add group to that doc's audit table with a pin. probe:
-    // design/review-2026-11-16/repro/collections-str-group-sleep-stuck.gx
-    // (collections-str-01)
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.pred.sleep(ctx);
+        if self.in_flight == GroupInFlight::Sent {
+            self.in_flight = GroupInFlight::Resend;
+        }
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.queue.clear();
         self.buf.clear();
         self.ready = true;
+        self.in_flight = GroupInFlight::None;
         self.out = TagValue::phantom();
     }
 }
@@ -358,6 +373,111 @@ fn array_rotate(n: i64, a: &ValArray) -> ValArray {
 #[builtin]
 fn array_reverse(a: &[Value]) -> ValArray {
     array_of(a.len(), a.iter().rev().cloned())
+}
+
+#[cfg(test)]
+mod test {
+    use anyhow::Result;
+    use graphix_package_core::run;
+    use netidx_value::Value;
+
+    fn i64_groups(v: &Value) -> Option<Vec<Vec<i64>>> {
+        let Value::Array(outer) = v else { return None };
+        outer
+            .iter()
+            .map(|row| {
+                let Value::Array(inner) = row else { return None };
+                inner
+                    .iter()
+                    .map(|x| match x {
+                        Value::I64(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    run!(
+        group_sleep_keeps_in_flight_element,
+        r#"{
+            let ev = array::iter([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            let g = never();
+            g <- select ev { 4 => true, _ => never() };
+            let x = select ev { 1 => 1, 2 => 2, 3 => 3, _ => never() };
+            let is_on = true;
+            is_on <- select ev { 5 => false, 7 => true, _ => never() };
+            let r = select is_on {
+                true => array::group(x, |n, v| v ~ g),
+                false => never()
+            };
+            array::group(r, |n, _| n == 3)
+        }"#,
+        |v: Result<&Value>| matches!(
+            v.ok().and_then(i64_groups),
+            Some(ref gs) if gs == &vec![vec![1], vec![2], vec![3]]
+        )
+    );
+
+    run!(
+        group_sleep_draining_backlog,
+        r#"{
+            let n = 0;
+            n <- select n { x if x < 14 => x + 1, _ => never() };
+            let gate: bool = never();
+            gate <- select n { 3 => true, _ => never() };
+            let awake = true;
+            awake <- select n { 6 => false, _ => never() };
+            awake <- select n { 8 => true, _ => never() };
+            let r = select awake {
+                true => array::group(n, |len, x| gate && (len == 2)),
+                false => never()
+            };
+            array::group(r, |k, _| k == 6)
+        }"#,
+        |v: Result<&Value>| matches!(
+            v.ok().and_then(i64_groups),
+            Some(ref gs)
+                if gs == &vec![
+                    vec![0, 1],
+                    vec![2, 3],
+                    vec![4, 5],
+                    vec![6, 9],
+                    vec![10, 11],
+                    vec![12, 13],
+                ]
+        )
+    );
+
+    run!(
+        group_sleep_no_double_feed_already_delivered,
+        r#"{
+            let ev = array::iter([1, 2, 3, 4, 5, 6, 7, 8]);
+            let g = never();
+            g <- select ev { 5 => true, _ => never() };
+            let x = select ev { 1 => 10, _ => never() };
+            let is_on = true;
+            is_on <- select ev { 2 => false, 4 => true, _ => never() };
+            let seen = 0;
+            let r = select is_on {
+                true => array::group(x, |n, v| {
+                    seen <- v ~ seen + 1;
+                    v ~ g
+                }),
+                false => never()
+            };
+            (r, r ~ seen)
+        }"#,
+        |v: Result<&Value>| match v {
+            Ok(Value::Array(tup)) => match &tup[..] {
+                [Value::Array(a), Value::I64(1)] => {
+                    a.len() == 1 && a[0] == Value::I64(10)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    );
 }
 
 graphix_derive::defpackage! {
