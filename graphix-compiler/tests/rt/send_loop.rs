@@ -5,17 +5,14 @@
 
 use anyhow::{Context, Result};
 use arcstr::literal;
-use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt};
-use graphix_compiler::{Scope, expr::ModPath};
+use graphix_compiler::rt::{CompRes, GXConfig, GXEvent, GXHandle, GXRt};
+use graphix_compiler::{
+    Scope,
+    expr::{ExprId, ModPath},
+};
 use netidx_value::{ValArray, Value};
 use poolshark::global::GPooled;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 type Batch = GPooled<Vec<GXEvent>>;
@@ -42,22 +39,37 @@ async fn values(stall: bool) -> Result<(Option<Value>, Option<Value>, Option<Val
     if !stall {
         drain(rx.take().unwrap(), out_tx.clone());
     }
-    // each runs a cycle; the first's batch fills the slot
+    // the first fills the one-slot channel; the second parks in send_batch
+    let _s1 = gx.compile(literal!("1")).await?;
+    gx.wait_idle().await?;
+    if let Some(rx) = &rx {
+        assert_eq!(rx.len(), 1, "first batch did not fill the channel");
+    }
+    let before = gx.control().cycles();
+    let _s2 = gx.compile(literal!("2")).await?;
     gx.get_env().await?;
-    gx.get_env().await?;
+    if let Some(rx) = &rx {
+        assert_eq!(rx.len(), 1, "channel did not stay full");
+        assert_eq!(
+            gx.control().cycles(),
+            before + 1,
+            "second cycle did not enter send_batch"
+        );
+    }
     let k = gx.compile(literal!("let k = 7")).await?;
     let c = gx.compile(literal!("40 + 2")).await?;
     if let Some(rx) = rx.take() {
         drain(rx, out_tx.clone());
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    gx.wait_idle().await?;
     let r = gx.compile(literal!("k")).await?;
     let d = gx.compile(literal!("40 + 3")).await?;
     let (cid, rid, did) = (c.exprs[0].id, r.exprs[0].id, d.exprs[0].id);
+    gx.wait_idle().await?;
     let (mut cv, mut rv, mut dv) = (None, None, None);
-    let deadline = tokio::time::sleep(Duration::from_secs(1));
+    let deadline = tokio::time::sleep(Duration::from_secs(3));
     tokio::pin!(deadline);
-    loop {
+    while cv.is_none() || rv.is_none() || dv.is_none() {
         tokio::select! {
             _ = &mut deadline => break,
             e = out_rx.recv() => match e {
@@ -69,7 +81,7 @@ async fn values(stall: bool) -> Result<(Option<Value>, Option<Value>, Option<Val
             }
         }
     }
-    drop((k, c, r, d));
+    drop((k, c, r, d, _s1, _s2));
     Ok((cv, rv, dv))
 }
 
@@ -81,53 +93,37 @@ async fn a_compile_in_the_send_loop_keeps_its_init() -> Result<()> {
     Ok(())
 }
 
-/// A runtime whose subscriber can stop taking batches, its events
-/// collected while it takes them.
+/// A runtime with a one-slot subscriber channel that can be left full so
+/// the runtime parks inside `send_batch`.
 struct Rig {
     gx: GXHandle,
-    open: Arc<AtomicBool>,
-    events: mpsc::UnboundedReceiver<GXEvent>,
+    rx: mpsc::Receiver<Batch>,
+    _held: Vec<CompRes>,
 }
 
 impl Rig {
     async fn new() -> Result<Self> {
         let ctx = GXRt::new_state()?;
-        let (tx, mut rx) = mpsc::channel::<Batch>(1);
+        let (tx, rx) = mpsc::channel::<Batch>(1);
         let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
-        let open = Arc::new(AtomicBool::new(true));
-        let (etx, events) = mpsc::unbounded_channel();
-        let o = open.clone();
-        tokio::spawn(async move {
-            loop {
-                if !o.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    continue;
-                }
-                match tokio::time::timeout(Duration::from_millis(5), rx.recv()).await {
-                    Err(_) => (),
-                    Ok(None) => break,
-                    Ok(Some(mut b)) => {
-                        for e in b.drain(..) {
-                            let _ = etx.send(e);
-                        }
-                    }
-                }
-            }
-        });
-        Ok(Self { gx, open, events })
+        Ok(Self { gx, rx, _held: Vec::new() })
     }
 
-    /// The values `id` produced since the last look.
-    fn values(&mut self, id: graphix_compiler::expr::ExprId) -> Vec<Value> {
-        let mut v = vec![];
-        while let Ok(e) = self.events.try_recv() {
-            if let GXEvent::Updated(i, x) = e
-                && i == id
-            {
-                v.push(x)
+    /// Wait for the runtime to become idle while draining its channel.
+    async fn settle(&mut self) -> Result<()> {
+        let idle = self.gx.wait_idle();
+        tokio::pin!(idle);
+        loop {
+            tokio::select! {
+                r = &mut idle => {
+                    r?;
+                    break;
+                }
+                _ = self.rx.recv() => (),
             }
         }
-        v
+        while self.rx.try_recv().is_ok() {}
+        Ok(())
     }
 
     async fn bind(&self, name: &str) -> Result<graphix_compiler::rt::Ref> {
@@ -135,22 +131,41 @@ impl Rig {
         self.gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from([name])).await
     }
 
-    /// Stop taking batches until two cycles fill the channel and the
-    /// runtime waits in its send loop.
-    async fn stall(&self) -> Result<()> {
-        self.open.store(false, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    /// Fill the one-slot channel and confirm a second cycle is parked in
+    /// `send_batch`.
+    async fn stall(&mut self) -> Result<()> {
+        self._held.push(self.gx.compile(literal!("1")).await?);
+        self.gx.wait_idle().await?;
+        assert_eq!(self.rx.len(), 1, "channel is not full after first batch");
+        let before = self.gx.control().cycles();
+        self._held.push(self.gx.compile(literal!("2")).await?);
         self.gx.get_env().await?;
-        self.gx.get_env().await?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(self.rx.len(), 1, "channel did not remain full");
+        assert_eq!(
+            self.gx.control().cycles(),
+            before + 1,
+            "runtime did not enter send_batch"
+        );
         Ok(())
     }
 
-    /// Take batches again, and wait with nothing else sent.
-    async fn resume(&self) {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        self.open.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+    /// Drain batches with nothing else sent to the runtime until `id`
+    /// produces a value.
+    async fn next_for(&mut self, id: ExprId) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(mut b) = self.rx.recv().await {
+                for e in b.drain(..) {
+                    if let GXEvent::Updated(i, v) = e
+                        && i == id
+                    {
+                        return Ok(v);
+                    }
+                }
+            }
+            anyhow::bail!("subscriber channel closed before {id:?} updated")
+        })
+        .await
+        .context("timed out waiting for unprompted update")?
     }
 }
 
@@ -160,13 +175,13 @@ async fn a_set_in_the_send_loop_lands_unprompted() -> Result<()> {
     let _m = rig.gx.compile(literal!("let x = 0")).await?;
     let m2 = rig.gx.compile(literal!("x")).await?;
     let xid = m2.exprs[0].id;
+    rig.settle().await?;
     let r = rig.bind("x").await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    rig.values(xid);
     rig.stall().await?;
     rig.gx.set(r.bid, Value::I64(5))?;
-    rig.resume().await;
-    assert_eq!(rig.values(xid), [Value::I64(5)]);
+    rig.gx.get_env().await?;
+    assert_eq!(rig.rx.len(), 1, "channel drained before resume");
+    assert_eq!(rig.next_for(xid).await?, Value::I64(5));
     Ok(())
 }
 
@@ -174,15 +189,15 @@ async fn a_set_in_the_send_loop_lands_unprompted() -> Result<()> {
 async fn a_call_in_the_send_loop_lands_unprompted() -> Result<()> {
     let mut rig = Rig::new().await?;
     let _m = rig.gx.compile(literal!("let h = |x: i64| -> i64 x + 1")).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.settle().await?;
     let r = rig.bind("h").await?;
     let c = rig.gx.compile_callable(r.last.clone().context("h has no value")?).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    rig.values(c.expr);
+    rig.settle().await?;
     rig.stall().await?;
     c.call(ValArray::from_iter_exact([Value::I64(5)].into_iter())).await?;
-    rig.resume().await;
-    assert_eq!(rig.values(c.expr), [Value::I64(6)]);
+    rig.gx.get_env().await?;
+    assert_eq!(rig.rx.len(), 1, "channel drained before resume");
+    assert_eq!(rig.next_for(c.expr).await?, Value::I64(6));
     Ok(())
 }
 
@@ -195,9 +210,14 @@ async fn an_idle_owed_to_a_full_channel_arrives_when_it_drains() -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Batch>(1);
     let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
     let _c = gx.compile(literal!("1")).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    gx.wait_idle().await?;
+    assert_eq!(rx.len(), 1, "batch did not fill the channel");
     gx.notify_idle()?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), gx.wait_idle()).await.is_err(),
+        "wait_idle resolved while GXEvent::Idle was owed to a full channel"
+    );
+    assert_eq!(rx.len(), 1);
     let idle = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(mut b) = rx.recv().await {
             if b.drain(..).any(|e| matches!(e, GXEvent::Idle)) {

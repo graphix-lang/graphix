@@ -166,17 +166,6 @@ impl TraceState {
     }
 }
 
-// CR claude for claude: [bug/medium] An empty statement (ExprKind::NoOp, from an empty
-// line, a comment-only line or a trailing `;`) counts as an output here. In the REPL an
-// empty line prints `-: _` and becomes the value display, so at a terminal the prompt
-// does not come back until Ctrl-C and lines typed meanwhile are dropped. Piped, it
-// replaces the value being shown. `let b = 1;` prints `-: _` and `x + 1;` shows
-// nothing. Fix: drop NoOp statements from what GX::compile installs and returns, so the
-// last real statement of a line decides the display, and have the shell change nothing
-// when an input installs nothing. Classifying NoOp as non-output alone would leave `x +
-// 1;` running unseen in the shell's `exprs`. probe:
-// design/review-2026-11-16/repro/x-repl-empty-input.py Also reported as (rt-06).
-// (x-repl-01)
 fn is_output_kind(kind: &ExprKind) -> bool {
     match kind {
         ExprKind::Bind { .. }
@@ -187,7 +176,8 @@ fn is_output_kind(kind: &ExprKind) -> bool {
         | ExprKind::Catch { .. }
         | ExprKind::TypeDef { .. }
         | ExprKind::Trait(_)
-        | ExprKind::Impl(_) => false,
+        | ExprKind::Impl(_)
+        | ExprKind::NoOp => false,
         _ => true,
     }
 }
@@ -209,9 +199,7 @@ fn wrap_file_in_block(exprs: Arc<[Expr]>, ori: Arc<Origin>) -> Expr {
 }
 
 async fn or_never(b: bool) {
-    if !b {
-        future::pending().await
-    }
+    if b { tokio::task::coop::consume_budget().await } else { future::pending().await }
 }
 
 /// The idle-grace re-poll: when armed, wake the main loop after a
@@ -370,9 +358,10 @@ pub(super) struct GX {
     /// made in the cycle its first argument is delivered, which a write
     /// already waiting on that variable puts off.
     calls: VecDeque<CallInFlight>,
-    /// Answers whose call's cycle queued writes: they go out at the end of
-    /// the next cycle, once those writes have landed.
-    held_answers: Vec<(ExprId, Value)>,
+    /// Answers whose call's cycle queued writes: each goes out at the end
+    /// of the first cycle where no write queued at or before its barrier
+    /// sequence number is still waiting.
+    held_answers: Vec<(ExprId, Value, u64)>,
     /// Cycles in a row that only queued variable writes started
     /// ([`Self::spinning`]).
     spin: u32,
@@ -406,12 +395,14 @@ pub(super) struct GX {
 }
 
 impl GX {
-    /// Drop the outgoing batch's `<-` targets from the static-resolution
-    /// index: a later batch's call through one dispatches dynamically.
+    /// Start a compile batch: drop the outgoing batch's `<-` targets from
+    /// the static-resolution index so a later batch's call through one
+    /// dispatches dynamically, and clear the batch target set.
     fn prune_static_resolution(&mut self) {
         for id in self.ctx.cx.batch_connect_targets.iter() {
             self.ctx.cx.bind_to_lambda.remove(id);
         }
+        self.ctx.cx.batch_connect_targets.clear();
     }
 
     /// The construction-time program's compile error, if it had one.
@@ -598,11 +589,18 @@ impl GX {
         let mut known = self.ctx.rt.updated.len();
         self.ctx.rt.running = true;
         while let Some((i, init)) = due.pop() {
+            if self.ctx.control.interrupted() {
+                break;
+            }
             let (id, n) = self.nodes.at_mut(i).expect("scheduled root");
             self.ctx.event.view = if init { View::Birth } else { View::Cycle };
             self.ctx.event.root = Some(id);
             // Only a FIRED production becomes an event.
             let tv = n.update(&mut self.ctx.view());
+            if self.ctx.control.interrupted() {
+                self.ctx.rt.produced.clear();
+                break;
+            }
             if tv.is_fired() {
                 let v = tv.value_cloned();
                 if let Some(tr) = self.trace.as_mut() {
@@ -773,20 +771,19 @@ impl GX {
         let control = self.ctx.control.clone();
         crate::with_control(&control, || {
             self.update_nodes(&mut batch);
+            if self.ctx.control.interrupted() {
+                return;
+            }
             if !quiet {
-                for (answer, v) in self.held_answers.drain(..) {
+                let waiting = &self.ctx.rt.var_updates;
+                for (answer, v, _) in self
+                    .held_answers
+                    .extract_if(.., |(_, _, seq)| !waiting.has_at_or_before(*seq))
+                {
                     batch.push(GXEvent::Updated(answer, v))
                 }
             }
-            // CR claude for claude: [bug/medium] The answer is held for exactly one
-            // cycle. A variable takes one delivery per cycle, so a handler write queued
-            // behind another write to the same variable lands after the answer.
-            // call_answered promises that the writes its cycle queued come first. A
-            // handler `|s: string| { v <- s; v <- "[s]!"; s }` answers between its two
-            // writes. Number each write in Waiting and hold the answer until no write
-            // queued at or before its cycle's end is still waiting. probe:
-            // design/review-2026-11-16/repro/rt-handle-contracts.rs
-            // (review_an_answer_comes_before_the_second_write) (rt-02)
+            let seq = self.ctx.rt.var_updates.seq();
             let writes_queued = !self.ctx.rt.var_updates.is_empty();
             for (expr, answer) in answering.drain(..) {
                 let v = batch
@@ -797,12 +794,13 @@ impl GX {
                     })
                     .unwrap_or(Value::Null);
                 match writes_queued {
-                    true => self.held_answers.push((answer, v)),
+                    true => self.held_answers.push((answer, v, seq)),
                     false => batch.push(GXEvent::Updated(answer, v)),
                 }
             }
         });
-        if self.debug.used() {
+        let interrupted = self.ctx.control.interrupted();
+        if !interrupted && self.debug.used() {
             self.debug_cycle(&mut batch, quiet, stepped)
         }
         // before the send loop, which may compile roots for the next cycle
@@ -815,7 +813,13 @@ impl GX {
             tr.cycle_end(self.ctx.rt.cycle, worked);
         }
         self.ctx.rt.cycle += 1;
-        self.send_batch(batch, sets, to_rt, input, aborted).await
+        if !interrupted {
+            if !batch.is_empty() {
+                self.send_batch(batch, sets, to_rt, input, aborted).await
+            } else {
+                tokio::task::coop::consume_budget().await
+            }
+        }
     }
 
     /// Send `batch` to the subscriber. Input is served while it waits for
@@ -1053,6 +1057,7 @@ impl GX {
         input: &mut Vec<ToGX>,
         batch: &mut GPooled<Vec<GXEvent>>,
     ) {
+        let mut deleted = false;
         for m in input.drain(..) {
             match m {
                 ToGX::WithCtx { f } => f(&mut self.ctx),
@@ -1077,6 +1082,7 @@ impl GX {
                 ToGX::Delete { id } => {
                     if let Some(mut n) = self.nodes.remove(&id) {
                         n.delete(&mut self.ctx.view());
+                        deleted = true;
                     }
                     self.debug.forget(&id);
                     debug!("delete {id:?}");
@@ -1101,7 +1107,10 @@ impl GX {
                         sets.push(EmbedderWrite::Set(set))
                     }
                 }
-                ToGX::DeleteCallable { id } => self.delete_callable(id, sets),
+                ToGX::DeleteCallable { id } => {
+                    self.delete_callable(id, sets);
+                    deleted = true;
+                }
                 ToGX::Call { id, args, answered } => {
                     if let Err(e) = self.call_callable(id, args, answered, sets) {
                         error!("calling callable {id:?} failed with {e:?}")
@@ -1135,6 +1144,10 @@ impl GX {
                 }
                 ToGX::SetDeref { cell, v } => self.set_deref(cell, v, sets),
                 ToGX::EnvStats { res } => {
+                    if deleted {
+                        self.ctx.view().release_references();
+                        deleted = false;
+                    }
                     let by_id_len = self.ctx.env.by_id.len();
                     let ref_var_keys = self.ctx.rt.by_ref.len();
                     let ref_var_total = self
@@ -1179,6 +1192,9 @@ impl GX {
                 },
             }
         }
+        if deleted {
+            self.ctx.view().release_references();
+        }
     }
 
     /// Record a [`TraceEvent::Compiled`] anchor for each expression of a
@@ -1197,6 +1213,20 @@ impl GX {
             || !self.ctx.rt.var_updates.is_empty()
             || !self.ctx.rt.custom_updates.is_empty()
             || !self.ctx.rt.late.is_empty()
+            || self.calls.iter().any(|c| c.arg.is_none())
+    }
+
+    fn work_ready(
+        &self,
+        tasks: &[(BindId, Value)],
+        custom_tasks: &[(BindId, Box<dyn CustomBuiltinType>)],
+        sets: &[EmbedderWrite],
+    ) -> bool {
+        self.cycle_ready()
+            || !tasks.is_empty()
+            || !custom_tasks.is_empty()
+            || !sets.is_empty()
+            || self.debug.awaited()
     }
 
     async fn compile_root(
@@ -1213,7 +1243,6 @@ impl GX {
         )
         .await?;
         self.prune_static_resolution();
-        self.ctx.batch_connect_targets.clear();
         let mut nodes: LPooled<Vec<_>> = LPooled::take();
         for e in exprs.iter() {
             let (n, advanced) =
@@ -1236,11 +1265,21 @@ impl GX {
         let load = self.ctx.env.block_types.next_load();
         let ori = Origin::new(None, Source::Unspecified, text).loaded(load);
         let exprs = expr::parser::parse(ori.clone())?;
-        let exprs =
-            join_in_order(exprs.iter().map(|e| e.resolve_modules(&self.resolvers, None)))
-                .await?;
+        if exprs.iter().all(|e| matches!(e.kind, ExprKind::NoOp)) {
+            return Ok(CompRes {
+                exprs: SmallVec::new(),
+                env: self.ctx.env.clone(),
+                fused: self.ctx.fusion.fused(),
+            });
+        }
+        let exprs = join_in_order(
+            exprs
+                .iter()
+                .filter(|e| !matches!(e.kind, ExprKind::NoOp))
+                .map(|e| e.resolve_modules(&self.resolvers, None)),
+        )
+        .await?;
         self.prune_static_resolution();
-        self.ctx.batch_connect_targets.clear();
         let scope = self.scope.clone();
         let saved = Saved::take(&mut self.ctx.cx);
         let mut nodes: LPooled<Vec<_>> = LPooled::take();
@@ -1388,19 +1427,6 @@ impl GX {
             }))
             .await?;
             info!("parse and resolve time: {:?}", st.elapsed());
-            // CR claude for claude: [risk/low] `check`'s script path repeats
-            // `load_program` (load the root, resolve modules, prune, `compile_script`,
-            // warn of unused imports). It leaves out one step that every other compile
-            // path makes right after pruning: `batch_connect_targets.clear()`
-            // (`compile_root`, `compile`, `load_program`). A check therefore runs with
-            // the previous batch's `<-` targets still in the batch set, and
-            // `CompileCtx::rebinds` answers true for them where the build of the same
-            // text answers false; `register_fn_params` then skips a forward resolution
-            // the build makes. Pruning hides most of this today, since those ids have
-            // already left `bind_to_lambda`. Fix: fold the clear into
-            // `prune_static_resolution`, as one step that starts a batch for all four
-            // paths, and share the script compile between `check` and `load_program`.
-            // Found by reading; not run. (x-dup-03)
             self.prune_static_resolution();
             // the check alone: definitions and call sites, no elaboration;
             // `--expand` prints each instance's step boundaries, so it builds
@@ -1410,33 +1436,28 @@ impl GX {
                 self.flags | CFlag::CheckOnly
             };
             let res = match as_module {
-                true => exprs.iter().try_for_each(|e| {
-                    let (n, _) = crate::compile_stmt(
-                        &mut self.ctx.view(),
-                        flags,
-                        &Scope::root(),
-                        e.clone(),
-                    )?;
-                    nodes.push(n);
-                    Ok(())
-                }),
+                true => exprs
+                    .iter()
+                    .try_for_each(|e| {
+                        let (n, _) = crate::compile_stmt(
+                            &mut self.ctx.view(),
+                            flags,
+                            &Scope::root(),
+                            e.clone(),
+                        )?;
+                        nodes.push(n);
+                        Ok(())
+                    })
+                    .and_then(|()| self.warn_unused_imports(&env, flags))
+                    .with_context(|| ori.clone()),
                 // A script checks as it runs: its file is one block.
                 false => {
                     let stmts = Arc::from_iter(exprs.iter().cloned());
-                    let spec = wrap_file_in_block(stmts.clone(), Arc::new(ori.clone()));
-                    crate::compile_script(
-                        &mut self.ctx.view(),
-                        flags,
-                        &Scope::root(),
-                        spec,
-                        &stmts,
-                        sig.as_ref(),
-                    )
-                    .map(|n| nodes.push(n))
+                    self.compile_script_root(flags, &ori, stmts, sig.as_ref(), &env)
+                        .map(|(_, n)| nodes.push(n))
                 }
             };
-            let res = res.and_then(|()| self.warn_unused_imports(&env, flags));
-            if let Err(e) = res.with_context(|| ori.clone()) {
+            if let Err(e) = res {
                 for mut n in nodes.drain(..) {
                     n.delete(&mut self.ctx.view());
                 }
@@ -1506,6 +1527,34 @@ impl GX {
         })
     }
 
+    /// Compile a resolved script's statements as one block, checking
+    /// `sig` and warning of unused imports added since `before`.
+    fn compile_script_root(
+        &mut self,
+        flags: BitFlags<CFlag>,
+        ori: &Origin,
+        exprs: Arc<[Expr]>,
+        sig: Option<&Sig>,
+        before: &crate::env::Env,
+    ) -> Result<(ExprId, Node)> {
+        let wrapped = wrap_file_in_block(exprs.clone(), Arc::new(ori.clone()));
+        let id = wrapped.id;
+        let mut n = crate::compile_script(
+            &mut self.ctx.view(),
+            flags,
+            &Scope::root(),
+            wrapped,
+            &exprs,
+            sig,
+        )
+        .with_context(|| ori.clone())?;
+        if let Err(e) = self.warn_unused_imports(before, flags) {
+            n.delete(&mut self.ctx.view());
+            return Err(e.context(ori.clone()));
+        }
+        Ok((id, n))
+    }
+
     /// Compile the program in `source`, adding every place its module
     /// resolution looked to `probes`.
     async fn load_program(
@@ -1514,7 +1563,6 @@ impl GX {
         probes: Option<&Probes>,
         load: u32,
     ) -> Result<ProgramRoot> {
-        let scope = Scope::root();
         let st = Instant::now();
         let (ori, exprs, sig) =
             self.load_exprs(source, &self.resolvers, probes, load).await?;
@@ -1527,24 +1575,10 @@ impl GX {
         info!("resolve time: {:?}", st.elapsed());
         let output = exprs.last().map(|e| is_output_kind(&e.kind)).unwrap_or(false);
         let stmts = Arc::from_iter(exprs.into_iter());
-        let wrapped = wrap_file_in_block(stmts.clone(), Arc::new(ori.clone()));
-        let id = wrapped.id;
         self.prune_static_resolution();
-        self.ctx.batch_connect_targets.clear();
         let before = self.ctx.env.clone();
-        let mut n = crate::compile_script(
-            &mut self.ctx.view(),
-            self.flags,
-            &scope,
-            wrapped,
-            &stmts,
-            sig.as_ref(),
-        )
-        .with_context(|| ori.clone())?;
-        if let Err(e) = self.warn_unused_imports(&before, self.flags) {
-            n.delete(&mut self.ctx.view());
-            return Err(e.context(ori.clone()));
-        }
+        let (id, n) =
+            self.compile_script_root(self.flags, &ori, stmts, sig.as_ref(), &before)?;
         let typ = n.typ().clone();
         self.nodes.insert(id, n);
         self.ctx.rt.updated.insert(id, true);
@@ -1558,7 +1592,7 @@ impl GX {
         // the call's own instance: typing the argument references with the
         // definition's cells would merge this site's copy into them. A
         // defaulted label is left out, and the bind fills its default.
-        // CR claude for claude: [risk/low] Nothing decides this instance's parameters,
+        // CR claude for eric: [risk/low] Nothing decides this instance's parameters,
         // so a generic lambda's callable keeps an open type: `|x| x * x` gives fn(x:
         // '_0) -> '_0. check_args's is_a passes every value at an unbound variable
         // whatever its bound, so call("s") reaches the node-walk's `*` instead of being
@@ -1566,6 +1600,17 @@ impl GX {
         // naming the parameter to annotate. probe:
         // design/review-2026-11-16/repro/rt-handle-contracts.rs
         // (review_a_generic_callable) (rt-07)
+        // 2026-12-02 claude: Readdressed to eric:
+        // stdlib/graphix-tests/tests/shared/embedding.rs
+        // (a_callable_leaves_its_definitions_signature_alone and
+        // a_dropped_callable_frees_its_arguments) explicitly compiles and calls
+        // callables over polymorphic lambdas (`'a: Number |x: 'a| -> 'a x`, `|x| x`),
+        // so refusing undecided parameters is a public API/semantics change. Options:
+        // (1) refuse open parameter types in compile_callable and update embedding.rs
+        // (recommended: enforcing a single TVar's upper bound in check_args still
+        // cannot enforce shared TVars across parameters like `|x, y| x + y` or trait
+        // constraints), or (2) keep accepting generic lambdas and check TVar
+        // upper-bound constraints in check_args.
         let callee = lb.typ.instantiate(current_level());
         let ftype = FnType {
             args: callee.args.iter().filter(|a| !a.has_default()).cloned().collect(),
@@ -1789,6 +1834,11 @@ impl GX {
                         tasks.extend(joined(r));
                     }
                 };
+                (timer_tasks) => {
+                    while let Some(r) = self.ctx.rt.timer_tasks.try_join_next() {
+                        tasks.extend(joined(r));
+                    }
+                };
                 (custom_tasks) => {
                     while let Some(r) = self.ctx.rt.custom_tasks.try_join_next() {
                         custom_tasks.extend(joined(r));
@@ -1812,7 +1862,7 @@ impl GX {
             // Drain every non-blocking source before the idle test: an
             // undelivered update in a watch channel is pending work that
             // `cycle_ready` cannot see until it is drained.
-            peek!(watches, tasks, var_watches, custom_tasks, input);
+            peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input);
             // A held runtime starts no cycle of the program's: what waits
             // for one keeps waiting, and only what a debugger asks wakes it.
             let held = self.debug.held();
@@ -1820,12 +1870,7 @@ impl GX {
             let ready = match held {
                 true => !input.is_empty() || self.debug.awaited(),
                 false => {
-                    self.cycle_ready()
-                        || !tasks.is_empty()
-                        || !custom_tasks.is_empty()
-                        || !input.is_empty()
-                        || !sets.is_empty()
-                        || self.debug.awaited()
+                    !input.is_empty() || self.work_ready(&tasks, &custom_tasks, &sets)
                 }
             };
             // An idle waiter resolves once the runtime is idle, confirmed on
@@ -1859,15 +1904,19 @@ impl GX {
             select! {
                 _ = idle_grace(idle_passes > 0 && !ready) => {
                     woke = false;
-                    peek!(watches, tasks, var_watches, custom_tasks, input)
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 up = join_or_wait(&mut self.ctx.rt.tasks) => {
                     tasks.extend(joined(up));
-                    peek!(watches, tasks, var_watches, custom_tasks, input)
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
+                },
+                up = join_or_wait(&mut self.ctx.rt.timer_tasks) => {
+                    tasks.extend(joined(up));
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 up = join_or_wait(&mut self.ctx.rt.custom_tasks) => {
                     custom_tasks.extend(joined(up));
-                    peek!(watches, tasks, var_watches, custom_tasks, input)
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 up = next_or_ended(&mut self.ctx.rt.watches) => {
                     if let Some(mut up) = up {
@@ -1875,7 +1924,7 @@ impl GX {
                             custom_tasks.push(v);
                         }
                     }
-                    peek!(watches, tasks, var_watches, custom_tasks, input)
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 up = next_or_ended(&mut self.ctx.rt.var_watches) => {
                     if let Some(mut up) = up {
@@ -1883,10 +1932,10 @@ impl GX {
                             tasks.push(v);
                         }
                     }
-                    peek!(watches, tasks, var_watches, custom_tasks, input)
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 _ = or_never(ready) => {
-                    peek!(watches, tasks, var_watches, custom_tasks, input)
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 permit = reserve_or_never(&self.sub, idle_owed) => {
                     if let Ok(permit) = permit {
@@ -1902,7 +1951,7 @@ impl GX {
                     if n == 0 {
                         break 'main Ok(())
                     }
-                    peek!(watches, tasks, var_watches, custom_tasks);
+                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks);
                 },
             }
             // the grace confirms idleness only across two quiet passes in a row
@@ -1916,24 +1965,20 @@ impl GX {
             }
             let mut batch = self.batch_pool.take();
             self.process_input_batch(&mut sets, &mut input, &mut batch).await;
-            // a held runtime runs a cycle only for what a session waits on
+            // a held runtime runs a cycle only for what a session waits on,
+            // and an idle wake with nothing ready skips the cycle altogether
             let quiet = self.debug.held();
-            if quiet && !self.debug.awaited() {
+            let run_cycle = match quiet {
+                true => self.debug.awaited(),
+                false => self.work_ready(&tasks, &custom_tasks, &sets),
+            };
+            if !run_cycle {
                 if !batch.is_empty() {
                     self.send_batch(batch, &mut sets, to_rt, &mut input, aborted).await
                 }
                 continue 'main;
             }
             let st = Instant::now();
-            // CR claude for claude: [perf/low] This runs after every wake, whether or
-            // not anything is ready. Each query that asks nothing of the program
-            // (get_env, with_ctx, env_stats, compile_ref, a WaitIdle and its grace
-            // pass) starts a cycle and sends an empty batch, and the TUI redraws at
-            // every batch. Run the cycle only when the `ready` test holds, and send a
-            // batch only when it is non-empty (a Delete's Env events still go out).
-            // probe: design/review-2026-11-16/repro/rt-handle-contracts.rs
-            // (review_a_query_runs_a_cycle: 10 get_env -> 12 cycles, 12 empty batches)
-            // Also reported as (x-concurrency-03). (rt-04)
             self.do_cycle(
                 quiet,
                 &mut tasks,

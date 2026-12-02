@@ -6,7 +6,14 @@ use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use arcstr::{ArcStr, literal};
 use enumflags2::BitFlags;
-use graphix_compiler::rt::{GXConfig, GXEvent, GXHandle, GXRt, TRef, props};
+use graphix_compiler::rt::{
+    GXConfig, GXEvent, GXHandle, GXRt, TRef,
+    debug::{
+        Client, Debugger,
+        proto::{Command, Outcome, Reply},
+    },
+    props,
+};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope, StopCause,
     expr::{
@@ -18,7 +25,7 @@ use graphix_compiler::{
 };
 use netidx_core::{pack::PackError, path::Path};
 use netidx_value::Value;
-use poolshark::global::GPooled;
+use poolshark::{global::GPooled, local::LPooled};
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 
@@ -407,5 +414,177 @@ async fn stopped_reports_each_budget_cause_distinctly() -> Result<()> {
     assert!(msg.contains("GRAPHIX_ACTIVATION_BUDGET"), "{msg}");
     assert!(!msg.contains("GRAPHIX_STACK_BUDGET"), "{msg}");
     assert!(!msg.contains("runaway recursion"), "{msg}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_timer_does_not_hold_wait_replies() -> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    gx.wait_replies().await?;
+    let tid = BindId::new();
+    gx.with_ctx(move |ctx| ctx.rt.set_timer(tid, Duration::from_secs(3600))).await?;
+    timeout(Duration::from_secs(3), gx.wait_replies())
+        .await
+        .context("armed timer held wait_replies")??;
+    assert!(
+        timeout(Duration::from_millis(100), gx.wait_settled()).await.is_err(),
+        "wait_settled answered while timer was armed"
+    );
+    gx.with_ctx(move |ctx| ctx.rt.cancel_timer(tid)).await?;
+    timeout(Duration::from_secs(3), gx.wait_settled())
+        .await
+        .context("wait_settled did not answer after timer was cancelled")??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queries_run_no_cycles_and_send_no_empty_batches() -> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let m = gx.compile(literal!("let x = 1; x")).await?;
+    gx.wait_idle().await?;
+    while rx.try_recv().is_ok() {}
+    let before = gx.control().cycles();
+    for _ in 0..10 {
+        let env = gx.get_env().await?;
+        let _ = gx.env_stats().await?;
+        let _ = gx.fusion_stats().await?;
+        let r =
+            gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["x"])).await?;
+        std::mem::forget(r);
+    }
+    gx.wait_idle().await?;
+    assert_eq!(gx.control().cycles(), before, "queries ran cycles");
+    assert!(rx.try_recv().is_err(), "queries sent empty batches");
+    // Deleting a root sends Env without starting a cycle.
+    drop(m);
+    let env_event = timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .context("delete did not send Env")?
+        .context("subscriber channel closed")?;
+    assert!(env_event.iter().any(|e| matches!(e, GXEvent::Env(_))));
+    gx.wait_idle().await?;
+    assert_eq!(gx.control().cycles(), before, "delete ran a cycle");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_and_trailing_semicolon_compiles_drop_noop() -> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    gx.wait_idle().await?;
+    while rx.try_recv().is_ok() {}
+    let before = gx.control().cycles();
+    let empty = gx.compile(literal!("")).await?;
+    let comment = gx.compile(literal!("// nothing here")).await?;
+    assert!(empty.exprs.is_empty());
+    assert!(comment.exprs.is_empty());
+    gx.wait_idle().await?;
+    assert_eq!(gx.control().cycles(), before, "empty compiles ran cycles");
+    let bind = gx.compile(literal!("let b = 1;")).await?;
+    assert_eq!(bind.exprs.len(), 1);
+    assert!(!bind.exprs[0].output);
+    let expr = gx.compile(literal!("b + 1;")).await?;
+    assert_eq!(expr.exprs.len(), 1);
+    assert!(expr.exprs[0].output);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debugger_why_marks_again_on_cycle_and_depth_limit() -> Result<()> {
+    let ask_why = async |code: ArcStr, target: &'static str| -> Result<_> {
+        let (gx, mut rx) = start(BitFlags::empty()).await?;
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let _m = timeout(Duration::from_secs(5), gx.compile(code))
+            .await
+            .context("compile timed out")??;
+        timeout(Duration::from_secs(5), gx.wait_idle())
+            .await
+            .context("wait_idle timed out")??;
+        let debugger = Debugger::new(gx.clone());
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(async move { debugger.serve(theirs).await });
+        let mut client = timeout(Duration::from_secs(5), Client::connect(ours))
+            .await
+            .context("connect timed out")??;
+        let outcome = timeout(
+            Duration::from_secs(5),
+            client.ask(Command::Why { target: target.into() }),
+        )
+        .await
+        .context("why timed out")??;
+        drop(client);
+        let _ = timeout(Duration::from_secs(5), served)
+            .await
+            .context("serve teardown timed out")?;
+        match outcome {
+            Outcome::Ok(Reply::Why { why }) => Ok(why),
+            other => bail!("unexpected debugger reply: {other:?}"),
+        }
+    };
+    let cycle = ask_why(
+        literal!(
+            "{\n\
+               let u: i64 = cast<i64>(\"x\")$;\n\
+               let f: fn() -> i64 = || u;\n\
+               let a = f();\n\
+               let b = a ~ 1;\n\
+               f <- || b;\n\
+               a\n\
+             }"
+        ),
+        "a",
+    )
+    .await?;
+    assert!(!cycle.again, "{cycle:?}");
+    let b = cycle.reads.iter().find(|w| w.binding.name == "b").context("missing b")?;
+    assert!(!b.again, "{b:?}");
+    let a_again = b
+        .reads
+        .iter()
+        .find(|w| w.binding.name == "a")
+        .context("missing cycle back to a")?;
+    assert!(a_again.again, "expected cycle stop on a: {a_again:?}");
+
+    use std::fmt::Write;
+    let mut chain: LPooled<String> = LPooled::take();
+    chain.push_str("let v0: i64 = cast<i64>(\"x\")$;\n");
+    for i in 1..=35 {
+        writeln!(&mut chain, "let v{i} = v{} + 1;", i - 1).unwrap();
+    }
+    let deep = ask_why(ArcStr::from(chain.as_str()), "v35").await?;
+    let mut cur = &deep;
+    let mut steps = 0;
+    while !cur.again {
+        cur = cur
+            .reads
+            .first()
+            .with_context(|| format!("chain stopped at step {steps}"))?;
+        steps += 1;
+    }
+    assert!(steps > 32, "expected depth limit > 32, stopped at {steps}");
+    Ok(())
+}
+
+/// On a current-thread runtime, a write-only loop that emits no root
+/// updates yields cooperatively so peer tasks and shutdown are never
+/// starved.
+#[tokio::test(flavor = "current_thread")]
+async fn empty_batch_write_loop_does_not_starve_current_thread() -> Result<()> {
+    let (gx, _rx) = start(BitFlags::empty()).await?;
+    let _loop = gx.compile(literal!("let n = 0; n <- n + 1")).await?;
+    let env = timeout(Duration::from_secs(3), async {
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        gx.get_env().await
+    })
+    .await
+    .context("write-only loop starved current_thread peer")??;
+    assert!(!env.by_id.is_empty());
+    assert!(gx.control().cycles() > 0);
+    gx.abort();
+    timeout(Duration::from_secs(3), gx.ended())
+        .await
+        .context("aborted runtime did not end on current_thread")?;
     Ok(())
 }

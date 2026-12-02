@@ -54,15 +54,18 @@ pub(super) struct Waiting<T> {
     /// The variables with writes waiting, in the order they began to.
     ids: VecDeque<BindId>,
     taken: IntSet<BindId>,
+    /// Monotonic counter numbering each waiting write; 0 before any write.
+    seq: u64,
 }
 
 /// One variable's writes, oldest first, each with the binding it was
-/// made through; nearly always one, inline.
+/// made through and its sequence number; nearly always one, inline.
 #[derive(Debug)]
 struct Fifo<T> {
-    /// The waiting writes are `q[head..]`, every one `Some`; the taken
-    /// ones before them are `None` until they are half of `q`.
-    q: SmallVec<[Option<(T, Via, BindId)>; 1]>,
+    /// The waiting writes are `q[head..]`, every one `Some` in ascending
+    /// sequence order; the taken ones before them are `None` until they
+    /// are half of `q`.
+    q: SmallVec<[Option<(T, Via, BindId, u64)>; 1]>,
     head: usize,
 }
 
@@ -77,22 +80,22 @@ impl<T> Fifo<T> {
         self.head == self.q.len()
     }
 
-    fn push(&mut self, w: (T, Via, BindId)) {
+    fn push(&mut self, w: (T, Via, BindId, u64)) {
         self.q.push(Some(w))
     }
 
-    fn front(&self) -> Option<&(T, Via, BindId)> {
+    fn front(&self) -> Option<&(T, Via, BindId, u64)> {
         self.q.get(self.head).and_then(Option::as_ref)
     }
 
-    fn back_mut(&mut self) -> Option<&mut (T, Via, BindId)> {
+    fn back_mut(&mut self) -> Option<&mut (T, Via, BindId, u64)> {
         match self.is_empty() {
             true => None,
             false => self.q.last_mut().and_then(Option::as_mut),
         }
     }
 
-    fn pop_front(&mut self) -> Option<(T, Via, BindId)> {
+    fn pop_front(&mut self) -> Option<(T, Via, BindId, u64)> {
         let w = self.q.get_mut(self.head)?.take();
         self.head += 1;
         if self.head * 2 >= self.q.len() {
@@ -105,7 +108,12 @@ impl<T> Fifo<T> {
 
 impl<T> Default for Waiting<T> {
     fn default() -> Self {
-        Self { by_id: IntMap::default(), ids: VecDeque::new(), taken: IntSet::default() }
+        Self {
+            by_id: IntMap::default(),
+            ids: VecDeque::new(),
+            taken: IntSet::default(),
+            seq: 0,
+        }
     }
 }
 
@@ -114,13 +122,19 @@ impl<T> Waiting<T> {
         self.push_from(id, id, t, via)
     }
 
-    /// Push a write to the variable `id` made through the binding `from`.
-    pub(super) fn push_from(&mut self, id: BindId, from: BindId, t: T, via: Via) {
+    fn push_with_seq(&mut self, id: BindId, from: BindId, t: T, via: Via, seq: u64) {
         let q = self.by_id.entry(id).or_default();
         if q.is_empty() {
             self.ids.push_back(id);
         }
-        q.push((t, via, from));
+        q.push((t, via, from, seq));
+    }
+
+    /// Push a write to the variable `id` made through the binding `from`.
+    pub(super) fn push_from(&mut self, id: BindId, from: BindId, t: T, via: Via) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.push_with_seq(id, from, t, via, seq);
     }
 
     /// Push a level's write, replacing the variable's last waiting write
@@ -133,12 +147,22 @@ impl<T> Waiting<T> {
         replaces: impl FnOnce(&T) -> bool,
     ) {
         match self.by_id.get_mut(&id).and_then(|q| q.back_mut()) {
-            Some((last, Via::Level, by)) if replaces(last) => {
+            Some((last, Via::Level, by, _)) if replaces(last) => {
                 *last = t;
                 *by = from
             }
             _ => self.push_from(id, from, t, Via::Level),
         }
+    }
+
+    /// The sequence number of the latest write pushed, or 0 before any.
+    pub(super) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Whether any waiting write was queued at or before `seq`.
+    pub(super) fn has_at_or_before(&self, seq: u64) -> bool {
+        self.by_id.values().any(|q| q.front().is_some_and(|(_, _, _, s)| *s <= seq))
     }
 
     /// Drop every write waiting for `id`; `take` passes over its place
@@ -151,9 +175,9 @@ impl<T> Waiting<T> {
     /// through the binding `from`.
     pub(super) fn forget_from(&mut self, id: &BindId, from: &BindId) {
         let Some(q) = self.by_id.get_mut(id) else { return };
-        let mut kept: SmallVec<[Option<(T, Via, BindId)>; 1]> =
+        let mut kept: SmallVec<[Option<(T, Via, BindId, u64)>; 1]> =
             q.q.drain(q.head..)
-                .filter(|w| w.as_ref().is_some_and(|(_, _, by)| by != from))
+                .filter(|w| w.as_ref().is_some_and(|(_, _, by, _)| by != from))
                 .collect();
         q.q.clear();
         q.q.append(&mut kept);
@@ -170,19 +194,19 @@ impl<T> Waiting<T> {
         let Some(q) = self.by_id.get_mut(id) else { return };
         let (mut moved, mut kept): (SmallVec<[_; 1]>, SmallVec<[_; 1]>) =
             q.q.drain(q.head..)
-                .partition(|w| w.as_ref().is_some_and(|(_, _, by)| by == from));
+                .partition(|w| w.as_ref().is_some_and(|(_, _, by, _)| by == from));
         q.q.clear();
         q.q.append(&mut kept);
         q.head = 0;
         if q.is_empty() {
             self.by_id.remove(id);
         }
-        for (t, via, _) in moved.drain(..).flatten() {
+        for (t, via, _, seq) in moved.drain(..).flatten() {
             let via = match via {
                 Via::Set(_) => Via::Write,
                 via => via,
             };
-            self.push(*from, t, via)
+            self.push_with_seq(*from, *from, t, via, seq)
         }
     }
 
@@ -201,7 +225,7 @@ impl<T> Waiting<T> {
 
     fn pop(&mut self, id: &BindId) -> (T, Via) {
         let q = self.by_id.get_mut(id).expect("a waiting variable");
-        let (t, via, _) = q.pop_front().expect("a waiting write");
+        let (t, via, _, _) = q.pop_front().expect("a waiting write");
         if q.is_empty() {
             self.by_id.remove(id);
         }
@@ -213,7 +237,7 @@ impl<T> Waiting<T> {
     pub(super) fn take(&mut self, out: &mut Vec<(BindId, T, Via)>) {
         for _ in 0..self.ids.len() {
             let id = self.ids.pop_front().expect("a waiting variable");
-            let Some((_, via, _)) = self.by_id.get(&id).and_then(|q| q.front()) else {
+            let Some((_, via, _, _)) = self.by_id.get(&id).and_then(|q| q.front()) else {
                 continue;
             };
             if !self.taken.contains(&id) {
@@ -224,7 +248,7 @@ impl<T> Waiting<T> {
                         let first = |m: &BindId| {
                             !self.taken.contains(m)
                                 && self.by_id.get(m).and_then(|q| q.front()).is_none_or(
-                                    |(_, v, _)| matches!(v, Via::Set(s) if Arc::ptr_eq(s, &members)),
+                                    |(_, v, _, _)| matches!(v, Via::Set(s) if Arc::ptr_eq(s, &members)),
                                 )
                         };
                         if members.iter().all(first) {
@@ -348,6 +372,7 @@ pub struct GXRt {
     pub(super) ref_paths: IntMap<BindId, RefPath>,
     pub(super) custom_updates: Waiting<Box<dyn CustomBuiltinType>>,
     pub(super) tasks: JoinSet<(BindId, Value)>,
+    pub(super) timer_tasks: JoinSet<(BindId, Value)>,
     /// The timers not fired yet, so a released one can be stopped.
     pub(super) timers: IntMap<BindId, AbortHandle>,
     pub(super) custom_tasks: JoinSet<(BindId, Box<dyn CustomBuiltinType>)>,
@@ -390,14 +415,6 @@ impl GXRt {
     }
 
     /// Whether a spawned or custom task may still reply.
-    // CR claude for claude: [bug/medium] set_timer spawns every timer into `tasks`, so
-    // this counts armed timers as replies in flight. GXHandle::wait_replies says timers
-    // may still start cycles, but it waits every timer out and never answers while a
-    // repeating timer runs. The fuzzer's FinalValues settle then waits REPLY_WAIT per
-    // round. Give timers a JoinSet of their own, joined in the run loop's select, and
-    // count only tasks and custom_tasks here; outstanding() still counts `timers`.
-    // probe: design/review-2026-11-16/repro/rt-handle-contracts.rs
-    // (review_an_armed_timer_holds_wait_replies) (rt-01)
     pub(super) fn replies_pending(&self) -> bool {
         !self.tasks.is_empty() || !self.custom_tasks.is_empty()
     }
@@ -411,6 +428,7 @@ impl GXRt {
     /// through `watch`/`watch_var`/`spawn_var`.
     pub fn new() -> Self {
         let tasks = JoinSet::new();
+        let timer_tasks = JoinSet::new();
         let custom_tasks = JoinSet::new();
         let (keepalive_watch_tx, dummy_rx) = mpsc::channel(1);
         let mut watches = SelectAll::new();
@@ -432,6 +450,7 @@ impl GXRt {
             aliases: VarAliases::default(),
             alias_reads: IntMap::default(),
             tasks,
+            timer_tasks,
             timers: IntMap::default(),
             custom_tasks,
             watches,
@@ -525,11 +544,13 @@ impl GXRt {
     }
 
     pub fn set_timer(&mut self, id: BindId, timeout: Duration) {
-        let h = self.tasks.spawn(
+        let h = self.timer_tasks.spawn(
             time::sleep(timeout)
                 .map(move |()| (id, Value::DateTime(Arc::new(Utc::now())))),
         );
-        self.timers.insert(id, h);
+        if let Some(old) = self.timers.insert(id, h) {
+            old.abort();
+        }
     }
 
     pub fn cancel_timer(&mut self, id: BindId) {
@@ -745,5 +766,36 @@ mod tests {
         rt.unref_var(inner, through);
         rt.unref_var(outer, direct);
         assert!(rt.by_ref.is_empty());
+    }
+
+    #[test]
+    fn waiting_seq_tracks_barriers_across_levels_and_moves() {
+        let mut w = Waiting::<i64>::default();
+        let (a, b, alias) = (BindId::new(), BindId::new(), BindId::new());
+        assert!(!w.has_at_or_before(0));
+        w.push(a, 1, Via::Write);
+        w.push(a, 2, Via::Write);
+        w.push_level(b, b, 10, |_| true);
+        let barrier = w.seq();
+        assert!(w.has_at_or_before(barrier));
+        // replacing a level keeps its sequence number under the barrier
+        w.push_level(b, b, 20, |_| true);
+        let mut out = Vec::new();
+        w.take(&mut out);
+        // second write to `a` is still waiting under `barrier`
+        assert!(w.has_at_or_before(barrier));
+        // a later write after the barrier does not block it once `a`'s second write lands
+        w.push_from(a, alias, 3, Via::Write);
+        let later = w.seq();
+        assert!(later > barrier);
+        w.take(&mut out);
+        assert!(!w.has_at_or_before(barrier));
+        assert!(w.has_at_or_before(later));
+        // moving a write out of an alias keeps its sequence number
+        w.move_from(&a, &alias);
+        assert!(!w.has_at_or_before(barrier));
+        assert!(w.has_at_or_before(later));
+        w.take(&mut out);
+        assert!(!w.has_at_or_before(later));
     }
 }

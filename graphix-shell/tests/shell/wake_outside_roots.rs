@@ -27,7 +27,7 @@ let g = select sel { 0 => mk(n), _ => mk(n + 100) };
 hh <- once(g);
 let late = select k { 0 => hh(1), _ => -1 };
 let fl = count(late);
-println(clk ~ (clk, n, sel, d, f, late, fl));
+let _ = println(clk ~ (clk, n, sel, d, f, late, fl));
 go <- 1;
 sys::exit(sys::time::after_idle(duration:300.ms, 0))
 ";
