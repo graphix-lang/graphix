@@ -804,3 +804,189 @@ run!(
 }"#,
     prints("[i64:9]")
 );
+
+// A quietly moved callback rebinds both pure and stateful maps under walk pruning.
+
+run!(
+    moved_callback_rebinds_pure_map_under_prune,
+    r#"{
+    let n = 0;
+    n <- select n { k if k < 4 => k + 1, _ => never() };
+    let sel = uniq(select n { 0 => 0, 1 => 1, 2 => 1, _ => 0 });
+    let k = uniq(select n < 2 { true => 0, false => 1 });
+    let f1 = |x: i64| x + 1;
+    let f2 = |x: i64| x * 100;
+    let r = select sel {
+        0 => { let w = select k { 0 => f1, _ => f2 }; &w },
+        _ => { let w = f1; &w }
+    };
+    let h = once(r);
+    let cb = *h;
+    let m = array::map([1, 2, 3], cb);
+    let cm = count(m);
+    select n { 4 => (m, cb(5), cm), _ => never() }
+}"#,
+    prints("[[i64:100, i64:200, i64:300], i64:500, i64:1]")
+);
+
+run!(
+    moved_callback_rebinds_stateful_map_under_prune,
+    r#"{
+    let n = 0;
+    n <- select n { k if k < 4 => k + 1, _ => never() };
+    let sel = uniq(select n { 0 => 0, 1 => 1, 2 => 1, _ => 0 });
+    let k = uniq(select n < 2 { true => 0, false => 1 });
+    let f1 = |x: i64| x + count(n);
+    let f2 = |x: i64| x * 100 + count(n);
+    let r = select sel {
+        0 => { let w = select k { 0 => f1, _ => f2 }; &w },
+        _ => { let w = f1; &w }
+    };
+    let h = once(r);
+    let cb = *h;
+    let m = array::map([1, 2, 3], cb);
+    select n { 4 => m, _ => never() }
+}"#,
+    prints("[i64:102, i64:202, i64:302]")
+);
+
+// Rebinding a collection callback while the source is bottom redecides sibling order.
+
+run!(
+    callback_rebound_while_source_bottom_redecides_order,
+    r#"{
+    let n = 0;
+    n <- select n { k if k < 36 => k + 1, _ => never() };
+    let got: Array<i64> = [];
+    let pop = select n { k if k >= 6 && (k % 2 == 0) => k ~ true, _ => never() };
+    let q = queuefn(#clock: pop, |x: i64| -> i64 { got <- x ~ array::push(got, x); x });
+    let g1 = |x: i64| -> i64 x + count(x);
+    let g2 = |x: i64| -> i64 q(x);
+    let f = select uniq(n < 3) { true => g1, false => g2 };
+    let phase = uniq(select n { k if k < 3 => k, k if k < 5 => -1, k if k < 20 => 5, _ => 6 });
+    let src = select phase {
+        -1 => never(),
+        p => array::init(8, |j| j + 100 * p)
+    };
+    array::map(src, f);
+    select n {
+        36 => got,
+        _ => never()
+    }
+}"#,
+    prints(
+        "[i64:500, i64:501, i64:502, i64:503, i64:504, i64:505, i64:506, i64:507, i64:600, i64:601, i64:602, i64:603, i64:604, i64:605, i64:606, i64:607]"
+    )
+);
+
+// Re-firing a callback binding with the same function preserves the parallel fork verdict.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refired_same_callback_keeps_forking() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::{Mode, fixture_runtime, next_update};
+
+    for (label, code) in [
+        (
+            "pure",
+            r#"{
+                let n = array::iter([0, 1, 2, 3, 4, 5]);
+                let g1 = |x: i64| -> i64 x + n;
+                let g2 = |x: i64| -> i64 x + n + 1;
+                let f = select n { k if k < 100 => g1, _ => g2 };
+                let r = array::map([1, 2, 3, 4, 5, 6, 7, 8], f);
+                select n { 5 => r, _ => never() }
+            }"#,
+        ),
+        (
+            "stateful",
+            r#"{
+                let n = array::iter([0, 1, 2, 3, 4, 5]);
+                let g1 = |x: i64| -> i64 x + n + count(n);
+                let g2 = |x: i64| -> i64 x + n + count(n) + 1;
+                let f = select n { k if k < 100 => g1, _ => g2 };
+                let r = array::map([1, 2, 3, 4, 5, 6, 7, 8], f);
+                select n { 5 => r, _ => never() }
+            }"#,
+        ),
+    ] {
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, Mode::Par, |_| {}).await?;
+        let forks_before = ctx.rt.control().forks();
+        let compiled = ctx.rt.compile(ArcStr::from(code)).await?;
+        let id = compiled.exprs.last().unwrap().id;
+        let _v = next_update(&ctx.rt, &mut rx, id).await?;
+        let forks = ctx.rt.control().forks() - forks_before;
+        assert!(
+            forks > 0,
+            "{label}: expected map slots to fork when callback refires with same fn"
+        );
+        drop(compiled);
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+// Both builtin and stateful-lambda collection slot growth stop promptly at the activation budget.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collection_slot_growth_stops_at_activation_budget() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::{HANG_GUARD, TestCtx, config};
+
+    for (flags, code) in [
+        (
+            graphix_compiler::CFlag::FusionDisabled.into(),
+            r#"{ let n = array::iter([50000]); let a = array::init(n, count); array::len(a) }"#,
+        ),
+        (
+            graphix_compiler::CFlag::FusionDisabled.into(),
+            r#"{ let n = array::iter([200000]); let a = array::init(n, |i| i + count(i)); array::len(a) }"#,
+        ),
+    ] {
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let ctx = TestCtx::start(
+            config(tx, &crate::TEST_REGISTER, vec![], |_| {})?.flags(flags),
+        )
+        .await?;
+        let base = ctx.rt.control().live_activations();
+        ctx.rt.control().set_activation_budget(base + 200);
+        let _compiled = ctx.rt.compile(ArcStr::from(code)).await?;
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        while !ctx.rt.budget_aborted() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            ctx.rt.budget_aborted(),
+            "slot growth was not stopped by activation budget"
+        );
+        let held = ctx.rt.control().live_activations().saturating_sub(base);
+        assert!(held <= 1000, "too many slots allocated past budget: {held}");
+        drop(_compiled);
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+// Filtering a map under a non-total user Ord implementation builds without panicking.
+
+run!(
+    map_filter_survives_non_total_user_ord,
+    r#"{
+    type W = Abstract<i64>;
+    impl Eq for W { let eq = |a, b| a.0 == b.0 };
+    impl Ord for W {
+        let cmp = |a, b| select ((a.0 * 2654435761 + b.0 * 40503 + a.0 * b.0 * 977) / 13) % 3 {
+            0 => `Less,
+            1 => `Greater,
+            -1 => `Greater,
+            _ => `Equal
+        }
+    };
+    let ks = array::init(80, |i| i);
+    let m = array::fold(ks, {W(100000) => 0}, |acc, i| map::insert(acc, W(i * 31 + 7), i));
+    let f = map::filter_kv(m, |_, v| v >= 0);
+    map::len(f) > 0
+}"#,
+    is(Value::Bool(true))
+);

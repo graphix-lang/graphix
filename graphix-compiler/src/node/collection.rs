@@ -300,9 +300,6 @@ fn pairs_to_map_at<'a>(
 /// wins. Both engines build a Map HOF's result here, under the
 /// core-trait hooks.
 pub(crate) fn entries_to_map(kv: &mut LPooled<Vec<(Value, Value)>>) -> Value {
-    // insert_many keeps the first of equal keys, so it sees them last
-    // first; an Ord that is no total order (a user impl) may panic its
-    // sort, and the map is then built a pair at a time, wrong but whole
     // CR claude for claude: [bug/high] This catch, and the one in core's sorted() for
     // array::sort, are the only places that survive the sort panic a user Ord with no
     // total order raises. Every other bulk build of a Value-keyed map sorts under the
@@ -329,16 +326,20 @@ pub(crate) fn entries_to_map(kv: &mut LPooled<Vec<(Value, Value)>>) -> Value {
     // 2026-11-30 claude: fc_map_union, which this CR names, is map_union in the map
     // package since 2026-11-30 (stdlib/graphix-package-map/src/lib.rs): the builtin
     // moved to the package that binds it, its insert_many unchanged.
-    let bulk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        CMap::from_iter(kv.iter().rev().cloned())
-    }));
-    Value::Map(bulk.unwrap_or_else(|_| {
+    // 2026-12-02 claude: collection.rs (entries_to_map) and map_union are fixed with
+    // pair-by-pair insert_cow when value_hooks_loaned(); remaining site is
+    // graphix-types/src/typ/cast.rs:1317,1343 (@types).
+    // Under a value-hook loan a user `Ord` impl need not be a total order,
+    // which would panic `CMap::from_iter`'s sort; insert pair by pair instead.
+    if crate::abstract_value::value_hooks_loaned() {
         let mut m = CMap::new();
         for (k, v) in kv.drain(..) {
             m.insert_cow(k, v);
         }
-        m
-    }))
+        return Value::Map(m);
+    }
+    // insert_many keeps the first of equal keys, so it sees them last first.
+    Value::Map(CMap::from_iter(kv.drain(..).rev()))
 }
 
 impl MapCollection for ValueMap {
@@ -760,6 +761,9 @@ fn resize<S>(
     }
     if slots.len() < n {
         while slots.len() < n {
+            if ctx.interrupted() {
+                break;
+            }
             let s = add(ctx);
             slots.push(s)
         }
@@ -807,7 +811,7 @@ enum SourceSeen {
 /// What a collection's slots are to [`fit_slots`].
 struct SlotKind<S> {
     delete: fn(&mut S, &mut ExecCtx<'_>),
-    call: fn(&mut S) -> &mut Node,
+    prebind: fn(&mut S, &mut CompileCtx),
     /// The variables its call reads of the collection ([`Args`]).
     elements: fn(&S) -> &[BindId],
 }
@@ -889,10 +893,19 @@ fn fit_slots<C: MapCollection, S: Send>(
     };
     let Some(kept) = kept else {
         resize(ctx, slots, su.source.len(), kind.delete, &mut make_slot);
+        if let Some(mut s) = prebuilt {
+            (kind.delete)(&mut s, ctx);
+        }
+        if ctx.interrupted() {
+            return (prev_len != slots.len(), None);
+        }
         let fresh = old_slots.min(slots.len());
         let build_from =
             if had_prebuilt && fresh == 0 { 1.min(slots.len()) } else { fresh };
-        build_fresh(ctx, &mut slots[build_from..], build, kind.call);
+        build_fresh(ctx, &mut slots[build_from..], build, kind.prebind);
+        if ctx.interrupted() {
+            return (prev_len != slots.len(), None);
+        }
         let from = if su.moved { 0 } else { fresh };
         for (slot, args) in slots[from..].iter().zip(su.source.slot_args().skip(from)) {
             deliver(ctx, slot, args)
@@ -912,6 +925,9 @@ fn fit_slots<C: MapCollection, S: Send>(
                 }
             })
         });
+        if found.is_none() && ctx.interrupted() {
+            break;
+        }
         born.push(found.is_none());
         let slot = match found {
             Some(slot) => slot,
@@ -922,7 +938,13 @@ fn fit_slots<C: MapCollection, S: Send>(
     for (_, mut slot) in old {
         (kind.delete)(&mut slot, ctx)
     }
+    if let Some(mut s) = prebuilt {
+        (kind.delete)(&mut s, ctx);
+    }
     ctx.apply_deferred();
+    if ctx.interrupted() {
+        return (prev_len != slots.len(), Some(born));
+    }
     for (slot, args) in slots.iter().zip(su.source.slot_args()) {
         deliver(ctx, slot, args)
     }
@@ -1253,6 +1275,61 @@ fn reset_selects(n: &mut Node) {
     n.for_each_child_mut(&mut |c| reset_selects(c));
 }
 
+/// Activation-budget charge for a collection slot whose call does not hold its
+/// own lambda activation (an unbound shell or a builtin callee).
+#[derive(Debug, Default)]
+struct SlotCharge(Option<usize>);
+
+impl SlotCharge {
+    fn for_kind(kind: &CallKind) -> Self {
+        match kind {
+            CallKind::Slot(_) => Self(crate::stack::activation_born()),
+            CallKind::Prototype(_) => Self(None),
+        }
+    }
+
+    fn is_lambda(call: &Node) -> bool {
+        matches!(
+            call.view(),
+            NodeView::CallSite(site)
+                if matches!(site.resolved_apply(), Some(ApplyView::Lambda(_)))
+        )
+    }
+
+    fn is_bound(call: &Node) -> bool {
+        matches!(call.view(), NodeView::CallSite(site) if site.resolved_apply().is_some())
+    }
+
+    fn release(&mut self, control: &Arc<crate::Control>) {
+        if self.0.take() == Some(Arc::as_ptr(control) as usize) {
+            control.activation_died();
+        }
+    }
+
+    /// Release any shell charge before a bind/rebind so instantiating a lambda
+    /// does not transiently double-charge the slot.
+    fn prepare_bind(
+        &mut self,
+        control: &Arc<crate::Control>,
+        call: &Node,
+        rebound: bool,
+    ) {
+        if self.0.is_some() && (rebound || !Self::is_bound(call)) {
+            self.release(control);
+        }
+    }
+
+    /// Hold the charge iff the slot does not hold a lambda instance (which
+    /// charges itself on instantiation).
+    fn settle(&mut self, control: &Arc<crate::Control>, call: &Node) {
+        if Self::is_lambda(call) {
+            self.release(control);
+        } else if self.0.is_none() {
+            self.0 = crate::stack::activation_born();
+        }
+    }
+}
+
 /// One reusable callback instance evaluated across elements in order (or per
 /// worker chunk when forked).
 #[derive(Debug)]
@@ -1262,6 +1339,7 @@ struct PureRunner {
     call: Node,
     own_binds: Box<[BindId]>,
     used: bool,
+    charge: SlotCharge,
 }
 
 impl PureRunner {
@@ -1276,7 +1354,14 @@ impl PureRunner {
             return Err(slot);
         };
         Ok((
-            Self { acc_id: None, ids: slot.ids, call: slot.call, own_binds, used: false },
+            Self {
+                acc_id: None,
+                ids: slot.ids,
+                call: slot.call,
+                own_binds,
+                used: false,
+                charge: slot.charge,
+            },
             info,
         ))
     }
@@ -1300,6 +1385,7 @@ impl PureRunner {
                 call: slot.call,
                 own_binds,
                 used: false,
+                charge: slot.charge,
             },
             info,
         ))
@@ -1386,6 +1472,7 @@ impl PureRunner {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.charge.release(&ctx.control);
         self.call.delete(ctx);
         if let Some(acc) = &self.acc_id {
             ctx.rt.store_release(acc);
@@ -1443,13 +1530,14 @@ enum CallbackState {
     Changed,
 }
 
-fn callback_state(
+fn callback_state_of(
     ctx: &ExecCtx<'_>,
     prototype: &Node,
-    runner: &PureRunner,
+    retired: bool,
+    bound_def: Option<&Value>,
     callback_id: BindId,
 ) -> CallbackState {
-    if runner.is_retired() {
+    if retired {
         return CallbackState::Changed;
     }
     if matches!(CallKind::slot(ctx, prototype), CallKind::Slot(Some(_))) {
@@ -1459,7 +1547,7 @@ fn callback_state(
         return CallbackState::Changed;
     };
     let tv = read.production(ctx, &callback_id);
-    if tv.tag().is_bottom() || runner.bound_def() != Some(&tv.value_cloned()) {
+    if tv.tag().is_bottom() || bound_def != Some(&tv.value_cloned()) {
         return CallbackState::Changed;
     }
     match read {
@@ -1468,6 +1556,21 @@ fn callback_state(
         }
         VarRead::Standing(_) => CallbackState::Unchanged,
     }
+}
+
+fn callback_state(
+    ctx: &ExecCtx<'_>,
+    prototype: &Node,
+    runner: &PureRunner,
+    callback_id: BindId,
+) -> CallbackState {
+    callback_state_of(
+        ctx,
+        prototype,
+        runner.is_retired(),
+        runner.bound_def(),
+        callback_id,
+    )
 }
 
 #[derive(Debug)]
@@ -1504,7 +1607,9 @@ impl PureMap {
                 break;
             }
             let mut slot = Slot::new(ctx, callback, element_types, kind.clone());
+            slot.charge.prepare_bind(&ctx.control, &slot.call, false);
             prebind_slot(&mut slot.call, ctx, fv.clone());
+            slot.charge.settle(&ctx.control, &slot.call);
             match PureRunner::try_from_map(slot, callback.id, ctx) {
                 Ok((runner, _)) => {
                     self.runners.push(runner);
@@ -1686,6 +1791,7 @@ struct Slot {
     ids: ArgIds,
     call: Node,
     state: SlotState,
+    charge: SlotCharge,
 }
 
 /// The arguments a slot's call takes of its collection, from the
@@ -1716,21 +1822,20 @@ impl Slot {
         element_types: &[Type],
         kind: CallKind,
     ) -> Self {
+        let charge = SlotCharge::for_kind(&kind);
         let (ids, args) = element_args(ctx, callback, 0, element_types);
-        // CR claude for claude: [bug/low] A slot whose callback is a builtin
-        // (`array::init(n, count)`) is never charged to the activation budget. Only a
-        // lambda instance's construction calls stack::activation_born, and a builtin
-        // callee builds none. With GRAPHIX_ACTIVATION_BUDGET=1000, 300000 `count` slots
-        // run to completion while `|i| count(i)` stops at the budget, though
-        // design/atomic_recursion.md and the book's recursion page say the budget
-        // counts collection slots. Fix: charge a slot whose call builds no lambda
-        // instance here and release it in Slot::delete (a lambda callback is already
-        // charged through its instance), or say in both docs that only lambda
-        // activations count. probe:
-        // design/review-2026-11-16/repro/x-rerun-3-builtin-slots-uncharged.sh
-        // (x-rerun-3-04)
         let call = callback.call(ctx, args, kind);
-        Self { ids, call, state: SlotState::Bottom }
+        Self { ids, call, state: SlotState::Bottom, charge }
+    }
+
+    fn prebind_in(&mut self, ctx: &mut CompileCtx) {
+        self.charge.prepare_bind(&ctx.control, &self.call, false);
+        if let Some(cs) =
+            self.call.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
+        {
+            cs.prebind(ctx);
+        }
+        self.charge.settle(&ctx.control, &self.call);
     }
 
     /// The slot's value; `finish` runs only once every slot holds one.
@@ -1739,6 +1844,7 @@ impl Slot {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.charge.release(&ctx.control);
         self.call.delete(ctx);
         for id in self.ids.iter() {
             ctx.rt.store_release(id);
@@ -2046,7 +2152,9 @@ impl<C: MapCollection> MapQ<C> {
             _ => callback_value(ctx, self.callback.id),
         };
         let mut slot = Slot::new(ctx, &self.callback, &self.base.element_types, kind);
+        slot.charge.prepare_bind(&ctx.control, &slot.call, false);
         prebind_slot(&mut slot.call, ctx, fv);
+        slot.charge.settle(&ctx.control, &slot.call);
         ctx.apply_deferred();
         slot
     }
@@ -2063,17 +2171,9 @@ fn merge_tag(current: Option<Tag>, next: Tag) -> Option<Tag> {
 /// Update `slots`, in order or forked where the site's plans say: the
 /// join of their triggering productions, or `None` when an interrupt
 /// stopped the loop. A slot at `old_len` or past it is fresh, and its
-/// first dispatch runs under a forced init view. The slots run in order
-/// when `rebound`, the cycle their callback changes, and are decided again
-/// once they are bound to it.
-// CR claude for claude: [doc-drift/low] The doc above says a fresh slot's first
-// dispatch 'runs under a forced init view'. It runs under ExecCtx::enter_body
-// (SlotViews::run): it is entered, nothing in it is born
-// (design/bind_driven_bodies.md). The same pre-bind-driven wording stands in
-// CallSite::prime_bound's doc ('under the init view', while its code calls enter_body)
-// and in ChildBlock's doc in fusion/emit_helpers.rs ('born with the init view'). Say
-// 'entered', or drop the clause, in all three. Found by reading; not run.
-// (c-collection-03)
+/// first dispatch is entered (`ExecCtx::enter_body`). The slots run in
+/// order when `rebound`, the cycle their callback changes, and are decided
+/// again once they are bound to it.
 fn update_slots(
     ctx: &mut ExecCtx<'_>,
     slots: &mut [Slot],
@@ -2141,15 +2241,27 @@ fn woken_slots<T>(
     update: impl FnOnce(&mut ExecCtx<'_>, SlotViews) -> T,
 ) -> T {
     if !paused {
-        let views = SlotViews { old_len, born, standing: View::Cycle, skip_idle: false };
+        let views = SlotViews {
+            old_len,
+            born,
+            standing: View::Cycle,
+            skip_idle: false,
+            rebound: false,
+        };
         return update(ctx, views);
     }
     // a standing slot resumes; a fresh one is entered as any body is
-    let views = SlotViews { old_len, born, standing: View::Wake, skip_idle: false };
+    let views = SlotViews {
+        old_len,
+        born,
+        standing: View::Wake,
+        skip_idle: false,
+        rebound: false,
+    };
     ctx.under(View::Wake, |ctx| super::wake::in_body(ctx, |ctx| update(ctx, views)))
 }
 
-/// The view each slot updates under: a fresh slot's birth, a standing
+/// The view each slot updates under: a fresh slot's entry, a standing
 /// one's cycle, or its wake when the source came back from bottom.
 #[derive(Clone, Copy)]
 struct SlotViews<'a> {
@@ -2159,6 +2271,7 @@ struct SlotViews<'a> {
     born: Option<&'a [bool]>,
     standing: View,
     skip_idle: bool,
+    rebound: bool,
 }
 
 impl SlotViews<'_> {
@@ -2222,36 +2335,22 @@ fn ranges(n: usize, grain: usize) -> LPooled<Vec<(usize, usize)>> {
 
 /// Build the instances of `fresh` slots' callbacks in compile tasks,
 /// ahead of their first updates, where `site` says the builds pay for
-/// it; a slot built in order binds at its first update. `call` is a
-/// slot's call.
+/// it; a slot built in order binds at its first update.
 fn build_fresh<S: Send>(
     ctx: &mut ExecCtx<'_>,
     fresh: &mut [S],
     site: &mut ProbeSite,
-    call: fn(&mut S) -> &mut Node,
+    prebind_one: fn(&mut S, &mut CompileCtx),
 ) {
-    if fresh.is_empty() {
+    if fresh.is_empty() || ctx.interrupted() {
         return;
     }
     let prebind = |ctx: &mut CompileCtx, slots: &mut [S]| {
-        // CR claude for claude: [bug/medium] The activation budget does not stop a
-        // collection's growth. Each prebound instance is charged
-        // (stack::activation_born), and the charge that passes the budget stops the
-        // runtime. But this loop never polls ctx.control.interrupted(), so it keeps
-        // building every remaining slot's instance. resize has already built every slot
-        // shell before anything checks the stop. With GRAPHIX_ACTIVATION_BUDGET=1000, a
-        // 2M-element array::init over a stateful callback is OOM-killed under the
-        // default GRAPHIX_PAR=auto instead of stopping, and under PAR=off it stops only
-        // after 4 s of shell building. Return here once ctx.control.interrupted() is
-        // true. In resize, stop adding slots once ctx.interrupted() is true, or charge
-        // a shell to the budget. probe:
-        // design/review-2026-11-16/repro/x-rerun-4-budget-slot-growth.gx (x-rerun-4-01)
         for slot in slots {
-            if let Some(cs) =
-                call(slot).downcast_mut::<CallNode>().and_then(CallNode::call_mut)
-            {
-                cs.prebind(ctx)
+            if ctx.control.interrupted() {
+                return;
             }
+            prebind_one(slot, ctx);
         }
     };
     site.run(
@@ -2276,20 +2375,6 @@ fn build_fresh<S: Send>(
     ctx.apply_deferred();
 }
 
-// CR claude for claude: [bug/high] This skips a standing slot's whole call when its
-// body's boundary is clean, but nothing checks the slot's function. A callback that
-// changed quietly (Tag::MOVED: a function value an arm's wake recomputed, held outside
-// through a reference) reaches the intrinsic's formal through ExecCtx::stand. That
-// never enters event.variables, so `rebound` in MapQ::update stays false. The body does
-// not read the function, so its boundary is clean too. Every idle slot keeps calling
-// the old callee: a pruned array::map, filter or find keeps the old callback's results
-// until the source moves or the callback fires, while unpruned they switch, and
-// GRAPHIX_PRUNE=audit panics. Fix: treat a callback whose store entry is stamped this
-// cycle (fired or stood moved) as rebound, or decline here when the slot's fnode was
-// marked this cycle. Pin a fired and a moved callback over a standing source in
-// lang::prune. probe:
-// design/review-2026-11-16/repro/c-collection-prune-skips-moved-callback.gx
-// (c-collection-01)
 fn skip_idle_slot(ctx: &mut ExecCtx<'_>, slot: &mut Slot) -> bool {
     let NodeView::CallSite(site) = slot.call.view() else { return false };
     if site.slept.is_set() || site.is_retired() || site.args.len() != slot.ids.len() {
@@ -2335,6 +2420,7 @@ fn update_slots_in_order(
         if views.skip_idle && views.idle(i) && skip_idle_slot(ctx, slot) {
             continue;
         }
+        slot.charge.prepare_bind(&ctx.control, &slot.call, views.rebound);
         let tv = views.run(ctx, i, |ctx| slot.call.update(ctx));
         let tag = tv.tag();
         if gxdbg_slot() {
@@ -2350,6 +2436,7 @@ fn update_slots_in_order(
             production = merge_tag(production, tag);
         }
         slot.state.set(tv);
+        slot.charge.settle(&ctx.control, &slot.call);
     }
     Some(production)
 }
@@ -2413,17 +2500,10 @@ impl<C: MapCollection> Update for MapQ<C> {
                 production = merge_tag(production, tag);
             }
             if new_len == 0 {
-                match &mut self.slots {
-                    MapSlots::Empty => (),
-                    MapSlots::PerElement(slots) => {
-                        for mut s in slots.drain(..) {
-                            s.delete(ctx);
-                        }
-                    }
-                    MapSlots::Pure(_) => {
-                        let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
-                        old.delete(ctx);
-                    }
+                if !matches!(self.slots, MapSlots::Empty) {
+                    let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
+                    old.delete(ctx);
+                    self.fork.redecide();
                 }
                 self.current = su.source;
                 let v = self.finish_vals(ctx, std::iter::empty());
@@ -2435,6 +2515,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         }
         // Check for a dynamic callback change while in Pure mode.
         let mut pure_rebound = false;
+        let mut pure_cb_delivered = false;
         let mut callback_moved = false;
         let mut prebuilt: Option<Slot> = None;
         if let MapSlots::Pure(pure) = &mut self.slots {
@@ -2446,11 +2527,12 @@ impl<C: MapCollection> Update for MapQ<C> {
             ) {
                 CallbackState::Unchanged => (),
                 CallbackState::SameDelivered { moved } => {
-                    pure_rebound = true;
+                    pure_cb_delivered = true;
                     callback_moved = moved;
                 }
                 CallbackState::Changed => {
                     pure_rebound = true;
+                    pure_cb_delivered = true;
                     callback_moved = true;
                     let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
                     old.delete(ctx);
@@ -2478,7 +2560,7 @@ impl<C: MapCollection> Update for MapQ<C> {
             if !su.moved
                 && !su.back
                 && !resized
-                && !pure_rebound
+                && !pure_cb_delivered
                 && !woke
                 && ctx.event.view == View::Cycle
                 && !ext.any
@@ -2715,61 +2797,46 @@ impl<C: MapCollection> Update for MapQ<C> {
             &mut self.fork.build,
             SlotKind {
                 delete: Slot::delete,
-                call: |s| &mut s.call,
+                prebind: Slot::prebind_in,
                 elements: |s| &s.ids,
             },
             |ctx, kind| Slot::new(ctx, callback, element_types, kind),
         );
+        if ctx.interrupted() {
+            return self.resident.ride();
+        }
         self.current = su.source;
         let callback = self.callback.id;
-        // CR claude for claude: [bug/high] `rebound` sees only a callback written in
-        // the cycle the slots run. A callback that changes while the source is bottom
-        // (the early return above, before update_slots) is never treated as a rebind,
-        // and by the same reading neither is one that changes while this node sleeps.
-        // SlotSite::redecide never runs, so the slots keep the independence verdict the
-        // old callback earned. Under GRAPHIX_PAR=force, slots whose new callback calls
-        // an ORDERED queuefn fork and reach the queue in a different order each run,
-        // unlike the serial walk. The comment below describes the wake catch-up this
-        // fix relied on, which bind-driven bodies deleted. Fix: record the missed
-        // change (a pending-redecide bit set on the bottom return and in sleep, or a
-        // comparison of the callback value the slots last ran with) and redecide before
-        // update_slots; delete the catch-up comment. probe:
-        // design/review-2026-11-16/repro/x-rerun-1-collection-pause-rebind-fork.gx
-        // (x-rerun-1-01)
+        let prototype = &self.base.prototype;
         let slots = woken_slots(
             ctx,
             old_slot_len,
             born.as_ref().map(|born| &born[..]),
             su.paused,
             |ctx, mut views| {
-                // after the paused slots' catch-up, which delivers a callback
-                // that changed meanwhile
-                // CR claude for claude: [perf/low] `rebound` is true whenever the callback
-                // binding is delivered, also when it fires with the function the slots
-                // already call: the slot calls keep their instances, yet `update_slots`
-                // runs them in order and redecides the site. A callback that fires every
-                // cycle (`let f = select n { .. => g1, .. }` over an `n` that fires) never
-                // forks. Take the cycle as a rebind only when the delivered function is not
-                // the one slot 0's call is bound to. probe:
-                // design/review-2026-11-16/repro/x-parallel-callback-refired-never-forks.gx
-                // (x-parallel-03)
-                // CR claude for claude: [bug/high] `rebound` reads the event overlay alone,
-                // and a callback a wake moved is stood in the store with no overlay entry
-                // (`publish_production` -> `ExecCtx::stand`). So `skip_idle` stays on and
-                // `skip_idle_slot` skips every slot's call: the slots keep the old
-                // function's results where an unpruned walk rebinds them, and
-                // `update_slots` is not told to run them in order. `array::map`,
-                // `array::filter` and `list::map` diverge under `Pair::Prune`, and
-                // `GRAPHIX_PRUNE=audit` panics. Take the callback as rebound when its entry
-                // was delivered this cycle by overlay or by stamp (`read_var` answering
-                // `VarRead::Delivered`), and pin a moved callback in `lang::prune`. probe:
-                // design/review-2026-11-16/repro/c-prune-wake-idle-slot-moved-callback.gx
-                // (c-prune-wake-01)
                 let retired = slots_vec.iter().any(|s| {
                     matches!(s.call.view(), NodeView::CallSite(site) if site.is_retired())
                 });
-                let rebound = ctx.event.variables.contains_key(&callback) || retired;
-                views.skip_idle = !su.moved && !rebound && ctx.event.view == View::Cycle;
+                let sample = slots_vec
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| !views.fresh(*i))
+                    .map(|(_, s)| s)
+                    .or_else(|| slots_vec.first());
+                let bound_def = sample.and_then(|s| match s.call.view() {
+                    NodeView::CallSite(site) => site.bound_def(),
+                    _ => None,
+                });
+                let (rebound, cb_delivered) =
+                    match callback_state_of(ctx, prototype, retired, bound_def, callback)
+                    {
+                        CallbackState::Unchanged => (false, false),
+                        CallbackState::SameDelivered { .. } => (false, true),
+                        CallbackState::Changed => (true, true),
+                    };
+                views.rebound = rebound;
+                views.skip_idle =
+                    !su.moved && !cb_delivered && ctx.event.view == View::Cycle;
                 update_slots(ctx, slots_vec, &mut self.fork, views, rebound)
             },
         );
@@ -2873,6 +2940,7 @@ struct FoldSlot {
     element_ids: ArgIds,
     call: Node,
     state: SlotState,
+    charge: SlotCharge,
 }
 
 impl FoldSlot {
@@ -2883,15 +2951,27 @@ impl FoldSlot {
         element_types: &[Type],
         kind: CallKind,
     ) -> Self {
+        let charge = SlotCharge::for_kind(&kind);
         let (acc_id, acc) = callback.slot_arg(ctx, 0, "collection_acc", acc_type);
         let (element_ids, elements) = element_args(ctx, callback, 1, element_types);
         let mut args: SmallVec<[Node; 2]> = smallvec![acc];
         args.extend(elements);
         let call = callback.call(ctx, args, kind);
-        Self { acc_id, element_ids, call, state: SlotState::Bottom }
+        Self { acc_id, element_ids, call, state: SlotState::Bottom, charge }
+    }
+
+    fn prebind_in(&mut self, ctx: &mut CompileCtx) {
+        self.charge.prepare_bind(&ctx.control, &self.call, false);
+        if let Some(cs) =
+            self.call.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
+        {
+            cs.prebind(ctx);
+        }
+        self.charge.settle(&ctx.control, &self.call);
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.charge.release(&ctx.control);
         self.call.delete(ctx);
         ctx.rt.store_release(&self.acc_id);
         for id in self.element_ids.iter() {
@@ -3063,7 +3143,9 @@ impl<C: MapCollection> FoldQ<C> {
             &self.base.element_types,
             kind,
         );
+        slot.charge.prepare_bind(&ctx.control, &slot.call, false);
         prebind_slot(&mut slot.call, ctx, fv);
+        slot.charge.settle(&ctx.control, &slot.call);
         ctx.apply_deferred();
         slot
     }
@@ -3201,17 +3283,9 @@ impl<C: MapCollection> Update for FoldQ<C> {
         let new_len = su.source.len();
         let resized = old_len != new_len;
         if new_len == 0 {
-            match &mut self.slots {
-                FoldSlots::Empty => (),
-                FoldSlots::PerElement(slots) => {
-                    for mut s in slots.drain(..) {
-                        s.delete(ctx);
-                    }
-                }
-                FoldSlots::Pure(_) => {
-                    let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
-                    old.delete(ctx);
-                }
+            if !matches!(self.slots, FoldSlots::Empty) {
+                let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
+                old.delete(ctx);
             }
             self.current = su.source;
             // a resize or a return is a new result, fired as the source fired
@@ -3378,11 +3452,14 @@ impl<C: MapCollection> Update for FoldQ<C> {
             &mut self.build,
             SlotKind {
                 delete: FoldSlot::delete,
-                call: |s| &mut s.call,
+                prebind: FoldSlot::prebind_in,
                 elements: |s| &s.element_ids,
             },
             |ctx, kind| FoldSlot::new(ctx, callback, acc_type, elt, kind),
         );
+        if ctx.interrupted() {
+            return self.resident.ride();
+        }
         self.current = su.source;
         // a quiet acc is news to no slot: it only stands, unless the
         // slots read their accs anew
@@ -3412,12 +3489,31 @@ impl<C: MapCollection> Update for FoldQ<C> {
         if resized || su.back {
             prod = merge_tag(prod, su.tag.moved_if(true));
         }
+        let prototype = &self.base.prototype;
+        let callback_id = self.callback.id;
         let prod = woken_slots(
             ctx,
             old_slot_len,
             born.as_ref().map(|born| &born[..]),
             su.paused,
             |ctx, views| {
+                let retired = slots.iter().any(|s| {
+                    matches!(s.call.view(), NodeView::CallSite(site) if site.is_retired())
+                });
+                let sample = slots
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| !views.fresh(*i))
+                    .map(|(_, s)| s)
+                    .or_else(|| slots.first());
+                let bound_def = sample.and_then(|s| match s.call.view() {
+                    NodeView::CallSite(site) => site.bound_def(),
+                    _ => None,
+                });
+                let fold_rebound = matches!(
+                    callback_state_of(ctx, prototype, retired, bound_def, callback_id),
+                    CallbackState::Changed
+                );
                 for i in 0..slots.len() {
                     if ctx.interrupted() {
                         return None;
@@ -3425,7 +3521,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                     // A fresh slot is entered with its acc seeded by the chain's
                     // state as it stands.
                     if views.fresh(i) {
-                        // CR claude for claude: [bug/medium] A fresh slot's accumulator is
+                        // CR claude for eric: [bug/medium] A fresh slot's accumulator is
                         // seeded as a fire whatever feeds it, and deliver_acc_to_new_slot
                         // does the same in a kernel, so a fold fires in a cycle where
                         // nothing fired for it: at its arm's wake when its source grew
@@ -3441,11 +3537,19 @@ impl<C: MapCollection> Update for FoldQ<C> {
                         // and at a guard-flip entry. probe:
                         // design/review-2026-11-16/repro/x-engine-firing-fold-fires-at-entry.gx
                         // (x-engine-firing-03)
+                        // 2026-12-02 claude: Readdressed to eric: same design conflict as
+                        // f-scaffold-body-01 (fusion/emit/scaffold.rs:1616, already `for eric`):
+                        // bind_driven_bodies.md says a fresh fold slot's acc fires only when its
+                        // feeder fires, while kernel_instance_state.md says a new slot takes its
+                        // acc as delivered and fuzz pin review-fusion-oct2026/02_slot_birth_reads_standing.gx
+                        // depends on it. Options: (A) follow bind_driven_bodies.md in both engines
+                        // and re-judge that pin (recommended, aligns fold with map/len), or (B) keep
+                        // delivered-acc and document the exception in bind_driven_bodies.md.
                         let seed = match i {
                             0 if init.tag().is_bottom() => {
                                 TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
                             }
-                            // CR claude for claude: [bug/high] A fresh slot's acc is
+                            // CR claude for eric: [bug/high] A fresh slot's acc is
                             // delivered as a fire whatever its init did, so a fold whose
                             // callback reads `acc` fires when its slots are first built in
                             // a body entered after a birth (a select arm, a callee
@@ -3465,6 +3569,11 @@ impl<C: MapCollection> Update for FoldQ<C> {
                             // arm and a callee. probe:
                             // design/review-2026-11-16/repro/tests-select-a-fold-acc-fires-at-entry.gx
                             // (tests-select-a-01)
+                            // 2026-12-02 claude: Readdressed to eric: duplicate of
+                            // x-engine-firing-03 and f-scaffold-body-01 (fusion/emit/scaffold.rs:1616,
+                            // already `for eric`). Needs the same ruling between bind_driven_bodies.md
+                            // (recommended: seed with feeder tag in both engines and re-judge
+                            // 02_slot_birth_reads_standing.gx) vs kernel_instance_state.md.
                             0 => TagValue::fired(init.value_cloned()),
                             _ => match &slots[i - 1].state {
                                 SlotState::Bottom => {
@@ -3476,7 +3585,9 @@ impl<C: MapCollection> Update for FoldQ<C> {
                         ctx.deliver(slots[i].acc_id, seed, Notify::Walk);
                     }
                     let slot = &mut slots[i];
+                    slot.charge.prepare_bind(&ctx.control, &slot.call, fold_rebound);
                     let tv = views.run(ctx, i, |ctx| slot.call.update(ctx).clone());
+                    slot.charge.settle(&ctx.control, &slot.call);
                     prod = merge_tag(prod, tv.tag());
                     slot.state.set(&tv);
                     // The production, a bottom included, travels the acc chain.
