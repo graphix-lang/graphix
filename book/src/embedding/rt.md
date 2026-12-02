@@ -70,7 +70,7 @@ let mut env = handle.get_env().await?;
 for ev in batch.drain(..) {
     match ev {
         GXEvent::Updated(id, v) if id == e.id => println!("2 + 2 = {v}"),
-        GXEvent::Env(e) => env = e,
+        GXEvent::Env(e) => env = *e,
         _ => ()
     }
 }
@@ -176,7 +176,7 @@ handle.notify_idle()?;
     for ev in batch.drain(..) {
         match ev {
             GXEvent::Updated(id, v) => println!("{id:?} = {v}"),
-            GXEvent::Env(e) => env = e,
+            GXEvent::Env(e) => env = *e,
             GXEvent::Idle => break 'idle,
         }
     }
@@ -222,7 +222,7 @@ f.call_answered(netidx_value::ValArray::from_iter_exact(
                 println!("sum returned {v}");
                 break 'answer;
             }
-            GXEvent::Env(e) => env = e,
+            GXEvent::Env(e) => env = *e,
             _ => (),
         }
     }
