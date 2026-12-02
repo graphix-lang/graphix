@@ -6,16 +6,6 @@ timers, its `count`s, its own bindings. Each iteration of a recursion
 owns its state, exactly as each element owns its callback in
 `array::map`.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says "the things that keep
-a body out of native code" are a `*r` read, an outward `<-` and a builtin without a fast
-call. The list is incomplete. A `~` in the body (`sum_to(n - 1, n ~ acc + n)`) and an
-`Any` also keep `#[native] sum_to(..)` from building, and strict fusion
-(design/strict_fusion.md) also names connect, `catch` and stateful or effectful
-builtins. A reader who removes only the listed three still gets the node-walk, one
-activation per level. Take the list from design/strict_fusion.md, or call it a sample
-and point to the full rule. The book has no other page that says what fuses, though
-`#[native]` is the advertised performance model. probe:
-design/review-2026-11-16/repro/book-core-native-blockers.sh (book-core-02) -->
 A recursive call in tail position whose body holds no state (no async
 operation, no stateful builtin such as `count` or `uniq`, no `<-` to one
 of its own bindings) and compiles to native code runs as a native loop
@@ -23,10 +13,14 @@ instead: constant stack, any depth, answering exactly what the
 activations would. A body that does not compile keeps an activation per
 call, which costs memory and time for every call: one per level for a
 linear recursion, one per call in the whole call tree for a branching
-one like a naive `fib`. The things that
-keep a body out of native code are reading a reference (`*r`), a `<-` to
-a variable outside the function, and a builtin without a fast call; move
-them out of the loop when the loop is deep. An effect such as `println`
+one like a naive `fib`. Only pure computation over fast-call builtins
+compiles to native code: reading or writing a reference (`*r`, `&mut`),
+a connect (`<-`) or any binding something writes to, sampling (`~`,
+`~!`), a `catch` handler, `Any`-typed values, and any async, stateful,
+or non-fastcall builtin (transitively through callees) all keep a body
+on the node-walk; move them out of the loop when the loop is deep, and
+use `#[native]` (or `#[tail_recursive]`) to verify at build time that
+nothing fell back. An effect such as `println`
 and a `?` raising to a handler compile and run in the loop, each pass
 performing or raising as its own call would: when what it reads fires
 (`println("n=[n]")`, `(acc +? n)?`), and never for a constant

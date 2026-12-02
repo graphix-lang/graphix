@@ -3,21 +3,21 @@
 Variants allow you to define a case that belongs to a set of possible cases a
 value is allowed to be. For example we might categorize foods,
 
-```
+```graphix,ignore
 [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]
 ```
 
 Here we've defined a set of variants that together cover all the cases we want
 to model. We can write a function that will only accept a member of this set,
 
-```
+```graphix,ignore
 let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| ...
 ```
 
 and the type checker will ensure that it is an error caught at compile time to
 pass any other type of value to this function. The most interesting variant in this set is probably
 
-```
+```graphix,ignore
 `Other(string)
 ```
 
@@ -26,7 +26,7 @@ with them (types separated by commas, e.g. `Other(string, i64)). We can use
 pattern matching to extract these values at run time. Lets write the body of our
 food consuming function,
 
-```
+```graphix
 let f = |food: [`Vegetable, `Fruit, `Meat, `Grain, `Other(string)]| select food {
   `Vegetable => "it's a vegetable",
   `Fruit => "it's a fruit",
@@ -39,7 +39,7 @@ f(`Other("foo"))
 
 If we copy the above into a file and run it we will get,
 
-```
+```text
 $ graphix test.gx
 "it's a foo"
 ```

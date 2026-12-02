@@ -6,7 +6,7 @@ defined as `Abstract<..>` (see [nominal types](#nominal-types) below). The
 fully written out type is the same as the alias and visa versa. Lets go back to
 our foods example from the section on variants.
 
-```
+```graphix,ignore
 type FoodKind = [
   `Vegetable,
   `Fruit,

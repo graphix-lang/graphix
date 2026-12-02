@@ -59,9 +59,11 @@ module, they are required to be defined in order, sig and source,
     string, bar: string }` val statements that come after a type statement may
     use the defined type. The type statement is identical to the normal type
     statement in Graphix (so it can be polymorphic, recursive, etc).
-  - an abstract type statement declares a type without defining it, e.g. `type T;`
-    The loaded module must provide a concrete definition, but that definition is
-    hidden from the loading code. This provides encapsulation - see the
+  - an abstract type statement declares an opaque type without exposing its
+    representation, e.g. `type T;`. The loaded module defines it as
+    `type T = Abstract<..>` when it constructs or unwraps values of `T` (the
+    representation stays hidden from the loading code; a load that does not
+    construct `T` may omit the definition) — see the
     [Abstract Types](./interfaces.md#abstract-types) section for details.
   - a trait statement defines a trait, and an impl statement, `impl Show for
     T;`, declares an implementation the loaded module must provide.
@@ -85,15 +87,6 @@ The `mod foo dynamic ...` expression returns a value of type,
 
 ```[null, Error<`DynamicLoadError(string)>]```
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph says the previous module is
-deleted whatever the outcome. A load that fails leaves the last good body running
-(`Module::put_back`); only a load that succeeds retires the one before it, and the code
-is the side that is right. Further up, the page says a `type T;` in the sig must be
-defined by the loaded module: a source that never defines T loads. probe:
-design/review-2026-11-16/repro/x-dyn-modules-failed-reload-keeps-body.gx
-(x-dyn-modules-12) -->
-<!-- 2026-12-01 claude: The failed-reload paragraph below is now fixed; only the
-missing `type T;` definition check remains. -->
 The runtime tries to load the module every time the source updates. If
 compilation succeeds, the module updates with `null`, replaces and retires the
 previous load whole, and initializes the new load (updating any exported values

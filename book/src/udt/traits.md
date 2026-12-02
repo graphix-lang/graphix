@@ -16,26 +16,21 @@ trait Show {
 };
 ```
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph says a method naming `self`
-only in its result is accepted and only a call to it is refused ("called without its
-self argument"). The check refuses the trait declaration itself, with or without a call:
-traits::method_decl bails "trait method mk takes no `self` argument, so no call can
-dispatch it". Cast::from_value, the core example, is refused at the call by another rule
-("Cast::from_value is called by casts and writers, never by a program"). Rewrite: every
-method of a program's trait takes `self`, and only a core trait's runtime method may
-name it only in its result. Pin it with a ```graphix,cases fence. probe:
-design/review-2026-11-16/repro/book-modules-udt-self-only-in-result.sh
-(book-modules-udt-04) -->
 Each item is a `val` with a function type. The type `self` is the
 receiver — the type implementing the trait — and a method takes it as
 a positional `self` parameter, written bare: `fn(self, n: u64) -> bytes`
 is `self` followed by an ordinary named parameter. A method may use
-`self` anywhere in its signature (`fn(self) -> self`). A method that
-names `self` only in its result (`fn(x: i64) -> self`) is accepted, as
-is its implementation, but a call dispatches on its `self` argument, so
-no call can reach it: calling one is refused ("called without its self
-argument"). Core's `Cast::from_value` is one; the compiler calls it,
-never a program.
+`self` anywhere in its signature (`fn(self) -> self`), but every method
+of a program's trait must take a `self` argument so calls can dispatch
+on it: declaring a method that names `self` only in its result
+(`fn(x: i64) -> self`) is refused at the trait declaration. Only a core
+trait's runtime method (such as `Cast::from_value`, which the runtime
+calls and a program never calls) may return `self` alone.
+
+```graphix,cases
+no "takes no `self` argument" trait Make { val mk: fn(x: i64) -> self }; 0
+no "called by casts and writers, never by a program" Cast::from_value(1)
+```
 
 A method with a `= default` body is inherited by implementors that
 do not override it. Inside a default body the trait's other methods
@@ -315,19 +310,14 @@ A trait declared only in the `.gx` file is private to that module.
 
 ## The Core Traits: Eq, Ord and Display
 
-<!-- CR claude for claude: [doc-drift/low] The core trait declarations below leave out
-Eq's second method, `hash`. Core's mod.gxi declares `#[pure] val hash: fn(self) -> Any`,
-which the text further down introduces as something an implementation "can add". The
-Current limits bullet "`Hash` is not a trait: map keys hash structurally" is wrong on
-both counts. A Map is an ordered chunkmap keyed by Ord, as this page says above, never
-hashed, and a user type is hashed through Eq::hash (array::dedup). Show `hash` in the Eq
-declaration, and replace the bullet with "hashing is Eq::hash, not a trait of its own".
-Found by reading; not run. (book-modules-udt-08) -->
 Three traits are built into core and consulted by the language
 itself:
 
 ```graphix
-trait Eq { #[pure] val eq: fn(self, other: self) -> bool };
+trait Eq {
+    #[pure] val eq: fn(self, other: self) -> bool;
+    #[pure] val hash: fn(self) -> Any
+};
 type Ordering = [`Less, `Equal, `Greater];
 trait Ord { #[pure] val cmp: fn(self, other: self) -> Ordering };
 trait Display { #[pure] val fmt: fn(self) -> string };
@@ -392,22 +382,11 @@ println([red, red]);
 println({fg: red, n: 3})
 ```
 
-<!-- CR claude for claude: [doc-drift/low] The last sentence of this paragraph, "A
-method that produces no value makes the comparison produce none", contradicts
-design/traits.md and the code. Under THE BOTTOM-KEY RULE, `a == b` on a hooked type
-whose impl bottoms answers by the bottom-key rule instead of bottoming the operator.
-With an Ord impl that bottoms on K(0), `K(0) < K(2)` answers true. The paragraph further
-down ("If an implementation produces no value for some pair...") states the right rule,
-but reads as if it covers only maps and sorts. Delete the sentence and say the
-bottom-key rule holds for the operators too. probe:
-design/review-2026-11-16/repro/book-modules-udt-bottoming-ord-answers.gx
-(book-modules-udt-05) -->
 Outside core only an abstract type may implement a core trait (the
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it `#[pure]`: a body that
-counts, prints or waits on a timer is a compile error. A method that
-produces no value makes the comparison produce none.
+counts, prints or waits on a timer is a compile error.
 
 Because the implementation rides the value, a MAP is keyed by the
 user's `Ord`:
@@ -437,10 +416,11 @@ the maps keyed by it.
 
 If an implementation produces no value for some pair (an error
 dropped with `$`, say), the comparison still needs an answer that
-preserves the total order. The rule is per key, like NaN's: a key
-the implementation bottoms on sorts below every real key and equals
-its fellow bottom keys. A `fmt` that produces nothing prints the
-structural form and logs a warning.
+preserves the total order — for the comparison operators (`==`, `!=`,
+`<`, `<=`, `>`, `>=`) as well as maps and sorts. The rule is per key,
+like NaN's: a key the implementation bottoms on sorts below every real
+key and equals its fellow bottom keys. A `fmt` that produces nothing
+prints the structural form and logs a warning.
 
 Values compared where no Graphix code can run — on the wire, in the
 REPL's echo of a bare expression — compare and print structurally.
@@ -636,7 +616,7 @@ A collection a program defines is a `Collection` and not a
 - A constructor trait decomposes its receiver on the outermost form
   only, and a union of collections has no implementation (dispatch
   over a union receiver is for plain traits).
-- `Hash` is not a trait: map keys hash structurally.
+- Hashing is `Eq::hash`, not a trait of its own (`Map` is ordered by `Ord`).
 - A `==` or `<` whose implementation sits inside a composite (an
   `Array<Key>`) runs on the node-walk; one on the whole type is a
   static call and fuses like any call.

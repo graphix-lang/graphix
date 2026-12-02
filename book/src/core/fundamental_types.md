@@ -140,7 +140,7 @@ false
 error: in expr
 
 Caused by:
-    0: at: line: 1, column: 2, in: i64:1
+    0: at: line: 1, column: 2, in: 1
     1: type mismatch bool does not contain i64
 ```
 
@@ -308,19 +308,16 @@ between the delimiters.
 
 ## Any
 
-<!-- CR claude for claude: [readability/low] "Unifies with any other type" reads as
-two-way, and it is one-way. `Any` holds a value of every type, but no concrete type
-holds an `Any`: `let y: i64 = x` with `x: Any` is refused, "i64 does not contain Any",
-which is why the next sentences cast. Say "every value is an Any; to use an Any as a
-particular type, cast it or select on its type". probe:
-design/review-2026-11-16/repro/book-core-any-one-way.sh (book-core-12) -->
-The `Any` type is a type that unifies with any other type, it corresponds to the
-underlying variant type that represents all values in Graphix (and netidx). It
-is not used very often, as it provides very few guarantees, however it has it's
-place. For example, `queue`'s `#clock` argument is `Any`: any value at all can
-tick it. Usually the first thing you do with a value of type `Any` is call
-`cast` to turn it into the type you expect (or an error), or use a `select`
-expression to match its type (more on select later). A cast keeps a
+Every value is an `Any`, which corresponds to the underlying variant
+type that represents all values in Graphix (and netidx). The
+relationship is one-way: `Any` holds a value of any type, but no
+concrete type holds an `Any` (`let y: i64 = x` with `x: Any` is
+refused). It is not used very often, as it provides very few
+guarantees, however it has its place. For example, `queue`'s `#clock`
+argument is `Any`: any value at all can tick it. To use an `Any` as a
+particular type, cast it with `cast` (to turn it into the type you
+expect or an error) or use a `select` expression to match its type (more
+on select later). A cast keeps a
 value's kind: a number converts to another number (an integer type only
 when it holds the value exactly), and a union target takes a member of
 the value's own kind first, whatever another kind's member would keep, so
@@ -478,21 +475,14 @@ if you need random access, convert to an array.
 
 ### Lists as Data
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says pack writes a list as
-a flat array, so `pack::write_bytes([<1, 2, 3>])` is the same bytes as
-`pack::write_bytes([1, 2, 3])`. That is false: pack keeps the list's marked cells.
-Pack's `fc_write_bytes` goes through `to_marked_data`, pack.gxi says it preserves list
-kinds, and design/list_native.md and stdlib/pack.md agree, so the comparison is false.
-Only json, toml and netidx strip a list to a flat array. Say that, and give
-`json::write_str([<1, 2, 3>])` ("[1,2,3]") as the example. A pack read into `List<i64>`
-or `Array<i64>` accepts either form. probe:
-design/review-2026-11-16/repro/book-core-pack-list-cells.sh (book-core-01) -->
-Data carries no list cells: every writer (`json`, `toml`, `pack`, netidx)
-writes a list as a flat array, so `pack::write_bytes([<1, 2, 3>])` is the
-same bytes as `pack::write_bytes([1, 2, 3])`. A typed read or a cast to a
-`List` builds the list from the array again, so what a writer emits reads
-back into its type, and a cast of an `Any` holding an array of rows reads
-the list directly:
+Text and netidx formats carry no list cells: `json`, `toml`, and
+`sys::net` write a list as a flat array, so
+`json::write_str([<1, 2, 3>])` is `"[1,2,3]"`. Binary `pack` preserves
+list cells (so `pack::write_bytes([<1, 2, 3>])` retains the list kind,
+while a `pack::read` into `List<i64>` or `Array<i64>` accepts either
+form). A typed read or a cast to a `List` builds the list from a flat
+array again, so what a writer emits reads back into its type, and a cast
+of an `Any` holding an array of rows reads the list directly:
 
 ```graphix
 let v: Any = [[1, 2], [3, 4]];

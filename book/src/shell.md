@@ -36,8 +36,8 @@ In REPL mode:
   module's load is checked the same way, after the statements before it
 - Completion is available via the Tab key
 - The value and type of output expressions are
-    - built into TUIs if they are of type Tui
-    - printed to stdout if they are not
+    - handed to a package's custom display when its type matches (`tui`'s `Tui` renders a TUI, `gui`'s `Array<&Window>` opens GUI windows)
+    - printed to stdout otherwise
 - `Ctrl+C` gives the prompt back: it leaves the value being shown (or
   abandons the line being typed) and keeps the session, every binding
   included. It stops nothing: while an input waits on a busy runtime it
@@ -57,13 +57,9 @@ In REPL mode:
   most five seconds for a program that never goes idle), with the status a
   `sys::exit` among them asked for
 
-<!-- CR claude for claude: [doc-drift/low] Only the unhandled-error warning is off in
-the REPL (`Mode::Repl` gets no `CFlag::WarnUnhandled`). The check's other warnings still
-print there: an `until` with no `live`, a constant write in an arm, a catch handler that
-never reads its binder. Say "it does not warn about a `?` no catch covers unless `-W
-unhandled` is given". probe: design/review-2026-11-16/repro/book-core-repl-warnings.sh
-(book-core-08) -->
-REPL mode is designed for interactive exploration. It doesn't enable warnings by default to keep the experience lightweight.
+REPL mode is designed for interactive exploration. It does not warn
+about a `?` no catch covers unless `-W unhandled` is given; the
+checker's other warnings still print.
 
 ### Script Mode
 
@@ -78,8 +74,8 @@ graphix netidx:/path/to/my/program
 In script mode:
 - The entire program source is loaded, compiled, and executed
 - The value of the last expression is
-    - built into a TUI if it is of type Tui
-    - printed to stdout as it updates if it is not
+    - handed to a package's custom display when its type matches (`tui`'s `Tui` renders a TUI, `gui`'s `Array<&Window>` opens GUI windows)
+    - printed to stdout as it updates otherwise
 - `Ctrl+C`, or the interrupt `Ctrl+\`, stops the program and exits
   with status 130
 - Warnings about unhandled errors are enabled by default
@@ -209,20 +205,18 @@ When you run this file:
 - `print("Hello")` will print "Hello" as a side effect
 - The shell will print the value of `x * y` (200) as the program output
 
-<!-- CR claude for claude: [doc-drift/low] The shell has a second special output this
-chapter never names. A last expression of type `Array<&Window>` opens GUI windows (the
-gui package's `is_custom` and `init_custom` hooks), and any package may claim a type for
-a custom display (`Package::maybe_init_custom`). Here, in the REPL and Script Mode lists
-above ("built into TUIs if they are of type Tui, printed to stdout if they are not"),
-and in getting_started.md "Understanding the Output", a GUI program reads as one whose
-value prints. State the rule once: a package's display (tui's `Tui`, gui's
-`Array<&Window>`) takes the last value, and anything else prints. Link the GUI chapter.
-Found by reading; not run. (book-core-04) -->
-### Special Output TUIs
+### Special Output: TUIs and GUIs
 
-When the type of the output expression is a Tui then instead of
-printing the expression to stdout the Graphix shell will switch to TUI
-mode and will render the output expression as a tui. For example,
+Any package may claim a type for a custom display
+(`Package::maybe_init_custom`). In the standard library, two packages do:
+
+- **`tui`**: an output expression of type `Tui` switches the shell into
+  TUI mode and renders the widget in the terminal (see
+  [TUI Overview](./ui/tui/overview.md)).
+- **`gui`**: an output expression of type `Array<&Window>` opens native
+  GUI windows (see [GUI Overview](./ui/gui/overview.md)).
+
+Anything else prints to stdout. For example, in the REPL:
 
 ```graphix
 〉let count = 0
@@ -581,13 +575,9 @@ A `netidx:` script keeps no program entry, since nothing tells the cache
 its source changed: the program compiles at every start, and `--warm`
 refuses it.
 
-<!-- CR claude for claude: [doc-drift/low] This is stale. The image records the warnings
-its compile printed, and a warm start replays them (`GXRt::restore_registration` calls
-`Env::replay_warnings`), so a restored program prints the same warnings and `--no-cache`
-is not needed to see them. Rewrite the sentence to say that. probe:
-design/review-2026-11-16/repro/book-core-warm-start-warnings.sh (book-core-03) -->
-A restored program compiles nothing, so warnings printed while
-compiling appear only on a cold start: pass `--no-cache` to see them.
+A cached program records the compile-time warnings its build printed,
+and a warm start replays them, so a restored program prints the same
+warnings as a cold start without needing `--no-cache`.
 `--fusion-stats` never starts from the cache's program entry, so it
 always prints its profile.
 
