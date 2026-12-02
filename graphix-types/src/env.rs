@@ -3,7 +3,7 @@ use crate::{
     expr::{At, Expr, ModPath, Origin, Source, TypeDefBody},
     ide::{
         FieldRefSite, Ide, IdeMode, Lowered, ModuleRefSite, ReferenceSite, ScopeMapEntry,
-        SigImplLink, TypeRefSite, Warning, WarningRecord,
+        SigImplLink, TypeRefSite, TypeSigImplLink, Warning, WarningRecord,
     },
     is_lowered, mod_root,
     profile::{self, Phase},
@@ -1688,6 +1688,32 @@ impl Env {
         self.with_ide(|ide| ide.push_type_ref(site))
     }
 
+    /// The canonical name `def` was declared under in its canonical scope,
+    /// falling back to the basename of `written` if no declaration matches.
+    pub(crate) fn canonical_typedef_name(
+        &self,
+        def: &ResolvedRef,
+        written: &ModPath,
+    ) -> CompactString {
+        let key = def.def_key();
+        if let Some(defs) = self.lexical.typedefs.get(def.canonical_scope())
+            && let Some((name, _)) = defs.iter().find(|(_, td)| td.def.def_key() == key)
+        {
+            return name.clone();
+        }
+        if let Some(sink) = self.ide.sink() {
+            let ide = sink.lock();
+            if let Some((_, name, _)) =
+                ide.typedefs.iter().rev().find(|(scope, _, td)| {
+                    scope == def.canonical_scope() && td.def.def_key() == key
+                })
+            {
+                return name.clone();
+            }
+        }
+        Path::basename(&written.0).unwrap_or(&written.0).into()
+    }
+
     /// Record, for the IDE, that `name`, written at `pos` in `scope`,
     /// names `td`.
     pub fn push_typedef_ref(
@@ -1705,12 +1731,17 @@ impl Env {
                 scope: scope.clone(),
                 name: name.clone(),
                 canonical_scope: td.canonical_scope().clone(),
+                canonical_name: self.canonical_typedef_name(td, name),
             })
         }
     }
 
     pub fn push_sig_link(&self, link: SigImplLink) {
         self.with_ide(|ide| ide.sig_links.push(link))
+    }
+
+    pub fn push_type_sig_link(&self, link: TypeSigImplLink) {
+        self.with_ide(|ide| ide.type_sig_links.push(link))
     }
 
     /// Keep the trait `tid` nameable where it is declared: a dynamic
@@ -3707,6 +3738,7 @@ impl Env {
         };
         let td_def = def.clone();
         let td = TypeDef { def, rep: written, doc, seeded };
+        let ide_td = self.ide.is_lsp().then(|| td.clone());
         let defs = self.lexical.typedefs.get_or_default_cow(scope.clone());
         defs.insert_cow(name.into(), td);
         // compared with the definition in scope, where a self-reference in
@@ -3748,7 +3780,14 @@ impl Env {
                 self.undeftype(scope, name);
                 Err(e)
             }
-            Ok(u) => Ok((u, deferred)),
+            Ok(u) => {
+                if let Some(td) = ide_td {
+                    self.with_ide(|ide| {
+                        ide.typedefs.push((scope.clone(), CompactString::from(name), td))
+                    });
+                }
+                Ok((u, deferred))
+            }
         }
     }
 

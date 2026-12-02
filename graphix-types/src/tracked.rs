@@ -236,6 +236,12 @@ impl<K: Hash + Eq + Clone + Debug> From<Set<K>> for TrackedSet<K> {
 }
 
 impl<K: Hash + Eq + Clone + Debug> TrackedSet<K> {
+    /// The underlying persistent map (`K -> ()`), preserving its tree
+    /// nodes' identities for shared serialization.
+    pub(crate) fn as_map(&self) -> &Map<K, ()> {
+        &self.0.map
+    }
+
     /// The members as a plain set.
     pub fn to_set(&self) -> Set<K> {
         self.iter().cloned().collect()

@@ -102,6 +102,9 @@ fn hooked<T>(f: impl FnOnce(&ValueHookDispatch) -> Option<T>) -> Option<T> {
     f(unsafe { &*p })
 }
 
+/// Shared regular-tree key cell for a parametric abstract type's type arguments.
+pub type ParamsKey = Arc<OnceLock<Arc<[u8]>>>;
+
 #[derive(Clone)]
 pub struct GxAbstract {
     #[doc(hidden)]
@@ -116,14 +119,37 @@ pub struct GxAbstract {
     #[doc(hidden)]
     pub payload: Value,
     /// `params` read as regular trees ([`crate::typ::regular`]), made at
-    /// the first comparison: two instantiations are two values, whatever
-    /// form each wrote its parameters in.
-    params_key: OnceLock<Arc<[u8]>>,
+    /// the first comparison and shared among values built at one site:
+    /// two instantiations are two values, whatever form each wrote its
+    /// parameters in.
+    params_key: ParamsKey,
 }
 
 impl GxAbstract {
     fn new(id: AbstractId, name: ArcStr, params: Arc<[Type]>, payload: Value) -> Self {
-        Self { id, name, params, payload, params_key: OnceLock::new() }
+        Self::new_with_key(id, name, params, Arc::new(OnceLock::new()), payload)
+    }
+
+    fn new_with_key(
+        id: AbstractId,
+        name: ArcStr,
+        params: Arc<[Type]>,
+        params_key: ParamsKey,
+        payload: Value,
+    ) -> Self {
+        Self { id, name, params, payload, params_key }
+    }
+
+    /// Mint a new value with the same abstract type, type arguments, and
+    /// cached regular-tree parameter key around `payload`.
+    pub fn with_payload(&self, payload: Value) -> Value {
+        wrap_with_key(
+            self.id,
+            self.name.clone(),
+            self.params.clone(),
+            self.params_key.clone(),
+            payload,
+        )
     }
 
     pub fn has_order_impl(&self) -> bool {
@@ -145,6 +171,9 @@ impl GxAbstract {
         // among the values a `Construct` mints (it keeps the cell beside its cached
         // `params` and hands both to `wrap`), so a comparison reads a key made once per
         // site. Found by reading; not run. (t-settle-07)
+        // 2026-12-02 claude: Added shared `ParamsKey`, `wrap_with_key`, and
+        // `GxAbstract::with_payload` here; remaining callers (`Construct::update` in
+        // `node/data.rs` and `emit_helpers.rs`) are in `compiler-node`/`compiler-fusion`.
         self.params_key.get_or_init(|| crate::typ::regular::key(&self.params))
     }
 }
@@ -171,14 +200,14 @@ impl GxAbstract {
 /// that writes its own type inside itself without end, and a map two of
 /// whose keys write as the same data (`"A"` and `` `A ``).
 pub fn to_data(v: &Value) -> Result<Value> {
-    Ok(rewrite(v, 0, Forms::Strip)?.unwrap_or_else(|| v.clone()))
+    Ok(rewrite(v, 0, 0, Forms::Strip)?.unwrap_or_else(|| v.clone()))
 }
 
 /// [`to_data`] with every tuple, struct, variant and list kept as a
 /// value, so what differs or orders apart as a value still does: a
 /// store's keys.
 pub fn to_marked_data(v: &Value) -> Result<Value> {
-    Ok(rewrite(v, 0, Forms::Keep)?.unwrap_or_else(|| v.clone()))
+    Ok(rewrite(v, 0, 0, Forms::Keep)?.unwrap_or_else(|| v.clone()))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -188,19 +217,18 @@ enum Forms {
 }
 
 /// [`to_data`] or [`to_marked_data`] of `v`, `None` when nothing in it
-/// changed; `depth` counts the implementations written through so far.
+/// changed; `depth` counts the implementations written through so far, and
+/// `data_depth` counts container levels as `cast_int` counts them (a native
+/// list spine counts once).
 /// One walk: each level's markers go ([`crate::rep::strip_with`]) or stay
 /// ([`crate::rep::map_parts`]) and each abstract writes as its data.
-// CR claude for claude: [bug/medium] This walk bounds only abstract nesting, but every
-// reader casts through cast_int, which refuses data nested past
-// typ::cast::MAX_DATA_DEPTH. So pack::write_bytes and db::insert accept a 1100-deep
-// user list (type L = [`Nil, `Cons(i64, L)]) that pack::read and every later db::get
-// refuse with "the data is nested too deep": the db holds a value no program can read
-// back. Count container levels here as cast_int counts them (a native list's spine
-// once) and refuse past MAX_DATA_DEPTH with an error naming the limit, which is the
-// rule MAX_DEPTH states: the writer refuses what no reader could read. probe:
-// design/review-2026-11-16/repro/t-rep-deep-write-unreadable.gx (t-rep-02)
-fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
+fn rewrite(
+    v: &Value,
+    depth: usize,
+    data_depth: usize,
+    forms: Forms,
+) -> Result<Option<Value>> {
+    let limit = crate::typ::MAX_DATA_DEPTH;
     match v {
         Value::Abstract(_)
             if forms == Forms::Keep && crate::rep::marker_kind(v).is_some() =>
@@ -212,10 +240,16 @@ fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
                 Written::Representation(g) => g.payload.clone(),
                 Written::Ran(d) => d,
             };
-            Ok(Some(rewrite(&data, depth + 1, forms)?.unwrap_or(data)))
+            if data_depth >= limit {
+                return Err(anyhow!("the data is nested more than {limit} levels deep"));
+            }
+            Ok(Some(rewrite(&data, depth + 1, data_depth + 1, forms)?.unwrap_or(data)))
         }
         v => {
-            let mut part = |c: &Value| rewrite(c, depth, forms);
+            if data_depth >= limit {
+                return Err(anyhow!("the data is nested more than {limit} levels deep"));
+            }
+            let mut part = |c: &Value| rewrite(c, depth, data_depth + 1, forms);
             let data = match forms {
                 Forms::Strip => crate::rep::strip_with(v, &mut part)?,
                 Forms::Keep => crate::rep::map_parts(v, &mut part)?,
@@ -284,16 +318,7 @@ impl fmt::Debug for GxAbstract {
                 return f.write_str(&s);
             }
             write!(f, "{}(", self.name)?;
-            // CR claude for claude: [bug/low] `fmt_naked` starts a new top-level print,
-            // so a scalar payload loses its numeric prefix and a string its bracket
-            // escapes, where `TVal` prints the payload nested. One value prints two
-            // ways by its static type: `[U(u8:3)]` at its type and `[U(3)]` under
-            // `Any`, `[N("x\[y\]")]` and `[N("x[y]")]`. Print the payload in the
-            // composite context, through a `tval` entry that starts at
-            // `PrintContext::Composite`. probe:
-            // design/review-2026-11-16/repro/t-cast-abstract-under-any-print.gx
-            // (t-cast-07)
-            crate::typ::tval::fmt_naked(f, &self.payload)?;
+            crate::typ::tval::fmt_naked_composite(f, &self.payload)?;
             write!(f, ")")
         })
     }
@@ -443,6 +468,19 @@ pub fn register() {
 #[doc(hidden)]
 pub fn wrap(id: AbstractId, name: ArcStr, params: Arc<[Type]>, payload: Value) -> Value {
     WRAPPER.wrap(GxAbstract::new(id, name, params, payload))
+}
+
+/// Mint a value of the abstract type `id<params>` around `payload`, sharing
+/// `params_key` across values constructed at one site.
+#[doc(hidden)]
+pub fn wrap_with_key(
+    id: AbstractId,
+    name: ArcStr,
+    params: Arc<[Type]>,
+    params_key: ParamsKey,
+    payload: Value,
+) -> Value {
+    WRAPPER.wrap(GxAbstract::new_with_key(id, name, params, params_key, payload))
 }
 
 /// The box inside `v`, if `v` is a Graphix-minted abstract value.

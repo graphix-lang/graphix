@@ -356,3 +356,80 @@ run!(
     refused("cannot infer a finite type here");
     FuseExpect::None
 );
+
+// Unmarked data starting with a string matching a union variant's tag falls
+// through to a later matching member when the variant's payload does not fit.
+run!(
+    tagged_data_falls_back_to_matching_union_member,
+    r#"{
+        let typed: Array<string> = ["A", "x"];
+        let untyped: Any = typed;
+        let a = cast<[`A(i64), Array<string>]>(untyped);
+        let b = cast<[`A(i64), (string, string)]>(untyped);
+        let p: Result<[`A(i64), Array<string>], `ParseError(string)> =
+            str::parse("\[\"A\", \"x\"\]");
+        "[a] | [b] | [p]"
+    }"#,
+    prints(r#""[\"A\", \"x\"] | (\"A\", \"x\") | [\"A\", \"x\"]""#);
+    FuseExpect::Jit
+);
+
+// Serializing a user-defined value nested past the data depth limit is refused
+// at write time rather than producing bytes no reader can cast back.
+run!(
+    deep_user_list_refused_by_pack_write,
+    r#"{
+        type L = [`Nil, `Cons(i64, L)];
+        let init: L = `Nil;
+        let t: L = array::fold(array::init(1100, |i| i), init, |acc: L, i: i64| -> L `Cons(i, acc));
+        select pack::write_bytes(t) {
+            error as e => str::contains(#part: "more than 1024 levels deep", "[e]"),
+            _ => false
+        }
+    }"#,
+    prints("true");
+    FuseExpect::Jit
+);
+
+// Abstract values format their payload in composite context both typed and
+// through Any.
+run!(
+    abstract_payload_under_any_prints_in_composite_context,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        let s: Box<string> = Box("hello");
+        let n: Box<u32> = Box(u32:7);
+        let sa: Any = s;
+        let na: Any = n;
+        "[s] == [sa] | [n] == [na]"
+    }"#,
+    prints(r#""Box(\"hello\") == Box(\"hello\") | Box(u32:7) == Box(u32:7)""#);
+    FuseExpect::Jit
+);
+
+// Casting data into a map whose key type has a non-total user Ord builds the
+// map without panicking the sort.
+run!(
+    cast_map_with_non_total_user_ord_does_not_panic,
+    r#"{
+        type W = Abstract<i64>;
+        impl Cast for W {};
+        impl Eq for W { let eq = |a, b| a.0 == b.0 };
+        impl Ord for W {
+            let cmp = |a, b| select ((a.0 * 2654435761 + b.0 * 40503 + a.0 * b.0 * 977) / 13) % 3 {
+                0 => `Less,
+                1 => `Greater,
+                -1 => `Greater,
+                _ => `Equal
+            }
+        };
+        let pairs = array::init(55, |i| (i * 31 + 7, i));
+        let m: Map<i64, i64> = array::fold(pairs, {}, |acc, p| map::insert(acc, p.0, p.1));
+        select cast<Map<W, i64>>(m) {
+            error as _ => true,
+            v => map::len(v) > 0
+        }
+    }"#,
+    prints("true");
+    FuseExpect::Jit
+);

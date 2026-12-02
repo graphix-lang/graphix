@@ -1363,9 +1363,9 @@ impl Type {
             return Some(anyhow::anyhow!(
                 "a {name} call over {} narrows only its self argument, and \
                  {name}::{} takes `self` beyond it, in another parameter, a \
-                 variable's bound, or under a function parameter or a writable \
-                 reference in its result: select on the value and make the call for \
-                 each member",
+                 variable's bound, or under a function parameter, a writable \
+                 reference, or an abstract type's parameter in its result: select on \
+                 the value and make the call for each member",
                 Brief(t),
                 m.name
             ));

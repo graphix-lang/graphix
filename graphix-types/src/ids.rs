@@ -19,18 +19,11 @@ const MINT_LIMIT: u64 = 1 << 63;
 
 /// The one write an identity key hashes to. Minted ids share their high
 /// bits and addresses their high and low bits, which a hash table's tag
-/// and bucket index read: the multiply spreads them over both.
-// CR claude for claude: [perf/low] A multiply carries entropy only upward. For a
-// 16-byte-aligned address the product's low 4 bits are always 0, so AddrHasher's hash
-// only ever starts an AddrMap/AddrSet probe on every 16th slot (64 distinct starts for
-// 1024 keys at mask 1023). The doc's claim that the multiply spreads the bits over the
-// bucket index is false for addresses, and address_keys_spread_over_the_tag checks only
-// the tag. Fold the high half down after the multiply (`let m = n.wrapping_mul(K); m ^
-// (m >> 32)`): the top 7 tag bits are unchanged and the low bits take the high entropy.
-// Pin the low bits in the test as well. probe:
-// design/review-2026-11-16/repro/t-expr-core-mix-low-bits.py (t-expr-core-02)
+/// and bucket index read: the multiply spreads them upward and the xor
+/// fold carries high entropy back into the low bucket bits.
 pub const fn mix(n: u64) -> u64 {
-    n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let m = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    m ^ (m >> 32)
 }
 
 /// The hasher of a map keyed by an address: one [`mix`]ed write.
@@ -349,15 +342,19 @@ mod tests {
     }
 
     /// Heap addresses share their high bits and their aligned low bits:
-    /// an address key's hash spreads them over the 7 top bits a hash
-    /// table's tag reads.
+    /// an address key's hash spreads them over both the 7 top tag bits
+    /// and the low bucket-index bits.
     #[test]
     fn address_keys_spread_over_the_tag() {
         use std::hash::BuildHasher;
         let build = std::hash::BuildHasherDefault::<super::AddrHasher>::default();
-        let tags: std::collections::HashSet<u64> = (0..1024usize)
-            .map(|i| build.hash_one(0x5555_5555_0000 + i * 48) >> 57)
-            .collect();
+        let hashes: Vec<u64> =
+            (0..1024usize).map(|i| build.hash_one(0x5555_5555_0000 + i * 48)).collect();
+        let tags: std::collections::HashSet<u64> =
+            hashes.iter().map(|h| h >> 57).collect();
         assert!(tags.len() > 100, "{} tags", tags.len());
+        let buckets: std::collections::HashSet<u64> =
+            hashes.iter().map(|h| h & 1023).collect();
+        assert!(buckets.len() > 500, "{} buckets", buckets.len());
     }
 }

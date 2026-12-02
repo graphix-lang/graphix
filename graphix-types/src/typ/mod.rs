@@ -38,7 +38,8 @@ use triomphe::Arc;
 pub mod bounds;
 mod cast;
 pub use cast::{
-    CastInput, Indiscernible, IsAFlags, Open, ShallowScrutinee, Unnamed, numbers_ordered,
+    CastInput, Indiscernible, IsAFlags, MAX_DATA_DEPTH, Open, ShallowScrutinee, Unnamed,
+    numbers_ordered,
 };
 mod contains;
 pub(crate) use contains::find_impl;
@@ -3759,6 +3760,7 @@ impl Type {
                             scope: scope.clone(),
                             name: name.clone(),
                             canonical_scope: canonical_scope.clone(),
+                            canonical_name: env.canonical_typedef_name(&resolved, name),
                         });
                     }
                 }
@@ -3922,9 +3924,15 @@ impl Type {
         ensure_sufficient(|| match self {
             Type::Ref(tr) => {
                 if let (Some(pos), Some(ori)) = (tr.pos, &tr.ori) {
-                    let canonical_scope = match tr.resolve_pure(env) {
-                        Some(r) => r.canonical_scope.clone(),
-                        None => fallback_scope.clone(),
+                    let (canonical_scope, canonical_name) = match tr.resolve_peek(env) {
+                        Some(r) => (
+                            r.canonical_scope.clone(),
+                            env.canonical_typedef_name(&r, &tr.name),
+                        ),
+                        None => (
+                            fallback_scope.clone(),
+                            Path::basename(&tr.name.0).unwrap_or(&tr.name.0).into(),
+                        ),
                     };
                     env.push_type_ref(crate::ide::TypeRefSite {
                         pos,
@@ -3932,6 +3940,7 @@ impl Type {
                         scope: tr.scope.clone(),
                         name: tr.name.clone(),
                         canonical_scope,
+                        canonical_name,
                     });
                 }
                 for p in tr.params.iter() {

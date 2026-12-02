@@ -52,6 +52,11 @@ pub struct SourcePosition {
     pub column: i32,
 }
 
+impl SourcePosition {
+    /// Sentinel for a synthetic or unwritten position (line 0, column 0).
+    pub const NOWHERE: Self = Self { line: 0, column: 0 };
+}
+
 impl Default for SourcePosition {
     fn default() -> Self {
         SourcePosition { line: 1, column: 1 }

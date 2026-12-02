@@ -1,20 +1,16 @@
-//! IDE/LSP side-channels: write-only sinks the compiler fills while
-//! `Env.ide` holds one (an LSP-style check), drained at the compile
-//! boundary into the check result; a few recorders run under any
-//! [`IdeMode::Lsp`]. Nothing here is read by the compiler itself.
-//! [`Ide`] owns all of them, shared via `Env.ide`.
+//! IDE/LSP side-channels and compile-task warning buffers.
+//!
+//! [`IdeMode::Lsp`] carries the editor's write-only sinks (drained at the
+//! compile boundary into the check result) and also steers editor-only
+//! compile behavior (treating unknown builtins as warnings instead of
+//! errors, and redirecting lowered seq cells through [`Ide::lowered`]).
+//! [`IdeMode::Warnings`] buffers warnings for any parallel compile task,
+//! editor or not, so they emit in program order on join. [`Ide`] owns the
+//! sinks, shared via `Env.ide`.
 
-// CR claude for claude: [doc-drift/low] The module doc says nothing here is read by the
-// compiler, but the compiler reads it. `IdeMode::is_lsp` decides whether an unknown
-// builtin is refused or warned and compiled as `UnknownBuiltIn` (`node::lambda`).
-// `Env::push_reference` reads `Ide::lowered` to redirect a lowered name, and drops the
-// reference when the sink has no note for it. `IdeMode::Warnings` is the held-warning
-// buffer of every compile task, editor or not. Reword the doc to say what the module
-// holds: the editor's sinks, the mode that changes how an editor compile treats unknown
-// builtins, and a compile task's held warnings. Found by reading; not run. (t-misc-02)
 use crate::{
     BindId, SourcePosition,
-    env::{Arenas, Bind},
+    env::{Arenas, Bind, TypeDef},
     expr::{ModPath, Origin, WrittenPath},
     typ::{TVar, Type},
 };
@@ -89,6 +85,14 @@ pub struct ModuleRefSite {
     pub segments: Option<WrittenPath>,
 }
 
+impl ModuleRefSite {
+    /// The written source position of this reference, or `None` for a
+    /// synthetic wrapper module with no written name ([`SourcePosition::NOWHERE`]).
+    pub fn written_pos(&self) -> Option<SourcePosition> {
+        (self.pos != SourcePosition::NOWHERE).then_some(self.pos)
+    }
+}
+
 /// The compiler compiled the `Expr` spanning `[pos, end)` in `scope`:
 /// the module the expression stands in, not one it opens.
 #[derive(Debug, Clone)]
@@ -112,6 +116,9 @@ pub struct TypeRefSite {
     pub name: ModPath,
     /// Canonical scope of the typedef the reference resolved to.
     pub canonical_scope: ModPath,
+    /// Canonical name of the typedef the reference resolved to (differs from
+    /// `name`'s basename when reached through a `use ... as ...` rename).
+    pub canonical_name: CompactString,
 }
 
 /// A field selected from a struct (`s.f`): where the field's name
@@ -142,6 +149,18 @@ pub struct SigImplLink {
     pub name: CompactString,
     pub sig_id: BindId,
     pub impl_id: BindId,
+}
+
+/// Links a `.gxi` `type T` declaration to its `type T = …`
+/// implementation in the paired `.gx`.
+#[derive(Debug, Clone)]
+pub struct TypeSigImplLink {
+    pub scope: ModPath,
+    pub name: CompactString,
+    pub sig_pos: SourcePosition,
+    pub sig_ori: Arc<Origin>,
+    pub impl_pos: SourcePosition,
+    pub impl_ori: Arc<Origin>,
 }
 
 /// One checked expression's type: the node's written span and its type
@@ -258,6 +277,9 @@ pub struct Ide {
     /// short-lived ones (lambda parameters, block lets, pattern binds)
     /// the env has dropped by the time tooling asks.
     pub binds: GPooled<Vec<Bind>>,
+    /// Every typedef the check declared, in order, including block- and
+    /// function-local ones the env has dropped by the time tooling asks.
+    pub typedefs: GPooled<Vec<(ModPath, CompactString, TypeDef)>>,
     /// Resolved name references (`textDocument/references`,
     /// `textDocument/definition`).
     pub references: GPooled<Vec<ReferenceSite>>,
@@ -276,6 +298,8 @@ pub struct Ide {
     pub warnings: GPooled<Vec<Warning>>,
     /// `val`-sig ↔ `let`-impl bind links.
     pub sig_links: GPooled<Vec<SigImplLink>>,
+    /// `type`-sig ↔ `type`-impl links.
+    pub type_sig_links: GPooled<Vec<TypeSigImplLink>>,
     /// Every checked node's type outside lambda bodies, when the check
     /// asked for them (`record_expr_types`).
     pub expr_types: GPooled<Vec<ExprTypeSite>>,
@@ -290,6 +314,8 @@ impl Ide {
     pub fn new() -> Self {
         static BIND_POOL: LazyLock<Pool<Vec<Bind>>> =
             LazyLock::new(|| Pool::new(64, 65536));
+        static TYPEDEF_POOL: LazyLock<Pool<Vec<(ModPath, CompactString, TypeDef)>>> =
+            LazyLock::new(|| Pool::new(64, 4096));
         static REFERENCE_SITE_POOL: LazyLock<Pool<Vec<ReferenceSite>>> =
             LazyLock::new(|| Pool::new(64, 65536));
         static MODULE_REF_SITE_POOL: LazyLock<Pool<Vec<ModuleRefSite>>> =
@@ -306,6 +332,8 @@ impl Ide {
             LazyLock::new(|| Pool::new(64, 4096));
         static SIG_LINK_POOL: LazyLock<Pool<Vec<SigImplLink>>> =
             LazyLock::new(|| Pool::new(32, 4096));
+        static TYPE_SIG_LINK_POOL: LazyLock<Pool<Vec<TypeSigImplLink>>> =
+            LazyLock::new(|| Pool::new(32, 4096));
         static EXPR_TYPE_SITE_POOL: LazyLock<Pool<Vec<ExprTypeSite>>> =
             LazyLock::new(|| Pool::new(32, 65536));
         static HELD_SPAN_POOL: LazyLock<Pool<Vec<HeldSpan>>> =
@@ -313,6 +341,7 @@ impl Ide {
         Self {
             arenas: Arenas::default(),
             binds: BIND_POOL.take(),
+            typedefs: TYPEDEF_POOL.take(),
             references: REFERENCE_SITE_POOL.take(),
             module_references: MODULE_REF_SITE_POOL.take(),
             scope_map: SCOPE_MAP_ENTRY_POOL.take(),
@@ -321,6 +350,7 @@ impl Ide {
             field_refs: FIELD_REF_SITE_POOL.take(),
             warnings: WARNING_POOL.take(),
             sig_links: SIG_LINK_POOL.take(),
+            type_sig_links: TYPE_SIG_LINK_POOL.take(),
             expr_types: EXPR_TYPE_SITE_POOL.take(),
             lowered: AHashMap::default(),
             held: HELD_SPAN_POOL.take(),
@@ -332,6 +362,7 @@ impl Ide {
         let Self {
             arenas,
             binds,
+            typedefs,
             references,
             module_references,
             scope_map,
@@ -340,12 +371,14 @@ impl Ide {
             field_refs,
             warnings,
             sig_links,
+            type_sig_links,
             expr_types,
             lowered,
             held,
         } = other;
         self.arenas.join(arenas);
         self.binds.append(binds);
+        self.typedefs.append(typedefs);
         self.references.append(references);
         self.module_references.append(module_references);
         self.scope_map.append(scope_map);
@@ -355,6 +388,7 @@ impl Ide {
         self.field_refs.append(field_refs);
         self.warnings.append(warnings);
         self.sig_links.append(sig_links);
+        self.type_sig_links.append(type_sig_links);
         self.expr_types.append(expr_types);
         for (cell, l) in lowered.drain() {
             merge_lowered(&mut self.lowered, cell, l)

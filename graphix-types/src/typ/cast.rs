@@ -19,8 +19,7 @@ use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use enumflags2::{BitFlags, bitflags, make_bitflags};
-use immutable_chunkmap::map::Map;
-use netidx_value::{Typ, ValArray, Value};
+use netidx_value::{Map, Typ, ValArray, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -266,8 +265,6 @@ enum Holds {
 
 impl Holds {
     const KEEPING: [Holds; 3] = [Holds::Exactly, Holds::Rounded, Holds::Partly];
-    const ALL: [Holds; 4] =
-        [Holds::Exactly, Holds::Rounded, Holds::Partly, Holds::Overflowed];
 }
 
 /// Which side of the line between integers and reals a number is on.
@@ -702,11 +699,14 @@ impl Type {
         self.check_cast_int(env, &mut Verdicts::new())
     }
 
-    /// Whether a part of this type reads a number exactly: an integer or
-    /// a decimal, or an abstract type, whose `Cast` reads what it likes.
+    /// Whether a part of this type reads a number exactly: an integer, a
+    /// decimal, or a duration, or an abstract type, whose `Cast` reads what
+    /// it likes.
     pub fn holds_exact_number(&self, env: &Env) -> bool {
         self.holds(env, &mut Verdicts::new(), &|t| match t {
-            Type::Primitive(p) => Some(p.intersects(Typ::integer() | Typ::Decimal)),
+            Type::Primitive(p) => {
+                Some(p.intersects(Typ::integer() | Typ::Decimal | Typ::Duration))
+            }
             Type::Abstract { .. } => Some(true),
             _ => None,
         })
@@ -960,26 +960,16 @@ impl Type {
                 },
                 Type::Ref(tr) => seen.search_once(self, |seen| {
                     seen.looked_up = true;
-                    // CR claude for claude: [perf/medium] The typedef is expanded here
-                    // before `decide_once` looks its definition up, so a reference to a
-                    // definition already being decided or decided pays a walk of the
-                    // whole body for nothing. A union of N structs that each name the
-                    // union is expanded N times in one walk: the check of 500 calls
-                    // passing such a value takes 0.8 s, 2.5 s and 9.1 s at 150, 300 and
-                    // 600 variants, and the samples sit in `replace_tvars` under this
-                    // lookup. Compute `shape`, call `decide_once`, and look the
-                    // definition up inside its closure. probe:
-                    // design/review-2026-11-16/repro/c-callsite-unread-walk-per-call.sh
-                    // (c-callsite-06)
-                    let Ok(t) = self.lookup_ref(env) else { return false };
+                    let Some(resolved) = tr.resolve_in(env) else { return false };
+                    if tr.params.len() != resolved.params().len() {
+                        return false;
+                    }
                     let shape =
                         tr.params.iter().map(|p| p.holds(env, seen, leaf)).collect();
-                    match tr.def_key() {
-                        None => t.holds(env, seen, leaf),
-                        Some(k) => decide_once(seen, (k, shape), false, |seen| {
-                            t.holds(env, seen, leaf)
-                        }),
-                    }
+                    decide_once(seen, (resolved.def_key(), shape), false, |seen| {
+                        let Ok(t) = self.lookup_ref(env) else { return false };
+                        t.holds(env, seen, leaf)
+                    })
                 }),
                 t => seen.search_once(t, |seen| {
                     let mut r = false;
@@ -1068,7 +1058,7 @@ impl Type {
                 Err(self.cast_fail("a reference can't be read from data", v))
             }
             Type::Primitive(s) => {
-                if !s.intersects(Typ::integer() | Typ::Decimal)
+                if !s.intersects(Typ::integer() | Typ::Decimal | Typ::Duration)
                     && let Some(f) = cx.float_of(v)
                 {
                     let c = self.cast_inner(env, cx, src, &f)?;
@@ -1314,7 +1304,7 @@ impl Type {
                             return Ok(None);
                         }
                         let n = out.len();
-                        let map = Map::from_iter(out.drain(..));
+                        let map = map_from_entries(out.drain(..));
                         match map.len() == n {
                             true => Ok(Some(Value::Map(map))),
                             false => Err(self.cast_fail("two keys cast to one key", v)),
@@ -1340,7 +1330,7 @@ impl Type {
                             }
                         }
                         let n = out.len();
-                        let map = Map::from_iter(out.drain(..));
+                        let map = map_from_entries(out.drain(..));
                         match map.len() == n {
                             true => Ok(Some(Value::Map(map))),
                             false => Err(self.cast_fail("two keys cast to one key", v)),
@@ -1668,6 +1658,8 @@ impl Type {
         ts: &[Type],
         array: bool,
     ) -> Cast {
+        #[cfg(test)]
+        CAST_MEMBERS.with(|n| n.set(n.get() + 1));
         let own = match rep::kind(v) {
             None => own_class(v),
             Some(_) => BitFlags::empty(),
@@ -1720,24 +1712,22 @@ impl Type {
             Ok(r) => return Ok(r),
             Err(e) => deepest(&mut refused, e),
         }
-        // a member whose tag the value carries is its reading, whatever a
-        // tagless reading of an earlier member says
+        // a member whose tag the value carries is tried first; on refusal
+        // fall through so a member the value already inhabits can still read it
         let tagged: SmallVec<[&Type; 4]> =
             ts().filter(|t| carries_tag(env, t, v)).collect();
-        // CR claude for claude: [bug/medium] When unmarked data starts with a string
-        // that is a member's tag and has that member's arity, the tagged member is the
-        // only reading tried: if its payload does not fit, the cast fails without
-        // trying a member the value already inhabits. `["A", "x"]` cast to `` [`A(i64),
-        // Array<string>] `` from `Any`, by `str::parse` or as a subscriber reads it is
-        // an `InvalidCast` though it is an `Array<string>`, and beside `(string,
-        // string)` it fails where `["B", "x"]` reads as the tuple. The tag gives its
-        // member priority, not the only say: on a refusal fall through to the tiers
-        // below and return the tagged refusal only if none reads the value. probe:
-        // design/review-2026-11-16/repro/t-cast-tagged-data-no-fallback.gx (t-cast-03)
+        let mut tagged_refused = None;
         if !tagged.is_empty() {
-            return self
-                .tier(env, cx, src, v, &[&tagged], true, &Holds::ALL)
-                .map_err(|e| e.expect("a tagged member was tried"));
+            match self.tier(env, cx, src, v, &[&tagged], true, &Holds::KEEPING) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    if e.as_ref().is_some_and(|e| e.depth() == 0) {
+                        tagged_refused = e;
+                    } else {
+                        deepest(&mut refused, e);
+                    }
+                }
+            }
         }
         // a writer wrote the tuple or the struct the data reads back as
         let rank = |t: &Type| match (v, rep_head(env, t).as_deref()) {
@@ -1757,6 +1747,9 @@ impl Type {
         };
         let mut groups: [SmallVec<[&Type; 4]>; 5] = Default::default();
         for t in ts() {
+            if tagged.iter().any(|u| std::ptr::eq(*u, t)) {
+                continue;
+            }
             let g = match rank(t) {
                 Some(r) => r,
                 None if in_own_class(env, t, v) => 2,
@@ -1774,7 +1767,7 @@ impl Type {
         }
         let none = SmallVec::new();
         let arrays = if converts { &arrays } else { &none };
-        let last = [arrays, &tuples, &structs, &own, &as_parsed, &rest];
+        let last = [&tagged, arrays, &tuples, &structs, &own, &as_parsed, &rest];
         if cx.overflow_refused {
             match self.tier(env, cx, src, v, &last, true, &[Holds::Overflowed]) {
                 Ok(r) => return Ok(r),
@@ -1783,7 +1776,10 @@ impl Type {
         }
         match refused {
             Some(e) if e.depth() > 0 => Err(e),
-            _ => Err(self.cast_fail("no member admits it", v)),
+            _ => match tagged_refused {
+                Some(e) => Err(e),
+                None => Err(self.cast_fail("no member admits it", v)),
+            },
         }
     }
 
@@ -1860,16 +1856,6 @@ impl Type {
     pub fn try_cast_value(&self, env: &Env, v: Value) -> Result<Value, Value> {
         self.cast_with(env, None, v, CastInput::Data, true, Unnamed::Refused)
     }
-
-    // CR claude for claude: [dead/low] Nothing calls this in either repository:
-    // `TypeCast::update` and the fused cast site call `cast_with`.
-    // design/distinct_composite_forms.md still says both engines' casts call it, and
-    // design/strict_fusion.md and design/tvar_constraints.md cite it. Delete it, move
-    // its sentence on what a static source decides to `cast_with`, and point the three
-    // docs there. Found by reading; not run. (t-cast-10)
-    // 2026-11-19 claude: On bounds-spike cast_from is deleted (it had no caller) and
-    // its sentence on what a static source decides is now in cast_with's doc, where
-    // this CR moved. Left: the three design docs that cite cast_from.
 
     /// A cast with its input format and static map-key check decision.
     /// `check_keys` may be false only when the target contains neither Any
@@ -3745,6 +3731,7 @@ fn convert_text(
         (Value::Array(_) | Value::Map(_), Typ::Map | Typ::Array) => v.cast(t),
         (Value::String(s), t) => parse(s, t, scalar),
         (_, Typ::String) => printed(&v),
+        (Value::Decimal(d), Typ::Duration) => decimal_duration(**d),
         (_, Typ::DateTime | Typ::Duration) if Typ::get(&v).is_number() => v.cast(t),
         (_, t) if t.is_integer() && counts(&v) => integer(&v, t),
         (Value::Decimal(d), Typ::F64) => {
@@ -3756,6 +3743,36 @@ fn convert_text(
         (Value::F32(_) | Value::F64(_), Typ::Decimal) => float_decimal(&v),
         (_, t) if t.is_number() && counts(&v) => v.cast(t),
         _ => None,
+    }
+}
+
+/// A non-negative decimal count of seconds as a `Duration` without rounding
+/// through `f64`, dropping any sub-nanosecond digits.
+fn decimal_duration(d: rust_decimal::Decimal) -> Option<Value> {
+    use rust_decimal::{Decimal, prelude::ToPrimitive};
+    if d.is_zero() {
+        return Some(Value::Duration(Arc::new(std::time::Duration::ZERO)));
+    }
+    if d.is_sign_negative() {
+        return None;
+    }
+    let secs = d.trunc().to_u64()?;
+    let nanos = (d.fract() * Decimal::from(1_000_000_000u32)).trunc().to_u32()?;
+    Some(Value::Duration(Arc::new(std::time::Duration::new(secs, nanos))))
+}
+
+/// Build a `netidx_value::Map` from `(k, v)` pairs, inserting pair-by-pair
+/// while user `Ord` hooks are active so a non-total comparator cannot panic
+/// the bulk sort.
+fn map_from_entries(entries: impl IntoIterator<Item = (Value, Value)>) -> Map {
+    if abstract_value::value_hooks_loaned() {
+        let mut map = Map::default();
+        for (k, v) in entries {
+            map.insert_cow(k, v);
+        }
+        map
+    } else {
+        Map::from_iter(entries)
     }
 }
 
@@ -3881,6 +3898,11 @@ fn holds_exactly(v: &Value, parsed: Option<&Value>, c: &Value) -> bool {
         (Value::Bool(b), c) if Typ::get(c).is_number() => {
             holds_exactly(&Value::U8(*b as u8), None, c)
         }
+        (Value::Decimal(d), Value::Duration(dur)) => {
+            rust_decimal::Decimal::from(dur.as_secs())
+                .checked_add(rust_decimal::Decimal::new(dur.subsec_nanos() as i64, 9))
+                .is_some_and(|exact| exact == **d)
+        }
         (v, c) => convert(c.clone(), Typ::get(v)).as_ref() == Some(v),
     }
 }
@@ -3951,6 +3973,7 @@ thread_local! {
     static SHAPE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOLDS_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITTEN_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CAST_MEMBERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `s` read as a value literal.
@@ -4090,7 +4113,7 @@ fn map_refs(
                     && let Some(rep) = reference_rep(env, *id, params, CoreTrait::Eq) =>
             {
                 let payload = map_refs(env, holds, &rep, &g.payload, f);
-                abstract_value::wrap(*id, g.name.clone(), g.params.clone(), payload)
+                g.with_payload(payload)
             }
             (_, v) => v.clone(),
         }
@@ -4113,12 +4136,7 @@ fn map_any_refs(
                 return None;
             }
             let payload = map_refs(env, holds, &rep, &g.payload, f);
-            return Some(abstract_value::wrap(
-                g.id,
-                g.name.clone(),
-                g.params.clone(),
-                payload,
-            ));
+            return Some(g.with_payload(payload));
         }
         rep::map_parts(v, &mut |v| Ok::<_, Infallible>(map_any_refs(env, holds, v, f)))
             .unwrap_or_else(|never| match never {})
@@ -4158,10 +4176,7 @@ pub(crate) mod tests {
     use ahash::AHashMap;
     use arcstr::literal;
     use netidx_value::Value;
-    use std::{
-        borrow::Cow,
-        time::{Duration, Instant},
-    };
+    use std::{borrow::Cow, time::Duration};
     use triomphe::Arc;
 
     /// An env holding the typedefs `defs` at the root, and `t` there.
@@ -4248,17 +4263,10 @@ pub(crate) mod tests {
         let (env, scrutinee) = typed(&defs, "T0");
         let pred = parse_type("(T1, T1)").unwrap().scope_refs(&ModPath::root());
         pred.seed_refs(&env);
-        let started = Instant::now();
+        super::SHAPE_STEPS.with(|s| s.set(0));
         pred.shallow_discriminant(&env, &scrutinee);
-        // CR claude for claude: [test-gap/low] This pin and
-        // `failing_union_read_is_linear` assert a wall-clock bound inside the library's
-        // shared test binary: under the gate's load two seconds can pass with nothing
-        // wrong, and what the bound proves depends on the machine. The pins beside them
-        // count work. Assert on `SHAPE_STEPS` here, as
-        // `shallow_discriminant_walks_a_shared_dag_once` does, and give the union read
-        // a `#[cfg(test)]` counter of `cast_member` calls. Found by reading; not run.
-        // (t-cast-11)
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let steps = super::SHAPE_STEPS.with(|s| s.get());
+        assert!(steps <= 16 * depth, "{steps} steps over depth {depth}");
     }
 
     /// `type O<'a> = ['a, null]` and, to `n`, `type Oi = Array<O<Array<..
@@ -4574,10 +4582,11 @@ pub(crate) mod tests {
         for _ in 0..22 {
             v = Value::Array([v, Value::I64(1)].into_iter().collect());
         }
-        let started = Instant::now();
+        super::CAST_MEMBERS.with(|n| n.set(0));
         let r = j.cast_value(&env, v);
+        let calls = super::CAST_MEMBERS.with(|n| n.get());
         assert!(format!("{r}").contains("no member admits it"), "{r}");
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(calls <= 128, "{calls} cast_member calls for depth 22");
     }
 
     /// Struct data as a text format hands it over: `[name, value]` pairs.
@@ -4679,5 +4688,68 @@ pub(crate) mod tests {
         let (env, t) = typed(&[], "[`A(i64), `B]");
         let e = read(&env, &t, Value::from("x"), Unnamed::Refused).unwrap_err();
         assert!(e.ends_with("no member admits it"), "{e}");
+    }
+
+    #[test]
+    fn decimal_casts_to_duration_exactly() {
+        let (env, dur_t) = typed(&[], "duration");
+        assert!(dur_t.holds_exact_number(&env));
+        let text_exact = CastInput::Text { exact_floats: true };
+        let exact = |s: &str| {
+            let d: rust_decimal::Decimal = s.parse().unwrap();
+            dur_t.cast_with(
+                &env,
+                None,
+                Value::Decimal(Arc::new(d)),
+                text_exact,
+                true,
+                Unnamed::Refused,
+            )
+        };
+        assert_eq!(exact("0.0"), Ok(Value::Duration(Arc::new(Duration::ZERO))));
+        assert_eq!(
+            exact("1.000000001"),
+            Ok(Value::Duration(Arc::new(Duration::new(1, 1))))
+        );
+        assert_eq!(
+            exact("18446744073709551615.999999999"),
+            Ok(Value::Duration(Arc::new(Duration::new(u64::MAX, 999_999_999))))
+        );
+        assert!(exact("-1.0").is_err());
+        assert!(exact("18446744073709551616.0").is_err());
+        // union `[duration, decimal]` keeps a decimal as decimal rather than converting
+        let (env, both) = typed(&[], "[duration, decimal]");
+        let d = Value::Decimal(Arc::new("3.5".parse().unwrap()));
+        assert_eq!(
+            both.cast_with(&env, None, d.clone(), text_exact, true, Unnamed::Refused),
+            Ok(d)
+        );
+        // union `[duration, string]` reads exact decimal seconds as duration
+        let (env, dur_or_str) = typed(&[], "[duration, string]");
+        let d = Value::Decimal(Arc::new("90.000000123".parse().unwrap()));
+        assert_eq!(
+            dur_or_str.cast_with(&env, None, d, text_exact, true, Unnamed::Refused),
+            Ok(Value::Duration(Arc::new(Duration::new(90, 123))))
+        );
+    }
+
+    #[test]
+    fn unmarked_data_starting_with_a_tag_falls_back_when_payload_misses() {
+        let arr =
+            Value::Array([Value::from("A"), Value::from("x")].into_iter().collect());
+        let (env, u_arr) = typed(&[], "[`A(i64), Array<string>]");
+        assert_eq!(read(&env, &u_arr, arr.clone(), Unnamed::Refused), Ok(arr.clone()));
+        let (env, u_tup) = typed(&[], "[`A(i64), (string, string)]");
+        let expected_tup = crate::rep::tuple([Value::from("A"), Value::from("x")]);
+        assert_eq!(read(&env, &u_tup, arr.clone(), Unnamed::Refused), Ok(expected_tup));
+        // when the payload fits, the tagged variant still has priority
+        let fits = Value::Array([Value::from("A"), Value::I64(7)].into_iter().collect());
+        let (env, u_any) = typed(&[], "[`A(i64), Array<Any>]");
+        let expected_var = crate::rep::make_variant(literal!("A"), [Value::I64(7)]);
+        assert_eq!(read(&env, &u_any, fits, Unnamed::Refused), Ok(expected_var));
+        // when no other member reads it, the tagged refusal surfaces
+        let (env, u_only) = typed(&[], "[`A(i64), `B(bool)]");
+        let err = read(&env, &u_only, arr, Unnamed::Refused).unwrap_err();
+        assert!(err.contains(r#"can't cast "x" to i64"#), "{err}");
     }
 }

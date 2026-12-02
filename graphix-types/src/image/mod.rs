@@ -402,6 +402,9 @@ pub struct ImageDecoder {
     image: Bytes,
     /// Every definition's offset by ordinal, from the trailer.
     offsets: Vec<u64>,
+    /// Distinct valid definition offsets in ascending order, bounding each
+    /// definition's byte extent inside [`decode_at`].
+    sorted_offsets: Vec<usize>,
     objects: Vec<Option<Obj>>,
     /// How many slots hold an object.
     built: usize,
@@ -471,10 +474,17 @@ impl ImageDecoder {
             expr: reserve(ExprId::reserve(counts.expr))?,
             tvar: reserve(TVarId::reserve(counts.tvar))?,
         };
+        let mut sorted_offsets: Vec<usize> = offsets
+            .iter()
+            .filter_map(|&at| usize::try_from(at).ok().filter(|&at| at < image.len()))
+            .collect();
+        sorted_offsets.sort_unstable();
+        sorted_offsets.dedup();
         Ok(ImageDecoder {
             image,
             objects: offsets.iter().map(|_| None).collect(),
             offsets,
+            sorted_offsets,
             built: 0,
             active: AHashMap::new(),
             defining: Vec::new(),
@@ -853,8 +863,10 @@ pub fn flags_encode(
 }
 
 /// A count an image declares for what follows it: at most the bytes
-/// left, each counted item taking at least one, so a corrupt count fails
-/// the read instead of sizing an allocation.
+/// left in `buf` (each counted item taking at least one). Inside a
+/// definition `buf` is bounded to that definition's extent; in the image
+/// body it spans the remaining body, so callers sizing a preallocation
+/// from the count should cap it with [`prealloc`].
 #[doc(hidden)]
 // CR claude for claude: [risk/low] The bound here is the bytes left in `buf`. Inside a
 // definition, `buf` is `&image[at..]` (`decode_at`), so that is the rest of the whole
@@ -867,12 +879,26 @@ pub fn flags_encode(
 // constant, as `record_decode` and `shared_map::node_decode` already do), or have
 // `count_decode` take the item's minimum encoded size, and correct the doc. Found by
 // reading; not run. (t-image-02)
+// 2026-12-02 claude: Bounded `decode_at` to each definition's exact byte extent, added
+// `image::prealloc`, capped `shared_map::node_decode`, and updated `count_decode`'s doc;
+// waiting on `graphix-compiler` callers (`DefTable::image_decode`,
+// `CallSite::image_decode`, `decode_nodes`) to cap their `with_capacity(n)` with
+// `image::prealloc(n)` before closing.
 pub fn count_decode(buf: &mut impl Buf) -> Result<usize, PackError> {
     let n = decode_varint(buf)? as usize;
     if n > buf.remaining() {
         return Err(PackError::TooBig);
     }
     Ok(n)
+}
+
+/// Cap a decoded count for `with_capacity` preallocation so a corrupt
+/// count inside a large buffer cannot over-allocate before item decoding
+/// fails.
+#[doc(hidden)]
+pub const fn prealloc(n: usize) -> usize {
+    const MAX: usize = 1024;
+    if n < MAX { n } else { MAX }
 }
 
 #[doc(hidden)]
@@ -1085,23 +1111,27 @@ pub fn decode_at<T>(
     ord: u32,
     full: impl FnOnce(&mut &[u8]) -> Result<T, PackError>,
 ) -> Result<T, PackError> {
-    let (image, at, prev, mark) = decoding(|d| {
+    let (image, at, end, prev, mark) = decoding(|d| {
         let at = d
             .offsets
             .get(ord as usize)
             .and_then(|at| usize::try_from(*at).ok())
             .filter(|at| *at < d.image.len())?;
+        let end = match d.sorted_offsets.partition_point(|&p| p <= at) {
+            i if i < d.sorted_offsets.len() => d.sorted_offsets[i],
+            _ => d.image.len(),
+        };
         let built = d.built;
         if d.active.get(&ord) == Some(&built) {
             return None;
         }
         let prev = d.active.insert(ord, built);
         d.defining.push(ord);
-        Some((d.image.clone(), at, prev, d.entered.len()))
+        Some((d.image.clone(), at, end, prev, d.entered.len()))
     })
     .flatten()
     .ok_or(PackError::InvalidFormat)?;
-    let r = crate::stack::ensure_sufficient(|| full(&mut &image[at..]));
+    let r = crate::stack::ensure_sufficient(|| full(&mut &image[at..end]));
     decoding(|d| {
         d.defining.pop();
         match prev {
@@ -2379,5 +2409,64 @@ mod decode_tests {
                 "a retry took a half-built object"
             );
         }
+    }
+
+    /// `Env::encoded_len` matches `Env::encode` byte-for-byte even when
+    /// `package_roots` is non-empty and ordinals sit right on a varint width
+    /// boundary (127 -> 128).
+    #[test]
+    fn env_encoded_len_is_exact_across_varint_boundary() {
+        let mut env = crate::env::Env::default();
+        env.package_roots.insert(literal!("pkg"));
+        env.poly_binds.insert(crate::BindId::new());
+        let mut enc = ImageEncoder::new();
+        // burn ordinals 0..127 so the next new ordinal crosses 127 -> 128
+        EncodeImage::with(&mut enc, || {
+            let mut sink = ImageBuf::with_capacity(0);
+            for i in 0..127u32 {
+                let p = crate::expr::ModPath::from([format!("pad{i}").as_str()]);
+                p.encode(&mut sink).unwrap();
+            }
+        });
+        let measured = EncodeImage::with(&mut enc, || env.encoded_len());
+        let mut buf = EncodeImage::with(&mut enc, || {
+            let mut buf = ImageBuf::with_capacity(0);
+            env.encode(&mut buf).unwrap();
+            buf
+        });
+        assert_eq!(buf.len(), measured);
+        let offsets = enc.finish(&mut buf);
+        let image = buf.freeze();
+        let mut dec = ImageDecoder::new(enc.counts(), image.clone(), offsets).unwrap();
+        let back = DecodeImage::with(&mut dec, || {
+            crate::env::Env::decode(&mut &image[..measured])
+        })
+        .unwrap();
+        assert!(back.package_roots.contains("pkg"));
+        assert_eq!(back.poly_binds.len(), 1);
+    }
+
+    /// `decode_at` bounds each definition's slice to its own byte extent, so
+    /// a corrupt count inside an earlier definition cannot claim bytes from
+    /// later definitions.
+    #[test]
+    fn decode_at_bounds_definition_extent() {
+        let mut image = BytesMut::new();
+        // def 0: 2 bytes `[DEF, 0x7f]`, def 1: 200 zero bytes
+        let at0 = image.len() as u64;
+        image.put_u8(DEF);
+        encode_varint(50, &mut image); // claims 50 items inside a 2-byte def
+        let at1 = image.len() as u64;
+        image.put_bytes(0, 200);
+        let image = image.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), image, vec![at0, at1]).unwrap();
+        let res = DecodeImage::with(&mut dec, || {
+            decode_at(0, |sub| {
+                let _tag = u8::decode(sub)?;
+                count_decode(sub)
+            })
+        });
+        assert!(matches!(res, Err(PackError::TooBig)), "{res:?}");
     }
 }

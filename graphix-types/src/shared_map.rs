@@ -195,7 +195,7 @@ where
             }
             let hasher = Hasher::default();
             let node = if leaf {
-                let mut pairs = Vec::with_capacity(n.min(sub.len()));
+                let mut pairs = Vec::with_capacity(image::prealloc(n.min(sub.len())));
                 for _ in 0..n {
                     pairs.push(pair_decode(sub)?);
                 }
@@ -252,6 +252,41 @@ where
 {
     let tree = image::with_slice(buf, |sub| tree_decode(sub, pair_decode))?;
     Map::from_root(tree, Hasher::default()).map_err(|_| PackError::InvalidFormat)
+}
+
+/// Measure and encode a set backed by `Map<K, ()>` (such as `TrackedSet`) in
+/// [`SharedSet`]'s wire format without rebuilding a `Set`, preserving node
+/// identity across `encoded_len` and `encode`.
+pub(crate) fn set_map_len<K: Item>(map: &Map<K, ()>) -> usize {
+    tree_len(map.root())
+}
+
+pub(crate) fn set_map_encode<K: Item + Pack, B: BufMut>(
+    map: &Map<K, ()>,
+    buf: &mut B,
+) -> Result<(), PackError> {
+    tree_encode(map.root(), buf, &mut |k: &K, _: &(), buf| k.encode(buf))
+}
+
+/// Measure and encode a relocated set from its count and key iterator in
+/// [`RelocatedSet`]'s wire format without allocating a temporary `Set`.
+pub(crate) fn relocated_set_len<'a, K: Pack + 'a>(
+    len: usize,
+    iter: impl Iterator<Item = &'a K>,
+) -> usize {
+    netidx_core::pack::varint_len(len as u64) + iter.map(Pack::encoded_len).sum::<usize>()
+}
+
+pub(crate) fn relocated_set_encode<'a, K: Pack + 'a, B: BufMut>(
+    len: usize,
+    iter: impl Iterator<Item = &'a K>,
+    buf: &mut B,
+) -> Result<(), PackError> {
+    encode_varint(len as u64, buf);
+    for k in iter {
+        k.encode(buf)?;
+    }
+    Ok(())
 }
 
 impl<K, V> Pack for SharedMap<K, V>
@@ -335,16 +370,11 @@ where
     K: Hash + Eq + Clone + Pack,
 {
     fn encoded_len(&self) -> usize {
-        let keys: usize = self.0.iter().map(|k| k.encoded_len()).sum();
-        netidx_core::pack::varint_len(self.0.len() as u64) + keys
+        relocated_set_len(self.0.len(), self.0.iter())
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        encode_varint(self.0.len() as u64, buf);
-        for k in self.0.iter() {
-            k.encode(buf)?;
-        }
-        Ok(())
+        relocated_set_encode(self.0.len(), self.0.iter(), buf)
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {

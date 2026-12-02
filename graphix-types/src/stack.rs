@@ -14,18 +14,10 @@ use std::{
 };
 
 /// Stack headroom that must remain before [`ensure_sufficient`]
-/// switches to a fresh segment. It must exceed what one recursion
-/// level consumes between two checks (~420KB for an unoptimized
-/// `expr` parse level).
+/// switches to a fresh segment. It must exceed the stack consumed
+/// between two `ensure_sufficient` checks by the deepest recursive
+/// walk (parser, checker, cast, or node walk).
 #[doc(hidden)]
-// CR claude for claude: [doc-drift/low] The doc justifies this size with the combine
-// grammar's frames (~420KB per unoptimized `expr` parse level, from its `choice`
-// tuples), and that grammar is gone: the parser is hand-written now. The constant must
-// exceed the deepest stack any recursion uses between two `ensure_sufficient` checks.
-// Re-measure that with the current parser, checker and cast walks
-// (graphix-shell/tests/deep_nesting.rs is the probe) and state the invariant with the
-// new number, or with no number, never the stale one. Found by reading; not run.
-// (t-misc-01)
 pub const RED_ZONE: usize = 1024 * 1024;
 
 /// Size of each fresh segment. Segments are mmap'd on entry and
@@ -239,6 +231,28 @@ pub fn record_invocation(jit: bool) {
     }
 }
 
+/// Count one per-activation kernel block allocated against the runtime
+/// whose cycle runs on this thread, charging an activation alongside it.
+#[doc(hidden)]
+pub fn self_block_born() {
+    with_current_control(|c| {
+        let Some(c) = c else { return };
+        c.self_blocks.fetch_add(1, Ordering::Relaxed);
+        c.holds(c.activations.fetch_add(1, Ordering::Relaxed) + 1);
+    });
+}
+
+/// Count one per-activation kernel block freed against the runtime
+/// whose cycle runs on this thread, releasing its activation alongside it.
+#[doc(hidden)]
+pub fn self_block_freed() {
+    with_current_control(|c| {
+        let Some(c) = c else { return };
+        c.self_blocks.fetch_sub(1, Ordering::Relaxed);
+        c.activation_died();
+    });
+}
+
 /// Count `n` per-activation kernel blocks allocated (or freed, negative)
 /// against the runtime whose cycle runs on this thread. A block is born
 /// and freed in one runtime's cycles, so it is released where it was
@@ -251,18 +265,17 @@ pub fn record_invocation(jit: bool) {
 // pass a literal 1 or -1. Take `born: bool` (or split into a born and a freed function)
 // so a count that skips the activation cannot be written. Found by reading; not run.
 // (t-misc-04)
+// 2026-12-02 claude: Added `self_block_born` and `self_block_freed`; waiting on the two
+// `fusion/emit_helpers.rs` callers to migrate before deleting `record_self_blocks`.
 pub fn record_self_blocks(n: i64) {
-    let Some(c) = current_control() else { return };
-    // SAFETY: see `current_control`.
-    let c = unsafe { &*c };
-    c.self_blocks.fetch_add(n, Ordering::Relaxed);
-    // a kernel's per-activation block is an activation
     match n {
-        1 => {
-            activation_born();
-        }
-        -1 => c.activation_died(),
-        _ => (),
+        1 => self_block_born(),
+        -1 => self_block_freed(),
+        n => with_current_control(|c| {
+            if let Some(c) = c {
+                c.self_blocks.fetch_add(n, Ordering::Relaxed);
+            }
+        }),
     }
 }
 
@@ -314,6 +327,13 @@ pub fn with_current_control<T>(f: impl FnOnce(Option<&Control>) -> T) -> T {
 
 /// The running cycle's [`Control`] on this thread; it outlives every
 /// segment the cycle grows.
+///
+/// # Safety (dereferencing the returned pointer)
+///
+/// Every non-null pointer in `CURRENT` was installed by [`with_control`]
+/// for the lifetime of its closure and restored on return or unwind, so
+/// the `Control` outlives every call made on this thread within that
+/// closure, including across grown stack segments.
 fn current_control() -> Option<*const Control> {
     CURRENT.with(|c| Some(c.get()).filter(|p| !p.is_null()))
 }
@@ -746,8 +766,9 @@ impl Control {
         // (x-engine-collections-02)
         if held > self.activation_budget() && self.stop(StopCause::Activations) {
             log::error!(
-                "activation budget ({}) exceeded by a recursion — aborting the runtime \
-                 (raise via GRAPHIX_ACTIVATION_BUDGET or Control::set_activation_budget)",
+                "activation budget ({}) exceeded by live calls, collection slots, or \
+                 kernel blocks — aborting the runtime (raise via \
+                 GRAPHIX_ACTIVATION_BUDGET or Control::set_activation_budget)",
                 self.activation_budget()
             );
         }
@@ -850,22 +871,8 @@ thread_local! {
 }
 
 /// Whether the runtime whose cycle this thread is running is stopping.
-// CR claude for claude: [structure/low] `interrupted`, `current_stack_budget` and
-// `abort_current_control_budget` each read `CURRENT` and dereference it in their own
-// unsafe block, repeating `current_control`. The SAFETY argument is written here and
-// cited as "see `interrupted`", while six other sites cite `current_control`, which
-// carries none. Write the three as `with_current_control(|c|
-// c.is_some_and(Control::interrupted))`, `with_current_control(|c|
-// c.map_or_else(default_budget, Control::stack_budget))` and `with_current_control(|c|
-// c.is_some_and(|c| c.stop(StopCause::Stack)))`. Put the one SAFETY argument on
-// `current_control`. Found by reading; not run. (t-misc-03)
 pub fn interrupted() -> bool {
-    CURRENT.with(|c| {
-        let p = c.get();
-        // SAFETY: `p` is the running runtime's `Control`, which outlives
-        // the cycle; null when no cycle is running.
-        !p.is_null() && unsafe { (*p).interrupted() }
-    })
+    with_current_control(|c| c.is_some_and(Control::interrupted))
 }
 
 /// Runs `f` with `graphix_interrupted` pointed at a runtime's
@@ -880,21 +887,13 @@ pub fn with_control<T>(control: &Control, f: impl FnOnce() -> T) -> T {
 /// The stack budget of the runtime whose cycle this thread is running;
 /// the default budget outside a cycle.
 pub(crate) fn current_stack_budget() -> usize {
-    CURRENT.with(|c| {
-        let p = c.get();
-        // SAFETY: see `interrupted`.
-        if p.is_null() { default_budget() } else { unsafe { (*p).stack_budget() } }
-    })
+    with_current_control(|c| c.map_or_else(default_budget, Control::stack_budget))
 }
 
 /// Abort the running cycle's runtime by its stack budget; whether this
 /// call stopped it (false with no runtime on this thread).
 pub(crate) fn abort_current_control_budget() -> bool {
-    CURRENT.with(|c| {
-        let p = c.get();
-        // SAFETY: see `interrupted`.
-        !p.is_null() && unsafe { (*p).stop(StopCause::Stack) }
-    })
+    with_current_control(|c| c.is_some_and(|c| c.stop(StopCause::Stack)))
 }
 
 #[cfg(test)]

@@ -6,17 +6,12 @@
 //! its `[name, value]` fields sorted by name, a variant its tag (a
 //! string) and then its payload, a list cell its head and tail (`list.rs`).
 //!
-//! Text data carries no markers; pack and db preserve them:
-//! a tuple is an array, a struct an array of pairs, a variant its tag or
-//! an array of its tag and payload, a list a flat array. The `read_*`
-//! readers take data as well as values, telling a cast which one it got
-//! ([`Parts`]); [`strip`] writes a value as data.
-// CR claude for claude: [readability/low] The module doc above says "Text data carries
-// no markers; pack and db preserve them: a tuple is an array, a struct an array of
-// pairs, ...". The list after the colon is the text data form, but it reads as what
-// pack and db write, and pack and db keep every marker (`to_marked_data`). Split the
-// sentence so the list belongs to text data and pack and db are said to keep the marked
-// forms. Found by reading; not run. (x-kind-markers-08)
+//! Text data carries no markers: a tuple is an array, a struct an array
+//! of pairs, a variant its tag or an array of its tag and payload, and a
+//! list a flat array. Pack and db keep the marked forms
+//! ([`crate::abstract_value::to_marked_data`]). The `read_*` readers take
+//! data as well as values, telling a cast which one it got ([`Parts`]);
+//! [`strip`] writes a value as data.
 use anyhow::bail;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
@@ -29,17 +24,11 @@ use std::{cell::Cell, convert::Infallible, fmt, sync::LazyLock};
 /// What a marker says a composite is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
-// CR claude for claude: [risk/low] Kind's discriminants are implicit, yet they are
-// persisted. Marker::encode writes `self.0 as u8` into pack bytes and db values, the db
-// key codec writes `k as u8` and orders keys by it, and from_u8 reads them back by
-// hard-coded numbers. Inserting or reordering a variant would silently swap kinds in
-// stored data and reorder db keys. Give each variant an explicit discriminant (Tuple =
-// 0, ...) so the on-disk number is written once. Found by reading; not run. (t-rep-05)
 pub enum Kind {
-    Tuple,
-    Struct,
-    Variant,
-    List,
+    Tuple = 0,
+    Struct = 1,
+    Variant = 2,
+    List = 3,
 }
 
 impl Kind {
@@ -98,13 +87,10 @@ thread_local! {
     static READING_DATA: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Decode data whose composite kinds are preserved, rejecting markers outside
-/// a well-formed composite and abstract values that data cannot carry.
-pub fn decode_marked_data(buf: &mut impl Buf) -> Result<Value, PackError> {
-    register();
-    let _reading = crate::Restore::replace(&READING_DATA, true);
-    let value = Value::decode(buf)?;
-    let mut pending: LPooled<Vec<&Value>> = LPooled::from_iter([&value]);
+/// Validate that a decoded marked value contains no markers outside a
+/// well-formed composite and no abstract values that data cannot carry.
+pub fn validate_marked_data(value: &Value) -> Result<(), PackError> {
+    let mut pending: LPooled<Vec<&Value>> = LPooled::from_iter([value]);
     while let Some(v) = pending.pop() {
         match v {
             Value::Array(a) => match kind(v) {
@@ -141,7 +127,16 @@ pub fn decode_marked_data(buf: &mut impl Buf) -> Result<Value, PackError> {
             _ => (),
         }
     }
-    drop(pending);
+    Ok(())
+}
+
+/// Decode data whose composite kinds are preserved, rejecting markers outside
+/// a well-formed composite and abstract values that data cannot carry.
+pub fn decode_marked_data(buf: &mut impl Buf) -> Result<Value, PackError> {
+    register();
+    let _reading = crate::Restore::replace(&READING_DATA, true);
+    let value = Value::decode(buf)?;
+    validate_marked_data(&value)?;
     Ok(value)
 }
 
@@ -501,6 +496,26 @@ pub fn map_parts<E>(
     crate::stack::ensure_sufficient(|| {
         if crate::list::split(v).is_some() {
             return map_spine(v, f);
+        }
+        if let Some(fs) = struct_fields(v) {
+            let mut out: LPooled<Vec<Value>> = LPooled::take();
+            for (i, fl) in fs.iter().enumerate() {
+                let changed = match field(fl) {
+                    Some((n, fv)) => f(fv)?.map(|fv| make_field(n.clone(), fv)),
+                    None => f(fl)?,
+                };
+                match changed {
+                    Some(e) => {
+                        if out.is_empty() {
+                            out.extend(fs[..i].iter().cloned());
+                        }
+                        out.push(e)
+                    }
+                    None if !out.is_empty() => out.push(fl.clone()),
+                    None => (),
+                }
+            }
+            return Ok((!out.is_empty()).then(|| structure_of_fields(out.drain(..))));
         }
         let array = |mut vs: LPooled<Vec<Value>>| {
             Value::Array(ValArray::from_iter_exact(vs.drain(..)))
