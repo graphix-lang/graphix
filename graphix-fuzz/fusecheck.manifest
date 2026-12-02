@@ -543,7 +543,7 @@
 1	soak-nov25b-nov2026/07_constructor_trait_over_a_union_of_arrays.gx
 0	soak-nov25b-nov2026/08_impl_in_a_labeled_default.gx
 0	soak-nov25b-nov2026/09_select_over_a_bound_variant_nothing_reaches.gx
-0	soak-nov25b-nov2026/10_named_union_and_number_meet.gx
+1	soak-nov25b-nov2026/10_named_union_and_number_meet.gx
 1	soak-nov25b-nov2026/11_comparison_over_a_bound_operand.gx
 0	soak-nov26a-nov2026/01_argument_no_value_has_to_a_builtin.gx
 0	soak-nov26a-nov2026/02_read_of_a_function_over_a_binding_nothing_reaches.gx
@@ -665,7 +665,7 @@
 1	variant-rec-depth-jul2026/01_variant_nontail_depth_guard.gx
 1	varint-literal-sep2026/00_literal_over_a_varint.gx
 1	varint-literal-sep2026/01_varint_or_pattern.gx
-3	waiting-arg-lower-bound-nov2026/00_let_of_an_open_payload.gx
+4	waiting-arg-lower-bound-nov2026/00_let_of_an_open_payload.gx
 2	wake-bind-init-view-aug2026/01_builtin_over_pattern_interp.gx
 1	wake-catchup-sep2026/00_wake_recompute_table.gx
 1	wake-catchup-sep2026/01_shared_input_spent.gx
