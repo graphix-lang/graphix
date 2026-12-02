@@ -5,26 +5,23 @@ use super::{
     solving,
     wake::{self, ArmMask, TrackedFires},
 };
-// CR claude for claude: [style/low] `crate::typ::settle::position_cells` is written by
-// path ten times in this file and `crate::stack::ensure_sufficient` fourteen: import
-// both. Five of the `position_cells` calls are one walk, a pooled map filled and
-// filtered to its open cells (`Select::typecheck0_with` for an arm's own cells,
-// `Deciding::hold_written`, `built_standing`, `later_cells`,
-// `written_tests_undecided`), which `open_cells` and `open_among` below already are:
-// call them. Found by reading; not run. (c-select-seq-09)
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Refs, Scope, Tag, TagValue,
-    Update, View,
+    BindId, CFlag, CompileCtx, Effect, ExecCtx, Node, NodeView, Refs, Scope, Tag,
+    TagValue, Update, View, dbgenv,
     env::Env,
     explain::{self, Because, Explain, Note},
-    expr::{At, Expr, ExprId, ExprKind, Pattern},
-    fusion::emit::{BodyCx, CompiledExpr, emit_select_node},
+    expr::{At, Expr, ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, Pattern},
+    fusion::{
+        self,
+        emit::{BodyCx, CompiledExpr, emit_select_node},
+    },
     image::{
         self, ImageBuf,
         nodes::{NodeTag, decode_node, put_tag},
     },
     prune::BoundaryRef,
     seek::BoundBy,
+    stack::ensure_sufficient,
     typ::{
         ShallowScrutinee, TVar, Type, TypeMismatch,
         bounds::{self, Arm, Use},
@@ -88,18 +85,9 @@ struct LazyArmFacts {
     /// Per arm: sleep on deselect? False only for a pure non-recursive
     /// body, which is neither slept nor updated while untaken.
     sleep_on_deselect: ArmMask,
-    /// Per arm: entered before. A first entry is the arm's birth, every
-    /// later one a resume.
-    // CR claude for claude: [readability/low] This doc says a first entry is the arm's
-    // birth; `Select::update` says, and does, the opposite for a body's select (nothing
-    // in an arm is born; only a select of the seq machine's world births an arm), so
-    // the bit decides the late sleep of a pure arm and a step's select's view and
-    // nothing else. The same stale model is in `Select::update`'s note on a window with
-    // no arm ("so it resumes with catch-up": a body's arm is owed nothing) and in
-    // seq_machine.rs's module doc ("with `Select`'s catch-up": the catch-up is
-    // `TrackedFires`', which a body's select does not hold), and `seq_world`'s "stays
-    // as built" is history. Say what the bit decides and drop the rest. Found by
-    // reading; not run. (c-select-seq-05)
+    /// Per arm: entered before. Decides the late sleep of a pure arm on
+    /// re-entry, and the view a `seq_world` select enters its arm under
+    /// (first entry is a birth; every later entry is a wake or step).
     entered: ArmMask,
     discriminants: Arc<ArmDiscriminants>,
     /// A value no arm matched was logged: once per select.
@@ -110,6 +98,9 @@ struct LazyArmFacts {
     /// did not admit the value is paused and recomputes from what stands
     /// when it next runs.
     guard_ran: ArmMask,
+    /// `guard_ran` reflects the current standing non-bottom scrutinee, so
+    /// a quiet cycle can reuse it without re-running `shape_matches`.
+    guard_shaped: bool,
 }
 
 #[derive(Debug)]
@@ -127,10 +118,9 @@ impl ArmDiscriminants {
     }
 }
 
-/// Whether a select is the seq machine's world, which stays as built: a
-/// run event's select, and one written in a seq step (not in a lambda
-/// there), whose arms are born at their first entry in each run and
-/// wake caught up.
+/// Whether a select belongs to the seq machine's world: a run event's
+/// select, or one written in a seq step (not in a lambda there), whose
+/// arms are born at their first entry in each run and wake caught up.
 fn seq_world(flags: BitFlags<CFlag>) -> bool {
     flags.intersects(CFlag::RunEvent | CFlag::SeqStep)
 }
@@ -175,6 +165,7 @@ impl LazyArmFacts {
                 .map(|(i, _)| i)
                 .collect(),
             guard_ran: ArmMask::new(arms.len()),
+            guard_shaped: false,
         }
     }
 }
@@ -416,15 +407,6 @@ fn warn_constant_action(
         refs.with_refs(|id| any |= !ctx.bind_to_lambda.contains_key(&id));
         !any
     };
-    // CR claude for claude: [readability/low] This warning says a write reading no
-    // variable "acts only if this arm is taken in the program's first cycle". A call a
-    // seq step makes is born again every run (SKILL.md), so an arm it takes writes each
-    // run: in the probe, `select m { `A => x <- 0, `B => x <- 1 }` in a function called
-    // from a seq step writes at n = 3 and n = 6 after two warnings saying it cannot.
-    // Word it for the rule as built ("taken as its body is born: the program's first
-    // cycle, or a call a seq step makes"), here and in warn_triggerless_seq. probe:
-    // design/review-2026-11-16/repro/x-diagnostics-arm-warning-seq-call.gx
-    // (x-diagnostics-10)
     let warn = |spec: &Expr, what: &str| {
         ctx.env.warn(
             flags,
@@ -432,32 +414,22 @@ fn warn_constant_action(
             spec.pos,
             spec.end.0,
             format_args!(
-                "{what} reads no variable, so it acts only if this arm is taken in the \
-                 program's first cycle, which an arm over an async value never is: \
-                 constants in an arm do not fire. Sample the event that selects the \
-                 arm (`k ~ v`)"
+                "{what} reads no variable, so it acts only if this arm is taken as its \
+                 body is born (the program's first cycle, or a call a seq step makes), \
+                 which an arm over an async value never is: constants in an arm do not \
+                 fire. Sample the event that selects the arm (`k ~ v`)"
             ),
         )
     };
-    crate::stack::ensure_sufficient(|| match n.view() {
+    ensure_sufficient(|| match n.view() {
         NodeView::Lambda(_) | NodeView::Select(_) | NodeView::SeqMachine(_) => Ok(()),
         // a handler's action runs on its errors, not at an entry
         NodeView::Catch(c) => warn_constant_action(ctx, flags, &c.handler),
         NodeView::Qop(q) if q.handler().is_some() && reads_nothing(&q.n) => {
             warn(n.spec(), "this raise")
         }
-        // CR claude for claude: [bug/low] The birth warning misses a write through a
-        // reference. An inline `*mr <- 6` gets no warning, because there is no
-        // ConnectDeref arm beside this one. A call to a function doing `*mr <- v` gets
-        // none either: analysis::node_facts gives a ConnectDeref STATEFUL, never EVENT,
-        // so acts_on_the_world takes it as acting on nothing. Both writes act only in
-        // the program's first cycle (count(m) stays 2 while the arm is entered at n =
-        // 0, 2, 4), where `m <- 6` and a callee doing `m <- v` warn. Add a ConnectDeref
-        // arm that warns when its right side reads nothing, and make a ConnectDeref
-        // EVENT under OwnTargets::Bound, since it may write any binding. probe:
-        // design/review-2026-11-16/repro/x-rerun-5-birth-warn-ref-write.gx
-        // (x-rerun-5-06)
         NodeView::Connect(c) if reads_nothing(&c.node) => warn(&c.spec, "this write"),
+        NodeView::ConnectDeref(c) if reads_nothing(&c.rhs) => warn(&c.spec, "this write"),
         NodeView::CallSite(cs)
             if cs.arg_nodes().all(|a| reads_nothing(a)) && acts_on_the_world(ctx, cs) =>
         {
@@ -510,7 +482,7 @@ fn warn_stale_consumer(
     n: &Node,
     entry: &IntSet<BindId>,
 ) -> Result<()> {
-    crate::stack::ensure_sufficient(|| {
+    ensure_sufficient(|| {
         let walk = |n: &Node| {
             let mut r = Ok(());
             n.for_each_child(&mut |c| {
@@ -536,7 +508,7 @@ fn warn_stale_consumer(
             _ => return walk(n),
         };
         let consumes = super::callsite::static_builtin(ctx, cs).is_some_and(|b| {
-            matches!(ctx.builtin_effect(b), crate::Effect::Sync | crate::Effect::Async)
+            matches!(ctx.builtin_effect(b), Effect::Sync | Effect::Async)
         });
         if !consumes {
             return walk(n);
@@ -575,8 +547,8 @@ fn warn_stale_consumer(
 /// where it names one of its parameters, or has none its author wrote;
 /// else whether the text writes a binding. A function that names no
 /// parameter is driven by no call: what it does follows its own inputs.
-fn undriven(l: &crate::expr::LambdaExpr) -> Option<bool> {
-    let crate::expr::LambdaBody::Expr(body) = &l.body else { return None };
+fn undriven(l: &LambdaExpr) -> Option<bool> {
+    let LambdaBody::Expr(body) = &l.body else { return None };
     let mut params: SmallVec<[ArcStr; 4]> = SmallVec::new();
     for a in l.args.iter() {
         a.pattern.with_names(&mut |n| params.push(n.clone()))
@@ -587,7 +559,7 @@ fn undriven(l: &crate::expr::LambdaExpr) -> Option<bool> {
     }
     // a write in the function's own text, not in a function it holds
     fn writes(e: &Expr) -> bool {
-        crate::stack::ensure_sufficient(|| match &e.kind {
+        ensure_sufficient(|| match &e.kind {
             ExprKind::Connect { .. } => true,
             ExprKind::Lambda(_) => false,
             _ => {
@@ -597,7 +569,7 @@ fn undriven(l: &crate::expr::LambdaExpr) -> Option<bool> {
             }
         })
     }
-    let named = |name: &crate::expr::ModPath| {
+    let named = |name: &ModPath| {
         netidx_core::path::Path::parts(&name.0)
             .next()
             .is_some_and(|first| params.iter().any(|p| p.as_str() == first))
@@ -623,7 +595,7 @@ pub(super) fn warn_undriven_writes(
     ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     spec: &Expr,
-    l: &crate::expr::LambdaExpr,
+    l: &LambdaExpr,
 ) -> Result<()> {
     if undriven(l) != Some(true) {
         return Ok(());
@@ -678,10 +650,7 @@ pub(super) fn warn_undriven_effect(
 fn acts_on_the_world(ctx: &CompileCtx, cs: &super::callsite::CallSite) -> bool {
     if let Some(b) = super::callsite::static_builtin(ctx, cs) {
         return cs.arg_nodes().next().is_some()
-            && matches!(
-                ctx.builtin_effect(b),
-                crate::Effect::Async | crate::Effect::Io(_)
-            );
+            && matches!(ctx.builtin_effect(b), Effect::Async | Effect::Io(_));
     }
     let NodeView::Ref(r) = cs.fnode().view() else { return false };
     ctx.bind_to_lambda
@@ -694,14 +663,14 @@ fn acts_on_the_world(ctx: &CompileCtx, cs: &super::callsite::CallSite) -> bool {
 }
 
 /// Warn where an arm holds a `seq` or `seqq` with no trigger, or one that
-/// names no variable: it runs only where the arm is taken in its root's
-/// first cycle.
+/// names no variable: it runs only where the arm is taken as its body is
+/// born.
 fn warn_triggerless_seq(
     ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     e: &Expr,
 ) -> Result<()> {
-    crate::stack::ensure_sufficient(|| match &e.kind {
+    ensure_sufficient(|| match &e.kind {
         ExprKind::Lambda(_) | ExprKind::Select(_) => Ok(()),
         ExprKind::Seq(s) => {
             let what = match &s.trigger {
@@ -717,9 +686,9 @@ fn warn_triggerless_seq(
                 e.pos,
                 e.end.0,
                 format_args!(
-                    "{what}, so it runs only if this arm is taken in the program's \
-                     first cycle: constants in an arm do not fire. Trigger it on the \
-                     event that selects the arm"
+                    "{what}, so it runs only if this arm is taken as its body is born \
+                     (the program's first cycle, or a call a seq step makes): constants \
+                     in an arm do not fire. Trigger it on the event that selects the arm"
                 ),
             )
         }
@@ -737,7 +706,7 @@ fn warn_triggerless_seq(
 
 /// Whether `e` names no binding: a constant, or built of constants.
 fn names_nothing(e: &Expr) -> bool {
-    crate::stack::ensure_sufficient(|| {
+    ensure_sufficient(|| {
         let mut none = !matches!(e.kind, ExprKind::Ref { .. });
         e.for_each_child(&mut |c| none = none && names_nothing(c));
         none
@@ -819,6 +788,7 @@ impl Select {
         if let Some(facts) = &mut self.arm_facts {
             facts.entered.clear(self.arms.len());
             facts.guard_ran.clear(self.arms.len());
+            facts.guard_shaped = false;
         }
     }
 
@@ -929,6 +899,7 @@ impl Update for Select {
             logged_no_match,
             guarded,
             guard_ran,
+            guard_shaped,
         } = arm_facts.as_mut().expect("arm facts built above");
         let ArmDiscriminants { shallow, scrutinee } = &**discriminants;
         let woke = slept.take();
@@ -939,6 +910,7 @@ impl Update for Select {
             true => {
                 entered.clear(arms.len());
                 guard_ran.clear(arms.len());
+                *guard_shaped = false;
                 selected.take()
             }
         };
@@ -964,34 +936,25 @@ impl Update for Select {
         let guards_end = guarded.last().map_or(0, |l| l + 1);
         let mut shaped: SmallVec<[Option<bool>; 16]> = smallvec![None; guards_end];
         let live = arg.value.as_ref().filter(|_| !arg.tag.is_bottom());
+        let steady = *guard_shaped && !woke && !arg_prod.triggers() && !arg_prod.moved();
         for i in 0..guards_end {
             let consumer = arms.len() + i;
             let pat = &mut arms[i].0;
             if pat.guard.is_none() {
                 continue;
             }
-            // CR claude for claude: [perf/low] Every update of the select runs
-            // `shape_matches` for each guarded arm, also when the scrutinee stands, and
-            // a test that needs the deep `is_a` walk costs the size of the value each
-            // time: a guarded arm with a written test over a standing 300000-element
-            // array takes 1.8 ms per update of the select in the node-walk (6.9 s
-            // against 1.7 s for the twin without the guard, 3000 updates). Where the
-            // scrutinee neither fired nor moved and the select did not wake, the
-            // verdict is `guard_ran.get(i)`: read it instead of testing again. probe:
-            // design/review-2026-11-16/repro/c-select-seq-guard-shape-test-every-update.sh
-            // (c-select-seq-04)
-            // 2026-11-19 claude: Moved here unchanged with the old select check
-            // (Select::typecheck0_with, its coverage walk Reach and ladders, and the
-            // pattern helpers only it used), deleted on bounds-spike once every definition
-            // is checked by the solver; re-probe under check_by_bounds before closing.
+            let ran = guard_ran.get(i);
             let reach = live.filter(|v| {
-                let shallow = shallow[i]
-                    .get_or_init(|| pat.shallow_discriminant(&ctx.env, scrutinee));
-                let s = pat.shape_matches(&ctx.env, shallow.as_ref(), v);
+                let s = if steady {
+                    ran
+                } else {
+                    let shallow = shallow[i]
+                        .get_or_init(|| pat.shallow_discriminant(&ctx.env, scrutinee));
+                    pat.shape_matches(&ctx.env, shallow.as_ref(), v)
+                };
                 shaped[i] = Some(s);
                 s
             });
-            let ran = guard_ran.get(i);
             let Some(v) = reach else {
                 if ran {
                     guard_ran.unset(i);
@@ -1020,14 +983,15 @@ impl Update for Select {
             }
             pat.retract(ctx, saved);
         }
+        *guard_shaped = live.is_some();
         // Any guard fire, and any guard a wake recomputed, drives a
         // re-match; whether it affects the emission is decided by the
         // consulted set below.
         let pat_up = guard_tags.iter().any(|(_, t)| t.triggers() || t.moved());
         // A bottom scrutinee bottoms the select; it consults no guards.
         // A window with no arm (a bottom scrutinee, an undecidable guard)
-        // pauses the selected arm as a deselect does, so it resumes with
-        // catch-up; a wake that lands in it waits for the next arm.
+        // pauses the selected arm as a deselect does; a wake that lands in
+        // it waits for the next arm.
         if arg.tag.is_bottom() {
             if woke {
                 slept.set();
@@ -1038,7 +1002,7 @@ impl Update for Select {
             return resident.set_bottom_as(arg_prod);
         }
         let v = arg.value.as_ref().expect("Held keeps every non-bottom production");
-        if crate::dbgenv::graphix_dbg_select() {
+        if dbgenv::graphix_dbg_select() {
             eprintln!(
                 "SELECT[{}] upd init={} pat_up={pat_up} sel={selected:?} argc={v:?} vars={}",
                 spec.pos,
@@ -1116,7 +1080,7 @@ impl Update for Select {
                 planes.emit(t, v)
             }
             ChainOut::Taken(Some(i)) if *selected == Some(i) => {
-                if crate::dbgenv::graphix_dbg_select() {
+                if dbgenv::graphix_dbg_select() {
                     eprintln!("SELECT[{}] same-arm i={i} arg={v:?}", spec.pos);
                 }
                 arms[i].0.bind_event(ctx, v, arg_prod);
@@ -1124,7 +1088,7 @@ impl Update for Select {
                 planes.emit(t, v)
             }
             ChainOut::Taken(Some(i)) => {
-                if crate::dbgenv::graphix_dbg_select() {
+                if dbgenv::graphix_dbg_select() {
                     eprintln!(
                         "SELECT[{}] BECOMING-SELECTED {selected:?} -> {i} init={}",
                         spec.pos,
@@ -1358,15 +1322,15 @@ impl Update for Select {
         // Reached only when no enclosing region fused this select whole.
         // The scrutinee, each guard and each arm body get their own
         // region passes; constant bodies are skipped.
-        crate::fusion::fuse(&mut self.arg.node, ctx)?;
+        fusion::fuse(&mut self.arg.node, ctx)?;
         for (pat, body) in self.arms.iter_mut() {
             if let Some(g) = &mut pat.guard {
                 if !matches!(g.node.view(), NodeView::Constant(_)) {
-                    crate::fusion::fuse(&mut g.node, ctx)?;
+                    fusion::fuse(&mut g.node, ctx)?;
                 }
             }
             if !matches!(body.view(), NodeView::Constant(_)) {
-                crate::fusion::fuse(body, ctx)?;
+                fusion::fuse(body, ctx)?;
             }
         }
         Ok(None)
@@ -1378,100 +1342,6 @@ impl Select {
     /// arm's guard and body are checked with the pattern's names as cells,
     /// and the solver routes each type that reaches the scrutinee down the
     /// arms, to those cells.
-    // CR claude for claude: [bug/medium] [bug/medium] For a declared variable this
-    // branch says it "isn't known here ... annotate it", but the author already wrote
-    // and bounded it. `'b: &string |x: [&i64, 'b]| select x { &i64 as r => 1, _ => 2 }`
-    // is told to annotate (and the variable prints as "'b: unbound within &string"),
-    // while `|x: [&i64, &string]|` gets the right advice, "wrap them in distinct
-    // variants". Read a rigid declared variable as its bound, so a collision with the
-    // bound is the ordinary untold refusal. For an unbounded one, say "bound 'b by a
-    // type of another runtime form", as the "tests inside a value of 'b" refusals do.
-    // The same test and message are copied in `discernible` and in
-    // `Type::bound_refusal` (contains.rs); one method on `Indiscernible` would carry
-    // the fix. Six lang::select fixtures (the open_member_* tests and
-    // select_over_a_bounded_quantifier_still_tells_forms) pin the bare "annotate it",
-    // and only the error case has a passing twin. probe:
-    // design/review-2026-11-16/repro/tests-select-b-declared-variable-form-says-annotate.gx
-    // (tests-select-b-02)
-    // 2026-11-19 claude: On bounds-spike the old settle drain's told(), where this judgment
-    // was made, is deleted with the old check (every module ran the same with the drain
-    // off); a select's tests are the solver's (check_by_bounds), where this moved. Re-probe
-    // under the new check before closing.
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked by
-    // the solver; re-probe under check_by_bounds before closing.
-
-    // CR claude for claude: [bug/medium] This refusal ends with "annotate it"
-    // and prints only generated cells, so it names nothing the program wrote.
-    // Over `|a| select a { [`Keep(r), ..] => r, _ => null }` it reads "tests
-    // for `Keep('_N) among '_M ... annotate it", but the fix is to annotate the
-    // parameter `a`. Over `|v: 'a| select v { Array<'b> as xs => xs, _ =>
-    // never() }` the fix is a bound on 'a, which no annotation gives. The
-    // pattern.rs refusals of this family name the binding or the bound ("bound
-    // 'a by the type it tests, `'a: T`"). Name the binding that holds the open
-    // cell, or the declared variable to bound. Then give
-    // lang::select::unannotated_slice_element_telling_rest_from_keep_refused
-    // and told_refusal_names_written_variable_once their passing twins (`a:
-    // Array<`Keep(i64)>`; `'a: [Array<i64>, i64]` with `Array<i64> as xs`).
-    // probe:
-    // design/review-2026-11-16/repro/tests-select-c-told-refusal-annotate-it.sh
-    // (tests-select-c-02)
-    // 2026-11-19 claude: On bounds-spike the old settle drain's told(), where
-    // this judgment was made, is deleted with the old check (every module ran
-    // the same with the drain off); a select's tests are the solver's
-    // (check_by_bounds), where this moved. Re-probe under the new check before
-    // closing.
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the
-    // pattern helpers only it used), deleted on bounds-spike once every
-    // definition is checked by the solver; re-probe under check_by_bounds
-    // before closing.
-
-    // CR claude for claude: [structure/low] This function is 415 lines, and its arm
-    // loop does every per-arm judgment in sequence over a dozen shared locals:
-    // completion, the view the binds narrow over, the narrowing, the order of takers,
-    // the rep-collision judgments, the guard, the body, the Any closure and the
-    // coverage step. `check_undecided` takes eight parameters because of it. Take out
-    // the two blocks that only compute: the view an arm's binds narrow over (`reaching`
-    // through `uncovered_parts`, returning the view, its members and the copies) and
-    // the tests an arm defers (`Tested` through `defer_judgment`). What is left reads
-    // as the arm loop. Found by reading; not run. (c-select-seq-08)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked
-    // by the solver; re-probe under check_by_bounds before closing.
-
-    // CR claude for claude: [bug/low] The arm's body is checked before
-    // `Reach::arm` judges the arm dead, so where nothing reaches the arm its
-    // binds are typed `[]` and the body's error is told in place of the
-    // unreachable arm: `|x| select x { null as _ => 0, v => v + 1 }` says
-    // "cannot compute [] + i64", where `v => v` says "unreachable arm". Fix:
-    // before the guard and body are checked, refuse the arm when checking and
-    // nothing reaches it (the wildcard is taken, or `reach.atype` is empty),
-    // with the message `Reach::arm` gives. probe:
-    // design/review-2026-11-16/repro/x-typecheck-patterns-dead-arm-body-error.gx
-    // (x-typecheck-patterns-08)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with), deleted on bounds-spike. Under check_by_bounds
-    // the probe is accepted (--check exit 0): the new check infers x from the
-    // arms ([null, Number]), so the second arm is reachable and nothing is
-    // refused; the expectation above comes from the old rule that a type test
-    // over an untyped parameter binds it. Likely obsolete with that rule (step
-    // 4).
-
-    // CR claude for claude: [readability/low] This function does three jobs in 150
-    // lines and rebinds its names as it goes: `own` is a bool, then the predicate's
-    // element type, then a slice of `members`, then one name's parts, then an
-    // alternative's map; `typed` is a count and then a slice; `members` is the element
-    // members and, inside the loop over them, a bool. Move the typing of the slice's
-    // own elements (the `if let Self::Slice ..` block) into a method of its own and
-    // give each of these a name of its own. Found by reading; not run. (c-pattern-08)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked
-    // by the solver; re-probe under check_by_bounds before closing.
-
     // CR claude for eric: [bug/medium] [bug/medium] When the arms between them test 11 bool
     // positions, this cap stops pooling, and an exhaustive decision list (`(true, _, ..)`,
     // `(false, true, _, ..)`, ..., all `false`) is refused "missing match cases: no arm
@@ -1483,85 +1353,6 @@ impl Select {
     // cap and the `_` arm, and pin both sides in lang::select. probe:
     // design/review-2026-11-16/repro/tests-select-b-pool-cap-11-bools.gx
     // (tests-select-b-01)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked by
-    // the solver; re-probe under check_by_bounds before closing.
-
-    // CR claude for claude: [bug/medium] A variant at a position inside a
-    // tuple, struct or variant is pooled only when its payload matches
-    // anything; one with a refutable payload is `Miss::Unread` here, though a
-    // tuple or struct member at the same position is pooled under
-    // `Head::Composite`. So `|x: (`A(bool), i64)| select x { (`A(true), _) =>
-    // 0, (`A(false), _) => 1 }` is refused, "no arm covers (`A(bool), i64)",
-    // while `A(true), `A(false) at the top and ((true, _), _), ((false, _), _)
-    // check. Fix: give a variant member with a refutable payload a head of its
-    // own and count its payload positions under it, as `children` does for a
-    // composite member, and pin it. probe:
-    // design/review-2026-11-16/repro/x-typecheck-patterns-nested-variant-payload-pool.gx
-    // (x-typecheck-patterns-06)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked by
-    // the solver; re-probe under check_by_bounds before closing.
-
-    // CR claude for claude: [bug/medium] Exhaustiveness over a recursive typedef
-    // depends on the order of the arms. Over `type L = [`S(L), `Z]`, the arms `Z,
-    // `S(`Z), `S(`S(`Z)), `S(`S(`S(_))) are refused, "no arm covers `S(L)", and the
-    // same arms with `Z last check; the list form (`Nil, `Cons(a, `Nil), ..) is
-    // refused alike, while the tuple form and the type written out three links deep
-    // check. This containment fails on its own: `[`Z, `S(`Z), `S(`S(`Z)),
-    // `S(`S(`S(L)))]` does not contain `L` in a `let` annotation, though the
-    // two-deep union does. Fix: have the containment distribute over the `S head
-    // through the recursive name as deep as the union's members go, or have the
-    // diff take `S(`Z) out of `S(L), and pin both orders. probe:
-    // design/review-2026-11-16/repro/x-typecheck-patterns-recursive-typedef-arm-order.gx
-    // (x-typecheck-patterns-05)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked by
-    // the solver; re-probe under check_by_bounds before closing.
-
-    // CR claude for claude: [bug/low] An arm is found dead here only when
-    // `Type::diff` has emptied `atype`, but `Reach::exhausted` also accepts a
-    // select whose `covered` union holds the scrutinee while `atype` is not empty
-    // (written tests that split a union two positions deep). So a catch-all behind
-    // such arms is accepted, though the same select without it is judged
-    // exhaustive: `((bool, i64), bool) as _ => 0, ((i64, i64), bool) as _ => 1, _
-    // => 2` over `(([i64, bool], i64), bool)`. Before an arm that matches every
-    // value, ask what `exhausted` asks (the union of `covered` holds the scrutinee,
-    // its open cells held) and refuse the arm when it does. probe:
-    // design/review-2026-11-16/repro/c-select-seq-dead-arms-accepted.sh
-    // (c-select-seq-03)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the
-    // pattern helpers only it used), deleted on bounds-spike once every definition
-    // is checked by the solver; re-probe under check_by_bounds before closing.
-
-    // CR claude for claude: [readability/medium] Over an unannotated parameter,
-    // `|x| select x { i64 as n => n, _ => 0 }` (or the skill's `null as _ => 0,
-    // v => v`), the test decides x's type, and this refusal then says the
-    // earlier arms "cover the whole scrutinee". It names neither x nor the test
-    // that decided it, nor the fix the skill gives (`|x: [i64, string]|`, which
-    // passes). Where a written test bound a scrutinee cell that was open before
-    // the arms, say so and name the binding to annotate through Holders, as the
-    // other select refusals do. probe:
-    // design/review-2026-11-16/repro/x-diagnostics-dead-arm-decided-param.gx
-    // (x-diagnostics-06)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the
-    // pattern helpers only it used), deleted on bounds-spike once every
-    // definition is checked by the solver; re-probe under check_by_bounds
-    // before closing.
-
-    // CR claude for claude: [structure/low] select.rs is 4700 lines holding three things
-    // that share only `Select`: the node and its update, the coverage walk (`Reach`, the
-    // ladders, `LiteralPool`, `PartPool`, `PoolGroup`: 2100 lines) and what the arms decide
-    // of an undecided scrutinee (`Deciding`, `Decisions`, `Below`, `Uncovered`, the
-    // `written_*` walks: 900 lines). A reader of the runtime must page past the checker and
-    // back. Move the coverage walk and the undecided-type walk into files of their own
-    // beside this one (node/select/coverage.rs, node/select/undecided.rs), a move with no
-    // change of interface. Found by reading; not run. (c-select-seq-07)
     // 2026-11-19 claude: Moved here unchanged with the old select check
     // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
     // helpers only it used), deleted on bounds-spike once every definition is checked by
@@ -1580,6 +1371,10 @@ impl Select {
     // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
     // helpers only it used), deleted on bounds-spike once every definition is checked by
     // the solver; re-probe under check_by_bounds before closing.
+    // 2026-12-02 claude: Verified under check_by_bounds: probe still scales
+    // superlinearly (tags N=100 21.4ms / N=400 136.8ms / N=800 357.1ms; lits
+    // N=200 4.5ms / N=800 25.4ms / N=1600 73.3ms). Select::check_by_bounds is
+    // O(arms); the remaining work lives in graphix-types/src/typ/bounds/select.rs.
 
     // CR claude for claude: [bug/low] This finds a repeat only between arms whose type
     // tests are equal (an inferred test never equals a written one), and skips every atom
@@ -1595,23 +1390,12 @@ impl Select {
     // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
     // helpers only it used), deleted on bounds-spike once every definition is checked by
     // the solver; re-probe under check_by_bounds before closing.
-
-    // CR claude for claude: [bug/low] This skips every atom that covers its own
-    // predicate, as a constructor pattern over its inferred predicate does, so
-    // only repeated literals are found here and a subsumed constructor arm is
-    // left to the diff, which loses a variant only whole or one position down.
-    // `S(`S(`S(_))) => 0, `S(`S(`S(`Z))) => 1, _ => 2` over three nested
-    // variants checks, and so does `S(`S(_)), `S(`S(`Z))` over `type L =
-    // [`S(L), `Z]`; one level shallower the second arm is refused. Fix: where
-    // an earlier unguarded arm `subsumes` the atom and its predicate holds the
-    // atom's, refuse the arm whether or not the atom covers its own predicate.
-    // probe:
-    // design/review-2026-11-16/repro/x-typecheck-patterns-nested-variant-dead-arm.gx
-    // (x-typecheck-patterns-07)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is
-    // checked by the solver; re-probe under check_by_bounds before closing.
+    // 2026-12-02 claude: Verified under check_by_bounds: whole-test repeats
+    // (`Array<i64> as _` / `Array<i64> as b`, `((bool, i64), bool) as _` / `as b`,
+    // `true` / `bool as true`) are now refused, but repeated literal and slice
+    // patterns (`Array<i64> as [a, ..]` / `[b, ..]`, `` `A(1) `` / `` `A(i64) as `A(1) ``,
+    // `` `A(1) `` / `` `A(1) ``) are still accepted because `bounds::Pat::covers` in
+    // graphix-types/src/typ/bounds/select.rs does not track literal values or `Pat::Elems`.
 
     fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.arg.node, self.arg.node.typecheck0(ctx))?;

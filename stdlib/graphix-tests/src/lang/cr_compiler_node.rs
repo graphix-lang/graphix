@@ -1473,3 +1473,240 @@ run!(
 }"#,
     prints("[i64:11, i64:2]")
 );
+
+// A default holding a `let` over never() written by a generic helper checks and builds alike.
+
+run!(
+    default_with_generic_writer_to_never_builds,
+    r#"{
+    let w = |#d = {
+        let last = never();
+        let note = |z| { last <- z; z };
+        (note(3), last)
+    }, x: i64| (x, d);
+    w(1)
+}"#,
+    prints("[i64:1, [i64:3, i64:3]]")
+);
+
+// Hidden-default checking unfolds arbitrary acyclic typedef chains without a fixed hop cap.
+
+run!(
+    hidden_default_behind_deep_typedef_chain_refused,
+    r#"{
+    type T0<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
+    type T1<'z> = T0<'z>;
+    type T2<'z> = T1<'z>;
+    type T3<'z> = T2<'z>;
+    type T4<'z> = T3<'z>;
+    type T5<'z> = T4<'z>;
+    type T6<'z> = T5<'z>;
+    type T7<'z> = T6<'z>;
+    type T8<'z> = T7<'z>;
+    type T9<'z> = T8<'z>;
+    type T10<'z> = T9<'z>;
+    type T11<'z> = T10<'z>;
+    type T12<'z> = T11<'z>;
+    type T13<'z> = T12<'z>;
+    type T14<'z> = T13<'z>;
+    type T15<'z> = T14<'z>;
+    type T16<'z> = T15<'z>;
+    type T17<'z> = T16<'z>;
+    let mk = |j: i64| -> T17<'z> {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
+    let w = mk(0);
+    w.cb(7)
+}"#,
+    refused("write the default's type in the declared type");
+    FuseExpect::None
+);
+
+run!(
+    hidden_default_behind_deep_typedef_chain_written_passes,
+    r#"{
+    type T0<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
+    type T1<'z> = T0<'z>;
+    type T2<'z> = T1<'z>;
+    type T3<'z> = T2<'z>;
+    type T4<'z> = T3<'z>;
+    type T5<'z> = T4<'z>;
+    type T6<'z> = T5<'z>;
+    type T7<'z> = T6<'z>;
+    type T8<'z> = T7<'z>;
+    type T9<'z> = T8<'z>;
+    type T10<'z> = T9<'z>;
+    type T11<'z> = T10<'z>;
+    type T12<'z> = T11<'z>;
+    type T13<'z> = T12<'z>;
+    type T14<'z> = T13<'z>;
+    type T15<'z> = T14<'z>;
+    type T16<'z> = T15<'z>;
+    type T17<'z> = T16<'z>;
+    let mk = |j: i64| -> T17<i64> {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
+    let w = mk(0);
+    w.cb(7)
+}"#,
+    is(Value::String(literal!("1")));
+    FuseExpect::None
+);
+
+// A union with multiple members sharing a top-level constructor still checks hidden defaults
+// in every member that contains the value.
+
+run!(
+    hidden_default_in_multi_array_union_decides_tvar,
+    r#"{
+    let g = |#d: 'a = 1, x: i64| -> 'a d;
+    type U<'z> = [Array<fn(?#d: 'z, x: i64) -> 'z>, Array<i64>];
+    let a: U<'z> = [g];
+    let s: string = select a { Array<i64> as _ => "n", xs => xs[0]$(7) };
+    s
+}"#,
+    refused("does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    hidden_default_in_multi_array_union_matching_type_passes,
+    r#"{
+    let g = |#d: 'a = 1, x: i64| -> 'a d;
+    type U<'z> = [Array<fn(?#d: 'z, x: i64) -> 'z>, Array<i64>];
+    let a: U<'z> = [g];
+    let s: i64 = select a { Array<i64> as _ => 0, xs => xs[0]$(7) };
+    s
+}"#,
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+// Ordering a string against an i64 refuses directly as an ordering error.
+
+run!(
+    ordered_refusal_reports_incompatible_types,
+    r#"{
+    let f = |x| x < 1;
+    (f(1), f("a"))
+}"#,
+    refused("cannot order string against i64");
+    FuseExpect::None
+);
+
+// Type-test patterns cannot name a declared type variable, bounded or unbounded.
+
+run!(
+    select_bounded_tvar_type_test_refused,
+    r#"{
+    let f = 'b: [i64, string] |x: 'a, y: 'b| select x { 'b as _ => 1, _ => 0 };
+    f(1, 2)
+}"#,
+    refused("a test cannot name a declared type variable ('b)");
+    FuseExpect::None
+);
+
+// Exhaustive select patterns refuse dead arms and missing deep tuple cases.
+
+run!(
+    select_dead_arm_after_covering_null_refused,
+    r#"{
+    let f = |x: null| select x { null as _ => 0, v => v + 1 };
+    f(null)
+}"#,
+    refused("pattern v will never match");
+    FuseExpect::None
+);
+
+run!(
+    select_dead_catchall_after_covering_union_refused,
+    r#"{
+    let f = |x: [i64, string]| select x { i64 as n => n, string as s => 0, _ => 1 };
+    f(1)
+}"#,
+    refused("pattern _ will never match");
+    FuseExpect::None
+);
+
+run!(
+    select_missing_deep_tuple_case_refused,
+    r#"{
+    let x: [i64, (i64, (i64, i64))] = 1;
+    select x { (1, (2, (3, _))) => 1, i64 as n => n }
+}"#,
+    refused("missing match cases");
+    FuseExpect::None
+);
+
+// A guarded select over a standing scrutinee still re-evaluates its guard when guard inputs
+// change, and re-tests shape when the scrutinee changes or recovers from bottom.
+
+run!(
+    guarded_select_over_standing_array_tracks_guard_and_scrutinee_changes,
+    r#"{
+    let c = array::iter([0, 1, 2, 3, 4, 5]);
+    let big: Array<[i64, string]> = [10, 20, 30];
+    big <- select c {
+        2 => ["a", "b"],
+        4 => [40, 50],
+        _ => never()
+    };
+    let ok = true;
+    ok <- select c { 0 => false, 2 => true, _ => never() };
+    let r = select big {
+        Array<i64> as [h, ..] if ok => h + c,
+        _ => -1
+    };
+    array::group(c ~ r, |n, _| n == 6)
+}"#,
+    prints("[i64:10, i64:-1, i64:-1, i64:-1, i64:-1, i64:45]")
+);
+
+// A constant deref write in a select arm is warned as reading no variable, and constant arm
+// action warnings describe body birth rather than cycle 0 alone.
+
+#[tokio::test(flavor = "current_thread")]
+async fn constant_arm_deref_write_and_birth_wording_warnings() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(100);
+    let flags = CFlag::WarningsAreErrors;
+    let ctx =
+        TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| ())?.flags(flags.into()))
+            .await?;
+    for (src, warning) in [
+        (
+            literal!(
+                "{ let r = 0; let mr = &mut r; let x = 0; select x { 0 => *mr <- 6, _ => never() } }"
+            ),
+            "this write reads no variable",
+        ),
+        (
+            literal!(
+                "{ let x = 0; select x { 0 => seq 1 { println(\"a\"); 0 }, _ => 1 } }"
+            ),
+            "this seq's trigger reads no variable",
+        ),
+    ] {
+        let error = ctx.rt.compile(src).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(warning)
+                && error.contains("taken as its body is born (the program's first cycle, or a call a seq step makes)"),
+            "{error}"
+        );
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+// Distinct open-cell applications of a typedef with a hidden default are each judged.
+
+run!(
+    hidden_default_distinct_open_cell_typedef_apps_both_judged,
+    r#"{
+    type Wrap<'t> = { cb: fn(?#d: 't, x: i64) -> string };
+    let f = |u: 'u, v: 'v| -> (Wrap<'u>, Wrap<'z>) {
+        let w1: Wrap<'u> = { cb: |#d = u, x: i64| "[d]" };
+        let w2: Wrap<'v> = { cb: |#d = v, x: i64| "[d]" };
+        (w1, w2)
+    };
+    f(1, "hi")
+}"#,
+    refused("does not contain");
+    FuseExpect::None
+);

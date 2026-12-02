@@ -13,7 +13,10 @@ use super::{
 use crate::{
     Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, FnArgIdentity,
     LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs, ResolvingLambda, Scope,
-    StaticHold, TagValue, Update, View, analysis, bailat, dbgenv,
+    StaticHold, TagValue, Update, View, analysis, bailat,
+    branch::timed,
+    cost::{ForkSite, Meter},
+    dbgenv,
     env::{Env, KeptView, LoadToken},
     explain::{self, Because, Explain, Note, Reached},
     expr::{ApplyExpr, At, Expr, ExprId, ExprKind, Told},
@@ -40,13 +43,11 @@ use crate::{
     typ::{
         FnArgKind, FnArgType, FnType, TVar, Type,
         bounds::{self, Use},
-        tvar::{AtLevel, BoundAt, Judgment, Level, RigidGate, current_level},
+        tvar::{
+            AtLevel, BoundAt, Judgment, Level, RigidGate, StandingEnds, current_level,
+        },
     },
     wrap,
-};
-use crate::{
-    branch::timed,
-    cost::{ForkSite, Meter},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow, bail};
@@ -259,7 +260,6 @@ fn checked_default(
     f: &LambdaDef,
     name: &ArcStr,
     expr: &Expr,
-    defaults: &mut Refs,
     site: Option<&FnType>,
     value: Option<&FnType>,
     judge: Judge,
@@ -338,26 +338,7 @@ fn checked_default(
                         .flatten();
                     join(&ctx.env, name, &t, typ, undecided)
                 }
-                None => {
-                    if matches!(judge, Judge::Bind) {
-                        typ.take_row(&t);
-                    }
-                    // CR claude for claude: [bug/medium] At the bind this holds the
-                    // label as the site's check settled it against the default as the
-                    // bind types it, and the two differ for a default with a `let` over
-                    // `never()` that a generic function's body writes: `{ let last =
-                    // never(); let note = |z| { last <- z; z }; (note(3), last) }` is
-                    // `(i64, _)` to the site and `(i64, i64)` here. The build refuses
-                    // 'type mismatch (i64, _) does not contain (i64, i64)' what the
-                    // check accepted, with no ELAB-AUDIT line; the same block as a
-                    // function's body builds, and the definition's own judgment knows
-                    // the cell is i64. The site's judgment must take the default's
-                    // cells as the default's writers decide them, not leave them to its
-                    // settle. probe:
-                    // design/review-2026-11-16/repro/x-check-build-default-never-let.gx
-                    // (x-check-build-04)
-                    t.check_contains(&ctx.env, typ)
-                }
+                None => t.check_contains(&ctx.env, typ),
             }?;
             hidden(ctx, &t)
         }
@@ -387,7 +368,6 @@ fn checked_default(
             }
         }
     });
-    node.refs(defaults);
     match wrap!(node, res) {
         Ok(()) => Ok(node),
         Err(e) => {
@@ -439,7 +419,6 @@ fn judge_hidden_defaults(
                 f,
                 name,
                 expr,
-                &mut Refs::default(),
                 Some(formal),
                 Some(value),
                 Judge::Check(match narrowing {
@@ -525,15 +504,19 @@ struct HiddenWalk {
     /// The pairs of shared nodes walked already, each held for the walk
     /// so an address stays its node's.
     visited: LPooled<AHashMap<(usize, usize), (Type, Type)>>,
+    /// The value-side typedef applications already expanded against a
+    /// declared type, keyed by the value typedef's definition key.
+    visited_refs: LPooled<IntMap<usize, SmallVec<[(Type, TArc<[Type]>); 1]>>>,
     /// The copies [`Narrowing::Copy`] made of a declaration's cells, by
     /// the cell's address.
     copies: LPooled<AHashMap<usize, TVar>>,
+    ends: StandingEnds,
 }
 
 /// [`judge_hidden_defaults`] wherever `declared` and `value` both give a
 /// function at one place: a struct field, a tuple, variant, array, list,
 /// map or reference part, what a function returns, through typedefs, and
-/// in a union the one member built by the value's constructor.
+/// in a union each member the value fits.
 /// What a call's formal, a `let`'s annotation, a `<-` target, a declared
 /// return type and an abstract constructor's representation hold.
 pub(crate) fn check_hidden_defaults(
@@ -550,9 +533,14 @@ pub(crate) fn check_hidden_defaults(
     {
         return Ok(());
     }
-    let walk =
-        &mut HiddenWalk { narrowing, visited: LPooled::take(), copies: LPooled::take() };
-    hidden_defaults_at(ctx, flags, scope, top_id, declared, value, 0, walk)
+    let walk = &mut HiddenWalk {
+        narrowing,
+        visited: LPooled::take(),
+        visited_refs: LPooled::take(),
+        copies: LPooled::take(),
+        ends: StandingEnds::default(),
+    };
+    hidden_defaults_at(ctx, flags, scope, top_id, declared, value, walk)
 }
 
 /// Whether a reader of `formal` finds every definition `value` may be:
@@ -605,12 +593,37 @@ fn holds_defaulted(ctx: &CompileCtx, t: &Type, seen: &mut AHashSet<usize>) -> bo
     })
 }
 
-/// Typedefs expand this deep at most on one path of the walk, so a
-/// recursive one ends.
-const MAX_EXPANSIONS: u8 = 16;
+/// The named types expanded on one unfolding chain, keyed by definition
+/// key with the parameter lists already seen.
+type Expanded = IntMap<usize, SmallVec<[TArc<[Type]>; 1]>>;
 
-/// `expanded` counts the typedefs expanded on the way here; a type that
-/// shares a part is walked once per part ([`HiddenWalk::visited`]).
+fn same_type_strict(a: &Type, b: &Type, ends: &mut StandingEnds) -> bool {
+    a.walks_as_one_of(std::slice::from_ref(b), ends)
+}
+
+fn same_params_strict(a: &[Type], b: &[Type], ends: &mut StandingEnds) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(p0, p1)| same_type_strict(p0, p1, ends))
+}
+
+fn first_expansion(
+    seen: &mut Expanded,
+    def: usize,
+    params: &TArc<[Type]>,
+    ends: &mut StandingEnds,
+) -> bool {
+    let applied = seen.entry(def).or_default();
+    if applied.iter().any(|ps| same_params_strict(ps, params, ends)) {
+        return false;
+    }
+    applied.push(params.clone());
+    true
+}
+
+/// Walk `declared` and `value` in lockstep, judging hidden defaults where
+/// both give a function; a type that shares a part is walked once per part
+/// ([`HiddenWalk::visited`]), and a recursive value typedef once per
+/// declared type ([`HiddenWalk::visited_refs`]).
 #[allow(clippy::too_many_arguments)]
 fn hidden_defaults_at(
     ctx: &mut CompileCtx,
@@ -619,42 +632,30 @@ fn hidden_defaults_at(
     top_id: ExprId,
     declared: &Type,
     value: &Type,
-    expanded: u8,
     walk: &mut HiddenWalk,
 ) -> Result<()> {
     let Some(v) = value.deref_cloned() else { return Ok(()) };
-    if let Type::Ref(_) = &v {
-        if expanded >= MAX_EXPANSIONS || !holds_defaulted(ctx, &v, &mut LPooled::take()) {
+    if let Type::Ref(tr) = &v {
+        if !holds_defaulted(ctx, &v, &mut LPooled::take()) {
             return Ok(());
         }
-        return match v.lookup_ref_probe(&ctx.env) {
-            Some((_, v)) => hidden_defaults_at(
-                ctx,
-                flags,
-                scope,
-                top_id,
-                declared,
-                &v,
-                expanded + 1,
-                walk,
-            ),
-            None => Ok(()),
-        };
+        let Some((def, next)) = v.lookup_ref_probe(&ctx.env) else { return Ok(()) };
+        let Some(d) = declared.deref_cloned() else { return Ok(()) };
+        let seen = walk.visited_refs.entry(def).or_default();
+        if seen.iter().any(|(sd, sp)| {
+            same_type_strict(sd, &d, &mut walk.ends)
+                && same_params_strict(sp, &tr.params, &mut walk.ends)
+        }) {
+            return Ok(());
+        }
+        seen.push((d, tr.params.clone()));
+        return ensure_sufficient(|| {
+            hidden_defaults_at(ctx, flags, scope, top_id, declared, &next, walk)
+        });
     }
-    let mut expanded = expanded;
-    // CR claude for claude: [bug/medium] At `MAX_EXPANSIONS` typedef expansions on one
-    // path `opened` answers None and the walk returns Ok, so a function whose default
-    // the declaration hides is accepted unjudged; the value's side does the same just
-    // above. A struct literal holding `|#d: 'a = 1, x: 'a| -> 'a d`, annotated with a
-    // chain of 17 typedefs ending in `fn(x: string) -> string`, passes `--check`, and
-    // the bind then refuses it (`binding the callee failed: type mismatch 'a: string
-    // does not contain i64`), the call bottom for good; one typedef shallower the check
-    // refuses. Refuse at the cap where the value still `holds_defaulted`, naming the
-    // binding to annotate, or end a recursive typedef by the pairs already walked
-    // instead of a depth count. probe:
-    // design/review-2026-11-16/repro/c-callsite-hidden-default-past-16-typedefs.gx
-    // (c-callsite-03)
-    let Some(d) = opened(&ctx.env, declared, &mut expanded) else { return Ok(()) };
+    let Some(d) = opened(&ctx.env, declared, &mut LPooled::take(), &mut walk.ends) else {
+        return Ok(());
+    };
     if let (Some(a), Some(b)) = (d.shared_identity(), v.shared_identity()) {
         match walk.visited.entry((a, b)) {
             Entry::Occupied(_) => return Ok(()),
@@ -662,7 +663,7 @@ fn hidden_defaults_at(
         };
     }
     let at = |ctx: &mut CompileCtx, walk: &mut HiddenWalk, d: &Type, v: &Type| {
-        hidden_defaults_at(ctx, flags, scope, top_id, d, v, expanded, walk)
+        hidden_defaults_at(ctx, flags, scope, top_id, d, v, walk)
     };
     ensure_sufficient(|| match (&d, &v) {
         (Type::Fn(formal), Type::Fn(fv)) => {
@@ -692,28 +693,27 @@ fn hidden_defaults_at(
         }
         (Type::Set(_), _) | (_, Type::Set(_)) => {
             let mut formals: LPooled<Vec<Type>> = LPooled::take();
-            union_members(&d, &mut formals, &mut |m| opened(&ctx.env, m, &mut 0));
+            let mut seen: LPooled<Expanded> = LPooled::take();
+            union_members(&d, &mut formals, &mut |m| {
+                opened(&ctx.env, m, &mut seen, &mut walk.ends)
+            });
             let mut values: LPooled<Vec<Type>> = LPooled::take();
             union_members(&v, &mut values, &mut |m| m.deref_cloned());
             values.iter().try_for_each(|v| {
                 if let Type::Ref(_) = v {
                     return at(ctx, walk, &d, v);
                 }
-                let mut holders = formals.iter().filter(|d| d.takes_constructor_of(v));
-                // CR claude for claude: [bug/medium] A member of the value that two
-                // members of the declared union could hold is not walked at all (`_ =>
-                // Ok(())`), so the hidden defaults of its functions go unjudged. `let
-                // v: [Array<fn(x: string) -> string>, Array<i64>] = [g]` with `g = |#d:
-                // 'a = 1, x: 'a| -> 'a d` passes `--check`, and `fs[0]$("s")` fails its
-                // bind at run time, bottom for good; with `[Array<fn(x: string) ->
-                // string>, null]` the check refuses. Walk every holder the value fits,
-                // decided by a probe that binds nothing, and accept only where none
-                // takes its constructor. probe:
-                // design/review-2026-11-16/repro/c-callsite-hidden-default-two-holders.gx
-                // (c-callsite-04)
-                match (holders.next(), holders.next()) {
-                    (Some(d), None) => at(ctx, walk, d, v),
-                    _ => Ok(()),
+                let holders: LPooled<Vec<&Type>> =
+                    formals.iter().filter(|d| d.takes_constructor_of(v)).collect();
+                match &holders[..] {
+                    [] => Ok(()),
+                    [only] => at(ctx, walk, only, v),
+                    many => {
+                        many.iter().try_for_each(|d| match d.contains(&ctx.env, v)? {
+                            true => at(ctx, walk, d, v),
+                            false => Ok(()),
+                        })
+                    }
                 }
             })
         }
@@ -743,15 +743,20 @@ fn hidden_defaults_at(
 
 /// `t` through its cells and typedefs, probed: a resolution cell another
 /// module's check may fill is left as it is. `None` where a cell is open,
-/// a typedef does not resolve or `expanded` reaches [`MAX_EXPANSIONS`].
-fn opened(env: &Env, t: &Type, expanded: &mut u8) -> Option<Type> {
+/// a typedef does not resolve or its expansion cycles through `seen`.
+fn opened(
+    env: &Env,
+    t: &Type,
+    seen: &mut Expanded,
+    ends: &mut StandingEnds,
+) -> Option<Type> {
     let mut t = t.deref_cloned()?;
-    while let Type::Ref(_) = &t {
-        if *expanded >= MAX_EXPANSIONS {
+    while let Type::Ref(tr) = &t {
+        let (def, next) = t.lookup_ref_probe(env)?;
+        if !first_expansion(seen, def, &tr.params, ends) {
             return None;
         }
-        *expanded += 1;
-        t = t.lookup_ref_probe(env)?.1.deref_cloned()?;
+        t = next.deref_cloned()?;
     }
     Some(t)
 }
@@ -1329,37 +1334,19 @@ pub(crate) enum Callee {
     /// for the per-cycle identity check against `fnode.update()`.
     DynamicBound { def: Value, apply: Box<dyn Apply> },
     /// `def`'s instance, built before the first dispatch
-    /// ([`CallSite::prebind`]), which primes `defaults`, the outer
-    /// variables the defaults it compiled read, and binds it.
-    Prebound { def: Value, apply: Box<dyn Apply>, defaults: SmallVec<[BindId; 2]> },
+    /// ([`CallSite::prebind`]); the first dispatch runs its compiled
+    /// defaults ([`CallSite::prime_bound`]) and binds it.
+    Prebound { def: Value, apply: Box<dyn Apply> },
     /// Binding `def` failed: the call is bottom until `fnode` yields
     /// another definition.
     Failed(Value),
     /// Pre-bound at compile time by [`CallSite::try_static_resolve`]; the
     /// per-cycle identity check is skipped (`fnode.update()` still runs
     /// for effects). `first_update` marks the next update as the
-    /// instance's first dispatch: it keeps every quiet production,
-    /// delivers its arguments and defaults fired and dispatches under
-    /// `View::Birth`.
-    // CR claude for claude: [readability/low] The doc above says the first dispatch
-    // 'delivers its arguments and defaults fired and dispatches under View::Birth'.
-    // `CallSite::update` stands a fresh bind's quiet arguments and dispatches under
-    // `ExecCtx::enter_body`, born only when `step_due` (a seq issue) or an enclosing
-    // birth joins, per bind_driven_bodies.md. Rewrite it so. Make the same fix in
-    // `Select`'s `entered` field doc ('A first entry is the arm's birth': true only in
-    // a `seq_world` select), in collection.rs `SlotViews` ('a fresh slot's birth') and
-    // `update_slots` ('a forced init view'), and in walk_pruning.md's 'lazily decoded
-    // instance body ... under Birth'. probe:
-    // design/review-2026-11-16/repro/x-doc-drift-static-first-dispatch-not-birth.gx
-    // (x-doc-drift-04)
-    // CR claude for claude: [doc-drift/low] The doc above describes the rule
-    // bind-driven bodies replaced. The first dispatch stands its quiet arguments and
-    // defaults (`QuietAtRoot::Stand`) and runs under `ExecCtx::enter_body`, a birth
-    // only inside one; nothing is delivered fired, and `View::Birth` is entered only
-    // for a seq step's due call (`step_due`). `select n { 3 => f(1), _ => never() }`
-    // over `|x: i64| count(x)` never counts. Say that `first_update` keeps every quiet
-    // production for the bind to stand and enters the body. probe: run by hand, no
-    // repro saved. (c-callsite-08)
+    /// instance's first dispatch: it keeps every quiet production for the
+    /// bind to stand (`QuietAtRoot::Stand`) and enters the body
+    /// (`ExecCtx::enter_body`), a birth only inside an enclosing birth or
+    /// for a seq step's due call (`step_due`).
     Static { apply: Box<dyn Apply>, first_update: bool },
     /// A statically bound instance the image holds in its heap, decoded
     /// by the first dispatch; `refs` is the body's summary until then,
@@ -1893,14 +1880,13 @@ impl CallSite {
     }
 
     /// Build the site's argument references for `f`, compiling the
-    /// defaults it omits; `defaults` collects what those read.
+    /// defaults it omits.
     fn prepare_bind(
         &mut self,
         ctx: &mut CompileCtx,
         scope: &Scope,
         flags: BitFlags<CFlag>,
         f: &LambdaDef,
-        defaults: &mut Refs,
     ) -> Result<()> {
         let mut flags = flags;
         flags.remove(CFlag::WarnUnhandled);
@@ -1926,7 +1912,6 @@ impl CallSite {
                 f,
                 name,
                 expr,
-                defaults,
                 self.ftype.as_deref(),
                 Judge::Bind,
                 None,
@@ -1964,7 +1949,6 @@ impl CallSite {
         f: &LambdaDef,
         name: &ArcStr,
         expr: &Expr,
-        defaults: &mut Refs,
         site: Option<&FnType>,
         judge: Judge,
         join: Option<&mut Join<'_>>,
@@ -1978,7 +1962,6 @@ impl CallSite {
             f,
             name,
             expr,
-            defaults,
             site,
             None,
             judge,
@@ -2038,19 +2021,15 @@ impl CallSite {
         (f.init)(scope, ctx, &mut self.arg_refs, mode, self.top_id)
     }
 
-    /// The instance of `f` a run-time bind dispatches, and the outer
-    /// variables the defaults it compiled read.
+    /// The instance of `f` a run-time bind dispatches.
     fn setup_dynamic_bind(
         &mut self,
         ctx: &mut CompileCtx,
         scope: &Scope,
         flags: BitFlags<CFlag>,
         f: &LambdaDef,
-    ) -> Result<(Box<dyn Apply>, SmallVec<[BindId; 2]>, FnParams)> {
-        let mut refs = Refs::default();
-        self.prepare_bind(ctx, scope, flags, f, &mut refs)?;
-        let mut defaults = SmallVec::new();
-        refs.with_external_refs(|id| defaults.push(id));
+    ) -> Result<(Box<dyn Apply>, FnParams)> {
+        self.prepare_bind(ctx, scope, flags, f)?;
         let context =
             |spec: &Expr| format_compact!("a run-time bind at {spec} did not type");
         // a site its check never typed sees the callee as a call would
@@ -2073,7 +2052,7 @@ impl CallSite {
             return Err(e.context(context(&self.spec)));
         }
         params.held.iter().for_each(|id| self.hold_static(ctx, *id));
-        Ok((apply, defaults, params))
+        Ok((apply, params))
     }
 
     /// Elaborate the omitted defaults in `env`, their definition's.
@@ -2135,7 +2114,7 @@ impl CallSite {
         f: &LambdaDef,
     ) -> Result<(Box<dyn Apply>, FnType)> {
         let _profile = profile::phase(Phase::StaticBind);
-        self.prepare_bind(ctx, scope, flags, f, &mut Refs::default())?;
+        self.prepare_bind(ctx, scope, flags, f)?;
         if self.ftype.is_none() {
             bail!("statically resolving an untyped call site: {}", self.spec)
         }
@@ -2171,19 +2150,18 @@ impl CallSite {
         // recorded, and its deletes cancel only its own pending refs
         self.clear_prepared_bind(ctx);
         ctx.apply_deferred();
-        let defaults = match self.build_bound(ctx, fv, f) {
-            Ok(d) => {
+        match self.build_bound(ctx, fv, f) {
+            Ok(()) => {
                 ctx.control.rebuilt();
                 ctx.apply_deferred();
-                d
             }
             Err(e) => {
                 self.clear_prepared_bind(ctx);
                 ctx.drop_deferred();
                 return Err(e);
             }
-        };
-        self.prime_bound(ctx, &defaults, set);
+        }
+        self.prime_bound(ctx, set);
         Ok(())
     }
 
@@ -2207,13 +2185,13 @@ impl CallSite {
             return;
         }
         match self.build_bound(ctx, fv.clone(), f) {
-            Ok(defaults) => {
+            Ok(()) => {
                 let Callee::DynamicBound { apply, .. } =
                     mem::replace(&mut self.callee, Callee::DynamicUnbound)
                 else {
                     unreachable!("a built callee is bound")
                 };
-                self.callee = Callee::Prebound { def: fv, apply, defaults }
+                self.callee = Callee::Prebound { def: fv, apply }
             }
             Err(e) => {
                 let msg =
@@ -2235,14 +2213,13 @@ impl CallSite {
 
     /// Build, check and analyze this site's instance of `f` (the value
     /// `fv`) as a run-time bind, a compile task of its own, leaving it
-    /// `DynamicBound`: the outer variables its compiled defaults read,
-    /// for [`Self::prime_bound`].
+    /// `DynamicBound`.
     fn build_bound(
         &mut self,
         ctx: &mut CompileCtx,
         fv: Value,
         f: &LambdaDef,
-    ) -> Result<SmallVec<[BindId; 2]>> {
+    ) -> Result<()> {
         let _bind_span = perfdbg::span(&perfdbg::BIND_NS);
         if perfdbg::enabled() {
             perfdbg::BIND_CALLS.fetch_add(1, Relaxed);
@@ -2250,18 +2227,17 @@ impl CallSite {
         if f.env.load.is_retired() {
             bail!("callee belongs to a retired dynamic module load");
         }
-        let defaults = crate::with_attribute_frame(ctx, |ctx| -> Result<_> {
+        crate::with_attribute_frame(ctx, |ctx| -> Result<()> {
             let (scope, flags) = (self.scope.clone(), self.flags);
             // The lazy-bound body's typecheck defers settles no statement
             // boundary will drain.
-            let ((defaults, tail_loops), arena) = super::as_runtime_bind(ctx, |ctx| {
+            let (tail_loops, arena) = super::as_runtime_bind(ctx, |ctx| {
                 let setup_span = perfdbg::span(&perfdbg::SETUP_NS);
-                let (apply, defaults, params) =
-                    self.setup_dynamic_bind(ctx, &scope, flags, f)?;
+                let (apply, params) = self.setup_dynamic_bind(ctx, &scope, flags, f)?;
                 drop(setup_span);
                 let res = self.elaborate_bound(ctx, fv, f, apply);
                 Self::unregister_fn_params(ctx, params);
-                res.map(|tail_loops| (defaults, tail_loops))
+                res
             })?;
             self.bound_arena = Some(arena);
             if !ctx.fusion.disabled() {
@@ -2270,7 +2246,7 @@ impl CallSite {
                 ctx.fusion.keep_new_failures(recorded);
                 fused?;
             }
-            Ok(defaults)
+            Ok(())
         })?;
         if !f.env.load.is_empty() {
             let mut watches = SmallVec::new();
@@ -2281,7 +2257,7 @@ impl CallSite {
             }
             self.load_watch = Some(Box::new(watches));
         }
-        Ok(defaults)
+        Ok(())
     }
 
     /// Fuse the instance of `f` [`Self::build_bound`] just built, and
@@ -2390,25 +2366,10 @@ impl CallSite {
         Ok(tail_loops)
     }
 
-    /// Prime `defaults`, the outer variables a fresh bind's compiled
-    /// defaults read, with their stored values, and run the defaults for
-    /// the first time, under the init view.
-    fn prime_bound(
-        &mut self,
-        ctx: &mut ExecCtx<'_>,
-        defaults: &[BindId],
-        set: &mut Published,
-    ) {
-        // CR claude for claude: [dead/low] `prime_bound` ignores `defaults`, so
-        // everything that computes it is dead: the `defaults: &mut Refs` parameter of
-        // `checked_default` and `prepare_bind` (a `node.refs` walk per default, at the
-        // check too, into a `Refs` that is dropped), the list `setup_dynamic_bind`
-        // builds from it, `build_bound`'s value and `Callee::Prebound::defaults`. The
-        // docs here and on `build_bound` still say the bind primes those variables and
-        // runs the defaults under the init view; it runs them under `enter_body` and
-        // primes nothing. Delete the parameter and the field, and say what the function
-        // does. Found by reading; not run. (c-callsite-07)
-        let _ = defaults;
+    /// Run a fresh bind's compiled defaults for the first time through
+    /// `ExecCtx::enter_body`, standing quiet productions so the callee sees
+    /// their values.
+    fn prime_bound(&mut self, ctx: &mut ExecCtx<'_>, set: &mut Published) {
         ctx.enter_body(|ctx| {
             for arg in self.args.values_mut() {
                 if arg.stage == ArgStage::Compiled
@@ -2472,7 +2433,7 @@ impl CallSite {
         let active = ctx.resolving(def.id, &identity);
         if let Some(active) = active {
             let scope = self.scope.clone();
-            self.prepare_bind(ctx, &scope, self.flags, def, &mut Refs::default())?;
+            self.prepare_bind(ctx, &scope, self.flags, def)?;
             self.typecheck_static_defaults(ctx, def)?;
             if self.ftype.is_none() {
                 bail!("statically resolving an untyped call site: {}", self.spec)
@@ -3082,13 +3043,13 @@ impl CallSite {
             Callee::DynamicBound { def, .. } => def == &v && !self.is_retired(),
             Callee::Failed(def) => def == &v,
             Callee::Prebound { def, .. } if def == &v && !self.is_retired() => {
-                let Callee::Prebound { def, apply, defaults } =
+                let Callee::Prebound { def, apply } =
                     mem::replace(&mut self.callee, Callee::DynamicUnbound)
                 else {
                     unreachable!("matched above")
                 };
                 self.callee = Callee::DynamicBound { def, apply };
-                self.prime_bound(ctx, &defaults, set);
+                self.prime_bound(ctx, set);
                 return true;
             }
             _ => false,
@@ -3281,6 +3242,9 @@ impl CallSite {
                 Err(e)
             }
         });
+        if decoded.is_err() {
+            ctx.fusion.forget_restored_since(mark);
+        }
         drop(dec);
         let apply: Box<dyn Apply> = match decoded {
             Ok(g) => {
@@ -3289,15 +3253,6 @@ impl CallSite {
                 Box::new(g)
             }
             Err(e) => {
-                // CR claude for claude: [risk/low] This truncate runs after drop(dec),
-                // but Jit::restored is one queue shared by every decode, and only the
-                // decoder lock orders decode and install_restored. Once dec is
-                // released, a lazy instance materializing in another forked branch can
-                // queue its wrappers, and this truncate to this decode's mark then
-                // removes them. Its install_restored installs nothing, and its kernels
-                // panic in WrappedKernel::fn_ptr. Forget the restored wrappers before
-                // dropping dec. Found by reading; not run. (f-jit-03)
-                ctx.fusion.forget_restored_since(mark);
                 ctx.drop_deferred();
                 return Err(e);
             }
@@ -3796,59 +3751,6 @@ impl CallSite {
         Some((of, Use::Defaults { method, name, labels, level: current_level() }))
     }
 
-    // CR claude for claude: [perf/medium] This walk runs for every fresh call
-    // before it is known that any cell could be unread: `Carriers::carries` expands
-    // each written argument's type through its typedefs even where `tvs` is empty,
-    // a signature with no type variable. 500 calls of `|w: Any, x: i64| x` with a
-    // value of a 600-variant recursive union check in 9.1 s against 0.13 s without
-    // that argument (debug build), and a `gui::Widget` argument costs about 0.3 ms
-    // a call. Return here when `tvs` is empty, judge `carried` only for a formal
-    // that holds one of the cells, and in `typecheck0` collect `unread` before the
-    // `callbacks` filter. probe:
-    // design/review-2026-11-16/repro/c-callsite-unread-walk-per-call.sh
-    // (c-callsite-05)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker
-    // notes) is deleted with the old check: a call is checked by
-    // CallSite::check_by_bounds, and a call the build makes by the same in a check
-    // of its own. Re-probe under the new check before closing.
-    // 2026-11-19 claude: Carriers, and the carries walk this names, is deleted on
-    // bounds-spike with the rest of the old relation: nothing called it after the
-    // old call check went.
-
-    // CR claude for claude: [bug/low] This filter compares names, not bindings, so a
-    // refusal that reads a shadowing `u` keeps the outer `u`. In `let g = |u| f((u, {
-    // let u = "a"; 1 + u }))` the note says the parameter `u` was decided early and to
-    // annotate it, but the refusal is the inner string `u` in `1 + u`, and `|u: i64|`
-    // is refused the same way. Retain a binding only where the refusing expression
-    // reads that bind id (Refs over the site's node, or each Ref resolved in its
-    // scope). probe:
-    // design/review-2026-11-16/repro/x-diagnostics-decided-early-shadow.gx
-    // (x-diagnostics-04)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker notes)
-    // is deleted with the old check: a call is checked by CallSite::check_by_bounds,
-    // and a call the build makes by the same in a check of its own. Re-probe under the
-    // new check before closing.
-
-    // CR claude for claude: [bug/medium] This adds the 'undecided argument
-    // before this one' note to every refusal at a formal holding a pinned
-    // variable, bound failures included. `map::insert({}, &x, 1)` is refused
-    // for ordering a reference and then told to pass the widest argument first
-    // or annotate `{}`. Neither can make it pass: a Map<&i64, i64> annotation
-    // is refused too, and the key cannot come before the map. A function key
-    // gets the same text. Attach the note only where the refusal is a
-    // containment that widening would have admitted, never to a bound (Ordered,
-    // Number...) failure. lang::byref::byref_map_insert_refused passes with the
-    // misleading text. probe:
-    // design/review-2026-11-16/repro/tests-lang-rest-d-pinned-note-on-bound.gx
-    // (tests-lang-rest-d-03)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on
-    // (Widening, typecheck_arg, the omitted- and value-default checks, the
-    // undecided-taker notes) is deleted with the old check: a call is checked
-    // by CallSite::check_by_bounds, and a call the build makes by the same in a
-    // check of its own. Re-probe under the new check before closing.
-
     // CR claude for eric: [bug/medium] [bug/medium] A variable held at two places of
     // one decided argument does not widen the way it does across two arguments. `widen`
     // probes the opened formal with `open.contains(typ)`, which binds the open copy to
@@ -3871,127 +3773,6 @@ impl CallSite {
     // is deleted with the old check: a call is checked by CallSite::check_by_bounds,
     // and a call the build makes by the same in a check of its own. Re-probe under the
     // new check before closing.
-
-    // CR claude for claude: [bug/medium] `has_unbound` counts rigid cells and cells
-    // inside function types, which `typecheck_arg` did not count when it called
-    // this argument decided (`has_free_in_data`). So no widening happens for an
-    // argument that mentions a declared variable of the enclosing definition or
-    // holds a lambda literal (its open `throws`): `|p: 'p, n: [i64, null]|
-    // array::push([(1, p)], (n, p))` is refused with a bare mismatch, while `p:
-    // string` and the wide argument first both pass. Test `typ.has_free_in_data()`
-    // here (the closing `check()` binds the argument's function cells for real),
-    // together with relating the old binding into the new one after the rebind
-    // below. probe:
-    // design/review-2026-11-16/repro/x-typecheck-order-widen-refused-beside-open-cell.gx
-    // (x-typecheck-order-03)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker notes)
-    // is deleted with the old check: a call is checked by CallSite::check_by_bounds, and
-    // a call the build makes by the same in a check of its own. Re-probe under the new
-    // check before closing. Eric ruled 11-17 (D47 follow-up 5, the rule review) that the
-    // argument-order rules are cut, so this is likely moot.
-
-    // CR claude for claude: [readability/low] The comment above this line says an
-    // argument neither wider nor narrower than a variable is deferred until a later
-    // one widens it, whatever the order. Nothing is deferred: `incomparable`
-    // returns false below and `join` reports the mismatch where the argument is
-    // written, which is the ruled behaviour and what this function's doc comment
-    // says. Delete the comment. Found by reading; not run. (x-typecheck-order-06)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker
-    // notes) is deleted with the old check: a call is checked by
-    // CallSite::check_by_bounds, and a call the build makes by the same in a check
-    // of its own. Re-probe under the new check before closing. Eric ruled 11-17
-    // (D47 follow-up 5, the rule review) that the argument-order rules are cut, so
-    // this is likely moot.
-
-    // CR claude for claude: [doc-drift/low] The comment above says an argument
-    // neither wider nor narrower than a variable is deferred until a later one
-    // widens it, whatever the order. Nothing defers: `incomparable` makes `widen`
-    // answer false and `join` reports the mismatch at this argument, as
-    // design/tvar_constraints.md rules (`f(`A, `B, ab)` over three `'a` is refused
-    // at `` `B ``). Say that it is the mismatch here. probe: run by hand, no repro
-    // saved. Also reported as (tests-types-d-07). (c-callsite-09)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker
-    // notes) is deleted with the old check: a call is checked by
-    // CallSite::check_by_bounds, and a call the build makes by the same in a check
-    // of its own. Eric ruled 11-17 (D47 follow-up 5, the rule review) that the
-    // argument-order rules are cut, so this is likely moot.
-
-    // CR claude for claude: [bug/low] An argument neither wider nor narrower than
-    // what the variable holds ends as `check_contains`'s bare mismatch:
-    // `array::push([`Red, `Green], `Blue)` says only "'a: [`Green, `Red] does not
-    // contain `Blue", while the same call with a wider second argument passes.
-    // Every other refusal of `Widening` names what to annotate; this one should say
-    // that no union is made of two arguments and that the earlier argument takes a
-    // type holding both (`let xs: Array<[`Red, `Green, `Blue]> = ..` passes). Add
-    // the note in `join` as `pinned_note` is added, and pin it. probe:
-    // design/review-2026-11-16/repro/x-typecheck-order-incomparable-args-no-remedy.gx
-    // (x-typecheck-order-05)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker
-    // notes) is deleted with the old check: a call is checked by
-    // CallSite::check_by_bounds, and a call the build makes by the same in a check of
-    // its own. Re-probe under the new check before closing. Eric ruled 11-17 (D47
-    // follow-up 5, the rule review) that the argument-order rules are cut, so this is
-    // likely moot.
-
-    // CR claude for claude: [bug/medium] This walk does not pass repeats, so
-    // `DataPositions::walk` tells a recursive typedef's own application inside its
-    // expansion as held under a function, and no variable of a recursive data typedef
-    // widens. `type L<'t> = [`Cons('t, L<'t>), `Nil]` with `|y: 'a, x: L<'a>|` refuses
-    // `f(n, f(1, `Nil))` over `n: [i64, null]` at `n`, the first argument written
-    // (`holds_invariantly` hoists the list), with no remedy named; `type W<'t> = {v:
-    // 't}` and `Array<'a>` widen. Add `.passing_repeats()` here as the bounds walk
-    // below has, and pin the cons program in both parameter orders beside a recursive
-    // typedef that holds a function, which must stay refused. probe:
-    // design/review-2026-11-16/repro/x-typecheck-order-recursive-typedef-no-widen.gx
-    // (x-typecheck-order-04)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker notes)
-    // is deleted with the old check: a call is checked by CallSite::check_by_bounds,
-    // and a call the build makes by the same in a check of its own. Re-probe under the
-    // new check before closing. Eric ruled 11-17 (D47 follow-up 5, the rule review)
-    // that the argument-order rules are cut, so this is likely moot.
-
-    // CR claude for claude: [readability/low] Two common refusals reach here with no
-    // note: `let h = mk(0); (h(1), h("s"))`, where h is one instance, and `f("s")`
-    // where f writes its parameter into a captured `let a = 1`. Both say only "type
-    // mismatch i64 does not contain string" at the argument. The fixes pass (`let h =
-    // |x| mk(0)(x)`, `let a: [i64, string] = 1`), and a direct `a <- "s"` already names
-    // the declaration, but the call says nothing. Add the note here: for a callee
-    // binding bind::names_generic does not generalize, say it is one instance and to
-    // write a lambda; for a formal that is a written binding's cell, reuse
-    // generic_target's "declare a: .. where it is bound". probe:
-    // design/review-2026-11-16/repro/x-diagnostics-instance-arg-no-cause.sh
-    // (x-diagnostics-11)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker notes)
-    // is deleted with the old check: a call is checked by CallSite::check_by_bounds,
-    // and a call the build makes by the same in a check of its own. Re-probe under the
-    // new check before closing.
-
-    // CR claude for claude: [bug/medium] Every refusal through here tells the
-    // author to 'declare the parameters that decide them before this one', whether
-    // or not a later parameter decides the members. Over `|#y: 'a = 1, #z: 'b =
-    // "s", x: P<'a, 'b>|`, `f([1])` gets that advice although #y and #z already
-    // stand before x: they are omitted defaults, met after the written arguments,
-    // and `f(#y: 1, #z: "s", [1])` checks. Over `|y: 'a, x: P3<'a, 'b, 'c>|` and
-    // `|x: E<'a, 'b>|`, no parameter holds the open members' variables, so only
-    // writing x's type helps. Name the reorder only where a later parameter holds a
-    // variable of the members the argument could go to, and name passing the
-    // labeled arguments where the deciders are omitted defaults. Pin the remedy in
-    // lang::types::argument_into_a_typedef_union_before_the_omitted_defaults_refused
-    // and argument_into_a_three_member_typedef_union_two_left_open_refused, which
-    // pin only the fact today. probe:
-    // design/review-2026-11-16/repro/tests-types-c-ambiguous-remedy.sh
-    // (tests-types-c-03)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker
-    // notes) is deleted with the old check: a call is checked by
-    // CallSite::check_by_bounds, and a call the build makes by the same in a check
-    // of its own. Re-probe under the new check before closing.
 
     /// The check by bounds: each written argument is checked in the order
     /// written, then fits its parameter where the callee's type is decided
@@ -4630,5 +4411,21 @@ mod test {
         WALK_STEPS.with(|n| n.set(0));
         assert!(carried_out(&[], &t).is_none());
         assert!(WALK_STEPS.with(|n| n.get()) <= 2 * (2 * 25 + 2));
+    }
+
+    #[test]
+    fn first_expansion_distinguishes_distinct_open_cells() {
+        let a = Type::TVar(TVar::empty_named(literal!("a")));
+        let b = Type::TVar(TVar::empty_named(literal!("b")));
+        let mut seen: Expanded = IntMap::default();
+        let mut ends = StandingEnds::default();
+        let pa: TArc<[Type]> = TArc::from_iter([a.clone()]);
+        let pb: TArc<[Type]> = TArc::from_iter([b.clone()]);
+        assert!(first_expansion(&mut seen, 1, &pa, &mut ends));
+        assert!(first_expansion(&mut seen, 1, &pb, &mut ends));
+        assert!(!first_expansion(&mut seen, 1, &pa, &mut ends));
+        assert!(!first_expansion(&mut seen, 1, &pb, &mut ends));
+        assert!(!same_type_strict(&a, &b, &mut ends));
+        assert!(same_type_strict(&a, &a, &mut ends));
     }
 }
