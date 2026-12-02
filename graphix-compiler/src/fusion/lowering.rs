@@ -1068,6 +1068,40 @@ pub(crate) fn body_fingerprint(
     ec: &CompileCtx,
     naming: Naming,
 ) -> (QopCoverage, FnResolutions) {
+    body_fingerprint_inner(body, ec, naming, None)
+}
+
+/// [`body_fingerprint`] under [`Naming::Source`], also collecting every
+/// external statically resolved `LambdaId` (callees and forwarded fn args
+/// not defined within `body`) that lives in `ec.lambda_defs` so
+/// `BoundKernels` can evict entries whose callees have been deleted.
+pub(crate) fn body_fingerprint_bound(
+    body: &Node,
+    ec: &CompileCtx,
+    exclude: LambdaId,
+) -> (QopCoverage, FnResolutions, SmallVec<[LambdaId; 2]>) {
+    let mut callees: SmallVec<[LambdaId; 2]> = SmallVec::new();
+    let mut own_lambdas: LPooled<IntSet<u64>> = LPooled::take();
+    let (cov, res) = body_fingerprint_inner(
+        body,
+        ec,
+        Naming::Source,
+        Some((&mut callees, &mut own_lambdas)),
+    );
+    callees.retain(|id| {
+        *id != exclude
+            && !own_lambdas.contains(&id.inner())
+            && ec.lambda_defs.contains_key(id)
+    });
+    (cov, res, callees)
+}
+
+fn body_fingerprint_inner(
+    body: &Node,
+    ec: &CompileCtx,
+    naming: Naming,
+    mut collect: Option<(&mut SmallVec<[LambdaId; 2]>, &mut IntSet<u64>)>,
+) -> (QopCoverage, FnResolutions) {
     let mut cov = QopCoverage::new();
     let mut res = FnResolutions::new();
     let mut handlers: LPooled<Vec<(BindId, ExprId)>> = LPooled::take();
@@ -1080,6 +1114,13 @@ pub(crate) fn body_fingerprint(
             .map_or(u64::MAX, |d| d.source.inner()),
     };
     fusion::for_each_reachable_node(body, &mut |n| match n.view() {
+        NodeView::Lambda(l) => {
+            if let Some((_, own)) = collect.as_deref_mut()
+                && let Some(id) = l.lambda_id()
+            {
+                own.insert(id.inner());
+            }
+        }
         NodeView::Qop(q) if q.raises() => match (q.handler().map(|h| h.id()), naming) {
             (Some((bind, top)), Naming::Instance) => {
                 cov.push(bind.inner());
@@ -1098,6 +1139,11 @@ pub(crate) fn body_fingerprint(
             let Some(ApplyView::Lambda(callee)) = cs.resolved_apply() else {
                 return;
             };
+            if let Some((out, _)) = collect.as_deref_mut()
+                && !out.contains(&callee.id())
+            {
+                out.push(callee.id());
+            }
             res.push(def(callee.id()));
             each_arg_node(cs, &mut |a: &Node| {
                 if !a.typ().is_function(&ec.env) {
@@ -1114,6 +1160,12 @@ pub(crate) fn body_fingerprint(
                         .or_else(|| ec.fn_forward_resolutions.get(&r.id).copied()),
                     _ => None,
                 };
+                if let Some(id) = id
+                    && let Some((out, _)) = collect.as_deref_mut()
+                    && !out.contains(&id)
+                {
+                    out.push(id);
+                }
                 res.push(id.map_or(u64::MAX, def));
             });
         }

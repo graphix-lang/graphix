@@ -7,7 +7,7 @@
 
 use super::lower::OwnCall;
 use crate::{
-    LambdaId, Node,
+    Node,
     env::Env,
     expr::ExprId,
     fusion::{
@@ -41,6 +41,7 @@ use cranelift_module::{
 };
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::{Typ, Value};
+use nohash::IntSet;
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -1020,6 +1021,10 @@ struct Caches {
     by_kernel: BTreeMap<KernelKey, CachedBody>,
     /// The lambda kernels' signatures ([`crate::fusion::KernelCacheKey`]).
     kernels: BTreeMap<crate::fusion::KernelCacheKey, LambdaCallInfo>,
+    /// Raw `LambdaId`s named by any entry in `kernels` (either its own id
+    /// or a resolved callee in its `FnResolutions`), so `forget_def` filters
+    /// uncached definitions in O(1).
+    referenced: IntSet<u64>,
 }
 
 impl Caches {
@@ -1037,6 +1042,20 @@ impl Caches {
 
     fn kernel(&self, key: &crate::fusion::KernelCacheKey) -> Option<&LambdaCallInfo> {
         self.kernels.get(key).or_else(|| self.base.as_ref()?.kernel(key))
+    }
+
+    fn note_key(referenced: &mut IntSet<u64>, key: &crate::fusion::KernelCacheKey) {
+        referenced.insert(key.0.inner());
+        for &r in &key.3 {
+            if r != u64::MAX {
+                referenced.insert(r);
+            }
+        }
+    }
+
+    fn mentions(&self, raw: u64) -> bool {
+        self.referenced.contains(&raw)
+            || self.base.as_ref().is_some_and(|b| b.mentions(raw))
     }
 }
 
@@ -1100,8 +1119,15 @@ impl Emission {
         key: crate::fusion::KernelCacheKey,
         info: LambdaCallInfo,
     ) {
+        Caches::note_key(&mut self.caches.referenced, &key);
         self.attempt_kernels.push(key.clone());
         self.caches.kernels.insert(key, info);
+    }
+
+    /// Whether any cached kernel in this emission (or its frozen bases)
+    /// belongs to or resolves the definition whose raw id is `raw`.
+    pub(crate) fn mentions_def(&self, raw: u64) -> bool {
+        self.caches.mentions(raw)
     }
 
     /// A region's attempt starts: what it caches stays only if it emits.
@@ -1157,7 +1183,7 @@ impl Emission {
         } = fork;
         let first = names.first;
         let to = self.names.next();
-        let Caches { base: _, by_kernel, kernels } = caches;
+        let Caches { base: _, by_kernel, kernels, referenced: _ } = caches;
         // a kernel the task built that this one has: the task's calls go
         // to this one's body
         let mut same: LPooled<AHashMap<KernelKey, KernelKey>> = LPooled::take();
@@ -1173,6 +1199,7 @@ impl Emission {
                     }
                 }
                 None => {
+                    Caches::note_key(&mut self.caches.referenced, &key);
                     self.caches.kernels.insert(key, info);
                 }
             }
@@ -1252,6 +1279,7 @@ impl Emission {
                 Ok(mut base) => {
                     base.by_kernel.append(&mut self.caches.by_kernel);
                     base.kernels.append(&mut self.caches.kernels);
+                    base.referenced.extend(self.caches.referenced.drain());
                     self.caches = base;
                 }
                 Err(base) => {
@@ -1269,21 +1297,10 @@ impl Emission {
         by_kernel.len() + kernels.len() + self.names.funcs.len() + records
     }
 
-    /// Forget the kernels of the definitions in `dead`, their bodies and
-    /// their records. A cached body that calls one keeps its code in its
-    /// record tree.
-    // CR claude for claude: [bug/medium] A kernel cached under a live definition's id
-    // is never forgotten when the callee its instance resolved has since been deleted.
-    // `kernels.retain` tests only the key's own `LambdaId`, and the callee's id is only
-    // in the key's `FnResolutions`. A root `let ap = |f: fn(x: i64) -> i64, x: i64|
-    // f(x)` and 3000 dropped inputs `ap(|x| x + i, 1)` take `FusionStats::retained`
-    // from 176 to 20076 and RssAnon up about 4.6 KB per input (flat with --no-fusion).
-    // `FusionStats::retained`'s doc says deleted code holds none of it after the next
-    // link. Also forget a kernel whose resolutions name a dead id, taking `dead` as a
-    // set, together with its body as for the key's own id. probe:
-    // design/review-2026-11-16/repro/x-leaks-repl-hof-kernels.sh,
-    // x-leaks-registry-counts.rs (hof_calls) (x-leaks-05)
-    pub(crate) fn forget(&mut self, dead: &[LambdaId]) {
+    /// Forget the kernels of the definitions in `dead`, kernels whose
+    /// resolutions name one, their bodies and their records. A cached body
+    /// that calls one keeps its code in its record tree.
+    pub(crate) fn forget(&mut self, dead: &IntSet<u64>) {
         self.thaw();
         debug_assert!(
             self.caches.base.is_none(),
@@ -1292,31 +1309,32 @@ impl Emission {
         let caches = &mut self.caches;
         if !dead.is_empty() {
             let mut kernels: LPooled<AHashSet<KernelKey>> = LPooled::take();
-            caches.kernels.retain(|(id, ..), info| {
-                // CR claude for claude: [perf/low] `dead` is a slice that
-                // FusionCtx::forget_def appends to on every deleted lambda and that only
-                // FusionCtx::link drains. A rebind that reuses its BoundKey's kernels, or a
-                // slot that reuses its prototype's table, never links, so a long-running
-                // program grows it without bound, and the next link pays dead.contains per
-                // cached kernel (O(kernels x dead)). Collect it into an
-                // LPooled<AHashSet<LambdaId>> here, and drain it at a cycle's start
-                // (FusionCtx::relocate_kernels running em.forget and jit.forget when
-                // nothing is in flight). Found by reading; not run. (f-jit-04)
-                let gone = dead.contains(id);
+            caches.kernels.retain(|(id, _, _, res), info| {
+                let gone = dead.contains(&id.inner())
+                    || res.iter().any(|&r| r != u64::MAX && dead.contains(&r));
                 if gone {
                     kernels.insert(kernel_abi::kernel_key(&info.kernel));
                 }
                 !gone
             });
-            let mut records = self.records.as_ref().map(|r| r.0.lock());
-            caches.by_kernel.retain(|key, body| {
-                let gone = kernels.contains(key);
-                if gone && let Some(records) = records.as_mut() {
-                    records.remove(&body.func_id);
-                    records.remove(&body.thunk_id);
+            if !kernels.is_empty() {
+                for info in caches.kernels.values() {
+                    kernels.remove(&kernel_abi::kernel_key(&info.kernel));
                 }
-                !gone
-            });
+                let mut records = self.records.as_ref().map(|r| r.0.lock());
+                caches.by_kernel.retain(|key, body| {
+                    let gone = kernels.contains(key);
+                    if gone && let Some(records) = records.as_mut() {
+                        records.remove(&body.func_id);
+                        records.remove(&body.thunk_id);
+                    }
+                    !gone
+                });
+                caches.referenced.clear();
+                for key in caches.kernels.keys() {
+                    Caches::note_key(&mut caches.referenced, key);
+                }
+            }
         }
         // only a cached body or its thunk is named after its link
         let named: LPooled<AHashSet<u32>> = caches
@@ -1706,6 +1724,11 @@ impl Jit {
     /// The records held by the current generation.
     pub(crate) fn retained(&self) -> usize {
         self.generation.as_ref().map_or(0, |g| g.loaded.len())
+    }
+
+    /// Whether a background compilation batch has not been installed yet.
+    pub(crate) fn has_in_flight(&self) -> bool {
+        self.in_flight.is_some()
     }
 
     /// Drop the code no kernel or emission record reaches.

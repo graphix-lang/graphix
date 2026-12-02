@@ -337,3 +337,103 @@ run!(
     )));
     FuseExpect::Jit
 );
+
+#[tokio::test]
+async fn hof_deleted_callees_do_not_grow_retained() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let _ap =
+        ctx.rt.compile(literal!("let ap = |f: fn(x: i64) -> i64, x: i64| f(x)")).await?;
+    let warmup = ctx.rt.compile(literal!("ap(|x| x + 1, 1)")).await?;
+    let _ = next_update(&ctx.rt, &mut rx, warmup.exprs[0].id).await?;
+    drop(warmup);
+    let base = ctx.rt.fusion_stats().await?.retained;
+    for i in 2..62 {
+        let src = ArcStr::from(format_compact!("ap(|x| x + {i}, 1)").as_str());
+        let res = ctx.rt.compile(src).await?;
+        let val = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+        assert_eq!(val, Value::I64(1 + i));
+        drop(res);
+    }
+    let after = ctx.rt.fusion_stats().await?.retained;
+    assert!(
+        after <= base + 16,
+        "retained grew across dropped HOF callees: base={base} after={after}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_failing_inputs_release_fusion_failures() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let base = ctx.rt.fusion_stats().await?.failed.len();
+    for i in 0..40 {
+        let src = ArcStr::from(
+            format_compact!(
+                "{{ let f = |k: i64| {{ let s = 0; s <- k; s + 1 }}; f({i}) }}"
+            )
+            .as_str(),
+        );
+        let res = ctx.rt.compile(src).await?;
+        let _ = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+        assert!(ctx.rt.fusion_stats().await?.failed.len() > base);
+        drop(res);
+    }
+    let after = ctx.rt.fusion_stats().await?.failed.len();
+    assert_eq!(after, base, "dropped failing inputs retained fusion failures");
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_module_reload_does_not_grow_bound_kernels() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let res = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let n = 0;
+                let st = mod foo dynamic {
+                    sig { use opt; val f: fn(x: i64) -> i64 };
+                    source "let f = |x: i64| { let y: \[i64, null\] = x; opt::or_default(opt::map(y, |v| v + 7), 0) + [n] }"
+                };
+                let v = st ~ foo::f(1);
+                n <- select v { x if x < 40 => n + 1, _ => never() };
+                v
+            }"#
+        ))
+        .await?;
+    let vals = updates_until(&ctx.rt, &mut rx, res.exprs[0].id, Collect::Settled).await?;
+    assert_eq!(vals.last(), Some(&Value::I64(40)));
+    let after_first = ctx.rt.fusion_stats().await?.retained;
+    drop(res);
+    let res2 = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let n = 0;
+                let st = mod foo2 dynamic {
+                    sig { use opt; val f: fn(x: i64) -> i64 };
+                    source "let f = |x: i64| { let y: \[i64, null\] = x; opt::or_default(opt::map(y, |v| v + 7), 0) + [n] }"
+                };
+                let v = st ~ foo2::f(1);
+                n <- select v { x if x < 40 => n + 1, _ => never() };
+                v
+            }"#
+        ))
+        .await?;
+    let vals2 =
+        updates_until(&ctx.rt, &mut rx, res2.exprs[0].id, Collect::Settled).await?;
+    assert_eq!(vals2.last(), Some(&Value::I64(40)));
+    drop(res2);
+    let after_second = ctx.rt.fusion_stats().await?.retained;
+    assert!(
+        after_second <= after_first + 32,
+        "retained grew across dynamic module reloads: first={after_first} second={after_second}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}

@@ -476,7 +476,9 @@ impl Node {
 
     #[inline]
     pub fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        stack::ensure_sufficient(|| self.0.delete(ctx))
+        let id = self.0.spec().id;
+        stack::ensure_sufficient(|| self.0.delete(ctx));
+        ctx.fusion.forget_failures(id);
     }
 
     #[inline]

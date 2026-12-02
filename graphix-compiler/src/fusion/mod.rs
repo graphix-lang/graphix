@@ -33,12 +33,13 @@ use crate::{
         lambda::{DefOrigin, GXLambda, loop_callback},
     },
     profile::{self, Phase},
-    typ::{Brief, FnType, Type},
+    typ::{AbstractId, Brief, FnType, Type},
 };
 use ahash::AHashSet;
 use arcstr::{ArcStr, literal};
 use compact_str::{CompactString, format_compact};
 use dashmap::DashMap;
+use nohash::IntSet;
 use parking_lot::{MappedMutexGuard, MutexGuard};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -73,6 +74,7 @@ pub struct FusionFailure {
     pub id: ExprId,
     pub reason: ArcStr,
     source: FusionSource,
+    top_id: Option<ExprId>,
 }
 
 impl FusionFailure {
@@ -161,23 +163,12 @@ impl FusionStats {
         self.jit_kernels_moved += jit_kernels_moved;
     }
 
-    // CR claude for claude: [bug/medium] Each failure is kept for the context's
-    // lifetime with its `FusionSource`, whose `Arc<Origin>` holds the input's whole
-    // source text. So every REPL input or embedder compile with an unfusable lambda
-    // keeps its text after it is dropped. 3000 dropped inputs with a 4000-byte string
-    // and a lambda that writes a binding grow `failed` to 18120 entries and RssAnon by
-    // 21 MB, while the same input with a pure lambda stays flat. `failures_for_source`
-    // also scans the whole history. Keep only the failures of the compile in progress:
-    // the `#[native]` check and `--fusion-stats` read the current compile's, and
-    // `keep_new_failures` already takes a mark. Or drop a root's failures when the root
-    // is deleted. probe:
-    // design/review-2026-11-16/repro/x-leaks-repl-fusion-failure-pins-source.sh
-    // (x-leaks-04)
-    fn record_failure(&mut self, spec: &Expr, reason: &str) {
+    fn record_failure(&mut self, spec: &Expr, reason: &str, top_id: Option<ExprId>) {
         self.failed.push(FusionFailure {
             id: spec.id,
             reason: ArcStr::from(reason),
             source: FusionSource::new(spec),
+            top_id,
         });
     }
 
@@ -396,7 +387,11 @@ pub(crate) struct BoundKey {
 }
 
 impl BoundKey {
-    fn of(def: &LambdaDef, g: &GXLambda, ctx: &CompileCtx) -> Self {
+    fn of(
+        def: &LambdaDef,
+        g: &GXLambda,
+        ctx: &CompileCtx,
+    ) -> (Self, SmallVec<[LambdaId; 2]>, SmallVec<[AbstractId; 2]>) {
         let enclosing = match &def.origin {
             DefOrigin::Source { enclosing, .. } => {
                 enclosing.instances.iter().map(|t| t.resolve_tvars()).collect()
@@ -409,22 +404,122 @@ impl BoundKey {
                 captures.push(b.typ.resolve_tvars())
             }
         });
-        let (coverage, resolutions) =
-            lowering::body_fingerprint(g.body(), ctx, lowering::Naming::Source);
-        Self {
+        let (coverage, resolutions, callees) =
+            lowering::body_fingerprint_bound(g.body(), ctx, def.id);
+        let key = Self {
             typ: g.typ().resolve_tvars(),
             enclosing,
             captures: captures.drain(..).collect(),
             coverage,
             resolutions,
+        };
+        let mut abstract_ids = SmallVec::new();
+        let mut seen_refs: LPooled<AHashSet<(ModPath, ModPath)>> = LPooled::take();
+        let mut seen_fns: LPooled<AddrSet> = LPooled::take();
+        collect_fn_abstract_ids(
+            &key.typ,
+            &ctx.env,
+            &mut seen_refs,
+            &mut seen_fns,
+            &mut abstract_ids,
+        );
+        for ft in key.enclosing.iter() {
+            collect_fn_abstract_ids(
+                ft,
+                &ctx.env,
+                &mut seen_refs,
+                &mut seen_fns,
+                &mut abstract_ids,
+            );
         }
+        for t in key.captures.iter() {
+            collect_abstract_ids(
+                t,
+                &ctx.env,
+                &mut seen_refs,
+                &mut seen_fns,
+                &mut abstract_ids,
+            );
+        }
+        (key, callees, abstract_ids)
+    }
+}
+
+fn collect_fn_abstract_ids(
+    ft: &FnType,
+    env: &Env,
+    seen_refs: &mut AHashSet<(ModPath, ModPath)>,
+    seen_fns: &mut AddrSet,
+    out: &mut SmallVec<[AbstractId; 2]>,
+) {
+    for a in ft.args.iter() {
+        collect_abstract_ids(&a.typ, env, seen_refs, seen_fns, out);
+    }
+    if let Some(v) = &ft.vargs {
+        collect_abstract_ids(v, env, seen_refs, seen_fns, out);
+    }
+    collect_abstract_ids(&ft.rtype, env, seen_refs, seen_fns, out);
+    collect_abstract_ids(&ft.throws, env, seen_refs, seen_fns, out);
+}
+
+fn collect_abstract_ids(
+    t: &Type,
+    env: &Env,
+    seen_refs: &mut AHashSet<(ModPath, ModPath)>,
+    seen_fns: &mut AddrSet,
+    out: &mut SmallVec<[AbstractId; 2]>,
+) {
+    crate::stack::ensure_sufficient(|| match t {
+        Type::Abstract { id, params } => {
+            if id.name().is_some() && !out.contains(id) {
+                out.push(*id);
+            }
+            for p in params.iter() {
+                collect_abstract_ids(p, env, seen_refs, seen_fns, out);
+            }
+        }
+        Type::Ref(tr) => {
+            for p in tr.params.iter() {
+                collect_abstract_ids(p, env, seen_refs, seen_fns, out);
+            }
+            if seen_refs.insert((tr.scope.clone(), tr.name.clone()))
+                && let Ok(resolved) = t.lookup_ref_peek(env)
+            {
+                collect_abstract_ids(&resolved, env, seen_refs, seen_fns, out);
+            }
+        }
+        Type::Fn(ft) => {
+            if seen_fns.insert(Arc::as_ptr(ft) as usize) {
+                collect_fn_abstract_ids(ft, env, seen_refs, seen_fns, out);
+            }
+        }
+        other => other.for_each_child(&mut |c| {
+            collect_abstract_ids(c, env, seen_refs, seen_fns, out)
+        }),
+    })
+}
+
+/// One cached run-time bind's kernels and the transient definitions /
+/// load-owned abstract types it depends on: dropped once any of them is
+/// gone.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundEntry {
+    share: Option<share::SlotShare>,
+    callees: SmallVec<[LambdaId; 2]>,
+    abstract_ids: SmallVec<[AbstractId; 2]>,
+}
+
+impl BoundEntry {
+    fn is_live(&self, ctx: &CompileCtx) -> bool {
+        self.callees.iter().all(|id| ctx.lambda_defs.contains_key(id))
+            && self.abstract_ids.iter().all(|id| id.name().is_some())
     }
 }
 
 /// Each run-time bound instance's kernels, `None` where its walk fused
 /// nothing. Every definition of one lambda expression in one enclosing
 /// body shares them (`BodyShared::bound`), so they live while one does.
-pub(crate) type BoundKernels = BTreeMap<BoundKey, Option<share::SlotShare>>;
+pub(crate) type BoundKernels = BTreeMap<BoundKey, BoundEntry>;
 
 enum JitSlot {
     Unbuilt,
@@ -486,8 +581,13 @@ pub struct FusionCtx {
     pub(crate) top_id: Option<ExprId>,
     /// The collection prototype or slot walk in progress, if any.
     pub(crate) share: Option<share::Share>,
-    /// Definitions deleted since the last link, whose kernels it forgets.
-    dead: Vec<LambdaId>,
+    /// Raw `LambdaId`s deleted since the last forget, bounded to definitions
+    /// that the root emission holds a kernel for (or recorded by a task for
+    /// its join to filter).
+    dead: IntSet<u64>,
+    /// Top-level roots whose failures live in `stats.failed`, so deleting a
+    /// root drops its failures and their retained source text.
+    failure_tops: IntSet<ExprId>,
     /// Each instance's body fingerprint, as a walk now would find it: a
     /// kernel spliced anywhere may change one, so any splice forgets them
     /// all ([`kernel_node`]). Shared with the context's compile tasks.
@@ -541,17 +641,16 @@ impl FusionCtx {
             stats: FusionStats::default(),
             top_id: self.top_id,
             share: None,
-            dead: Vec::new(),
+            dead: IntSet::default(),
+            failure_tops: IntSet::default(),
             fingerprints: self.fingerprints.clone(),
             bound_failures: self.bound_failures.clone(),
         }
     }
 
-    pub(crate) fn join(&mut self, mut fork: Self) {
+    pub(crate) fn join(&mut self, fork: Self) {
         self.stats.join(fork.stats);
-        if self.records_dead() {
-            self.dead.append(&mut fork.dead)
-        }
+        self.failure_tops.extend(fork.failure_tops);
         match fork.emission.into_inner() {
             EmissionSlot::Task(task) => self
                 .emission
@@ -563,6 +662,19 @@ impl FusionCtx {
             EmissionSlot::Root(_) | EmissionSlot::Local(_) => {
                 panic!("a root or local emission cannot join as a task")
             }
+        }
+        match self.emission.get_mut() {
+            EmissionSlot::Root(Some(em)) => {
+                for raw in fork.dead {
+                    if em.mentions_def(raw) {
+                        self.dead.insert(raw);
+                    }
+                }
+            }
+            EmissionSlot::Root(None) => (),
+            EmissionSlot::Task(_)
+            | EmissionSlot::NonEmitting
+            | EmissionSlot::Local(_) => self.dead.extend(fork.dead),
         }
     }
 
@@ -744,9 +856,25 @@ impl FusionCtx {
     }
 
     /// Move the live kernels out of the generations a link marked
-    /// (`design/jit_memory.md`). The runtime calls this at a cycle's
+    /// (`design/jit_memory.md`), and drain any deleted definitions' kernels
+    /// when no batch is in flight. The runtime calls this at a cycle's
     /// start, where no kernel of this context runs.
     pub fn relocate_kernels(&mut self) {
+        if !self.dead.is_empty() {
+            let can_forget = matches!(
+                &*self.jit.lock(),
+                JitSlot::Built(jit) if !jit.has_in_flight()
+            );
+            if can_forget {
+                let dead = std::mem::take(&mut self.dead);
+                if let EmissionSlot::Root(Some(em)) = self.emission.get_mut() {
+                    em.forget(&dead);
+                }
+                if let JitSlot::Built(jit) = &mut *self.jit.lock() {
+                    jit.sweep();
+                }
+            }
+        }
         let mut jit = self.jit.lock();
         let JitSlot::Built(jit) = &mut *jit else { return };
         let retired = jit.retired();
@@ -762,41 +890,48 @@ impl FusionCtx {
         self.stats.jit_generations += jit.retired() - retired;
     }
 
-    /// The definition `id` was deleted: the next link forgets its kernels.
-    // CR claude for claude: [bug/medium] Every deleted lambda node pushes its id here,
-    // and only `FusionCtx::link` clears `dead`. A running program links only at a
-    // compile or a run-time bind, so a fused program whose collection slots or seq
-    // steps hold lambdas grows this Vec by 8 bytes per deleted lambda for as long as it
-    // runs (flat with --no-fusion). The next link then pays `Emission::forget`'s
-    // `dead.contains` per cached kernel, which is O(kernels x deletions), and most of
-    // these ids name no cached kernel. Record an id only when the emission caches a
-    // kernel for it, or keep `dead` as an IntSet pruned of ids no kernel names, so it
-    // is bounded by the cache. probe:
-    // design/review-2026-11-16/repro/x-leaks-fusion-dead-lambdas.gx (x-leaks-01)
-    // CR claude for claude: [bug/medium] Every deleted Lambda node pushes its id here
-    // once the root has emitted anything, and only `link` drains `dead`; a running
-    // program links only when a compile or a run-time bind emits new code. Slots or
-    // bound instances that hold a lambda definition and churn take their kernels
-    // through `share::fuse_slot`, which emits nothing, so `dead` grows by 8 bytes a
-    // definition without bound: 3 million more slot lifetimes added about 28 MB of peak
-    // RSS, and none with --no-fusion or with the lambda defined outside the callback.
-    // The link that finally comes scans the whole list once for each cached kernel
-    // (`Emission::forget`). Record an id only where the emission holds a kernel of that
-    // definition (`Caches::kernels` is ordered by `LambdaId`: a range lookup),
-    // filtering a task's ids at its join as `records_dead` decides today. probe:
-    // design/review-2026-11-16/repro/f-mod-lowering-dead-defs-grow.py
-    // (f-mod-lowering-03)
+    /// The definition `id` was deleted: forget its kernels (and any kernel
+    /// whose resolutions name it) at the next link or cycle start.
     pub(crate) fn forget_def(&mut self, id: LambdaId) {
-        if self.records_dead() {
-            self.dead.push(id)
+        let raw = id.inner();
+        match self.emission.get_mut() {
+            EmissionSlot::Root(Some(em)) => {
+                if em.mentions_def(raw) {
+                    self.dead.insert(raw);
+                }
+            }
+            EmissionSlot::Root(None) => (),
+            EmissionSlot::Task(_)
+            | EmissionSlot::NonEmitting
+            | EmissionSlot::Local(_) => {
+                self.dead.insert(raw);
+            }
         }
     }
 
-    /// Whether this context keeps the definitions deleted until a link: a
-    /// root that has emitted nothing has no kernels to forget, and a task
-    /// cannot tell, so its join decides.
-    fn records_dead(&mut self) -> bool {
-        !matches!(self.emission.get_mut(), EmissionSlot::Root(None))
+    /// Record a fusion failure under the current top-level compile root.
+    pub(crate) fn record_failure(&mut self, spec: &Expr, reason: &str) {
+        if let Some(top) = self.top_id {
+            self.failure_tops.insert(top);
+        }
+        self.stats.record_failure(spec, reason, self.top_id);
+    }
+
+    /// Drop every fusion failure recorded under `top_id` when that root is
+    /// deleted, releasing its retained `Arc<Origin>` source text.
+    pub(crate) fn forget_failures(&mut self, top_id: ExprId) {
+        if !self.failure_tops.remove(&top_id) {
+            return;
+        }
+        let mut bound = self.bound_failures.lock();
+        self.stats.failed.retain(|f| {
+            if f.top_id == Some(top_id) {
+                bound.remove(&(f.id, f.reason.clone()));
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Start compiling every region fused since the last link while
@@ -838,7 +973,8 @@ impl FusionCtx {
             stats: FusionStats::default(),
             top_id: None,
             share: None,
-            dead: Vec::new(),
+            dead: IntSet::default(),
+            failure_tops: IntSet::default(),
             fingerprints: Arc::new(parking_lot::Mutex::new(Fingerprints::default())),
             bound_failures: Arc::new(parking_lot::Mutex::new(AHashSet::default())),
         }
@@ -1704,11 +1840,20 @@ pub(crate) fn fuse_instance(
     apply: &mut dyn crate::Apply,
     asserted: bool,
 ) -> anyhow::Result<()> {
-    let key = match apply.view() {
+    let bound_key = match apply.view() {
         ApplyView::Lambda(g) => Some(BoundKey::of(def, g, ctx)),
         _ => None,
     };
-    let cached = key.as_ref().and_then(|key| def.shared.lock().bound.get(key).cloned());
+    let cached = bound_key.as_ref().and_then(|(key, _, _)| {
+        let mut guard = def.shared.lock();
+        let entry = guard.bound.get(key)?;
+        if entry.is_live(ctx) {
+            Some(entry.share.clone())
+        } else {
+            guard.bound.remove(key);
+            None
+        }
+    });
     match cached {
         Some(Some(cached)) => {
             return share::fuse_slot(ctx, &cached, top_id, |ctx| apply.fuse(ctx));
@@ -1746,20 +1891,10 @@ pub(crate) fn fuse_instance(
         *ctx.fusion.emission.get_mut() = EmissionSlot::NonEmitting;
     }
     let shared = result?;
-    if let Some(key) = key {
-        // CR claude for claude: [bug/medium] `BodyShared::bound` only grows. A function
-        // outside a dynamic module that a loaded body calls gets a `BoundKey` naming
-        // the load (a lambda the body passes, an impl it writes, a type it owns), so
-        // every reload adds an entry with its kernels to a definition that is never
-        // deleted, and `FusionCtx::forget_def` never reaches them. A body calling
-        // `opt::map(y, |v| ..)` costs about 5.6 KB of resident memory a reload without
-        // bound; it is flat with --no-fusion and where the key does not name the load.
-        // Drop a key's entry when a definition its resolutions name is forgotten or a
-        // load whose type it holds is gone, or keep a load's entries in its
-        // `LoadedBody`. Growth measured, cause found by reading. probe:
-        // design/review-2026-11-16/repro/x-dyn-modules-bound-kernel-leak.gx
-        // (x-dyn-modules-04)
-        def.shared.lock().bound.insert(key, shared);
+    if let Some((key, callees, abstract_ids)) = bound_key {
+        let mut guard = def.shared.lock();
+        guard.bound.retain(|_, entry| entry.is_live(ctx));
+        guard.bound.insert(key, BoundEntry { share: shared, callees, abstract_ids });
     }
     Ok(())
 }
@@ -1969,7 +2104,7 @@ fn build_region(
             };
             log::trace!("fusion::try_fuse: region {source_id:?} doesn't fuse: {e:#}");
             for (spec, why) in lambdas.refused.iter() {
-                ctx.fusion.stats.record_failure(spec, why);
+                ctx.fusion.record_failure(spec, why);
             }
             // the region's own record carries the causes: a refused callee
             // or a blocker may sit in a callee's body, outside the region
@@ -2033,7 +2168,7 @@ fn refuse(
     spec: &Expr,
     reason: &str,
 ) -> anyhow::Result<FusionAttempt> {
-    ctx.fusion.stats.record_failure(spec, reason);
+    ctx.fusion.record_failure(spec, reason);
     Ok(FusionAttempt::Refused(Some(spec.id)))
 }
 
@@ -2161,16 +2296,76 @@ mod tests {
     #[test]
     fn local_emission_link_preserves_dead_definitions_for_join() {
         let mut root = FusionCtx::new();
-        let _ = root.emission().expect("root emission builds");
+        let cached_id = LambdaId::new();
+        let uncached_id = LambdaId::new();
+        let key: KernelCacheKey = (
+            cached_id,
+            Arc::new(FnType::default()),
+            lowering::QopCoverage::new(),
+            lowering::FnResolutions::new(),
+        );
+        let dummy = Arc::new(lowering::CachedKernel {
+            kernel: Arc::new(sig_from_params(
+                literal!("dummy"),
+                std::iter::empty(),
+                Type::Primitive(netidx_value::Typ::I64.into()),
+            )),
+            arg_types: Vec::new(),
+            captures: Vec::new(),
+            self_call: None,
+            apply_sites: nohash::IntMap::default(),
+        });
+        root.cache_kernel(key, dummy);
         let mut fork = root.fork();
-        let dead = LambdaId::new();
-        fork.forget_def(dead);
+        fork.forget_def(cached_id);
+        fork.forget_def(uncached_id);
         *fork.emission.get_mut() = EmissionSlot::Local(None);
         let _ = fork.emission().expect("local emission builds");
         fork.link();
         *fork.emission.get_mut() = EmissionSlot::NonEmitting;
-        assert_eq!(fork.dead, [dead]);
+        assert!(fork.dead.contains(&cached_id.inner()));
+        assert!(fork.dead.contains(&uncached_id.inner()));
         root.join(fork);
-        assert_eq!(root.dead, [dead]);
+        assert!(root.dead.contains(&cached_id.inner()));
+        assert!(!root.dead.contains(&uncached_id.inner()));
+    }
+
+    #[test]
+    fn uncached_lambda_deletions_do_not_grow_dead_set() {
+        let mut root = FusionCtx::new();
+        let _ = root.emission().expect("root emission builds");
+        for _ in 0..1000 {
+            root.forget_def(LambdaId::new());
+        }
+        assert!(root.dead.is_empty());
+    }
+
+    #[test]
+    fn forget_def_keeps_callee_referenced_in_resolutions_and_relocate_drains() {
+        let mut root = FusionCtx::new();
+        let live_hof = LambdaId::new();
+        let dead_callee = LambdaId::new();
+        let mut res = lowering::FnResolutions::new();
+        res.push(dead_callee.inner());
+        let key: KernelCacheKey =
+            (live_hof, Arc::new(FnType::default()), lowering::QopCoverage::new(), res);
+        let dummy = Arc::new(lowering::CachedKernel {
+            kernel: Arc::new(sig_from_params(
+                literal!("hof_inst"),
+                std::iter::empty(),
+                Type::Primitive(netidx_value::Typ::I64.into()),
+            )),
+            arg_types: Vec::new(),
+            captures: Vec::new(),
+            self_call: None,
+            apply_sites: nohash::IntMap::default(),
+        });
+        root.cache_kernel(key.clone(), dummy);
+        assert!(root.kernel(&key).is_some());
+        root.forget_def(dead_callee);
+        assert!(root.dead.contains(&dead_callee.inner()));
+        root.relocate_kernels();
+        assert!(root.dead.is_empty());
+        assert!(root.kernel(&key).is_none());
     }
 }
