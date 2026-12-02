@@ -1791,6 +1791,9 @@ impl GX {
                     break
                 },
             }
+            if self.ctx.control.interrupted() {
+                break;
+            }
             let mut batch = self.batch_pool.take();
             self.process_input_batch(sets, input, &mut batch).await;
             if !batch.is_empty() {

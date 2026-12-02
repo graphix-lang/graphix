@@ -588,3 +588,27 @@ async fn empty_batch_write_loop_does_not_starve_current_thread() -> Result<()> {
         .context("aborted runtime did not end on current_thread")?;
     Ok(())
 }
+
+/// An exited runtime that has been aborted ends without running commands
+/// queued beside the abort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborted_exited_runtime_ignores_queued_commands() -> Result<()> {
+    for i in 0..32 {
+        let (gx, mut rx) = start(BitFlags::empty()).await?;
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        gx.control().exit();
+        let _m = gx.compile(literal!("1")).await?;
+        timeout(Duration::from_secs(3), gx.wait_idle())
+            .await
+            .context("exited runtime did not park")??;
+        gx.abort();
+        let res = timeout(Duration::from_secs(3), gx.get_env())
+            .await
+            .context("post-abort get_env hung")?;
+        assert!(res.is_err(), "iter {i}: aborted exited runtime answered get_env");
+        timeout(Duration::from_secs(3), gx.ended())
+            .await
+            .context("aborted exited runtime did not end")?;
+    }
+    Ok(())
+}
