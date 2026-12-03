@@ -6156,7 +6156,7 @@ run!(
     let b: Box<string> = Box(1);
     0
 }"#,
-    refused_renumbered("type mismatch Box<string> does not contain Box<'_0>");
+    refused("type mismatch Box<string> does not contain Box<i64>");
     FuseExpect::None
 );
 
@@ -6169,7 +6169,7 @@ run!(
     let f = 'a: Any |x: 'a| -> Box<'a> Box(1);
     f(2)
 }"#,
-    refused_renumbered("type mismatch Box<'a> does not contain Box<'_0>");
+    refused("type mismatch Box<'a> does not contain Box<i64>");
     FuseExpect::None
 );
 
@@ -6334,7 +6334,7 @@ run!(
     let b: B<_> = B(1);
     0
 }"#,
-    refused_renumbered("type mismatch B<_> does not contain B<'_0>");
+    refused("type mismatch B<_> does not contain B<i64>");
     FuseExpect::None
 );
 
@@ -7220,7 +7220,7 @@ run!(
     h <- B(t ~ "s");
     r.0
 }"#,
-    refused_renumbered("type mismatch B<'b> does not contain B<'_0>");
+    refused("type mismatch B<'b> does not contain B<string>");
     FuseExpect::None
 );
 
@@ -17596,7 +17596,7 @@ run!(
   let f = 'a3: O<'a4>, 'a4: Array<'a5>, 'a5: string |x5: 'a5, x3: 'a3| x3;
   f(never(), [1])
 }"#,
-    refused_renumbered("type mismatch O<'a4> does not contain Array<'_0>");
+    refused("type mismatch O<'a4> does not contain Array<i64>");
     FuseExpect::None
 );
 

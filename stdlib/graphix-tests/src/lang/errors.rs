@@ -3,7 +3,7 @@
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, Mode, is, prints, refused, refused_renumbered, settles},
+    testing::{FuseExpect, Mode, is, prints, refused, settles},
 };
 use netidx::publisher::Value;
 
@@ -1489,7 +1489,7 @@ run!(
     b <- Box("s");
     0
 }"#,
-    refused_renumbered("type mismatch Box<i64> does not contain Box<'_0>")
+    refused("type mismatch Box<i64> does not contain Box<string>")
 );
 
 run!(

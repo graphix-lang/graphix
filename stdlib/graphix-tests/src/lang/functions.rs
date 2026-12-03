@@ -5007,7 +5007,7 @@ run!(default_of_another_type_behind_an_abstract_annotation, r#"
     let c: C<string> = C(|#d = 1, x: i64| cast<string>(d)$);
     c.0(7)
 }
-"#, refused_renumbered("type mismatch C<string> does not contain C<'_0>"); FuseExpect::None);
+"#, refused("type mismatch C<string> does not contain C<i64>"); FuseExpect::None);
 
 run!(default_of_another_type_behind_an_abstract_representation, r#"
 {
@@ -5023,7 +5023,7 @@ run!(default_behind_an_abstract_return_type, r#"
     let mk = |j: i64| -> C<'z> C({cb: |#d = 1, x: i64| cast<string>(d)$, n: 1});
     mk(0).0.cb(7)
 }
-"#, refused_renumbered("type mismatch C<'z> does not contain C<'_0>"); FuseExpect::None);
+"#, refused("type mismatch C<'z> does not contain C<i64>"); FuseExpect::None);
 
 run!(default_behind_an_abstract_return_type_written, r#"
 {
@@ -6740,7 +6740,7 @@ const A_RAISING_DEFAULT_PASSED_TO_AN_OPEN_THROWS: &str = r#"{
 run!(
     a_raising_default_behind_a_typedef,
     A_RAISING_DEFAULT_BEHIND_A_TYPEDEF,
-    refused_renumbered("type mismatch W does not contain fn(?#d: '_0, x: i64) -> '_1");
+    refused_renumbered("type mismatch W does not contain fn(?#d: i64 = '_0, x: i64) -> i64 throws Error<ErrChain<'_1>>");
     FuseExpect::None
 );
 

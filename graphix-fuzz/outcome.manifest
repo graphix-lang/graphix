@@ -83,9 +83,9 @@ trace	crash-triage-jul2026/01_buffer_encode_pad_overflow.gx
 trace	crash-triage-jul2026/02_array_init_capacity_overflow.gx
 trace	crash-triage-jul2026/03_placeholder_leaf_read.gx
 trace	crash-triage-jul2026/04_seq_runaway_range.gx
-reject	N: type mismatch T does not contain { bar: iN, f: fn(#x: iN, #y: iN) -> '_N, foo: string }	declared-rtype-open-callee-aug2026/00_campaign_witness.gx
+reject	N: type mismatch T does not contain { bar: iN, f: fn(#x: iN, #y: iN) -> [iN, Array<iN>], foo: string }	declared-rtype-open-callee-aug2026/00_campaign_witness.gx
 reject	N: type mismatch iN does not contain Array<iN>	declared-rtype-open-callee-aug2026/01_uncalled_def.gx
-reject	N: type mismatch T does not contain { f: fn(#x: iN) -> '_N }	declared-rtype-open-callee-aug2026/02_through_struct_field.gx
+reject	N: type mismatch T does not contain { f: fn(#x: iN) -> Array<iN> }	declared-rtype-open-callee-aug2026/02_through_struct_field.gx
 reject	N: type mismatch iN does not contain Array<iN>	declared-rtype-open-callee-aug2026/03_through_alias.gx
 reject	N: type mismatch iN does not contain Array<iN>	declared-rtype-open-callee-aug2026/04_called_by_name_always_caught.gx
 trace	declared-rtype-open-callee-aug2026/05_expectation_drives_callee.gx

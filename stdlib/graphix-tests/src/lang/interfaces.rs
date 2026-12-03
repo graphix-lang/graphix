@@ -3577,7 +3577,7 @@ run!(
 // A parameter its payload bounds from below takes only a type holding it.
 run!(
     val_below_its_open_parameter_bound_refused,
-    refused_renumbered("type mismatch W<string> does not contain W<'_0>"),
+    refused("type mismatch W<string> does not contain W<i64>"),
     "/test.gx" => "mod m; let result = m::w",
     "/test/m.gxi" => "type W<'x>; val w: W<string>",
     "/test/m.gx" => "type W<'x> = Abstract<'x>; let w = W(1)"

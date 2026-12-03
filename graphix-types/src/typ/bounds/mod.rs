@@ -2538,32 +2538,14 @@ impl Solving {
             false if r.is_ok() => self.unfolded.extend(pair),
             false => (),
         }
-        // CR claude for claude: [readability/low] This rename puts the outer pair in
-        // place of the inner mismatch even where a side still holds an open cell, so
-        // the message names the solver's cell instead of the type that failed:
-        // lang::functions::default_hidden_by_a_throws is refused, correctly, as
-        // "type mismatch ErrChain<`Big> does not contain ErrChain<'_0>" where the
-        // inner relation said "`Big does not contain `Small". Keeping the inner
-        // message whenever a side has an open cell was tried and changed some 20
-        // pinned messages, several for the worse (a written name lost); a better
-        // rule might print each open cell at its lower bound, or keep the inner
-        // message only when the outer pair would print a cell. Eric 11-18: fix the
-        // wording eventually, too small for now. (bounds-wording-01)
-        // 2026-12-02 claude: Readdressed to eric: `default_hidden_by_a_throws` already
-        // prints ``type mismatch `Big does not contain `Small`` via `relate_chains`,
-        // while changing `unfolded` to keep inner mismatches over unnamed open cells
-        // shifts 13 existing `refused_renumbered` pins across
-        // `lang/{types,functions,interfaces,errors}.rs` (e.g. `Box<i64> does not
-        // contain Box<'_0>`). Options: (A) print open cells at their lower bound
-        // (`Box<string>`) and update the 13 pins, (B) keep the inner mismatch and
-        // update the 13 pins, or (C) drop the CR. Recommend (A) if worth the 13-pin
-        // churn, else (C).
-        // a refusal names the types as they were written
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.3a): print open cells at
-        // their lower bound in `unfolded` refusals and update the 13 pins.
+        // a refusal names the types as they were written, with open cells at
+        // their lower bounds
         r.map_err(|e| match e.to_string().starts_with("type mismatch") {
-            true => super::contains::TypeMismatch::beyond_bound(env, b, a)
-                .unwrap_or_else(|| anyhow!("type mismatch {b} does not contain {a}")),
+            true => {
+                let (b, a) = (at_lower_bound(b), at_lower_bound(a));
+                super::contains::TypeMismatch::beyond_bound(env, &b, &a)
+                    .unwrap_or_else(|| anyhow!("type mismatch {b} does not contain {a}"))
+            }
             false => e,
         })
     }
@@ -7549,6 +7531,46 @@ fn written_type(t: &Type) -> Type {
         Type::TVar(v) if !v.cell_lower().is_empty() => union_of(v.cell_lower()),
         _ => t,
     }
+}
+
+/// `t` with generated open cells replaced by their lower bounds (and bound
+/// generated cells followed to their bindings) so outer typedef refusals show
+/// the type that failed rather than an unnamed solver cell.
+fn at_lower_bound(t: &Type) -> Type {
+    fn walk(t: &Type, seen: &mut SmallVec<[usize; 8]>) -> Option<Type> {
+        ensure_sufficient(|| match t {
+            Type::TVar(v) => {
+                let addr = v.cell_addr();
+                if seen.contains(&addr) || !v.generated() {
+                    return None;
+                }
+                if let Some(b) = v.binding() {
+                    seen.push(addr);
+                    let out = walk(&b, seen).unwrap_or(b);
+                    seen.pop();
+                    return Some(out);
+                }
+                let lower = v.cell_lower();
+                if lower.is_empty() {
+                    return None;
+                }
+                seen.push(addr);
+                let mut parts: SmallVec<[Type; 4]> = SmallVec::new();
+                for l in lower.iter() {
+                    let resolved = walk(l, seen).unwrap_or_else(|| l.clone());
+                    if !matches!(&resolved, Type::TVar(u) if u.cell_addr() == addr)
+                        && !parts.iter().any(|p| strictly_identical(p, &resolved))
+                    {
+                        parts.push(resolved);
+                    }
+                }
+                seen.pop();
+                (!parts.is_empty()).then(|| union_of(parts))
+            }
+            other => other.cow_children(&mut |c| walk(c, seen)),
+        })
+    }
+    walk(t, &mut SmallVec::new()).unwrap_or_else(|| t.clone())
 }
 
 #[cfg(test)]
