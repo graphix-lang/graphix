@@ -189,11 +189,17 @@ fn fnpositional(i: &mut Input) -> R<FnArgType> {
             })
         },
         |i| {
+            i.look_ahead(|i| {
+                ident_str(i, false)?;
+                i.sptoken(':')?;
+                i.not_followed_by(|i| i.token(':'))
+            })?;
             let name = fname_noting(i, NoteReserved::All)?;
             i.sptoken(':')?;
             let typ = typ(i)?;
             Ok(FnArgType { kind: FnArgKind::Positional { name: Some(name.into()) }, typ })
-        }
+        },
+        |i| Ok(FnArgType { kind: FnArgKind::Positional { name: None }, typ: typ(i)? })
     )
 }
 

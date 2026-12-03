@@ -4181,3 +4181,55 @@ fn blank_strings_and_comments_blanks_only_literals_and_comments() {
     // An identifier ending in `r` before a string is not a raw string opener.
     assert_eq!(blank_strings_and_comments("let r = bar(\"x\");"), "let r = bar(\" \");");
 }
+
+#[test]
+fn unnamed_positional_fn_param_types_round_trip() {
+    for src in [
+        "fn(i64) -> i64",
+        "fn((i64, i64)) -> i64",
+        "fn(_) -> i64",
+        "fn('a) -> 'a",
+        "fn(x: 'a, f: fn('a) -> 'b) -> 'b",
+        "fn(fn('a) -> 'b, 'a) -> 'b",
+        "fn(#a: i64, string, x: bool) -> null",
+        "fn(?#a: i64, Array<string>, @args: f64) -> bool",
+        "fn(&i64, &mut string) -> i64",
+        "fn(m::T, self::U, package::V, super::W) -> i64",
+        "fn(i64: string, i64) -> bool",
+        "fn(self, i64) -> self",
+    ] {
+        let t =
+            parse_type(src).unwrap_or_else(|e| panic!("failed to parse `{src}`: {e}"));
+        let printed = format!("{t}");
+        assert_eq!(printed, src, "printed form of `{src}`");
+        let reparsed = parse_type(&printed)
+            .unwrap_or_else(|e| panic!("failed to reparse `{printed}`: {e}"));
+        assert_eq!(t, reparsed, "round-trip of `{src}`");
+    }
+    let parsed = parse_type("fn((i64, i64), x: string) -> bool").unwrap();
+    let Type::Fn(ft) = &parsed else {
+        panic!("expected fn type");
+    };
+    assert_eq!(ft.args.len(), 2);
+    assert!(matches!(&ft.args[0].kind, FnArgKind::Positional { name: None }));
+    assert!(
+        matches!(&ft.args[1].kind, FnArgKind::Positional { name: Some(n) } if &**n == "x")
+    );
+    assert!(parse_one("let f: fn((i64, i64)) -> i64 = |(a, b)| a + b").is_ok());
+
+    // Misplaced labeled arg after unnamed positional is still refused.
+    assert!(parse_type("fn(i64, #a: string) -> bool").is_err());
+    // Reserved word before `:` is still refused as a parameter name.
+    let msg = parse_program("type F = fn(let: i64) -> i64;\n0");
+    assert_leads_once(&msg, "can't use keyword as a function or variable name", "let:");
+    assert!(
+        msg.contains("`let` is a reserved word and cannot be used as a name"),
+        "{msg}"
+    );
+    let msg = parse_program("type F = fn(self: i64) -> i64;\n0");
+    assert_leads_once(&msg, "can't use keyword as a function or variable name", "self:");
+    assert!(
+        msg.contains("`self` is a reserved word and cannot be used as a name"),
+        "{msg}"
+    );
+}
