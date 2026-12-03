@@ -31,7 +31,9 @@ its own `sleep()` sets and its next update takes: the `dense_gate!` structs (the
 `$self.slept`, so the field is macro-enforced), the op macros, `StringInterpolate`, `MapQ`, `Bind`,
 `CallSite`, `GXLambda`, `CachedArgs`, `FusedKernel` and `Select`. `Node` stays a bare 16-byte newtype; the
 bits hide in struct padding. Nodes that recompute unconditionally need none. `~` rides: it is edge
-state. `Any` rides too, except that it stands bottom at a wake where the child its resident came from is
+state, and `Sample::sleep` drops any banked trigger (`Banking::One`, while `seqq`'s `Banking::Each`
+keeps its queued requests) just as `ConnectDeref::sleep` drops any pending pre-arrival write, so a
+wake fires nothing. `Any` rides too, except that it stands bottom at a wake where the child its resident came from is
 bottom now. `uniq` is bottom while its input is, and a value back from bottom is new to it. A `Constant`
 fires in the cycle it leaves bottom, its program's first or its step's run, and stands at a resume.
 

@@ -7,8 +7,10 @@ key) { .. }` runs once per burst of presses, not once per press.
 `seq let c = e { .. }` names the trigger's value for the body and nothing
 after it; `seq let {x, y} = pt { .. }` destructures. Under `seqq` it is
 the value that queued the run, including requests waiting for absent
-captures. Each request retains its trigger; waiting requests share the
-first complete external snapshot and run in arrival order.
+(uninitialized or bottom) captures: a `seqq` request waits on a bottom
+capture just as `seq` does. Each request retains its trigger; waiting
+requests share the next complete external snapshot and run in arrival
+order.
 `seq let c = (*r)$ { .. c.f .. }`
 is how a nullable reference is consumed; `(*r).f` is refused.
 
@@ -32,8 +34,9 @@ handoff, and aborts an entering run even in its entry cycle (unlike
 survives a `flush`. A timer in `flush` therefore keeps running between
 requests. A seq whose select
 arm sleeps mid-run is idle when it wakes.
-A sample inside a step clears its banked triggers when the step is born
-for a new run; a trigger from an aborted run cannot complete the next run.
+A sample (`~`) drops its banked trigger on sleep as well as when a step
+is born for a new run; an unpaid trigger from a slept arm or aborted run
+cannot fire on wake or complete the next run.
 A select in that step also starts fresh entry history: its arms are born
 on their first selection in each run, even after an asynchronous wait.
 

@@ -173,7 +173,9 @@ of a moved value carries it too: the bottom `$` or `?` makes of a null or an err
 (`node/error.rs::strip_production`; nothing is raised or reported, since nothing
 fired), and a loop's bottom over a bottom source, which ran no slot to carry it
 (`fusion/emit/scaffold.rs::SlotFlags::apply`). Everything that consumes events drops it: a stateful
-builtin keeps its state, a sample whose trigger did not fire rides, an `Io` call does not act and its
+builtin keeps its state, a sample whose trigger did not fire rides (a banked `~` pays only on an
+actual fire of its argument, never on a quiet or `MOVED` arrival, and drops its bank on `sleep`,
+just as `ConnectDeref` drops any pending pre-arrival write on `sleep`), an `Io` call does not act and its
 result moved when its trigger argument did. An `any` keeps its value too, except at a wake that finds the
 child the value came from bottom: it stands bottom then, moved (`node::Any::update`). A resident never
 keeps the bit (`Tag::quiet`). A kernel ORs the bit into a disc wherever it ORs `TAINT`

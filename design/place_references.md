@@ -73,12 +73,16 @@ does not exist bottoms (warned). A write to a key a map lacks inserts
 it, as `map::insert` would; any other write into a place that does not
 exist (an index past the end, a path below a missing key) is dropped
 and logged as a failure (`FAILURE_TARGET`), the root untouched. A write
-while the reference's address is bottom (a moving reference whose key
-is bottom, a place through a dereference of a bottom reference) does not
-happen and is not logged, as no operation with a bottom input does:
-when the address returns, nothing written meanwhile lands there. A write
-made before the reference first arrives (the order a block's statements
-start in) waits for it and lands at its first target. Arrays are immutable values, so a write
+made before the reference has ever resolved to an address — whether the
+reference expression is absent or initially delivers bottom (across
+`let`, formal parameters, `select .. never()`, or `k$` over initial
+`null`) — waits for the reference and lands when its first target fires;
+`ConnectDeref::sleep` drops any pending pre-arrival write so a wake
+never writes. Once the reference has resolved to an address, a write
+while its address is bottom (a moving reference whose key is bottom, a
+place through a dereference of a bottom reference) does not happen and
+is not logged, as no operation with a bottom input does: when the
+address returns, nothing written meanwhile lands there. Arrays are immutable values, so a write
 is a copy along the path — O(n) for an array, fine for a form, not for
 a hot loop.
 
@@ -205,10 +209,11 @@ places; a patch that grows an array.
   uses decide (else its type); an optional
   writable argument is `[&mut T, null]`. `&a[i]`, `&s.f`, `&t.0`,
   `&m{k}` are root + path; writes patch the root at delivery; a dynamic
-  key is a moving reference, and a write while its address is bottom (a
-  bottom key, a dereference of a bottom reference) does not happen,
-  silently; one made before the reference first arrives lands at its
-  first target. A reference keeps its cell, its place and the binding it
+  key is a moving reference, and once a reference has resolved, a write
+  while its address is bottom (a bottom key, a dereference of a bottom
+  reference) does not happen, silently; one made before the reference
+  first resolves (whether absent or initially bottom) waits and lands
+  when its first target fires, and is dropped on `sleep`. A reference keeps its cell, its place and the binding it
   names alive while any copy of it lives, past the deletion of the `&`
   that minted it or of the binding; the last copy to drop releases them,
   at the next cycle's start (`reference::Lives`,

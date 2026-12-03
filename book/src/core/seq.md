@@ -310,14 +310,14 @@ variables as they stand then, rather than the enclosing `seqq`'s queued
 copies. The enclosing request's trigger value and local bindings still
 belong to that request.
 
-A capture uses its last produced value; it need not produce on the same
-cycle as the request. If its source becomes bottom, its previous value is
-still usable. These snapshots can therefore contain stale data.
-
-Until every capture has produced at least once, there is no complete tuple
-to sample. Each request keeps its own trigger value while it waits.
-Those early requests share the first available snapshot of the external
-captures, and run in arrival order. Initialize required inputs before
+A capture uses its standing value; it need not produce on the same
+cycle as the request. If a capture is bottom (not yet produced, or
+currently bottom after going absent), there is no complete tuple to
+sample, so the queued request waits until every capture is present —
+just as a `seq` step waits for absent inputs. Each request keeps its
+own trigger value while it waits; waiting requests share the next
+complete snapshot of the external captures and run in arrival order.
+Initialize required inputs (and avoid letting them go bottom) before
 issuing requests if their external values must be captured at arrival.
 
 Capture is shallow: references retain their identity and remain live when
@@ -521,10 +521,10 @@ trigger is the callback's element or the function's argument. A `seq`
 nested in a step of an outer run that was aborted is idle too; a
 triggerless one starts again when a later run enters its step.
 
-A sample (`~`) inside a step starts each run with no banked trigger. An
-unpaid trigger from an aborted run cannot complete a later run when the
-sampled value arrives. An ordinary arm's sleep and wake preserves its bank;
-entering a step for a new run is a birth. A select written in the step
+A sample (`~`) drops its banked trigger on sleep as well as at a step's
+birth, so an unpaid trigger from a slept arm or an aborted run cannot
+fire on wake or complete a later run when the sampled value arrives.
+Entering a step for a new run is a birth. A select written in the step
 is born with it: each arm's first selection in that run is its birth,
 even if an asynchronous scrutinee arrives after step entry, so a
 constant write in such an arm fires in every run. A select inside a

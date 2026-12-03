@@ -348,12 +348,9 @@ by its live read, a copy of the scheme (`SeqCapture::scheme`,
 `bind::Passing::Capture`, Eric 11-05), never by the queue's one instance
 of what it carries, and its value is still the request's snapshot
 unless the capture is live (a step makes a call with no static target,
-which counts as every variable). The queue's value of a captured
-variable (`#seqqseed`, `expr::seq::is_request_seed`) is that one
-instance, read apart from a holder's copies (`bind::ValueReads::Own`):
-in a holder's value the capture shares the holder's copy as a `seq`
-step's snapshot does, so what a step decides of it holds for the
-holder's other parts, and the queue decides nothing of it. A variable
+which counts as every variable). The queue samples the captured reads
+directly into its request tuple (`BinOp::BankedSample`), so the queue
+decides nothing of a holder's copy. A variable
 a step writes, a callee's write included, is written, so its capture is
 one instance, read live.
 
@@ -952,13 +949,14 @@ function position spells left as static call targets, since a call
 through a projection of the request tuple would resolve dynamically and
 never fuse — and projects them
 out: every trigger samples ONE tuple of external captures and is paired
-with it, never separate queues of independently updating captures. Each
-capture is `hold`-latched on activation so a standing input is present
-for the first request. Before all captures have produced, the request
-sampler banks each trigger value in a pooled FIFO. Waiting requests
-share the first complete external snapshot, retain their own trigger
-values and run in arrival order; exact arrival-time external snapshots
-require initialized inputs. Mailed payments retain their request and
+with it, never separate queues of independently updating captures. The
+captures are read directly into the request tuple with no `hold`
+wrapper: whenever any capture is absent (not yet produced or currently
+bottom), the request sampler (`BinOp::BankedSample`) banks each trigger
+value in a pooled FIFO until every capture is present, matching `seq`.
+Waiting requests share the next complete external snapshot, retain their
+own trigger values and run in arrival order; exact arrival-time external
+snapshots require present inputs. Mailed payments retain their request and
 captures until received, including across a sleep; a new seq birth
 clears the debt. The body reads its captures as tuple
 projections of the dequeued request, an `until` condition's included

@@ -190,7 +190,8 @@ event that says the work is done (`sys::exit(written ~ 0)`).
   a dead arm. Annotate the let with the union the reader will match:
   `let r: [i64, Error<`E>] = select ..`.
 - **`~` banks, `~!` does not**: `e ~ v` is `v` at each fire of `e`, and a
-  fire that finds `v` absent is paid when `v` first arrives, once however
+  fire that finds `v` absent is paid when `v` next fires (never on a quiet
+  wake; sleeping an arm drops the bank), once however
   many fired meanwhile, including when `v` has gone bottom after an earlier
   value; `e ~! v` is bottom then. Use `~!` when a late payment would be a
   phantom event. Both samples keep their last output while the trigger is

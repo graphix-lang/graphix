@@ -755,9 +755,10 @@ on k {
 
 `e ~! v` is the strict sample: `v` at each fire of `e`, and bottom
 with no bank when `v` is bottom. `~` still banks: the fires that find
-`v` absent are paid once when `v` arrives, however many there were.
+`v` absent are paid once when `v` fires (never on a quiet wake, and
+sleeping an arm drops any unpaid bank), however many there were.
 This also applies after `v` has produced a value and then gone bottom: the
-next value pays the banked trigger; the old value does not pay it.
+next fired value pays the banked trigger; the old value does not pay it.
 
 Both samples retain their last output while `e` is bottom: bottom is not a
 trigger fire. This lets an event written as `select .. { .., _ => never() }`

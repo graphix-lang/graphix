@@ -137,11 +137,13 @@ what `organic_deltas.rs` cites.
   over a tainted source (`scaffold::slots_run`).
 
 - **Sampling**: `e ~ v` is `v` at each fire of `e`, banking one trigger
-  however many find `v` absent, paid once when `v` arrives (the `seqq`
-  lowering's own `BinOp::BankedSample` pays each); `e ~! v` is strict
-  (bottom, no bank). Neither sample treats a bottom trigger as a fire: both
-  keep their last output until another trigger or a banked payment. A sample
-  keeps its bank through an arm's sleep, but a seq step's rebirth clears it. A connect
+  however many find `v` absent, paid once when `v` fires (never on a quiet
+  or `MOVED` arrival; the `seqq` lowering's own `BinOp::BankedSample` pays
+  each); `e ~! v` is strict (bottom, no bank). Neither sample treats a
+  bottom trigger as a fire: both keep their last output until another
+  trigger or a banked payment. A banking sample (`~`) drops its bank on
+  `sleep` (as well as at a seq step's rebirth), so a wake never pays an
+  unpaid trigger. A connect
   writes when its RHS fires; a constant RHS in an arm fires only where
   the arm is taken in its root's first cycle, and the definition's check
   warns of it (and of a raise or an effect call reading no variable, or

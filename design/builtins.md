@@ -166,7 +166,8 @@ invocations as its `EvalCachedAsync::CALLS` says: one at a time in
 order (`Fifo`, the default), the latest only, a new one aborting those in
 flight, though one that completed before the abort reached it still
 answers, a cycle later if need be (`Latest`: `wait`), or each at once, answered in
-completion order (`Concurrent`: the tls handshakes and `http::request`); `sleep` aborts every call in flight except those of an eval not
+completion order (`Concurrent`: stream operations — which serialize per
+stream/half via `TurnQueues` — tls handshakes, and `http::request`); `sleep` aborts every call in flight except those of an eval not
 `CANCEL_SAFE` (a stream read or write, a cursor read, a handshake, a
 file open or seek, a db or sqlite op, a spawn:
 whatever stopping mid-way would lose), which finish asleep; nothing
