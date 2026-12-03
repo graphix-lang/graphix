@@ -1774,6 +1774,86 @@ let result = data_table(
     Ok(())
 }
 
+/// A column whose `source` ref is still bottom stays blank with no
+/// subscriptions (even when named in `sort_by`) until its value arrives;
+/// arriving as static keeps zero subscriptions, and arriving as `null`
+/// (Netidx) subscribes and delivers the live value.
+#[tokio::test(flavor = "current_thread")]
+async fn pending_source_stays_blank_with_no_subscription_until_value_arrives()
+-> Result<()> {
+    let code = r#"
+sys::net::publish("/local/dt_pend/r0/real", "real-val");
+sys::net::publish("/local/dt_pend/r0/late", "from-publisher");
+let src: gui::data_table::Source = never();
+let seen: Array<string> = [];
+let on_update = |#path: string, #value: Primitive| on path {
+    seen <- array::push(seen, path)
+};
+let tbl = { rows: ["/local/dt_pend/r0"], columns: [
+    "real",
+    text_column(#name: "late", #source: &src)
+] };
+let sort_by: Array<SortBy> = [{ column: "late", direction: `Ascending }];
+let result = data_table(
+    #table: &tbl,
+    #sort_by: &sort_by,
+    #on_update: on_update
+)
+"#;
+    let mut h = dt(code).await?;
+    h.watch("test::seen").await?;
+    h.wait_until(
+        |h| {
+            let snap = h.dt_snapshot();
+            let real_i = snap.col_names.iter().position(|n| n == "real");
+            real_i.map(|i| snap.grid[0][i] == "real-val").unwrap_or(false)
+        },
+        "real column value to arrive",
+    )
+    .await?;
+    let snap = h.dt_snapshot();
+    let late_i =
+        snap.col_names.iter().position(|n| n == "late").expect("late column present");
+    assert_eq!(snap.grid[0][late_i], "", "pending source must render blank");
+    assert!(
+        h.dt().dt_subscribed_rows("late").is_empty(),
+        "pending source must not subscribe"
+    );
+    assert_eq!(h.dt().dt_subscription_count(), 1);
+    if let Some(Value::Array(paths)) = h.get_watched("test::seen") {
+        assert!(
+            !paths.iter().any(|p| p == &Value::from("r0/late")),
+            "on_update must not fire for a pending source: {paths:?}"
+        );
+    }
+
+    // Delivering a static source shows its value without subscribing.
+    h.set_var("test::src", Value::from("from-static"))?;
+    h.drain().await?;
+    h.before_view();
+    let snap = h.dt_snapshot();
+    assert_eq!(snap.grid[0][late_i], "from-static");
+    assert!(h.dt().dt_subscribed_rows("late").is_empty());
+    assert_eq!(h.dt().dt_subscription_count(), 1);
+
+    // Switching to `` `Netidx(null) `` subscribes and delivers the published value.
+    h.set_var(
+        "test::src",
+        graphix_compiler::rep::make_variant(arcstr::literal!("Netidx"), [Value::Null]),
+    )?;
+    h.wait_until(
+        |h| {
+            let snap = h.dt_snapshot();
+            snap.grid[0][late_i] == "from-publisher"
+        },
+        "late Netidx source to subscribe and deliver",
+    )
+    .await?;
+    assert_eq!(h.dt().dt_subscribed_rows("late").len(), 1);
+    assert_eq!(h.dt().dt_subscription_count(), 2);
+    Ok(())
+}
+
 /// A table whose one column `k` holds the stored values `vals` per row.
 fn stored_column_table(vals: &[(&str, &str)]) -> CompactString {
     let mut rows: LPooled<String> = LPooled::take();

@@ -362,11 +362,14 @@ pub(super) fn row_basename(p: &Path) -> &str {
     Path::basename(p).unwrap_or(&**p)
 }
 
-/// A column's parsed `source` ref. `Netidx` subscribes every absolute
-/// row to `<row_path>/<col_name>` and shows the fallback for pending,
+/// A column's parsed `source` ref. `Pending` means the ref has not
+/// produced a value yet: the column stays blank with no subscriptions
+/// until one arrives. `Netidx` subscribes every absolute row to
+/// `<row_path>/<col_name>` and shows the fallback for pending,
 /// unsubscribed and virtual cells; `Static` shows the fallback for
 /// every cell.
 pub(super) enum Source {
+    Pending,
     Netidx(Fallback),
     Static(Fallback),
 }
@@ -406,22 +409,8 @@ impl Fallback {
 impl Source {
     fn parse(v: Option<&Value>) -> Self {
         match v {
-            // CR claude for claude: [risk/low] A source ref with no value yet parses as
-            // `Netidx`, so a column whose stored source (a string or a Map, which the
-            // interface says never subscribes) is still bottom when the table compiles
-            // subscribes `<row>/<col>` in every absolute row in the window. When
-            // `sort_by` names the column, it subscribes every row. Meanwhile a
-            // publication at that path shows in the cell and is passed to `on_update`,
-            // and the source's first value drops all of those subscriptions. Should a
-            // pending source subscribe nothing and show blank until it gives a value? A
-            // late `Netidx` source would then subscribe when it arrives, since
-            // `handle_update` already reconciles when `is_netidx` changes.
-            // `virtual_col_does_not_create_subscription` pins only a constant source.
-            // Found by reading; not run. (tests-gui-a-05)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q19.3a): keep a pending
-            // (bottom) `data_table` column source blank with no subscriptions until its
-            // value arrives.
-            None | Some(Value::Null) => Source::Netidx(Fallback::None),
+            None => Source::Pending,
+            Some(Value::Null) => Source::Netidx(Fallback::None),
             Some(v) => match rep::variant(v) {
                 Some((tag, [payload])) if tag == "Netidx" => {
                     Source::Netidx(Fallback::from_value(payload.clone()))
@@ -438,6 +427,7 @@ impl Source {
     /// The fallback for a cell with no live subscription value.
     pub(super) fn lookup(&self, row_name: &str) -> Option<&Value> {
         match self {
+            Source::Pending => None,
             Source::Netidx(f) | Source::Static(f) => f.lookup(row_name),
         }
     }
@@ -490,8 +480,8 @@ impl ColumnState {
         }
     }
 
-    /// True when this column subscribes to netidx; true until the
-    /// source ref has a value.
+    /// True when this column subscribes to netidx; false while a supplied
+    /// source ref has no value yet.
     pub(super) fn is_subscribed(&self) -> bool {
         match self.source.as_ref() {
             Some(s) => s.parsed.is_netidx(),
