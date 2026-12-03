@@ -336,7 +336,9 @@ the JIT and the engine did not get simpler.
   value for a fired param, value+`STALE` for a quiet ride, bare `TAINT`
   for a triggering bottom, `TAINT|STALE` for a standing one — a
   standing bottom must not fire loop or select machinery. Wire slot 0 is
-  a context word: bit 0 init, bit 1 wake.
+  a context word: bit 0 init, bit 1 wake, upper 62 bits `run_gen`; wire
+  slots 1–3 carry `state`, `site`, and `region_inputs_ptr`
+  (`CTX_WIRE_SLOTS = 4`).
 - **Output.** Every kernel returns its result's honest TAINT/STALE tag
   in-band on the disc; `FusedKernel::update` decodes it — Fired/Stale carry
   the value into the resident, bottoms produce the shared

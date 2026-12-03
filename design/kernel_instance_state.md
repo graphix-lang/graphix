@@ -79,10 +79,14 @@ and a new emission context only has to say which coordinates it adds.
 
 ### Region instance: wire slot 1
 
-The kernel ABI's leading cycle-context words (`CTX_WIRE_SLOTS`,
-`kernel_abi.rs`) carry in slot 1 `state: *mut u64`, a pointer to a
-zeroed `Box<[u64]>` owned by the runtime `FusedKernel` node (null when the
-kernel claimed none). A root-body emission site claims the next index
+The kernel ABI's four leading cycle-context words (`CTX_WIRE_SLOTS = 4`,
+`kernel_abi.rs`: slot 0 context word + 62-bit `run_gen`, slot 1
+`state: *mut u64`, slot 2 call-site block pointer, slot 3
+`region_inputs_ptr` pointing to the region's staged external inputs
+followed by `capture_slots` parent-body `let` captures so callees read
+region captures directly as `ValueVar::borrowed` with O(1) arity) carry
+in slot 1 a pointer to a zeroed `Box<[u64]>` owned by the runtime
+`FusedKernel` node (null when the kernel claimed none). A root-body emission site claims the next index
 from a counter (`BodyCx::claim_word`) and emits loads/stores at
 `state + 8*idx`; the final count is `KernelSig.state_words`. Claims are
 ordinary emission code — a context slot, not an IR. Only the region
@@ -338,7 +342,9 @@ Not a mutable-state channel for user programs (`<-` is the only
 cross-cycle mutation, and a connect node-walks), not a second
 bottom/taint channel, and not selection memory. The words carry firing
 bookkeeping (plus the semantically transparent `SiteLeaf::loop_cache()`
-for standing fused loops), invisible to value semantics. The former slot 3 (a
-derivation-changed bit) died with the organic-firing ruling — firing
-needs no recursion machinery — and the selection words, DynCall
-identity words and arm-lift re-seed died with strict fusion.
+for standing fused loops), invisible to value semantics. Wire slot 3 now
+carries `region_inputs_ptr` (the region's capture array, keeping
+transitive callee arity O(1)); the former derivation-changed bit died
+with the organic-firing ruling — firing needs no recursion machinery —
+and the selection words, DynCall identity words and arm-lift re-seed died
+with strict fusion.

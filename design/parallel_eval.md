@@ -894,8 +894,8 @@ its length, the slot-table frame, the firing flags) and replaces the
 loop with a call to `graphix_par_loop(chunk, frame, len, site, kind,
 out)`, where `kind` carries the FIND and ROOT bits `par_loop::run`
 reads.
-`frame` is a stack record the kernel fills: its context word, state and
-site pointers, the source and its disc, the slot tables' bases, and
+`frame` is a stack record the kernel fills: its context word, state, site,
+and `region_inputs` pointers, the source and its disc, the slot tables' bases, and
 each local the iteration reads (its callees' captures included) or that
 is synthetic, which no read names by id (`outline::handed` over
 `LoopBody::reads`), as a `(disc, payload)` pair. A chunk borrows those

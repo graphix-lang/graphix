@@ -213,7 +213,10 @@ mode (`par_loop::PAR_LOAN`, the invoking context's `ParLoan`). Wire slot 0
 is the context word, a kernel's one source of birth: bit 0 is born (a
 Birth or a Step: constants fire), bit 1 the wake view (a Wake, a Step,
 or the kernel's own `slept` bit), under which standing args read STALE
-and a stateless re-eval's result is STALE (`sleep_and_wake.md`). A
+and a stateless re-eval's result is STALE (`sleep_and_wake.md`), and the
+upper 62 bits carry the monotonic `run_gen` used by `SiteLeaf::loop_cache()`.
+Wire slots 1–3 carry `state`, `site`, and `region_inputs_ptr` (the
+region's staged external inputs plus parent-body `let` `capture_slots`). A
 callee's word is its caller's: a call site's first use, a loop slot's
 first iteration and a self-call's fresh block are entries, not births
 (`emit::call::emit_callee_context_word`).
