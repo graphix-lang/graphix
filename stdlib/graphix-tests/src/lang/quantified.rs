@@ -623,26 +623,25 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for claude: [bug/medium] This pins a refusal that the same `let` outside a
-// seq does not get. `{ let s = {g: |x| x, n: str::len("ab")}; (s.g(1), s.g("s"), s.n)
-// }` checks, but the seq-step form here is refused ("i64 does not contain string"). The
-// seq form checks when the part is an operator or `live`, or when the call is hoisted
-// into its own step (`let n = str::len("ab"); let s = {g: |x| x, n}`). It contradicts
-// this file's own rule (a let in a seq step names what it holds as a let outside one
-// does) and the generalization rule in CLAUDE.md. seq_blocks.md's reason, "a call's
-// result is no binding's", holds outside a seq too, where the holder stays generic.
-// Either lift the limit, so the step's issued-call lowering leaves the holder's scheme
-// as the snapshot and step-value forms do, and flip this pin and its twin; or rule it
-// and give a reason that distinguishes the seq case in seq_blocks.md and the skill.
-// probe: design/review-2026-11-16/repro/tests-lang-rest-c-seq-holder-call-part.sh
-// (tests-lang-rest-c-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.4a): lift the `seq`-step
-// generalization limit so `let s = {g: |x| x, n: str::len("ab")}` stays generic inside
-// a `seq` step just as outside, and flip the pin.
 run!(
     a_holder_with_a_call_part_in_a_seq_step_is_generic,
-    "seq { let s = {g: |x| x, n: str::len(\"ab\")}; (s.g(1), s.g(\"s\"), s.n) }",
-    prints("[i64:1, \"s\", i64:2]");
+    "seq { let s = {g: |x| x, n: str::len(\"ab\")}; (s.g(1) + 1, str::len(s.g(\"s\")), s.n) }",
+    prints("[i64:2, i64:1, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
+    a_holder_with_a_user_call_part_in_a_seq_step_is_generic,
+    "{ let f = |q| q; seq { let s = {g: |x| x, n: f(2)}; \
+       let a = s.g(1) + 1; let b = str::len(s.g(\"abc\")); (a, b, s.n) } }",
+    prints("[i64:2, i64:3, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
+    a_holder_with_a_call_part_in_a_seqq_step_is_generic,
+    "seqq 1 { let s = {g: |x| x, n: str::len(\"ab\")}; (s.g(1) + 1, str::len(s.g(\"s\")), s.n) }",
+    prints("[i64:2, i64:1, i64:2]");
     FuseExpect::Jit
 );
 
