@@ -62,10 +62,13 @@ first cycle, it starts nothing until one fires
   wake; it would be a new tag in the bottom algebra and the JIT's discs,
   which nothing has needed.
 - **State** (the restart builtins, `queue`, `iterq`, `array::group`, `queuefn`,
-  `filter`, `hold`):
-  kept. `queue`, `iterq`, and `array::group` take back what they sent
-  through their reply or argument variable and had not received
-  (`InFlight` / `GroupInFlight`), and send or re-feed it from the wake.
+  `filter`, `filter_err`, `hold`):
+  kept. `queue`, `iterq`, and `array::group` clear their output on sleep
+  (so re-entering an arm does not replay an old element) while keeping
+  their queued contents, credits, and group state; they also take back
+  what they sent through their reply or argument variable and had not
+  received (`InFlight` / `GroupInFlight`), and send or re-feed it from
+  the wake.
 
 A builtin starts afresh only where it is born again: `Apply::reborn`,
 which a call site runs before an update that follows its sleep under a
@@ -83,9 +86,9 @@ then hold no answer: the last one was the last run's.
 | `after_idle` | cancels a pending wait; clears its output | resumes a pending wait |
 | `throttle` | pauses the pending emission (its timer starts again at the next update); keeps the held value and the window the last emission opened; clears the output | — |
 | `range`, `iter` | remints the delivery ID (the stream in flight is aborted); clears the output | — |
-| `queue`, `iterq`, `array::group` | takes back sent-undelivered values (or in-flight `set_var` element); keeps contents, credits, and group state | sends or feeds again |
+| `queue`, `iterq`, `array::group` | takes back sent-undelivered values (or in-flight `set_var` element); keeps contents, credits, and group state; clears its output | sends or feeds again |
 | `queuefn` | keeps the queue and its credit; a sleeping wrapper site's calls keep their place, released at its wake | — |
-| `once`, `take`, `skip`, `uniq`, `hold`, `count`, `filter` | nothing | — |
+| `once`, `take`, `skip`, `uniq`, `hold`, `count`, `filter`, `filter_err` | nothing | — |
 | net subscribe, list/list_table, publish, publish_rpc, `write` | detaches; clears the output | re-attaches over standing args (`write` writes only on a value fire) |
 | filesystem watch application and event/path accessors | rebuilds the watch or detaches listeners; clears the output | rebuilds over standing args |
 | database subscription and event accessors | aborts the subscription or detaches listeners; clears the output | re-attaches |

@@ -489,11 +489,21 @@ graphix --config /path/to/netidx.toml myprogram
 # Specify the netidx authentication mechanism
 graphix --auth krb5 netidx:/apps/myprogram
 
+# Opt in to the shared local resolver when no netidx config exists
+graphix --local-resolver ./myapp
+
 # Disable netidx entirely (internal-only mode)
 graphix --no-netidx ./myapp
 ```
 
-When netidx is disabled, networking functions work only within the same process.
+When no netidx config file exists (and neither `--config` nor
+`--local-resolver` is passed), `graphix` defaults to internal-only mode
+(the same as `--no-netidx`): `sys::net` works only within the same
+process, and `netidx:` scripts fail with an error pointing to
+`--config` or `--local-resolver`. Pass `--local-resolver` to opt in to
+the shared local resolver explicitly (conflicts with `--config` and
+`--no-netidx`), or `--no-netidx` to force internal-only mode even when
+a default netidx config exists.
 
 ### Publisher Configuration
 

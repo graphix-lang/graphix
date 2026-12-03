@@ -15,7 +15,7 @@ This breaks down into:
 - `x: i64` - takes one parameter named `x` of type i64 (64-bit integer)
 - `-> i64` - returns a value of type i64
 
-Every positional parameter in a function type carries a name as well as a type. The name is documentation for the reader and is what your editor shows in hover and completion popups; it does not change the call (you still pass arguments positionally, in order).
+Positional parameters in a function type may carry a name as well as a type (`x: i64`), or just a type (`fn(i64) -> i64`). When written, the name is documentation for the reader and is what your editor shows in hover and completion popups; it does not change the call (you still pass arguments positionally, in order).
 
 Another example:
 
@@ -429,7 +429,7 @@ Breaking it down:
 |----------|---------|---------|
 | `'a`, `'b`, `'e` | Type parameter (generic) | `fn(x: 'a) -> 'a` |
 | `'_23`, `'_24`, `'_25` | Inferred type parameter (generic) | `fn(x: '_23) -> '_23` |
-| `name: T` | Named positional argument | `fn(x: i64) -> i64` |
+| `name: T`, `T` | Positional argument (name optional) | `fn(x: i64) -> i64`, `fn(i64) -> i64` |
 | `?#param` | Optional labeled argument (its default is the lambda's, `\|#x: i64 = 0\| ..`) | `fn(?#x: i64)` |
 | `#param` | Required labeled argument | `fn(#x: i64)` |
 | `@args` | Variadic (any number of args) | `fn(@args: i64)` |

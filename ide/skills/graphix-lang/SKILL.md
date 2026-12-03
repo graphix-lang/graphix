@@ -315,7 +315,7 @@ Array<i64>  Map<string, i64>  List<i64>   // List: [<1, 2>] literals, O(1) tail
 [i64, string]                  // union; [T, null] is the option type
 Error<`MyErr>  &i64  &mut i64  // error; read-only, writable reference
 Result<T, `E>                  // [T, Error<`E>]; T may hold no error (NoError bound)
-fn(x: i64) -> string throws `E // positional params in fn TYPES must be named
+fn(x: i64) -> string throws `E // positional params in fn TYPES may be named or unnamed (fn(i64) -> string)
 type Point = {x: f64, y: f64}; type Maybe<'a> = ['a, null]
 type List2<'a> = [`Cons('a, List2<'a>), `Nil]   // recursive
 'a: Number  'a: Int  'a: Float   // constraints; sets Number Int Sint Uint Float Real
