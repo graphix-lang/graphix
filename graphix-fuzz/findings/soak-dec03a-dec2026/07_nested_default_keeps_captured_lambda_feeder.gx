@@ -1,0 +1,3 @@
+// Captured lambda feeders specialized across nested labeled defaults keep
+// their decided types rather than fixing to `_`. Found by dec03a (ryouko).
+{ let tm_f = |#tm_d = (200), tm_x: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_d); { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_g(0)); tm_g(0) }; tm_f(0) } }; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |#tm_d = (tm_f(0)), tm_x: i64| tm_x; tm_f(0) }); tm_g(0) }; tm_f(0) } }; tm_f(0) }

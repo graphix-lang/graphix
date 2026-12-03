@@ -18,8 +18,8 @@ use compact_str::format_compact;
 use graphix_compiler::{
     expr::{
         ApplyExpr, Arg, ArgKind, BindExpr, Expr, ExprKind, LambdaBody, LambdaExpr,
-        ModPath, ModuleKind, Name, SeqExpr, SeqTrigger, StructurePattern, TypeDefBody,
-        TypeDefExpr,
+        ModPath, ModuleKind, Name, SeqExpr, SeqTrigger, SigKind, StructurePattern,
+        TypeDefBody, TypeDefExpr,
     },
     typ::{TVar, Type, TypeRef},
 };
@@ -391,7 +391,22 @@ pub(crate) fn probes_with_types(
                 }
                 _ => false,
             });
-            let declares = holds(|k| matches!(k, ExprKind::Trait(_) | ExprKind::Impl(_)));
+            let declares = holds(|k| match k {
+                ExprKind::Trait(_) | ExprKind::Impl(_) => true,
+                ExprKind::Module { value, .. } => {
+                    let sig = match &**value {
+                        ModuleKind::Dynamic { sig, .. } => Some(sig),
+                        ModuleKind::Resolved { sig, .. } => sig.as_ref(),
+                        ModuleKind::Unresolved { .. } => None,
+                    };
+                    sig.is_some_and(|s| {
+                        s.items.iter().any(|si| {
+                            matches!(si.kind, SigKind::Trait(_) | SigKind::Impl(_))
+                        })
+                    })
+                }
+                _ => false,
+            });
             if under(|k| matches!(k, ExprKind::ByRef(..)))
                 || (seq_refuses && under(|k| matches!(k, ExprKind::Seq(_))))
                 || (declares && under(|k| matches!(k, ExprKind::Lambda(_))))

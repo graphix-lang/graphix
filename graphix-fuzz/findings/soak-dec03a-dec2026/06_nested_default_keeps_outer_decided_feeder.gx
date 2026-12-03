@@ -1,0 +1,4 @@
+// Specializing or freezing a nested scheme preserves already-decided feeders
+// from enclosing scopes (`copy_in` records concrete copied feeders in `lower`
+// and `frozen` walks `feeders`). Found by dec03a (ryouko).
+{ let f = |x| { let s = |n, acc| { let tm_f = |#tm_d = { let tm_f = |#tm_d = ((n)), tm_x: i64| tm_d; tm_f(0) }, tm_x: i64| tm_x; tm_f(0) }; s(0, 0) }; f("foo") }

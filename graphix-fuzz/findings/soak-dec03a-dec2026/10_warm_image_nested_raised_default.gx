@@ -1,0 +1,4 @@
+// Restoring a lambda with a raising labeled default called through nested
+// lambdas from a program image keeps enclosing cell bounds across levels.
+// Found by dec03a (ryouko).
+{ let mk = |k: Result<i64, 'e>| { let g = |#d = k?, x: i64| d - x; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (g(1)); tm_g(0) }; tm_f(0) } }; let r: [null, string] = null; { catch(e) r <- e ~ "[|i, x| i == 4]"; ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (mk); tm_g(0) }; tm_f(0) })(error(0)) }; r$ }

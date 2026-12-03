@@ -1313,10 +1313,25 @@ fn shared_var(
         if params.len() != ap.args.len() {
             continue;
         }
+        // A call inside the callee's own `let rec` definition can alter or
+        // bypass an inferred parameter bound when an argument is replaced;
+        // only a header-declared bound holds independently of the body.
+        let self_rec = match &typemorph::unparen(&ap.function).kind {
+            ExprKind::Ref { name } => {
+                let cname = name.to_string();
+                (0..i).any(|j| {
+                    i < j + sizes[j]
+                        && matches!(&pre[j].kind, ExprKind::Bind(b) if b.rec)
+                        && typemorph::binds(&pre[j], &cname)
+                })
+            }
+            _ => false,
+        };
         let same = |a: &Type, b: &Type| matches!((a, b), (Type::TVar(x), Type::TVar(y)) if x.same_cell(y));
         let bound = |t: &Type| match t {
             Type::TVar(tv) if !tv.is_bound() => {
-                tv.cell_above().iter().find(|c| primitive_class(c)).cloned()
+                let bounds = if self_rec { tv.cell_declared() } else { tv.cell_above() };
+                bounds.iter().find(|c| primitive_class(c)).cloned()
             }
             _ => None,
         };

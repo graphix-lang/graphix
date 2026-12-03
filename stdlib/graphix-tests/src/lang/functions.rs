@@ -7221,14 +7221,14 @@ run!(
     arithmetic_over_an_outer_parameter_two_definitions_deep_is_judged_at_the_call,
     "{ let f = |a| { let g = |x| { \
          let rec s = |n| select n { 0 => 0, _ => s(n - a) }; s(3) }; g(0) }; f(1.0) }",
-    refused("type mismatch i64 does not contain f64")
+    refused("cannot compute with [i64, f64]: both operands must be one numeric type")
 );
 
 run!(
     arithmetic_over_an_outer_parameter_through_a_returned_function_is_judged_at_the_call,
     "{ let f = |a| { let g = |x| { \
          let rec s = |n| select n { 0 => 0, _ => s(n - a) }; s(3) }; g }; (f(1.0))(0) }",
-    refused("type mismatch i64 does not contain f64")
+    refused("cannot compute with [i64, f64]: both operands must be one numeric type")
 );
 
 run!(
@@ -7516,4 +7516,127 @@ run!(
        #[native] select x { i64 as n => n + 1, string as s => str::len(s) })",
     prints("[i64:2]");
     FuseExpect::Jit
+);
+
+// A deferred select inside a function waiting on an outer binding does not
+// quantify its result before the outer binding settles: every arm reaches
+// the function's return type.
+run!(
+    deferred_select_over_outer_cell_in_lambda_keeps_all_arms,
+    r#"{
+    let name = "a";
+    let r = args::parse(args::command(#name: "test", [args::flag(#name)]));
+    name <- r ~ "b";
+    let f = |x: i64| select map::get(((|_| (|_| r)(0)$)(0)).values, "b") {
+        null => all,
+        s => s
+    };
+    select f(0) { string as s => s, _ => never() }
+}"#,
+    prints("\"false\"")
+);
+
+run!(
+    deferred_select_over_outer_cell_in_default_builds,
+    r#"{
+    let name = "a";
+    let r = { let f = |a: i64| { let g = |b: i64|
+        args::parse(args::command(#name: "test", [{ let h = |c: i64| args::flag(#name); h(0) }])); g(0) }; f(0) };
+    let f = |#d = select map::get(r$.values, "b") { null => never(), s => s }, x: i64| x;
+    f(0)
+}"#,
+    is(Value::I64(0))
+);
+
+// Cross-depth flows from a pending select's bind into a deeper labeled
+// default wait for the select before the default's parameter is fixed.
+run!(
+    pending_select_holds_negatively_extruded_default_cell,
+    r#"{
+    let l = [<1, 2, 0>];
+    let f = |#d = select l {
+        [<>] => -1,
+        [<_, t..>] => { let g = |x: i64| list::len(t); g(0) }
+    }, x: i64| d;
+    f(0)
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    pending_select_holds_nested_default_argument_cell,
+    r#"{
+    let a = 3;
+    let f = |x: i64| select (
+        (|k: i64| (|b: i64| 1)(0))(0),
+        (|k: i64| (|b: i64| a % (|c: i64| 100)(0))(0))(0)
+    ) {
+        (0, y) => { let g = |#d = { let h = |#d = y, z: i64| z; h(0) }, z: i64| z; g(0) },
+        (u, y) => u + y
+    };
+    f(0)
+}"#,
+    is(Value::I64(4))
+);
+
+// Copying or freezing a nested scheme preserves already-decided feeders
+// from enclosing scopes.
+run!(
+    nested_default_keeps_outer_decided_feeder,
+    r#"{
+    let f = |x| {
+        let s = |n, acc| {
+            let g = |#d = { let h = |#d = n, z: i64| d; h(0) }, z: i64| d + z;
+            g(1)
+        };
+        s(41, 0)
+    };
+    f("foo")
+}"#,
+    is(Value::I64(42))
+);
+
+run!(
+    nested_default_keeps_captured_lambda_feeder,
+    r#"{
+    let f = |#d = 200, x: i64| {
+        let g = |a: i64| {
+            let h = |b: i64| d;
+            (|c: i64| (|e: i64| h(0))(0))(0)
+        };
+        (|a: i64| (|b: i64| { let u = |#d = g(0), z: i64| d + z; u(1) })(0))(0)
+    };
+    f(0)
+}"#,
+    is(Value::I64(201))
+);
+
+// An undecided local cell whose upper bounds flow into a closing scheme's
+// quantified variable belongs to its instances rather than mutating the
+// original scheme when outer fixing runs.
+run!(
+    undecided_local_flowing_into_scheme_variable_in_default,
+    r#"{
+    let f = |#d = {
+        let a = never();
+        array::find_map(a, |x: i64| { let g = |y: i64| a; g(0) })
+    }, x: i64| any(d, x);
+    f(7)
+}"#,
+    is(Value::I64(7));
+    FuseExpect::None
+);
+
+run!(
+    undecided_local_in_default_called_through_fn_type,
+    r#"{
+    let f = |#d = {
+        let a = never();
+        array::find_map(a, |x: i64| { let g = |y: i64| a; g(0) })
+    }, x: i64| any(d, x);
+    let call = |h: fn(?#d: null, x: i64) -> [i64, null]| h(7);
+    call(f)
+}"#,
+    is(Value::I64(7));
+    FuseExpect::None
 );

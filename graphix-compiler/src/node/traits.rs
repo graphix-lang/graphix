@@ -24,8 +24,9 @@ use crate::{
     },
     expr::{
         ApplyExpr, At, Attr, BinOp, BindExpr, Decorations, ErrorSite, Expr, ExprId,
-        ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, Name, Origin, Pattern,
-        SelectExpr, StructurePattern, Told, TraitExpr, TraitMethod, WrittenAt,
+        ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, ModuleKind, Name, Origin,
+        Pattern, SelectExpr, SigKind, StructurePattern, Told, TraitExpr, TraitMethod,
+        WrittenAt,
         declared::{annotate_lambda, method_sig_at},
     },
     ide::ModuleRefSite,
@@ -376,23 +377,72 @@ fn receiver_constructor(env: &Env, t: &Type) -> Result<Option<(Type, Type)>> {
 }
 
 /// A labeled default compiles at every call that leaves its label out:
-/// an impl it declares would be registered by each.
+/// a trait or impl it declares (directly or in a module signature) would
+/// be registered by each.
 pub(crate) fn impl_outside_defaults(default: &Expr) -> Result<()> {
-    let found = default.fold(None, &mut |found: Option<Expr>, e| {
-        found.or_else(|| matches!(e.kind, ExprKind::Impl(_)).then(|| e.clone()))
-    });
-    match found {
-        Some(e) => {
-            let ExprKind::Impl(im) = &e.kind else { unreachable!() };
-            Err(anyhow!(
-                "impl {} is in a labeled argument's default; an implementation is \
-                 global, declare it outside every function",
-                im.head.trait_name
-            ))
-            .at(&e)
-        }
-        None => Ok(()),
+    fn check(e: &Expr) -> Result<()> {
+        ensure_sufficient(|| {
+            match &e.kind {
+                ExprKind::Impl(im) => {
+                    return Err(anyhow!(
+                        "impl {} is in a labeled argument's default; an implementation \
+                         is global, declare it outside every function",
+                        im.head.trait_name
+                    ))
+                    .at(e);
+                }
+                ExprKind::Trait(t) => {
+                    return Err(anyhow!(
+                        "trait {} is in a labeled argument's default; a trait is \
+                         declared once, declare it outside every function",
+                        t.name
+                    ))
+                    .at(e);
+                }
+                ExprKind::Module { value, .. } => {
+                    let sig = match &**value {
+                        ModuleKind::Dynamic { sig, .. } => Some(sig),
+                        ModuleKind::Resolved { sig, .. } => sig.as_ref(),
+                        ModuleKind::Unresolved { .. } => None,
+                    };
+                    if let Some(sig) = sig {
+                        for si in sig.items.iter() {
+                            match &si.kind {
+                                SigKind::Trait(t) => {
+                                    return Err(anyhow!(
+                                        "trait {} is in a module signature inside a \
+                                         labeled argument's default; a trait is declared \
+                                         once, declare it outside every function",
+                                        t.name
+                                    ))
+                                    .at(e);
+                                }
+                                SigKind::Impl(im) => {
+                                    return Err(anyhow!(
+                                        "impl {} is in a module signature inside a \
+                                         labeled argument's default; an implementation \
+                                         is global, declare it outside every function",
+                                        im.trait_name
+                                    ))
+                                    .at(e);
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+                _ => (),
+            }
+            let mut res = Ok(());
+            e.for_each_child(&mut |c| {
+                if res.is_ok() {
+                    res = check(c);
+                }
+            });
+            res
+        })
     }
+    check(default)
 }
 
 /// Whether `t` mentions `self`, in a bound its function type's header

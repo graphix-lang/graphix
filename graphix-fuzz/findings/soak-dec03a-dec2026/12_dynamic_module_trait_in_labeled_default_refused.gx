@@ -1,0 +1,6 @@
+// expect: reject
+// A dynamic module signature declaring a trait or impl inside a labeled
+// default is refused up front (`impl_outside_defaults`) by check and build
+// alike rather than registering globally during `check_defaults` and
+// colliding on call-site elaboration. Found by dec03a (ryouko).
+{ let tm_f = |#tm_d = { let status = mod foo dynamic { sig { use core; trait Show { val show: fn(self) -> string; val twice: fn(self) -> string = |s| "[show(s)] [show(s)]" }; type Counter; impl Show for Counter; val make: fn(x: i64) -> Counter }; source "/local/dimpl1" }; 0 }, tm_x: i64| 0; tm_f(0) }

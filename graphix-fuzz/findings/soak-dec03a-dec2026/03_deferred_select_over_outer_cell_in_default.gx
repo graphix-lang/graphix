@@ -1,0 +1,4 @@
+// A deferred `select` inside a labeled default waiting on an outer cell (`r`)
+// was missed by `Solving::given_late`, leaving the default's parameter fixed
+// to `_` while the build saw `string`. Found by dec03a (ryouko).
+{ let name = "a"; let r = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| args::parse(args::command(#name: "test", [{ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (args::flag(#name)); tm_g(0) }; tm_f(0) }])); tm_g(0) }; tm_f(0) }; { let tm_f = |#tm_d = select map::get(r$.values, "b") { null => never(), s => s }, tm_x: i64| tm_x; tm_f(0) } }

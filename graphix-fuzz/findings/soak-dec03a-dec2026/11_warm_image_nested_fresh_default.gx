@@ -1,0 +1,5 @@
+// Restoring nested `fresh` blocks with nested lambdas and labeled defaults
+// from a program image preserves enclosing cell maps across multiple levels.
+// Found by dec03a (ryouko).
+// schedule-v1: cap=64 events=512; in0=i64:0 in1=i64:10
+{ let out = 0; let v = fresh let p = in0 { out <- p; let r = fresh in1 { { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (count(in1) + { let tm_f = |#tm_d = (p), tm_x: i64| tm_d; tm_f(0) }); tm_g(0) }; tm_f({ let tm_f = |tm_x: i64| (-1); ({ let tm_f = |tm_x: i64| (tm_f); tm_f(0) })(0) }) } }; r }; (out, { let tm_f = |tm_x: i64| (v); tm_f(0) }) }

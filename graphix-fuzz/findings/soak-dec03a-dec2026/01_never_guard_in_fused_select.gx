@@ -1,0 +1,5 @@
+// A `never()` guard has `Bottom` type (`node_kind == None`, payload `I64`)
+// while guard validity masks are `I8`: `emit_guard_eff` in
+// `fusion/emit/select.rs` emits `iconst(I8, 0)` instead of `band`ing `I64`
+// with `I8` (which crashed Cranelift's verifier). Found by dec03a (ryouko).
+{ let v: [`A(i64), `B] = `A(0); { let tm_f = |tm_x: i64| select v { `B if never() => 1, y => 2 }; tm_f(0) } }

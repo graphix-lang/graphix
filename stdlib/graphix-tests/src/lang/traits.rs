@@ -7321,3 +7321,56 @@ let result = select st {
 }
 "#
 );
+
+// A trait or impl inside a labeled argument's default (directly or in a
+// module signature) is refused by check and build alike.
+run!(
+    trait_in_labeled_default_refused,
+    refused("is in a labeled argument's default"),
+    "/test.gx" => r#"
+let f = |#d = { trait Show { val show: fn(self) -> string }; 0 }, x: i64| x;
+let result = f(0)
+"#; FuseExpect::None
+);
+
+run!(
+    dynamic_module_trait_in_labeled_default_refused,
+    refused("in a module signature inside a labeled argument's default"),
+    "/test.gx" => r#"
+let f = |#d = {
+    let status = mod foo dynamic {
+        sig {
+            use core;
+            trait Show { val show: fn(self) -> string };
+            type Counter;
+            impl Show for Counter;
+            val make: fn(x: i64) -> Counter
+        };
+        source "/local/dimpl_default_trait"
+    };
+    0
+}, x: i64| x;
+let result = f(0)
+"#; FuseExpect::None
+);
+
+run!(
+    dynamic_module_impl_in_labeled_default_refused,
+    refused("in a module signature inside a labeled argument's default"),
+    "/test.gx" => r#"
+trait Show { val show: fn(self) -> string };
+let f = |#d = {
+    let status = mod foo dynamic {
+        sig {
+            use core;
+            use super::Show;
+            type Counter;
+            impl Show for Counter
+        };
+        source "/local/dimpl_default_impl"
+    };
+    0
+}, x: i64| x;
+let result = f(0)
+"#; FuseExpect::None
+);

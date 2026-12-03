@@ -1,0 +1,5 @@
+// An undecided local (`a = never()`) whose upper bounds flow into a closing
+// scheme's quantified variable (`Option<'b>`) is quantified for the scheme's
+// instances (`cells_reaching_above`), so outer fixing cannot mutate `'b` on
+// the original scheme. Found by dec03a (ryouko).
+{ let tm_f = |#tm_d = { let a = never(); array::find_map(a, |x: i64| { let tm_f = |tm_x: i64| (a); tm_f(0) }) }, tm_x: i64| tm_d; tm_f(0) }

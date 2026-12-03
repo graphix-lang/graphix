@@ -1,0 +1,4 @@
+// Restoring nested lambdas inside a recursive function from a program image
+// requires specializing `DefTable::imaged` through `bounds::specialize` and
+// composing enclosing `outer` maps in `InstanceTypes`. Found by dec03a (ryouko).
+{ let a = [0, { let rec f = |n, acc| select n { 0 => acc, _ => { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |#tm_d = (f), tm_x: i64| tm_d; tm_f(0) })(n - 1, acc); tm_g(0) }; tm_f(0) } }; f(3, "hi") }, 0]; a }

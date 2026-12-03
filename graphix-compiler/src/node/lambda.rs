@@ -423,13 +423,65 @@ impl DefTable {
     }
 
     /// The table an image carries for `tables`: a lambda an instance
-    /// defined has its rows renamed through the enclosing instance's map
+    /// defined has its rows specialized through the enclosing instance's map
     /// already, as its instances read them.
     fn imaged(tables: &Tables) -> SArc<DefTable> {
         match &tables.outer {
             None => tables.table.clone(),
-            Some(outer) => SArc::new(tables.table.renamed(&outer.lock())),
+            Some(outer) => {
+                let mut map = outer.lock().clone();
+                SArc::new(tables.table.specialized(&mut map))
+            }
         }
+    }
+
+    fn specialized(&self, known: &mut AHashMap<usize, TVar>) -> DefTable {
+        ensure_sufficient(|| {
+            let spec_t = |t: &Type, known: &mut AHashMap<usize, TVar>| {
+                if bounds::scheme(t) {
+                    bounds::specialize(t, known)
+                } else {
+                    t.rename_with(known)
+                }
+            };
+            let spec_ft = |ft: &FnType, known: &mut AHashMap<usize, TVar>| {
+                let t = Type::Fn(Arc::new(ft.clone()));
+                match &spec_t(&t, known) {
+                    Type::Fn(ft) => (**ft).clone(),
+                    _ => unreachable!("specializing a function type"),
+                }
+            };
+            let types =
+                self.types.iter().map(|(id, t)| (*id, spec_t(t, known))).collect();
+            let ftypes =
+                self.ftypes.iter().map(|(id, ft)| (*id, spec_ft(ft, known))).collect();
+            let aux = self
+                .aux
+                .iter()
+                .map(|(id, ts)| (*id, ts.iter().map(|t| spec_t(t, known)).collect()))
+                .collect();
+            let formals = self.formals.iter().map(|t| spec_t(t, known)).collect();
+            let lambdas = self
+                .lambdas
+                .iter()
+                .map(|(id, t)| (*id, SArc::new(t.specialized(known))))
+                .collect();
+            let mut table = DefTable::with(
+                types,
+                ftypes,
+                aux,
+                formals,
+                lambdas,
+                self.typedefs.clone(),
+                self.facts,
+                self.calls_own,
+                self.calls_captured.clone(),
+                self.captures.clone(),
+            );
+            table.ref_binds = self.ref_binds.clone();
+            table.own_typedefs();
+            table
+        })
     }
 
     /// This table with an enclosing definition's cells renamed through
@@ -747,6 +799,20 @@ fn instance_cells(
         .ok()
 }
 
+/// Compose an enclosing instance's cell map `outer` with this instance's
+/// `own` map so every nested lookup and `specialize` sees both without
+/// mutating `outer`.
+fn compose_known(outer: Option<&Known>, mut own: AHashMap<usize, TVar>) -> Known {
+    if let Some(outer) = outer {
+        let outer = outer.lock();
+        for (&addr, tv) in outer.iter() {
+            let target = own.get(&tv.cell_addr()).cloned().unwrap_or_else(|| tv.clone());
+            own.entry(addr).or_insert(target);
+        }
+    }
+    SArc::new(Mutex::new(own))
+}
+
 impl InstanceTypes {
     /// The types of `def`'s default of the label `name`, at `root`, as its
     /// check recorded them, each open cell its definition owns copied.
@@ -764,12 +830,13 @@ impl InstanceTypes {
         let root = def.shared.get().lock().lowerings.get(&root).map_or(root, |e| e.id);
         match def.table.get() {
             Some(tables) if tables.table.types.contains_key(&root) => {
-                let known = site
+                let own = site
                     .and_then(|site| {
                         instance_cells(ctx, &def.typ, site, std::slice::from_ref(name))
                     })
                     .unwrap_or_default();
-                Ok(Self { tables: tables.clone(), known: SArc::new(Mutex::new(known)) })
+                let known = compose_known(tables.outer.as_ref(), own);
+                Ok(Self { tables: tables.clone(), known })
             }
             _ => bail!(
                 "the default of #{name}, which its definition's check recorded no types of"
@@ -785,8 +852,9 @@ impl InstanceTypes {
         def: &FnType,
         instance: &FnType,
     ) -> Option<Self> {
-        let known = instance_cells(ctx, def, instance, &[])?;
-        Some(Self { tables, known: SArc::new(Mutex::new(known)) })
+        let own = instance_cells(ctx, def, instance, &[])?;
+        let known = compose_known(tables.outer.as_ref(), own);
+        Some(Self { tables, known })
     }
 
     /// The types of an instance a call builds through a read of a generic
@@ -808,25 +876,19 @@ impl InstanceTypes {
         if copies.values().any(|v| !bounds::cells_in(&Type::TVar(v.clone())).is_empty()) {
             return None;
         }
-        Some(Self {
-            tables: tables.clone(),
-            known: SArc::new(Mutex::new(copies.clone())),
-        })
+        let known = compose_known(tables.outer.as_ref(), copies.clone());
+        Some(Self { tables: tables.clone(), known })
     }
 
-    /// A row read from this definition's check, renamed through the
-    /// enclosing instance's map, then instantiated through this one's.
+    /// A row read from this definition's check, instantiated through this
+    /// instance's composed cell map.
     fn instance_of(&self, t: &Type) -> Type {
-        let t = match &self.tables.outer {
-            Some(outer) => t.rename_with(&outer.lock()),
-            None => t.clone(),
-        };
         // a row a check by bounds made holds scheme cells: the instance's
         // own, or those of a generic definition inside it
-        if bounds::scheme(&t) {
-            return bounds::specialize(&t, &mut self.known.lock());
+        if bounds::scheme(t) {
+            return bounds::specialize(t, &mut self.known.lock());
         }
-        bounds::instantiate_through(&t, current_level(), &mut self.known.lock())
+        bounds::instantiate_through(t, current_level(), &mut self.known.lock())
     }
 
     /// The type of the node at `id` as its definition's check left it,
@@ -887,23 +949,12 @@ impl InstanceTypes {
     /// (a scheme the body defines is the instance's own copy of it).
     pub(crate) fn call_copies(&mut self, id: ExprId) -> Option<AHashMap<usize, TVar>> {
         let pairs = self.tables.table.copies.get(&id)?.clone();
-        let outer = |addr: usize| match &self.tables.outer {
-            Some(outer) => outer.lock().get(&addr).cloned(),
-            None => None,
-        };
-        let renamed: SmallVec<[(usize, TVar); 8]> = pairs
-            .iter()
-            .map(|(a, d)| {
-                let a = outer(*a).map(|t| t.cell_addr()).unwrap_or(*a);
-                (a, outer(d.cell_addr()).unwrap_or_else(|| d.clone()))
-            })
-            .collect();
         let mut out = AHashMap::default();
-        for (addr, d) in renamed {
+        for (addr, d) in pairs.iter() {
             let _ = self.instance_of(&Type::TVar(d.clone()));
             let known = self.known.lock();
-            let key = known.get(&addr).map(|t| t.cell_addr()).unwrap_or(addr);
-            let v = known.get(&d.cell_addr()).cloned().unwrap_or(d);
+            let key = known.get(addr).map(|t| t.cell_addr()).unwrap_or(*addr);
+            let v = known.get(&d.cell_addr()).cloned().unwrap_or_else(|| d.clone());
             // a copy this instance has not settled is no instance's types
             if !bounds::cells_in(&Type::TVar(v.clone())).is_empty() {
                 return None;
@@ -961,11 +1012,7 @@ impl InstanceTypes {
 
     /// The signature the definition's check settled for the call at `id`.
     pub(crate) fn ftype(&mut self, id: ExprId) -> Option<FnType> {
-        let ft = self.tables.table.ftypes.get(&id)?;
-        let ft = match &self.tables.outer {
-            Some(outer) => ft.rename_with(&outer.lock()),
-            None => ft.clone(),
-        };
+        let ft = self.tables.table.ftypes.get(&id)?.clone();
         let t = Type::Fn(Arc::new(ft));
         match &bounds::instantiate_through(&t, current_level(), &mut self.known.lock()) {
             Type::Fn(ft) => Some((**ft).clone()),
@@ -975,13 +1022,7 @@ impl InstanceTypes {
 
     /// The tables of the lambda literal at `id` of this instance's body.
     pub(crate) fn lambda(&self, id: ExprId) -> Option<Tables> {
-        // renamed through every enclosing map, outermost first: this
-        // instance's map is keyed by cells the enclosing one renamed
-        let table = self.tables.table.lambdas.get(&id)?;
-        let table = match &self.tables.outer {
-            None => table.clone(),
-            Some(outer) => SArc::new(table.renamed(&outer.lock())),
-        };
+        let table = self.tables.table.lambdas.get(&id)?.clone();
         Some(Tables { table, outer: Some(self.known.clone()) })
     }
 }

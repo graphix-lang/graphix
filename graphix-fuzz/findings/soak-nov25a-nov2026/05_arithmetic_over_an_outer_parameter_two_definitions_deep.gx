@@ -5,5 +5,5 @@
 // one numeric type reaches no variable of `g`'s scheme, but `g`'s close gave
 // it to `g`'s instances, so `f`'s close never saw it and a call of `f` judged
 // nothing. Such a cell waits for the definition around, which leaves it to
-// its own instances: "type mismatch i64 does not contain f64".
+// its own instances: "cannot compute with [i64, f64]: both operands must be one numeric type".
 { let f = |a| { let g = |x| { let rec s = |n| select n { 0 => 0, _ => s(n - a) }; s(3) }; g(0) }; f(1.0) }

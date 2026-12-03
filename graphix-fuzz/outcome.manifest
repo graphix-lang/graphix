@@ -465,6 +465,18 @@ trace	slot-raise-count-sep2026/00_seq_step_over_slot_catches.gx
 trace	slot-shrink-truncate-aug2026/00_shrink_to_zero_dyncall_pairs.gx
 trace	slot-shrink-truncate-aug2026/01_outer_shrink_kills_inner.gx
 trace	slot-shrink-truncate-aug2026/02_shrink_callee_site_blocks.gx
+trace	soak-dec03a-dec2026/01_never_guard_in_fused_select.gx
+trace	soak-dec03a-dec2026/02_deferred_select_over_outer_cell_in_lambda.gx
+trace	soak-dec03a-dec2026/03_deferred_select_over_outer_cell_in_default.gx
+trace	soak-dec03a-dec2026/04_pending_select_negative_extrusion_in_default.gx
+trace	soak-dec03a-dec2026/05_pending_select_cross_depth_default_argument.gx
+trace	soak-dec03a-dec2026/06_nested_default_keeps_outer_decided_feeder.gx
+trace	soak-dec03a-dec2026/07_nested_default_keeps_captured_lambda_feeder.gx
+trace	soak-dec03a-dec2026/08_undecided_local_reaching_scheme_variable_in_default.gx
+trace	soak-dec03a-dec2026/09_warm_image_nested_recursive_instance.gx
+trace	soak-dec03a-dec2026/10_warm_image_nested_raised_default.gx
+trace	soak-dec03a-dec2026/11_warm_image_nested_fresh_default.gx
+reject	N: trait Show is in a module signature inside a labeled argument's default; a trait is declared once, declare it outside every function	soak-dec03a-dec2026/12_dynamic_module_trait_in_labeled_default_refused.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx
@@ -531,7 +543,7 @@ trace	soak-nov25a-nov2026/01_field_read_after_a_strip_in_a_function.gx
 trace	soak-nov25a-nov2026/02_raise_of_an_argument_in_a_function_called_in_place.gx
 trace	soak-nov25a-nov2026/03_parameter_its_own_use_would_hold.gx
 trace	soak-nov25a-nov2026/04_parameter_passed_itself_through_a_binding.gx
-reject	N: type mismatch iN does not contain fN	soak-nov25a-nov2026/05_arithmetic_over_an_outer_parameter_two_definitions_deep.gx
+reject	N: cannot compute with [iN, fN]: both operands must be one numeric type	soak-nov25a-nov2026/05_arithmetic_over_an_outer_parameter_two_definitions_deep.gx
 trace	soak-nov25a-nov2026/06_value_a_called_function_reads_among_patterns.gx
 trace	soak-nov25a-nov2026/07_rethrow_in_a_handler_nothing_raises_to.gx
 trace	soak-nov25b-nov2026/01_bare_variable_of_a_lambda_called_in_place.gx

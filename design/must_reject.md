@@ -151,7 +151,10 @@ call's `'a` is the union of what its arguments give it), so an argument
 of another type is refused only by the bound: an unbounded variable takes
 it. Skip: labeled defaults, variadic positions, a parameter typed `Any`,
 another argument of the variable whose type its uses decide (a `let`
-over `never()`, or a value holding one, `[n]`). Built: (b), the callee's
+over `never()`, or a value holding one, `[n]`), and an inferred bound on
+a recursive call inside the callee's own `let rec` definition (whose
+mutated argument may be what inferred the bound, or whose body use
+places the refusal before the call). Built: (b), the callee's
 declared type read from its binding (the map holds the call's instance,
 whose variables are decided), the second of two parameters of one
 variable where there are two, else the first bounded one, right site

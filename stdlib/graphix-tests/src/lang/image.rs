@@ -1621,3 +1621,71 @@ select k {
     assert_eq!(warm, vec![Value::I64(0), Value::I64(78), Value::I64(53)]);
     Ok(())
 }
+
+/// A nested definition whose table is imaged carries its enclosing
+/// instantiations inside scheme cell bounds across multiple nesting levels,
+/// so warm restoration matches cold execution on recursive calls, raised
+/// defaults, and nested `fresh` blocks.
+#[tokio::test]
+async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
+    let cases = [
+        (
+            r#"{
+                let rec f = |n, acc| select n {
+                    0 => acc,
+                    _ => {
+                        let a = |i: i64| {
+                            let b = |j: i64| ({ let d = |#k = f, x: i64| k; d(0) })(n - 1, acc);
+                            b(0)
+                        };
+                        a(0)
+                    }
+                };
+                [0, f(3, "hi"), 0]
+            }"#,
+            r#"[i64:0, "hi", i64:0]"#,
+        ),
+        (
+            r#"{
+                let mk = |k: Result<i64, 'e>| {
+                    let g = |#d = k?, x: i64| d - x;
+                    (|a: i64| (|b: i64| g(1))(0))(0)
+                };
+                let r: [null, string] = null;
+                {
+                    catch(e) r <- e ~ "caught";
+                    ((|a: i64| (|b: i64| mk)(0))(0))(error(0))
+                };
+                r$
+            }"#,
+            r#""caught""#,
+        ),
+        (
+            r#"{
+                let x = 0;
+                x <- select x { 0 => 1, _ => never() };
+                let out = 0;
+                let v = fresh let p = x {
+                    out <- p;
+                    let r = fresh x {
+                        let a = |i: i64| {
+                            let b = |j: i64| count(x) + { let d = |#k = p, z: i64| k; d(0) };
+                            b(0)
+                        };
+                        a((|q: i64| -1)(0))
+                    };
+                    r
+                };
+                (out, (|z: i64| v)(0))
+            }"#,
+            "[i64:1, i64:2]",
+        ),
+    ];
+    for (prog, expected) in cases {
+        let ((_, cold), (_, warm)) = cold_and_warm(prog).await?;
+        assert_eq!(cold, warm, "{prog}");
+        let last = cold.last().expect("program produced a value");
+        assert_eq!(format!("{last}"), expected, "{prog}");
+    }
+    Ok(())
+}

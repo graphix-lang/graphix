@@ -1,0 +1,5 @@
+// A deferred `select` inside a lambda waiting on an outer cell (`r`) was
+// missed by `Solving::given_late`, so `quantify` quantified its result before
+// the `string` arm arrived and typed the result as `fn(...)` alone, allowing
+// `"false"` to violate its static type at run time. Found by dec03a (ryouko).
+{ let name = "a"; let r = args::parse(args::command(#name: "test", [args::flag(#name)])); name <- r ~ "b"; { let tm_f = |tm_x: i64| select map::get(({ let tm_f = |tm_x: i64| ({ let tm_f = |tm_x: i64| (r); tm_f(0) }$); tm_f(0) }).values, "b") { null => all, s => s }; tm_f(0) } }

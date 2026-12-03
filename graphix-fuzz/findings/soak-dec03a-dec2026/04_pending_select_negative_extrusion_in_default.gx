@@ -1,0 +1,5 @@
+// Negative extrusion (`n <= v`) records `n` in `v.lower` without `v` in
+// `n.upper`: `fix_round` propagates `waiting` across `shallow_to_deep` so a
+// deeper cell waiting on a pending `select` is not fixed to `_` early.
+// Found by dec03a (ryouko).
+{ let l = [<1, 2, 0>]; { let tm_f = |#tm_d = select l { [<>] => -1, [<_, t..>] => { let tm_f = |tm_x: i64| (list::len(t)); tm_f(0) } }, tm_x: i64| 0; tm_f(0) } }

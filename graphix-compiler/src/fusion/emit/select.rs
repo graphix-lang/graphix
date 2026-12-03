@@ -19,6 +19,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use cranelift_codegen::ir::{
     Block, BlockArg, InstBuilder, Value as ClifValue, condcodes::IntCC, types,
 };
@@ -1295,8 +1296,7 @@ pub(super) fn emit_select_arms(
         let gcv = g.node.emit_clif(cx)?;
         let awake = {
             let gbot = is_tainted(cx.b, gcv.disc);
-            let valid = is_untainted(cx.b, gcv.disc);
-            let eff = cx.b.ins().band(gcv.payload, valid);
+            let eff = emit_guard_eff(cx, &g.node, gcv)?;
             [BlockArg::Value(eff), BlockArg::Value(gbot), BlockArg::Value(gcv.disc)]
         };
         emit_scope_drops(cx, gmark)?;
@@ -1414,8 +1414,7 @@ pub(super) fn emit_select_arms(
                     let cur = cx.b.use_var(acc);
                     let n = fold_consumed(cx.b, cur, gcv.disc);
                     cx.b.def_var(acc, n);
-                    let valid = is_untainted(cx.b, gcv.disc);
-                    cx.b.ins().band(gcv.payload, valid)
+                    emit_guard_eff(cx, &g.node, gcv)?
                 }
             };
             let body_blk = cx.b.create_block();
@@ -1477,6 +1476,20 @@ pub(super) fn emit_select_arms(
         emit_undet(cx, undet_tag)?;
     }
     Ok(())
+}
+
+fn emit_guard_eff(cx: &mut BodyCx, guard: &Node, gcv: CompiledExpr) -> Result<ClifValue> {
+    match cx.node_kind(guard.typ()) {
+        Some(AbiKind::Scalar(PrimType::Bool)) => {
+            let valid = is_untainted(cx.b, gcv.disc);
+            Ok(cx.b.ins().band(gcv.payload, valid))
+        }
+        Some(AbiKind::Unit) => Ok(cx.b.ins().iconst(types::I8, 0)),
+        _ => Err(fusion::blocker(
+            guard.spec(),
+            format_compact!("emit_clif: select guard of non-bool type {}", guard.typ()),
+        )),
+    }
 }
 
 /// True when a guard is a pure, never-bottom function of its arm's

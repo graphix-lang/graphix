@@ -1,0 +1,5 @@
+// Cross-depth `arrive` and `copy_in` flows (`from@shallow <= to@deep`) record
+// `from` in `to.lower` without `to` in `from.upper`: `fix_round` propagates
+// `waiting` across `shallow_to_deep` so a nested default argument fed by a
+// pending `select` bind waits for the `select`. Found by dec03a (ryouko).
+{ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| { let a = 3; { let tm_f = |tm_x: i64| (select ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (1); tm_g(0) }; tm_f(0) }, { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (a % { let tm_f = |tm_x: i64| { let tm_f = |tm_x: i64| (({ let tm_f = |tm_x: i64| (100); tm_f(0) })); tm_f(0) }; tm_f(0) }); tm_g(0) }; tm_f(0) }) { (0, y) => { let tm_f = |#tm_d = { let tm_f = |#tm_d = ((y)), tm_x: i64| tm_x; tm_f(0) }, tm_x: i64| tm_x; tm_f(0) }, (x, y) => x + y }); tm_f(0) } }; tm_g(0) }; tm_f(0) }

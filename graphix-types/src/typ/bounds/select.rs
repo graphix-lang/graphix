@@ -1591,6 +1591,7 @@ impl Solving {
     pub fn select(&mut self, arms: Vec<Arm>, at: ArcStr) -> usize {
         let hit = vec![false; arms.len()];
         let made = self.site();
+        let id = self.selects.len();
         self.selects.push(Select {
             template: Arc::new(Template { arms, at, let_pattern: None }),
             hit,
@@ -1604,7 +1605,8 @@ impl Solving {
             written: None,
             sites: None,
         });
-        self.selects.len() - 1
+        self.late_selects.push(id);
+        id
     }
 
     /// Record the written pattern text for a one-arm `let` destructure select
@@ -1670,6 +1672,18 @@ impl Solving {
         let mut out = SmallVec::new();
         self.selects[id].template.cells(&mut out);
         out
+    }
+
+    /// Open cells a pending select waits on: its scrutinees, waiting values,
+    /// and unresolved residue cells.
+    pub(super) fn select_ins(&self, id: usize) -> SmallVec<[TVar; 4]> {
+        let s = &self.selects[id];
+        let mut ins = SmallVec::new();
+        for t in s.scrutinees.iter().chain(s.waiting.iter()) {
+            super::cells_of(t, false, &mut ins);
+        }
+        ins.extend(s.residue_cells.iter().filter(|v| v.is_open()).cloned());
+        ins
     }
 
     /// `t` with a typedef at its top unfolded; a type with no value is

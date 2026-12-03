@@ -14309,3 +14309,27 @@ run!(
     refused("string does not contain i64");
     FuseExpect::None
 );
+
+// A `never()` guard has `Bottom` type and never fires: an unmatched arm
+// falls through and a matched arm stays undecidable (bottom), fused or walked.
+run!(
+    guard_never_on_unmatched_arm_fuses,
+    r#"{
+    let v: [`A(i64), `B] = `A(0);
+    let f = |x: i64| #[native] select v { `B if never() => 1, y => 2 };
+    f(0)
+}"#,
+    is(Value::I64(2));
+    FuseExpect::Jit
+);
+
+run!(
+    guard_never_on_matched_arm_stays_bottom,
+    r#"{
+    let v: [`A(i64), `B] = `B;
+    let r = #[native] select v { `B if never() => 1, _ => 2 };
+    any(r, 9)
+}"#,
+    is(Value::I64(9));
+    FuseExpect::Jit
+);

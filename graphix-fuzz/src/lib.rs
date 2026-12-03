@@ -7145,6 +7145,10 @@ mod tests {
                 "{ let f = |k: i64| -> i64 { let g = |m: i64| -> i64 { let s = {x: m}; s.x + k }; g(1) }; f }",
                 "widen-consumer#",
             ),
+            (
+                "{ let rec f = 'a: Number |n: 'a, x: i64| -> i64 select x { 0 => 0, _ => f(n, x - 1) }; f(3, 2) }",
+                "shared-var#",
+            ),
         ] {
             let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
             assert_eq!(rep.base, TmVerdict::Accept, "{prog}");
@@ -7279,6 +7283,18 @@ mod tests {
             (
                 "{ let v = 3; let w = select v { n if n > 2 => n - n, _ => 0 }; (v - v) - w }",
                 "widen-consumer#",
+            ),
+            // an inferred parameter bound on a recursive self-call inside the
+            // callee's own `let rec` may be deleted by the replacement or
+            // refused at the body's return annotation
+            (
+                "{ let rec f = |n, acc| select n { 0 => acc, _ => f(n - 1, acc) }; f(3, 0) }",
+                "shared-var#",
+            ),
+            (
+                "{ let rec h = |x: i64, a| -> i64 select x { 0 => a, _ => { \
+                 let k = |y: i64| -> i64 y + 2; h(x - 1, k(a)) } }; h(3, 0) }",
+                "shared-var#",
             ),
         ] {
             let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
