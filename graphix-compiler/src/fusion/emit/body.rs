@@ -319,8 +319,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
 
     /// Nonzero where the run is born (`I64`), constants firing: the
     /// `event.born()` bit of wire slot 0 ([`kernel_abi::CTX_WIRE_SLOTS`]).
-    /// A loop body reads the enclosing run's flag (`SlotView::new` marks a
-    /// new slot).
+    /// A loop body reads the enclosing run's flag.
     pub fn born_flag(&self) -> ClifValue {
         self.ctx.born_flag
     }

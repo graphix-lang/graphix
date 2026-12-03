@@ -1,8 +1,7 @@
 {
-  // f-scaffold-body-02: a new loop slot is a birth: a standing value bound
-  // outside the loop (a capture, a kernel param, an outer slot's let, a
-  // callee's capture) reads as delivered there, and a new fold slot's acc
-  // is delivered. Each count is one raise per new slot. Was a DIVERGENCE.
+  // Bind-driven bodies: entering a new loop slot is not a birth, so standing
+  // captures and a standing fold accumulator stay stale in new slots; since
+  // `array::iter` fires after cycle 0, all four counts are 0 in both engines.
   let n = array::iter([1, 2, 3, 4]);
   let by_capture = 0;
   let by_acc = 0;

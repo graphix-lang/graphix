@@ -1201,3 +1201,86 @@ run!(
         )
     "#
 );
+
+// Bind-driven fold accumulators: entering a body after birth, waking an arm
+// whose source grew during sleep, entering by a guard flip, or activating a
+// callee over a standing source keeps fresh fold slots' accumulators quiet
+// across fused, pure non-fusing, and per-element stateful folds.
+run!(
+    fold_fresh_slot_acc_stays_quiet_at_entry_and_wake,
+    prints("[i64:1, i64:1, i64:3, i64:0, i64:0, i64:-1, i64:0, i64:0, i64:0, i64:0, i64:1, i64:0, i64:1, i64:4, i64:6]"),
+    "/test.gx" => r#"
+        let n = 0;
+        n <- select n { k if k < 6 => k + 1, _ => never() };
+        let src = [1, 2];
+        src <- select n { 2 => [1, 2, 3], _ => never() };
+        let fixed = [1, 2];
+        let msrc = { "a" => 1, "c" => 3 };
+        msrc <- select n { 2 => { "a" => 1, "b" => 2, "c" => 3 }, _ => never() };
+        let mfixed = { "a" => 1, "b" => 2 };
+        let cf = 0; let cm = 0; let w = -1;
+        let gf = 0; let gm = 0; let v = -1;
+        let arm_pure = 0; let arm_state = 0; let arm_const = 0; let callee_c = 0;
+        let m_arm = 0; let m_wake = 0; let m_val = -1; let m_read = -1;
+        let sum = |a: Array<i64>| array::fold(a, 0, |acc: i64, x: i64| acc + x);
+        let inc = |a: Array<i64>| array::map(a, |x: i64| x + 1);
+        let msum = |m: Map<string, i64>| map::fold(m, 0, |acc: i64, x: i64| acc + x);
+        let run_callee = |a: Array<i64>| {
+            callee_c <- count(array::fold(a, 5, |acc: i64, _: i64| acc));
+            0
+        };
+        select n % 4 < 2 {
+            true => {
+                let f = sum(src);
+                cf <- count(f);
+                w <- f;
+                cm <- count(inc(src));
+                let mf = msum(msrc);
+                m_wake <- count(mf);
+                m_val <- mf;
+                m_read <- n ~ mf;
+                0
+            },
+            false => -1
+        };
+        select 5 {
+            k if n > 2 => {
+                let f = sum(fixed);
+                gf <- count(f);
+                v <- f;
+                gm <- count(inc(fixed));
+                k
+            },
+            _ => -1
+        };
+        select n {
+            0 => 0,
+            _ => {
+                arm_const <- count(array::fold([1, 2, 3], 5, |acc, _| acc));
+                arm_pure <- count(array::fold(["1", "2"], 5, |acc, s| {
+                    let _: [i64, Error<Any>] = str::parse(s);
+                    acc
+                }));
+                arm_state <- count(array::fold([1, 2], 5, |acc, x| {
+                    let _ = count(x);
+                    acc
+                }));
+                m_arm <- count(map::fold(mfixed, 5, |acc, _| acc));
+                run_callee(fixed)
+            }
+        };
+        let raised = 0;
+        let grew = {
+            catch(e) raised <- e ~ raised + 1;
+            let e0: [i64, Error<`E>] = error(`E);
+            array::fold(array::init(select n { k if k < 4 => k + 1, _ => never() }, |i| i), e0, |acc, _| {
+                let _ = acc?;
+                acc
+            })
+        };
+        let result = select n {
+            6 => (cf, cm, w, gf, gm, v, arm_const, arm_pure, arm_state, callee_c, raised, m_arm, m_wake, m_val, m_read),
+            _ => never()
+        }
+    "#
+);

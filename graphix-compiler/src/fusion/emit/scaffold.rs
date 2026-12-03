@@ -231,14 +231,13 @@ impl FoldSrc {
         cx: &mut BodyCx,
         len: ClifValue,
         sites: &[StateSite],
-        entered: ClifValue,
     ) -> Result<FoldLoop> {
         let list = match self {
             FoldSrc::Slots(src) => {
                 let zero = cx.b.ins().iconst(types::I64, 0);
                 let cursor = open_cursor(cx, src.parts, src.ptr, zero)?;
-                // a map's fold tells a new slot and a moved accumulator
-                // by its keys, whatever its body keeps
+                // a map's fold tracks a moved accumulator by its keys,
+                // whatever its body keeps
                 let keyed = match src.parts {
                     Parts::Keyed => Some(cx.claim_keyed(src.ptr, src.disc)?),
                     Parts::Array | Parts::Walked => None,
@@ -249,7 +248,7 @@ impl FoldSrc {
                     }
                     None => None,
                 };
-                let lp = open_loop(cx, len, src.disc, sites, entered, keyed)?;
+                let lp = open_loop(cx, len, src.disc, sites, keyed)?;
                 return Ok(FoldLoop { lp, at: At::Slot { src, cursor }, reseated });
             }
             FoldSrc::Cells(list) => list,
@@ -273,7 +272,7 @@ impl FoldSrc {
         cx.b.switch_to_block(body);
         let i = cx.b.use_var(i_var);
         let mark = cx.env.mark();
-        let lp = LoopFrame { i_var, i, header, body, exit, mark, entered, rows: None };
+        let lp = LoopFrame { i_var, i, header, body, exit, mark, rows: None };
         Ok(FoldLoop { lp, at: At::Cell { list, cell, next }, reseated: None })
     }
 }
@@ -458,15 +457,13 @@ impl Rows {
         Ok(Self { ptr, row })
     }
 
-    /// Set the iteration's row for slot `i` and answer whether its key
-    /// is new, 1 or 0.
-    fn enter(self, cx: &mut BodyCx, i: ClifValue) -> ClifValue {
+    /// Set the iteration's row for slot `i`.
+    fn enter(self, cx: &mut BodyCx, i: ClifValue) {
         let at = cx.b.ins().ishl_imm_u(i, 3);
         let at = cx.b.ins().iadd(self.ptr, at);
         let packed = cx.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
         let row = cx.b.ins().band_imm_u(packed, (!ROW_NEW) as i64);
         cx.b.def_var(self.row, row);
-        cx.b.ins().ushr_imm_u(packed, 63)
     }
 }
 
@@ -603,22 +600,17 @@ pub(super) struct LoopFrame {
     exit: Block,
     /// The env mark the iteration's binds truncate back to.
     mark: usize,
-    /// The slots the loop instance entered before this run
-    /// ([`SlotFlags`]): a slot at or past it is new.
-    entered: ClifValue,
-    /// A keyed loop's rows: a slot is new when its key is.
+    /// A keyed loop's rows.
     rows: Option<Rows>,
 }
 
-/// Open a loop over `len` slots of a source with disc `src_disc`, of an
-/// instance that `entered` slots before; the builder ends in the loop
-/// body.
+/// Open a loop over `len` slots of a source with disc `src_disc`; the
+/// builder ends in the loop body.
 fn open_loop(
     cx: &mut BodyCx,
     len: ClifValue,
     src_disc: ClifValue,
     state_sites: &[StateSite],
-    entered: ClifValue,
     keyed: Option<Keyed>,
 ) -> Result<LoopFrame> {
     let i_var = cx.b.declare_var(types::I64);
@@ -636,7 +628,7 @@ fn open_loop(
         }
     };
     let run = slots_run(cx, len, src_disc);
-    Ok(LoopFrame::blocks(cx, i_var, run, entered, rows))
+    Ok(LoopFrame::blocks(cx, i_var, run, rows))
 }
 
 /// The slots a loop runs: none under a bottom source, whose slots pause
@@ -658,7 +650,6 @@ impl LoopFrame {
         cx: &mut BodyCx,
         i_var: Variable,
         hi: ClifValue,
-        entered: ClifValue,
         rows: Option<Rows>,
     ) -> Self {
         let header = cx.b.create_block();
@@ -671,7 +662,7 @@ impl LoopFrame {
         cx.b.ins().brif(cond, body, &[], exit, &[]);
         cx.b.switch_to_block(body);
         let i = cx.b.use_var(i_var);
-        LoopFrame { i_var, i, header, body, exit, mark: cx.env.mark(), entered, rows }
+        LoopFrame { i_var, i, header, body, exit, mark: cx.env.mark(), rows }
     }
 }
 
@@ -688,17 +679,9 @@ impl LoopFrame {
     ) -> Result<(B, T)> {
         cx.enter_loop();
         let outer = cx.env.slot;
-        let new = match self.rows {
-            Some(rows) => rows.enter(cx, self.i),
-            None => {
-                let new = cx.b.ins().icmp(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    self.i,
-                    self.entered,
-                );
-                cx.b.ins().uextend(types::I64, new)
-            }
-        };
+        if let Some(rows) = self.rows {
+            rows.enter(cx, self.i);
+        }
         let born = cx.born_flag();
         let standing = {
             let born = cx.b.ins().icmp_imm_s(IntCC::NotEqual, born, 0);
@@ -708,7 +691,7 @@ impl LoopFrame {
             let keep = cx.b.ins().iconst(types::I64, -1);
             cx.b.ins().select(genuine, clear, keep)
         };
-        cx.env.slot = Some(SlotView { new, standing, mark: cx.env.mark() });
+        cx.env.slot = Some(SlotView { standing, mark: cx.env.mark() });
         let r = bind(cx, self.i).and_then(|bound| {
             emit_interrupt_check_every(cx.b, cx.env, cx.ctx, self.i)?;
             Ok((bound, body(cx)?))
@@ -845,8 +828,6 @@ pub struct SlotFlags {
     /// a source, 0 before any; a bottom source sets [`FORGOT`] over it,
     /// forgetting the length (its return is a resize) but not the slots.
     word: ClifValue,
-    /// The slots the instance entered before this run: a slot at or past it is new.
-    entered: ClifValue,
 }
 
 /// A prev-length word's mark of a bottom source.
@@ -855,7 +836,7 @@ const FORGOT: i64 = i64::MIN;
 impl SlotFlags {
     /// Emit in the loop's preheader: the instance's word is claimed
     /// (its state, its call-site block, or in a loop the enclosing
-    /// slot's chain word) and read.
+    /// slot's chain word).
     fn new(cx: &mut BodyCx, len: ClifValue, kind: LoopKind) -> Self {
         let accs = Accs::new(cx);
         let word = if cx.env.loop_depth == 0 {
@@ -864,17 +845,7 @@ impl SlotFlags {
             let site = cx.collection_site().expect("a loop has a collection site");
             cx.slot_word(site).expect("every collection site has a slot word")
         };
-        let word = word.0;
-        let entered = |cx: &mut BodyCx, addr: ClifValue| {
-            let stored = cx.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
-            let lenp1 = cx.b.ins().band_imm_u(stored, !FORGOT);
-            let none = cx.b.ins().icmp_imm_s(IntCC::Equal, lenp1, 0);
-            let len = cx.b.ins().iadd_imm_s(lenp1, -1);
-            let zero = cx.b.ins().iconst(types::I64, 0);
-            cx.b.ins().select(none, zero, len)
-        };
-        let entered = entered(cx, word);
-        SlotFlags { accs, len, kind, word, entered }
+        SlotFlags { accs, len, kind, word: word.0 }
     }
 
     /// Fold the accumulated flags and the source disc `src` into `r`'s
@@ -1086,7 +1057,7 @@ fn emit_slots(
     facts: &LoopBody,
     iteration: impl Iteration,
 ) -> Result<Sunk> {
-    let (accs, entered) = (flags.accs, flags.entered);
+    let accs = flags.accs;
     let keyed = match parts {
         Parts::Keyed if cx.keeps_slot_state(&facts.sites) => {
             Some(cx.claim_keyed(src, src_disc)?)
@@ -1094,13 +1065,13 @@ fn emit_slots(
         Parts::Array | Parts::Walked | Parts::Keyed => None,
     };
     if cx.env.loop_depth == 0 && !crate::dbgenv::graphix_no_outline() {
-        let lp = outline::Loop { kind, src, parts, src_disc, len, entered, facts, keyed };
+        let lp = outline::Loop { kind, src, parts, src_disc, len, facts, keyed };
         return outline::emit_outlined(cx, lp, accs, iteration);
     }
     let sink = open_sink(cx, kind, len)?;
     let zero = cx.b.ins().iconst(types::I64, 0);
     let cursor = open_cursor(cx, parts, src, zero)?;
-    let lp = open_loop(cx, len, src_disc, &facts.sites, entered, keyed)?;
+    let lp = open_loop(cx, len, src_disc, &facts.sites, keyed)?;
     iteration(cx, &lp, &Slots { src, parts, cursor, src_disc, sink, accs })?;
     lp.close(cx)?;
     close_cursor(cx, cursor)?;
@@ -1566,14 +1537,14 @@ where
     let (init_pay, init_disc) = acc.owned(cx, init_cv, init_src)?;
     let d0 = acc.carry_disc(cx, init_disc);
     acc_vv.define(cx.b, d0, init_pay);
-    let fl = src.open(cx, len, &facts.sites, flags.entered)?;
+    let fl = src.open(cx, len, &facts.sites)?;
     // The acc binds before the interrupt poll so the poll's abort cleanup
     // drops an owned acc. Acc leaves carry the acc's loop-carried
     // TAINT|STALE; unlike an element, the acc can be tainted.
     let ((bound, acc_leaves), (new_acc, new_src)) = fl.lp.run(
         cx,
         |cx, i| {
-            if let Some(d) = deliver_acc_to_new_slot(cx, acc_vv.disc, fl.reseated) {
+            if let Some(d) = reseat_acc_disc(cx, acc_vv.disc, fl.reseated) {
                 acc_vv.define_disc(cx.b, d);
             }
             cx.env.bind(acc_name.clone(), acc_vv, kind, acc_id);
@@ -1611,51 +1582,22 @@ where
     Ok((acc_vv.read(cx.b), flags))
 }
 
-/// A new slot's acc is delivered: the chain as it stands, fired. `disc`
-/// is the acc's carried disc; in a slot, its value delivered.
-// CR claude for claude: [bug/medium] A fold's new slot takes its accumulator fired
-// whether or not what feeds it fired. This function does it in kernels and
-// FoldQ::update's fresh-slot seed does it in the node-walk. So entering a body after
-// the program's birth, or waking one whose fold source grew while it slept, fires a
-// fold whose source and init both stand. A map over the same source stays quiet.
-// CLAUDE.md says entering a slot is not an event and a wake fires nothing for anyone.
-// design/bind_driven_bodies.md says a fold's accumulator fires when what feeds it fires
-// (the init for slot 0, the slot before it) and that a slot born at an outer wake is
-// quiet. design/kernel_instance_state.md says the opposite ("a fold's new slot takes
-// its accumulator as delivered"), and
-// graphix-fuzz/findings/review-fusion-oct2026/02_slot_birth_reads_standing.gx counts on
-// it. Rule which is intended. If bind-driven, seed the acc with the feeder's own tag in
-// both engines, delete this function and re-judge that pin. If delivered, write the
-// exception into bind_driven_bodies.md. probe:
-// design/review-2026-11-16/repro/f-scaffold-body-fold-new-slot-acc-fires.gx
-// (f-scaffold-body-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q2a): bind-driven; seed a fresh fold
-// slot's `acc` with its feeder's tag (`init` for slot 0, previous slot for rest) in
-// both engines, update `kernel_instance_state.md`, and re-judge
-// `02_slot_birth_reads_standing.gx`.
-fn deliver_acc_to_new_slot(
+/// In a keyed loop whose key order changed (`reseated`), a quiet carried
+/// accumulator is marked `MOVED` so downstream readers recompute without
+/// firing.
+fn reseat_acc_disc(
     cx: &mut BodyCx,
     disc: Variable,
     reseated: Option<ClifValue>,
 ) -> Option<ClifValue> {
-    let s = cx.env.slot?;
+    let reseated = reseated?;
     let d = cx.b.use_var(disc);
-    let fired = cx.b.ins().band_imm_u(d, !STALE);
-    let new = cx.b.ins().icmp_imm_s(IntCC::NotEqual, s.new, 0);
-    // a kept slot of a keyed loop may follow another slot than it did:
-    // the accumulator it reads moved, whatever fed it
-    let kept = match reseated {
-        None => d,
-        Some(reseated) => {
-            let quiet = cx.b.ins().band_imm_u(d, STALE | TAINT);
-            let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, quiet, STALE);
-            let reseated = cx.b.ins().icmp_imm_s(IntCC::NotEqual, reseated, 0);
-            let moves = cx.b.ins().band(quiet, reseated);
-            let moved = cx.b.ins().bor_imm_u(d, MOVED);
-            cx.b.ins().select(moves, moved, d)
-        }
-    };
-    Some(cx.b.ins().select(new, fired, kept))
+    let quiet = cx.b.ins().band_imm_u(d, STALE | TAINT);
+    let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, quiet, STALE);
+    let reseated = cx.b.ins().icmp_imm_s(IntCC::NotEqual, reseated, 0);
+    let moves = cx.b.ins().band(quiet, reseated);
+    let moved = cx.b.ins().bor_imm_u(d, MOVED);
+    Some(cx.b.ins().select(moves, moved, d))
 }
 
 /// How a fold's callback names an acc it carries field by field.
@@ -1717,11 +1659,11 @@ where
     }
     let c0 = cx.b.ins().band_imm_u(init_cv.disc, TAGS);
     cx.b.def_var(carry, c0);
-    let fl = src.open(cx, len, &facts.sites, flags.entered)?;
+    let fl = src.open(cx, len, &facts.sites)?;
     let (bound, new_fields) = fl.lp.run(
         cx,
         |cx, i| {
-            if let Some(d) = deliver_acc_to_new_slot(cx, carry, fl.reseated) {
+            if let Some(d) = reseat_acc_disc(cx, carry, fl.reseated) {
                 cx.b.def_var(carry, d);
             }
             let mut ids: SmallVec<[BindId; 4]> = SmallVec::new();

@@ -3363,13 +3363,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                             return None;
                         }
                         let is_fresh = views.fresh(i);
-                        let acc_in = if is_fresh {
-                            if acc.tag().is_bottom() {
-                                TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
-                            } else {
-                                TagValue::fired(acc.value_cloned())
-                            }
-                        } else if reseated && !acc.tag().is_bottom() {
+                        let acc_in = if reseated && !acc.tag().is_bottom() {
                             TagValue::tagged(acc.value_cloned(), acc.tag().moved_if(true))
                         } else {
                             acc
@@ -3445,20 +3439,18 @@ impl<C: MapCollection> Update for FoldQ<C> {
         // a slot kept with its element may follow another slot now: the
         // accumulator it reads moved, whatever fed it
         let reseated = born.is_some();
-        let pass_acc = |ctx: &mut ExecCtx<'_>, id, tv: TagValue| {
-            let tv = match reseated && !tv.tag().is_bottom() {
+        let pass_acc = |ctx: &mut ExecCtx<'_>, id, tv: TagValue, fresh: bool| {
+            let moved = reseated || (fresh && !ctx.event.born());
+            let tv = match moved && !tv.tag().is_bottom() {
                 true => TagValue::tagged(tv.value_cloned(), tv.tag().moved_if(true)),
                 false => tv,
             };
-            if tv.tag().triggers() || anew {
+            if tv.tag().triggers() || fresh || anew {
                 ctx.deliver(id, tv, Notify::Walk)
             } else {
                 ctx.stand(id, tv)
             }
         };
-        if let Some(slot) = slots.first() {
-            pass_acc(ctx, slot.acc_id, init.clone());
-        }
         // Only slot productions seed the firing decision: a source or
         // init delivery reaches the result only through a slot that
         // consumes it, past a resize or a return. A triggering taint still
@@ -3492,84 +3484,12 @@ impl<C: MapCollection> Update for FoldQ<C> {
                     callback_state_of(ctx, prototype, retired, bound_def, callback_id),
                     CallbackState::Changed
                 );
+                if let Some(slot) = slots.first() {
+                    pass_acc(ctx, slot.acc_id, init.clone(), views.fresh(0));
+                }
                 for i in 0..slots.len() {
                     if ctx.interrupted() {
                         return None;
-                    }
-                    // A fresh slot is entered with its acc seeded by the chain's
-                    // state as it stands.
-                    if views.fresh(i) {
-                        // CR claude for claude: [bug/medium] A fresh slot's accumulator is
-                        // seeded as a fire whatever feeds it, and deliver_acc_to_new_slot
-                        // does the same in a kernel, so a fold fires in a cycle where
-                        // nothing fired for it: at its arm's wake when its source grew
-                        // during the sleep, and at any entry of a body after the birth (a
-                        // guard's flip over a standing scrutinee). There `x <-
-                        // array::fold(..)` writes and a count over the fold ticks, while a
-                        // map or array::len over the same source is quiet. CLAUDE.md says a
-                        // wake fires nothing and nothing fires in a body but its binds;
-                        // bind_driven_bodies.md says an accumulator fires when what feeds
-                        // it fires. Seed the slot with the tag of the init or of the slot
-                        // before it, in both engines, fix kernel_instance_state.md's "takes
-                        // its accumulator as delivered", and pin a fold at an outer wake
-                        // and at a guard-flip entry. probe:
-                        // design/review-2026-11-16/repro/x-engine-firing-fold-fires-at-entry.gx
-                        // (x-engine-firing-03)
-                        // 2026-12-02 claude: Readdressed to eric: same design conflict as
-                        // f-scaffold-body-01 (fusion/emit/scaffold.rs:1616, already `for eric`):
-                        // bind_driven_bodies.md says a fresh fold slot's acc fires only when its
-                        // feeder fires, while kernel_instance_state.md says a new slot takes its
-                        // acc as delivered and fuzz pin review-fusion-oct2026/02_slot_birth_reads_standing.gx
-                        // depends on it. Options: (A) follow bind_driven_bodies.md in both engines
-                        // and re-judge that pin (recommended, aligns fold with map/len), or (B) keep
-                        // delivered-acc and document the exception in bind_driven_bodies.md.
-                        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q2a): bind-driven; seed a fresh fold
-                        // slot's `acc` with its feeder's tag (`init` for slot 0, previous slot for rest) in
-                        // both engines, update `kernel_instance_state.md`, and re-judge
-                        // `02_slot_birth_reads_standing.gx`.
-                        let seed = match i {
-                            0 if init.tag().is_bottom() => {
-                                TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
-                            }
-                            // CR claude for claude: [bug/high] A fresh slot's acc is
-                            // delivered as a fire whatever its init did, so a fold whose
-                            // callback reads `acc` fires when its slots are first built in
-                            // a body entered after a birth (a select arm, a callee
-                            // activated with a standing argument).
-                            // design/bind_driven_bodies.md says an accumulator fires only
-                            // when the init or the slot before it fires. `select m { 0 =>
-                            // 100, _ => count(array::fold([1, 2, 3], 5, |acc, e| acc)) }`
-                            // counts 1 at the arm's first entry. `s <- array::fold(..)`
-                            // there writes, although the check warns that write acts only
-                            // in the program's first cycle; `|acc, e| e` and `array::map`
-                            // stay quiet. The kernel does the same in
-                            // `deliver_acc_to_new_slot` (fusion/emit/scaffold.rs), so both
-                            // engines agree on the wrong answer. Fix: seed a fresh slot's
-                            // acc with the tag of what feeds it (the init's tag for slot 0,
-                            // the previous slot's production for the rest), keep the
-                            // carried STALE in `deliver_acc_to_new_slot`, and pin both an
-                            // arm and a callee. probe:
-                            // design/review-2026-11-16/repro/tests-select-a-fold-acc-fires-at-entry.gx
-                            // (tests-select-a-01)
-                            // 2026-12-02 claude: Readdressed to eric: duplicate of
-                            // x-engine-firing-03 and f-scaffold-body-01 (fusion/emit/scaffold.rs:1616,
-                            // already `for eric`). Needs the same ruling between bind_driven_bodies.md
-                            // (recommended: seed with feeder tag in both engines and re-judge
-                            // 02_slot_birth_reads_standing.gx) vs kernel_instance_state.md.
-                            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q2a): bind-driven; seed a
-                            // fresh fold slot's `acc` with its feeder's tag (`init` for slot 0,
-                            // previous slot for rest) in both engines, update
-                            // `kernel_instance_state.md`, and re-judge
-                            // `02_slot_birth_reads_standing.gx`.
-                            0 => TagValue::fired(init.value_cloned()),
-                            _ => match &slots[i - 1].state {
-                                SlotState::Bottom => {
-                                    TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
-                                }
-                                SlotState::Value(v) => TagValue::fired(v.clone()),
-                            },
-                        };
-                        ctx.deliver(slots[i].acc_id, seed, Notify::Walk);
                     }
                     let slot = &mut slots[i];
                     slot.charge.prepare_bind(&ctx.control, &slot.call, fold_rebound);
@@ -3579,7 +3499,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                     slot.state.set(&tv);
                     // The production, a bottom included, travels the acc chain.
                     if let Some(next) = slots.get(i + 1) {
-                        pass_acc(ctx, next.acc_id, tv);
+                        pass_acc(ctx, next.acc_id, tv, views.fresh(i + 1));
                     }
                 }
                 Some(prod)

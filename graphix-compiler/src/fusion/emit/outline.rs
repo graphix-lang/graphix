@@ -48,8 +48,6 @@ pub(super) struct Loop<'s> {
     pub(super) parts: Parts,
     pub(super) src_disc: ClifValue,
     pub(super) len: ClifValue,
-    /// The slots the loop instance entered before this run.
-    pub(super) entered: ClifValue,
     pub(super) facts: &'s LoopBody,
     /// The loop's rows, where its slots follow their keys.
     pub(super) keyed: Option<Keyed>,
@@ -57,17 +55,16 @@ pub(super) struct Loop<'s> {
 
 /// The frame a chunk reads: the context word, the state and site
 /// pointers, the source, its disc, the rows its tables hold (its slot
-/// count, unless it is keyed) and the slots entered before, then the
-/// loop's slot-table bases, then a `(disc, payload)` pair per local in
-/// scope that the iteration reads ([`handed`]).
+/// count, unless it is keyed), then the loop's slot-table bases, then a
+/// `(disc, payload)` pair per local in scope that the iteration reads
+/// ([`handed`]).
 const CTX: usize = 0;
 const STATE: usize = 1;
 const SITE: usize = 2;
 const SRC: usize = 3;
 const SRC_DISC: usize = 4;
 const LEN: usize = 5;
-const ENTERED: usize = 6;
-const HEADER: usize = 7;
+const HEADER: usize = 6;
 
 fn word(i: usize) -> i32 {
     (8 * i) as i32
@@ -106,8 +103,7 @@ pub(super) fn emit_outlined(
     let (fbase, obase) = stack_record(cx, HEADER + tables.len() + 2 * locals.len());
     let ctx_word =
         CtxWord { born: cx.ctx.born_flag, wake: cx.ctx.wake_flag }.encode(cx.b);
-    let header =
-        [ctx_word, cx.state_ptr(), cx.site_ptr(), lp.src, lp.src_disc, rows, lp.entered];
+    let header = [ctx_word, cx.state_ptr(), cx.site_ptr(), lp.src, lp.src_disc, rows];
     let bases = tables.iter().map(|t| t.base);
     for (i, v) in header.into_iter().chain(bases).enumerate() {
         cx.b.ins().store(MemFlagsData::trusted(), v, fbase, word(i));
@@ -226,7 +222,6 @@ fn emit_chunk(
     let src = load(&mut b, types::I64, SRC);
     let src_disc = load(&mut b, types::I64, SRC_DISC);
     let len = load(&mut b, types::I64, LEN);
-    let entered = load(&mut b, types::I64, ENTERED);
     let tables: Vec<SlotTable> = tables
         .iter()
         .enumerate()
@@ -311,7 +306,6 @@ fn emit_chunk(
         parts: lp.parts,
         src_disc,
         len,
-        entered,
         keyed: lp.keyed.is_some(),
     };
     let r = emit_range(&mut ccx, lp.kind, slots, tables, iteration);
@@ -342,7 +336,6 @@ struct Range {
     src_disc: ClifValue,
     /// The rows the loop's tables hold.
     len: ClifValue,
-    entered: ClifValue,
     keyed: bool,
 }
 
@@ -385,7 +378,7 @@ fn emit_range(
         keyed: None,
     });
     let cursor = open_cursor(cx, r.parts, r.src, r.lo)?;
-    let frame = LoopFrame::blocks(cx, i_var, r.hi, r.entered, rows);
+    let frame = LoopFrame::blocks(cx, i_var, r.hi, rows);
     let slots =
         Slots { src: r.src, parts: r.parts, cursor, src_disc: r.src_disc, sink, accs };
     iteration(cx, &frame, &slots)?;

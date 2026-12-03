@@ -805,8 +805,10 @@ run!(
 
 // A fused map loop meets its map again (another input fired), the same
 // keys under other values, a bottom, and other keys after it: its slots'
-// rows stand through each, as the node-walk's instances do. `h` reads
-// nothing of an entry, so it fires only for a key that is new.
+// rows stand through each, as the node-walk's instances do. `g` reads
+// `v` through `quiet`, so it fires when a key is new or its length changes;
+// `h` reads only its standing `acc`, so a new key at the same map length
+// does not fire it (only birth and return from bottom do).
 run!(
     a_fused_map_loop_keeps_its_rows_while_its_map_stands,
     r#"{
@@ -827,6 +829,6 @@ run!(
   array::group((n, count(f), count(r), count(g), count(h), f, r, g, h), |k, _| k == 9)
 }"#,
     prints(
-        r#"[[i64:0, i64:1, i64:1, i64:1, i64:1, i64:2, {"a" => i64:1, "c" => i64:1}, i64:2, i64:2], [i64:1, i64:2, i64:2, i64:2, i64:2, i64:3, {"b" => i64:2, "c" => i64:2}, i64:2, i64:2], [i64:2, i64:3, i64:3, i64:2, i64:2, i64:4, {"b" => i64:3, "c" => i64:3}, i64:2, i64:2], [i64:3, i64:4, i64:4, i64:2, i64:2, i64:5, {"b" => i64:4, "c" => i64:4}, i64:2, i64:2], [i64:4, i64:5, i64:5, i64:3, i64:2, i64:7, {"b" => i64:6, "c" => i64:5}, i64:3, i64:2], [i64:5, i64:6, i64:6, i64:4, i64:2, i64:7, {"b" => i64:6, "c" => i64:6}, i64:2, i64:2], [i64:7, i64:7, i64:7, i64:5, i64:3, i64:9, {"b" => i64:8, "c" => i64:8}, i64:2, i64:2], [i64:8, i64:8, i64:8, i64:6, i64:4, i64:10, {"c" => i64:9, "d" => i64:9}, i64:2, i64:2], [i64:9, i64:9, i64:9, i64:7, i64:5, i64:11, {"b" => i64:10, "c" => i64:10}, i64:2, i64:2]]"#
+        r#"[[i64:0, i64:1, i64:1, i64:1, i64:1, i64:2, {"a" => i64:1, "c" => i64:1}, i64:2, i64:2], [i64:1, i64:2, i64:2, i64:2, i64:1, i64:3, {"b" => i64:2, "c" => i64:2}, i64:2, i64:2], [i64:2, i64:3, i64:3, i64:2, i64:1, i64:4, {"b" => i64:3, "c" => i64:3}, i64:2, i64:2], [i64:3, i64:4, i64:4, i64:2, i64:1, i64:5, {"b" => i64:4, "c" => i64:4}, i64:2, i64:2], [i64:4, i64:5, i64:5, i64:3, i64:1, i64:7, {"b" => i64:6, "c" => i64:5}, i64:3, i64:2], [i64:5, i64:6, i64:6, i64:4, i64:1, i64:7, {"b" => i64:6, "c" => i64:6}, i64:2, i64:2], [i64:7, i64:7, i64:7, i64:5, i64:2, i64:9, {"b" => i64:8, "c" => i64:8}, i64:2, i64:2], [i64:8, i64:8, i64:8, i64:6, i64:2, i64:10, {"c" => i64:9, "d" => i64:9}, i64:2, i64:2], [i64:9, i64:9, i64:9, i64:7, i64:2, i64:11, {"b" => i64:10, "c" => i64:10}, i64:2, i64:2]]"#
     )
 );

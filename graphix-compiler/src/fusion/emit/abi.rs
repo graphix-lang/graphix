@@ -402,11 +402,9 @@ pub(crate) struct JitEnv {
 }
 
 /// How a loop slot's body reads what stands. A slot runs under the
-/// enclosing view; [`Self::new`] marks a new slot.
+/// enclosing view.
 #[derive(Clone, Copy)]
 pub(super) struct SlotView {
-    /// 1 in a new slot, else 0.
-    pub(super) new: ClifValue,
     /// ANDed into the disc of a read of a local bound before the loop:
     /// clears STALE in a genuine birth (an init view, no wake), where a
     /// standing value reads as delivered.
