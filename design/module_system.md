@@ -203,7 +203,15 @@ held to it at the program's check as at each load
 in (`Body::Dynamic::sig_env`): a type the script or the module's body
 around it declares below the dynamic module is not in that env, and a
 sig naming one, by an import or by its path, is refused, "declare it
-before its first use". A private
+before its first use". Trait defaults declared inside a dynamic
+module's `sig` likewise compile and check once in `sig`'s own env
+(`Body::Dynamic::sig_traits`, `Trait::compile_sig_defaults`) — surviving
+reloads via `Trait::reinstall_sig_glob` without leaking host imports to
+guests (stripped from the `sig` spliced into each guest load via
+`sig_without_trait_defaults`). Each loaded dynamic module's top-level
+statements fuse under `fusion::in_runtime_emission`, enforcing `#[native]`
+and `#[tail_recursive]` at load time (`check_attribute_targets`,
+`check_tail_loops`, `check_attribute_census`). A private
 item is visible to the defining module and its descendants, uniformly
 for values and types — a private type in a public lambda's body is the
 module's own business when the body is instance-elaborated elsewhere.

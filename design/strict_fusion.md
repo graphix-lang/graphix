@@ -308,6 +308,9 @@ engine-independent.
   runtime does, whatever its site's flags (the package root's have fusion
   off, a site a collection or a builtin builds has none): a runtime whose
   flags disable fusion disables its context's (`FusionCtx::disable`).
+  Loaded dynamic module top-level statements likewise fuse under
+  `fusion::in_runtime_emission`, enforcing `#[native]` and
+  `#[tail_recursive]` at load time.
   A kernel so shared outlives the instance it was built for, and a type's
   cells go with the compile epoch that made them, so every type a kernel's
   constants hold (a cast's, a `?` site's raise, an io site's trigger) is a
