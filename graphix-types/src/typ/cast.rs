@@ -1677,7 +1677,15 @@ impl Type {
             return wrap(payload, v);
         }
         let v = match wrapped {
-            false => v,
+            false => match rep::abstract_data(v) {
+                Some((name, inside)) if *name == rep.name => inside,
+                Some((name, _)) => {
+                    return Err(
+                        self.cast_fail(format!("expected {}, got {name}", rep.name), v)
+                    );
+                }
+                None => v,
+            },
             true => match unwrapped(&rep.name, v) {
                 Some(inside) => inside,
                 None => {
@@ -3808,18 +3816,23 @@ fn unwrapped<'a>(name: &str, v: &'a Value) -> Option<&'a Value> {
     }
 }
 
-/// Whether `v` is the variant `t` names: one held, or a payload
-/// variant's data, its tag and then its payload (a data string is a
-/// string, never a tag here).
+/// Whether `v` carries the tag `t` names: a variant held or in payload data
+/// form (a data string is a string, never a tag here), or marked abstract data
+/// tagged with `t`'s type name.
 fn carries_tag(env: &Env, t: &Type, v: &Value) -> bool {
     let Some(head) = rep_head(env, t) else { return false };
-    let Type::Variant(tag, args, _) = &*head else { return false };
-    match rep::read_variant(v) {
-        Some((t, rep::Parts::Held(p))) => t == tag && p.len() == args.len(),
-        Some((t, rep::Parts::Data(p))) => {
-            !args.is_empty() && t == tag && p.len() == args.len()
-        }
-        None => false,
+    match &*head {
+        Type::Variant(tag, args, _) => match rep::read_variant(v) {
+            Some((t, rep::Parts::Held(p))) => t == tag && p.len() == args.len(),
+            Some((t, rep::Parts::Data(p))) => {
+                !args.is_empty() && t == tag && p.len() == args.len()
+            }
+            None => false,
+        },
+        Type::Abstract { id, .. } => env.abstract_reps.get(id).is_some_and(|rep| {
+            rep::abstract_data(v).is_some_and(|(name, _)| *name == rep.name)
+        }),
+        _ => false,
     }
 }
 
@@ -3962,6 +3975,12 @@ fn in_own_class(env: &Env, t: &Type, v: &Value) -> bool {
             _ => false,
         },
         Some(Type::Error(_)) => matches!(v, Value::Error(_)),
+        Some(Type::Abstract { id, .. }) => match v {
+            Value::Abstract(_) => true,
+            v => env.abstract_reps.get(id).is_some_and(|rep| {
+                rep::abstract_data(v).is_some_and(|(name, _)| *name == rep.name)
+            }),
+        },
         Some(_) => matches!(v, Value::Abstract(_)),
     })
 }

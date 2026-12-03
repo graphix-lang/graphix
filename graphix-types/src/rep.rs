@@ -16,10 +16,12 @@ use anyhow::bail;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use immutable_chunkmap::map::Map;
-use netidx_core::pack::{Pack, PackError};
+use netidx_core::pack::{
+    MAX_VEC, Pack, PackError, decode_varint, encode_varint, varint_len,
+};
 use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
 use poolshark::local::LPooled;
-use std::{cell::Cell, convert::Infallible, fmt, sync::LazyLock};
+use std::{cell::Cell, convert::Infallible, fmt, mem, sync::LazyLock};
 
 /// What a marker says a composite is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,6 +31,7 @@ pub enum Kind {
     Struct = 1,
     Variant = 2,
     List = 3,
+    Abstract = 4,
 }
 
 impl Kind {
@@ -38,6 +41,7 @@ impl Kind {
             1 => Kind::Struct,
             2 => Kind::Variant,
             3 => Kind::List,
+            4 => Kind::Abstract,
             _ => return None,
         })
     }
@@ -53,21 +57,12 @@ impl fmt::Debug for Marker {
             Kind::Struct => write!(f, "#struct"),
             Kind::Variant => write!(f, "#variant"),
             Kind::List => write!(f, "#list"),
+            Kind::Abstract => write!(f, "#abstract"),
         }
     }
 }
 
 /// Markers decode only inside an image or a validated binary data read.
-// CR claude for claude: [perf/low] A marker travels as a whole netidx abstract: tag,
-// length, the 16-byte wrapper uuid and this kind byte, 19 bytes in all, not the kind
-// byte design/distinct_composite_forms.md says it packs as. Every tuple, struct,
-// variant and list cell in pack output, db values and session images pays it. 1000 i64s
-// pack in 9003 bytes as an Array, 30021 as a List and 39003 as `Array<(i64, i64)>`. db
-// keys already encode a marker as its kind byte. Decide: give pack/db values a one-byte
-// kind framing, or accept the size and correct the doc. probe:
-// design/review-2026-11-16/repro/x-kind-markers-pack-marker-size.gx (x-kind-markers-07)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q13.1a): give `pack`/`db` values
-// compact 1-byte kind framing (paired with Q11.2a abstract tagging in `pack`/`db`).
 impl Pack for Marker {
     fn encoded_len(&self) -> usize {
         1
@@ -88,6 +83,17 @@ impl Pack for Marker {
 thread_local! {
     static READING_DATA: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Compact one-byte kind tags in the wrapper-reserved `0x80..=0xFF` range of
+/// `netidx_value::Value`'s tag space (`<= 0x3F`).
+const TAG_TUPLE: u8 = 0x80;
+const TAG_STRUCT: u8 = 0x81;
+const TAG_VARIANT: u8 = 0x82;
+const TAG_LIST: u8 = 0x83;
+const TAG_ABSTRACT: u8 = 0x84;
+const TAG_ARRAY: u8 = 0x85;
+const TAG_MAP: u8 = 0x86;
+const TAG_ERROR: u8 = 0x87;
 
 /// Validate that a decoded marked value contains no markers outside a
 /// well-formed composite and no abstract values that data cannot carry.
@@ -118,6 +124,10 @@ pub fn validate_marked_data(value: &Value) -> Result<(), PackError> {
                     }
                     _ => return Err(PackError::InvalidFormat),
                 },
+                Some(Kind::Abstract) => {
+                    let (_, data) = abstract_data(v).ok_or(PackError::InvalidFormat)?;
+                    pending.push(data);
+                }
             },
             Value::Map(m) => {
                 for (k, v) in m {
@@ -132,14 +142,437 @@ pub fn validate_marked_data(value: &Value) -> Result<(), PackError> {
     Ok(())
 }
 
-/// Decode data whose composite kinds are preserved, rejecting markers outside
-/// a well-formed composite and abstract values that data cannot carry.
+/// Encoded byte length of `v` under the compact marked-data framing
+/// ([`encode_marked_data`]).
+pub fn marked_data_encoded_len(v: &Value) -> usize {
+    crate::stack::ensure_sufficient(|| match kind(v) {
+        Some(Kind::Tuple) => match tuple_elems(v) {
+            Some(es) => {
+                1 + varint_len(es.len() as u64)
+                    + es.iter().map(marked_data_encoded_len).sum::<usize>()
+            }
+            None => 1,
+        },
+        Some(Kind::Struct) => match struct_fields(v) {
+            Some(fs) => {
+                1 + varint_len(fs.len() as u64)
+                    + fs.iter()
+                        .map(|f| match field(f) {
+                            Some((n, fv)) => {
+                                n.encoded_len() + marked_data_encoded_len(fv)
+                            }
+                            None => 0,
+                        })
+                        .sum::<usize>()
+            }
+            None => 1,
+        },
+        Some(Kind::Variant) => match variant(v) {
+            Some((tag, p)) => {
+                1 + tag.encoded_len()
+                    + varint_len(p.len() as u64)
+                    + p.iter().map(marked_data_encoded_len).sum::<usize>()
+            }
+            None => 1,
+        },
+        Some(Kind::List) => {
+            let mut n = 0usize;
+            let mut body = 0usize;
+            for e in crate::list::heads(v) {
+                n += 1;
+                body += marked_data_encoded_len(e);
+            }
+            1 + varint_len(n as u64) + body
+        }
+        Some(Kind::Abstract) => match abstract_data(v) {
+            Some((name, data)) => 1 + name.encoded_len() + marked_data_encoded_len(data),
+            None => 1,
+        },
+        None => match v {
+            Value::Array(a) => {
+                1 + varint_len(a.len() as u64)
+                    + a.iter().map(marked_data_encoded_len).sum::<usize>()
+            }
+            Value::Map(m) => {
+                1 + varint_len(m.len() as u64)
+                    + m.into_iter()
+                        .map(|(k, fv)| {
+                            marked_data_encoded_len(k) + marked_data_encoded_len(fv)
+                        })
+                        .sum::<usize>()
+            }
+            Value::Error(e) => 1 + marked_data_encoded_len(e),
+            other => other.encoded_len(),
+        },
+    })
+}
+
+/// Encode `v` with compact one-byte kind tags (`0x80..=0x87`) for composites,
+/// flat lists, and tagged abstract values; scalars use `netidx_value::Value`'s
+/// native encoding.
+pub fn encode_marked_data(v: &Value, buf: &mut impl BufMut) -> Result<(), PackError> {
+    crate::stack::ensure_sufficient(|| match kind(v) {
+        Some(Kind::Tuple) => {
+            let es = tuple_elems(v).ok_or(PackError::InvalidFormat)?;
+            if es.len().saturating_mul(mem::size_of::<Value>()) > MAX_VEC {
+                return Err(PackError::TooBig);
+            }
+            buf.put_u8(TAG_TUPLE);
+            encode_varint(es.len() as u64, buf);
+            for e in es {
+                encode_marked_data(e, buf)?;
+            }
+            Ok(())
+        }
+        Some(Kind::Struct) => {
+            let fs = struct_fields(v).ok_or(PackError::InvalidFormat)?;
+            if !fs.is_empty() && !is_struct(fs) {
+                return Err(PackError::InvalidFormat);
+            }
+            if fs.len().saturating_mul(mem::size_of::<Value>()) > MAX_VEC {
+                return Err(PackError::TooBig);
+            }
+            buf.put_u8(TAG_STRUCT);
+            encode_varint(fs.len() as u64, buf);
+            for f in fs {
+                let (n, fv) = field(f).ok_or(PackError::InvalidFormat)?;
+                n.encode(buf)?;
+                encode_marked_data(fv, buf)?;
+            }
+            Ok(())
+        }
+        Some(Kind::Variant) => {
+            let (tag, p) = variant(v).ok_or(PackError::InvalidFormat)?;
+            if p.len().saturating_mul(mem::size_of::<Value>()) > MAX_VEC {
+                return Err(PackError::TooBig);
+            }
+            buf.put_u8(TAG_VARIANT);
+            tag.encode(buf)?;
+            encode_varint(p.len() as u64, buf);
+            for e in p {
+                encode_marked_data(e, buf)?;
+            }
+            Ok(())
+        }
+        Some(Kind::List) => {
+            let len = crate::list::len(v).ok_or(PackError::InvalidFormat)?;
+            if len.saturating_mul(mem::size_of::<Value>()) > MAX_VEC {
+                return Err(PackError::TooBig);
+            }
+            buf.put_u8(TAG_LIST);
+            encode_varint(len as u64, buf);
+            for e in crate::list::heads(v) {
+                encode_marked_data(e, buf)?;
+            }
+            Ok(())
+        }
+        Some(Kind::Abstract) => {
+            let (name, data) = abstract_data(v).ok_or(PackError::InvalidFormat)?;
+            buf.put_u8(TAG_ABSTRACT);
+            name.encode(buf)?;
+            encode_marked_data(data, buf)
+        }
+        None => match v {
+            Value::Array(a) => {
+                if a.len().saturating_mul(mem::size_of::<Value>()) > MAX_VEC {
+                    return Err(PackError::TooBig);
+                }
+                buf.put_u8(TAG_ARRAY);
+                encode_varint(a.len() as u64, buf);
+                for e in a.iter() {
+                    encode_marked_data(e, buf)?;
+                }
+                Ok(())
+            }
+            Value::Map(m) => {
+                if m.len().saturating_mul(2 * mem::size_of::<Value>()) > MAX_VEC {
+                    return Err(PackError::TooBig);
+                }
+                buf.put_u8(TAG_MAP);
+                encode_varint(m.len() as u64, buf);
+                for (k, fv) in m {
+                    encode_marked_data(k, buf)?;
+                    encode_marked_data(fv, buf)?;
+                }
+                Ok(())
+            }
+            Value::Error(e) => {
+                buf.put_u8(TAG_ERROR);
+                encode_marked_data(e, buf)
+            }
+            Value::Abstract(_) => Err(PackError::InvalidFormat),
+            other => other.encode(buf),
+        },
+    })
+}
+
+fn check_len(len: usize, item_size: usize, remaining: usize) -> Result<(), PackError> {
+    let sz = len.saturating_mul(item_size);
+    if sz > MAX_VEC || sz > remaining << 8 {
+        return Err(PackError::TooBig);
+    }
+    Ok(())
+}
+
+/// Decode data whose composite kinds are preserved (both compact `0x80..=0x87`
+/// tags and legacy netidx `Value` framing), rejecting markers outside a
+/// well-formed composite and abstract values that data cannot carry.
 pub fn decode_marked_data(buf: &mut impl Buf) -> Result<Value, PackError> {
+    enum Frame {
+        Tuple {
+            len: usize,
+            elts: LPooled<Vec<Value>>,
+        },
+        Struct {
+            len: usize,
+            fields: LPooled<Vec<Value>>,
+            prev: Option<ArcStr>,
+            cur: ArcStr,
+        },
+        Variant {
+            tag: ArcStr,
+            len: usize,
+            elts: LPooled<Vec<Value>>,
+        },
+        List {
+            len: usize,
+            elts: LPooled<Vec<Value>>,
+        },
+        Abstract {
+            name: ArcStr,
+        },
+        Array {
+            len: usize,
+            elts: LPooled<Vec<Value>>,
+        },
+        Map {
+            len: usize,
+            pairs: LPooled<Vec<(Value, Value)>>,
+            key: Option<Value>,
+        },
+        Error,
+    }
     register();
     let _reading = crate::Restore::replace(&READING_DATA, true);
-    let value = Value::decode(buf)?;
-    validate_marked_data(&value)?;
-    Ok(value)
+    let mut frames: LPooled<Vec<Frame>> = LPooled::take();
+    let mut owed: usize = 0;
+    macro_rules! owe {
+        ($n:expr) => {{
+            if !frames.is_empty() {
+                owed -= 1;
+            }
+            owed = owed.saturating_add($n);
+            if owed > buf.remaining() {
+                return Err(PackError::TooBig);
+            }
+        }};
+    }
+    loop {
+        if !buf.has_remaining() {
+            return Err(PackError::BufferShort);
+        }
+        let tag = buf.chunk()[0];
+        let mut done = match tag {
+            0..0x80 => {
+                let value = Value::decode(buf)?;
+                if matches!(
+                    value,
+                    Value::Array(_)
+                        | Value::Map(_)
+                        | Value::Error(_)
+                        | Value::Abstract(_)
+                ) {
+                    validate_marked_data(&value)?;
+                }
+                value
+            }
+            TAG_TUPLE | TAG_LIST | TAG_ARRAY => {
+                buf.advance(1);
+                let len = decode_varint(buf)? as usize;
+                check_len(len, mem::size_of::<Value>(), buf.remaining())?;
+                if len == 0 {
+                    match tag {
+                        TAG_TUPLE => tuple([]),
+                        TAG_LIST => crate::list::nil(),
+                        TAG_ARRAY => Value::Array(ValArray::from([])),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    owe!(len);
+                    let mut elts: LPooled<Vec<Value>> = LPooled::take();
+                    elts.reserve(len.min(4096));
+                    frames.push(match tag {
+                        TAG_TUPLE => Frame::Tuple { len, elts },
+                        TAG_LIST => Frame::List { len, elts },
+                        TAG_ARRAY => Frame::Array { len, elts },
+                        _ => unreachable!(),
+                    });
+                    continue;
+                }
+            }
+            TAG_STRUCT => {
+                buf.advance(1);
+                let len = decode_varint(buf)? as usize;
+                check_len(len, mem::size_of::<Value>(), buf.remaining())?;
+                if len == 0 {
+                    structure_of_fields([])
+                } else {
+                    owe!(len.saturating_mul(2));
+                    let cur = ArcStr::decode(buf)?;
+                    owed -= 1;
+                    if owed > buf.remaining() {
+                        return Err(PackError::TooBig);
+                    }
+                    let mut fields: LPooled<Vec<Value>> = LPooled::take();
+                    fields.reserve(len.min(4096));
+                    frames.push(Frame::Struct { len, fields, prev: None, cur });
+                    continue;
+                }
+            }
+            TAG_VARIANT => {
+                buf.advance(1);
+                let vtag = ArcStr::decode(buf)?;
+                let len = decode_varint(buf)? as usize;
+                check_len(len, mem::size_of::<Value>(), buf.remaining())?;
+                if len == 0 {
+                    make_variant(vtag, [])
+                } else {
+                    owe!(len);
+                    let mut elts: LPooled<Vec<Value>> = LPooled::take();
+                    elts.reserve(len.min(4096));
+                    frames.push(Frame::Variant { tag: vtag, len, elts });
+                    continue;
+                }
+            }
+            TAG_ABSTRACT => {
+                buf.advance(1);
+                let name = ArcStr::decode(buf)?;
+                owe!(1);
+                frames.push(Frame::Abstract { name });
+                continue;
+            }
+            TAG_MAP => {
+                buf.advance(1);
+                let len = decode_varint(buf)? as usize;
+                check_len(len, 2 * mem::size_of::<Value>(), buf.remaining())?;
+                if len == 0 {
+                    Value::Map(Map::new())
+                } else {
+                    owe!(len.saturating_mul(2));
+                    let mut pairs: LPooled<Vec<(Value, Value)>> = LPooled::take();
+                    pairs.reserve(len.min(4096));
+                    frames.push(Frame::Map { len, pairs, key: None });
+                    continue;
+                }
+            }
+            TAG_ERROR => {
+                buf.advance(1);
+                owe!(1);
+                frames.push(Frame::Error);
+                continue;
+            }
+            _ => return Err(PackError::UnknownTag),
+        };
+        if !frames.is_empty() {
+            owed -= 1;
+        }
+        loop {
+            let Some(frame) = frames.last_mut() else {
+                debug_assert_eq!(owed, 0);
+                return Ok(done);
+            };
+            done = match frame {
+                Frame::Tuple { len, elts } => {
+                    elts.push(done);
+                    if elts.len() < *len {
+                        break;
+                    }
+                    let Some(Frame::Tuple { mut elts, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
+                    tuple(elts.drain(..))
+                }
+                Frame::Struct { len, fields, prev, cur } => {
+                    if let Some(p) = prev.as_ref()
+                        && !(p < cur)
+                    {
+                        return Err(PackError::InvalidFormat);
+                    }
+                    let name = cur.clone();
+                    fields.push(make_field(name.clone(), done));
+                    *prev = Some(name);
+                    if fields.len() < *len {
+                        *cur = ArcStr::decode(buf)?;
+                        owed -= 1;
+                        if owed > buf.remaining() {
+                            return Err(PackError::TooBig);
+                        }
+                        break;
+                    }
+                    let Some(Frame::Struct { mut fields, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
+                    structure_of_fields(fields.drain(..))
+                }
+                Frame::Variant { len, elts, .. } => {
+                    elts.push(done);
+                    if elts.len() < *len {
+                        break;
+                    }
+                    let Some(Frame::Variant { tag, mut elts, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
+                    make_variant(tag, elts.drain(..))
+                }
+                Frame::List { len, elts } => {
+                    elts.push(done);
+                    if elts.len() < *len {
+                        break;
+                    }
+                    let Some(Frame::List { mut elts, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
+                    crate::list::from_iter(elts.drain(..))
+                }
+                Frame::Abstract { .. } => {
+                    let Some(Frame::Abstract { name }) = frames.pop() else {
+                        unreachable!()
+                    };
+                    make_abstract(name, done)
+                }
+                Frame::Array { len, elts } => {
+                    elts.push(done);
+                    if elts.len() < *len {
+                        break;
+                    }
+                    let Some(Frame::Array { mut elts, .. }) = frames.pop() else {
+                        unreachable!()
+                    };
+                    Value::Array(ValArray::from_iter_exact(elts.drain(..)))
+                }
+                Frame::Map { len, pairs, key } => match key.take() {
+                    None => {
+                        *key = Some(done);
+                        break;
+                    }
+                    Some(k) => {
+                        pairs.push((k, done));
+                        if pairs.len() < *len {
+                            break;
+                        }
+                        let Some(Frame::Map { mut pairs, .. }) = frames.pop() else {
+                            unreachable!()
+                        };
+                        Value::Map(Map::from_iter(pairs.drain(..)))
+                    }
+                },
+                Frame::Error => {
+                    frames.pop();
+                    Value::Error(done.into())
+                }
+            };
+        }
+    }
 }
 
 static WRAPPER: LazyLock<AbstractWrapper<Marker>> = LazyLock::new(|| {
@@ -151,8 +584,14 @@ static WRAPPER: LazyLock<AbstractWrapper<Marker>> = LazyLock::new(|| {
 });
 
 thread_local! {
-    static MARKS: [Value; 4] = [Kind::Tuple, Kind::Struct, Kind::Variant, Kind::List]
-        .map(|k| WRAPPER.wrap(Marker(k)));
+    static MARKS: [Value; 5] = [
+        Kind::Tuple,
+        Kind::Struct,
+        Kind::Variant,
+        Kind::List,
+        Kind::Abstract,
+    ]
+    .map(|k| WRAPPER.wrap(Marker(k)));
 }
 
 /// Register the marker with netidx before any value decodes.
@@ -419,6 +858,20 @@ pub fn payload(v: &Value, i: usize) -> Option<&Value> {
     variant(v).and_then(|(_, p)| p.get(i))
 }
 
+/// The tagged abstract data for type `name` holding `data`, for binary codecs
+/// (`pack`, `db`) to preserve abstract identity across unions.
+pub fn make_abstract(name: ArcStr, data: Value) -> Value {
+    build(Kind::Abstract, [Value::String(name), data])
+}
+
+/// The type name and data of a tagged abstract value ([`make_abstract`]).
+pub fn abstract_data(v: &Value) -> Option<(&ArcStr, &Value)> {
+    match marked(v, Kind::Abstract)? {
+        [Value::String(name), data] => Some((name, data)),
+        _ => None,
+    }
+}
+
 /// `v` written as data: every tuple, struct, variant and list in it in
 /// its data form, markers gone; `None` when nothing in it is marked.
 pub fn strip(v: &Value) -> Option<Value> {
@@ -482,6 +935,10 @@ pub fn strip_with<E>(
                 }
                 Some(array(vs))
             }
+            Some(Kind::Abstract) => match abstract_data(v) {
+                None => None,
+                Some((_, data)) => Some(f(data)?.unwrap_or_else(|| data.clone())),
+            },
             None => map_parts(v, f)?,
         })
     })
@@ -704,9 +1161,17 @@ mod tests {
     fn binary_data_rejects_malformed_markers() {
         let malformed = [
             marker(Kind::Tuple),
+            marker(Kind::Abstract),
             Value::Array([Value::Null, marker(Kind::Tuple)].into()),
             build(Kind::Variant, [Value::I64(1)]),
             build(Kind::List, [Value::I64(1), Value::Null]),
+            build(Kind::Abstract, []),
+            build(Kind::Abstract, [Value::String(arcstr::literal!("A"))]),
+            build(Kind::Abstract, [Value::I64(1), Value::I64(2)]),
+            build(
+                Kind::Abstract,
+                [Value::String(arcstr::literal!("A")), Value::I64(1), Value::I64(2)],
+            ),
             build(
                 Kind::Struct,
                 [
@@ -719,7 +1184,129 @@ mod tests {
             let mut bytes: LPooled<Vec<u8>> = LPooled::take();
             value.encode(&mut *bytes).unwrap();
             assert!(decode_marked_data(&mut bytes.as_slice()).is_err());
+            let mut compact: LPooled<Vec<u8>> = LPooled::take();
+            assert!(encode_marked_data(&value, &mut *compact).is_err());
         }
+    }
+
+    #[test]
+    fn compact_marked_data_roundtrips_all_forms_and_sizes() {
+        let samples = [
+            Value::Null,
+            Value::I64(42),
+            Value::String(arcstr::literal!("hi")),
+            tuple([]),
+            tuple([Value::I64(1), Value::String(arcstr::literal!("a"))]),
+            structure_of_fields([]),
+            structure([
+                (arcstr::literal!("a"), Value::I64(1)),
+                (
+                    arcstr::literal!("b"),
+                    make_abstract(arcstr::literal!("M"), Value::F64(3.0)),
+                ),
+            ]),
+            make_variant(arcstr::literal!("Bare"), []),
+            make_variant(arcstr::literal!("Pair"), [Value::I64(1), Value::Bool(true)]),
+            list::nil(),
+            list::from_iter((0..1000).map(Value::I64)),
+            make_abstract(arcstr::literal!("Meters"), Value::F64(3.0)),
+            Value::Array(ValArray::from([])),
+            Value::Array(ValArray::from([
+                tuple([Value::I64(1), Value::I64(2)]),
+                make_abstract(arcstr::literal!("Feet"), Value::F64(4.0)),
+            ])),
+            Value::Map(Map::from_iter([(
+                Value::String(arcstr::literal!("k")),
+                tuple([Value::I64(9)]),
+            )])),
+            Value::Error(make_variant(arcstr::literal!("E"), [Value::I64(5)]).into()),
+        ];
+        for value in samples {
+            let expected_len = marked_data_encoded_len(&value);
+            let mut bytes: LPooled<Vec<u8>> = LPooled::take();
+            encode_marked_data(&value, &mut *bytes).unwrap();
+            assert_eq!(bytes.len(), expected_len, "encoded_len mismatch for {value:?}");
+            let mut slice = bytes.as_slice();
+            let decoded = decode_marked_data(&mut slice).unwrap();
+            assert!(slice.is_empty());
+            assert_eq!(decoded, value);
+            for cut in 0..bytes.len() {
+                let err = decode_marked_data(&mut &bytes[..cut]).unwrap_err();
+                assert!(
+                    matches!(err, PackError::BufferShort | PackError::TooBig),
+                    "cut {cut} of {value:?} gave {err:?}"
+                );
+            }
+        }
+        // Compact size check: 1000 i64s as Array vs List, plus tuples/structs/variants.
+        let arr = Value::Array(ValArray::from_iter_exact(
+            (0..1000i32).map(|i| Value::I64(i as i64)),
+        ));
+        let lst = list::from_iter((0..1000i32).map(|i| Value::I64(i as i64)));
+        let tups = Value::Array(ValArray::from_iter_exact(
+            (0..1000i32).map(|i| tuple([Value::I64(i as i64), Value::I64(i as i64)])),
+        ));
+        let structs = Value::Array(ValArray::from_iter_exact(
+            (0..1000i32)
+                .map(|i| structure([(arcstr::literal!("x"), Value::I64(i as i64))])),
+        ));
+        let vars = Value::Array(ValArray::from_iter_exact(
+            (0..1000i32)
+                .map(|i| make_variant(arcstr::literal!("A"), [Value::I64(i as i64)])),
+        ));
+        assert_eq!(marked_data_encoded_len(&arr), 9003);
+        assert_eq!(marked_data_encoded_len(&lst), 9003);
+        assert_eq!(marked_data_encoded_len(&tups), 20003);
+        assert_eq!(marked_data_encoded_len(&structs), 13003);
+        assert_eq!(marked_data_encoded_len(&vars), 13003);
+    }
+
+    #[test]
+    fn compact_marked_data_rejects_bad_wire_inputs() {
+        // Unknown high tags
+        assert!(matches!(
+            decode_marked_data(&mut &[0x88u8][..]),
+            Err(PackError::UnknownTag)
+        ));
+        assert!(matches!(
+            decode_marked_data(&mut &[0xFFu8][..]),
+            Err(PackError::UnknownTag)
+        ));
+        // Unsorted struct fields
+        let mut unsorted = vec![TAG_STRUCT, 2];
+        arcstr::literal!("b").encode(&mut unsorted).unwrap();
+        Value::Null.encode(&mut unsorted).unwrap();
+        arcstr::literal!("a").encode(&mut unsorted).unwrap();
+        Value::Null.encode(&mut unsorted).unwrap();
+        assert!(matches!(
+            decode_marked_data(&mut unsorted.as_slice()),
+            Err(PackError::InvalidFormat)
+        ));
+        // Duplicate struct field
+        let mut dup = vec![TAG_STRUCT, 2];
+        arcstr::literal!("a").encode(&mut dup).unwrap();
+        Value::Null.encode(&mut dup).unwrap();
+        arcstr::literal!("a").encode(&mut dup).unwrap();
+        Value::Null.encode(&mut dup).unwrap();
+        assert!(matches!(
+            decode_marked_data(&mut dup.as_slice()),
+            Err(PackError::InvalidFormat)
+        ));
+        // Hostile container length fails without OOM
+        let mut huge = vec![TAG_TUPLE];
+        encode_varint(1_000_000, &mut huge);
+        assert!(matches!(
+            decode_marked_data(&mut huge.as_slice()),
+            Err(PackError::TooBig)
+        ));
+        // Deep recursive variants decode iteratively without stack overflow
+        let mut deep = make_variant(arcstr::literal!("Nil"), []);
+        for i in 0..2000 {
+            deep = make_variant(arcstr::literal!("Cons"), [Value::I64(i), deep]);
+        }
+        let mut bytes: LPooled<Vec<u8>> = LPooled::take();
+        encode_marked_data(&deep, &mut *bytes).unwrap();
+        assert_eq!(decode_marked_data(&mut bytes.as_slice()).unwrap(), deep);
     }
 
     #[test]

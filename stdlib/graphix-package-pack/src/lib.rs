@@ -14,7 +14,7 @@ use graphix_compiler::{
 use graphix_derive::builtin;
 use graphix_package_core::{CastTarget, FrontFormat, ReadFormat};
 use graphix_package_sys::typed::{Labels, ReadMany, ReadOne, StreamFormat};
-use netidx_core::pack::{Pack, PackError};
+use netidx_core::pack::PackError;
 use netidx_derive::IntoValue;
 use netidx_value::{PBytes, ValArray, Value};
 use poolshark::local::LPooled;
@@ -142,8 +142,8 @@ impl From<PackError> for PackErr {
 #[builtin(cached)]
 fn pack_write_bytes(value: &Value) -> Result<PBytes, PackErr> {
     let v = to_marked_data(value)?;
-    let mut buf = Vec::with_capacity(v.encoded_len());
-    v.encode(&mut buf)?;
+    let mut buf = Vec::with_capacity(rep::marked_data_encoded_len(&v));
+    rep::encode_marked_data(&v, &mut buf)?;
     Ok(PBytes::new(Bytes::from(buf)))
 }
 
@@ -153,8 +153,8 @@ fn pack_write_many(values: &ValArray) -> Result<PBytes, PackErr> {
     let mut buf: Vec<u8> = Vec::new();
     for v in values.iter() {
         let v = to_marked_data(v)?;
-        buf.reserve(v.encoded_len());
-        v.encode(&mut buf)?;
+        buf.reserve(rep::marked_data_encoded_len(&v));
+        rep::encode_marked_data(&v, &mut buf)?;
     }
     Ok(PBytes::new(Bytes::from(buf)))
 }
@@ -171,6 +171,7 @@ graphix_derive::defpackage! {
 #[cfg(test)]
 mod test {
     use super::*;
+    use graphix_compiler::list;
     use graphix_package_core::FrontFormat;
 
     // Packed values cut at any byte give the whole ones before the cut
@@ -178,11 +179,23 @@ mod test {
     // error.
     #[test]
     fn the_front_of_a_buffer_gives_whole_values() {
-        let values = [Value::I64(7), Value::String("hello".into()), Value::Null];
+        let values = [
+            Value::I64(7),
+            Value::String("hello".into()),
+            Value::Null,
+            rep::tuple([Value::I64(1), Value::String("x".into())]),
+            rep::structure([
+                ("a".into(), Value::I64(2)),
+                ("b".into(), Value::Bool(true)),
+            ]),
+            rep::make_variant("Tag".into(), [Value::I64(3)]),
+            list::from_iter([Value::I64(4), Value::I64(5)]),
+            rep::make_abstract("Meters".into(), Value::F64(3.5)),
+        ];
         let mut data: Vec<u8> = Vec::new();
         let mut ends: Vec<usize> = Vec::new();
         for v in values.iter() {
-            v.encode(&mut data).unwrap();
+            rep::encode_marked_data(v, &mut data).unwrap();
             ends.push(data.len())
         }
         for cut in 0..=data.len() {

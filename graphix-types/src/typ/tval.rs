@@ -132,6 +132,16 @@ fn fmt_naked_capped(
                         write!(f, "[<")?;
                         stack.push(Open::List { cur: v, first: true });
                     }
+                    Some(rep::Kind::Abstract) => match rep::abstract_data(v) {
+                        Some((name, _)) if capped => write!(f, "{name}(…)")?,
+                        Some((name, data)) => {
+                            write!(f, "{name}(")?;
+                            stack.push(Open::Close(context, ")"));
+                            context = context.nested();
+                            next = Some(data);
+                        }
+                        None => write!(f, "#abstract")?,
+                    },
                 },
                 Value::Error(e) => {
                     write!(f, "error:")?;

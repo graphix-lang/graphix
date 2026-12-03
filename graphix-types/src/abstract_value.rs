@@ -225,7 +225,15 @@ fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
                 Written::Representation(g) => g.payload.clone(),
                 Written::Ran(d) => d,
             };
-            Ok(Some(rewrite(&data, depth + 1, forms)?.unwrap_or(data)))
+            let inner = rewrite(&data, depth + 1, forms)?.unwrap_or(data);
+            Ok(Some(match forms {
+                Forms::Strip => inner,
+                Forms::Keep => {
+                    let name =
+                        get(v).expect("written_as checked GxAbstract").name.clone();
+                    crate::rep::make_abstract(name, inner)
+                }
+            }))
         }
         v => {
             let mut part = |c: &Value| rewrite(c, depth, forms);

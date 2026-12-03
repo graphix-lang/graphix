@@ -974,6 +974,14 @@ fn untyped_shape(env: &Env, v: &Value, form: Form) -> Result<Shape> {
         Some(rep::Kind::List) => Shape::Seq(
             graphix_compiler::list::Iter::new(v.clone()).map(|x| (x, None)).collect(),
         ),
+        Some(rep::Kind::Abstract) => match rep::abstract_data(v) {
+            Some((name, data)) => {
+                let mut entry: LPooled<Vec<_>> = LPooled::take();
+                entry.push((name.clone(), data.clone(), None));
+                Shape::Object(entry, Keys::Data)
+            }
+            None => Shape::Leaf(v.clone()),
+        },
         None => match v {
             Value::Array(a) if rep::is_struct(a) => object(a),
             Value::Array(a) => seq(a),

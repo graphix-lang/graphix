@@ -227,13 +227,45 @@ run!(pack_array_union_prefers_unchanged_elements, r#"{
     r == v
 }"#, prints("true"); FuseExpect::Jit);
 
-run!(pack_abstract_union_reads_representation, r#"{
+run!(pack_abstract_union_preserves_member_types, r#"{
     type B = Abstract<i64>;
     impl Cast for B {};
-    let scalar: [B, i64] = B(1);
-    let array: [Array<B>, Array<i64>] = [B(1), B(2)];
-    let s: [B, i64] = pack::read(pack::write_bytes(scalar)$)$;
-    let a: [Array<B>, Array<i64>] = pack::read(pack::write_bytes(array)$)$;
-    [select s { i64 as n => n == 1, _ => false },
-     select a { Array<i64> as ns => ns == [1, 2], _ => false }]
-}"#, prints("[true, true]"); FuseExpect::Jit);
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    type Feet = Abstract<f64>;
+    impl Cast for Feet {};
+    type Len = [Meters, Feet];
+    let scalar_b: [B, i64] = B(1);
+    let scalar_i: [B, i64] = 1;
+    let array_b: [Array<B>, Array<i64>] = [B(1), B(2)];
+    let array_i: [Array<B>, Array<i64>] = [1, 2];
+    let len_m: Len = Meters(3.0);
+    let len_f: Len = Feet(3.0);
+    let sb: [B, i64] = pack::read(pack::write_bytes(scalar_b)$)$;
+    let si: [B, i64] = pack::read(pack::write_bytes(scalar_i)$)$;
+    let ab: [Array<B>, Array<i64>] = pack::read(pack::write_bytes(array_b)$)$;
+    let ai: [Array<B>, Array<i64>] = pack::read(pack::write_bytes(array_i)$)$;
+    let lm: Len = pack::read(pack::write_bytes(len_m)$)$;
+    let lf: Len = pack::read(pack::write_bytes(len_f)$)$;
+    let wrong: Result<Feet, pack::ReadError> = pack::read(pack::write_bytes(Meters(3.0))$);
+    [select sb { B as b => b == B(1), _ => false },
+     select si { i64 as n => n == 1, _ => false },
+     select ab { Array<B> as bs => bs == [B(1), B(2)], _ => false },
+     select ai { Array<i64> as ns => ns == [1, 2], _ => false },
+     select lm { Meters as m => m == Meters(3.0), _ => false },
+     select lf { Feet as f => f == Feet(3.0), _ => false },
+     is_err(wrong)]
+}"#, prints("[true, true, true, true, true, true, true]"); FuseExpect::Jit);
+
+run!(pack_compact_composite_marker_sizes, r#"{
+    let a = array::init(1000, |i| i);
+    let l = list::from_array(a);
+    let t = array::map(a, |i| (i, i));
+    let s = array::map(a, |i| {x: i});
+    let v = array::map(a, |i| `A(i));
+    (buffer::len(pack::write_bytes(a)$),
+     buffer::len(pack::write_bytes(l)$),
+     buffer::len(pack::write_bytes(t)$),
+     buffer::len(pack::write_bytes(s)$),
+     buffer::len(pack::write_bytes(v)$))
+}"#, prints("[u64:9003, u64:9003, u64:20003, u64:13003, u64:13003]"); FuseExpect::Jit);

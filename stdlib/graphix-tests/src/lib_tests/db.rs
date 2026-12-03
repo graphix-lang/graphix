@@ -1622,22 +1622,33 @@ run_with_tempdir!(
 );
 
 run_with_tempdir!(
-    name: db_abstract_union_reads_representation,
+    name: db_abstract_union_preserves_member_types,
     code: r#"{{
         type B = Abstract<i64>;
         impl Cast for B {{}};
-        type U = ([B, i64], [Array<B>, Array<i64>]);
+        type Meters = Abstract<f64>;
+        impl Cast for Meters {{}};
+        type Feet = Abstract<f64>;
+        impl Cast for Feet {{}};
+        type U = ([B, i64], [Array<B>, Array<i64>], [Meters, Feet]);
         let db = db::open("{}")$;
         let tree: db::Tree<string, U> = db::tree(db, null)?;
-        let v: U = (B(1), [B(1), B(2)]);
+        let v: U = (B(1), [B(1), B(2)], Meters(3.0));
+        let v2: U = (1, [1, 2], Feet(3.0));
         let old = db::insert(tree, "value", v)$;
-        let got = db::get(tree, old ~ "value")?$;
-        [select got.0 {{ i64 as n => n == 1, _ => false }},
-         select got.1 {{ Array<i64> as ns => ns == [1, 2], _ => false }}]
+        let old2 = db::insert(tree, old ~ "value2", v2)$;
+        let got = db::get(tree, old2 ~ "value")?$;
+        let got2 = db::get(tree, old2 ~ "value2")?$;
+        [select got.0 {{ B as b => b == B(1), _ => false }},
+         select got.1 {{ Array<B> as bs => bs == [B(1), B(2)], _ => false }},
+         select got.2 {{ Meters as m => m == Meters(3.0), _ => false }},
+         select got2.0 {{ i64 as n => n == 1, _ => false }},
+         select got2.1 {{ Array<i64> as ns => ns == [1, 2], _ => false }},
+         select got2.2 {{ Feet as f => f == Feet(3.0), _ => false }}]
     }}"#,
     setup: |td| { td.path().join("abstract_union.db") },
     expect: |v: Value| -> Result<()> {
-        assert_eq!(v.to_string(), "[true, true]");
+        assert_eq!(v.to_string(), "[true, true, true, true, true, true]");
         Ok(())
     }
 );

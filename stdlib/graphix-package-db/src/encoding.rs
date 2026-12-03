@@ -6,7 +6,6 @@ use graphix_compiler::{
     rep::{self, Kind},
 };
 use netidx::publisher::Typ;
-use netidx_core::pack::Pack;
 use netidx_value::{ValArray, ValError, Value};
 use poolshark::{
     global::{GPooled, Pool},
@@ -59,6 +58,11 @@ fn check_value_depth(v: &Value) -> Result<()> {
             Some(Kind::List) => {
                 stack.extend(list::heads(cur).map(|e| (e, next)));
             }
+            Some(Kind::Abstract) => {
+                if let Some((_, data)) = rep::abstract_data(cur) {
+                    stack.push((data, next));
+                }
+            }
             None => match cur {
                 Value::Array(a) => stack.extend(a.iter().map(|e| (e, next))),
                 Value::Map(m) => {
@@ -75,12 +79,13 @@ fn check_value_depth(v: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `v` stored with its tuple, struct, variant and list kinds preserved.
+/// `v` stored with its tuple, struct, variant, list and abstract kinds preserved.
 pub(crate) fn encode_value(v: &Value) -> Result<GPooled<Vec<u8>>> {
     check_value_depth(v)?;
     let mut buf = ENCODE_POOL.take();
-    buf.reserve(v.encoded_len());
-    v.encode(&mut *buf).map_err(|e| anyhow!("the value cannot be stored: {e}"))?;
+    buf.reserve(rep::marked_data_encoded_len(v));
+    rep::encode_marked_data(v, &mut *buf)
+        .map_err(|e| anyhow!("the value cannot be stored: {e}"))?;
     Ok(buf)
 }
 
@@ -122,7 +127,7 @@ pub(crate) fn encode_prefix(key_typ: Option<Typ>, v: &Value) -> Result<GPooled<V
         (_, v)
             if matches!(
                 rep::kind(v),
-                Some(Kind::Tuple | Kind::Struct | Kind::Variant)
+                Some(Kind::Tuple | Kind::Struct | Kind::Variant | Kind::Abstract)
             ) =>
         {
             0
@@ -783,6 +788,19 @@ mod test {
         // Malformed variant composite (missing tag string).
         let bad_variant = Value::Array(ValArray::from([rep::marker(Kind::Variant)]));
         assert!(decode_key(None, &key(&bad_variant)).is_err());
+        // Malformed abstract composite (missing name/payload or wrong arity).
+        let bad_abstract = Value::Array(ValArray::from([rep::marker(Kind::Abstract)]));
+        assert!(decode_key(None, &key(&bad_abstract)).is_err());
+        let bad_abstract_name = Value::Array(ValArray::from([
+            rep::marker(Kind::Abstract),
+            Value::I64(1),
+            Value::I64(2),
+        ]));
+        assert!(decode_key(None, &key(&bad_abstract_name)).is_err());
+        // Well-formed abstract composite round-trips as key and value.
+        let m = rep::make_abstract("Meters".into(), Value::F64(3.0));
+        assert_eq!(decode_key(None, &key(&m)).unwrap(), m);
+        assert_eq!(decode_value(&encode_value(&m).unwrap()).unwrap(), m);
     }
 
     #[test]
