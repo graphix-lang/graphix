@@ -82,6 +82,7 @@ resvg = "0.47"
 rusqlite = { version = "0.39", features = ["bundled"] }
 rustls = "0.23"
 rustls-pemfile = "2.2"
+rustls-platform-verifier = "0.7"
 tokio-rustls = "0.26"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -124,7 +125,6 @@ toml_edit = { version = "0.25" }
 triomphe = { version = "0.1" }
 unicode-truncate = "2.0.1"
 uuid = { version = "1", features = ["v5"] }
-webpki-roots = "1"
 walkdir = "2.5"
 which = "8"
 arboard = { version = "3", features = ["wayland-data-control"] }

@@ -48,6 +48,11 @@ graphix_compiler::dbg_flag!(rpc_dbg, "GXDBG_RPC");
 /// for the writes queued on it.
 const QUEUED_WRITE_GRACE: Duration = Duration::from_secs(10);
 
+/// Default timeout for a publish batch commit when the embedder does not
+/// supply one: a subscriber that stops consuming updates within this window
+/// is dropped instead of stalling commits and growing the pending batch.
+const DEFAULT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn error_value(error: Error) -> Value {
     Value::error(format_compact!("{error:#}").as_str())
 }
@@ -368,6 +373,8 @@ struct Inner {
     pending_publish_batch: Arc<Mutex<Option<UpdateBatch>>>,
     flush: Arc<Notify>,
     flusher: task::JoinHandle<()>,
+    #[cfg(test)]
+    publish_timeout: Duration,
     // rpc client procs, GC'd on use
     rpc_clients: Mutex<Vec<(Path, netidx_protocols::rpc::client::Proc, time::Instant)>>,
     rpc_calls: Mutex<Calls>,
@@ -423,10 +430,11 @@ impl NetState {
         rt.watch(custom_rx);
         let pending_publish_batch: Arc<Mutex<Option<UpdateBatch>>> = Arc::default();
         let flush = Arc::new(Notify::new());
+        let publish_timeout = timeouts.publish.unwrap_or(DEFAULT_PUBLISH_TIMEOUT);
         let flusher = {
             let pending = pending_publish_batch.clone();
             let flush = flush.clone();
-            let timeout = timeouts.publish;
+            let timeout = Some(publish_timeout);
             task::spawn(async move {
                 loop {
                     flush.notified().await;
@@ -448,6 +456,8 @@ impl NetState {
             pending_publish_batch,
             flush,
             flusher,
+            #[cfg(test)]
+            publish_timeout,
             rpc_clients: Mutex::new(Vec::new()),
             rpc_calls: Mutex::new(Calls::default()),
             requests: Mutex::new(IntMap::default()),
@@ -600,19 +610,6 @@ impl NetState {
         Ok(val)
     }
 
-    // CR claude for claude: [risk/medium] Every update is appended to the pending batch,
-    // and the flusher commits one batch at a time. With the publish timeout None (the
-    // CLI default and the unseeded default), UpdateBatch::commit awaits each client's
-    // bounded queue. One subscriber that stops reading (a suspended remote client)
-    // therefore keeps commit pending indefinitely, every later update of every
-    // publication piles up here without bound, and the other subscribers stop
-    // receiving. A plain netidx publisher would be slowed by commit's backpressure;
-    // this producer never waits. Decide the policy: a finite default publish timeout
-    // (drop the stalled client, as --publish-timeout does), or a bounded pending batch
-    // that coalesces per Id under a stall. Found by reading; not run. (sys-net-04)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q18.3a): use a finite default
-    // publish timeout so stalled subscribers are dropped instead of blocking commits
-    // and growing the batch unboundedly.
     pub(crate) fn update_val(&self, val: &Val, value: Value) {
         {
             let mut batch = self.0.pending_publish_batch.lock();
@@ -871,6 +868,25 @@ mod test {
     fn error_values_have_stable_context_text() {
         let error = anyhow!("inner").context("outer");
         assert_eq!(error_value(error), Value::error(literal!("outer: inner")));
+    }
+
+    #[tokio::test]
+    async fn publish_timeout_defaults_to_finite_duration() {
+        let mut unseeded = GXRt::new_state().unwrap();
+        let st = NetState::get(&mut unseeded.view());
+        assert_eq!(st.0.publish_timeout, DEFAULT_PUBLISH_TIMEOUT);
+        assert!(st.0.publish_timeout > Duration::ZERO);
+
+        let mut seeded_none = GXRt::new_state().unwrap();
+        seeded_none.view().libstate.set(NetTimeouts { publish: None });
+        let st = NetState::get(&mut seeded_none.view());
+        assert_eq!(st.0.publish_timeout, DEFAULT_PUBLISH_TIMEOUT);
+
+        let mut seeded_some = GXRt::new_state().unwrap();
+        let custom = Duration::from_secs(7);
+        seeded_some.view().libstate.set(NetTimeouts { publish: Some(custom) });
+        let st = NetState::get(&mut seeded_some.view());
+        assert_eq!(st.0.publish_timeout, custom);
     }
 
     #[tokio::test]

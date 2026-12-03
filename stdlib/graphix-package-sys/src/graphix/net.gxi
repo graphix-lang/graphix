@@ -15,8 +15,13 @@ val write: fn<'a: Data>(path: string, value: 'a) -> Result<_, `WriteError(string
 /// Subscribe to the specified path. Each value is read as the type asked:
 /// a struct of it takes the fields it names and drops any other the
 /// publisher sends (one that has since grown a field), or refuses one
-/// under `#strict: true`, as a typed read of JSON does. `call`, `callq`,
-/// `rpc` and `publish` read what arrives the same way.
+/// under `#strict: true`, as a typed read of JSON does. Because netidx
+/// carries unmarked values from external services as well as Graphix
+/// publishers, union members whose representations overlap (such as
+/// `[Array<i64>, (i64, i64)]` or `` [string, `A] ``) match in cast
+/// order; wrap ambiguous members in tagged variants when Graphix-to-Graphix
+/// round-trip must distinguish them. `call`, `callq`, `rpc` and `publish`
+/// read what arrives the same way.
 val subscribe: fn<'a: Concrete>(?#strict: bool, path: string) -> Result<'a, [`SubscribeError(string), `InvalidCast(string)]>;
 
 /// A call's id: equal only to itself, ordered by when it was minted, so

@@ -127,23 +127,13 @@ pub(crate) struct TlsConnectEv {
     config: Built<Option<Bytes>, rustls::ClientConfig>,
 }
 
-/// A client config trusting `ca_cert`'s certificates, else the webpki
-/// roots.
-// CR claude for claude: [risk/low] Without #ca_cert a sys::tls client trusts the
-// webpki-roots bundle compiled into the binary. http::client and default_client trust
-// the platform store through reqwest's rustls-platform-verifier, which on macOS and
-// Windows also checks revocation. So a server whose CA the OS trusts (an enterprise CA)
-// is reachable over http and refused over sys::tls. A CA the OS has distrusted stays
-// trusted by sys::tls until graphix is rebuilt. tls.gxi does not say which roots it
-// uses. Decide one default for both; rustls-platform-verifier is already in the
-// dependency tree, so sys::tls can use it the way reqwest does. Found by reading; not
-// run. (x-security-04)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q18.2a): unify `sys::tls` default CA
-// roots on `rustls-platform-verifier` (matching `http`) and document in `tls.gxi`.
+/// A client config trusting `ca_cert`'s certificates, else the operating
+/// system's certificate store.
 fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value> {
-    let mut root_store = rustls::RootCertStore::empty();
+    use rustls_platform_verifier::ConfigVerifierExt;
     match ca_cert {
         Some(pem) => {
+            let mut root_store = rustls::RootCertStore::empty();
             for cert in rustls_pemfile::certs(&mut &**pem) {
                 let cert =
                     cert.map_err(|e| errf!("TLSError", "invalid ca_cert PEM: {e}"))?;
@@ -157,12 +147,14 @@ fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value>
                     "invalid ca_cert PEM: no certificate in it"
                 ));
             }
+            Ok(rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth())
         }
-        None => root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        None => rustls::ClientConfig::with_platform_verifier().map_err(|e| {
+            errf!("TLSError", "platform certificate store unavailable: {e}")
+        }),
     }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth())
 }
 
 impl EvalCachedAsync for TlsConnectEv {
