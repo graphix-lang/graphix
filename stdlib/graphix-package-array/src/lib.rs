@@ -317,6 +317,7 @@ impl Apply for Group {
         if self.in_flight == GroupInFlight::Sent {
             self.in_flight = GroupInFlight::Resend;
         }
+        self.out.clear();
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {

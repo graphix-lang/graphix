@@ -1,10 +1,7 @@
 let all = 'core_all;
 let and = 'core_and;
 let count = 'core_count;
-let filter_err = |e| select e {
-    error as e => e,
-    _ => never()
-};
+let filter_err = 'core_filter_err;
 let filter = 'core_filter;
 let is_err = 'core_is_err;
 let error = 'core_error;

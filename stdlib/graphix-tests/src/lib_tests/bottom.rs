@@ -298,13 +298,13 @@ async fn rand_picks_go_bottom_with_their_input() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_builtins_go_bottom_with_their_input() -> Result<()> {
     for expr in [
-        "once(x)",
         "count(x)",
         "take(#n: 5, x)",
         "skip(#n: 0, x)",
         "queue(#clock: x, x)",
         "throttle(x)",
         "filter(x, |v| v > 0)",
+        "filter_err(select x { 7 => error(`E), _ => 0 })",
         "array::group(x, |n, _| n >= 1)",
         "array::iter(xs)",
         "array::iterq(#clock: x, xs)",
@@ -319,6 +319,19 @@ async fn restart_builtins_go_bottom_with_their_input() -> Result<()> {
                     "{expr} in {mode:?}: delivered after x went: {v}"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// Spent `once` and `take` latch their value and do not go bottom when their
+/// input later goes bottom: beside `y`, both deliver `(0, 7)` and `(1, 7)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn spent_once_and_take_latch_through_input_bottom() -> Result<()> {
+    for expr in ["once(x)", "take(#n: 1, x)"] {
+        for (mode, got) in beside_y(expr).await? {
+            let got: Vec<String> = got.iter().map(|v| v.to_string()).collect();
+            assert_eq!(got, ["[i64:0, i64:7]", "[i64:1, i64:7]"], "{expr} in {mode:?}");
         }
     }
     Ok(())

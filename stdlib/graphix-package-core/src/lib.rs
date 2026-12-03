@@ -1481,36 +1481,6 @@ impl<C: Elements> Apply for IterQ<C> {
         self.var.release(ctx)
     }
 
-    // CR claude for claude: [bug/medium] A woken iterq delivers its last element a second
-    // time. This sleep remints the reply variable and takes back what was in flight,
-    // but keeps `self.out`. When a select re-enters the arm because its scrutinee
-    // fired, it emits the kept element again, and the reader counts it twice.
-    // Queue::sleep does the same. Iter, Range, throttle and the timers clear their
-    // output at sleep because 'a kept event would be re-raised as if it were new'
-    // (design/async_sleep_outputs.md), but that doc classes queue and iterq as State
-    // and says nothing of their output. In the shape of
-    // async_restart::iter_reentry_emits_no_old_element, an iterq loops forever. If the
-    // dequeued element is an event, clear `self.out` here and in Queue::sleep (the
-    // contents, credits and taken-back items stay), and pin both beside
-    // iter_reentry_emits_no_old_element. probe:
-    // design/review-2026-11-16/repro/tests-lang-rest-d-iterq-wake-redelivers.gx
-    // (tests-lang-rest-d-01)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.1a): clear `self.out`
-    // (`TagValue::phantom()`) at sleep in `iterq`, `queue`, and `group` (keeping queued
-    // contents/credits intact), update `design/async_sleep_outputs.md`, and pin.
-    // CR claude for claude: [bug/medium] iterq keeps its last element across a sleep, so
-    // a select re-entering its arm fires that element again: array::iterq over [10..16]
-    // in an arm that sleeps and wakes delivers [10, 10, 11, ..]. Iter::sleep clears
-    // `out` because 'a kept event would be re-raised as if it were new'
-    // (design/async_sleep_outputs.md), but that doc files iterq and queue under State,
-    // which keeps it. Queue::sleep and array's Group::sleep keep their last event the
-    // same way. Decide whether these event-stream outputs clear at sleep (self.out =
-    // TagValue::phantom()), fix the audit table to match, and pin it. probe:
-    // design/review-2026-11-16/repro/collections-str-iterq-reentry-duplicate.gx
-    // (collections-str-02)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.1a): clear `self.out`
-    // (`TagValue::phantom()`) at sleep in `iterq`, `queue`, and `group` (keeping queued
-    // contents/credits intact), update `design/async_sleep_outputs.md`, and pin.
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
         let back: SmallVec<[Value; 4]> = self.sent.take_back().collect();
@@ -1518,6 +1488,7 @@ impl<C: Elements> Apply for IterQ<C> {
         for e in back.into_iter().rev() {
             self.returned.push_front(e)
         }
+        self.out.clear();
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
@@ -2653,18 +2624,6 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
 
     /// Abort the calls in flight, drop those queued and release the ids
     /// of the calls replaced.
-    // CR claude for claude: [risk/medium] At a delete this aborts the calls of an eval
-    // that is not cancel-safe, the ones a sleep lets finish because stopping them
-    // mid-way loses what they did. The stream outlives the site: a read_exact that had
-    // taken 4 of 10 bytes when its collection slot was deleted lost them (a sleep there
-    // gives them back), and a write_exact is cut half written. reclaim_all already
-    // settles the replies; only the abort is in the way. Let a kept site's evals run
-    // without the abort race, or record why delete differs from sleep. probe:
-    // design/review-2026-11-16/repro/x-async-io-delete-aborts-read-exact.gx
-    // (x-async-io-06)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.1c): keep `delete` aborting
-    // non-`CANCEL_SAFE` evals and document why delete differs from sleep in
-    // `design/builtins.md`.
     fn drop_calls(&mut self, ctx: &mut ExecCtx<'_>) {
         self.abort = None;
         if let Some(kept) = &self.kept {
@@ -2934,24 +2893,6 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
         self.t.typecheck1(ctx, from, resolved)
     }
 
-    // CR claude for claude: [bug/medium] A delete goes through `drop_calls`, which drops
-    // `abort` for a site whose eval is not `CANCEL_SAFE` too. The eval is cut mid-way,
-    // which is exactly the loss `CANCEL_SAFE = false` declares. In the probe, a
-    // `read_exact` that had consumed 4 of its 8 bytes when its array::map slot was
-    // removed loses them, and the stream's next reader gets "BBBB". The same read in an
-    // arm that sleeps gives the bytes back and the next reader gets "AAAA". The site
-    // goes away but the stream often does not (a removed slot, a replaced function
-    // value, a reloaded module). Two options: treat a delete like a sleep for `kept`
-    // sites (reclaim_all and let the calls finish unanswered, at the cost of a read on
-    // an idle stream holding it open until it ends), or make each non-cancel-safe eval
-    // hand back its partial work when dropped (a guard in the read evals that pushes
-    // the bytes read so far back to the stream). design/builtins.md says delete aborts,
-    // so this needs a ruling. probe:
-    // design/review-2026-11-16/repro/core-lib-delete-aborts-unsafe-read.gx Also
-    // reported as (x-concurrency-01). (core-lib-01)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.1c): keep `delete` aborting
-    // non-`CANCEL_SAFE` evals and document why delete differs from sleep in
-    // `design/builtins.md`.
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.cached.clear();
@@ -2993,14 +2934,74 @@ fn core_error(e: &Value) -> Value {
 }
 
 #[derive(Debug)]
+struct FilterErr {
+    out: Resident,
+}
+
+impl FilterErr {
+    fn new() -> Self {
+        Self { out: Resident::phantom() }
+    }
+}
+
+impl BuiltIn for FilterErr {
+    const EFFECT: Effect = Effect::Sync;
+    const NAME: &str = crate::sig::core_filter_err::NAME;
+
+    fn init<'a, 'b, 'c, 'd>(
+        _ctx: &'a mut CompileCtx,
+        _typ: &'a FnType,
+        _resolved: Option<&'d FnType>,
+        _scope: &'b Scope,
+        _from: &'c [Node],
+        _top_id: ExprId,
+    ) -> Result<Box<dyn Apply>> {
+        Ok(Box::new(Self::new()))
+    }
+
+    fn image_decode(
+        _ctx: &mut ExecCtx<'_>,
+        _from: &[Node],
+        _buf: &mut &[u8],
+    ) -> Result<Box<dyn Apply>, PackError> {
+        Ok(Box::new(Self::new()))
+    }
+}
+
+impl Apply for FilterErr {
+    fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
+        Ok(())
+    }
+
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        let x = from[crate::sig::core_filter_err::index::e].update(ctx);
+        if let Some(bottom) = self.out.eclipse([x.tag()]) {
+            return bottom;
+        }
+        match seam_tick(x) {
+            Some(tv) if tv.with_value(|v| matches!(v, Value::Error(_))) => {
+                self.out.set(TagValue::fired(tv.value_cloned()))
+            }
+            _ => self.out.ride(),
+        }
+    }
+
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
+
+    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
+        self.out.clear();
+    }
+}
+
+#[derive(Debug)]
 struct Once {
     val: bool,
-    out: Resident,
+    out: TagValue,
 }
 
 impl Once {
     fn with(val: bool) -> Self {
-        Once { val, out: Resident::phantom() }
+        Once { val, out: TagValue::phantom() }
     }
 }
 
@@ -3035,44 +3036,21 @@ impl Apply for Once {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        let res = match from.get_mut(crate::sig::core_once::index::v) {
-            Some(v) => {
-                let x = v.update(ctx);
-                // CR claude for claude: [bug/high] A `let` over once stays bottom for
-                // good after its input's bottom spell, while the same call written
-                // inline recovers. When the input comes back after the shot is spent,
-                // update answers `self.out.ride()`, a quiet stale production. The value
-                // leaves bottom without firing (design/organic_firing.md rule 2), and a
-                // let binding republishes only a production that fires, so its readers
-                // keep the bottom. Counted::update (take) and Filter::update do the
-                // same. This breaks the skill's holder idiom `let h = once(g)`: with a
-                // `_ => never()` arm in g's select, `h(1)` is bottom for the rest of
-                // the program. Decide whether once and take stop consuming their input
-                // after the shot (never bottom again) or go bottom and fire the held
-                // value when the input returns. Either way, pin let-vs-inline agreement
-                // for once, take and filter. probe:
-                // design/review-2026-11-16/repro/lang-skill-once-stuck-bottom.gx
-                // (lang-skill-01)
-                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.2a): `once` and
-                // `take` latch once spent (stop going bottom when their input later
-                // goes bottom), and fix `filter` so `let` and inline agree across
-                // bottom recovery; pin all three.
-                if let Some(bottom) = self.out.eclipse([x.tag()]) {
-                    return bottom;
-                }
-                seam_tick(x).and_then(|tv| {
-                    if self.val {
-                        None
-                    } else {
-                        self.val = true;
-                        Some(TagValue::fired(tv.value_cloned()))
-                    }
-                })
-            }
-            _ => None,
+        let Some(v) = from.get_mut(crate::sig::core_once::index::v) else {
+            return self.out.ride();
         };
-        match res {
-            Some(tv) => self.out.set(tv),
+        let x = v.update(ctx);
+        if self.val {
+            return self.out.ride();
+        }
+        if let Some(bottom) = bottom_of([x.tag()]) {
+            return bottom;
+        }
+        match seam_tick(x) {
+            Some(tv) => {
+                self.val = true;
+                self.out.set(TagValue::fired(tv.value_cloned()))
+            }
             None => self.out.ride(),
         }
     }
@@ -3081,7 +3059,7 @@ impl Apply for Once {
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.val = false;
-        self.out.clear();
+        self.out = TagValue::phantom();
     }
 }
 
@@ -3162,6 +3140,9 @@ impl<const TAKE: bool> Apply for Counted<TAKE> {
         let n_tag = n.tag();
         seed_count(n, &mut self.n);
         let x = from[Self::E].update(ctx);
+        if TAKE && self.n == Some(0) {
+            return self.out.ride();
+        }
         if let Some(bottom) = self.out.eclipse([n_tag, x.tag()]) {
             return bottom;
         }
@@ -3596,6 +3577,7 @@ impl Apply for Queue {
         for item in back.into_iter().rev() {
             self.queue.push_front(item)
         }
+        self.out.clear();
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
@@ -4547,6 +4529,7 @@ graphix_derive::defpackage! {
         core_map_values,
         core_is_err,
         core_error,
+        FilterErr,
         Once,
         Take,
         Skip,

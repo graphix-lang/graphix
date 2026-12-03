@@ -1,5 +1,8 @@
 use anyhow::Result;
-use graphix_package_core::{run, testing::FuseExpect};
+use graphix_package_core::{
+    run,
+    testing::{FuseExpect, prints},
+};
 use netidx::subscriber::Value;
 
 const ONCE_RESURFACE_AFTER_BOTTOM: &str = r#"
@@ -31,12 +34,12 @@ run!(
             &a[..],
             [
                 Value::I64(6),
-                Value::I64(5),
-                Value::I64(5),
-                Value::I64(5),
-                Value::I64(5),
-                Value::I64(5),
-                Value::I64(5),
+                Value::I64(6),
+                Value::I64(6),
+                Value::I64(6),
+                Value::I64(6),
+                Value::I64(6),
+                Value::I64(6),
             ]
         ),
         _ => false,
@@ -74,10 +77,10 @@ run!(
             &a[..],
             [
                 Value::I64(6),
+                Value::I64(6),
                 Value::I64(5),
                 Value::I64(5),
-                Value::I64(5),
-                Value::I64(5),
+                Value::I64(6),
                 Value::I64(5),
                 Value::I64(5),
             ]
@@ -107,5 +110,144 @@ run!(
         Ok(Value::Array(a)) => matches!(&a[..], [Value::I64(101), Value::I64(102)]),
         _ => false,
     };
+    FuseExpect::Jit
+);
+
+const ONCE_TAKE_FILTER_LET_VS_INLINE: &str = r#"
+{
+    let step = 0;
+    step <- select step { k if k < 6 => k + 1, _ => never() };
+    let mode: [`On, `Off] = select step { 2 | 3 => `Off, _ => `On };
+    let g = select mode {
+        `On => select step { 0 => 7, _ => 9 },
+        `Off => never()
+    };
+    let o_let = once(g);
+    let t1_let = take(#n: 1, g);
+    let fl_let = filter(g, |x: i64| x == 7);
+    let mk = |x: i64| |q: i64| q + x;
+    let c = select step { 5 => 100, 6 => 200, _ => 1 };
+    let f = select mode { `On => mk(c), `Off => never() };
+    let h = once(f);
+    let log_o: Array<(i64, i64, i64)> = [];
+    log_o <- (step, o_let, once(g)) ~ array::push(log_o, (step, o_let, once(g)));
+    let log_t1: Array<(i64, i64, i64)> = [];
+    log_t1 <- (step, t1_let, take(#n: 1, g)) ~ array::push(log_t1, (step, t1_let, take(#n: 1, g)));
+    let log_fl: Array<(i64, i64, i64)> = [];
+    log_fl <- (step, fl_let, filter(g, |x: i64| x == 7)) ~ array::push(log_fl, (step, fl_let, filter(g, |x: i64| x == 7)));
+    let log_h: Array<(i64, i64)> = [];
+    log_h <- (step, h(1)) ~ array::push(log_h, (step, h(1)));
+    let done = -1;
+    done <- step;
+    select done {
+        6 => (log_o, log_t1, log_fl, log_h),
+        _ => never()
+    }
+}
+"#;
+
+run!(
+    once_take_filter_let_vs_inline,
+    ONCE_TAKE_FILTER_LET_VS_INLINE,
+    prints("[[[i64:0, i64:7, i64:7], [i64:1, i64:7, i64:7], [i64:2, i64:7, i64:7], [i64:3, i64:7, i64:7], [i64:4, i64:7, i64:7], [i64:5, i64:7, i64:7], [i64:6, i64:7, i64:7]], [[i64:0, i64:7, i64:7], [i64:1, i64:7, i64:7], [i64:2, i64:7, i64:7], [i64:3, i64:7, i64:7], [i64:4, i64:7, i64:7], [i64:5, i64:7, i64:7], [i64:6, i64:7, i64:7]], [[i64:0, i64:7, i64:7], [i64:1, i64:7, i64:7], [i64:4, i64:7, i64:7], [i64:5, i64:7, i64:7], [i64:6, i64:7, i64:7]], [[i64:0, i64:2], [i64:1, i64:2], [i64:2, i64:2], [i64:3, i64:2], [i64:4, i64:2], [i64:5, i64:101], [i64:6, i64:201]]]");
+    FuseExpect::Jit
+);
+
+const FILTER_ERR_RIDES_ON_OK: &str = r#"
+{
+    let n = 1;
+    n <- select n { k if k < 5 => k + 1, _ => never() };
+    let r: Result<i64, [`E1, `E2]> = select n {
+        1 => error(`E1),
+        2 => 0,
+        3 => never(),
+        4 => 0,
+        _ => error(`E2)
+    };
+    let fe_let = filter_err(r);
+    let c_let = count(fe_let);
+    let c_inl = count(filter_err(r));
+    let log: Array<(i64, i64, i64)> = [];
+    log <- (n, c_let, c_inl) ~ array::push(log, (n, c_let, c_inl));
+    let done = 0;
+    done <- n;
+    select done {
+        5 => log,
+        _ => never()
+    }
+}
+"#;
+
+run!(
+    filter_err_rides_on_ok,
+    FILTER_ERR_RIDES_ON_OK,
+    prints("[[i64:1, i64:1, i64:1], [i64:2, i64:1, i64:1], [i64:4, i64:1, i64:1], [i64:5, i64:2, i64:2]]");
+    FuseExpect::Jit
+);
+
+const ITERQ_REENTRY_NO_OLD_ELEMENT: &str = r#"
+{
+    let is_on = true;
+    let clk = 0;
+    let out = select is_on { true => array::iterq(#clock: clk, [10, 11, 12, 13]), false => -1 };
+    clk <- out ~ clk + 1;
+    is_on <- select out { 11 => false, -1 => true, _ => never() };
+    let log: Array<i64> = [];
+    log <- out ~ array::push(log, out);
+    select array::len(log) { 5 => log, _ => never() }
+}
+"#;
+
+run!(
+    iterq_reentry_no_old_element,
+    ITERQ_REENTRY_NO_OLD_ELEMENT,
+    prints("[i64:10, i64:11, i64:-1, i64:12, i64:13]");
+    FuseExpect::Jit
+);
+
+const QUEUE_REENTRY_NO_OLD_ELEMENT: &str = r#"
+{
+    let src = array::iter([10, 11, 12, 13]);
+    let is_on = true;
+    let clk = 0;
+    let out = select is_on { true => queue(#clock: clk, src), false => -1 };
+    clk <- out ~ clk + 1;
+    is_on <- select out { 11 => false, -1 => true, _ => never() };
+    let log: Array<i64> = [];
+    log <- out ~ array::push(log, out);
+    select array::len(log) { 5 => log, _ => never() }
+}
+"#;
+
+run!(
+    queue_reentry_no_old_element,
+    QUEUE_REENTRY_NO_OLD_ELEMENT,
+    prints("[i64:10, i64:11, i64:-1, i64:12, i64:13]");
+    FuseExpect::Jit
+);
+
+const GROUP_REENTRY_NO_OLD_ELEMENT: &str = r#"
+{
+    let src = array::iter([10, 11, 99, 12, 13]);
+    let is_on = true;
+    let out = select is_on {
+        true => array::group(src, |n, _| n == 2),
+        false => [-1]
+    };
+    is_on <- select out {
+        [10, 11] => false,
+        [-1] => true,
+        _ => never()
+    };
+    let log: Array<Array<i64>> = [];
+    log <- out ~ array::push(log, out);
+    select array::len(log) { 3 => log, _ => never() }
+}
+"#;
+
+run!(
+    group_reentry_no_old_element,
+    GROUP_REENTRY_NO_OLD_ELEMENT,
+    prints("[[i64:10, i64:11], [i64:-1], [i64:12, i64:13]]");
     FuseExpect::Jit
 );

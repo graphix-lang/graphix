@@ -64,7 +64,10 @@ trait Cast {
     /// the data `self` is written as
     #[pure]
     val to_value: fn(self) -> Any;
-    /// the value `v` reads as, or why it can't
+    /// the value `v` reads as, or why it can't. Readers pass `v` in
+    /// their own form (marked composites from `pack`/`db`, stripped data
+    /// from `json`/`toml`/`sys::net`/`cast`), so `from_value` must
+    /// `cast` its argument and never pattern-match its shape directly.
     #[pure]
     val from_value: fn(v: Any) -> Result<self, `InvalidCast(string)>
 };
@@ -234,19 +237,8 @@ val and: fn(@args: bool) -> bool;
 /// return the number of times x has updated
 val count: fn(x: Any) -> i64;
 
-// CR claude for claude: [readability/low] filter_err 'gives nothing' for a success by
-// going bottom (a select with a `never()` arm), while filter, which the skill pairs
-// with it as a gate, keeps its last pass standing. So `count(filter_err(r))`, and any
-// tuple, struct or string built from it, blanks whenever r is a success, where
-// `count(filter(..))` keeps its count. Sampling on it is unaffected. Decide which a
-// rejected value leaves. If bottom is intended, say so here ('bottom while e is a
-// success: a value built from it blanks; sample on it'); if not, make filter_err a Sync
-// gate that rides, as filter does. probe:
-// design/review-2026-11-16/repro/gx-stdlib-filter-err-blanks.gx (gx-stdlib-06)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.3a): make `filter_err` a Sync gate
-// that rides its last error on `Ok`, matching `filter`.
-/// return e only if e is an error: a success value gives nothing, as an
-/// arm of `select e { error as e => e, _ => never() }` does
+/// return e only if e is an error: a success value rides the last error
+/// seen, matching [filter]
 val filter_err: fn(e: Result<'a, 'b>) -> Error<'b>;
 
 /// return v if f(v) is true, otherwise return nothing.
