@@ -669,7 +669,7 @@ fn check_def_assertions(
             i += 1;
             continue;
         };
-        if let Some(msg) = assertion_failure(pending[i].kind, d) {
+        if let Some(msg) = assertion_failure(pending[i].kind, d, ctx) {
             if runtime_bind {
                 if pending[i].said {
                     i += 1;
@@ -727,22 +727,32 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
+fn captures_written(d: &LambdaDef, ctx: &CompileCtx) -> bool {
+    let mut written = false;
+    d.captured_ids(&mut |id| written |= ctx.var_written(id));
+    written
+}
+
 pub(crate) fn assertion_failure(
     kind: DefAssertionKind,
     d: &LambdaDef,
+    ctx: &CompileCtx,
 ) -> Option<CompactString> {
     let effect = d.facts.lock().effect;
     let said = |s: &str| Some(CompactString::from(s));
     match kind {
-        DefAssertionKind::Pure => (!def_facts(d).is_pure_function()).then(|| {
-            CompactString::from(
-                "#[pure]: this function is not a pure function of its arguments — its \
-                 body holds state (a stateful builtin such as `count`, a `<-` to one \
-                 of its own bindings), acts on the world (an Io builtin such as \
-                 `println`; `dbg` is allowed), raises to a handler or writes a binding \
-                 it does not own, is async, or reaches such a callee",
-            )
-        }),
+        DefAssertionKind::Pure => {
+            (!def_facts(d).is_pure_function() || captures_written(d, ctx)).then(|| {
+                CompactString::from(
+                    "#[pure]: this function is not a pure function of its arguments — \
+                     its body holds state (a stateful builtin such as `count`, a `<-` to \
+                     one of its own bindings), acts on the world (an Io builtin such as \
+                     `println`; `dbg` is allowed), raises to a handler, writes a binding \
+                     it does not own, reads a written binding, is async, or reaches such \
+                     a callee",
+                )
+            })
+        }
         DefAssertionKind::Sync => effect.is_async().then(|| {
             CompactString::from(
                 "#[sync]: this function is async — its body reaches an async builtin \
@@ -860,7 +870,7 @@ fn def_facts(d: &LambdaDef) -> LambdaFacts {
 /// of the body's own bindings.
 fn body_facts(g: &GXLambda, graph: &StaticCallGraph<'_>, ctx: &CompileCtx) -> BodyFacts {
     let mut callees = SmallVec::new();
-    let known = walk_body(g, &mut |cs| {
+    let known = walk_body(g, ctx, &mut |cs| {
         let unresolved = Unresolved::ASYNC;
         callee_facts(cs, Some(graph), ctx, &unresolved, &mut |iid| callees.push(iid))
     });
@@ -910,7 +920,7 @@ pub(crate) fn def_body_facts(
             false
         }
     };
-    let facts = walk_body(g, &mut |cs| match cs.fnode().view() {
+    let facts = walk_body(g, ctx, &mut |cs| match cs.fnode().view() {
         NodeView::Ref(r) if param(r.id, &mut calls) => LambdaFacts::PURE,
         // a trait method resolves by its receiver at typecheck1
         NodeView::Ref(r) if ctx.env.trait_methods.contains_key(&r.id) => {
@@ -959,9 +969,10 @@ pub(crate) fn def_body_facts(
 
 /// Each call a body makes, nested lambda bodies excluded.
 pub(crate) fn for_each_call(g: &GXLambda, f: &mut dyn FnMut(&CallSite)) {
-    walk_body(g, &mut |cs| {
-        f(cs);
-        LambdaFacts::PURE
+    fusion::for_each_node(g.body(), &mut |n| {
+        if let NodeView::CallSite(cs) = n.view() {
+            f(cs);
+        }
     });
 }
 
@@ -970,6 +981,7 @@ pub(crate) fn for_each_call(g: &GXLambda, f: &mut dyn FnMut(&CallSite)) {
 /// body's own bindings.
 fn walk_body(
     g: &GXLambda,
+    ctx: &CompileCtx,
     call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
     let body = g.body();
@@ -981,6 +993,11 @@ fn walk_body(
                 let mut refs = Refs::without_callees();
                 body.refs(&mut refs);
                 let mut local: LPooled<IntSet<BindId>> = LPooled::take();
+                for p in g.args().iter() {
+                    p.ids(&mut |id| {
+                        local.insert(id);
+                    });
+                }
                 refs.with_bound(|id| {
                     local.insert(id);
                 });
@@ -990,7 +1007,7 @@ fn walk_body(
     };
     let mut known = LambdaFacts::PURE;
     fusion::for_each_node(body, &mut |n| {
-        let e = node_facts(n, OwnTargets::Bound(&is_local), call);
+        let e = node_facts(n, ctx, OwnTargets::Bound(&is_local), call);
         if gxdbg_effect() {
             if e.effect.is_async() {
                 eprintln!("EFFECT-ASYNC-NODE node={}", n.spec());
@@ -1026,6 +1043,7 @@ enum OwnTargets<'a> {
 /// variant must decide.
 fn node_facts(
     n: &Node,
+    ctx: &CompileCtx,
     own: OwnTargets,
     call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
@@ -1055,6 +1073,12 @@ fn node_facts(
             OwnTargets::All => LambdaFacts::PURE,
         },
         NodeView::Module(m) if is_dynamic_module(m) => LambdaFacts::ASYNC,
+        NodeView::Ref(r) => match own {
+            OwnTargets::Bound(local) if !local(r.id) && ctx.var_written(r.id) => {
+                LambdaFacts::READS_WRITTEN
+            }
+            OwnTargets::Bound(_) | OwnTargets::All => LambdaFacts::PURE,
+        },
         NodeView::Bind(_)
         | NodeView::Never(_)
         | NodeView::Module(_)
@@ -1102,7 +1126,6 @@ fn node_facts(
         | NodeView::And(_)
         | NodeView::Or(_)
         | NodeView::Lambda(_)
-        | NodeView::Ref(_)
         | NodeView::Constant(_)
         | NodeView::TypeDef(_)
         | NodeView::Impl(_)
@@ -2024,7 +2047,7 @@ fn arm_sleeps(ctx: &CompileCtx, node: &Node, sleeps: &mut bool) {
                 *sleeps = f.raises || f.recurses || f.io;
             }
             _ => {
-                let facts = node_facts(n, OwnTargets::All, &mut |cs| {
+                let facts = node_facts(n, ctx, OwnTargets::All, &mut |cs| {
                     callee_facts(cs, None, ctx, &Unresolved::ASYNC, &mut |_| ())
                 });
                 *sleeps = facts.sleeps() || calls_recursive(n, ctx);
@@ -2243,7 +2266,7 @@ pub(crate) fn region_facts(n: &Node, ctx: &CompileCtx) -> RegionFacts {
     fusion::for_each_node(n, &mut |x| {
         f.hooks |= runs_hooks(x, ctx);
         f.recurses |= calls_recursive(x, ctx);
-        let facts = node_facts(x, OwnTargets::All, &mut |cs| {
+        let facts = node_facts(x, ctx, OwnTargets::All, &mut |cs| {
             callee_facts(cs, None, ctx, &Unresolved::ASYNC, &mut |_| ())
         });
         f.raises |= facts.event;

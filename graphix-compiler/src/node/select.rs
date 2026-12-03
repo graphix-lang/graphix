@@ -623,6 +623,7 @@ pub(super) fn warn_undriven_effect(
     spec: &Expr,
     g: &super::lambda::GXLambda,
 ) -> Result<()> {
+    crate::check_attribute_targets(g.body(), ctx)?;
     let ExprKind::Lambda(l) = &spec.kind else { return Ok(()) };
     if undriven(l) != Some(false) {
         return Ok(());

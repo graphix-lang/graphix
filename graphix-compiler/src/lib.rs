@@ -1229,7 +1229,10 @@ impl Attribute for Native {
     const NAME: &str = "native";
 
     fn check_target(_attr: &Attr, node: &Node) -> Result<()> {
-        if let Type::Fn(_) = node.typ() {
+        let is_fn = |t: &Type| t.with_deref(|t| matches!(t, Some(Type::Fn(_))));
+        if is_fn(node.typ())
+            || matches!(node.view(), NodeView::Bind(b) if is_fn(b.node.typ()))
+        {
             crate::bailat!(
                 node.spec(),
                 "#[native] annotates a computation or a call, not a function — \
@@ -3286,8 +3289,10 @@ fn check_and_fuse_inner(
         let _ = typ::bounds::end(&ctx.env);
     }
     drop(bounds);
-    if let Err(e) =
-        checked.and_then(|()| check_pending_names(ctx)).and_then(|()| verify(ctx, node))
+    if let Err(e) = checked
+        .and_then(|()| check_attribute_targets(node, ctx))
+        .and_then(|()| check_pending_names(ctx))
+        .and_then(|()| verify(ctx, node))
     {
         let e = resite_pending_name(ctx, e);
         ctx.pending_names.clear();
@@ -4435,6 +4440,25 @@ fn settle_input(
             ),
         ),
         None => e,
+    })
+}
+
+pub(crate) fn check_attribute_targets(node: &Node, ctx: &CompileCtx) -> Result<()> {
+    stack::ensure_sufficient(|| {
+        if let Some(dec) = &node.spec().dec {
+            for attr in dec.attrs.iter() {
+                if let Some(check) = ctx.lookup_attribute_target(&attr.name) {
+                    check(attr, node)?;
+                }
+            }
+        }
+        let mut res = Ok(());
+        node.for_each_child(&mut |c| {
+            if res.is_ok() {
+                res = check_attribute_targets(c, ctx);
+            }
+        });
+        res
     })
 }
 

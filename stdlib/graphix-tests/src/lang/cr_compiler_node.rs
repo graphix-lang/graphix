@@ -3169,3 +3169,182 @@ run!(
     is(Value::I64(20));
     FuseExpect::None
 );
+
+// `#[pure]` (including `Eq`/`Ord`/`Display`/`Cast` methods) refuses bodies
+// that capture a binding something writes (`connect_targets`), directly or
+// through a callee, while still admitting unwritten captures.
+
+run!(
+    pure_core_ord_impl_reading_written_binding_refused,
+    r#"{
+    type K = Abstract<i64>;
+    let flip = false;
+    impl Ord for K {
+        let cmp = |a, b| select (flip, a.0 < b.0, a.0 > b.0) {
+            (false, true, _) => `Less,
+            (false, _, true) => `Greater,
+            (true, true, _) => `Greater,
+            (true, _, true) => `Less,
+            _ => `Equal
+        }
+    };
+    flip <- true;
+    K(1) < K(2)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_core_eq_via_helper_reading_written_binding_refused,
+    r#"{
+    type K = Abstract<i64>;
+    let flip = false;
+    let norm = |x: i64| select flip { true => -x, false => x };
+    impl Eq for K { let eq = |a, b| norm(a.0) == norm(b.0) };
+    flip <- true;
+    K(1) == K(1)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_function_reading_written_binding_refused,
+    r#"{
+    let bias = 0;
+    #[pure]
+    let f = |x: i64| x + bias;
+    bias <- 1;
+    f(2)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_core_ord_impl_reading_binding_written_inside_later_lambda_refused,
+    r#"{
+    type C = Abstract<i64>;
+    let r = 1;
+    impl Ord for C {
+        let cmp = |a, b| select (a.0 * r < b.0 * r, a.0 * r > b.0 * r) {
+            (true, _) => `Less,
+            (_, true) => `Greater,
+            _ => `Equal
+        }
+    };
+    let mk = |v: i64| { r <- v; v };
+    (mk(-1), C(1) < C(2))
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_fn_reading_binding_written_only_inside_another_lambda_refused,
+    r#"{
+    let r = 1;
+    #[pure]
+    let f = |x: i64| x + r;
+    let w = |v: i64| { r <- v; v };
+    (w(2), f(3))
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_core_impl_reading_unwritten_binding_allowed,
+    r#"{
+    type K = Abstract<i64>;
+    let factor = 2;
+    impl Eq for K { let eq = |a, b| a.0 * factor == b.0 * factor };
+    (K(3) == K(3), K(3) == K(4))
+}"#,
+    prints("[true, false]")
+);
+
+// Core-trait impls refuse direct self-dispatch (`a == b`, `a < b`, `"[w]"`)
+// naming `{param}.0`, allow structural recursion in `select` arms, and hash
+// the payload when `Eq::hash` returns `self`.
+
+run!(
+    core_eq_self_recursion_refused_naming_field_zero,
+    r#"{
+    type W = Abstract<i64>;
+    impl Eq for W { let eq = |a, b| a == b };
+    W(1) == W(1)
+}"#,
+    refused("a.0");
+    FuseExpect::None
+);
+
+run!(
+    core_ord_self_recursion_in_scrutinee_refused,
+    r#"{
+    type W = Abstract<i64>;
+    impl Ord for W {
+        let cmp = |a, b| select (a < b, a > b) {
+            (true, _) => `Less,
+            (_, true) => `Greater,
+            _ => `Equal
+        }
+    };
+    W(1) < W(2)
+}"#,
+    refused("a.0");
+    FuseExpect::None
+);
+
+run!(
+    core_display_self_recursion_refused,
+    r#"{
+    type W = Abstract<i64>;
+    impl Display for W { let fmt = |w| "W([w])" };
+    "[W(1)]"
+}"#,
+    refused("w.0");
+    FuseExpect::None
+);
+
+run!(
+    core_recursive_tree_eq_and_display_in_select_arm_allowed,
+    r#"{
+    type Tree = Abstract<[`Leaf(i64), `Branch(Tree, Tree)]>;
+    impl Eq for Tree {
+        let eq = |a, b| select (a.0, b.0) {
+            (`Leaf(x), `Leaf(y)) => x == y,
+            (`Branch(l1, r1), `Branch(l2, r2)) => l1 == l2 && r1 == r2,
+            _ => false
+        }
+    };
+    impl Display for Tree {
+        let fmt = |t| select t.0 {
+            `Leaf(x) => "[x]",
+            `Branch(l, r) => "([l],[r])"
+        }
+    };
+    let t1 = Tree(`Branch(Tree(`Leaf(1)), Tree(`Leaf(2))));
+    let t2 = Tree(`Branch(Tree(`Leaf(1)), Tree(`Leaf(2))));
+    let t3 = Tree(`Branch(Tree(`Leaf(1)), Tree(`Leaf(3))));
+    (t1 == t2, t1 == t3, "[t1]")
+}"#,
+    prints("[true, false, \"(1,2)\"]")
+);
+
+run!(
+    core_hash_returning_self_hashes_payload_without_wedging,
+    r#"{
+    type W = Abstract<i64>;
+    impl Eq for W { let eq = |a, b| a.0 == b.0; let hash = |w| w };
+    array::len(array::dedup([W(1), W(2), W(1)]))
+}"#,
+    is(Value::I64(2));
+    FuseExpect::None
+);

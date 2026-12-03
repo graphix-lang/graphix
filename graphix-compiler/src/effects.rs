@@ -22,6 +22,9 @@ pub struct LambdaFacts {
     /// holding it delivers once, so the arm sleeps rather than re-run it
     /// fresh at each selection.
     pub event: bool,
+    /// It captures a binding something writes (`connect_targets`), or reaches
+    /// a callee that does: its output is not a pure function of its arguments.
+    pub reads_written: bool,
 }
 
 /// Pure: facts only degrade, and nothing has yet.
@@ -38,6 +41,7 @@ impl LambdaFacts {
         io: false,
         world: false,
         event: false,
+        reads_written: false,
     };
     pub const ASYNC: Self =
         Self { effect: EffectKind::Async, stateless: false, ..Self::PURE };
@@ -45,6 +49,7 @@ impl LambdaFacts {
     pub const IO: Self = Self { io: true, world: true, ..Self::PURE };
     pub const DIAGNOSTIC: Self = Self { io: true, ..Self::PURE };
     pub const EVENT: Self = Self { event: true, ..Self::PURE };
+    pub const READS_WRITTEN: Self = Self { reads_written: true, ..Self::PURE };
 
     pub fn join(self, other: Self) -> Self {
         Self {
@@ -53,6 +58,7 @@ impl LambdaFacts {
             io: self.io || other.io,
             world: self.world || other.world,
             event: self.event || other.event,
+            reads_written: self.reads_written || other.reads_written,
         }
     }
 
@@ -61,26 +67,10 @@ impl LambdaFacts {
         self.effect.is_sync() && self.stateless
     }
 
-    /// What `#[pure]` asserts: what [`Self::sleeps`] refuses, but
-    /// diagnostic output.
+    /// What `#[pure]` asserts: what [`Self::sleeps`] refuses (except
+    /// diagnostic output), and no captured written binding.
     pub fn is_pure_function(self) -> bool {
-        // CR claude for claude: [risk/medium] `#[pure]`, which core requires of every
-        // `Eq`, `Ord`, `Display` and `Cast` method, admits a body that reads a binding
-        // something writes: this asks only for sync, stateless, no world and no event.
-        // An `Ord::cmp` that reads `flip` is accepted. Once `flip <- true` lands, a
-        // standing `a < b` keeps `true` beside a fresh `K(1) < K(2)` that is `false`, a
-        // sorted array keeps the old order, and a map built before the write answers
-        // `MapKeyError` for a key it holds; both engines agree. The book says `#[pure]`
-        // holds a body to a pure function of its arguments. Rule on it: refuse a
-        // required-pure method that captures a binding something writes
-        // (`connect_targets`), or say in the book and design/traits.md that an
-        // implementation reads nothing that changes. probe:
-        // design/review-2026-11-16/repro/c-module-traits-pure-method-reads-written-binding.gx
-        // (c-module-traits-03)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.1a): refuse a `#[pure]` method
-        // (required on `Eq`/`Ord`/`Display`/`Cast`) that captures a written binding
-        // (`connect_targets`).
-        self.is_pure() && !self.world && !self.event
+        self.is_pure() && !self.world && !self.event && !self.reads_written
     }
 
     /// Whether code with these facts must sleep with its arm: anything

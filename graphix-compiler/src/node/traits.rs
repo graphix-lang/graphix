@@ -23,9 +23,9 @@ use crate::{
         TraitMethodSig, scope_is_under,
     },
     expr::{
-        ApplyExpr, At, Attr, BindExpr, Decorations, ErrorSite, Expr, ExprId, ExprKind,
-        ImplExpr, ImplHead, ModPath, Name, Origin, Pattern, SelectExpr, StructurePattern,
-        Told, TraitExpr, TraitMethod, WrittenAt,
+        ApplyExpr, At, Attr, BinOp, BindExpr, Decorations, ErrorSite, Expr, ExprId,
+        ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, Name, Origin, Pattern,
+        SelectExpr, StructurePattern, Told, TraitExpr, TraitMethod, WrittenAt,
         declared::{annotate_lambda, method_sig_at},
     },
     ide::ModuleRefSite,
@@ -35,8 +35,9 @@ use crate::{
     },
     stack::ensure_sufficient,
     typ::{
-        AmbiguousMember, CoreTrait, DefaultType, FnArgKind, FnArgType, FnType, TVar,
-        TraitId, Type, TypeRef, bounds, check_bounds_acyclic, seed_conjuncts,
+        AbstractId, AmbiguousMember, CoreTrait, DefaultType, FnArgKind, FnArgType,
+        FnType, TVar, TraitId, Type, TypeRef, bounds, check_bounds_acyclic,
+        seed_conjuncts,
         tvar::{RigidGate, current_level},
     },
     wrap,
@@ -261,7 +262,7 @@ fn check_method_assertions<'a>(
         };
         for name in method.requires.iter() {
             let kind = DefAssertionKind::from_name(name).expect("method requirement");
-            if let Some(message) = crate::analysis::assertion_failure(kind, def) {
+            if let Some(message) = crate::analysis::assertion_failure(kind, def, ctx) {
                 return Err(anyhow!(
                     "method {} of trait {trait_name} requires {message}",
                     method.name
@@ -1213,6 +1214,255 @@ pub(crate) fn impl_head(
     Ok((target, params))
 }
 
+/// Whether `e` directly denotes (or constructs a composite holding) a `self`
+/// parameter/alias in `self_names`, or — outside a `select` arm — constructs
+/// the impl's own abstract type `target_id`.
+fn expr_holds_self(
+    env: &Env,
+    scope: &ModPath,
+    target_id: AbstractId,
+    e: &Expr,
+    self_names: &AHashSet<ArcStr>,
+    in_arm: bool,
+) -> bool {
+    ensure_sufficient(|| {
+        match &e.kind {
+        ExprKind::Ref { name } => {
+            let mut parts = Path::parts(&*name.0);
+            match (parts.next(), parts.next()) {
+                (Some(n), None) => self_names.contains(n),
+                _ => false,
+            }
+        }
+        ExprKind::ExplicitParens(inner) => {
+            expr_holds_self(env, scope, target_id, inner, self_names, in_arm)
+        }
+        ExprKind::Construct { name, .. } if !in_arm => env
+            .lookup_typedef(scope, name)
+            .ok()
+            .flatten()
+            .is_some_and(|td| {
+                matches!(td.typ().lookup_ref(env), Ok(Type::Abstract { id, .. }) if id == target_id)
+            }),
+        ExprKind::Tuple { args }
+        | ExprKind::Array { args }
+        | ExprKind::List { args }
+        | ExprKind::Variant { args, .. } => args
+            .iter()
+            .any(|a| expr_holds_self(env, scope, target_id, a, self_names, in_arm)),
+        ExprKind::Struct(s) => s
+            .args
+            .iter()
+            .any(|(_, a)| expr_holds_self(env, scope, target_id, a, self_names, in_arm)),
+        ExprKind::StructWith(sw) => {
+            expr_holds_self(env, scope, target_id, &sw.source, self_names, in_arm)
+                || sw.replace.iter().any(|(_, a)| {
+                    expr_holds_self(env, scope, target_id, a, self_names, in_arm)
+                })
+        }
+        ExprKind::Map { args } => args.iter().any(|(k, v)| {
+            expr_holds_self(env, scope, target_id, k, self_names, in_arm)
+                || expr_holds_self(env, scope, target_id, v, self_names, in_arm)
+        }),
+        _ => false,
+    }
+    })
+}
+
+/// Walk a core-trait method body (`Eq::eq`, `Ord::cmp`, `Display::fmt`) and
+/// refuse a direct application of its own trait's operator to a `self`-typed
+/// value, naming `{hint}.0` as the fix.
+#[allow(clippy::too_many_arguments)]
+fn check_core_method_body(
+    env: &Env,
+    scope: &ModPath,
+    core: CoreTrait,
+    target: &Type,
+    target_id: AbstractId,
+    hint: &str,
+    e: &Expr,
+    self_names: &mut AHashSet<ArcStr>,
+    in_arm: bool,
+) -> Result<()> {
+    ensure_sufficient(|| {
+        let holds = |x: &Expr, sn: &AHashSet<ArcStr>| {
+            expr_holds_self(env, scope, target_id, x, sn, in_arm)
+        };
+        match &e.kind {
+            ExprKind::BinOp { op, lhs, rhs } => {
+                let own_op = match (core, op) {
+                    (CoreTrait::Eq, BinOp::Eq | BinOp::Ne) => Some(("Eq", "Eq::eq")),
+                    (CoreTrait::Ord, BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte) => {
+                        Some(("Ord", "Ord::cmp"))
+                    }
+                    _ => None,
+                };
+                if let Some((tname, mname)) = own_op
+                    && (holds(lhs, self_names) || holds(rhs, self_names))
+                {
+                    bailat!(
+                        e,
+                        "impl {tname} for {target}: `{e}` dispatches back to `{mname}` \
+                         and recurses forever; unwrap the payload with `{hint}.0`"
+                    );
+                }
+                check_core_method_body(
+                    env, scope, core, target, target_id, hint, lhs, self_names, in_arm,
+                )?;
+                check_core_method_body(
+                    env, scope, core, target, target_id, hint, rhs, self_names, in_arm,
+                )
+            }
+            ExprKind::StringInterpolate { args } if core == CoreTrait::Display => {
+                for a in args.iter() {
+                    if !matches!(a.kind, ExprKind::Constant(_)) && holds(a, self_names) {
+                        bailat!(
+                            e,
+                            "impl Display for {target}: `{e}` dispatches back to \
+                             `Display::fmt` and recurses forever; unwrap the payload \
+                             with `{hint}.0`"
+                        );
+                    }
+                    check_core_method_body(
+                        env, scope, core, target, target_id, hint, a, self_names, in_arm,
+                    )?;
+                }
+                Ok(())
+            }
+            ExprKind::Apply(app) if core == CoreTrait::Display => {
+                let is_dbg = matches!(&app.function.unparen().kind, ExprKind::Ref { name }
+                    if &*name.0 == "dbg" || &*name.0 == "core::dbg");
+                if is_dbg && app.args.iter().any(|(_, a)| holds(a, self_names)) {
+                    bailat!(
+                        e,
+                        "impl Display for {target}: `{e}` dispatches back to \
+                         `Display::fmt` and recurses forever; unwrap the payload with \
+                         `{hint}.0`"
+                    );
+                }
+                check_core_method_body(
+                    env,
+                    scope,
+                    core,
+                    target,
+                    target_id,
+                    hint,
+                    &app.function,
+                    self_names,
+                    in_arm,
+                )?;
+                for (_, a) in app.args.iter() {
+                    check_core_method_body(
+                        env, scope, core, target, target_id, hint, a, self_names, in_arm,
+                    )?;
+                }
+                Ok(())
+            }
+            ExprKind::Block { exprs } => {
+                let mut inner: LPooled<AHashSet<ArcStr>> =
+                    self_names.iter().cloned().collect();
+                for stmt in exprs.iter() {
+                    match &stmt.kind {
+                        ExprKind::Bind(b) => {
+                            check_core_method_body(
+                                env, scope, core, target, target_id, hint, &b.value,
+                                &mut inner, in_arm,
+                            )?;
+                            if let StructurePattern::Bind(n) = &b.pattern {
+                                if holds(&b.value, &inner) {
+                                    inner.insert(n.name.clone());
+                                } else {
+                                    inner.remove(&n.name);
+                                }
+                            } else {
+                                b.pattern.with_names(&mut |n| {
+                                    inner.remove(n);
+                                });
+                            }
+                        }
+                        _ => check_core_method_body(
+                            env, scope, core, target, target_id, hint, stmt, &mut inner,
+                            in_arm,
+                        )?,
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Select(sel) => {
+                check_core_method_body(
+                    env, scope, core, target, target_id, hint, &sel.arg, self_names,
+                    in_arm,
+                )?;
+                for (pat, arm) in sel.arms.iter() {
+                    let mut arm_names: LPooled<AHashSet<ArcStr>> =
+                        self_names.iter().cloned().collect();
+                    pat.structure_predicate.with_names(&mut |n| {
+                        arm_names.remove(n);
+                    });
+                    if let Some(g) = &pat.guard {
+                        check_core_method_body(
+                            env,
+                            scope,
+                            core,
+                            target,
+                            target_id,
+                            hint,
+                            g,
+                            &mut arm_names,
+                            true,
+                        )?;
+                    }
+                    check_core_method_body(
+                        env,
+                        scope,
+                        core,
+                        target,
+                        target_id,
+                        hint,
+                        arm,
+                        &mut arm_names,
+                        true,
+                    )?;
+                }
+                Ok(())
+            }
+            ExprKind::Lambda(lam) => {
+                let mut inner: LPooled<AHashSet<ArcStr>> =
+                    self_names.iter().cloned().collect();
+                for a in lam.args.iter() {
+                    if let Some(d) = a.kind.default() {
+                        check_core_method_body(
+                            env, scope, core, target, target_id, hint, d, &mut inner,
+                            in_arm,
+                        )?;
+                    }
+                    a.pattern.with_names(&mut |n| {
+                        inner.remove(n);
+                    });
+                }
+                if let LambdaBody::Expr(b) = &lam.body {
+                    check_core_method_body(
+                        env, scope, core, target, target_id, hint, b, &mut inner, true,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => {
+                let mut res = Ok(());
+                e.for_each_child(&mut |c| {
+                    if res.is_ok() {
+                        res = check_core_method_body(
+                            env, scope, core, target, target_id, hint, c, self_names,
+                            in_arm,
+                        );
+                    }
+                });
+                res
+            }
+        }
+    })
+}
+
 impl Impl {
     fn with(
         spec: Arc<Expr>,
@@ -1496,6 +1746,60 @@ impl Impl {
         self.unannotated_method(name, false)
     }
 
+    /// Refuse a core-trait method (`Eq::eq`, `Ord::cmp`, `Display::fmt`) whose
+    /// body directly applies its own trait's operator to a value of the impl's
+    /// abstract type (which dispatches back to the same hook forever).
+    fn check_core_self_recursion(&self, env: &Env) -> Result<()> {
+        let Some(core) = CoreTrait::of_id(self.def.trait_id) else { return Ok(()) };
+        let (method_name, self_params): (&str, &[usize]) = match core {
+            CoreTrait::Eq => ("eq", &[0, 1]),
+            CoreTrait::Ord => ("cmp", &[0, 1]),
+            CoreTrait::Display => ("fmt", &[0]),
+            CoreTrait::Cast => return Ok(()),
+        };
+        let target_id = match self.def.target.lookup_ref(env) {
+            Ok(Type::Abstract { id, .. }) => id,
+            _ => return Ok(()),
+        };
+        let ExprKind::Impl(im) = &self.spec.kind else { return Ok(()) };
+        let Some(body_expr) = im.methods.iter().find_map(|m| match &m.kind {
+            ExprKind::Bind(b)
+                if b.pattern.single_bind().is_some_and(|n| &**n == method_name) =>
+            {
+                Some(&b.value)
+            }
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        let ExprKind::Lambda(lam) = &body_expr.unparen().kind else { return Ok(()) };
+        let LambdaBody::Expr(body) = &lam.body else { return Ok(()) };
+        let mut self_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
+        let mut hint_name: Option<ArcStr> = None;
+        for &idx in self_params {
+            if let Some(arg) = lam.args.get(idx)
+                && let StructurePattern::Bind(n) = &arg.pattern
+            {
+                if hint_name.is_none() {
+                    hint_name = Some(n.name.clone());
+                }
+                self_names.insert(n.name.clone());
+            }
+        }
+        let hint = hint_name.as_deref().unwrap_or("a");
+        check_core_method_body(
+            env,
+            &self.def.scope,
+            core,
+            &self.def.target,
+            target_id,
+            hint,
+            body,
+            &mut self_names,
+            false,
+        )
+    }
+
     /// Give back to the registry what this implementation registered:
     /// its own entry, or the declaration it narrowed. Another
     /// implementation's entry is not identified with this one, so a
@@ -1620,6 +1924,7 @@ impl Update for Impl {
                 fits_declared(ctx, &value, &declared).map_err(told)?
             }
         }
+        self.check_core_self_recursion(&ctx.env)?;
         Ok(())
     }
 

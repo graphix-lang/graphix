@@ -22,38 +22,42 @@ async fn native_fusable_ok() {
     );
 }
 
-// `#[native]` on a bare lambda literal is an error.
-#[tokio::test]
-async fn native_on_lambda_literal_is_error() {
-    let e = refusal_build_only("#[native]\n|x: i64| x + i64:1", crate::TEST_REGISTER)
-        .await
-        .unwrap();
-    assert!(e.contains("not a function"), "{e}");
-}
+// `#[native]` on a bare lambda literal, a function binding, a non-function
+// `let`, or a bare variable read is refused by `--check` as by the build.
+run!(
+    native_on_lambda_literal_is_error,
+    "#[native]\n|x: i64| x + i64:1",
+    refused("not a function");
+    FuseExpect::None
+);
 
-// `#[native]` on a function binding is an error.
-#[tokio::test]
-// CR claude for claude: [risk/low] The placement rule this pins (`#[native]` on a
-// function is refused) lives in `Native::check_target`, which only the fusion walk runs
-// (`fusion::check_attribute_targets`). `graphix --check` and the language server accept
-// `{ #[native] let f = |x: i64| x + 1; f(2) }` and `--no-fusion` runs it, while a fused
-// build refuses it. The check already refuses `#[native(1)]`, and this rule needs only
-// the node's type, which the check has. Decide whether placement belongs in the check
-// (then pin it with `run!` fixtures, which also hold the check to the build) or stays
-// build-only as `testing.md` lists `#[native]`. probe:
-// design/review-2026-11-16/repro/tests-lib-b-a-native-placement-check.sh
-// (tests-lib-b-a-12)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.7a): move `#[native]`
-// target-placement checks into `--check`/LSP and pin with `run!` fixtures.
-async fn native_on_lambda_binding_is_error() {
-    let e = refusal_build_only(
-        "{ #[native]\nlet f = |x: i64| x + i64:1; f(i64:2) }",
-        crate::TEST_REGISTER,
-    )
-    .await
-    .unwrap();
-    assert!(e.contains("not a function"), "{e}");
-}
+run!(
+    native_on_lambda_binding_is_error,
+    "{ #[native]\nlet f = |x: i64| x + i64:1; f(i64:2) }",
+    refused("not a function");
+    FuseExpect::None
+);
+
+run!(
+    native_on_lambda_binding_inside_fn_is_error,
+    "{ let outer = |n: i64| { #[native]\nlet f = |x: i64| x + i64:1; f(n) }; outer(2) }",
+    refused("not a function");
+    FuseExpect::None
+);
+
+run!(
+    native_on_let_and_bare_var_is_error,
+    "{ #[native]\nlet x = i64:1 + i64:2; x }",
+    refused("put it on the initializer");
+    FuseExpect::None
+);
+
+run!(
+    native_on_bare_var_read_is_error,
+    "{ let x = i64:1; #[native]\nx }",
+    refused("put it on the initializer");
+    FuseExpect::None
+);
 
 // `#[native]` on an async computation (`throttle`) is an error.
 #[tokio::test]

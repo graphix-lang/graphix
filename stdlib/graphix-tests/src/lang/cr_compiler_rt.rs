@@ -319,7 +319,8 @@ const FORK_SORT_HOOK_READS: &str = r#"{
   type C = Abstract<i64>;
   let a = 0;
   let seed = 0;
-  let r: &i64 = &seed;
+  let r_slot: &i64 = &seed;
+  let r = r_slot;
   impl Eq for C { let eq = |x, y| x.0 == y.0 };
   impl Ord for C {
     let cmp = |x, y|
@@ -329,7 +330,7 @@ const FORK_SORT_HOOK_READS: &str = r#"{
         _ => `Equal
       }
   };
-  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r <- once(&y); y + v };
+  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r_slot <- once(&y); y + v };
   let t = (mk(1), array::map(array::sort([C(a + 10), C(1), C(30)]), |c: C| c.0));
   select a { n if n < 4 => a <- a + 1, _ => never() };
   t
@@ -339,7 +340,8 @@ const FORK_MAP_HOOK_READS: &str = r#"{
   type C = Abstract<i64>;
   let a = 0;
   let seed = 0;
-  let r: &i64 = &seed;
+  let r_slot: &i64 = &seed;
+  let r = r_slot;
   impl Eq for C { let eq = |x, y| x.0 == y.0 };
   impl Ord for C {
     let cmp = |x, y|
@@ -349,7 +351,7 @@ const FORK_MAP_HOOK_READS: &str = r#"{
         _ => `Equal
       }
   };
-  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r <- once(&y); y + v };
+  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r_slot <- once(&y); y + v };
   let t = (
     mk(1),
     map::fold({C(a + 10) => 1, C(1) => 2, C(30) => 3}, 0, |acc: i64, v: i64| acc * 10 + v)
