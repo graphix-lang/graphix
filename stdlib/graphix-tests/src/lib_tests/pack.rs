@@ -269,3 +269,40 @@ run!(pack_compact_composite_marker_sizes, r#"{
      buffer::len(pack::write_bytes(s)$),
      buffer::len(pack::write_bytes(v)$))
 }"#, prints("[u64:9003, u64:9003, u64:20003, u64:13003, u64:13003]"); FuseExpect::Jit);
+
+run!(pack_stream_abstract_union_and_custom_cast_round_trip, r#"{
+    use sys::fs::Seek;
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    type Feet = Abstract<f64>;
+    impl Cast for Feet {};
+    type Len = [Meters, Feet];
+    type Inner = Abstract<i64>;
+    impl Cast for Inner {};
+    type Outer = Abstract<Inner>;
+    impl Cast for Outer {
+        let to_value = |o: Outer| o.0;
+        let from_value = |v| select cast<Inner>(v) { error as e => e, x => Outer(x) }
+    };
+    type Mix = [Outer, Inner, i64];
+    let cur = sys::io::cursor_mut(buffer::from_string(""));
+    let items: Array<Len> = [Meters(3.0), Feet(3.0), Meters(1.5)];
+    let wrote = pack::write_many(cur, items)$;
+    let rewound = Seek::seek(wrote ~ cur, `Start(u64:0))$;
+    let batch: [Array<Len>, `Eof] = pack::read_many(#clock: `Free, rewound ~ cur)$;
+    let tags = select batch {
+        Array<Len> as xs => array::map(xs, |x| select x {
+            Meters as m => ("m", m.0),
+            Feet as f => ("f", f.0)
+        }),
+        `Eof => never()
+    };
+    let mixes: Array<Mix> = [Outer(Inner(7)), Inner(7), 7];
+    let back_mix: Array<Mix> = pack::read(pack::write_bytes(mixes)$)$;
+    let mix_tags = array::map(back_mix, |x| select x {
+        Outer as o => ("outer", o.0.0),
+        Inner as i => ("inner", i.0),
+        i64 as n => ("int", n)
+    });
+    (once(tags), mix_tags, back_mix == mixes)
+}"#, prints(r#"[[["m", f64:3.], ["f", f64:3.], ["m", f64:1.5]], [["outer", i64:7], ["inner", i64:7], ["int", i64:7]], true]"#); FuseExpect::Jit);

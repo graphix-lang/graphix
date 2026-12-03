@@ -1796,3 +1796,40 @@ run_with_tempdir!(
         Ok(())
     }
 );
+
+// Unions of distinct abstract types with identical representations stay
+// distinct as DB keys across get, cursor reads, and subscriptions.
+run_with_tempdir!(
+    name: db_abstract_union_keys_cursor_and_subscription,
+    code: r#"{{
+        type Meters = Abstract<f64>;
+        impl Cast for Meters {{}};
+        type Feet = Abstract<f64>;
+        impl Cast for Feet {{}};
+        type Len = [Meters, Feet];
+        let tag = |k: Len| select k {{ Meters as m => ("m", m.0), Feet as f => ("f", f.0) }};
+        let d = db::open("{}")$;
+        let t: db::Tree<Len, string> = db::tree(d, "lens")$;
+        let sub = db::subscription::new(t);
+        let ch = db::subscription::on_change(sub)$;
+        let wrote = db::batch(t, sub ~ [`Insert(Meters(3.0), "m"), `Insert(Feet(3.0), "f")])$;
+        let gm = db::get(t, wrote ~ Meters(3.0))$;
+        let gf = db::get(t, wrote ~ Feet(3.0))$;
+        let cur = db::cursor::new(wrote ~ t);
+        let rows = db::cursor::read_many(cur, cur ~ 10)$;
+        let cursor_tags = array::map(rows, |kv| (tag(kv.0), kv.1));
+        let sub_tags = once(array::map(ch, |op| select op {{
+            `Insert(k, v) => (tag(k), v),
+            `Remove(k) => (tag(k), "removed")
+        }}));
+        (gm, gf, cursor_tags, sub_tags)
+    }}"#,
+    setup: |td| { td.path().join("abstract_keys.db") },
+    expect: |v: Value| -> Result<()> {
+        assert_eq!(
+            v.to_string(),
+            r#"["m", "f", [[["f", f64:3.], "f"], [["m", f64:3.], "m"]], [[["m", f64:3.], "m"], [["f", f64:3.], "f"]]]"#
+        );
+        Ok(())
+    }
+);
