@@ -489,6 +489,30 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
         Ok(super::lower::Keyed { walked, k_word, cap })
     }
 
+    /// Claim a loop's result-cache word: an anchor of `n_dirs` directory
+    /// levels (mirroring any enclosing loops) whose leaf is a
+    /// [`kernel_abi::SiteLeaf::loop_cache`] block. Returns the `*mut u64`
+    /// address of the current slot's cache anchor word.
+    pub(crate) fn claim_loop_cache(&mut self) -> Result<ClifValue> {
+        let enclosing: SmallVec<[(ClifValue, ClifValue, Variable); 4]> = {
+            let frames = self.ctx.slot_tables.borrow();
+            frames.iter().map(|f| (f.len, f.src_disc, f.idx_var)).collect()
+        };
+        let n_dirs = enclosing.len();
+        let leaf = triomphe::Arc::new(kernel_abi::SiteLeaf::loop_cache());
+        let (anchor, word) = self.claim_anchor(n_dirs as u32, Some(leaf.clone()));
+        let leaf_ptr = self.const_ptr(KernelConst::SiteLeaf(leaf.clone()))?;
+        let word = self.emit_dir_walk(word.0, &enclosing, n_dirs, leaf_ptr)?;
+        if let Some(f) = self.ctx.slot_tables.borrow_mut().last_mut() {
+            f.pending.push(TruncRec {
+                anchor,
+                n_dirs: n_dirs as u32,
+                leaf: TruncLeaf::Blocks(leaf),
+            });
+        }
+        Ok(word)
+    }
+
     /// The layout of the block another kernel takes from the call site
     /// `id`; none for a call of this kernel, whose blocks are a tree a
     /// slot ([`kernel_abi::SlotRoots`]).

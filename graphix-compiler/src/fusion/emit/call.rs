@@ -402,9 +402,16 @@ impl LambdaCallSlot<'_> {
 }
 
 /// The callee's context word: born as we are. A first call is a body's
-/// entry, not a birth.
+/// entry, not a birth. A tail-loop body reuses every call site's block across
+/// iterations, so it zeroes `run_gen` to disable loop result caching in its
+/// callees (and transitively theirs).
 fn emit_callee_context_word(cx: &mut BodyCx) -> ClifValue {
-    CtxWord { born: cx.born_flag(), wake: cx.ctx.wake_flag }.encode(cx.b)
+    let run_gen = if cx.ctx.kernel.has_tail_loop {
+        cx.b.ins().iconst(types::I64, 0)
+    } else {
+        cx.ctx.run_gen
+    };
+    CtxWord { born: cx.born_flag(), wake: cx.ctx.wake_flag, run_gen }.encode(cx.b)
 }
 
 /// Claim a contiguous run from this body's channel and rebase the callee's

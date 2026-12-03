@@ -1205,6 +1205,9 @@ pub const KEY_LIVE: u64 = 1;
 pub const KEY_SPENT: u64 = 2;
 /// The words of a key row: its flag and its key.
 pub const KEY_STRIDE: u32 = 3;
+/// The words of a cached loop result: `[KEY_LIVE, disc, payload, last_gen,
+/// taint_mask]`.
+pub const LOOP_CACHE_STRIDE: u32 = 5;
 
 impl SiteLeaf {
     /// The leaf of a keyed loop's key table: a row per key the loop's
@@ -1212,6 +1215,17 @@ impl SiteLeaf {
     pub fn keys() -> Self {
         SiteLeaf {
             stride: KEY_STRIDE,
+            anchors: Arc::from_iter(std::iter::empty()),
+            self_blocks: Arc::from_iter(std::iter::empty()),
+            key: Some(0),
+        }
+    }
+
+    /// The leaf of a fused loop's result cache: one [`LOOP_CACHE_STRIDE`]-word
+    /// block whose leading 3 words hold `[KEY_LIVE, disc, payload]`.
+    pub fn loop_cache() -> Self {
+        SiteLeaf {
+            stride: LOOP_CACHE_STRIDE,
             anchors: Arc::from_iter(std::iter::empty()),
             self_blocks: Arc::from_iter(std::iter::empty()),
             key: Some(0),
@@ -1253,11 +1267,18 @@ pub(crate) const CTX_WIRE_SLOTS: usize = 3;
 pub(crate) const CTX_BORN: i64 = 1;
 /// The context word's wake bit (slot 0).
 pub(crate) const CTX_WAKE: i64 = 2;
+/// Bit shift of the 62-bit invocation generation in slot 0.
+pub(crate) const CTX_GEN_SHIFT: i64 = 2;
+/// Mask of the 62-bit invocation generation.
+pub(crate) const CTX_GEN_MASK: u64 = (1u64 << 62) - 1;
 
 /// The context word of a run, `born` or not, reading standing values
-/// stale or not (`wake`).
-pub(crate) fn ctx_word(born: bool, wake: bool) -> u64 {
-    (born as u64 * CTX_BORN as u64) | (wake as u64 * CTX_WAKE as u64)
+/// stale or not (`wake`), carrying the kernel's invocation generation
+/// (`run_gen`, non-zero on every live run).
+pub(crate) fn ctx_word(born: bool, wake: bool, run_gen: u64) -> u64 {
+    (born as u64 * CTX_BORN as u64)
+        | (wake as u64 * CTX_WAKE as u64)
+        | ((run_gen & CTX_GEN_MASK) << CTX_GEN_SHIFT)
 }
 
 impl KernelSig {

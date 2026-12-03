@@ -210,6 +210,34 @@ pub(super) fn scalar_to_payload_i64(
     }
 }
 
+/// Inverse of [`scalar_to_payload_i64`]: recover a scalar CLIF value of `p`
+/// from its 8-byte Value payload word.
+pub(super) fn payload_i64_to_scalar(
+    b: &mut FunctionBuilder,
+    p: PrimType,
+    v: ClifValue,
+) -> ClifValue {
+    match p {
+        PrimType::I64 | PrimType::U64 => v,
+        PrimType::I8 | PrimType::U8 | PrimType::Bool => b.ins().ireduce(types::I8, v),
+        PrimType::I16 | PrimType::U16 => b.ins().ireduce(types::I16, v),
+        PrimType::I32 | PrimType::U32 => b.ins().ireduce(types::I32, v),
+        PrimType::F32 => {
+            let bits = b.ins().ireduce(types::I32, v);
+            b.ins().bitcast(
+                types::F32,
+                MemFlagsData::new().with_endianness(Endianness::Little),
+                bits,
+            )
+        }
+        PrimType::F64 => b.ins().bitcast(
+            types::F64,
+            MemFlagsData::new().with_endianness(Endianness::Little),
+            v,
+        ),
+    }
+}
+
 /// The `graphix_string_buf_push_*` helper that Display-renders a
 /// scalar of `p` into a string buffer.
 pub(super) fn string_buf_push_helper(p: PrimType) -> &'static str {

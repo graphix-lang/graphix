@@ -101,8 +101,12 @@ pub(super) fn emit_outlined(
     });
     cx.emit_slot_truncates()?;
     let (fbase, obase) = stack_record(cx, HEADER + tables.len() + 2 * locals.len());
-    let ctx_word =
-        CtxWord { born: cx.ctx.born_flag, wake: cx.ctx.wake_flag }.encode(cx.b);
+    let ctx_word = CtxWord {
+        born: cx.ctx.born_flag,
+        wake: cx.ctx.wake_flag,
+        run_gen: cx.ctx.run_gen,
+    }
+    .encode(cx.b);
     let header = [ctx_word, cx.state_ptr(), cx.site_ptr(), lp.src, lp.src_disc, rows];
     let bases = tables.iter().map(|t| t.base);
     for (i, v) in header.into_iter().chain(bases).enumerate() {
@@ -240,7 +244,8 @@ fn emit_chunk(
         words.define(&mut b, disc, payload);
         env.bind(l.name.clone(), words, l.kind, l.bind_id);
     }
-    let CtxWord { born: born_flag, wake: wake_flag } = CtxWord::decode(&mut b, ctx_word);
+    let CtxWord { born: born_flag, wake: wake_flag, run_gen } =
+        CtxWord::decode(&mut b, ctx_word);
     let tail_scrut_stale_acc = b.declare_var(types::I64);
     let none = b.ins().iconst(types::I64, CONSUMED_NONE);
     b.def_var(tail_scrut_stale_acc, none);
@@ -264,6 +269,7 @@ fn emit_chunk(
         },
         born_flag,
         wake_flag,
+        run_gen,
         claims: p.claims,
         state: continued(&p.state, state),
         site: continued(&p.site, site),

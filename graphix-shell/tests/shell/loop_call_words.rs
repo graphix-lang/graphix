@@ -1,7 +1,7 @@
-//! A loop's body keeps, a slot, a nested loop's one word and a called
+//! A loop's body keeps, a slot, a nested loop's state and a called
 //! kernel's block, and nothing for a call beside them: `g`'s fold claims
-//! its length word and nothing for `f`, and the region's map claims its
-//! own length word and the anchor of `g`'s blocks.
+//! its length word and result cache and nothing for `f`, and the region's
+//! map claims its own length word and the anchor of `g`'s blocks.
 
 use super::common;
 use common::graphix;
@@ -29,7 +29,11 @@ fn a_call_in_a_loop_claims_its_callee_block_alone() {
         defined.sum()
     };
     assert_eq!(words("f", "site_words="), 0, "`f` keeps no state:\n{}", ran.stderr);
-    assert_eq!(words("g", "site_words="), 1, "`g` keeps its fold's length alone");
+    assert_eq!(
+        words("g", "site_words="),
+        2,
+        "`g` keeps its fold's length and result cache alone"
+    );
     assert_eq!(
         words("region_", "state_words="),
         2,

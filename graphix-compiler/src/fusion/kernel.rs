@@ -81,6 +81,9 @@ pub struct FusedKernel {
     self_gen: u64,
     /// The activation blocks live after the last invocation.
     tree_size: u64,
+    /// Monotonic invocation generation carried in slot 0's upper 62 bits so
+    /// cached loops detect skipped arms or aborted runs.
+    run_gen: u64,
     /// A slot's kernel shared with its prototype delivers these raises
     /// to the slot's handlers (`fusion::share`).
     redirects: Redirects,
@@ -147,6 +150,7 @@ impl FusedKernel {
             ran: false,
             self_gen: 0,
             tree_size: 0,
+            run_gen: 0,
             redirects: Box::default(),
             static_holds,
         })
@@ -227,6 +231,7 @@ impl FusedKernel {
             && !slept.take()
             && self.self_gen == 0
             && self.tree_size == 0
+            && self.run_gen == 0
             && self.resident.tag() == Tag::STALE_BOTTOM
             && self.resident.with_value(|v| matches!(v, Value::Null))
     }
@@ -369,6 +374,7 @@ impl Update for FusedKernel {
             crate::stack::with_control(&ctx.control, || self.free_state());
             self.state.fill(0);
             self.tree_size = 0;
+            self.run_gen = 0;
             self.bottom_mask.fill(0);
             self.ran = false;
         }
@@ -378,21 +384,6 @@ impl Update for FusedKernel {
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
-        // CR claude for claude: [perf/medium] A kernel runs whole when any feeder fires,
-        // so a collection loop over an argument that did not fire is recomputed
-        // whenever a sibling argument does; the node-walk's MapQ rides it. `f(mode, a)`
-        // with `f = |m, xs| select m { `A => array::len(array::map(xs, |x| x + 1)), `B
-        // => 0 }` and `mode` firing each cycle costs 336 us per cycle fused against 4.7
-        // us node-walked at N=32000. Fusion makes the cycle O(N) where the node-walk's
-        // is O(1). Decide: (a) a fused loop keeps its last result and reuses it when
-        // its source and captures did not fire and it is not a wake (one
-        // firing-boundary word per loop), or (b) accept the cost and document it in
-        // strict_fusion.md and the #[native] chapter. probe:
-        // design/review-2026-11-16/repro/x-perf-runtime-kernel-reruns-standing-loop.sh
-        // (x-perf-runtime-04)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.1a): cache each fused
-        // loop's last result and skip recomputing when its source and captures did not
-        // fire (and it is not a wake).
         let any_updated = tag.triggers();
         let any_moved = tag.moved();
         if crate::dbgenv::gxdbg_kpoll() {
@@ -429,7 +420,11 @@ impl Update for FusedKernel {
         let mut slots: LPooled<Vec<u64>> = LPooled::take();
         // slot 0: the context word
         let wake = ctx.event.wake() || woke;
-        slots.push(kernel_abi::ctx_word(ctx.event.born(), wake));
+        self.run_gen = (self.run_gen + 1) & kernel_abi::CTX_GEN_MASK;
+        if self.run_gen == 0 {
+            self.run_gen = 1;
+        }
+        slots.push(kernel_abi::ctx_word(ctx.event.born(), wake, self.run_gen));
         slots.push(if self.state.is_empty() {
             0
         } else {
@@ -495,6 +490,12 @@ impl Update for FusedKernel {
         if panic.is_some() || stopped {
             deferred.raises.clear();
             deferred.io.clear();
+            // Advance past the aborted generation so partial loop caches
+            // recompute on the next completed invocation.
+            self.run_gen = (self.run_gen + 1) & kernel_abi::CTX_GEN_MASK;
+            if self.run_gen == 0 {
+                self.run_gen = 1;
+            }
         }
         for (site, v) in deferred.raises.drain(..) {
             // SAFETY: `site` is a `QopSite` constant of the kernel's

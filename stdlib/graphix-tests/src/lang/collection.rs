@@ -1321,3 +1321,155 @@ run!(
     "#;
     FuseExpect::Jit
 );
+
+// Fused loops cache their result across invocations when source, init, and
+// captures stand quiet, while recomputing on arm re-entry, wake, source/init/
+// capture updates, and across every loop flavor and accumulator shape.
+run!(
+    fused_loop_result_cache_tracks_arms_captures_and_shapes,
+    prints(r#"[[i64:0, [i64:101, i64:102, i64:103], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:11, [i64:11, i64:6], "s:1,2,3,", i64:13], [[i64:2, i64:3], [i64:20, i64:30], [i64:1, i64:-1, i64:2, i64:-2, i64:3, i64:-3], i64:2, i64:200, [i64:1, i64:2, i64:3]], [i64:3, i64:3], i64:9, i64:1], [i64:1, [i64:101, i64:102, i64:103], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:11, [i64:11, i64:6], "s:1,2,3,", i64:13], [[i64:2, i64:3], [i64:20, i64:30], [i64:1, i64:-1, i64:2, i64:-2, i64:3, i64:-3], i64:2, i64:200, [i64:1, i64:2, i64:3]], [i64:4, i64:4], i64:9, i64:2], [i64:2, [i64:101, i64:102, i64:103], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:11, [i64:11, i64:6], "s:1,2,3,", i64:13], [[i64:2, i64:3], [i64:20, i64:30], [i64:1, i64:-1, i64:2, i64:-2, i64:3, i64:-3], i64:2, i64:200, [i64:1, i64:2, i64:3]], [i64:5, i64:5], i64:9, i64:3], [i64:3, [], [], {}, [i64:0, [i64:0, i64:0], "", null], [[], [], [], null, null, []], [i64:6, i64:6], i64:0, i64:4], [i64:4, [], [], {}, [i64:0, [i64:0, i64:0], "", null], [[], [], [], null, null, []], [i64:7, i64:7], i64:0, i64:5], [i64:5, [i64:210, i64:220], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:35, [i64:35, i64:200], "s:10,20,", i64:70], [[i64:10, i64:20], [i64:100, i64:200], [i64:10, i64:-10, i64:20, i64:-20], i64:10, i64:1000, [i64:1, i64:2]], [i64:7, i64:7], i64:32, i64:6], [i64:6, [i64:210, i64:220], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:35, [i64:35, i64:200], "s:10,20,", i64:30], [[i64:10, i64:20], [i64:100, i64:200], [i64:10, i64:-10, i64:20, i64:-20], i64:10, i64:1000, [i64:1, i64:2]], [i64:8, i64:8], i64:32, i64:7], [i64:7, [i64:210, i64:220], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:80, [i64:80, i64:200], "s:10,20,", i64:30], [[i64:10, i64:20], [i64:100, i64:200], [i64:10, i64:-10, i64:20, i64:-20], i64:10, i64:1000, [i64:1, i64:2]], [i64:9, i64:9], i64:32, i64:8]]"#),
+    "/test.gx" => r#"
+        let k = 0;
+        k <- select k { n if n < 7 => n + 1, _ => never() };
+        let xs = [1, 2, 3];
+        xs <- select k { 4 => [10, 20], _ => never() };
+        let cap = 100;
+        cap <- select k { 2 => 200, _ => never() };
+        let opt_cap: i64 = select k { 3 => never(), 4 => never(), 5 => 50, _ => 10 };
+        let init_v = 5;
+        init_v <- select k { 6 => 50, _ => never() };
+        let gated_xs: Array<i64> = select k { 3 => never(), _ => xs };
+        let mode = select k { 3 => `B, 4 => `B, _ => `A };
+
+        let f_map = |m: [`A, `B], a: Array<i64>, c: i64| select m {
+            `A => array::map(a, |x| x + c),
+            `B => []
+        };
+        let f_list = |m: [`A, `B], l: List<i64>| select m {
+            `A => list::map(l, |x| x * 2),
+            `B => [<>]
+        };
+        let f_cmap = |m: [`A, `B], mp: Map<string, i64>| select m {
+            `A => map::map(mp, |v| v + 1),
+            `B => {}
+        };
+        let f_folds = |m: [`A, `B], a: Array<i64>, iv: i64, oc: i64| select m {
+            `A => (
+                array::fold(a, iv, |acc, x| acc + x),
+                array::fold(a, (iv, 1), |(s, p), x| (s + x, p * x)),
+                array::fold(a, "s:", |acc, x| "[acc][x],"),
+                array::fold(a, null, |prev: [i64, null], x| x + oc)
+            ),
+            `B => (0, (0, 0), "", null)
+        };
+        let f_misc = |m: [`A, `B], a: Array<i64>| select m {
+            `A => (
+                array::filter(a, |x| x > 1),
+                array::filter_map(a, |x| select x > 1 { true => `Keep(x * 10), false => null }),
+                array::flat_map(a, |x| [x, -x]),
+                array::find(a, |x| x > 1),
+                array::find_map(a, |x| select x > 1 { true => x * 100, false => null }),
+                array::init(array::len(a), |j| j + 1)
+            ),
+            `B => ([], [], [], null, null, [])
+        };
+        let ls = [<1, 2>];
+        let mp = { "a" => 1, "b" => 2 };
+        let r_map = #[native] f_map(mode, xs, cap);
+        let r_list = #[native] f_list(mode, ls);
+        let r_cmap = #[native] f_cmap(mode, mp);
+        let r_folds = #[native] f_folds(mode, gated_xs, init_v, opt_cap);
+        let r_misc = #[native] f_misc(mode, xs);
+        let r_nested = #[native] array::map([1, 2], |x| k + array::len(array::map(xs, |y| x + y)));
+        let r_wake = select k {
+            3 => 0,
+            4 => 0,
+            _ => #[native] array::fold(f_map(`A, xs, 1), 0, |s, v| s + v)
+        };
+        let result = array::group(
+            (k, r_map, r_list, r_cmap, r_folds, r_misc, r_nested, r_wake, count(r_map)),
+            |n, _| n == 8
+        )
+    "#;
+    FuseExpect::Jit
+);
+
+// Fused loop result caches handle capture/source bottom transitions, keyed
+// map outer loops whose keys come and go, and seq-step rebirths cleanly.
+run!(
+    fused_loop_result_cache_handles_bottoms_keyed_maps_and_rebirth,
+    prints(r#"[[[i64:0, [i64:11, i64:12, i64:13]], [i64:1, [i64:11, i64:12, i64:13]], [i64:4, [i64:11, i64:12, i64:13]], [i64:5, [i64:11, i64:12, i64:13]], [i64:6, [i64:11, i64:12, i64:13]]], [[i64:0, [i64:10, i64:20, i64:30]], [i64:1, [i64:10, i64:20, i64:30]], [i64:4, [i64:10, i64:20, i64:30]], [i64:5, [i64:10, i64:20, i64:30]], [i64:6, [i64:10, i64:20, i64:30]]], [[i64:0, {"a" => i64:3, "b" => i64:3}], [i64:1, {"a" => i64:4, "b" => i64:4}], [i64:2, {"a" => i64:5, "c" => i64:5}], [i64:3, {"c" => i64:6}], [i64:4, {"a" => i64:7, "c" => i64:7}], [i64:5, {"a" => i64:8, "c" => i64:8}], [i64:6, {"a" => i64:9, "c" => i64:9}]], [[i64:0, [i64:10, i64:20, i64:30]], [i64:2, [i64:10, i64:20, i64:30]], [i64:4, [i64:10, i64:20, i64:30]], [i64:6, [i64:10, i64:20, i64:30]]]]"#),
+    "/test.gx" => r#"
+        let k = 0;
+        k <- select k { n if n < 6 => n + 1, _ => never() };
+        let xs = [1, 2, 3];
+        let opt_cap: i64 = select k { 2 => never(), 3 => never(), 4 => 10, _ => 10 };
+        let gated_xs: Array<i64> = select k { 2 => never(), 3 => never(), _ => xs };
+        let f_cap = |tick: i64, a: Array<i64>, oc: i64| (tick, array::map(a, |x| x + oc));
+        let f_src = |tick: i64, a: Array<i64>| (tick, array::map(a, |x| x * 10));
+        let r_cap = #[native] f_cap(k, xs, opt_cap);
+        let r_src = #[native] f_src(k, gated_xs);
+        let mp = select k {
+            0 => { "a" => 1, "b" => 2 },
+            1 => { "a" => 1, "b" => 2 },
+            2 => { "a" => 1, "c" => 3 },
+            3 => { "c" => 3 },
+            _ => { "a" => 10, "c" => 3 }
+        };
+        let r_keyed = #[native] map::map(mp, |v| k + array::len(array::map(xs, |y| v + y)));
+        let s_out = seq k {
+            let cur = #[native] f_src(k, xs);
+            cur
+        };
+        let result = (
+            array::group(r_cap, |n, _| n == 5),
+            array::group(r_src, |n, _| n == 5),
+            array::group((k, r_keyed), |n, _| n == 7),
+            array::group(s_out, |n, _| n == 4)
+        )
+    "#;
+    FuseExpect::Jit
+);
+
+// A tail-loop kernel shares each callee's site block across its iterations,
+// so loop result caching is disabled in direct and transitive callees of a
+// tail loop rather than serving a later iteration's entry to an earlier one.
+run!(
+    fused_loop_result_cache_disabled_under_tail_loop_caller,
+    prints(r#"[[i64:0, i64:36, i64:36, i64:36], [i64:1, i64:36, i64:36, i64:36], [i64:2, i64:0, i64:0, i64:0], [i64:3, i64:36, i64:36, i64:36], [i64:4, i64:36, i64:36, i64:36]]"#),
+    "/test.gx" => r#"
+        let k = 0;
+        k <- select k { n if n < 4 => n + 1, _ => never() };
+        let xs = [1, 2, 3];
+        let mode = select k { 2 => `B, _ => `A };
+        let helper = |a: Array<i64>, n: i64| array::fold(a, 0, |acc, x| acc + x + n);
+        let mid = |a: Array<i64>, n: i64| helper(a, n);
+        let rec sum_down = |n: i64, a: Array<i64>, h: fn(a: Array<i64>, n: i64) -> i64, acc: i64| -> i64
+            select n {
+                0 => acc,
+                _ => sum_down(n - 1, a, h, acc + h(a, n))
+            };
+        let run_direct = |m: [`A, `B], a: Array<i64>| select m {
+            `A => sum_down(3, a, helper, 0),
+            `B => 0
+        };
+        let run_trans = |m: [`A, `B], a: Array<i64>| select m {
+            `A => sum_down(3, a, mid, 0),
+            `B => 0
+        };
+        let run_dyn = |m: [`A, `B], a: Array<i64>| {
+            let h = |arr: Array<i64>, n: i64| array::fold(arr, 0, |acc, x| acc + x + n);
+            let rec go = |n: i64, arr: Array<i64>, acc: i64| -> i64 select n {
+                0 => acc,
+                _ => go(n - 1, arr, acc + h(arr, n))
+            };
+            select m { `A => go(3, a, 0), `B => 0 }
+        };
+        let f_dyn = select true { true => run_dyn, false => run_dyn };
+        let d = #[native] run_direct(mode, xs);
+        let t = #[native] run_trans(mode, xs);
+        let u = f_dyn(mode, xs);
+        let result = array::group((k, d, t, u), |n, _| n == 5)
+    "#;
+    FuseExpect::Jit
+);

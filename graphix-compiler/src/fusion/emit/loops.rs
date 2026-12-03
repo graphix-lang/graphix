@@ -3,12 +3,14 @@
 
 use super::{
     self as emit, BodyCx, CompiledExpr, CompositeSource,
-    abi::LocalKind,
+    abi::{LocalKind, MOVED, STALE, TAINT, local_payload_ty},
     body::emit_into_slot,
+    lower::Channel,
     scaffold::{self, Parts},
+    scalar::{payload_i64_to_scalar, scalar_to_payload_i64},
 };
 use crate::{
-    BindId, Node, NodeView,
+    BindId, Node, NodeView, Refs,
     expr::Expr,
     fusion::{
         self,
@@ -20,7 +22,11 @@ use crate::{
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
-use cranelift_codegen::ir::{InstBuilder, Value as ClifValue, types};
+use cranelift_codegen::ir::{
+    BlockArg, InstBuilder, MemFlagsData, Value as ClifValue, condcodes::IntCC, types,
+};
+use nohash::IntSet;
+use poolshark::local::LPooled;
 use smallvec::SmallVec;
 
 #[derive(Debug)]
@@ -186,25 +192,104 @@ fn kept_element(t: &Type) -> Option<Type> {
     })
 }
 
-/// Emit a List/Map HOF source: marshal the collection Value owned and
-/// hand it to `helper`, which consumes it and answers what the loop reads
-/// its slots from (`parts`): the collection to walk (`graphix_walk`), or
-/// a list's first cell (`graphix_list_cells`). The [`scaffold::ArraySrc`]
-/// owns it.
-fn emit_walked_source(
-    cx: &mut BodyCx,
-    source: &Node,
-    helper: &'static str,
-    parts: Parts,
-) -> Result<scaffold::ArraySrc> {
-    let value = emit::emit_owned_value_operand_node(cx, source)?;
-    let ptr = cx.call_helper(helper, &[value.disc, value.payload])?[0];
-    Ok(scaffold::ArraySrc {
-        ptr,
-        disc: value.disc,
-        ownership: CompositeSource::Owned,
-        parts,
-    })
+/// A loop's raw evaluated source before constructing a walked cursor, so a
+/// cache hit can drop it without allocating a walker.
+#[derive(Clone, Copy)]
+enum RawSource {
+    Array { cv: CompiledExpr, ownership: CompositeSource },
+    Value(CompiledExpr),
+}
+
+impl RawSource {
+    fn eval(flavor: Flavor, cx: &mut BodyCx, source: &Node) -> Result<Self> {
+        match flavor {
+            Flavor::Array => {
+                let array = emit_into_slot(cx, source, LocalKind::Composite)?;
+                Ok(Self::Array { cv: array.cv, ownership: array.source })
+            }
+            Flavor::List | Flavor::CMap => {
+                Ok(Self::Value(emit::emit_owned_value_operand_node(cx, source)?))
+            }
+        }
+    }
+
+    fn disc(&self) -> ClifValue {
+        match self {
+            Self::Array { cv, .. } | Self::Value(cv) => cv.disc,
+        }
+    }
+
+    fn drop_unused(&self, cx: &mut BodyCx) -> Result<()> {
+        match *self {
+            Self::Array { cv, ownership: CompositeSource::Owned } => {
+                cx.call_helper("graphix_valarray_drop", &[cv.payload])?;
+            }
+            Self::Array { ownership: CompositeSource::Borrowed, .. } => (),
+            Self::Value(cv) => {
+                cx.call_helper("graphix_value_drop", &[cv.disc, cv.payload])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_array_src(
+        self,
+        flavor: Flavor,
+        cx: &mut BodyCx,
+    ) -> Result<scaffold::ArraySrc> {
+        match (self, flavor) {
+            (Self::Array { cv, ownership }, Flavor::Array) => Ok(scaffold::ArraySrc {
+                ptr: cv.payload,
+                disc: cv.disc,
+                ownership,
+                parts: Parts::Array,
+            }),
+            (Self::Value(value), Flavor::List) => {
+                let ptr =
+                    cx.call_helper("graphix_walk", &[value.disc, value.payload])?[0];
+                Ok(scaffold::ArraySrc {
+                    ptr,
+                    disc: value.disc,
+                    ownership: CompositeSource::Owned,
+                    parts: Parts::Walked,
+                })
+            }
+            (Self::Value(value), Flavor::CMap) => {
+                let ptr =
+                    cx.call_helper("graphix_walk", &[value.disc, value.payload])?[0];
+                Ok(scaffold::ArraySrc {
+                    ptr,
+                    disc: value.disc,
+                    ownership: CompositeSource::Owned,
+                    parts: Parts::Keyed,
+                })
+            }
+            _ => unreachable!("RawSource matches its Flavor"),
+        }
+    }
+
+    fn into_fold_src(
+        self,
+        flavor: Flavor,
+        stateless: bool,
+        cx: &mut BodyCx,
+    ) -> Result<scaffold::FoldSrc> {
+        match (self, flavor) {
+            (Self::Value(value), Flavor::List) if stateless => {
+                let ptr = cx
+                    .call_helper("graphix_list_cells", &[value.disc, value.payload])?[0];
+                Ok(scaffold::FoldSrc::Cells(scaffold::ArraySrc {
+                    ptr,
+                    disc: value.disc,
+                    ownership: CompositeSource::Owned,
+                    parts: Parts::Array,
+                }))
+            }
+            (raw, flavor) => {
+                Ok(scaffold::FoldSrc::Slots(raw.into_array_src(flavor, cx)?))
+            }
+        }
+    }
 }
 
 /// The exit boundary for collection-returning loops: consume the
@@ -221,21 +306,10 @@ fn convert_collection_result(
 }
 
 impl Flavor {
-    /// Emit the loop source as the scaffold's ValArray, whose disc drives
-    /// the firing wrap.
-    fn emit_source(self, cx: &mut BodyCx, source: &Node) -> Result<scaffold::ArraySrc> {
+    fn result_kind(self) -> LocalKind {
         match self {
-            Self::Array => {
-                let array = emit_into_slot(cx, source, LocalKind::Composite)?;
-                Ok(scaffold::ArraySrc {
-                    ptr: array.cv.payload,
-                    disc: array.cv.disc,
-                    ownership: array.source,
-                    parts: Parts::Array,
-                })
-            }
-            Self::List => emit_walked_source(cx, source, "graphix_walk", Parts::Walked),
-            Self::CMap => emit_walked_source(cx, source, "graphix_walk", Parts::Keyed),
+            Self::Array => LocalKind::Composite,
+            Self::List | Self::CMap => LocalKind::Value,
         }
     }
 
@@ -282,6 +356,244 @@ impl Flavor {
     }
 }
 
+/// Whether emitting `node` can reach a self-recursive call or a callee
+/// rooting an activation tree (whose reach stamp must run every invocation).
+fn node_roots_trees(cx: &BodyCx, node: &Node) -> bool {
+    let mut roots = false;
+    fusion::for_each_emitted_node(node, &mut |n| {
+        if roots {
+            return;
+        }
+        if let NodeView::CallSite(cs) = n.view() {
+            if cx.own_call(cs).is_some() {
+                roots = true;
+            } else if let Some(info) = cx.called_kernel(cs) {
+                if std::ptr::eq(&*info.kernel, cx.ctx.kernel) {
+                    roots = true;
+                } else if let Some(l) =
+                    cx.callee_site_layout(kernel_abi::kernel_key(&info.kernel))
+                    && (!l.self_blocks.is_empty()
+                        || l.anchors.iter().any(kernel_abi::SiteAnchor::roots_trees))
+                {
+                    roots = true;
+                }
+            }
+        }
+    });
+    roots
+}
+
+fn collect_external_reads(cx: &BodyCx, node: &Node, out: &mut IntSet<BindId>) {
+    let mut refs = Refs::default();
+    node.refs(&mut refs);
+    refs.with_external_refs(|id| {
+        out.insert(id);
+    });
+    fusion::for_each_emitted_node(node, &mut |n| {
+        if let NodeView::CallSite(cs) = n.view()
+            && let Some(callee) = cx.called_kernel(cs)
+        {
+            out.extend(callee.captures.iter().map(|c| c.bind_id));
+        }
+    });
+}
+
+/// All in-scope bindings whose firing, move, or bottom transition invalidates
+/// a loop's cached result (the body's external reads, `init`'s if a fold, and
+/// any unpacked tuple fields standing for them).
+fn watched_reads(
+    cx: &BodyCx,
+    facts: &scaffold::LoopBody,
+    init: Option<&Node>,
+) -> LPooled<IntSet<BindId>> {
+    let mut watched: LPooled<IntSet<BindId>> = LPooled::take();
+    watched.extend(facts.reads.iter().copied());
+    if let Some(init) = init {
+        collect_external_reads(cx, init, &mut watched);
+    }
+    for (tuple_id, fields, _) in &cx.env.unpacked {
+        if watched.contains(tuple_id) {
+            watched.extend(fields.iter().copied());
+        }
+    }
+    watched
+}
+
+/// Whether this loop can skip recomputing when its source and captures stand
+/// quiet. Skips loops inside tail loops, loops whose body or init roots an
+/// activation tree, and parent-level loops in 0/1-input regions where the
+/// kernel's own feeder gate already skips the whole invocation.
+fn can_cache_loop(
+    cx: &BodyCx,
+    source: &Node,
+    body: &Node,
+    init: Option<&Node>,
+    watched: &IntSet<BindId>,
+) -> bool {
+    if cx.ctx.kernel.has_tail_loop
+        || node_roots_trees(cx, body)
+        || init.is_some_and(|n| node_roots_trees(cx, n))
+    {
+        return false;
+    }
+    if cx.ctx.claims == Channel::State {
+        let params = &cx.ctx.kernel.params;
+        if params.is_empty() {
+            return false;
+        }
+        if params.len() == 1
+            && let Some(pid) = params[0].bind_id
+        {
+            if watched.contains(&pid) {
+                return false;
+            }
+            let mut src_reads: LPooled<IntSet<BindId>> = LPooled::take();
+            collect_external_reads(cx, source, &mut src_reads);
+            if src_reads.contains(&pid) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Wrap a loop's execution in a per-loop result cache: when `!born && !wake`,
+/// `src_disc` is present/stale/unmoved, every watched capture is stale/unmoved
+/// with matching bottomness, and the cache holds the immediately preceding
+/// invocation's result (`last_gen == run_gen - 1`), drop the unused source and
+/// return the cached result with `STALE` set and `MOVED` cleared.
+#[allow(clippy::too_many_arguments)]
+fn emit_cached_loop<'a, 'f, 'c>(
+    cx: &mut BodyCx<'a, 'f, 'c>,
+    source: &Node,
+    body: &Node,
+    init: Option<&Node>,
+    facts: &scaffold::LoopBody,
+    src_disc: ClifValue,
+    result_kind: LocalKind,
+    drop_on_hit: impl FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<()>,
+    run_miss: impl FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, ClifValue)>,
+) -> Result<CompiledExpr> {
+    let watched = watched_reads(cx, facts, init);
+    if !can_cache_loop(cx, source, body, init, &watched) {
+        let (res, _) = run_miss(cx)?;
+        return Ok(res);
+    }
+    let cap_discs: SmallVec<[ClifValue; 8]> = cx
+        .env
+        .locals
+        .iter()
+        .filter(|l| l.bind_id.map_or(!l.name.is_empty(), |id| watched.contains(&id)))
+        .map(|l| cx.b.use_var(l.words.disc))
+        .collect();
+    let cache_word = cx.claim_loop_cache()?;
+    let born = cx.born_flag();
+    let not_born = cx.b.ins().icmp_imm_s(IntCC::Equal, born, 0);
+    let not_wake = cx.b.ins().icmp_imm_s(IntCC::Equal, cx.ctx.wake_flag, 0);
+    let src_bits = cx.b.ins().band_imm_u(src_disc, STALE | TAINT | MOVED);
+    let src_quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, src_bits, STALE);
+    let mut eligible = cx.b.ins().band(not_born, not_wake);
+    eligible = cx.b.ins().band(eligible, src_quiet);
+    let mut taint_mask = cx.b.ins().iconst(types::I64, 0);
+    let mut caps_store_ok = cx.b.ins().iconst(types::I8, 1);
+    for (idx, disc) in cap_discs.iter().copied().enumerate() {
+        let bits = cx.b.ins().band_imm_u(disc, STALE | MOVED);
+        let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, bits, STALE);
+        eligible = cx.b.ins().band(eligible, quiet);
+        let tainted = cx.b.ins().band_imm_u(disc, TAINT);
+        if idx < 64 {
+            let is_tainted = cx.b.ins().icmp_imm_s(IntCC::NotEqual, tainted, 0);
+            let bit = cx.b.ins().iconst(types::I64, (1u64 << idx) as i64);
+            let zero = cx.b.ins().iconst(types::I64, 0);
+            let add = cx.b.ins().select(is_tainted, bit, zero);
+            taint_mask = cx.b.ins().bor(taint_mask, add);
+        } else {
+            let ok = cx.b.ins().icmp_imm_s(IntCC::Equal, tainted, 0);
+            eligible = cx.b.ins().band(eligible, ok);
+            caps_store_ok = cx.b.ins().band(caps_store_ok, ok);
+        }
+    }
+
+    let check_bl = cx.b.create_block();
+    let hit_bl = cx.b.create_block();
+    let miss_bl = cx.b.create_block();
+    let store_bl = cx.b.create_block();
+    let clear_bl = cx.b.create_block();
+    let after_store_bl = cx.b.create_block();
+    let merge_bl = cx.b.create_block();
+    cx.b.append_block_param(merge_bl, types::I64);
+    cx.b.append_block_param(merge_bl, local_payload_ty(result_kind));
+
+    cx.b.ins().brif(eligible, check_bl, &[], miss_bl, &[]);
+
+    cx.b.switch_to_block(check_bl);
+    cx.b.seal_block(check_bl);
+    let ptr = cx.call_helper(
+        "graphix_loop_cache_hit",
+        &[cache_word, cx.ctx.run_gen, taint_mask],
+    )?[0];
+    let is_hit = cx.b.ins().icmp_imm_s(IntCC::NotEqual, ptr, 0);
+    cx.b.ins().brif(is_hit, hit_bl, &[], miss_bl, &[]);
+
+    cx.b.switch_to_block(hit_bl);
+    cx.b.seal_block(hit_bl);
+    drop_on_hit(cx)?;
+    let raw_disc = cx.b.ins().load(types::I64, MemFlagsData::trusted(), ptr, 8);
+    let raw_pay = cx.b.ins().load(types::I64, MemFlagsData::trusted(), ptr, 16);
+    let no_moved = cx.b.ins().band_imm_u(raw_disc, !MOVED);
+    let hit_disc = cx.b.ins().bor_imm_u(no_moved, STALE);
+    let (out_disc, out_pay) = match result_kind {
+        LocalKind::Scalar(p) => (hit_disc, payload_i64_to_scalar(cx.b, p, raw_pay)),
+        LocalKind::Composite => {
+            let p = cx.call_helper("graphix_valarray_clone", &[raw_pay])?[0];
+            (hit_disc, p)
+        }
+        LocalKind::String => {
+            let p = cx.call_helper("graphix_arcstr_clone", &[raw_pay])?[0];
+            (hit_disc, p)
+        }
+        LocalKind::Value => {
+            let rs = cx.call_helper("graphix_value_clone", &[hit_disc, raw_pay])?;
+            (rs[0], rs[1])
+        }
+    };
+    cx.b.ins().jump(merge_bl, &[BlockArg::Value(out_disc), BlockArg::Value(out_pay)]);
+
+    cx.b.switch_to_block(miss_bl);
+    cx.b.seal_block(miss_bl);
+    let (res, final_src_disc) = run_miss(cx)?;
+    let final_taint = cx.b.ins().band_imm_u(final_src_disc, TAINT);
+    let src_ok = cx.b.ins().icmp_imm_s(IntCC::Equal, final_taint, 0);
+    let store_ok = cx.b.ins().band(src_ok, caps_store_ok);
+    cx.b.ins().brif(store_ok, store_bl, &[], clear_bl, &[]);
+
+    cx.b.switch_to_block(store_bl);
+    cx.b.seal_block(store_bl);
+    let pay_i64 = match result_kind {
+        LocalKind::Scalar(p) => scalar_to_payload_i64(cx.b, p, res.payload),
+        _ => res.payload,
+    };
+    cx.call_helper(
+        "graphix_loop_cache_store",
+        &[cache_word, res.disc, pay_i64, cx.ctx.run_gen, taint_mask],
+    )?;
+    cx.b.ins().jump(after_store_bl, &[]);
+
+    cx.b.switch_to_block(clear_bl);
+    cx.b.seal_block(clear_bl);
+    cx.call_helper("graphix_loop_cache_clear", &[cache_word])?;
+    cx.b.ins().jump(after_store_bl, &[]);
+
+    cx.b.switch_to_block(after_store_bl);
+    cx.b.seal_block(after_store_bl);
+    cx.b.ins().jump(merge_bl, &[BlockArg::Value(res.disc), BlockArg::Value(res.payload)]);
+
+    cx.b.switch_to_block(merge_bl);
+    cx.b.seal_block(merge_bl);
+    let params = cx.b.block_params(merge_bl);
+    Ok(CompiledExpr::new(params[0], params[1]))
+}
+
 /// The filter/find gate: the callback must compile to a bool scalar.
 fn predicate_is_bool(body: &Node) -> bool {
     kernel_abi::freeze_for_abi_normalized(body.typ())
@@ -294,37 +606,40 @@ fn predicate_is_bool(body: &Node) -> bool {
 /// in place: a list whose body keeps no per-slot state (`facts`) by its
 /// cells alone, with no count; any other through a cursor, its length
 /// known before the loop. The source's firing folds into the result.
+#[allow(clippy::too_many_arguments)]
 fn emit_fold<'a, 'f, 'c>(
     cx: &mut BodyCx<'a, 'f, 'c>,
     source: &Node,
+    body: &Node,
+    init: &Node,
     flavor: Flavor,
     facts: &scaffold::LoopBody,
+    result_kind: LocalKind,
     emit: impl FnOnce(
         &mut BodyCx<'a, 'f, 'c>,
         scaffold::FoldSrc,
     ) -> Result<(CompiledExpr, scaffold::SlotFlags)>,
 ) -> Result<Option<CompiledExpr>> {
-    let src = match flavor {
-        Flavor::List if facts.stateless() => scaffold::FoldSrc::Cells(
-            emit_walked_source(cx, source, "graphix_list_cells", Parts::Array)?,
-        ),
-        Flavor::List => scaffold::FoldSrc::Slots(emit_walked_source(
-            cx,
-            source,
-            "graphix_walk",
-            Parts::Walked,
-        )?),
-        Flavor::CMap => scaffold::FoldSrc::Slots(emit_walked_source(
-            cx,
-            source,
-            "graphix_walk",
-            Parts::Keyed,
-        )?),
-        Flavor::Array => scaffold::FoldSrc::Slots(flavor.emit_source(cx, source)?),
-    };
-    let disc = src.disc();
-    let (result, flags) = emit(cx, src)?;
-    Ok(Some(flags.apply(cx, result, disc)))
+    let raw = RawSource::eval(flavor, cx, source)?;
+    let src_disc = raw.disc();
+    let stateless = facts.stateless();
+    let res = emit_cached_loop(
+        cx,
+        source,
+        body,
+        Some(init),
+        facts,
+        src_disc,
+        result_kind,
+        |cx| raw.drop_unused(cx),
+        |cx| {
+            let src = raw.into_fold_src(flavor, stateless, cx)?;
+            let disc = src.disc();
+            let (result, flags) = emit(cx, src)?;
+            Ok((flags.apply(cx, result, disc), disc))
+        },
+    )?;
+    Ok(Some(res))
 }
 
 /// Emit a loop over `source` built by `emit`, which gets what its slots
@@ -332,16 +647,35 @@ fn emit_fold<'a, 'f, 'c>(
 fn emit_loop<'a, 'f, 'c>(
     cx: &mut BodyCx<'a, 'f, 'c>,
     source: &Node,
+    body: &Node,
     flavor: Flavor,
+    result_kind: LocalKind,
     emit: impl FnOnce(
         &mut BodyCx<'a, 'f, 'c>,
         scaffold::ArraySrc,
+        &scaffold::LoopBody,
     ) -> Result<(CompiledExpr, scaffold::SlotFlags)>,
 ) -> Result<Option<CompiledExpr>> {
-    let src = flavor.emit_source(cx, source)?;
-    let disc = src.disc;
-    let (result, flags) = emit(cx, src)?;
-    Ok(Some(flags.apply(cx, result, disc)))
+    let raw = RawSource::eval(flavor, cx, source)?;
+    let src_disc = raw.disc();
+    let sites = emit::loop_body(cx, body);
+    let res = emit_cached_loop(
+        cx,
+        source,
+        body,
+        None,
+        &sites,
+        src_disc,
+        result_kind,
+        |cx| raw.drop_unused(cx),
+        |cx| {
+            let src = raw.into_array_src(flavor, cx)?;
+            let disc = src.disc;
+            let (result, flags) = emit(cx, src, &sites)?;
+            Ok((flags.apply(cx, result, disc), disc))
+        },
+    )?;
+    Ok(Some(res))
 }
 
 pub(crate) fn emit_init_kind(
@@ -371,21 +705,34 @@ pub(crate) fn emit_init_kind(
     let count = source.emit_clif(cx)?;
     let output_source = emit::node_composite_source(body);
     let sites = emit::loop_body(cx, body);
-    let (ptr, flags, count_disc) = scaffold::emit_init_loop(
+    let res = emit_cached_loop(
         cx,
-        count.payload,
-        count.disc,
-        count_prim,
-        &param.name,
-        param.id,
-        &output_type,
-        output_source,
+        source,
+        body,
+        None,
         &sites,
-        |cx| body.emit_clif(cx),
+        count.disc,
+        flavor.result_kind(),
+        |_| Ok(()),
+        |cx| {
+            let (ptr, flags, count_disc) = scaffold::emit_init_loop(
+                cx,
+                count.payload,
+                count.disc,
+                count_prim,
+                &param.name,
+                param.id,
+                &output_type,
+                output_source,
+                &sites,
+                |cx| body.emit_clif(cx),
+            )?;
+            let result = flavor.emit_result(cx, ptr, &output_type)?;
+            // The firing wrap must see an over-limit count as a tainted source.
+            Ok((flags.apply(cx, result, count_disc), count_disc))
+        },
     )?;
-    let result = flavor.emit_result(cx, ptr, &output_type)?;
-    // The firing wrap must see an over-limit count as a tainted source.
-    Ok(Some(flags.apply(cx, result, count_disc)))
+    Ok(Some(res))
 }
 
 pub(crate) fn emit_map_kind(
@@ -402,16 +749,15 @@ pub(crate) fn emit_map_kind(
     if is_unit(&output_type) {
         return Ok(None);
     }
-    emit_loop(cx, source, flavor, |cx, src| {
+    emit_loop(cx, source, body, flavor, flavor.result_kind(), |cx, src, sites| {
         let output_source = emit::node_composite_source(body);
-        let sites = emit::loop_body(cx, body);
         let (ptr, flags) = scaffold::emit_map_loop(
             cx,
             src,
             &elements.elems(&bindable),
             &output_type,
             output_source,
-            &sites,
+            sites,
             |cx| body.emit_clif(cx),
         )?;
         Ok((flavor.emit_result(cx, ptr, &output_type)?, flags))
@@ -429,13 +775,12 @@ pub(crate) fn emit_filter_kind(
     if !predicate_is_bool(body) {
         return Ok(None);
     }
-    emit_loop(cx, source, flavor, |cx, src| {
-        let sites = emit::loop_body(cx, body);
+    emit_loop(cx, source, body, flavor, flavor.result_kind(), |cx, src, sites| {
         let (ptr, flags) = scaffold::emit_filter_loop(
             cx,
             src,
             &elements.elems(&bindable),
-            &sites,
+            sites,
             |cx| body.emit_clif(cx),
         )?;
         Ok((flavor.emit_elements(cx, ptr)?, flags))
@@ -460,15 +805,14 @@ pub(crate) fn emit_filter_map_kind(
     }
     let Some(bindable) = elements.bindable() else { return Ok(None) };
     let kept = kept_element(&output_type).unwrap_or(Type::Bottom);
-    emit_loop(cx, source, flavor, |cx, src| {
+    emit_loop(cx, source, body, flavor, flavor.result_kind(), |cx, src, sites| {
         let output_source = emit::node_composite_source(body);
-        let sites = emit::loop_body(cx, body);
         let (ptr, flags) = scaffold::emit_filter_map_loop(
             cx,
             src,
             &elements.elems(&bindable),
             output_source,
-            &sites,
+            sites,
             |cx| body.emit_clif(cx),
         )?;
         Ok((flavor.emit_result(cx, ptr, &kept)?, flags))
@@ -495,11 +839,10 @@ pub(crate) fn emit_flat_map_kind(
         (Flavor::CMap, Some(AbiKind::Value)) => scaffold::FlatMapExtend::Map,
         _ => return Ok(None),
     };
-    emit_loop(cx, source, flavor, |cx, src| {
+    emit_loop(cx, source, body, flavor, flavor.result_kind(), |cx, src, sites| {
         let body_source = emit::node_composite_source(body);
-        let sites = emit::loop_body(cx, body);
         let (ptr, flags) =
-            scaffold::emit_flat_map_loop(cx, src, &elems, extend, &sites, |cx| {
+            scaffold::emit_flat_map_loop(cx, src, &elems, extend, sites, |cx| {
                 let value = body.emit_clif(cx)?;
                 match extend {
                     scaffold::FlatMapExtend::Array => {
@@ -537,10 +880,9 @@ pub(crate) fn emit_find_kind(
     if !predicate_is_bool(body) {
         return Ok(None);
     }
-    emit_loop(cx, source, flavor, |cx, src| {
-        let sites = emit::loop_body(cx, body);
+    emit_loop(cx, source, body, flavor, LocalKind::Value, |cx, src, sites| {
         let ((disc, payload), flags) =
-            scaffold::emit_find_loop(cx, src, &elems, &sites, |cx| body.emit_clif(cx))?;
+            scaffold::emit_find_loop(cx, src, &elems, sites, |cx| body.emit_clif(cx))?;
         Ok((CompiledExpr::new(disc, payload), flags))
     })
 }
@@ -560,10 +902,9 @@ pub(crate) fn emit_find_map_kind(
         Some(AbiKind::Unit) | None => return Ok(None),
         Some(_) => (),
     }
-    emit_loop(cx, source, flavor, |cx, src| {
-        let sites = emit::loop_body(cx, body);
+    emit_loop(cx, source, body, flavor, LocalKind::Value, |cx, src, sites| {
         let ((disc, payload), flags) =
-            scaffold::emit_find_map_loop(cx, src, &elems, &sites, |cx| {
+            scaffold::emit_find_map_loop(cx, src, &elems, sites, |cx| {
                 let value = emit::emit_owned_value_operand_node(cx, body)?;
                 Ok((value.disc, value.payload))
             })?;
@@ -646,25 +987,34 @@ pub(crate) fn emit_fold_kind(
     }
     let sites = emit::loop_body(cx, body);
     if let Some((names, prims)) = unpackable_acc(cx, &acc_type, acc, body) {
-        return emit_fold(cx, source, flavor, &sites, |cx, src| {
-            scaffold::emit_fold_fields_loop(
-                cx,
-                src,
-                &prims,
-                &acc.name,
-                &names,
-                &elems,
-                &sites,
-                emit::node_composite_source(init),
-                |cx| init.emit_clif(cx),
-                |cx| {
-                    let NodeView::Tuple(t) = body.view() else {
-                        unreachable!("unpackable_acc took a tuple literal")
-                    };
-                    t.n.iter().map(|f| f.emit_clif(cx)).collect()
-                },
-            )
-        });
+        return emit_fold(
+            cx,
+            source,
+            body,
+            init,
+            flavor,
+            &sites,
+            LocalKind::Composite,
+            |cx, src| {
+                scaffold::emit_fold_fields_loop(
+                    cx,
+                    src,
+                    &prims,
+                    &acc.name,
+                    &names,
+                    &elems,
+                    &sites,
+                    emit::node_composite_source(init),
+                    |cx| init.emit_clif(cx),
+                    |cx| {
+                        let NodeView::Tuple(t) = body.view() else {
+                            unreachable!("unpackable_acc took a tuple literal")
+                        };
+                        t.n.iter().map(|f| f.emit_clif(cx)).collect()
+                    },
+                )
+            },
+        );
     }
     let acc_leaves;
     let acc_shape = match kernel_abi::abi_kind(&acc_type) {
@@ -709,7 +1059,7 @@ pub(crate) fn emit_fold_kind(
             Ok((n.emit_clif(cx)?, CompositeSource::Owned))
         }
     };
-    emit_fold(cx, source, flavor, &sites, |cx, src| {
+    emit_fold(cx, source, body, init, flavor, &sites, acc_kind, |cx, src| {
         scaffold::emit_fold_loop(
             cx,
             src,

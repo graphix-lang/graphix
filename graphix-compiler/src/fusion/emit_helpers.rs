@@ -20,7 +20,8 @@ use crate::{
     fusion::{
         emit::ConstructSite,
         kernel_abi::{
-            ActivationLayout, KEY_FREE, KEY_LIVE, KEY_SPENT, KEY_STRIDE, SiteLeaf,
+            ActivationLayout, KEY_FREE, KEY_LIVE, KEY_SPENT, KEY_STRIDE,
+            LOOP_CACHE_STRIDE, SiteLeaf,
         },
     },
     node::{
@@ -1722,6 +1723,94 @@ fn graphix_keyed_commit(k_word: *mut u64) {
 fn graphix_walk_drop(walked: *mut Walked) {
     assert!(!walked.is_null(), "graphix_walk_drop: null — JIT codegen bug");
     drop(unsafe { Box::from_raw(walked) })
+}
+
+/// Check a loop's result cache word for a hit on invocation `run_gen` with
+/// capture bottom-mask `taint_mask`. `run_gen == 0` disables caching (e.g.
+/// under a tail-loop caller whose iterations share a site block). On a hit,
+/// advances `last_gen = run_gen` and returns the pointer to
+/// `[KEY_LIVE, disc, payload, last_gen, taint_mask]`; otherwise returns null.
+fn graphix_loop_cache_hit(
+    word: *mut u64,
+    run_gen: u64,
+    taint_mask: u64,
+) -> *const u64 {
+    if run_gen == 0 {
+        return std::ptr::null();
+    }
+    let p = unsafe { *word };
+    if p == 0 {
+        return std::ptr::null();
+    }
+    let v = unsafe { &mut *(p as *mut Vec<u64>) };
+    if v.len() >= LOOP_CACHE_STRIDE as usize
+        && v[0] == KEY_LIVE
+        && v[3] == run_gen.wrapping_sub(1)
+        && v[4] == taint_mask
+    {
+        v[3] = run_gen;
+        v.as_ptr()
+    } else {
+        std::ptr::null()
+    }
+}
+
+/// Store a cloned copy of `(disc, payload)` in a loop's result cache word
+/// for invocation `run_gen` and capture bottom-mask `taint_mask`, dropping
+/// any prior cached value. `run_gen == 0` disables caching and clears any
+/// prior entry without allocating.
+fn graphix_loop_cache_store(
+    word: *mut u64,
+    disc: u64,
+    payload: u64,
+    run_gen: u64,
+    taint_mask: u64,
+) {
+    if run_gen == 0 {
+        unsafe { graphix_loop_cache_clear(word) };
+        return;
+    }
+    let slot = unsafe { &mut *word };
+    let v = if *slot == 0 {
+        let b = Box::new(vec![0u64; LOOP_CACHE_STRIDE as usize]);
+        *slot = Box::into_raw(b) as u64;
+        unsafe { &mut *(*slot as *mut Vec<u64>) }
+    } else {
+        let v = unsafe { &mut *(*slot as *mut Vec<u64>) };
+        if v[0] == KEY_LIVE {
+            drop(unsafe { TagValue::from_raw(v[1], v[2]) }.value());
+            v[0] = KEY_FREE;
+        }
+        v
+    };
+    let owned = unsafe {
+        let borrowed = TagValue::from_raw(disc, payload);
+        let cloned = borrowed.value_cloned();
+        std::mem::forget(borrowed);
+        cloned
+    };
+    let [clean_disc, c_payload] = crate::tval::value_words(&owned);
+    std::mem::forget(owned);
+    v[0] = KEY_LIVE;
+    v[1] = clean_disc | (disc & crate::tval::TAG_MASK);
+    v[2] = c_payload;
+    v[3] = run_gen;
+    v[4] = taint_mask;
+}
+
+/// Invalidate a loop's result cache word and drop any cached value.
+fn graphix_loop_cache_clear(word: *mut u64) {
+    let p = unsafe { *word };
+    if p != 0 {
+        let v = unsafe { &mut *(p as *mut Vec<u64>) };
+        if v.len() >= LOOP_CACHE_STRIDE as usize {
+            if v[0] == KEY_LIVE {
+                drop(unsafe { TagValue::from_raw(v[1], v[2]) }.value());
+                v[0] = KEY_FREE;
+            }
+            v[3] = 0;
+        }
+    }
 }
 
 /// A cursor into `walked` whose first step stands on slot `lo`; the
