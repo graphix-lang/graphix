@@ -18,6 +18,7 @@ use super::{
 use crate::{
     BindId, BuiltinBindInfo, CompileCtx, DefAssertion, ExecCtx, ExecState, LambdaId,
     LambdaInstanceId, Node, Saved, Scope,
+    analysis::BindReads,
     env::Env,
     expr::ExprId,
     image,
@@ -34,7 +35,7 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 const MAGIC: &[u8; 4] = b"GXIM";
 
 /// The registration image's format; a cache key includes it.
-pub const REGISTRATION_FORMAT: u8 = 113;
+pub const REGISTRATION_FORMAT: u8 = 114;
 
 /// `PackError::Application` payload: the session holds state the
 /// image cannot carry (a pending settle, an open gate or resolving
@@ -95,6 +96,7 @@ struct Tables<'a> {
     fn_forward_resolutions: Vec<(BindId, LambdaId)>,
     connect_targets: Vec<BindId>,
     batch_connect_targets: Vec<BindId>,
+    bind_reads: Vec<(BindId, BindReads)>,
     tags: Vec<ArcStr>,
     /// The definition assertions a later compile or run-time bind still
     /// checks.
@@ -129,6 +131,9 @@ impl<'a> Tables<'a> {
         let mut batch_connect_targets: Vec<_> =
             ctx.batch_connect_targets.iter().copied().collect();
         batch_connect_targets.sort();
+        let mut bind_reads: Vec<_> =
+            ctx.bind_reads.lock().iter().map(|(b, r)| (*b, r.clone())).collect();
+        bind_reads.sort_by_key(|(b, _)| *b);
         let mut tags: Vec<_> = ctx.tags.iter().cloned().collect();
         tags.sort();
         let def_assertions = ctx.def_assertions.lock().clone();
@@ -139,6 +144,7 @@ impl<'a> Tables<'a> {
             fn_forward_resolutions,
             connect_targets,
             batch_connect_targets,
+            bind_reads,
             tags,
             def_assertions,
         })
@@ -154,6 +160,7 @@ impl<'a> Tables<'a> {
         self.fn_forward_resolutions.encode(buf)?;
         self.connect_targets.encode(buf)?;
         self.batch_connect_targets.encode(buf)?;
+        self.bind_reads.encode(buf)?;
         self.tags.encode(buf)?;
         self.def_assertions.encode(buf)
     }
@@ -192,6 +199,7 @@ fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackE
     ctx.fn_forward_resolutions.extend(<Vec<(BindId, LambdaId)> as Pack>::decode(buf)?);
     ctx.connect_targets.extend(<Vec<BindId> as Pack>::decode(buf)?);
     ctx.batch_connect_targets.extend(<Vec<BindId> as Pack>::decode(buf)?);
+    ctx.bind_reads.lock().extend(<Vec<(BindId, BindReads)> as Pack>::decode(buf)?);
     ctx.tags.extend(<Vec<ArcStr> as Pack>::decode(buf)?);
     ctx.def_assertions.lock().extend(<Vec<DefAssertion> as Pack>::decode(buf)?);
     Ok(())

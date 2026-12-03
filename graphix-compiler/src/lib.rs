@@ -1628,6 +1628,11 @@ pub struct CompileCtx {
     /// refused ([`Self::mark_connect_target`]). Its holders keep their
     /// holds ([`StaticHold`]); `Bind::delete` forgets its ids.
     pub(crate) static_callees: Arc<StaticCallees>,
+    /// Direct reads of unwritten `let` initializers (static callees included),
+    /// recorded by analysis so `seq`/`seqq` planning closes reads transitively
+    /// across compile batches and dynamic closures. `forget_binding` removes
+    /// deleted ids.
+    pub(crate) bind_reads: Arc<Mutex<nohash::IntMap<BindId, analysis::BindReads>>>,
     /// The lets each block being compiled writes, by statement and name.
     pub(crate) written: node::BlockWrites,
     /// Per block being compiled that declares types, innermost last: its
@@ -1841,6 +1846,7 @@ impl CompileCtx {
             batch_connect_targets: self.batch_connect_targets.fork(),
             connect_targets: self.connect_targets.fork(),
             static_callees: self.static_callees.clone(),
+            bind_reads: self.bind_reads.clone(),
             written: self.written.fork(),
             block_typedefs: self.block_typedefs.clone(),
             declared_returns: AHashSet::new(),
@@ -1893,6 +1899,7 @@ impl CompileCtx {
             batch_connect_targets,
             connect_targets,
             static_callees: _,
+            bind_reads: _,
             written: _,
             block_typedefs: _,
             declared_returns: _,
@@ -2204,6 +2211,7 @@ impl ExecState {
                 batch_connect_targets: TrackedSet::default(),
                 connect_targets: TrackedSet::default(),
                 static_callees: Arc::new(StaticCallees::default()),
+                bind_reads: Arc::new(Mutex::new(nohash::IntMap::default())),
                 written: node::BlockWrites::default(),
                 block_typedefs: Vec::new(),
                 declared_returns: AHashSet::new(),
@@ -2403,6 +2411,7 @@ impl<'a> ExecCtx<'a> {
             self.rt.store_own(id)
         }
         self.static_callees.forget(id);
+        self.bind_reads.lock().remove(&id);
         self.connect_targets.remove(&id);
         self.batch_connect_targets.remove(&id);
     }
@@ -4010,6 +4019,7 @@ pub struct Saved {
     fn_forward_resolutions: TrackedMap<BindId, LambdaId>,
     connect_targets: TrackedSet<BindId>,
     batch_connect_targets: TrackedSet<BindId>,
+    bind_reads: nohash::IntMap<BindId, analysis::BindReads>,
     tags: TrackedSet<ArcStr>,
 }
 
@@ -4029,6 +4039,7 @@ impl Saved {
             batch_connect_targets,
             connect_targets,
             static_callees: _,
+            bind_reads,
             written: _,
             block_typedefs: _,
             declared_returns: _,
@@ -4064,6 +4075,7 @@ impl Saved {
             fn_forward_resolutions: fn_forward_resolutions.clone(),
             connect_targets: connect_targets.clone(),
             batch_connect_targets: batch_connect_targets.clone(),
+            bind_reads: bind_reads.lock().clone(),
             tags: tags.clone(),
         }
     }
@@ -4077,6 +4089,7 @@ impl Saved {
             fn_forward_resolutions,
             connect_targets,
             batch_connect_targets,
+            bind_reads,
             tags,
         } = self;
         ctx.env = env;
@@ -4086,6 +4099,7 @@ impl Saved {
         ctx.fn_forward_resolutions = fn_forward_resolutions;
         ctx.connect_targets = connect_targets;
         ctx.batch_connect_targets = batch_connect_targets;
+        *ctx.bind_reads.lock() = bind_reads;
         ctx.tags = tags;
     }
 }

@@ -1,13 +1,17 @@
 use crate::TEST_REGISTER;
 use anyhow::Result;
-use arcstr::literal;
+use arcstr::{ArcStr, literal};
 use graphix_compiler::{
     Apply, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue,
-    expr::ExprId, image::ImageBuf, node::coretraits, rt::GXEvent, typ::FnType,
+    expr::{ExprId, Load},
+    image::ImageBuf,
+    node::coretraits,
+    rt::{GXEvent, RegistrationImage},
+    typ::FnType,
 };
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, TestCtx, config, is, prints, refused},
+    testing::{self, FuseExpect, TestCtx, config, is, prints, refused},
 };
 use netidx::publisher::Value;
 use netidx_core::pack::PackError;
@@ -15,7 +19,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 // A shared cell across nested call arguments cannot widen after an earlier argument
 // commits it to a narrower type.
@@ -2453,3 +2457,268 @@ run!(
     refused("missing match cases");
     FuseExpect::None
 );
+
+// Seq step reads close transitively over initializers of unwritten bindings
+// (including static callees), and seqq captures whose closure meets a machine's
+// writes become live.
+
+run!(
+    seq_derived_read_sees_own_write,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 12 => n + 1, _ => never() };
+    let go = select step { 2 => step, _ => never() };
+    let a = 0;
+    let f = || a * 2;
+    let b = f();
+    let c = b + 1;
+    seq go { a <- 5; let d = c; let g = a; [d, g, c] }
+}"#,
+    prints("[i64:11, i64:5, i64:11]")
+);
+
+run!(
+    seq_until_derived_binding_completes,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 12 => n + 1, _ => never() };
+    let go = select step { 2 => step, _ => never() };
+    let busy = true;
+    let idle = !busy;
+    let a = seq go { busy <- false; until !busy; 1 };
+    let b = seq go { busy <- false; until idle; 2 };
+    let av = 0;
+    av <- a;
+    let bv = 0;
+    bv <- b;
+    select step { 12 => (av, bv), _ => never() }
+}"#,
+    prints("[i64:1, i64:2]")
+);
+
+run!(
+    seqq_derived_capture_live_on_write,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 12 => n + 1, _ => never() };
+    let go = select step { 1 => step, _ => never() };
+    let nxt = step >= 5;
+    let a = 0;
+    let b = a * 2;
+    seqq go { a <- 5; until live(nxt); let d = b; let g = a; [d, g] }
+}"#,
+    prints("[i64:10, i64:5]")
+);
+
+// Pure core-trait hooks write nothing, and untraced dynamic calls only taint
+// seqq captures whose read closure reaches a binding written by some lambda.
+
+run!(
+    seqq_dynamic_struct_call_keeps_captures,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let go = select step { 1 | 2 => step, _ => never() };
+    let x = step * 10;
+    let ready = step >= 8;
+    let h = {f: |a: i64| a + 1};
+    let out = seqq go {
+        until live(ready);
+        let c = h.f(0);
+        [go, c, x]
+    };
+    array::group(out, |n, _| n == 2)
+}"#,
+    prints("[[i64:1, i64:1, i64:10], [i64:2, i64:1, i64:20]]")
+);
+
+run!(
+    seqq_select_callee_keeps_top_level_written_captures,
+    r#"{
+    let b = true;
+    let g = select b { true => |x: i64| x + 1, false => |x: i64| x + 2 };
+    let step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let go = select step { 1 | 2 | 3 => step, _ => never() };
+    let k = 0;
+    k <- go ~ k + 10;
+    let ready = step >= 8;
+    let out = seqq go {
+        until live(ready);
+        let a = g(go);
+        (a, k)
+    };
+    array::group(out, |n, _| n == 3)
+}"#,
+    prints("[[i64:2, i64:0], [i64:3, i64:10], [i64:4, i64:20]]")
+);
+
+run!(
+    seqq_pure_display_hook_keeps_captures_even_with_lambda_writer,
+    r#"{
+    type W = Abstract<i64>;
+    impl Display for W { let fmt = |w| "W" };
+    let step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let go = select step { 1 | 2 => step, _ => never() };
+    let x = 0;
+    x <- go ~ x + 10;
+    let unused_writer = |v: i64| { x <- v; 0 };
+    let ready = step >= 8;
+    let out = seqq go {
+        until live(ready);
+        let c = "[W(go)]";
+        (c, go, x)
+    };
+    let _ = unused_writer;
+    array::group(out, |n, _| n == 2)
+}"#,
+    prints("[[\"W\", i64:1, i64:0], [\"W\", i64:2, i64:10]]")
+);
+
+run!(
+    seqq_dynamic_call_taints_only_lambda_written_captures,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let go = select step { 1 | 2 => step, _ => never() };
+    let a = 0;
+    let derived = a * 2;
+    let z = 0;
+    z <- go ~ z + 10;
+    let writer = |v: i64| { a <- v; v };
+    let h = {f: writer};
+    let ready = step >= 8;
+    let out = seqq go {
+        until live(ready);
+        let _ = h.f(go * 5);
+        [derived, z]
+    };
+    array::group(out, |n, _| n == 2)
+}"#,
+    prints("[[i64:10, i64:0], [i64:20, i64:10]]")
+);
+
+run!(
+    seq_step_local_bind_not_expanded_after_sleep,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 12 => n + 1, _ => never() };
+    let go = select step { 1 => step, _ => never() };
+    let a = 1;
+    let r_snap = seq go { let snap = a * 2; a <- 5; (snap, step) };
+    let a2 = 1;
+    let r_lit = seq go { let snap = 2; a2 <- 5; (snap, step) };
+    (r_snap, r_lit)
+}"#,
+    prints("[[i64:2, i64:2], [i64:2, i64:2]]")
+);
+
+run!(
+    seqq_dynamic_call_does_not_leak_seq_local_into_outer_write,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let go = select step { 1 | 2 => step, _ => never() };
+    let a = 0;
+    let z = 0;
+    z <- go ~ z + 10;
+    let writer = |v: i64| {
+        let _ = seq v { let a = 1; a };
+        a <- v;
+        v
+    };
+    let h = {f: writer};
+    let ready = step >= 8;
+    let out = seqq go {
+        until live(ready);
+        let _ = h.f(go * 5);
+        [a, z]
+    };
+    array::group(out, |n, _| n == 2)
+}"#,
+    prints("[[i64:5, i64:0], [i64:10, i64:10]]")
+);
+
+#[tokio::test]
+async fn bind_reads_survives_warm_image_round_trip() -> Result<()> {
+    let prog = r#"
+let step = 0;
+step <- select step { n if n < 12 => n + 1, _ => never() };
+let a = 0;
+let b = a * 2;
+let run_seq = |g: i64| seq g { a <- 5; let d = b; [d, a] };
+let fv: fn(g: i64) -> Array<i64> = never();
+fv <- select step { 2 => step ~ run_seq, _ => never() };
+let go = select step { 3 => step, _ => never() };
+fv(go)
+"#;
+    let (reg_tx, _reg_rx) = oneshot::channel();
+    let (prog_tx, prog_rx) = oneshot::channel();
+    let (tx, mut cold_rx) = mpsc::channel(32);
+    let cold = TestCtx::start(
+        config(tx, TEST_REGISTER, vec![], |_| {})?
+            .registration(RegistrationImage::save(reg_tx))
+            .program(Load::Text(ArcStr::from(prog)))
+            .program_image(prog_tx),
+    )
+    .await?;
+    let _cold_prog = cold.rt.program().await?.expect("cold program");
+    let image = prog_rx.await??.image;
+    let (tx, mut warm_rx) = mpsc::channel(32);
+    let warm = TestCtx::start(
+        config(tx, TEST_REGISTER, vec![], |_| {})?
+            .registration(RegistrationImage::load(image)),
+    )
+    .await?;
+    assert!(warm.rt.env_stats().await?.restored);
+    let _warm_prog = warm.rt.program().await?.expect("warm program");
+    async fn settle_last(
+        rt: &graphix_compiler::rt::GXHandle,
+        rx: &mut mpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>,
+    ) -> Result<Value> {
+        let mut last = None;
+        let mut take = |mut batch: poolshark::global::GPooled<Vec<GXEvent>>| {
+            for ev in batch.drain(..) {
+                if let GXEvent::Updated(_, v) = ev {
+                    last = Some(testing::data(v));
+                }
+            }
+        };
+        let settled = tokio::time::timeout(testing::HANG_GUARD, rt.wait_settled());
+        tokio::pin!(settled);
+        loop {
+            tokio::select! {
+                r = &mut settled => {
+                    r??;
+                    break;
+                }
+                batch = rx.recv() => match batch {
+                    None => break,
+                    Some(batch) => take(batch),
+                },
+            }
+        }
+        while let Ok(batch) = rx.try_recv() {
+            take(batch);
+        }
+        Ok(last.expect("settled root value"))
+    }
+    let cold_v = settle_last(&cold.rt, &mut cold_rx).await?;
+    let warm_v = settle_last(&warm.rt, &mut warm_rx).await?;
+    assert_eq!(cold_v.to_string(), "[i64:10, i64:5]");
+    assert_eq!(warm_v.to_string(), "[i64:10, i64:5]");
+
+    let followup = literal!("let go2 = 1; seq go2 { a <- 7; let d2 = b; [d2, a] }");
+    let c2 = cold.rt.compile(followup.clone()).await?;
+    let w2 = warm.rt.compile(followup).await?;
+    let cv2 =
+        testing::next_update(&cold.rt, &mut cold_rx, c2.exprs.last().unwrap().id).await?;
+    let wv2 =
+        testing::next_update(&warm.rt, &mut warm_rx, w2.exprs.last().unwrap().id).await?;
+    assert_eq!(cv2.to_string(), "[i64:14, i64:7]");
+    assert_eq!(wv2.to_string(), "[i64:14, i64:7]");
+    cold.shutdown().await;
+    warm.shutdown().await;
+    Ok(())
+}

@@ -16,11 +16,12 @@ use crate::{
     env::Env,
     expr::{
         At, BinOp, CatchRole, Expr, ExprKind, LambdaBody, ModPath, ModuleKind, NOP,
-        StructurePattern,
+        SeqKind, SeqTrigger, StructurePattern,
     },
     fusion::{self, lowering},
     node::{
         Runs,
+        bind::Bind,
         callsite::{ArgKey, CallSite, lambda_literal},
         collection::{CollectionIntrinsic, Flavor, MapQBase},
         fork_control::{ForkControl, ForkKind},
@@ -32,19 +33,59 @@ use crate::{
     profile::{self, Phase},
     typ::{FnType, Type},
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use compact_str::{CompactString, format_compact};
 use netidx_core::{
-    pack::{Pack, PackError},
+    pack::{Pack, PackError, decode_varint, encode_varint, varint_len},
     path::Path,
 };
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{cell::OnceCell, collections::hash_map::Entry, ptr, sync::atomic::Ordering};
+
+/// Direct reads of an unwritten `let`'s initializer (including its static
+/// callees), kept on [`CompileCtx`] for transitive read closure in `seq`
+/// and `seqq` planning.
+#[derive(Clone, Default)]
+pub(crate) struct BindReads {
+    all: bool,
+    refs: bool,
+    ids: Box<[BindId]>,
+}
+
+impl Pack for BindReads {
+    fn encoded_len(&self) -> usize {
+        1 + varint_len(self.ids.len() as u64)
+            + self.ids.iter().map(|id| id.encoded_len()).sum::<usize>()
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        let bits = self.all as u8 | (self.refs as u8) << 1;
+        buf.put_u8(bits);
+        encode_varint(self.ids.len() as u64, buf);
+        for id in self.ids.iter() {
+            id.encode(buf)?;
+        }
+        Ok(())
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        let bits = u8::decode(buf)?;
+        if bits > 3 {
+            return Err(PackError::InvalidFormat);
+        }
+        let n = decode_varint(buf)? as usize;
+        let mut ids = Vec::with_capacity(crate::image::prealloc(n));
+        for _ in 0..n {
+            ids.push(BindId::decode(buf)?);
+        }
+        Ok(Self { all: bits & 1 != 0, refs: bits & 2 != 0, ids: ids.into_boxed_slice() })
+    }
+}
 
 struct StaticEdge<'a> {
     caller: Option<LambdaInstanceId>,
@@ -88,6 +129,9 @@ struct StaticCallGraph<'a> {
     captures: LPooled<
         AHashMap<(crate::expr::ExprId, Holder), SmallVec<[(BindId, &'a SeqCapture); 4]>>,
     >,
+    /// `let` bindings met (excluding `SeqCapture` and bare `Lambda` literals),
+    /// for recording unwritten bindings' initializer reads.
+    binds: LPooled<Vec<&'a Bind>>,
 }
 
 impl<'a> StaticCallGraph<'a> {
@@ -103,6 +147,7 @@ impl<'a> StaticCallGraph<'a> {
             parallels: LPooled::take(),
             forks: LPooled::take(),
             captures: LPooled::take(),
+            binds: LPooled::take(),
         }
     }
 
@@ -184,14 +229,18 @@ fn walk_static_graph<'a>(
                     return graph.parallels.push(f);
                 }
                 NodeView::Bind(b) => {
-                    if let NodeView::SeqCapture(c) = b.node.view()
-                        && let Some(id) = b.pattern.single_bind_id()
-                    {
-                        graph
-                            .captures
-                            .entry((c.machine, caller))
-                            .or_default()
-                            .push((id, c))
+                    match b.node.view() {
+                        NodeView::SeqCapture(c) => {
+                            if let Some(id) = b.pattern.single_bind_id() {
+                                graph
+                                    .captures
+                                    .entry((c.machine, caller))
+                                    .or_default()
+                                    .push((id, c));
+                            }
+                        }
+                        NodeView::Lambda(_) => (),
+                        _ => graph.binds.push(b),
                     }
                     return;
                 }
@@ -458,6 +507,7 @@ pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     let graph = collect_static_graph(root, None);
     let facts = infer_effects(&graph, ctx);
     mark_recursion(&graph, &facts, ctx);
+    record_bind_reads(&graph, ctx);
     plan_machines(&graph, ctx);
     plan_forks(&graph, ctx);
     for f in graph.parallels.iter() {
@@ -579,6 +629,7 @@ pub(crate) fn analyze_bound_callee(
     }
     let facts = infer_effects(&graph, ctx);
     mark_recursion(&graph, &facts, ctx);
+    record_bind_reads(&graph, ctx);
     plan_machines(&graph, ctx);
     plan_forks(&graph, ctx);
     let parallels =
@@ -1170,7 +1221,7 @@ fn builtin_access(cs: &CallSite, ctx: &CompileCtx, detail: Detail, s: &mut Summa
             continue;
         }
         let Some(def) = handed_def(n, ctx) else {
-            s.opaque();
+            s.dynamic_call();
             return;
         };
         let inst = n.typ().with_deref(|t| match t {
@@ -1179,7 +1230,7 @@ fn builtin_access(cs: &CallSite, ctx: &CompileCtx, detail: Detail, s: &mut Summa
         });
         let cb_ft = inst.as_deref().unwrap_or(&def.typ);
         if cb_ft.rtype.reaches_out(env) || def.typ.rtype.reaches_out(env) {
-            s.opaque();
+            s.dynamic_call();
             return;
         }
         summarize_def(def, Some(cb_ft), false, false, ctx, detail, &mut seen, s);
@@ -1244,15 +1295,17 @@ fn summarize_def(
     seen.insert(def.id, prev | bits);
     match &def.origin {
         DefOrigin::Runtime | DefOrigin::Source { body: DefBody::Collection(_), .. } => {
-            s.opaque();
+            s.dynamic_call();
         }
         DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
             s.ordered |= ctx.builtin_ordered(bname);
             let reaches = ft.rtype.reaches_out(env)
                 || ft.args.iter().any(|a| formal_reaches(ft, &a.typ, env))
                 || ft.vargs.as_ref().is_some_and(|t| formal_reaches(ft, t, env));
-            if reaches || may_abstract {
-                s.opaque();
+            if reaches {
+                s.dynamic_call();
+            } else if may_abstract {
+                s.hook_reads();
             }
         }
         DefOrigin::Source { body: DefBody::Expr(body), .. } => {
@@ -1278,7 +1331,7 @@ fn summarize_def(
             }
             walker.walk(body, &mut locals, s);
             if walker.saw_hook_op && walker.may_abstract {
-                s.opaque();
+                s.hook_reads();
             }
             if walker.saw_eq_op && walker.may_ref {
                 s.reads.refs = true;
@@ -1318,7 +1371,7 @@ impl DefWalker<'_> {
             | Fresh(_)
             | SeqAwait(_)
             | SeqMachine(_)
-            | SeqCapture(_) => s.opaque(),
+            | SeqCapture(_) => s.dynamic_call(),
             Ref { name } => self.read_name(name, locals, s, true),
             Connect { name, value, deref, .. } => {
                 self.walk(value, locals, s);
@@ -1473,7 +1526,7 @@ impl DefWalker<'_> {
         s: &mut Summary,
     ) {
         match &lam.body {
-            LambdaBody::Builtin(_) => s.opaque(),
+            LambdaBody::Builtin(_) => s.dynamic_call(),
             LambdaBody::Expr(lbody) => {
                 let mark = locals.len();
                 for arg in lam.args.iter() {
@@ -1514,10 +1567,10 @@ impl DefWalker<'_> {
         }
         match &f.kind {
             ExprKind::Lambda(lam) => self.walk_inline_lambda(lam, locals, s),
-            ExprKind::Builtin(_) => s.opaque(),
+            ExprKind::Builtin(_) => s.dynamic_call(),
             ExprKind::Ref { name } if !is_local_name(name, locals) => {
                 let Ok(Some((_, bind))) = self.env.lookup_bind(&self.scope, name) else {
-                    s.opaque();
+                    s.dynamic_call();
                     return;
                 };
                 if self.detail == Detail::Ids {
@@ -1526,7 +1579,7 @@ impl DefWalker<'_> {
                 if self.ctx.env.trait_methods.contains_key(&bind.id)
                     || self.ctx.var_written(bind.id)
                 {
-                    s.opaque();
+                    s.dynamic_call();
                     return;
                 }
                 let callee = self
@@ -1541,7 +1594,7 @@ impl DefWalker<'_> {
                             .and_then(|lid| lambda_def(self.ctx, *lid))
                     });
                 let Some(callee) = callee else {
-                    s.opaque();
+                    s.dynamic_call();
                     return;
                 };
                 let env = &self.ctx.env;
@@ -1557,7 +1610,7 @@ impl DefWalker<'_> {
                     self.may_ref = true;
                 }
                 match &callee.origin {
-                    DefOrigin::Runtime => s.opaque(),
+                    DefOrigin::Runtime => s.dynamic_call(),
                     DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
                         s.ordered |= self.ctx.builtin_ordered(bname);
                         let reaches =
@@ -1573,8 +1626,10 @@ impl DefWalker<'_> {
                             t.holds_abstract(env)
                                 || (t.holds_unknown(env) && self.may_abstract)
                         });
-                        if reaches || hooks {
-                            s.opaque();
+                        if reaches {
+                            s.dynamic_call();
+                        } else if hooks {
+                            s.hook_reads();
                         }
                     }
                     DefOrigin::Source { body: DefBody::Expr(_), .. } => {
@@ -1699,10 +1754,10 @@ impl DefWalker<'_> {
                                             self.seen,
                                             s,
                                         ),
-                                        None => s.opaque(),
+                                        None => s.dynamic_call(),
                                     }
                                 }
-                                _ => s.opaque(),
+                                _ => s.dynamic_call(),
                             }
                         }
                     }
@@ -1710,7 +1765,7 @@ impl DefWalker<'_> {
             }
             _ => {
                 self.walk(f, locals, s);
-                s.opaque();
+                s.dynamic_call();
             }
         }
     }
@@ -1977,28 +2032,25 @@ fn arm_sleeps(ctx: &CompileCtx, node: &Node, sleeps: &mut bool) {
     });
 }
 
-/// Variables named by id, those some reference points to (`refs`), or
-/// every variable (`all`) (`design/dependency_summaries.md` §2).
+/// Variables named by id, those some reference points to (`refs`), those
+/// written by an untraced dynamic call (`dynamic`, tainting only bindings
+/// written by some lambda), or every variable (`all`)
+/// (`design/dependency_summaries.md` §2).
 #[derive(Default)]
 struct Vars {
     all: bool,
     refs: bool,
+    dynamic: bool,
     ids: LPooled<IntSet<BindId>>,
 }
 
 impl Vars {
     fn is_empty(&self) -> bool {
-        !self.all && !self.refs && self.ids.is_empty()
+        !self.all && !self.refs && !self.dynamic && self.ids.is_empty()
     }
 
     fn unknown(&self) -> bool {
         self.all || self.refs
-    }
-
-    /// Whether `id` may be among these; a reference's target is not
-    /// counted, a `seqq` capture of it keeping its queued value.
-    fn names(&self, id: &BindId) -> bool {
-        self.all || self.ids.contains(id)
     }
 
     /// Add `other`; whether anything was added.
@@ -2013,9 +2065,11 @@ impl Vars {
         }
         let refs = !self.refs && other.refs;
         self.refs |= other.refs;
+        let dyn_ = !self.dynamic && other.dynamic;
+        self.dynamic |= other.dynamic;
         let n = self.ids.len();
         self.ids.extend(other.ids.iter().copied());
-        refs || self.ids.len() != n
+        refs || dyn_ || self.ids.len() != n
     }
 
     /// Where `self` and `other` meet: `Some(None)` when either is a
@@ -2071,6 +2125,23 @@ impl Summary {
     fn opaque(&mut self) {
         self.reads.all = true;
         self.writes.all = true;
+        self.ordered = true;
+        self.makes_refs = true;
+    }
+
+    /// A `#[pure]` core-trait hook (`Eq`, `Ord`, `Display`) writes nothing
+    /// and performs no ordered effects, so it only marks reads unknown.
+    fn hook_reads(&mut self) {
+        self.reads.all = true;
+    }
+
+    /// An untraced dynamic call may read anything, write through a reference
+    /// or to a binding written by some lambda, run ordered effects, or make
+    /// references.
+    fn dynamic_call(&mut self) {
+        self.reads.all = true;
+        self.writes.refs = true;
+        self.writes.dynamic = true;
         self.ordered = true;
         self.makes_refs = true;
     }
@@ -2231,24 +2302,6 @@ fn own_access(
     let ids = detail == Detail::Ids;
     match x.view() {
         NodeView::ByRef(_) => s.makes_refs = true,
-        // CR claude for claude: [bug/high] A read is summarized as its own id, so a seq
-        // step that reads a binding derived from a variable the step before wrote is
-        // planned into the cycle of the write and reads the value from before it. `let
-        // b = a * 2; seq go { a <- 5; let d = b; let g = a; [d, g, b] }` answers [0, 5,
-        // 10]; `busy <- false; until idle` over `let idle = !busy` stalls for good
-        // while `until !busy` completes; under seqq the derived read stays the enqueue
-        // snapshot for the whole run. The same value read through a function (`|| a *
-        // 2`) sees the write, and the book says a run sees its own effects. Fix: close
-        // a step's reads over the initializers of the unwritten bindings it names
-        // (transitively, through their static callees), and make a seqq capture whose
-        // closure meets the machine's writes live; or rule the narrower reading and say
-        // so in the book and the skill. probe:
-        // design/review-2026-11-16/repro/x-seq-sampling-derived-read-misses-own-write.gx
-        // and x-seq-sampling-until-derived-stalls.gx (x-seq-sampling-02)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q4.1a): close `seq` step reads
-        // transitively over initializers of unwritten bindings (and their static
-        // callees), and make any `seqq` capture whose closure meets the machine's writes
-        // live.
         NodeView::Ref(r) => {
             if ids {
                 s.reads.ids.insert(r.id);
@@ -2258,7 +2311,7 @@ fn own_access(
         // that `fusion::for_each_child` omits
         NodeView::FusedKernel(k) => {
             if k.facts().hooks {
-                s.opaque()
+                s.hook_reads()
             }
             if ids {
                 for f in k.feeders() {
@@ -2282,10 +2335,6 @@ fn own_access(
         }
         NodeView::Deref(_) => s.reads.refs = true,
         NodeView::Module(m) if is_dynamic_module(m) => s.opaque(),
-        // a comparison, print, map operation, or builtin over an abstract
-        // value runs its core-trait impl, whose reads no summary holds
-        _ if runs_hooks(x, ctx) => s.opaque(),
-        _ if compares_places(x, &ctx.env) => s.reads.refs = true,
         NodeView::CallSite(cs) => {
             if let Some(t) = cs.static_target()
                 && graph.instances.contains_key(&t.instance)
@@ -2308,7 +2357,7 @@ fn own_access(
                 }
                 Some(ApplyView::Opaque) => {
                     s.ordered = true;
-                    return s.opaque();
+                    return s.dynamic_call();
                 }
                 Some(ApplyView::BuiltIn(name))
                     if current
@@ -2319,7 +2368,12 @@ fn own_access(
                 {
                     s.ordered |= ctx.builtin_ordered(name);
                     builtin_access(cs, ctx, detail, s);
-                    if (s.reads.all || s.writes.all) && gxdbg_seqplan() {
+                    if cs.arg_nodes().any(|a| a.typ().holds_abstract(&ctx.env)) {
+                        s.hook_reads();
+                    }
+                    if (s.reads.all || s.writes.all || s.writes.dynamic)
+                        && gxdbg_seqplan()
+                    {
                         eprintln!("SEQPLAN   opaque builtin {}", cs.fnode().spec());
                     }
                     return;
@@ -2347,8 +2401,12 @@ fn own_access(
             }
             s.unbound |= cs.resolved_apply().is_none()
                 && (cs.static_target().is_some() || current || forwarded.is_some());
-            s.opaque()
+            s.dynamic_call()
         }
+        // a comparison, print, or map operation over an abstract value runs
+        // its `#[pure]` core-trait impl, whose reads no summary holds
+        _ if runs_hooks(x, ctx) => s.hook_reads(),
+        _ if compares_places(x, &ctx.env) => s.reads.refs = true,
         NodeView::Bind(_)
         | NodeView::Lambda(_)
         | NodeView::Block(_)
@@ -3273,12 +3331,386 @@ fn plan_runs(
     runs.drain(..).collect()
 }
 
+/// Record the direct reads of every unwritten `let` initializer met in `graph`
+/// (static callees included, excluding `seq` step `Bind`s whose steps sleep
+/// once passed) on [`CompileCtx::bind_reads`] so `seq` and `seqq` planning
+/// closes reads transitively across batches and dynamic closures.
+fn record_bind_reads(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
+    if graph.binds.is_empty() {
+        return;
+    }
+    let mut step_binds: LPooled<AddrSet> = LPooled::take();
+    for (m, _) in graph.machines.iter() {
+        for s in m.steps.iter() {
+            for n in s.nodes.iter() {
+                if let NodeView::Bind(b) = n.view() {
+                    step_binds.insert(b as *const Bind as usize);
+                }
+            }
+        }
+    }
+    let mut entries: LPooled<
+        Vec<(SmallVec<[BindId; 2]>, Summary, SmallVec<[LambdaInstanceId; 4]>)>,
+    > = LPooled::take();
+    let mut has_callees = false;
+    for b in graph.binds.iter() {
+        if step_binds.contains(&(*b as *const Bind as usize)) {
+            continue;
+        }
+        let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
+        b.pattern.ids(&mut |id| {
+            if !ctx.var_written(id) {
+                ids.push(id);
+            }
+        });
+        if ids.is_empty() {
+            continue;
+        }
+        let mut s = Summary::default();
+        let mut cs = SmallVec::new();
+        local_summary(&b.node, None, graph, ctx, Detail::Ids, &mut s, &mut cs);
+        if s.reads.is_empty() && cs.is_empty() {
+            continue;
+        }
+        has_callees |= !cs.is_empty();
+        entries.push((ids, s, cs));
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let sums = has_callees.then(|| {
+        instance_summaries(
+            graph,
+            ctx,
+            Detail::Ids,
+            entries.iter().flat_map(|(_, _, cs)| cs.iter().copied()),
+        )
+    });
+    let mut map = ctx.bind_reads.lock();
+    for (ids, mut s, cs) in entries.drain(..) {
+        if let Some(sums) = &sums {
+            for c in cs.iter() {
+                if let Some(csum) = sums.get(c) {
+                    s.reads.union(&csum.reads);
+                }
+            }
+        }
+        if s.reads.is_empty() {
+            continue;
+        }
+        for id in ids {
+            let mut dep_ids: LPooled<Vec<BindId>> = LPooled::take();
+            if !s.reads.all {
+                dep_ids.extend(s.reads.ids.iter().copied().filter(|d| *d != id));
+                dep_ids.sort_unstable();
+            }
+            if !s.reads.all && !s.reads.refs && dep_ids.is_empty() {
+                continue;
+            }
+            map.insert(
+                id,
+                BindReads {
+                    all: s.reads.all,
+                    refs: s.reads.refs,
+                    ids: dep_ids.drain(..).collect(),
+                },
+            );
+        }
+    }
+}
+
+/// Close `reads` transitively over the initializers of every unwritten binding
+/// it names (and interface-pair aliases of each reached binding).
+fn close_reads(
+    reads: &mut Vars,
+    bind_reads: &IntMap<BindId, BindReads>,
+    ctx: &CompileCtx,
+) {
+    if reads.all || reads.ids.is_empty() {
+        return;
+    }
+    let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
+    let mut stack: LPooled<Vec<BindId>> = reads.ids.iter().copied().collect();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        for alias in ctx.static_callees.variable(id) {
+            if alias != id {
+                reads.ids.insert(alias);
+                if !seen.contains(&alias) {
+                    stack.push(alias);
+                }
+            }
+        }
+        if ctx.var_written(id) {
+            continue;
+        }
+        let Some(deps) = bind_reads.get(&id) else {
+            continue;
+        };
+        if deps.all {
+            reads.all = true;
+            reads.ids.clear();
+            return;
+        }
+        reads.refs |= deps.refs;
+        for &dep in deps.ids.iter() {
+            reads.ids.insert(dep);
+            if !seen.contains(&dep) {
+                stack.push(dep);
+            }
+        }
+    }
+}
+
+/// Collect the captured bindings written by `<-` inside `e` (including nested
+/// lambdas), resolving non-local targets against `def_env` at `scope`.
+fn walk_lambda_writes(
+    e: &Expr,
+    def_env: &Env,
+    scope: &ModPath,
+    locals: &mut LPooled<Vec<ArcStr>>,
+    out: &mut IntSet<BindId>,
+    unresolved: &mut bool,
+) {
+    use ExprKind::*;
+    crate::stack::ensure_sufficient(|| match &e.kind {
+        Connect { name, value, deref, .. } => {
+            walk_lambda_writes(value, def_env, scope, locals, out, unresolved);
+            if !*deref && !is_local_name(name, locals) {
+                match def_env.lookup_bind(scope, name) {
+                    Ok(Some((_, bind))) => {
+                        out.insert(bind.id);
+                    }
+                    Ok(None) | Err(_) => *unresolved = true,
+                }
+            }
+        }
+        Bind(b) => {
+            if b.rec {
+                b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                walk_lambda_writes(&b.value, def_env, scope, locals, out, unresolved);
+            } else {
+                walk_lambda_writes(&b.value, def_env, scope, locals, out, unresolved);
+                b.pattern.with_names(&mut |n| locals.push(n.clone()));
+            }
+        }
+        Block { exprs } => {
+            let mark = locals.len();
+            for stmt in exprs.iter() {
+                walk_lambda_writes(stmt, def_env, scope, locals, out, unresolved);
+            }
+            locals.truncate(mark);
+        }
+        Select(sel) => {
+            walk_lambda_writes(&sel.arg, def_env, scope, locals, out, unresolved);
+            for (pat, arm) in sel.arms.iter() {
+                let mark = locals.len();
+                pat.structure_predicate.with_names(&mut |n| locals.push(n.clone()));
+                if let Some(g) = &pat.guard {
+                    walk_lambda_writes(g, def_env, scope, locals, out, unresolved);
+                }
+                walk_lambda_writes(arm, def_env, scope, locals, out, unresolved);
+                locals.truncate(mark);
+            }
+        }
+        Catch(c) => {
+            if let Some(m) = c.role.manual() {
+                walk_lambda_writes(m, def_env, scope, locals, out, unresolved);
+            }
+            let mark = locals.len();
+            locals.push(c.bind.name.clone());
+            walk_lambda_writes(&c.handler, def_env, scope, locals, out, unresolved);
+            if let Some(a) = c.role.action() {
+                walk_lambda_writes(a, def_env, scope, locals, out, unresolved);
+            }
+            locals.truncate(mark);
+        }
+        TryWith(t) => {
+            let mark = locals.len();
+            for stmt in t.body.iter() {
+                walk_lambda_writes(stmt, def_env, scope, locals, out, unresolved);
+            }
+            locals.truncate(mark);
+            let mark = locals.len();
+            locals.push(t.bind.name.clone());
+            for stmt in t.handler.iter() {
+                walk_lambda_writes(stmt, def_env, scope, locals, out, unresolved);
+            }
+            locals.truncate(mark);
+        }
+        Seq(sq) => {
+            if let Some(a) = &sq.abort {
+                walk_lambda_writes(a, def_env, scope, locals, out, unresolved);
+            }
+            if let SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                walk_lambda_writes(f, def_env, scope, locals, out, unresolved);
+            }
+            let mark = locals.len();
+            match &sq.trigger {
+                Some(SeqTrigger::Bind(b)) => {
+                    walk_lambda_writes(&b.value, def_env, scope, locals, out, unresolved);
+                    b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                }
+                Some(SeqTrigger::Expr(t)) => {
+                    walk_lambda_writes(t, def_env, scope, locals, out, unresolved);
+                }
+                None => (),
+            }
+            for stmt in sq.body.iter() {
+                walk_lambda_writes(stmt, def_env, scope, locals, out, unresolved);
+            }
+            locals.truncate(mark);
+        }
+        SeqMachine(m) => {
+            walk_lambda_writes(&m.pc, def_env, scope, locals, out, unresolved);
+            let mut scope_locals: SmallVec<[SmallVec<[ArcStr; 4]>; 4]> =
+                SmallVec::from_elem(SmallVec::new(), m.scopes.len().max(1));
+            for s in m.steps.iter() {
+                let mark = locals.len();
+                let mut cur = s.scope as usize;
+                let mut chain: SmallVec<[usize; 4]> = SmallVec::new();
+                while cur < scope_locals.len() {
+                    chain.push(cur);
+                    if cur == 0 {
+                        break;
+                    }
+                    let parent = m.scopes.get(cur).copied().unwrap_or(0) as usize;
+                    if parent == cur {
+                        break;
+                    }
+                    cur = parent;
+                }
+                for &sc in chain.iter().rev() {
+                    locals.extend(scope_locals[sc].iter().cloned());
+                }
+                let before_step = locals.len();
+                for item in s.items.iter() {
+                    walk_lambda_writes(item, def_env, scope, locals, out, unresolved);
+                }
+                if let Some(slot) = scope_locals.get_mut(s.scope as usize) {
+                    slot.extend(locals[before_step..].iter().cloned());
+                }
+                locals.truncate(mark);
+            }
+        }
+        Impl(im) => {
+            let mark = locals.len();
+            for m in im.methods.iter() {
+                walk_lambda_writes(m, def_env, scope, locals, out, unresolved);
+            }
+            locals.truncate(mark);
+        }
+        Trait(t) => {
+            for m in t.methods.iter() {
+                if let Some(d) = &m.default {
+                    let mark = locals.len();
+                    walk_lambda_writes(d, def_env, scope, locals, out, unresolved);
+                    locals.truncate(mark);
+                }
+            }
+        }
+        Lambda(lam) => {
+            let mark = locals.len();
+            for arg in lam.args.iter() {
+                if let Some(d) = arg.kind.default() {
+                    walk_lambda_writes(d, def_env, scope, locals, out, unresolved);
+                }
+                arg.pattern.with_names(&mut |n| locals.push(n.clone()));
+            }
+            if let LambdaBody::Expr(body) = &lam.body {
+                walk_lambda_writes(body, def_env, scope, locals, out, unresolved);
+            }
+            locals.truncate(mark);
+        }
+        Module { value, .. } => match &**value {
+            ModuleKind::Dynamic { source, .. } => {
+                walk_lambda_writes(source, def_env, scope, locals, out, unresolved);
+            }
+            ModuleKind::Resolved { exprs, .. } => {
+                let mark = locals.len();
+                for stmt in exprs.iter() {
+                    walk_lambda_writes(stmt, def_env, scope, locals, out, unresolved);
+                }
+                locals.truncate(mark);
+            }
+            ModuleKind::Unresolved { .. } => (),
+        },
+        _ => e.for_each_child(&mut |c| {
+            walk_lambda_writes(c, def_env, scope, locals, out, unresolved)
+        }),
+    })
+}
+
+/// Bindings written by `<-` inside any lambda whose module root is in `scopes`.
+fn collect_lambda_writes(
+    ctx: &CompileCtx,
+    scopes: &AHashSet<&str>,
+    out: &mut IntSet<BindId>,
+) {
+    if scopes.is_empty() {
+        return;
+    }
+    let mut locals: LPooled<Vec<ArcStr>> = LPooled::take();
+    let mut fallbacks: LPooled<AHashSet<&str>> = LPooled::take();
+    for (_, v) in ctx.lambda_defs.iter() {
+        let Some(def) = v.downcast_ref::<LambdaDef>() else { continue };
+        let mod_scope = crate::mod_root(&def.scope.lexical);
+        if !scopes.contains(mod_scope) {
+            continue;
+        }
+        let DefOrigin::Source { body: DefBody::Expr(body), .. } = &def.origin else {
+            continue;
+        };
+        let mut def_env = ctx.env.clone();
+        def_env.lexical = def.env.clone();
+        locals.clear();
+        let mut unresolved = false;
+        for arg in def.argspec.iter() {
+            if let Some(d) = arg.kind.default() {
+                walk_lambda_writes(
+                    d,
+                    &def_env,
+                    &def.scope.lexical,
+                    &mut locals,
+                    out,
+                    &mut unresolved,
+                );
+            }
+            arg.pattern.with_names(&mut |n| locals.push(n.clone()));
+        }
+        walk_lambda_writes(
+            body,
+            &def_env,
+            &def.scope.lexical,
+            &mut locals,
+            out,
+            &mut unresolved,
+        );
+        if unresolved {
+            fallbacks.insert(mod_scope);
+        }
+    }
+    if !fallbacks.is_empty() {
+        for &id in ctx.connect_targets.iter() {
+            if let Some(b) = ctx.env.by_id.get(&id)
+                && fallbacks.contains(crate::mod_root(&b.scope))
+            {
+                out.insert(id);
+            }
+        }
+    }
+    ctx.static_callees.add_joined(out);
+}
+
 /// Decide each seq machine's step boundaries: a step enters in the cycle
-/// its predecessor completes unless it reads or writes a variable a write
-/// since the last next-cycle boundary is still carrying there
+/// its predecessor completes unless it reads (directly or through an
+/// unwritten derived binding) or writes a variable a write since the last
+/// next-cycle boundary is still carrying there
 /// (`design/dependency_summaries.md` §3), both bindings of an interface
-/// pair being one variable. A `seqq` capture of a variable some step
-/// writes is live (§4).
+/// pair being one variable. A `seqq` capture whose transitive read closure
+/// meets the machine's writes is live (§4).
 fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
     let StaticCallGraph { machines, captures, .. } = graph;
     if machines.is_empty() {
@@ -3316,6 +3748,7 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
         Detail::Ids,
         steps.iter().flat_map(|m| m.iter().flat_map(|(_, cs)| cs.iter().copied())),
     );
+    let bind_reads = ctx.bind_reads.lock();
     for ((m, holder), local) in machines.iter().zip(steps.iter()) {
         let mut access: SmallVec<[Summary; 8]> = local
             .iter()
@@ -3337,45 +3770,47 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
             access.iter().for_each(|s| {
                 written.union(&s.writes);
             });
-            for (id, c) in caps.iter() {
-                // CR claude for claude: [risk/medium] `Vars::names` is true for every
-                // capture once any step is opaque, so one call through a function value
-                // (`h.f(0)` over a struct of lambdas, a function from an array or a
-                // select) or one core-trait hook (interpolating or comparing an
-                // abstract type that implements Display or Eq) makes every capture of
-                // the seqq live: each request then reads the world at its steps'
-                // entries, two steps can disagree, and nothing warns. `seqq go { until
-                // live(ready); let c = h.f(0); [go, c, x] }` answers [1, 1, 90] where
-                // the same body over a named function answers [1, 1, 10]. The skill
-                // promises one read of the world per run with no exception. Narrow what
-                // an opaque step can write (only variables some lambda writes; a
-                // `#[pure]` hook writes nothing), or warn at the check and document it.
-                // probe:
-                // design/review-2026-11-16/repro/x-seq-sampling-seqq-dynamic-call-voids-captures.gx
-                // (x-seq-sampling-05)
-                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.1a): narrow opaque writes so
-                // `#[pure]` hooks write nothing and untraced dynamic calls only taint bindings
-                // written by some lambda (optionally of a compatible type).
-                // CR claude for claude: [bug/medium] A seqq step that calls a function
-                // the compiler cannot trace (a function value from a select, or from a
-                // call such as `id(f)`) summarizes as writing every variable. Here that
-                // marks every capture live, so the run reads `k` as it stands, not as
-                // the request captured it. The repro prints (1, 30) (2, 30) (3, 30);
-                // the same program with `g` a plain lambda, or passed as a formal,
-                // prints (1, 10) (2, 20) (3, 30). design/seq_blocks.md states this
-                // rule, but book core/seq.md (Captured inputs) and SKILL.md promise
-                // that seqq captures every variable its body only reads, so a program's
-                // meaning changes when a function moves into a select. Decide which
-                // holds: snapshot every capture the seq's own text does not write (a
-                // callee's own `<-` still lands where it writes), or keep the rule and
-                // state it in the book and the skill. probe:
-                // design/review-2026-11-16/repro/x-rerun-3-seqq-untraced-callee-live.gx
-                // (x-rerun-3-02)
-                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.1a): narrow opaque
-                // writes so `#[pure]` hooks write nothing and untraced dynamic calls
-                // only taint bindings written by some lambda (optionally of a
-                // compatible type).
-                let live = written.names(&c.live_id);
+            let closures: SmallVec<[Vars; 4]> = caps
+                .iter()
+                .map(|(_, c)| {
+                    let mut cl = Vars::default();
+                    cl.ids.insert(c.live_id);
+                    close_reads(&mut cl, &bind_reads, ctx);
+                    cl
+                })
+                .collect();
+            let mut effective_ids: LPooled<IntSet<BindId>> = LPooled::take();
+            if !written.all {
+                effective_ids.extend(written.ids.iter().copied());
+                if written.dynamic {
+                    let mut scopes: LPooled<AHashSet<&str>> = LPooled::take();
+                    let any_unknown = closures.iter().any(|cl| cl.all || cl.refs);
+                    if any_unknown {
+                        for &id in ctx.connect_targets.iter() {
+                            if let Some(b) = ctx.env.by_id.get(&id) {
+                                scopes.insert(crate::mod_root(&b.scope));
+                            }
+                        }
+                    } else {
+                        for cl in closures.iter() {
+                            for &id in cl.ids.iter() {
+                                if ctx.var_written(id)
+                                    && let Some(b) = ctx.env.by_id.get(&id)
+                                {
+                                    scopes.insert(crate::mod_root(&b.scope));
+                                }
+                            }
+                        }
+                    }
+                    collect_lambda_writes(ctx, &scopes, &mut effective_ids);
+                }
+            }
+            for ((id, c), cl) in caps.iter().zip(closures.iter()) {
+                let live = written.all
+                    || (!effective_ids.is_empty()
+                        && (cl.all
+                            || cl.refs
+                            || cl.ids.iter().any(|dep| effective_ids.contains(dep))));
                 c.is_live.store(live, Ordering::Relaxed);
                 if live {
                     for a in access.iter_mut().filter(|a| a.reads.ids.contains(id)) {
@@ -3383,6 +3818,9 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                     }
                 }
             }
+        }
+        for a in access.iter_mut() {
+            close_reads(&mut a.reads, &bind_reads, ctx);
         }
         let mut pending: SmallVec<[Vars; 8]> =
             (0..access.len()).map(|_| Vars::default()).collect();
@@ -3420,7 +3858,10 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                     if a.writes.all {
                         "all".into()
                     } else {
-                        format!("{:?} refs {}", a.writes.ids, a.writes.refs)
+                        format!(
+                            "{:?} refs {} dyn {}",
+                            a.writes.ids, a.writes.refs, a.writes.dynamic
+                        )
                     },
                 );
             }
