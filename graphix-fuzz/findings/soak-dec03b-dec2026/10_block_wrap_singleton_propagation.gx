@@ -1,0 +1,3 @@
+// `Bound::Singleton` propagates transitively through open lower cells across
+// block-wrapped operands in nested lambdas so arithmetic unifies both operands.
+{ let k = |y| |a, b| { let tm_f = |#tm_d = ({ let s = select { let tm_f = |tm_x: i64| (true); tm_f(0) } { true => a, false => b }; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (s + { let tm__0 = a; tm__0 }); tm_g(0) }; tm_f(-100) } }), tm_x: i64| tm_d; tm_f(0) }; let z = { let tm_f = |tm_x: i64| ([1, k(1)]); ({ let tm_f = |tm_x: i64| (tm_f); tm_f(0) })(0) }; array::len(z) }

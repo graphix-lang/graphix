@@ -264,31 +264,52 @@ pub(crate) fn emit_arith_node(
     lhs: &Node,
     rhs: &Node,
 ) -> Result<CompiledExpr> {
-    if cx.node_kind(lhs.typ()) == Some(AbiKind::Value) {
-        return emit_value_arith_node(cx, op, false, Some(spec), lhs, rhs);
+    match (cx.node_kind(lhs.typ()), cx.node_kind(rhs.typ())) {
+        (Some(AbiKind::Value), Some(AbiKind::Value | AbiKind::Scalar(_)))
+        | (Some(AbiKind::Scalar(_)), Some(AbiKind::Value)) => {
+            emit_value_arith_node(cx, op, false, Some(spec), lhs, rhs)
+        }
+        (Some(AbiKind::Scalar(prim)), Some(AbiKind::Scalar(rprim))) if prim == rprim => {
+            let lcv = lhs.emit_clif(cx)?;
+            let rcv = rhs.emit_clif(cx)?;
+            let l = lcv.payload;
+            let r = rcv.payload;
+            let base = scalar_disc(cx.b, prim);
+            let disc = propagate_flags(cx.b, base, &[lcv.disc, rcv.disc]);
+            let int_div = matches!(op, ArithOp::Div | ArithOp::Mod) && prim.is_integer();
+            let (value, disc) = if int_div && node_int_div_may_bottom(lhs, rhs, prim) {
+                let (value, bad, zero) = emit_int_div(cx, op, prim, l, r)?;
+                report_int_div(cx, op, spec, disc, bad, zero)?;
+                (value, taint_if(cx.b, disc, bad))
+            } else {
+                (emit_scalar_bin(cx, op, prim, l, r)?, disc)
+            };
+            Ok(widen_to_declared_repr(cx, out_typ, prim, CompiledExpr::new(disc, value)))
+        }
+        (Some(AbiKind::Unit), _) | (_, Some(AbiKind::Unit)) => {
+            let Some(out_kind) = cx.node_kind(out_typ) else {
+                return Err(fusion::blocker(
+                    spec,
+                    format_compact!("emit_clif: arith result of non-ABI type {out_typ}"),
+                ));
+            };
+            let lcv = lhs.emit_clif(cx)?;
+            super::flow::emit_discard_result(cx, lhs, lcv)?;
+            let rcv = rhs.emit_clif(cx)?;
+            super::flow::emit_discard_result(cx, rhs, rcv)?;
+            let bot = emit_bottom_of_kind(cx, out_kind)?;
+            let disc = propagate_flags(cx.b, bot.disc, &[lcv.disc, rcv.disc]);
+            Ok(CompiledExpr::new(disc, bot.payload))
+        }
+        _ => Err(fusion::blocker(
+            spec,
+            format_compact!(
+                "emit_clif: arith operands of incompatible types {} and {}",
+                lhs.typ(),
+                rhs.typ()
+            ),
+        )),
     }
-    let lcv = lhs.emit_clif(cx)?;
-    let rcv = rhs.emit_clif(cx)?;
-    let l = lcv.payload;
-    let r = rcv.payload;
-    // the operand type may be an un-normalized union; Err means no fusion
-    let prim = freeze_node_typ(cx.ctx, lhs.typ())
-        .as_ref()
-        .and_then(|t| kernel_abi::scalar_prim(t))
-        .ok_or_else(|| {
-            anyhow!("emit_clif: arith operand of non-scalar type {}", lhs.typ())
-        })?;
-    let base = scalar_disc(cx.b, prim);
-    let disc = propagate_flags(cx.b, base, &[lcv.disc, rcv.disc]);
-    let int_div = matches!(op, ArithOp::Div | ArithOp::Mod) && prim.is_integer();
-    let (value, disc) = if int_div && node_int_div_may_bottom(lhs, rhs, prim) {
-        let (value, bad, zero) = emit_int_div(cx, op, prim, l, r)?;
-        report_int_div(cx, op, spec, disc, bad, zero)?;
-        (value, taint_if(cx.b, disc, bad))
-    } else {
-        (emit_scalar_bin(cx, op, prim, l, r)?, disc)
-    };
-    Ok(widen_to_declared_repr(cx, out_typ, prim, CompiledExpr::new(disc, value)))
 }
 
 /// `l op r` over register scalars of `prim`. Cranelift has no `frem`: a

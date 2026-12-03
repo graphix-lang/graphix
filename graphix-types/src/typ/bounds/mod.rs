@@ -812,9 +812,14 @@ pub struct Solving {
     /// Indices into `selects` that may still have open unquantified cells
     /// deeper than depth 0 for `given_late`.
     late_selects: Vec<usize>,
-    /// Cross-depth flows `from <= to` where `to` is deeper than `from` so
-    /// `from.upper` omits `to` (via `arrive`, negative extrusion, or `copy_in`).
+    /// Cross-depth reachability `from -> to` where `to` is deeper than `from`
+    /// (both subtyping flows and `Use` outputs), used to propagate `waiting`.
     shallow_to_deep: AHashMap<usize, SmallVec<[TVar; 2]>>,
+    /// Cross-depth subtyping flows `from <= to` where `to` is deeper than
+    /// `from` so `from.upper` omits `to`; and those recorded during an attempt
+    /// for rollback.
+    shallow_flow: AHashMap<usize, SmallVec<[TVar; 2]>>,
+    shallow_flowed: Vec<usize>,
     /// The operand and the result of each `?` or `$` whose operand is not
     /// decided yet; the third is where the payloads of the errors a `?`
     /// raises go, the last the expression checked when it was held.
@@ -1390,6 +1395,8 @@ impl Solving {
             selects,
             late_selects,
             shallow_to_deep,
+            shallow_flow,
+            shallow_flowed: _,
             strips,
             chains,
             copied_parts: _,
@@ -1428,6 +1435,14 @@ impl Solving {
         self.late_selects.extend(late_selects.into_iter().map(|id| select_base + id));
         for (k, vs) in shallow_to_deep {
             let e = self.shallow_to_deep.entry(k).or_default();
+            for v in vs {
+                if !e.iter().any(|w| w.same_cell(&v)) {
+                    e.push(v);
+                }
+            }
+        }
+        for (k, vs) in shallow_flow {
+            let e = self.shallow_flow.entry(k).or_default();
             for v in vs {
                 if !e.iter().any(|w| w.same_cell(&v)) {
                     e.push(v);
@@ -1515,6 +1530,7 @@ impl Solving {
         let (mark, held) = (self.added.len(), self.held.len());
         let chains = self.chains.len();
         let (unfolded, twinned) = (self.unfolded.len(), self.twinned.len());
+        let shallow_flowed = self.shallow_flowed.len();
         let kept = self.kept.len();
         self.attempts += 1;
         let fits = f(self).is_ok();
@@ -1526,6 +1542,14 @@ impl Solving {
             self.unfolded.truncate(unfolded);
             for key in self.twinned.drain(twinned..) {
                 self.twins.remove(&key);
+            }
+            for addr in self.shallow_flowed.drain(shallow_flowed..).rev() {
+                if let Some(vs) = self.shallow_flow.get_mut(&addr) {
+                    vs.pop();
+                    if vs.is_empty() {
+                        self.shallow_flow.remove(&addr);
+                    }
+                }
             }
             for (v, what) in self.added.drain(mark..).rev() {
                 let cell = v.cell();
@@ -1542,7 +1566,8 @@ impl Solving {
         }
         if self.attempts == 0 {
             self.added.clear();
-            self.twinned.clear()
+            self.twinned.clear();
+            self.shallow_flowed.clear();
         }
         fits
     }
@@ -1564,6 +1589,51 @@ impl Solving {
             if !e.iter().any(|w| w.same_cell(to)) {
                 e.push(to.clone());
             }
+        }
+    }
+
+    /// Record a cross-depth subtyping edge `from <= to` where `to` is deeper
+    /// than `from`.
+    fn record_shallow_flow(&mut self, from: &TVar, to: &TVar) {
+        self.record_shallow_to_deep(from, to);
+        if to.same_cell(from) || to.is_bound() || from.is_bound() {
+            return;
+        }
+        let tl = to.level();
+        if !tl.is_generic() && tl.depth() > from.level().depth() {
+            let addr = from.cell_addr();
+            let e = self.shallow_flow.entry(addr).or_default();
+            if !e.iter().any(|w| w.same_cell(to)) {
+                e.push(to.clone());
+                if self.attempts > 0 {
+                    self.shallow_flowed.push(addr);
+                }
+            }
+        }
+    }
+
+    fn has_shallow_flow(&self, from: &TVar, to: &TVar) -> bool {
+        self.shallow_flow
+            .get(&from.cell_addr())
+            .is_some_and(|vs| vs.iter().any(|w| w.same_cell(to)))
+    }
+
+    /// Forward future arrivals on an un-copied open cell `from` into copy `to`
+    /// at level `at`.
+    fn wire_outer_flow(&mut self, from: &TVar, to: &TVar, at: Level) {
+        if !from.is_open() || quantified(from) || from.level().is_generic() {
+            return;
+        }
+        if at.depth() <= from.level().depth() {
+            let has = from
+                .cell_upper()
+                .iter()
+                .any(|b| matches!(&shallow(b), Type::TVar(t) if t.same_cell(to)));
+            if !has {
+                self.write(from, Kept::Upper(Type::TVar(to.clone())));
+            }
+        } else {
+            self.record_shallow_flow(from, to);
         }
     }
 
@@ -1919,6 +1989,9 @@ impl Solving {
                 self.meets_demands(env, v, b)?;
                 let Some(lower) = self.record(v, b, false) else { return Ok(()) };
                 self.track(v);
+                if matches!(b, Type::Bound(Bound::Singleton)) {
+                    self.propagate_singleton(v);
+                }
                 if let Type::TVar(w) = b
                     && !w.is_bound()
                     && !w.is_rigid()
@@ -2002,15 +2075,23 @@ impl Solving {
         {
             let u = u.clone();
             self.sent(w, &u);
+            self.record_shallow_flow(&u, w);
             // a shallower cell keeps the types `w` is held to and not `w`:
             // that all `w` holds is one type is said of it too, but where
             // an operation makes its values, of the type asked of it
-            if singleton(w) && u.is_open() && !singleton(&u) && !made_at(&u) {
+            if singleton(w)
+                && u.is_open()
+                && !quantified(&u)
+                && !u.level().is_generic()
+                && !singleton(&u)
+                && !made_at(&u)
+            {
                 debug(|| {
                     let (u, w) = (ShortName(&u.name), ShortName(&w.name));
                     format!("one type '{u} below '{w}")
                 });
                 self.record(&u, &Type::Bound(Bound::Singleton), false);
+                self.propagate_singleton(&u);
             }
         }
         // a use of `w` meets the bound; where the bound is a cell, what
@@ -2100,7 +2181,40 @@ impl Solving {
             }
             return Err(first);
         }
+        if !self.shallow_flow.is_empty()
+            && let Some(tos) = self.shallow_flow.get(&w.cell_addr()).cloned()
+        {
+            for to in tos {
+                if !to.is_bound() && !quantified(&to) && !to.level().is_generic() {
+                    self.relate(env, a, &Type::TVar(to))?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Propagate `Bound::Singleton` downward through open, non-`made_at` cells
+    /// flowing into `root`.
+    fn propagate_singleton(&mut self, root: &TVar) {
+        let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([root.clone()]);
+        while let Some(cur) = work.pop() {
+            for l in cur.cell_lower() {
+                if let Type::TVar(u) = &shallow(&l)
+                    && u.is_open()
+                    && !quantified(u)
+                    && !u.level().is_generic()
+                    && !singleton(u)
+                    && !made_at(u)
+                {
+                    debug(|| {
+                        let (u, w) = (ShortName(&u.name), ShortName(&cur.name));
+                        format!("one type '{u} below '{w}")
+                    });
+                    self.record(u, &Type::Bound(Bound::Singleton), false);
+                    work.push(u.clone());
+                }
+            }
+        }
     }
 
     /// The cell `w`, asked to be one type, holds no variable of a
@@ -2768,15 +2882,14 @@ pub fn strip(env: &Env, t: &Type, raises: bool) -> Result<(Type, SmallVec<[Type;
         let decided = deep(p);
         match chain_status(env, &decided)? {
             ChainStatus::AmbiguousStruct => return Err(chain_struct_ambiguous()),
-            ChainStatus::Always => {
+            ChainStatus::Always
+            | ChainStatus::Undecided
+            | ChainStatus::AmbiguousVar(_) => {
                 if let Some(error) = decided.chain_error_type(env)? {
                     *p = error
                 }
             }
-            ChainStatus::NeverConcrete
-            | ChainStatus::NeverVar(_)
-            | ChainStatus::Undecided
-            | ChainStatus::AmbiguousVar(_) => (),
+            ChainStatus::NeverConcrete | ChainStatus::NeverVar(_) => (),
         }
     }
     Ok((left, payloads))
@@ -3725,6 +3838,10 @@ impl Cells {
     fn iter(&self) -> std::slice::Iter<'_, TVar> {
         self.met.iter()
     }
+
+    fn is_empty(&self) -> bool {
+        self.met.is_empty()
+    }
 }
 
 fn open_cells(t: &Type) -> SmallVec<[TVar; 4]> {
@@ -4170,15 +4287,66 @@ fn kinds_apart(env: &Env, a: &Type, b: &Type) -> Result<bool> {
     })
 }
 
+/// The open cells produced by a projection use (`Field`, `Index`, `Element`).
+fn projection_outs(u: &Use) -> SmallVec<[TVar; 4]> {
+    let mut outs = SmallVec::new();
+    match u {
+        Use::Field { out, .. } | Use::Index { out, .. } | Use::Element { out } => {
+            cells_of(out, false, &mut outs);
+        }
+        _ => (),
+    }
+    outs.retain(|v: &mut TVar| !v.is_bound());
+    outs
+}
+
 /// An open cell at `depth` or shallower that `v` is produced into by a use
-/// of: a field, an element or a payload read of a value still undecided.
+/// of (directly, or through intermediate local cells for projections): a
+/// field, an element or a payload read of a value still undecided.
 fn produced_from_outside(v: &TVar, depth: u32) -> Option<TVar> {
     let sources = known(v, |k| k.from.clone());
-    sources.into_iter().find(|w| {
-        !w.is_bound()
-            && w.level().depth() <= depth
-            && uses(w).iter().any(|(u, _)| use_outs(u).iter().any(|p| p.same_cell(v)))
-    })
+    let mut work: SmallVec<[TVar; 4]> = SmallVec::new();
+    let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
+    for w in sources {
+        if w.is_bound() {
+            continue;
+        }
+        if w.level().depth() <= depth {
+            if uses(&w).iter().any(|(u, _)| use_outs(u).iter().any(|p| p.same_cell(v))) {
+                return Some(w);
+            }
+        } else if !w.level().is_generic()
+            && uses(&w)
+                .iter()
+                .any(|(u, _)| projection_outs(u).iter().any(|p| p.same_cell(v)))
+            && !seen.contains(&w.cell_addr())
+        {
+            seen.push(w.cell_addr());
+            work.push(w);
+        }
+    }
+    while let Some(cur) = work.pop() {
+        let from = known(&cur, |k| k.from.clone());
+        let lower = cur.cell_lower();
+        for next in
+            from.into_iter().chain(lower.into_iter().filter_map(|l| match &shallow(&l) {
+                Type::TVar(u) => Some(u.clone()),
+                _ => None,
+            }))
+        {
+            if next.is_bound() || next.level().is_generic() || quantified(&next) {
+                continue;
+            }
+            if next.level().depth() <= depth {
+                return Some(next);
+            }
+            if !seen.contains(&next.cell_addr()) {
+                seen.push(next.cell_addr());
+                work.push(next);
+            }
+        }
+    }
+    None
 }
 
 /// Whether an operation makes values at the type of `v`, or of a cell that
@@ -4663,11 +4831,19 @@ impl Solving {
     /// wherever it stands.
     pub fn quantify(&mut self, t: &Type, depth: u32) {
         let mut kept = Cells::new();
-        self.reach(t, &mut kept);
-        if !kept.iter().any(|v| !quantified(v) && v.level().depth() > depth) {
-            return;
+        let _ = self.quantify_in(t, depth, &mut kept);
+    }
+
+    fn quantify_in(&mut self, t: &Type, depth: u32, kept: &mut Cells) -> Cells {
+        self.reach(t, kept);
+        let mut out = Cells::new();
+        for v in kept.iter().filter(|v| quantified(v)) {
+            out.insert(v);
         }
-        let late = self.given_late(depth, &kept);
+        if !kept.iter().any(|v| !quantified(v) && v.level().depth() > depth) {
+            return out;
+        }
+        let late = self.given_late(depth, kept);
         for v in kept.iter().filter(|v| !quantified(v) && v.level().depth() > depth) {
             // a cell a use of an open cell outside produces into takes
             // that cell's values as they come, after any copy is made:
@@ -4680,8 +4856,10 @@ impl Solving {
             }
             debug(|| format!("quantify '{}", ShortName(&v.name)));
             known_mut(v, |k| k.quantified = true);
-            v.generalize()
+            v.generalize();
+            out.insert(v);
         }
+        out
     }
 
     /// The cells a `?`, a `$` or a chain's read still held gives a type
@@ -4888,10 +5066,11 @@ impl Solving {
             v.is_rigid() && v.level().depth() > depth && !v.level().is_generic()
         });
         debug(|| format!("generalize {t} over depth {depth}"));
-        self.quantify(t, depth);
-        self.quantify_fed(depth, mark);
         let mut kept = Cells::new();
-        self.reach(t, &mut kept);
+        let mut scheme_vars = self.quantify_in(t, depth, &mut kept);
+        if !scheme_vars.is_empty() {
+            self.quantify_fed(depth, mark, &mut scheme_vars, &mut kept);
+        }
         let own: SmallVec<[TVar; 8]> = kept
             .iter()
             .filter(|v| v.level().depth() > depth && !v.is_bound())
@@ -4967,28 +5146,6 @@ impl Solving {
                     let same = |l: &Left| matches!(l, Left::Single(w) if w.same_cell(v));
                     (!ls.iter().any(same)).then(|| Left::Single(v.clone()))
                 })
-            }
-        }
-        // an unbounded cell whose upper bounds flow into a quantified variable
-        // of this scheme belongs to its instances: quantify it so outer fixing
-        // cannot mutate the original scheme
-        if let Some(above_vars) = self.cells_reaching_above(depth, mark) {
-            for v in self.cells[mark..].iter() {
-                if !open_own(v, depth) || !above_vars.contains(&v.cell_addr()) {
-                    continue;
-                }
-                let reached = self.instances_own(v, depth);
-                known_mut(v, |k| k.quantified = true);
-                for u in reached.iter().filter(|u| !u.same_cell(v)) {
-                    if above_vars.contains(&u.cell_addr()) {
-                        known_mut(u, |k| k.quantified = true);
-                    }
-                    self.leave(&Type::TVar(u.clone()), |ls| {
-                        let same =
-                            |l: &Left| matches!(l, Left::Single(w) if w.same_cell(v));
-                        (!ls.iter().any(same)).then(|| Left::Single(v.clone()))
-                    })
-                }
             }
         }
         // a predicate on a fixed cell that holds a declared variable of this
@@ -5136,69 +5293,6 @@ impl Solving {
         reached.iter().any(|u| variables.has(u))
     }
 
-    /// Open cells owned by the closing definition (`open_own(v, depth)`) whose
-    /// upper-bound chain reaches a quantified variable.
-    fn cells_reaching_above(
-        &self,
-        depth: u32,
-        mark: usize,
-    ) -> Option<LPooled<AHashSet<usize>>> {
-        let own_above = |v: &TVar| {
-            v.peek(|c| {
-                c.level.depth() > depth
-                    && c.binding.is_none()
-                    && c.rigid_gates == 0
-                    && !c.solving.as_ref().is_some_and(|k| k.quantified)
-                    && !c.level.is_generic()
-                    && !c.above.is_empty()
-            })
-        };
-        let first = self.cells[mark..].iter().position(own_above)?;
-        let mut queue: LPooled<Vec<TVar>> = LPooled::take();
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        for v in self.cells[mark + first..].iter() {
-            if own_above(v) && seen.insert(v.cell_addr()) {
-                queue.push(v.clone());
-            }
-        }
-        let mut out: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut rev: LPooled<AHashMap<usize, SmallVec<[usize; 2]>>> = LPooled::take();
-        let mut work: LPooled<Vec<usize>> = LPooled::take();
-        while let Some(cur) = queue.pop() {
-            let ca = cur.cell_addr();
-            for b in cur.cell_above().iter() {
-                if matches!(
-                    b,
-                    Type::Bound(_) | Type::Primitive(_) | Type::Bottom | Type::Any
-                ) {
-                    continue;
-                }
-                let mut cells = SmallVec::new();
-                cells_of(b, false, &mut cells);
-                for u in cells {
-                    if quantified(&u) {
-                        if out.insert(ca) {
-                            work.push(ca);
-                        }
-                    } else {
-                        rev.entry(u.cell_addr()).or_default().push(ca);
-                        if seen.insert(u.cell_addr()) && u.peek(|c| !c.above.is_empty()) {
-                            queue.push(u);
-                        }
-                    }
-                }
-            }
-        }
-        while let Some(a) = work.pop() {
-            for &prev in rev.get(&a).into_iter().flatten() {
-                if out.insert(prev) {
-                    work.push(prev);
-                }
-            }
-        }
-        (!out.is_empty()).then_some(out)
-    }
-
     /// The order and the comparison asked of the cell `v` hold of `t`, a
     /// type of the closing definition's that `v` holds, read with its open
     /// parts as no type yet: what no instance's types change is judged
@@ -5259,7 +5353,13 @@ impl Solving {
     /// definition inside it, whose bound a deeper cell keeps, so the
     /// variable does not reach it. It is the scheme's, and the variable
     /// holds it from above, so a copy of the variable has a copy of it.
-    fn quantify_fed(&mut self, depth: u32, mark: usize) {
+    fn quantify_fed(
+        &mut self,
+        depth: u32,
+        mark: usize,
+        scheme: &mut Cells,
+        kept: &mut Cells,
+    ) {
         let mut found = true;
         while found {
             found = false;
@@ -5270,7 +5370,7 @@ impl Solving {
                 }
                 let lower = v.cell_lower();
                 let feeding = |l: &Type| match &shallow(l) {
-                    Type::TVar(w) if quantified(w) => Some(w.clone()),
+                    Type::TVar(w) if scheme.has(w) => Some(w.clone()),
                     _ => None,
                 };
                 let vars: SmallVec<[TVar; 2]> =
@@ -5280,9 +5380,11 @@ impl Solving {
                 }
                 known_mut(&v, |k| k.quantified = true);
                 v.generalize();
+                scheme.insert(&v);
                 for w in vars.iter() {
                     self.write(w, Kept::Upper(Type::TVar(v.clone())))
                 }
+                self.reach(&Type::TVar(v), kept);
                 found = true
             }
         }
@@ -5647,16 +5749,40 @@ impl Solving {
             let settled = |t: &Type| matches!(t, Type::TVar(u) if u.settled_bottom());
             let (told, upper): (SmallVec<[Type; 1]>, SmallVec<[Type; 1]>) =
                 upper.into_iter().partition(settled);
+            let orig_lower = lower;
             let (mut lower, declared, mut upper): (
                 SmallVec<[Type; 1]>,
                 SmallVec<[Type; 1]>,
                 SmallVec<[Type; 1]>,
             ) = (
-                all(self, &lower, copies),
+                all(self, &orig_lower, copies),
                 all(self, &declared, copies),
                 all(self, &upper, copies),
             );
             upper.extend(told);
+            if !self.scheming && !at.is_generic() {
+                for (orig, copied) in orig_lower.iter().zip(lower.iter()) {
+                    if let (Type::TVar(u), Type::TVar(w)) =
+                        (&shallow(orig), &shallow(copied))
+                        && w.same_cell(u)
+                    {
+                        self.wire_outer_flow(w, &n, at);
+                    }
+                }
+                for u in from.iter() {
+                    if u.level().depth() <= above
+                        && !copies.contains_key(&u.cell_addr())
+                        && produced_from_outside(u, at.depth()).is_some()
+                    {
+                        let flows_into_v = u.cell_upper().iter().any(
+                            |b| matches!(&shallow(b), Type::TVar(t) if t.same_cell(&v)),
+                        ) || self.has_shallow_flow(u, &v);
+                        if flows_into_v {
+                            self.wire_outer_flow(u, &n, at);
+                        }
+                    }
+                }
+            }
             let mut feeds: SmallVec<[TVar; 1]> = SmallVec::new();
             for u in fed.iter() {
                 let copied = self.copy(&Type::TVar(u.clone()), above, at, copies);
@@ -6515,7 +6641,11 @@ impl Solving {
         // a typed read) needs one where its value is made, or where
         // something was asked of the type: nothing decided this
         let made = known(v, |k| k.made);
-        if matches!(t, Type::Bottom) && (made || self.type_asked(v)) && reads_type(v) {
+        if !self.deriving
+            && matches!(t, Type::Bottom)
+            && (made || self.type_asked(v))
+            && reads_type(v)
+        {
             let role = self.call_role_of(v);
             refuse_bottom_type_directed_with_role(v, made, role.as_ref())?;
         }
@@ -6894,6 +7024,23 @@ impl Solving {
                 // The cells it flows into were fixed apart: where they agree
                 // on no type, what is written for it decides, and with
                 // nothing written a cell nothing flows into is no type
+                let mut q_gates: SmallVec<[super::tvar::RigidGate; 2]> = SmallVec::new();
+                if demands.len() > 1 {
+                    for d in demands.iter() {
+                        let mut cells = SmallVec::new();
+                        cells_of(d, false, &mut cells);
+                        for c in cells {
+                            if quantified(&c) {
+                                q_gates.push(c.open_rigid());
+                            }
+                        }
+                    }
+                }
+                let has_quantified = |u: &Type| {
+                    let mut cells = SmallVec::new();
+                    cells_of(u, true, &mut cells);
+                    cells.iter().any(quantified)
+                };
                 let t = match self.meet(env, &demands) {
                     Ok(t) => t,
                     Err(_) if copied(v) => Type::Bottom,
@@ -6903,7 +7050,9 @@ impl Solving {
                             Err(e) => {
                                 let mut asked: SmallVec<[Type; 4]> = SmallVec::new();
                                 for u in written.iter() {
-                                    if !undecided_member(env, u)? {
+                                    if !undecided_member(env, u)?
+                                        && (made || !has_quantified(u))
+                                    {
                                         asked.push(u.clone())
                                     }
                                 }
@@ -6919,6 +7068,7 @@ impl Solving {
                         }
                     }
                 };
+                drop(q_gates);
                 // a variable no value reaches, a use of which read nothing
                 // (an element read, a select's arms): fixed at what the use
                 // demands, the use would be given a value the check never

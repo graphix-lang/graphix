@@ -2984,3 +2984,28 @@ run!(
     "#;
     FuseExpect::Jit
 );
+
+run!(
+    fused_arith_with_bottom_operand,
+    r#"{
+        let a = #[native] {
+            let x = 1.0 / never();
+            let y = never() + 1.0;
+            select 0 {
+                0 => 7.5,
+                1 => x,
+                _ => y
+            }
+        };
+        let b = #[native] {
+            let z = never() * 2;
+            select true {
+                true => 3,
+                false => z
+            }
+        };
+        (a, b)
+    }"#,
+    prints("[f64:7.5, i64:3]");
+    FuseExpect::Jit
+);

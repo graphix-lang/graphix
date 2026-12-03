@@ -1,0 +1,3 @@
+// A `Held::Scheme` binding (`let tm__0 = tm_f`) forwards `tm_f`'s scheme
+// without instantiating a throwaway copy whose type-directed variable fixes to bottom.
+{ let tm_f = |tm_x: i64| ({ let tm_f = |#tm_d = str::parse, tm_x: i64| tm_d; ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| tm_f; tm_g(0) }; tm_f(0) })(0) }("42")$); let r: i64 = ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm__0 = tm_f; tm__0 }); tm_g(0) }; tm_f(0) })(0); r }

@@ -1680,6 +1680,46 @@ async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
             }"#,
             "[i64:1, i64:2]",
         ),
+        (
+            r#"{
+                let outer = |#d = {
+                    let f = |x: i64| {
+                        let t = ("foo", 42.0, 23.5);
+                        let a = |p: i64| {
+                            let b = |q: i64| {
+                                let g = |#d = select t {
+                                    ("foo", x, y) => { let h = |z: i64| x + y; h(0) },
+                                    _ => never()
+                                }, z: i64| z;
+                                g(0)
+                            };
+                            (|u: i64| (|v: i64| b)(0))(0)(0)
+                        };
+                        ({ let k = |#d = a, z: i64| d; k(0) })(0)
+                    };
+                    f(0)
+                }, x: i64| d;
+                outer(0)
+            }"#,
+            "i64:0",
+        ),
+        (
+            r#"{
+                let f = (|a: i64| (|b: i64| |x: i64| {
+                    type U = [Array<f64>, (i64, i64)];
+                    let v: U = (1, 2);
+                    let p: Result<U, pack::ReadError> = pack::read(pack::write_bytes(v)$);
+                    let a: U = [1.5];
+                    let pa: Result<U, pack::ReadError> = {
+                        let g = |#d = (|z: i64| pack::read((|w: i64| pack::write_bytes)(0)(a)$))(0), z: i64| d;
+                        g(0)
+                    };
+                    { let g = |#d = (p$ == v, pa$ == a), z: i64| z; g(0) }
+                })(0))(0);
+                f(0)
+            }"#,
+            "i64:0",
+        ),
     ];
     for (prog, expected) in cases {
         let ((_, cold), (_, warm)) = cold_and_warm(prog).await?;

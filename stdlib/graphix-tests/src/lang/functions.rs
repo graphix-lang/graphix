@@ -7640,3 +7640,180 @@ run!(
     is(Value::I64(7));
     FuseExpect::None
 );
+
+run!(
+    callback_inside_labeled_default_decides_error_cell,
+    r#"{
+    let outer = |#d = {
+        let inner = |#d = {
+            let f = |i: i64| (|a: i64| (|b: i64| { let g = |#d = i - 1, x: i64| x; g(0) })(0))(0);
+            let h = f;
+            h <- (|x: i64| {
+                let g = |#d = (|a: i64| (|b: i64| |i| i * { let k = |#d = 10, x| d; k(0) })(0))(0), x: i64| d;
+                g(0)
+            })(0);
+            filter(h(-1), |v| {
+                let b = true;
+                let xs = { let g = |#d = select b { true => [], false => [1] }, x: i64| d; g(0) };
+                array::len(xs) > 20
+            })
+        }, x: i64| x;
+        inner(0)
+    }, x: i64| 0;
+    outer(0)
+}"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
+);
+
+run!(
+    callback_over_struct_mutated_in_uncalled_nested_lambda,
+    r#"{
+    let f = |a: i64| {
+        let g = |b: i64| {
+            let selected = { x: 0, y: 0 };
+            let handle = |e: [`Down, `Left, `Right, `Up]| -> `Stop select e {
+                e@ `Left => {
+                    selected <- e ~ (|p: i64| (|q: i64| { selected with x: selected.x - 1 })(0))(0);
+                    `Stop
+                },
+                e@ `Right => {
+                    selected <- e ~ { selected with x: selected.x + 1 };
+                    `Stop
+                },
+                e@ `Down => {
+                    selected <- (|p| (|q: i64| e ~ { selected with y: selected.y + 1 })(0))(0);
+                    `Stop
+                },
+                e@ `Up => {
+                    selected <- e ~ { selected with y: selected.y - 1 };
+                    `Stop
+                }
+            };
+            array::group(selected, |n, _| n == 1)
+        };
+        g(0)
+    };
+    array::len(f(0))
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    type_directed_parse_inside_optional_default_builds,
+    r#"{
+    let p = |s: string| -> { x: i64, y: string } {
+        let r = {
+            let f = |x| {
+                let g = |#d = str::parse(s), x: i64| d;
+                g(0)
+            }$;
+            f(0)
+        };
+        r
+    };
+    let { x, y } = p("\[\[\"x\", 41\], \[\"y\", \"z\"\]\]");
+    (x + 1, y)
+}"#,
+    prints(r#"[i64:42, "z"]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    block_wrap_outer_tuple_and_struct_in_nested_lambdas,
+    r#"{
+    let ts = array::map([((1, 2), 2), ((3, 4), 20)], |(pt, n)| {
+        let f = |a: i64| {
+            let g = |b: i64| ({ let t = pt; t }).0 + pt.1;
+            g(0)
+        };
+        f(0) + n
+    });
+    let rows: Array<{ n: i64, t: [null, duration] }> = [
+        { n: 1, t: duration:1.s },
+        { n: 2, t: null }
+    ];
+    let bs = array::map(rows, |r| select r.t {
+        null as _ => 0,
+        _ => {
+            let f = |x: i64| ({ let s = r; s }).n;
+            (|a: i64| (|b: i64| f(-1))(0))(0)
+        }
+    });
+    (ts, bs)
+}"#,
+    prints("[[i64:5, i64:27], [i64:1, i64:0]]");
+    FuseExpect::Jit
+);
+
+run!(
+    block_wrap_type_directed_scheme_forwarding,
+    r#"{
+    let f = |x: i64| ({
+        let g = |#d = str::parse, x: i64| d;
+        (|a: i64| (|b: i64| g)(0))(0)(0)
+    })("42")$;
+    let r: i64 = ((|a: i64| (|b: i64| { let h = f; h })(0))(0))(0);
+    r
+}"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);
+
+run!(
+    block_wrap_singleton_propagates_through_nested_lambda,
+    r#"{
+    let k = |y| |a, b| {
+        let f = |#d = {
+            let s = select (|x: i64| true)(0) { true => a, false => b };
+            (|p: i64| (|q: i64| s + { let t = a; t })(0))(0)
+        }, x: i64| d;
+        f(0)
+    };
+    k(0)(20, 1)
+}"#,
+    is(Value::I64(40));
+    FuseExpect::None
+);
+
+run!(
+    nested_lambda_outer_capture_cycle_refused,
+    r#"{
+    type B<'p> = Abstract<'p>;
+    let t = sys::time::timer(duration:10.ms, false);
+    let b = B(|x| 1);
+    let f = |x| {
+        let g = |a: i64| { x <- t ~ b.0; 2 };
+        g(0);
+        2
+    };
+    b <- B(f);
+    0
+}"#,
+    refused("infinite type: a variable holds itself");
+    FuseExpect::None
+);
+
+run!(
+    nested_lambda_outer_capture_widening_refused,
+    r#"{
+    type B<'p> = Abstract<'p>;
+    let t = sys::time::timer(duration:10.ms, false);
+    let b = B(1);
+    let f = |x| {
+        let g = |a: i64| {
+            let c = b;
+            x <- t ~ c.0;
+            2
+        };
+        g(0);
+        x
+    };
+    let y = f(1);
+    b <- B("hello");
+    y + 1
+}"#,
+    refused("type mismatch i64 does not contain string");
+    FuseExpect::None
+);

@@ -477,6 +477,18 @@ trace	soak-dec03a-dec2026/09_warm_image_nested_recursive_instance.gx
 trace	soak-dec03a-dec2026/10_warm_image_nested_raised_default.gx
 trace	soak-dec03a-dec2026/11_warm_image_nested_fresh_default.gx
 reject	N: trait Show is in a module signature inside a labeled argument's default; a trait is declared once, declare it outside every function	soak-dec03a-dec2026/12_dynamic_module_trait_in_labeled_default_refused.gx
+trace	soak-dec03b-dec2026/01_never_rhs_in_fused_arith.gx
+trace	soak-dec03b-dec2026/02_callback_error_cell_in_labeled_default.gx
+trace	soak-dec03b-dec2026/03_callback_over_mutated_struct_in_uncalled_lambda.gx
+trace	soak-dec03b-dec2026/04_type_directed_parse_in_optional_default.gx
+trace	soak-dec03b-dec2026/05_warm_image_type_directed_pack_in_optional_default.gx
+trace	soak-dec03b-dec2026/06_warm_image_nested_select_lambda_return.gx
+trace	soak-dec03b-dec2026/07_block_wrap_tuple_across_nested_lambdas.gx
+trace	soak-dec03b-dec2026/08_block_wrap_struct_across_nested_lambdas.gx
+trace	soak-dec03b-dec2026/09_block_wrap_type_directed_scheme_ref.gx
+trace	soak-dec03b-dec2026/10_block_wrap_singleton_propagation.gx
+trace	soak-dec03b-dec2026/11_errchain_rethrow_stmt_order.gx
+reject	N: infinite type: a variable holds itself in fn(x: '_N) -> '_N	soak-dec03b-dec2026/12_nested_lambda_outer_capture_cycle_refused.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

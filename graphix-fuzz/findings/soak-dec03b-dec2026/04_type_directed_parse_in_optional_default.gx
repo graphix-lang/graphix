@@ -1,0 +1,3 @@
+// A type-directed call (`str::parse`) inside an optional labeled default
+// elaborates identically in check and build when `InstanceTypes::new` derives the body.
+{ let p = |s: string| -> { x: i64, y: string } { let r = { let tm_f = |tm_x| { let tm_f = |#tm_d = (str::parse(s)), tm_x: i64| tm_d; tm_f(0) }$; tm_f(0) }; r }; let { x, y } = p("\[\[\"x\", 41\], \[\"y\", \"z\"\]\]"); x + 1 }

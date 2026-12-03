@@ -1,0 +1,3 @@
+// Wrapping an outer tuple parameter in a deeper `let` inside nested lambdas
+// forwards arrivals along `shallow_flow` so tuple projection resolves cleanly.
+array::map([((1, 2), 2), ((3, 4), 20)], |(pt, n)| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (({ let tm__0 = pt; tm__0 }).0 + pt.1); tm_g(0) }; tm_f(0) } + n)

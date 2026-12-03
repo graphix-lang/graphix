@@ -593,6 +593,19 @@ fn scheme_named(ctx: &CompileCtx, scope: &Scope, name: &ModPath) -> Option<Type>
     generic.then(|| bind.typ.clone())
 }
 
+/// A `Held::Scheme` binding forwards the target binding's scheme without
+/// instantiating a throwaway copy at the forwarding `Ref`.
+fn forward_scheme_ref(node: &mut Node, ctx: &CompileCtx, scheme: &Type) {
+    if let Some(r) = node.downcast_mut::<Ref>() {
+        if ctx.env.poly_binds.contains(&r.id) {
+            r.typ = scheme.clone();
+            r.signature = Signature::Decided;
+        }
+    } else if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
+        forward_scheme_ref(&mut p.n, ctx, scheme);
+    }
+}
+
 #[derive(Debug)]
 pub struct Bind {
     slept: WakeBit,
@@ -1230,7 +1243,10 @@ impl Bind {
                     .at(&self.spec)?
                 }
             }
-            Held::Scheme => wrap!(node, node.typecheck0(ctx))?,
+            Held::Scheme => {
+                forward_scheme_ref(node, ctx, &self.typ);
+                wrap!(node, node.typecheck0(ctx))?
+            }
         }
         if let Some(t) = defaults_taken(&self.typ, self.node.typ()) {
             self.pattern.ids(&mut |id| ctx.env.retype(id, t.clone()));
@@ -1485,6 +1501,9 @@ impl Update for Bind {
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         let node = &mut self.node;
+        if matches!(self.held, Held::Scheme) {
+            forward_scheme_ref(node, ctx, &self.typ);
+        }
         wrap!(node, node.typecheck0_instance(ctx, types))?;
         // a name forwarding a generic binding holds that binding's scheme,
         // which no instance's row may bind; a let its definition's check

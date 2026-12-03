@@ -1916,3 +1916,35 @@ run!(
        let a = h(g, 5); h(g, 0); select n { 1 => (a, n), _ => never() } }",
     prints("[i64:5, i64:1]")
 );
+
+run!(
+    errchain_rethrow_inside_catch_is_order_independent,
+    r#"{
+    let a = [0, 1, 2, 3, 4, 5];
+    let r1 = {
+        let err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
+        catch(e) err0 <- e;
+        catch(e) select (|p: i64| (|q: i64| e.0.error)(0))(0) {
+            `ArithError(_) => 1,
+            _ => e?
+        };
+        a[6]?;
+        ((|p: i64| (|q: i64| (|z: i64| a)(0)[5]?)(0))(0) /? a[0]?)?;
+        count(err0)
+    };
+    let r2 = {
+        let err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
+        catch(e) err0 <- e;
+        catch(e) select (|p: i64| (|q: i64| e.0.error)(0))(0) {
+            `ArithError(_) => 1,
+            _ => e?
+        };
+        ((|p: i64| (|q: i64| (|z: i64| a)(0)[5]?)(0))(0) /? a[0]?)?;
+        a[6]?;
+        count(err0)
+    };
+    (r1, r2)
+}"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::Jit
+);

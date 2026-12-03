@@ -1,0 +1,4 @@
+// A `Bottom` (`AbiKind::Unit`) operand beside a scalar operand in fused
+// arithmetic (`emit_arith_node`) evaluates both operands and returns a
+// propagated bottom value rather than emitting a mismatched-width Cranelift op.
+1.0 / never()

@@ -1,0 +1,3 @@
+// Wrapping an outer struct parameter in a deeper `let` inside nested lambdas
+// forwards arrivals along `shallow_flow` so field projection resolves cleanly.
+{ let rows: Array<{ n: i64, t: [null, duration] }> = [{ n: 1, t: duration:1.s }, { n: { let tm_f = |tm_a| { let tm_g = |tm_b: i64| (2); tm_g(0) }; tm_f(100) }, t: null }]; let a = array::map(rows, |r| { let tm_f = |#tm_d = (r.n * 2), tm_x: i64| tm_d; tm_f(-1) }); let b = array::map(rows, |r| select r.t { null as _ => 0, _ => { let tm_f = |tm_x: i64| (({ let tm__0 = r; tm__0 }).n); { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_f({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (-100); tm_g(0) }; tm_f(0) })); tm_g(0) }; tm_f(0) } } }); (true, b) }

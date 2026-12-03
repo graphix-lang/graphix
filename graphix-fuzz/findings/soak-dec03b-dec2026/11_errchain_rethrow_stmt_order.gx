@@ -1,0 +1,3 @@
+// Re-raising an `ErrChain` inside `catch(e)` strips the outer `ErrChain`
+// wrapper even while its inner payload cell is still open, avoiding order-sensitive double-wrapping.
+{ let a = [0, 1, 2, 3, 4, 5]; let err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never(); let err1: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never(); catch(e) err0 <- e; catch(e) select { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (e.0.error); tm_g(0) }; tm_f(0) } { `ArithError(_) => 1, _ => e? }; a[6]?; ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (({ let tm_f = |tm_x: i64| (a); tm_f(0) })[5]?); tm_g(0) }; tm_f(0) } /? a[0]?)?; (err0.0.error, err1.0.error, count(err0), count(err1)) }
