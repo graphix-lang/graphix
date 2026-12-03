@@ -57,6 +57,41 @@ fn format_stdin(args: &Args) -> Result<()> {
     Ok(io::stdout().write_all(formatted.as_bytes())?)
 }
 
+fn has_hard_links(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Write `bytes` to `path`: fail if the target cannot be opened for
+/// writing, write in place when it has hard links so every link stays
+/// intact, else replace atomically through a sibling temporary file
+/// (keeping symlinks intact via canonicalization).
+fn write_formatted(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file = fs::canonicalize(path)?;
+    let mut existing = fs::OpenOptions::new().write(true).open(&file)?;
+    let meta = existing.metadata()?;
+    if has_hard_links(&meta) {
+        existing.set_len(0)?;
+        existing.write_all(bytes)?;
+        return Ok(());
+    }
+    drop(existing);
+    let dir = file.parent().context("a file has a directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().set_permissions(meta.permissions())?;
+    tmp.persist(&file)?;
+    Ok(())
+}
+
 /// Format stdin to stdout when no file is named, else each file in
 /// place. `check` writes nothing and fails if anything would change.
 pub fn run(args: Args) -> Result<()> {
@@ -75,28 +110,8 @@ pub fn run(args: Args) -> Result<()> {
                 return Ok(false);
             }
             let changed = *formatted != text;
-            // CR claude for claude: [bug/low] Persisting a temp file over the path
-            // replaces a file its user made read-only: a rename needs only the
-            // directory, so a 0444 file is rewritten where a plain write would be
-            // refused. It also cuts every hard link: the other names keep the old text,
-            // so 'a link stays a link' holds only for symlinks. Fix: refuse a read-only
-            // file as fs::write would, and write in place (or refuse) when the file has
-            // more than one link; or rule that the atomic replace wins and say so in
-            // the help. probe:
-            // design/review-2026-11-16/repro/x-formatter-readonly-hardlink.sh
-            // (x-formatter-03)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.4a): refuse read-only
-            // files in `graphix fmt` (like `fs::write`), and write in place when the
-            // file has hard links (`nlink > 1`).
             if changed && !args.check {
-                // the whole file or the old one, and a link stays a link; the
-                // temporary is a fresh file of the formatting user's alone
-                let file = fs::canonicalize(path)?;
-                let dir = file.parent().context("a file has a directory")?;
-                let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-                tmp.write_all(formatted.as_bytes())?;
-                tmp.as_file().set_permissions(fs::metadata(&file)?.permissions())?;
-                tmp.persist(&file)?;
+                write_formatted(path, formatted.as_bytes())?;
             }
             Ok(changed)
         })();
@@ -142,5 +157,69 @@ mod tests {
         assert!(
             Wrapper::try_parse_from(["fmt", "--interface", "--stdout", "a.gx"]).is_err()
         );
+    }
+
+    fn run_args(files: Vec<PathBuf>) -> Args {
+        Args {
+            files,
+            check: false,
+            stdout: false,
+            interface: false,
+            width: None,
+            indent: None,
+        }
+    }
+
+    #[test]
+    fn refuses_readonly_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ro.gx");
+        let original = "let  x=1;\nx\n";
+        fs::write(&path, original).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+        let err = run(run_args(vec![path.clone()])).unwrap_err();
+        assert!(err.to_string().contains("could not be formatted"), "{err:#}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o644);
+        }
+        #[cfg(not(unix))]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&path, perms);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_writes_in_place_keeping_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.gx");
+        let b = dir.path().join("hard.gx");
+        fs::write(&a, "let  x=1;\nx\n").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let ino = fs::metadata(&a).unwrap().ino();
+        run(run_args(vec![a.clone()])).unwrap();
+        assert_eq!(fs::metadata(&a).unwrap().ino(), ino);
+        assert_eq!(fs::metadata(&b).unwrap().ino(), ino);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "let x = 1;\nx\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "let x = 1;\nx\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_stays_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.gx");
+        let link = dir.path().join("link.gx");
+        fs::write(&target, "let  x=1;\nx\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        run(run_args(vec![link.clone()])).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "let x = 1;\nx\n");
     }
 }

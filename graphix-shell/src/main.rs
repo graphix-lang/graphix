@@ -209,7 +209,7 @@ struct Params {
     #[arg(long)]
     resolve_timeout: Option<u64>,
     /// disable netidx, net functions will only work internally
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "local_resolver")]
     no_netidx: bool,
     /// do not attempt to run the init module
     #[arg(short = 'i', long)]
@@ -275,10 +275,15 @@ struct Params {
 /// The netidx a run uses, loaded when the program first touches it.
 #[derive(Args, Clone)]
 struct NetArgs {
-    /// path to the netidx config to load, otherwise the default will
-    /// be loaded (unless --no-netidx is specified)
+    /// path to the netidx config to load; without it, the default netidx
+    /// config is loaded if one exists, else net functions work internally
+    /// (as with --no-netidx)
     #[arg(long)]
     config: Option<PathBuf>,
+    /// use netidx's shared machine-local resolver (127.0.0.1:59200,
+    /// anonymous auth) instead of loading a netidx config
+    #[arg(long, conflicts_with = "config")]
+    local_resolver: bool,
     /// the desired netidx auth mechanism to use, otherwise use the config default
     #[arg(long)]
     auth: Option<DesiredAuth>,
@@ -298,30 +303,29 @@ struct NetArgs {
     identity: Option<String>,
 }
 
+#[derive(Clone)]
+enum NetSource {
+    Config(PathBuf),
+    LocalResolver,
+}
+
 impl NetArgs {
-    fn load(&self) -> Result<(Config, DesiredAuth)> {
-        let cfg = match &self.config {
-            // CR claude for claude: [risk/medium] With no netidx config this falls back
-            // to netidx's local-only resolver. graphix binds 127.0.0.1:59200 and, when
-            // any process already holds the port, uses that process as its resolver
-            // with anonymous auth. When the bind succeeds, it re-executes itself as a
-            // resolver daemon that outlives the program. On a host with several users,
-            // whoever binds the port first resolves every other user's subscriptions,
-            // rpc calls and publications, and serves them `GRAPHIX_MODPATH=netidx:`
-            // modules and `graphix netidx:` scripts. Running any graphix program that
-            // touches sys::net once is enough to become that resolver. Decide the
-            // default: NetConfig::Internal (as --no-netidx) unless a config is found or
-            // a flag asks for the shared local resolver, or a resolver tied to the user
-            // (a socket or port file under XDG_RUNTIME_DIR). The book's netidx options
-            // section does not mention the fallback. probe:
-            // design/review-2026-11-16/repro/x-security-netidx-local-only.sh
-            // (x-security-01)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q18.1a): default to
-            // `NetConfig::Internal` (as `--no-netidx`) when no netidx config exists,
-            // add an explicit flag for the shared local resolver, and document in the
-            // book.
-            None => Config::load_default_or_local_only(),
-            Some(p) => Config::load(p),
+    /// Where netidx configuration comes from, or `None` when no config
+    /// exists and `--local-resolver` was not asked for (`NetConfig::Internal`).
+    fn source(&self) -> Option<NetSource> {
+        if self.local_resolver {
+            Some(NetSource::LocalResolver)
+        } else if let Some(p) = &self.config {
+            Some(NetSource::Config(p.clone()))
+        } else {
+            netidx::config::file::Config::default_path().ok().map(NetSource::Config)
+        }
+    }
+
+    fn load(&self, source: &NetSource) -> Result<(Config, DesiredAuth)> {
+        let cfg = match source {
+            NetSource::Config(p) => Config::load(p),
+            NetSource::LocalResolver => Config::local_only(),
         }
         .context("loading the netidx config")?;
         let auth = match self.auth.clone().unwrap_or_else(|| cfg.default_auth()) {
@@ -344,9 +348,13 @@ impl NetArgs {
         Ok((cfg, auth))
     }
 
-    async fn pub_sub(&self, bind: Option<BindCfg>) -> Result<(Publisher, Subscriber)> {
+    async fn pub_sub(
+        &self,
+        source: NetSource,
+        bind: Option<BindCfg>,
+    ) -> Result<(Publisher, Subscriber)> {
         let net = self.clone();
-        let (cfg, auth) = tokio::task::spawn_blocking(move || net.load())
+        let (cfg, auth) = tokio::task::spawn_blocking(move || net.load(&source))
             .await
             .context("loading the netidx config")??;
         let publisher = PublisherBuilder::new(cfg.clone())
@@ -446,12 +454,19 @@ fn tokio_main(
         // loads netidx when the program first touches it
         let net_config = if p.no_netidx {
             NetConfig::Internal
-        } else if file.as_ref().is_some_and(|f| f.starts_with("netidx:")) {
-            let (publisher, subscriber) = p.netidx.pub_sub(p.bind).await?;
-            NetConfig::Ready { publisher, subscriber }
+        } else if let Some(source) = p.netidx.source() {
+            if file.as_ref().is_some_and(|f| f.starts_with("netidx:")) {
+                let (publisher, subscriber) = p.netidx.pub_sub(source, p.bind).await?;
+                NetConfig::Ready { publisher, subscriber }
+            } else {
+                let net = p.netidx.clone();
+                NetConfig::Load {
+                    load: std::sync::Arc::new(move || net.load(&source)),
+                    bind: p.bind,
+                }
+            }
         } else {
-            let net = p.netidx.clone();
-            NetConfig::Load { load: std::sync::Arc::new(move || net.load()), bind: p.bind }
+            NetConfig::Internal
         };
         let source_packages: Vec<SourcePackage> = p
             .source_packages
@@ -502,9 +517,13 @@ fn tokio_main(
                 Some(path) => {
                     let subscriber = match &net_config {
                         NetConfig::Ready { subscriber, .. } => subscriber.clone(),
-                        _ => {
+                        _ if p.no_netidx => {
                             bail!("loading a netidx: script requires netidx (remove --no-netidx)")
                         }
+                        _ => bail!(
+                            "loading a netidx: script requires a netidx config \
+                             (pass --config or --local-resolver)"
+                        ),
                     };
                     shell = shell.module_resolvers(vec![
                         // a script's modules sit beside it, as on disk
@@ -722,6 +741,25 @@ mod tests {
         assert!(Params::try_parse_from(["graphix", "fmt", "--interface"]).is_ok());
         assert!(
             Params::try_parse_from(["graphix", "fmt", "--interface", "a.gx"]).is_err()
+        );
+    }
+
+    #[test]
+    fn local_resolver_flag_conflicts() {
+        let parsed = Params::try_parse_from(["graphix", "--local-resolver"]).unwrap();
+        assert!(parsed.netidx.local_resolver);
+        assert!(
+            Params::try_parse_from(["graphix", "--local-resolver", "--no-netidx"])
+                .is_err()
+        );
+        assert!(
+            Params::try_parse_from([
+                "graphix",
+                "--local-resolver",
+                "--config",
+                "/tmp/netidx.json",
+            ])
+            .is_err()
         );
     }
 }
