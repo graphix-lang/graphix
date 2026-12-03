@@ -5,8 +5,11 @@ use crate::TEST_REGISTER;
 use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use arcstr::{ArcStr, literal};
-use graphix_compiler::expr::{VfsEntry, VfsResolver};
-use graphix_compiler::rt::{GXEvent, GXHandle};
+use graphix_compiler::{
+    expr::{VfsEntry, VfsResolver},
+    rep,
+    rt::{GXEvent, GXHandle},
+};
 use graphix_package_core::testing::{self, TestCtx, find_bind_id};
 use netidx::{path::Path, protocol::valarray::ValArray, publisher::Value};
 use poolshark::global::GPooled;
@@ -17,6 +20,15 @@ const PROG: &str = r#"
 let h = 'a: Number |x: 'a| -> 'a x;
 let g = |x| x;
 let k = |x| x;
+let sq = |x| x * x;
+let lbl = |#tag, x: i64| (tag, x);
+let arr = |xs: Array<'a>| array::len(xs);
+let def_concrete = |#d = 1, x: i64| d + x;
+let add1 = |x| x + 1;
+let sel = |x| select x { `A => 1, `B => 2 };
+let sink_val = false;
+let sink = |v| { sink_val <- v; null };
+let any_arg = |x: Any| x;
 let i = |x: i64| -> i64 x;
 let z = || 42;
 let d = |#k: i64 = 5| k + 1;
@@ -44,8 +56,8 @@ async fn compiles(gx: &GXHandle, text: &'static str) -> Result<()> {
     gx.compile(ArcStr::from(text)).await.map(|_| ()).with_context(|| format!("`{text}`"))
 }
 
-/// A callable instantiates its lambda's signature as a call does, so
-/// calls compiled after it check against the definition as before.
+/// Refusing a generic lambda as a callable names the parameter to annotate
+/// and leaves the definition's signature untouched for later calls.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_callable_leaves_its_definitions_signature_alone() -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1000);
@@ -53,22 +65,46 @@ async fn a_callable_leaves_its_definitions_signature_alone() -> Result<()> {
     let gx = ctx.rt.clone();
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let m = gx.compile(literal!("mod test")).await?;
-    let mut held = Vec::new();
-    for (name, uses) in [
-        ("test::h", ["test::h(2) + 2", "test::h(2.5) + 2.5"]),
-        ("test::g", ["test::g(2) + 2", "str::len(test::g(\"t\"))"]),
-        ("test::k", ["test::k(2) + 2", "str::len(test::k(\"t\"))"]),
+    for (name, param, uses) in [
+        ("test::h", "`x`", ["test::h(2) + 2", "test::h(2.5) + 2.5"].as_slice()),
+        ("test::g", "`x`", ["test::g(2) + 2", "str::len(test::g(\"t\"))"].as_slice()),
+        ("test::k", "`x`", ["test::k(2) + 2", "str::len(test::k(\"t\"))"].as_slice()),
+        ("test::sq", "`x`", ["test::sq(3)", "test::sq(1.5)"].as_slice()),
+        ("test::lbl", "`#tag`", [].as_slice()),
+        ("test::arr", "`xs`", [].as_slice()),
     ] {
         let r = gx.compile_ref(find_bind_id(&m.env, name)?).await?;
-        let c = gx.compile_callable(r.last.clone().context("no value")?).await?;
+        let e = match gx.compile_callable(r.last.clone().context("no value")?).await {
+            Ok(_) => bail!("{name} compiled as a callable with an open parameter"),
+            Err(e) => e,
+        };
+        let msg = e.to_string();
+        if !msg.contains(param) || !msg.contains("annotate") {
+            bail!("{name}: unexpected refusal `{msg}`");
+        }
         for u in uses {
             compiles(&gx, u).await?;
         }
-        held.push((r, c));
     }
-    let (_, gc) = &held[1];
-    gc.call(ValArray::from_iter_exact([Value::I64(1)].into_iter())).await?;
-    drop(held);
+    // Concrete parameters — including `Any`, a defaulted label, an inferred
+    // concrete parameter (`|x| x + 1`), and a contravariant sink/select
+    // handler — compile and enforce their parameter type at call time.
+    for (name, good, bad) in [
+        ("test::def_concrete", Value::I64(1), Some(Value::from("bad"))),
+        ("test::add1", Value::I64(1), Some(Value::from("bad"))),
+        ("test::sink", Value::Bool(true), Some(Value::I64(1))),
+        ("test::sel", rep::make_variant(literal!("A"), []), Some(Value::I64(1))),
+        ("test::any_arg", Value::I64(1), None),
+    ] {
+        let r = gx.compile_ref(find_bind_id(&m.env, name)?).await?;
+        let c = gx.compile_callable(r.last.clone().context("no value")?).await?;
+        c.call(ValArray::from_iter_exact([good].into_iter())).await?;
+        if let Some(bad) = bad {
+            if c.call(ValArray::from_iter_exact([bad].into_iter())).await.is_ok() {
+                bail!("{name} accepted a mistyped argument");
+            }
+        }
+    }
     drop(m);
     ctx.shutdown().await;
     drain.abort();
@@ -84,8 +120,8 @@ async fn a_dropped_callable_frees_its_arguments() -> Result<()> {
     let gx = ctx.rt.clone();
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let m = gx.compile(literal!("mod test")).await?;
-    let r = gx.compile_ref(find_bind_id(&m.env, "test::h")?).await?;
-    let lambda = r.last.clone().context("h has no value")?;
+    let r = gx.compile_ref(find_bind_id(&m.env, "test::i")?).await?;
+    let lambda = r.last.clone().context("i has no value")?;
     for (call, wait) in [(false, true), (true, true), (true, false)] {
         gx.wait_idle().await?;
         let s0 = gx.env_stats().await?.store_len;

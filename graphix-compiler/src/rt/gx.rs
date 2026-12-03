@@ -1,12 +1,12 @@
 use crate::rt::{JitUnavailable, ProgramImage, RegistrationImage};
 use crate::{
     BindId, CFlag, CustomBuiltinType, ExecState, FAILURE_TARGET, FusionStats, Late, Node,
-    Saved, Scope, TagValue, View, WriteTarget, diagnostic_site,
+    PrintFlag, Saved, Scope, TagValue, View, WriteTarget, diagnostic_site,
     expr::{
         self, Expr, ExprId, ExprKind, Load, ModPath, Origin, Probes, ResolverRef,
         Resolvers, RootFile, Sig, Source, join_in_order,
     },
-    fusion_on,
+    format_with_flags, fusion_on,
     ide::{Ide, IdeMode},
     image::ProgramRoot,
     node::{
@@ -15,11 +15,16 @@ use crate::{
         place::{self, VarUpdate},
     },
     shown_type,
-    typ::{FnType, Type, tvar::current_level},
+    typ::{
+        FnType, TVar, Type, bounds,
+        tvar::{AtLevel, Level, current_level},
+    },
 };
+use ahash::AHashSet;
 use anyhow::{Context, Result, anyhow, bail};
 use arcstr::ArcStr;
 use bytes::Bytes;
+use compact_str::format_compact;
 use enumflags2::BitFlags;
 use futures::{FutureExt, Stream, StreamExt, stream::SelectAll};
 use log::{debug, error, info, warn};
@@ -31,6 +36,7 @@ use poolshark::{
 };
 use smallvec::{SmallVec, smallvec};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque, hash_map::Entry},
     future, mem,
     panic::AssertUnwindSafe,
@@ -61,6 +67,144 @@ static TRACE_EVENTS: std::sync::LazyLock<Pool<Vec<TraceEvent>>> =
 /// The sets an embedder's writes and a callable's arguments travel in.
 pub(crate) static SETS: std::sync::LazyLock<Pool<Vec<(BindId, Value)>>> =
     std::sync::LazyLock::new(|| Pool::new(64, 1024));
+
+/// Whether `t` reaches an open type variable with no concrete lower bound
+/// before `bounds::end` settles unconstrained cells to bottom or upper bounds.
+fn arg_has_undecided_cell(t: &Type) -> bool {
+    fn go(t: &Type, seen: &RefCell<LPooled<AHashSet<usize>>>) -> bool {
+        t.first_open(&|tv| {
+            if !seen.borrow_mut().insert(tv.cell_addr()) {
+                return false;
+            }
+            let mut reach: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut work: SmallVec<[TVar; 4]> = smallvec![tv.clone()];
+            let mut concrete: SmallVec<[Type; 4]> = SmallVec::new();
+            reach.insert(tv.cell_addr());
+            while let Some(v) = work.pop() {
+                for l in v.cell_lower() {
+                    match &l {
+                        Type::Bottom => (),
+                        Type::TVar(u) => match u.binding() {
+                            Some(b) => concrete.push(b),
+                            None if reach.insert(u.cell_addr()) => work.push(u.clone()),
+                            None => (),
+                        },
+                        _ => concrete.push(l),
+                    }
+                }
+            }
+            if concrete.is_empty() {
+                return true;
+            }
+            seen.borrow_mut().extend(reach.iter().copied());
+            concrete.iter().any(|l| go(l, seen))
+        })
+        .is_some()
+    }
+    go(t, &RefCell::new(LPooled::take()))
+}
+
+/// If argument `arg_idx` is an inferred contravariant parameter whose only
+/// constraint is a unique concrete upper bound `T` (e.g. `let f = |v| { x <- v; null }`
+/// where `x: bool`, or `let f = |x| select x { `A => 1, `B => 2 }`), return `T`
+/// so the callable checks arguments against `T`. Any declared variable,
+/// predicate/trait bound, or cell shared elsewhere in `ftype` returns `None`.
+fn sole_contravariant_bound(ftype: &FnType, arg_idx: usize) -> Option<Type> {
+    let Type::TVar(root) = &ftype.args[arg_idx].typ else { return None };
+    if root.is_bound() {
+        return None;
+    }
+    let mut reach: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut work: SmallVec<[TVar; 4]> = smallvec![root.clone()];
+    let mut upper: SmallVec<[Type; 2]> = SmallVec::new();
+    reach.insert(root.cell_addr());
+    while let Some(v) = work.pop() {
+        if !v.generated() || !v.cell_declared().is_empty() {
+            return None;
+        }
+        for c in v.cell_above() {
+            let mut cur = c;
+            loop {
+                match &cur {
+                    Type::Bound(_) | Type::Any | Type::Bottom | Type::Hole => {
+                        return None;
+                    }
+                    Type::TVar(u) => match u.binding() {
+                        Some(b) => cur = b,
+                        None => {
+                            if reach.insert(u.cell_addr()) {
+                                work.push(u.clone());
+                            }
+                            break;
+                        }
+                    },
+                    _ => {
+                        upper.push(cur);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let first = upper.first()?;
+    if !upper[1..].iter().all(|u| u == first) || arg_has_undecided_cell(first) {
+        return None;
+    }
+    let occurs = |t: &Type| t.first_open(&|u| reach.contains(&u.cell_addr())).is_some();
+    for (j, a) in ftype.args.iter().enumerate() {
+        if j != arg_idx && occurs(&a.typ) {
+            return None;
+        }
+    }
+    if ftype.vargs.as_ref().is_some_and(occurs)
+        || occurs(&ftype.rtype)
+        || occurs(&ftype.throws)
+    {
+        return None;
+    }
+    Some(first.clone())
+}
+
+/// Every argument an embedder passes to a callable must have a concrete
+/// type so `check_args` can validate calls at runtime.
+fn check_callable_args(
+    env: &crate::env::Env,
+    ftype: &FnType,
+    before_end: bool,
+) -> Result<()> {
+    for (i, arg) in ftype.args.iter().enumerate() {
+        if before_end && arg_has_undecided_cell(&arg.typ) {
+            if let Some(bound) = sole_contravariant_bound(ftype, i) {
+                arg.typ.check_contains(env, &bound)?;
+                continue;
+            }
+        }
+        let undecided = match before_end {
+            true => arg_has_undecided_cell(&arg.typ),
+            false => arg.typ.has_unbound(),
+        };
+        if undecided {
+            let typ = format_with_flags(
+                PrintFlag::DerefTVars | PrintFlag::ReplacePrims,
+                || format_compact!("{}", arg.typ),
+            );
+            match arg.label() {
+                Some(name) => bail!(
+                    "callable parameter `#{name}` has undecided type `{typ}`: annotate it"
+                ),
+                None => match arg.name() {
+                    Some(name) => bail!(
+                        "callable parameter `{name}` has undecided type `{typ}`: annotate it"
+                    ),
+                    None => bail!(
+                        "callable parameter {i} has undecided type `{typ}`: annotate it"
+                    ),
+                },
+            }
+        }
+    }
+    Ok(())
+}
 
 /// An embedder's write, landed in arrival order with the others of its
 /// cycle: a set of variables, or a patch through a place reference.
@@ -1585,28 +1729,8 @@ impl GX {
         // the call's own instance: typing the argument references with the
         // definition's cells would merge this site's copy into them. A
         // defaulted label is left out, and the bind fills its default.
-        // CR claude for claude: [risk/low] Nothing decides this instance's parameters,
-        // so a generic lambda's callable keeps an open type: `|x| x * x` gives fn(x:
-        // '_0) -> '_0. check_args's is_a passes every value at an unbound variable
-        // whatever its bound, so call("s") reaches the node-walk's `*` instead of being
-        // refused. Refuse here when an argument type is undecided after the check,
-        // naming the parameter to annotate. probe:
-        // design/review-2026-11-16/repro/rt-handle-contracts.rs
-        // (review_a_generic_callable) (rt-07)
-        // 2026-12-02 claude: Readdressed to eric:
-        // stdlib/graphix-tests/tests/shared/embedding.rs
-        // (a_callable_leaves_its_definitions_signature_alone and
-        // a_dropped_callable_frees_its_arguments) explicitly compiles and calls
-        // callables over polymorphic lambdas (`'a: Number |x: 'a| -> 'a x`, `|x| x`),
-        // so refusing undecided parameters is a public API/semantics change. Options:
-        // (1) refuse open parameter types in compile_callable and update embedding.rs
-        // (recommended: enforcing a single TVar's upper bound in check_args still
-        // cannot enforce shared TVars across parameters like `|x, y| x + y` or trait
-        // constraints), or (2) keep accepting generic lambdas and check TVar
-        // upper-bound constraints in check_args.
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q10.2a): refuse open parameter
-        // types in `GXHandle::compile_callable` (naming the parameter to annotate) and
-        // update the 2 generic-callable tests in `embedding.rs`.
+        let _level = AtLevel::enter(Level::TOP);
+        let _bounds = bounds::Check::begin();
         let callee = lb.typ.instantiate(current_level());
         let ftype = FnType {
             args: callee.args.iter().filter(|a| !a.has_default()).cloned().collect(),
@@ -1630,7 +1754,13 @@ impl GX {
         let fnode = genn::constant(v.clone(), Type::Fn(Arc::new(callee)));
         let mut n = genn::apply(fnode, Scope::root(), argn, &ftype, eid)?;
         self.ctx.view().open_compile_frame(eid);
-        if let Err(e) = crate::check_and_fuse(&mut self.ctx.view(), self.flags, &mut n) {
+        if let Err(e) = crate::check_and_fuse_with(
+            &mut self.ctx.view(),
+            self.flags,
+            &mut n,
+            &|ctx| check_callable_args(&ctx.env, &ftype, true),
+            &|ctx, _| check_callable_args(&ctx.env, &ftype, false),
+        ) {
             let mut ctx = self.ctx.view();
             n.delete(&mut ctx);
             ctx.drop_deferred();

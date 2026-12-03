@@ -3166,7 +3166,17 @@ pub fn check_and_fuse(
     flags: BitFlags<CFlag>,
     node: &mut Node,
 ) -> Result<()> {
-    check_and_fuse_inner(ctx, flags, node, &|_, _| Ok(()))?;
+    check_and_fuse_with(ctx, flags, node, &|_| Ok(()), &|_, _| Ok(()))
+}
+
+pub(crate) fn check_and_fuse_with(
+    ctx: &mut ExecCtx<'_>,
+    flags: BitFlags<CFlag>,
+    node: &mut Node,
+    before_end: &dyn Fn(&CompileCtx) -> Result<()>,
+    verify: Verify,
+) -> Result<()> {
+    check_and_fuse_inner(ctx, flags, node, before_end, verify)?;
     ctx.apply_deferred();
     Ok(())
 }
@@ -3178,13 +3188,17 @@ fn check_and_fuse_inner(
     ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     node: &mut Node,
+    before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
 ) -> Result<()> {
     let st = Instant::now();
     let _level = typ::tvar::AtLevel::enter(typ::tvar::Level::TOP);
     let p = profile::phase(Phase::Typecheck0);
     let bounds = typ::bounds::Check::begin();
-    let checked = node.typecheck0(ctx).and_then(|()| typ::bounds::end(&ctx.env));
+    let checked = node
+        .typecheck0(ctx)
+        .and_then(|()| before_end(ctx))
+        .and_then(|()| typ::bounds::end(&ctx.env));
     drop(bounds);
     if let Err(e) =
         checked.and_then(|()| check_pending_names(ctx)).and_then(|()| verify(ctx, node))
@@ -4115,7 +4129,7 @@ fn compile_top(
         let err = input.refused(ctx, err);
         return Err(abandon_stmt(ctx, node, saved, err));
     }
-    if let Err(e) = check_and_fuse_inner(ctx, flags, &mut node, verify) {
+    if let Err(e) = check_and_fuse_inner(ctx, flags, &mut node, &|_| Ok(()), verify) {
         let e = input.refused(ctx, e);
         return Err(abandon_stmt(ctx, node, saved, e));
     }
