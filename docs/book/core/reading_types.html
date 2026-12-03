@@ -167,7 +167,7 @@
 <li><code>x: i64</code> - takes one parameter named <code>x</code> of type i64 (64-bit integer)</li>
 <li><code>-&gt; i64</code> - returns a value of type i64</li>
 </ul>
-<p>Every positional parameter in a function type carries a name as well as a type. The name is documentation for the reader and is what your editor shows in hover and completion popups; it does not change the call (you still pass arguments positionally, in order).</p>
+<p>Positional parameters in a function type may carry a name as well as a type (<code>x: i64</code>), or just a type (<code>fn(i64) -&gt; i64</code>). When written, the name is documentation for the reader and is what your editor shows in hover and completion popups; it does not change the call (you still pass arguments positionally, in order).</p>
 <p>Another example:</p>
 <pre><code class="language-graphix sig">val concat: fn(a: string, b: string) -&gt; string
 </code></pre>
@@ -441,7 +441,7 @@ values that arrived before the <code>n</code>-th are discarded</li>
 <div class="table-wrapper"><table><thead><tr><th>Notation</th><th>Meaning</th><th>Example</th></tr></thead><tbody>
 <tr><td><code>'a</code>, <code>'b</code>, <code>'e</code></td><td>Type parameter (generic)</td><td><code>fn(x: 'a) -&gt; 'a</code></td></tr>
 <tr><td><code>'_23</code>, <code>'_24</code>, <code>'_25</code></td><td>Inferred type parameter (generic)</td><td><code>fn(x: '_23) -&gt; '_23</code></td></tr>
-<tr><td><code>name: T</code></td><td>Named positional argument</td><td><code>fn(x: i64) -&gt; i64</code></td></tr>
+<tr><td><code>name: T</code>, <code>T</code></td><td>Positional argument (name optional)</td><td><code>fn(x: i64) -&gt; i64</code>, <code>fn(i64) -&gt; i64</code></td></tr>
 <tr><td><code>?#param</code></td><td>Optional labeled argument (its default is the lambda's, <code>|#x: i64 = 0| ..</code>)</td><td><code>fn(?#x: i64)</code></td></tr>
 <tr><td><code>#param</code></td><td>Required labeled argument</td><td><code>fn(#x: i64)</code></td></tr>
 <tr><td><code>@args</code></td><td>Variadic (any number of args)</td><td><code>fn(@args: i64)</code></td></tr>

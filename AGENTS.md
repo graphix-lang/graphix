@@ -683,7 +683,8 @@ refusing what the check accepted), `GRAPHIX_DBG_BIND=1` (every tvar bind and
   touching one.
 - A full-repository review is run with the kit in `review/`
   (`review/README.md`); its summary is `design/REVIEW-<date>.md`, its
-  repros `design/review-<date>/repro/`.
+  repros `design/review-<date>/repro/` (deleted once CR-clean; `git log`
+  keeps them).
 - PRs carry a concise summary, testing notes and related issues. Rebuild
   the book when docs or examples change.
 - Examples in `book/src/examples/` are documentation and test corpus at
@@ -695,10 +696,9 @@ refusing what the check accepted), `GRAPHIX_DBG_BIND=1` (every tvar bind and
   match the check, with generated variable IDs renamed consistently.
   `,fragment` parses a program written against names its page
   assumes, `,sig` an interface, `,ignore` nothing; `,refused` must be
-  refused, by the message a transcript after it shows. The tui package's
-  `examples_test` renders every TUI example and drives some with keys,
-  and the GUI examples are run by hand
-  (`cargo run --bin graphix -- examples/gui/<name>.gx`).
+  refused, by the message a transcript after it shows. The tui and gui
+  packages' `examples_test` render every TUI and GUI example headlessly
+  and drive interactive callbacks.
 - The `graphix-lang` skill (`ide/skills/graphix-lang/`) is tested the same way:
   `examples_compile.rs` checks every fence in it. A claim about what the check
   does goes in a ```` ```graphix,cases ```` fence, one program a line, `ok` or

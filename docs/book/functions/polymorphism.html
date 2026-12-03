@@ -165,7 +165,7 @@ that using type variables and constraints in our annotations.</p>
 <pre><code class="language-graphix">〉let f = 'a: Number + Singleton |x: 'a, y: 'a| -&gt; 'a x + y
 〉f
 -: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a
-Abstract('a: Number + Singleton |x: 'a, y: 'a| -&gt; 'a x + y)
+'a: Number + Singleton |x: 'a, y: 'a| -&gt; 'a x + y
 </code></pre>
 <p>In type annotations of lambda expressions,</p>
 <ul>
@@ -320,11 +320,11 @@ variable; one nothing has called stands at the variable's bound:</p>
 〉let h = mk(0)
 〉h
 -: fn(x: Number) -&gt; Number
-Abstract('a: Number |x: 'a| -&gt; 'a x)
+'a: Number |x: 'a| -&gt; 'a x
 〉let k = mk(1)
 〉(h, k)
 -: (fn(x: Number) -&gt; Number, fn(x: Number) -&gt; Number)
-(Abstract('a: Number |x: 'a| -&gt; 'a x), Abstract('a: Number |x: 'a| -&gt; 'a x))
+('a: Number |x: 'a| -&gt; 'a x, 'a: Number |x: 'a| -&gt; 'a x)
 </code></pre>
 <p>Each read of a generic binding is an instance of its own. A bare name
 shows its binding's type, header and all; read into a tuple, each <code>id</code>
@@ -333,10 +333,10 @@ no type yet, shown as <code>_</code>:</p>
 <pre><code class="language-graphix">〉let id = |x| x
 〉id
 -: fn(x: 'a) -&gt; 'a
-Abstract(|x| x)
+|x| x
 〉(id, id)
 -: (fn(x: _) -&gt; _, fn(x: _) -&gt; _)
-(Abstract(|x| x), Abstract(|x| x))
+(|x| x, |x| x)
 </code></pre>
 <p>A third bound, <code>Discernible</code>, says the values of a type can be told
 apart at run time the way the type tells them apart. Nearly every type
@@ -372,7 +372,7 @@ without issue, but sometimes annotations are required.</p>
 <pre><code class="language-graphix">〉 let apply = |x: 'a, f: fn(x: 'a) -&gt; 'b throws 'e| -&gt; 'b throws 'e f(x)
 〉 apply
 -: fn(x: 'a, f: fn(x: 'a) -&gt; 'b throws 'c) -&gt; 'b throws 'c
-Abstract(|x: 'a, f: fn(x: 'a) -&gt; 'b throws 'e| -&gt; 'b throws 'e f(x))
+|x: 'a, f: fn(x: 'a) -&gt; 'b throws 'e| -&gt; 'b throws 'e f(x)
 </code></pre>
 <p>Here we've specified a single argument apply, it takes an argument, and a
 function <code>f</code>, and calls <code>f</code> on the argument. Note that we've explicitly said

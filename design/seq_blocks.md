@@ -622,8 +622,7 @@ That is right for state and wrong for a stream of events, where the
 value it holds is the event before: after a request is written, `let r =
 answers`, `live(answers)` and `once(live(answers))` all complete on the
 last reply, and three requests read the first reply, the first again and
-the second (`design/review-2026-11-16/repro/
-a-language-seq-await-next-event.gx`). The check warns of a step that is
+the second (pin: `lang::seq_await`). The check warns of a step that is
 a bare `live(v)` (`expr::seq::idle_lives`): it waits for nothing.
 
 `await(e)` is the step that waits:

@@ -158,13 +158,25 @@
                         <h1 id="sysnet---netidx-operations"><a class="header" href="#sysnet---netidx-operations">sys::net - Netidx Operations</a></h1>
 <p>The <code>sys::net</code> module provides publish/subscribe and RPC operations via
 <a href="https://netidx.github.io/netidx-book">netidx</a>.</p>
-<p>What arrives over netidx is read as a typed read of JSON is. A struct in
-the type asked takes the fields it names and drops any other the sender
-gives, at every depth, so a publisher or a server can grow a field
-without breaking the programs that read it; <code>#strict: true</code> refuses one,
-with the cast's message. That holds for a subscription, an rpc's reply
-(<code>call</code>, <code>callq</code>), an rpc's arguments as its handler takes them (<code>rpc</code>)
-and a publication's writes (<code>publish</code>).</p>
+<p>What arrives over netidx is unmarked <code>netidx::Value</code> data cast to the
+expected Graphix type. A struct in the type asked takes the fields it
+names and drops any other the sender gives, at every depth, so a
+publisher or a server can grow a field without breaking the programs
+that read it; <code>#strict: true</code> refuses one, with the cast's message.
+That holds for a subscription, an rpc's reply (<code>call</code>, <code>callq</code>), an
+rpc's arguments as its handler takes them (<code>rpc</code>) and a publication's
+writes (<code>publish</code>).</p>
+<p>Unlike <code>json</code> and <code>toml</code>, <code>sys::net</code> does not enforce a disambiguated
+union bound (<code>JsonData</code>): it stays permissive so Graphix programs can
+read arbitrary unmarked values published by non-Graphix netidx services.
+Because wire values carry no Graphix kind markers, a union whose members
+share the same unmarked wire form — such as <code>[Array&lt;i64&gt;, (i64, i64)]</code>
+(both are <code>Value::Array</code>) or <code>[string, `A]</code> (bare variant <code>`A</code>
+writes as <code>"A"</code>) — is resolved on read by union cast priority and order
+rather than preserving the sender's union arm (<code>[1, 2]</code> reads as
+<code>(1, 2)</code>, and <code>`A</code> reads as <code>"A"</code>). When both sides are Graphix and
+a union's members share a wire form, wrap them in distinct variant tags
+(e.g. <code>[`Default, `Named(string)]</code>) to round-trip unambiguously.</p>
 <pre><code class="language-graphix fragment">type Quote = {bid: f64, ask: f64};
 let q: Quote = sys::net::subscribe("/market/acme")?;
 let exact: Result&lt;Quote, [`SubscribeError(string), `InvalidCast(string)]&gt; =
@@ -237,8 +249,13 @@ val write: fn&lt;'a: Data&gt;(path: string, value: 'a) -&gt; Result&lt;_, `Write
 /// Subscribe to the specified path. Each value is read as the type asked:
 /// a struct of it takes the fields it names and drops any other the
 /// publisher sends (one that has since grown a field), or refuses one
-/// under `#strict: true`, as a typed read of JSON does. `call`, `callq`,
-/// `rpc` and `publish` read what arrives the same way.
+/// under `#strict: true`, as a typed read of JSON does. Because netidx
+/// carries unmarked values from external services as well as Graphix
+/// publishers, union members whose representations overlap (such as
+/// `[Array&lt;i64&gt;, (i64, i64)]` or `` [string, `A] ``) match in cast
+/// order; wrap ambiguous members in tagged variants when Graphix-to-Graphix
+/// round-trip must distinguish them. `call`, `callq`, `rpc` and `publish`
+/// read what arrives the same way.
 val subscribe: fn&lt;'a: Concrete&gt;(?#strict: bool, path: string) -&gt; Result&lt;'a, [`SubscribeError(string), `InvalidCast(string)]&gt;;
 
 /// A call's id: equal only to itself, ordered by when it was minted, so

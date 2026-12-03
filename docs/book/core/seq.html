@@ -380,14 +380,17 @@ called again. State inside the function starts afresh too, so a
 function whose answer starts from a constant completes the step on that
 constant: <code>let counter = |t| { let n = 0; n &lt;- t ~ n + 1; n }</code> makes
 <code>let a = counter(t)</code> 0 at every run, its count arriving a cycle later.
-A <code>let</code> whose initializer never fires, and a <code>catch</code>'s binder, which has
-no initializer, keep their last value. What the function captures from
+A written <code>let</code> whose initializer is bottom (such as <code>never()</code> or a
+nested <code>seq</code>) resets to bottom at each run, while a <code>catch</code>'s binder,
+which has no initializer, keeps its last value. What the function captures from
 outside keeps its value: keep a count that must last across runs outside
 the function. An event it captures is read as it stands too: a call to
 <code>let wait = |u| ev</code> answers <code>ev</code>'s last event at once at every run, never
 waiting for the next one. A call
 through a function value that is bottom when the step issues it is made
-when the function arrives, and is a fresh call all the same. All of this
+when the function arrives, and is a fresh call all the same; replacing
+the function value while a step's call is still pending retires the old
+instance and re-issues the fresh call on the replacement. All of this
 is what the function runs as the step calls it; what it enters later (a
 select arm taken when a reply arrives, a callback over a collection that
 arrives) is entered as anywhere else, with no event (see
@@ -405,13 +408,14 @@ Bindings declared inside the block retain their ordinary scope. A nested
 variables as they stand then, rather than the enclosing <code>seqq</code>'s queued
 copies. The enclosing request's trigger value and local bindings still
 belong to that request.</p>
-<p>A capture uses its last produced value; it need not produce on the same
-cycle as the request. If its source becomes bottom, its previous value is
-still usable. These snapshots can therefore contain stale data.</p>
-<p>Until every capture has produced at least once, there is no complete tuple
-to sample. Each request keeps its own trigger value while it waits.
-Those early requests share the first available snapshot of the external
-captures, and run in arrival order. Initialize required inputs before
+<p>A capture uses its standing value; it need not produce on the same
+cycle as the request. If a capture is bottom (not yet produced, or
+currently bottom after going absent), there is no complete tuple to
+sample, so the queued request waits until every capture is present —
+just as a <code>seq</code> step waits for absent inputs. Each request keeps its
+own trigger value while it waits; waiting requests share the next
+complete snapshot of the external captures and run in arrival order.
+Initialize required inputs (and avoid letting them go bottom) before
 issuing requests if their external values must be captured at arrival.</p>
 <p>Capture is shallow: references retain their identity and remain live when
 dereferenced. Capturing a function does not snapshot the external state
@@ -557,13 +561,13 @@ starts. <code>flush(event)</code> also empties the queue:</p>
 <pre><code class="language-graphix ignore">seqq request; abort(skip); flush(cancel_all) { ... }
 </code></pre>
 <p><code>flush</code> follows <code>abort</code> when both are present, and only <code>seqq</code> accepts
-it. It drops every request queued before it, those still waiting for
-their captures (see <a href="#captured-inputs">Captured inputs</a>) included. The
+it. It drops every request queued before it — those still waiting for
+their captures (see <a href="#captured-inputs">Captured inputs</a>), any in-flight
+handoff from the queue, and a run entering in the flush's own cycle
+included — so no pending pre-flush request survives a <code>flush</code>. The
 flush source stays active between runs, so it empties queued
-requests even during the handoff between short runs. A request already
-dispatched for the next run is no longer queued. A request that arrives
-with the flush or after it is kept. Only the abort of the running
-body is gated to fires after that run's entry. Unlike an <code>abort</code> source,
+requests even during the handoff between short runs. A request that arrives
+with the flush or after it is kept. Unlike an <code>abort</code> source,
 a timer written in <code>flush</code> keeps running between requests; it is not a
 per-run timer.</p>
 <h2 id="sleeping"><a class="header" href="#sleeping">Sleeping</a></h2>
@@ -578,10 +582,10 @@ holds in a callback or a function entered after the program starts: the
 trigger is the callback's element or the function's argument. A <code>seq</code>
 nested in a step of an outer run that was aborted is idle too; a
 triggerless one starts again when a later run enters its step.</p>
-<p>A sample (<code>~</code>) inside a step starts each run with no banked trigger. An
-unpaid trigger from an aborted run cannot complete a later run when the
-sampled value arrives. An ordinary arm's sleep and wake preserves its bank;
-entering a step for a new run is a birth. A select written in the step
+<p>A sample (<code>~</code>) drops its banked trigger on sleep as well as at a step's
+birth, so an unpaid trigger from a slept arm or an aborted run cannot
+fire on wake or complete a later run when the sampled value arrives.
+Entering a step for a new run is a birth. A select written in the step
 is born with it: each arm's first selection in that run is its birth,
 even if an asynchronous scrutinee arrives after step entry, so a
 constant write in such an arm fires in every run. A select inside a

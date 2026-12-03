@@ -17,8 +17,11 @@ path (`GXRt::check`), which runs the check alone (`CFlag::CheckOnly`:
 no elaboration, no fusion, so `#[native]`, `#[parallel]` and the def
 assertions are verified by a build; `--expand` builds) and checks a script's file as one block, as it
 runs, with its names at the root (`compile_script`); a root loads
-through `RootFile::load`, open
-buffers first, paired with its `.gxi`: a script's interface is spliced
+through `RootFile::load` (disk, open buffers first) or
+`RootFile::load_netidx` (netidx, via `ModuleResolver::fetch_source`
+returning `Fetched::{Found, Absent}`), sharing one `RootFile::load_with`
+path that pairs the root with any sibling `.gxi`, strips `#!`, and parses
+through `parse_module`: a script's interface is spliced
 in and its `val`s and impls checked over the script's names, by the
 run as by the check (`check_script_sig`, right after the check); existing
 paths are canonicalized even under buffer overrides (`file_submodule_base`,

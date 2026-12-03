@@ -199,10 +199,11 @@ the terminal receives them too: <code>Ctrl+C</code> stops such a child even
 though the shell keeps the session</li>
 <li><code>Ctrl+D</code> exits the shell</li>
 <li>with input piped in (<code>graphix &lt; lines.gx</code>), each line replaces the
-output before it once what that output had produced is printed, and the
-end of the input ends the shell once what its lines started has run (at
-most five seconds for a program that never goes idle), with the status a
-<code>sys::exit</code> among them asked for</li>
+output before it once what that output had produced is printed, and at
+end of input the shell exits as soon as the runtime goes idle (at most
+five seconds if it never does), keeping the status of any <code>sys::exit</code>
+that ran before idle — pending timers do not keep the shell running
+(run the program as a script when it must wait on timers)</li>
 </ul>
 <p>REPL mode is designed for interactive exploration. It does not warn
 about a <code>?</code> no catch covers unless <code>-W unhandled</code> is given; the
@@ -242,10 +243,12 @@ mode.</p>
 </ul>
 <p>The check is every definition's check and every call site's, the same
 check the language server runs. It does not build the program: it
-compiles no native code and analyzes no instance, so <code>#[native]</code>,
-<code>#[parallel]</code>, <code>#[tail_recursive]</code>, <code>#[sync]</code>, <code>#[async]</code> and <code>#[pure]</code> are
-verified by a run
-(<code>--expand</code> builds, to show each instance's steps). Files parse in
+compiles no native code and analyzes no instance, so fusion verification
+and instance assertions (<code>#[native]</code> fusion, <code>#[parallel]</code>,
+<code>#[tail_recursive]</code>, <code>#[sync]</code>, <code>#[async]</code> and <code>#[pure]</code>) are checked by
+a run (<code>--expand</code> builds, to show each instance's steps); invalid
+<code>#[native]</code> target placement (such as on a function or bare variable) is
+still refused by <code>--check</code>, the language server, and <code>--no-fusion</code>. Files parse in
 parallel, so a large module split into several files checks faster.</p>
 <p>An expression attribute such as <code>#[native]</code> inside a function body is checked
 when a call builds that body. Defining an uncalled function is valid, including
@@ -527,15 +530,25 @@ graphix --config /path/to/netidx.toml myprogram
 # Specify the netidx authentication mechanism
 graphix --auth krb5 netidx:/apps/myprogram
 
+# Opt in to the shared local resolver when no netidx config exists
+graphix --local-resolver ./myapp
+
 # Disable netidx entirely (internal-only mode)
 graphix --no-netidx ./myapp
 </code></pre>
-<p>When netidx is disabled, networking functions work only within the same process.</p>
+<p>When no netidx config file exists (and neither <code>--config</code> nor
+<code>--local-resolver</code> is passed), <code>graphix</code> defaults to internal-only mode
+(the same as <code>--no-netidx</code>): <code>sys::net</code> works only within the same
+process, and <code>netidx:</code> scripts fail with an error pointing to
+<code>--config</code> or <code>--local-resolver</code>. Pass <code>--local-resolver</code> to opt in to
+the shared local resolver explicitly (conflicts with <code>--config</code> and
+<code>--no-netidx</code>), or <code>--no-netidx</code> to force internal-only mode even when
+a default netidx config exists.</p>
 <h3 id="publisher-configuration"><a class="header" href="#publisher-configuration">Publisher Configuration</a></h3>
 <pre><code class="language-bash"># Set the publisher bind address
 graphix --bind 127.0.0.1:5000 ./myprogram.gx
 
-# Set a timeout for slow subscribers
+# Set a timeout for slow subscribers in seconds (defaults to 30)
 graphix --publish-timeout 30 myprogram
 </code></pre>
 <h3 id="module-resolution-1"><a class="header" href="#module-resolution-1">Module Resolution</a></h3>

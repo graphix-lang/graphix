@@ -199,9 +199,9 @@ impl Score for i64 { let score = |x| x * 2 };
 Score::score(21)
 </code></pre>
 <p><code>#[pure]</code> holds a body to a pure function of its arguments: no state
-(<code>count</code>, a <code>&lt;-</code> to its own bindings), nothing that acts on the world
-(<code>println</code>), no raise to a handler, nothing async, and no callee that
-does any of these. <code>dbg</code> is allowed, for debugging, with a warning: a
+(<code>count</code>, a <code>&lt;-</code> to its own bindings), no captured written binding (<code>&lt;-</code>
+target), nothing that acts on the world (<code>println</code>), no raise to a
+handler, nothing async, and no callee that does any of these. <code>dbg</code> is allowed, for debugging, with a warning: a
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
 needed. <code>#[sync]</code> holds a body to the same cycle only.</p>
@@ -454,7 +454,12 @@ println({fg: red, n: 3})
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it <code>#[pure]</code>: a body that
-counts, prints or waits on a timer is a compile error.</p>
+counts, prints, waits on a timer, or captures a written binding is a
+compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
+implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
+time — compare or format the payload (<code>a.0</code>) instead (structural
+recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
+and an <code>Eq::hash</code> returning <code>self</code> hashes its payload.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
 user's <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;
@@ -499,7 +504,8 @@ abstract type only through its implementation of the core trait <code>Cast</code
     val from_value: fn(v: Any) -&gt; Result&lt;self, `InvalidCast(string)&gt;
 };
 </code></pre>
-<p>A writer writes what <code>to_value</code> returns, and a read makes the value
+<p>A writer (or a <code>cast&lt;T&gt;(v)</code> out of the abstract type into another type)
+converts through <code>to_value</code>, and a read or cast into it makes the value
 with <code>from_value</code>, which may refuse the data:</p>
 <pre><code class="language-graphix ignore">type Sorted = Abstract&lt;Array&lt;i64&gt;&gt;;
 impl Cast for Sorted {
@@ -526,7 +532,8 @@ representation itself: <code>impl Cast for Point {}</code> reads and writes
 A representation that holds a function or a reference crosses no
 data, so its implementation writes both methods. A type with no
 implementation is refused by the compiler wherever data would carry
-it: as a cast's target, a read's target or a written value. A program
+it: as a cast's target, as a cast's source when the target cannot hold
+it directly, as a read's target, or as a written value. A program
 never calls <code>to_value</code> or <code>from_value</code> itself.</p>
 <p>A writer's value has the bound <code>'a: Data</code>: no function, no reference,
 and no abstract type without <code>Cast</code>.</p>

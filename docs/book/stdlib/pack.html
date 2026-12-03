@@ -159,17 +159,7 @@
 <p>The <code>pack</code> module provides native binary serialization using the netidx
 Pack format. Like <code>json::read</code>, <code>pack::read</code> uses type-directed
 deserialization.</p>
-<pre><code class="language-graphix">// CR claude for eric: [bug/high] A read into a union of two abstract types takes the
-// first member whose representation accepts the data, and pack writes an abstract value
-// bare: `Meters(3.0)` written as `[Meters, Feet]` reads back as `Feet(3.0)`, and the
-// type test and `==` then disagree with the value written. json and toml refuse or tag
-// such unions (`JsonData`); `Concrete` does not, and sys::net::subscribe, db trees and
-// str::parse share the bound (those found by reading). Refuse a union holding an
-// abstract type beside a member its data may read as, naming the tagged variant form,
-// or carry the tag in pack. probe:
-// design/review-2026-11-16/repro/x-traits-abstract-pack-union-of-abstracts.gx
-// (x-traits-abstract-02)
-use sys::io::{BufRead, Write};
+<pre><code class="language-graphix">use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the bytes are no packed value, a
 /// value does not read as the type asked, the stream failed, or the
@@ -191,7 +181,9 @@ val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?
 val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackError(string), `InvalidCast(string), sys::io::IOError]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
-/// variant and list kinds. Abstract values write through their Cast impl.
+/// variant, list and abstract kinds. Abstract values carry their type tag
+/// beside the data their Cast impl produces, so unions of abstract types
+/// round-trip faithfully.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
 val write_bytes: fn&lt;'a: Data&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
@@ -227,18 +219,16 @@ let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], pack::ReadError&gt; = pack::read_
 frame themselves, so nothing separates them.</p>
 <p>The Pack format is a compact binary encoding native to netidx. It is
 more space-efficient than JSON or TOML and supports the full range of
-data types including bytes, datetime, and duration. Tuple, struct, variant
-and list kinds are preserved, so a value in a union reads back as the same
-composite kind. This preserves structural kinds, not abstract identity:
-abstract values are written as their <code>Cast</code> data. For example, with
-<code>type B = Abstract&lt;i64&gt;</code> and the default <code>Cast</code> implementation, a
-<code>[B, i64]</code> holding <code>B(1)</code> reads back as <code>i64</code>, and an
-<code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code> holding <code>[B(1), B(2)]</code> reads back as
-<code>Array&lt;i64&gt;</code>. The array kind survives; the abstract element type does
-not. Use distinct variant tags when a union must retain that distinction.</p>
-<p>The reader also accepts older unmarked data. A kind erased by an older
-writer cannot be recovered from an ambiguous union target; rewrite such
-values from a source that still knows their original kind.</p>
+data types including bytes, datetime, and duration. Tuple, struct,
+variant, list, and abstract kinds are preserved (using compact 1-byte
+kind framing), so a value in a union reads back as the same kind:
+abstract values carry their type name tag alongside their <code>Cast</code> data, so
+unions such as <code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code>
+round-trip faithfully.</p>
+<p>The reader also accepts older unmarked or legacy-marked data. A kind
+erased by an older writer cannot be recovered from an ambiguous union
+target; rewrite such values from a source that still knows their original
+kind.</p>
 
                     </main>
 

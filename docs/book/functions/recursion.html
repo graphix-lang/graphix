@@ -198,6 +198,9 @@ operations outside a <code>#[native]</code> expression and pass their results in
 array changes, the activations are fed again by position, and those
 past the new end are deleted, their publishes withdrawn; a later regrow
 builds fresh ones.</p>
+<p>A <code>let rec</code> body must guard its self-calls inside a <code>select</code> arm (or a
+nested lambda or <code>seq</code> step): a direct or locally aliased self-call
+outside every <code>select</code> cannot terminate and is refused at compile time.</p>
 <p>Recursion is bounded by memory, not by a limit: non-tail recursion nests on
 heap-allocated stack segments, in the interpreter and in compiled code
 alike. An embedder may cap it with a stack budget
@@ -229,14 +232,16 @@ not (it takes a reference, say) fails the compile, and so does one call
 whose callback does not, even beside a call that does. A call through a
 function value chosen at runtime is made by the interpreter, so it
 fails too; a function the value holds may call the recursive one
-directly, and that call compiles. With <code>--no-fusion</code> that last part is
-not checked, nor is <code>#[native]</code>; the rest still fails the compile.</p>
+directly, and that call compiles. With <code>--no-fusion</code> that last part is not checked, nor is <code>#[native]</code>'s
+fusion assertion (misplaced <code>#[native]</code> targets are still refused); the
+rest still fails the compile.</p>
 <p>Two related assertions document a function's timing: <code>#[sync]</code> asserts that
 every output appears on the same cycle as its trigger (the body reaches no
 timer, IO, or other async operation), and <code>#[async]</code> asserts the opposite.
 <code>#[pure]</code> asserts more than <code>#[sync]</code>: the function is a pure function of its
-arguments, with no state, no effect such as <code>println</code>, and no raise to a
-handler; <code>dbg</code> is allowed, with a warning. Like <code>#[tail_recursive]</code> they never change how the function compiles — they
+arguments, with no state, no captured written binding (<code>&lt;-</code> target, directly
+or via a callee), no effect such as <code>println</code>, and no raise to a handler;
+<code>dbg</code> is allowed, with a warning. Like <code>#[tail_recursive]</code> they never change how the function compiles — they
 only fail the compile when the compiler disagrees with your expectation.</p>
 <p>The check needs a call to look at. A function called only through a
 value chosen at runtime (<code>let g = select b { true =&gt; f, false =&gt; h }; g(x)</code>) is checked when that call first reaches it, a

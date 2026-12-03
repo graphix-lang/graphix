@@ -159,8 +159,9 @@
 <p>The <code>toml</code> module provides TOML serialization and deserialization.
 Like <code>json::read</code>, <code>toml::read</code> uses type-directed deserialization, and
 the writers write a value as its type says, as <code>json::write_str</code> does: a
-document is a struct or a map keyed by strings; an <code>Array&lt;(string, T)&gt;</code>
-is refused as a document.
+document is a struct or a map keyed by strings; any other known root type
+(including scalars, arrays such as <code>Array&lt;(string, T)&gt;</code>, tuples, variants,
+and non-string maps) is refused statically by its type.
 As with json, only a value whose type says nothing (<code>Any</code>) is written by
 its contents, where an array of <code>(string, _)</code> pairs in key order is a
 table.</p>
@@ -174,7 +175,8 @@ the form its reader reads (abstract values bare, untagged, in the data a
 document leaves out reads as null where the field's type admits it, so an
 optional field reads back. A null anywhere else, an array's element, a
 map's value or what an abstract type writes, is refused when written.
-TOML cannot write a <code>duration</code> or a <code>decimal</code> either, and has a datetime of
+TOML cannot write a <code>duration</code> or a <code>decimal</code> either — refused statically
+by type when known, and at runtime under <code>Any</code> — and has a datetime of
 its own.</p>
 <p>A map is a table when its key type is <code>string</code> and an array of <code>[key, value]</code> pairs under any other, which must be inside a document field
 because TOML requires a table at the root: <code>toml::write_str</code> of a

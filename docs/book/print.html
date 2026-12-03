@@ -1200,7 +1200,7 @@ prints as a typed decimal literal so <code>str::parse</code> retains its type an
 <li><code>x: i64</code> - takes one parameter named <code>x</code> of type i64 (64-bit integer)</li>
 <li><code>-&gt; i64</code> - returns a value of type i64</li>
 </ul>
-<p>Every positional parameter in a function type carries a name as well as a type. The name is documentation for the reader and is what your editor shows in hover and completion popups; it does not change the call (you still pass arguments positionally, in order).</p>
+<p>Positional parameters in a function type may carry a name as well as a type (<code>x: i64</code>), or just a type (<code>fn(i64) -&gt; i64</code>). When written, the name is documentation for the reader and is what your editor shows in hover and completion popups; it does not change the call (you still pass arguments positionally, in order).</p>
 <p>Another example:</p>
 <pre><code class="language-graphix sig">val concat: fn(a: string, b: string) -&gt; string
 </code></pre>
@@ -1474,7 +1474,7 @@ values that arrived before the <code>n</code>-th are discarded</li>
 <div class="table-wrapper"><table><thead><tr><th>Notation</th><th>Meaning</th><th>Example</th></tr></thead><tbody>
 <tr><td><code>'a</code>, <code>'b</code>, <code>'e</code></td><td>Type parameter (generic)</td><td><code>fn(x: 'a) -&gt; 'a</code></td></tr>
 <tr><td><code>'_23</code>, <code>'_24</code>, <code>'_25</code></td><td>Inferred type parameter (generic)</td><td><code>fn(x: '_23) -&gt; '_23</code></td></tr>
-<tr><td><code>name: T</code></td><td>Named positional argument</td><td><code>fn(x: i64) -&gt; i64</code></td></tr>
+<tr><td><code>name: T</code>, <code>T</code></td><td>Positional argument (name optional)</td><td><code>fn(x: i64) -&gt; i64</code>, <code>fn(i64) -&gt; i64</code></td></tr>
 <tr><td><code>?#param</code></td><td>Optional labeled argument (its default is the lambda's, <code>|#x: i64 = 0| ..</code>)</td><td><code>fn(?#x: i64)</code></td></tr>
 <tr><td><code>#param</code></td><td>Required labeled argument</td><td><code>fn(#x: i64)</code></td></tr>
 <tr><td><code>@args</code></td><td>Variadic (any number of args)</td><td><code>fn(@args: i64)</code></td></tr>
@@ -2502,9 +2502,10 @@ each read is the value at the event, and a constant acts once an event.</p>
 </code></pre>
 <p><code>e ~! v</code> is the strict sample: <code>v</code> at each fire of <code>e</code>, and bottom
 with no bank when <code>v</code> is bottom. <code>~</code> still banks: the fires that find
-<code>v</code> absent are paid once when <code>v</code> arrives, however many there were.
+<code>v</code> absent are paid once when <code>v</code> fires (never on a quiet wake, and
+sleeping an arm drops any unpaid bank), however many there were.
 This also applies after <code>v</code> has produced a value and then gone bottom: the
-next value pays the banked trigger; the old value does not pay it.</p>
+next fired value pays the banked trigger; the old value does not pay it.</p>
 <p>Both samples retain their last output while <code>e</code> is bottom: bottom is not a
 trigger fire. This lets an event written as <code>select .. { .., _ =&gt; never() }</code>
 leave its last sample available between events. A banked <code>~</code> can still pay
@@ -2735,14 +2736,17 @@ called again. State inside the function starts afresh too, so a
 function whose answer starts from a constant completes the step on that
 constant: <code>let counter = |t| { let n = 0; n &lt;- t ~ n + 1; n }</code> makes
 <code>let a = counter(t)</code> 0 at every run, its count arriving a cycle later.
-A <code>let</code> whose initializer never fires, and a <code>catch</code>'s binder, which has
-no initializer, keep their last value. What the function captures from
+A written <code>let</code> whose initializer is bottom (such as <code>never()</code> or a
+nested <code>seq</code>) resets to bottom at each run, while a <code>catch</code>'s binder,
+which has no initializer, keeps its last value. What the function captures from
 outside keeps its value: keep a count that must last across runs outside
 the function. An event it captures is read as it stands too: a call to
 <code>let wait = |u| ev</code> answers <code>ev</code>'s last event at once at every run, never
 waiting for the next one. A call
 through a function value that is bottom when the step issues it is made
-when the function arrives, and is a fresh call all the same. All of this
+when the function arrives, and is a fresh call all the same; replacing
+the function value while a step's call is still pending retires the old
+instance and re-issues the fresh call on the replacement. All of this
 is what the function runs as the step calls it; what it enters later (a
 select arm taken when a reply arrives, a callback over a collection that
 arrives) is entered as anywhere else, with no event (see
@@ -2760,13 +2764,14 @@ Bindings declared inside the block retain their ordinary scope. A nested
 variables as they stand then, rather than the enclosing <code>seqq</code>'s queued
 copies. The enclosing request's trigger value and local bindings still
 belong to that request.</p>
-<p>A capture uses its last produced value; it need not produce on the same
-cycle as the request. If its source becomes bottom, its previous value is
-still usable. These snapshots can therefore contain stale data.</p>
-<p>Until every capture has produced at least once, there is no complete tuple
-to sample. Each request keeps its own trigger value while it waits.
-Those early requests share the first available snapshot of the external
-captures, and run in arrival order. Initialize required inputs before
+<p>A capture uses its standing value; it need not produce on the same
+cycle as the request. If a capture is bottom (not yet produced, or
+currently bottom after going absent), there is no complete tuple to
+sample, so the queued request waits until every capture is present —
+just as a <code>seq</code> step waits for absent inputs. Each request keeps its
+own trigger value while it waits; waiting requests share the next
+complete snapshot of the external captures and run in arrival order.
+Initialize required inputs (and avoid letting them go bottom) before
 issuing requests if their external values must be captured at arrival.</p>
 <p>Capture is shallow: references retain their identity and remain live when
 dereferenced. Capturing a function does not snapshot the external state
@@ -2912,13 +2917,13 @@ starts. <code>flush(event)</code> also empties the queue:</p>
 <pre><code class="language-graphix ignore">seqq request; abort(skip); flush(cancel_all) { ... }
 </code></pre>
 <p><code>flush</code> follows <code>abort</code> when both are present, and only <code>seqq</code> accepts
-it. It drops every request queued before it, those still waiting for
-their captures (see <a href="core/seq.html#captured-inputs">Captured inputs</a>) included. The
+it. It drops every request queued before it — those still waiting for
+their captures (see <a href="core/seq.html#captured-inputs">Captured inputs</a>), any in-flight
+handoff from the queue, and a run entering in the flush's own cycle
+included — so no pending pre-flush request survives a <code>flush</code>. The
 flush source stays active between runs, so it empties queued
-requests even during the handoff between short runs. A request already
-dispatched for the next run is no longer queued. A request that arrives
-with the flush or after it is kept. Only the abort of the running
-body is gated to fires after that run's entry. Unlike an <code>abort</code> source,
+requests even during the handoff between short runs. A request that arrives
+with the flush or after it is kept. Unlike an <code>abort</code> source,
 a timer written in <code>flush</code> keeps running between requests; it is not a
 per-run timer.</p>
 <h2 id="sleeping"><a class="header" href="#sleeping">Sleeping</a></h2>
@@ -2933,10 +2938,10 @@ holds in a callback or a function entered after the program starts: the
 trigger is the callback's element or the function's argument. A <code>seq</code>
 nested in a step of an outer run that was aborted is idle too; a
 triggerless one starts again when a later run enters its step.</p>
-<p>A sample (<code>~</code>) inside a step starts each run with no banked trigger. An
-unpaid trigger from an aborted run cannot complete a later run when the
-sampled value arrives. An ordinary arm's sleep and wake preserves its bank;
-entering a step for a new run is a birth. A select written in the step
+<p>A sample (<code>~</code>) drops its banked trigger on sleep as well as at a step's
+birth, so an unpaid trigger from a slept arm or an aborted run cannot
+fire on wake or complete a later run when the sampled value arrives.
+Entering a step for a new run is a birth. A select written in the step
 is born with it: each arm's first selection in that run is its birth,
 even if an asynchronous scrutinee arrives after step entry, so a
 constant write in such an arm fires in every run. A select inside a
@@ -3409,7 +3414,7 @@ let t = { count: 0, f: |t: T| {t with count: t.count + 1} };
 (t.f)(t)
 </code></pre>
 <p>when run this example will output,</p>
-<pre><code class="language-text">{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
+<pre><code class="language-text">{count: 1, f: |t: T| { t with count: t.count + 1 }}
 </code></pre>
 <p>A function value prints as its source.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="late-binding"><a class="header" href="#late-binding">Late Binding</a></h1>
@@ -3435,8 +3440,8 @@ let t = array::iter(ts);
 (t.f)(t)
 </code></pre>
 <p>when run this example will output,</p>
-<pre><code class="language-text">{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
-{count: -1, f: Abstract(|t: T| { t with count: t.count - 1 })}
+<pre><code class="language-text">{count: 1, f: |t: T| { t with count: t.count + 1 }}
+{count: -1, f: |t: T| { t with count: t.count - 1 }}
 </code></pre>
 <p>You can see that <code>f</code> is bound to a different function in each struct,
 and the call ran each one's body. While Graphix is not an object
@@ -3452,7 +3457,7 @@ that using type variables and constraints in our annotations.</p>
 <pre><code class="language-graphix">〉let f = 'a: Number + Singleton |x: 'a, y: 'a| -&gt; 'a x + y
 〉f
 -: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a
-Abstract('a: Number + Singleton |x: 'a, y: 'a| -&gt; 'a x + y)
+'a: Number + Singleton |x: 'a, y: 'a| -&gt; 'a x + y
 </code></pre>
 <p>In type annotations of lambda expressions,</p>
 <ul>
@@ -3607,11 +3612,11 @@ variable; one nothing has called stands at the variable's bound:</p>
 〉let h = mk(0)
 〉h
 -: fn(x: Number) -&gt; Number
-Abstract('a: Number |x: 'a| -&gt; 'a x)
+'a: Number |x: 'a| -&gt; 'a x
 〉let k = mk(1)
 〉(h, k)
 -: (fn(x: Number) -&gt; Number, fn(x: Number) -&gt; Number)
-(Abstract('a: Number |x: 'a| -&gt; 'a x), Abstract('a: Number |x: 'a| -&gt; 'a x))
+('a: Number |x: 'a| -&gt; 'a x, 'a: Number |x: 'a| -&gt; 'a x)
 </code></pre>
 <p>Each read of a generic binding is an instance of its own. A bare name
 shows its binding's type, header and all; read into a tuple, each <code>id</code>
@@ -3620,10 +3625,10 @@ no type yet, shown as <code>_</code>:</p>
 <pre><code class="language-graphix">〉let id = |x| x
 〉id
 -: fn(x: 'a) -&gt; 'a
-Abstract(|x| x)
+|x| x
 〉(id, id)
 -: (fn(x: _) -&gt; _, fn(x: _) -&gt; _)
-(Abstract(|x| x), Abstract(|x| x))
+(|x| x, |x| x)
 </code></pre>
 <p>A third bound, <code>Discernible</code>, says the values of a type can be told
 apart at run time the way the type tells them apart. Nearly every type
@@ -3659,7 +3664,7 @@ without issue, but sometimes annotations are required.</p>
 <pre><code class="language-graphix">〉 let apply = |x: 'a, f: fn(x: 'a) -&gt; 'b throws 'e| -&gt; 'b throws 'e f(x)
 〉 apply
 -: fn(x: 'a, f: fn(x: 'a) -&gt; 'b throws 'c) -&gt; 'b throws 'c
-Abstract(|x: 'a, f: fn(x: 'a) -&gt; 'b throws 'e| -&gt; 'b throws 'e f(x))
+|x: 'a, f: fn(x: 'a) -&gt; 'b throws 'e| -&gt; 'b throws 'e f(x)
 </code></pre>
 <p>Here we've specified a single argument apply, it takes an argument, and a
 function <code>f</code>, and calls <code>f</code> on the argument. Note that we've explicitly said
@@ -3741,6 +3746,9 @@ operations outside a <code>#[native]</code> expression and pass their results in
 array changes, the activations are fed again by position, and those
 past the new end are deleted, their publishes withdrawn; a later regrow
 builds fresh ones.</p>
+<p>A <code>let rec</code> body must guard its self-calls inside a <code>select</code> arm (or a
+nested lambda or <code>seq</code> step): a direct or locally aliased self-call
+outside every <code>select</code> cannot terminate and is refused at compile time.</p>
 <p>Recursion is bounded by memory, not by a limit: non-tail recursion nests on
 heap-allocated stack segments, in the interpreter and in compiled code
 alike. An embedder may cap it with a stack budget
@@ -3772,14 +3780,16 @@ not (it takes a reference, say) fails the compile, and so does one call
 whose callback does not, even beside a call that does. A call through a
 function value chosen at runtime is made by the interpreter, so it
 fails too; a function the value holds may call the recursive one
-directly, and that call compiles. With <code>--no-fusion</code> that last part is
-not checked, nor is <code>#[native]</code>; the rest still fails the compile.</p>
+directly, and that call compiles. With <code>--no-fusion</code> that last part is not checked, nor is <code>#[native]</code>'s
+fusion assertion (misplaced <code>#[native]</code> targets are still refused); the
+rest still fails the compile.</p>
 <p>Two related assertions document a function's timing: <code>#[sync]</code> asserts that
 every output appears on the same cycle as its trigger (the body reaches no
 timer, IO, or other async operation), and <code>#[async]</code> asserts the opposite.
 <code>#[pure]</code> asserts more than <code>#[sync]</code>: the function is a pure function of its
-arguments, with no state, no effect such as <code>println</code>, and no raise to a
-handler; <code>dbg</code> is allowed, with a warning. Like <code>#[tail_recursive]</code> they never change how the function compiles — they
+arguments, with no state, no captured written binding (<code>&lt;-</code> target, directly
+or via a callee), no effect such as <code>println</code>, and no raise to a handler;
+<code>dbg</code> is allowed, with a warning. Like <code>#[tail_recursive]</code> they never change how the function compiles — they
 only fail the compile when the compiler disagrees with your expectation.</p>
 <p>The check needs a call to look at. A function called only through a
 value chosen at runtime (<code>let g = select b { true =&gt; f, false =&gt; h }; g(x)</code>) is checked when that call first reaches it, a
@@ -4679,9 +4689,9 @@ impl Score for i64 { let score = |x| x * 2 };
 Score::score(21)
 </code></pre>
 <p><code>#[pure]</code> holds a body to a pure function of its arguments: no state
-(<code>count</code>, a <code>&lt;-</code> to its own bindings), nothing that acts on the world
-(<code>println</code>), no raise to a handler, nothing async, and no callee that
-does any of these. <code>dbg</code> is allowed, for debugging, with a warning: a
+(<code>count</code>, a <code>&lt;-</code> to its own bindings), no captured written binding (<code>&lt;-</code>
+target), nothing that acts on the world (<code>println</code>), no raise to a
+handler, nothing async, and no callee that does any of these. <code>dbg</code> is allowed, for debugging, with a warning: a
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
 needed. <code>#[sync]</code> holds a body to the same cycle only.</p>
@@ -4934,7 +4944,12 @@ println({fg: red, n: 3})
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it <code>#[pure]</code>: a body that
-counts, prints or waits on a timer is a compile error.</p>
+counts, prints, waits on a timer, or captures a written binding is a
+compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
+implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
+time — compare or format the payload (<code>a.0</code>) instead (structural
+recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
+and an <code>Eq::hash</code> returning <code>self</code> hashes its payload.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
 user's <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;
@@ -4979,7 +4994,8 @@ abstract type only through its implementation of the core trait <code>Cast</code
     val from_value: fn(v: Any) -&gt; Result&lt;self, `InvalidCast(string)&gt;
 };
 </code></pre>
-<p>A writer writes what <code>to_value</code> returns, and a read makes the value
+<p>A writer (or a <code>cast&lt;T&gt;(v)</code> out of the abstract type into another type)
+converts through <code>to_value</code>, and a read or cast into it makes the value
 with <code>from_value</code>, which may refuse the data:</p>
 <pre><code class="language-graphix ignore">type Sorted = Abstract&lt;Array&lt;i64&gt;&gt;;
 impl Cast for Sorted {
@@ -5006,7 +5022,8 @@ representation itself: <code>impl Cast for Point {}</code> reads and writes
 A representation that holds a function or a reference crosses no
 data, so its implementation writes both methods. A type with no
 implementation is refused by the compiler wherever data would carry
-it: as a cast's target, a read's target or a written value. A program
+it: as a cast's target, as a cast's source when the target cannot hold
+it directly, as a read's target, or as a written value. A program
 never calls <code>to_value</code> or <code>from_value</code> itself.</p>
 <p>A writer's value has the bound <code>'a: Data</code>: no function, no reference,
 and no abstract type without <code>Cast</code>.</p>
@@ -6092,10 +6109,11 @@ the terminal receives them too: <code>Ctrl+C</code> stops such a child even
 though the shell keeps the session</li>
 <li><code>Ctrl+D</code> exits the shell</li>
 <li>with input piped in (<code>graphix &lt; lines.gx</code>), each line replaces the
-output before it once what that output had produced is printed, and the
-end of the input ends the shell once what its lines started has run (at
-most five seconds for a program that never goes idle), with the status a
-<code>sys::exit</code> among them asked for</li>
+output before it once what that output had produced is printed, and at
+end of input the shell exits as soon as the runtime goes idle (at most
+five seconds if it never does), keeping the status of any <code>sys::exit</code>
+that ran before idle — pending timers do not keep the shell running
+(run the program as a script when it must wait on timers)</li>
 </ul>
 <p>REPL mode is designed for interactive exploration. It does not warn
 about a <code>?</code> no catch covers unless <code>-W unhandled</code> is given; the
@@ -6135,10 +6153,12 @@ mode.</p>
 </ul>
 <p>The check is every definition's check and every call site's, the same
 check the language server runs. It does not build the program: it
-compiles no native code and analyzes no instance, so <code>#[native]</code>,
-<code>#[parallel]</code>, <code>#[tail_recursive]</code>, <code>#[sync]</code>, <code>#[async]</code> and <code>#[pure]</code> are
-verified by a run
-(<code>--expand</code> builds, to show each instance's steps). Files parse in
+compiles no native code and analyzes no instance, so fusion verification
+and instance assertions (<code>#[native]</code> fusion, <code>#[parallel]</code>,
+<code>#[tail_recursive]</code>, <code>#[sync]</code>, <code>#[async]</code> and <code>#[pure]</code>) are checked by
+a run (<code>--expand</code> builds, to show each instance's steps); invalid
+<code>#[native]</code> target placement (such as on a function or bare variable) is
+still refused by <code>--check</code>, the language server, and <code>--no-fusion</code>. Files parse in
 parallel, so a large module split into several files checks faster.</p>
 <p>An expression attribute such as <code>#[native]</code> inside a function body is checked
 when a call builds that body. Defining an uncalled function is valid, including
@@ -6420,15 +6440,25 @@ graphix --config /path/to/netidx.toml myprogram
 # Specify the netidx authentication mechanism
 graphix --auth krb5 netidx:/apps/myprogram
 
+# Opt in to the shared local resolver when no netidx config exists
+graphix --local-resolver ./myapp
+
 # Disable netidx entirely (internal-only mode)
 graphix --no-netidx ./myapp
 </code></pre>
-<p>When netidx is disabled, networking functions work only within the same process.</p>
+<p>When no netidx config file exists (and neither <code>--config</code> nor
+<code>--local-resolver</code> is passed), <code>graphix</code> defaults to internal-only mode
+(the same as <code>--no-netidx</code>): <code>sys::net</code> works only within the same
+process, and <code>netidx:</code> scripts fail with an error pointing to
+<code>--config</code> or <code>--local-resolver</code>. Pass <code>--local-resolver</code> to opt in to
+the shared local resolver explicitly (conflicts with <code>--config</code> and
+<code>--no-netidx</code>), or <code>--no-netidx</code> to force internal-only mode even when
+a default netidx config exists.</p>
 <h3 id="publisher-configuration"><a class="header" href="#publisher-configuration">Publisher Configuration</a></h3>
 <pre><code class="language-bash"># Set the publisher bind address
 graphix --bind 127.0.0.1:5000 ./myprogram.gx
 
-# Set a timeout for slow subscribers
+# Set a timeout for slow subscribers in seconds (defaults to 30)
 graphix --publish-timeout 30 myprogram
 </code></pre>
 <h3 id="module-resolution-1"><a class="header" href="#module-resolution-1">Module Resolution</a></h3>
@@ -6857,7 +6887,10 @@ trait Cast {
     /// the data `self` is written as
     #[pure]
     val to_value: fn(self) -&gt; Any;
-    /// the value `v` reads as, or why it can't
+    /// the value `v` reads as, or why it can't. Readers pass `v` in
+    /// their own form (marked composites from `pack`/`db`, stripped data
+    /// from `json`/`toml`/`sys::net`/`cast`), so `from_value` must
+    /// `cast` its argument and never pattern-match its shape directly.
     #[pure]
     val from_value: fn(v: Any) -&gt; Result&lt;self, `InvalidCast(string)&gt;
 };
@@ -7027,17 +7060,8 @@ val and: fn(@args: bool) -&gt; bool;
 /// return the number of times x has updated
 val count: fn(x: Any) -&gt; i64;
 
-// CR claude for eric: [readability/low] filter_err 'gives nothing' for a success by
-// going bottom (a select with a `never()` arm), while filter, which the skill pairs
-// with it as a gate, keeps its last pass standing. So `count(filter_err(r))`, and any
-// tuple, struct or string built from it, blanks whenever r is a success, where
-// `count(filter(..))` keeps its count. Sampling on it is unaffected. Decide which a
-// rejected value leaves. If bottom is intended, say so here ('bottom while e is a
-// success: a value built from it blanks; sample on it'); if not, make filter_err a Sync
-// gate that rides, as filter does. probe:
-// design/review-2026-11-16/repro/gx-stdlib-filter-err-blanks.gx (gx-stdlib-06)
-/// return e only if e is an error: a success value gives nothing, as an
-/// arm of `select e { error as e =&gt; e, _ =&gt; never() }` does
+/// return e only if e is an error: a success value rides the last error
+/// seen, matching [filter]
 val filter_err: fn(e: Result&lt;'a, 'b&gt;) -&gt; Error&lt;'b&gt;;
 
 /// return v if f(v) is true, otherwise return nothing.
@@ -9190,8 +9214,9 @@ impl Socket for TlsStream;
 /// cannot carry plaintext. A handshake that has not finished in 2
 /// minutes fails, the socket spent. `#ca_cert` (PEM, one certificate or
 /// more) is the only CA trusted: the server's certificate must chain to it,
-/// whatever the platform trusts. A `#ca_cert` holding no certificate is
-/// refused.
+/// whatever the platform trusts. Without `#ca_cert` (or when it is `null`),
+/// the client trusts the operating system's certificate store, matching
+/// `http`. A `#ca_cert` holding no certificate is refused.
 val connect: fn(?#ca_cert:[bytes, null], hostname: string, stream: TcpStream) -&gt; Result&lt;TlsStream, `TLSError(string)&gt;;
 
 /// Upgrade a TCP stream to a TLS server connection. Each stream's
@@ -9202,13 +9227,25 @@ val accept: fn(#cert:bytes, #key:bytes, stream: TcpStream) -&gt; Result&lt;TlsSt
 <div style="break-before: page; page-break-before: always;"></div><h1 id="sysnet---netidx-operations"><a class="header" href="#sysnet---netidx-operations">sys::net - Netidx Operations</a></h1>
 <p>The <code>sys::net</code> module provides publish/subscribe and RPC operations via
 <a href="https://netidx.github.io/netidx-book">netidx</a>.</p>
-<p>What arrives over netidx is read as a typed read of JSON is. A struct in
-the type asked takes the fields it names and drops any other the sender
-gives, at every depth, so a publisher or a server can grow a field
-without breaking the programs that read it; <code>#strict: true</code> refuses one,
-with the cast's message. That holds for a subscription, an rpc's reply
-(<code>call</code>, <code>callq</code>), an rpc's arguments as its handler takes them (<code>rpc</code>)
-and a publication's writes (<code>publish</code>).</p>
+<p>What arrives over netidx is unmarked <code>netidx::Value</code> data cast to the
+expected Graphix type. A struct in the type asked takes the fields it
+names and drops any other the sender gives, at every depth, so a
+publisher or a server can grow a field without breaking the programs
+that read it; <code>#strict: true</code> refuses one, with the cast's message.
+That holds for a subscription, an rpc's reply (<code>call</code>, <code>callq</code>), an
+rpc's arguments as its handler takes them (<code>rpc</code>) and a publication's
+writes (<code>publish</code>).</p>
+<p>Unlike <code>json</code> and <code>toml</code>, <code>sys::net</code> does not enforce a disambiguated
+union bound (<code>JsonData</code>): it stays permissive so Graphix programs can
+read arbitrary unmarked values published by non-Graphix netidx services.
+Because wire values carry no Graphix kind markers, a union whose members
+share the same unmarked wire form — such as <code>[Array&lt;i64&gt;, (i64, i64)]</code>
+(both are <code>Value::Array</code>) or <code>[string, `A]</code> (bare variant <code>`A</code>
+writes as <code>"A"</code>) — is resolved on read by union cast priority and order
+rather than preserving the sender's union arm (<code>[1, 2]</code> reads as
+<code>(1, 2)</code>, and <code>`A</code> reads as <code>"A"</code>). When both sides are Graphix and
+a union's members share a wire form, wrap them in distinct variant tags
+(e.g. <code>[`Default, `Named(string)]</code>) to round-trip unambiguously.</p>
 <pre><code class="language-graphix fragment">type Quote = {bid: f64, ask: f64};
 let q: Quote = sys::net::subscribe("/market/acme")?;
 let exact: Result&lt;Quote, [`SubscribeError(string), `InvalidCast(string)]&gt; =
@@ -9281,8 +9318,13 @@ val write: fn&lt;'a: Data&gt;(path: string, value: 'a) -&gt; Result&lt;_, `Write
 /// Subscribe to the specified path. Each value is read as the type asked:
 /// a struct of it takes the fields it names and drops any other the
 /// publisher sends (one that has since grown a field), or refuses one
-/// under `#strict: true`, as a typed read of JSON does. `call`, `callq`,
-/// `rpc` and `publish` read what arrives the same way.
+/// under `#strict: true`, as a typed read of JSON does. Because netidx
+/// carries unmarked values from external services as well as Graphix
+/// publishers, union members whose representations overlap (such as
+/// `[Array&lt;i64&gt;, (i64, i64)]` or `` [string, `A] ``) match in cast
+/// order; wrap ambiguous members in tagged variants when Graphix-to-Graphix
+/// round-trip must distinguish them. `call`, `callq`, `rpc` and `publish`
+/// read what arrives the same way.
 val subscribe: fn&lt;'a: Concrete&gt;(?#strict: bool, path: string) -&gt; Result&lt;'a, [`SubscribeError(string), `InvalidCast(string)]&gt;;
 
 /// A call's id: equal only to itself, ordered by when it was minted, so
@@ -10065,8 +10107,9 @@ as well as null and bytes keys. For example, <code>{(1, 2) =&gt; 3}</code> write
 <p>The <code>toml</code> module provides TOML serialization and deserialization.
 Like <code>json::read</code>, <code>toml::read</code> uses type-directed deserialization, and
 the writers write a value as its type says, as <code>json::write_str</code> does: a
-document is a struct or a map keyed by strings; an <code>Array&lt;(string, T)&gt;</code>
-is refused as a document.
+document is a struct or a map keyed by strings; any other known root type
+(including scalars, arrays such as <code>Array&lt;(string, T)&gt;</code>, tuples, variants,
+and non-string maps) is refused statically by its type.
 As with json, only a value whose type says nothing (<code>Any</code>) is written by
 its contents, where an array of <code>(string, _)</code> pairs in key order is a
 table.</p>
@@ -10080,7 +10123,8 @@ the form its reader reads (abstract values bare, untagged, in the data a
 document leaves out reads as null where the field's type admits it, so an
 optional field reads back. A null anywhere else, an array's element, a
 map's value or what an abstract type writes, is refused when written.
-TOML cannot write a <code>duration</code> or a <code>decimal</code> either, and has a datetime of
+TOML cannot write a <code>duration</code> or a <code>decimal</code> either — refused statically
+by type when known, and at runtime under <code>Any</code> — and has a datetime of
 its own.</p>
 <p>A map is a table when its key type is <code>string</code> and an array of <code>[key, value]</code> pairs under any other, which must be inside a document field
 because TOML requires a table at the root: <code>toml::write_str</code> of a
@@ -10132,17 +10176,7 @@ including when the map uses the pairs representation.</p>
 <p>The <code>pack</code> module provides native binary serialization using the netidx
 Pack format. Like <code>json::read</code>, <code>pack::read</code> uses type-directed
 deserialization.</p>
-<pre><code class="language-graphix">// CR claude for eric: [bug/high] A read into a union of two abstract types takes the
-// first member whose representation accepts the data, and pack writes an abstract value
-// bare: `Meters(3.0)` written as `[Meters, Feet]` reads back as `Feet(3.0)`, and the
-// type test and `==` then disagree with the value written. json and toml refuse or tag
-// such unions (`JsonData`); `Concrete` does not, and sys::net::subscribe, db trees and
-// str::parse share the bound (those found by reading). Refuse a union holding an
-// abstract type beside a member its data may read as, naming the tagged variant form,
-// or carry the tag in pack. probe:
-// design/review-2026-11-16/repro/x-traits-abstract-pack-union-of-abstracts.gx
-// (x-traits-abstract-02)
-use sys::io::{BufRead, Write};
+<pre><code class="language-graphix">use sys::io::{BufRead, Write};
 
 /// What a read answers when it fails: the bytes are no packed value, a
 /// value does not read as the type asked, the stream failed, or the
@@ -10164,7 +10198,9 @@ val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?
 val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackError(string), `InvalidCast(string), sys::io::IOError]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
-/// variant and list kinds. Abstract values write through their Cast impl.
+/// variant, list and abstract kinds. Abstract values carry their type tag
+/// beside the data their Cast impl produces, so unions of abstract types
+/// round-trip faithfully.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
 val write_bytes: fn&lt;'a: Data&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
@@ -10200,18 +10236,16 @@ let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], pack::ReadError&gt; = pack::read_
 frame themselves, so nothing separates them.</p>
 <p>The Pack format is a compact binary encoding native to netidx. It is
 more space-efficient than JSON or TOML and supports the full range of
-data types including bytes, datetime, and duration. Tuple, struct, variant
-and list kinds are preserved, so a value in a union reads back as the same
-composite kind. This preserves structural kinds, not abstract identity:
-abstract values are written as their <code>Cast</code> data. For example, with
-<code>type B = Abstract&lt;i64&gt;</code> and the default <code>Cast</code> implementation, a
-<code>[B, i64]</code> holding <code>B(1)</code> reads back as <code>i64</code>, and an
-<code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code> holding <code>[B(1), B(2)]</code> reads back as
-<code>Array&lt;i64&gt;</code>. The array kind survives; the abstract element type does
-not. Use distinct variant tags when a union must retain that distinction.</p>
-<p>The reader also accepts older unmarked data. A kind erased by an older
-writer cannot be recovered from an ambiguous union target; rewrite such
-values from a source that still knows their original kind.</p>
+data types including bytes, datetime, and duration. Tuple, struct,
+variant, list, and abstract kinds are preserved (using compact 1-byte
+kind framing), so a value in a union reads back as the same kind:
+abstract values carry their type name tag alongside their <code>Cast</code> data, so
+unions such as <code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code>
+round-trip faithfully.</p>
+<p>The reader also accepts older unmarked or legacy-marked data. A kind
+erased by an older writer cannot be recovered from an ambiguous union
+target; rewrite such values from a source that still knows their original
+kind.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="xls"><a class="header" href="#xls">xls</a></h1>
 <p>The <code>xls</code> module reads spreadsheet files in xlsx, xls, ods, and xlsb
 formats (via calamine). A sheet is returned as a 2D array of <code>Cell</code>s, so
@@ -10344,13 +10378,11 @@ before every <code>f64</code>, every <code>f64</code> before every <code>bool</c
 orders numbers by value and before every other kind: iterating such a tree
 is not <code>array::sort</code>'s order.</p>
 <h2 id="interface-2"><a class="header" href="#interface-2">Interface</a></h2>
-<p>Stored values preserve tuple, struct, variant and list kinds, including in
-unions. This preserves structural kinds, not abstract identity: abstract
-values are stored as their <code>Cast</code> data. With <code>type B = Abstract&lt;i64&gt;</code> and
-the default <code>Cast</code> implementation, a <code>[B, i64]</code> holding <code>B(1)</code> reads back
-as <code>i64</code>, and an <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code> holding <code>[B(1), B(2)]</code> reads
-back as <code>Array&lt;i64&gt;</code>. Use distinct variant tags if those union members
-must remain distinguishable after a read.</p>
+<p>Stored values preserve tuple, struct, variant, list, and abstract kinds
+(using compact 1-byte kind framing), including in unions: abstract values
+carry their type name tag alongside their <code>Cast</code> data, so unions such as
+<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> round-trip
+faithfully across keys, values, cursors, and subscriptions.</p>
 <p>Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.
 In particular, a tuple written by a build that erased composite kinds
@@ -10554,7 +10586,8 @@ val rollback: fn(txn: Txn) -&gt; Result&lt;null, `DbError(string)&gt;;
 <h2 id="dbsubscription"><a class="header" href="#dbsubscription">db::subscription</a></h2>
 <p>Reactive subscriptions fire when entries are inserted or removed.
 <code>on_change</code> carries both, each key's in the order they happened, so a
-copy of a tree follows it; a commit may arrive across several cycles.</p>
+copy of a tree follows it; every change a single write, batch, or
+transaction commit makes to a tree arrives whole in one delivery.</p>
 <pre><code class="language-graphix">use super::Tree;
 /// A reactive subscription to changes on a tree.
 type Subscription&lt;'k, 'v&gt;;
@@ -10574,7 +10607,8 @@ val new: fn(?#prefix: ['k, null], t: Tree&lt;'k, 'v&gt;) -&gt; Subscription&lt;'
 /// Fires with the changes each delivery carries, each key's in the order
 /// they were made, as the ops `db::batch` takes: a copy that applies each
 /// delivery front to back holds what the tree holds once the deliveries
-/// catch up. A commit or a batch may arrive across several deliveries.
+/// catch up. Every change a single write, batch, or transaction commit
+/// makes to this tree arrives whole in one delivery.
 val on_change: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;, `DbError(string)&gt;;
 
 /// Fires reactively when inserts occur on the subscription. It drops the
@@ -13967,6 +14001,8 @@ book/src/ui/tui/media/). Options: (1) Eric re-captures all 6 from the current ex
 on his desktop (replacing the host syslog gif); (2) remove the 6 stale images and links
 until re-captured or switch TUI media to an automated terminal capture tool.
 Recommendation: (1). -->
+<!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.4a): keep `for eric` for desktop
+recapture of the 6 TUI screenshots/GIFs. -->
 <p><img src="ui/tui/./media/scroll_basic.png" alt="Basic Scrollbar" /></p>
 <h3 id="scrollable-paragraph"><a class="header" href="#scrollable-paragraph">Scrollable Paragraph</a></h3>
 <pre><code class="language-graphix">use tui::{

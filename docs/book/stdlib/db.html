@@ -173,13 +173,11 @@ before every <code>f64</code>, every <code>f64</code> before every <code>bool</c
 orders numbers by value and before every other kind: iterating such a tree
 is not <code>array::sort</code>'s order.</p>
 <h2 id="interface"><a class="header" href="#interface">Interface</a></h2>
-<p>Stored values preserve tuple, struct, variant and list kinds, including in
-unions. This preserves structural kinds, not abstract identity: abstract
-values are stored as their <code>Cast</code> data. With <code>type B = Abstract&lt;i64&gt;</code> and
-the default <code>Cast</code> implementation, a <code>[B, i64]</code> holding <code>B(1)</code> reads back
-as <code>i64</code>, and an <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code> holding <code>[B(1), B(2)]</code> reads
-back as <code>Array&lt;i64&gt;</code>. Use distinct variant tags if those union members
-must remain distinguishable after a read.</p>
+<p>Stored values preserve tuple, struct, variant, list, and abstract kinds
+(using compact 1-byte kind framing), including in unions: abstract values
+carry their type name tag alongside their <code>Cast</code> data, so unions such as
+<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> round-trip
+faithfully across keys, values, cursors, and subscriptions.</p>
 <p>Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.
 In particular, a tuple written by a build that erased composite kinds
@@ -383,7 +381,8 @@ val rollback: fn(txn: Txn) -&gt; Result&lt;null, `DbError(string)&gt;;
 <h2 id="dbsubscription"><a class="header" href="#dbsubscription">db::subscription</a></h2>
 <p>Reactive subscriptions fire when entries are inserted or removed.
 <code>on_change</code> carries both, each key's in the order they happened, so a
-copy of a tree follows it; a commit may arrive across several cycles.</p>
+copy of a tree follows it; every change a single write, batch, or
+transaction commit makes to a tree arrives whole in one delivery.</p>
 <pre><code class="language-graphix">use super::Tree;
 /// A reactive subscription to changes on a tree.
 type Subscription&lt;'k, 'v&gt;;
@@ -403,7 +402,8 @@ val new: fn(?#prefix: ['k, null], t: Tree&lt;'k, 'v&gt;) -&gt; Subscription&lt;'
 /// Fires with the changes each delivery carries, each key's in the order
 /// they were made, as the ops `db::batch` takes: a copy that applies each
 /// delivery front to back holds what the tree holds once the deliveries
-/// catch up. A commit or a batch may arrive across several deliveries.
+/// catch up. Every change a single write, batch, or transaction commit
+/// makes to this tree arrives whole in one delivery.
 val on_change: fn(sub: Subscription&lt;'k, 'v&gt;) -&gt; Result&lt;Array&lt;[`Insert('k, 'v), `Remove('k)]&gt;, `DbError(string)&gt;;
 
 /// Fires reactively when inserts occur on the subscription. It drops the

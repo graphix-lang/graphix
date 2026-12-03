@@ -1,19 +1,5 @@
 # Design documents
 
-<!-- CR claude for claude: [doc-drift/low] This contract ('records of past arcs are in git
-log, not here') is false of design/REVIEW-*.md and design/review-*/: 2,642 tracked files
-of closed review rounds, with each round adding more. They swamp greps for rules as
-built with superseded findings. Decide: move them under the top-level review/ beside the
-kit, delete closed rounds (git keeps them), or name the exception here. Found by
-reading; not run. (x-doc-drift-13) -->
-<!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.3a): delete closed review rounds
-older than `review-2026-11-16` from `design/` now (git keeps them), and delete
-`review-2026-11-16` once this round is CR-clean. -->
-<!-- 2026-12-02 claude: Phase 1 done: deleted closed review rounds older than
-`review-2026-11-16` (`design/review-2026-10-{05,12,19,26}/` and
-`design/REVIEW-2026-10-*.md`); keeping `design/review-2026-11-16/` and
-`design/REVIEW-2026-11-16.md` intact until all remaining CRs land, then removing them
-and closing this CR in Phase 2. -->
 Design as built. Every document here describes a rule the tree
 implements today and why; when a design changes, its document is
 rewritten in place. Proposals that were withdrawn and records of past
@@ -66,7 +52,7 @@ hold it) and, where it absorbed an older document, `Supersedes:`.
 | `type_copy_discipline.md` | principle: justify every deep type copy |
 | `nominal_abstract_types.md` | `type T = Abstract<rep>`; nominal identity |
 | `abstract_cast.md` | an abstract type crosses data only through its core `Cast` impl; the `Data` and `Concrete` bounds |
-| `distinct_composite_forms.md` | tuples, structs, variants and list cells are arrays marked by a kind marker in element 0; what still shares a runtime form |
+| `distinct_composite_forms.md` | tuples, structs, variants, list cells, and marked-data abstracts are marked by a kind marker (1-byte framing on the pack/db wire); what still shares a runtime form |
 | `traits.md` | traits v1, the core `Eq`/`Ord`/`Display`, the io traits |
 | `list_native.md` | native List: `Type::List`, literals, patterns, the fused ladder |
 | `or_patterns.md` | `p1 \| p2` in select arms and element positions |
