@@ -68,7 +68,8 @@ run again (`db::flush` retries the flush).
 
 Reactive subscriptions fire when entries are inserted or removed.
 `on_change` carries both, each key's in the order they happened, so a
-copy of a tree follows it; a commit may arrive across several cycles.
+copy of a tree follows it; every change a single write, batch, or
+transaction commit makes to a tree arrives whole in one delivery.
 
 ```graphix
 {{#include ../../../stdlib/graphix-package-db/src/graphix/subscription.gxi}}

@@ -511,7 +511,7 @@ a default netidx config exists.
 # Set the publisher bind address
 graphix --bind 127.0.0.1:5000 ./myprogram.gx
 
-# Set a timeout for slow subscribers
+# Set a timeout for slow subscribers in seconds (defaults to 30)
 graphix --publish-timeout 30 myprogram
 ```
 
