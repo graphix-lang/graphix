@@ -53,13 +53,11 @@ touching the init flag:
   loop's STALE and MOVED bits. A TAINTED source is never a resize and
   forgets the length (the word takes the `FORGOT` bit, so the source's
   return is one) but not the slots; the result is its bottom, moved
-  where the source moved. The word is read before the loop as
-  the slots the instance had ENTERED: a slot at or past that count is
-  new. A new slot is entered, not born: its iteration runs under the
-  kernel's own born flag, so a constant in the loop body fires in a new
-  slot only in a birth (`bind_driven_bodies.md`); a fold's new slot
-  takes its accumulator as delivered
-  (`scaffold::deliver_acc_to_new_slot`).
+  where the source moved. A new slot is entered, not born: its iteration
+  runs under the kernel's own born flag, so a constant in the loop body
+  fires in a new slot only in a birth (`bind_driven_bodies.md`), and a
+  fold's new slot takes its accumulator with its feeder's own tag
+  (`init` for slot 0, the slot before it for the rest).
 
 A cross-kernel call passes the callee the caller's context word
 (`emit::call::emit_callee_context_word`): a call site's first use is an
@@ -157,8 +155,7 @@ The loop's frame carries the slot's row as its ordinal
 (`SlotTableFrame::idx_var`, set each iteration by `scaffold::Rows`) and
 the row count as its length, so everything below it (nested chains,
 callee blocks, slot roots, a nested keyed loop's own three words) follows
-the key with no code of its own. A slot is new where its row is
-(`SlotView::new`), not where its position is past `entered`. A spent row
+the key with no code of its own. A spent row
 keeps what the tables hold for it until the loop's exit, where
 `emit_slot_truncates` clears each table's spent rows
 (`graphix_slot_rows_reset`: a directory row frees its chain, a leaf row
@@ -166,10 +163,11 @@ its blocks) and then frees the rows (`graphix_keyed_commit`); an
 outlined loop does both in the parent before its chunks run, and a chunk
 reads the rows the parent made (`graphix_walk_rows`).
 
-A map's fold is keyed whatever its body keeps: its accumulator is
-delivered fired to a new slot, and where a kept key stands at another
-slot than it did (`graphix_walk_reseated`) every kept slot's stale
-accumulator is `MOVED`, as the node-walk delivers it. Any other loop
+A map's fold is keyed whatever its body keeps: a fresh slot keeps its
+feeder's accumulator tag, and where a kept key stands at another slot
+than it did (`graphix_walk_reseated`), `scaffold::reseat_acc_disc` marks
+a quiet carried accumulator `MOVED` so downstream readers recompute
+without firing, as the node-walk delivers it. Any other loop
 over a map is keyed only where its body keeps something a slot
 (`BodyCx::keeps_slot_state`: a nested loop, a call whose callee takes a
 block, a self-call). Arrays and lists stay positional.
