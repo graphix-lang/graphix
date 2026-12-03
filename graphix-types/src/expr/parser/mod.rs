@@ -1606,7 +1606,7 @@ fn parse_all<T>(
     in_sig: bool,
     p: impl Fn(&mut Input) -> R<T>,
 ) -> anyhow::Result<T> {
-    let text = text.strip_prefix(BOM).unwrap_or(text);
+    let text = &text[shebang_len(text)..];
     let mut lf: LPooled<String> = LPooled::take();
     let text = crlf_as_lf(text, &mut lf);
     let _profile = profile::phase(Phase::Parse);

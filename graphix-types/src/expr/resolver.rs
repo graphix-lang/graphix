@@ -487,12 +487,28 @@ fn stray_interface(intf: &dyn fmt::Display, imp: &dyn fmt::Display) -> anyhow::E
     )
 }
 
-async fn read_file_probed(
+fn override_for(
+    overrides: Option<&BufferOverrides>,
+    paths: &[&PathBuf],
+) -> Option<ArcStr> {
+    let o = overrides?.lock();
+    paths.iter().find_map(|p| o.get(*p)).cloned()
+}
+
+async fn canonicalize_or_keep(path: &PathBuf) -> PathBuf {
+    tokio::fs::canonicalize(path).await.unwrap_or_else(|_| path.clone())
+}
+
+async fn read_file_probed_aliased(
     overrides: Option<&BufferOverrides>,
     probes: Option<&Probes>,
     path: &PathBuf,
+    aliases: &[&PathBuf],
 ) -> Result<Option<ArcStr>> {
-    let text = match overrides.and_then(|o| o.lock().get(path).cloned()) {
+    let mut keys: SmallVec<[&PathBuf; 3]> = SmallVec::new();
+    keys.push(path);
+    keys.extend_from_slice(aliases);
+    let text = match override_for(overrides, &keys) {
         Some(s) => Some(s),
         None => read_optional(path).await?,
     };
@@ -500,6 +516,40 @@ async fn read_file_probed(
         probes.push(Probe::File(path.clone(), text.clone()))
     }
     Ok(text)
+}
+
+async fn read_file_probed(
+    overrides: Option<&BufferOverrides>,
+    probes: Option<&Probes>,
+    path: &PathBuf,
+) -> Result<Option<ArcStr>> {
+    read_file_probed_aliased(overrides, probes, path, &[]).await
+}
+
+/// Load the `.gxi` beside `canonical_imp`, following any symlink on it.
+/// `link_intf` is the link-side `.gxi` spelling (when `canonical_imp` was
+/// reached through a symlink); if it resolves to the same real file, an open
+/// buffer keyed by it is honored too.
+async fn load_canonical_interface(
+    canonical_imp: &PathBuf,
+    link_intf: Option<&PathBuf>,
+    overrides: Option<&BufferOverrides>,
+    probes: Option<&Probes>,
+) -> Result<Option<(PathBuf, ArcStr)>> {
+    let intf_beside = canonical_imp.with_extension("gxi");
+    let real_intf = canonicalize_or_keep(&intf_beside).await;
+    let mut aliases: SmallVec<[&PathBuf; 2]> = SmallVec::new();
+    if real_intf != intf_beside {
+        aliases.push(&intf_beside);
+    }
+    if let Some(p) = link_intf
+        && canonicalize_or_keep(p).await == real_intf
+    {
+        aliases.push(p);
+    }
+    Ok(read_file_probed_aliased(overrides, probes, &real_intf, &aliases)
+        .await?
+        .map(|text| (real_intf, text)))
 }
 
 async fn resolve_from_package_files(
@@ -522,19 +572,25 @@ async fn resolve_from_package_files(
         ));
     }
     let overrides = r.overrides.as_ref();
-    let imp = dir.join("mod.gx");
-    let intf = dir.join("mod.gxi");
-    let imp_text = match read_file_probed(overrides, probes, &imp).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            return Resolution::Broken(anyhow::anyhow!(
-                "{}: no such file",
-                imp.display()
-            ));
-        }
-        Err(e) => return Resolution::Broken(e),
-    };
-    let intf_text = match read_file_probed(overrides, probes, &intf).await {
+    let imp_raw = dir.join("mod.gx");
+    let imp = canonicalize_or_keep(&imp_raw).await;
+    let imp_aliases: SmallVec<[&PathBuf; 1]> =
+        (&imp != &imp_raw).then_some(&imp_raw).into_iter().collect();
+    let imp_text =
+        match read_file_probed_aliased(overrides, probes, &imp, &imp_aliases).await {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return Resolution::Broken(anyhow::anyhow!(
+                    "{}: no such file",
+                    imp_raw.display()
+                ));
+            }
+            Err(e) => return Resolution::Broken(e),
+        };
+    let link_intf = (&imp != &imp_raw).then(|| dir.join("mod.gxi"));
+    let intf = match load_canonical_interface(&imp, link_intf.as_ref(), overrides, probes)
+        .await
+    {
         Ok(t) => t,
         Err(e) => return Resolution::Broken(e),
     };
@@ -542,29 +598,11 @@ async fn resolve_from_package_files(
         Unit::parsed(Origin::new(Some(parent.clone()), Source::File(path), text))
     };
     Resolution::Resolved {
-        interface: intf_text.map(|t| unit(t, intf)),
+        interface: intf.map(|(path, text)| unit(text, path)),
         implementation: unit(imp_text, imp),
     }
 }
 
-// CR claude for claude: [bug/medium] A module file reached through a symlink is paired
-// with the interface beside the link, never the one beside its real file, and its
-// submodules resolve beside the link. With `proj/common.gx -> ../shared/common.gx`, the
-// module loads with no interface even though `shared/common.gxi` exists: every item is
-// public and the interface is never checked. A root file goes the other way: the shell
-// canonicalizes it, `RootFile::load` names it by its canonical path, and its `.gxi` and
-// modules are found beside the real file. The language server passes buffers and so
-// names a linked root by the link. One file therefore means three things depending on
-// how it is reached, and `a_symlinked_module_is_in_its_project` treats linked modules
-// as supported. Decide whether a link is followed and apply that in all three places.
-// Following it here means canonicalizing the implementation `choose_layout` picked
-// (when no buffer supplied it) and taking the interface and `file_submodule_base` from
-// that path. probe:
-// design/review-2026-11-16/repro/t-format-resolver-linked-module-drops-interface.sh
-// (t-format-resolver-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.4a): follow symlinks consistently
-// across module loader, root loader, and LSP so `.gxi` and submodules always resolve
-// beside the real file.
 async fn resolve_from_files(
     parent: &Arc<Origin>,
     name: &Path,
@@ -604,8 +642,36 @@ async fn resolve_from_files(
     match choose_layout(name, found) {
         Err(e) => return Resolution::Broken(e),
         Ok(Some(((Shown(imp), text), intf))) => {
+            let canonical = canonicalize_or_keep(&imp).await;
+            let (imp, text, intf) = if canonical != imp {
+                let text = override_for(overrides, &[&canonical, &imp]).unwrap_or(text);
+                let link_intf = intf.as_ref().map(|(Shown(p), _)| p);
+                let intf = match load_canonical_interface(
+                    &canonical, link_intf, overrides, probes,
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(e) => return Resolution::Broken(e),
+                };
+                (canonical, text, intf)
+            } else {
+                let intf = match intf {
+                    None => None,
+                    Some((Shown(path), text)) => {
+                        let real_intf = canonicalize_or_keep(&path).await;
+                        let text = if real_intf != path {
+                            override_for(overrides, &[&real_intf, &path]).unwrap_or(text)
+                        } else {
+                            text
+                        };
+                        Some((real_intf, text))
+                    }
+                };
+                (imp, text, intf)
+            };
             return Resolution::Resolved {
-                interface: intf.map(|(Shown(path), text)| unit(text, path)),
+                interface: intf.map(|(path, text)| unit(text, path)),
                 implementation: unit(text, imp),
             };
         }
@@ -840,65 +906,47 @@ pub struct RootFile {
 }
 
 impl RootFile {
-    /// Load `file` and the `.gxi` beside it, open buffers first. With
-    /// no buffers the file is named by its canonical path, so its
-    /// modules resolve beside the real file; with them the caller's
-    /// names rule, since they key the buffers.
+    /// Load `file` and the `.gxi` beside it, open buffers first. Existing
+    /// files are canonicalized so `.gxi` and submodules resolve beside the
+    /// real file; a buffer-only path not yet on disk keeps its given path.
     pub async fn load(
         file: &PathBuf,
         overrides: Option<&BufferOverrides>,
         probes: Option<&Probes>,
         load: u32,
     ) -> Result<Self> {
-        let buffer = |p: &PathBuf| overrides.and_then(|o| o.lock().get(p).cloned());
-        let file = match overrides {
-            Some(_) => file.clone(),
-            None => tokio::fs::canonicalize(file)
-                .await
-                .with_context(|| format!("{}", file.display()))?,
+        let canonical = match tokio::fs::canonicalize(file).await {
+            Ok(p) => p,
+            Err(_) if overrides.is_some() => file.clone(),
+            Err(e) => return Err(e).with_context(|| format!("{}", file.display())),
         };
-        let text = match buffer(&file) {
+        let text = match override_for(overrides, &[&canonical, file]) {
             Some(text) => text,
-            None => read_to_arcstr(&file).await?,
+            None => read_to_arcstr(&canonical).await?,
         };
         let probe = |path: &PathBuf, text: &Option<ArcStr>| {
             if let Some(probes) = probes {
                 probes.push(Probe::File(path.clone(), text.clone()))
             }
         };
-        probe(&file, &Some(text.clone()));
-        // CR claude for claude: [bug/low] Only a root file read from disk has its `#!`
-        // line stripped. `parse_module` and the resolvers pass a module's text to
-        // `parser::parse` as it is, and `GXRt::load_exprs` does the same for a netidx
-        // root. So a file that `graphix --check` and `graphix fmt` accept as a script
-        // is a parse error ('Unexpected `#`') when another file loads it with `mod
-        // tool;`. Decide where a `#!` line is legal. If it is legal in any file, strip
-        // it where every file parse passes (in `parse_module` and `load_exprs`, or in
-        // `parse_all` at offset 0 as it does the BOM) and drop this special case. If it
-        // is legal only in a root script, refuse it in a module with a message that
-        // says so. probe:
-        // design/review-2026-11-16/repro/t-format-resolver-module-shebang.sh
-        // (t-format-resolver-03)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.5a): strip `#!` at offset
-        // 0 for all files in `parse_all` (alongside BOM) and drop the disk-root special
-        // case.
-        let text = parser::without_shebang(&text);
-        let intf = file.with_extension("gxi");
-        let interface = match file.extension().and_then(|s| s.to_str()) {
+        probe(&canonical, &Some(text.clone()));
+        let interface = match canonical.extension().and_then(|s| s.to_str()) {
             Some("gx") => {
-                let interface = match buffer(&intf) {
-                    Some(text) => Some(text),
-                    None => read_optional(&intf).await?,
-                };
-                probe(&intf, &interface);
-                interface
+                let link_intf = (&canonical != file).then(|| file.with_extension("gxi"));
+                load_canonical_interface(
+                    &canonical,
+                    link_intf.as_ref(),
+                    overrides,
+                    probes,
+                )
+                .await?
             }
             Some(_) | None => None,
         };
         let interface = interface
-            .map(|text| Origin::new(None, Source::File(intf), text).loaded(load));
+            .map(|(intf, text)| Origin::new(None, Source::File(intf), text).loaded(load));
         let implementation =
-            Unit::parsed(Origin::new(None, Source::File(file), text).loaded(load));
+            Unit::parsed(Origin::new(None, Source::File(canonical), text).loaded(load));
         let interface = interface.map(Unit::parsed);
         let (exprs, sig) = parse_module(interface.as_ref(), &implementation).await?;
         Ok(Self { ori: implementation.ori, exprs, sig })
@@ -1562,6 +1610,109 @@ mod test {
             .to_string();
         assert!(err.starts_with("import cycle: m2 -> m3 ->"), "{err}");
         assert!(err.contains("-> m200 -> m2 ("), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_module_with_a_shebang_parses_and_preserves_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool.gx");
+        std::fs::write(&tool, "#!/usr/bin/env graphix\nlet x = 1;\nx\n").unwrap();
+        let main = file(dir.path().join("main.gx"), "mod tool;\ntool::x");
+        let files = FilesResolver::new(dir.path().to_path_buf(), None);
+        let resolved = resolve_first(main, &[files]).await.unwrap();
+        let (exprs, _) = body(&resolved);
+        assert_eq!(exprs.len(), 2);
+        assert_eq!(exprs[0].pos.line, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_module_pairs_interface_and_submodules_beside_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let shared = root.join("shared");
+        let shared_sub = shared.join("common");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&shared_sub).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            shared.join("common.gx"),
+            "mod sub;\nlet x = sub::v;\nlet hidden = 2\n",
+        )
+        .unwrap();
+        std::fs::write(shared.join("common.gxi"), "val x: i64\n").unwrap();
+        std::fs::write(shared_sub.join("sub.gx"), "let v = 1\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("common.gx"), proj.join("common.gx"))
+            .unwrap();
+
+        let main = file(proj.join("main.gx"), "mod common;\ncommon::x");
+        let files = FilesResolver::new(proj.clone(), None);
+        let probes = Probes::default();
+        let resolvers: Resolvers = SArc::from([files]);
+        let parsed = parser::parse(main).unwrap();
+        let resolved =
+            parsed[0].resolve_modules(&resolvers, Some(&probes)).await.unwrap();
+        let (exprs, sig) = body(&resolved);
+        assert_eq!(exprs[0].ori.source, Source::File(shared.join("common.gx")));
+        let sig = sig.as_ref().expect("interface beside real file must be loaded");
+        assert_eq!(sig.items.len(), 1);
+        let (sub_exprs, _) = body(&exprs[0]);
+        assert_eq!(sub_exprs[0].ori.source, Source::File(shared_sub.join("sub.gx")));
+        assert!(probes.take().iter().any(|p| matches!(
+            p,
+            Probe::File(f, Some(_)) if f == &shared.join("common.gxi")
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_file_load_follows_symlink_even_with_buffer_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let shared = root.join("shared");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let real_main = shared.join("main.gx");
+        let real_gxi = shared.join("main.gxi");
+        let link_main = proj.join("main.gx");
+        std::fs::write(&real_main, "let x = 1;\nx\n").unwrap();
+        std::fs::write(&real_gxi, "val x: i64\n").unwrap();
+        std::os::unix::fs::symlink(&real_main, &link_main).unwrap();
+
+        let overrides: BufferOverrides = Arc::new(Mutex::new(AHashMap::default()));
+        overrides.lock().insert(link_main.clone(), literal!("let x = 2;\nx\n"));
+        let loaded = RootFile::load(&link_main, Some(&overrides), None, 0).await.unwrap();
+        assert_eq!(loaded.ori.source, Source::File(real_main));
+        assert_eq!(loaded.ori.text, literal!("let x = 2;\nx\n"));
+        assert!(loaded.sig.is_some(), "interface beside real root must be loaded");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_files_resolver_honors_link_keyed_interface_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let real_pkg = root.join("real_pkg");
+        let link_pkg = root.join("link_pkg");
+        std::fs::create_dir_all(&real_pkg).unwrap();
+        std::fs::write(real_pkg.join("mod.gx"), "let x = 1;\nlet y = 2\n").unwrap();
+        std::fs::write(real_pkg.join("mod.gxi"), "val x: i64\n").unwrap();
+        std::os::unix::fs::symlink(&real_pkg, &link_pkg).unwrap();
+
+        let overrides: BufferOverrides = Arc::new(Mutex::new(AHashMap::default()));
+        overrides
+            .lock()
+            .insert(link_pkg.join("mod.gxi"), literal!("val x: i64;\nval y: i64\n"));
+        let mut map = AHashMap::default();
+        map.insert(literal!("mylib"), link_pkg);
+        let pfr = PackageFilesResolver::new(map, Some(overrides));
+        let main = Origin { text: literal!("mod mylib;"), ..Origin::default() };
+        let resolved = resolve_first(main, &[pfr]).await.unwrap();
+        let (exprs, sig) = body(&resolved);
+        assert_eq!(exprs[0].ori.source, Source::File(real_pkg.join("mod.gx")));
+        let sig = sig.as_ref().expect("interface must be loaded");
+        assert_eq!(sig.items.len(), 2, "override keyed by link path must be honored");
     }
 }
 

@@ -3108,13 +3108,24 @@ fn whitespace_may_close_an_index() {
 }
 
 #[test]
-fn a_byte_order_mark_is_skipped() {
+fn a_byte_order_mark_and_shebang_are_skipped() {
     let exprs = parse(Origin::unspecified("\u{feff}let x = 1;\nx")).unwrap();
     assert_eq!(exprs.len(), 2);
     assert_eq!((exprs[0].pos.line, exprs[0].pos.column), (1, 1));
     parse_sig(Origin::unspecified("\u{feff}val x: i64")).unwrap();
-    let text = ArcStr::from("\u{feff}#!/usr/bin/env graphix\nx");
-    parse(Origin::unspecified(&without_shebang(&text))).unwrap();
+    let exprs =
+        parse(Origin::unspecified("\u{feff}#!/usr/bin/env graphix\nlet x = 1;\nx"))
+            .unwrap();
+    assert_eq!(exprs.len(), 2);
+    assert_eq!((exprs[0].pos.line, exprs[0].pos.column), (2, 1));
+    let exprs = parse(Origin::unspecified("#!/usr/bin/env graphix\r\n1 + 2")).unwrap();
+    assert_eq!(exprs.len(), 1);
+    assert_eq!((exprs[0].pos.line, exprs[0].pos.column), (2, 1));
+    let err = format!(
+        "{:#}",
+        parse(Origin::unspecified("#!/usr/bin/env graphix\nlet x = 1 +")).unwrap_err()
+    );
+    assert!(err.contains("line: 2"), "{err}");
 }
 
 #[test]
