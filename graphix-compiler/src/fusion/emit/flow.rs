@@ -57,7 +57,7 @@ pub(super) fn stmt_subtree_effect_free(node: &Node) -> bool {
 /// Which statements of a block emit: the tail, every statement that
 /// may carry an effect, and every one binding a name a later emitted
 /// statement reads. A skipped statement's reads keep nothing alive.
-fn block_live(children: &[Node]) -> LPooled<Vec<bool>> {
+fn block_live(cx: &BodyCx, children: &[Node]) -> LPooled<Vec<bool>> {
     let mut needed: LPooled<IntSet<BindId>> = LPooled::take();
     let mut live: LPooled<Vec<bool>> = LPooled::take();
     live.resize(children.len(), false);
@@ -66,7 +66,9 @@ fn block_live(children: &[Node]) -> LPooled<Vec<bool>> {
         let mut refs = Refs::default();
         child.refs(&mut refs);
         let mut read = i == last;
-        refs.with_bound(|id| read |= needed.contains(&id));
+        refs.with_bound(|id| {
+            read |= needed.contains(&id) || cx.ctx.parent_let_slot(id).is_some()
+        });
         live[i] = read || !stmt_subtree_effect_free(child);
         if live[i] {
             refs.with_refs(|id| {
@@ -87,7 +89,7 @@ pub(crate) fn emit_block_node(
         bail!("emit_clif: empty block");
     };
     let mark = cx.env.mark();
-    let live = block_live(children);
+    let live = block_live(cx, children);
     for (child, live) in init.iter().zip(live.iter()) {
         if *live {
             emit_block_stmt(cx, child)?;
@@ -187,7 +189,7 @@ pub(super) fn emit_body_tail(cx: &mut BodyCx, node: &Node, ret: &Type) -> Result
                 .children
                 .split_last()
                 .ok_or_else(|| anyhow!("emit_clif: empty block in tail position"))?;
-            let live = block_live(&blk.children);
+            let live = block_live(cx, &blk.children);
             for (child, live) in init.iter().zip(live.iter()) {
                 if *live {
                     emit_block_stmt(cx, child)?;

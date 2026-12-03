@@ -37,6 +37,38 @@ use triomphe::Arc;
 
 pub use kernel_abi::PrimType;
 
+/// Maximum distinct transitive region captures tracked explicitly in a
+/// callee's cache key and loop-cache watch set. Chains reading more fall
+/// back to a per-region key so discovery stays linear in call depth.
+pub(crate) const MAX_SHARED_REGION_CAPS: usize = 64;
+
+/// Region-input layout a callee's code depends on: exact `(BindId, slot_idx)`
+/// pairs for cross-region sharing when transitive region captures are bounded
+/// (empty when none are read), or a per-region id when more than
+/// [`MAX_SHARED_REGION_CAPS`] region captures are reached.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum RegionLayout {
+    Exact(Arc<[(BindId, u32)]>),
+    Scoped(u64),
+}
+
+impl RegionLayout {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self::Exact(Arc::from_iter(std::iter::empty()))
+    }
+}
+
+/// A region-level capture a body loads directly from the region input array
+/// (`wire slot 3`) at a fixed `slot_idx`.
+#[derive(Debug, Clone)]
+pub struct RegionCapture {
+    pub bind_id: BindId,
+    pub name: ArcStr,
+    pub kind: ParamKind,
+    pub slot_idx: u32,
+}
+
 /// A lambda kernel, cached per monomorphization in the emission
 /// (`FusionCtx::kernel`, `FusionCtx::cache_kernel`) — one layer per
 /// context and compile task, rolled back if the enclosing region attempt
@@ -45,13 +77,21 @@ pub use kernel_abi::PrimType;
 pub struct CachedKernel {
     /// The kernel; calls resolve by its identity ([`kernel_abi::kernel_key`]).
     pub kernel: Arc<KernelSig>,
-    /// The callee's input types in signature order, formals then
+    /// The callee's input types in signature order, formals then non-region
     /// captures, frozen at build time: the caller's type authority for
     /// arg classification (env is unavailable at emit time).
     pub arg_types: Vec<Type>,
-    /// Captured outer bindings, appended to the signature after the
-    /// formals in this order; callers forward each capture's current value.
+    /// Captured outer bindings not in the enclosing region's input array,
+    /// appended to the signature after the formals in this order; callers
+    /// forward each capture's current value.
     pub captures: Vec<CaptureSlot>,
+    /// Region-input bindings this callee directly reads from the region input
+    /// array (`wire slot 3`).
+    pub region_captures: Vec<RegionCapture>,
+    /// Sorted distinct region-input slot indices read by this callee or any of
+    /// its callees, or `None` when more than [`MAX_SHARED_REGION_CAPS`] are
+    /// reached.
+    pub transitive_region_slots: Option<Arc<[u32]>>,
     /// The binding a self-recursive body calls itself through; body
     /// emission recognises self-calls by it.
     pub self_call: Option<BindId>,
@@ -1468,14 +1508,24 @@ pub(crate) fn build_lambda_kernel(
     site_ftype: &FnType,
     kernel_name: &ArcStr,
     ec: &CompileCtx,
+    region_inputs: &nohash::IntMap<BindId, u32>,
+    region_id: u64,
     reads: &mut ReadsMemo,
 ) -> Result<triomphe::Arc<CachedKernel>, Refusal> {
     // The key is the site's type, not `g.typ()`: the instance shares
     // tvar cells with the def, so `g.typ()` reports whichever
     // monomorphization unified first.
+    let self_bind = g.self_bind();
+    let lambda_reads = external_reads(g, ec, region_inputs, reads);
+    let region_layout = region_layout_of(
+        lambda_reads.transitive_region.as_deref(),
+        self_bind,
+        region_inputs,
+        region_id,
+    );
     let resolved_typ = triomphe::Arc::new(site_ftype.resolve_tvars());
     let print = ec.fusion.fingerprint(g, ec);
-    let key = (g.id(), resolved_typ, print);
+    let key = (g.id(), resolved_typ, print, region_layout);
     if let Some(cached) = ec.fusion.kernel(&key) {
         return Ok(cached);
     }
@@ -1483,9 +1533,15 @@ pub(crate) fn build_lambda_kernel(
     walk_node_for_builtin_calls(g.body(), ec, &mut discovery)
         .map_err(|b| format_compact!("its body: {}", b.reason))?;
     instance_agrees(g, &key.1, ec)?;
-    let self_bind = g.self_bind();
     let mut formals = formal_slots(g, self_bind, ec)?;
-    let mut captures = capture_slots(g, self_bind, ec, reads)?;
+    let mut captures = capture_slots(&lambda_reads.local, self_bind, ec)?;
+    let region_captures =
+        region_capture_slots(&lambda_reads.direct_region, self_bind, ec, region_inputs)?;
+    let transitive_region_slots = transitive_slots_of(
+        lambda_reads.transitive_region.as_deref(),
+        self_bind,
+        region_inputs,
+    );
     let return_type = freeze_in_env(&g.typ().rtype, &ec.env)
         .ok_or("its return type has no kernel encoding")?;
     if matches!(abi_kind(&return_type), Some(AbiKind::Unit)) {
@@ -1531,6 +1587,8 @@ pub(crate) fn build_lambda_kernel(
         kernel: triomphe::Arc::new(sig),
         arg_types,
         captures: capture_slots,
+        region_captures,
+        transitive_region_slots,
         self_call,
         apply_sites: discovery.apply_sites,
     });
@@ -1642,11 +1700,26 @@ fn formal_slots(
     Ok(out)
 }
 
+/// One lambda instance's external reads, partitioned between local captures
+/// forwarded as kernel parameters and region-input captures loaded directly
+/// through wire slot 3.
+#[derive(Clone)]
+struct LambdaReads {
+    /// Non-region external bindings read by this body or any callee.
+    local: Arc<[BindId]>,
+    /// Region-input bindings directly read by this body (including inline
+    /// collection callbacks).
+    direct_region: Arc<[BindId]>,
+    /// Region-input bindings read by this body or any callee, capped at
+    /// [`MAX_SHARED_REGION_CAPS`] (`None` when exceeded).
+    transitive_region: Option<Arc<[BindId]>>,
+}
+
 /// One discovery's [`external_reads`] of each lambda instance, and
 /// whether each binding they meet holds a function.
 #[derive(Default)]
 pub(crate) struct ReadsMemo {
-    reads: nohash::IntMap<LambdaInstanceId, Arc<[BindId]>>,
+    reads: nohash::IntMap<LambdaInstanceId, LambdaReads>,
     captured: nohash::IntMap<BindId, bool>,
 }
 
@@ -1661,27 +1734,15 @@ impl ReadsMemo {
     }
 }
 
-/// What `g`'s body reads from outside `g` that is not a function, its
-/// callees' bodies included: its own reads (a builtin callee's walked
-/// whole) joined with each lambda callee's, each instance walked once
-/// (`memo`).
-// CR claude for claude: [perf/medium] Joining every callee's reads into the caller's
-// makes each kernel take two parameter words per binding its whole call tree reads, and
-// every call pass them all on. In a chain whose levels each read one outer `let`, the
-// kernel at depth i has 2(i+1)+5 parameters, and fusion is quadratic in the depth:
-// own-root compile 34 / 100 / 405 / 2000 ms at D = 100 / 200 / 400 / 800 (Link 13 to
-// 1530 ms, Freeze calls 6.6k to 333k, 526 MB). Without the reads, D=800 takes 195 ms
-// and 135 MB. The same arities make the spill-slot frames at emit_kernel_dispatch
-// overflow MAX_FRAME. A callee could read its captures through one pointer to the
-// region's input array, indexed by a slot fixed at discovery, or through its caller's
-// state, rather than as parameters of every kernel above it. That is a kernel ABI
-// choice. probe:
-// design/review-2026-11-16/repro/x-perf-compile-transitive-capture-arity.py
-// (x-perf-compile-03)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.2a): pass one pointer to the
-// region's input array instead of threading 2N transitive capture parameters through
-// every kernel.
-fn external_reads(g: &GXLambda, ec: &CompileCtx, memo: &mut ReadsMemo) -> Arc<[BindId]> {
+/// What `g`'s body reads from outside `g` that is not a function,
+/// partitioning region-input reads (loaded via wire slot 3 by the body that
+/// directly reads them) from non-region captures forwarded as parameters.
+fn external_reads(
+    g: &GXLambda,
+    ec: &CompileCtx,
+    region_inputs: &nohash::IntMap<BindId, u32>,
+    memo: &mut ReadsMemo,
+) -> LambdaReads {
     if let Some(r) = memo.reads.get(&g.instance_id()) {
         return r.clone();
     }
@@ -1695,62 +1756,158 @@ fn external_reads(g: &GXLambda, ec: &CompileCtx, memo: &mut ReadsMemo) -> Arc<[B
         let mut refs = Refs::stopping_at_callees();
         g.body().refs(&mut refs);
         let callees = refs.take_callees();
-        let mut by_id: LPooled<nohash::IntMap<LambdaInstanceId, &GXLambda>> =
+        let mut by_id: LPooled<nohash::IntMap<LambdaInstanceId, (&GXLambda, bool)>> =
             LPooled::take();
         if !callees.is_empty() {
             fusion::for_each_node(g.body(), &mut |n| {
+                if let Some(cb) = crate::node::lambda::loop_callback(n) {
+                    by_id.insert(cb.instance_id(), (cb, true));
+                }
                 if let NodeView::CallSite(cs) = n.view()
                     && let Some(ApplyView::Lambda(c)) = cs.resolved_apply()
                 {
-                    by_id.insert(c.instance_id(), c);
+                    let inlined = c.inline_callback().is_some();
+                    by_id
+                        .entry(c.instance_id())
+                        .and_modify(|(_, flag)| *flag |= inlined)
+                        .or_insert((c, inlined));
                 }
             });
         }
+        let mut local: LPooled<IntSet<BindId>> = LPooled::take();
+        let mut direct_region: LPooled<IntSet<BindId>> = LPooled::take();
+        let mut trans_region: LPooled<IntSet<BindId>> = LPooled::take();
+        let mut trans_overflow = false;
+        let record_trans = |id: BindId, set: &mut IntSet<BindId>, overflow: &mut bool| {
+            if !*overflow {
+                set.insert(id);
+                if set.len() > MAX_SHARED_REGION_CAPS {
+                    *overflow = true;
+                    set.clear();
+                }
+            }
+        };
         // a callee the node walk does not reach is read the long way
         let mut own: LPooled<Vec<BindId>> = LPooled::take();
         if callees.iter().any(|id| !by_id.contains_key(id)) {
             let mut refs = Refs::default();
             g.body().refs(&mut refs);
             refs.with_external_refs(|id| own.push(id));
-            own.retain(|id| !formals.contains(id));
-            own.retain(|id| memo.captured(*id, ec));
-            return Arc::from_iter(own.drain(..));
+            for id in own.drain(..) {
+                if formals.contains(&id) || !memo.captured(id, ec) {
+                    continue;
+                }
+                if region_inputs.contains_key(&id) {
+                    direct_region.insert(id);
+                    record_trans(id, &mut trans_region, &mut trans_overflow);
+                } else {
+                    local.insert(id);
+                }
+            }
+            return LambdaReads {
+                local: Arc::from_iter(local.drain()),
+                direct_region: Arc::from_iter(direct_region.drain()),
+                transitive_region: (!trans_overflow)
+                    .then(|| Arc::from_iter(trans_region.drain())),
+            };
         }
         refs.with_external_refs(|id| own.push(id));
-        let mut reads: LPooled<IntSet<BindId>> = LPooled::take();
         for id in own.drain(..) {
-            if !formals.contains(&id) && memo.captured(id, ec) {
-                reads.insert(id);
+            if formals.contains(&id) || !memo.captured(id, ec) {
+                continue;
+            }
+            if region_inputs.contains_key(&id) {
+                direct_region.insert(id);
+                record_trans(id, &mut trans_region, &mut trans_overflow);
+            } else {
+                local.insert(id);
             }
         }
         for id in callees.iter() {
-            for b in external_reads(by_id[id], ec, memo).iter() {
+            let (callee, inlined) = by_id[id];
+            let cr = external_reads(callee, ec, region_inputs, memo);
+            for b in cr.local.iter() {
                 if !refs.bound.contains(b) && !formals.contains(b) {
-                    reads.insert(*b);
+                    local.insert(*b);
+                }
+            }
+            if inlined {
+                for b in cr.direct_region.iter() {
+                    if !refs.bound.contains(b) && !formals.contains(b) {
+                        direct_region.insert(*b);
+                    }
+                }
+            }
+            match &cr.transitive_region {
+                None => {
+                    trans_overflow = true;
+                    trans_region.clear();
+                }
+                Some(ids) => {
+                    for b in ids.iter() {
+                        if !refs.bound.contains(b) && !formals.contains(b) {
+                            record_trans(*b, &mut trans_region, &mut trans_overflow);
+                        }
+                    }
                 }
             }
         }
-        Arc::from_iter(reads.drain())
+        LambdaReads {
+            local: Arc::from_iter(local.drain()),
+            direct_region: Arc::from_iter(direct_region.drain()),
+            transitive_region: (!trans_overflow)
+                .then(|| Arc::from_iter(trans_region.drain())),
+        }
     });
     memo.reads.insert(g.instance_id(), reads.clone());
     reads
 }
 
-/// The outer bindings a lambda's body reads, in BindId order, as kernel
-/// params the caller forwards from its own env. A self-reference lowers
-/// as a call and a statically-resolved fn capture as a call, never as a
-/// value, so neither takes a slot.
-fn capture_slots(
-    g: &GXLambda,
+fn region_layout_of(
+    transitive: Option<&[BindId]>,
     self_bind: Option<BindId>,
-    ec: &CompileCtx,
-    memo: &mut ReadsMemo,
-) -> Result<LPooled<Vec<(CaptureSlot, ParamKind)>>, Refusal> {
-    let mut external: LPooled<Vec<BindId>> = external_reads(g, ec, memo)
+    region_inputs: &nohash::IntMap<BindId, u32>,
+    region_id: u64,
+) -> RegionLayout {
+    let Some(ids) = transitive else {
+        return RegionLayout::Scoped(region_id);
+    };
+    let mut pairs: LPooled<Vec<(BindId, u32)>> = ids
         .iter()
         .copied()
         .filter(|id| Some(*id) != self_bind)
+        .filter_map(|id| region_inputs.get(&id).map(|&idx| (id, idx)))
         .collect();
+    pairs.sort_by_key(|(id, _)| id.inner());
+    RegionLayout::Exact(Arc::from_iter(pairs.drain(..)))
+}
+
+fn transitive_slots_of(
+    transitive: Option<&[BindId]>,
+    self_bind: Option<BindId>,
+    region_inputs: &nohash::IntMap<BindId, u32>,
+) -> Option<Arc<[u32]>> {
+    let ids = transitive?;
+    let mut slots: LPooled<Vec<u32>> = ids
+        .iter()
+        .copied()
+        .filter(|id| Some(*id) != self_bind)
+        .filter_map(|id| region_inputs.get(&id).copied())
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    Some(Arc::from_iter(slots.drain(..)))
+}
+
+/// Non-region outer bindings a lambda's body reads, in BindId order, as kernel
+/// params the caller forwards from its own env.
+fn capture_slots(
+    reads: &[BindId],
+    self_bind: Option<BindId>,
+    ec: &CompileCtx,
+) -> Result<LPooled<Vec<(CaptureSlot, ParamKind)>>, Refusal> {
+    let mut external: LPooled<Vec<BindId>> =
+        reads.iter().copied().filter(|id| Some(*id) != self_bind).collect();
     external.sort_by_key(|id| id.inner());
     let mut out: LPooled<Vec<(CaptureSlot, ParamKind)>> = LPooled::take();
     for bind_id in external.drain(..) {
@@ -1760,6 +1917,31 @@ fn capture_slots(
         let kind = param_kind(&kt).ok_or_else(no_slot)?;
         let name = ArcStr::from(b.name.as_str());
         out.push((CaptureSlot { bind_id, name, typ: kt }, kind));
+    }
+    Ok(out)
+}
+
+/// Direct region-input bindings a lambda's body loads from wire slot 3, in
+/// BindId order.
+fn region_capture_slots(
+    reads: &[BindId],
+    self_bind: Option<BindId>,
+    ec: &CompileCtx,
+    region_inputs: &nohash::IntMap<BindId, u32>,
+) -> Result<Vec<RegionCapture>, Refusal> {
+    let mut external: LPooled<Vec<BindId>> =
+        reads.iter().copied().filter(|id| Some(*id) != self_bind).collect();
+    external.sort_by_key(|id| id.inner());
+    let mut out = Vec::with_capacity(external.len());
+    for bind_id in external.drain(..) {
+        let slot_idx =
+            *region_inputs.get(&bind_id).ok_or("a region capture has no input slot")?;
+        let b = ec.env.by_id.get(&bind_id).ok_or("a capture has no binding")?;
+        let no_slot = || format_compact!("capture `{}` has no kernel encoding", b.name);
+        let kt = freeze_in_env(&b.typ, &ec.env).ok_or_else(no_slot)?;
+        let kind = param_kind(&kt).ok_or_else(no_slot)?;
+        let name = ArcStr::from(b.name.as_str());
+        out.push(RegionCapture { bind_id, name, kind, slot_idx });
     }
     Ok(out)
 }

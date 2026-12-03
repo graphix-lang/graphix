@@ -8,13 +8,16 @@ use crate::{
 };
 use arcstr::ArcStr;
 use cranelift_codegen::ir::{
-    InstBuilder, StackSlot, StackSlotData, StackSlotKind, Type as ClifType,
+    InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type as ClifType,
     Value as ClifValue, condcodes::IntCC, types,
 };
 use cranelift_frontend::{FunctionBuilder, Variable};
 use smallvec::SmallVec;
 
-use super::{body::BodyCx, scalar::prim_to_clif};
+use super::{
+    body::BodyCx,
+    scalar::{prim_to_clif, scalar_to_payload_i64},
+};
 
 /// `Value` discriminants: netidx gives each `Typ` the bits of the
 /// matching `Value` tag (pinned by `value_disc_matches_value_layout`).
@@ -84,6 +87,11 @@ impl ValueVar {
     /// The variables of a value of `kind` another body owns and drops.
     pub(super) fn borrowed(b: &mut FunctionBuilder, kind: LocalKind) -> Self {
         Self::with_spill(b, kind, None)
+    }
+
+    /// Whether this local owns a non-scalar value that must be dropped on exit.
+    pub(super) fn is_owned(&self) -> bool {
+        self.spill.is_some()
     }
 
     /// Scalar words: nothing to drop.
@@ -506,6 +514,18 @@ pub(super) fn bind_local(
 ) -> ValueVar {
     let vv = ValueVar::owned(cx.b, kind);
     vv.define(cx.b, disc, payload);
+    if let Some(id) = bind_id
+        && let Some(slot_idx) = cx.ctx.parent_let_slot(id)
+    {
+        let base = cx.region_inputs_ptr();
+        let off = (16 * slot_idx as usize) as i32;
+        let payload_w = match kind {
+            LocalKind::Scalar(p) => scalar_to_payload_i64(cx.b, p, payload),
+            LocalKind::Composite | LocalKind::String | LocalKind::Value => payload,
+        };
+        cx.b.ins().store(MemFlagsData::trusted(), disc, base, off);
+        cx.b.ins().store(MemFlagsData::trusted(), payload_w, base, off + 8);
+    }
     cx.env.bind(name, vv, kind, bind_id);
     vv
 }

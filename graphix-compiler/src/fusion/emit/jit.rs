@@ -7,14 +7,14 @@
 
 use super::lower::OwnCall;
 use crate::{
-    Node,
+    BindId, Node,
     env::Env,
     expr::ExprId,
     fusion::{
         CalleeBody, FusionCtx, LambdaCallInfo, LambdaSites, Loops,
         emit_helpers::all_helpers,
         kernel_abi::{self, KernelKey, KernelSig, PrimType},
-        lowering::BuiltinCallSiteInfo,
+        lowering::{BuiltinCallSiteInfo, RegionCapture},
     },
     image::ImageBuf,
     profile::{self, Phase},
@@ -161,6 +161,8 @@ pub fn build_fingerprint() -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
         env!("CARGO_PKG_VERSION").hash(&mut h);
+        kernel_abi::CTX_WIRE_SLOTS.hash(&mut h);
+        b"capture_slots".hash(&mut h);
         for s in crate::fusion::emit_helpers::all_helpers() {
             s.name.hash(&mut h);
             format_compact!("{:?} {:?}", s.params, s.ret).hash(&mut h);
@@ -734,7 +736,10 @@ impl Generation {
     fn declare_record(&mut self, rec: &BodyRecord) -> Result<FuncId> {
         let isa = self.module.isa();
         let sig = match rec.kind {
-            RecordKind::Kernel { .. } => kernel_signature(isa, &rec.kernel)?,
+            RecordKind::Kernel { thunk: Some(_), .. } => {
+                kernel_signature(isa, &rec.kernel)?
+            }
+            RecordKind::Kernel { thunk: None, .. } => parent_signature(isa, &rec.kernel)?,
             RecordKind::Chunk { .. } => chunk_signature(isa.default_call_conv()),
             RecordKind::Thunk | RecordKind::Wrapper => trampoline_signature(isa),
         };
@@ -854,10 +859,21 @@ fn push_abi_returns(sig: &mut Signature, kernel: &KernelSig) -> Result<()> {
     Ok(())
 }
 
-/// A kernel's own signature.
+/// A callee kernel's own signature.
 fn kernel_signature(isa: &dyn TargetIsa, kernel: &KernelSig) -> Result<Signature> {
     let mut sig = Signature::new(isa.default_call_conv());
     push_abi_params(&mut sig, kernel);
+    push_abi_returns(&mut sig, kernel)?;
+    Ok(sig)
+}
+
+/// A region parent kernel's signature: only the context wire slots (its inputs
+/// are loaded from wire slot 3's region input array).
+fn parent_signature(isa: &dyn TargetIsa, kernel: &KernelSig) -> Result<Signature> {
+    let mut sig = Signature::new(isa.default_call_conv());
+    for _ in 0..kernel_abi::CTX_WIRE_SLOTS {
+        sig.params.push(AbiParam::new(types::I64));
+    }
     push_abi_returns(&mut sig, kernel)?;
     Ok(sig)
 }
@@ -890,6 +906,9 @@ pub struct WrappedKernel {
     /// The kernel can meet a value of an abstract type (or `Any`), whose
     /// core-trait impls a run reaches through the value-hook loan.
     pub(crate) meets_abstract: bool,
+    /// Extra `(disc, payload)` slots past `kernel.params.len()` reserved in
+    /// the region capture array for parent-body `let` bindings read by callees.
+    pub(crate) capture_slots: usize,
 }
 
 impl WrappedKernel {
@@ -897,6 +916,7 @@ impl WrappedKernel {
     /// wrapper's record.
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         encode_varint(self.state_words as u64, buf);
+        encode_varint(self.capture_slots as u64, buf);
         self.slot_table_words.encode(buf)?;
         self.state_self_blocks.encode(buf)?;
         self.meets_abstract.encode(buf)?;
@@ -910,6 +930,7 @@ impl WrappedKernel {
         buf: &mut &[u8],
     ) -> Result<(Self, Arc<KernelSig>), PackError> {
         let state_words = decode_varint(buf)? as usize;
+        let capture_slots = decode_varint(buf)? as usize;
         let slot_table_words = Pack::decode(buf)?;
         let state_self_blocks = Pack::decode(buf)?;
         let meets_abstract = bool::decode(buf)?;
@@ -920,6 +941,7 @@ impl WrappedKernel {
                 jit.load_wrapped(
                     &wrapper,
                     state_words,
+                    capture_slots,
                     slot_table_words,
                     state_self_blocks,
                     meets_abstract,
@@ -1307,7 +1329,7 @@ impl Emission {
         let caches = &mut self.caches;
         if !dead.is_empty() {
             let mut kernels: LPooled<AHashSet<KernelKey>> = LPooled::take();
-            caches.kernels.retain(|(id, _, print), info| {
+            caches.kernels.retain(|(id, _, print, _), info| {
                 let gone = dead.contains(&id.inner())
                     || print.any_resolution(&mut |r| dead.contains(&r));
                 if gone {
@@ -1789,6 +1811,7 @@ impl Jit {
         &mut self,
         wrapper: &Arc<BodyRecord>,
         state_words: usize,
+        capture_slots: usize,
         slot_table_words: Vec<kernel_abi::SiteAnchor>,
         state_self_blocks: Vec<kernel_abi::SelfBlock>,
         meets_abstract: bool,
@@ -1798,6 +1821,7 @@ impl Jit {
         Ok(WrappedKernel {
             entry,
             state_words,
+            capture_slots,
             slot_table_words,
             state_self_blocks,
             meets_abstract,
@@ -1898,6 +1922,9 @@ pub(crate) enum RegionError {
 pub(crate) fn compile_kernel_with_callees_direct(
     em: &mut Emission,
     kernel: &Arc<KernelSig>,
+    parent_region_captures: &[RegionCapture],
+    parent_let_slots: &nohash::IntMap<BindId, u32>,
+    capture_slots: usize,
     callees: &[(KernelKey, Arc<KernelSig>)],
     root: &Node,
     apply_sites: &nohash::IntMap<ExprId, BuiltinCallSiteInfo>,
@@ -1916,6 +1943,8 @@ pub(crate) fn compile_kernel_with_callees_direct(
             role: BodyRole::Parent,
             params: &[],
             loops: &loops,
+            region_captures: parent_region_captures,
+            parent_let_slots: (!parent_let_slots.is_empty()).then_some(parent_let_slots),
         },
         hook: &parent,
     };
@@ -1933,6 +1962,8 @@ pub(crate) fn compile_kernel_with_callees_direct(
                     role: BodyRole::Callee(cb.self_call.as_ref()),
                     params: &cb.params,
                     loops: &loops,
+                    region_captures: &cb.region_captures,
+                    parent_let_slots: None,
                 },
             ))
         })
@@ -1942,7 +1973,7 @@ pub(crate) fn compile_kernel_with_callees_direct(
         .map(|(key, em, spec)| (*key, BodySource { spec: *spec, hook: em }))
         .collect();
     let meets_abstract = super::super::lowering::meets_abstract(root, type_env);
-    compile_region(em, kernel, &parent, callees, &emitters, meets_abstract)
+    compile_region(em, kernel, &parent, callees, &emitters, meets_abstract, capture_slots)
 }
 
 fn compile_region(
@@ -1952,6 +1983,7 @@ fn compile_region(
     callees: &[(KernelKey, Arc<KernelSig>)],
     emitters: &AHashMap<KernelKey, BodySource>,
     meets_abstract: bool,
+    capture_slots: usize,
 ) -> std::result::Result<WrappedKernel, RegionError> {
     let mut build_profile = profile::phase(Phase::JitBuild);
     let mut fresh: SmallVec<[(KernelKey, Arc<KernelSig>); 8]> = SmallVec::new();
@@ -1964,6 +1996,7 @@ fn compile_region(
         callees,
         emitters,
         meets_abstract,
+        capture_slots,
         &mut fresh,
         &mut callees_done,
     );
@@ -2002,6 +2035,7 @@ fn compile_region_inner(
     callees: &[(KernelKey, Arc<KernelSig>)],
     emitters: &AHashMap<KernelKey, BodySource>,
     meets_abstract: bool,
+    capture_slots: usize,
     fresh: &mut SmallVec<[(KernelKey, Arc<KernelSig>); 8]>,
     callees_done: &mut Option<usize>,
 ) -> Result<WrappedKernel> {
@@ -2011,7 +2045,7 @@ fn compile_region_inner(
     let mut funcids: LPooled<Vec<(KernelKey, Declared)>> = LPooled::take();
     let mut callee_layouts: LPooled<AHashMap<KernelKey, SiteLayout>> = LPooled::take();
     let parent_key = kernel_abi::kernel_key(kernel);
-    let parent_sig = kernel_signature(&*em.shared.isa, kernel)?;
+    let parent_sig = parent_signature(&*em.shared.isa, kernel)?;
     let parent_fid = em.names.local(&parent_sig);
     funcids.push((
         parent_key,
@@ -2121,6 +2155,7 @@ fn compile_region_inner(
     Ok(WrappedKernel {
         entry,
         state_words: emitted.state_words,
+        capture_slots,
         slot_table_words: emitted.slot_table_words,
         state_self_blocks: emitted.state_self_blocks,
         meets_abstract,
@@ -2359,7 +2394,7 @@ fn emit_wrapper(
     typed_func_id: FuncId,
 ) -> Result<(FuncId, Function)> {
     let wrapper_id = em.names.local(&trampoline_signature(&*em.shared.isa));
-    let kernel_sig = kernel_signature(&*em.shared.isa, kernel)?;
+    let kernel_sig = parent_signature(&*em.shared.isa, kernel)?;
     let func = emit_trampoline(em, wrapper_id, typed_func_id, &kernel_sig, true)
         .context("wrapper")?;
     Ok((wrapper_id, func))

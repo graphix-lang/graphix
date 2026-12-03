@@ -1261,7 +1261,12 @@ impl SiteLeaf {
 /// and supplied by each caller from its own storage (a self-call's is a
 /// per-activation child block); 0 for region parents and callees that
 /// claim nothing; a site-channel claim traps on a null one.
-pub(crate) const CTX_WIRE_SLOTS: usize = 3;
+///
+/// Slot 3 is the region input-array pointer (`*const u64` pointing to the
+/// staged `(disc, payload)` pairs of the enclosing region's inputs, 0 when
+/// the region has no inputs); threaded through every call and outlined chunk
+/// so callees read region-level captures directly by fixed slot index.
+pub(crate) const CTX_WIRE_SLOTS: usize = 4;
 
 /// The context word's born bit (slot 0).
 pub(crate) const CTX_BORN: i64 = 1;

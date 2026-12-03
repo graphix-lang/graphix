@@ -11,7 +11,7 @@ use crate::{
     fusion::{
         LambdaCallInfo, LambdaSites,
         kernel_abi::{self, AbiKind, KernelKey, PrimType},
-        lowering::BuiltinCallSiteInfo,
+        lowering::{BuiltinCallSiteInfo, RegionCapture},
     },
     node::{callsite::CallSite, lambda::GXLambda},
     typ::Type,
@@ -70,7 +70,7 @@ pub(super) fn emit_tail_rebind_jump(
         anyhow!("kernel malformed: TailCall in kernel without has_tail_loop")
     })?;
     let slots = ctx.tail.call_slots;
-    debug_assert_eq!(ctx.tail.param_mark, slots.len());
+    debug_assert!(slots.len() <= ctx.tail.param_mark);
     debug_assert!(rebinds.len() <= slots.len());
     // Every new value is owned before any old one drops: a Borrowed new
     // value may be another formal's old payload.
@@ -217,6 +217,10 @@ pub(super) struct BodySpec<'a> {
     pub(super) params: &'a [(BindId, BindId)],
     /// The region's loops ([`crate::fusion::Loops`]), each a `GXLambda`.
     pub(super) loops: &'a ErasedLoops<'a>,
+    /// Region-input bindings this body loads directly from wire slot 3.
+    pub(super) region_captures: &'a [RegionCapture],
+    /// Parent-body `let` bindings mirrored into wire slot 3's capture array.
+    pub(super) parent_let_slots: Option<&'a nohash::IntMap<BindId, u32>>,
 }
 
 /// [`crate::fusion::Loops`] with each instance's runtime type erased.
@@ -797,6 +801,11 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     /// The per-call-site block base (`I64`); null only if no words are claimed.
     pub(crate) fn site_ptr(&self) -> ClifValue {
         self.ctx.site.ptr
+    }
+
+    /// Pointer to the enclosing region's staged input array (wire slot 3).
+    pub(crate) fn region_inputs_ptr(&self) -> ClifValue {
+        self.ctx.region_inputs_ptr
     }
 
     /// Set the collection-HOF callsite being inline-emitted (see

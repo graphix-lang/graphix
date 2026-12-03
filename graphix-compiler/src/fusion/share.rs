@@ -288,7 +288,7 @@ pub(crate) fn reuse(
         k.redirect(redirects);
     }
     if !ctx.attr_census.lock().is_empty() {
-        let decorated = super::discover_lambda_calls(node, None, ctx);
+        let decorated = super::discover_lambda_calls(node, None, &inputs, ctx);
         ctx.attr_absorbed.lock().extend(decorated.decorated.iter().map(|n| n.spec().id));
     }
     ctx.fusion.stats.reused += 1;

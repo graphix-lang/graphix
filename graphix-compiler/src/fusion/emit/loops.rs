@@ -383,7 +383,29 @@ fn node_roots_trees(cx: &BodyCx, node: &Node) -> bool {
     roots
 }
 
-fn collect_external_reads(cx: &BodyCx, node: &Node, out: &mut IntSet<BindId>) {
+fn merge_region_slots(acc: &mut Option<SmallVec<[u32; 8]>>, slots: Option<&[u32]>) {
+    let Some(dst) = acc.as_mut() else { return };
+    let Some(src) = slots else {
+        *acc = None;
+        return;
+    };
+    for &s in src {
+        if !dst.contains(&s) {
+            if dst.len() >= fusion::lowering::MAX_SHARED_REGION_CAPS {
+                *acc = None;
+                return;
+            }
+            dst.push(s);
+        }
+    }
+}
+
+fn collect_external_reads(
+    cx: &BodyCx,
+    node: &Node,
+    out: &mut IntSet<BindId>,
+    region_slots: &mut Option<SmallVec<[u32; 8]>>,
+) {
     let mut refs = Refs::default();
     node.refs(&mut refs);
     refs.with_external_refs(|id| {
@@ -394,34 +416,60 @@ fn collect_external_reads(cx: &BodyCx, node: &Node, out: &mut IntSet<BindId>) {
             && let Some(callee) = cx.called_kernel(cs)
         {
             out.extend(callee.captures.iter().map(|c| c.bind_id));
+            merge_region_slots(region_slots, callee.transitive_region_slots.as_deref());
         }
     });
 }
 
-/// All in-scope bindings whose firing, move, or bottom transition invalidates
-/// a loop's cached result (the body's external reads, `init`'s if a fold, and
-/// any unpacked tuple fields standing for them).
+/// All in-scope bindings and indirect region-input slots whose firing, move,
+/// or bottom transition invalidates a loop's cached result (the body's
+/// external reads, `init`'s if a fold, callee region captures, and any
+/// unpacked tuple fields standing for them). Returns `None` for the region
+/// slot list if a callee chain exceeds `MAX_SHARED_REGION_CAPS`.
 fn watched_reads(
     cx: &BodyCx,
+    body: &Node,
     facts: &scaffold::LoopBody,
     init: Option<&Node>,
-) -> LPooled<IntSet<BindId>> {
+) -> (LPooled<IntSet<BindId>>, Option<SmallVec<[u32; 8]>>) {
     let mut watched: LPooled<IntSet<BindId>> = LPooled::take();
+    let mut raw_slots: Option<SmallVec<[u32; 8]>> = Some(SmallVec::new());
     watched.extend(facts.reads.iter().copied());
+    fusion::for_each_emitted_node(body, &mut |n| {
+        if let NodeView::CallSite(cs) = n.view()
+            && let Some(callee) = cx.called_kernel(cs)
+        {
+            merge_region_slots(&mut raw_slots, callee.transitive_region_slots.as_deref());
+        }
+    });
     if let Some(init) = init {
-        collect_external_reads(cx, init, &mut watched);
+        collect_external_reads(cx, init, &mut watched, &mut raw_slots);
     }
+    let extra_slots = raw_slots.map(|slots| {
+        let mut extra: SmallVec<[u32; 8]> = SmallVec::new();
+        for slot_idx in slots {
+            if let Some(rc) =
+                cx.ctx.region_captures.iter().find(|rc| rc.slot_idx == slot_idx)
+            {
+                watched.insert(rc.bind_id);
+            } else {
+                extra.push(slot_idx);
+            }
+        }
+        extra
+    });
     for (tuple_id, fields, _) in &cx.env.unpacked {
         if watched.contains(tuple_id) {
             watched.extend(fields.iter().copied());
         }
     }
-    watched
+    (watched, extra_slots)
 }
 
 /// Whether this loop can skip recomputing when its source and captures stand
 /// quiet. Skips loops inside tail loops, loops whose body or init roots an
-/// activation tree, and parent-level loops in 0/1-input regions where the
+/// activation tree, loops watching more than `MAX_SHARED_REGION_CAPS` indirect
+/// region inputs, and parent-level loops in 0/1-input regions where the
 /// kernel's own feeder gate already skips the whole invocation.
 fn can_cache_loop(
     cx: &BodyCx,
@@ -429,7 +477,11 @@ fn can_cache_loop(
     body: &Node,
     init: Option<&Node>,
     watched: &IntSet<BindId>,
+    extra_region_slots: Option<&[u32]>,
 ) -> bool {
+    let Some(extra_slots) = extra_region_slots else {
+        return false;
+    };
     if cx.ctx.kernel.has_tail_loop
         || node_roots_trees(cx, body)
         || init.is_some_and(|n| node_roots_trees(cx, n))
@@ -444,12 +496,15 @@ fn can_cache_loop(
         if params.len() == 1
             && let Some(pid) = params[0].bind_id
         {
-            if watched.contains(&pid) {
+            if watched.contains(&pid) || extra_slots.contains(&0) {
                 return false;
             }
             let mut src_reads: LPooled<IntSet<BindId>> = LPooled::take();
-            collect_external_reads(cx, source, &mut src_reads);
-            if src_reads.contains(&pid) {
+            let mut src_slots: Option<SmallVec<[u32; 8]>> = Some(SmallVec::new());
+            collect_external_reads(cx, source, &mut src_reads, &mut src_slots);
+            if src_reads.contains(&pid)
+                || src_slots.as_ref().is_none_or(|s| s.contains(&0))
+            {
                 return false;
             }
         }
@@ -474,18 +529,26 @@ fn emit_cached_loop<'a, 'f, 'c>(
     drop_on_hit: impl FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<()>,
     run_miss: impl FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, ClifValue)>,
 ) -> Result<CompiledExpr> {
-    let watched = watched_reads(cx, facts, init);
-    if !can_cache_loop(cx, source, body, init, &watched) {
+    let (watched, extra_region_slots) = watched_reads(cx, body, facts, init);
+    if !can_cache_loop(cx, source, body, init, &watched, extra_region_slots.as_deref()) {
         let (res, _) = run_miss(cx)?;
         return Ok(res);
     }
-    let cap_discs: SmallVec<[ClifValue; 8]> = cx
+    let mut cap_discs: SmallVec<[ClifValue; 8]> = cx
         .env
         .locals
         .iter()
         .filter(|l| l.bind_id.map_or(!l.name.is_empty(), |id| watched.contains(&id)))
         .map(|l| cx.b.use_var(l.words.disc))
         .collect();
+    if let Some(slots) = extra_region_slots {
+        let base = cx.region_inputs_ptr();
+        for slot_idx in slots {
+            let off = (16 * slot_idx as usize) as i32;
+            let disc = cx.b.ins().load(types::I64, MemFlagsData::trusted(), base, off);
+            cap_discs.push(disc);
+        }
+    }
     let cache_word = cx.claim_loop_cache()?;
     let born = cx.born_flag();
     let not_born = cx.b.ins().icmp_imm_s(IntCC::Equal, born, 0);

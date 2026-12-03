@@ -61,10 +61,11 @@ pub(super) struct Loop<'s> {
 const CTX: usize = 0;
 const STATE: usize = 1;
 const SITE: usize = 2;
-const SRC: usize = 3;
-const SRC_DISC: usize = 4;
-const LEN: usize = 5;
-const HEADER: usize = 6;
+const REGION_INPUTS: usize = 3;
+const SRC: usize = 4;
+const SRC_DISC: usize = 5;
+const LEN: usize = 6;
+const HEADER: usize = 7;
 
 fn word(i: usize) -> i32 {
     (8 * i) as i32
@@ -107,7 +108,15 @@ pub(super) fn emit_outlined(
         run_gen: cx.ctx.run_gen,
     }
     .encode(cx.b);
-    let header = [ctx_word, cx.state_ptr(), cx.site_ptr(), lp.src, lp.src_disc, rows];
+    let header = [
+        ctx_word,
+        cx.state_ptr(),
+        cx.site_ptr(),
+        cx.region_inputs_ptr(),
+        lp.src,
+        lp.src_disc,
+        rows,
+    ];
     let bases = tables.iter().map(|t| t.base);
     for (i, v) in header.into_iter().chain(bases).enumerate() {
         cx.b.ins().store(MemFlagsData::trusted(), v, fbase, word(i));
@@ -223,6 +232,7 @@ fn emit_chunk(
     let ctx_word = load(&mut b, types::I64, CTX);
     let state = load(&mut b, types::I64, STATE);
     let site = load(&mut b, types::I64, SITE);
+    let region_inputs_ptr = load(&mut b, types::I64, REGION_INPUTS);
     let src = load(&mut b, types::I64, SRC);
     let src_disc = load(&mut b, types::I64, SRC_DISC);
     let len = load(&mut b, types::I64, LEN);
@@ -273,6 +283,9 @@ fn emit_chunk(
         claims: p.claims,
         state: continued(&p.state, state),
         site: continued(&p.site, site),
+        region_inputs_ptr,
+        region_captures: p.region_captures,
+        parent_let_slots: None,
         callee_layouts: p.callee_layouts,
         slot_tables: RefCell::new(Vec::new()),
         closed_frame: RefCell::new(None),

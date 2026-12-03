@@ -2832,3 +2832,155 @@ fn shared_union_chains() -> String {
 }
 
 run!(refused_regions_of_shared_unions, &shared_union_chains(), is(Value::I64(0)); FuseExpect::None);
+
+/// A 200-deep chain of closures where each level captures an outer scalar and
+/// an outer string: with captures read through the region input-array pointer,
+/// every callee stays fixed arity and fuses natively without frame overflow.
+fn deep_transitive_capture_chain(depth: usize) -> String {
+    let mut code = String::from(
+        "{\n    let v0 = 0;\n    let s0 = \"a\";\n    let f0 = |x: i64| -> i64 x + v0 + str::len(s0);\n",
+    );
+    for i in 1..depth {
+        let j = i - 1;
+        code.push_str(&format!(
+            "    let v{i} = {i};\n    let s{i} = \"a\";\n    let f{i} = |x: i64| -> i64 x + v{i} + str::len(s{i}) + f{j}(x);\n"
+        ));
+    }
+    let last = depth - 1;
+    code.push_str(&format!("    #[native] f{last}(1)\n}}"));
+    code
+}
+
+// depth=200, x=1: sum_{i=0..200} (1 + i + 1) = 400 + 19900 = 20300
+run!(deep_transitive_capture_chain_fuses_linearly, &deep_transitive_capture_chain(200), is(Value::I64(20300)); FuseExpect::Jit);
+
+// Region-input captures respect per-region slot indices across separate
+// regions, mix cleanly with locally-bound captures and self-recursive
+// run-time binds (`own`), and invalidate cached loops + parallel chunks
+// whenever a callee's region capture fires or changes bottomness.
+run!(
+    region_input_captures_across_layouts_loops_and_recursion,
+    prints(r#"[[i64:0, i64:111, i64:1111, i64:140, [i64:11, i64:12, i64:13], [i64:11, i64:12, i64:13], i64:136], [i64:1, i64:111, i64:1111, i64:140, [i64:11, i64:12, i64:13], [i64:11, i64:12, i64:13], i64:136], [i64:2, i64:111, i64:1111, i64:140, [i64:11, i64:12, i64:13], [i64:11, i64:12, i64:13], i64:136], [i64:3, i64:211, i64:1211, i64:240, [i64:21, i64:22, i64:23], [i64:21, i64:22, i64:23], i64:236], [i64:4, i64:211, i64:1211, i64:240, [i64:21, i64:22, i64:23], [i64:21, i64:22, i64:23], i64:236]]"#),
+    "/test.gx" => r#"
+        let k = 0;
+        k <- select k { n if n < 4 => n + 1, _ => never() };
+        let z = 1000;
+        let a = 100;
+        a <- select k { 2 => 200, _ => never() };
+        let step = 10;
+        step <- select k { 2 => 20, _ => never() };
+        let xs = [1, 2, 3];
+
+        // Shared callee chain `g -> f -> a` instantiated in two regions whose
+        // inputs put `a` at different indices (`[a]` vs `[z, a]`).
+        let f = |x: i64| x + a;
+        let g = |y: i64| f(y) + 1;
+        let r1 = #[native] g(10);
+        let r2 = #[native] (z + g(10));
+
+        // Mixed region capture (`a`) + locally-bound capture (`local_y`)
+        // forwarded across an intermediate closure `mid`.
+        let outer = |x: i64| {
+            let local_y = x * 4;
+            let inner = |w: i64| w + local_y + a;
+            let mid = |w: i64| inner(w);
+            mid(x)
+        };
+        let r3 = #[native] outer(8);
+
+        // Cached loop calling a callee that reads a firing region capture
+        // (`step`), plus a sibling input `k` that fires while `xs` stands stale.
+        let add_step = |x: i64| x + step;
+        let run_loop = |tick: i64, arr: Array<i64>| select tick >= 0 {
+            true => array::map(arr, |x| add_step(x)),
+            false => []
+        };
+        let r4 = #[native] run_loop(k, xs);
+        let r5 = #[native] array::map(xs, |x| add_step(x));
+
+        // Self-recursive run-time-bound closure (`own`) with a nested closure
+        // capturing `own`'s formal `n` alongside an outer region capture `a`.
+        let rec_body = |n: i64| {
+            let rec go = |m: i64| -> i64 {
+                let inner = |d: i64| m + d;
+                select m {
+                    0 => a,
+                    _ => inner(10) + go(m - 1)
+                }
+            };
+            go(n)
+        };
+        let dyn_rec = select true { true => rec_body, false => rec_body };
+        let r6 = dyn_rec(3);
+
+        let result = array::group((k, r1, r2, r3, r4, r5, r6), |n, _| n == 5)
+    "#;
+    FuseExpect::Jit
+);
+
+// Dynamically-bound self-recursive `own` closure whose local scalar and heap
+// string `let`s (both before and after the recursive call) are captured by
+// inner closures: each recursive frame keeps its own locals as params rather
+// than sharing `parent_let_slots` on `region_inputs_ptr`.
+run!(
+    own_recursive_closure_local_let_captured_by_inner_closure,
+    prints(r#"[i64:60, "3:2:1:z/10/20/30"]"#),
+    "/test.gx" => r#"
+        let rec go = |m: i64| -> (i64, string) #[native] {
+            let step = m * 10;
+            let f_before = |x: i64| x + step;
+            select m {
+                0 => (0, "z"),
+                _ => {
+                    let (prev_n, prev_s) = go(m - 1);
+                    let after_s = "[m]:[prev_s]";
+                    let f_after = |k: i64| "[after_s]/[k]";
+                    (f_before(prev_n), f_after(step))
+                }
+            }
+        };
+        let dyn_go = select true { true => go, false => go };
+        let result = dyn_go(3)
+    "#;
+    FuseExpect::None
+);
+
+// Top-level parent-block `let` captures (scalar + heap string + cached loop
+// watching a parent-let capture across stale-hit and fire-invalidation cycles)
+// share wire slot 3, while nested inner-block and select-arm `let`s stay
+// frame-local and never dangle past their scope drops.
+run!(
+    parent_block_let_captures_scalar_string_nested_and_cached_loop,
+    prints(r#"[[i64:0, "lo-0", "lo-0:10", "inner-0#10", "none", [i64:11, i64:12, i64:13]], [i64:1, "lo-1", "lo-1:10", "inner-1#10", "none", [i64:11, i64:12, i64:13]], [i64:2, "hi-2", "hi-2:100", "inner-2#100", "arm-2!100", [i64:101, i64:102, i64:103]], [i64:3, "hi-3", "hi-3:100", "inner-3#100", "arm-3!100", [i64:101, i64:102, i64:103]]]"#),
+    "/test.gx" => r#"
+        let k = 0;
+        k <- select k { n if n < 3 => n + 1, _ => never() };
+        let a = 10;
+        a <- select k { 1 => 100, _ => never() };
+        let xs = [1, 2, 3];
+        let out = #[native] {
+            let base = a * 1;
+            let label = select a { 100 => "hi-[k]", _ => "lo-[k]" };
+            let add_base = |x: i64| x + base;
+            let ret_label = |unused: i64| label;
+            let fmt_label = |x: i64| "[label]:[x]";
+            let nested = {
+                let inner_s = "inner-[k]";
+                let inner_fn = |n: i64| "[inner_s]#[n]";
+                inner_fn(base)
+            };
+            let arm_res = select k >= 2 {
+                true => {
+                    let arm_s = "arm-[k]";
+                    let arm_fn = |n: i64| "[arm_s]![n]";
+                    arm_fn(base)
+                },
+                false => "none"
+            };
+            let looped = array::map(xs, |x| add_base(x));
+            (k, ret_label(k), fmt_label(base), nested, arm_res, looped)
+        };
+        let result = array::group(out, |n, _| n == 4)
+    "#;
+    FuseExpect::Jit
+);

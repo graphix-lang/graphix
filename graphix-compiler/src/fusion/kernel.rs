@@ -432,16 +432,33 @@ impl Update for FusedKernel {
         });
         // a region parent claims no site words
         slots.push(0);
+        // slot 3: region input-array pointer, filled after inputs are pushed
+        slots.push(0);
         for (p, tv) in self.kernel.params.iter().zip(polled.drain(..)) {
             let (disc, payload) = Self::stage(&p.kind, &p.name, tv);
             slots.push(disc);
             slots.push(payload);
         }
+        if self.jit.capture_slots > 0 {
+            let new_len = slots.len() + 2 * self.jit.capture_slots;
+            slots.resize(new_len, 0);
+        }
         debug_assert_eq!(
             slots.len(),
-            self.kernel.abi_wire_slots_total(),
+            self.kernel.abi_wire_slots_total() + 2 * self.jit.capture_slots,
             "packed slot count must match the kernel ABI layout"
         );
+        // Derive a single mutable provenance for `slots`: slot 3 points into
+        // `&slots[CTX_WIRE_SLOTS..]`, where the parent kernel may mirror
+        // `parent_let_slots` writes during `f(...)`.
+        let slots_ptr = slots.as_mut_ptr();
+        if !self.kernel.params.is_empty() || self.jit.capture_slots > 0 {
+            // SAFETY: `slots` has `CTX_WIRE_SLOTS + 2 * (params.len() + capture_slots)`
+            // elements and is not reallocated or borrowed for the duration of `f(...)`.
+            unsafe {
+                *slots_ptr.add(3) = slots_ptr.add(kernel_abi::CTX_WIRE_SLOTS) as u64;
+            }
+        }
         let mut out: [u64; 2] = [0, 0];
         let f = unsafe { self.jit.fn_ptr() };
         // A run nested in another on this thread (a stolen pool job, a
@@ -458,8 +475,9 @@ impl Update for FusedKernel {
             crate::Restore::replace(&SELF_BLOCK_GEN, shrink_gen.unwrap_or(0));
         // The run reads its env loan under the value-hook loan (a
         // snapshot when a hook can fire) and delivers its raises after.
-        // SAFETY: `slots` is laid out by the kernel's ABI (asserted above)
-        // and `out` is two words the wrapper fills.
+        // SAFETY: `slots_ptr` points to the ABI-packed `slots` buffer
+        // (asserted above) with mutable provenance for parent-let capture
+        // slots, and `out` is two words the wrapper fills.
         let body = ctx.fork.body();
         let loan = super::par_loop::ParLoan {
             mode: ctx.fork_mode(),
@@ -471,7 +489,7 @@ impl Update for FusedKernel {
             emit_helpers::with_deferred(|| {
                 emit_helpers::with_kernel_env(env, || {
                     super::par_loop::with_par_loan(Some(loan), || unsafe {
-                        f(slots.as_ptr(), out.as_mut_ptr());
+                        f(slots_ptr as *const u64, out.as_mut_ptr());
                     })
                 })
             })

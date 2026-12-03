@@ -43,7 +43,14 @@ use nohash::IntSet;
 use parking_lot::{MappedMutexGuard, MutexGuard};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{cell::RefCell, collections::BTreeMap, sync::LazyLock};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use triomphe::Arc;
 
 #[derive(Debug, Clone)]
@@ -371,7 +378,10 @@ impl TypeMemo {
 /// functions held uncompiled.
 const LINK_BATCH: usize = 256;
 
-pub(crate) type KernelCacheKey = (LambdaId, Arc<FnType>, lowering::BodyPrint);
+pub(crate) type KernelCacheKey =
+    (LambdaId, Arc<FnType>, lowering::BodyPrint, lowering::RegionLayout);
+
+static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What a run-time bind's kernels are kept by among the definitions of
 /// its lambda expression ([`BoundKernels`]): its type, the signatures of
@@ -1336,6 +1346,8 @@ pub struct CalleeBody<'n> {
     /// This body's formal ids for the kernel's, where the kernel was
     /// cached from another instance of the definition: old to new.
     pub params: SmallVec<[(BindId, BindId); 4]>,
+    /// Region-input bindings this callee loads directly from wire slot 3.
+    pub region_captures: Vec<lowering::RegionCapture>,
 }
 
 /// What [`discover_lambda_calls`] found in a region.
@@ -1358,6 +1370,12 @@ pub(crate) struct Discovery<'n> {
     pub(crate) collided: Option<&'n Expr>,
     /// The collection-bodied instances the region runs as loops.
     pub(crate) loops: Loops<'n>,
+    /// Parent-body `let` bindings captured by callees, mapped to their slot
+    /// index in the region capture array (`>= inputs.len()`).
+    pub(crate) parent_let_slots: nohash::IntMap<BindId, u32>,
+    /// Number of extra `(disc, payload)` slots past `inputs.len()` needed for
+    /// `parent_let_slots`.
+    pub(crate) capture_slots: usize,
 }
 
 /// Collection-bodied instances by instance: the loop a call sharing one
@@ -1381,6 +1399,7 @@ pub(crate) type Loops<'n> = nohash::IntMap<LambdaInstanceId, &'n GXLambda>;
 pub(crate) fn discover_lambda_calls<'n>(
     root: &'n Node,
     own: Option<&'n GXLambda>,
+    inputs: &[FreeVarInput],
     ctx: &CompileCtx,
 ) -> Discovery<'n> {
     let collect_decorated = !ctx.attr_census.lock().is_empty();
@@ -1392,7 +1411,61 @@ pub(crate) fn discover_lambda_calls<'n>(
         refused: LPooled::take(),
         collided: None,
         loops: nohash::IntMap::default(),
+        parent_let_slots: nohash::IntMap::default(),
+        capture_slots: 0,
     };
+    let mut region_inputs: LPooled<nohash::IntMap<BindId, u32>> = LPooled::take();
+    for (i, fv) in inputs.iter().enumerate() {
+        region_inputs.insert(fv.bind_id, i as u32);
+    }
+    // `own`'s formals are rebound on recursive calls of `own`, so nested
+    // closures capturing them must receive them as params, not from the
+    // enclosing region's input array.
+    if let Some(g) = own {
+        for pat in g.args() {
+            pat.ids(&mut |id| {
+                region_inputs.remove(&id);
+            });
+        }
+    }
+    let base_inputs = inputs.len() as u32;
+    let mut next_slot = base_inputs;
+    let mut candidate_lets: LPooled<nohash::IntMap<BindId, u32>> = LPooled::take();
+    // Direct top-level single-bind non-function `let`s of `root`'s outermost
+    // block spine execute unconditionally before subsequent statements and
+    // stay owned until the parent returns, so callees can borrow them from
+    // wire slot 3. Skip `own.is_some()` (a self-recursive `own` body re-enters
+    // per activation) and any `<-`-written binding.
+    if own.is_none() {
+        let mut spine = root;
+        loop {
+            match spine.view() {
+                NodeView::ForkControl(fc) => spine = &fc.n,
+                NodeView::ExplicitParens(ep) => spine = &ep.n,
+                _ => break,
+            }
+        }
+        if let NodeView::Block(blk) = spine.view() {
+            let init = blk.children.split_last().map_or(&[][..], |(_, init)| init);
+            for child in init {
+                if let NodeView::Bind(bind) = child.view()
+                    && let Some(id) = bind.pattern.single_bind_id()
+                    && !ctx.var_written(id)
+                    && !region_inputs.contains_key(&id)
+                    && ctx
+                        .env
+                        .by_id
+                        .get(&id)
+                        .is_some_and(|b| !b.typ.is_function(&ctx.env))
+                {
+                    region_inputs.insert(id, next_slot);
+                    candidate_lets.insert(id, next_slot);
+                    next_slot += 1;
+                }
+            }
+        }
+    }
+    let region_id = NEXT_REGION_ID.fetch_add(1, Ordering::Relaxed);
     // The second field says where a body's discovered sites land:
     // `None` = the root, `Some(ptr)` = that callee's `CalleeBody.sites`.
     let mut worklist: LPooled<Vec<(&'n Node, Option<kernel_abi::KernelKey>)>> =
@@ -1460,7 +1533,13 @@ pub(crate) fn discover_lambda_calls<'n>(
             };
             // The site's resolved FnType keys the kernel cache.
             let cached = match lowering::build_lambda_kernel(
-                g, site_ftype, &name, ctx, &mut reads,
+                g,
+                site_ftype,
+                &name,
+                ctx,
+                &region_inputs,
+                region_id,
+                &mut reads,
             ) {
                 Ok(cached) => cached,
                 Err(why) => {
@@ -1482,6 +1561,7 @@ pub(crate) fn discover_lambda_calls<'n>(
                         sites: LambdaSites::default(),
                         apply_sites: cached.apply_sites.clone(),
                         params: lowering::rebound_formals(g, &cached.kernel),
+                        region_captures: cached.region_captures.clone(),
                     },
                 );
                 enqueue.push((g.body(), ptr));
@@ -1499,6 +1579,22 @@ pub(crate) fn discover_lambda_calls<'n>(
             }
         }
         worklist.extend(enqueue.drain(..).map(|(body, ptr)| (body, Some(ptr))));
+    }
+    if !candidate_lets.is_empty() && !d.bodies.is_empty() {
+        let mut max_slot: Option<u32> = None;
+        for cb in d.bodies.values() {
+            for rc in &cb.region_captures {
+                if rc.slot_idx >= base_inputs
+                    && candidate_lets.get(&rc.bind_id) == Some(&rc.slot_idx)
+                {
+                    d.parent_let_slots.insert(rc.bind_id, rc.slot_idx);
+                    max_slot = Some(max_slot.map_or(rc.slot_idx, |m| m.max(rc.slot_idx)));
+                }
+            }
+        }
+        if let Some(max) = max_slot {
+            d.capture_slots = (max + 1 - base_inputs) as usize;
+        }
     }
     d
 }
@@ -2159,7 +2255,7 @@ fn build_region(
     drop(phase);
     let phase = profile::phase(Phase::Callees);
     ctx.fusion.emission()?.attempt();
-    let lambdas = discover_lambda_calls(node, own, ctx);
+    let lambdas = discover_lambda_calls(node, own, &inputs, ctx);
     drop(phase);
     if let Some(spec) = lambdas.collided {
         ctx.fusion.emission()?.forget_attempt();
@@ -2185,12 +2281,17 @@ fn build_region(
         }),
         return_type,
     ));
+    let parent_region_captures =
+        parent_region_captures(node, own, &inputs, &lambdas.sites);
     let phase = profile::phase(Phase::Emit);
     let result = {
         let mut em = ctx.fusion.emission()?;
         emit::compile_kernel_with_callees_direct(
             &mut em,
             &kernel,
+            &parent_region_captures,
+            &lambdas.parent_let_slots,
+            lambdas.capture_slots,
             &lambdas.callees,
             node,
             &discovery.apply_sites,
@@ -2272,6 +2373,45 @@ fn build_region(
     }
     ctx.attr_absorbed.lock().extend(lambdas.decorated.iter().map(|n| n.spec().id));
     Ok(FusionAttempt::Fused(n))
+}
+
+/// The region inputs the parent body itself needs bound in its env: every
+/// direct `Ref` it emits (including inline collection callbacks), any local
+/// capture forwarded to its direct callees, and `own`'s formals when fusing
+/// a self-recursive instance's body.
+fn parent_region_captures(
+    root: &Node,
+    own: Option<&GXLambda>,
+    inputs: &[FreeVarInput],
+    sites: &LambdaSites,
+) -> Vec<lowering::RegionCapture> {
+    let mut needed: LPooled<IntSet<BindId>> = LPooled::take();
+    for_each_emitted_node(root, &mut |n| {
+        if let NodeView::Ref(r) = n.view() {
+            needed.insert(r.id);
+        }
+    });
+    for info in sites.values() {
+        needed.extend(info.captures.iter().map(|c| c.bind_id));
+    }
+    if let Some(g) = own {
+        for pat in g.args() {
+            pat.ids(&mut |id| {
+                needed.insert(id);
+            });
+        }
+    }
+    inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, fv)| needed.contains(&fv.bind_id))
+        .map(|(i, fv)| lowering::RegionCapture {
+            bind_id: fv.bind_id,
+            name: fv.name.clone(),
+            kind: fv.kind.clone(),
+            slot_idx: i as u32,
+        })
+        .collect()
 }
 
 /// De-fuse the region, recording the reason so `attempted` and
@@ -2418,6 +2558,7 @@ mod tests {
                 lowering::QopCoverage::new(),
                 lowering::FnResolutions::new(),
             ),
+            lowering::RegionLayout::empty(),
         );
         let dummy = Arc::new(lowering::CachedKernel {
             kernel: Arc::new(sig_from_params(
@@ -2427,6 +2568,8 @@ mod tests {
             )),
             arg_types: Vec::new(),
             captures: Vec::new(),
+            region_captures: Vec::new(),
+            transitive_region_slots: Some(Arc::from_iter(std::iter::empty())),
             self_call: None,
             apply_sites: nohash::IntMap::default(),
         });
@@ -2466,6 +2609,7 @@ mod tests {
             live_hof,
             Arc::new(FnType::default()),
             lowering::BodyPrint::from_parts(lowering::QopCoverage::new(), res),
+            lowering::RegionLayout::empty(),
         );
         let dummy = Arc::new(lowering::CachedKernel {
             kernel: Arc::new(sig_from_params(
@@ -2475,6 +2619,8 @@ mod tests {
             )),
             arg_types: Vec::new(),
             captures: Vec::new(),
+            region_captures: Vec::new(),
+            transitive_region_slots: Some(Arc::from_iter(std::iter::empty())),
             self_call: None,
             apply_sites: nohash::IntMap::default(),
         });

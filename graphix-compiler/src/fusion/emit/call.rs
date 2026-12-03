@@ -900,12 +900,13 @@ pub(crate) fn emit_lambda_call_node(
     let widen = call_result_needs_value_widening(cx, cs.typ(), ret)?;
     let (slot_cvs, drops) = marshal_args(cx, cs, &slots, fn_name)?;
     let mut clif_args: SmallVec<[ClifValue; 24]> =
-        SmallVec::with_capacity(slot_cvs.len() * 2 + 3);
+        SmallVec::with_capacity(slot_cvs.len() * 2 + kernel_abi::CTX_WIRE_SLOTS);
     let context = emit_callee_context_word(cx);
     let site_block = emit_site_block(cx, info, is_self, cs.spec().id)?;
     clif_args.push(context);
     clif_args.push(cx.state_ptr());
     clif_args.push(site_block);
+    clif_args.push(cx.region_inputs_ptr());
     for cv in slot_cvs.iter() {
         clif_args.push(cv.disc);
         clif_args.push(cv.payload);
@@ -1029,7 +1030,7 @@ pub(super) fn emit_drop_local(
     kind: LocalKind,
     vv: ValueVar,
 ) -> Result<()> {
-    if matches!(kind, LocalKind::Scalar(_)) {
+    if matches!(kind, LocalKind::Scalar(_)) || !vv.is_owned() {
         return Ok(());
     }
     let cv = vv.read_spilled(b);
@@ -1104,7 +1105,7 @@ pub(super) fn emit_pending_abort(
     let owned: SmallVec<[(usize, LocalKind, ValueVar); 8]> = env
         .locals_above(ctx.owned_floor)
         .enumerate()
-        .filter(|(_, (kind, _))| !matches!(kind, LocalKind::Scalar(_)))
+        .filter(|(_, (kind, vv))| !matches!(kind, LocalKind::Scalar(_)) && vv.is_owned())
         .map(|(i, (kind, vv))| (ctx.owned_floor + i, kind, vv))
         .collect();
     let exit = super::body::pending_exit_block(b, ctx);

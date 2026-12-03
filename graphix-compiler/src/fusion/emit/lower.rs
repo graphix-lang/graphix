@@ -11,15 +11,15 @@ use crate::{
         LambdaCallInfo, LambdaSites,
         emit_helpers::{AbiTy, HelperSpec, all_helpers},
         kernel_abi::{self, KernelKey, KernelSig},
-        lowering::{self, BuiltinCallSiteInfo},
+        lowering::{self, BuiltinCallSiteInfo, RegionCapture},
     },
     typ::Type,
 };
 use anyhow::{Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{
-        AbiParam, Block, FuncRef, Function, InstBuilder, Signature, StackSlot,
-        StackSlotData, StackSlotKind, Value as ClifValue, types,
+        AbiParam, Block, FuncRef, Function, InstBuilder, MemFlagsData, Signature,
+        StackSlot, StackSlotData, StackSlotKind, Value as ClifValue, types,
     },
     isa::{CallConv, TargetFrontendConfig},
 };
@@ -34,7 +34,7 @@ use std::{
 use triomphe::Arc;
 
 use super::{
-    abi::{JitEnv, LocalKind, ValueVar},
+    abi::{JitEnv, LocalKind, ValueVar, local_payload_ty},
     body::{BodyRole, BodySource, CONSUMED_NONE, emit_interrupt_check_every, param_id},
     call::BufKind,
     jit::{ChunkFn, Names},
@@ -102,29 +102,52 @@ pub(super) fn compile_into_function<'a>(
     // Wire slot 2: the callee's per-call-site block; 0 for parents and
     // bodies that claim no site words.
     let site_ptr = initial_vals[2];
-    // Non-scalar params are cloned at entry so the body owns every
-    // slot and drops them unconditionally.
-    for d in kernel.abi_params() {
-        // A missing input arrives as a helper-safe placeholder; the disc's
-        // TAINT guards it.
-        let disc = initial_vals[d.wire_slot];
-        let payload_in = initial_vals[d.wire_slot + 1];
-        let kind = LocalKind::of_param(d.kind);
-        let payload = match kind {
-            LocalKind::Scalar(_) => payload_in,
-            LocalKind::Composite => {
-                helper_refs.call(b, "graphix_valarray_clone", &[payload_in])?[0]
-            }
-            LocalKind::String => {
-                helper_refs.call(b, "graphix_arcstr_clone", &[payload_in])?[0]
-            }
-            LocalKind::Value => {
-                helper_refs.call(b, "graphix_value_clone", &[disc, payload_in])?[1]
-            }
-        };
-        let words = ValueVar::owned(b, kind);
+    // Wire slot 3: the enclosing region's staged input array (`&slots[4]`);
+    // 0 when the region has no inputs.
+    let region_inputs_ptr = initial_vals[3];
+    // Non-scalar callee params are cloned at entry so the body owns every
+    // param slot and drops them unconditionally. A region parent reads its
+    // inputs directly from `region_inputs_ptr` below.
+    if matches!(spec.role, BodyRole::Callee(_)) {
+        for d in kernel.abi_params() {
+            // A missing input arrives as a helper-safe placeholder; the disc's
+            // TAINT guards it.
+            let disc = initial_vals[d.wire_slot];
+            let payload_in = initial_vals[d.wire_slot + 1];
+            let kind = LocalKind::of_param(d.kind);
+            let payload = match kind {
+                LocalKind::Scalar(_) => payload_in,
+                LocalKind::Composite => {
+                    helper_refs.call(b, "graphix_valarray_clone", &[payload_in])?[0]
+                }
+                LocalKind::String => {
+                    helper_refs.call(b, "graphix_arcstr_clone", &[payload_in])?[0]
+                }
+                LocalKind::Value => {
+                    helper_refs.call(b, "graphix_value_clone", &[disc, payload_in])?[1]
+                }
+            };
+            let words = ValueVar::owned(b, kind);
+            words.define(b, disc, payload);
+            env.bind(d.name.clone(), words, kind, param_id(spec.params, d.bind_id));
+        }
+    }
+    // Region-level captures borrow directly from the region's staged input
+    // array, which stays live and immutable for the whole region invocation.
+    for rc in spec.region_captures {
+        let off = (16 * rc.slot_idx as usize) as i32;
+        let kind = LocalKind::of_param(&rc.kind);
+        let disc =
+            b.ins().load(types::I64, MemFlagsData::trusted(), region_inputs_ptr, off);
+        let payload = b.ins().load(
+            local_payload_ty(kind),
+            MemFlagsData::trusted(),
+            region_inputs_ptr,
+            off + 8,
+        );
+        let words = ValueVar::borrowed(b, kind);
         words.define(b, disc, payload);
-        env.bind(d.name.clone(), words, kind, param_id(spec.params, d.bind_id));
+        env.bind(rc.name.clone(), words, kind, Some(rc.bind_id));
     }
     b.seal_block(entry);
     // A tail-call rebind truncates the env back to this mark.
@@ -197,6 +220,9 @@ pub(super) fn compile_into_function<'a>(
         },
         state: StateChannel::new(state_ptr),
         site: StateChannel::new(site_ptr),
+        region_inputs_ptr,
+        region_captures: spec.region_captures,
+        parent_let_slots: spec.parent_let_slots,
         slot_tables: RefCell::new(Vec::new()),
         closed_frame: RefCell::new(None),
         callee_layouts,
@@ -558,6 +584,12 @@ pub(crate) struct LowerCtx<'a> {
     pub(super) state: StateChannel,
     /// Per-call-site state channel (wire slot 2).
     pub(super) site: StateChannel,
+    /// Enclosing region's staged input array pointer (wire slot 3).
+    pub(super) region_inputs_ptr: ClifValue,
+    /// Region-input bindings this body loaded from wire slot 3.
+    pub(super) region_captures: &'a [RegionCapture],
+    /// Parent-body `let` bindings mirrored into wire slot 3's capture array.
+    pub(super) parent_let_slots: Option<&'a nohash::IntMap<BindId, u32>>,
     /// Layouts of already-defined callees; a missing entry is a
     /// self-call, which roots a per-activation child block.
     pub(super) callee_layouts: &'a ahash::AHashMap<KernelKey, SiteLayout>,
@@ -639,6 +671,10 @@ pub(crate) struct LowerCtx<'a> {
 }
 
 impl LowerCtx<'_> {
+    pub(super) fn parent_let_slot(&self, id: BindId) -> Option<u32> {
+        self.parent_let_slots?.get(&id).copied()
+    }
+
     /// [`HelperRefs::call`] in this body.
     pub(super) fn call_helper(
         &self,
