@@ -75,6 +75,10 @@ impl TuiWidget for TabsW {
         Ok(())
     }
 
+    fn event_in_flight(&self) -> bool {
+        self.tabs.iter().any(|(_, child)| child.event_in_flight())
+    }
+
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

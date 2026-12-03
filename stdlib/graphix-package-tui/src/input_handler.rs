@@ -13,7 +13,6 @@ use netidx::{protocol::valarray::ValArray, publisher::Value};
 use netidx_derive::IntoValue;
 use ratatui::{Frame, layout::Rect};
 use smallvec::{SmallVec, smallvec};
-use std::collections::VecDeque;
 
 fn media_keycode_to_value(kc: &MediaKeyCode) -> Value {
     use MediaKeyCode::*;
@@ -334,41 +333,29 @@ pub(super) fn event_to_value(e: &Event) -> Value {
     }
 }
 
-/// The events a handler may have waiting: past this a new event is
-/// dropped, so a handler that falls behind loses input, not memory.
-const MAX_QUEUED: usize = 256;
-
 graphix_compiler::rt::props! {
     struct Props {
         enabled: Option<bool>,
     }
 }
 
-/// Events go to the handler one at a time, each with the answer id its
-/// call replies under; the answer decides whether the child sees it.
+enum InFlight {
+    /// An event arrived while enabled before the handler callable had a value.
+    WaitingHandle(Value),
+    /// Call sent to the handler; waiting for its answer under `ExprId`.
+    Answered(ExprId, Value),
+}
+
+/// Events reach the handler one at a time from `Screen`'s queue, each with
+/// the answer id its call replies under; the answer decides whether the
+/// child sees it.
 pub(super) struct InputHandlerW {
     gx: GXHandle,
     p: Props,
     handle_ref: Ref,
     handle: Option<Callable>,
     child: ChildW,
-    // CR claude for claude: [bug/medium] Events waiting for the handler live in this
-    // widget and are dropped with it. A key whose handler switches the tree (a select
-    // over screens at the root, or a replaced child) has its answer held behind its
-    // writes. The root's new value reaches Screen::update first, the old tree is
-    // dropped with every key typed after that key, and the answer then matches nothing.
-    // With ten keys in one burst and each key flipping the root between two
-    // input_handler trees, 1 key is counted. Without the flip all 10 are, and a handler
-    // swap within one tree keeps them too. Fix: hold undelivered terminal events above
-    // the tree (Screen gives the tree the next event only when no handler has one in
-    // flight, and a rebuild ends the one in flight), or hand a dropped handler's queue
-    // to its replacement. Where type-ahead goes across a rebuild is a ruling. probe:
-    // design/review-2026-11-16/repro/tui-core-typeahead-lost.sh (tui-core-03)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q19.1a): hold undelivered terminal
-    // events above the widget tree in `Screen` (dispatch next event once no handler has
-    // one in flight; rebuild ends in-flight one).
-    queued: VecDeque<Value>,
-    in_flight: Option<(ExprId, Value)>,
+    in_flight: Option<InFlight>,
 }
 
 impl InputHandlerW {
@@ -376,15 +363,7 @@ impl InputHandlerW {
         let p = Props::compile(&gx, &v).await.context("input_handler")?;
         let child = ChildW::compile(&gx, &v, "child").await.context("input_handler")?;
         let handle_ref = gx.compile_field(&v, "handle").await?;
-        let mut t = Self {
-            gx,
-            p,
-            handle_ref,
-            handle: None,
-            child,
-            queued: VecDeque::new(),
-            in_flight: None,
-        };
+        let mut t = Self { gx, p, handle_ref, handle: None, child, in_flight: None };
         if let Some(v) = t.handle_ref.last.clone() {
             t.set_handle(v).await?
         }
@@ -395,29 +374,15 @@ impl InputHandlerW {
         self.p.enabled.t.flatten().unwrap_or(true)
     }
 
-    /// Hand the queued events on in order, behind the one in flight: to
-    /// the handler one at a time, or, while it is disabled, to the child.
-    async fn send_next(&mut self) -> Result<()> {
-        while self.in_flight.is_none()
-            && !self.enabled()
-            && let Some(v) = self.queued.pop_front()
-        {
-            self.child.w.handle_event(v).await?
-        }
-        self.send_to_handler()
-    }
-
-    /// Give the handler the oldest queued event, when it is enabled and has
-    /// none in flight.
-    fn send_to_handler(&mut self) -> Result<()> {
-        if self.in_flight.is_none()
-            && self.enabled()
-            && let Some(h) = &self.handle
-            && let Some(v) = self.queued.pop_front()
-        {
+    /// Send `v` to the handler when it is compiled, else hold it until
+    /// `set_handle` or `enabled <- false`.
+    fn send_to_handler(&mut self, v: Value) -> Result<()> {
+        if let Some(h) = &self.handle {
             debug!("sending event: {v}");
             h.call_answered(ValArray::from_iter_exact([v.clone()].into_iter()))?;
-            self.in_flight = Some((h.answer, v));
+            self.in_flight = Some(InFlight::Answered(h.answer, v));
+        } else {
+            self.in_flight = Some(InFlight::WaitingHandle(v));
         }
         Ok(())
     }
@@ -426,7 +391,14 @@ impl InputHandlerW {
         self.handle_ref.last = None;
         self.gx.update_callable(&mut self.handle, &v).await?;
         self.handle_ref.last = Some(v);
-        self.send_to_handler()
+        if self.enabled()
+            && self.handle.is_some()
+            && matches!(self.in_flight, Some(InFlight::WaitingHandle(_)))
+            && let Some(InFlight::WaitingHandle(ev)) = self.in_flight.take()
+        {
+            self.send_to_handler(ev)?;
+        }
+        Ok(())
     }
 
     /// The handler's answer to the event in flight: the child sees the
@@ -446,12 +418,14 @@ impl InputHandlerW {
 #[async_trait]
 impl TuiWidget for InputHandlerW {
     async fn handle_event(&mut self, v: Value) -> Result<()> {
-        if self.queued.len() < MAX_QUEUED {
-            self.queued.push_back(v);
-        } else {
-            debug!("the handler is behind; dropped {v}")
+        if !self.enabled() {
+            return self.child.w.handle_event(v).await;
         }
-        self.send_next().await
+        self.send_to_handler(v)
+    }
+
+    fn event_in_flight(&self) -> bool {
+        self.in_flight.is_some() || self.child.w.event_in_flight()
     }
 
     fn handle_update<'a>(
@@ -461,18 +435,21 @@ impl TuiWidget for InputHandlerW {
     ) -> Result<crate::PendingUpdate<'a>> {
         if self.p.enabled.update_changed(id, v).context("enabled")?.is_some() {
             return Ok(Some(Box::pin(async move {
-                self.send_next().await?;
+                if !self.enabled()
+                    && matches!(self.in_flight, Some(InFlight::WaitingHandle(_)))
+                    && let Some(InFlight::WaitingHandle(ev)) = self.in_flight.take()
+                {
+                    self.child.w.handle_event(ev).await?;
+                }
                 finish_update(self.child.update(&self.gx, id, v)?).await
             })));
         }
-        if let Some((answer, _)) = &self.in_flight
-            && *answer == id
+        if matches!(&self.in_flight, Some(InFlight::Answered(answer, _)) if *answer == id)
         {
-            let (_, ev) = self.in_flight.take().expect("an event in flight");
-            return Ok(Some(Box::pin(async move {
-                self.answered(ev, v.clone()).await?;
-                self.send_next().await
-            })));
+            let Some(InFlight::Answered(_, ev)) = self.in_flight.take() else {
+                unreachable!()
+            };
+            return Ok(Some(Box::pin(async move { self.answered(ev, v.clone()).await })));
         }
         if id == self.handle_ref.id {
             if self.handle_ref.last.as_ref() == Some(v) {

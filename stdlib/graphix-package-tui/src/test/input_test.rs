@@ -180,6 +180,54 @@ let result = input_handler(#handle: &handle, &text(&"x"))
     Ok(())
 }
 
+/// Keys typed ahead in a burst survive a root widget tree rebuild on each key.
+#[tokio::test]
+async fn typeahead_survives_root_widget_tree_rebuild() -> Result<()> {
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::{input_handler::{Event, input_handler, on_press}, text::text};
+let mode: [`A, `B] = `A;
+let n = 0;
+let ha = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `B; `Stop });
+let hb = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `A; `Stop });
+let result = select mode {
+  `A => input_handler(#handle: &ha, &text(&"A [n]")),
+  `B => input_handler(#handle: &hb, &text(&"B [n]"))
+}
+"#,
+    )
+    .await?;
+    h.watch("test::n").await?;
+    h.dispatch_events("abcdefghij".chars().map(ch)).await?;
+    assert_eq!(h.get_watched("test::n"), Some(&Value::I64(10)));
+    h.assert_lines(&["A 10"])?;
+    Ok(())
+}
+
+/// Keys typed ahead in a burst survive replacing an inner child subtree.
+#[tokio::test]
+async fn typeahead_survives_subtree_rebuild() -> Result<()> {
+    let mut h = TuiTestHarness::new(
+        r#"
+use tui::{block::block, input_handler::{Event, input_handler, on_press}, text::text};
+let mode: [`A, `B] = `A;
+let n = 0;
+let ha = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `B; `Stop });
+let hb = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `A; `Stop });
+let body = select mode {
+  `A => input_handler(#handle: &ha, &text(&"A [n]")),
+  `B => input_handler(#handle: &hb, &text(&"B [n]"))
+};
+let result = block(&body)
+"#,
+    )
+    .await?;
+    h.watch("test::n").await?;
+    h.dispatch_events("abcdef".chars().map(ch)).await?;
+    assert_eq!(h.get_watched("test::n"), Some(&Value::I64(6)));
+    Ok(())
+}
+
 const FORM: &str = r#"
 use tui::input_handler::{self, *};
 use tui::form::{self, *};

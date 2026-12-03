@@ -96,6 +96,11 @@ impl TuiWidget for OverlayW {
         }
     }
 
+    fn event_in_flight(&self) -> bool {
+        self.layers.iter().any(|(_, l)| l.child.event_in_flight())
+            || self.base.event_in_flight()
+    }
+
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

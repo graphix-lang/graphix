@@ -142,6 +142,10 @@ impl TuiWidget for LayoutW {
         Ok(())
     }
 
+    fn event_in_flight(&self) -> bool {
+        self.children.iter().any(|(_, c)| c.child.event_in_flight())
+    }
+
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,

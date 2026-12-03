@@ -436,6 +436,11 @@ trait TuiWidget {
     async fn handle_event(&mut self, _v: Value) -> Result<()> {
         Ok(())
     }
+    /// Whether this widget or a descendant currently has an input event
+    /// awaiting a handler answer.
+    fn event_in_flight(&self) -> bool {
+        false
+    }
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,
@@ -483,6 +488,10 @@ impl TuiW {
 
     async fn handle_event(&mut self, v: Value) -> Result<()> {
         StackGuarded(self.0.handle_event(v)).await
+    }
+
+    fn event_in_flight(&self) -> bool {
+        ensure_sufficient(|| self.0.event_in_flight())
     }
 
     fn handle_update<'a>(
@@ -1062,6 +1071,11 @@ fn set_mouse_to(stdout: &mut impl io::Write, enable: bool) {
     }
 }
 
+/// The terminal events [`Screen`] may hold waiting while an input handler
+/// has one in flight: past this a new event is dropped, so a handler that
+/// falls behind loses input, not memory.
+const MAX_QUEUED: usize = 256;
+
 /// The widget tree a display shows and the way the program's input
 /// reaches it; the display and the test harness drive it alike.
 pub(crate) struct Screen {
@@ -1071,6 +1085,10 @@ pub(crate) struct Screen {
     source: Option<Value>,
     size: BindId,
     event: BindId,
+    /// Undelivered terminal events held above the widget tree so a tree
+    /// rebuild does not lose type-ahead; the next event is dispatched once
+    /// no handler in the tree has one in flight.
+    queued: VecDeque<Value>,
 }
 
 impl Screen {
@@ -1082,11 +1100,25 @@ impl Screen {
             source: None,
             size: get_id(env, &["tui", "size"].into())?,
             event: get_id(env, &["tui", "event"].into())?,
+            queued: VecDeque::new(),
         })
     }
 
+    /// Dispatch queued events one at a time whenever no handler in the
+    /// tree has one in flight.
+    async fn dispatch_next(&mut self) -> Result<()> {
+        while !self.root.event_in_flight()
+            && let Some(v) = self.queued.pop_front()
+        {
+            self.gx.set(self.event, v.clone())?;
+            self.root.handle_event(v).await?;
+        }
+        Ok(())
+    }
+
     /// A value of the program: the root rebuilds the tree, anything else
-    /// goes to the widgets.
+    /// goes to the widgets. Rebuilding a tree drops any in-flight event in
+    /// the replaced subtree and dispatches the next queued event.
     pub(crate) async fn update(&mut self, id: ExprId, v: Value) -> Result<()> {
         if id == self.root_id {
             if self.source.as_ref() != Some(&v) {
@@ -1095,18 +1127,19 @@ impl Screen {
                     .context("invalid widget specification")?;
                 self.source = Some(v);
             }
-            Ok(())
         } else {
-            finish_update(self.root.handle_update(id, &v)?).await
+            finish_update(self.root.handle_update(id, &v)?).await?;
         }
+        self.dispatch_next().await
     }
 
     pub(crate) fn resize(&self, size: SizeV) -> Result<()> {
         self.gx.set(self.size, size)
     }
 
-    /// A terminal event, through `tui::event` and the widgets; a stop
-    /// key stops the display instead.
+    /// A terminal event, queued above the widget tree and dispatched through
+    /// `tui::event` and the widgets once no handler has one in flight; a
+    /// stop key stops the display instead.
     pub(crate) async fn event(&mut self, e: &Event) -> Result<ControlFlow<Ended>> {
         if let Some(stop) = stop_key(e) {
             return Ok(ControlFlow::Break(stop));
@@ -1115,8 +1148,12 @@ impl Screen {
             self.resize(SizeV::new(*width, *height))?
         }
         let v = event_to_value(e);
-        self.gx.set(self.event, v.clone())?;
-        self.root.handle_event(v).await?;
+        if self.queued.len() < MAX_QUEUED {
+            self.queued.push_back(v);
+        } else {
+            log::debug!("the input queue is full; dropped {v}")
+        }
+        self.dispatch_next().await?;
         Ok(ControlFlow::Continue(()))
     }
 

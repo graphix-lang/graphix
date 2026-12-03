@@ -119,6 +119,10 @@ impl TuiWidget for BlockW {
         self.child.w.handle_event(v).await
     }
 
+    fn event_in_flight(&self) -> bool {
+        self.child.w.event_in_flight()
+    }
+
     fn handle_update<'a>(
         &'a mut self,
         id: ExprId,
