@@ -772,3 +772,31 @@ run!(http_rest_accepts_bytes_and_streams, r##"{
 }"##, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == r#"["POST application/json {\"a\":1}", "PUT application/json {\"b\":2}", "PATCH application/json {\"c\":3}"]"#)
 }; FuseExpect::Jit);
+
+// Waking an http::serve arm restarts quietly (`Tag::MOVED`): a `<-` sampling
+// the handle inside the arm does not fire at wake, while a request after wake
+// reaches the restarted server.
+run!(http_serve_wake_emits_moved_not_fired, r#"{
+    let phase = 0;
+    let hits = 0;
+    let srv = select phase != 1 {
+        true => {
+            let s = http::serve(
+                #addr: "127.0.0.1:0",
+                #handler: |req: http::Request| req ~ {body: "ok", headers: [], status: u16:200}
+            )$;
+            hits <- s ~ hits + 1;
+            s
+        },
+        false => never()
+    };
+    let addr = http::server_addr(srv);
+    phase <- once(addr) ~ 1;
+    phase <- select phase { 1 => 2, _ => never() };
+    let woken = select phase { 2 => addr, _ => never() };
+    let client = http::default_client(once(srv))$;
+    let r = http::request(woken ~ client, "http://[woken]/")$;
+    r ~ (hits, r.status, sys::io::Read::read_all_str(r.body)$)
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(v) if v.to_string() == r#"[i64:1, u16:200, "ok"]"#)
+}; FuseExpect::Jit);

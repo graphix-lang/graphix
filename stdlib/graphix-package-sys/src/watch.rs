@@ -9,7 +9,7 @@ use extended_notify::{
 use futures::{SinkExt, TryFutureExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
-    Scope, TagValue,
+    Scope, Tag, TagValue,
     effects::Effect,
     errf,
     expr::ExprId,
@@ -18,7 +18,7 @@ use graphix_compiler::{
     rep,
     typ::FnType,
 };
-use graphix_package_core::{CachedVals, Invocation, RtVar, seam_arg, seam_tick};
+use graphix_package_core::{CachedVals, RtVar, seam_arg, seam_tick};
 use netidx_core::pack::{Pack, PackError};
 use netidx_derive::IntoValue;
 use netidx_value::{FromValue, ValArray, Value};
@@ -388,25 +388,13 @@ impl Apply for WatchApply {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        // CR claude for claude: [bug/low] At the wake this update builds a new Watch over
-        // the standing arguments and outputs it fired in the wake cycle itself. So
-        // count(watch::watch(w, p)$) in an arm that sleeps and wakes goes from 1 to 2
-        // though nothing fired, against the rule that a wake fires nothing for anyone.
-        // design/async_sleep_outputs.md says the watch is rebuilt at the wake, but not
-        // whether the rebuild is an event; a timer or after_idle resumed the same way
-        // fires only at its own event. Decide whether the rebuilt handle is delivered
-        // MOVED (WatchStream would then re-extract on a moved argument, as it does on
-        // its own wake), or whether this exception is written into the rule. probe:
-        // design/review-2026-11-16/repro/sys-io-watch-fires-at-wake.gx (sys-io-07)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
-        // wake-fires-nothing rule everywhere; rebuilt `Watch` handle emits `Tag::MOVED`
-        // on wake and `WatchStream` re-extracts on `MOVED`.
         use crate::sig::sys_watch_watch::index as a;
         let woke = self.slept.take();
         let (interest, interest_fired) = seam_arg(ctx, &mut from[a::interest]);
         let (watcher, watcher_fired) = seam_arg(ctx, &mut from[a::watcher]);
         let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
-        let up = woke || interest_fired || watcher_fired || path_fired;
+        let arg_fired = interest_fired || watcher_fired || path_fired;
+        let up = woke || arg_fired;
         if let Some(Ok(mut int)) =
             interest.map(|v| v.cast_to::<LPooled<Vec<WInterest>>>())
         {
@@ -429,21 +417,13 @@ impl Apply for WatchApply {
         {
             if let Some(wv) = a.downcast_ref::<WatcherValue>() {
                 let bind_id = BindId::new();
-                match wv.add(bind_id, path, interest) {
-                    Ok(watched) => {
-                        return self.out.set(TagValue::fired(
-                            WATCH_VALUE_WRAPPER.wrap(WatchValue {
-                                _watched: Arc::new(watched),
-                                bind_id,
-                            }),
-                        ));
-                    }
-                    Err(e) => {
-                        return self
-                            .out
-                            .set(TagValue::fired(errf!("WatchError", "{e:#}")));
-                    }
-                }
+                let tag = if arg_fired { Tag::FIRED } else { Tag::MOVED };
+                let v = match wv.add(bind_id, path, interest) {
+                    Ok(watched) => WATCH_VALUE_WRAPPER
+                        .wrap(WatchValue { _watched: Arc::new(watched), bind_id }),
+                    Err(e) => errf!("WatchError", "{e:#}"),
+                };
+                return self.out.set(TagValue::tagged(v, tag));
             }
         }
         self.out.ride()
@@ -587,12 +567,12 @@ impl<K: WatchKind> Apply for WatchStream<K> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        let invocation = self.cached.update(ctx, from);
-        if let Invocation::Bottom { fresh } = invocation {
-            return self.out.set_bottom(fresh);
+        let tag = self.cached.update_full(ctx, from);
+        if self.cached.any_bottom() {
+            return self.out.set_bottom(tag.is_some_and(|t| t.triggers()));
         }
         let woke = self.slept.take();
-        if invocation == Invocation::Fired || woke {
+        if woke || tag.is_some_and(|t| t.triggers() || t.moved()) {
             self.unwatch(ctx);
             let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
             for v in self.cached.values().flatten() {

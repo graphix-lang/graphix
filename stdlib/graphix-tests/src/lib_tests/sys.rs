@@ -197,9 +197,9 @@ run!(stdio_constructors_are_sync, r#"{
     let output = |x| sys::io::stdout(x);
     #[sync]
     let error = |x| sys::io::stderr(x);
-    input(null) != input(null)
-        && output(null) != output(null)
-        && error(null) != error(null)
+    input(null) == input(null)
+        && output(null) == output(null)
+        && error(null) == error(null)
 }"#, is(Value::Bool(true)); FuseExpect::None);
 
 // A cursor reads bytes in memory as a stream. A fill shows what is unread

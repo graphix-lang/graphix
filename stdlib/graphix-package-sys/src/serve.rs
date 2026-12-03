@@ -7,7 +7,7 @@ use arcstr::ArcStr;
 use futures::channel::mpsc;
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
-    Refs, Scope, TagValue, errf,
+    Refs, Scope, Tag, TagValue, errf,
     expr::ExprId,
     image::{self, ImageBuf},
     node::WakeBit,
@@ -431,37 +431,18 @@ impl<S: Service> Apply for Serve<S> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let woke = self.slept.take();
-        let (addr, mut fired) = seam_arg(ctx, &mut from[S::ADDR]);
-        // CR claude for claude: [bug/medium] A wake counts as an argument fire, so the
-        // server restarts and its new handle goes out Fired. A reader in the woken arm
-        // (a `<-` sampling the server, or a client built over it and the request after
-        // that) acts at the wake with no event behind it, against 'a wake fires nothing
-        // for anyone'; a CachedArgs builtin in the same arm stays quiet. Re-serving at
-        // the wake is documented (async_sleep_outputs.md), but its output should then
-        // be MOVED (TagValue::tagged(v, Tag::MOVED)), and a bottom argument at the wake
-        // a stale bottom, keeping Fired for a restart an argument fire caused. Needs a
-        // ruling on whether a re-attached server's handle is an event. probe:
-        // design/review-2026-11-16/repro/http-sqlite-db1-serve-fires-at-wake.gx Also
-        // reported as (x-async-io-08). (http-sqlite-db1-03)
-        // 2026-11-29 claude: Moved here unchanged from the http package with the server
-        // node, now `Serve<S>` in sys: `sys::tcp::serve` restarts and fires at a
-        // wake the same way, so a ruling covers both.
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
-        // wake-fires-nothing rule everywhere; rebuilt `Serve` handle emits `Tag::MOVED`
-        // on wake (`Fired` only on argument fire), and bottom arg at wake is stale
-        // bottom.
-        fired |= woke;
+        let (addr, mut arg_fired) = seam_arg(ctx, &mut from[S::ADDR]);
         // a bottom argument bottoms the call, and no server runs
         let mut args: SmallVec<[Value; 8]> = SmallVec::new();
         for arg in &mut from[S::SETTINGS] {
             let (v, f) = seam_arg(ctx, arg);
             args.extend(v);
-            fired |= f;
+            arg_fired |= f;
         }
         let (f, f_fired) = seam_arg(ctx, &mut from[S::HANDLER]);
         self.handler.set_fn(ctx, f, f_fired);
         let mut started = None;
-        if fired {
+        if arg_fired || woke {
             self.stop();
             started = Some(match &addr {
                 Some(Value::String(addr)) if args.len() == S::SETTINGS.len() => {
@@ -482,8 +463,11 @@ impl<S: Service> Apply for Serve<S> {
         }
         self.handler.update(ctx);
         match started {
-            Some(Some(v)) => self.out.set(TagValue::fired(v)),
-            Some(None) => self.out.set_bottom(true),
+            Some(Some(v)) => {
+                let tag = if arg_fired { Tag::FIRED } else { Tag::MOVED };
+                self.out.set(TagValue::tagged(v, tag))
+            }
+            Some(None) => self.out.set_bottom(arg_fired),
             None => self.out.ride(),
         }
     }

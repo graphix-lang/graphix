@@ -333,7 +333,7 @@ mod test {
     }
 
     /// A site's connections share one config while its CA stands, and so
-    /// its session cache (sys-io-04).
+    /// its session cache.
     #[tokio::test]
     async fn connections_share_a_config() {
         let mut connect = TlsConnectEv::default();

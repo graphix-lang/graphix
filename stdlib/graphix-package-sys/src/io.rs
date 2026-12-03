@@ -4,7 +4,7 @@ use crate::{
     get_stream, io_error, io_failed, ioerr,
     memory::Memory,
     read_bytes, read_chunk as to_read_chunk, stream_of, wrap_buffered, wrap_cursor,
-    wrap_cursor_mut, wrap_stderr, wrap_stdin, wrap_stdout,
+    wrap_cursor_mut,
 };
 use anyhow::Result;
 use bytes::{BufMut, Bytes};
@@ -748,7 +748,7 @@ pub(crate) async fn sys_io_take(c: AnyStream) -> Result<PBytes, IoError> {
 }
 
 macro_rules! stdio {
-    ($name:ident, $ev:ident, $sig:ident, $kind:ident, $constructor:ident, $wrap:ident) => {
+    ($name:ident, $ev:ident, $sig:ident, $kind:ident, $constructor:ident, $wrapper:ident, $mark:ident) => {
         #[derive(Debug, Default)]
         pub(crate) struct $ev;
 
@@ -761,24 +761,14 @@ macro_rules! stdio {
                 _ctx: &mut ExecCtx<'_>,
                 cached: &CachedVals,
             ) -> Option<Value> {
+                static HALVES: LazyLock<Arc<Halves>> = LazyLock::new(|| {
+                    Arc::new(Halves::new(StreamKind::$kind(tokio::io::$constructor())))
+                });
                 cached.value(crate::sig::$sig::index::trigger)?;
-                // CR claude for claude: [bug/medium] Each fire of sys::io::stdin(trigger)
-                // wraps a fresh tokio::io::stdin() in its own Halves, so two handles
-                // read fd 0 into two separate read-ahead buffers. Two lines readers
-                // over two handles split the input by chunk and cut the line at the
-                // boundary in two: 20000 input lines come out as 20001, in an order
-                // that varies by run. A handle replaced by a new trigger fire also
-                // loses what its buffers held. Two readers of one handle split the
-                // lines but never break one. Fix: one Halves per process for each
-                // standard stream (a LazyLock<Arc<Halves>> that the stdio! wrappers
-                // clone into each Stream). That needs a ruling: it is a process-wide
-                // static, and closing one handle would then close them all. probe:
-                // design/review-2026-11-16/repro/sys-io-two-stdin-handles-split-input.sh
-                // (sys-io-04)
-                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.5a): share one
-                // process-wide `LazyLock<Arc<Halves>>` per standard stream
-                // (`stdin`/`stdout`/`stderr`).
-                Some($wrap(StreamKind::$kind(tokio::io::$constructor())))
+                Some(
+                    crate::$wrapper
+                        .wrap(crate::Stream::<crate::$mark>::of(HALVES.clone())),
+                )
             }
         }
 
@@ -786,9 +776,9 @@ macro_rules! stdio {
     };
 }
 
-stdio!(IoStdin, IoStdinEv, sys_io_stdin, reader, stdin, wrap_stdin);
-stdio!(IoStdout, IoStdoutEv, sys_io_stdout, writer, stdout, wrap_stdout);
-stdio!(IoStderr, IoStderrEv, sys_io_stderr, writer, stderr, wrap_stderr);
+stdio!(IoStdin, IoStdinEv, sys_io_stdin, reader, stdin, STDIN_WRAPPER, StdinMark);
+stdio!(IoStdout, IoStdoutEv, sys_io_stdout, writer, stdout, STDOUT_WRAPPER, StdoutMark);
+stdio!(IoStderr, IoStderrEv, sys_io_stderr, writer, stderr, STDERR_WRAPPER, StderrMark);
 
 graphix_package_core::unit_image_state!(
     IoReadEv,

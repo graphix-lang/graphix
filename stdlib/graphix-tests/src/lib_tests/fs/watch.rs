@@ -749,3 +749,36 @@ run!(watch_sibling_sleep_keeps_the_burst, r#"{
     });
     array::len(burst)
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::I64(10))); FuseExpect::Jit);
+
+// Waking a Watch arm rebuilds the handle quietly (`Tag::MOVED`) so a `<-`
+// sampling it inside the arm does not fire at the wake, while a `WatchStream`
+// outside the arm reading it through a reference (`*r`) sees `Tag::MOVED`
+// without waking itself, re-extracts the rebuilt watch, and receives events.
+run!(watch_wake_emits_moved_and_stream_reextracts, r#"{
+    use sys::fs::watch;
+    let dir = sys::fs::tempdir::create(null)?;
+    let path = sys::fs::tempdir::path(dir);
+    let watcher = watch::create(null)?;
+    let is_on = true;
+    let handle_fires = 0;
+    let hr = select is_on {
+        true => {
+            let h = watch::watch(#interest: [`Established, `Create], watcher, path)?;
+            handle_fires <- h ~ handle_fires + 1;
+            &h
+        },
+        false => never()
+    };
+    let r = once(hr);
+    let ev = watch::events(*r)?;
+    let est = 0;
+    est <- select ev.event { e@ `Established => e ~ est + 1, _ => never() };
+    is_on <- select est { 1 => false, _ => never() };
+    is_on <- filter(is_on, |o| !o) ~ true;
+    let target = once(select est { 2 => "[path]/after_wake", _ => never() });
+    let created = sys::fs::write_all(#path: target, "hi")?;
+    let saw_create = select ev.event { `CreateFile => true, _ => never() };
+    (created, saw_create) ~ (handle_fires, est)
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(v) if v.to_string() == "[i64:1, i64:2]")
+}; FuseExpect::Jit);

@@ -21,24 +21,7 @@ pub(crate) enum TcpError {
     TCPError(ArcStr),
 }
 
-// CR claude for claude: [bug/medium] Because connect is not cancel-safe, a connect
-// still in flight when its arm sleeps runs on, and the Fifo site's next connect
-// waits for it (CachedArgsAsync::waits_on_old). Yet its reply is dropped unanswered
-// when it comes, so nothing it 'already did' survives. A connect to a host that
-// drops SYNs holds the woken site's connect to a live listener for the OS connect
-// timeout (about 127 s on Linux): the repro sees nothing in 60 s, against an answer
-// in 1 ms when the first address is live. TcpListenEv is the same case. Decide
-// whether connect and listen become cancel-safe (an aborted connect closes its
-// socket, which is what happens to an unanswered one anyway), and drop 'a
-// connection or a bound listener' from the rationale in
-// design/async_sleep_outputs.md. probe:
-// design/review-2026-11-16/repro/sys-io-connect-held-after-sleep.sh (sys-io-05)
-// 2026-11-29 claude: TcpListenEv is gone: `sys::tcp::listen` and `accept` were
-// replaced by `sys::tcp::serve` (Eric, 11-29), whose socket is bound in the node,
-// not by an async call. The finding stands for connect.
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.2a): make `sys::tcp::connect`
-// `CANCEL_SAFE = true` and update `design/async_sleep_outputs.md`.
-#[builtin(cancel_safe = false)]
+#[builtin]
 pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Result<Stream<TcpMark>, TcpError> {
     let stream = TcpStream::connect(&*addr).await.map_err(|e| {
         TcpError::TCPError(
@@ -179,4 +162,15 @@ pub(crate) type TcpServe = Serve<Tcp>;
 #[builtin]
 pub(crate) fn sys_tcp_server_addr(server: &ServerValue) -> ArcStr {
     format_compact!("{}", server.inner.addr()).as_str().into()
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use graphix_package_core::EvalCachedAsync;
+
+    #[test]
+    fn tcp_connect_is_cancel_safe() {
+        assert!(<__sys_tcp_connect_ev as EvalCachedAsync>::CANCEL_SAFE);
+    }
 }

@@ -395,12 +395,10 @@ const TCP_SERVE_MAX_CONNECTIONS: &str = r#"
 run!(tcp_serve_max_connections, TCP_SERVE_MAX_CONNECTIONS,
     prints(r#"[["first", "second"], ["first", "second"]]"#); FuseExpect::Jit);
 
-// A connect whose arm sleeps while it runs still connects, and nothing
-// answers it: the server accepts, the client's stream is never seen.
+// A connect whose arm sleeps while it runs is aborted and never answered.
 const TCP_CONNECT_IS_NOT_ANSWERED_AFTER_A_SLEEP: &str = r#"
 {
-  let accepted = false;
-  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| accepted <- c ~ true)?;
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| sys::io::Close::close(c)$)?;
   let addr = sys::tcp::server_addr(srv);
   let is_on = true;
   is_on <- addr ~ false;
@@ -408,9 +406,8 @@ const TCP_CONNECT_IS_NOT_ANSWERED_AFTER_A_SLEEP: &str = r#"
   let client = select is_on { true => sys::tcp::connect(addr)?, false => never() };
   let answered = false;
   answered <- client ~ true;
-  let tick = sys::time::timer(duration: 10.ms, true)?;
-  let after = select accepted { true => tick, false => never() };
-  skip(#n: 4, after) ~ answered
+  let settled = sys::time::after_idle(duration: 80.ms, filter(is_on, |o| o));
+  settled ~ answered
 }
 "#;
 
@@ -418,5 +415,40 @@ run!(
     tcp_connect_is_not_answered_after_a_sleep,
     TCP_CONNECT_IS_NOT_ANSWERED_AFTER_A_SLEEP,
     |v: Result<&Value>| matches!(v, Ok(Value::Bool(false)));
+    FuseExpect::Jit
+);
+
+// Waking a sleeping Serve arm restarts the server quietly (`Tag::MOVED`)
+// without firing its handle, while downstream readers see the live server.
+const TCP_SERVE_WAKE_EMITS_MOVED_NOT_FIRED: &str = r#"
+{
+  use sys::io::{Read, Write, Close};
+  let phase = 0;
+  let hits = 0;
+  let srv = select phase != 1 {
+    true => {
+      let s = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {
+        let w = Write::write_exact(c, buffer::from_string("pong"))$;
+        Close::close(w ~ c)$
+      })$;
+      hits <- s ~ hits + 1;
+      s
+    },
+    false => never()
+  };
+  let addr = sys::tcp::server_addr(srv);
+  phase <- once(addr) ~ 1;
+  phase <- select phase { 1 => 2, _ => never() };
+  let woken = select phase { 2 => addr, _ => never() };
+  let client = sys::tcp::connect(woken)$;
+  let reply = Read::read_all_str(client)$;
+  reply ~ (hits, reply)
+}
+"#;
+
+run!(
+    tcp_serve_wake_emits_moved_not_fired,
+    TCP_SERVE_WAKE_EMITS_MOVED_NOT_FIRED,
+    prints(r#"[i64:1, "pong"]"#);
     FuseExpect::Jit
 );
