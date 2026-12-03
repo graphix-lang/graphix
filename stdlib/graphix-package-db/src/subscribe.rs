@@ -33,7 +33,7 @@ use std::{
 use crate::{
     encoding::{decode_key, decode_value, encode_prefix},
     tree::{TreeInner, TreeValue},
-    watch::{Change, Registered},
+    watch::{Change, ChangeBatch, Registered},
 };
 
 #[derive(Debug, Clone)]
@@ -113,7 +113,7 @@ fn delivery(
 /// tree's drop closed ends it with an error.
 async fn watch(
     _watch: Registered,
-    mut changes: mpsc::UnboundedReceiver<Change>,
+    mut changes: mpsc::UnboundedReceiver<ChangeBatch>,
     key_typ: Option<Typ>,
     bind_id: BindId,
     mut tx: mpsc::Sender<GPooled<Vec<(BindId, Box<dyn CustomBuiltinType>)>>>,
@@ -125,10 +125,14 @@ async fn watch(
         }
         let mut batch_events = EVENT_POOL.take();
         let dropped = match next {
-            Some(change) => {
-                push_event(key_typ, change, &mut batch_events);
-                while let Ok(change) = changes.try_recv() {
+            Some(mut batch) => {
+                for change in batch.drain(..) {
                     push_event(key_typ, change, &mut batch_events);
+                }
+                while let Ok(mut batch) = changes.try_recv() {
+                    for change in batch.drain(..) {
+                        push_event(key_typ, change, &mut batch_events);
+                    }
                 }
                 false
             }
@@ -868,6 +872,47 @@ mod test {
             &events[..],
             [DbEvent::Insert { key: Value::U64(1), value: Value::U64(7) }]
         ));
+    }
+
+    /// Every change a batch or commit makes to a tree arrives whole in one
+    /// delivery, never split across deliveries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commit_arrives_whole_in_one_delivery() {
+        const KEYS: u64 = 50;
+        const ROUNDS: u64 = 40;
+        let (_dir, tree) = temp_tree().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let _watch = spawn_watch(&tree, &[], BindId::new(), tx);
+        let t = tree.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            for round in 1..=ROUNDS {
+                let mut writes: crate::tree::Writes = poolshark::local::LPooled::take();
+                for i in 0..KEYS {
+                    writes.push((
+                        sled::IVec::from(key(i).as_slice()),
+                        Some(sled::IVec::from(value(Value::U64(round)).as_slice())),
+                    ));
+                }
+                t.apply_batch(&writes).unwrap();
+            }
+        });
+        let mut total = 0usize;
+        while total < (KEYS * ROUNDS) as usize {
+            let mut batch = rx.next().await.unwrap();
+            for (_, custom) in batch.drain(..) {
+                let any: Box<dyn Any> = custom;
+                let evs = any.downcast::<DbEvents>().unwrap().0;
+                assert_eq!(
+                    evs.len() % KEYS as usize,
+                    0,
+                    "commit torn across deliveries: got {} events",
+                    evs.len()
+                );
+                total += evs.len();
+            }
+        }
+        writer.await.unwrap();
+        assert_eq!(total, (KEYS * ROUNDS) as usize);
     }
 
     graphix_package_core::run_with_tempdir!(

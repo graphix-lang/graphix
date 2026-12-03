@@ -514,7 +514,9 @@ mod test {
                 state.commit()
             };
         assert_eq!(commit("v", false)?, Ok(()));
-        let change = heard.try_recv()?;
+        let batch = heard.try_recv()?;
+        assert_eq!(batch.len(), 1);
+        let change = &batch[0];
         assert_eq!(&*change.key, b"k1");
         assert_eq!(change.value.as_deref(), Some(enc("v").as_slice()));
         assert!(heard.try_recv().is_err(), "a key outside the prefix was heard");

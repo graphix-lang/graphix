@@ -17,7 +17,8 @@ val new: fn(?#prefix: ['k, null], t: Tree<'k, 'v>) -> Subscription<'k, 'v>;
 /// Fires with the changes each delivery carries, each key's in the order
 /// they were made, as the ops `db::batch` takes: a copy that applies each
 /// delivery front to back holds what the tree holds once the deliveries
-/// catch up. A commit or a batch may arrive across several deliveries.
+/// catch up. Every change a single write, batch, or transaction commit
+/// makes to this tree arrives whole in one delivery.
 val on_change: fn(sub: Subscription<'k, 'v>) -> Result<Array<[`Insert('k, 'v), `Remove('k)]>, `DbError(string)>;
 
 /// Fires reactively when inserts occur on the subscription. It drops the

@@ -1,7 +1,10 @@
 use crate::tree::Database;
 use futures::channel::mpsc;
 use parking_lot::{Mutex, RwLock};
-use poolshark::local::LPooled;
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use sled::{
     IVec,
     transaction::{
@@ -10,7 +13,11 @@ use sled::{
     },
 };
 use smallvec::SmallVec;
-use std::{cell::RefCell, ptr, sync::Arc};
+use std::{
+    cell::RefCell,
+    ptr,
+    sync::{Arc, LazyLock},
+};
 
 /// A change a write made to a tree: the key and the value it holds now,
 /// `None` once removed.
@@ -20,10 +27,16 @@ pub(crate) struct Change {
     pub(crate) value: Option<IVec>,
 }
 
+/// One write, batch, or transaction commit's changes for a single watch.
+pub(crate) type ChangeBatch = GPooled<Vec<Change>>;
+
+static CHANGE_BATCH_POOL: LazyLock<Pool<Vec<Change>>> =
+    LazyLock::new(|| Pool::new(128, 4096));
+
 #[derive(Debug, Clone)]
 struct Watch {
     prefix: Box<[u8]>,
-    tx: mpsc::UnboundedSender<Change>,
+    tx: mpsc::UnboundedSender<ChangeBatch>,
 }
 
 /// The watches on one tree. A write holds `order` shared while the tree
@@ -58,7 +71,7 @@ impl Watches {
     pub(crate) fn add(
         self: &Arc<Self>,
         prefix: &[u8],
-        tx: mpsc::UnboundedSender<Change>,
+        tx: mpsc::UnboundedSender<ChangeBatch>,
     ) -> Registered {
         match &mut *self.list.lock() {
             Some(list) => {
@@ -89,7 +102,7 @@ impl Watches {
 #[derive(Debug)]
 pub(crate) struct Registered {
     watches: Arc<Watches>,
-    tx: mpsc::UnboundedSender<Change>,
+    tx: mpsc::UnboundedSender<ChangeBatch>,
 }
 
 impl Drop for Registered {
@@ -207,38 +220,50 @@ pub(crate) fn transaction<T, E>(
     })
 }
 
-/// Send each change to its tree's watches under its key's prefix, a
-/// `late` one with the value its key holds now.
-// CR claude for claude: [bug/medium] send hands each change of a write to a watch as its
-// own message, and the watch task delivers whatever has arrived when the runtime has
-// room. So one commit or batch reaches a subscriber across several deliveries: in the
-// probe, 32 of 219 deliveries of 200 fifty-key commits held part of a commit. A
-// subscriber sees tree states that no commit made, which contradicts txn::commit's "all
-// writes become visible atomically". Every change of the write is in hand here. Sending
-// each watch its share as one message (a pooled Vec<Change>) makes a write one
-// delivery, and the "may arrive across several deliveries" text in subscription.gxi and
-// the book can go. A commit over two trees still reaches their subscriptions apart;
-// that would take one channel per database. probe:
-// design/review-2026-11-16/repro/db2-commit-torn-across-deliveries.gx (db2-03)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q18.4a): send each watch's share of a
-// write/commit as one pooled `Vec<Change>` message so per-tree watch delivery is
-// atomic, and update subscription docs.
+/// Send each watch its share of `changes` under its key prefix as one
+/// pooled batch, a `late` change with the value its key holds now.
 fn send(trees: &[(&Watches, &sled::Tree)], changes: &mut Changes, late: bool) {
-    let lists: SmallVec<[_; 4]> = trees.iter().map(|(w, _)| w.list()).collect();
+    let lists: SmallVec<[Option<Arc<[Watch]>>; 4]> =
+        trees.iter().map(|(w, _)| w.list()).collect();
+    let total_watches: usize =
+        lists.iter().map(|l| l.as_ref().map_or(0, |l| l.len())).sum();
+    if total_watches == 0 {
+        changes.clear();
+        return;
+    }
+    let mut offsets: SmallVec<[usize; 4]> = SmallVec::with_capacity(lists.len());
+    let mut off = 0;
+    for l in &lists {
+        offsets.push(off);
+        off += l.as_ref().map_or(0, |l| l.len());
+    }
+    let mut batches: LPooled<Vec<Option<ChangeBatch>>> = LPooled::take();
+    batches.resize_with(total_watches, || None);
     for (tree, mut change) in changes.changes.drain(..) {
-        let mut watches = lists[tree]
-            .iter()
-            .flat_map(|l| l.iter())
-            .filter(|w| change.key.starts_with(&w.prefix))
-            .peekable();
-        if watches.peek().is_none() {
-            continue;
+        let Some(list) = &lists[tree] else { continue };
+        let base = offsets[tree];
+        let mut matched = false;
+        for (i, w) in list.iter().enumerate() {
+            if !change.key.starts_with(&w.prefix) {
+                continue;
+            }
+            if !matched {
+                matched = true;
+                if late && let Ok(now) = trees[tree].1.get(&change.key) {
+                    change.value = now;
+                }
+            }
+            batches[base + i]
+                .get_or_insert_with(|| CHANGE_BATCH_POOL.take())
+                .push(change.clone());
         }
-        if late && let Ok(now) = trees[tree].1.get(&change.key) {
-            change.value = now
-        }
-        for w in watches {
-            let _ = w.tx.unbounded_send(change.clone());
+    }
+    for (list, base) in lists.iter().zip(offsets) {
+        let Some(list) = list else { continue };
+        for (i, w) in list.iter().enumerate() {
+            if let Some(batch) = batches[base + i].take() {
+                let _ = w.tx.unbounded_send(batch);
+            }
         }
     }
 }

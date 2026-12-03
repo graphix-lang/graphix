@@ -338,7 +338,7 @@ pub(crate) fn meta_key(name: Option<&ArcStr>) -> Result<&str> {
 
 /// The version of the stored form: the meta entry's text and the key
 /// encoding. A tree written under another version does not open.
-const META_VERSION: &str = "4";
+const META_VERSION: &str = "5";
 
 /// The types a tree was opened with, `key` set when its keys are one
 /// primitive type (stored untagged).
@@ -502,63 +502,476 @@ fn tree_params_of_result_type(t: &Type) -> Option<&[Type]> {
     }
 }
 
-/// A key or value type as its tree's meta stores it: printed with every
-/// typedef expanded, a recursive one by name inside its own expansion, so
-/// two programs agree on the text exactly when they agree on the type.
-// CR claude for claude: [bug/medium] The stored text names a recursive typedef where its
-// cycle closes, so it depends on the name. A tree made as Tree<string, L>, with `type L
-// = [`Cons(i64, L), `Nil]`, refuses to open as M (the same body under another name) or
-// as W<i64>, though the check holds them equal (`let y: M = x` with x: L checks).
-// Renaming the typedef locks a program out of its own data. The doc's "agree on the
-// text exactly when they agree on the type" does not hold. The text also unrolls the
-// cycle once more at the top than inside a container, because the resolved 'v arrives
-// expanded and Array<L> does not. Print a closed cycle as a back-reference by depth
-// instead of by name, from one unrolling. That changes the stored text of every
-// recursive type, so it needs a META_VERSION decision. probe:
-// design/review-2026-11-16/repro/db2-recursive-type-meta-by-name.gx (db2-04)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q13.2a): print closed recursive cycles
-// as structural depth back-references (from one unrolling) in DB tree metadata and bump
-// `META_VERSION`.
+/// A key or value type as its tree's meta stores it: every typedef expanded
+/// and bisimilar cycles collapsed to their minimal regular tree, with closed
+/// cycles printed as structural depth back-references (`#0`, `#1`, ...) from
+/// one unrolling so two programs agree on the text exactly when they agree on
+/// the type.
 fn stored_type(t: &Type, env: &Env) -> ArcStr {
-    const MAX_DEPTH: usize = 256;
-    fn expand(t: &Type, env: &Env, open: &mut Vec<*const ()>) -> Type {
-        if open.len() > MAX_DEPTH {
-            return t.clone();
+    use compact_str::CompactString;
+    use graphix_compiler::typ::AbstractId;
+    use netidx_core::pack::encode_varint;
+    use smallvec::SmallVec;
+    use std::fmt::Write;
+
+    const MAX_NODES: usize = 16_384;
+
+    enum RNode {
+        Bottom,
+        Leaf(ArcStr),
+        Prim(BitFlags<Typ>),
+        Array(usize),
+        List(usize),
+        Error(usize),
+        ByRef(&'static str, usize),
+        Map(usize, usize),
+        Tuple(SmallVec<[usize; 4]>),
+        Struct(SmallVec<[(ArcStr, usize); 4]>),
+        Variant(ArcStr, SmallVec<[usize; 4]>),
+        Abstract(AbstractId, SmallVec<[usize; 2]>),
+        Union(SmallVec<[usize; 4]>),
+        Forward(Option<usize>),
+    }
+
+    #[derive(Default)]
+    struct Graph {
+        nodes: Vec<RNode>,
+        refs: AHashMap<(usize, triomphe::Arc<[Type]>), usize>,
+    }
+
+    impl Graph {
+        fn push(&mut self, n: RNode) -> usize {
+            self.nodes.push(n);
+            self.nodes.len() - 1
         }
-        if let Type::Ref(tr) = t {
-            let Some(r) = tr.resolve_in(env) else { return t.clone() };
-            let id = &*r as *const _ as *const ();
-            if open.contains(&id) {
-                return t.clone();
-            }
-            let Ok(body) = t.lookup_ref(env) else { return t.clone() };
-            open.push(id);
-            let body = expand(&body, env, open);
-            open.pop();
-            return body;
+
+        fn leaf(&mut self, t: &Type) -> usize {
+            self.push(RNode::Leaf(ArcStr::from(format_compact!("{t}").as_str())))
         }
-        let mut go = |t: &Type| expand(t, env, open);
-        match t {
-            Type::Set(ts) => Type::Set(ts.iter().map(go).collect()),
-            Type::Tuple(ts) => Type::Tuple(ts.iter().map(go).collect()),
-            Type::Error(t) => Type::Error(triomphe::Arc::new(go(t))),
-            Type::Array(t) => Type::Array(triomphe::Arc::new(go(t))),
-            Type::List(t) => Type::List(triomphe::Arc::new(go(t))),
-            Type::Map(m) => Type::map(go(&m.key), go(&m.value)),
-            Type::Struct(fs) => {
-                Type::Struct(fs.iter().map(|(n, t, w)| (n.clone(), go(t), *w)).collect())
+
+        fn node(&mut self, t: &Type, env: &Env) -> usize {
+            if self.nodes.len() >= MAX_NODES {
+                return self.leaf(t);
             }
-            Type::Variant(n, ts, w) => {
-                Type::Variant(n.clone(), ts.iter().map(go).collect(), *w)
+            match t {
+                Type::Bottom => self.push(RNode::Bottom),
+                Type::Primitive(p) => self.push(RNode::Prim(*p)),
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => self.node(&b, env),
+                    None => self.leaf(t),
+                },
+                Type::Ref(tr) => {
+                    if let Some(def) = tr.resolve_in(env)
+                        && let Ok(body) = t.lookup_ref(env)
+                    {
+                        let key = (&*def as *const _ as usize, tr.params.clone());
+                        if let Some(&id) = self.refs.get(&key) {
+                            return id;
+                        }
+                        let id = self.push(RNode::Forward(None));
+                        self.refs.insert(key, id);
+                        let body_id = self.node(&body, env);
+                        self.nodes[id] = RNode::Forward(Some(body_id));
+                        return id;
+                    }
+                    self.leaf(t)
+                }
+                Type::Set(ts) => {
+                    let ks = ts.iter().map(|m| self.node(m, env)).collect();
+                    self.push(RNode::Union(ks))
+                }
+                Type::Error(inner) => {
+                    let k = self.node(inner, env);
+                    self.push(RNode::Error(k))
+                }
+                Type::Array(inner) => {
+                    let k = self.node(inner, env);
+                    self.push(RNode::Array(k))
+                }
+                Type::List(inner) => {
+                    let k = self.node(inner, env);
+                    self.push(RNode::List(k))
+                }
+                Type::ByRef(m, inner) => {
+                    let k = self.node(inner, env);
+                    self.push(RNode::ByRef(m.prefix(), k))
+                }
+                Type::Map(m) => {
+                    let k = self.node(&m.key, env);
+                    let v = self.node(&m.value, env);
+                    self.push(RNode::Map(k, v))
+                }
+                Type::Tuple(ts) => {
+                    let ks = ts.iter().map(|t| self.node(t, env)).collect();
+                    self.push(RNode::Tuple(ks))
+                }
+                Type::Struct(fs) => {
+                    let mut sorted: SmallVec<[(&ArcStr, &Type); 8]> =
+                        fs.iter().map(|(n, t, _)| (n, t)).collect();
+                    sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    let fields = sorted
+                        .into_iter()
+                        .map(|(n, t)| (n.clone(), self.node(t, env)))
+                        .collect();
+                    self.push(RNode::Struct(fields))
+                }
+                Type::Variant(tag, ts, _) => {
+                    let ks = ts.iter().map(|t| self.node(t, env)).collect();
+                    self.push(RNode::Variant(tag.clone(), ks))
+                }
+                Type::Abstract { id, params } => {
+                    let ks = params.iter().map(|t| self.node(t, env)).collect();
+                    self.push(RNode::Abstract(*id, ks))
+                }
+                other => self.leaf(other),
             }
-            Type::Abstract { id, params } => {
-                Type::Abstract { id: *id, params: params.iter().map(go).collect() }
+        }
+
+        fn target(&self, mut n: usize) -> usize {
+            for _ in 0..self.nodes.len() {
+                match self.nodes[n] {
+                    RNode::Forward(Some(next)) if next != n => n = next,
+                    _ => break,
+                }
             }
-            t => t.clone(),
+            n
+        }
+
+        /// Flatten every `RNode::Union` transitively through `Forward` and
+        /// nested `Union` nodes, merging reachable `Prim` flags and dropping
+        /// `Bottom`.
+        fn flatten_unions(&mut self) {
+            let orig_n = self.nodes.len();
+            let mut visited: LPooled<Vec<bool>> = LPooled::take();
+            let mut stack: LPooled<Vec<usize>> = LPooled::take();
+            for i in 0..orig_n {
+                if !matches!(self.nodes[i], RNode::Union(_)) {
+                    continue;
+                }
+                visited.clear();
+                visited.resize(self.nodes.len(), false);
+                stack.clear();
+                visited[i] = true;
+                stack.push(i);
+                let mut prims = BitFlags::empty();
+                let mut members: SmallVec<[usize; 4]> = SmallVec::new();
+                while let Some(u) = stack.pop() {
+                    let t = self.target(u);
+                    match &self.nodes[t] {
+                        RNode::Union(ks) => {
+                            for &k in ks.iter() {
+                                let kt = self.target(k);
+                                if kt >= visited.len() {
+                                    visited.resize(kt + 1, false);
+                                }
+                                if !visited[kt] {
+                                    visited[kt] = true;
+                                    stack.push(kt);
+                                }
+                            }
+                        }
+                        RNode::Prim(p) => prims |= *p,
+                        RNode::Bottom | RNode::Forward(_) => (),
+                        _ => members.push(t),
+                    }
+                }
+                self.nodes[i] = match (prims.is_empty(), members.len()) {
+                    (true, 0) => RNode::Bottom,
+                    (false, 0) => RNode::Prim(prims),
+                    (true, 1) if members[0] != i => RNode::Forward(Some(members[0])),
+                    (true, 1) => RNode::Bottom,
+                    (false, _) => {
+                        let p = self.push(RNode::Prim(prims));
+                        members.push(p);
+                        RNode::Union(members)
+                    }
+                    (true, _) => RNode::Union(members),
+                };
+            }
+        }
+
+        fn sig(&self, i: usize, rank: &[usize]) -> Sig {
+            let mut label: LPooled<Vec<u8>> = LPooled::take();
+            let mut kids: SmallVec<[usize; 4]> = SmallVec::new();
+            let mut union = false;
+            match &self.nodes[i] {
+                RNode::Bottom => label.push(b'_'),
+                RNode::Leaf(s) => {
+                    label.push(b'f');
+                    label.extend_from_slice(s.as_bytes());
+                }
+                RNode::Prim(p) => {
+                    label.push(b'p');
+                    label.extend_from_slice(&p.bits().to_le_bytes());
+                }
+                RNode::Array(k) => {
+                    label.push(b'A');
+                    kids.push(rank[self.target(*k)]);
+                }
+                RNode::List(k) => {
+                    label.push(b'L');
+                    kids.push(rank[self.target(*k)]);
+                }
+                RNode::Error(k) => {
+                    label.push(b'e');
+                    kids.push(rank[self.target(*k)]);
+                }
+                RNode::ByRef(p, k) => {
+                    label.push(b'&');
+                    label.extend_from_slice(p.as_bytes());
+                    kids.push(rank[self.target(*k)]);
+                }
+                RNode::Map(k, v) => {
+                    label.push(b'm');
+                    kids.push(rank[self.target(*k)]);
+                    kids.push(rank[self.target(*v)]);
+                }
+                RNode::Tuple(ks) => {
+                    label.push(b't');
+                    kids.extend(ks.iter().map(|k| rank[self.target(*k)]));
+                }
+                RNode::Struct(fs) => {
+                    label.push(b's');
+                    for (name, k) in fs.iter() {
+                        encode_varint(name.len() as u64, &mut *label);
+                        label.extend_from_slice(name.as_bytes());
+                        kids.push(rank[self.target(*k)]);
+                    }
+                }
+                RNode::Variant(tag, ks) => {
+                    label.push(b'V');
+                    label.extend_from_slice(tag.as_bytes());
+                    kids.extend(ks.iter().map(|k| rank[self.target(*k)]));
+                }
+                RNode::Abstract(id, ks) => {
+                    label.push(b'b');
+                    label.extend_from_slice(&id.inner().to_le_bytes());
+                    kids.extend(ks.iter().map(|k| rank[self.target(*k)]));
+                }
+                RNode::Union(ks) => {
+                    union = true;
+                    kids.extend(ks.iter().map(|k| rank[self.target(*k)]));
+                    kids.sort_unstable();
+                    kids.dedup();
+                }
+                RNode::Forward(_) => (),
+            }
+            Sig { label, union, kids }
         }
     }
-    let t = expand(&t.resolve_tvars(), env, &mut vec![]).normalize();
-    ArcStr::from(format_compact!("{t}").as_str())
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Sig {
+        label: LPooled<Vec<u8>>,
+        union: bool,
+        kids: SmallVec<[usize; 4]>,
+    }
+
+    fn render(
+        class: usize,
+        rep: &[usize],
+        rank: &[usize],
+        g: &Graph,
+        path: &mut SmallVec<[usize; 16]>,
+        out: &mut String,
+    ) {
+        if let Some(pos) = path.iter().rposition(|&c| c == class) {
+            let depth = path.len() - 1 - pos;
+            let _ = write!(out, "#{depth}");
+            return;
+        }
+        path.push(class);
+        let child = |n: usize| rank[g.target(n)];
+        match &g.nodes[rep[class]] {
+            RNode::Bottom => out.push('_'),
+            RNode::Leaf(s) => out.push_str(s),
+            RNode::Prim(p) => {
+                let _ = write!(out, "{}", Type::Primitive(*p));
+            }
+            RNode::Array(k) => {
+                out.push_str("Array<");
+                render(child(*k), rep, rank, g, path, out);
+                out.push('>');
+            }
+            RNode::List(k) => {
+                out.push_str("List<");
+                render(child(*k), rep, rank, g, path, out);
+                out.push('>');
+            }
+            RNode::Error(k) => {
+                out.push_str("Error<");
+                render(child(*k), rep, rank, g, path, out);
+                out.push('>');
+            }
+            RNode::ByRef(p, k) => {
+                out.push_str(p);
+                render(child(*k), rep, rank, g, path, out);
+            }
+            RNode::Map(k, v) => {
+                out.push_str("Map<");
+                render(child(*k), rep, rank, g, path, out);
+                out.push_str(", ");
+                render(child(*v), rep, rank, g, path, out);
+                out.push('>');
+            }
+            RNode::Tuple(ks) => {
+                out.push('(');
+                for (i, k) in ks.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    render(child(*k), rep, rank, g, path, out);
+                }
+                out.push(')');
+            }
+            RNode::Struct(fs) => {
+                out.push_str("{ ");
+                for (i, (name, k)) in fs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(name);
+                    out.push_str(": ");
+                    render(child(*k), rep, rank, g, path, out);
+                }
+                out.push_str(" }");
+            }
+            RNode::Variant(tag, ks) => {
+                out.push('`');
+                out.push_str(tag);
+                if !ks.is_empty() {
+                    out.push('(');
+                    for (i, k) in ks.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        render(child(*k), rep, rank, g, path, out);
+                    }
+                    out.push(')');
+                }
+            }
+            RNode::Abstract(id, ks) => {
+                match id.name() {
+                    Some(name) => out.push_str(&name),
+                    None if ks.is_empty() => out.push_str("abstract"),
+                    None => {
+                        let _ = write!(out, "<abstract#{}>", id.inner());
+                    }
+                }
+                if !ks.is_empty() {
+                    out.push('<');
+                    for (i, k) in ks.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        render(child(*k), rep, rank, g, path, out);
+                    }
+                    out.push('>');
+                }
+            }
+            RNode::Union(ks) => {
+                let mut members: SmallVec<[usize; 4]> =
+                    ks.iter().map(|k| child(*k)).collect();
+                members.sort_unstable();
+                members.dedup();
+                let mut parts: LPooled<Vec<CompactString>> = LPooled::take();
+                let mut scratch: LPooled<String> = LPooled::take();
+                for m in members {
+                    match &g.nodes[rep[m]] {
+                        RNode::Prim(p) => {
+                            for prim in p.iter() {
+                                parts.push(CompactString::from(prim.name()));
+                            }
+                        }
+                        _ => {
+                            scratch.clear();
+                            render(m, rep, rank, g, path, &mut scratch);
+                            parts.push(CompactString::from(scratch.as_str()));
+                        }
+                    }
+                }
+                parts.sort();
+                parts.dedup();
+                out.push('[');
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(part);
+                }
+                out.push(']');
+            }
+            RNode::Forward(_) => unreachable!("forward node in quotient graph"),
+        }
+        path.pop();
+    }
+
+    let resolved = t.resolve_tvars();
+    let mut g = Graph::default();
+    let root = g.node(&resolved, env);
+    g.flatten_unions();
+    let n = g.nodes.len();
+    let mut live: LPooled<Vec<usize>> = LPooled::take();
+    let mut rank: LPooled<Vec<usize>> = LPooled::take();
+    let mut classes;
+    loop {
+        live.clear();
+        live.extend((0..n).filter(|i| !matches!(g.nodes[*i], RNode::Forward(_))));
+        rank.clear();
+        rank.resize(n, 0);
+        classes = 0;
+        loop {
+            let sigs: LPooled<Vec<(usize, Sig)>> =
+                live.iter().map(|&i| (i, g.sig(i, &rank))).collect();
+            let mut distinct: LPooled<Vec<&Sig>> = sigs.iter().map(|(_, s)| s).collect();
+            distinct.sort();
+            distinct.dedup();
+            let next: LPooled<Vec<usize>> = sigs
+                .iter()
+                .map(|(_, s)| distinct.binary_search(&s).expect("present"))
+                .collect();
+            let count = distinct.len();
+            drop(distinct);
+            for ((i, _), r) in sigs.iter().zip(next.iter()) {
+                rank[*i] = *r;
+            }
+            if count == classes {
+                break;
+            }
+            classes = count;
+        }
+        let mut collapsed = false;
+        for &i in live.iter() {
+            let single = match &g.nodes[i] {
+                RNode::Union(ks) if !ks.is_empty() => {
+                    let first = g.target(ks[0]);
+                    let r = rank[first];
+                    (first != i && ks[1..].iter().all(|k| rank[g.target(*k)] == r))
+                        .then_some(first)
+                }
+                _ => None,
+            };
+            if let Some(target) = single {
+                g.nodes[i] = RNode::Forward(Some(target));
+                collapsed = true;
+            }
+        }
+        if !collapsed {
+            break;
+        }
+    }
+    let mut rep: LPooled<Vec<usize>> = LPooled::take();
+    rep.resize(classes, usize::MAX);
+    for &i in live.iter() {
+        let r = rank[i];
+        if rep[r] == usize::MAX {
+            rep[r] = i;
+        }
+    }
+    let mut out: LPooled<String> = LPooled::take();
+    let mut path: SmallVec<[usize; 16]> = SmallVec::new();
+    render(rank[g.target(root)], &rep, &rank, &g, &mut path, &mut out);
+    ArcStr::from(out.as_str())
 }
 
 /// `f` over a handle and its arguments as `enc` encodes them, both on a
@@ -1275,5 +1688,11 @@ pub(crate) mod test {
             Ok::<_, anyhow::Error>(())
         })?;
         Ok(())
+    }
+
+    #[test]
+    fn parse_meta_rejects_old_version() {
+        assert!(parse_meta("t", b"4\0string\0i64").is_err());
+        assert_eq!(parse_meta("t", b"5\0string\0i64").unwrap(), ("string", "i64"));
     }
 }

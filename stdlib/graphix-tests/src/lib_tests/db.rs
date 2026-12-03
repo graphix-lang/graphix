@@ -1688,3 +1688,100 @@ run_with_tempdir!(
         Ok(())
     }
 );
+
+// Every change a single transaction commit makes to a tree arrives whole
+// in one delivery, never split across deliveries.
+run_with_tempdir!(
+    name: db_commit_never_torn_across_deliveries,
+    code: r#"{{
+        let d = db::open("{}")$;
+        let t: db::Tree<string, i64> = db::tree(d, "t")$;
+        let sub = db::subscription::new(t);
+        let ch = db::subscription::on_change(sub)$;
+        let split = 0;
+        split <- ch ~ select array::len(ch) % 50 {{ 0 => split, _ => split + 1 }};
+        let seen = 0;
+        seen <- ch ~ seen + array::len(ch);
+        let go = sub ~ 0;
+        let n = seqq let i = go {{
+            let txn = db::txn::begin(d)$;
+            let tt: db::txn::TxnTree<string, i64> = db::txn::tree(txn, "t")$;
+            let _ = db::txn::batch(tt, array::init(50, |k| `Insert("[k]", i + 1)))$;
+            let _ = db::txn::commit(txn)$;
+            i + 1
+        }};
+        go <- select n {{ x if x < 40 => x, _ => never() }};
+        select (n, seen) {{ (40, 2000) => (n, seen, split), _ => never() }}
+    }}"#,
+    setup: |td| { td.path().join("torn.db") },
+    expect: |v: Value| -> Result<()> {
+        assert_eq!(v.to_string(), "[i64:40, i64:2000, i64:0]");
+        Ok(())
+    }
+);
+
+// Recursive types are stored in tree metadata using structural depth
+// back-references from one unrolling, independent of typedef names or
+// unrolling depth.
+run_with_tempdir!(
+    name: db_recursive_type_meta_structural_backref,
+    code: r#"{{
+        type L = [`Cons(i64, L), `Nil];
+        type M = [`Nil, `Cons(i64, M)];
+        type W<'a> = [`Cons('a, W<'a>), `Nil];
+        type L2 = [`Cons(i64, [`Cons(i64, L2), `Nil]), `Nil];
+        type Bad = [`Cons(string, Bad), `Nil];
+        type A = [`A(B), `End];
+        type B = [`B(A), `End];
+        type X = [`A(Y), `End];
+        type Y = [`B(X), `End];
+        type T1 = [`Node([T1, null]), `End];
+        type T2 = [`Node([T2, null]), `End];
+        type Tree1 = [`Leaf(i64), `Branch([Tree1, null], [Tree1, null])];
+        type Tree2 = [`Leaf(i64), `Branch([Tree2, null], [Tree2, null])];
+        type Opt<'a> = ['a, null];
+        type Box<'a> = ['a, `None];
+        let d = db::open("{}")$;
+        seq {{
+            let a: db::Tree<string, L> = db::tree(d, "a")$;
+            let ta = db::get_type(d, "a")$;
+            let bm: Result<db::Tree<string, M>, `DbError(string)> = db::tree(d, "a");
+            let bw: Result<db::Tree<string, W<i64>>, `DbError(string)> = db::tree(d, "a");
+            let b2: Result<db::Tree<string, L2>, `DbError(string)> = db::tree(d, "a");
+            let bad: Result<db::Tree<string, Bad>, `DbError(string)> = db::tree(d, "a");
+            let al: db::Tree<string, Array<L>> = db::tree(d, "al")$;
+            let tal = db::get_type(d, "al")$;
+            let ma: db::Tree<string, A> = db::tree(d, "mut")$;
+            let tmut = db::get_type(d, "mut")$;
+            let mx: Result<db::Tree<string, X>, `DbError(string)> = db::tree(d, "mut");
+            let u1: db::Tree<string, T1> = db::tree(d, "u")$;
+            let tu = db::get_type(d, "u")$;
+            let u2: Result<db::Tree<string, T2>, `DbError(string)> = db::tree(d, "u");
+            let bt1: db::Tree<string, Tree1> = db::tree(d, "bt")$;
+            let bt2: Result<db::Tree<string, Tree2>, `DbError(string)> = db::tree(d, "bt");
+            let o1: db::Tree<string, Opt<Opt<Opt<i64>>>> = db::tree(d, "opt")$;
+            let topt = db::get_type(d, "opt")$;
+            let o2: Result<db::Tree<string, [i64, null]>, `DbError(string)> = db::tree(d, "opt");
+            let bx1: db::Tree<string, Box<Box<Box<i64>>>> = db::tree(d, "box")$;
+            let tbox = db::get_type(d, "box")$;
+            let bx2: Result<db::Tree<string, [i64, `None]>, `DbError(string)> = db::tree(d, "box");
+            (
+                ta,
+                tal,
+                tmut,
+                tu,
+                topt,
+                tbox,
+                [is_err(bm), is_err(bw), is_err(b2), is_err(bad), is_err(mx), is_err(u2), is_err(bt2), is_err(o2), is_err(bx2)]
+            )
+        }}
+    }}"#,
+    setup: |td| { td.path().join("rec_meta.db") },
+    expect: |v: Value| -> Result<()> {
+        assert_eq!(
+            v.to_string(),
+            r#"[["string", "[`Cons(i64, #1), `Nil]"], ["string", "Array<[`Cons(i64, #1), `Nil]>"], ["string", "[`A([`B(#3), `End]), `End]"], ["string", "[`End, `Node([#1, `End, null])]"], ["string", "[i64, null]"], ["string", "[`None, i64]"], [false, false, false, true, false, false, false, false, false]]"#
+        );
+        Ok(())
+    }
+);
