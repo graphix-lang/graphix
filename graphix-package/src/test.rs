@@ -254,6 +254,43 @@ async fn a_replaced_exe_is_kept_as_a_backup() {
     assert_eq!(std::fs::read_to_string(&others[0]).unwrap(), "old");
 }
 
+#[tokio::test]
+async fn replace_exe_keeps_only_the_newest_two_backups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let exe = bin.join("graphix");
+    std::fs::write(&exe, "current").unwrap();
+    let older = [
+        bin.join("graphix-previous-20260101-000001"),
+        bin.join("graphix-previous-20260101-000002"),
+        bin.join("graphix-previous-20260101-000003"),
+    ];
+    for (i, path) in older.iter().enumerate() {
+        std::fs::write(path, format!("old-{i}")).unwrap();
+    }
+    let unrelated = bin.join("graphix-previous-notastamp");
+    std::fs::write(&unrelated, "keep").unwrap();
+    let built = tmp.path().join("built");
+    std::fs::write(&built, "next").unwrap();
+    let mut pm = super::GraphixPM::new("0.0.0").await.unwrap();
+    pm.exe = Some(exe.clone());
+    pm.replace_exe(&built).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "next");
+    assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep");
+    assert!(!older[0].exists());
+    assert!(!older[1].exists());
+    assert!(older[2].exists());
+    let backups: Vec<_> = std::fs::read_dir(&bin)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).and_then(super::backup_stamp).is_some()
+        })
+        .collect();
+    assert_eq!(backups.len(), 2, "{backups:?}");
+}
+
 /// An external package named like a dependency the shell already has is
 /// refused, never written over it.
 #[test]

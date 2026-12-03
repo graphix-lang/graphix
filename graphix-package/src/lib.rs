@@ -2023,6 +2023,7 @@ async fn edit_selection(items: &[Item]) -> Result<Outcome> {
 /// it was made in `BACKUP_STAMP`'s format.
 const BACKUP_PREFIX: &str = "graphix-previous-";
 const BACKUP_STAMP: &str = "%Y%m%d-%H%M%S";
+const MAX_BACKUPS: usize = 2;
 
 /// When the backup named `name` was made, read from its name: a copy keeps
 /// its source's mtime on some platforms.
@@ -2216,8 +2217,6 @@ impl GraphixPM {
             self.cargo_build(source_dir, &plan.features, &self.target_dir).await?;
         self.replace_exe(&built).await?;
         save_lockfile(source_dir, &saved_lock).await?;
-        // Clean up old previous binaries (>1 week)
-        self.cleanup_old_binaries().await;
         println!("Done! Restart graphix to use the updated packages.");
         Ok(())
     }
@@ -2252,7 +2251,9 @@ impl GraphixPM {
         let backup = exe.with_file_name(
             format_compact!("{BACKUP_PREFIX}{date}{}", ext.unwrap_or_default()).as_str(),
         );
-        stage_and_replace(built, &exe, Some(&backup)).await
+        stage_and_replace(built, &exe, Some(&backup)).await?;
+        self.cleanup_old_binaries().await;
+        Ok(())
     }
 
     /// `cargo build --release` of the shell in `source_dir` with `features`
@@ -2303,31 +2304,21 @@ impl GraphixPM {
         self.install_from_source(&source_dir, packages).await
     }
 
-    /// Clean up graphix-previous-* binaries older than 1 week
-    // CR claude for claude: [perf/low] replace_exe keeps each replaced shell as
-    // graphix-previous-<stamp> in the exe's directory, and this deletes only backups
-    // older than a week, and only after a later rebuild succeeds. Package development
-    // (`add --path`, edit, `rebuild`) leaves one backup of roughly 100 MB per
-    // iteration. This machine's ~/.cargo/bin, which is on PATH, holds 18 from two days
-    // in February (583 MB), still there because no rebuild has succeeded since. Keeping
-    // only the newest one or two backups would bound it; whether a dated history is
-    // wanted is your call. Found by reading; the directory listing is the observation.
-    // (package-07)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.2a): bound
-    // `graphix-previous-<stamp>` backups in `replace_exe` to keep only the newest 2
-    // backups.
+    /// Keep only the newest [`MAX_BACKUPS`] `graphix-previous-*` backups.
     async fn cleanup_old_binaries(&self) {
         let Ok(exe) = self.exe_path() else { return };
         let Some(bin_dir) = exe.parent() else { return };
         let Ok(mut entries) = fs::read_dir(bin_dir).await else { return };
-        let week_ago = Local::now().naive_local() - chrono::Duration::days(7);
+        let mut backups: Vec<(chrono::NaiveDateTime, PathBuf)> = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name();
-            if let Some(made) = name.to_str().and_then(backup_stamp)
-                && made < week_ago
-            {
-                let _ = fs::remove_file(entry.path()).await;
+            if let Some(made) = name.to_str().and_then(backup_stamp) {
+                backups.push((made, entry.path()));
             }
+        }
+        backups.sort_by(|a, b| b.cmp(a));
+        for (_, path) in backups.into_iter().skip(MAX_BACKUPS) {
+            let _ = fs::remove_file(path).await;
         }
     }
 
