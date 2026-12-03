@@ -469,6 +469,82 @@ impl<'a> Walk<'a> {
         }
         members.iter().try_for_each(|(_, written)| self.walk(written))
     }
+
+    /// The first `decimal` or `duration` reachable in values written from `t`
+    /// (skipping abstract representations with a custom `Cast::to_value`).
+    fn unsupported_toml_leaf(&mut self, t: &Type) -> Option<Typ> {
+        if let Some(addr) = match t {
+            Type::TVar(tv) => Some(tv.cell_addr()),
+            Type::Tuple(_)
+            | Type::Struct(_)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Set(_) => super::node_addr(t),
+            Type::Variant(_, ts, _) if !ts.is_empty() => super::node_addr(t),
+            _ => None,
+        } && !self.walked.insert((addr, false))
+        {
+            return None;
+        }
+        crate::stack::ensure_sufficient(|| match t {
+            Type::TVar(tv) => tv.binding().and_then(|b| self.unsupported_toml_leaf(&b)),
+            Type::App(c, a) => {
+                Type::app_filled(c, a).and_then(|b| self.unsupported_toml_leaf(&b))
+            }
+            Type::Ref(tr) => {
+                let (def, body) = self.expand(t)?;
+                if !self.seen.insert((Named::Def(def), false, tr.params.clone())) {
+                    return None;
+                }
+                let r = self.unsupported_toml_leaf(&body);
+                self.built.push(body);
+                r
+            }
+            Type::Primitive(p) => {
+                if p.contains(Typ::Decimal) {
+                    Some(Typ::Decimal)
+                } else if p.contains(Typ::Duration) {
+                    Some(Typ::Duration)
+                } else {
+                    None
+                }
+            }
+            Type::Set(ms) => ms.iter().find_map(|m| self.unsupported_toml_leaf(m)),
+            Type::Array(e) | Type::List(e) => self.unsupported_toml_leaf(e),
+            Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                ts.iter().find_map(|t| self.unsupported_toml_leaf(t))
+            }
+            Type::Struct(fs) => {
+                fs.iter().find_map(|(_, t, _)| self.unsupported_toml_leaf(t))
+            }
+            Type::Map(m) => self
+                .unsupported_toml_leaf(&m.key)
+                .or_else(|| self.unsupported_toml_leaf(&m.value)),
+            Type::Abstract { id, params } => {
+                let Some(rep) = self.env.abstract_reps.get(id) else { return None };
+                if *id != AbstractId::transparent()
+                    && !self.env.written_as_representation_type(*id, params)
+                {
+                    return None;
+                }
+                if !self.seen.insert((Named::Abstract(*id), false, params.clone())) {
+                    return None;
+                }
+                let body = rep.instantiate_with(params);
+                let r = self.unsupported_toml_leaf(&body);
+                self.built.push(body);
+                r
+            }
+            Type::Any
+            | Type::Bottom
+            | Type::Error(_)
+            | Type::Fn(_)
+            | Type::ByRef(..)
+            | Type::Hole
+            | Type::Bound(_) => None,
+        })
+    }
 }
 
 impl Type {
@@ -480,35 +556,48 @@ impl Type {
         Walk::new(env).walk(self).err()
     }
 
-    /// The map at this type's root, past names, variables and a union's
-    /// members, that a TOML writer writes as the array of its `[key,
-    /// value]` pairs (its key type is known and is not `string`), which a
-    /// TOML document, a table, cannot be.
-    // CR claude for claude: [structure/low] TomlData's static rule that a TOML document
-    // is a table covers only one non-table root: a map whose key type is known and is
-    // not string. An i64, an array, a tuple or an Array<(string, T)> root is no table
-    // either. Yet `toml::write_str(1)` and `toml::write_str([1])` pass the check and
-    // answer TomlErr("unsupported i64 type") / ("unsupported array type") at run time,
-    // while a Map<i64, string> root is refused by the check. Generalize this walk to
-    // refuse every root member whose head is known and is not a struct, a string-keyed
-    // map or an abstract type, leaving Any and variables to the run, with the same "put
-    // it in a struct's field" remedy. probe:
-    // design/review-2026-11-16/repro/book-modules-udt-toml-root-only-maps.sh
-    // (book-modules-udt-13)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q11.1a): generalize `TomlData`
-    // root check to reject non-table roots (anything other than struct, string-keyed
-    // map, abstract, `Any`, or open var) plus `decimal`/`duration` on writes.
-    pub fn toml_root_pairs(&self, env: &Env) -> Option<Type> {
-        let walk = Walk::new(env);
+    /// Why a TOML writer refuses this type: a root member that cannot be a
+    /// TOML table (anything whose head is known and is not a struct, a
+    /// string-keyed map, an abstract type, `Any`, or an open variable), or a
+    /// `decimal` or `duration` anywhere inside the written value.
+    pub fn toml_write_refusal(&self, env: &Env) -> Option<CompactString> {
+        let mut walk = Walk::new(env);
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
         walk.members(self, &mut members, &mut vec![]);
-        members.into_iter().find_map(|(head, written)| match &head {
-            Type::Map(m) => match walk.head(&m.key)? {
-                Type::Primitive(p) if p == Typ::String => None,
-                _ => Some(written),
-            },
+        for (head, written) in members {
+            match &head {
+                Type::Struct(_)
+                | Type::Abstract { .. }
+                | Type::Any
+                | Type::Bottom
+                | Type::TVar(_)
+                | Type::Ref(_)
+                | Type::App(..)
+                | Type::Hole
+                | Type::Bound(_) => (),
+                Type::Map(m) => match walk.head(&m.key) {
+                    None => (),
+                    Some(Type::Primitive(p)) if p == Typ::String => (),
+                    Some(_) => return Some(toml_root_refusal(Some(&written))),
+                },
+                _ => {
+                    return Some(format_compact!(
+                        "a TOML document is a table, and {} cannot be one: \
+                         put it in a struct's field",
+                        written.resolve_tvars()
+                    ));
+                }
+            }
+        }
+        match walk.unsupported_toml_leaf(self) {
+            Some(Typ::Decimal) => Some(CompactString::const_new(
+                "TOML cannot represent decimal: convert it to string or f64",
+            )),
+            Some(Typ::Duration) => Some(CompactString::const_new(
+                "TOML cannot represent duration: convert it to a number or string",
+            )),
             _ => None,
-        })
+        }
     }
 }
 
@@ -608,19 +697,37 @@ mod test {
         assert!(named(&r, "[`A(R), `A(T)]"));
     }
 
-    // A map at a TOML document's root is a table only under string keys.
+    // A TOML document's root must be a table (struct, string-keyed map, or
+    // abstract; Any and open vars are left to run time), and TOML writes
+    // refuse decimal and duration anywhere in the type.
     #[test]
-    fn a_map_written_as_pairs_is_no_document() {
-        let pairs = |defs: &[(&str, &str)], t: &str| {
+    fn toml_write_refuses_non_table_roots_and_unsupported_leaves() {
+        let why = |defs: &[(&str, &str)], t: &str| {
             let (env, t) = typed(defs, t);
-            t.toml_root_pairs(&env).map(|m| m.to_string())
+            t.toml_write_refusal(&env).map(|m| m.to_string())
         };
-        assert_eq!(pairs(&[], "Map<i64, string>").as_deref(), Some("Map<i64, string>"));
-        assert_eq!(pairs(&[], "[Map<[`A, `B], i64>, null]").is_some(), true);
-        assert_eq!(pairs(&[("M", "Map<i64, i64>")], "M").as_deref(), Some("M"));
-        assert_eq!(pairs(&[("K", "string")], "Map<K, i64>"), None);
-        assert_eq!(pairs(&[], "Map<string, i64>"), None);
-        assert_eq!(pairs(&[], "{m: Map<i64, i64>}"), None);
+        assert!(why(&[], "Map<i64, string>").unwrap().contains("Map<i64, string>"));
+        assert!(why(&[], "[Map<[`A, `B], i64>, null]").is_some());
+        assert!(why(&[("M", "Map<i64, i64>")], "M").unwrap().contains("M, a map"));
+        assert!(why(&[], "i64").unwrap().contains("put it in a struct's field"));
+        assert!(why(&[], "null").unwrap().contains("put it in a struct's field"));
+        assert!(why(&[], "Array<i64>").unwrap().contains("put it in a struct's field"));
+        assert!(why(&[], "(i64, i64)").unwrap().contains("put it in a struct's field"));
+        assert!(why(&[], "`Tag").unwrap().contains("put it in a struct's field"));
+        assert!(
+            why(&[], "Array<(string, i64)>")
+                .unwrap()
+                .contains("put it in a struct's field")
+        );
+        assert!(why(&[], "{d: decimal}").unwrap().contains("decimal"));
+        assert!(why(&[], "{t: duration}").unwrap().contains("duration"));
+        assert!(why(&[], "{xs: Array<decimal>}").unwrap().contains("decimal"));
+        assert!(why(&[], "{t: [duration, null]}").unwrap().contains("duration"));
+        assert_eq!(why(&[("K", "string")], "Map<K, i64>"), None);
+        assert_eq!(why(&[], "Map<string, i64>"), None);
+        assert_eq!(why(&[], "{m: Map<i64, i64>}"), None);
+        assert_eq!(why(&[], "Any"), None);
+        assert_eq!(why(&[], "'a"), None);
     }
 
     // A union's members past the unions its names hold expand each name

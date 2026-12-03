@@ -92,12 +92,19 @@ run!(toml_invalid, r#"{
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
 
-run!(toml_null_err, r#"{
-    let r = toml::write_str(null);
-    is_err(r)
+run!(
+    toml_null_err,
+    r#"toml::write_str(null)"#,
+    refused("TomlData refuses null: a TOML document is a table, and null cannot be one: put it in a struct's field");
+    FuseExpect::None
+);
+
+run!(toml_untyped_null_err, r#"{
+    let v: Any = null;
+    is_err(toml::write_str(v))
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::Jit);
+}; FuseExpect::None);
 
 // A map's null value is data TOML cannot hold: refused, never dropped.
 run!(toml_map_null_err, r#"{
@@ -127,12 +134,23 @@ run!(toml_map_round_trips, r#"{
     matches!(v, Ok(Value::String(s)) if &**s == "1.0")
 }; FuseExpect::Jit);
 
-// An array of pairs is no table, in any order: toml refuses it by its type.
+// An array of pairs is no table, in any order: toml refuses it statically by
+// its type, and at run time when hidden behind Any.
 run!(
     toml_refuses_pairs_by_type,
     r#"{
     let sorted: Array<(string, i64)> = [("a", 1), ("b", 2)];
-    let unsorted: Array<(string, i64)> = [("b", 1), ("a", 2)];
+    toml::write_str(sorted)
+}"#,
+    refused("TomlData refuses Array<(string, i64)>: a TOML document is a table, and Array<(string, i64)> cannot be one: put it in a struct's field");
+    FuseExpect::None
+);
+
+run!(
+    toml_refuses_untyped_pairs_at_runtime,
+    r#"{
+    let sorted: Any = [("a", 1), ("b", 2)];
+    let unsorted: Any = [("b", 1), ("a", 2)];
     (is_err(toml::write_str(sorted)), is_err(toml::write_str(unsorted)), toml::write_str({a: 1})$)
 }"#,
     |v: Result<&Value>| match v {
@@ -144,6 +162,79 @@ run!(
         }
         _ => false,
     }
+);
+
+run!(
+    toml_write_refuses_scalar_root_statically,
+    r#"toml::write_str(42)"#,
+    refused("TomlData refuses i64: a TOML document is a table, and i64 cannot be one: put it in a struct's field");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_refuses_array_root_statically,
+    r#"toml::write_str([1, 2])"#,
+    refused("TomlData refuses Array<i64>: a TOML document is a table, and Array<i64> cannot be one: put it in a struct's field");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_refuses_tuple_root_statically,
+    r#"toml::write_str((1, 2))"#,
+    refused("TomlData refuses (i64, i64): a TOML document is a table, and (i64, i64) cannot be one: put it in a struct's field");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_refuses_variant_root_statically,
+    r#"toml::write_str(`Tag)"#,
+    refused("TomlData refuses `Tag: a TOML document is a table, and `Tag cannot be one: put it in a struct's field");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_refuses_decimal_statically,
+    r#"toml::write_str({d: decimal:1.5})"#,
+    refused("TomlData refuses { d: decimal }: TOML cannot represent decimal");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_refuses_duration_statically,
+    r#"toml::write_str({t: duration:1.s})"#,
+    refused("TomlData refuses { t: duration }: TOML cannot represent duration");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_refuses_default_cast_abstract_holding_decimal,
+    r#"{
+    type Price = Abstract<decimal>;
+    impl Cast for Price {};
+    toml::write_str({p: Price(decimal:1.5)})
+}"#,
+    refused("TOML cannot represent decimal");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_accepts_abstract_root_and_custom_to_value_decimal,
+    r#"{
+    type Port = Abstract<u16>;
+    impl Cast for Port {};
+    type Price = Abstract<decimal>;
+    impl Cast for Price {
+        let to_value = |p: Price| "[p.0]";
+        let from_value = |v| select cast<decimal>(v) { error as e => e, d => Price(d) }
+    };
+    let a = toml::write_str(Port(u16:80))$;
+    let b = toml::write_str({p: Price(decimal:1.5)})$;
+    let r: Result<{d: decimal, t: duration}, [`TomlError(string), `InvalidCast(string)]> =
+        toml::read("d = 1.5\nt = 2.0");
+    (a, b, r$.d == decimal:1.5, r$.t == duration:2.s)
+}"#,
+    prints(r#"["Port = 80\n", "[p]\nPrice = \"1.5\"\n", true, true]"#);
+    FuseExpect::Jit
 );
 
 // A map whose key type is not string writes as its pairs, which a

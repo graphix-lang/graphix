@@ -15,7 +15,6 @@ use crate::{
         cast::numbers_ordered,
         cell_hash, node_addr, node_hash,
         setops::{strictly_identical, union_identical},
-        toml_root_refusal,
         tvar::{AtLevel, Level, ShortName, TaskId, bind_epoch},
         variance,
     },
@@ -6241,38 +6240,6 @@ impl Solving {
         Ok(())
     }
 
-    // CR claude for claude: [bug/medium] The rule that a TOML document
-    // is a table is enforced here for one root shape only: a map
-    // written as pairs. A scalar, array, tuple, variant or null root
-    // passes the check and then fails every write with toml's bare
-    // "unsupported i64 type". TomlData also admits decimal and
-    // duration, which leaf_to_toml refuses for every value (the book
-    // states all of these as refused). Fix: turn Type::toml_root_pairs
-    // into the root member that cannot be a table (anything but a
-    // struct, a string-keyed map, an abstract value or Any), and refuse
-    // decimal and duration in a TOML walk, naming the change as
-    // toml_root_refusal does. probe:
-    // design/review-2026-11-16/repro/small-pkgs-toml-root-check.sh
-    // (small-pkgs-04)
-    // 2026-11-19 claude: On bounds-spike the old settle drain's site_bounds,
-    // where this sat, is deleted with the old check (every module ran the same
-    // with the drain off); predicates on a fixed cell are the solver's judge,
-    // where this moved. Re-probe under the new check before closing.
-    // 2026-12-02 claude: Readdressed to eric: companion to `book-modules-udt-13`
-    // (`for eric`, `typ/textdata.rs:487`). Three existing tests in
-    // `stdlib/graphix-tests/src/lib_tests/toml.rs` (`toml_invalid`, `toml_null_err`,
-    // `toml_refuses_pairs_by_type`) explicitly expect non-table roots (`i64`, `null`,
-    // `Array<(string, i64)>`) to typecheck and return runtime `TomlError`, and
-    // `toml::read` can cast numbers into `decimal`/`duration`. Options: (A) reject
-    // non-table roots on `write_str`/`write_bytes` (or all `TomlData`) plus
-    // `decimal`/`duration` statically and update those 3 tests, or (B) keep them as
-    // runtime `TomlError`s alongside `null` in arrays/maps. Recommend (A) for writes
-    // (`Data + TomlData`) while keeping `toml::read` tolerant if desired, or (B) if
-    // the 3 existing runtime-error tests are the intended contract.
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q11.1a): reject non-table roots
-    // and `decimal`/`duration` statically on `TomlData` writes and update the 3
-    // runtime-error tests in `lib_tests/toml.rs`.
-
     /// Whether something is asked of the type of `v`: it flows into a
     /// type, or into a cell that is not its own twin at a shallower level
     /// ([`Self::extrude`]). A twin is `v` seen from there, asked what `v`
@@ -6480,9 +6447,8 @@ impl Solving {
                     let written = bounds.contains(&Type::Bound(Bound::Data));
                     if *b == Bound::TomlData
                         && written
-                        && let Some(m) = t.toml_root_pairs(env)
+                        && let Some(why) = t.toml_write_refusal(env)
                     {
-                        let why = toml_root_refusal(Some(&m));
                         bail!("{} refuses {t}: {why}", named(p))
                     }
                 }
