@@ -309,9 +309,11 @@ cannot happen: the build runs the check first. Every committed reject
 pin passes through it in `regress`.
 
 **Sessions (the image axis).** Besides the engine pair (the `nocache`
-runs), `check` runs each engine three ways: `nocache` (compiled, no
-image machinery), `cold` (compiled and written to a program image) and
-`warm` (restored from the image the cold run wrote). The pairs `nocache`/`cold` and
+runs), `check` runs each serial engine (`interp`, `jit`) three ways: `nocache`
+(compiled, no image machinery), `cold` (compiled and written to a program
+image) and `warm` (restored from the image the cold run wrote); when forking is
+enabled, `jit/par/warm` also restores from `jit`'s cold image and compares
+against `jit/par/nocache`. The pairs `nocache`/`cold` and
 `cold`/`warm` compare at the program's tier; a cold run that compiled
 but wrote no image makes the warm outcome the write's failure, so a
 codec gap is a finding (`Pair::Cold`/`Pair::Warm`); a run whose JIT could
@@ -378,7 +380,13 @@ Every campaign (`fuzz`, `generate`, `soak`) is one engine,
 `run_aggregator`: it issues WORK ORDERS (`gen-batch`: a source, a seed,
 a count, a ring sample) to children that generate their subjects and
 check them against one warmed runtime pair, reporting a verdict line per
-subject and the text only of a suspect or a ring-novel shape. A suspect
+subject and the text only of a suspect or a ring-novel shape. For `fuzz`,
+the child pre-screens mutants with `--check` on one persistent check runtime
+and keeps drawing (up to `16 * count` attempts) until `count` typechecking
+mutants fill the batch, reporting each attempt by index so crash replay
+isolates the exact failing mutant; `typemorph` likewise reuses one
+registration-warmed check runtime across its batch (recycling it only on a
+hang). A suspect
 is derived alone in a `check-one` child; orders and derivations share
 the pool's slots. An order child that dies, or ends without its last
 line (a subject's `sys::exit` ends it with any status), has its subjects

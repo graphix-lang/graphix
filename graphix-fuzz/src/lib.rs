@@ -452,6 +452,56 @@ pub async fn check_only(code: &str, timeout: Duration) -> Result<(), String> {
     res
 }
 
+/// Outcome of a `--check`-only probe on a reusable runtime.
+enum CheckOnly {
+    Accept,
+    Refused,
+    Panicked,
+    Timeout,
+}
+
+/// [`check_only`] on a reusable runtime: starts `rt` lazily and recycles it
+/// only if a check times out.
+async fn check_only_with(
+    rt: &mut Option<TestCtx>,
+    code: &str,
+    timeout: Duration,
+) -> Result<CheckOnly, String> {
+    let subj = match Subject::parse(code, "test") {
+        Ok(s) => s,
+        Err(_) => return Ok(CheckOnly::Refused),
+    };
+    if rt.is_none() {
+        *rt = Some(tm_runtime().await?);
+    }
+    let ctx = rt.as_ref().unwrap();
+    let resolver = VfsResolver::new(subj.table.clone());
+    let text = graphix_compiler::expr::Load::Text(ArcStr::from(subj.compile_text()));
+    match tokio::time::timeout(
+        timeout,
+        ctx.rt.check_with_resolvers(text, vec![resolver.into()], None),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(CheckOnly::Accept),
+        Ok(Err(e)) => {
+            if format!("{e:?}").contains("the check panicked:") {
+                Ok(CheckOnly::Panicked)
+            } else {
+                Ok(CheckOnly::Refused)
+            }
+        }
+        Err(_) => {
+            if let Some(old) = rt.take() {
+                old.rt.abort();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), old.shutdown()).await;
+            }
+            Ok(CheckOnly::Timeout)
+        }
+    }
+}
+
 /// A compile-only measurement. `Rejected` is the compiler's verdict on
 /// the program, still carrying the stats of whatever did compile;
 /// `Failed` is the measurement failing (init, wedged compile), from
@@ -1487,6 +1537,77 @@ async fn cold_warm_with(
     (cold, warm)
 }
 
+/// Write a program image once under `mode` and restore it for `mode` (when
+/// `warm`) and/or `Mode::JitPar` (when `par_warm`).
+async fn cold_warm_sessions(
+    code: &str,
+    mode: Mode,
+    route: Route,
+    warm: bool,
+    par_warm: bool,
+    timeout: Duration,
+    opts: RunOpts,
+) -> Vec<(Run, Outcome)> {
+    let c = Run { mode, route, session: Session::Cold };
+    log_run("RUN", c);
+    let (cold, image) =
+        run_session(code, mode, route, SessionImage::Write, timeout, opts).await;
+    log_run("DONE", c);
+    let no_jit = matches!(image, Err(NoImage::NoJit));
+    let restorable = restorable(&cold, image);
+    let w = Run { mode, route, session: Session::Warm };
+    let pw = Run { mode: Mode::JitPar, route, session: Session::Warm };
+    let run_warm = |r: Run, img: SessionImage| async move {
+        log_run("RUN", r);
+        let o = run_session(code, r.mode, r.route, img, timeout, opts).await.0;
+        log_run("DONE", r);
+        o
+    };
+    let mut out = Vec::with_capacity(3);
+    if warm {
+        out.push((c, cold));
+    }
+    match restorable {
+        Ok(bytes) => match (warm, par_warm) {
+            (true, true) if serial_runs() => {
+                let wo = run_warm(w, SessionImage::Read(bytes.clone())).await;
+                let pwo = run_warm(pw, SessionImage::Read(bytes)).await;
+                out.push((w, wo));
+                out.push((pw, pwo));
+            }
+            (true, true) => {
+                let (wo, pwo) = tokio::join!(
+                    run_warm(w, SessionImage::Read(bytes.clone())),
+                    run_warm(pw, SessionImage::Read(bytes)),
+                );
+                out.push((w, wo));
+                out.push((pw, pwo));
+            }
+            (true, false) => {
+                out.push((w, run_warm(w, SessionImage::Read(bytes)).await));
+            }
+            (false, true) => {
+                out.push((pw, run_warm(pw, SessionImage::Read(bytes)).await));
+            }
+            (false, false) => {}
+        },
+        Err(fallback) => {
+            if warm {
+                out.push((w, fallback.clone()));
+            }
+            if par_warm {
+                let pwo = if no_jit {
+                    run_warm(pw, SessionImage::None).await
+                } else {
+                    fallback
+                };
+                out.push((pw, pwo));
+            }
+        }
+    }
+    out
+}
+
 /// The image a cold run leaves its warm run, else the warm outcome. The
 /// runtime writes the image at its construction, so only a program whose
 /// compile failed or outlived the deadline has none to restore; any other
@@ -2011,6 +2132,9 @@ impl Run {
     /// `None` for the root unpruned serial node-walk.
     fn reference(self) -> Option<Self> {
         Some(match self.session {
+            Session::Warm if self.mode == Mode::JitPar => {
+                Run::plain(self.mode, self.route)
+            }
             Session::Warm => Run { session: Session::Cold, ..self },
             Session::Cold | Session::Watched => Run { session: Session::NoCache, ..self },
             Session::NoCache => match (self.mode, self.route) {
@@ -2059,6 +2183,12 @@ impl Pair {
                     session_label(m, r, Session::Cold),
                 );
             }
+            Pair::Warm(Mode::JitPar, r) => {
+                return (
+                    session_label(Mode::JitPar, r, Session::NoCache),
+                    session_label(Mode::JitPar, r, Session::Warm),
+                );
+            }
             Pair::Warm(m, r) => {
                 return (
                     session_label(m, r, Session::Cold),
@@ -2085,6 +2215,9 @@ impl Pair {
             Pair::Prune => (Run::plain(Mode::Unpruned, i), Run::plain(Mode::Interp, i)),
             Pair::Watched(m) => (Run::plain(m, i), session(m, i, Session::Watched)),
             Pair::Cold(m, r) => (Run::plain(m, r), session(m, r, Session::Cold)),
+            Pair::Warm(Mode::JitPar, r) => {
+                (Run::plain(Mode::JitPar, r), session(Mode::JitPar, r, Session::Warm))
+            }
             Pair::Warm(m, r) => {
                 (session(m, r, Session::Cold), session(m, r, Session::Warm))
             }
@@ -2127,11 +2260,15 @@ fn comparisons(code: &str, sessions: bool) -> Vec<Pair> {
     }
     if sessions {
         // the forked JIT too: a warm start under forked evaluation is the
-        // shell's default, and its Par pair ties it to the serial runs
-        let forked = par_enabled().then_some(Mode::JitPar);
+        // shell's default; it restores from the serial JIT's image, since
+        // JIT and JitPar encode identical images, and its Par pair ties it
+        // to the serial runs
         for &route in session_routes(code) {
-            for mode in [Mode::Interp, Mode::Jit].into_iter().chain(forked) {
+            for mode in [Mode::Interp, Mode::Jit] {
                 out.extend([Pair::Cold(mode, route), Pair::Warm(mode, route)]);
+            }
+            if par_enabled() {
+                out.push(Pair::Warm(Mode::JitPar, route));
             }
         }
     }
@@ -2144,11 +2281,11 @@ fn comparisons(code: &str, sessions: bool) -> Vec<Pair> {
 }
 
 /// A run of `code`, or a session's cold and warm runs, which are one
-/// job since the warm one restores what the cold one wrote.
+/// job since the warm runs restore what the cold one wrote.
 #[derive(Clone, Copy)]
 enum Job {
     Plain(Run),
-    Sessions(Mode, Route),
+    Sessions { mode: Mode, route: Route, warm: bool, par_warm: bool },
 }
 
 async fn do_job(
@@ -2167,15 +2304,8 @@ async fn do_job(
             log_run("DONE", r);
             vec![(r, o)]
         }
-        Job::Sessions(mode, route) => {
-            let run = |session| Run { mode, route, session };
-            let (c, w) = (run(Session::Cold), run(Session::Warm));
-            log_run("RUN", c);
-            log_run("RUN", w);
-            let (cold, warm) = cold_warm_with(code, mode, route, timeout, opts).await;
-            log_run("DONE", c);
-            log_run("DONE", w);
-            vec![(c, cold), (w, warm)]
+        Job::Sessions { mode, route, warm, par_warm } => {
+            cold_warm_sessions(code, mode, route, warm, par_warm, timeout, opts).await
         }
     }
 }
@@ -2240,6 +2370,46 @@ async fn run_one_inner(code: &str, run: Run, budget: Duration) -> Outcome {
             run_session(code, run.mode, run.route, SessionImage::Write, budget, opts)
                 .await
                 .0
+        }
+        Session::Warm if run.mode == Mode::JitPar => {
+            let opts = RunOpts::default();
+            let (cold, image) = run_session(
+                code,
+                Mode::Jit,
+                run.route,
+                SessionImage::Write,
+                budget,
+                opts,
+            )
+            .await;
+            let no_jit = matches!(image, Err(NoImage::NoJit));
+            match restorable(&cold, image) {
+                Ok(bytes) => {
+                    run_session(
+                        code,
+                        Mode::JitPar,
+                        run.route,
+                        SessionImage::Read(bytes),
+                        budget,
+                        opts,
+                    )
+                    .await
+                    .0
+                }
+                Err(_) if no_jit => {
+                    run_session(
+                        code,
+                        Mode::JitPar,
+                        run.route,
+                        SessionImage::None,
+                        budget,
+                        opts,
+                    )
+                    .await
+                    .0
+                }
+                Err(warm) => warm,
+            }
         }
         Session::Warm => cold_warm(code, run.mode, run.route, budget).await.1,
     }
@@ -2311,7 +2481,18 @@ impl<'a> Oracle<'a> {
     async fn remake(&mut self, run: Run, budget: Duration) {
         let job = match run.session {
             Session::NoCache | Session::Watched => Job::Plain(run),
-            Session::Cold | Session::Warm => Job::Sessions(run.mode, run.route),
+            Session::Warm if run.mode == Mode::JitPar => Job::Sessions {
+                mode: Mode::Jit,
+                route: run.route,
+                warm: false,
+                par_warm: true,
+            },
+            Session::Cold | Session::Warm => Job::Sessions {
+                mode: run.mode,
+                route: run.route,
+                warm: true,
+                par_warm: false,
+            },
         };
         for (r, o) in do_job(self.code, job, budget, self.opts()).await {
             if let Some((_, x)) = self.runs.iter_mut().find(|(x, _)| *x == r) {
@@ -2335,9 +2516,11 @@ impl<'a> Oracle<'a> {
             Session::Cold => SessionImage::Write,
             Session::Warm => {
                 let opts = self.opts();
+                let cold_mode =
+                    if run.mode == Mode::JitPar { Mode::Jit } else { run.mode };
                 let (cold, image) = run_session(
                     self.code,
-                    run.mode,
+                    cold_mode,
                     run.route,
                     SessionImage::Write,
                     budget,
@@ -2362,17 +2545,52 @@ impl<'a> Oracle<'a> {
                 if self.runs.iter().any(|(x, _)| *x == r) {
                     continue;
                 }
-                let job = match r.session {
-                    Session::NoCache | Session::Watched => Job::Plain(r),
-                    Session::Cold | Session::Warm => Job::Sessions(r.mode, r.route),
-                };
-                let same = |j: &Job| match (j, &job) {
-                    (Job::Plain(x), Job::Plain(y)) => x == y,
-                    (Job::Sessions(m, r), Job::Sessions(n, q)) => m == n && r == q,
-                    _ => false,
-                };
-                if !jobs.iter().any(same) {
-                    jobs.push(job);
+                match r.session {
+                    Session::NoCache | Session::Watched => {
+                        if !jobs.iter().any(|j| matches!(j, Job::Plain(x) if *x == r)) {
+                            jobs.push(Job::Plain(r));
+                        }
+                    }
+                    Session::Warm if r.mode == Mode::JitPar => {
+                        if let Some(Job::Sessions { par_warm, .. }) =
+                            jobs.iter_mut().find(|j| {
+                                matches!(
+                                    j,
+                                    Job::Sessions { mode: Mode::Jit, route, .. }
+                                        if *route == r.route
+                                )
+                            })
+                        {
+                            *par_warm = true;
+                        } else {
+                            jobs.push(Job::Sessions {
+                                mode: Mode::Jit,
+                                route: r.route,
+                                warm: false,
+                                par_warm: true,
+                            });
+                        }
+                    }
+                    Session::Cold | Session::Warm => {
+                        if let Some(Job::Sessions { warm, .. }) =
+                            jobs.iter_mut().find(|j| {
+                                matches!(
+                                    j,
+                                    Job::Sessions { mode, route, .. }
+                                        if *mode == r.mode && *route == r.route
+                                )
+                            })
+                        {
+                            *warm = true;
+                        } else {
+                            jobs.push(Job::Sessions {
+                                mode: r.mode,
+                                route: r.route,
+                                warm: true,
+                                par_warm: false,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -2427,6 +2645,13 @@ impl<'a> Oracle<'a> {
     /// elaboration refused what the check passed. A compile verdict owes
     /// nothing to values, so an excluded program is checked too.
     async fn check_pair(&self) -> Option<Divergence> {
+        self.check_pair_with(None).await
+    }
+
+    async fn check_pair_with(
+        &self,
+        check_rt: Option<&mut Option<TestCtx>>,
+    ) -> Option<Divergence> {
         let (a, b) = Pair::Engine.runs()?;
         let (Outcome::CompileErr(_), jit @ Outcome::CompileErr(e)) =
             (self.get(a), self.get(b))
@@ -2439,11 +2664,19 @@ impl<'a> Oracle<'a> {
         if run_log() {
             eprintln!("RUN CHECK");
         }
-        let r = check_only(self.code, self.timeout).await;
+        let accepted = match check_rt {
+            Some(rt) => matches!(
+                check_only_with(rt, self.code, self.timeout).await,
+                Ok(CheckOnly::Accept)
+            ),
+            None => check_only(self.code, self.timeout).await.is_ok(),
+        };
         if run_log() {
             eprintln!("DONE CHECK");
         }
-        r.ok()?;
+        if !accepted {
+            return None;
+        }
         Some(Divergence {
             code: self.code.to_string(),
             reference: Outcome::Checked,
@@ -2883,29 +3116,41 @@ pub async fn run_batch(
     timeout: Duration,
     mut report: impl FnMut(usize, BatchVerdict),
 ) {
+    let mut check_rt = None;
     for (i, code) in progs.iter().enumerate() {
         let verdict = match Subject::parse(code, "test") {
-            Ok(s) => first_pass(code, s.tier, sessions_sampled(i), timeout).await,
+            Ok(s) => {
+                first_pass_with(code, s.tier, sessions_sampled(i), timeout, &mut check_rt)
+                    .await
+            }
             Err(_) => BatchVerdict::Other,
         };
         report(i, verdict);
+    }
+    if let Some(ctx) = check_rt {
+        let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
     }
 }
 
 /// [`check_verdict`] without its ladder: an agreement only when every
 /// comparison agrees at once and no run timed out or failed; anything
 /// else goes back through the individual path, which confirms it.
-async fn first_pass(
+async fn first_pass_with(
     code: &str,
     tier: OracleTier,
     sessions: bool,
     timeout: Duration,
+    check_rt: &mut Option<TestCtx>,
 ) -> BatchVerdict {
     let pairs = comparisons(code, sessions);
     let mut o = Oracle::new(code, tier, timeout, None);
     o.make(&[Pair::Engine]).await;
-    if o.check_pair().await.is_some() {
+    if o.check_pair_with(Some(check_rt)).await.is_some() {
         return BatchVerdict::Other;
+    }
+    let (a, b) = Pair::Engine.runs().expect("a comparison");
+    if matches!((o.get(a), o.get(b)), (Outcome::CompileErr(_), Outcome::CompileErr(_))) {
+        return BatchVerdict::Refused;
     }
     let suspect = |o: &Outcome| {
         matches!(
@@ -2928,7 +3173,6 @@ async fn first_pass(
     if o.runs.iter().any(|(_, x)| suspect(x)) {
         return BatchVerdict::Other;
     }
-    let (a, b) = Pair::Engine.runs().expect("a comparison");
     match (o.get(a), o.get(b)) {
         // the ring-admission bar, as the individual path's
         (Outcome::Trace(_), Outcome::Trace(_))
@@ -3112,6 +3356,15 @@ fn mutant(
     seeds[rng.below(seeds.len())].to_string()
 }
 
+/// Cap on mutant attempts per accepted subject in a `SourceKind::Fuzz` batch,
+/// so a batch fills with typechecking subjects without spinning unboundedly
+/// if acceptance drops.
+const FUZZ_ATTEMPT_MULTIPLIER: usize = 16;
+
+fn fuzz_max_attempts(count: usize) -> usize {
+    count.saturating_mul(FUZZ_ATTEMPT_MULTIPLIER).max(count)
+}
+
 /// The `gen-batch` child body: generate the order's subjects, run them
 /// against one warmed runtime pair, and report back only what the
 /// parent cannot compute for itself: a verdict line per subject, and
@@ -3122,16 +3375,69 @@ pub async fn run_work_order(
     out: &mut impl std::io::Write,
 ) {
     let mut next = order.generator();
-    let progs: Vec<String> = (0..order.count).map(|_| next()).collect();
     if order.kind == SourceKind::Typemorph {
+        let progs: Vec<String> = (0..order.count).map(|_| next()).collect();
         return typemorph_work_order(&progs, timeout, out).await;
     }
-    // ring admission is computed here, where the program is parsed; only
-    // mutants breed
-    let novel: Vec<Option<(u64, usize, bool)>> = match order.kind {
-        SourceKind::Fuzz => progs.iter().map(|p| mutate::shape_stats(p)).collect(),
-        _ => vec![None; progs.len()],
-    };
+    if order.kind == SourceKind::Fuzz {
+        let mut check_rt = None;
+        let max_attempts = fuzz_max_attempts(order.count);
+        let mut accepted = 0usize;
+        for attempt in 0..max_attempts {
+            if accepted >= order.count {
+                break;
+            }
+            let prog = next();
+            let v = match check_only_with(&mut check_rt, &prog, timeout).await {
+                Ok(CheckOnly::Refused) => BatchVerdict::Refused,
+                Ok(CheckOnly::Panicked | CheckOnly::Timeout) | Err(_) => {
+                    accepted += 1;
+                    BatchVerdict::Other
+                }
+                Ok(CheckOnly::Accept) => {
+                    let i = accepted;
+                    accepted += 1;
+                    match Subject::parse(&prog, "test") {
+                        Ok(s) => {
+                            first_pass_with(
+                                &prog,
+                                s.tier,
+                                sessions_sampled(i),
+                                timeout,
+                                &mut check_rt,
+                            )
+                            .await
+                        }
+                        Err(_) => BatchVerdict::Other,
+                    }
+                }
+            };
+            let tag = match v {
+                BatchVerdict::Ran => "R",
+                BatchVerdict::Refused => "J",
+                BatchVerdict::Agree => "A",
+                BatchVerdict::Other => "O",
+            };
+            let _ = writeln!(out, "V {attempt} {tag}");
+            if v == BatchVerdict::Other {
+                write_program(out, "P", attempt, &prog);
+            } else if v == BatchVerdict::Ran
+                && let Some((sig, nodes, ok)) = mutate::shape_stats(&prog)
+                && ok
+                && (8..=600).contains(&nodes)
+            {
+                write_program(out, "N", sig, &prog);
+            }
+            let _ = out.flush();
+        }
+        if let Some(ctx) = check_rt {
+            let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
+        }
+        let _ = writeln!(out, "CPU {}", self_cpu().as_micros());
+        let _ = out.flush();
+        return;
+    }
+    let progs: Vec<String> = (0..order.count).map(|_| next()).collect();
     run_batch(&progs, timeout, |i, v| {
         let tag = match v {
             BatchVerdict::Ran => "R",
@@ -3142,12 +3448,6 @@ pub async fn run_work_order(
         let _ = writeln!(out, "V {i} {tag}");
         if v == BatchVerdict::Other {
             write_program(out, "P", i, &progs[i]);
-        } else if v == BatchVerdict::Ran
-            && let Some((sig, nodes, ok)) = novel[i]
-            && ok
-            && (8..=600).contains(&nodes)
-        {
-            write_program(out, "N", sig, &progs[i]);
         }
         let _ = out.flush();
     })
@@ -3164,8 +3464,9 @@ async fn typemorph_work_order(
     timeout: Duration,
     out: &mut impl std::io::Write,
 ) {
+    let mut rt = None;
     for (i, p) in progs.iter().enumerate() {
-        let suspect = match typemorph_subject(p, timeout, TM_CAP).await {
+        let suspect = match typemorph_subject_with(&mut rt, p, timeout, TM_CAP).await {
             Ok(rep) => match rep.flipped().collect::<Vec<_>>().join(" ") {
                 ids if ids.is_empty() => None,
                 ids => Some(format!("O {ids}")),
@@ -3182,6 +3483,9 @@ async fn typemorph_work_order(
             }
         }
         let _ = out.flush();
+    }
+    if let Some(ctx) = rt {
+        let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
     }
     let _ = writeln!(out, "CPU {}", self_cpu().as_micros());
     let _ = out.flush();
@@ -3266,6 +3570,18 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
     };
     // a subject's verdict: agreed, or its program came back as a suspect
     let mut resolved = vec![false; order.count];
+    let mark = |resolved: &mut Vec<bool>, i: usize| {
+        if i >= resolved.len() {
+            resolved.resize(i + 1, false);
+        }
+        resolved[i] = true;
+    };
+    let mut last_seen: Option<usize> = None;
+    let note_seen = |last_seen: &mut Option<usize>, i: Option<usize>| {
+        if let Some(i) = i {
+            *last_seen = Some(last_seen.map_or(i, |m| m.max(i)));
+        }
+    };
     // the last `V i O|U` line: the subject its `P` line hands back
     let mut handed: Option<(Option<usize>, &str, Vec<String>)> = None;
     let mut finished = false;
@@ -3276,6 +3592,7 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
         match it.next() {
             Some("V") => {
                 let i: Option<usize> = it.next().and_then(|v| v.parse().ok());
+                note_seen(&mut last_seen, i);
                 match it.next() {
                     Some(v @ ("O" | "U")) => {
                         handed = Some((i, v, it.map(String::from).collect()));
@@ -3283,8 +3600,8 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
                     v => {
                         res.agreed += 1;
                         res.refused += (v == Some("J")) as usize;
-                        if let Some(r) = i.and_then(|i| resolved.get_mut(i)) {
-                            *r = true;
+                        if let Some(i) = i {
+                            mark(&mut resolved, i);
                         }
                     }
                 }
@@ -3304,9 +3621,8 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
                     res.novel.push((id, prog));
                 } else {
                     let i = id as usize;
-                    if let Some(r) = resolved.get_mut(i) {
-                        *r = true;
-                    }
+                    note_seen(&mut last_seen, Some(i));
+                    mark(&mut resolved, i);
                     res.suspect.push(match handed.take() {
                         Some((Some(j), "U", _)) if j == i => Suspect::Unjudged(prog),
                         Some((Some(j), _, flips)) if j == i => {
@@ -3328,10 +3644,26 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
     res.clean = exited_zero && finished;
     if !res.clean {
         let mut next = order.generator();
-        for done in resolved {
-            let p = next();
-            if !done {
-                res.suspect.push(Suspect::Unjudged(p));
+        match order.kind {
+            SourceKind::Fuzz => {
+                let max_attempts = fuzz_max_attempts(order.count);
+                if max_attempts > 0 {
+                    let stop = last_seen.map_or(0, |m| m + 1).min(max_attempts - 1);
+                    for i in 0..=stop {
+                        let p = next();
+                        if !resolved.get(i).copied().unwrap_or(false) {
+                            res.suspect.push(Suspect::Unjudged(p));
+                        }
+                    }
+                }
+            }
+            _ => {
+                for done in resolved.into_iter().take(order.count) {
+                    let p = next();
+                    if !done {
+                        res.suspect.push(Suspect::Unjudged(p));
+                    }
+                }
             }
         }
     }
@@ -4049,6 +4381,20 @@ pub async fn typemorph_subject(
     per_check: Duration,
     cap: usize,
 ) -> Result<TmReport, String> {
+    let mut rt = None;
+    let res = typemorph_subject_with(&mut rt, code, per_check, cap).await;
+    if let Some(ctx) = rt {
+        let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
+    }
+    res
+}
+
+async fn typemorph_subject_with(
+    rt: &mut Option<TestCtx>,
+    code: &str,
+    per_check: Duration,
+    cap: usize,
+) -> Result<TmReport, String> {
     let (sched, body) = schedule::Schedule::parse(code)?;
     let (cspec, body) = callable::CallSpec::parse(&body)?;
     let (body, files) = files::split(&body)?;
@@ -4059,14 +4405,17 @@ pub async fn typemorph_subject(
             None => t,
         }
     };
-    let ctx = tm_runtime().await?;
+    if rt.is_none() {
+        *rt = Some(tm_runtime().await?);
+    }
+    let ctx = rt.as_ref().unwrap();
     let accept = |c: TmCheck| match c {
         TmCheck::Unparsed(e) => TmVerdict::Reject(tm_error_head(&e)),
         TmCheck::Hung => TmVerdict::Hung,
         TmCheck::Done(Ok(_)) => TmVerdict::Accept,
         TmCheck::Done(Err(e)) => TmVerdict::Reject(tm_error_head(&format!("{e:?}"))),
     };
-    let checked = tm_check(&ctx, &compose(body), true, per_check).await;
+    let checked = tm_check(ctx, &compose(body), true, per_check).await;
     let (base, checked) = match checked {
         TmCheck::Done(Ok(c)) => (TmVerdict::Accept, Some(c)),
         other => (accept(other), None),
@@ -4085,7 +4434,7 @@ pub async fn typemorph_subject(
     if let (TmVerdict::Accept, Some(types)) = (&base, types.as_ref()) {
         for p in &probes {
             let mut verdict =
-                accept(tm_check(&ctx, &compose(&p.body), false, per_check).await);
+                accept(tm_check(ctx, &compose(&p.body), false, per_check).await);
             if verdict == TmVerdict::Hung {
                 hung = Some((p.id(), p.body.clone()));
             }
@@ -4096,7 +4445,7 @@ pub async fn typemorph_subject(
                     types.of(l).first().cloned()
                 });
                 if let Some(typed) = typed {
-                    match tm_check(&ctx, &compose(&typed), false, per_check).await {
+                    match tm_check(ctx, &compose(&typed), false, per_check).await {
                         TmCheck::Done(Ok(_)) => verdict = TmVerdict::AcceptTyped,
                         TmCheck::Hung => hung = Some((p.id(), typed)),
                         _ => (),
@@ -4112,10 +4461,15 @@ pub async fn typemorph_subject(
             let modules: Vec<&str> =
                 files.iter().filter_map(|(n, _)| n.strip_suffix(".gx")).collect();
             (rejects, hung) =
-                must_reject(&ctx, body, types, &modules, &compose, per_check, cap).await;
+                must_reject(ctx, body, types, &modules, &compose, per_check, cap).await;
         }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
+    if hung.is_some() {
+        if let Some(old) = rt.take() {
+            old.rt.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(5), old.shutdown()).await;
+        }
+    }
     let hang = match hung {
         None => None,
         Some((id, mutant)) => {
@@ -4123,6 +4477,9 @@ pub async fn typemorph_subject(
             let full = compose(&mutant);
             let again = tm_check(&ctx, &full, false, slow_budget(per_check)).await;
             let hung = matches!(again, TmCheck::Hung);
+            if hung {
+                ctx.rt.abort();
+            }
             let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
             hung.then_some(Probed { id, mutant, verdict: () })
         }
@@ -4130,16 +4487,18 @@ pub async fn typemorph_subject(
     Ok(TmReport { base, probes: results, noparse, rejects, hang })
 }
 
-/// A runtime for typemorph's checks, warmed by its registration.
+/// A runtime for typemorph's checks, warmed by its registration image.
 async fn tm_runtime() -> Result<TestCtx, String> {
     let (tx, _rx) = mpsc::channel(64);
     let sink = graphix_package_core::PrintSink::default();
+    let registration = registration_image_source().await;
     TestCtx::start(
         config(tx, REGISTER, vec![], move |ctx| {
             ctx.libstate.set(sink);
         })
         .map_err(|e| format!("runtime init failed: {e:?}"))?
-        .flags(Mode::Interp.flags()),
+        .flags(Mode::Interp.flags())
+        .registration(registration),
     )
     .await
     .map_err(|e| format!("runtime init failed: {e:?}"))
@@ -5282,11 +5641,11 @@ fn child_command() -> tokio::process::Command {
     if let Some(o) = std::env::var_os("GRAPHIX_FUZZ_CHILD_ASAN_OPTIONS") {
         cmd.env("ASAN_OPTIONS", o);
     }
-    // glibc reserves 64 MB of address space per thread's arena, a gigabyte
-    // over a child's threads, which the address-space cap would count as
-    // the program's
+    // glibc reserves 64 MB of address space per arena; capping at 8 keeps
+    // concurrent runs off arena-lock contention while staying well under
+    // the 8 GiB address-space cap
     if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        cmd.env("MALLOC_ARENA_MAX", "2");
+        cmd.env("MALLOC_ARENA_MAX", "8");
     }
     cmd
 }
@@ -5753,6 +6112,9 @@ async fn check_child(
     let mut env = vec![("GRAPHIX_FUZZ_RUN_LOG", "1")];
     if serial {
         env.push(("GRAPHIX_FUZZ_SERIAL_RUNS", "1"));
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            env.push(("MALLOC_ARENA_MAX", "2"));
+        }
     }
     let ms = timeout.as_millis().to_string();
     let c = run_child("check-one", &[&ms], &env, prog, true, deadline).await;
@@ -6170,7 +6532,8 @@ pub async fn run_aggregator(
                 cpu[si] += r.cpu;
                 inflight[si] -= count;
                 done[si] += count;
-                stats[si].run += count;
+                let judged = (r.agreed + r.suspect.len()).max(count);
+                stats[si].run += judged;
                 stats[si].refused += r.refused;
                 for (sig, prog) in r.novel {
                     if ring_sigs.insert(sig) {
@@ -6181,10 +6544,14 @@ pub async fn run_aggregator(
                         }
                     }
                 }
-                for _ in 0..r.agreed {
+                let ok_for_window = match KINDS[si] {
+                    SourceKind::Fuzz => r.agreed.saturating_sub(r.refused),
+                    _ => r.agreed,
+                };
+                for _ in 0..ok_for_window {
                     breakage_note(&mut breakage, false);
                 }
-                if stats[si].run % 1000 < count || last_line[si].elapsed() >= LINE_EVERY {
+                if stats[si].run % 1000 < judged || last_line[si].elapsed() >= LINE_EVERY {
                     last_line[si] = std::time::Instant::now();
                     stats[si].divergences = found[si].divergences.load(Relaxed);
                     stats[si].crashes = found[si].crashes.load(Relaxed);
@@ -6551,7 +6918,8 @@ mod tests {
     }
 
     /// With forking on, a subject's sessions include a warm start under
-    /// the forked JIT, which its Par pair ties to the serial runs.
+    /// the forked JIT (restoring the serial JIT's image), which its Par
+    /// pair ties to the serial runs.
     #[test]
     fn sessions_include_the_forked_jit() {
         if !par_enabled() {
@@ -6559,12 +6927,17 @@ mod tests {
         }
         let pairs = comparisons("1", true);
         for p in [
-            Pair::Cold(Mode::JitPar, Route::InLanguage),
+            Pair::Cold(Mode::Jit, Route::InLanguage),
+            Pair::Warm(Mode::Jit, Route::InLanguage),
             Pair::Warm(Mode::JitPar, Route::InLanguage),
             Pair::Par(Mode::JitPar),
         ] {
             assert!(pairs.contains(&p), "{p:?} missing from {pairs:?}");
         }
+        assert!(
+            !pairs.contains(&Pair::Cold(Mode::JitPar, Route::InLanguage)),
+            "JitPar shares Jit's cold image: {pairs:?}"
+        );
     }
 
     #[test]
@@ -8827,6 +9200,8 @@ mod trace_probes {
         );
         let warm = labels(Pair::Warm(Mode::Par, Route::InLanguage));
         assert_eq!(warm, ("interp/par/cold".into(), "interp/par/warm".into()));
+        let jpw = labels(Pair::Warm(Mode::JitPar, Route::InLanguage));
+        assert_eq!(jpw, ("jit/par/nocache".into(), "jit/par/warm".into()));
         assert_eq!(labels(Pair::Par(Mode::JitPar)), ("interp".into(), "jit/par".into()));
         let jit = labels(Pair::Cold(Mode::Jit, Route::InLanguage));
         assert_eq!(jit, ("jit/nocache".into(), "jit/cold".into()));
@@ -9331,6 +9706,29 @@ mod order_test {
                 Suspect::Unjudged(p2.into())
             ]
         );
+    }
+
+    #[test]
+    fn a_dead_fuzz_order_child_replays_the_attempt_it_died_on() {
+        let order = WorkOrder {
+            kind: SourceKind::Fuzz,
+            seed: 9,
+            count: 3,
+            ring: vec![],
+            pins: 0..0,
+        };
+        let mut next = order.generator();
+        let progs: Vec<String> = (0..8).map(|_| next()).collect();
+        // attempts 0..=4 resolved (past order.count = 3), died while running attempt 5
+        let head = "V 0 J\nV 1 J\nV 2 R\nV 3 J\nV 4 R\n";
+        let r = order_result(&order, head, false);
+        assert!(!r.clean);
+        assert_eq!((r.agreed, r.refused), (5, 3));
+        assert_eq!(r.suspect, [Suspect::Unjudged(progs[5].clone())]);
+        // dying before any output replays attempt 0
+        let r0 = order_result(&order, "", false);
+        assert!(!r0.clean);
+        assert_eq!(r0.suspect, [Suspect::Unjudged(progs[0].clone())]);
     }
 
     #[test]

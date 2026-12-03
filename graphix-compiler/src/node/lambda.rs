@@ -697,7 +697,9 @@ impl DefTable {
 }
 
 /// A definition's check tables as an image writes them, `None` for a
-/// definition with none.
+/// definition with none. Captures are written eagerly beside the lazy
+/// table reference so cycle-0 `Lambda::update` does not force uncalled
+/// definitions to decode their `DefTable`.
 pub(crate) fn tables_encode(
     tables: Option<&Tables>,
     buf: &mut impl BufMut,
@@ -706,13 +708,17 @@ pub(crate) fn tables_encode(
         None => Ok(buf.put_u8(0)),
         Some(t) => {
             buf.put_u8(1);
+            encode_varint(t.table.captures.len() as u64, buf);
+            for capture in &t.table.captures {
+                capture.encode(buf)?;
+            }
             DefTable::image_encode(&DefTable::imaged(t), buf)
         }
     }
 }
 
 /// A restored definition's tables are read from the image by its first
-/// instance.
+/// instance; its captures are read eagerly for cycle-0 `Lambda::update`.
 pub(crate) fn tables_decode(buf: &mut impl Buf) -> Result<DefTables, PackError> {
     if !buf.has_remaining() {
         return Err(PackError::BufferShort);
@@ -720,10 +726,19 @@ pub(crate) fn tables_decode(buf: &mut impl Buf) -> Result<DefTables, PackError> 
     match buf.get_u8() {
         0 => Ok(DefTables::default()),
         1 => {
+            let n = image::count_decode(buf)?;
+            let mut captures = Vec::with_capacity(image::prealloc(n));
+            for _ in 0..n {
+                captures.push(Pack::decode(buf)?);
+            }
             let ord = image::object_ref(buf)?;
             let decoder =
                 image::decoding(|d| d.shared()).ok_or(PackError::InvalidFormat)?;
-            Ok(DefTables { tables: OnceLock::new(), imaged: Some((decoder, ord)) })
+            Ok(DefTables {
+                tables: OnceLock::new(),
+                imaged: Some((decoder, ord)),
+                imaged_captures: Some(captures.into_boxed_slice()),
+            })
         }
         _ => Err(PackError::UnknownTag),
     }
@@ -743,6 +758,7 @@ fn decode_lazy<T: Clone + Send + Sync + 'static>(
 pub struct DefTables {
     tables: OnceLock<Tables>,
     imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
+    imaged_captures: Option<Box<[Captured]>>,
 }
 
 impl DefTables {
@@ -757,6 +773,13 @@ impl DefTables {
             Err(e) => log::error!("a restored definition's tables did not decode: {e:?}"),
         }
         self.tables.get()
+    }
+
+    fn captures(&self) -> Option<&[Captured]> {
+        if let Some(c) = self.imaged_captures.as_deref() {
+            return Some(c);
+        }
+        self.tables.get().map(|t| &*t.table.captures)
     }
 
     pub(crate) fn set(&self, tables: Tables) {
@@ -1633,8 +1656,8 @@ impl LambdaDef {
     }
 
     pub(crate) fn captured_ids(&self, f: &mut impl FnMut(BindId)) {
-        if let Some(tables) = self.table.get() {
-            for capture in &tables.table.captures {
+        if let Some(captures) = self.table.captures() {
+            for capture in captures {
                 if let Some(id) = capture.id(&self.env, &self.scope.lexical) {
                     f(id);
                 }

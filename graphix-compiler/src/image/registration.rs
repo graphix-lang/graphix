@@ -35,7 +35,7 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 const MAGIC: &[u8; 4] = b"GXIM";
 
 /// The registration image's format; a cache key includes it.
-pub const REGISTRATION_FORMAT: u8 = 119;
+pub const REGISTRATION_FORMAT: u8 = 120;
 
 /// `PackError::Application` payload: the session holds state the
 /// image cannot carry (a pending settle, an open gate or resolving
@@ -276,8 +276,9 @@ impl ExecState {
                 r.encode(&mut buf)?;
             }
             encode_varint(offsets.len() as u64, &mut buf);
-            for at in offsets {
+            for (at, len) in offsets {
                 encode_varint(at, &mut buf);
+                encode_varint(len, &mut buf);
             }
             buf.patch_u64(offsets_at, heap_at as u64);
             buf.patch_u64(offsets_at + 8, table_at as u64);
@@ -386,10 +387,10 @@ impl ExecCtx<'_> {
             table.advance(len);
         }
         let n = decode_varint(&mut table)? as usize;
-        // every offset is one varint at least
-        let mut offsets = Vec::with_capacity(n.min(table.len()));
+        // every span is two varints at least
+        let mut offsets = Vec::with_capacity(n.min(table.len() / 2));
         for _ in 0..n {
-            offsets.push(decode_varint(&mut table)?);
+            offsets.push((decode_varint(&mut table)?, decode_varint(&mut table)?));
         }
         if table.has_remaining() {
             return Err(PackError::InvalidFormat);
@@ -567,6 +568,20 @@ mod tests {
             .write_registration(&node_refs, &scope, None)
             .expect("second write_registration");
         let mut target2 = GXRt::new_state().expect("target2 new_state");
-        target2.view().read_registration(image2).expect("second read_registration");
+        let mut reg2 =
+            target2.view().read_registration(image2).expect("second read_registration");
+        // Cycle-0 birth of restored definitions must not force uncalled
+        // `DefTable`s to decode.
+        for (_, n) in &mut reg2.nodes {
+            let _ = n.update(&mut target2.view());
+        }
+        for (_, v) in target2.lambda_defs.iter() {
+            if let Some(def) = v.downcast_ref::<LambdaDef>() {
+                assert!(
+                    !def.table.is_loaded(),
+                    "cycle-0 Lambda::update decoded DefTable eagerly"
+                );
+            }
+        }
     }
 }

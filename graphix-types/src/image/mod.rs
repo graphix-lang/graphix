@@ -205,9 +205,9 @@ pub struct ImageEncoder {
     /// Every definition written, each where its offset says: appended
     /// to the image after everything that references it (`finish`).
     defs: ImageBuf,
-    /// Each definition's offset in `defs` by ordinal: an object met for
-    /// the first time takes the next.
-    offsets: Vec<Option<u64>>,
+    /// Each definition's `(offset, len)` in `defs` by ordinal: an object
+    /// met for the first time takes the next.
+    offsets: Vec<Option<(u64, u64)>>,
     /// The definitions are appended ([`Self::finish`]): an object
     /// without a definition by then would never have one, so neither a
     /// first sight nor the first write of one measured before is taken.
@@ -275,14 +275,17 @@ impl ImageEncoder {
     }
 
     /// Append the definitions to `buf`, the image, and return each
-    /// one's offset in it by ordinal, for the trailer; `u64::MAX` for
-    /// an object measured and never written.
-    pub fn finish(&mut self, buf: &mut ImageBuf) -> Vec<u64> {
+    /// one's `(offset, len)` in it by ordinal, for the trailer;
+    /// `(u64::MAX, 0)` for an object measured and never written.
+    pub fn finish(&mut self, buf: &mut ImageBuf) -> Vec<(u64, u64)> {
         let base = buf.len() as u64;
         buf.put_slice(&self.defs.0);
         self.defs.0.clear();
         self.finished = true;
-        self.offsets.iter().map(|at| at.map_or(u64::MAX, |at| base + at)).collect()
+        self.offsets
+            .iter()
+            .map(|at| at.map_or((u64::MAX, 0), |(at, len)| (base + at, len)))
+            .collect()
     }
 }
 
@@ -405,11 +408,8 @@ pub fn expr_at(ord: u32) -> Result<Expr, PackError> {
 /// yet decodes it from its definition.
 pub struct ImageDecoder {
     image: Bytes,
-    /// Every definition's offset by ordinal, from the trailer.
-    offsets: Vec<u64>,
-    /// Distinct valid definition offsets in ascending order, bounding each
-    /// definition's byte extent inside [`decode_at`].
-    sorted_offsets: Vec<usize>,
+    /// Every definition's `(offset, len)` by ordinal, from the trailer.
+    offsets: Vec<(u64, u64)>,
     objects: Vec<Option<Obj>>,
     /// How many slots hold an object.
     built: usize,
@@ -468,7 +468,7 @@ impl ImageDecoder {
     pub fn new(
         counts: IdCounts,
         image: Bytes,
-        offsets: Vec<u64>,
+        offsets: Vec<(u64, u64)>,
     ) -> Result<Self, PackError> {
         let reserve =
             |r: Option<IdRelocation>| r.ok_or(PackError::InvalidFormat).map(Some);
@@ -479,17 +479,10 @@ impl ImageDecoder {
             expr: reserve(ExprId::reserve(counts.expr))?,
             tvar: reserve(TVarId::reserve(counts.tvar))?,
         };
-        let mut sorted_offsets: Vec<usize> = offsets
-            .iter()
-            .filter_map(|&at| usize::try_from(at).ok().filter(|&at| at < image.len()))
-            .collect();
-        sorted_offsets.sort_unstable();
-        sorted_offsets.dedup();
         Ok(ImageDecoder {
             image,
             objects: offsets.iter().map(|_| None).collect(),
             offsets,
-            sorted_offsets,
             built: 0,
             active: AHashMap::new(),
             defining: Vec::new(),
@@ -1100,26 +1093,27 @@ pub fn decode_at<T>(
     ord: u32,
     full: impl FnOnce(&mut &[u8]) -> Result<T, PackError>,
 ) -> Result<T, PackError> {
-    let (image, at, end, prev, mark) = decoding(|d| {
-        let at = d
-            .offsets
-            .get(ord as usize)
-            .and_then(|at| usize::try_from(*at).ok())
-            .filter(|at| *at < d.image.len())?;
-        let end = match d.sorted_offsets.partition_point(|&p| p <= at) {
-            i if i < d.sorted_offsets.len() => d.sorted_offsets[i],
-            _ => d.image.len(),
-        };
+    let (ptr, len, at, end, prev, mark) = decoding(|d| {
+        let (at, span_len) = *d.offsets.get(ord as usize)?;
+        let at = usize::try_from(at).ok()?;
+        let span_len = usize::try_from(span_len).ok()?;
+        let end = at.checked_add(span_len)?;
+        if at >= d.image.len() || end > d.image.len() {
+            return None;
+        }
         let built = d.built;
         if d.active.get(&ord) == Some(&built) {
             return None;
         }
         let prev = d.active.insert(ord, built);
         d.defining.push(ord);
-        Some((d.image.clone(), at, end, prev, d.entered.len()))
+        Some((d.image.as_ptr(), d.image.len(), at, end, prev, d.entered.len()))
     })
     .flatten()
     .ok_or(PackError::InvalidFormat)?;
+    // SAFETY: `DecodeImage` holds `&mut ImageDecoder` across this scope and
+    // `ImageDecoder::image` is immutable after construction.
+    let image = unsafe { std::slice::from_raw_parts(ptr, len) };
     let r = crate::stack::ensure_sufficient(|| full(&mut &image[at..end]));
     decoding(|d| {
         d.defining.pop();
@@ -1232,7 +1226,7 @@ where
     let written = crate::stack::ensure_sufficient(|| contents(&mut def));
     encoding(|e| {
         if written.is_ok() {
-            e.offsets[ord as usize] = Some(e.defs.len() as u64);
+            e.offsets[ord as usize] = Some((e.defs.len() as u64, def.0.len() as u64));
             e.defs.put_slice(&def.0);
         }
         def.0.clear();
@@ -1563,8 +1557,7 @@ pub(crate) fn tvar_decode(buf: &mut impl Buf) -> Result<TVar, PackError> {
             let id = TVarId::decode(sub)?;
             // Entered over a placeholder before its cell: the cell's
             // bound type or a constraint can reach this wrapper.
-            let placeholder = CellRef::new(CellLock::default());
-            let tv = TVar::from_parts(name, id, placeholder);
+            let tv = TVar::from_parts_placeholder(name, id);
             enter(Obj::TVar(tv.clone()))?;
             let cell = cell_decode(sub)?;
             tv.write().cell = cell.link();
@@ -1614,7 +1607,7 @@ fn cell_decode(buf: &mut impl Buf) -> Result<CellRef, PackError> {
 pub(crate) struct Packed {
     pub(crate) image: Bytes,
     body: usize,
-    offsets: Vec<u64>,
+    offsets: Vec<(u64, u64)>,
 }
 
 #[cfg(test)]
@@ -1632,7 +1625,7 @@ impl Packed {
 
     /// The objects defined.
     pub(crate) fn definitions(&self) -> usize {
-        self.offsets.iter().filter(|at| **at != u64::MAX).count()
+        self.offsets.iter().filter(|(at, _)| *at != u64::MAX).count()
     }
 
     pub(crate) fn decoder(&self, enc: &ImageEncoder) -> ImageDecoder {
@@ -1976,7 +1969,7 @@ mod tests {
         // ordinal 0 is defined at offset 0 as a reference to ordinal 0
         let image = Bytes::from_static(&[REF, 0]);
         let mut dec =
-            ImageDecoder::new(IdCounts::default(), image.clone(), vec![0]).unwrap();
+            ImageDecoder::new(IdCounts::default(), image.clone(), vec![(0, 2)]).unwrap();
         DecodeImage::with(&mut dec, || {
             assert!(Expr::decode(&mut &image[..]).is_err());
         });
@@ -2313,7 +2306,7 @@ mod decode_tests {
 
     /// `X = [i64, ('a, 'b)]` with each variable constrained by `X`, and
     /// the image of `[X, 'a]`, with its body's length.
-    fn knot() -> (Bytes, Vec<u64>, IdCounts, usize) {
+    fn knot() -> (Bytes, Vec<(u64, u64)>, IdCounts, usize) {
         let a = TVar::empty_named(literal!("a"));
         let b = TVar::empty_named(literal!("b"));
         let tup =
@@ -2388,7 +2381,7 @@ mod decode_tests {
     #[test]
     fn a_failed_read_leaves_nothing_built() {
         let (image, offsets, counts, body) = knot();
-        for at in offsets.iter().map(|at| *at as usize) {
+        for at in offsets.iter().map(|(at, _)| *at as usize) {
             let mut bad = image.to_vec();
             bad[at] = 0xff;
             let bad = Bytes::from(bad);
@@ -2449,11 +2442,14 @@ mod decode_tests {
         let at0 = image.len() as u64;
         image.put_u8(DEF);
         encode_varint(50, &mut image); // claims 50 items inside a 2-byte def
+        let len0 = image.len() as u64 - at0;
         let at1 = image.len() as u64;
         image.put_bytes(0, 200);
+        let len1 = image.len() as u64 - at1;
         let image = image.freeze();
         let mut dec =
-            ImageDecoder::new(IdCounts::default(), image, vec![at0, at1]).unwrap();
+            ImageDecoder::new(IdCounts::default(), image, vec![(at0, len0), (at1, len1)])
+                .unwrap();
         let res = DecodeImage::with(&mut dec, || {
             decode_at(0, |sub| {
                 let _tag = u8::decode(sub)?;

@@ -2474,6 +2474,19 @@ impl TVar {
         })))
     }
 
+    /// A wrapper entered before its cell decodes; caller installs the real
+    /// cell before anything inspects it.
+    pub(crate) fn from_parts_placeholder(name: ArcStr, id: TVarId) -> Self {
+        Self(ManuallyDrop::new(Arc::new(TVarInner {
+            name,
+            link: RwLock::new(TVarLink {
+                id,
+                cell: CellLink::Epoch(sync::Weak::new(), 0),
+                written: 0,
+            }),
+        })))
+    }
+
     /// The same cell under another name.
     pub fn renamed(&self, name: ArcStr) -> Self {
         let (_, cell) = self.parts();
