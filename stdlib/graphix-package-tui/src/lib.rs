@@ -41,7 +41,7 @@ use line_gauge::LineGaugeW;
 use list::ListW;
 use log::error;
 use netidx::publisher::{FromValue, Value};
-use netidx_core::pack::PackError;
+use netidx_core::pack::{Pack, PackError};
 use netidx_derive::{FromValue, IntoValue};
 use paragraph::ParagraphW;
 use parking_lot::Mutex;
@@ -647,38 +647,54 @@ struct Suspend {
 }
 
 enum StopState {
-    Idle,
-    PendingExit,
+    /// Before any display has run or been declined: a startup `tui::exit`
+    /// is held for the initial display.
+    Initial,
+    /// A `tui::exit` fired before the first display installed its stop.
+    PendingInitial,
+    /// A display is running.
     Running(Stop),
+    /// No display is running (a display ended, or a non-TUI output was
+    /// chosen). Exits from expressions created at or before `ended_at` are
+    /// dropped; a newly compiled expression's own `top_id` is matched only
+    /// against its own display's `root_id`.
+    Inactive { ended_at: ExprId, pending: Option<ExprId> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuspendGate {
+    /// Startup before `output_chosen`, or a display is starting and has not
+    /// taken `rx` yet: requests wait in the channel.
+    Pending,
+    /// A display holds `rx`.
+    Active,
+    /// No display is running: queued and new suspends are refused.
+    Refused,
+}
+
+struct SuspendState {
+    gate: SuspendGate,
+    rx: Option<mpsc::UnboundedReceiver<Suspend>>,
+}
+
+impl SuspendState {
+    fn drain_refused(&mut self) {
+        if let Some(rx) = self.rx.as_mut() {
+            while let Ok(Suspend { ack }) = rx.try_recv() {
+                let _ = ack.send(Err(anyhow!("no terminal display is running")));
+            }
+        }
+    }
 }
 
 /// What a program can ask of the running display, shared through
 /// libstate: the stop signal (`tui::exit`, the stop keys), and the
 /// suspend channel (`tui::suspend`). The receiver is parked here until
 /// a display takes it, and handed back when that display ends.
-// CR claude for claude: [bug/medium] A request made while no display runs is kept for
-// whichever display starts next, including one from a program whose own display already
-// ended. request_exit records StopState::PendingExit after a stop key or an earlier
-// Requested left the state Idle, and install_stop then ends the next display at once. A
-// suspend asked after a display handed its receiver back waits in the parked channel
-// (headless stays false: no output is chosen at Ctrl-C), and the next display takes it
-// and suspends, while the resume signal is held by the old site. In the REPL, a
-// statement left running by an earlier line therefore ends a later display at once, or
-// leaves the terminal to nobody until Ctrl-C. Fix: when a display ends, refuse queued
-// and later suspends until the next output_chosen(true), and drop an exit asked after a
-// display ended instead of carrying it to the next one. What an exit asked with no
-// display up should mean in a REPL is a ruling. probe:
-// design/review-2026-11-16/repro/tui-core-stale-exit.sh,
-// design/review-2026-11-16/repro/tui-core-stale-suspend.sh (tui-core-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q19.2a): when a display ends, drop
-// `request_exit` and refuse queued/later `suspend`s until the next display starts.
 struct TuiControlInner {
     stop: Mutex<StopState>,
     suspend_tx: mpsc::UnboundedSender<Suspend>,
-    suspend_rx: Mutex<Option<mpsc::UnboundedReceiver<Suspend>>>,
-    /// No display will run (a test harness, a program the shell shows as
-    /// text): a suspend is refused instead of waiting for one.
-    headless: AtomicBool,
+    suspend: Mutex<SuspendState>,
 }
 
 #[derive(Clone)]
@@ -688,55 +704,135 @@ impl Default for TuiControl {
     fn default() -> Self {
         let (suspend_tx, suspend_rx) = mpsc::unbounded();
         TuiControl(Arc::new(TuiControlInner {
-            stop: Mutex::new(StopState::Idle),
+            stop: Mutex::new(StopState::Initial),
             suspend_tx,
-            suspend_rx: Mutex::new(Some(suspend_rx)),
-            headless: AtomicBool::new(false),
+            suspend: Mutex::new(SuspendState {
+                gate: SuspendGate::Pending,
+                rx: Some(suspend_rx),
+            }),
         }))
     }
 }
 
 impl TuiControl {
-    /// Whether a display will run: when none will, a suspend is refused,
-    /// those asked already included.
+    /// Refuse queued and future suspends without touching `stop`
+    /// (used by headless test harnesses).
+    fn refuse_suspends(&self) {
+        let mut s = self.0.suspend.lock();
+        s.gate = SuspendGate::Refused;
+        s.drain_refused();
+    }
+
+    /// Whether a display will run: when none will, queued and later
+    /// suspends are refused and any initial pending exit is dropped.
     fn displayed(&self, display: bool) {
-        self.0.headless.store(!display, Ordering::Relaxed);
         if display {
+            let running = matches!(*self.0.stop.lock(), StopState::Running(_));
+            if running {
+                let mut s = self.0.suspend.lock();
+                if s.gate == SuspendGate::Refused {
+                    s.gate = SuspendGate::Pending;
+                }
+            }
             return;
         }
-        if let Some(rx) = self.0.suspend_rx.lock().as_mut() {
-            while let Ok(Suspend { ack }) = rx.try_recv() {
-                let _ = ack.send(Err(anyhow!("no terminal display is running")));
+        self.refuse_suspends();
+        let mut stop = self.0.stop.lock();
+        if matches!(*stop, StopState::Initial | StopState::PendingInitial) {
+            *stop = StopState::Inactive { ended_at: ExprId::new(), pending: None };
+        }
+    }
+
+    fn request_exit(&self, top_id: ExprId) {
+        let mut state = self.0.stop.lock();
+        match std::mem::replace(
+            &mut *state,
+            StopState::Inactive { ended_at: ExprId::new(), pending: None },
+        ) {
+            StopState::Initial | StopState::PendingInitial => {
+                *state = StopState::PendingInitial;
             }
-        }
-    }
-
-    fn request_exit(&self) {
-        let mut state = self.0.stop.lock();
-        if let StopState::Running(stop) =
-            std::mem::replace(&mut *state, StopState::PendingExit)
-        {
-            *state = StopState::Idle;
-            let _ = stop.send(Ok(Ended::Requested));
-        }
-    }
-
-    fn install_stop(&self, stop: Stop) {
-        let mut state = self.0.stop.lock();
-        match std::mem::replace(&mut *state, StopState::Idle) {
-            StopState::PendingExit => {
+            StopState::Running(stop) => {
+                drop(state);
+                self.refuse_suspends();
                 let _ = stop.send(Ok(Ended::Requested));
             }
-            _ => *state = StopState::Running(stop),
+            StopState::Inactive { ended_at, mut pending } => {
+                if top_id > ended_at {
+                    pending = Some(top_id);
+                }
+                *state = StopState::Inactive { ended_at, pending };
+            }
+        }
+    }
+
+    fn install_stop(&self, root_id: Option<ExprId>, stop: Stop) {
+        let mut state = self.0.stop.lock();
+        let exit_now = match &*state {
+            StopState::PendingInitial => true,
+            StopState::Inactive { pending: Some(id), .. } => root_id == Some(*id),
+            StopState::Initial | StopState::Running(_) | StopState::Inactive { .. } => {
+                false
+            }
+        };
+        if exit_now {
+            *state = StopState::Inactive { ended_at: ExprId::new(), pending: None };
+            drop(state);
+            self.refuse_suspends();
+            let _ = stop.send(Ok(Ended::Requested));
+        } else {
+            *state = StopState::Running(stop);
+            drop(state);
+            let mut s = self.0.suspend.lock();
+            if s.gate == SuspendGate::Refused {
+                s.gate = SuspendGate::Pending;
+            }
         }
     }
 
     fn finish(&self, result: Result<Ended>) {
-        if let StopState::Running(stop) =
-            std::mem::replace(&mut *self.0.stop.lock(), StopState::Idle)
-        {
+        let running = {
+            let mut state = self.0.stop.lock();
+            match std::mem::replace(
+                &mut *state,
+                StopState::Inactive { ended_at: ExprId::new(), pending: None },
+            ) {
+                StopState::Running(stop) => Some(stop),
+                other => {
+                    *state = other;
+                    None
+                }
+            }
+        };
+        if let Some(stop) = running {
+            self.refuse_suspends();
             let _ = stop.send(result);
         }
+    }
+
+    /// Enqueue a suspend request if a display is starting or running;
+    /// otherwise return `Err` immediately so no request sits parked for a
+    /// future display.
+    fn request_suspend(&self, suspend: Suspend) -> Result<(), &'static str> {
+        let s = self.0.suspend.lock();
+        if s.gate == SuspendGate::Refused {
+            return Err("no terminal display is running");
+        }
+        self.0
+            .suspend_tx
+            .unbounded_send(suspend)
+            .map_err(|_| "the terminal display has ended")
+    }
+
+    fn display_ended(&self, rx: Option<mpsc::UnboundedReceiver<Suspend>>) {
+        {
+            let mut s = self.0.suspend.lock();
+            s.rx = rx;
+            s.gate = SuspendGate::Refused;
+            s.drain_refused();
+        }
+        *self.0.stop.lock() =
+            StopState::Inactive { ended_at: ExprId::new(), pending: None };
     }
 }
 
@@ -795,12 +891,9 @@ impl EvalCachedAsync for SuspendEv {
             if held.lock().is_some() {
                 return Value::Bool(true);
             }
-            if control.0.headless.load(Ordering::Relaxed) {
-                return errf!("TerminalError", "no terminal display is running");
-            }
             let (ack, done) = oneshot::channel();
-            if control.0.suspend_tx.unbounded_send(Suspend { ack }).is_err() {
-                return errf!("TerminalError", "the terminal display has ended");
+            if let Err(msg) = control.request_suspend(Suspend { ack }) {
+                return errf!("TerminalError", "{msg}");
             }
             match done.await {
                 Ok(Ok(resume)) => {
@@ -836,7 +929,9 @@ impl ImageState for SuspendEv {
 type SuspendB = CachedArgsAsync<SuspendEv>;
 
 #[derive(Debug)]
-struct Exit;
+struct Exit {
+    top_id: ExprId,
+}
 
 impl BuiltIn for Exit {
     const EFFECT: Effect = Effect::Io(None);
@@ -848,30 +943,30 @@ impl BuiltIn for Exit {
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
         _from: &'c [Node],
-        _top_id: ExprId,
+        top_id: ExprId,
     ) -> Result<Box<dyn Apply>> {
-        Ok(Box::new(Self))
+        Ok(Box::new(Self { top_id }))
     }
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
         _from: &[Node],
-        _buf: &mut &[u8],
+        buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
-        Ok(Box::new(Self))
+        Ok(Box::new(Self { top_id: ExprId::decode(buf)? }))
     }
 }
 
 impl Apply for Exit {
-    fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
-        Ok(())
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        self.top_id.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         if let Some(n) = from.get_mut(crate::sig::tui_exit::index::trigger)
             && seam_tick(n.update(ctx)).is_some()
         {
-            ctx.libstate.get_or_default::<TuiControl>().request_exit();
+            ctx.libstate.get_or_default::<TuiControl>().request_exit(self.top_id);
         }
         TagValue::phantom_ref()
     }
@@ -887,11 +982,12 @@ impl Tui {
     fn start(gx: &GXHandle, env: Env, root: CompExp, stop: Stop) -> Self {
         let gx = gx.clone();
         let (to_tx, to_rx) = mpsc::channel(3);
+        let root_id = root.id;
         task::spawn(async move {
             let control = gx
                 .with_ctx(move |ctx| {
                     let control = ctx.libstate.get_or_default::<TuiControl>().clone();
-                    control.install_stop(stop);
+                    control.install_stop(Some(root_id), stop);
                     control
                 })
                 .await;
@@ -1221,15 +1317,16 @@ struct SuspendReceiver<'a> {
 
 impl<'a> SuspendReceiver<'a> {
     fn take(control: &'a TuiControl) -> Result<Self> {
-        let rx =
-            control.0.suspend_rx.lock().take().context("a display is already running")?;
+        let mut s = control.0.suspend.lock();
+        let rx = s.rx.take().context("a display is already running")?;
+        s.gate = SuspendGate::Active;
         Ok(Self { control, rx: Some(rx) })
     }
 }
 
 impl Drop for SuspendReceiver<'_> {
     fn drop(&mut self) {
-        *self.control.0.suspend_rx.lock() = self.rx.take();
+        self.control.display_ended(self.rx.take());
     }
 }
 

@@ -76,8 +76,7 @@ impl TuiTestHarness {
         height: u16,
     ) -> Result<Self> {
         let headless = |ctx: &mut TestState| {
-            let control = ctx.libstate.get_or_default::<TuiControl>();
-            control.0.headless.store(true, std::sync::atomic::Ordering::Relaxed)
+            ctx.libstate.get_or_default::<TuiControl>().refuse_suspends();
         };
         let (f, initial_value) = Fixture::new(code, register, headless).await?;
         let mut screen = Screen::new(f.gx.clone(), &f.compiled.env, f.result_id())?;
@@ -392,7 +391,7 @@ let result = layout(&[
         let (stop, stopped) = tokio::sync::oneshot::channel();
         h.f.gx
             .with_ctx(move |ctx| {
-                ctx.libstate.get_or_default::<TuiControl>().install_stop(stop);
+                ctx.libstate.get_or_default::<TuiControl>().install_stop(None, stop);
             })
             .await?;
         tokio::time::timeout(testing::HANG_GUARD, stopped).await???;
