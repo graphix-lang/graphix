@@ -168,7 +168,7 @@ flight, though one that completed before the abort reached it still
 answers, a cycle later if need be (`Latest`: `wait`), or each at once, answered in
 completion order (`Concurrent`: the tls handshakes and `http::request`); `sleep` aborts every call in flight except those of an eval not
 `CANCEL_SAFE` (a stream read or write, a cursor read, a handshake, a
-file open or seek, a db or sqlite op, a spawn, a tcp connect:
+file open or seek, a db or sqlite op, a spawn:
 whatever stopping mid-way would lose), which finish asleep; nothing
 answers a call after its site's sleep, so such a reply is dropped, or
 settled by `EvalCachedAsync::reclaim` (a stream read's bytes return to

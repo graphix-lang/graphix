@@ -20,7 +20,7 @@ first cycle, it starts nothing until one fires
   a read consumed, a partial write, a cursor's advance, the stream a
   handshake or a file operation holds, the work of a db or sqlite op or
   of a path operation that changes the filesystem, on a blocking thread
-  no abort stops, a spawned child, a connection or a bound listener). It finishes asleep and nothing answers it: the sleep
+  no abort stops, or a spawned child). It finishes asleep and nothing answers it: the sleep
   counts a generation in the site's `kept` replies, and a reply of an
   older generation, kept or arriving later, is settled by
   `EvalCachedAsync::reclaim` (a stream read's bytes go back to the
@@ -80,7 +80,7 @@ then hold no answer: the last one was the last run's.
 
 | Family | Sleep | Wake |
 | --- | --- | --- |
-| `CachedArgsAsync` (files, stream I/O, processes, HTTP requests, db, sqlite, other packages on the wrapper) | aborts the call in flight, remints the reply ID; keeps args and result; an eval not cancel-safe (stream reads and writes, cursor reads, tls handshakes, file open/seek/fstat/truncate, the path operations that change the filesystem (write_all, append, copy, rename, remove_file, create_dir, remove_dir), db and sqlite ops, process spawn, tcp connect) finishes instead, unanswered, and a one-at-a-time site's next call waits for it; a read's bytes return to the stream | starts a call only on an argument fire |
+| `CachedArgsAsync` (files, stream I/O, processes, HTTP requests, db, sqlite, other packages on the wrapper) | aborts the call in flight, remints the reply ID; keeps args and result; an eval not cancel-safe (stream reads and writes, cursor reads, tls handshakes, file open/seek/fstat/truncate, the path operations that change the filesystem (write_all, append, copy, rename, remove_file, create_dir, remove_dir), db and sqlite ops, process spawn) finishes instead, unanswered, and a one-at-a-time site's next call waits for it; a read's bytes return to the stream | starts a call only on an argument fire |
 | rpc `call`, `callq` | abandons its calls in flight (aborts their requests, remints the reply ID), none answers, and `callq` drops the answers held behind them; keeps the result; remote work may finish unanswered | starts a call only on an argument fire |
 | `timer` | cancels the armed fire; keeps the run; clears its output | re-arms the run if fires remain |
 | `after_idle` | cancels a pending wait; clears its output | resumes a pending wait |
@@ -90,9 +90,9 @@ then hold no answer: the last one was the last run's.
 | `queuefn` | keeps the queue and its credit; a sleeping wrapper site's calls keep their place, released at its wake | — |
 | `once`, `take`, `skip`, `uniq`, `hold`, `count`, `filter`, `filter_err` | nothing | — |
 | net subscribe, list/list_table, publish, publish_rpc, `write` | detaches; clears the output | re-attaches over standing args (`write` writes only on a value fire) |
-| filesystem watch application and event/path accessors | rebuilds the watch or detaches listeners; clears the output | rebuilds over standing args |
+| filesystem watch application and event/path accessors | rebuilds the watch or detaches listeners; clears the output | rebuilds over standing args (emits `MOVED`, not `FIRED`; `WatchStream` re-extracts on `MOVED`) |
 | database subscription and event accessors | aborts the subscription or detaches listeners; clears the output | re-attaches |
-| HTTP and tcp servers (`sys::serve::Serve`) | stops serving, aborts its connections and handler instances; clears the output | serves again |
+| HTTP and tcp servers (`sys::serve::Serve`) | stops serving, aborts its connections and handler instances; clears the output | serves again (emits `MOVED`, not `FIRED`) |
 | I/O line readers | clears the last line, preserving the reader and its delivery ID | reads on |
 | netidx-admin ceremony events | detaches from the ceremony event stream (`paused`) | re-attaches |
 | `sys::args`, `sys::dirs::*` | nothing | — (produce at birth only) |
