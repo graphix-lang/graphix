@@ -1705,8 +1705,13 @@ impl fmt::Display for ApplyExpr {
             }
             match name {
                 None => write!(f, "{e}")?,
-                Some(name) if puns(name, e) => write!(f, "#{name}")?,
-                Some(name) => write!(f, "#{name}: {e}")?,
+                Some(name) => {
+                    write_leading_flat(f, &e.dec)?;
+                    match puns(name, e) {
+                        true => write!(f, "#{name}")?,
+                        false => write!(f, "#{name}: {}", Bare(e))?,
+                    }
+                }
             }
         }
         write!(f, ")")

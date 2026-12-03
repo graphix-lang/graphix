@@ -3548,3 +3548,27 @@ fn check_sees_a_lost_element() {
         assert!(!check(&b, &a), "{b} vs {a}");
     }
 }
+
+/// A labeled call argument with leading comments or attributes — including a
+/// punned `#name` — keeps its decorations in both flat and pretty forms.
+#[test]
+fn decorated_labeled_apply_args_round_trip() {
+    for src in [
+        "f(\n  // keep\n  #product\n)",
+        "f(\n  #[native]\n  #product\n)",
+        "f(\n  // keep\n  #[native]\n  #product\n)",
+        "f(\n  // keep\n  #x: 1\n)",
+        "f(\n  // first\n  #a,\n  // second\n  #b: 2,\n  // pos\n  3\n)",
+    ] {
+        let e = parse_one(src).unwrap();
+        let flat = format_with_flags(PrintFlag::AsWritten, || e.to_string());
+        let reparsed = parse_one(&flat).unwrap_or_else(|err| panic!("{err:#}\n{flat}"));
+        assert!(check(&e, &reparsed), "flat:\n{flat}\n{e:?}\n{reparsed:?}");
+        let pretty = format_with_flags(PrintFlag::AsWritten, || e.to_string_pretty(80));
+        let reparsed =
+            parse_one(&pretty).unwrap_or_else(|err| panic!("{err:#}\n{pretty}"));
+        assert!(check(&e, &reparsed), "pretty:\n{pretty}\n{e:?}\n{reparsed:?}");
+    }
+    let e = parse_one("f(\n  // gone\n  #product\n)").unwrap();
+    assert_eq!(e.to_string(), "f(#product)");
+}
