@@ -1,3 +1,4 @@
+// expect: reject
 // crash: SIGSEGV in graphix_valarray_len (null *const ValArray)
 // A `<-` connect in VALUE position as the fold's source: connect emits
 // the shapeless tainted-null placeholder (its typ is Bottom, payload 0),

@@ -2,7 +2,7 @@ use super::{VarRead, read_var, wake::FreshFrame};
 use crate::{
     BindId, CFlag, CompileCtx, ErrorHandler, ExecCtx, HandlerKind, Node, NodeView,
     Notify, PrintFlag, Refs, Scope, SourcePosition, Tag, TagValue, Update, View, bailat,
-    compiler::compile,
+    compiler::{compile, compile_sink},
     defetyp,
     env::{Bind, Env},
     explain::{self, Because, Explain, Note},
@@ -431,7 +431,8 @@ impl Catch {
             .id;
         // the handler compiles before this catch registers, so a
         // rethrowing `?` inside it never resolves to itself
-        let handler = compile(ctx, flags, (*c.handler).clone(), &catch_scope, top_id)?;
+        let handler =
+            compile_sink(ctx, flags, (*c.handler).clone(), &catch_scope, top_id)?;
         let covered = scope.with_catch(
             (bind_id, top_id),
             match &c.role {
@@ -450,7 +451,8 @@ impl Catch {
         let action = match &c.role {
             CatchRole::User => None,
             CatchRole::Machine { action, manual, pc, clock } => {
-                let node = compile(ctx, flags, (**action).clone(), &catch_scope, top_id)?;
+                let node =
+                    compile_sink(ctx, flags, (**action).clone(), &catch_scope, top_id)?;
                 let manual = manual
                     .as_ref()
                     .map(|e| compile(ctx, flags, (**e).clone(), scope, top_id))
@@ -460,7 +462,8 @@ impl Catch {
                 Some(CatchAction::with(node, AbortRole::machine(manual, pc, clock)))
             }
             CatchRole::Try { action, capture } => {
-                let node = compile(ctx, flags, (**action).clone(), &catch_scope, top_id)?;
+                let node =
+                    compile_sink(ctx, flags, (**action).clone(), &catch_scope, top_id)?;
                 let role = AbortRole::Try { capture: lookup(ctx, capture)? };
                 Some(CatchAction::with(node, role))
             }

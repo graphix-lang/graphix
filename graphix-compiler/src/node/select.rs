@@ -1,6 +1,6 @@
 use super::{
     Held, WakeBit,
-    compiler::compile,
+    compiler::{compile, compile_sink},
     pattern::{ArmMatch, PatternNode},
     solving,
     wake::{self, ArmMask, TrackedFires},
@@ -367,7 +367,7 @@ impl Select {
             pat.structure_predicate
                 .ids(&mut |id| ctx.env.mark_pattern_bind(id, inputs.clone()));
             let n = super::prune::Prune::compile(ctx, |ctx| {
-                compile(ctx, flags | CFlag::InArm, body.clone(), &scope, top_id)
+                compile_sink(ctx, flags | CFlag::InArm, body.clone(), &scope, top_id)
             })
             .at(&spec)?;
             built.push((pat, n));

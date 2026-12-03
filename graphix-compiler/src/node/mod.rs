@@ -573,10 +573,14 @@ impl ExplicitParens {
         inner: Expr,
         scope: &Scope,
         top_id: ExprId,
+        sink: bool,
     ) -> Result<Node> {
         // `spec` is the outer parens expression: it carries the position
         // and any `#[..]` decorations, so the node must own it
-        let n = compile(ctx, flags, inner, scope, top_id)?;
+        let n = match sink {
+            true => compiler::compile_sink(ctx, flags, inner, scope, top_id)?,
+            false => compile(ctx, flags, inner, scope, top_id)?,
+        };
         Ok(Self::with(spec, n))
     }
 }
@@ -1567,7 +1571,7 @@ pub(crate) fn compile_statement(
             compiler::compile_statement_expr(ctx, flags, e.clone(), scope, top_id)
         }
         _ if matches!(at, StmtAt::Block { value: true, .. }) => {
-            compile(ctx, flags, e.clone(), scope, top_id)
+            compiler::compile_sink(ctx, flags, e.clone(), scope, top_id)
         }
         ExprKind::Use { reexport, names } => {
             let spec = ctx.shared_spec(e.clone());
@@ -1589,7 +1593,7 @@ pub(crate) fn compile_statement(
             let spec = ctx.shared_spec(e.clone());
             traits::Impl::compile(ctx, flags, spec, scope, im, top_id)
         }
-        _ => compile(ctx, flags, e.clone(), scope, top_id),
+        _ => compiler::compile_sink(ctx, flags, e.clone(), scope, top_id),
     }?;
     Ok((node, scope.clone()))
 }
@@ -2788,7 +2792,7 @@ impl Never {
     ) -> Result<Node> {
         let n = args
             .iter()
-            .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
+            .map(|e| compiler::compile_sink(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
         let typ = match typ {
             Some(t) => {

@@ -2,7 +2,7 @@ use super::{
     Nop, WakeBit,
     callsite::{CallSite, Feeds, QuietAtRoot, publish_production},
     collection::CollectionIntrinsic,
-    compiler::compile,
+    compiler::{compile, compile_sink},
     error::RaiseProbe,
     pattern::{Holder, StructPatternNode, rigid_refusal},
     produce_constant,
@@ -2063,7 +2063,7 @@ impl GXLambda {
                     mem::replace(&mut b.around, Around { declared, instances }),
                 )
             });
-            let body = compile(ctx, flags, body, scope, tid);
+            let body = compile_sink(ctx, flags, body, scope, tid);
             if let Some((types, around)) = outer {
                 let b = ctx.body.as_mut().expect("compiling body");
                 b.types = types;

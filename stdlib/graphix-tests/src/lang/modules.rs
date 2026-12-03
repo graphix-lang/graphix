@@ -950,8 +950,8 @@ async fn declaration_in_value_position_is_compile_error() {
 
 #[tokio::test]
 async fn bottom_connect_target_witness_rejected() {
-    // A typedef in value position, and a value-position connect into a
-    // ⊥-initialized binding whose site cell is already bound.
+    // Declarations and connects in value position are refused, and a
+    // ⊥-initialized binding written through `catch` cannot widen past its uses.
     for (src, refused) in [
         (
             r#"{let outer = never(); catch(e) outer <- i64:1; let g = || {let inner = type M = [`M(Map<string, i64>), `N]; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); error(`B)?; v - outer}"#,
@@ -959,6 +959,10 @@ async fn bottom_connect_target_witness_rejected() {
         ),
         (
             r#"{let dummy = i64:0; let g = || {let inner = dummy <- i64:1; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}"#,
+            "a connect (`<-`) produces no value",
+        ),
+        (
+            r#"{let g = || {let inner = never(); catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}"#,
             "cannot compute",
         ),
     ] {
@@ -966,6 +970,56 @@ async fn bottom_connect_target_witness_rejected() {
         assert!(e.contains(refused), "{src}: {e}");
     }
 }
+
+#[tokio::test]
+async fn connect_refused_in_value_positions() {
+    for src in [
+        // guard (`n<-1` parses as connect, not `n < -1`)
+        r#"{ let x = -5; select x { n if n<-1 => "below", _ => "other" } }"#,
+        // annotated and unannotated bindings
+        r#"{ let x = 0; let b: bool = x<-1; b }"#,
+        r#"{ let x = 0; let b = x<-1; b }"#,
+        // operands (binary, unary, deref, parenthesized)
+        r#"{ let x = 0; (x <- 1) + 1 }"#,
+        r#"{ let x = 0; !(x <- 1) }"#,
+        r#"{ let x = 0; *(x <- 1) }"#,
+        // call arguments
+        r#"{ let x = 0; let f = |v| v; f(x <- 1) }"#,
+        // collection elements and struct/map fields
+        r#"{ let x = 0; [x <- 1, true] }"#,
+        r#"{ let x = 0; (x <- 1, 1) }"#,
+        r#"{ let x = 0; { a: x <- 1 } }"#,
+        r#"{ let x = 0; {"k" => x <- 1} }"#,
+        // select scrutinee and connect rhs
+        r#"{ let x = 0; select (x <- 1) { _ => 0 } }"#,
+        r#"{ let x = 0; let y = 0; y <- (x <- 1); y }"#,
+        // deref connect in value position
+        r#"{ let x = 0; let r = &mut x; let b = *r <- 1; b }"#,
+    ] {
+        let e = refusal(src, crate::TEST_REGISTER).await.unwrap();
+        assert!(e.contains("a connect (`<-`) produces no value"), "{src}: {e}");
+    }
+}
+
+run!(
+    connect_allowed_in_sink_positions,
+    r#"{
+        let x = -5;
+        let a = select x { n if n < -1 => "below", _ => "other" };
+        let b = 0;
+        let c = 0;
+        let d = 0;
+        let f = |v| b <- v;
+        let g = || { let k = 2; c <- k };
+        select true { true => (d <- x ~ 3), false => never() };
+        f(5);
+        g();
+        let seen = 0;
+        never(seen <- x);
+        select (b, c, d, seen) { (5, 2, 3, -5) => (a, b, c, d, seen), _ => never() }
+    }"#,
+    prints(r#"["below", i64:5, i64:2, i64:3, i64:-5]"#)
+);
 
 // A module-private type as a union member in a body annotation, reached
 // through a nested lambda's connect: the instance body typechecks under

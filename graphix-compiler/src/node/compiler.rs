@@ -40,6 +40,27 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
+/// What expression forms a position admits.
+#[derive(Clone, Copy)]
+enum Pos {
+    /// A value is read here: neither declarations (`let`) nor connects (`<-`).
+    Value,
+    /// A body or discard position where a connect (`<-`) is allowed, not `let`.
+    Sink,
+    /// Statement position: declarations (`let`) and connects (`<-`) are allowed.
+    Statement,
+}
+
+impl Pos {
+    fn allows_connect(self) -> bool {
+        !matches!(self, Self::Value)
+    }
+
+    fn allows_bind(self) -> bool {
+        matches!(self, Self::Statement)
+    }
+}
+
 /// Every per-kind `compile` recurses back through here or through
 /// [`compile_module`], so these two are where graph construction
 /// descends the program tree, and where it takes stack headroom for
@@ -54,7 +75,20 @@ pub(crate) fn compile(
     // a part of a definition's value that is no definition itself is
     // one value, of the level around the definition
     let _outside = super::bind::outside(&spec).map(AtLevel::enter);
-    ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, false))
+    ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, Pos::Value))
+}
+
+/// [`compile`] a body or discard position: a connect (`<-`) compiles here,
+/// and nowhere a value is read.
+pub(crate) fn compile_sink(
+    ctx: &mut CompileCtx,
+    flags: BitFlags<CFlag>,
+    spec: Expr,
+    scope: &Scope,
+    top_id: ExprId,
+) -> Result<Node> {
+    let _outside = super::bind::outside(&spec).map(AtLevel::enter);
+    ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, Pos::Sink))
 }
 
 /// [`compile`] a statement: a `let` compiles here, and nowhere a value
@@ -67,7 +101,7 @@ pub(crate) fn compile_statement_expr(
     top_id: ExprId,
 ) -> Result<Node> {
     let _outside = super::bind::outside(&spec).map(AtLevel::enter);
-    ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, true))
+    ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, Pos::Statement))
 }
 
 /// The lambda a definition-asserting attribute annotates: the node's
@@ -192,7 +226,7 @@ fn compile_inner(
     spec: Expr,
     scope: &Scope,
     top_id: ExprId,
-    statement: bool,
+    pos: Pos,
 ) -> Result<Node> {
     if ctx.env.ide.is_lsp() {
         ctx.env.push_scope_map_entry(ScopeMapEntry {
@@ -243,7 +277,7 @@ fn compile_inner(
     if let Some(kind) = fork {
         // on a definition it applies to the body of every instance
         if let Some(spec) = fork_on_body(&spec) {
-            return compile_inner(ctx, flags, spec, scope, top_id, statement);
+            return compile_inner(ctx, flags, spec, scope, top_id, pos);
         }
         // the child keeps its id and every other attribute; the wrapper is
         // an expression of its own carrying the fork alone
@@ -257,13 +291,13 @@ fn compile_inner(
             attrs: fork.into_iter().collect(),
             ..Decorations::default()
         }));
-        let node = compile_inner(ctx, flags, child, scope, top_id, statement)?;
+        let node = compile_inner(ctx, flags, child, scope, top_id, pos)?;
         return Ok(ForkControl::new(ctx.shared_spec(wrapper), kind, node));
     }
     if !def_asserts.is_empty() {
         let shared = ctx.shared_spec(spec.clone());
         let node =
-            compile_kind(ctx, flags, &shared, scope, top_id, statement).sited(&shared)?;
+            compile_kind(ctx, flags, &shared, scope, top_id, pos).sited(&shared)?;
         let Some(id) = annotated_lambda(&node) else {
             bailat!(spec, "#[{}] annotates a function definition", def_asserts[0].name());
         };
@@ -286,7 +320,7 @@ fn compile_inner(
         return Ok(node);
     }
     let spec = ctx.shared_spec(spec);
-    compile_kind(ctx, flags, &spec, scope, top_id, statement).sited(&spec)
+    compile_kind(ctx, flags, &spec, scope, top_id, pos).sited(&spec)
 }
 
 /// Compile a `mod` declaration, from statement position (a block or
@@ -393,7 +427,7 @@ fn compile_kind(
     spec: &Arc<Expr>,
     scope: &Scope,
     top_id: ExprId,
-    statement: bool,
+    pos: Pos,
 ) -> Result<Node> {
     macro_rules! binop {
         ($op:ident, $lhs:expr, $rhs:expr) => {
@@ -409,6 +443,7 @@ fn compile_kind(
             (**s).clone(),
             scope,
             top_id,
+            pos.allows_connect(),
         ),
         ExprKind::Constant(v) => {
             let typ = Type::of_literal(v).at(spec)?;
@@ -481,6 +516,19 @@ fn compile_kind(
             _ => not_an_expression(spec, "a module definition"),
         },
         ExprKind::Use { .. } => not_an_expression(spec, "a use declaration"),
+        ExprKind::Connect { deref, .. } if !pos.allows_connect() => match deref {
+            false => bailat!(
+                spec,
+                "a connect (`<-`) produces no value — it may only appear as a statement, \
+                 select arm body, lambda body, or block's last expression (for less-than \
+                 a negative number, add a space: `< -`)"
+            ),
+            true => bailat!(
+                spec,
+                "a connect (`<-`) produces no value — it may only appear as a statement, \
+                 select arm body, lambda body, or block's last expression"
+            ),
+        },
         ExprKind::Connect { name, value, deref: true, .. } => {
             ConnectDeref::compile(ctx, flags, spec.clone(), scope, top_id, name, value)
         }
@@ -503,7 +551,7 @@ fn compile_kind(
         ExprKind::Apply(ApplyExpr { args, function: f }) => {
             CallSite::compile(ctx, flags, spec.clone(), scope, top_id, args, f)
         }
-        ExprKind::Bind(b) if statement => {
+        ExprKind::Bind(b) if pos.allows_bind() => {
             Bind::compile(ctx, flags, spec.clone(), scope, top_id, b)
         }
         ExprKind::Bind(_) => not_an_expression(spec, "a let binding"),

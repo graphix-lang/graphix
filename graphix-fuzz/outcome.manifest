@@ -25,7 +25,7 @@ trace	audit-jul2026/02_two_monomorphizations_one_region.gx
 trace	audit-jul2026/03_fold_callback_shared_adt_double_count.gx
 reject	N: recursive type B refers back to itself through unions and aliases alone, so it names no value; a recursive type must recurse through a structural body (variant, tuple, struct, array, ...)	bare-alias-cycle-aug2026/00_alias_cycle_absorbs_all.gx
 reject	N: type mismatch Number does not contain Array<'a: unbound within string above string>	bottom-connect-target-aug2026/00_typedef_let.gx
-reject	N: type mismatch iN does not contain Array<'a: unbound within string above string>	bottom-connect-target-aug2026/01_connect_let.gx
+reject	N: a connect (`<-`) produces no value — it may only appear as a statement, select arm body, lambda body, or block's last expression (for less-than a negative number, add a space: `< -`)	bottom-connect-target-aug2026/01_connect_let.gx
 trace	bottom-out-aug2026/00_class5_witness.gx
 trace	bottom-out-aug2026/01_probe_native_depth1.gx
 trace	bottom-out-aug2026/02_probe_tail_depth1.gx
@@ -496,7 +496,7 @@ trace	soak-jul2026/28_rec_in_split_callback_tco.gx
 trace	soak-jul2026/29_enumerate_key_type.gx
 trace	soak-jul2026/30_arm_local_lift_reseed.gx
 trace	soak-jul2026/31_list_enumerate_key_type.gx
-trace	soak-jul2026/32_connect_as_hof_source.gx
+reject	N: a connect (`<-`) produces no value — it may only appear as a statement, select arm body, lambda body, or block's last expression (for less-than a negative number, add a space: `< -`)	soak-jul2026/32_connect_as_hof_source.gx
 trace	soak-jul2026/33_arm_wake_replay_ref_write.gx
 trace	soak-jul2026/34_arm_wake_replay_ref_write_b.gx
 trace	soak-jul2026/35_per_slot_lift_aliasing.gx
