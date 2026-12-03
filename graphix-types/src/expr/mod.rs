@@ -1400,11 +1400,24 @@ pub struct WrittenPath(pub SmallVec<[SourcePosition; 4]>);
 
 decides_nothing!(WrittenPath);
 
-/// How a string literal in a pattern was delimited. Like [`WrittenAt`],
-/// it decides nothing: equal to every other, hashes and packs to
-/// nothing.
+/// How a literal in a pattern was written in source: a string's delimiters
+/// or an integer's radix. Like [`WrittenAt`], it decides nothing: equal to
+/// every other, hashes and packs to nothing.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct WrittenForm(pub StrForm);
+pub struct WrittenForm {
+    pub str_form: StrForm,
+    pub radix: IntRadix,
+}
+
+impl WrittenForm {
+    pub(crate) fn str_form(str_form: StrForm) -> Self {
+        Self { str_form, radix: IntRadix::Decimal }
+    }
+
+    pub(crate) fn radix(radix: IntRadix) -> Self {
+        Self { str_form: StrForm::Quoted, radix }
+    }
+}
 
 decides_nothing!(WrittenForm);
 
@@ -1575,6 +1588,34 @@ pub enum StrForm {
     Text,
 }
 
+/// The radix an integer literal was written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntRadix {
+    #[default]
+    Decimal,
+    Hex,
+    Octal,
+    Binary,
+}
+
+pub(crate) fn is_int_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::U8(_)
+            | Value::I8(_)
+            | Value::U16(_)
+            | Value::I16(_)
+            | Value::U32(_)
+            | Value::I32(_)
+            | Value::U64(_)
+            | Value::I64(_)
+            | Value::V32(_)
+            | Value::V64(_)
+            | Value::Z32(_)
+            | Value::Z64(_)
+    )
+}
+
 #[derive(Clone)]
 pub struct Expr {
     pub id: ExprId,
@@ -1588,6 +1629,10 @@ pub struct Expr {
     /// How a string literal was delimited, so that it prints as written;
     /// not compared by equality, and not part of the packed form.
     pub str_form: StrForm,
+    /// The radix an integer literal was written in, so that it prints as
+    /// written under `PrintFlag::AsWritten`; not compared by equality, and
+    /// not part of the packed form.
+    pub radix: IntRadix,
     /// Where the expression's text ends (exclusive), if it was parsed.
     pub end: WrittenAt,
 }
@@ -1799,6 +1844,12 @@ impl Expr {
         self
     }
 
+    /// This integer literal, recorded as written in `radix`.
+    pub(crate) fn with_radix(mut self, radix: IntRadix) -> Self {
+        self.radix = radix;
+        self
+    }
+
     pub fn new(kind: ExprKind, pos: SourcePosition) -> Self {
         Expr {
             id: ExprId::new(),
@@ -1807,6 +1858,7 @@ impl Expr {
             kind,
             dec: None,
             str_form: Default::default(),
+            radix: Default::default(),
             end: Default::default(),
         }
     }
@@ -1870,6 +1922,7 @@ impl Expr {
             kind,
             dec: self.dec.clone(),
             str_form: self.str_form,
+            radix: self.radix,
             end: self.end,
         }
     }
@@ -1885,6 +1938,7 @@ impl Expr {
             kind,
             dec: None,
             str_form: Default::default(),
+            radix: Default::default(),
             end: Default::default(),
         }
     }

@@ -2,7 +2,7 @@ use super::{
     NoteReserved, ONE_TUPLE, choice, duration_unit_note, expr, finite, fldname,
     fname_noting, ident,
     input::{Input, R},
-    int_range_note,
+    int_radix_of, int_range_note,
     interpolateexp::interpolated,
     is_reserved_binding, name, not_prefix, raw_string, sep_by_tok, sep_by1_tok,
     sort_unique,
@@ -196,7 +196,7 @@ fn string_pattern(i: &mut Input) -> R<(Value, WrittenForm)> {
     let end = i.pos();
     match &e.kind {
         ExprKind::Constant(v @ Value::String(_)) => {
-            Ok((v.clone(), WrittenForm(e.str_form)))
+            Ok((v.clone(), WrittenForm::str_form(e.str_form)))
         }
         _ => Err(i.refuse(end, "a string pattern cannot interpolate")),
     }
@@ -209,11 +209,12 @@ fn literal_pattern(i: &mut Input) -> R<StructurePattern> {
             let start = i.mark();
             let (v, form) = choice!(i, string_pattern, |i| {
                 let literal = |i: &mut Input| i.literal_part(value_parser::value);
-                match i.fails_before_payload(value_parser::value) {
+                let v = match i.fails_before_payload(value_parser::value) {
                     true => i.attempt(literal),
                     false => i.attempt(|i| i.knot(literal)),
-                }
-                .map(|v| (v, WrittenForm::default()))
+                }?;
+                let radix = int_radix_of(&v, i.since(&start));
+                Ok((v, WrittenForm::radix(radix)))
             })?;
             not_prefix(i)?;
             finite(i, start, v).map(|value| StructurePattern::Literal {

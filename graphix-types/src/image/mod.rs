@@ -2194,6 +2194,7 @@ mod tests {
             kind: ExprKind::Constant(Value::I64(1)),
             dec: None,
             str_form: Default::default(),
+            radix: Default::default(),
             end: Default::default(),
         };
         let mut enc = ImageEncoder::new();
@@ -2224,6 +2225,7 @@ mod tests {
             kind: ExprKind::Constant(Value::I64(1)),
             dec: None,
             str_form: Default::default(),
+            radix: Default::default(),
             end: Default::default(),
         };
         let parent = Expr {
@@ -2233,6 +2235,7 @@ mod tests {
             kind: ExprKind::Array { args: Arc::from_iter([child]) },
             dec: None,
             str_form: Default::default(),
+            radix: Default::default(),
             end: Default::default(),
         };
         let clone = parent.clone();
@@ -2268,6 +2271,7 @@ mod tests {
             kind: ExprKind::Constant(Value::I64(v)),
             dec: None,
             str_form: Default::default(),
+            radix: Default::default(),
             end: Default::default(),
         };
         let (e1, e2) = (mk(1), mk(2));

@@ -800,6 +800,7 @@ pub fn add_interface_modules(exprs: Arc<[Expr]>, sig: &Sig) -> Arc<[Expr]> {
             kind,
             dec: None,
             str_form: Default::default(),
+            radix: Default::default(),
             end: Default::default(),
         })
     };

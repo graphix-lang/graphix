@@ -1,8 +1,8 @@
 use crate::{
     expr::{
-        Attr, Comment, Decorations, Doc, Expr, ExprKind, ModuleKind, SeqTrigger, Sig,
-        SigKind, StrForm, StructurePattern, TraitExpr, TypeDefBody, TypeDefExpr,
-        UseComment, UseItem,
+        Attr, Comment, Decorations, Doc, Expr, ExprKind, IntRadix, ModuleKind,
+        SeqTrigger, Sig, SigKind, StrForm, StructurePattern, TraitExpr, TypeDefBody,
+        TypeDefExpr, UseComment, UseItem, is_int_value,
     },
     stack::ensure_sufficient,
 };
@@ -23,6 +23,7 @@ pub(crate) enum Ornament<'a> {
     Doc(&'a Doc),
     Attrs(&'a [Attr]),
     Delimiters(StrForm),
+    Radix(IntRadix),
 }
 
 impl Ornament<'_> {
@@ -36,7 +37,7 @@ impl Ornament<'_> {
             Self::Comments(c) => !c.is_empty(),
             Self::Eol(c) => c.is_some(),
             Self::Doc(d) => d.0.is_some(),
-            Self::Attrs(_) | Self::Delimiters(_) => false,
+            Self::Attrs(_) | Self::Delimiters(_) | Self::Radix(_) => false,
         }
     }
 
@@ -82,6 +83,20 @@ pub(crate) fn str_forms(e: &Expr) -> LPooled<Vec<StrForm>> {
     forms
 }
 
+/// The radixes of every integer literal in `e`, an expression's or a
+/// pattern's, in source order: what printing as written must keep.
+#[cfg(test)]
+pub(crate) fn int_radixes(e: &Expr) -> LPooled<Vec<IntRadix>> {
+    let mut radixes: LPooled<Vec<IntRadix>> = LPooled::take();
+    Ornaments::new(|_, o| {
+        if let Ornament::Radix(r) = o {
+            radixes.push(r)
+        }
+    })
+    .expr(e);
+    radixes
+}
+
 /// The ornaments of a tree in source order, each handed to `f` beside the
 /// preorder ordinal of the node it stands on (an expression or an
 /// interface item), so one that moves to a neighbour is a difference.
@@ -99,11 +114,15 @@ impl<'a, F: FnMut(usize, Ornament<'a>)> Ornaments<F> {
         (self.f)(self.node, o)
     }
 
-    /// A pattern's string literals' delimiters, in order.
+    /// A pattern's string delimiters and integer radixes, in order.
     fn pattern(&mut self, p: &'a StructurePattern) {
         ensure_sufficient(|| {
-            if let StructurePattern::Literal { value: Value::String(_), form, .. } = p {
-                self.push(Ornament::Delimiters(form.0))
+            if let StructurePattern::Literal { value, form, .. } = p {
+                if matches!(value, Value::String(_)) {
+                    self.push(Ornament::Delimiters(form.str_form));
+                } else if is_int_value(value) {
+                    self.push(Ornament::Radix(form.radix));
+                }
             }
             p.for_each_sub(&mut |c| self.pattern(c))
         })
@@ -122,6 +141,9 @@ impl<'a, F: FnMut(usize, Ornament<'a>)> Ornaments<F> {
                 ExprKind::Constant(Value::String(_))
                 | ExprKind::StringInterpolate { .. } => {
                     self.push(Ornament::Delimiters(e.str_form))
+                }
+                ExprKind::Constant(v) if is_int_value(v) => {
+                    self.push(Ornament::Radix(e.radix))
                 }
                 ExprKind::Bind(b) => self.pattern(&b.pattern),
                 ExprKind::Lambda(l) => {

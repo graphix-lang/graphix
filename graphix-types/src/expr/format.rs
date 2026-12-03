@@ -1898,4 +1898,60 @@ mod tests {
         assert_eq!(&*format_source(SourceKind::Program, src, &cfg).unwrap(), want);
         stable(SourceKind::Program, src)
     }
+
+    #[test]
+    fn integer_radixes_stay_as_written_and_canonical_stays_decimal() {
+        let src = "\
+let mask = u32:0xff00ff00;
+let bits = u8:0b10100101;
+let perm = u32:0o755;
+let h = 0x7fffffffffffffff;
+let neg = -0xff;
+let min8 = i8:-0x80;
+let min64 = -0x8000000000000000;
+let typed = (u16:0x1a, u64:0o77, v32:0b110, v64:0xff, i16:-0o10, i32:0x2a, z32:-0b11, z64:0x0);
+let s = a[0x10..0x20];
+select mask {
+    u32:0xff00ff00 => 0x1,
+    u32:0o755 => 0o7,
+    u32:0b1010 => 0b10,
+    _ => 0
+}
+";
+        let want = "\
+let mask = u32:0xff00ff00;
+let bits = u8:0b10100101;
+let perm = u32:0o755;
+let h = 0x7fffffffffffffff;
+let neg = -0xff;
+let min8 = i8:-0x80;
+let min64 = -0x8000000000000000;
+
+let typed = (
+    u16:0x1a,
+    u64:0o77,
+    v32:0b110,
+    v64:0xff,
+    i16:-0o10,
+    i32:0x2a,
+    z32:-0b11,
+    z64:0x0
+);
+
+let s = a[0x10..0x20];
+select mask { u32:0xff00ff00 => 0x1, u32:0o755 => 0o7, u32:0b1010 => 0b10, _ => 0 }
+";
+        formats_to(SourceKind::Program, src, want);
+        stable(SourceKind::Program, src);
+        // Canonical printing outside `PrintFlag::AsWritten` stays decimal.
+        let exprs = parse(Origin::unspecified(src)).unwrap();
+        assert_eq!(exprs[0].to_string(), "let mask = u32:4278255360");
+        assert_eq!(exprs[1].to_string(), "let bits = u8:165");
+        assert_eq!(exprs[2].to_string(), "let perm = u32:493");
+        assert_eq!(exprs[3].to_string(), "let h = 9223372036854775807");
+        assert_eq!(exprs[4].to_string(), "let neg = -255");
+        assert_eq!(exprs[5].to_string(), "let min8 = i8:-128");
+        assert_eq!(exprs[6].to_string(), "let min64 = -9223372036854775808");
+        assert!(exprs[9].to_string().contains("u32:4278255360 => 1"), "{}", exprs[9]);
+    }
 }

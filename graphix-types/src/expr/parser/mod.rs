@@ -2,9 +2,10 @@ use crate::{
     SourcePosition,
     expr::{
         Attr, BindExpr, CatchExpr, CatchRole, Comment, Comments, Decorations, Doc, Eol,
-        Expr, ExprKind, ModPath, Name, Origin, OriginScope, ParserContext, Pattern,
-        SelectExpr, SeqExpr, SeqKind, SeqTrigger, Sig, SigItem, StrForm, StructExpr,
-        StructWithExpr, TraitMethod, TryWithExpr, WrittenAt, ornament::holds_comment,
+        Expr, ExprKind, IntRadix, ModPath, Name, Origin, OriginScope, ParserContext,
+        Pattern, SelectExpr, SeqExpr, SeqKind, SeqTrigger, Sig, SigItem, StrForm,
+        StructExpr, StructWithExpr, TraitMethod, TryWithExpr, WrittenAt, is_int_value,
+        ornament::holds_comment,
     },
     profile::{self, Phase},
     typ::{FnType, Type},
@@ -837,11 +838,29 @@ fn literal(i: &mut Input) -> R<Expr> {
                 not_prefix(i)?;
                 Ok(v)
             })?;
-            finite(i, start, v).map(|v| ExprKind::Constant(v).to_expr(start.pos))
+            let radix = int_radix_of(&v, i.since(&start));
+            finite(i, start, v)
+                .map(|v| ExprKind::Constant(v).to_expr(start.pos).with_radix(radix))
         }),
         |i| i.attempt(int_range_note),
         |i| i.knot(duration_unit_note)
     )
+}
+
+/// The radix an integer literal was written in, from the exact source slice
+/// that parsed to `v`.
+pub(super) fn int_radix_of(v: &Value, raw: &str) -> IntRadix {
+    if !is_int_value(v) {
+        return IntRadix::Decimal;
+    }
+    let body = raw.split_once(':').map_or(raw, |(_, rest)| rest).trim_start();
+    let body = body.strip_prefix('-').unwrap_or(body);
+    match body.as_bytes().get(..2) {
+        Some(b"0x" | b"0X") => IntRadix::Hex,
+        Some(b"0o" | b"0O") => IntRadix::Octal,
+        Some(b"0b" | b"0B") => IntRadix::Binary,
+        _ => IntRadix::Decimal,
+    }
 }
 
 /// The integer types a literal's prefix may name, and whether an integer's

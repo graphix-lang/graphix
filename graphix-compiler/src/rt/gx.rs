@@ -194,6 +194,7 @@ fn wrap_file_in_block(exprs: Arc<[Expr]>, ori: Arc<Origin>) -> Expr {
         kind: ExprKind::Block { exprs },
         dec: None,
         str_form: Default::default(),
+        radix: Default::default(),
         end: Default::default(),
     }
 }

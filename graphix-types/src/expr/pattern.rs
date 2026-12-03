@@ -1,4 +1,6 @@
-use super::{Expr, ModPath, Name, WrittenAt, WrittenForm, parser, print::Literal};
+use super::{
+    Expr, IntRadix, ModPath, Name, WrittenAt, WrittenForm, parser, print::Literal,
+};
 use crate::{
     PrintFlag,
     env::Env,
@@ -1364,7 +1366,12 @@ impl StructurePattern {
             StructurePattern::Literal { value: v @ Value::String(s), form, .. }
                 if print_as_written() =>
             {
-                super::print::write_str_constant(f, v, s, form.0)
+                super::print::write_str_constant(f, v, s, form.str_form)
+            }
+            StructurePattern::Literal { value, form, .. }
+                if print_as_written() && form.radix != IntRadix::Decimal =>
+            {
+                super::print::write_int_radix(f, value, form.radix)
             }
             StructurePattern::Literal { value, .. } => write!(f, "{}", Literal(value)),
             StructurePattern::Bind(n) => write!(f, "{n}"),

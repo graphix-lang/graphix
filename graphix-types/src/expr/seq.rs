@@ -440,6 +440,7 @@ fn renewed(e: &Expr, kind: ExprKind) -> Expr {
         kind,
         dec: e.dec.clone(),
         str_form: e.str_form,
+        radix: e.radix,
         end: e.end,
     }
 }
@@ -2774,6 +2775,7 @@ fn rewrite_with_inner(
         kind,
         dec: e.dec.clone(),
         str_form: e.str_form,
+        radix: e.radix,
         end: e.end,
     }
 }

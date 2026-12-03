@@ -223,11 +223,12 @@ pub enum PrintFlag {
     NoParents,
     /// Print what the author chose where the canonical form differs:
     /// fields and variants in written order, strings between their
-    /// delimiters. The formatter's flag. Without it printed text is a
-    /// function of the syntax alone, which program-visible text (a cast
-    /// error, a null error) has to be: `WrittenAt` and `Expr::str_form`
-    /// are not part of a session image, and a type is shared by content,
-    /// so whose written order it carries is incidental.
+    /// delimiters, integer literals in their written radix. The formatter's
+    /// flag. Without it printed text is a function of the syntax alone,
+    /// which program-visible text (a cast error, a null error) has to be:
+    /// `WrittenAt`, `Expr::str_form`, and `Expr::radix` are not part of a
+    /// session image, and a type is shared by content, so whose written
+    /// order it carries is incidental.
     AsWritten,
     /// Print the names a lowering built (`--expand`) rather than the
     /// names the program wrote for them.

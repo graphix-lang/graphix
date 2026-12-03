@@ -521,12 +521,14 @@ fn written_form(v: &Value, form: StrForm) -> Option<StrForm> {
 }
 
 fn constant() -> impl Strategy<Value = Expr> {
-    (value(), str_form()).prop_map(|(v, form)| {
+    (value(), str_form(), int_radix()).prop_map(|(v, form, radix)| {
         let form = written_form(&v, form);
+        let radix = is_int_value(&v).then_some(radix).unwrap_or_default();
         let mut e = ExprKind::Constant(v).to_expr_nopos();
         if let Some(form) = form {
             e.str_form = form;
         }
+        e.radix = radix;
         e
     })
 }
@@ -535,10 +537,20 @@ fn str_form() -> impl Strategy<Value = StrForm> {
     prop_oneof![Just(StrForm::Quoted), Just(StrForm::Raw), Just(StrForm::Template)]
 }
 
-/// `e0` and `e1` write their strings, expressions' and patterns', between
-/// the same delimiters.
+fn int_radix() -> impl Strategy<Value = IntRadix> {
+    prop_oneof![
+        Just(IntRadix::Decimal),
+        Just(IntRadix::Hex),
+        Just(IntRadix::Octal),
+        Just(IntRadix::Binary),
+    ]
+}
+
+/// `e0` and `e1` write their strings and integers, expressions' and
+/// patterns', in the same delimiters and radixes.
 fn same_str_forms(e0: &Expr, e1: &Expr) -> bool {
     *ornament::str_forms(e0) == *ornament::str_forms(e1)
+        && *ornament::int_radixes(e0) == *ornament::int_radixes(e1)
 }
 
 fn reference() -> impl Strategy<Value = Expr> {
@@ -715,9 +727,12 @@ fn random_name() -> impl Strategy<Value = Name> {
 
 fn structure_pattern() -> impl Strategy<Value = StructurePattern> {
     let leaf = prop_oneof![
-        (option::of(random_name()), value(), str_form()).prop_map(
-            |(all, value, form)| {
-                let form = WrittenForm(written_form(&value, form).unwrap_or_default());
+        (option::of(random_name()), value(), str_form(), int_radix()).prop_map(
+            |(all, value, form, radix)| {
+                let form = WrittenForm {
+                    str_form: written_form(&value, form).unwrap_or_default(),
+                    radix: is_int_value(&value).then_some(radix).unwrap_or_default(),
+                };
                 StructurePattern::Literal { all, value, form }
             }
         ),
@@ -1924,6 +1939,7 @@ fn add_parens(mut e: Expr) -> Expr {
         pos: e.pos,
         dec: e.dec.take(),
         str_form: e.str_form,
+        radix: e.radix,
         end: e.end,
     }
 }

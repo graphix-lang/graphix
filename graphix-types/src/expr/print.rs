@@ -2,10 +2,10 @@ use crate::{
     Restore,
     expr::{
         ApplyExpr, Arg, Attr, BinOp, BindExpr, BindSig, CatchRole, Comment, Comments,
-        Decorations, Doc, Expr, ExprKind, ImplExpr, ImplHead, ItemComments, LambdaBody,
-        LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqExpr, SeqTrigger, Sig, SigItem,
-        SigKind, StrForm, StructExpr, StructWithExpr, StructurePattern, TraitExpr,
-        TraitMethod, TypeDefBody, TypeDefExpr, UseCommentKind, UseItem,
+        Decorations, Doc, Expr, ExprKind, ImplExpr, ImplHead, IntRadix, ItemComments,
+        LambdaBody, LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqExpr, SeqTrigger,
+        Sig, SigItem, SigKind, StrForm, StructExpr, StructWithExpr, StructurePattern,
+        TraitExpr, TraitMethod, TypeDefBody, TypeDefExpr, UseCommentKind, UseItem,
         format::FormatConfig, parser, pattern::printed_fields,
     },
     print_as_written, print_lowered,
@@ -737,17 +737,6 @@ fn sig_item_decorated(si: &SigItem) -> bool {
 /// exponent, an `f32` in its shortest form; a string escapes as an
 /// expression's does, and one inside another value as netidx's printer
 /// writes it.
-// CR claude for claude: [doc-drift/low] A literal written in hex, octal or binary comes
-// back in decimal, because the parser keeps only the value: `u32:0o755` formats as
-// `u32:493` and `u32:0xff00ff00` as `u32:4278255360`. design/formatter.md's list of
-// what the formatter normalizes does not name this, and it drops a choice the author
-// made, the kind str_form keeps for a string's delimiters. Either keep the radix beside
-// the literal (metadata that decides nothing) and print it under AsWritten, or list the
-// normalization in design/formatter.md. probe:
-// design/review-2026-11-16/repro/x-formatter-radix-lost.gx (x-formatter-04)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.3a): preserve hex/octal/binary
-// literal radix metadata and print it under `PrintFlag::AsWritten` (canonical output
-// unchanged).
 pub(crate) struct Literal<'a>(pub &'a Value);
 
 impl fmt::Display for Literal<'_> {
@@ -759,6 +748,62 @@ impl fmt::Display for Literal<'_> {
             v @ Value::String(_) => v.fmt_ext(f, parser::GRAPHIX_STRINGS.escape(), true),
             v => v.fmt_ext(f, VAL_STRINGS.escape(), true),
         }
+    }
+}
+
+/// Write an integer literal in `radix` under [`PrintFlag::AsWritten`], and
+/// canonically in decimal otherwise.
+pub(crate) fn write_int_radix(
+    f: &mut Formatter<'_>,
+    v: &Value,
+    radix: IntRadix,
+) -> fmt::Result {
+    fn write_mag(f: &mut Formatter<'_>, mag: u64, radix: IntRadix) -> fmt::Result {
+        match radix {
+            IntRadix::Decimal => write!(f, "{mag}"),
+            IntRadix::Hex => write!(f, "0x{mag:x}"),
+            IntRadix::Octal => write!(f, "0o{mag:o}"),
+            IntRadix::Binary => write!(f, "0b{mag:b}"),
+        }
+    }
+    fn write_signed(
+        f: &mut Formatter<'_>,
+        prefix: &str,
+        v: i64,
+        radix: IntRadix,
+    ) -> fmt::Result {
+        write!(f, "{prefix}")?;
+        if v < 0 {
+            write!(f, "-")?;
+        }
+        write_mag(f, v.unsigned_abs(), radix)
+    }
+    fn write_unsigned(
+        f: &mut Formatter<'_>,
+        prefix: &str,
+        v: u64,
+        radix: IntRadix,
+    ) -> fmt::Result {
+        write!(f, "{prefix}")?;
+        write_mag(f, v, radix)
+    }
+    if !print_as_written() || radix == IntRadix::Decimal {
+        return write!(f, "{}", Literal(v));
+    }
+    match *v {
+        Value::I64(n) => write_signed(f, "", n, radix),
+        Value::I32(n) => write_signed(f, "i32:", n as i64, radix),
+        Value::I16(n) => write_signed(f, "i16:", n as i64, radix),
+        Value::I8(n) => write_signed(f, "i8:", n as i64, radix),
+        Value::Z32(n) => write_signed(f, "z32:", n as i64, radix),
+        Value::Z64(n) => write_signed(f, "z64:", n, radix),
+        Value::U64(n) => write_unsigned(f, "u64:", n, radix),
+        Value::U32(n) => write_unsigned(f, "u32:", n as u64, radix),
+        Value::U16(n) => write_unsigned(f, "u16:", n as u64, radix),
+        Value::U8(n) => write_unsigned(f, "u8:", n as u64, radix),
+        Value::V32(n) => write_unsigned(f, "v32:", n as u64, radix),
+        Value::V64(n) => write_unsigned(f, "v64:", n, radix),
+        _ => write!(f, "{}", Literal(v)),
     }
 }
 
@@ -2764,10 +2809,13 @@ pub(crate) struct Bare<'a>(pub &'a Expr);
 
 impl fmt::Display for Bare<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Expr { kind, str_form, .. } = self.0;
+        let Expr { kind, str_form, radix, .. } = self.0;
         match kind {
             ExprKind::Constant(v @ Value::String(s)) => {
                 write_str_constant(f, v, s, *str_form)
+            }
+            ExprKind::Constant(v) if *radix != IntRadix::Decimal => {
+                write_int_radix(f, v, *radix)
             }
             ExprKind::StringInterpolate { args } => {
                 write_interpolation(f, args, *str_form)
@@ -2784,7 +2832,7 @@ impl PrettyDisplay for Bare<'_> {
 
     fn fmt_pretty_inner(&self, buf: &mut PrettyBuf) -> fmt::Result {
         match &self.0.kind {
-            ExprKind::Constant(Value::String(_)) | ExprKind::StringInterpolate { .. } => {
+            ExprKind::Constant(_) | ExprKind::StringInterpolate { .. } => {
                 writeln!(buf, "{self}")
             }
             kind => kind.fmt_pretty_inner(buf),
