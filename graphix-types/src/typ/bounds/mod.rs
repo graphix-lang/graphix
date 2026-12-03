@@ -27,7 +27,12 @@ use compact_str::{CompactString, format_compact};
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{cell::RefCell, fmt::Write, ops::ControlFlow, sync::LazyLock};
+use std::{
+    cell::RefCell,
+    fmt::{self, Write},
+    ops::ControlFlow,
+    sync::LazyLock,
+};
 use triomphe::Arc;
 
 mod image;
@@ -1898,25 +1903,25 @@ impl Solving {
                 lower.iter().try_for_each(|l| self.relate(env, l, b))
             }
             (Some(_), Some(w)) => self.arrive(env, w, a),
-            (Some(_), None) => {
+            (Some(v), None) => {
                 let b = match scheme(b) {
                     true => self.instantiate(b, Level::GENERIC.depth() - 1, at),
                     false => b.clone(),
                 };
                 let b = self.extrude(&b, false, at);
                 self.escapes(&b, at)?;
-                self.sinks_sealed()?;
+                self.sinks_sealed(v)?;
                 self.constrain(env, a, &b)
             }
             (None, Some(w)) if depth(a) <= at.depth() => self.arrive(env, w, a),
-            (None, Some(_)) => {
+            (None, Some(w)) => {
                 let a = match scheme(a) {
                     true => self.instantiate(a, Level::GENERIC.depth() - 1, at),
                     false => a.clone(),
                 };
                 let a = self.extrude(&a, true, at);
                 self.escapes(&a, at)?;
-                self.sinks_sealed()?;
+                self.sinks_sealed(w)?;
                 self.constrain(env, &a, b)
             }
             (None, None) => unreachable!(),
@@ -2260,18 +2265,13 @@ impl Solving {
     // message. Recommend (A) in a dedicated post-soak pass.
     // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.2a): restore nearest-capture
     // binding naming in `check_val` and update the 29 pins.
-    fn sinks_sealed(&mut self) -> Result<()> {
+    // 2026-12-02 claude: Exposed `SealedSink { var, receiver }` from `sinks_sealed`
+    // so `graphix-compiler/src/node/module.rs` (`check_val`) can search captures.
+    fn sinks_sealed(&mut self, receiver: &TVar) -> Result<()> {
         match self.sunk.take() {
             None => Ok(()),
-            Some(v) => {
-                let name = v.declared_name().unwrap_or_else(|| v.name.clone());
-                let name = ShortName(&name);
-                bail!(
-                    "where the signature declares '{name}, a type each use picks, the \
-                     implementation writes it to a binding outside its let, which has one \
-                     type all uses share: give that binding a type that holds every \
-                     '{name}, or declare the signature at one type"
-                )
+            Some(var) => {
+                Err(anyhow::Error::new(SealedSink { var, receiver: receiver.clone() }))
             }
         }
     }
@@ -6999,8 +6999,25 @@ impl Solving {
         });
         match common {
             Some(Some(p)) if !p.is_empty() => Ok(Type::Primitive(p)),
-            // two of them that share no value say it
             _ => {
+                let inter = ts.iter().fold(None, |acc: Option<Type>, t| {
+                    let s = select::split(&deep(t));
+                    Some(match acc {
+                        None => s,
+                        Some(a) => self.both(env, false, &a, &s),
+                    })
+                });
+                if let Some(u) = inter {
+                    let u = select::unsplit(&u);
+                    if !matches!(u, Type::Bottom)
+                        && self.attempting(|s| {
+                            ts.iter().try_for_each(|o| s.constrain(env, &u, o))
+                        })
+                    {
+                        return Ok(u);
+                    }
+                }
+                // two of them that share no value say it
                 let apart = |a: &Type, b: &Type| {
                     let (a, b) = (select::split(&deep(a)), select::split(&deep(b)));
                     matches!(self.both(env, true, &a, &b), Type::Bottom)
@@ -7016,6 +7033,39 @@ impl Solving {
             }
         }
     }
+}
+
+/// A declared signature variable written to a cell outside its `let`,
+/// carrying the receiving cell so `check_val` can name the holding binding.
+#[derive(Clone, Debug)]
+pub struct SealedSink {
+    pub var: TVar,
+    pub receiver: TVar,
+}
+
+impl fmt::Display for SealedSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.var.declared_name().unwrap_or_else(|| self.var.name.clone());
+        let name = ShortName(&name);
+        write!(
+            f,
+            "where the signature declares '{name}, a type each use picks, the \
+             implementation writes it to a binding outside its let, which has one \
+             type all uses share: give that binding a type that holds every \
+             '{name}, or declare the signature at one type"
+        )
+    }
+}
+
+impl std::error::Error for SealedSink {}
+
+/// A type that satisfies every type bound in `ts`, if their meet exists.
+pub(crate) fn meet_types(env: &Env, ts: &[Type]) -> Option<Type> {
+    if ts.is_empty() {
+        return None;
+    }
+    let mut s = Solving::default();
+    s.meet(env, ts).ok().filter(|t| !matches!(t, Type::Bottom))
 }
 
 /// How a cell left open inside another's fixing is fixed once that one is.

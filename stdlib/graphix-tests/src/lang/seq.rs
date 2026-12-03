@@ -1054,7 +1054,7 @@ run!(seq_function_prints_written_names, r#"{
     let pt = {x: 1, y: 2};
     let f = seq let {x, y} = pt { |x| x + y };
     "[f]"
-}"#, prints(r#""Abstract(|x| x + y)""#); FuseExpect::Jit);
+}"#, prints(r#""|x| x + y""#); FuseExpect::Jit);
 
 // A step's entry snapshot of a variable, a seqq's capture, a with's error
 // and a connect's target print as the names the program wrote.
@@ -1069,12 +1069,12 @@ run!(seq_step_function_prints_written_names, r#"{
     let q = seqq go { |x| x + y + go };
     let w = seq go { let v = try { error(`E)? } with(e) { |x| e }; v };
     "[f] [g] [h] [q] [w]"
-}"#, prints(r#""Abstract(|x| x + y) Abstract(|x| *r <- x) Abstract(|x| a <- x) Abstract(|x| x + y + go) Abstract(|x| e)""#); FuseExpect::Jit);
+}"#, prints(r#""|x| x + y |x| *r <- x |x| a <- x |x| x + y + go |x| e""#); FuseExpect::Jit);
 
 // A trigger spelled as a module path prints as the path it was written.
 run!(
     seq_function_prints_written_module_path,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "Abstract(|x| x + m::t)"),
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "|x| x + m::t"),
     "/test.gx" => r#"
         mod m;
         let f = seq m::t { |x| x + m::t };

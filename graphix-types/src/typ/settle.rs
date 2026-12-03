@@ -106,21 +106,6 @@ impl TVar {
             return Ok(Ok(Witness::Lower(w)));
         }
         let mut candidates = false;
-        // CR claude for claude: [bug/medium] The witness search tries each conjunct and
-        // never their meet, so two bounds that overlap with neither holding the other
-        // report "unsatisfiable constraints" though a type satisfies both. `let p = |s:
-        // string| { let v = str::parse(s)$; f(v); g(v); v }; p("1")` over `f: 'a:
-        // Number` and `g: 'b: [i64, string]` is refused ("unsatisfiable constraints on
-        // '_N: Concrete & NoError & Number & [i64, string]") where `i64` fits; with
-        // `g`'s bound `[Number, string]` it is accepted and reads a `Number`. Either
-        // such a cell settles to the meet of its type conjuncts, or the refusal says
-        // the bounds overlap and names the annotation: which is the rule is yours.
-        // probe:
-        // design/review-2026-11-16/repro/t-settle-overlapping-bounds-unsatisfiable.gx
-        // (t-settle-06)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.3a): settle cells with
-        // overlapping type conjuncts to their meet (`i64` for `Number & [i64,
-        // string]`).
         'cand: for c in cons.iter() {
             // A trait conjunct is a predicate, not a binding, and a
             // conjunct reaching this cell has no finite witness.
@@ -136,6 +121,28 @@ impl TVar {
                 }
             }
             return Ok(Ok(Witness::Conjunct(c.clone())));
+        }
+        let type_cons: SmallVec<[Type; 4]> = cons
+            .iter()
+            .filter(|c| {
+                !c.is_predicate() && !c.is_trait_ref(env) && !would_cycle_open(&cell, c)
+            })
+            .cloned()
+            .collect();
+        if type_cons.len() > 1
+            && let Some(m) = super::bounds::meet_types(env, &type_cons)
+            && !would_cycle_open(&cell, &m)
+        {
+            let mut fits = true;
+            for o in cons.iter() {
+                if !o.decided_holds(env, &m)? {
+                    fits = false;
+                    break;
+                }
+            }
+            if fits {
+                return Ok(Ok(Witness::Conjunct(m)));
+            }
         }
         Ok(Err(candidates))
     }
@@ -747,5 +754,26 @@ mod tests {
         }));
         let pair = Type::Tuple(Arc::from_iter([wrapper, shared_g, keep_b]));
         assert!(settle_input(&env, &[&pair]).is_err());
+    }
+
+    #[test]
+    fn witness_meets_overlapping_type_conjuncts() {
+        use crate::typ::{Bound, cast::tests::parsed};
+        let (env, _) = crate::typ::cast::tests::typed(
+            &[
+                ("Int", "[i32, i64, u32, u64, v32, v64, z32, z64]"),
+                ("Real", "[f32, f64, decimal]"),
+                ("Number", "[Int, Real]"),
+            ],
+            "null",
+        );
+        let tv = TVar::empty_named(literal!("v"));
+        tv.set_level(Level::Top);
+        tv.add_cell_constraint(Type::Bound(Bound::Concrete));
+        tv.add_cell_constraint(Type::Bound(Bound::NoError));
+        tv.add_cell_constraint(parsed(&env, "Number"));
+        tv.add_cell_constraint(parsed(&env, "[i64, string]"));
+        let w = tv.witness(&env).unwrap().unwrap();
+        assert_eq!(w, Type::Primitive(netidx_value::Typ::I64.into()));
     }
 }

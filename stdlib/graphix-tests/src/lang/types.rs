@@ -19046,3 +19046,153 @@ async fn replace_imports_shadows_earlier_let_and_typedef(
 }
 
 modes!(replace_imports_shadows_earlier_let_and_typedef);
+
+run!(
+    unnamed_positional_fn_type_annotation_checks_and_runs,
+    r#"{
+    let f: fn((i64, i64)) -> i64 = |(a, b)| a + b;
+    let g: fn(i64, fn(i64) -> i64) -> i64 = |x, h| h(x);
+    g(f((2, 3)), |n| n * 10)
+}"#,
+    is(Value::I64(50));
+    FuseExpect::Jit
+);
+
+run!(
+    specialized_ord_impl_head_refuses_unmatched_abstract_instantiation,
+    r#"{
+    type Box<'a> = Abstract<'a>;
+    impl Ord for Box<i64> {
+        let cmp = |a: Box<i64>, b: Box<i64>| select a.0 < b.0 {
+            true => `Less,
+            false => select a.0 > b.0 { true => `Greater, false => `Equal }
+        }
+    };
+    let a: Box<fn(x: i64) -> i64> = Box(|x| x);
+    let b: Box<fn(x: i64) -> i64> = Box(|x| x + 1);
+    a < b
+}"#,
+    refused("Box<fn(x: i64) -> i64> has no Ord implementation");
+    FuseExpect::None
+);
+
+run!(
+    specialized_eq_impl_head_refuses_unmatched_abstract_instantiation,
+    r#"{
+    type Box<'a> = Abstract<'a>;
+    impl Eq for Box<i64> {
+        let eq = |a: Box<i64>, b: Box<i64>| a.0 == b.0;
+        let hash = |a: Box<i64>| a.0
+    };
+    let a: Box<[fn(x: i64) -> i64, fn(x: string) -> string]> = Box(|x: i64| x);
+    let b: Box<[fn(x: i64) -> i64, fn(x: string) -> string]> = Box(|x: string| x);
+    a == b
+}"#,
+    refused("has no Eq implementation");
+    FuseExpect::None
+);
+
+run!(
+    specialized_ord_impl_head_accepts_matched_instantiation,
+    r#"{
+    type Box<'a> = Abstract<'a>;
+    impl Ord for Box<i64> {
+        let cmp = |a: Box<i64>, b: Box<i64>| select a.0 < b.0 {
+            true => `Less,
+            false => select a.0 > b.0 { true => `Greater, false => `Equal }
+        }
+    };
+    Box(1) < Box(2)
+}"#,
+    is(Value::Bool(true));
+    FuseExpect::Jit
+);
+
+run!(
+    specialized_cast_impl_head_refuses_unmatched_instantiation,
+    r#"{
+    type Box<'a> = Abstract<'a>;
+    impl Cast for Box<i64> {};
+    let v: Any = "hi";
+    cast<Box<string>>(v)
+}"#,
+    refused("can't cast to Box<string>: it holds an abstract type with no Cast implementation");
+    FuseExpect::None
+);
+
+run!(
+    overlapping_bounds_settle_to_their_meet,
+    r#"{
+    let f = 'a: Number |x: 'a| x;
+    let g = 'b: [i64, string] |x: 'b| x;
+    let p = |s: string| { let v = str::parse(s)$; f(v); g(v); v };
+    p("1") + 41
+}"#,
+    is(Value::I64(42));
+    FuseExpect::Jit
+);
+
+run!(
+    function_prints_without_abstract_wrapper_typed_and_any,
+    r#"{
+    let f = |x: i64| x;
+    let a: Any = f;
+    "[f] == [a]"
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "|x: i64| x == |x: i64| x");
+    FuseExpect::None
+);
+
+run!(
+    empty_array_tuple_narrowing_refused,
+    r#"{
+    let f = |x: [(Array<string>, f64), (Array<i64>, i64)]| select x {
+        (Array<i64>, [i64, f64]) as v => v.1 + 1,
+        (Array<string>, f64) as w => 0
+    };
+    f(([], 2.5))
+}"#,
+    refused("type mismatch i64 does not contain [i64, f64]");
+    FuseExpect::None
+);
+
+run!(
+    empty_array_struct_union_narrowing_refused,
+    r#"{
+    let f = |x: [Array<string>, {w: i64}]| select x {
+        [Array<i64>, {w: i64}] as v => v.w + 1,
+        Array<string> as w => 0
+    };
+    f([])
+}"#,
+    refused("Array<_> has no field w");
+    FuseExpect::None
+);
+
+run!(
+    empty_array_variant_union_narrowing_refused,
+    r#"{
+    let f = |x: [Array<string>, `V(i64)]| select x {
+        [Array<i64>, `V(i64)] as v => select v { `V(n) => n + 1 },
+        Array<string> as w => 0
+    };
+    f([])
+}"#,
+    refused("missing match cases: nothing matches Array<_>");
+    FuseExpect::None
+);
+
+run!(
+    empty_collection_type_test_agrees_in_interp_and_jit,
+    r#"{
+    let fa = |x| select x { Array<i64> as _ => 1, _ => 2 };
+    let fl = |x| select x { List<i64> as _ => 1, _ => 2 };
+    let fm = |x| select x { Map<i64, i64> as _ => 1, _ => 2 };
+    let ea: Array<string> = [];
+    let el: List<string> = [<>];
+    let em: Map<string, string> = {};
+    (fa(ea), fl(el), fm(em), fa(["a"]), fl([<"a">]), fm({"a" => "b"}))
+}"#,
+    prints("[i64:1, i64:1, i64:1, i64:2, i64:2, i64:2]");
+    FuseExpect::Jit
+);

@@ -3137,26 +3137,26 @@ impl Env {
         }
     }
 
-    /// Whether the abstract type `id` has an implementation of `t`.
-    // CR claude for claude: [bug/medium] This matches an impl head by its abstract id
-    // alone, but a head may name one instantiation (`impl Ord for Box<i64>`, `impl Cast
-    // for Box<i64> {}` over `type Box<'a> = Abstract<'a>`), and the dispatch
-    // (`find_impl_with`) unifies the head with the value's type. With those two impls
-    // the check accepts `a < b` over `Box<[i64, f64]>`, which runs by the
-    // representation and answers `i64:3 < f64:3.0`, and a cast, a json read and a json
-    // write of `Box<string>`, which answer "has no Cast implementation" at run time;
-    // without the impls each is refused. Either refuse a core-trait impl whose abstract
-    // head is not the type at its own variables, or ask `casts`, `compared_rep`,
-    // `Type::holds_beyond_data` and `Type::uncastable_but` of the type with its
-    // parameters, as `reference_rep` does. design/traits.md says `Env::find_impl`
-    // matches abstract targets by id, which it does not. probe:
-    // design/review-2026-11-16/repro/t-cast-specialized-impl-head.gx (t-cast-01)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.2a): match
-    // `compared_rep`/core-trait checks against the abstract type with its parameters
-    // (consistent with `Cast`), and update `design/traits.md`.
+    /// Whether the abstract type `id` has any implementation of `t`.
     pub fn implements(&self, t: CoreTrait, id: AbstractId) -> bool {
         self.impls_of(t.id()).is_some_and(|l| {
             l.iter().any(|im| self.head_abstract(&im.target) == Some(id))
+        })
+    }
+
+    /// Whether the abstract type `id` at `params` has an implementation of `t`.
+    /// While `params` holds an open cell, admits if any impl of `t` on `id`
+    /// overlaps it.
+    pub fn implements_type(&self, t: CoreTrait, id: AbstractId, params: &[Type]) -> bool {
+        let target =
+            Type::Abstract { id, params: Arc::from_iter(params.iter().cloned()) };
+        if !target.has_free() {
+            return self.find_impl(t.id(), &target).ok().flatten().is_some();
+        }
+        let Some(list) = self.impls_of(t.id()) else { return false };
+        list.iter().any(|im| {
+            self.head_abstract(&im.target) == Some(id)
+                && self.heads_overlap(&im.target, &target).unwrap_or(false)
         })
     }
 
@@ -3164,15 +3164,7 @@ impl Env {
     /// implementation. While `params` holds an open cell, admits if any
     /// `Cast` impl on `id` overlaps it.
     pub fn casts_type(&self, id: AbstractId, params: &Arc<[Type]>) -> bool {
-        let t = Type::Abstract { id, params: params.clone() };
-        if !t.has_free() {
-            return self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten().is_some();
-        }
-        let Some(list) = self.impls_of(CoreTrait::Cast.id()) else { return false };
-        list.iter().any(|im| {
-            self.head_abstract(&im.target) == Some(id)
-                && self.heads_overlap(&im.target, &t).unwrap_or(false)
-        })
+        self.implements_type(CoreTrait::Cast, id, params)
     }
 
     /// Whether the abstract type `id` at `params` is written as its
@@ -3317,9 +3309,9 @@ impl Env {
         Type::trait_holds(trait_id, self, t)
     }
 
-    /// The implementation of `trait_id` for `t`. An abstract head, written
-    /// or named by its typedef, matches by identity; any other head by
-    /// unification against a fresh instantiation, then equivalence.
+    /// The implementation of `trait_id` for `t`: unifies a fresh
+    /// instantiation of each impl head with `t` (with an abstract-id
+    /// pre-filter when both sides resolve to an abstract type).
     pub fn find_impl(&self, trait_id: TraitId, t: &Type) -> Result<Option<Arc<ImplDef>>> {
         crate::typ::find_impl(self, trait_id, t)
     }

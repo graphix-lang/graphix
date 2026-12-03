@@ -3295,7 +3295,7 @@ const FN_PRINTS_ITS_SOURCE: &str = r#"
 "#;
 
 run!(fn_prints_its_source, FN_PRINTS_ITS_SOURCE, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if s.as_str() == "Abstract(|acc, x| str::len(x) + acc)")
+    matches!(v, Ok(Value::String(s)) if s.as_str() == "|acc, x| str::len(x) + acc")
 }; FuseExpect::None);
 
 // A `let` holds no value: it is a statement, never an element.

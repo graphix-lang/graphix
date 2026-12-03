@@ -4,8 +4,9 @@ use crate::{
     typ::format_with_flags,
 };
 use netidx_value::{NakedValue, Typ, Value};
+use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 /// A value with its type, used for formatting.
 pub struct TVal<'a> {
@@ -171,22 +172,22 @@ fn fmt_naked_capped(
                         }
                     },
                     None if crate::reference::cell(v).is_some() => write!(f, "&ref")?,
-                    // CR claude for claude: [bug/low] A function prints here as netidx's Debug
-                    // wrapper, `Abstract(|x: i64| x)`, and as `abstract:` under `Any`
-                    // (`NakedValue`, in `fmt_naked_capped`): two forms for one value, one of
-                    // them the name of a Rust type, and both reach a program's strings through
-                    // interpolation. Pick the printed form of a function (the lambda's own
-                    // Debug text without the wrapper) and print it from both walks. probe:
-                    // design/review-2026-11-16/repro/t-cast-function-prints-two-ways.gx
-                    // (t-cast-08)
-                    // 2026-12-02 claude: TVal now delegates to fmt_naked_capped, so typed and
-                    // Any lambdas both print as `{a:?}` without diverging; awaiting eric's
-                    // choice of printed form without the `Abstract(..)` wrapper.
-                    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.5a): print function
-                    // values as the lambda's text without the `Abstract(..)` wrapper in both
-                    // typed and `Any` walks.
-                    None if !capped && AbstractTypeRegistry::is_a(a, "lambda") => {
-                        write!(f, "{a:?}")?
+                    None if AbstractTypeRegistry::is_a(a, "lambda") => {
+                        let mut s: LPooled<String> = LPooled::take();
+                        let _ = write!(&mut *s, "{a:?}");
+                        let inner = s
+                            .strip_prefix("Abstract(")
+                            .and_then(|s| s.strip_suffix(')'))
+                            .unwrap_or(&s);
+                        if capped && inner.len() > MAX_LEAF {
+                            let mut end = MAX_LEAF;
+                            while !inner.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            write!(f, "{}…", &inner[..end])?
+                        } else {
+                            f.write_str(inner)?
+                        }
                     }
                     None => write!(f, "{}", NakedValue(v))?,
                 },

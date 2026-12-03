@@ -2909,7 +2909,7 @@ run!(
     let g = m;
     "[g]"
 }"#,
-    prints(r#""Abstract('#self: T |#m: i64, self: '#self| -> i64 T::m(#m, self))""#);
+    prints(r#""'#self: T |#m: i64, self: '#self| -> i64 T::m(#m, self)""#);
     FuseExpect::None
 );
 

@@ -655,19 +655,33 @@ pub fn admitted(arms: &[Arm]) -> Option<Type> {
 
 /// A select as written: its arms, and where it is. A use of a scheme's
 /// variable holds it, so each instance routes its own values down a copy.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Template {
     pub(super) arms: Vec<Arm>,
     at: ArcStr,
+    let_pattern: Option<ArcStr>,
 }
 
 impl Template {
-    pub(super) fn parts(&self) -> (&[Arm], &ArcStr) {
-        (&self.arms, &self.at)
+    pub(super) fn parts(&self) -> (&[Arm], &ArcStr, &Option<ArcStr>) {
+        (&self.arms, &self.at, &self.let_pattern)
     }
 
-    pub(super) fn of_parts(arms: Vec<Arm>, at: ArcStr) -> Self {
-        Self { arms, at }
+    pub(super) fn of_parts(
+        arms: Vec<Arm>,
+        at: ArcStr,
+        let_pattern: Option<ArcStr>,
+    ) -> Self {
+        Self { arms, at, let_pattern }
+    }
+
+    fn missing_case(&self, what: &impl std::fmt::Display) -> anyhow::Error {
+        match &self.let_pattern {
+            Some(written) => {
+                anyhow!("let pattern {written} does not match {what} ({})", self.at)
+            }
+            None => anyhow!("missing match cases: nothing matches {what} ({})", self.at),
+        }
     }
 
     /// Whether the two are the select written at one place.
@@ -1578,7 +1592,7 @@ impl Solving {
         let hit = vec![false; arms.len()];
         let made = self.site();
         self.selects.push(Select {
-            template: Arc::new(Template { arms, at }),
+            template: Arc::new(Template { arms, at, let_pattern: None }),
             hit,
             routed: false,
             instance: false,
@@ -1591,6 +1605,12 @@ impl Solving {
             sites: None,
         });
         self.selects.len() - 1
+    }
+
+    /// Record the written pattern text for a one-arm `let` destructure select
+    /// so non-exhaustive refusals name `let` and the written pattern.
+    pub fn destructure_written(&mut self, id: usize, written: ArcStr) {
+        Arc::make_mut(&mut self.selects[id].template).let_pattern = Some(written);
     }
 
     /// Name the arms of the select `id` as they are written.
@@ -1635,7 +1655,11 @@ impl Solving {
                 guarded: a.guarded,
             })
             .collect();
-        Arc::new(Template { arms, at: of.at.clone() })
+        Arc::new(Template {
+            arms,
+            at: of.at.clone(),
+            let_pattern: of.let_pattern.clone(),
+        })
     }
 
     /// The cells a select's patterns bind.
@@ -2547,7 +2571,7 @@ impl Solving {
             };
             let most = most.clone();
             if !self.probe(env, m, &most) {
-                bail!("missing match cases: nothing matches {m} ({})", template.at)
+                return Err(template.missing_case(m));
             }
         }
         Ok(())
@@ -3025,11 +3049,7 @@ impl Solving {
                 s.waiting.push(t.clone());
                 return Ok(());
             }
-            bail!(
-                "missing match cases: nothing matches {} ({})",
-                unsplit(&rem),
-                template.at
-            )
+            return Err(template.missing_case(&unsplit(&rem)));
         }
         self.selects[id].routed = true;
         self.selects[id].seen.push(reached.clone());

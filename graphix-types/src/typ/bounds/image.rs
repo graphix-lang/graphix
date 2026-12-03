@@ -204,13 +204,14 @@ impl Pat {
 
 impl Template {
     fn image_encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let (arms, at) = self.parts();
+        let (arms, at, let_pattern) = self.parts();
         put_len(arms.len(), buf);
         for arm in arms.iter() {
             arm.pat.image_encode(buf)?;
             arm.guarded.encode(buf)?
         }
-        at.encode(buf)
+        at.encode(buf)?;
+        let_pattern.encode(buf)
     }
 
     fn image_decode(buf: &mut impl Buf) -> Result<Arc<Self>, PackError> {
@@ -219,7 +220,9 @@ impl Template {
                 Ok(Arm { pat: Pat::image_decode(buf)?, guarded: bool::decode(buf)? })
             })
             .collect::<Result<Vec<_>, PackError>>()?;
-        Ok(Arc::new(Self::of_parts(arms, ArcStr::decode(buf)?)))
+        let at = ArcStr::decode(buf)?;
+        let let_pattern = Option::<ArcStr>::decode(buf)?;
+        Ok(Arc::new(Self::of_parts(arms, at, let_pattern)))
     }
 }
 

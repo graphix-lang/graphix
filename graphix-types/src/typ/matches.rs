@@ -390,11 +390,7 @@ impl Type {
             (Type::Error(t0), Type::Error(t1)) => t0.could_match_int(env, hist, t1),
             (Type::Array(_), Type::Array(_))
             | (Type::List(_), Type::List(_))
-            | (Type::Map(_), Type::Map(_))
-                if hist.shared =>
-            {
-                Ok(true)
-            }
+            | (Type::Map(_), Type::Map(_)) => Ok(true),
             (
                 Type::Abstract { id: id0, params: p0 },
                 Type::Abstract { id: id1, params: p1 },
@@ -414,29 +410,7 @@ impl Type {
                         .collect::<Result<AndAc>>()?
                         .0)
             }
-            // CR claude for claude: [bug/high] Outside `shared`, could_match reads two
-            // arrays (and lists, maps) as apart where their elements are, though the
-            // empty one is a value of both and passes either's run-time test.
-            // Type::narrow_pattern_inner keeps only the members could_match admits, so
-            // over `[(Array<string>, f64), (Array<i64>, i64)]` the arm `(Array<i64>,
-            // [i64, f64]) as v` types `v.1` as i64, takes `([], 2.5)` at run time, and
-            // fused code answers 1 where the node-walk answers 3.5; with a variant
-            // member both engines log a coverage hole. Either keep a member whose value
-            // may pass the test (as cast.rs::may_pass judges it) and type its
-            // collection part as the test's over `_`, or refuse the arm naming the
-            // member. probe:
-            // design/review-2026-11-16/repro/t-contains-b-could-match-empty-array-narrowing.gx
-            // (t-contains-b-01)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q8.2b): refuse arms whose
-            // collection type test (`Array`/`List`/`Map`) overlaps another union member on
-            // empty `[]`, naming the overlapping member.
-            (Type::Array(t0), Type::Array(t1)) => t0.could_match_int(env, hist, t1),
-            (Type::List(t0), Type::List(t1)) => t0.could_match_int(env, hist, t1),
             (Type::Primitive(p), Type::Array(_)) => Ok(p.contains(Typ::Array)),
-            (Type::Map(m0), Type::Map(m1)) => {
-                Ok(m0.key.could_match_int(env, hist, &m1.key)?
-                    && m0.value.could_match_int(env, hist, &m1.value)?)
-            }
             (Type::Primitive(p), Type::Map { .. }) => Ok(p.contains(Typ::Map)),
             (Type::Tuple(ts0), Type::Tuple(ts1)) => Ok(ts0.len() == ts1.len()
                 && ts0

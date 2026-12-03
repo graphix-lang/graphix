@@ -1810,25 +1810,6 @@ impl fmt::Display for ArgPrefix<'_> {
             FnArgKind::Labeled { name, default: Some(_) } => write!(f, "?#{name}: "),
             FnArgKind::Labeled { name, default: None } => write!(f, "#{name}: "),
             FnArgKind::Positional { name: Some(n) } => write!(f, "{n}: "),
-            // CR claude for claude: [readability/low] A positional parameter with no
-            // name (a pattern or `_` parameter) prints as its type alone, `fn((i64,
-            // i64)) -> i64`, and the type parser refuses a positional parameter without
-            // a name, so a type a diagnostic prints cannot be written back as an
-            // annotation: `let f: fn((i64, i64)) -> i64 = ..` is a parse error, and so
-            // is `fn(_: ..)`. Print it as `arg<i>: T`, the name
-            // `rewrite_trait_args_inner` gives an unnamed trait parameter, so every
-            // printed function type parses. Checked by running `--check` on the three
-            // forms. (t-fntyp-09)
-            // 2026-12-02 claude: Readdressed to eric: making printed function types
-            // round-trip is a syntax/UX policy choice between (A) teaching `typexp.rs`
-            // to parse unnamed positional parameter types `fn(T) -> U` (keeping concise
-            // hovers like `apply: fn(x: 'a, f: fn('a) -> 'b) -> 'b` pinned in
-            // `graphix-shell/tests/shell/lsp/mod.rs:119,123`,
-            // `lang/types.rs:16638,16668`, `lang/test_builtins.rs:321`), or (B) printing
-            // synthetic `arg<i>:` names and updating those 5 pins. Recommend (A).
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.4a): teach `typexp.rs`
-            // to parse unnamed positional parameter types `fn(T) -> U` so printed
-            // function types and hovers round-trip cleanly.
             FnArgKind::Positional { name: None } => Ok(()),
         }
     }
@@ -2827,5 +2808,24 @@ mod tests {
         let s = format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(ft)));
         assert!(s.contains("throws"), "explicit throws should be shown, got: {s}");
         assert!(s.contains("`Boom"), "throws variant should be printed, got: {s}");
+    }
+
+    #[test]
+    fn unnamed_positional_fn_types_round_trip() {
+        for src in [
+            "fn((i64, i64)) -> i64",
+            "fn(i64, string) -> bool",
+            "fn('a) -> 'b",
+            "fn(x: 'a, f: fn('a) -> 'b) -> 'b",
+        ] {
+            let ft = parse_fn_type(src).unwrap();
+            let printed = format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(ft)));
+            assert_eq!(printed, src);
+            let reparsed = parse_fn_type(&printed).unwrap();
+            assert_eq!(
+                format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(reparsed))),
+                printed
+            );
+        }
     }
 }

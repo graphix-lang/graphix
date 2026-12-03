@@ -2805,7 +2805,7 @@ fn compared_rep(
     params: &[Type],
     kind: CoreTrait,
 ) -> Option<Type> {
-    if env.implements(kind, id) {
+    if env.implements_type(kind, id, params) {
         return None;
     }
     Some(env.abstract_reps.get(&id)?.instantiate_with(params))
@@ -3467,8 +3467,7 @@ fn reference_rep(
     params: &Arc<[Type]>,
     kind: CoreTrait,
 ) -> Option<Type> {
-    let typ = Type::Abstract { id, params: params.clone() };
-    if env.find_impl(kind.id(), &typ).is_ok_and(|im| im.is_some()) {
+    if env.implements_type(kind, id, params) {
         return None;
     }
     Some(env.abstract_reps.get(&id)?.instantiate_with(params))

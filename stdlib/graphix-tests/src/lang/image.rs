@@ -616,7 +616,7 @@ async fn an_image_from_another_build_is_refused() -> Result<()> {
 async fn a_restored_function_prints_its_source() -> Result<()> {
     let program = "let f = |acc, x| str::len(x) + acc;\n\"[f]\"";
     let ((_, cold), (_, warm)) = cold_and_warm(program).await?;
-    assert_eq!(cold, [Value::from("Abstract(|acc, x| str::len(x) + acc)")]);
+    assert_eq!(cold, [Value::from("|acc, x| str::len(x) + acc")]);
     assert_eq!(cold, warm);
     Ok(())
 }
