@@ -290,7 +290,7 @@ let x = 42;
 let x: i64 = 42;
 let (a, b) = (1, 2);
 let {x, y} = point;
-let rec f = |n| f(n);          // recursive binding (monomorphic)
+let rec f = |n| select n { 0 => 0, _ => f(n - 1) }; // recursive binding (monomorphic; self-calls must sit under select, a nested lambda, or a seq step)
 let result = { let tmp = compute(); tmp + 1 }
 ```
 

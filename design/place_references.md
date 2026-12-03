@@ -144,10 +144,14 @@ name: `bind::ref_target` resolves a cell to its registered place (root
 and path), else the binding at the end of its byref chain, else the
 cell itself (`&mut` over a value is its own place). A comparison whose
 operand type holds a reference (`Type::compares_refs`) rewrites each
-reference in both values to `[root, step..]` (`ExecCtx::ref_targets`
-over `Type::map_refs`, by the
+reference in both values to `[root, step..]` (`ExecCtx::ref_targets` /
+`ExecCtx::ref_targets_collecting` over `Type::map_refs`, by the
 type, through unions by runtime test) and compares the results; it is
-decided at the node's first update and never fuses. A moving reference
+decided at the node's first update and never fuses. `Eq` and `Ne`
+subscribe to the moving place reference cells collected from their
+operands (`Equality::Targets`), so equality updates whenever a dynamic
+index or place moves — including for held copies and composite values
+holding references, matching `*r`. A moving reference
 compares by where it points now. Paths are compared as written, so
 `&a[-1]` and `&a[1]` of a two-element array differ.
 
@@ -221,7 +225,9 @@ places; a patch that grows an array.
   its own cell, so `==`/`!=` compare references by what they name
   (`bind::ref_target`: the place, else the byref chain's binding, else
   the cell), rewriting each one the operand type holds
-  (`Type::map_refs`) before the value comparison. An `Any` part walks its
+  (`Type::map_refs`) before the value comparison and subscribing to
+  moving place cells (`ExecCtx::ref_targets_collecting`,
+  `Equality::Targets`) so `==`/`!=` update when a dynamic place moves. An `Any` part walks its
   runtime value; statically reference-free parts are shared untouched.
   Such a comparison never fuses. References under `Any` are refused at
   runtime by ordering operators, min/max, sorts, dedup and map-key

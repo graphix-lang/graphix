@@ -49,6 +49,10 @@ array changes, the activations are fed again by position, and those
 past the new end are deleted, their publishes withdrawn; a later regrow
 builds fresh ones.
 
+A `let rec` body must guard its self-calls inside a `select` arm (or a
+nested lambda or `seq` step): a direct or locally aliased self-call
+outside every `select` cannot terminate and is refused at compile time.
+
 Recursion is bounded by memory, not by a limit: non-tail recursion nests on
 heap-allocated stack segments, in the interpreter and in compiled code
 alike. An embedder may cap it with a stack budget

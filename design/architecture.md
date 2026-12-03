@@ -174,11 +174,15 @@ are logged under `graphix_compiler::FAILURE_TARGET`, never printed; the
 shell shows that target on stderr.
 
 **Two-phase typecheck knot.** While an instance body typechecks, its
-def is in `ctx.resolving_lambdas` (a stack per def); a site reaching the
-def with the same `FnArgIdentity` (per argument, the SOURCE lambda it
-resolves to) is a self-call and reuses the instance; a different
-identity is a fresh instance even mid-resolution (a HOF nested under its
-own callback is not recursion). An instantiation snapshots its def's
+def is in `ctx.resolving_lambdas` (a stack per def); `CompileCtx::resolving`
+keys re-entry on `(def, FnArgIdentity, parameter types)` (`FnArgIdentity`
+tracks per argument the SOURCE lambda it resolves to): matching all three
+is a self-call and reuses the instance (`ResolvingMatch::Same`), while a
+different identity or distinct parameter types (such as a HOF nested under
+its own callback, or a generic recursive trait impl called at nested
+instantiations) builds a fresh static instance so it can fuse natively —
+up to `MAX_REENTRY_DEPTH` (16), where type-growing polymorphic recursion
+hits `ResolvingMatch::DepthCap` and falls back to a lazy dynamic edge. An instantiation snapshots its def's
 `LambdaIds`. Never special-case collection intrinsics here. A bind at
 run time (a fresh activation, a collection slot, a dynamic call)
 typechecks its instance in a settle frame of its own and settles it
