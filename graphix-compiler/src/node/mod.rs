@@ -1048,7 +1048,7 @@ pub struct Block {
     /// A module's: the lets of the block around it, which it marks when it
     /// notes a re-raise.
     around: Option<Lets>,
-    pub(crate) spec: Arc<Expr>,
+    pub(crate) spec: image::LazySpec,
     pub(crate) children: Box<[Node]>,
     /// Indices of `catch(e) expr` children, in syntactic order.
     /// update/typecheck run the covered children first, then catches in
@@ -1252,7 +1252,7 @@ impl Block {
     fn with(
         module: bool,
         declared: Option<ModPath>,
-        spec: Arc<Expr>,
+        spec: impl Into<image::LazySpec>,
         mut children: Box<[Node]>,
         catches: Box<[usize]>,
         runs: Runs,
@@ -1262,7 +1262,7 @@ impl Block {
             declared,
             reraised: false,
             around: None,
-            spec,
+            spec: spec.into(),
             lets: Lets::wire(&mut children),
             children,
             catches,
@@ -1898,7 +1898,7 @@ impl Block {
     ) -> Result<Node, PackError> {
         let module = bool::decode(buf)?;
         let declared = Option::<ModPath>::decode(buf)?;
-        let spec = Arc::new(Expr::decode(buf)?);
+        let spec = image::LazySpec::decode(buf)?;
         let children = decode_nodes(ctx, buf)?.into_boxed_slice();
         let catches = Vec::<usize>::decode(buf)?.into_boxed_slice();
         let runs = Runs::image_decode(buf)?;

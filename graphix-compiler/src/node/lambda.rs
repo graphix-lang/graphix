@@ -38,7 +38,7 @@ use crate::{
     typ::{
         DefaultType, FnArgKind, FnArgType, FnType, Mutability, ResolvedRef, TVar,
         TraitId, Type, TypeMismatch, bounds, check_bounds_acyclic,
-        tvar::{AtLevel, Declaring, InTask, Level, RigidGate, TaskId, current_level},
+        tvar::{AtLevel, Declaring, Level, RigidGate, current_level},
     },
     wrap,
 };
@@ -677,6 +677,14 @@ pub(crate) fn tables_decode(buf: &mut impl Buf) -> Result<DefTables, PackError> 
     }
 }
 
+fn decode_lazy<T: Clone + Send + Sync + 'static>(
+    imaged: &(Weak<Mutex<ImageDecoder>>, u32),
+    full: impl FnOnce(&mut &[u8]) -> Result<T, PackError>,
+) -> Result<Option<T>, PackError> {
+    let (decoder, ord) = imaged;
+    image::decode_lazy_with(decoder, || image::foreign_at(*ord, full))
+}
+
 /// A definition's check tables: set by its check, or, for a definition
 /// restored from an image, read from it when an instance first asks.
 #[derive(Debug, Default)]
@@ -690,16 +698,10 @@ impl DefTables {
         if let Some(t) = self.tables.get() {
             return Some(t);
         }
-        let (decoder, ord) = self.imaged.as_ref()?;
-        let decoder = decoder.upgrade()?;
-        let mut dec = decoder.lock();
-        // restored cells belong to no compile task, whichever reads them
-        let _task = InTask::enter(TaskId::OUTSIDE);
-        let table = image::DecodeImage::with(&mut dec, || {
-            image::foreign_at(*ord, |b| DefTable::image_decode(b))
-        });
-        match table {
-            Ok(table) => self.set(Tables { table, outer: None }),
+        let imaged = self.imaged.as_ref()?;
+        match decode_lazy(imaged, |b| DefTable::image_decode(b)) {
+            Ok(Some(table)) => self.set(Tables { table, outer: None }),
+            Ok(None) => (),
             Err(e) => log::error!("a restored definition's tables did not decode: {e:?}"),
         }
         self.tables.get()
@@ -707,6 +709,11 @@ impl DefTables {
 
     pub(crate) fn set(&self, tables: Tables) {
         let _ = self.tables.set(tables);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.tables.get().is_some()
     }
 }
 
@@ -754,7 +761,7 @@ impl InstanceTypes {
     ) -> Result<Self> {
         // a default the compile rewrites (a seq, a trait method named as a
         // value) has its rows at the rewrite's root
-        let root = def.shared.lock().lowerings.get(&root).map_or(root, |e| e.id);
+        let root = def.shared.get().lock().lowerings.get(&root).map_or(root, |e| e.id);
         match def.table.get() {
             Some(tables) if tables.table.types.contains_key(&root) => {
                 let known = site
@@ -983,6 +990,49 @@ impl InstanceTypes {
 /// (`CompileCtx::body`).
 pub type BodyShare = SArc<Mutex<BodyShared>>;
 
+/// A definition's body share: held directly, or decoded from an image
+/// on first use.
+#[derive(Debug, Default)]
+pub struct DefShare {
+    share: OnceLock<BodyShare>,
+    imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
+}
+
+impl DefShare {
+    pub(crate) fn new(share: BodyShare) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(share);
+        Self { share: cell, imaged: None }
+    }
+
+    pub(crate) fn imaged(decoder: Weak<Mutex<ImageDecoder>>, ord: u32) -> Self {
+        Self { share: OnceLock::new(), imaged: Some((decoder, ord)) }
+    }
+
+    pub(crate) fn get(&self) -> &BodyShare {
+        self.share.get_or_init(|| {
+            let Some(imaged) = self.imaged.as_ref() else {
+                return BodyShare::default();
+            };
+            match decode_lazy(imaged, |b| crate::image::defs::body_share_decode(b)) {
+                Ok(Some(share)) => share,
+                Ok(None) => BodyShare::default(),
+                Err(e) => {
+                    log::error!(
+                        "a restored definition's body share did not decode: {e:?}"
+                    );
+                    BodyShare::default()
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.share.get().is_some()
+    }
+}
+
 /// The bindings [`LambdaDef::restore_captures`] put back.
 pub(crate) struct Restored(SmallVec<[BindId; 2]>);
 
@@ -1009,9 +1059,11 @@ pub struct BodyShared {
     /// method's eta expansion), by expression: one body compiles each
     /// under one scope.
     pub(crate) lowerings: AHashMap<ExprId, Expr>,
-    /// The specs the definition's check put in an `Arc`, by expression:
-    /// an instance's node takes the check's (`CompileCtx::shared_spec`).
+    /// The specs the definition's check (or first post-restore compile) put
+    /// in an `Arc`, by expression: an instance's node takes it
+    /// (`CompileCtx::shared_spec`). Kept out of images and seeded once.
     pub(crate) specs: AHashMap<ExprId, Arc<Expr>>,
+    pub(crate) specs_seeded: bool,
     /// What each lambda literal in the body shares, by its expression:
     /// every compile of the body makes a definition of it, and they share
     /// one.
@@ -1096,12 +1148,13 @@ impl Around {
     }
 }
 
-/// The body compiling now: what it shares, and whether this compile is
-/// its definition's check, which alone records specs.
+/// The body compiling now: what it shares, whether this compile is its
+/// definition's check, and whether it seeds `BodyShared::specs`.
 #[derive(Debug, Clone)]
 pub(crate) struct BodyCompile {
     pub(crate) share: BodyShare,
     pub(crate) checking: bool,
+    pub(crate) seed_specs: bool,
     pub(crate) types: Option<InstanceTypes>,
     pub(crate) around: Around,
 }
@@ -1153,7 +1206,7 @@ pub struct LambdaDef {
     /// What the definition's check settled, for its instances.
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
-    pub shared: BodyShare,
+    pub shared: DefShare,
     /// Sync/async effect and statelessness, computed by
     /// `analysis::infer_effects`: the body's own, joined with every
     /// instance's an analysis reached (a resolved callback's instance
@@ -1195,24 +1248,25 @@ impl LambdaDef {
                 };
                 let own = self
                     .shared
+                    .get()
                     .lock()
                     .literals
                     .get(&inner.source)
-                    .is_some_and(|s| SArc::ptr_eq(s, &inner.shared));
+                    .is_some_and(|s| SArc::ptr_eq(s, inner.shared.get()));
                 if own {
                     let mut binds = Vec::new();
                     inner.captured_ids(&mut |id| {
                         binds.extend(ctx.env.by_id.get(&id).cloned())
                     });
-                    inner.shared.lock().held = Some(Held { id: inner.id, binds })
+                    inner.shared.get().lock().held = Some(Held { id: inner.id, binds })
                 }
             }
         })
     }
 
-    /// The definition of the lambda expression `spec`, compiled or decoded
-    /// from an image: its instances are built from its parts, the analysis
-    /// facts as given, nothing else of a run.
+    /// The definition of the lambda expression `spec`, compiled from
+    /// source: its instances are built from its parts, the analysis facts
+    /// as given, nothing else of a run.
     pub(crate) fn of_source(
         id: LambdaId,
         env: Lexical,
@@ -1232,12 +1286,50 @@ impl LambdaDef {
         enclosing: Around,
     ) -> Self {
         let origin = DefOrigin::Source {
-            body,
+            kind: DefKind::of(&body),
             flags,
-            spec,
-            enclosing,
+            data: DefSource::new(SourceData { body, spec, enclosing }),
             body_lexical: OnceLock::new(),
         };
+        Self::with(
+            id,
+            env,
+            scope,
+            argspec,
+            typ,
+            table,
+            DefShare::new(shared),
+            facts,
+            param_calls,
+            recursion,
+            source,
+            origin,
+            level,
+        )
+    }
+
+    /// A source definition restored from an image: its body, spec,
+    /// enclosing context, check tables and body share stay undecoded
+    /// until first use.
+    pub(crate) fn from_image(
+        id: LambdaId,
+        env: Lexical,
+        scope: Scope,
+        argspec: Arc<[Arg]>,
+        typ: Arc<FnType>,
+        table: SArc<DefTables>,
+        shared: DefShare,
+        facts: LambdaFacts,
+        param_calls: ParamCalls,
+        recursion: RecursionKind,
+        source: ExprId,
+        level: Level,
+        kind: DefKind,
+        flags: BitFlags<CFlag>,
+        data: DefSource,
+    ) -> Self {
+        let origin =
+            DefOrigin::Source { kind, flags, data, body_lexical: OnceLock::new() };
         Self::with(
             id,
             env,
@@ -1291,7 +1383,7 @@ impl LambdaDef {
         argspec: Arc<[Arg]>,
         typ: Arc<FnType>,
         table: SArc<DefTables>,
-        shared: BodyShare,
+        shared: DefShare,
         facts: LambdaFacts,
         param_calls: ParamCalls,
         recursion: RecursionKind,
@@ -1320,22 +1412,118 @@ impl LambdaDef {
     }
 }
 
+/// Which kind of source body a definition has, known without decoding
+/// its AST.
+#[derive(Debug, Clone)]
+pub enum DefKind {
+    Expr,
+    /// A traversal the compiler builds (`'array_map`, ..).
+    Collection(CollectionIntrinsic),
+    /// A Rust builtin, by its registered name.
+    BuiltIn(ArcStr),
+}
+
+impl DefKind {
+    pub(crate) fn of(body: &DefBody) -> Self {
+        match body {
+            DefBody::Expr(_) => DefKind::Expr,
+            DefBody::Collection(intrinsic) => DefKind::Collection(*intrinsic),
+            DefBody::BuiltIn(name) => DefKind::BuiltIn(name.clone()),
+        }
+    }
+}
+
+/// The AST and enclosing type context of a source definition, decoded
+/// lazily when restored from an image.
+#[derive(Debug)]
+pub struct SourceData {
+    pub body: DefBody,
+    pub spec: Arc<Expr>,
+    /// What the definitions lexically around the literal give its
+    /// body, as the compile that met the literal held them.
+    pub enclosing: Around,
+}
+
+/// A source definition's payload: held directly, or decoded from an
+/// image on first use.
+#[derive(Debug)]
+pub struct DefSource {
+    data: OnceLock<SArc<SourceData>>,
+    imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
+}
+
+impl DefSource {
+    pub(crate) fn new(data: SourceData) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(SArc::new(data));
+        Self { data: cell, imaged: None }
+    }
+
+    pub(crate) fn imaged(decoder: Weak<Mutex<ImageDecoder>>, ord: u32) -> Self {
+        Self { data: OnceLock::new(), imaged: Some((decoder, ord)) }
+    }
+
+    pub(crate) fn get_arc(&self) -> Option<&SArc<SourceData>> {
+        if let Some(d) = self.data.get() {
+            return Some(d);
+        }
+        let imaged = self.imaged.as_ref()?;
+        match decode_lazy(imaged, |b| crate::image::defs::source_data_decode(b)) {
+            Ok(Some(data)) => {
+                let _ = self.data.set(data);
+            }
+            Ok(None) => (),
+            Err(e) => {
+                log::error!("a restored definition's source did not decode: {e:?}")
+            }
+        }
+        self.data.get()
+    }
+
+    pub fn get(&self) -> Option<&SourceData> {
+        self.get_arc().map(|d| d.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.data.get().is_some()
+    }
+}
+
 /// Where a definition came from: a lambda expression, which an image
 /// carries as data, or Rust code building an `Apply` at runtime, which
 /// no image can carry.
 pub enum DefOrigin {
     Source {
-        body: DefBody,
+        kind: DefKind,
         flags: BitFlags<CFlag>,
-        spec: Arc<Expr>,
-        /// What the definitions lexically around the literal give its
-        /// body, as the compile that met the literal held them.
-        enclosing: Around,
+        data: DefSource,
         /// `self.scope.append_place("fn", spec, None).lexical`, built once
         /// on first instantiation and shared across every activation.
         body_lexical: OnceLock<ModPath>,
     },
     Runtime(InitFn),
+}
+
+impl DefOrigin {
+    pub fn spec(&self) -> Option<&Arc<Expr>> {
+        match self {
+            DefOrigin::Source { data, .. } => data.get().map(|d| &d.spec),
+            DefOrigin::Runtime(_) => None,
+        }
+    }
+
+    pub(crate) fn body_expr(&self) -> Option<&Arc<Expr>> {
+        match self {
+            DefOrigin::Source { kind: DefKind::Expr, data, .. } => {
+                match &data.get()?.body {
+                    DefBody::Expr(body) => Some(body),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What a source definition's instances run.
@@ -1389,7 +1577,7 @@ impl LambdaDef {
                 gone.push(id)
             }
         });
-        let shared = self.shared.lock();
+        let shared = self.shared.get().lock();
         let mut put: SmallVec<[BindId; 2]> = SmallVec::new();
         let mut binds: SmallVec<[&Arc<Bind>; 2]> = SmallVec::new();
         for id in gone {
@@ -1419,13 +1607,14 @@ impl LambdaDef {
         let Some(tables) = self.table.get() else { return };
         let table = DefTable::imaged(tables);
         let mut seen: LPooled<AHashSet<ExprId>> = LPooled::take();
+        let share = self.shared.get();
         for a in self.argspec.iter() {
             if let Some(d) = a.kind.default() {
-                table.record_expr(d, Some(&self.shared), &mut seen, out);
+                table.record_expr(d, Some(share), &mut seen, out);
             }
         }
-        if let DefOrigin::Source { body: DefBody::Expr(body), .. } = &self.origin {
-            table.record_expr(body, Some(&self.shared), &mut seen, out);
+        if let Some(body) = self.origin.body_expr() {
+            table.record_expr(body, Some(share), &mut seen, out);
         }
     }
 
@@ -1442,13 +1631,13 @@ impl LambdaDef {
 
     /// Whether the definition is a collection intrinsic (`'array_map`, ..).
     pub(crate) fn is_collection(&self) -> bool {
-        matches!(self.origin, DefOrigin::Source { body: DefBody::Collection(_), .. })
+        matches!(self.origin, DefOrigin::Source { kind: DefKind::Collection(_), .. })
     }
 
     /// The Rust builtin the definition is, by its registered name.
     pub(crate) fn builtin_name(&self) -> Option<&ArcStr> {
         match &self.origin {
-            DefOrigin::Source { body: DefBody::BuiltIn(name), .. } => Some(name),
+            DefOrigin::Source { kind: DefKind::BuiltIn(name), .. } => Some(name),
             _ => None,
         }
     }
@@ -1462,12 +1651,14 @@ impl LambdaDef {
         mode: BindMode<'_>,
         tid: ExprId,
     ) -> Result<Box<dyn Apply>> {
-        let DefOrigin::Source { body, flags, spec, enclosing, body_lexical } =
-            &self.origin
-        else {
+        let DefOrigin::Source { flags, data, body_lexical, .. } = &self.origin else {
             let DefOrigin::Runtime(init) = &self.origin else { unreachable!() };
             return init(scope, ctx, args, mode, tid);
         };
+        let Some(source) = data.get() else {
+            bail!("a restored definition's body did not decode")
+        };
+        let SourceData { body, spec, enclosing } = source;
         let lexical = body_lexical
             .get_or_init(|| self.scope.append_place("fn", spec, None).lexical)
             .clone();
@@ -1491,9 +1682,13 @@ impl LambdaDef {
             Scope { dynamic: scope.dynamic.clone(), lexical, load: env.load.clone() };
         ctx.with_restored(env, |ctx| match body {
             DefBody::Expr(body) => {
+                let share = self.shared.get().clone();
+                let checking = matches!(mode, BindMode::Definition);
+                let was_seeded = std::mem::replace(&mut share.lock().specs_seeded, true);
                 let compiling = BodyCompile {
-                    share: self.shared.clone(),
-                    checking: matches!(mode, BindMode::Definition),
+                    share,
+                    checking,
+                    seed_specs: checking || !was_seeded,
                     types: None,
                     around: enclosing.clone(),
                 };
@@ -1518,7 +1713,7 @@ impl LambdaDef {
             }
             DefBody::Collection(intrinsic) => {
                 let prototype =
-                    *self.shared.lock().prototype.get_or_insert_with(ExprId::new);
+                    *self.shared.get().lock().prototype.get_or_insert_with(ExprId::new);
                 instantiate(ctx, mode, &self.typ, &self.table, |ctx, typ, typing| {
                     GXLambda::new_collection(
                         ctx,
@@ -1563,12 +1758,15 @@ impl LambdaDef {
         f: impl FnOnce(&mut CompileCtx) -> T,
     ) -> T {
         let around = match &self.origin {
-            DefOrigin::Source { enclosing, .. } => enclosing.clone(),
+            DefOrigin::Source { data, .. } => {
+                data.get().map(|d| d.enclosing.clone()).unwrap_or_else(Around::nothing)
+            }
             DefOrigin::Runtime(_) => Around::nothing(),
         };
         let outer = ctx.body.replace(BodyCompile {
-            share: self.shared.clone(),
+            share: self.shared.get().clone(),
             checking: false,
+            seed_specs: false,
             types,
             around,
         });
@@ -1580,9 +1778,9 @@ impl LambdaDef {
 
 impl fmt::Debug for LambdaDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.origin {
-            DefOrigin::Source { spec, .. } => write!(f, "{spec}"),
-            DefOrigin::Runtime(_) => write!(f, "{}", self.typ),
+        match self.origin.spec() {
+            Some(spec) => write!(f, "{spec}"),
+            None => write!(f, "{}", self.typ),
         }
     }
 }
@@ -2491,7 +2689,7 @@ impl Apply for BuiltInLambda {
 
 #[derive(Debug)]
 pub struct Lambda {
-    spec: Arc<Expr>,
+    spec: image::LazySpec,
     def: Value,
     typ: Type,
     /// A binding names it (a `let` of it, or of a data literal holding
@@ -2520,7 +2718,7 @@ impl Lambda {
 
     /// The literal's source identity (`LambdaDef::source`).
     pub fn source_id(&self) -> ExprId {
-        self.spec.id
+        self.def.downcast_ref::<LambdaDef>().map_or_else(|| self.spec.id, |d| d.source)
     }
 }
 
@@ -2888,16 +3086,21 @@ impl Lambda {
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Node, PackError> {
-        let spec = Arc::new(Expr::decode(buf)?);
+        let spec = image::LazySpec::decode(buf)?;
         let id = LambdaId::decode(buf)?;
         let typ = Type::decode(buf)?;
         let def = ctx.lambda_defs.get(&id).ok_or(PackError::InvalidFormat)?.clone();
         Ok(Self::with(spec, def, typ, Level::TOP))
     }
 
-    fn with(spec: Arc<Expr>, def: Value, typ: Type, around: Level) -> Node {
+    fn with(
+        spec: impl Into<image::LazySpec>,
+        def: Value,
+        typ: Type,
+        around: Level,
+    ) -> Node {
         Node::new(Self {
-            spec,
+            spec: spec.into(),
             def: def.clone(),
             typ,
             named: false,
@@ -3322,8 +3525,9 @@ impl Update for Lambda {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
+            let share = def.shared.get();
             let (held, nested) = {
-                let shared = def.shared.lock();
+                let shared = share.lock();
                 (shared.held.as_ref().is_some_and(|h| h.id == def.id), shared.nested)
             };
             if !held {
@@ -3331,7 +3535,7 @@ impl Update for Lambda {
             }
             if !nested {
                 let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-                BodyShared::release_held(&def.shared, &mut seen, &mut |id| {
+                BodyShared::release_held(share, &mut seen, &mut |id| {
                     ctx.lambda_defs.remove(&id);
                 });
             }

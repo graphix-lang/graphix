@@ -25,7 +25,9 @@ use crate::{
         callsite::{ArgKey, CallSite, lambda_literal},
         collection::{CollectionIntrinsic, Flavor, MapQBase},
         fork_control::{ForkControl, ForkKind},
-        lambda::{DefBody, DefOrigin, GXLambda, LambdaDef, ParamCalls, SelfCall},
+        lambda::{
+            DefBody, DefKind, DefOrigin, GXLambda, LambdaDef, ParamCalls, SelfCall,
+        },
         module::Module,
         op::compared_refs,
         seq_machine::{SeqCapture, SeqMachine},
@@ -1318,10 +1320,10 @@ fn summarize_def(
     seen.insert(def.id, prev | bits);
     match &def.origin {
         DefOrigin::Runtime(_)
-        | DefOrigin::Source { body: DefBody::Collection(_), .. } => {
+        | DefOrigin::Source { kind: DefKind::Collection(_), .. } => {
             s.dynamic_call();
         }
-        DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
+        DefOrigin::Source { kind: DefKind::BuiltIn(bname), .. } => {
             s.ordered |= ctx.builtin_ordered(bname);
             let reaches = ft.rtype.reaches_out(env)
                 || ft.args.iter().any(|a| formal_reaches(ft, &a.typ, env))
@@ -1332,7 +1334,11 @@ fn summarize_def(
                 s.hook_reads();
             }
         }
-        DefOrigin::Source { body: DefBody::Expr(body), .. } => {
+        DefOrigin::Source { kind: DefKind::Expr, data, .. } => {
+            let Some(DefBody::Expr(body)) = data.get().map(|d| &d.body) else {
+                s.dynamic_call();
+                return;
+            };
             let mut def_env = env.clone();
             def_env.lexical = def.env.clone();
             let mut walker = DefWalker {
@@ -1635,7 +1641,7 @@ impl DefWalker<'_> {
                 }
                 match &callee.origin {
                     DefOrigin::Runtime(_) => s.dynamic_call(),
-                    DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
+                    DefOrigin::Source { kind: DefKind::BuiltIn(bname), .. } => {
                         s.ordered |= self.ctx.builtin_ordered(bname);
                         let reaches =
                             cft.args.iter().any(|a| formal_reaches(cft, &a.typ, env))
@@ -1656,7 +1662,7 @@ impl DefWalker<'_> {
                             s.hook_reads();
                         }
                     }
-                    DefOrigin::Source { body: DefBody::Expr(_), .. } => {
+                    DefOrigin::Source { kind: DefKind::Expr, .. } => {
                         let pass_abstract = self.may_abstract
                             && (cft.args.iter().any(|a| a.typ.holds_unknown(env))
                                 || cft
@@ -1681,7 +1687,7 @@ impl DefWalker<'_> {
                         );
                     }
                     DefOrigin::Source {
-                        body: DefBody::Collection(intrinsic), ..
+                        kind: DefKind::Collection(intrinsic), ..
                     } => {
                         if matches!(intrinsic, CollectionIntrinsic::Map(_, Flavor::CMap))
                         {
@@ -3684,7 +3690,7 @@ fn collect_lambda_writes(
         if !scopes.contains(mod_scope) {
             continue;
         }
-        let DefOrigin::Source { body: DefBody::Expr(body), .. } = &def.origin else {
+        let Some(body) = def.origin.body_expr() else {
             continue;
         };
         let mut def_env = ctx.env.clone();

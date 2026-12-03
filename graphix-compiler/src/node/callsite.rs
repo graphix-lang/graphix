@@ -5,7 +5,7 @@ use super::{
     compiler::compile,
     error::{RaiseProbe, join_raised},
     lambda::{
-        BuiltInLambda, DefBody, DefOrigin, GXLambda, InstanceTypes, Lambda, LambdaDef,
+        BuiltInLambda, DefKind, DefOrigin, GXLambda, InstanceTypes, Lambda, LambdaDef,
         same_parameters,
     },
     pattern::StructPatternNode,
@@ -3972,7 +3972,7 @@ impl CallSite {
         }
         let def = ctx.bind_to_lambda.get(&r.id)?.downcast_ref::<LambdaDef>()?;
         match &def.origin {
-            DefOrigin::Source { body: DefBody::Collection(intrinsic), .. } => {
+            DefOrigin::Source { kind: DefKind::Collection(intrinsic), .. } => {
                 match intrinsic {
                     CollectionIntrinsic::Map(_, _) => Some(1),
                     CollectionIntrinsic::Fold(_) => Some(2),
@@ -4605,7 +4605,7 @@ fn source_is_constant(ctx: &CompileCtx, n: &Node) -> bool {
                     .and_then(|v| v.downcast_ref::<LambdaDef>())
             {
                 match &def.origin {
-                    DefOrigin::Source { body: DefBody::Collection(_), .. } => true,
+                    DefOrigin::Source { kind: DefKind::Collection(_), .. } => true,
                     _ => def.facts.lock().is_pure_function(),
                 }
             } else {

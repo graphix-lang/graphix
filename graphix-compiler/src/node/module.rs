@@ -1576,7 +1576,7 @@ struct DeclaredCheck {
 
 #[derive(Debug)]
 pub struct Module {
-    spec: Arc<Expr>,
+    spec: image::LazySpec,
     flags: BitFlags<CFlag>,
     body: Body,
     loaded: LoadedBody,
@@ -1656,7 +1656,7 @@ enum Retire {
 impl Module {
     #[allow(clippy::too_many_arguments)]
     fn with(
-        spec: Arc<Expr>,
+        spec: impl Into<image::LazySpec>,
         flags: BitFlags<CFlag>,
         body: Body,
         mut loaded: LoadedBody,
@@ -1669,7 +1669,7 @@ impl Module {
         let base = loaded.env.clone();
         loaded.lets = node::Lets::wire(&mut loaded.nodes);
         Self {
-            spec,
+            spec: spec.into(),
             flags,
             body,
             loaded,
@@ -1714,7 +1714,7 @@ impl Module {
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Node, PackError> {
-        let spec = Arc::new(Expr::decode(buf)?);
+        let spec = image::LazySpec::decode(buf)?;
         let flags = image::flags_decode(buf)?;
         let body = match u8::decode(buf)? {
             0 => Body::Static { task: TaskId::OUTSIDE },

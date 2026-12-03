@@ -1850,8 +1850,8 @@ impl<'a> std::ops::DerefMut for ExecCtx<'a> {
 
 impl CompileCtx {
     /// `spec` in an `Arc` a node holds: an instance's node takes the one
-    /// its definition's check made of the same expression, so instances
-    /// share their specs; the check records each it makes.
+    /// its definition's check (or first post-restore compile) made of the
+    /// same expression, so instances share their specs.
     pub(crate) fn shared_spec(&self, spec: Expr) -> Arc<Expr> {
         let Some(body) = &self.body else { return Arc::new(spec) };
         let mut share = body.share.lock();
@@ -1859,7 +1859,7 @@ impl CompileCtx {
             Some(held) if **held == spec && held.dec == spec.dec => held.clone(),
             _ => {
                 let spec = Arc::new(spec);
-                if body.checking {
+                if body.seed_specs {
                     share.specs.insert(spec.id, spec.clone());
                 }
                 spec
@@ -1873,7 +1873,7 @@ impl CompileCtx {
         let mut n = 0;
         for (_, v) in self.lambda_defs.iter() {
             if let Some(d) = v.downcast_ref::<LambdaDef>() {
-                node::lambda::BodyShared::visit(&d.shared, &mut seen, &mut |l| {
+                node::lambda::BodyShared::visit(d.shared.get(), &mut seen, &mut |l| {
                     n += l.lowerings.len()
                 })
             }

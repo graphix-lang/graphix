@@ -15,8 +15,8 @@ use crate::{
     expr::{Arg, Expr, ExprId},
     image,
     node::lambda::{
-        Around, BodyShare, BodyShared, DefBody, DefOrigin, Held, LambdaDef,
-        tables_decode, tables_encode,
+        Around, BodyShare, BodyShared, DefBody, DefKind, DefOrigin, DefShare, DefSource,
+        Held, LambdaDef, SourceData, tables_decode, tables_encode,
     },
     typ::FnType,
 };
@@ -25,6 +25,35 @@ use netidx_core::pack::{Pack, PackError, encode_varint};
 use parking_lot::Mutex;
 use std::sync::Arc as SArc;
 use triomphe::Arc;
+
+fn kind_encode(kind: &DefKind, buf: &mut impl BufMut) -> Result<(), PackError> {
+    match kind {
+        DefKind::Expr => {
+            buf.put_u8(0);
+            Ok(())
+        }
+        DefKind::BuiltIn(name) => {
+            buf.put_u8(1);
+            name.encode(buf)
+        }
+        DefKind::Collection(intrinsic) => {
+            buf.put_u8(2);
+            intrinsic.encode(buf)
+        }
+    }
+}
+
+fn kind_decode(buf: &mut impl Buf) -> Result<DefKind, PackError> {
+    if !buf.has_remaining() {
+        return Err(PackError::BufferShort);
+    }
+    match buf.get_u8() {
+        0 => Ok(DefKind::Expr),
+        1 => Ok(DefKind::BuiltIn(Pack::decode(buf)?)),
+        2 => Ok(DefKind::Collection(Pack::decode(buf)?)),
+        _ => Err(PackError::UnknownTag),
+    }
+}
 
 fn body_encode(body: &DefBody, buf: &mut impl BufMut) -> Result<(), PackError> {
     match body {
@@ -55,14 +84,54 @@ fn body_decode(buf: &mut impl Buf) -> Result<DefBody, PackError> {
     }
 }
 
+fn source_data_encode(
+    data: &SArc<SourceData>,
+    buf: &mut impl BufMut,
+) -> Result<(), PackError> {
+    let key = SArc::as_ptr(data) as usize;
+    image::object_encode(
+        &key,
+        |k| (*k, data.clone()),
+        |e| &mut e.ext::<Compiled>().def_sources,
+        buf,
+        |buf| {
+            body_encode(&data.body, buf)?;
+            data.spec.as_ref().encode(buf)?;
+            data.enclosing.declared.encode(buf)?;
+            data.enclosing.instances.encode(buf)
+        },
+    )
+}
+
+pub(crate) fn source_data_decode(
+    buf: &mut impl Buf,
+) -> Result<SArc<SourceData>, PackError> {
+    image::foreign_decode(
+        buf,
+        |sub| {
+            let body = body_decode(sub)?;
+            let spec: Expr = Pack::decode(sub)?;
+            let enclosing =
+                Around { declared: Pack::decode(sub)?, instances: Pack::decode(sub)? };
+            Ok(SArc::new(SourceData { body, spec: Arc::new(spec), enclosing }))
+        },
+        |b| source_data_decode(b),
+    )
+}
+
+fn source_decode(buf: &mut impl Buf) -> Result<DefSource, PackError> {
+    let ord = image::object_ref(buf)?;
+    let decoder = image::decoding(|d| d.shared()).ok_or(PackError::InvalidFormat)?;
+    Ok(DefSource::imaged(decoder, ord))
+}
+
 /// What a definition's compiles share: its lowerings and its
-/// prototype call's id (whose ids its check table has rows for), the
-/// check's specs, its lambda literals' shares, any held returned-function
-/// captures, and whether it is nested in an enclosing definition. Written
-/// as a shared image object keyed by `Arc` address so every definition and
+/// prototype call's id (whose ids its check table has rows for), its
+/// lambda literals' shares, any held returned-function captures, and
+/// whether it is nested in an enclosing definition. Written as a shared
+/// image object keyed by `Arc` address so every definition and
 /// enclosing `literals` entry naming one share decodes to the same one.
-/// The kernels its run-time binds built are a cache, built again after a
-/// restore.
+/// `specs` and `bound` are caches rebuilt on demand after a restore.
 fn body_share_encode(share: &BodyShare, buf: &mut impl BufMut) -> Result<(), PackError> {
     let key = SArc::as_ptr(share) as usize;
     image::object_encode(
@@ -74,7 +143,8 @@ fn body_share_encode(share: &BodyShare, buf: &mut impl BufMut) -> Result<(), Pac
             let shared = share.lock();
             let BodyShared {
                 lowerings,
-                specs,
+                specs: _,
+                specs_seeded: _,
                 literals,
                 prototype,
                 bound: _,
@@ -83,11 +153,6 @@ fn body_share_encode(share: &BodyShare, buf: &mut impl BufMut) -> Result<(), Pac
             } = &*shared;
             encode_varint(lowerings.len() as u64, buf);
             for (id, e) in lowerings.iter() {
-                id.encode(buf)?;
-                e.encode(buf)?;
-            }
-            encode_varint(specs.len() as u64, buf);
-            for (id, e) in specs.iter() {
                 id.encode(buf)?;
                 e.encode(buf)?;
             }
@@ -110,7 +175,7 @@ fn body_share_encode(share: &BodyShare, buf: &mut impl BufMut) -> Result<(), Pac
     )
 }
 
-fn body_share_decode(buf: &mut impl Buf) -> Result<BodyShare, PackError> {
+pub(crate) fn body_share_decode(buf: &mut impl Buf) -> Result<BodyShare, PackError> {
     image::foreign_decode(
         buf,
         |sub| {
@@ -118,10 +183,6 @@ fn body_share_decode(buf: &mut impl Buf) -> Result<BodyShare, PackError> {
             for _ in 0..image::count_decode(sub)? {
                 let id = ExprId::decode(sub)?;
                 shared.lowerings.insert(id, Expr::decode(sub)?);
-            }
-            for _ in 0..image::count_decode(sub)? {
-                let id = ExprId::decode(sub)?;
-                shared.specs.insert(id, Pack::decode(sub)?);
             }
             for _ in 0..image::count_decode(sub)? {
                 let id = ExprId::decode(sub)?;
@@ -143,6 +204,12 @@ fn body_share_decode(buf: &mut impl Buf) -> Result<BodyShare, PackError> {
         },
         |b| body_share_decode(b),
     )
+}
+
+fn share_decode(buf: &mut impl Buf) -> Result<DefShare, PackError> {
+    let ord = image::object_ref(buf)?;
+    let decoder = image::decoding(|d| d.shared()).ok_or(PackError::InvalidFormat)?;
+    Ok(DefShare::imaged(decoder, ord))
 }
 
 pub(crate) fn def_encode(
@@ -168,10 +235,10 @@ pub(crate) fn def_encode(
         captures: _,
     } = def;
     // a runtime-built definition exists only once a cycle ran
-    let DefOrigin::Source { body, flags, spec, enclosing, body_lexical: _ } = origin
-    else {
+    let DefOrigin::Source { kind, flags, data, body_lexical: _ } = origin else {
         return Err(PackError::Application(super::NOT_QUIESCENT));
     };
+    let data = data.get_arc().ok_or(PackError::InvalidFormat)?;
     id.encode(buf)?;
     lexical_encode(env, buf)?;
     scope_encode(scope, buf)?;
@@ -182,13 +249,11 @@ pub(crate) fn def_encode(
     recursion.lock().encode(buf)?;
     source.encode(buf)?;
     level.encode(buf)?;
-    body_encode(body, buf)?;
+    kind_encode(kind, buf)?;
     flags_encode(*flags, buf)?;
-    spec.as_ref().encode(buf)?;
-    enclosing.declared.encode(buf)?;
-    enclosing.instances.encode(buf)?;
+    source_data_encode(data, buf)?;
     tables_encode(table.get(), buf)?;
-    body_share_encode(shared, buf)
+    body_share_encode(shared.get(), buf)
 }
 
 /// Rebuild a definition and register it in `ctx.lambda_defs`.
@@ -206,14 +271,12 @@ pub(crate) fn def_decode(
     let recursion = Pack::decode(buf)?;
     let source = Pack::decode(buf)?;
     let level = Pack::decode(buf)?;
-    let body = body_decode(buf)?;
+    let kind = kind_decode(buf)?;
     let flags = flags_decode(buf)?;
-    let spec: Expr = Pack::decode(buf)?;
-    let enclosing =
-        Around { declared: Pack::decode(buf)?, instances: Pack::decode(buf)? };
+    let data = source_decode(buf)?;
     let table = std::sync::Arc::new(tables_decode(buf)?);
-    let shared = body_share_decode(buf)?;
-    ctx.wrap_lambda(LambdaDef::of_source(
+    let shared = share_decode(buf)?;
+    ctx.wrap_lambda(LambdaDef::from_image(
         id,
         env,
         scope,
@@ -226,10 +289,9 @@ pub(crate) fn def_decode(
         recursion,
         source,
         level,
-        body,
+        kind,
         flags,
-        Arc::new(spec),
-        enclosing,
+        data,
     ));
     Ok(id)
 }

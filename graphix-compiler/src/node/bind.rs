@@ -2,7 +2,7 @@ pub use super::place::{ByRef, Deref};
 pub(crate) use super::place::{ref_cell, ref_target};
 use super::{
     VarRead, WakeBit, audit_quiet,
-    lambda::{DefBody, DefOrigin, LambdaDef},
+    lambda::{DefKind, DefOrigin, LambdaDef},
     pattern::{Holder, StructPatternNode},
     read_var_by, solving,
 };
@@ -20,7 +20,7 @@ use crate::{
     },
     ide::ReferenceSite,
     image::{
-        ImageBuf,
+        self, ImageBuf,
         nodes::{NodeTag, decode_node, put_tag},
     },
     seek::BoundBy,
@@ -599,7 +599,7 @@ pub struct Bind {
     /// The last cycle its readers were walked before it slept: a write
     /// landing after it is a fire no reader saw, re-raised at the wake.
     slept_at: u64,
-    pub(crate) spec: Arc<Expr>,
+    pub(crate) spec: image::LazySpec,
     pub(crate) typ: Type,
     pub(crate) pattern: StructPatternNode,
     pub(crate) node: Node,
@@ -684,7 +684,7 @@ fn builtin_binding(node: &Node, value: &Expr) -> Option<BuiltinBindInfo> {
         return None;
     };
     let def = l.def_value().downcast_ref::<LambdaDef>()?;
-    let DefOrigin::Source { body: DefBody::BuiltIn(name), .. } = &def.origin else {
+    let DefOrigin::Source { kind: DefKind::BuiltIn(name), .. } = &def.origin else {
         return None;
     };
     Some(BuiltinBindInfo {
@@ -701,11 +701,16 @@ fn aliased_builtin(ctx: &CompileCtx, node: &Node) -> Option<BuiltinBindInfo> {
 }
 
 impl Bind {
-    fn with(spec: Arc<Expr>, typ: Type, pattern: StructPatternNode, node: Node) -> Node {
+    fn with(
+        spec: impl Into<image::LazySpec>,
+        typ: Type,
+        pattern: StructPatternNode,
+        node: Node,
+    ) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
             slept_at: 0,
-            spec,
+            spec: spec.into(),
             typ,
             pattern,
             node,
@@ -1247,7 +1252,7 @@ impl Bind {
         if let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx)) {
             self.pattern.ids(&mut |id| {
                 if crate::dbgenv::gxdbg_resolve() {
-                    eprintln!("B2L-INS {id:?} {}", self.spec);
+                    eprintln!("B2L-INS {id:?} {}", &*self.spec);
                 }
                 ctx.bind_to_lambda.insert(id, fv.clone());
             });
@@ -1268,7 +1273,7 @@ impl Bind {
                 ctx.builtin_bindings.remove(&id);
             }
             true if self.static_hold.is_none() => {
-                self.static_hold = Some(ctx.hold_static(r.id, &self.spec))
+                self.static_hold = Some(ctx.hold_static(r.id, self.spec.get_arc()))
             }
             true => (),
         }
@@ -1284,7 +1289,7 @@ impl Bind {
         };
         let fv = ctx.bind_to_lambda.get(&id).cloned()?;
         if self.static_hold.is_none() {
-            self.static_hold = Some(ctx.hold_static(id, &self.spec));
+            self.static_hold = Some(ctx.hold_static(id, self.spec.get_arc()));
         }
         Some(fv)
     }
@@ -1302,12 +1307,12 @@ impl Bind {
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Node, PackError> {
-        let spec = Arc::new(Expr::decode(buf)?);
+        let spec = image::LazySpec::decode(buf)?;
         let typ = Type::decode(buf)?;
         let pattern = StructPatternNode::decode(buf)?;
         let node = decode_node(ctx, buf)?;
         let held = Option::<BindId>::decode(buf)?;
-        let static_hold = held.map(|id| ctx.hold_static(id, &spec));
+        let static_hold = held.map(|id| ctx.hold_static(id, spec.get_arc()));
         let mut bind = Self::with(spec, typ, pattern, node);
         if let Some(b) = bind.downcast_mut::<Self>() {
             b.static_hold = static_hold;
@@ -1412,7 +1417,7 @@ impl Update for Bind {
         });
         if sought {
             let because = Explain::of(&self.node);
-            refs.sought(self.spec.clone(), BoundBy::Let, None, because, |r| {
+            refs.sought(self.spec.get_arc().clone(), BoundBy::Let, None, because, |r| {
                 self.node.refs(r)
             })
         }

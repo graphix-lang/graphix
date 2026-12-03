@@ -3,7 +3,7 @@
 //! heap, kept in the session core ([`graphix_types::image`]) as its
 //! extension.
 
-mod defs;
+pub(crate) mod defs;
 pub mod nodes;
 mod registration;
 
@@ -13,20 +13,26 @@ pub use registration::{NOT_QUIESCENT, ProgramRoot, REGISTRATION_FORMAT, Registra
 
 use crate::{
     BindId, DynScope, ErrorHandler, FastCall, HandlerKind, LambdaInstanceId, Scope,
-    expr::ExprId,
+    expr::{Expr, ExprId, NOP},
     fusion::{
         emit::BodyRecord,
         kernel_abi::{ActivationLayout, KernelSig, SiteLeaf},
     },
     node::{
         callsite::InstanceRefsTable,
-        lambda::{BodyShare, DefTable},
+        lambda::{BodyShare, DefTable, SourceData},
     },
+    typ::tvar::{InTask, TaskId},
 };
 use ahash::AHashMap;
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError};
-use std::sync;
+use parking_lot::Mutex;
+use std::{
+    ops::Deref,
+    sync::{self, OnceLock},
+};
+use triomphe::Arc;
 
 /// A dynamic scope's tag for the root, beside [`REF`] and [`DEF`].
 const ROOT: u8 = 2;
@@ -47,6 +53,8 @@ pub(crate) struct Compiled {
     pub(crate) records: Table<usize, triomphe::Arc<BodyRecord>>,
     /// Definitions' check tables by `Arc`.
     pub(crate) def_tables: Table<usize, sync::Arc<DefTable>>,
+    /// Definitions' source payloads (body, spec, enclosing) by `Arc`.
+    pub(crate) def_sources: Table<usize, sync::Arc<SourceData>>,
     /// Definitions' body shares by `Arc`.
     pub(crate) body_shares: Table<usize, BodyShare>,
     /// Whether a call site writes its instance into the heap, for a
@@ -188,4 +196,89 @@ pub fn scope_decode(buf: &mut impl Buf) -> Result<Scope, PackError> {
     let lexical = Pack::decode(buf)?;
     let dynamic = dynscope_decode(buf)?;
     Ok(Scope { lexical, dynamic, load: crate::env::ActiveLoads::default() })
+}
+
+/// Run `f` against `decoder` outside any compile task, reusing the active
+/// thread-local decoder when already inside one.
+pub(crate) fn decode_lazy_with<T>(
+    decoder: &sync::Weak<Mutex<ImageDecoder>>,
+    f: impl FnOnce() -> Result<T, PackError>,
+) -> Result<Option<T>, PackError> {
+    // restored cells belong to no compile task, whichever reads them
+    let _task = InTask::enter(TaskId::OUTSIDE);
+    if decoding(|_| ()).is_some() {
+        return f().map(Some);
+    }
+    let Some(decoder) = decoder.upgrade() else {
+        return Ok(None);
+    };
+    let mut dec = decoder.lock();
+    DecodeImage::with(&mut dec, f).map(Some)
+}
+
+#[derive(Debug)]
+pub(crate) struct ImagedSpec {
+    expr: OnceLock<Arc<Expr>>,
+    decoder: sync::Weak<Mutex<ImageDecoder>>,
+    ord: u32,
+}
+
+impl ImagedSpec {
+    fn get_arc(&self) -> &Arc<Expr> {
+        self.expr.get_or_init(|| {
+            match decode_lazy_with(&self.decoder, || expr_at(self.ord)) {
+                Ok(Some(expr)) => Arc::new(expr),
+                Ok(None) => NOP.clone(),
+                Err(e) => {
+                    log::error!("a restored node's spec did not decode: {e:?}");
+                    NOP.clone()
+                }
+            }
+        })
+    }
+}
+
+/// A node's source expression: held directly when compiled, or decoded
+/// from its image ordinal on first inspection (`Update::spec`).
+#[derive(Debug)]
+pub(crate) enum LazySpec {
+    Ready(Arc<Expr>),
+    Imaged(Box<ImagedSpec>),
+}
+
+impl LazySpec {
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        let ord = object_ref(buf)?;
+        let decoder = decoding(|d| d.shared()).ok_or(PackError::InvalidFormat)?;
+        Ok(Self::Imaged(Box::new(ImagedSpec { expr: OnceLock::new(), decoder, ord })))
+    }
+
+    pub(crate) fn get_arc(&self) -> &Arc<Expr> {
+        match self {
+            Self::Ready(e) => e,
+            Self::Imaged(s) => s.get_arc(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        match self {
+            Self::Ready(_) => true,
+            Self::Imaged(s) => s.expr.get().is_some(),
+        }
+    }
+}
+
+impl From<Arc<Expr>> for LazySpec {
+    fn from(spec: Arc<Expr>) -> Self {
+        Self::Ready(spec)
+    }
+}
+
+impl Deref for LazySpec {
+    type Target = Expr;
+
+    fn deref(&self) -> &Expr {
+        self.get_arc()
+    }
 }

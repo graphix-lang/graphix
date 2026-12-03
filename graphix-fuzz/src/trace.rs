@@ -12,10 +12,7 @@ use arcstr::{ArcStr, literal};
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::rt::{TraceEvent, TraceSegment};
 use graphix_compiler::{
-    BindId, abstract_value,
-    expr::ExprId,
-    node::lambda::{DefOrigin, LambdaDef},
-    reference, rep,
+    BindId, abstract_value, expr::ExprId, node::lambda::LambdaDef, reference, rep,
 };
 use netidx_value::Value;
 use std::fmt;
@@ -145,13 +142,13 @@ fn rewrite(v: &Value, ids: &mut RunIds, naming: Naming) -> Value {
                 )))
             }
             Task::Visit(v) => out.push(match v.downcast_ref::<LambdaDef>() {
-                Some(def) => match &def.origin {
-                    DefOrigin::Source { spec, .. } => {
+                Some(def) => match def.origin.spec() {
+                    Some(spec) => {
                         let s = spec.to_string();
                         let s = rewrite_run_names(&s, &mut ids.names, keep).unwrap_or(s);
                         Value::String(ArcStr::from(s))
                     }
-                    DefOrigin::Runtime(_) => Value::String(literal!("<runtime>")),
+                    None => Value::String(literal!("<runtime>")),
                 },
                 None => v.clone(),
             }),

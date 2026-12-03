@@ -35,7 +35,7 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 const MAGIC: &[u8; 4] = b"GXIM";
 
 /// The registration image's format; a cache key includes it.
-pub const REGISTRATION_FORMAT: u8 = 118;
+pub const REGISTRATION_FORMAT: u8 = 119;
 
 /// `PackError::Application` payload: the session holds state the
 /// image cannot carry (a pending settle, an open gate or resolving
@@ -169,22 +169,6 @@ impl<'a> Tables<'a> {
 fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackError> {
     let n = decode_varint(buf)? as usize;
     for _ in 0..n {
-        // CR claude for claude: [perf/medium] The restore decodes every definition whole
-        // here: its body, its spec and its BodyShared (lowerings, the check's specs map
-        // and every literal's share, recursively), though only an instance compile, a
-        // print, or CompileCtx::shared_spec reads them. Instance bodies and DefTables
-        // are lazy, so this makes a warm start proportional to all the function text
-        // written, not what the first frame reaches. Measured in the debug build, 60
-        // functions each called only in an untaken select arm: ImageDefs 9.5 ms at 5
-        // lets per body, 15 ms at 60, 34 ms at 200, ImageNodes flat at 4-5 ms. Decoding
-        // a restored definition's body, spec and share from their ordinals on first
-        // use, as DefTables::get does for the table, would keep it flat; the specs map
-        // is only shared_spec's Arc-sharing cache and could stay out of the image.
-        // probe: design/review-2026-11-16/repro/c-image-eager-def-bodies.sh
-        // (c-image-02)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.3a): decode restored
-        // definition body/spec/share lazily on first use (like `DefTables::get`) and
-        // keep `shared_spec`'s cache out of the image.
         defs::def_decode(ctx, buf)?;
     }
     let bind_to_lambda: Vec<(BindId, LambdaId)> = Pack::decode(buf)?;
@@ -504,5 +488,85 @@ mod tests {
             second.err()
         );
         assert_eq!(target.lambda_defs.len(), defs_after_first);
+    }
+
+    #[test]
+    fn restored_defs_decode_body_spec_and_share_lazily() {
+        use crate::{
+            CFlag,
+            expr::{Origin, parser},
+            node::lambda::DefOrigin,
+        };
+        use enumflags2::BitFlags;
+
+        let src = "{ \
+             let f = |x: i64| { let a = x + 1; let b = a + 2; b }; \
+             let g = |y: i64| { let c = y * 3; c }; \
+             (f, g) \
+             }";
+        let exprs = parser::parse(Origin::unspecified(src)).expect("parse");
+        let expr = exprs[0].clone();
+        let mut state = GXRt::new_state().expect("new_state");
+        let scope = Scope::root();
+        let flags = BitFlags::from_flag(CFlag::FusionDisabled);
+        let mut node =
+            crate::compile(&mut state.view(), flags, &scope, expr).expect("compile");
+        crate::check_and_fuse(&mut state.view(), flags, &mut node)
+            .expect("check_and_fuse");
+        let root_id = node.spec().id;
+        let image = state
+            .write_registration(&[(root_id, &node)], &scope, None)
+            .expect("write_registration");
+
+        let mut target = GXRt::new_state().expect("target new_state");
+        let reg = target.view().read_registration(image).expect("read_registration");
+        assert_eq!(reg.nodes.len(), 1);
+        if let crate::NodeView::Block(b) = reg.nodes[0].1.view() {
+            assert!(!b.spec.is_loaded(), "restored Block spec decoded eagerly");
+            for child in b.children.iter() {
+                if let crate::NodeView::Bind(bind) = child.view() {
+                    assert!(!bind.spec.is_loaded(), "restored Bind spec decoded eagerly");
+                }
+            }
+        }
+
+        let defs: Vec<&LambdaDef> = target
+            .lambda_defs
+            .iter()
+            .filter_map(|(_, v)| v.downcast_ref::<LambdaDef>())
+            .collect();
+        assert_eq!(defs.len(), 2, "expected f and g in restored lambda_defs");
+        for def in &defs {
+            let _ = (def.is_builtin(), def.is_collection(), def.builtin_name());
+            let DefOrigin::Source { data, .. } = &def.origin else {
+                panic!("expected source def");
+            };
+            assert!(!data.is_loaded(), "restored def source decoded eagerly");
+            assert!(!def.shared.is_loaded(), "restored def BodyShare decoded eagerly");
+            assert!(!def.table.is_loaded(), "restored def DefTables decoded eagerly");
+        }
+
+        // Formatting one definition decodes only that definition's source payload.
+        let printed = format!("{:?}", defs[0]);
+        assert!(printed.contains("i64"), "unexpected printed def: {printed}");
+        let DefOrigin::Source { data: d0, .. } = &defs[0].origin else { unreachable!() };
+        let DefOrigin::Source { data: d1, .. } = &defs[1].origin else { unreachable!() };
+        assert!(d0.is_loaded(), "printed def should decode its source");
+        assert!(!defs[0].shared.is_loaded(), "printing should not decode BodyShare");
+        assert!(!defs[0].table.is_loaded(), "printing should not decode DefTables");
+        assert!(!d1.is_loaded(), "unprinted sibling def should remain unloaded");
+        assert!(
+            !defs[1].shared.is_loaded(),
+            "unprinted sibling share should remain unloaded"
+        );
+
+        // Re-imaging a partially-decoded restored session succeeds cleanly.
+        let node_refs: Vec<(ExprId, &Node)> =
+            reg.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let image2 = target
+            .write_registration(&node_refs, &scope, None)
+            .expect("second write_registration");
+        let mut target2 = GXRt::new_state().expect("target2 new_state");
+        target2.view().read_registration(image2).expect("second read_registration");
     }
 }

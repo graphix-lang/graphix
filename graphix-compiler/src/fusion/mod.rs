@@ -396,9 +396,12 @@ impl BoundKey {
         ctx: &CompileCtx,
     ) -> (Self, SmallVec<[LambdaId; 2]>, SmallVec<[AbstractId; 2]>) {
         let enclosing = match &def.origin {
-            DefOrigin::Source { enclosing, .. } => {
-                enclosing.instances.iter().map(|t| t.resolve_tvars()).collect()
-            }
+            DefOrigin::Source { data, .. } => data
+                .get()
+                .map(|d| {
+                    d.enclosing.instances.iter().map(|t| t.resolve_tvars()).collect()
+                })
+                .unwrap_or_default(),
             DefOrigin::Runtime(_) => Box::default(),
         };
         let mut captures: LPooled<Vec<Type>> = LPooled::take();
@@ -1985,7 +1988,7 @@ pub(crate) fn fuse_instance(
         _ => None,
     };
     let cached = bound_key.as_ref().and_then(|(key, _, _)| {
-        let mut guard = def.shared.lock();
+        let mut guard = def.shared.get().lock();
         let entry = guard.bound.get(key)?;
         if entry.is_live(ctx) {
             Some(entry.share.clone())
@@ -2005,7 +2008,7 @@ pub(crate) fn fuse_instance(
         share::fuse_prototype(ctx, |ctx| apply.fuse(ctx))
     })?;
     if let Some((key, callees, abstract_ids)) = bound_key {
-        let mut guard = def.shared.lock();
+        let mut guard = def.shared.get().lock();
         guard.bound.retain(|_, entry| entry.is_live(ctx));
         guard.bound.insert(key, BoundEntry { share: shared, callees, abstract_ids });
     }

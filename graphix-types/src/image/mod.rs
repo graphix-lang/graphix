@@ -395,6 +395,11 @@ pub fn foreign_at<T: Clone + Send + Sync + 'static>(
     object_at(ord, |b| full(b).map(Foreign)).map(|f| f.0)
 }
 
+/// The expression `ord` names: the session's, or decoded on demand.
+pub fn expr_at(ord: u32) -> Result<Expr, PackError> {
+    object_at(ord, |b| Expr::decode(b))
+}
+
 /// The objects an image session has built, each in the slot of its
 /// ordinal, and the image itself, so a reference to an object not built
 /// yet decodes it from its definition.

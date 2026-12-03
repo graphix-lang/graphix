@@ -1589,3 +1589,35 @@ async fn each_package_root_restores_its_own_image() -> Result<()> {
     assert!(refused.as_deref().is_some_and(undefined), "{refused:?}");
     Ok(())
 }
+
+/// Restored definitions keep their body, spec, enclosing context and
+/// `BodyShare` unloaded until first use, and calling one dynamically
+/// after restore (plus re-imaging across rounds) matches cold output
+/// and seeds `BodyShared::specs` once for subsequent instances.
+#[tokio::test]
+async fn restored_lazy_defs_instantiate_and_print_on_demand() -> Result<()> {
+    const PROG: &str = r#"
+let h = |a: i64, b: i64| a + b;
+let unused0 = |x: i64| { let a = x * 2; let b = a + 3; let c = b * 5; h(x, c) };
+let unused1 = |x: i64| {
+    let inner = |y: i64| y + x;
+    inner(x * 7)
+};
+let used = |x: i64| {
+    let a = x + 10;
+    let b = a * 2;
+    h(x, b)
+};
+let k = 0;
+k <- select k { 0 => 1, 1 => 2, _ => never() };
+select k {
+    0 => 0,
+    1 => array::fold([1, 2, 3], 0, |acc, v| acc + used(v)),
+    _ => unused0(k) + unused1(k)
+}
+"#;
+    let ((_, cold), (_, warm)) = cold_and_warm(PROG).await?;
+    assert_eq!(cold, warm);
+    assert_eq!(warm, vec![Value::I64(0), Value::I64(78), Value::I64(53)]);
+    Ok(())
+}
