@@ -11,7 +11,7 @@ that using type variables and constraints in our annotations.
 〉let f = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y
 〉f
 -: fn<'a: Number + Singleton>(x: 'a, y: 'a) -> 'a
-Abstract('a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y)
+'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y
 ```
 
 In type annotations of lambda expressions,
@@ -213,11 +213,11 @@ variable; one nothing has called stands at the variable's bound:
 〉let h = mk(0)
 〉h
 -: fn(x: Number) -> Number
-Abstract('a: Number |x: 'a| -> 'a x)
+'a: Number |x: 'a| -> 'a x
 〉let k = mk(1)
 〉(h, k)
 -: (fn(x: Number) -> Number, fn(x: Number) -> Number)
-(Abstract('a: Number |x: 'a| -> 'a x), Abstract('a: Number |x: 'a| -> 'a x))
+('a: Number |x: 'a| -> 'a x, 'a: Number |x: 'a| -> 'a x)
 ```
 
 Each read of a generic binding is an instance of its own. A bare name
@@ -229,10 +229,10 @@ no type yet, shown as `_`:
 〉let id = |x| x
 〉id
 -: fn(x: 'a) -> 'a
-Abstract(|x| x)
+|x| x
 〉(id, id)
 -: (fn(x: _) -> _, fn(x: _) -> _)
-(Abstract(|x| x), Abstract(|x| x))
+(|x| x, |x| x)
 ```
 
 A third bound, `Discernible`, says the values of a type can be told
@@ -279,7 +279,7 @@ without issue, but sometimes annotations are required.
 〉 let apply = |x: 'a, f: fn(x: 'a) -> 'b throws 'e| -> 'b throws 'e f(x)
 〉 apply
 -: fn(x: 'a, f: fn(x: 'a) -> 'b throws 'c) -> 'b throws 'c
-Abstract(|x: 'a, f: fn(x: 'a) -> 'b throws 'e| -> 'b throws 'e f(x))
+|x: 'a, f: fn(x: 'a) -> 'b throws 'e| -> 'b throws 'e f(x)
 ```
 
 Here we've specified a single argument apply, it takes an argument, and a

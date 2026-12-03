@@ -16,7 +16,7 @@ let t = { count: 0, f: |t: T| {t with count: t.count + 1} };
 when run this example will output,
 
 ```text
-{count: 1, f: Abstract(|t: T| { t with count: t.count + 1 })}
+{count: 1, f: |t: T| { t with count: t.count + 1 }}
 ```
 
 A function value prints as its source.
