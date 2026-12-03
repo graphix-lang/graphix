@@ -497,13 +497,13 @@ seqq request; abort(skip); flush(cancel_all) { ... }
 ```
 
 `flush` follows `abort` when both are present, and only `seqq` accepts
-it. It drops every request queued before it, those still waiting for
-their captures (see [Captured inputs](#captured-inputs)) included. The
+it. It drops every request queued before it — those still waiting for
+their captures (see [Captured inputs](#captured-inputs)), any in-flight
+handoff from the queue, and a run entering in the flush's own cycle
+included — so no pending pre-flush request survives a `flush`. The
 flush source stays active between runs, so it empties queued
-requests even during the handoff between short runs. A request already
-dispatched for the next run is no longer queued. A request that arrives
-with the flush or after it is kept. Only the abort of the running
-body is gated to fires after that run's entry. Unlike an `abort` source,
+requests even during the handoff between short runs. A request that arrives
+with the flush or after it is kept. Unlike an `abort` source,
 a timer written in `flush` keeps running between requests; it is not a
 per-run timer.
 

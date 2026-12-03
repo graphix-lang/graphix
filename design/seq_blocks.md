@@ -1036,15 +1036,19 @@ written to a variable outside.
 next queued request starts. `flush` is an abort that also empties the
 queue; a request arriving with or after the flush is kept. The flush
 source is evaluated outside the run gate and remains active between
-runs, so the queue clears even during handoffs between short runs. A
-request already dispatched to the machine is no longer queued. Only
-the machine's abort reads the flush through the run gate. A timer in
+runs, so the queue clears even during handoffs between short runs:
+`Queue` cancels any in-flight release below the flushed floor and
+returns its credit, and the flush's abort gates on `!#seqidle`
+(`#seqrunning`) rather than `armed`, so a flush firing in a run's entry
+cycle aborts the entering run too (unlike `abort`, which still skips
+the entry cycle). No pre-flush request survives a `flush`. A timer in
 `flush` runs between requests instead of being reborn for each request.
 A flush
 that reads the run's request reaches the queue a cycle late through a
 variable, so it carries the number of requests that arrived before its
-cycle (`#flush_before`): the queue numbers its arrivals and drops only
-those below it.
+cycle (`#flush_before`), cancels any same-cycle `#seqqinput` handoff
+(`#seqgook` / `#seqflcancel`) returning its credit, and the queue
+numbers its arrivals and drops only those below it.
 
 **The lowering.**
 
