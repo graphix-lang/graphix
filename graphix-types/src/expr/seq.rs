@@ -581,7 +581,15 @@ fn desugar_let(seq: &Parts, b: &BindExpr) -> Result<Expr> {
     let BindExpr { pattern, typ, value, .. } = b;
     let name = ArcStr::from(format_compact!("#seqbind{}", seq.spec.id.inner()).as_str());
     let destructure = let_pat(pos, pattern.clone(), typ.clone(), r#ref(pos, &name));
-    let event = |e: &Expr| Arc::new(block(e.pos, [destructure.clone(), e.clone()]));
+    let mut bound: SmallVec<[ArcStr; 4]> = SmallVec::new();
+    pattern.with_names(&mut |n| bound.push(n.clone()));
+    let event = |e: &Expr| {
+        if bound.iter().any(|n| reads_name(std::slice::from_ref(e), n)) {
+            Arc::new(block(e.pos, [destructure.clone(), e.clone()]))
+        } else {
+            Arc::new(e.clone())
+        }
+    };
     let body = Arc::from_iter(
         std::iter::once(destructure.clone()).chain(seq.body.iter().cloned()),
     );
@@ -789,10 +797,49 @@ fn desugar_plain(
     exprs.extend(snapshot_decls);
     exprs.extend(join_cells.drain(..));
     let res = Resolve { env, scope: scope_path };
+    let flush_handoff = queue.as_ref().and_then(|q| q.flush.map(|_| q.clock));
     run_events(&mut exprs, spec, &idle, &aborted, abort, flush, queue, &visible, res);
     // the trigger is outside the machine's handler: a busy machine drops
-    // a trigger, and an error the trigger raises is not the run's
-    let filter = apply_filter(pos, trig_expr, lambda_sampling(pos, &idle));
+    // a trigger, and an error the trigger raises is not the run's. When a
+    // flush reads the dequeued request it reaches the queue a cycle late,
+    // so cancel a release arriving in the same cycle as the flush and
+    // return its queue credit.
+    let filter = match flush_handoff {
+        Some(clock) => {
+            let flushed = format_compact!("#seqfl{id}");
+            let go_ok = format_compact!("#seqgook{id}");
+            let cancel = format_compact!("#seqflcancel{id}");
+            exprs.push(let_bind(
+                pos,
+                &go_ok,
+                None,
+                ExprKind::Any {
+                    args: Arc::from_iter([
+                        sample(pos, r#ref(pos, &flushed), boolean(pos, false)),
+                        sample(pos, trig_expr.clone(), r#ref(pos, &idle)),
+                    ]),
+                }
+                .to_expr(pos),
+            ));
+            exprs.push(let_bind(
+                pos,
+                &cancel,
+                None,
+                ExprKind::Any {
+                    args: Arc::from_iter([
+                        sample(pos, r#ref(pos, &flushed), r#ref(pos, &idle)),
+                        sample(pos, trig_expr.clone(), boolean(pos, false)),
+                    ]),
+                }
+                .to_expr(pos),
+            ));
+            let dropped =
+                apply_filter(pos, trig_expr.clone(), lambda_sampling(pos, &cancel));
+            exprs.push(connect(pos, clock, sample(pos, dropped, boolean(pos, true))));
+            apply_filter(pos, trig_expr, lambda_sampling(pos, &go_ok))
+        }
+        None => apply_filter(pos, trig_expr, lambda_sampling(pos, &idle)),
+    };
     exprs.push(let_bind(pos, &go, None, filter));
     exprs.push(catch_node);
     if manual {
@@ -826,20 +873,6 @@ fn desugar_plain(
 /// event in the cycle it fires, so a request that arrives with it stays,
 /// unless the flush reads the run's request, which the queue produces:
 /// then the flush reaches the queue through a variable, a cycle late.
-// CR claude for claude: [bug/medium] A flush that fires after the queue released the next
-// request, and before that request's run enters, drops neither. The queue no longer
-// holds the request, and run_event's armed gate drops the fire as one before the run's
-// entry. With a run every 4 cycles, a flush at k=12, 13 or 14 still lets request 3 run,
-// and its value fires at k=15; requests 4..9 are dropped. seq_blocks.md §9 calls flush
-// an abort that also empties the queue and says the queue clears during handoffs, but
-// also that a dispatched request is no longer queued. Decide which holds. If nothing
-// pending should survive a flush, the queue's flush cancels its in-flight release (or
-// the machine treats a flush in its handoff as aborting the run it is about to enter).
-// Otherwise say so in §9 and the skill. probe:
-// design/review-2026-11-16/repro/x-rerun-5-flush-misses-dispatched.gx (x-rerun-5-04)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.2a): cancel an in-flight queue
-// release / abort the entering run when `flush` fires during the handoff window so
-// nothing pending survives a `flush`.
 fn run_events(
     out: &mut Vec<Expr>,
     spec: &Expr,
@@ -854,7 +887,8 @@ fn run_events(
     let (pos, id) = (spec.pos, spec.id.inner());
     let edge = format_compact!("#seqedge{id}");
     let armed = format_compact!("#seqarmed{id}");
-    if abort.is_some() || flush.is_some() {
+    let running = format_compact!("#seqrunning{id}");
+    if abort.is_some() {
         out.push(let_bind(
             pos,
             &edge,
@@ -866,6 +900,14 @@ fn run_events(
             pos,
             &armed,
             ExprKind::Not { expr: Arc::new(r#ref(pos, &edge)) }.to_expr(pos),
+        ));
+    }
+    if flush.is_some() {
+        out.push(let_bind(
+            pos,
+            &running,
+            None,
+            ExprKind::Not { expr: Arc::new(r#ref(pos, idle)) }.to_expr(pos),
         ));
     }
     let mut events: SmallVec<[Expr; 2]> = SmallVec::new();
@@ -883,7 +925,11 @@ fn run_events(
                 let mark = sample(e.pos, r#ref(e.pos, &flushed), r#ref(e.pos, count));
                 out.push(connect(e.pos, v, mark));
             }
-            events.push(run_event(&r#ref(e.pos, &flushed), &edge, &armed));
+            events.push(apply_filter(
+                e.pos,
+                r#ref(e.pos, &flushed),
+                lambda_sampling(e.pos, &running),
+            ));
         }
     };
     match queue {

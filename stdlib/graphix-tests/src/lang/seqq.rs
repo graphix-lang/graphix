@@ -389,11 +389,41 @@ async fn flush_between_short_runs(mode: Mode) -> Result<()> {
         }
     }"#;
     let (values, _) = run_delta(code, mode).await?;
-    assert_eq!(as_i64s(&values), [0, 1, 2, 3]);
+    assert_eq!(as_i64s(&values), [0, 1, 2]);
     Ok(())
 }
 
 modes!(flush_between_short_runs);
+
+// A flush at any cycle of the handoff window between run 2 finishing
+// (k=11) and run 3 completing (k=15) drops request 3 (and 4..9), whether
+// or not the flush reads the dequeued request, and returns the queue
+// credit so a request arriving with or after the flush still runs.
+async fn flush_cancels_handoff_window(mode: Mode) -> Result<()> {
+    for at in [12, 13, 14] {
+        for (label, flush_expr) in [
+            ("independent", format!("filter(k, |x| x == {at})")),
+            ("reads_request", format!("filter(k, |x| x == {at}) ~ c")),
+        ] {
+            let code = format!(
+                r#"{{
+                let k = 0;
+                k <- select k {{ s if s < 60 => s + 1, _ => never() }};
+                let go = select k {{ s if s < 10 => s, {at} => 99, 30 => 100, _ => never() }};
+                seqq let c = go; flush({flush_expr}) {{
+                    let s = live(k);
+                    c
+                }}
+            }}"#
+            );
+            let (values, _) = run_delta(&code, mode).await?;
+            assert_eq!(as_i64s(&values), [0, 1, 2, 99, 100], "at={at} {label}");
+        }
+    }
+    Ok(())
+}
+
+modes!(flush_cancels_handoff_window);
 pub(super) const DELAYED_CAPTURE_REQUESTS: &str = r#"{
         let step = 0;
         step <- select step { n if n < 15 => n + 1, _ => never() };

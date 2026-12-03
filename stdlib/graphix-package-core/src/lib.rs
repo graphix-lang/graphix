@@ -1359,9 +1359,14 @@ impl<T> InFlight<T> {
 
     /// The delivery this cycle, if one arrived.
     fn receive(&mut self, ctx: &ExecCtx<'_>, var: &RtVar) -> Option<Value> {
+        self.receive_item(ctx, var).map(|(_, v)| v)
+    }
+
+    /// The delivery and its tracked item this cycle, if one arrived.
+    fn receive_item(&mut self, ctx: &ExecCtx<'_>, var: &RtVar) -> Option<(T, Value)> {
         let v = ctx.event.variables.get(&var.id).map(|tv| tv.value_cloned())?;
-        self.0.pop_front();
-        Some(v)
+        let item = self.0.pop_front()?;
+        Some((item, v))
     }
 
     fn is_empty(&self) -> bool {
@@ -3541,6 +3546,7 @@ impl Apply for Queue {
         }
         if cleared {
             self.queue.clear();
+            self.floor = self.floor.max(self.pushed);
         }
         if let Some(n) = before {
             self.floor = self.floor.max(n.max(0) as u64);
@@ -3554,13 +3560,21 @@ impl Apply for Queue {
             self.pushed += 1;
         }
         let bottom = bottom_of([x_tag]);
+        let received = match self.sent.receive_item(ctx, &self.var) {
+            Some(((i, _), v)) if i >= self.floor => Some(v),
+            Some(_) => {
+                self.triggered += 1;
+                None
+            }
+            None => None,
+        };
         while self.triggered > 0
             && let Some((i, v)) = self.queue.pop_front()
         {
             self.triggered -= 1;
             self.sent.send(ctx, &self.var, (i, v.clone()), v);
         }
-        match self.sent.receive(ctx, &self.var) {
+        match received {
             Some(v) => self.out.set(TagValue::fired(v)),
             None => self.out.ride_or(bottom),
         }
@@ -3575,7 +3589,9 @@ impl Apply for Queue {
         let back: SmallVec<[(u64, Value); 4]> = self.sent.take_back().collect();
         self.triggered += back.len();
         for item in back.into_iter().rev() {
-            self.queue.push_front(item)
+            if item.0 >= self.floor {
+                self.queue.push_front(item)
+            }
         }
         self.out.clear();
     }
