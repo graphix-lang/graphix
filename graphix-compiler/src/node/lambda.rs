@@ -17,7 +17,8 @@ use crate::{
     env::{Bind, Env, Lexical},
     explain::{Because, Explain},
     expr::{
-        self, Arg, ArgKind, At, Expr, ExprId, LambdaBody, ModPath, Origin, WrittenPath,
+        self, Arg, ArgKind, At, Expr, ExprId, ExprKind, LambdaBody, ModPath, Origin,
+        WrittenPath,
     },
     fusion::{
         self,
@@ -25,7 +26,7 @@ use crate::{
             BodyCx, CompiledExpr, call_result_needs_value_widening, widen_result_to_value,
         },
     },
-    ide::{HeldSpan, Ide, ModuleRefSite},
+    ide::{ExprTypeSite, HeldSpan, Ide, ModuleRefSite},
     image::{
         self, ImageBuf, ImageDecoder, lexical_decode, lexical_encode,
         nodes::{NodeTag, decode_node, put_tag},
@@ -109,6 +110,9 @@ pub struct DefTable {
     /// Which parameters the body's text writes, by position
     /// ([`Self::written`]): read off the body by its first instance.
     written: OnceLock<Box<[bool]>>,
+    /// The binding each `Ref` in the definition's check names, recorded
+    /// only under `CFlag::CheckOnly` for `record_expr_types`. Not imaged.
+    ref_binds: AHashMap<ExprId, BindId>,
 }
 
 #[derive(Debug, Clone, netidx_derive::Pack)]
@@ -211,6 +215,7 @@ impl DefTable {
             defaults: AHashSet::default(),
             copies: AHashMap::default(),
             written: OnceLock::new(),
+            ref_binds: AHashMap::default(),
         }
     }
 
@@ -276,9 +281,10 @@ impl DefTable {
         calls_own: bool,
         calls_captured: Box<[(LambdaId, u32)]>,
         captures: &mut AHashSet<(ModPath, CompactString)>,
+        record_binds: bool,
     ) -> Self {
         let mut table = Self { facts, calls_own, calls_captured, ..Self::default() };
-        table.add_rows(body, checked, &mut |n| {
+        table.add_rows(body, checked, record_binds, &mut |n| {
             capture_names(n, def_env, checked, captures)
         });
         let mut taken: LPooled<Vec<Type>> = LPooled::take();
@@ -328,10 +334,16 @@ impl DefTable {
     /// The rows of the definition's labeled defaults as its check
     /// compiled them: a call's bind types its default from them, as an
     /// instance types its body.
-    fn record_defaults(&mut self, defaults: &[Node], def_env: &Lexical, checked: &Env) {
+    fn record_defaults(
+        &mut self,
+        defaults: &[Node],
+        def_env: &Lexical,
+        checked: &Env,
+        record_binds: bool,
+    ) {
         let mut ids: LPooled<AHashSet<ExprId>> = LPooled::take();
         for n in defaults {
-            self.add_rows(n, checked, &mut |n| {
+            self.add_rows(n, checked, record_binds, &mut |n| {
                 ids.insert(n.spec().id);
             });
         }
@@ -343,7 +355,13 @@ impl DefTable {
 
     /// A row for each node of the tree at `root`, `visit`ing each; an id
     /// two nodes share has none.
-    fn add_rows(&mut self, root: &Node, checked: &Env, visit: &mut impl FnMut(&Node)) {
+    fn add_rows(
+        &mut self,
+        root: &Node,
+        checked: &Env,
+        record_binds: bool,
+        visit: &mut impl FnMut(&Node),
+    ) {
         let mut shared: LPooled<AHashSet<ExprId>> = LPooled::take();
         fusion::for_each_node(root, &mut |n| {
             visit(n);
@@ -352,6 +370,9 @@ impl DefTable {
                 shared.insert(id);
             }
             match n.view() {
+                NodeView::Ref(r) if record_binds => {
+                    self.ref_binds.insert(id, r.id);
+                }
                 NodeView::CallSite(cs) => {
                     if let Some(ft) = cs.ftype.as_ref() {
                         self.ftypes.insert(id, (**ft).clone());
@@ -387,6 +408,7 @@ impl DefTable {
             self.ftypes.remove(&id);
             self.lambdas.remove(&id);
             self.aux.remove(&id);
+            self.ref_binds.remove(&id);
         }
     }
 
@@ -441,8 +463,53 @@ impl DefTable {
                 .iter()
                 .map(|(id, cs)| (*id, cs.iter().map(|(a, v)| (*a, rename(v))).collect()))
                 .collect();
+            table.ref_binds = self.ref_binds.clone();
             table.own_typedefs();
             table
+        })
+    }
+
+    fn record_expr(
+        &self,
+        e: &Expr,
+        share: Option<&BodyShare>,
+        seen: &mut AHashSet<ExprId>,
+        out: &mut Vec<ExprTypeSite>,
+    ) {
+        ensure_sufficient(|| {
+            if let Some(t) = self.types.get(&e.id) {
+                out.push(ExprTypeSite {
+                    ori: e.ori.clone(),
+                    pos: e.pos,
+                    end: e.end.get(),
+                    typ: t.snapshot(),
+                    cell: matches!(t, Type::TVar(_)),
+                    bind: self.ref_binds.get(&e.id).copied(),
+                });
+            }
+            if let ExprKind::Lambda(lam) = &e.kind {
+                if let Some(inner_table) = self.lambdas.get(&e.id) {
+                    let inner_share =
+                        share.and_then(|s| s.lock().literals.get(&e.id).cloned());
+                    for a in lam.args.iter() {
+                        if let Some(d) = a.kind.default() {
+                            inner_table.record_expr(d, inner_share.as_ref(), seen, out);
+                        }
+                    }
+                    if let LambdaBody::Expr(body) = &lam.body {
+                        inner_table.record_expr(body, inner_share.as_ref(), seen, out);
+                    }
+                }
+                return;
+            }
+            if let Some(lowered) =
+                share.and_then(|s| s.lock().lowerings.get(&e.id).cloned())
+                && seen.insert(e.id)
+            {
+                self.record_expr(&lowered, share, seen, out);
+                return;
+            }
+            e.for_each_child(&mut |c| self.record_expr(c, share, seen, out));
         })
     }
 
@@ -1353,6 +1420,22 @@ impl LambdaDef {
                     f(id);
                 }
             }
+        }
+    }
+
+    /// Record every expression's written span and type snapshot from this
+    /// definition's check (`DefTable`), including defaults and nested lambdas.
+    pub(crate) fn record_expr_types(&self, out: &mut Vec<ExprTypeSite>) {
+        let Some(tables) = self.table.get() else { return };
+        let table = DefTable::imaged(tables);
+        let mut seen: LPooled<AHashSet<ExprId>> = LPooled::take();
+        for a in self.argspec.iter() {
+            if let Some(d) = a.kind.default() {
+                table.record_expr(d, Some(&self.shared), &mut seen, out);
+            }
+        }
+        if let DefOrigin::Source { body: DefBody::Expr(body), .. } = &self.origin {
+            table.record_expr(body, Some(&self.shared), &mut seen, out);
         }
     }
 
@@ -3306,6 +3389,10 @@ impl Update for Lambda {
         let mut table = None;
         let mut captures: LPooled<AHashSet<(ModPath, CompactString)>> = LPooled::take();
         let mut defaults: LPooled<Vec<Node>> = LPooled::take();
+        let record_binds = matches!(
+            &def.origin,
+            DefOrigin::Source { flags, .. } if flags.contains(CFlag::CheckOnly)
+        );
         let res = check_defaults(ctx, def, &gate.scope, &mut captures, &mut defaults);
         let res = res.and_then(|()| {
             (def.init)(
@@ -3361,6 +3448,7 @@ impl Update for Lambda {
                     calls.own,
                     captured,
                     &mut captures,
+                    record_binds,
                 ));
                 *def.param_calls.lock() = calls;
             }
@@ -3384,7 +3472,7 @@ impl Update for Lambda {
                 facts: *def.facts.lock(),
                 ..DefTable::default()
             });
-            table.record_defaults(&defaults, &def.env, &ctx.env);
+            table.record_defaults(&defaults, &def.env, &ctx.env, record_binds);
             table.captures = captures
                 .drain()
                 .map(|(scope, name)| Captured::new(&def.scope.lexical, scope, name))

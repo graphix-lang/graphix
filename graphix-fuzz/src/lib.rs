@@ -7113,6 +7113,56 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn must_reject_mutates_inside_lambda_bodies() {
+        let per = Duration::from_secs(60);
+        for (prog, family) in [
+            (
+                "{ let f = |k: i64| -> i64 { let v: [`A, `B] = `A; select v { `A => 1, `B => 2 } + k }; f(1) }",
+                "variant-widen#",
+            ),
+            (
+                "{ let f = |k: i64| -> i64 { let a = 1; let s = {x: a}; s.x + a + k }; f }",
+                "widen-consumer#",
+            ),
+            (
+                "{ let g = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y; let f = |k: i64| -> i64 g(1, k); f }",
+                "shared-var#",
+            ),
+            (
+                "{ let f = || { let qf = queuefn(#clock: 0, |x: i64| -> i64 x); qf(7) }; f }",
+                "function-bound#",
+            ),
+            (
+                "{ let f = || { let s: [string, null] = \"a\"; select s { null as _ => 0, string as v => 1 } }; f }",
+                "same-form#",
+            ),
+            (
+                "{ let f = |k: i64| -> i64 { let a = 1; let s = {x: a}; let v: [`A, `B] = `A; let t = select v { `A => 1, `B => 2 }; s.x + a + t + k }; f(1) }",
+                "variant-widen#",
+            ),
+            (
+                "{ let f = |k: i64| -> i64 { let g = |m: i64| -> i64 { let s = {x: m}; s.x + k }; g(1) }; f }",
+                "widen-consumer#",
+            ),
+        ] {
+            let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
+            assert_eq!(rep.base, TmVerdict::Accept, "{prog}");
+            assert!(
+                rep.rejects
+                    .iter()
+                    .any(|p| p.id.starts_with(family) && p.verdict.is_none()),
+                "{prog}: expected passing {family} probe, got {:?}",
+                rep.rejects
+            );
+            assert!(
+                rep.rejects.iter().all(|p| p.verdict.is_none()),
+                "{prog}: unexpected leak/wrong-site in {:?}",
+                rep.rejects
+            );
+        }
+    }
+
     /// Where a family's rule does not apply it makes no mutant there, or
     /// its mutant is refused for the rule's reason: a site the rule cannot
     /// refuse would read as a leak, and a refusal for another reason

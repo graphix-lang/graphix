@@ -3634,10 +3634,10 @@ pub fn compile_script(
 }
 
 /// Every node's written span and type snapshot under the checked `nodes`,
-/// pre-order, for tooling that asks for types (`Ide::expr_types`). Lambda
-/// bodies are not visited (a body compiles per call site, so a site in it
-/// has no one type) and a fused region is opaque: record from a check
-/// with fusion off.
+/// pre-order, for tooling that asks for types (`Ide::expr_types`). Visits
+/// each lambda's definition-check body and defaults (`DefTable`), including
+/// nested lambdas; a fused region is opaque, so record from a check with
+/// fusion off.
 pub fn record_expr_types(nodes: &[Node], out: &mut Vec<ide::ExprTypeSite>) {
     for n in nodes {
         fusion::for_each_node(n, &mut |n| {
@@ -3652,7 +3652,12 @@ pub fn record_expr_types(nodes: &[Node], out: &mut Vec<ide::ExprTypeSite>) {
                     NodeView::Ref(r) => Some(r.id),
                     _ => None,
                 },
-            })
+            });
+            if let NodeView::Lambda(l) = n.view()
+                && let Some(def) = l.def_value().downcast_ref::<node::lambda::LambdaDef>()
+            {
+                def.record_expr_types(out);
+            }
         });
     }
 }
