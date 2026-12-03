@@ -88,15 +88,17 @@ not (it takes a reference, say) fails the compile, and so does one call
 whose callback does not, even beside a call that does. A call through a
 function value chosen at runtime is made by the interpreter, so it
 fails too; a function the value holds may call the recursive one
-directly, and that call compiles. With `--no-fusion` that last part is
-not checked, nor is `#[native]`; the rest still fails the compile.
+directly, and that call compiles. With `--no-fusion` that last part is not checked, nor is `#[native]`'s
+fusion assertion (misplaced `#[native]` targets are still refused); the
+rest still fails the compile.
 
 Two related assertions document a function's timing: `#[sync]` asserts that
 every output appears on the same cycle as its trigger (the body reaches no
 timer, IO, or other async operation), and `#[async]` asserts the opposite.
 `#[pure]` asserts more than `#[sync]`: the function is a pure function of its
-arguments, with no state, no effect such as `println`, and no raise to a
-handler; `dbg` is allowed, with a warning. Like `#[tail_recursive]` they never change how the function compiles — they
+arguments, with no state, no captured written binding (`<-` target, directly
+or via a callee), no effect such as `println`, and no raise to a handler;
+`dbg` is allowed, with a warning. Like `#[tail_recursive]` they never change how the function compiles — they
 only fail the compile when the compiler disagrees with your expectation.
 
 The check needs a call to look at. A function called only through a

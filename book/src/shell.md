@@ -102,10 +102,12 @@ This is useful for:
 
 The check is every definition's check and every call site's, the same
 check the language server runs. It does not build the program: it
-compiles no native code and analyzes no instance, so `#[native]`,
-`#[parallel]`, `#[tail_recursive]`, `#[sync]`, `#[async]` and `#[pure]` are
-verified by a run
-(`--expand` builds, to show each instance's steps). Files parse in
+compiles no native code and analyzes no instance, so fusion verification
+and instance assertions (`#[native]` fusion, `#[parallel]`,
+`#[tail_recursive]`, `#[sync]`, `#[async]` and `#[pure]`) are checked by
+a run (`--expand` builds, to show each instance's steps); invalid
+`#[native]` target placement (such as on a function or bare variable) is
+still refused by `--check`, the language server, and `--no-fusion`. Files parse in
 parallel, so a large module split into several files checks faster.
 
 An expression attribute such as `#[native]` inside a function body is checked

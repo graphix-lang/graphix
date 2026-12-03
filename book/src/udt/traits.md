@@ -54,9 +54,9 @@ Score::score(21)
 ```
 
 `#[pure]` holds a body to a pure function of its arguments: no state
-(`count`, a `<-` to its own bindings), nothing that acts on the world
-(`println`), no raise to a handler, nothing async, and no callee that
-does any of these. `dbg` is allowed, for debugging, with a warning: a
+(`count`, a `<-` to its own bindings), no captured written binding (`<-`
+target), nothing that acts on the world (`println`), no raise to a
+handler, nothing async, and no callee that does any of these. `dbg` is allowed, for debugging, with a warning: a
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
 needed. `#[sync]` holds a body to the same cycle only.
@@ -386,7 +386,12 @@ Outside core only an abstract type may implement a core trait (the
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it `#[pure]`: a body that
-counts, prints or waits on a timer is a compile error.
+counts, prints, waits on a timer, or captures a written binding is a
+compile error. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`
+implementation (`a == b`, `a < b`, `"[w]"`) is also refused at compile
+time — compare or format the payload (`a.0`) instead (structural
+recursion on pattern-bound sub-values in `select` arms stays allowed),
+and an `Eq::hash` returning `self` hashes its payload.
 
 Because the implementation rides the value, a MAP is keyed by the
 user's `Ord`:

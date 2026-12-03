@@ -347,14 +347,20 @@ requires`, validated by `traits::method_decl`): an implementation's
 method and the default are compiled carrying the assertion, which the
 analysis verifies like a written one. `#[pure]` allows diagnostic
 output (`IoCall::diagnostic`, `dbg`; `LambdaFacts::world` is Io
-without it) and warns of it once per definition. The core traits require
-`#[pure]`: how many times a hook runs is the consumer's implementation
-detail, and two engines must agree, so a stateful or effectful method
-has no meaning.
+without it) and warns of it once per definition, and refuses capturing a
+written binding directly or through a callee (`LambdaFacts::reads_written`).
+The core traits require `#[pure]`: how many times a hook runs is the
+consumer's implementation detail, and two engines must agree, so a
+stateful, effectful, or written-state-dependent method has no meaning.
 
 **Trust and consistency.** Purity is checked; consistency is not: an
 impl that is not a consistent total order corrupts its maps exactly as
-in Rust.
+in Rust. Direct self-dispatch inside an abstract type's `Eq`, `Ord`, or
+`Display` impl (`a == b`, `a < b`, `"[w]"`) is refused at `--check`
+(`Impl::check_core_self_recursion`, naming `{param}.0`, while allowing
+structural recursion on pattern-bound sub-values in `select` arms), and
+`dispatch_hash` hashes `g.payload` when `Eq::hash` returns an abstract of
+the same `(id, params)`.
 An `Ord`-keyed map consults `Ord` only (like `BTreeMap`); keeping `Eq`
 consistent with it is the implementor's duty. A core-trait
 implementation for a Rust-backed abstract is REFUSED

@@ -285,8 +285,9 @@ engine-independent.
   an instance is built, including a dynamic call or a later REPL input;
   the definition alone does not require fusion to dispatch it.
   `#[sync]`/`#[async]`/`#[pure]` assert analysis facts
-  (`#[pure]`: nothing that makes an arm sleep but `dbg`, which warns),
-  and
+  (`#[pure]`: nothing that makes an arm sleep, no captured written
+  binding (`LambdaFacts::reads_written`), and no world effects except
+  `dbg`, which warns), and
   `#[tail_recursive]` analysis's gate plus, for every instance a compile
   or a run-time bind builds (a later REPL input's included), the loop
   fusion built: no call to it left in the node-walk, a dynamic call's
