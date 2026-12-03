@@ -3486,3 +3486,82 @@ async fn dynamic_module_top_level_unfusable_native_refused_when_fused() {
         "expected #[native] refusal on loaded top-level statement, got: {s}"
     );
 }
+
+// Callbacks of collections over non-constant sources warn on constant raises,
+// writes, effectful calls, and triggerless `seq`, while constant sources and
+// parameter-driven actions stay quiet.
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_constant_collection_slot_constant_action_and_triggerless_seq_warnings()
+-> Result<()> {
+    let (tx, _rx) = mpsc::channel(100);
+    let flags = CFlag::WarningsAreErrors;
+    let ctx =
+        TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| ())?.flags(flags.into()))
+            .await?;
+    for (src, warning) in [
+        (
+            literal!(
+                "{ let xs = [1, 2]; array::map(xs, |x| { catch(e) e ~ 0; error(`Bad)? }) }"
+            ),
+            "this raise reads no variable",
+        ),
+        (
+            literal!("{ let xs = [1, 2]; array::map(xs, |_| println(\"slot\")) }"),
+            "this call reads no variable",
+        ),
+        (
+            literal!(
+                "{ let out = 0; let xs = [1, 2]; array::map(xs, |x| { out <- 1; x }) }"
+            ),
+            "this write reads no variable",
+        ),
+        (
+            literal!("{ let xs = [1, 2]; array::fold(xs, 0, |acc, x| seq { acc + x }) }"),
+            "this seq has no trigger",
+        ),
+        (
+            literal!("{ let n = 1; array::init(n + 1, |i| seq 1 { i }) }"),
+            "this seq's trigger reads no variable",
+        ),
+        (
+            literal!(
+                "array::map(sys::time::after_idle(duration:1.ms, [1, 2]), |_| println(\"late\"))"
+            ),
+            "this call reads no variable",
+        ),
+    ] {
+        let check_err = format!(
+            "{:#}",
+            ctx.rt
+                .check(graphix_compiler::expr::Load::Text(src.clone()), None)
+                .await
+                .unwrap_err()
+        );
+        let build_err = format!("{:#}", ctx.rt.compile(src).await.unwrap_err());
+        for err in [check_err, build_err] {
+            assert!(
+                err.contains(warning)
+                    && err.contains("slots born with the collection")
+                    && err.contains("never in slots added later"),
+                "{err}"
+            );
+        }
+    }
+    for ok_src in [
+        literal!("array::map([1, 2, 3], |_| println(\"ok\"))"),
+        literal!("array::init(3, |_| seq { 1 })"),
+        literal!(
+            "array::map(array::init(3, |i| i), |_| { catch(e) e ~ 0; error(`Bad)? })"
+        ),
+        literal!(
+            "{ let xs = [1, 2]; array::map(xs, |x| { catch(e) e ~ 0; (x ~ error(`Bad))? }) }"
+        ),
+        literal!("{ let xs = [1, 2]; array::map(xs, |x| seq x { x }) }"),
+    ] {
+        ctx.rt.check(graphix_compiler::expr::Load::Text(ok_src.clone()), None).await?;
+        let _ = ctx.rt.compile(ok_src).await?;
+    }
+    ctx.shutdown().await;
+    Ok(())
+}

@@ -1,10 +1,12 @@
 use super::{
     NOP, Nop, WakeBit,
     bind::Ref,
+    collection::CollectionIntrinsic,
     compiler::compile,
     error::{RaiseProbe, join_raised},
     lambda::{
-        BuiltInLambda, GXLambda, InstanceTypes, Lambda, LambdaDef, same_parameters,
+        BuiltInLambda, DefBody, DefOrigin, GXLambda, InstanceTypes, Lambda, LambdaDef,
+        same_parameters,
     },
     pattern::StructPatternNode,
     solving,
@@ -3961,6 +3963,25 @@ impl CallSite {
         Some((of, Use::Defaults { method, name, labels, level: current_level() }))
     }
 
+    /// The positional index of the slot callback when this call targets a
+    /// collection intrinsic directly (`Map` -> 1, `Fold` -> 2).
+    fn collection_callback_pos(&self, ctx: &CompileCtx) -> Option<usize> {
+        let NodeView::Ref(r) = self.fnode.view() else { return None };
+        if ctx.var_written(r.id) {
+            return None;
+        }
+        let def = ctx.bind_to_lambda.get(&r.id)?.downcast_ref::<LambdaDef>()?;
+        match &def.origin {
+            DefOrigin::Source { body: DefBody::Collection(intrinsic), .. } => {
+                match intrinsic {
+                    CollectionIntrinsic::Map(_, _) => Some(1),
+                    CollectionIntrinsic::Fold(_) => Some(2),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The check by bounds: each written argument is checked in the order
     /// written, then fits its parameter where the callee's type is decided
     /// here; a callee that is not is used as a function of these
@@ -3968,12 +3989,25 @@ impl CallSite {
     /// `in_program`: the call is the program's, not one the build makes,
     /// which no catch it could be warned of covers.
     fn check_by_bounds(&mut self, ctx: &mut CompileCtx, in_program: bool) -> Result<()> {
+        let cb_pos = self.collection_callback_pos(ctx);
+        let mut source_non_const = false;
         let mut args: SmallVec<[bounds::Arg; 4]> = SmallVec::new();
         for (key, arg) in self.args.iter_mut() {
             let (ArgStage::Given, Some(n)) = (arg.stage, arg.node.as_mut()) else {
                 continue;
             };
-            wrap!(n, n.typecheck0(ctx))?;
+            let checked = if source_non_const
+                && cb_pos.is_some_and(|p| *key == ArgKey::Positional(p))
+                && let Some(id) = lambda_expr_id(n)
+            {
+                super::select::with_slot_callback(id, || n.typecheck0(ctx))
+            } else {
+                n.typecheck0(ctx)
+            };
+            wrap!(n, checked)?;
+            if cb_pos.is_some() && *key == ArgKey::Positional(0) {
+                source_non_const = !source_is_constant(ctx, n);
+            }
             let label = match key {
                 ArgKey::Named(name) => Some(name.clone()),
                 ArgKey::Positional(_) => None,
@@ -4535,6 +4569,67 @@ fn update_args_in_order(
         }
     }
     out
+}
+
+/// If `n` (peeling explicit parentheses) is a lambda literal, its expression id.
+fn lambda_expr_id(mut n: &Node) -> Option<ExprId> {
+    loop {
+        match n.view() {
+            NodeView::ExplicitParens(p) => n = &p.n,
+            NodeView::Lambda(_) => return Some(n.spec().id),
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `n` is a constant collection source whose slots are all born with
+/// the collection (reads no non-lambda binding and makes no stateful, async,
+/// or unresolved call).
+fn source_is_constant(ctx: &CompileCtx, n: &Node) -> bool {
+    ensure_sufficient(|| match n.view() {
+        NodeView::Ref(r) => {
+            !ctx.var_written(r.id) && ctx.bind_to_lambda.contains_key(&r.id)
+        }
+        NodeView::Lambda(l) => l
+            .def_value()
+            .downcast_ref::<LambdaDef>()
+            .is_some_and(|d| d.facts.lock().is_pure_function()),
+        NodeView::CallSite(cs) => {
+            let pure_callee = if let Some(b) = static_builtin(ctx, cs) {
+                matches!(ctx.builtin_effect(b), crate::Effect::Stateless(_))
+            } else if let NodeView::Ref(r) = cs.fnode().view()
+                && !ctx.var_written(r.id)
+                && let Some(def) = ctx
+                    .bind_to_lambda
+                    .get(&r.id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+            {
+                match &def.origin {
+                    DefOrigin::Source { body: DefBody::Collection(_), .. } => true,
+                    _ => def.facts.lock().is_pure_function(),
+                }
+            } else {
+                false
+            };
+            pure_callee && cs.arg_nodes().all(|a| source_is_constant(ctx, a))
+        }
+        NodeView::Select(_)
+        | NodeView::SeqMachine(_)
+        | NodeView::Connect(_)
+        | NodeView::ConnectDeref(_)
+        | NodeView::Deref(_)
+        | NodeView::Qop(_)
+        | NodeView::Catch(_)
+        | NodeView::Never(_)
+        | NodeView::Module(_)
+        | NodeView::Sample(_)
+        | NodeView::Any(_) => false,
+        _ => {
+            let mut ok = true;
+            n.for_each_child(&mut |c| ok = ok && source_is_constant(ctx, c));
+            ok
+        }
+    })
 }
 
 /// What a quiet production does; the store serves the value channel.

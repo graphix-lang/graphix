@@ -37,7 +37,7 @@ use netidx_value::{Typ, Value};
 use nohash::IntSet;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
-use std::{mem, sync::OnceLock};
+use std::{cell::Cell, mem, sync::OnceLock};
 use triomphe::Arc;
 
 /// Where an error in a pattern is placed: the pattern's text when it was
@@ -376,31 +376,44 @@ impl Select {
     }
 }
 
-/// Warn where an arm acts on constants alone: a `<-` whose right side
-/// reads no variable, a raise to a handler whose operand reads none, or an
-/// effectful call whose arguments read none (a function's name is no
-/// variable read). Constants fire only in a birth, so these act only where
-/// the arm is taken in its root's first cycle
-/// (`design/bind_driven_bodies.md`). Nested lambdas, selects and seq
-/// machines are left to their own checks.
-// CR claude for claude: [bug/low] This warning runs only over select arms
-// (SelectNode::typecheck0). A collection callback's slot is the same kind of body
-// (design/bind_driven_bodies.md): a raise of a constant, a `<-` of a constant or an
-// effectful call with constant arguments in an array::map callback acts only in the
-// slots born in the program's first cycle. It silently never acts in a slot added
-// later, and the check says nothing. In the probe, slots 1..3 raise and print nothing,
-// and --check is silent. Should a collection whose source is not a constant run this
-// and warn_triggerless_seq over its callback body, with a message about slots added
-// after the first cycle? A constant source has every slot born then, so warning there
-// would be noise. probe:
-// design/review-2026-11-16/repro/x-rerun-4-slot-constant-no-warning.gx (x-rerun-4-04)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.4a): run constant-effect and
-// triggerless-`seq` warnings on callbacks of non-constant collection sources too.
+#[derive(Clone, Copy)]
+enum ActionContext {
+    Arm,
+    Slot,
+}
+
+thread_local! {
+    static SLOT_CALLBACK: Cell<Option<ExprId>> = const { Cell::new(None) };
+}
+
+/// Run `f` while marking the lambda literal `id` as the callback of a
+/// collection call whose source is not constant, so its definition check
+/// runs the constant-action and triggerless-`seq` warnings.
+pub(super) fn with_slot_callback<T>(id: ExprId, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<ExprId>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SLOT_CALLBACK.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SLOT_CALLBACK.with(|c| c.replace(Some(id)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Warn where a select arm or a non-constant collection callback acts on
+/// constants alone: a `<-` whose right side reads no variable, a raise to
+/// a handler whose operand reads none, or an effectful call whose
+/// arguments read none (a function's name is no variable read). Constants
+/// fire only in a birth, so these act only where the body is entered as
+/// its enclosing scope is born (`design/bind_driven_bodies.md`). Nested
+/// lambdas, selects and seq machines are left to their own checks.
 fn warn_constant_action(
     ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     n: &Node,
-) -> Result<()> {
+    kind: ActionContext,
+) -> Result<bool> {
     let reads_nothing = |n: &Node| {
         let mut refs = Refs::default();
         n.refs(&mut refs);
@@ -408,24 +421,39 @@ fn warn_constant_action(
         refs.with_refs(|id| any |= !ctx.bind_to_lambda.contains_key(&id));
         !any
     };
-    let warn = |spec: &Expr, what: &str| {
-        ctx.env.warn(
-            flags,
-            spec,
-            spec.pos,
-            spec.end.0,
-            format_args!(
-                "{what} reads no variable, so it acts only if this arm is taken as its \
-                 body is born (the program's first cycle, or a call a seq step makes), \
-                 which an arm over an async value never is: constants in an arm do not \
-                 fire. Sample the event that selects the arm (`k ~ v`)"
-            ),
-        )
+    let warn = |spec: &Expr, what: &str| -> Result<bool> {
+        match kind {
+            ActionContext::Arm => ctx.env.warn(
+                flags,
+                spec,
+                spec.pos,
+                spec.end.0,
+                format_args!(
+                    "{what} reads no variable, so it acts only if this arm is taken as \
+                     its body is born (the program's first cycle, or a call a seq step \
+                     makes), which an arm over an async value never is: constants in an \
+                     arm do not fire. Sample the event that selects the arm (`k ~ v`)"
+                ),
+            )?,
+            ActionContext::Slot => ctx.env.warn(
+                flags,
+                spec,
+                spec.pos,
+                spec.end.0,
+                format_args!(
+                    "{what} reads no variable, so it acts only in slots born with the \
+                     collection (the program's first cycle, or a call a seq step makes), \
+                     and never in slots added later: constants in a collection callback \
+                     do not fire in new slots. Sample the callback's parameter (`x ~ v`)"
+                ),
+            )?,
+        }
+        Ok(true)
     };
     ensure_sufficient(|| match n.view() {
-        NodeView::Lambda(_) | NodeView::Select(_) | NodeView::SeqMachine(_) => Ok(()),
+        NodeView::Lambda(_) | NodeView::Select(_) | NodeView::SeqMachine(_) => Ok(false),
         // a handler's action runs on its errors, not at an entry
-        NodeView::Catch(c) => warn_constant_action(ctx, flags, &c.handler),
+        NodeView::Catch(c) => warn_constant_action(ctx, flags, &c.handler, kind),
         NodeView::Qop(q) if q.handler().is_some() && reads_nothing(&q.n) => {
             warn(n.spec(), "this raise")
         }
@@ -437,13 +465,17 @@ fn warn_constant_action(
             warn(n.spec(), "this call")
         }
         _ => {
+            let mut warned = false;
             let mut r = Ok(());
             n.for_each_child(&mut |c| {
                 if r.is_ok() {
-                    r = warn_constant_action(ctx, flags, c)
+                    match warn_constant_action(ctx, flags, c, kind) {
+                        Ok(w) => warned |= w,
+                        Err(e) => r = Err(e),
+                    }
                 }
             });
-            r
+            r.map(|()| warned)
         }
     })
 }
@@ -625,7 +657,14 @@ pub(super) fn warn_undriven_effect(
 ) -> Result<()> {
     crate::check_attribute_targets(g.body(), ctx)?;
     let ExprKind::Lambda(l) = &spec.kind else { return Ok(()) };
-    if undriven(l) != Some(false) {
+    let mut slot_warned = false;
+    if SLOT_CALLBACK.with(|c| c.get() == Some(spec.id)) {
+        slot_warned |= warn_constant_action(ctx, flags, g.body(), ActionContext::Slot)?;
+        if let LambdaBody::Expr(body) = &l.body {
+            slot_warned |= warn_triggerless_seq(ctx, flags, body, ActionContext::Slot)?;
+        }
+    }
+    if slot_warned || undriven(l) != Some(false) {
         return Ok(());
     }
     let mut acts = false;
@@ -664,44 +703,65 @@ fn acts_on_the_world(ctx: &CompileCtx, cs: &super::callsite::CallSite) -> bool {
         })
 }
 
-/// Warn where an arm holds a `seq` or `seqq` with no trigger, or one that
-/// names no variable: it runs only where the arm is taken as its body is
-/// born.
+/// Warn where a select arm or a non-constant collection callback holds a
+/// `seq` or `seqq` with no trigger, or one that names no variable: it runs
+/// only where the body is entered as its enclosing scope is born.
 fn warn_triggerless_seq(
     ctx: &CompileCtx,
     flags: BitFlags<CFlag>,
     e: &Expr,
-) -> Result<()> {
+    kind: ActionContext,
+) -> Result<bool> {
     ensure_sufficient(|| match &e.kind {
-        ExprKind::Lambda(_) | ExprKind::Select(_) => Ok(()),
+        ExprKind::Lambda(_) | ExprKind::Select(_) => Ok(false),
         ExprKind::Seq(s) => {
             let what = match &s.trigger {
                 None => "this seq has no trigger",
                 Some(t) if names_nothing(t.expr()) => {
                     "this seq's trigger reads no variable"
                 }
-                Some(_) => return Ok(()),
+                Some(_) => return Ok(false),
             };
-            ctx.env.warn(
-                flags,
-                e,
-                e.pos,
-                e.end.0,
-                format_args!(
-                    "{what}, so it runs only if this arm is taken as its body is born \
-                     (the program's first cycle, or a call a seq step makes): constants \
-                     in an arm do not fire. Trigger it on the event that selects the arm"
-                ),
-            )
+            match kind {
+                ActionContext::Arm => ctx.env.warn(
+                    flags,
+                    e,
+                    e.pos,
+                    e.end.0,
+                    format_args!(
+                        "{what}, so it runs only if this arm is taken as its body is \
+                         born (the program's first cycle, or a call a seq step makes): \
+                         constants in an arm do not fire. Trigger it on the event that \
+                         selects the arm"
+                    ),
+                )?,
+                ActionContext::Slot => ctx.env.warn(
+                    flags,
+                    e,
+                    e.pos,
+                    e.end.0,
+                    format_args!(
+                        "{what}, so it runs only in slots born with the collection (the \
+                         program's first cycle, or a call a seq step makes), and never in \
+                         slots added later: constants in a collection callback do not \
+                         fire in new slots. Trigger it on the callback's parameter"
+                    ),
+                )?,
+            }
+            Ok(true)
         }
         _ => {
+            let mut warned = false;
             let mut r = Ok(());
             e.for_each_child(&mut |c| {
                 if r.is_ok() {
-                    r = warn_triggerless_seq(ctx, flags, c)
+                    match warn_triggerless_seq(ctx, flags, c, kind) {
+                        Ok(w) => warned |= w,
+                        Err(e) => r = Err(e),
+                    }
                 }
             });
-            r
+            r.map(|()| warned)
         }
     })
 }
@@ -1266,14 +1326,14 @@ impl Update for Select {
             return Ok(());
         }
         for (_, n) in &self.arms {
-            warn_constant_action(ctx, self.flags, n)?;
+            warn_constant_action(ctx, self.flags, n, ActionContext::Arm)?;
         }
         if !self.flags.contains(CFlag::InArm) {
             warn_stale_consumers(ctx, self, &IntSet::default())?;
         }
         if let ExprKind::Select(se) = &self.spec.kind {
             for (_, body) in se.arms.iter() {
-                warn_triggerless_seq(ctx, self.flags, body)?;
+                warn_triggerless_seq(ctx, self.flags, body, ActionContext::Arm)?;
             }
         }
         Ok(())
