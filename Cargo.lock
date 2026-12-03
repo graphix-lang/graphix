@@ -2777,6 +2777,8 @@ dependencies = [
  "graphix-package-array",
  "graphix-package-core",
  "graphix-package-map",
+ "graphix-package-rand",
+ "graphix-package-re",
  "graphix-package-str",
  "graphix-package-sys",
  "graphix-types",

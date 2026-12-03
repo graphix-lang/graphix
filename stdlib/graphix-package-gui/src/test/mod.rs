@@ -18,22 +18,11 @@ use tokio::sync::OnceCell;
 
 use crate::widgets::{self, Child, Message, MessageShell};
 
-// CR claude for claude: [test-gap/medium] No test runs a book GUI example.
-// examples_compile only builds them, and CLAUDE.md leaves them to a hand run on a
-// desktop. This module already renders headless (Frame over headless_gpu,
-// GuiTestHarness clicks and calls, window_test's ResolvedWindow). An examples_test like
-// the tui package's would run them in the gate: every example draws a first frame, and
-// data_table_filter_sort, data_table_calculated and mouse_area are driven through their
-// callbacks. That would catch a semantics change that breaks an example's callback
-// logic, or a widget panic on an example's data, which today only a person at a display
-// can see. Found by reading; not run. (examples-gui-02)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q19.4a): add a headless
-// `examples_test` running the book GUI examples (first frame + interactive callbacks,
-// matching `tui`).
 mod canvas_test;
 mod chart_test;
 mod clipboard_test;
 mod data_table_test;
+mod examples_test;
 mod frame_test;
 mod interaction_test;
 mod reconcile_test;
