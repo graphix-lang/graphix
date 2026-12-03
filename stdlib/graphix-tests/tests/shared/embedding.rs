@@ -334,3 +334,113 @@ async fn set_many_lands_in_one_cycle() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+/// Netidx root loading runs through the same `RootFile` path as disk:
+/// a sibling `.gxi` is fetched and enforced for both `root(Load::Netidx(..))`
+/// and `check_with_resolvers(Load::Netidx(..), ..)`, and `check_with_resolvers`
+/// uses the explicit override resolvers rather than the runtime's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn netidx_root_enforces_sibling_gxi_and_uses_override_resolvers() -> Result<()> {
+    use graphix_compiler::expr::Load;
+    use graphix_package_sys::loader::NetidxResolver;
+
+    let env = netidx::InternalOnly::new().await?;
+    let _p_ok_gx = env.publisher().publish(
+        Path::from("/app/ok.gx"),
+        Value::String(literal!("#!/usr/bin/env graphix\nlet answer = 42;\nanswer\n")),
+    )?;
+    let _p_ok_gxi = env.publisher().publish(
+        Path::from("/app/ok.gxi"),
+        Value::String(literal!("val answer: i64\n")),
+    )?;
+    let _p_bad_gx = env.publisher().publish(
+        Path::from("/app/bad.gx"),
+        Value::String(literal!("let answer = \"not_an_int\";\nanswer\n")),
+    )?;
+    let _p_bad_gxi = env.publisher().publish(
+        Path::from("/app/bad.gxi"),
+        Value::String(literal!("val answer: i64\n")),
+    )?;
+    let _p_nosig_gx = env.publisher().publish(
+        Path::from("/app/nosig.gx"),
+        Value::String(literal!("let x = 7;\nx\n")),
+    )?;
+    env.publisher().flushed().await;
+
+    let resolver = NetidxResolver::new(
+        env.subscriber().clone(),
+        Path::from("/app"),
+        Some(Duration::from_secs(2)),
+    );
+
+    // 1. Runtime configured with NO netidx resolver: `check_with_resolvers`
+    //    must consult the passed override resolver for `Load::Netidx`.
+    let (tx, _rx) = mpsc::channel(10);
+    let check_ctx =
+        TestCtx::start(testing::config(tx, TEST_REGISTER, vec![], |_| {})?).await?;
+    check_ctx
+        .rt
+        .check_with_resolvers(
+            Load::Netidx(Path::from("/app/ok.gx")),
+            vec![resolver.clone()],
+            None,
+        )
+        .await
+        .context("matching netidx root + .gxi should pass check")?;
+    let mismatch = check_ctx
+        .rt
+        .check_with_resolvers(
+            Load::Netidx(Path::from("/app/bad.gx")),
+            vec![resolver.clone()],
+            None,
+        )
+        .await
+        .expect_err("mismatched netidx .gxi must be refused at check");
+    let msg = format!("{mismatch:#}");
+    assert!(
+        msg.contains("val answer") && msg.contains("i64") && msg.contains("string"),
+        "unexpected mismatch error: {msg}"
+    );
+    check_ctx
+        .rt
+        .check_with_resolvers(
+            Load::Netidx(Path::from("/app/nosig.gx")),
+            vec![resolver.clone()],
+            None,
+        )
+        .await
+        .context("netidx root without sibling .gxi should pass check")?;
+    check_ctx.shutdown().await;
+
+    // 2. Full runtime root execution (`Load::Netidx`) enforces `.gxi` too.
+    let (tx, mut rx) = mpsc::channel(16);
+    let ok_ctx = TestCtx::start(
+        testing::config(tx, TEST_REGISTER, vec![resolver.clone()], |_| {})?
+            .program(Load::Netidx(Path::from("/app/ok.gx"))),
+    )
+    .await?;
+    let prog = ok_ctx.rt.program().await?.context("netidx root program")?;
+    let prog_id = prog.exprs.last().context("no program expr")?.id;
+    let seen = drain_until_idle(&ok_ctx.rt, &mut rx, Some(prog_id)).await?;
+    assert_eq!(seen, ["i64:42"]);
+    ok_ctx.shutdown().await;
+
+    let (tx, _rx) = mpsc::channel(16);
+    let bad_ctx = TestCtx::start(
+        testing::config(tx, TEST_REGISTER, vec![resolver], |_| {})?
+            .program(Load::Netidx(Path::from("/app/bad.gx"))),
+    )
+    .await?;
+    let err = bad_ctx
+        .rt
+        .program()
+        .await
+        .expect_err("mismatched netidx .gxi must be refused at root load");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("val answer") && msg.contains("i64") && msg.contains("string"),
+        "unexpected root load mismatch error: {msg}"
+    );
+    bad_ctx.shutdown().await;
+    Ok(())
+}

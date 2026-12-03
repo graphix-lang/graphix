@@ -7,7 +7,7 @@ use crate::{
     format_with_flags,
 };
 use ahash::{AHashMap, AHashSet, AHasher};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
@@ -80,6 +80,16 @@ impl From<ArcStr> for VfsEntry {
     }
 }
 
+/// Outcome of fetching one source from a non-file transport: present text, or
+/// absent with the transport's not-found error (used as the root error when
+/// fetching the root itself, and treated as "no interface" when probing a
+/// sibling `.gxi`). Transport, timeout, or content errors are returned as
+/// `Err(_)`.
+pub enum Fetched {
+    Found(ArcStr),
+    Absent(anyhow::Error),
+}
+
 /// A module source loader. The compiler ships [`VfsResolver`] and
 /// [`FilesResolver`]; loaders for other transports live in the package
 /// that owns the transport and are threaded in by the embedder.
@@ -115,7 +125,7 @@ pub trait ModuleResolver: std::fmt::Debug + Send + Sync {
     fn fetch_source<'a>(
         &'a self,
         _source: &'a Source,
-    ) -> Option<Pin<Box<dyn Future<Output = Result<ArcStr>> + Send + Sync + 'a>>> {
+    ) -> Option<Pin<Box<dyn Future<Output = Result<Fetched>> + Send + Sync + 'a>>> {
         None
     }
 
@@ -526,21 +536,20 @@ async fn read_file_probed(
     read_file_probed_aliased(overrides, probes, path, &[]).await
 }
 
-/// Load the `.gxi` beside `canonical_imp`, following any symlink on it.
-/// `link_intf` is the link-side `.gxi` spelling (when `canonical_imp` was
+/// Load an interface at `intf_beside`, following any symlink on it.
+/// `link_intf` is the link-side `.gxi` spelling (when the implementation was
 /// reached through a symlink); if it resolves to the same real file, an open
 /// buffer keyed by it is honored too.
-async fn load_canonical_interface(
-    canonical_imp: &PathBuf,
+async fn load_interface_path(
+    intf_beside: &PathBuf,
     link_intf: Option<&PathBuf>,
     overrides: Option<&BufferOverrides>,
     probes: Option<&Probes>,
 ) -> Result<Option<(PathBuf, ArcStr)>> {
-    let intf_beside = canonical_imp.with_extension("gxi");
-    let real_intf = canonicalize_or_keep(&intf_beside).await;
+    let real_intf = canonicalize_or_keep(intf_beside).await;
     let mut aliases: SmallVec<[&PathBuf; 2]> = SmallVec::new();
-    if real_intf != intf_beside {
-        aliases.push(&intf_beside);
+    if &real_intf != intf_beside {
+        aliases.push(intf_beside);
     }
     if let Some(p) = link_intf
         && canonicalize_or_keep(p).await == real_intf
@@ -550,6 +559,16 @@ async fn load_canonical_interface(
     Ok(read_file_probed_aliased(overrides, probes, &real_intf, &aliases)
         .await?
         .map(|text| (real_intf, text)))
+}
+
+async fn load_canonical_interface(
+    canonical_imp: &PathBuf,
+    link_intf: Option<&PathBuf>,
+    overrides: Option<&BufferOverrides>,
+    probes: Option<&Probes>,
+) -> Result<Option<(PathBuf, ArcStr)>> {
+    let intf_beside = canonical_imp.with_extension("gxi");
+    load_interface_path(&intf_beside, link_intf, overrides, probes).await
 }
 
 async fn resolve_from_package_files(
@@ -899,6 +918,24 @@ async fn parse_module(
     Ok((exprs, sig))
 }
 
+/// Sibling `.gxi` source beside a `.gx` root source, or `None` when the root
+/// does not have a `.gx` extension.
+fn sibling_interface(source: &Source) -> Option<Source> {
+    match source {
+        Source::File(p) => (p.extension().and_then(|s| s.to_str()) == Some("gx"))
+            .then(|| Source::File(p.with_extension("gxi"))),
+        Source::Netidx(p) => Path::basename(p)
+            .and_then(|b| b.strip_suffix(".gx"))
+            .filter(|stem| !stem.is_empty())
+            .map(|_| {
+                Source::Netidx(Path::from(ArcStr::from(
+                    format_compact!("{}i", p.as_ref()).as_str(),
+                )))
+            }),
+        _ => None,
+    }
+}
+
 /// A root source file: a program, or a package's `mod.gx`.
 pub struct RootFile {
     pub ori: Origin,
@@ -907,6 +944,29 @@ pub struct RootFile {
 }
 
 impl RootFile {
+    /// Load a root source and, when it ends in `.gx`, its sibling `.gxi`,
+    /// over one transport fetch closure. Disk and netidx roots both run
+    /// through here so interface lookup, origin tagging, and parsing stay
+    /// identical.
+    async fn load_with<F, Fut>(source: Source, load: u32, mut fetch: F) -> Result<Self>
+    where
+        F: FnMut(Source, bool) -> Fut,
+        Fut: Future<Output = Result<Option<(Source, ArcStr)>>>,
+    {
+        let Some((imp_src, text)) = fetch(source, false).await? else {
+            bail!("root source fetch returned absent for required root");
+        };
+        let interface = match sibling_interface(&imp_src) {
+            Some(intf_src) => fetch(intf_src, true).await?,
+            None => None,
+        };
+        let interface = interface
+            .map(|(src, text)| Unit::parsed(Origin::new(None, src, text).loaded(load)));
+        let implementation = Unit::parsed(Origin::new(None, imp_src, text).loaded(load));
+        let (exprs, sig) = parse_module(interface.as_ref(), &implementation).await?;
+        Ok(Self { ori: implementation.ori, exprs, sig })
+    }
+
     /// Load `file` and the `.gxi` beside it, open buffers first. Existing
     /// files are canonicalized so `.gxi` and submodules resolve beside the
     /// real file; a buffer-only path not yet on disk keeps its given path.
@@ -916,41 +976,61 @@ impl RootFile {
         probes: Option<&Probes>,
         load: u32,
     ) -> Result<Self> {
-        let canonical = match tokio::fs::canonicalize(file).await {
-            Ok(p) => p,
-            Err(_) if overrides.is_some() => file.clone(),
-            Err(e) => return Err(e).with_context(|| format!("{}", file.display())),
-        };
-        let text = match override_for(overrides, &[&canonical, file]) {
-            Some(text) => text,
-            None => read_to_arcstr(&canonical).await?,
-        };
-        let probe = |path: &PathBuf, text: &Option<ArcStr>| {
-            if let Some(probes) = probes {
-                probes.push(Probe::File(path.clone(), text.clone()))
+        Self::load_with(Source::File(file.clone()), load, |src, optional| async move {
+            let Source::File(path) = src else {
+                bail!("expected file source, got {src:?}");
+            };
+            if !optional {
+                let canonical = match tokio::fs::canonicalize(&path).await {
+                    Ok(p) => p,
+                    Err(_) if overrides.is_some() => path.clone(),
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("{}", path.display()));
+                    }
+                };
+                let text = match override_for(overrides, &[&canonical, &path]) {
+                    Some(text) => text,
+                    None => read_to_arcstr(&canonical).await?,
+                };
+                if let Some(probes) = probes {
+                    probes.push(Probe::File(canonical.clone(), Some(text.clone())));
+                }
+                Ok(Some((Source::File(canonical), text)))
+            } else {
+                let link_intf_path = file.with_extension("gxi");
+                let link_intf = (&path != &link_intf_path).then_some(&link_intf_path);
+                let intf =
+                    load_interface_path(&path, link_intf, overrides, probes).await?;
+                Ok(intf.map(|(intf, text)| (Source::File(intf), text)))
             }
-        };
-        probe(&canonical, &Some(text.clone()));
-        let interface = match canonical.extension().and_then(|s| s.to_str()) {
-            Some("gx") => {
-                let link_intf = (&canonical != file).then(|| file.with_extension("gxi"));
-                load_canonical_interface(
-                    &canonical,
-                    link_intf.as_ref(),
-                    overrides,
-                    probes,
-                )
-                .await?
+        })
+        .await
+    }
+
+    /// Load a netidx root at `path` and, when it ends in `.gx`, its sibling
+    /// `.gxi` through the first resolver in `resolvers` claiming the source.
+    pub async fn load_netidx(
+        path: &Path,
+        resolvers: &Resolvers,
+        probes: Option<&Probes>,
+        load: u32,
+    ) -> Result<Self> {
+        Self::load_with(Source::Netidx(path.clone()), load, |src, optional| async move {
+            let fetch = resolvers
+                .iter()
+                .find_map(|r| r.fetch_source(&src))
+                .ok_or_else(|| anyhow!("no module resolver can load {src:?}"))?;
+            let fetched = fetch.await?;
+            if let (Some(probes), Source::Netidx(p)) = (probes, &src) {
+                probes.push(Probe::Netidx(p.clone()));
             }
-            Some(_) | None => None,
-        };
-        let interface = interface
-            .map(|(intf, text)| Origin::new(None, Source::File(intf), text).loaded(load));
-        let implementation =
-            Unit::parsed(Origin::new(None, Source::File(canonical), text).loaded(load));
-        let interface = interface.map(Unit::parsed);
-        let (exprs, sig) = parse_module(interface.as_ref(), &implementation).await?;
-        Ok(Self { ori: implementation.ori, exprs, sig })
+            match fetched {
+                Fetched::Found(text) => Ok(Some((src, text))),
+                Fetched::Absent(_) if optional => Ok(None),
+                Fetched::Absent(e) => Err(e),
+            }
+        })
+        .await
     }
 
     /// The file as the body of module `name`: what a package's root is.
@@ -1714,6 +1794,115 @@ mod test {
         assert_eq!(exprs[0].ori.source, Source::File(real_pkg.join("mod.gx")));
         let sig = sig.as_ref().expect("interface must be loaded");
         assert_eq!(sig.items.len(), 2, "override keyed by link path must be honored");
+    }
+
+    #[derive(Debug)]
+    struct MockNetidxResolver {
+        entries: AHashMap<Path, std::result::Result<ArcStr, &'static str>>,
+    }
+
+    impl ModuleResolver for MockNetidxResolver {
+        fn resolve<'a>(
+            &'a self,
+            _scope: &'a ModPath,
+            _parent: &'a Arc<Origin>,
+            _name: &'a Path,
+            _errors: &'a mut Vec<anyhow::Error>,
+            _probes: Option<&'a Probes>,
+        ) -> Pin<Box<dyn Future<Output = Resolution> + Send + Sync + 'a>> {
+            Box::pin(async { Resolution::TryNextMethod })
+        }
+
+        fn fetch_source<'a>(
+            &'a self,
+            source: &'a Source,
+        ) -> Option<Pin<Box<dyn Future<Output = Result<Fetched>> + Send + Sync + 'a>>>
+        {
+            let Source::Netidx(p) = source else { return None };
+            let res = self.entries.get(p).cloned();
+            let p = p.clone();
+            Some(Box::pin(async move {
+                match res {
+                    Some(Ok(text)) => Ok(Fetched::Found(text)),
+                    Some(Err(msg)) => Err(anyhow!("{p}: {msg}")),
+                    None => Ok(Fetched::Absent(anyhow!("{p}: not found"))),
+                }
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn root_file_load_netidx_fetches_interface_strips_shebang_and_errors() {
+        let mut entries = AHashMap::default();
+        entries.insert(
+            Path::from("/app/main.gx"),
+            Ok(literal!("#!/usr/bin/env graphix\nlet x = 1;\nx\n")),
+        );
+        entries.insert(Path::from("/app/main.gxi"), Ok(literal!("val x: i64\n")));
+        entries.insert(Path::from("/app/no_sig.gx"), Ok(literal!("let y = 2;\ny\n")));
+        entries.insert(Path::from("/app/broken.gx"), Ok(literal!("let z = 3;\nz\n")));
+        entries.insert(Path::from("/app/broken.gxi"), Err("expected a string"));
+        entries.insert(Path::from("/app/plain"), Ok(literal!("42\n")));
+        entries.insert(Path::from("/app/plain.gxi"), Err("must not be fetched"));
+        let resolvers: Resolvers =
+            SArc::from([SArc::new(MockNetidxResolver { entries }) as ResolverRef]);
+
+        // `.gx` + `.gxi` + `#!` shebang + probes
+        let probes = Probes::default();
+        let root = RootFile::load_netidx(
+            &Path::from("/app/main.gx"),
+            &resolvers,
+            Some(&probes),
+            7,
+        )
+        .await
+        .unwrap();
+        assert_eq!(root.ori.source, Source::Netidx(Path::from("/app/main.gx")));
+        assert_eq!(root.ori.load, 7);
+        let sig = root.sig.expect("sibling .gxi must be loaded");
+        assert_eq!(sig.items.len(), 1);
+        assert!(matches!(
+            &probes.take()[..],
+            [Probe::Netidx(a), Probe::Netidx(b)]
+                if a.as_ref() == "/app/main.gx" && b.as_ref() == "/app/main.gxi"
+        ));
+
+        // absent `.gxi` is allowed -> `sig: None`
+        let root =
+            RootFile::load_netidx(&Path::from("/app/no_sig.gx"), &resolvers, None, 0)
+                .await
+                .unwrap();
+        assert!(root.sig.is_none());
+
+        // non-absent error on sibling `.gxi` propagates
+        let err =
+            RootFile::load_netidx(&Path::from("/app/broken.gx"), &resolvers, None, 0)
+                .await
+                .err()
+                .expect("broken .gxi must error");
+        assert!(format!("{err:#}").contains("expected a string"), "{err:#}");
+
+        // root without `.gx` extension skips `.gxi` lookup
+        let root = RootFile::load_netidx(&Path::from("/app/plain"), &resolvers, None, 0)
+            .await
+            .unwrap();
+        assert!(root.sig.is_none());
+
+        // missing root propagates the transport's absent error
+        let err =
+            RootFile::load_netidx(&Path::from("/app/missing.gx"), &resolvers, None, 0)
+                .await
+                .err()
+                .expect("missing root must error");
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+
+        // empty resolvers returns clear error
+        let empty: Resolvers = SArc::from([]);
+        let err = RootFile::load_netidx(&Path::from("/app/main.gx"), &empty, None, 0)
+            .await
+            .err()
+            .expect("empty resolvers must error");
+        assert!(format!("{err:#}").contains("no module resolver can load"), "{err:#}");
     }
 }
 

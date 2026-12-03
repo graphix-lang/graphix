@@ -7,8 +7,9 @@ use compact_str::format_compact;
 use graphix_compiler::{
     LibState,
     expr::{
-        LayoutProbe, MODULE_LAYOUTS, ModPath, ModuleResolver, Origin, Probe, Probes,
-        Resolution, ResolverFactory, ResolverRef, Source, choose_layout, submodule_base,
+        Fetched, LayoutProbe, MODULE_LAYOUTS, ModPath, ModuleResolver, Origin, Probe,
+        Probes, Resolution, ResolverFactory, ResolverRef, Source, choose_layout,
+        submodule_base,
     },
 };
 use graphix_package_core::NetConfig;
@@ -83,6 +84,14 @@ impl NetidxResolver {
     }
 }
 
+/// A path nobody publishes is absent; any other failure (timeout, transport
+/// error, wrong value type) belongs to the module and is never silenced.
+fn is_absent(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SubscribeErrors>().is_some_and(|s| {
+        s.contains(SubscribeError::NotFound) || s.contains(SubscribeError::NoSuchValue)
+    })
+}
+
 impl ModuleResolver for NetidxResolver {
     fn resolve<'a>(
         &'a self,
@@ -95,15 +104,6 @@ impl ModuleResolver for NetidxResolver {
         Box::pin(async move {
             let ori = |text: ArcStr, p: &Path| {
                 Origin::new(Some(parent.clone()), Source::Netidx(p.clone()), text)
-            };
-            // a path nobody publishes is absent; any other failure is the
-            // module's, never a reason to look elsewhere or to drop its
-            // interface
-            let absent = |e: &anyhow::Error| {
-                e.downcast_ref::<SubscribeErrors>().is_some_and(|s| {
-                    s.contains(SubscribeError::NotFound)
-                        || s.contains(SubscribeError::NoSuchValue)
-                })
             };
             let fetch = |file: &str| {
                 let path = self.base.append(&format_compact!("{name}{file}"));
@@ -120,7 +120,7 @@ impl ModuleResolver for NetidxResolver {
             }
             let mut found = |(path, text): (Path, Result<ArcStr>), imp: bool| match text {
                 Ok(text) => Ok((path, Some(text))),
-                Err(e) if absent(&e) => {
+                Err(e) if is_absent(&e) => {
                     if imp {
                         errors.push(e);
                     }
@@ -165,11 +165,17 @@ impl ModuleResolver for NetidxResolver {
     fn fetch_source<'a>(
         &'a self,
         source: &'a Source,
-    ) -> Option<Pin<Box<dyn Future<Output = Result<ArcStr>> + Send + Sync + 'a>>> {
+    ) -> Option<Pin<Box<dyn Future<Output = Result<Fetched>> + Send + Sync + 'a>>> {
         match source {
             Source::Netidx(p) => {
                 let p = p.clone();
-                Some(Box::pin(async move { self.fetch_one(p).await }))
+                Some(Box::pin(async move {
+                    match self.fetch_one(p).await {
+                        Ok(text) => Ok(Fetched::Found(text)),
+                        Err(e) if is_absent(&e) => Ok(Fetched::Absent(e)),
+                        Err(e) => Err(e),
+                    }
+                }))
             }
             _ => None,
         }
@@ -200,5 +206,74 @@ mod test {
             .await;
         assert!(matches!(r, Resolution::TryNextMethod));
         assert!(matches!(&probes.take()[..], [Probe::Netidx(_)]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn root_file_load_netidx_fetches_sibling_gxi_over_netidx() {
+        use graphix_compiler::expr::{Resolvers, RootFile};
+
+        let env = netidx::InternalOnly::new().await.unwrap();
+        let _p_main = env
+            .publisher()
+            .publish(
+                Path::from("/apps/main.gx"),
+                Value::String(ArcStr::from("#!/usr/bin/env graphix\nlet x = 1;\nx\n")),
+            )
+            .unwrap();
+        let _p_gxi = env
+            .publisher()
+            .publish(
+                Path::from("/apps/main.gxi"),
+                Value::String(ArcStr::from("val x: i64\n")),
+            )
+            .unwrap();
+        let _p_nosig = env
+            .publisher()
+            .publish(
+                Path::from("/apps/nosig.gx"),
+                Value::String(ArcStr::from("let y = 2;\ny\n")),
+            )
+            .unwrap();
+        let _p_bad = env
+            .publisher()
+            .publish(
+                Path::from("/apps/bad.gx"),
+                Value::String(ArcStr::from("let z = 3;\nz\n")),
+            )
+            .unwrap();
+        let _p_bad_gxi =
+            env.publisher().publish(Path::from("/apps/bad.gxi"), Value::I64(99)).unwrap();
+        env.publisher().flushed().await;
+
+        let resolver = NetidxResolver::new(
+            env.subscriber().clone(),
+            Path::from("/apps"),
+            Some(Duration::from_secs(2)),
+        );
+        let resolvers: Resolvers = std::sync::Arc::from([resolver]);
+
+        let probes = Probes::default();
+        let loaded = RootFile::load_netidx(
+            &Path::from("/apps/main.gx"),
+            &resolvers,
+            Some(&probes),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(loaded.sig.is_some(), "netidx root must load sibling .gxi");
+        assert_eq!(probes.take().len(), 2);
+
+        let nosig =
+            RootFile::load_netidx(&Path::from("/apps/nosig.gx"), &resolvers, None, 0)
+                .await
+                .unwrap();
+        assert!(nosig.sig.is_none());
+
+        let err = RootFile::load_netidx(&Path::from("/apps/bad.gx"), &resolvers, None, 0)
+            .await
+            .err()
+            .expect("non-string sibling .gxi must fail");
+        assert!(format!("{err:#}").contains("expected a string"), "{err:#}");
     }
 }

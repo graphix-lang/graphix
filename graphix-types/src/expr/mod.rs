@@ -18,7 +18,7 @@ pub use pattern::{
 };
 use poolshark::local::LPooled;
 pub use resolver::{
-    BufferOverrides, FilesResolver, LayoutProbe, MODULE_LAYOUTS, ModuleResolver,
+    BufferOverrides, Fetched, FilesResolver, LayoutProbe, MODULE_LAYOUTS, ModuleResolver,
     PackageFilesResolver, Probe, Probes, Resolution, ResolverFactory, ResolverRef,
     Resolvers, RootFile, VfsEntry, VfsResolver, add_interface_modules, choose_layout,
     file_submodule_base, join_in_order, modpath_dirs, names_nothing, parse_modpath,

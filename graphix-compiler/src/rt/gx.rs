@@ -1472,31 +1472,9 @@ impl GX {
                 let root = RootFile::load(file, overrides.as_ref(), probes, load).await?;
                 (root.ori, root.exprs, root.sig)
             }
-            // CR claude for claude: [structure/low] A root fetched from netidx takes none
-            // of `RootFile::load`'s steps. The `.gxi` beside it is never fetched (sig
-            // `None`), so the program runs unchecked against an interface that the same
-            // files on disk would be checked against, and a `#!` line is not stripped.
-            // The netidx module resolver does fetch a module's interface. Decide
-            // whether a netidx root has an interface; either way the root load should
-            // be one function over a fetch (`RootFile::load` taking the transport), so
-            // the two loaders cannot drift. Found by reading; not run. (x-dup-04)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.6a): unify netidx and
-            // disk root loading over one transport (`RootFile::load`) so netidx roots
-            // fetch their sibling `.gxi` too.
-            Load::Netidx(_) => {
-                // Non-file transports are fetched by whichever resolver claims
-                // the source.
-                let source = source.source();
-                let fetch = self
-                    .resolvers
-                    .iter()
-                    .find_map(|r| r.fetch_source(&source))
-                    .ok_or_else(|| {
-                    anyhow!("no module resolver can load {source:?}")
-                })?;
-                let src = fetch.await?;
-                let ori = Origin::new(None, source, src).loaded(load);
-                (ori.clone(), expr::parser::parse(ori)?, None)
+            Load::Netidx(path) => {
+                let root = RootFile::load_netidx(path, resolvers, probes, load).await?;
+                (root.ori, root.exprs, root.sig)
             }
             Load::Text(src) => {
                 let ori = Origin::new(None, Source::Program, src.clone()).loaded(load);
