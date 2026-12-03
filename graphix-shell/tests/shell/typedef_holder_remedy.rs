@@ -62,9 +62,9 @@ async fn typedef_holding_the_cell_in_data_names_its_type() -> Result<()> {
     };
     refused(
         &m("'b"),
-        "the implementation writes it to a binding outside its let, which has one type \
-         all uses share: give that binding a type that holds every 'a, or declare the \
-         signature at one type",
+        "the implementation writes it to s0, a binding outside its let, which has one \
+         type all uses share: give s0 a type that holds every 'a, or declare the val at \
+         one type",
     )
     .await?;
     accepted(&m("Any")).await

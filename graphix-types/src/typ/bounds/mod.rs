@@ -2246,31 +2246,6 @@ impl Solving {
     /// A variable of a signature others read whose values the definition
     /// writes outside it: a caller reads the signature alone, and would
     /// not carry its own values there.
-    // CR claude for claude: [readability/medium] This refusal names no binding:
-    // "the implementation writes it to a binding outside its let ..: give that
-    // binding a type that holds every 'a". Before the check by bounds it named the
-    // one (`that of s0, a binding outside its let`) and told three cases apart: one
-    // holding the cell in data (give it a type), one something writes, and one
-    // holding it only in a function a call returned (one instance: write a lambda
-    // there). 27 pins in lang::interfaces (val_names_.., val_struct_..) and two in
-    // graphix-shell's typedef_holder_remedy hold the bare text now. Naming the last
-    // binding whose type reaches the receiving cell was tried and named the wrong
-    // one in 9 of them: the holder is among the bindings the implementation's
-    // lambdas capture, nearest first (main's `Holder::of`, node/module.rs). Carry
-    // the receiving cell out of here (the `cells` arms that call this know it) and
-    // search the captures in `check_val`. (val-holder-unnamed-01)
-    // 2026-11-23 claude: Eric ruled (11-23, D53 item 3): leave naming the binding
-    // for after the soak.
-    // 2026-12-02 claude: Readdressed to eric: per D53 item 3 deferral and cross-crate
-    // scope (`graphix-compiler/src/node/module.rs` `check_val` capture search + 27
-    // `lang::interfaces` pins + 2 `graphix-shell` pins). Options: (A) thread the
-    // receiving cell out of `sinks_sealed` into `check_val` to restore nearest-capture
-    // holder naming and update the 29 pins, or (B) keep the concise binding-free
-    // message. Recommend (A) in a dedicated post-soak pass.
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.2a): restore nearest-capture
-    // binding naming in `check_val` and update the 29 pins.
-    // 2026-12-02 claude: Exposed `SealedSink { var, receiver }` from `sinks_sealed`
-    // so `graphix-compiler/src/node/module.rs` (`check_val`) can search captures.
     fn sinks_sealed(&mut self, receiver: &TVar) -> Result<()> {
         match self.sunk.take() {
             None => Ok(()),
@@ -7021,16 +6996,23 @@ pub struct SealedSink {
     pub receiver: TVar,
 }
 
+impl SealedSink {
+    /// The declared variable's written name (e.g. `'a`).
+    pub fn var_name(&self) -> CompactString {
+        let name = self.var.declared_name().unwrap_or_else(|| self.var.name.clone());
+        format_compact!("'{}", ShortName(&name))
+    }
+}
+
 impl fmt::Display for SealedSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = self.var.declared_name().unwrap_or_else(|| self.var.name.clone());
-        let name = ShortName(&name);
+        let name = self.var_name();
         write!(
             f,
-            "where the signature declares '{name}, a type each use picks, the \
+            "where the signature declares {name}, a type each use picks, the \
              implementation writes it to a binding outside its let, which has one \
              type all uses share: give that binding a type that holds every \
-             '{name}, or declare the signature at one type"
+             {name}, or declare the signature at one type"
         )
     }
 }

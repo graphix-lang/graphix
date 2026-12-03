@@ -3000,7 +3000,7 @@ run!(
 
 run!(
     rank2_val_over_an_outer_binding_refused,
-    refused("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented fn<'a: Any>(x: 'a: unbound within Any) -> 'a: unbound within Any: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented fn<'a: Any>(x: 'a: unbound within Any) -> 'a: unbound within Any: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::h(1), m::h(\"s\"))",
     "/test/m.gxi" => "val h: fn<'a: Any>(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let h = |x| { y <- x; x }"
@@ -3008,7 +3008,7 @@ run!(
 
 run!(
     struct_of_functions_val_over_an_outer_binding_refused,
-    refused_renumbered("val s is declared { f: fn(x: 'a) -> 'a, g: fn(t: Any) -> 'a } but implemented { f: fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound, g: fn(t: '_3: unbound) -> '_1: unbound }: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused_renumbered("val s is declared { f: fn(x: 'a) -> 'a, g: fn(t: Any) -> 'a } but implemented { f: fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound, g: fn(t: '_3: unbound) -> '_1: unbound }: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => r#"
         mod m;
         let a = m::s.f(1);
@@ -3022,7 +3022,7 @@ run!(
 
 run!(
     aliased_function_val_over_an_outer_binding_refused,
-    refused("val f is declared F<'a> but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared F<'a> but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
@@ -3030,7 +3030,7 @@ run!(
 
 run!(
     val_over_an_outer_binding_names_its_type,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
@@ -3040,7 +3040,7 @@ run!(
 // refusal names the binding written, not the holder or nothing.
 run!(
     val_struct_holding_a_writing_helper_names_what_it_writes,
-    refused_renumbered("val c is declared { f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a } but implemented { f: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, g: fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound }: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused_renumbered("val c is declared { f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a } but implemented { f: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, g: fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound }: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::c.g(1), m::c.g(\"s\"))",
     "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a}",
     "/test/m.gx" => "let y = never(); let store = |x| { y <- x; y }; let c = {f: |x| x, g: store}"
@@ -3051,7 +3051,7 @@ run!(
 // another is written after it, and the first's annotation lifts the refusal.
 run!(
     val_struct_names_the_holder_written_first,
-    refused_renumbered("val c is declared { a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b } but implemented { a: fn(x: '_0: unbound) -> i64, b: fn(x: '_1: unbound within '_2: unbound within '_3: unbound & '_4: unbound) -> '_4: unbound }: where the signature declares 'b, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'b, or declare the signature at one type"),
+    refused_renumbered("val c is declared { a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b } but implemented { a: fn(x: '_0: unbound) -> i64, b: fn(x: '_1: unbound within '_2: unbound within '_3: unbound & '_4: unbound) -> '_4: unbound }: where the signature declares 'b, a type each use picks, the implementation writes it to q, a binding outside its let, which has one type all uses share: give q a type that holds every 'b, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::c.b(1), m::c.b(\"s\"))",
     "/test/m.gxi" => "val c: {a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b}",
     "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let c = {a: |x| array::len(r), b: |x| { q <- [x]; x }}"
@@ -3068,7 +3068,7 @@ run!(
 
 run!(
     val_names_the_holder_written_first_of_one_lambda_s_captures,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: …) -> 'a: unbound within 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: …) -> 'a: unbound within 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to q, a binding outside its let, which has one type all uses share: give q a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
@@ -3088,7 +3088,7 @@ run!(
 // with both annotated it runs.
 run!(
     val_names_the_lambda_holder_written_first,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to st, a binding outside its let that something writes, which holds one type for every reader: give st a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let st = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
@@ -3096,7 +3096,7 @@ run!(
 
 run!(
     val_names_the_second_lambda_holder_once_the_first_is_annotated,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to st2, a binding outside its let that something writes, which holds one type for every reader: give st2 a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let st: {f: fn(x: Any) -> Any} = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
@@ -3121,7 +3121,7 @@ run!(
 
 run!(
     val_names_a_written_lambda_it_hands_its_argument,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to k, a binding outside its let that something writes, which holds one type for every reader: give k a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| { k(x); x }"
@@ -3232,7 +3232,7 @@ run!(
 // the refusal.
 run!(
     val_struct_names_the_capture_whose_type_is_the_cell,
-    refused_renumbered("val c is declared { a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64 } but implemented { a: fn(x: '_0: unbound within '_1: unbound within '_2: unbound within 'a: unbound & '_3: unbound) -> '_3: unbound, b: fn(x: '_4: unbound) -> i64 }: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused_renumbered("val c is declared { a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64 } but implemented { a: fn(x: '_0: unbound within '_1: unbound within '_2: unbound within 'a: unbound & '_3: unbound) -> '_3: unbound, b: fn(x: '_4: unbound) -> i64 }: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::c.a(1), m::c.a(\"s\"))",
     "/test/m.gxi" => "val c: {a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64}",
     "/test/m.gx" => "let p = never(); let q = [p]; let c = {b: |x| array::len(q), a: |x| { p <- x; x }}"
@@ -3251,7 +3251,7 @@ run!(
 // holds the cell in data.
 run!(
     val_names_the_capture_whose_type_is_the_cell_past_a_nearer_holder,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
@@ -3306,7 +3306,7 @@ run!(
 // lambda to write in its place.
 run!(
     val_generic_read_names_the_binding_its_lambda_writes,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let s0 = {g: |x| { y <- x; x }}; let f = s0.g"
@@ -3322,7 +3322,7 @@ run!(
 
 run!(
     val_names_what_a_captured_generic_read_writes,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let s0 = {g: |x| { y <- x; x }}; let j = s0.g; let f = |x| j(x)"
@@ -3430,7 +3430,7 @@ run!(
 // holder in data, and its annotation lifts the refusal.
 run!(
     val_struct_holding_the_cell_beside_lambdas_names_its_type,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to s0, a binding outside its let, which has one type all uses share: give s0 a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let s0 = {g: |x| x, r: &mut y}; let f = |x| { let r = s0.r; *r <- x; x }"

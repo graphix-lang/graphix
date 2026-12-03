@@ -3628,3 +3628,60 @@ run!(
 }"#,
     prints("[i64:1, \"hi\"]")
 );
+
+// Val SealedSink refusals distinguish a binding holding a one-instance
+// function (call result), including through a typedef and past calling
+// helpers, and a written lambda behind a generic helper.
+
+run!(
+    val_holder_instance_names_binding_and_lambda_remedy,
+    refused(
+        "val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: \
+         where the signature declares 'a, a type each use picks, the implementation writes it \
+         to s0, a binding outside its let holding a function that is one instance, as a call's \
+         result is: declare the val at one type, or write a lambda over variables of its own \
+         in that function's place"
+    ),
+    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
+    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
+    "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let f = |x| { s0.h(x); x }"
+);
+
+run!(
+    val_holder_instance_through_typedef_names_binding_and_lambda_remedy,
+    refused(
+        "val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: \
+         where the signature declares 'a, a type each use picks, the implementation writes it \
+         to s0, a binding outside its let holding a function that is one instance, as a call's \
+         result is: declare the val at one type, or write a lambda over variables of its own \
+         in that function's place"
+    ),
+    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
+    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
+    "/test/m.gx" => "type H<'b> = {h: fn(x: 'b) -> 'b}; let mk = || |x| x; let s0: H<'b> = {h: mk()}; let f = |x| { s0.h(x); x }"
+);
+
+run!(
+    val_holder_instance_past_calling_struct_names_inner_holder,
+    refused(
+        "where the signature declares 'a, a type each use picks, the implementation writes it \
+         to b1, a binding outside its let holding a function that is one instance, as a call's \
+         result is: declare the val at one type, or write a lambda over variables of its own \
+         in that function's place"
+    ),
+    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
+    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
+    "/test/m.gx" => "let mk = || |x| x; let b1 = {h: mk()}; let b0 = {g: |x| { b1.h(x); x }}; let f = |x| b0.g(x)"
+);
+
+run!(
+    val_holder_written_past_generic_helper_names_written_lambda,
+    refused(
+        "where the signature declares 'a, a type each use picks, the implementation writes it \
+         to k, a binding outside its let that something writes, which holds one type for every \
+         reader: give k a type that holds every 'a, or declare the val at one type"
+    ),
+    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
+    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
+    "/test/m.gx" => "let k = |x| x; k <- |x| x; let g = |x| { k(x); x }; let f = |x| { g(x); x }"
+);

@@ -1,6 +1,6 @@
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Node, Notify, PendingImport, PrintFlag, Refs,
-    Saved, Scope, StaticCallees, Tag, TagValue, Update, View,
+    BindId, CFlag, CompileCtx, ExecCtx, LambdaId, Node, Notify, PendingImport, PrintFlag,
+    Refs, Saved, Scope, SourcePosition, StaticCallees, Tag, TagValue, Update, View,
     compiler::compile,
     env::{
         Env, Glob, ImplDef, ImportEntry, Lexical, LoadToken, Map, Redeclared, TraitDef,
@@ -20,14 +20,14 @@ use crate::{
         self, ImageBuf,
         nodes::{NodeTag, decode_node, decode_nodes, encode_nodes, put_tag},
     },
-    node::{self, Nop, Runs, bind::Bind, traits},
+    node::{self, Nop, Runs, bind::Bind, lambda::LambdaDef, traits},
     profile::{self, Phase},
     shared_map::SharedMap,
     stack::ensure_sufficient,
     typ::{
         Brief, CoreTrait, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, Type,
         UnresolvableRef,
-        bounds::{self, Keeps},
+        bounds::{self, Keeps, SealedSink},
         tvar::{ForeignWrite, InTask, Level, OwnWrites, TaskId, new_task, settled_note},
     },
     wrap,
@@ -43,7 +43,9 @@ use netidx_core::{
 };
 use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
+use smallvec::SmallVec;
 use std::{
+    cmp::Ordering as CmpOrdering,
     fmt::Write,
     mem,
     sync::{LazyLock, atomic::Ordering},
@@ -791,8 +793,16 @@ fn same_name_apart_note(env: &Env, t0: &Type, t1: &Type) -> Option<CompactString
 }
 
 /// Refuse an implementation of `val name` whose type `typ` does not fit
-/// the declared `declared` (`bounds::fits`).
-fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
+/// the declared `declared` (`bounds::fits`), naming the nearest holding
+/// capture when a declared signature variable sinks into a cell outside its `let`.
+fn check_val(
+    ctx: &CompileCtx,
+    impl_id: BindId,
+    name: &str,
+    declared: &Type,
+    typ: &Type,
+) -> Result<()> {
+    let env = &ctx.env;
     let refused = |e: anyhow::Error| {
         let settled = match settled_note(env, &[typ]) {
             Some(n) => format_compact!(": {n}"),
@@ -801,7 +811,51 @@ fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
         let typ_str = format_with_flags(PrintFlag::DerefTVars, || {
             format_compact!("{}", Brief(typ))
         });
-        let err_str = format_compact!("{e:#}");
+        let err_str = match e.downcast_ref::<SealedSink>() {
+            Some(sink) => {
+                let v = sink.var_name();
+                let generalized = generalized_impl(ctx, impl_id);
+                match (generalized, Holder::of(ctx, impl_id, &sink.receiver)) {
+                    (true, Holder::Captured(b)) => format_compact!(
+                        "where the signature declares {v}, a type each use picks, the \
+                         implementation writes it to {b}, a binding outside its let, \
+                         which has one type all uses share: give {b} a type that holds \
+                         every {v}, or declare the val at one type"
+                    ),
+                    (false, Holder::Captured(b)) => format_compact!(
+                        "where the signature declares {v}, a type each use picks, the \
+                         implementation writes it to {b}, a binding outside its let, \
+                         which has one type all uses share: declare the val at one type"
+                    ),
+                    (true, Holder::Written(b)) => format_compact!(
+                        "where the signature declares {v}, a type each use picks, the \
+                         implementation writes it to {b}, a binding outside its let that \
+                         something writes, which holds one type for every reader: give \
+                         {b} a type that holds every {v}, or declare the val at one type"
+                    ),
+                    (false, Holder::Written(b)) => format_compact!(
+                        "where the signature declares {v}, a type each use picks, the \
+                         implementation writes it to {b}, a binding outside its let that \
+                         something writes: declare the val at one type"
+                    ),
+                    (true, Holder::Instance(b)) => format_compact!(
+                        "where the signature declares {v}, a type each use picks, the \
+                         implementation writes it to {b}, a binding outside its let \
+                         holding a function that is one instance, as a call's result is: \
+                         declare the val at one type, or write a lambda over variables of \
+                         its own in that function's place"
+                    ),
+                    (false, Holder::Instance(b)) => format_compact!(
+                        "where the signature declares {v}, a type each use picks, the \
+                         implementation writes it to {b}, a binding outside its let \
+                         holding a function that is one instance, as a call's result is: \
+                         declare the val at one type"
+                    ),
+                    (_, Holder::Lambda | Holder::NoLambda) => format_compact!("{e:#}"),
+                }
+            }
+            None => format_compact!("{e:#}"),
+        };
         let apart = match !err_str.contains("different definitions") {
             true => match same_name_apart_note(env, declared, typ) {
                 Some(n) => format_compact!(": {n}"),
@@ -819,6 +873,253 @@ fn check_val(env: &Env, name: &str, declared: &Type, typ: &Type) -> Result<()> {
     // it fits the declaration, its variables constants
     let outer = crate::typ::tvar::current_level();
     crate::typ::bounds::fits(env, typ, declared, outer, false).map_err(refused)
+}
+
+/// What holds a cell of an implementation's binding outside its value.
+enum Holder {
+    /// A binding the lambdas the implementation holds capture, by name.
+    Captured(CompactString),
+    /// A binding the lambdas the implementation holds capture that holds
+    /// a function and that something writes, by name: no read copies its
+    /// type.
+    Written(CompactString),
+    /// A binding the lambdas the implementation holds capture that holds
+    /// the cell only in functions that are one instance (a call's result),
+    /// by name: no lambda they hold captures what holds it.
+    Instance(CompactString),
+    /// The implementation is a lambda, and no binding it captures holds
+    /// the cell.
+    Lambda,
+    /// The implementation is no lambda, and no binding the lambdas it
+    /// holds capture holds the cell.
+    NoLambda,
+}
+
+fn place_order(
+    a: (&Arc<Origin>, SourcePosition),
+    b: (&Arc<Origin>, SourcePosition),
+) -> CmpOrdering {
+    let ori = if Arc::ptr_eq(a.0, b.0) {
+        CmpOrdering::Equal
+    } else {
+        a.0.load
+            .cmp(&b.0.load)
+            .then_with(|| a.0.partial_cmp(b.0).unwrap_or(CmpOrdering::Equal))
+    };
+    ori.then(a.1.cmp(&b.1))
+}
+
+/// Collect `tv` and every cell reachable through its upper bounds (`cell_above`):
+/// an extruded sink twin's upper bounds point to the actual outer receiving
+/// cells. Returns `(cell_addrs, stands_for_addrs)`.
+fn target_cells(tv: &TVar) -> (LPooled<AHashSet<usize>>, LPooled<AHashSet<usize>>) {
+    fn walk(t: &Type, addrs: &mut AHashSet<usize>, stands: &mut AHashSet<usize>) {
+        ensure_sufficient(|| match t {
+            Type::TVar(v) => {
+                if addrs.insert(v.cell_addr()) {
+                    stands.insert(v.stands_for());
+                    for u in v.cell_above().iter() {
+                        walk(u, addrs, stands);
+                    }
+                    if let Some(b) = v.binding() {
+                        walk(&b, addrs, stands);
+                    }
+                }
+            }
+            t => t.for_each_child(&mut |c| walk(c, addrs, stands)),
+        })
+    }
+    let mut addrs = LPooled::take();
+    let mut stands = LPooled::take();
+    walk(&Type::TVar(tv.clone()), &mut addrs, &mut stands);
+    (addrs, stands)
+}
+
+/// Whether `t` reaches any cell in `targets` in data (outside any `Type::Fn`),
+/// expanding typedef references and following cell bounds.
+fn reaches_in_data(env: &Env, t: &Type, targets: &AHashSet<usize>) -> bool {
+    fn walk(
+        env: &Env,
+        t: &Type,
+        targets: &AHashSet<usize>,
+        seen_cells: &mut AHashSet<usize>,
+        seen_nodes: &mut AHashSet<usize>,
+        expanding: &mut SmallVec<[usize; 4]>,
+    ) -> bool {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                if targets.contains(&tv.cell_addr()) {
+                    return true;
+                }
+                if !seen_cells.insert(tv.cell_addr()) {
+                    return false;
+                }
+                let bound = tv.binding();
+                let above = tv.cell_above();
+                let lower = tv.cell_lower();
+                bound.iter().chain(above.iter()).chain(lower.iter()).any(|inner| {
+                    walk(env, inner, targets, seen_cells, seen_nodes, expanding)
+                })
+            }
+            Type::Fn(_) => false,
+            t if t.shared_identity().is_some_and(|n| !seen_nodes.insert(n)) => false,
+            Type::Ref(tr) => match t.lookup_ref_probe(env) {
+                Some((key, whole)) if !expanding.contains(&key) => {
+                    expanding.push(key);
+                    let hit =
+                        walk(env, &whole, targets, seen_cells, seen_nodes, expanding);
+                    expanding.pop();
+                    hit
+                }
+                _ => tr
+                    .params
+                    .iter()
+                    .any(|p| walk(env, p, targets, seen_cells, seen_nodes, expanding)),
+            },
+            t => {
+                let mut hit = false;
+                t.for_each_child(&mut |c| {
+                    hit |= walk(env, c, targets, seen_cells, seen_nodes, expanding);
+                });
+                hit
+            }
+        })
+    }
+    walk(
+        env,
+        t,
+        targets,
+        &mut LPooled::take(),
+        &mut LPooled::take(),
+        &mut SmallVec::new(),
+    )
+}
+
+impl Holder {
+    /// What holds `tv` for the implementation's binding `id`: a binding the
+    /// lambdas it holds capture, or the lambdas those capture, whose type
+    /// reaches the cell, ranked by (how closely it holds the cell, depth)
+    /// then source order.
+    fn of(ctx: &CompileCtx, id: BindId, tv: &TVar) -> Self {
+        use crate::env::Bind as Held;
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Holds {
+            Itself,
+            InData,
+            Written,
+            InInstance,
+            InLambdas,
+        }
+        let mut level: SmallVec<[&LambdaDef; 4]> = SmallVec::new();
+        held_lambdas(ctx, id, &mut level);
+        if level.is_empty() {
+            return Self::NoLambda;
+        }
+        let (targets, target_stands) = target_cells(tv);
+        let written_before = |b: &Held, f: &Held| {
+            place_order((&b.ori, b.pos), (&f.ori, f.pos)).then(b.id.cmp(&f.id)).is_lt()
+        };
+        let reaches = |t: &Type| {
+            let mut reached: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+            t.reached_cells(&mut reached);
+            reached.keys().any(|k| targets.contains(k))
+        };
+        let leads_on = |def: &LambdaDef| {
+            let mut leads = false;
+            def.captured_ids(&mut |id| {
+                leads |= ctx.env.by_id.get(&id).is_some_and(|b| reaches(&b.typ))
+            });
+            leads
+        };
+        let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
+        let mut followed: LPooled<AHashSet<LambdaId>> = LPooled::take();
+        let mut best: Option<((Holds, usize), &Held)> = None;
+        let mut next: SmallVec<[&LambdaDef; 4]> = SmallVec::new();
+        let mut depth = 0;
+        while !level.is_empty() {
+            for def in level.drain(..).filter(|d| followed.insert(d.id)) {
+                def.captured_ids(&mut |id| {
+                    let Some(b) = ctx.env.by_id.get(&id) else { return };
+                    if !seen.insert(id) || !reaches(&b.typ) {
+                        return;
+                    }
+                    let mut holds_fn = false;
+                    let expanded =
+                        b.typ.lookup_ref(&ctx.env).unwrap_or_else(|_| b.typ.clone());
+                    expanded.each_held_fn(&mut |_| holds_fn = true);
+                    let how = if holds_fn && ctx.var_written(id) {
+                        Holds::Written
+                    } else {
+                        let before = next.len();
+                        held_lambdas(ctx, id, &mut next);
+                        if next.len() > before && held_lambda(ctx, id).is_some() {
+                            return;
+                        }
+                        match &b.typ {
+                            Type::TVar(t) if target_stands.contains(&t.stands_for()) => {
+                                Holds::Itself
+                            }
+                            t if reaches_in_data(&ctx.env, t, &targets) => Holds::InData,
+                            _ if next[before..].iter().any(|d| leads_on(d)) => {
+                                Holds::InLambdas
+                            }
+                            _ => Holds::InInstance,
+                        }
+                    };
+                    let rank = (how, depth);
+                    if best.is_none_or(|(r, f)| {
+                        rank < r || (rank == r && written_before(b, f))
+                    }) {
+                        best = Some((rank, b))
+                    }
+                });
+            }
+            if let Some(((Holds::Itself, _), b)) = best {
+                return Self::Captured(b.name.clone());
+            }
+            mem::swap(&mut level, &mut next);
+            depth += 1;
+        }
+        match (best, held_lambda(ctx, id)) {
+            (Some(((Holds::Written, _), b)), _) => Self::Written(b.name.clone()),
+            (Some(((Holds::InInstance, _), b)), _) => Self::Instance(b.name.clone()),
+            (Some((_, b)), _) => Self::Captured(b.name.clone()),
+            (None, Some(_)) => Self::Lambda,
+            (None, None) => Self::NoLambda,
+        }
+    }
+}
+
+fn held_lambdas<'a>(
+    ctx: &'a CompileCtx,
+    id: BindId,
+    out: &mut SmallVec<[&'a LambdaDef; 4]>,
+) {
+    if let Some(def) = held_lambda(ctx, id) {
+        return out.push(def);
+    }
+    let Some(b) = ctx.env.by_id.get(&id) else { return };
+    if b.typ.with_deref(|t| matches!(t, Some(Type::Fn(_)))) && !generalized_impl(ctx, id)
+    {
+        return;
+    }
+    let start = out.len();
+    b.typ.each_held_fn(&mut |ft| {
+        if let Some(lid) = ft.lambda_ids.own() {
+            let def =
+                ctx.lambda_defs.get(&lid).and_then(|v| v.downcast_ref::<LambdaDef>());
+            out.extend(def);
+        }
+    });
+    out[start..].sort_by_key(|d| d.id)
+}
+
+fn held_lambda(ctx: &CompileCtx, id: BindId) -> Option<&LambdaDef> {
+    ctx.bind_to_lambda.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>())
+}
+
+fn generalized_impl(ctx: &CompileCtx, id: BindId) -> bool {
+    ctx.env.poly_binds.contains(&id) && !ctx.var_written(id)
 }
 
 /// Refuse `val name: typ` where its type variable stands outside every
@@ -1280,7 +1581,7 @@ fn check_sig_items(
             };
             let typ = implementation_type(bind, inner);
             proxy_bind.typ.unbind_tvars();
-            check_val(&ctx.env, &inner.name, &proxy_bind.typ, typ)?;
+            check_val(ctx, id, &inner.name, &proxy_bind.typ, typ)?;
             Ok(inner.name.clone())
         };
         let name = checked().at(n.spec())?;
@@ -1446,7 +1747,7 @@ pub fn check_script_sig(
                     ft.generalize(0)
                 }
                 check_interface_names(&view, scope, si, Some(&declared)).map_err(at)?;
-                check_val(&ctx.env, name.name.as_str(), &declared, &bind.typ)
+                check_val(ctx, bind.id, name.name.as_str(), &declared, &bind.typ)
                     .context(ParserContext { ori: bind.ori.clone(), pos: bind.pos })?;
                 // the language server sees the val as a module's: a binding
                 // of its own, with its doc, linked to the script's
