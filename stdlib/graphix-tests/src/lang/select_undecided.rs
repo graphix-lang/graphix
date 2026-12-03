@@ -1029,24 +1029,8 @@ run!(payload_part_an_arm_decides_over_two_shapes_then_written_apart_refused, r#"
     v
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
-// A later arm's pattern decides the part before an earlier arm's body is
-// checked: the body's error is the select's.
-// CR claude for claude: [bug/medium] This pins a refusal that names a consequence, not
-// the cause. `x` is open before the arms, so `(`M, _)` deciding it is what the select
-// rule refuses ("(`M, _) tests a value of 'x, a type not decided at this select ...
-// annotate it"), and the check says exactly that when the guarded arm's body does not
-// read `a`. Here select.rs::typecheck0_with checks the first arm's body first and
-// returns its error at once. So the user is told "pattern `J will never match `M" about
-// a type they never wrote, and only reaches the real refusal after deleting the `J arm
-// as told. The dead-arm path already runs check_undecided before it returns. Doing the
-// same for a body or guard error (finish the arm walk, return check_undecided's refusal
-// if there is one, else the first body error) leaves the a_body_error_* fixtures'
-// refusals as they are, as far as I traced, and this fixture would then pin "(`M, _)
-// tests a value of 'x". probe:
-// design/review-2026-11-16/repro/tests-lang-rest-a-body-error-masks-undecided.sh
-// (tests-lang-rest-a-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): obsolete under bounds-spike
-// (`b` and `c` now check cleanly); verify and close.
+// When a call only supplies `M, a dead `J arm inside a guarded earlier arm is
+// refused at `J, while omitting the dead arm checks cleanly.
 run!(an_earlier_body_over_a_part_a_later_arm_decides_is_its_error, r#"{
     let f = |b: bool, x| select (x, 0) {
         (a, _) if b => select a { `J => 1, `M => 2 },
@@ -1055,6 +1039,20 @@ run!(an_earlier_body_over_a_part_a_later_arm_decides_is_its_error, r#"{
     };
     f(true, `M)
 }"#, refused("pattern `J will never match: nothing reaches it (3:31; the value is `M)"); FuseExpect::None);
+
+run!(later_arm_over_an_unannotated_part_checks_without_dead_arm, r#"{
+    let f1 = |b: bool, x| select (x, 0) {
+        (a, _) if b => 1,
+        (`M, _) => 3,
+        _ => 4
+    };
+    let f2 = |b: bool, x| select (x, 0) {
+        (a, _) if b => select a { `M => 2 },
+        (`M, _) => 3,
+        _ => 4
+    };
+    (f1(true, `M), f2(true, `M))
+}"#, prints("[i64:1, i64:2]"); FuseExpect::Jit);
 
 run!(later_arm_over_an_annotated_part_an_earlier_body_tests, r#"{
     let f = |b: bool, x: [`J, `M]| select (x, 0) {

@@ -635,9 +635,256 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
     View { env, at, active: LPooled::take(), steps: 0 }.of(t, true)
 }
 
+/// Whether `sub`'s body structurally embeds into `sup`'s body when `sub`'s
+/// recursive self-references map to `sup` and each positional parameter `i`
+/// maps to `sup`'s parameter `i` — either identically or as a disjoint-head
+/// subset of `sup`'s top-level union (so no extra member of `sup` can overlap
+/// any member of `sub`). Neither definition may carry parameter bounds.
+pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> bool {
+    const EMBED_BUDGET: usize = 4096;
+    let sub_params = sub.params();
+    let sup_params = sup.params();
+    if sub_params.len() != sup_params.len()
+        || sub_params.iter().any(|(_, b)| b.is_some())
+        || sup_params.iter().any(|(_, b)| b.is_some())
+    {
+        return false;
+    }
+    struct Cmp<'a> {
+        env: &'a Env,
+        sub_key: usize,
+        sup_key: usize,
+        sub_formals: SmallVec<[&'a ArcStr; 8]>,
+        sup_formals: SmallVec<[&'a ArcStr; 8]>,
+        strict_subset: bool,
+        steps: usize,
+    }
+    impl Cmp<'_> {
+        fn same_arg_kind(
+            &mut self,
+            a: &super::FnArgKind,
+            b: &super::FnArgKind,
+            at: Meets,
+        ) -> bool {
+            use super::FnArgKind;
+            match (a, b) {
+                (FnArgKind::Positional { .. }, FnArgKind::Positional { .. }) => true,
+                (
+                    FnArgKind::Labeled { name: na, default: da },
+                    FnArgKind::Labeled { name: nb, default: db },
+                ) => {
+                    na == nb
+                        && match (da, db) {
+                            (None, None)
+                            | (Some(DefaultType::Param), Some(DefaultType::Param))
+                            | (Some(DefaultType::Each), Some(DefaultType::Each)) => true,
+                            (Some(DefaultType::Of(ta)), Some(DefaultType::Of(tb))) => {
+                                self.same(ta, tb, at)
+                            }
+                            _ => false,
+                        }
+                }
+                _ => false,
+            }
+        }
+
+        fn same(&mut self, a: &Type, b: &Type, at: Meets) -> bool {
+            self.steps += 1;
+            if self.steps > EMBED_BUDGET {
+                return false;
+            }
+            ensure_sufficient(|| match (a, b) {
+                (Type::TVar(ta), Type::TVar(tb)) => {
+                    match (ta.binding(), tb.binding()) {
+                        (Some(ba), Some(bb)) => return self.same(&ba, &bb, at),
+                        (Some(ba), None) => return self.same(&ba, b, at),
+                        (None, Some(bb)) => return self.same(a, &bb, at),
+                        (None, None) => (),
+                    }
+                    let ia = self.sub_formals.iter().position(|n| **n == ta.name);
+                    let ib = self.sup_formals.iter().position(|n| **n == tb.name);
+                    match (ia, ib) {
+                        (Some(ia), Some(ib)) => ia == ib,
+                        (None, None) => ta.same_cell(tb),
+                        _ => false,
+                    }
+                }
+                (Type::TVar(ta), _) => {
+                    ta.binding().is_some_and(|ba| self.same(&ba, b, at))
+                }
+                (_, Type::TVar(tb)) => {
+                    tb.binding().is_some_and(|bb| self.same(a, &bb, at))
+                }
+                (Type::Ref(ra), Type::Ref(rb)) => {
+                    if ra.params.len() != rb.params.len() {
+                        return false;
+                    }
+                    let (Some(da), Some(db)) =
+                        (ra.resolve_peek(self.env), rb.resolve_peek(self.env))
+                    else {
+                        return false;
+                    };
+                    let ka = da.def_key();
+                    let kb = db.def_key();
+                    let self_pair = ka == self.sub_key && kb == self.sup_key;
+                    if ka != kb && !self_pair {
+                        return false;
+                    }
+                    if self_pair && self.strict_subset && (at.0 & !Meets::HOLDS != 0) {
+                        return false;
+                    }
+                    let inner =
+                        meets(self.env, &da).filter(|ms| ms.len() == ra.params.len());
+                    ra.params.iter().zip(rb.params.iter()).enumerate().all(
+                        |(i, (pa, pb))| {
+                            let pat = match inner.as_ref().map(|ms| ms[i]) {
+                                Some(m) if !m.walk() && m != Meets::UNUSED => {
+                                    at.through(m)
+                                }
+                                _ => Meets::TO_WALK,
+                            };
+                            self.same(pa, pb, pat)
+                        },
+                    )
+                }
+                (Type::Primitive(pa), Type::Primitive(pb)) => pa == pb,
+                (Type::Any, Type::Any)
+                | (Type::Bottom, Type::Bottom)
+                | (Type::Hole, Type::Hole) => true,
+                (Type::Bound(ba), Type::Bound(bb)) => ba == bb,
+                (Type::Array(ea), Type::Array(eb))
+                | (Type::List(ea), Type::List(eb))
+                | (Type::Error(ea), Type::Error(eb)) => self.same(ea, eb, at),
+                (Type::ByRef(ma, ea), Type::ByRef(mb, eb)) => {
+                    let pat = match ma {
+                        Mutability::Mut => at.invariant(),
+                        Mutability::Shared => at,
+                    };
+                    ma == mb && self.same(ea, eb, pat)
+                }
+                (Type::Tuple(as_), Type::Tuple(bs_)) => {
+                    as_.len() == bs_.len()
+                        && as_.iter().zip(bs_.iter()).all(|(x, y)| self.same(x, y, at))
+                }
+                (Type::Struct(as_), Type::Struct(bs_)) => {
+                    as_.len() == bs_.len()
+                        && as_.iter().zip(bs_.iter()).all(|((na, ta, _), (nb, tb, _))| {
+                            na == nb && self.same(ta, tb, at)
+                        })
+                }
+                (Type::Variant(ta, as_, _), Type::Variant(tb, bs_, _)) => {
+                    ta == tb
+                        && as_.len() == bs_.len()
+                        && as_.iter().zip(bs_.iter()).all(|(x, y)| self.same(x, y, at))
+                }
+                (Type::Map(ma), Type::Map(mb)) => {
+                    self.same(&ma.key, &mb.key, at) && self.same(&ma.value, &mb.value, at)
+                }
+                (
+                    Type::Abstract { id: ia, params: pa },
+                    Type::Abstract { id: ib, params: pb },
+                ) => {
+                    let pat = at.invariant();
+                    ia == ib
+                        && pa.len() == pb.len()
+                        && pa.iter().zip(pb.iter()).all(|(x, y)| self.same(x, y, pat))
+                }
+                (Type::Fn(fa), Type::Fn(fb)) => {
+                    let arg_at = at.argument();
+                    fa.quantifiers.is_empty()
+                        && fb.quantifiers.is_empty()
+                        && fa.args.len() == fb.args.len()
+                        && fa.args.iter().zip(fb.args.iter()).all(|(aa, ab)| {
+                            let pat = match aa.kind.default() {
+                                Some(DefaultType::Param) => at.invariant(),
+                                _ => arg_at,
+                            };
+                            self.same_arg_kind(&aa.kind, &ab.kind, at)
+                                && self.same(&aa.typ, &ab.typ, pat)
+                        })
+                        && match (&fa.vargs, &fb.vargs) {
+                            (None, None) => true,
+                            (Some(va), Some(vb)) => self.same(va, vb, arg_at),
+                            _ => false,
+                        }
+                        && self.same(&fa.rtype, &fb.rtype, at)
+                        && self.same(&fa.throws, &fb.throws, at)
+                }
+                (Type::Set(as_), Type::Set(bs_)) => {
+                    if as_.len() != bs_.len() {
+                        return false;
+                    }
+                    let mut used: SmallVec<[bool; 8]> =
+                        smallvec::smallvec![false; bs_.len()];
+                    as_.iter().all(|a| {
+                        let Some(j) = bs_
+                            .iter()
+                            .enumerate()
+                            .position(|(j, b)| !used[j] && self.same(a, b, at))
+                        else {
+                            return false;
+                        };
+                        used[j] = true;
+                        true
+                    })
+                }
+                (Type::App(ca, aa), Type::App(cb, ab)) => {
+                    self.same(ca, cb, Meets::TO_WALK) && self.same(aa, ab, Meets::TO_WALK)
+                }
+                _ => false,
+            })
+        }
+    }
+
+    fn disjoint_member(a: &Type, b: &Type) -> bool {
+        !matches!(a, Type::TVar(_) | Type::Ref(_) | Type::Set(_))
+            && !matches!(b, Type::TVar(_) | Type::Ref(_) | Type::Set(_))
+            && !share(a, b)
+    }
+
+    let mut cmp = Cmp {
+        env,
+        sub_key: sub.def_key(),
+        sup_key: sup.def_key(),
+        sub_formals: sub_params.iter().map(|(tv, _)| &tv.name).collect(),
+        sup_formals: sup_params.iter().map(|(tv, _)| &tv.name).collect(),
+        strict_subset: false,
+        steps: 0,
+    };
+    if cmp.same(sub.typ(), sup.typ(), Meets::COVARIANT) {
+        return true;
+    }
+    let Type::Set(sup_ms) = sup.typ() else { return false };
+    let sub_ms = match sub.typ() {
+        Type::Set(ms) => &ms[..],
+        t => std::slice::from_ref(t),
+    };
+    if sub_ms.len() >= sup_ms.len() {
+        return false;
+    }
+    cmp.strict_subset = true;
+    cmp.steps = 0;
+    let mut matched: SmallVec<[bool; 8]> = smallvec::smallvec![false; sup_ms.len()];
+    for sm in sub_ms {
+        let Some(j) = sup_ms
+            .iter()
+            .enumerate()
+            .position(|(j, dm)| !matched[j] && cmp.same(sm, dm, Meets::COVARIANT))
+        else {
+            return false;
+        };
+        matched[j] = true;
+    }
+    sup_ms
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| !matched[*j])
+        .all(|(_, extra)| sub_ms.iter().all(|sm| disjoint_member(sm, extra)))
+}
+
 #[cfg(test)]
 mod test {
-    use super::{Meets, covariant_in, held_at_every, meets};
+    use super::{Meets, bodies_embed, covariant_in, held_at_every, meets};
     use crate::{env::Env, typ::Type};
     use arcstr::ArcStr;
 
@@ -792,5 +1039,68 @@ mod test {
         assert!(!co(&[("O<'t>", "['t, null]"), ("T<'a>", "O<&mut 'a>")]));
         assert!(!co(&[("T<'a>", "[`N, `C(fn(x: 'a) -> i64, T<'a>)]")]));
         assert!(!co(&[("V<'a>", "Abstract<'a>"), ("T<'a>", "V<'a>")]));
+    }
+
+    #[test]
+    fn bodies_embed_handles_equal_and_disjoint_subset_bodies() {
+        let embeds = |defs: &[(&str, &str)], sub: &str, sup: &str| {
+            let pair = format!("({sub}, {sup})");
+            let (env, t) = Env::typed_at_root(defs, &pair).expect("pair");
+            let Type::Tuple(ts) = &t else { panic!("tuple") };
+            let (Type::Ref(ra), Type::Ref(rb)) = (&ts[0], &ts[1]) else { panic!("refs") };
+            let da = ra.resolve_peek(&env).expect("da");
+            let db = rb.resolve_peek(&env).expect("db");
+            bodies_embed(&env, &da, &db)
+        };
+        let same = [
+            ("F<'a0, 'a1>", "[`N, `X(fn(x: 'a0) -> i64, F<'a1, 'a0>)]"),
+            ("D<'b0, 'b1>", "[`N, `X(fn(x: 'b0) -> i64, D<'b1, 'b0>)]"),
+        ];
+        assert!(embeds(&same, "F<i64, i64>", "D<i64, i64>"));
+        assert!(embeds(&same, "D<i64, i64>", "F<i64, i64>"));
+        let wider = [
+            ("F<'a0, 'a1>", "[`N, `X(fn(x: 'a0) -> i64, F<'a1, 'a0>)]"),
+            ("D<'b0, 'b1>", "[`N, `Z, `X(fn(x: 'b0) -> i64, D<'b1, 'b0>)]"),
+        ];
+        assert!(embeds(&wider, "F<i64, i64>", "D<i64, i64>"));
+        assert!(!embeds(&wider, "D<i64, i64>", "F<i64, i64>"));
+        // Overlapping extra tag in sup must NOT embed (would miss alternative match).
+        let overlap = [("F<'a>", "[`A('a)]"), ("D<'b>", "[`A('b), `A(i64)]")];
+        assert!(!embeds(&overlap, "F<i64>", "D<string>"));
+        let divergent = [
+            ("F<'a0, 'a1, 'a2>", "[`N, `X(fn(x: 'a0) -> i64, F<'a1, 'a0, 'a2>)]"),
+            ("D<'b0, 'b1, 'b2>", "[`N, `X(fn(x: 'b0) -> i64, D<'b2, 'b1, 'b0>)]"),
+        ];
+        assert!(!embeds(&divergent, "F<i64, i64, i64>", "D<i64, i64, i64>"));
+        let contra_same = [
+            ("F<'a>", "[`N, `C(fn(x: F<'a>) -> i64)]"),
+            ("D<'b>", "[`N, `C(fn(x: D<'b>) -> i64)]"),
+        ];
+        assert!(embeds(&contra_same, "F<i64>", "D<i64>"));
+        let contra_wider = [
+            ("F<'a>", "[`N, `C(fn(x: F<'a>) -> i64)]"),
+            ("D<'b>", "[`N, `Z, `C(fn(x: D<'b>) -> i64)]"),
+        ];
+        assert!(!embeds(&contra_wider, "F<i64>", "D<i64>"));
+        let mut_wider =
+            [("F<'a>", "[`N, `C(&mut F<'a>)]"), ("D<'b>", "[`N, `Z, `C(&mut D<'b>)]")];
+        assert!(!embeds(&mut_wider, "F<i64>", "D<i64>"));
+        let neg_wider = [
+            ("Neg<'t>", "fn(x: 't) -> i64"),
+            ("F<'a>", "[`N, `C(Neg<F<'a>>)]"),
+            ("D<'b>", "[`N, `Z, `C(Neg<D<'b>>)]"),
+        ];
+        assert!(!embeds(&neg_wider, "F<i64>", "D<i64>"));
+        let abs_wider = [
+            ("V<'t>", "Abstract<'t>"),
+            ("F<'a>", "[`N, `C(V<F<'a>>)]"),
+            ("D<'b>", "[`N, `Z, `C(V<D<'b>>)]"),
+        ];
+        assert!(!embeds(&abs_wider, "F<i64>", "D<i64>"));
+        let double_neg_wider = [
+            ("F<'a>", "[`N, `C(fn(k: fn(x: F<'a>) -> i64) -> i64)]"),
+            ("D<'b>", "[`N, `Z, `C(fn(k: fn(x: D<'b>) -> i64) -> i64)]"),
+        ];
+        assert!(embeds(&double_neg_wider, "F<i64>", "D<i64>"));
     }
 }

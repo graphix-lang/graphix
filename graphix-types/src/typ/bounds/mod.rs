@@ -14,7 +14,7 @@ use crate::{
         NodeKey, Open, PrintFlag, TVar, Type, TypeRef,
         cast::numbers_ordered,
         cell_hash, node_addr, node_hash,
-        setops::{strictly_identical, union_identical},
+        setops::{WALK_PAIRS, strictly_identical, union_identical},
         tvar::{AtLevel, Level, ShortName, TaskId, bind_epoch},
         variance,
     },
@@ -773,6 +773,10 @@ pub struct Solving {
     /// The pairs related to their end inside the outermost of those: one
     /// met again has added every bound it adds.
     unfolded: Vec<Unfold>,
+    /// How many expansions each `(def_a, def_b)` key pair has performed in the
+    /// current outermost [`Self::unfolded`] walk; each pair is capped at
+    /// [`WALK_PAIRS`].
+    unfold_steps: AHashMap<(Option<usize>, Option<usize>), usize>,
     /// What each cell has had added since the outermost attempt began, in
     /// order, each the last of its list when added: a failed attempt takes
     /// its own back.
@@ -1366,6 +1370,7 @@ impl Solving {
             prints: _,
             unfolding: _,
             unfolded: _,
+            unfold_steps: _,
             added: _,
             attempts: _,
             held,
@@ -2467,22 +2472,32 @@ impl Solving {
             r.params.iter().any(|p| matches!(deep(p), Type::Bottom))
         };
         if let (Type::Ref(ra), Type::Ref(rb)) = (a, b)
-            && ra.same_definition(rb, env)
             && ra.params.len() == rb.params.len()
             && !bottom(ra)
-            && let Some(meets) =
-                ra.resolve_peek(env).and_then(|def| variance::meets(env, &def))
+            && let Some((da, db)) = ra.resolve_peek(env).zip(rb.resolve_peek(env))
+            && let same_def = da.def_key() == db.def_key()
+            && (same_def || variance::bodies_embed(env, &da, &db))
+            && let Some(meets) = variance::meets(env, &da)
         {
             let pairs = || ra.params.iter().zip(rb.params.iter()).zip(meets.iter());
             let deriving = self.deriving;
             let by_argument = |m: &variance::Meets| !m.walk() || (deriving && m.asks());
             if pairs().all(|((x, y), m)| by_argument(m) || strictly_identical(x, y)) {
                 for ((x, y), m) in pairs().filter(|(_, m)| by_argument(m)) {
-                    if m.holds() || m.holds_swapped() {
-                        self.constrain(env, x, y)?
-                    }
-                    if m.held() || m.held_swapped() {
-                        self.constrain(env, y, x)?
+                    let holds = m.holds() || m.holds_swapped();
+                    let held = m.held() || m.held_swapped();
+                    if !same_def && m.held_swapped() {
+                        self.constrain(env, y, x)?;
+                        if holds {
+                            self.constrain(env, x, y)?
+                        }
+                    } else {
+                        if holds {
+                            self.constrain(env, x, y)?
+                        }
+                        if held {
+                            self.constrain(env, y, x)?
+                        }
                     }
                 }
                 return Ok(());
@@ -2495,16 +2510,31 @@ impl Solving {
         if self.unfolding.iter().chain(self.unfolded.iter()).any(|u| u.is(&pair)) {
             return Ok(());
         }
+        let def_key = |t: &Type| match t {
+            Type::Ref(r) => r.resolve_peek(env).map(|d| d.def_key()),
+            _ => None,
+        };
+        let key = (def_key(a), def_key(b));
+        if self.unfold_steps.get(&key).copied().unwrap_or(0) >= WALK_PAIRS {
+            bail!(
+                "type check exceeded the recursive expansion limit ({WALK_PAIRS} pairs) \
+                 comparing {b} and {a}: annotate the types"
+            );
+        }
         let expand = |t: &Type| match t {
             Type::Ref(_) => t.lookup_ref(env),
             t => Ok(t.clone()),
         };
         let (x, y) = (expand(a)?, expand(b)?);
+        *self.unfold_steps.entry(key).or_insert(0) += 1;
         self.unfolding.push(pair);
         let r = self.constrain(env, &x, &y);
         let pair = self.unfolding.pop();
         match self.unfolding.is_empty() {
-            true => self.unfolded.clear(),
+            true => {
+                self.unfolded.clear();
+                self.unfold_steps.clear();
+            }
             false if r.is_ok() => self.unfolded.extend(pair),
             false => (),
         }

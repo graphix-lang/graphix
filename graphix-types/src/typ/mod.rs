@@ -1695,7 +1695,12 @@ impl TypeRef {
     /// `false`. A bound that names what `env` does not see (a trait of the
     /// block that wrote this reference, read where a value of the type
     /// went) was held where the reference was written.
-    fn hold_bounds_of(&self, env: &Env, def: &ResolvedRef, commit: bool) -> Result<bool> {
+    pub(crate) fn hold_bounds_of(
+        &self,
+        env: &Env,
+        def: &ResolvedRef,
+        commit: bool,
+    ) -> Result<bool> {
         if def.params.iter().all(|(_, b)| b.is_none()) {
             return Ok(true);
         }

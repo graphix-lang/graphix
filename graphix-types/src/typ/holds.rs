@@ -102,6 +102,9 @@ struct Holds<'e> {
     sealed: bool,
     /// Each name's expansion, once: one node for every meeting of it.
     expansions: LPooled<AHashMap<Side, Option<Type>>>,
+    /// Expansions performed per `(def_a, def_b)` key pair; each pair is capped
+    /// at `WALK_PAIRS`.
+    steps: LPooled<AHashMap<(Option<usize>, Option<usize>), usize>>,
 }
 
 /// `t` with the bindings of its top cells followed.
@@ -145,6 +148,7 @@ impl<'e> Holds<'e> {
             expansions: LPooled::take(),
             idents: LPooled::take(),
             keep: LPooled::take(),
+            steps: LPooled::take(),
         }
     }
 
@@ -676,17 +680,20 @@ impl<'e> Holds<'e> {
         Ok(false)
     }
 
-    /// Typedefs by their expansion; one name on both sides by its
-    /// arguments first.
+    /// Typedefs by their expansion; one name (or structurally embedding
+    /// definitions) on both sides by its arguments first.
     fn expanded(&mut self, a: &Type, b: &Type) -> Result<bool> {
-        // two applications of one name meet by its parameters' variance
+        // two applications of one name (or embedding definitions) meet by the
+        // held definition's parameters' variance
         if let (Type::Ref(r0), Type::Ref(r1)) = (a, b)
-            && r0.same_definition(r1, self.env)
             && r0.params.len() == r1.params.len()
+            && let Some((d0, d1)) =
+                r0.resolve_peek(self.env).zip(r1.resolve_peek(self.env))
+            && (d0.def_key() == d1.def_key()
+                || super::variance::bodies_embed(self.env, &d1, &d0))
         {
-            let meets = r0
-                .resolve_peek(self.env)
-                .and_then(|def| super::variance::meets(self.env, &def))
+            let same_def = d0.def_key() == d1.def_key();
+            let meets = super::variance::meets(self.env, &d1)
                 .filter(|meets| !meets.iter().any(|m| m.walk()));
             if let Some(meets) = meets {
                 for ((x, y), m) in
@@ -704,7 +711,11 @@ impl<'e> Holds<'e> {
                         return Ok(false);
                     }
                 }
-                return r0.hold_bounds_with(r1, self.env, false);
+                return match same_def {
+                    true => r0.hold_bounds_with(r1, self.env, false),
+                    false => Ok(r0.hold_bounds_of(self.env, &d0, false)?
+                        && r1.hold_bounds_of(self.env, &d1, false)?),
+                };
             }
             let mut same = true;
             for (x, y) in r0.params.iter().zip(r1.params.iter()) {
@@ -714,7 +725,11 @@ impl<'e> Holds<'e> {
                 }
             }
             if same {
-                return r0.hold_bounds_with(r1, self.env, false);
+                return match same_def {
+                    true => r0.hold_bounds_with(r1, self.env, false),
+                    false => Ok(r0.hold_bounds_of(self.env, &d0, false)?
+                        && r1.hold_bounds_of(self.env, &d1, false)?),
+                };
             }
         }
         // an application whose argument its parameter's bound refuses is
@@ -731,6 +746,19 @@ impl<'e> Holds<'e> {
             }
             None => (),
         }
+        let def_key = |t: &Type| match t {
+            Type::Ref(r) => r.resolve_peek(self.env).map(|d| d.def_key()),
+            _ => None,
+        };
+        let def_pair = (def_key(a), def_key(b));
+        if self.steps.get(&def_pair).copied().unwrap_or(0) >= super::setops::WALK_PAIRS {
+            anyhow::bail!(
+                "type check exceeded the recursive expansion limit ({} pairs) \
+                 comparing {a} and {b}: annotate the types",
+                super::setops::WALK_PAIRS
+            );
+        }
+        *self.steps.entry(def_pair).or_insert(0) += 1;
         // the name pair is assumed at this walk's depth
         let depth = self.depth;
         let entry_ver = self.inst_ver;

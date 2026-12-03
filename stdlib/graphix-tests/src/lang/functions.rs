@@ -5771,35 +5771,33 @@ async fn generic_function_elements_elaborate_in_any_task_order() -> Result<()> {
     Ok(())
 }
 
-// Two copies of a generic function value meet as one generic member
-// wherever they stand together (an array, a select's arms), so each
-// call through either picks the quantifier anew: an unannotated
-// parameter the body unifies with the declared quantifier names its
-// cell under a second name, and nothing binds the quantifier.
-// CR claude for claude: [bug/medium] The comment above says copies of g in an array 'meet
-// as one generic member ... each call through either picks the quantifier anew'.
-// design/tvar_constraints.md and generics.md say a let of an array literal holding
-// functions is generalized, with an annotation deciding only its own read's copy. As
-// built, that holds for `[g]` and `[|x| x]` but not for `[g, g]` or `[|x| x, |y| y]`.
-// The meet leaves the element an instance's cells, which a read does not copy, so `[g,
-// g]` called at u8 then at i64 is refused, and two annotations of `[|x| x, |y| y]` at
-// i64 and string are refused; the one-element versions check. The repl_inputs.rs pins
-// encode the monomorphic verdict, and no fixture here calls two elements at two types
-// (nested_array_of_generic_lambdas calls both at i64). Please rule whether the number
-// of functions in a literal may decide whether its binding is generic. I think it
-// should not, since ML generalizes `[id; id]`. Then fix the docs or the build, rewrite
-// this comment, and pin calls at two types. probe:
-// design/review-2026-11-16/repro/tests-functions-b-array-of-two-fns-not-generic.sh
-// (tests-functions-b-02)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): `[|x| x, |y| y]` already
-// generalizes on main under bounds-spike; verify `[g, g]` with `+ Singleton` and close
-// with pins.
+// Multiple copies of a generic function or generic lambdas in an array
+// literal generalize together, so each read picks the quantifier anew.
 const GENERIC_ADD: &str = "let g = 'q: Number + Singleton |x, y: 'q| -> 'q x + y;";
 
 run!(
     generic_function_copies_in_an_array,
     is(Value::I64(3)),
     "/test.gx" => format!("{GENERIC_ADD} let fs = [g, g]; let result = fs[0]$(1, 2)")
+; FuseExpect::None);
+
+run!(
+    generic_function_copies_in_an_array_called_at_two_types,
+    prints("[u8:3, i64:3]"),
+    "/test.gx" => format!(
+        "{GENERIC_ADD} let fs = [g, g]; let result = (fs[0]$(u8:1, u8:2), fs[1]$(i64:1, i64:2))"
+    )
+; FuseExpect::None);
+
+run!(
+    two_generic_lambdas_in_an_array_instantiated_at_two_types,
+    prints(r#"[i64:1, "s"]"#),
+    "/test.gx" => r#"
+        let fs = [|x| x, |y| y];
+        let n: Array<fn(x: i64) -> i64> = fs;
+        let s: Array<fn(x: string) -> string> = fs;
+        let result = (n[0]$(1), s[1]$("s"))
+    "#
 ; FuseExpect::None);
 
 run!(

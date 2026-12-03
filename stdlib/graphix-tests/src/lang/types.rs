@@ -11588,31 +11588,8 @@ run!(
     FuseExpect::None
 );
 
-// Two signatures that are one type, with a typedef union of functions
-// spelling the same two variables, meet in the union's members: where an
-// earlier parameter has paired the variables the members pair one way
-// only and the call runs, and where nothing has the members could pair
-// either way and the call is refused, naming the annotation.
-// CR claude for claude: [bug/medium] These tests pin verdicts that depend on how a
-// typedef application spells its arguments, not on the union it names. F2<'d, 'c> and
-// F2<'c, 'd> are one type, [fn(q: 'c) -> i64, fn(q: 'd) -> i64], yet app(f, 1, "s") is
-// refused with one and runs with the other. G2 is F2 with its members listed in the
-// other order, and it flips both verdicts. A select of f with a twin whose x2 is G2<'a,
-// 'b> (the exact expansion of f's own F2<'b, 'a>) is refused, while the twin written
-// F2<'b, 'a> runs. The comment above says a call runs once an earlier parameter has
-// paired the variables, which the other-order test contradicts, and the Array analog is
-// refused in every spelling. The acceptances come from Type::applications_hold relating
-// two applications of one definition argument by argument. For a union whose members
-// hold distinct parameters, that is a pairing picked by parameter position, the very
-// choice AmbiguousMember refuses to make. Where it fails, the expansion runs over cells
-// the attempt merged, so the refusal prints `fn(q: 'c: 'd: unbound) -> i64 could go to
-// any of 2 members of the union fn(q: 'd: unbound) -> i64`. Decide the rule (pairing by
-// an earlier parameter runs in every spelling, or every spelling is refused as for
-// arrays), make applications_hold and the expansion agree with it, and pin a respelled
-// twin of each verdict. probe:
-// design/review-2026-11-16/repro/tests-types-c-union-member-order.sh (tests-types-c-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): repro already passes on main
-// under bounds-spike; verify and close with respelled twin pins.
+// Structural unions of functions or arrays meet identically regardless of
+// how typedef parameters or member order are spelled.
 run!(
     union_of_functions_the_formals_spell_in_the_other_order_checks_after_a_param,
     r#"{
@@ -11622,6 +11599,26 @@ run!(
   app(f, 1, "s")
 }"#,
     prints("i64:0");
+    FuseExpect::Jit
+);
+run!(
+    union_of_functions_and_arrays_respelled_twins_check_after_a_param,
+    r#"{
+  type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
+  type G2<'p, 'q> = [fn(q: 'q) -> i64, fn(q: 'p) -> i64];
+  type P<'p, 'q> = [Array<'p>, Array<'q>];
+  type Q<'p, 'q> = [Array<'q>, Array<'p>];
+  let f = |x0: 'b, x2: F2<'b, 'a>| 0;
+  let app_g1 = |k: fn(x0: 'c, x2: G2<'d, 'c>) -> i64, v: 'c, w: 'd| 0;
+  let app_g2 = |k: fn(x0: 'c, x2: G2<'c, 'd>) -> i64, v: 'c, w: 'd| 0;
+  let pf = |x0: 'b, x2: P<'b, 'a>| 0;
+  let app_p = |k: fn(x0: 'c, x2: P<'c, 'd>) -> i64, v: 'c, w: 'd| 0;
+  let app_q = |k: fn(x0: 'c, x2: Q<'d, 'c>) -> i64, v: 'c, w: 'd| 0;
+  let c = true;
+  let tw = select c { true => f, false => |x0: 'b, x2: G2<'a, 'b>| 0 };
+  (app_g1(f, 1, "s"), app_g2(f, 1, "s"), app_p(pf, 1, "s"), app_q(pf, 1, "s"), tw(1, |q: string| 0))
+}"#,
+    prints("[i64:0, i64:0, i64:0, i64:0, i64:0]");
     FuseExpect::Jit
 );
 run!(
@@ -14979,27 +14976,9 @@ run!(
     FuseExpect::None
 );
 
-// Two definitions with one body are compared by their expansions, whose
-// applications over six open cells are the cells' 720 orders, each
-// reaching every other: the union of an expansion asks one trial of an
-// order for its members, and the placement that trial allows walks the
-// applications below with no trial of their own.
-// CR claude for claude: [perf/medium] [perf/medium] This pin stops at 6 parameters, and
-// the cost is already factorial there. The same two permuting definitions over open
-// cells check in 0.1 s at 6 parameters, 0.3 s at 7 and 2.3 s at 8; at 9 the check
-// passes a 6 GB memory cap within 11 s (debug build). The same happens when D has one
-// member more than F (so not one body), and through a call `h(x, 1)` with `x: F<i64,
-// ..>`. A six-line program can therefore exhaust the memory of `--check` and of the
-// language server. The walk of two definitions by their expansions (ContainsHist,
-// Type::place_in_order) has no bound, unlike setops::WALK_PAIRS for diff. This needs a
-// decision: bound the walk and say what a cut answers, or compare two definitions'
-// applications by their arguments where their bodies meet the parameters alike, as
-// Type::applications_hold does for one definition. Then pin 9 or more parameters.
-// probe: design/review-2026-11-16/repro/tests-types-d-two-typedefs-nine-params.gx
-// (tests-types-d-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.4a): compare structurally alike
-// typedef bodies by arguments plus add a hard walk cap (like `setops::WALK_PAIRS`)
-// returning a clean refusal on cap hit, and pin 9+ parameters.
+// Two definitions with structurally embedding bodies compare by their
+// arguments in linear time, and divergent permuting definitions hit the
+// recursive expansion cap cleanly instead of exhausting memory.
 run!(
     six_parameters_of_two_recursive_typedefs_with_one_body_check,
     r#"{
@@ -15010,6 +14989,85 @@ run!(
   g(`N, 1)
 }"#,
     prints("i64:1");
+    FuseExpect::None
+);
+
+run!(
+    nine_parameters_of_two_recursive_typedefs_with_one_body_check,
+    r#"{
+  type D<'a0, 'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8> = [`N, `X(fn(x: 'a0) -> i64, D<'a1, 'a0, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8>), `Y(D<'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8, 'a0>)];
+  type F<'a0, 'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8> = [`N, `X(fn(x: 'a0) -> i64, F<'a1, 'a0, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8>), `Y(F<'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8, 'a0>)];
+  let outer = |k: D<'q0, 'q1, 'q2, 'q3, 'q4, 'q5, 'q6, 'q7, 'q8>, z: 'q0| z;
+  let g: fn(k: F<Any, Any, Any, Any, Any, Any, Any, Any, Any>, z: i64) -> i64 = outer;
+  g(`N, 1)
+}"#,
+    prints("i64:1");
+    FuseExpect::None
+);
+
+run!(
+    nine_parameters_of_two_recursive_typedefs_with_wider_body_check,
+    r#"{
+  type D<'a0, 'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8> = [`N, `Z, `X(fn(x: 'a0) -> i64, D<'a1, 'a0, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8>), `Y(D<'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8, 'a0>)];
+  type F<'a0, 'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8> = [`N, `X(fn(x: 'a0) -> i64, F<'a1, 'a0, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8>), `Y(F<'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8, 'a0>)];
+  let outer = |k: D<'q0, 'q1, 'q2, 'q3, 'q4, 'q5, 'q6, 'q7, 'q8>, z: 'q0| z;
+  let g: fn(k: F<Any, Any, Any, Any, Any, Any, Any, Any, Any>, z: i64) -> i64 = outer;
+  g(`N, 1)
+}"#,
+    prints("i64:1");
+    FuseExpect::None
+);
+
+run!(
+    nine_parameters_of_divergent_permuting_typedefs_hit_expansion_cap,
+    r#"{
+  type D<'a0, 'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8> = [`N, `X(fn(x: 'a0) -> i64, D<'a1, 'a0, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8>), `Y(D<'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8, 'a0>)];
+  type F<'a0, 'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8> = [`N, `X(fn(x: 'a0) -> i64, F<'a2, 'a1, 'a0, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8>), `Y(F<'a1, 'a2, 'a3, 'a4, 'a5, 'a6, 'a7, 'a8, 'a0>)];
+  let outer = |k: D<'q0, 'q1, 'q2, 'q3, 'q4, 'q5, 'q6, 'q7, 'q8>, z: 'q0| z;
+  let g: fn(k: F<Any, Any, Any, Any, Any, Any, Any, Any, Any>, z: i64) -> i64 = outer;
+  g(`N, 1)
+}"#,
+    refused("exceeded the recursive expansion limit");
+    FuseExpect::None
+);
+
+run!(
+    strict_subset_recursive_typedef_with_contravariant_self_ref_refused,
+    r#"{
+  type F<'a> = [`N, `C(fn(x: F<'a>) -> i64)];
+  type D<'a> = [`N, `Z, `C(fn(x: D<'a>) -> i64)];
+  let f: F<i64> = `C(|x: F<i64>| select x { `N => 1, `C(_) => 2 });
+  let d: D<i64> = f;
+  d
+}"#,
+    refused("type mismatch");
+    FuseExpect::None
+);
+
+run!(
+    strict_subset_recursive_typedef_with_mut_self_ref_refused,
+    r#"{
+  type F<'a> = [`N, `C(&mut F<'a>)];
+  type D<'a> = [`N, `Z, `C(&mut D<'a>)];
+  let take = |d: D<i64>| 0;
+  let give = |f: F<i64>| take(f);
+  give(`N)
+}"#,
+    refused("type mismatch");
+    FuseExpect::None
+);
+
+run!(
+    strict_subset_recursive_typedef_with_contravariant_alias_self_ref_refused,
+    r#"{
+  type Neg<'t> = fn(x: 't) -> i64;
+  type F<'a> = [`N, `C(Neg<F<'a>>)];
+  type D<'a> = [`N, `Z, `C(Neg<D<'a>>)];
+  let take = |d: D<i64>| 0;
+  let give = |f: F<i64>| take(f);
+  give(`N)
+}"#,
+    refused("type mismatch");
     FuseExpect::None
 );
 
