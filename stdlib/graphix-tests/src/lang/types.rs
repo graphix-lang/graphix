@@ -11204,7 +11204,7 @@ run!(
 );
 
 // A chain of bounds over variables no argument gives a value checks and
-// runs: each variable is ⊥ at the instance, so nothing of it is computed.
+// runs, placing each variable from deepest bound outward.
 run!(
     instance_cells_of_a_chain_of_bounds_are_placed_deepest_first,
     r#"{
@@ -11216,7 +11216,7 @@ run!(
   f(never())
 }"#,
     is(Value::I64(7));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // A cell only the members of unions hold takes what stands at its
@@ -19390,3 +19390,109 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("Same is written as data more than 1024 abstract values deep"));
     FuseExpect::Jit
 );
+
+run!(
+    undecided_binding_select_result_through_block,
+    r#"{
+    let step = never();
+    step <- select step { s if s < -1 => s, _ => never() };
+    let t = select step { 1 => { let tm = step; tm }, _ => false };
+    t
+}"#,
+    settles();
+    FuseExpect::Jit
+);
+
+run!(
+    undecided_binding_select_result_direct,
+    r#"{
+    let step = never();
+    step <- select step { s if s < -1 => s, _ => never() };
+    let t = select step { 1 => step, _ => false };
+    t
+}"#,
+    settles();
+    FuseExpect::Jit
+);
+
+run!(
+    undecided_binding_map_key_join_through_block,
+    r#"{
+    let step = never();
+    step <- select step { s if s < -1 => s, _ => never() };
+    let m = { { let tm = step; tm } => 1, "a" => 2 };
+    m
+}"#,
+    settles();
+    FuseExpect::Jit
+);
+
+run!(
+    undecided_binding_map_key_join_direct,
+    r#"{
+    let step = never();
+    step <- select step { s if s < -1 => s, _ => never() };
+    let m = { step => 1, "a" => 2 };
+    m
+}"#,
+    settles();
+    FuseExpect::Jit
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn undecided_binding_join_inferred_types() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::{PrintFlag, expr::Load, format_with_flags};
+    use graphix_package_core::testing::{TestCtx, config};
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let cases = [
+        (
+            r#"{
+                let step = never();
+                step <- select step { s if s < -1 => s, _ => never() };
+                let t = select step { 1 => { let tm = step; tm }, _ => false };
+                t
+            }"#,
+            "[i64, bool]",
+        ),
+        (
+            r#"{
+                let step = never();
+                step <- select step { s if s < -1 => s, _ => never() };
+                let t = select step { 1 => step, _ => false };
+                t
+            }"#,
+            "[i64, bool]",
+        ),
+        (
+            r#"{
+                let step = never();
+                step <- select step { s if s < -1 => s, _ => never() };
+                let m = { { let tm = step; tm } => 1, "a" => 2 };
+                m
+            }"#,
+            "Map<[i64, string], i64>",
+        ),
+        (
+            r#"{
+                let step = never();
+                step <- select step { s if s < -1 => s, _ => never() };
+                let m = { step => 1, "a" => 2 };
+                m
+            }"#,
+            "Map<[i64, string], i64>",
+        ),
+    ];
+    for (src, expected) in cases {
+        let src = ArcStr::from(src);
+        ctx.rt.check(Load::Text(src.clone()), None).await?;
+        let res = ctx.rt.compile(src).await?;
+        let got =
+            format_with_flags(PrintFlag::DerefTVars, || res.exprs[0].typ.to_string());
+        assert_eq!(got, expected);
+    }
+    ctx.shutdown().await;
+    Ok(())
+}

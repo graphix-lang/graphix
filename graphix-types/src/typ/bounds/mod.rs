@@ -4441,6 +4441,52 @@ fn decided_before(
     Told::over(e, &told)
 }
 
+/// Cell addresses in `flowing` that an undecided cell in `empty` reaches from
+/// below, either directly or through another cell in `flowing` that
+/// [`Solving::settled`] would fix with it.
+fn reaching_undecided(flowing: &[TVar], empty: &[TVar]) -> LPooled<AHashSet<usize>> {
+    let mut reaches: LPooled<AHashSet<usize>> = LPooled::take();
+    if empty.is_empty() || flowing.is_empty() {
+        return reaches;
+    }
+    let flowing_addrs: LPooled<AHashSet<usize>> =
+        flowing.iter().map(|v| v.cell_addr()).collect();
+    let mut rev: LPooled<AHashMap<usize, SmallVec<[usize; 2]>>> = LPooled::take();
+    for w in flowing {
+        let wa = w.cell_addr();
+        for l in w.cell_lower().iter() {
+            let l = shallow(l);
+            if let Some(u) = open(&l) {
+                rev.entry(u.cell_addr()).or_default().push(wa);
+            } else {
+                for u in open_cells(&l) {
+                    let ua = u.cell_addr();
+                    if flowing_addrs.contains(&ua) {
+                        rev.entry(ua).or_default().push(wa);
+                    }
+                }
+            }
+        }
+        for u in feeders(w) {
+            if u.is_open() {
+                rev.entry(u.cell_addr()).or_default().push(wa);
+            }
+        }
+    }
+    let mut work: LPooled<Vec<usize>> = LPooled::take();
+    work.extend(empty.iter().map(|v| v.cell_addr()));
+    while let Some(u) = work.pop() {
+        if let Some(nexts) = rev.get(&u) {
+            for &w in nexts {
+                if reaches.insert(w) {
+                    work.push(w);
+                }
+            }
+        }
+    }
+    reaches
+}
+
 /// Whether anything says what `v` is: it is bound, or something that is
 /// no undecided cell flows into it.
 fn decided(v: &TVar) -> bool {
@@ -5817,10 +5863,20 @@ impl Solving {
         let mine: Vec<TVar> =
             self.cells[mark..].iter().filter(|v| fixes(v, min)).cloned().collect();
         let held = self.held_back(mine.iter().cloned(), min);
-        // a cell something flows into first: one nothing flows into may be
-        // decided by a cell that holds it
+        // a cell something flows into first, except a join cell holding an
+        // undecided feeder at this level: those fix after the feeder is
+        // decided by its own uses
         let (flowing, empty): (Vec<TVar>, Vec<TVar>) =
             mine.into_iter().partition(|v| decided(v));
+        let reaches = reaching_undecided(&flowing, &empty);
+        let (ready_flowing, deferred_flowing): (Vec<TVar>, Vec<TVar>) =
+            if reaches.is_empty() {
+                (flowing, Vec::new())
+            } else {
+                flowing.into_iter().partition(|v| {
+                    !reaches.contains(&v.cell_addr()) || self.constrains_by_siblings(v)
+                })
+            };
         // what a choice still held will decide is not known yet: it, and
         // whatever it reaches, waits with the choice
         let mut waiting = Cells::new();
@@ -5897,50 +5953,26 @@ impl Solving {
             };
             self.select_waiting(env, &mine, &|_, _| false)?;
         }
-        // CR claude for claude: [bug/low] A verdict depends on the order this loop fixes
-        // cells in, where a binding never holds a value and its uses decide its type.
-        // `{ let step = never(); step <- select step { s if s < -1 => s, _ => never() };
-        // let t = select step { 1 => { let tm = step; tm }, _ => false }; t }` is refused
-        // ("infinite type", at the first select), and with the arm written `1 => step`
-        // it is accepted: the block puts one cell between `step` and the select's
-        // result. A GRAPHIX_BOUNDS_DEBUG=cells trace shows the same order in both: the
-        // forced round fixes the result's cell first, to `bool`, with the undecided cell
-        // below it left open (`flowing` before `empty`); the cell between then takes
-        // `bool` as its holder's demand (`Solving::fixed`, the arm for no flows), and
-        // `step` is fixed last, to `i64`, by its comparison. With the cell between,
-        // `step` no longer fits what holds it; without it the trace shows no refusal,
-        // and the result stays `bool` though `step`, an `i64`, flows into it. Fix a cell
-        // after the open cells below it that their own uses decide, so the result is
-        // `[i64, bool]` either way, and pin both programs as accepted. Found by the
-        // nov30a soak's typemorph lane (block-wrap); which relation raises the refusal
-        // was not pinned down. (soak-nov30a-01)
-        // 2026-12-02 claude: Readdressed to eric: per triage guidance, changing
-        // `fix_round`'s fixing order or `fixed`'s `cell_above()` probing is high-risk
-        // without a dedicated design + soak pass. Traced the failure: in the non-forced
-        // round (`force = false`), `s < -1` fixes to `i64` first, then `select2` fixes
-        // to `bool` before `s` (in `empty`) is fixed, and fixing `s` immediately still
-        // forces `select1 -> step -> tm -> select2` via `cell_above()`. Both partitioning
-        // `flowing` + draining newly-demanded empty cells and deferring/skipping
-        // `cell_above()` probes regressed disjoint-bound refusals
-        // (`an_uncalled_function_s_parameter_at_two_disjoint_bounds_is_refused`,
-        // `undecided_binding_at_two_variables_of_disjoint_bounds_refused`) and occurs /
-        // `str::parse` fixtures. Options: (A) redesign `fix_round` + `fixed` so a
-        // downstream join cell's sibling lower bound never acts as an upper demand on an
-        // undecided feeder, and soak it; or (B) accept the order sensitivity until the
-        // next solver cleanup. Recommend (A) in a dedicated soaked change.
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q10.1a): fix solver
-        // `fix_round`/`fixed` order sensitivity in a dedicated soaked pass.
         let mut fixed = false;
-        for v in flowing.into_iter().chain(empty) {
-            let mine = fixes(&v, min);
-            let now = force || (self.fixable(&held, &v, min) && !waiting.has(&v));
-            if mine && now {
-                self.fix(env, &v)?;
-                fixed = true;
-                if !matches!(v.binding(), Some(Type::Bottom)) {
-                    self.unread(&v)?
+        let fix_pass = |s: &mut Self, cells: Vec<TVar>| -> Result<bool> {
+            let mut any = false;
+            for v in cells {
+                let mine = fixes(&v, min);
+                let now = force || (s.fixable(&held, &v, min) && !waiting.has(&v));
+                if mine && now {
+                    s.fix(env, &v)?;
+                    any = true;
+                    if !matches!(v.binding(), Some(Type::Bottom)) {
+                        s.unread(&v)?
+                    }
                 }
             }
+            Ok(any)
+        };
+        fixed |= fix_pass(self, ready_flowing)?;
+        fixed |= fix_pass(self, empty)?;
+        if !fixed && (force || !last) {
+            fixed |= fix_pass(self, deferred_flowing)?;
         }
         if force && let Some((a, b, _)) = self.held.iter().find(|h| !h.2) {
             bail!(
@@ -6486,6 +6518,36 @@ impl Solving {
         self.compared.push(Comparison { a, b, ordered, made })
     }
 
+    /// Whether a sibling flowing into `v` constrains another cell flowing into `v`:
+    /// a generic call's copied formal (`copied`), a single-type cell (`Singleton`),
+    /// or a comparison's join cell (`Ordered` / `Discernible` with both compared
+    /// operands in its lower bounds). Any other cell is a join whose sibling lower
+    /// bounds never narrow its other feeders.
+    fn constrains_by_siblings(&self, v: &TVar) -> bool {
+        if copied(v) || singleton(v) {
+            return true;
+        }
+        if !v
+            .cell_above()
+            .iter()
+            .any(|b| matches!(b, Type::Bound(Bound::Ordered | Bound::Discernible)))
+        {
+            return false;
+        }
+        let lowers = v.cell_lower();
+        let fed = feeders(v);
+        let matches_type = |l: &Type, t: &Type| {
+            let l = shallow(l);
+            one_node(&l, t) || union_identical(&l, t)
+        };
+        let has = |t: &Type| {
+            let t = shallow(t);
+            lowers.iter().any(|l| matches_type(l, &t))
+                || fed.iter().any(|f| matches_type(&Type::TVar(f.clone()), &t))
+        };
+        self.compared.iter().any(|c| has(&c.a) && has(&c.b))
+    }
+
     fn fixed(
         &mut self,
         env: &Env,
@@ -6539,7 +6601,31 @@ impl Solving {
                 let mut written: SmallVec<[Type; 4]> = SmallVec::new();
                 // the variables of a definition it is demanded as
                 let mut variables: SmallVec<[TVar; 2]> = SmallVec::new();
-                for u in v.cell_above() {
+                // walk through downstream join cells rather than forcing them
+                // to fix at sibling lower bounds: only their own upper bounds
+                // (or constraining cells they flow into) demand a type of `v`
+                let mut unread_above = false;
+                let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
+                seen_above.insert(v.cell_addr());
+                let mut above_work: SmallVec<[Type; 4]> =
+                    v.cell_above().into_iter().collect();
+                let mut idx = 0;
+                while idx < above_work.len() {
+                    let u = above_work[idx].clone();
+                    idx += 1;
+                    if let Type::TVar(c) = &u
+                        && !c.is_rigid()
+                        && !quantified(c)
+                        && !self.constrains_by_siblings(c)
+                    {
+                        if seen_above.insert(c.cell_addr()) {
+                            if !unread_above && self.unread(c).is_err() && !decided(c) {
+                                unread_above = true;
+                            }
+                            above_work.extend(c.cell_above());
+                        }
+                        continue;
+                    }
                     let held = match &u {
                         Type::TVar(c) => {
                             if copied(c) {
@@ -6614,7 +6700,8 @@ impl Solving {
                 // (an element read, a select's arms): fixed at what the use
                 // demands, the use would be given a value the check never
                 // passed down it
-                let unread = (copied(v) || !made) && uses(v).iter().any(|(_, met)| !met);
+                let unread = (copied(v) || !made)
+                    && (unread_above || uses(v).iter().any(|(_, met)| !met));
                 let t = match unread {
                     true => Type::Bottom,
                     false => t,
