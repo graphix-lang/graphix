@@ -25,7 +25,8 @@ use crate::{
     shared_map::SharedMap,
     stack::ensure_sufficient,
     typ::{
-        Brief, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, Type, UnresolvableRef,
+        Brief, CoreTrait, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, Type,
+        UnresolvableRef,
         bounds::{self, Keeps},
         tvar::{ForeignWrite, InTask, Level, OwnWrites, TaskId, new_task, settled_note},
     },
@@ -2652,6 +2653,15 @@ impl Update for Module {
             ctx.rt.store_release(&reload_var);
         }
         self.sig_decls.unregister(&mut ctx.env);
+        if self.sig_decls.impls.iter().any(|im| CoreTrait::of_id(im.trait_id).is_some()) {
+            super::coretraits::drop_sites(ctx, |env, of, id| {
+                self.sig_decls
+                    .impls
+                    .iter()
+                    .any(|im| CoreTrait::of_id(im.trait_id) == Some(of))
+                    && !env.implements(of, id)
+            });
+        }
         let SigDecls { traits, impls } = &self.sig_decls;
         let methods = impls.iter().flat_map(|im| im.methods.iter());
         for (_, id) in self.sig_binds.iter().chain(methods) {

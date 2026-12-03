@@ -31,9 +31,15 @@ use std::{
     hash::{Hash, Hasher},
     iter, mem,
     ops::{ControlFlow, Deref, DerefMut},
-    sync::{self, LazyLock, OnceLock, Weak},
+    sync::{
+        self, LazyLock, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
 };
 use triomphe::Arc;
+
+static CORE_SCOPE: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["core"]));
+static ERRCHAIN_NAME: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["ErrChain"]));
 
 pub mod bounds;
 mod cast;
@@ -967,21 +973,7 @@ pub fn registered_native(scope: &ModPath, name: &str, native: &NativeTrait) -> b
 
 /// Where a declaration is written, the same in every process: its source
 /// and position, and a source named by its text alone (a REPL input, an
-/// embedded program) by the text too.
-// CR claude for claude: [bug/medium] For an Unspecified or Program origin the place is
-// the text's hash and the position, not the origin's `load`. So a type a block or body
-// declares in a REPL input has the same `AbstractId` as one an earlier input with the
-// same text declared. Entering one line twice with `impl Eq for C` in a block is
-// refused, `conflicting implementation: Eq is already implemented for C`, while the
-// first input lives: the shell keeps the previous output through the next compile and a
-// `let` input for the session. `GXHandle::compile` of one text twice is refused the
-// same way. The origin's scope tag already includes its load (`Origin::loaded`). Adding
-// `ori.load` to the place here would give each input its own types, as it has its own
-// scopes. probe: design/review-2026-11-16/repro/x-leaks-repl-same-line-conflict.sh
-// (x-leaks-02)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.2a): include `ori.load` in
-// `AbstractId`'s place for `Program`/`Unspecified` origins so repeated REPL lines get
-// distinct types.
+/// embedded program) by its load and text too.
 pub fn declaration_place(ori: &Origin, pos: SourcePosition) -> CompactString {
     match &ori.source {
         Source::File(_) | Source::Vfs(_) | Source::Netidx(_) => {
@@ -989,7 +981,7 @@ pub fn declaration_place(ori: &Origin, pos: SourcePosition) -> CompactString {
         }
         Source::Program | Source::Unspecified => {
             let (_, text) = abstract_uuid(&ori.text).as_u64_pair();
-            format_compact!("{}:{text:x}:{pos}", ori.source)
+            format_compact!("{}:{}:{text:x}:{pos}", ori.source, ori.load)
         }
     }
 }
@@ -998,15 +990,21 @@ pub fn declaration_place(ori: &Origin, pos: SourcePosition) -> CompactString {
 enum NamedBy {
     /// A declaration: the name stays.
     Declaration,
-    /// So many live loads of a dynamic module, each its own type's
-    /// ([`AbstractId::in_load`]): the name goes with the last.
-    Loads(u32),
+    /// So many live loads or ephemeral blocks, each its own type's
+    /// ([`AbstractId::in_load`]): the name goes with the last, and `base`
+    /// (for dynamic module own types) is the load-independent id used to
+    /// order values deterministically.
+    Loads { count: u32, base: Option<AbstractId> },
 }
 
 /// The names of the abstract types minted in this process, for
 /// diagnostics (`Type::Abstract` carries only the id).
 static ABSTRACT_NAMES: LazyLock<Mutex<IntMap<AbstractId, (ArcStr, NamedBy)>>> =
     LazyLock::new(|| Mutex::new(IntMap::default()));
+
+/// Number of live load-private entries in [`ABSTRACT_NAMES`], allowing
+/// [`AbstractId::load_base_id`] to skip locking when none are active.
+static LOAD_BASES_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 impl AbstractId {
     fn of_unnamed(scope: &ModPath, name: &str) -> Self {
@@ -1068,17 +1066,6 @@ impl AbstractId {
     /// This id, of a type `name` that the load `key` of a dynamic
     /// module's source declares and its interface does not: each load's
     /// type is its own ([`crate::env::LoadToken`]).
-    // CR claude for claude: [bug/medium] A load's own type takes an id hashed from its
-    // base id and the load's key, and values of different abstract types order by id,
-    // so the order among the types one source declares changes with the load's number:
-    // the same text, reloaded unchanged, sorts `[C(1), D(1), E(1), F(1)]` a different
-    // way at most loads, and each slot of a module in a collection its own way. Order
-    // the own types of one load by their base ids (carry the base id beside the load in
-    // what the value's ordering reads). probe:
-    // design/review-2026-11-16/repro/x-dyn-modules-own-type-order.gx (x-dyn-modules-07)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.5a): order own dynamic
-    // abstract types deterministically by `(base_id, id)` on `GxAbstract` so sort order
-    // stays consistent across reloads and collection slots.
     pub(crate) fn in_load(self, key: &str) -> Self {
         let (_, lo) = abstract_uuid(&format_compact!("{:x}@{key}", self.0)).as_u64_pair();
         AbstractId(lo)
@@ -1088,7 +1075,12 @@ impl AbstractId {
     /// and by a restored definition, which mints nothing.
     pub(crate) fn named(self, name: &str) -> Self {
         match ABSTRACT_NAMES.lock().entry(self) {
-            Entry::Occupied(mut e) => e.get_mut().1 = NamedBy::Declaration,
+            Entry::Occupied(mut e) => {
+                if matches!(e.get().1, NamedBy::Loads { base: Some(_), .. }) {
+                    LOAD_BASES_ACTIVE.fetch_sub(1, AtomicOrdering::Relaxed);
+                }
+                e.get_mut().1 = NamedBy::Declaration;
+            }
             Entry::Vacant(e) => {
                 e.insert((ArcStr::from(name), NamedBy::Declaration));
             }
@@ -1096,17 +1088,24 @@ impl AbstractId {
         self
     }
 
-    /// Record `name` for this id, a load's own type, while the load
-    /// lives ([`Self::load_gone`]).
-    pub(crate) fn named_by_load(self, name: &str) {
+    /// Record `name` and (for dynamic module own types) its load-independent
+    /// `base` id while the load or ephemeral block lives ([`Self::load_gone`]).
+    pub(crate) fn named_by_load(self, name: &str, base: Option<AbstractId>) {
         match ABSTRACT_NAMES.lock().entry(self) {
             Entry::Occupied(mut e) => {
-                if let NamedBy::Loads(n) = &mut e.get_mut().1 {
-                    *n += 1
+                if let NamedBy::Loads { count, base: slot } = &mut e.get_mut().1 {
+                    *count += 1;
+                    if slot.is_none() && base.is_some() {
+                        *slot = base;
+                        LOAD_BASES_ACTIVE.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                 }
             }
             Entry::Vacant(e) => {
-                e.insert((ArcStr::from(name), NamedBy::Loads(1)));
+                if base.is_some() {
+                    LOAD_BASES_ACTIVE.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                e.insert((ArcStr::from(name), NamedBy::Loads { count: 1, base }));
             }
         }
     }
@@ -1114,13 +1113,35 @@ impl AbstractId {
     /// A load that named this id ([`Self::named_by_load`]) is gone.
     pub(crate) fn load_gone(self) {
         if let Entry::Occupied(mut e) = ABSTRACT_NAMES.lock().entry(self)
-            && let NamedBy::Loads(n) = &mut e.get_mut().1
+            && let NamedBy::Loads { count, base } = &mut e.get_mut().1
         {
-            *n -= 1;
-            if *n == 0 {
+            *count -= 1;
+            if *count == 0 {
+                let had_base = base.is_some();
                 e.remove();
+                if had_base {
+                    LOAD_BASES_ACTIVE.fetch_sub(1, AtomicOrdering::Relaxed);
+                }
             }
         }
+    }
+
+    /// The load-independent base id if this id is a live load-private
+    /// dynamic abstract type.
+    pub(crate) fn load_base_id(self) -> Option<Self> {
+        if LOAD_BASES_ACTIVE.load(AtomicOrdering::Relaxed) == 0 {
+            return None;
+        }
+        match ABSTRACT_NAMES.lock().get(&self) {
+            Some((_, NamedBy::Loads { base: Some(base), .. })) => Some(*base),
+            _ => None,
+        }
+    }
+
+    /// The load-independent base id for deterministic ordering of values
+    /// across dynamic module reloads (`self` for non-load-private types).
+    pub fn base_id(self) -> Self {
+        self.load_base_id().unwrap_or(self)
     }
 
     /// The core type `Transparent<'a>`, which JSON and TOML write bare.
@@ -1824,13 +1845,25 @@ impl TypeRef {
     }
 
     pub(crate) fn resolve_pure(&self, env: &Env) -> Option<sync::Arc<ResolvedRef>> {
-        env.resolve_type_name(&self.scope, &self.name)
+        let found = env
+            .resolve_type_name(&self.scope, &self.name)
             .map(|hit| match hit {
                 Some(crate::env::TypeName::Def(def)) => Some(def),
                 Some(crate::env::TypeName::Trait(_)) | None => None,
             })
             .ok()
-            .flatten()
+            .flatten();
+        if found.is_some() {
+            return found;
+        }
+        if self.pos.is_none()
+            && self.ori.is_none()
+            && self.scope == *CORE_SCOPE
+            && self.name == *ERRCHAIN_NAME
+        {
+            return env.core_errchain_def();
+        }
+        None
     }
 
     /// Why the name does not resolve, when that is a mistake in the path
@@ -3901,27 +3934,9 @@ impl Type {
 
     /// Core's `ErrChain<payload>`.
     pub fn err_chain(payload: Type) -> Type {
-        static CORE: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["core"]));
-        static NAME: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["ErrChain"]));
-        // CR claude for claude: [bug/medium] This reference is resolved by name in
-        // whatever env expands it, and a dynamic module's body compiled under
-        // `Env::imported_view` has an empty `/core` unless its sig imports it. A body
-        // that uses only syntax (`catch(e) select e.0.error { .. }; (x +? 1)?`) fails
-        // to load with `undefined type ErrChain in core`, a name it never wrote;
-        // `catch(e) "[e]"` loads, and so does the same body once the sig says `use
-        // core::ErrChain;`. design/module_system.md says operators and syntax need no
-        // import. Either every view keeps core's `ErrChain` and the types it names, as
-        // a sig's traits are granted, or this ref carries core's definition in its cell
-        // and `Env::is_core_errchain` compares against that instead of the view's
-        // `/core`. probe: design/review-2026-11-16/repro/t-typ-mod-errchain-sandbox.gx
-        // (t-typ-mod-03)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.3a): carry core's
-        // `ErrChain` definition on the syntax ref (or grant it to every view) so
-        // `catch`/`?` syntax always works in sandboxed dynamic modules without
-        // importing `core`.
         Type::Ref(Arc::new(TypeRef::synthetic(
-            CORE.clone(),
-            NAME.clone(),
+            CORE_SCOPE.clone(),
+            ERRCHAIN_NAME.clone(),
             Arc::from_iter([payload]),
         )))
     }

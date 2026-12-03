@@ -115,7 +115,7 @@ pub(crate) struct EphemeralAbstract {
 
 impl EphemeralAbstract {
     fn new(id: AbstractId, name: &str, owner: AbstractOwner) -> Arc<Self> {
-        id.named_by_load(name);
+        id.named_by_load(name, None);
         let eph =
             Arc::new(Self { id, owners: RwLock::new(SmallVec::from_iter([owner])) });
         if let Some(arena) = crate::typ::tvar::current_arena() {
@@ -708,23 +708,108 @@ struct TypeDefSite {
     ori: Arc<Origin>,
 }
 
-// CR claude for claude: [bug/medium] A sig type whose representation names a type the
-// body declares for itself (`type C = Abstract<i64>; type T = Abstract<C>` under `sig {
-// type T; .. }`) is refused at every reload, the same text included: C is a new type
-// each load, so T's representation changed. This message prints the old representation,
-// which reads exactly as the new one (`T is already defined as Abstract<C>`), and names
-// no remedy; declaring `type C;` in the sig lifts it. Say that the representation names
-// a type of the previous load and to declare it in the sig, or rule that such a type is
-// the interface's. probe:
-// design/review-2026-11-16/repro/x-dyn-modules-sig-type-private-rep-reload.gx
-// (x-dyn-modules-08)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.4a): improve the reload diagnostic
-// to explain that the representation names a private type from the previous load and
-// advise declaring it in the `sig`.
-fn rep_changed(name: &str, old: &Type) -> String {
-    format!(
-        "{name} is already defined as Abstract<{old}>: a value of it may still be \
-         held, so its representation cannot change"
+fn collect_prev_load_privates(
+    env: &Env,
+    t: &Type,
+    seen: &mut AddrSet,
+    seen_defs: &mut AHashSet<usize>,
+    out: &mut Vec<ArcStr>,
+) {
+    crate::stack::ensure_sufficient(|| {
+        if let Some(id) = t.shared_identity()
+            && !seen.insert(id)
+        {
+            return;
+        }
+        match t {
+            Type::Abstract { id, params } => {
+                if id.load_base_id().is_some()
+                    && !env.lexical.load.own.as_ref().is_some_and(|l| l.owns_type(*id))
+                {
+                    let name = env
+                        .abstract_reps
+                        .get(id)
+                        .map(|r| r.name.clone())
+                        .or_else(|| id.name())
+                        .unwrap_or_else(|| arcstr::literal!("?"));
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                for p in params.iter() {
+                    collect_prev_load_privates(env, p, seen, seen_defs, out);
+                }
+            }
+            Type::Ref(tr) => {
+                if let Some(def) = tr.resolve_peek(env)
+                    && seen_defs.insert(def.def_key())
+                {
+                    match def.bindings(&tr.params) {
+                        Some(known) => collect_prev_load_privates(
+                            env,
+                            &def.typ().replace_tvars(&known),
+                            seen,
+                            seen_defs,
+                            out,
+                        ),
+                        None => collect_prev_load_privates(
+                            env,
+                            def.typ(),
+                            seen,
+                            seen_defs,
+                            out,
+                        ),
+                    }
+                }
+                for p in tr.params.iter() {
+                    collect_prev_load_privates(env, p, seen, seen_defs, out);
+                }
+            }
+            Type::TVar(tv) => {
+                if let Some(b) = tv.binding() {
+                    collect_prev_load_privates(env, &b, seen, seen_defs, out);
+                }
+            }
+            other => other.for_each_child(&mut |c| {
+                collect_prev_load_privates(env, c, seen, seen_defs, out)
+            }),
+        }
+    })
+}
+
+fn rep_changed(env: &Env, name: &str, old: &Type) -> CompactString {
+    let mut privs: LPooled<Vec<ArcStr>> = LPooled::take();
+    collect_prev_load_privates(
+        env,
+        old,
+        &mut LPooled::take(),
+        &mut LPooled::take(),
+        &mut privs,
+    );
+    if privs.is_empty() {
+        return format_compact!(
+            "{name} is already defined as Abstract<{old}>: a value of it may still be \
+             held, so its representation cannot change"
+        );
+    }
+    let mut names: LPooled<String> = LPooled::take();
+    for (i, p) in privs.iter().enumerate() {
+        if i > 0 {
+            names.push_str(", ");
+        }
+        names.push('`');
+        names.push_str(p);
+        names.push('`');
+    }
+    let (noun, decl) = match &privs[..] {
+        [one] => ("type", format_compact!("`type {one};`")),
+        _ => ("types", CompactString::const_new("them")),
+    };
+    format_compact!(
+        "{name} is already defined as Abstract<{old}>: a value of it may still be held, \
+         so its representation cannot change; its representation names private {noun} \
+         {names} from the previous load (each load creates a distinct type): declare \
+         {decl} in the `sig` to share across reloads"
     )
 }
 
@@ -1310,13 +1395,18 @@ impl LoadToken {
                 && !(b.scope == *scope && b.interface.iter().any(|n| n.as_str() == name))
         });
         let Some(b) = owner else { return (id, false) };
-        let id = id.in_load(&b.key);
+        let base = id;
+        let id = base.in_load(&b.key);
         let mut st = b.state.write();
         if !st.types.contains(&id) {
             st.types.push(id);
-            id.named_by_load(name);
+            id.named_by_load(name, Some(base));
         }
         (id, true)
+    }
+
+    pub(crate) fn owns_type(&self, id: AbstractId) -> bool {
+        self.state.read().types.contains(&id)
     }
 
     /// Retire this load, forget its private abstract type names and import
@@ -1461,6 +1551,16 @@ impl Arenas {
     }
 }
 
+/// Core's `ErrChain` definition and the typedefs its body names (`Ori`,
+/// `Source`, `Pos`), kept reachable for `catch`/`?` syntax even in
+/// sandboxed views (`Env::imported_view`) that do not import `core`.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct CoreErrChain {
+    def: std::sync::Arc<ResolvedRef>,
+    _named: Vec<std::sync::Arc<ResolvedRef>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Env {
     /// The arenas of the epochs whose types this env holds.
@@ -1528,6 +1628,9 @@ pub struct Env {
     /// ([`Self::record_warnings`]).
     #[doc(hidden)]
     pub recorded: Arc<WarningRecord>,
+    /// Core's `ErrChain` snapshot for sandboxed views whose `/core` was pruned.
+    #[doc(hidden)]
+    pub core_errchain: Option<Arc<CoreErrChain>>,
 }
 
 impl Env {
@@ -1575,6 +1678,7 @@ impl Env {
             unsettled: self.unsettled.clone(),
             hidden_impls: self.hidden_impls.clone(),
             recorded: self.recorded.clone(),
+            core_errchain: self.core_errchain.clone(),
         }
     }
 
@@ -1602,7 +1706,11 @@ impl Env {
             unsettled: _,
             hidden_impls: _,
             recorded: _,
+            core_errchain,
         } = fork;
+        if self.core_errchain.is_none() {
+            self.core_errchain = core_errchain;
+        }
         self.by_id.join(by_id);
         self.byref_chain.join(byref_chain);
         self.names.join(names);
@@ -1900,6 +2008,8 @@ impl Env {
         };
         let kept = |k: &ModPath| whole(k) || names.contains_key(k);
         let mut t = self.clone();
+        t.core_errchain =
+            self.capture_core_errchain().or_else(|| self.core_errchain.clone());
         t.lexical.modules = retain_set(&self.lexical.modules, whole);
         t.lexical.binds = retain(&self.lexical.binds, |k, _| kept(k));
         t.lexical.typedefs = retain(&self.lexical.typedefs, |k, _| kept(k));
@@ -2391,11 +2501,38 @@ impl Env {
         })
     }
 
+    /// Snapshot core's `ErrChain` definition and the typedefs its body names
+    /// so sandboxed views can expand synthetic `ErrChain` refs without
+    /// importing `core`.
+    pub(crate) fn capture_core_errchain(&self) -> Option<Arc<CoreErrChain>> {
+        static CORE: std::sync::LazyLock<ModPath> =
+            std::sync::LazyLock::new(|| ModPath::from(["core"]));
+        let td = self.lexical.typedefs.get(&*CORE)?.get("ErrChain")?;
+        let mut seen: LPooled<AddrSet> = LPooled::take();
+        td.def.typ().seed_refs_seen(self, &mut seen);
+        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
+            LPooled::take();
+        td.def.typ().named_defs(&mut cells, &mut defs);
+        defs.insert(td.def.def_key(), td.def.clone());
+        let _named = defs.drain().map(|(_, d)| d).collect();
+        Some(Arc::new(CoreErrChain { def: td.def.clone(), _named }))
+    }
+
+    pub(crate) fn core_errchain_def(&self) -> Option<std::sync::Arc<ResolvedRef>> {
+        self.core_errchain.as_ref().map(|c| c.def.clone())
+    }
+
     /// Whether `r` is core's `ErrChain`, under whatever name it was
     /// reached.
     pub(crate) fn is_core_errchain(&self, r: &ResolvedRef) -> bool {
         static CORE: std::sync::LazyLock<ModPath> =
             std::sync::LazyLock::new(|| ModPath::from(["core"]));
+        if let Some(c) = &self.core_errchain
+            && c.def.def_key() == r.def_key()
+        {
+            return true;
+        }
         if r.canonical_scope() != &*CORE {
             return false;
         }
@@ -3363,7 +3500,8 @@ impl Env {
     /// Install one explicit import at `scope`. A name is declared once
     /// in a list: a second import of it, the same thing again included,
     /// a type the list declares, and a declaration the scope holds
-    /// already are refused, unless `replace`.
+    /// already are refused, unless `replace`, which shadows any earlier
+    /// import or declaration of `key` in `scope`.
     pub fn import(
         &mut self,
         scope: &ModPath,
@@ -3372,25 +3510,25 @@ impl Env {
         replace: bool,
     ) -> Result<()> {
         self.displace_names(scope);
-        // CR claude for claude: [bug/medium] With `replace` (the REPL's
-        // CFlag::ReplaceImports), a `use` of a name this scope already declares is
-        // installed but never found, because a level's declaration wins over its
-        // imports. In the REPL, `let map = 5` then `use array::map` is accepted and
-        // `map` stays 5. After `let f = ..`, `use m::f` silently keeps calling the old
-        // f. `type T = i64` then `use str::Escape as T` leaves T as i64. A script
-        // refuses the same `use` ('already defined in this scope'), and the flag's doc
-        // says a colliding use shadows. Decide one of two fixes. Either refuse as a
-        // script does (test `declares` whether or not `replace` is set, so `replace`
-        // only lets an import replace an import), or make the later `use` win by taking
-        // the declared name out of the scope's lexical maps for later lookups (earlier
-        // inputs hold their bindings by id). Fix the CFlag::ReplaceImports doc either
-        // way. probe: design/review-2026-11-16/repro/x-repl-use-after-let.sh
-        // (x-repl-02)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.1a): make a later REPL
-        // `use` shadow an earlier declared `let`/`type` by removing the declared name
-        // from the scope's lexical maps for later lookups (updating
-        // `CFlag::ReplaceImports` doc as needed).
-        if !replace {
+        if replace {
+            if let Some(binds) = self.lexical.binds.get_mut_cow(scope) {
+                binds.remove_cow(key);
+            }
+            if let Some(defs) = self.lexical.typedefs.get_mut_cow(scope) {
+                defs.remove_cow(key);
+            }
+            if let Some(traits) = self.lexical.traits.get_mut_cow(scope) {
+                traits.remove_cow(key);
+            }
+            if let Some(bn) = self.lexical.block_names.get_mut_cow(scope)
+                && bn.names.get(key).is_some()
+            {
+                Arc::make_mut(bn).names.remove_cow(key);
+            }
+            if !self.is_package_at(scope, key) && self.import_target_is_module(&entry) {
+                self.lexical.modules.remove_cow(&ModPath(scope.0.append(key)));
+            }
+        } else {
             if let Some(e) = self.names.get(scope).and_then(|sn| sn.imports.get(key)) {
                 let told = match e.scope == entry.scope && e.name == entry.name {
                     true => format_compact!(
@@ -3698,6 +3836,18 @@ impl Env {
             || self.lexical.traits.get(level).is_some_and(|v| v.get(name).is_some())
     }
 
+    fn import_target_is_module(&self, e: &ImportEntry) -> bool {
+        let check = |lvl: &str| {
+            !(e.keyword_anchored && self.is_package_at(lvl, &e.name))
+                && self.module_at(lvl, &e.name).is_some()
+        };
+        if e.keyword_anchored {
+            chain_levels(&e.scope).any(check)
+        } else {
+            check(&e.scope)
+        }
+    }
+
     /// True iff an import target currently names something (any
     /// kind), following the chain rule for keyword-anchored entries.
     pub fn import_target_exists(&self, e: &ImportEntry) -> bool {
@@ -3944,7 +4094,7 @@ impl Env {
                 deferred = Some(old);
             } else if !self.rep_unchanged(&old, &params, rep) {
                 self.undeftype(scope, name);
-                bail!("{}", rep_changed(name, &old.rep))
+                bail!("{}", rep_changed(self, name, &old.rep))
             }
         }
         let mut inserted_rep = None;
@@ -4013,6 +4163,12 @@ impl Env {
                         || self.lexical.input.is_none())
                 {
                     id.named(name);
+                }
+                if name == "ErrChain"
+                    && *scope == ModPath::from(["core"])
+                    && self.core_errchain.is_none()
+                {
+                    self.core_errchain = self.capture_core_errchain();
                 }
                 if let Some(td) = ide_td {
                     self.with_ide(|ide| {
@@ -4129,7 +4285,7 @@ impl Env {
         let mut unresolved = Vec::new();
         let _ = rep.unresolved_names(self, &mut unresolved);
         if unresolved.is_empty() && !self.rep_unchanged(old, td.def.params(), rep) {
-            bail!("{}", rep_changed(name, &old.rep))
+            bail!("{}", rep_changed(self, name, &old.rep))
         }
         Ok(())
     }
@@ -4439,7 +4595,11 @@ impl Env {
             unsettled: _,
             hidden_impls: _,
             recorded: _,
+            core_errchain,
         } = self;
+        if under(&ModPath::from(["core"])) {
+            *core_errchain = None;
+        }
         names.retain(|s, _| !under(s));
         let binds: LPooled<Vec<BindId>> = by_id
             .into_iter()
@@ -5358,5 +5518,86 @@ mod test {
         let messages: Vec<_> =
             recorded.iter().map(|w| w.rsplit(": ").next().unwrap()).collect();
         assert_eq!(messages, ["first", "second"]);
+    }
+
+    #[test]
+    fn declaration_place_distinguishes_loads_for_program_and_unspecified() {
+        let pos = SourcePosition { line: 1, column: 5 };
+        let text = ArcStr::from("{ type C = Abstract<i64>; C(1) }");
+        let u1 = Origin::new(None, Source::Unspecified, text.clone()).loaded(1);
+        let u2 = Origin::new(None, Source::Unspecified, text.clone()).loaded(2);
+        assert_ne!(
+            crate::typ::declaration_place(&u1, pos),
+            crate::typ::declaration_place(&u2, pos)
+        );
+        let p1 = Origin::new(None, Source::Program, text.clone()).loaded(1);
+        let p2 = Origin::new(None, Source::Program, text.clone()).loaded(2);
+        assert_ne!(
+            crate::typ::declaration_place(&p1, pos),
+            crate::typ::declaration_place(&p2, pos)
+        );
+        let f1 = Origin::new(None, Source::File(PathBuf::from("/a.gx")), text.clone())
+            .loaded(1);
+        let f2 = Origin::new(None, Source::File(PathBuf::from("/a.gx")), text).loaded(2);
+        assert_eq!(
+            crate::typ::declaration_place(&f1, pos),
+            crate::typ::declaration_place(&f2, pos)
+        );
+    }
+
+    #[test]
+    fn import_replace_shadows_earlier_declared_bind_and_typedef() {
+        let mut env = Env::default();
+        let m = ModPath::from(["m"]);
+        env.lexical.modules.insert_cow(m.clone());
+        let m_bind_id = at(&mut env, &m, "f");
+        let root = ModPath::root();
+        let root_bind_id = at(&mut env, &root, "f");
+        assert_ne!(root_bind_id, m_bind_id);
+        let entry = ImportEntry {
+            scope: m.clone(),
+            name: "f".into(),
+            keyword_anchored: false,
+            pos: SourcePosition::default(),
+            ori: Arc::new(Origin::default()),
+            name_at: SourcePosition::default(),
+            used: Default::default(),
+        };
+        assert!(env.import(&root, "f", entry.clone(), false).is_err());
+        env.import(&root, "f", entry, true).unwrap();
+        let (_, found) = env.lookup_bind(&root, &ModPath::from(["f"])).unwrap().unwrap();
+        assert_eq!(found.id, m_bind_id);
+    }
+
+    #[test]
+    fn imported_view_resolves_synthetic_errchain_without_core_import() {
+        let mut env = Env::default();
+        let core = ModPath::from(["core"]);
+        env.lexical.modules.insert_cow(core.clone());
+        let param = TVar::empty_named(ArcStr::from("a"));
+        let body = Type::Struct(Arc::from_iter([(
+            ArcStr::from("error"),
+            Type::TVar(param.clone()),
+            crate::expr::WrittenAt::default(),
+        )]));
+        env.deftype(
+            &core,
+            "ErrChain",
+            Arc::from_iter([(param, None)]),
+            &TypeDefBody::Alias(body),
+            true,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            Arc::new(Origin::default()),
+        )
+        .unwrap();
+        let m = ModPath::from(["m"]);
+        let view = env.imported_view(&m, None, []);
+        let chain = Type::err_chain(Type::Primitive(netidx_value::Typ::I64.into()));
+        let expanded = chain.lookup_ref(&view).unwrap();
+        assert!(matches!(expanded, Type::Struct(_)), "expected struct, got {expanded}");
+        let Type::Ref(tr) = &chain else { unreachable!() };
+        assert!(view.is_core_errchain(&tr.resolve_peek(&view).unwrap()));
     }
 }

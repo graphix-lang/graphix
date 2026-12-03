@@ -18920,3 +18920,129 @@ run!(
     "str::len((5, 6))",
     refused("type mismatch string does not contain (i64, i64)")
 );
+
+run!(
+    sandboxed_dynamic_module_catch_expands_errchain_without_core_import,
+    r##"{
+    let st = mod m dynamic {
+        sig { val f: fn(x: i64) -> i64 };
+        source r#"let f = |x: i64| -> i64 {
+            catch(e) select e.0.error {
+                `ArithError(_) => select e.0.ori.source { _ => select e.0.pos.line { _ => 0 } }
+            };
+            (x +? 1)?
+        }"#
+    };
+    select st { error as e => "[e]", null as _ => "[m::f(3)]" }
+}"##,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "4");
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_module_private_abstract_sort_order_stable_across_reloads,
+    r##"{
+    let src = r#"type C = Abstract<i64>; type D = Abstract<i64>; type E = Abstract<i64>; type F = Abstract<i64>; let xs: Array<[C, D, E, F]> = [C(1), D(1), E(1), F(1)]; let v = "[array::sort(xs)]""#;
+    let step = 0;
+    let st = mod foo dynamic {
+        sig { use core; use array; val v: string };
+        source step ~ src
+    };
+    let seen = [];
+    seen <- st ~ array::push(seen, foo::v);
+    step <- select array::len(seen) { n if n < 4 => n, _ => never() };
+    select array::len(seen) {
+        4 => seen[0]$ == seen[1]$ && seen[1]$ == seen[2]$ && seen[2]$ == seen[3]$,
+        _ => never()
+    }
+}"##,
+    is(Value::Bool(true));
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_module_sig_type_private_rep_reload_names_remedy,
+    r#"{
+    let src = "type C = Abstract<i64>; type T = Abstract<C>; let mk = |x| T(C(x)); let show = |t: T| t.0.0 + 1";
+    let step = 0;
+    let st = mod foo dynamic {
+        sig { type T; val mk: fn(x: i64) -> T; val show: fn(t: T) -> i64 };
+        source step ~ src
+    };
+    step <- select st { null as _ => 1, error as _ => never() };
+    select st {
+        error as e => "[e]",
+        null as _ => never()
+    }
+}"#,
+    |v: Result<&Value>| matches!(
+        v,
+        Ok(Value::String(s))
+            if s.contains("private type `C` from the previous load")
+                && s.contains("declare `type C;` in the `sig`")
+    );
+    FuseExpect::Jit
+);
+
+async fn repl_repeated_line_with_block_abstract_impl_succeeds(
+    mode: graphix_package_core::testing::Mode,
+) -> Result<()> {
+    use arcstr::literal;
+    use graphix_package_core::testing::{TestCtx, config, next_update};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags()),
+    )
+    .await?;
+    let line = literal!(
+        "{ type C = Abstract<i64>; impl Eq for C { let eq = |a, b| a.0 == b.0 }; C(1) == C(1) }"
+    );
+    let r1 = ctx.rt.compile(line.clone()).await?;
+    assert_eq!(next_update(&ctx.rt, &mut rx, r1.exprs[0].id).await?, Value::Bool(true));
+    let r2 = ctx.rt.compile(line).await?;
+    assert_eq!(next_update(&ctx.rt, &mut rx, r2.exprs[0].id).await?, Value::Bool(true));
+    let let_line = literal!(
+        "let a = { type C = Abstract<i64>; impl Eq for C { let eq = |a, b| a.0 == b.0 }; C(1) == C(1) }"
+    );
+    let _l1 = ctx.rt.compile(let_line.clone()).await?;
+    let _l2 = ctx.rt.compile(let_line).await?;
+    let r3 = ctx.rt.compile(literal!("a")).await?;
+    assert_eq!(next_update(&ctx.rt, &mut rx, r3.exprs[0].id).await?, Value::Bool(true));
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(repl_repeated_line_with_block_abstract_impl_succeeds);
+
+async fn replace_imports_shadows_earlier_let_and_typedef(
+    mode: graphix_package_core::testing::Mode,
+) -> Result<()> {
+    use arcstr::literal;
+    use graphix_compiler::CFlag;
+    use graphix_package_core::testing::{TestCtx, config, next_update};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags() | CFlag::ReplaceImports),
+    )
+    .await?;
+    let _a = ctx.rt.compile(literal!("let map = 5")).await?;
+    let _b = ctx.rt.compile(literal!("use array::map")).await?;
+    let r = ctx.rt.compile(literal!("map([1, 2], |x| x + 1)")).await?;
+    assert_eq!(
+        next_update(&ctx.rt, &mut rx, r.exprs[0].id).await?.to_string(),
+        "[i64:2, i64:3]"
+    );
+    let _c = ctx.rt.compile(literal!("type T = i64")).await?;
+    let _d = ctx.rt.compile(literal!("use str::Escape as T")).await?;
+    assert!(ctx.rt.compile(literal!("let bad: T = 3")).await.is_err());
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(replace_imports_shadows_earlier_let_and_typedef);

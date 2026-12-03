@@ -4128,6 +4128,7 @@ fn compile_top(
     let input = Input::enter();
     let top_id = spec.id;
     ctx.open_compile_frame(top_id);
+    ctx.release_references();
     ctx.env.sweep_names();
     let saved = Saved::take(ctx);
     ctx.env.arenas.hold(input.arena());

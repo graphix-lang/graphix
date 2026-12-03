@@ -2457,4 +2457,87 @@ mod decode_tests {
         });
         assert!(matches!(res, Err(PackError::TooBig)), "{res:?}");
     }
+
+    #[test]
+    fn errchain_survives_env_decode() {
+        use crate::{
+            SourcePosition,
+            env::Env,
+            expr::{ModPath, Origin, TypeDefBody, WrittenAt},
+            typ::bounds,
+        };
+        let mut env = Env::default();
+        let core = ModPath::from(["core"]);
+        env.lexical.modules.insert_cow(core.clone());
+        let param = TVar::empty_named(literal!("a"));
+        let body = Type::Struct(Arc::from_iter([
+            (
+                literal!("cause"),
+                Type::Set(Arc::from_iter([
+                    Type::err_chain(Type::TVar(param.clone())),
+                    Type::Primitive(netidx_value::Typ::Null.into()),
+                ])),
+                WrittenAt::default(),
+            ),
+            (literal!("error"), Type::TVar(param.clone()), WrittenAt::default()),
+        ]));
+        env.deftype(
+            &core,
+            "ErrChain",
+            Arc::from_iter([(param, None)]),
+            &TypeDefBody::Alias(body),
+            true,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            Arc::new(Origin::default()),
+        )
+        .unwrap();
+        let a_var = TVar::empty_named(literal!("_a"));
+        a_var.cell().write().set_binding(Some(Type::Variant(
+            literal!("A"),
+            Arc::from_iter([]),
+            WrittenAt::default(),
+        )));
+        let chain_a = Type::err_chain(Type::TVar(a_var));
+        let _ = chain_a.lookup_ref(&env).unwrap();
+        let mut enc = ImageEncoder::new();
+        let mut buf = EncodeImage::with(&mut enc, || {
+            let mut buf = ImageBuf::with_capacity(0);
+            env.encode(&mut buf).unwrap();
+            chain_a.encode(&mut buf).unwrap();
+            buf
+        });
+        let body_len = buf.len();
+        let offsets = enc.finish(&mut buf);
+        let image = buf.freeze();
+        let mut dec = ImageDecoder::new(enc.counts(), image.clone(), offsets).unwrap();
+        let (back_env, back_a) = DecodeImage::with(&mut dec, || {
+            let mut slice = &image[..body_len];
+            let env = Env::decode(&mut slice).unwrap();
+            let a = Type::decode(&mut slice).unwrap();
+            (env, a)
+        });
+        let b_var = TVar::empty_named(literal!("_b"));
+        let chain_b = Type::err_chain(Type::TVar(b_var.clone()));
+        let _check = bounds::Check::begin();
+        let res = (|| -> anyhow::Result<()> {
+            bounds::with(|s| {
+                s.constrain(&back_env, &chain_b, &back_a)?;
+                s.constrain(
+                    &back_env,
+                    &Type::Variant(
+                        literal!("B"),
+                        Arc::from_iter([]),
+                        WrittenAt::default(),
+                    ),
+                    &Type::TVar(b_var),
+                )
+            })
+            .unwrap()?;
+            bounds::end(&back_env)
+        })();
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("`A does not contain `B"), "got: {err}");
+    }
 }

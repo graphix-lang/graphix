@@ -78,7 +78,8 @@ pub enum CFlag {
     /// Disable fusion: no kernels are built or spliced and the program
     /// runs purely through the node-walk.
     FusionDisabled,
-    /// REPL policy: a colliding `use` shadows instead of erroring.
+    /// REPL policy: a colliding `use` shadows earlier imports and scope
+    /// declarations (`let`, `type`, `trait`, `mod`) instead of erroring.
     ReplaceImports,
     /// Print each `seq`'s lowered machine to stdout as it is compiled
     /// (`graphix --expand`): the source position, then the program.

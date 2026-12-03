@@ -109,6 +109,10 @@ pub type ParamsKey = Arc<OnceLock<Arc<[u8]>>>;
 pub struct GxAbstract {
     #[doc(hidden)]
     pub id: AbstractId,
+    /// Load-independent base id used to order values deterministically
+    /// across reloads and collection slots (`id` for non-load-private types).
+    #[doc(hidden)]
+    pub base_id: AbstractId,
     /// The type's name, for rendering (`Counter(5)`); identity is `id`.
     #[doc(hidden)]
     pub name: ArcStr,
@@ -137,19 +141,20 @@ impl GxAbstract {
         params_key: ParamsKey,
         payload: Value,
     ) -> Self {
-        Self { id, name, params, payload, params_key }
+        Self { id, base_id: id.base_id(), name, params, payload, params_key }
     }
 
     /// Mint a new value with the same abstract type, type arguments, and
     /// cached regular-tree parameter key around `payload`.
     pub fn with_payload(&self, payload: Value) -> Value {
-        wrap_with_key(
-            self.id,
-            self.name.clone(),
-            self.params.clone(),
-            self.params_key.clone(),
+        WRAPPER.wrap(Self {
+            id: self.id,
+            base_id: self.base_id,
+            name: self.name.clone(),
+            params: self.params.clone(),
+            params_key: self.params_key.clone(),
             payload,
-        )
+        })
     }
 
     pub fn has_order_impl(&self) -> bool {
@@ -407,7 +412,7 @@ impl PartialOrd for GxAbstract {
 
 impl Ord for GxAbstract {
     fn cmp(&self, other: &Self) -> Ordering {
-        match self.id.cmp(&other.id) {
+        match (self.base_id, self.id).cmp(&(other.base_id, other.id)) {
             Ordering::Equal => {}
             o => return o,
         }
@@ -542,5 +547,47 @@ mod test {
         });
         let none = dispatch(|_, _| None);
         with_value_hooks(&none, || assert_eq!(hash_of(&boxed(1)), hash_of(&boxed(2))));
+    }
+
+    #[test]
+    fn load_private_abstracts_order_by_base_id_across_loads() {
+        let scope = crate::expr::ModPath::from(["foo"]);
+        let bases: Vec<(&str, AbstractId)> = ["C", "D", "E", "F"]
+            .into_iter()
+            .map(|n| (n, AbstractId::of(&scope, n)))
+            .collect();
+        let order_for = |key: &str| {
+            let mut ids = Vec::new();
+            let mut vals = Vec::new();
+            for &(name, base) in &bases {
+                let id = base.in_load(key);
+                id.named_by_load(name, Some(base));
+                ids.push(id);
+                vals.push(GxAbstract::new(
+                    id,
+                    ArcStr::from(name),
+                    Arc::from_iter([]),
+                    Value::I64(1),
+                ));
+            }
+            vals.sort();
+            let names: Vec<ArcStr> = vals.iter().map(|g| g.name.clone()).collect();
+            for id in ids {
+                id.load_gone();
+            }
+            (names, vals)
+        };
+        let (first, vals1) = order_for("load#1");
+        for k in ["load#2", "load#3", "load#4", "load#5"] {
+            let (names, _) = order_for(k);
+            assert_eq!(names, first, "order changed for {k}");
+        }
+        // Distinct loads of the same base type never compare Equal.
+        let (_, vals2) = order_for("load#2");
+        for (a, b) in vals1.iter().zip(vals2.iter()) {
+            assert_eq!(a.base_id, b.base_id);
+            assert_ne!(a.id, b.id);
+            assert_ne!(a.cmp(b), Ordering::Equal);
+        }
     }
 }

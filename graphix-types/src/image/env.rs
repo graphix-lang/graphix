@@ -502,6 +502,7 @@ impl Pack for Env {
             unsettled: _,
             hidden_impls: _,
             recorded: _,
+            core_errchain: _,
         } = self;
         lexical_len(lexical)
             + RelocatedMap((**by_id).clone()).encoded_len()
@@ -538,6 +539,7 @@ impl Pack for Env {
             unsettled: _,
             hidden_impls: _,
             recorded: _,
+            core_errchain: _,
         } = self;
         lexical_encode(lexical, buf)?;
         RelocatedMap((**by_id).clone()).encode(buf)?;
@@ -572,6 +574,7 @@ impl Pack for Env {
         if let Some(arena) = crate::typ::tvar::current_arena() {
             env.arenas.hold(&arena)
         }
+        env.core_errchain = env.capture_core_errchain();
         Ok(env)
     }
 }
