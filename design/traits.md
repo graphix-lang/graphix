@@ -520,10 +520,11 @@ declared result takes the union; `self` as data or as what a returned
 function returns is fine), an open cell yes
 (the tvar merge carries the conjunct) unless it is RIGID without the
 conjunct, a typedef by its expansion, anything else by
-`Env::find_impl` — abstract targets by id,
-other heads by unification against a fresh instantiation (head bounds
-discharge through the cells) then equivalence; a type with an open
-interior cell never matches. A trait on the right is contained only by
+`Env::find_impl` — abstract targets by id and parameters (shared with
+`Env::implements_type`, `casts_type`, `compared_rep`, and
+`reference_rep`), other heads by unification against a fresh
+instantiation (head bounds discharge through the cells) then equivalence;
+a type with an open interior cell never matches. A trait on the right is contained only by
 `Any` or itself. `settle` never picks a trait conjunct as a witness; a
 cell bounded by traits alone stays open. A bound's reference resolves
 once, like a typedef's: the seed walk at a definition's check

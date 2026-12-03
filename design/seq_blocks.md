@@ -339,8 +339,9 @@ snapshot reads is still read at the step's entry, a holder's part that
 tracks a variable included. A step's `let` a later step writes is known
 written at its binding (`SeqMachine::compile` finds the writes among
 every step's items, once for the machine), so it is one instance, as
-a written `let` is anywhere. A holder with a call part is one instance in
-its step: a call's result is no binding's. A `seqq` request's capture
+a written `let` is anywhere. A holder with a call part stays generic in
+its step just as outside (`SeqGuard` passes through
+`bind::defines_among`, `outside_among`, and `expr_value`). A `seqq` request's capture
 (`#seqqcap`, the dequeued request's snapshot of a variable, or the
 variable itself where a step writes it) is written by nothing either, so
 a capture of a generalized binding carries its scheme too: it is typed
@@ -1111,8 +1112,8 @@ keyword earns its keep as the surface in §2.
   live read, `SeqCapture::scheme`), read at the step's entry or the
   request's enqueue as ever; a step's
   `let` a later step writes is written at its binding (the machine walks
-  every step's items for writers); a holder with a call part is one
-  instance in the step.
+  every step's items for writers); a holder with a call part stays
+  generic in its step just as outside.
   A statement starts in the first cycle its predecessor's effect can
   be seen: the next step enters in the cycle its predecessor completes
   unless it reads or writes a variable a pending write targets, by the
