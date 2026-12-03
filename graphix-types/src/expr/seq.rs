@@ -389,16 +389,6 @@ const PC: &str = "#seqpc";
 /// request's snapshot of `v`, or `v` itself where a step writes it.
 const CAPTURE: &str = "#seqqcap";
 
-/// The prefix of the value a `seqq` queues for a variable its body reads,
-/// `let #seqqseed<id>_<n> = any(v, activation ~ v)`: the queue's one
-/// instance of `v`, which no step reads.
-const SEED: &str = "#seqqseed";
-
-/// Whether `name` is the value a `seqq` queues for a variable ([`SEED`]).
-pub fn is_request_seed(name: &str) -> bool {
-    numbered(name, SEED, &[2])
-}
-
 /// Whether `name` is the tuple a step's entry snapshot samples
 /// ([`ENTRY_INPUT`]).
 pub fn is_entry_input(name: &str) -> bool {
@@ -489,7 +479,7 @@ fn require_core(spec: &Expr, env: &Env, scope: &ModPath, kind: &SeqKind) -> Resu
     }
     let helpers: &[&str] = match kind {
         SeqKind::Plain => &["filter", "once", "uniq"],
-        SeqKind::Queued { .. } => &["filter", "once", "uniq", "hold", "queue"],
+        SeqKind::Queued { .. } => &["filter", "once", "uniq", "queue"],
         SeqKind::On | SeqKind::Fresh => return Ok(()),
     };
     for h in helpers {
@@ -1966,42 +1956,6 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
             args.push(expr.clone());
         }
     }
-    for (i, arg) in args.iter_mut().enumerate() {
-        let name = format_compact!("{SEED}{id}_{i}");
-        prelude.push(let_bind(
-            pos,
-            &name,
-            None,
-            ExprKind::Any {
-                args: Arc::from_iter([
-                    arg.clone(),
-                    sample(pos, r#ref(pos, &activation), arg.clone()),
-                    strict_sample(pos, r#ref(pos, &request), arg.clone()),
-                ]),
-            }
-            .to_expr(pos),
-        ));
-        // CR claude for claude: [doc-drift/medium] `hold(#clock: seed, seed)` keeps a
-        // capture's last value through bottom (`any(v, activation ~ v)` alone is bottom
-        // while v is). So a seqq request queued while a capture is bottom carries a
-        // stale value, where a seq step reading the same variable waits for it
-        // (design/seq_blocks.md §5: an absent input delays reading). In the probe,
-        // `role` is bottom from step 3 to step 29: seq reads 8, seqq reads 5 for both
-        // requests. The book documents the hold. seq_blocks.md §8 attributes it to
-        // activation, and the graphix-lang skill is silent. Decide the rule: drop the
-        // hold so a bottom capture waits, as an uninitialized one already does (and fix
-        // the book), or write the hold into §5, §8 and the skill. probe:
-        // design/review-2026-11-16/repro/t-seqq-capture-holds-through-bottom.gx Also
-        // reported as (x-seq-sampling-04). (t-seq-04)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.2a): drop `hold` wrapper in
-        // `desugar_queued` so a `seqq` request waits for a bottom capture as `seq`
-        // does, and update the book and `stale_capture` pin.
-        *arg = apply_core(
-            pos,
-            "hold",
-            [(Some(literal!("clock")), r#ref(pos, &name)), (None, r#ref(pos, &name))],
-        );
-    }
     let payload = if args.is_empty() {
         ExprKind::Constant(Value::Null).to_expr(pos)
     } else {
@@ -2865,11 +2819,6 @@ fn rewrite_place(
 
 fn sample(pos: SourcePosition, lhs: Expr, rhs: Expr) -> Expr {
     ExprKind::BinOp { op: BinOp::Sample, lhs: Arc::new(lhs), rhs: Arc::new(rhs) }
-        .to_expr(pos)
-}
-
-fn strict_sample(pos: SourcePosition, lhs: Expr, rhs: Expr) -> Expr {
-    ExprKind::BinOp { op: BinOp::StrictSample, lhs: Arc::new(lhs), rhs: Arc::new(rhs) }
         .to_expr(pos)
 }
 

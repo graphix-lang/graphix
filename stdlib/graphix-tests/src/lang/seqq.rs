@@ -54,31 +54,43 @@ async fn delayed_capture(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-// CR claude for claude: [risk/medium] A seqq capture keeps serving its last value after
-// it goes bottom. desugar_queued wraps each capture in core::hold, which keeps the last
-// value when the source goes bottom, so a request queued while x is bottom is served
-// the x that stood before it. The same body under seq waits for x to return
-// (seq_step_waits_for_an_absent_value_in_each_run), and this test pins the ride:
-// request 3 reads 20 while x is bottom. The book states the ride. CLAUDE.md (seqq reads
-// the world at enqueue), the skill and seq_blocks.md §8 do not, and §8 gives the hold a
-// different reason (the first request) that the seed's activation sample already
-// serves. Select no longer has a stored ride of this kind. Decide: drop the hold, so a
-// request waits for an absent capture as a seq step does, or keep it and say so in the
-// skill, CLAUDE.md and §8. probe:
-// design/review-2026-11-16/repro/tests-seq-seqq-capture-rides-bottom.sh (tests-seq-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.2a): drop `hold` wrapper in
-// `desugar_queued` so a `seqq` request waits for a bottom capture as `seq` does, and
-// update the book and `stale_capture` pin.
-async fn stale_capture(mode: Mode) -> Result<()> {
+// A request queued while a capture is bottom waits for it to return,
+// matching `seq`: request 1 (at step 1, while x is bottom) waits for
+// step 2's 20, request 2 reads 20, and request 3 (at step 3, while x is
+// bottom again) waits for step 6's 30.
+async fn bottom_capture_waits(mode: Mode) -> Result<()> {
     let code = format!(
         r#"{{
         {BURST}
-        let x = select step {{ 0 => 10, 2 => 20, _ => never() }};
-        seqq request {{ x }}
+        let x = select step {{ 0 => 10, 2 => 20, 6 => 30, _ => never() }};
+        seqq request {{ (request, x) }}
     }}"#
     );
     let (values, _) = run_delta(&code, mode).await?;
-    assert_eq!(as_i64s(&values), [10, 20, 20]);
+    let expected: Vec<_> = [(1, 20), (2, 20), (3, 30)]
+        .into_iter()
+        .map(|(a, b)| Value::Array(ValArray::from([Value::I64(a), Value::I64(b)])))
+        .collect();
+    assert_eq!(values, expected);
+    Ok(())
+}
+
+// Two captures: when one returns while the other has gone bottom, a
+// queued request keeps waiting until both are present together.
+async fn two_captures_wait_when_second_goes_bottom(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let step = 0;
+        step <- select step { n if n < 16 => n + 1, _ => never() };
+        let go = select step { 3 => step, _ => never() };
+        let x = select step { 0 => 1, n if n <= 5 => never(), _ => 10 };
+        let y = select step { n if n <= 4 => 2, n if n <= 8 => never(), _ => 20 };
+        seqq go { (go, x, y) }
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(
+        values,
+        [Value::Array(ValArray::from([Value::I64(3), Value::I64(10), Value::I64(20)]))]
+    );
     Ok(())
 }
 
@@ -86,7 +98,9 @@ async fn call_trigger_debounces(mode: Mode) -> Result<()> {
     let code = format!(
         r#"{{
         {BURST}
-        seqq sys::time::after_idle(duration:20.ms, request) {{ request }}
+        let last = 0;
+        last <- request;
+        seqq sys::time::after_idle(duration:20.ms, request) {{ last }}
     }}"#
     );
     let (values, _) = run_delta(&code, mode).await?;
@@ -348,7 +362,8 @@ modes!(banked_requests_survive_a_sleep);
 modes!(burst_captures);
 modes!(repeated_outputs);
 modes!(delayed_capture);
-modes!(stale_capture);
+modes!(bottom_capture_waits);
+modes!(two_captures_wait_when_second_goes_bottom);
 modes!(call_trigger_debounces);
 modes!(let_binds_each_request);
 modes!(live_until);
