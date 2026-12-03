@@ -21,8 +21,8 @@ pub use resolver::{
     BufferOverrides, FilesResolver, LayoutProbe, MODULE_LAYOUTS, ModuleResolver,
     PackageFilesResolver, Probe, Probes, Resolution, ResolverFactory, ResolverRef,
     Resolvers, RootFile, VfsEntry, VfsResolver, add_interface_modules, choose_layout,
-    join_in_order, modpath_dirs, names_nothing, parse_modpath, read_optional,
-    read_to_arcstr, split_escaped, submodule_base,
+    file_submodule_base, join_in_order, modpath_dirs, names_nothing, parse_modpath,
+    read_optional, read_to_arcstr, split_escaped, submodule_base,
 };
 use smallvec::SmallVec;
 use std::{

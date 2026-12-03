@@ -1135,6 +1135,67 @@ fn a_module_under_a_linked_directory_is_in_its_project() {
     assert_eq!(c.diagnostics("main.gx").len(), 1, "main.gx was not checked again");
 }
 
+/// Both a symlinked root and a symlinked module follow symlinks consistently:
+/// interfaces and submodules resolve beside the real file, queries match open
+/// symlinked buffers, and diagnostics publish under the client's opened URI.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_root_and_module_follow_symlinks_for_queries_and_diagnostics() {
+    // Symlinked root: proj/app.gx -> ../shared/app.gx with shared/app.gxi and shared/helper.gx.
+    let mut c = Client::start(&[
+        ("shared/app.gx", "mod helper;\nlet x = helper::v;\nx\n"),
+        ("shared/app.gxi", "val x: i64;\n"),
+        ("shared/helper.gx", "let v = 1;\n"),
+    ]);
+    std::fs::create_dir_all(c.path("proj")).unwrap();
+    std::os::unix::fs::symlink("../shared/app.gx", c.path("proj/app.gx")).unwrap();
+    c.open("proj/app.gx");
+    assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
+    let h = c.hover("proj/app.gx", "let |x =");
+    assert_eq!(h.as_deref().and_then(|s| s.lines().nth(1)), Some("x: i64"), "{h:?}");
+    assert_eq!(
+        c.definition("proj/app.gx", "helper::|v"),
+        Some(c.site("shared/helper.gx", "let |v = 1"))
+    );
+    // Editing the symlinked root to violate shared/app.gxi publishes the error
+    // under the client's symlink URI (`proj/app.gx`), not `shared/app.gx`.
+    c.edit("proj/app.gx", "mod helper;\nlet x = \"bad\";\nx\n");
+    assert_eq!(c.files_with_diagnostics(), ["proj/app.gx"]);
+
+    // Symlinked module: proj/common.gx -> ../shared/common.gx with shared/common.gxi
+    // and shared/common/sub.gx.
+    let mut c2 = Client::start(&[
+        ("proj/main.gx", "mod common;\ncommon::x\n"),
+        ("shared/common.gx", "mod sub;\nlet x = sub::v;\nlet secret = 2;\n"),
+        ("shared/common.gxi", "val x: i64;\n"),
+        ("shared/common/sub.gx", "let v = 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("../shared/common.gx", c2.path("proj/common.gx")).unwrap();
+    c2.open("proj/main.gx");
+    c2.save("proj/main.gx");
+    assert_eq!(c2.files_with_diagnostics(), Vec::<String>::new());
+    let h_x = c2.hover("proj/main.gx", "common::|x");
+    assert_eq!(
+        h_x.as_deref().and_then(|s| s.lines().nth(1)),
+        Some("common::x: i64"),
+        "{h_x:?}"
+    );
+    c2.open("proj/common.gx");
+    let h_v = c2.hover("proj/common.gx", "sub::|v");
+    assert_eq!(
+        h_v.as_deref().and_then(|s| s.lines().nth(1)),
+        Some("sub::v: i64"),
+        "{h_v:?}"
+    );
+    assert_eq!(
+        c2.definition("proj/common.gx", "sub::|v"),
+        Some(c2.site("shared/common/sub.gx", "let |v = 1"))
+    );
+    // Interface beside real file hides `secret`.
+    c2.edit("proj/main.gx", "mod common;\ncommon::secret\n");
+    assert_eq!(c2.files_with_diagnostics(), ["proj/main.gx"]);
+}
+
 #[test]
 fn closing_a_file_clears_its_diagnostics() {
     let mut c = Client::start(&[("a.gx", "let a = 1"), ("b.gx", "let b = 1")]);

@@ -65,6 +65,26 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     windows::path_of(rest).map(PathBuf::from)
 }
 
+/// Follow symlinks so the server, workspace graph, and module resolver key
+/// every existing file by its real path. For an unsaved path not yet on disk,
+/// canonicalize its parent directory when present.
+pub(crate) fn canonical_path(path: &Path) -> PathBuf {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return p;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+/// Decode `uri` to a filesystem path and canonicalize it via [`canonical_path`].
+pub(crate) fn canonical_uri_path(uri: &Uri) -> Option<PathBuf> {
+    uri_to_path(uri).map(|p| canonical_path(&p))
+}
+
 /// Convert an absolute filesystem path to a `file://` URI; `None` for a
 /// relative one. On Unix a path's bytes are encoded, so one that is not
 /// UTF-8 has a URI too.

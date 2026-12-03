@@ -5,7 +5,7 @@ use crate::{
     formatting,
     position::PositionEncoding,
     state::{Diagnostics, LspBackend, Publish, ServerState},
-    uri::uri_to_path,
+    uri::{canonical_path, canonical_uri_path},
 };
 use anyhow::Result;
 use log::info;
@@ -24,7 +24,10 @@ use lsp_types::{
     TextDocumentSyncOptions, Uri, WorkspaceSymbolParams,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Prefer UTF-32 when the client supports it: its columns are char columns, so
 /// position conversion is a count.
@@ -96,14 +99,15 @@ fn server_capabilities(
 /// `workspaceFolders`, else the deprecated `rootUri`, else `rootPath`.
 pub fn workspace_roots(init: &InitializeParams) -> Vec<PathBuf> {
     let folders = init.workspace_folders.iter().flatten();
-    let roots: Vec<PathBuf> = folders.filter_map(|f| uri_to_path(&f.uri)).collect();
+    let roots: Vec<PathBuf> =
+        folders.filter_map(|f| canonical_uri_path(&f.uri)).collect();
     if !roots.is_empty() {
         return roots;
     }
     #[allow(deprecated)]
     let root = match (&init.root_uri, &init.root_path) {
-        (Some(uri), _) => uri_to_path(uri),
-        (None, path) => path.as_ref().map(PathBuf::from),
+        (Some(uri), _) => canonical_uri_path(uri),
+        (None, path) => path.as_ref().map(|p| canonical_path(Path::new(p))),
     };
     root.into_iter().collect()
 }

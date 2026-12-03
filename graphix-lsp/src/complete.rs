@@ -9,7 +9,7 @@ use crate::{
         Typed, UsePath, call_context, label_start, text_between, typed_before, use_path,
         zero_based,
     },
-    uri::uri_to_path,
+    uri::canonical_uri_path,
 };
 use ahash::AHashSet;
 use compact_str::CompactString;
@@ -364,7 +364,8 @@ impl<'a> Completer<'a> {
 
 impl ServerState {
     pub fn completions(&self, uri: &Uri, position: Position) -> Vec<CompletionItem> {
-        let (Some(doc), Some(file)) = (self.document(uri), uri_to_path(uri)) else {
+        let (Some(doc), Some(file)) = (self.document(uri), canonical_uri_path(uri))
+        else {
             return vec![];
         };
         let cursor = self.decode(uri, position);

@@ -1,7 +1,7 @@
 use crate::{
     position::{PositionEncoding, char_col_to_position},
     state::ServerState,
-    uri::uri_to_path,
+    uri::canonical_uri_path,
 };
 use anyhow::Result;
 use graphix_types::expr::{
@@ -36,7 +36,7 @@ pub fn handle(
     state: &ServerState,
     params: DocumentFormattingParams,
 ) -> Result<Option<Vec<TextEdit>>> {
-    let Some(path) = uri_to_path(&params.text_document.uri) else {
+    let Some(path) = canonical_uri_path(&params.text_document.uri) else {
         return Ok(None);
     };
     let Some(doc) = state.documents.get(&path) else {

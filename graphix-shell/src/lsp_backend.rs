@@ -128,10 +128,12 @@ struct ShellLspBackend {
 
 impl ShellLspBackend {
     /// Resolver chain for checking `file`: the base resolvers plus a
-    /// `BufferOverride` rooted at the file's parent dir.
+    /// `FilesResolver` rooted at the real file's parent dir (following any
+    /// symlink on `file`, as `RootFile::load` does).
     fn resolvers_for(&self, file: &Path) -> Vec<ResolverRef> {
         let mut resolvers = self.base_resolvers.clone();
-        if let Some(parent) = file.parent() {
+        let real = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        if let Some(parent) = real.parent() {
             resolvers.push(FilesResolver::new(
                 parent.to_path_buf(),
                 Some(self.buffer_overrides.clone()),

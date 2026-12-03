@@ -8,7 +8,7 @@ use crate::{
     position::LineIndexes,
     state::{Checked, ServerState},
     text::{covers, ident_at, zero_based},
-    uri::uri_to_path,
+    uri::canonical_uri_path,
 };
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
@@ -584,12 +584,12 @@ impl<'a> Query<'a> {
 
 impl ServerState {
     pub fn hover(&self, uri: &Uri, position: Position) -> Option<Hover> {
-        let file = uri_to_path(uri)?;
+        let file = canonical_uri_path(uri)?;
         Query::new(self, uri, &file, position)?.hover()
     }
 
     pub fn definition(&self, uri: &Uri, position: Position) -> Option<Location> {
-        let file = uri_to_path(uri)?;
+        let file = canonical_uri_path(uri)?;
         Query::new(self, uri, &file, position)?.definition()
     }
 
@@ -599,7 +599,7 @@ impl ServerState {
         position: Position,
         include_declaration: bool,
     ) -> Vec<Location> {
-        let Some(file) = uri_to_path(uri) else { return vec![] };
+        let Some(file) = canonical_uri_path(uri) else { return vec![] };
         match Query::new(self, uri, &file, position) {
             Some(q) => q.references(include_declaration),
             None => vec![],

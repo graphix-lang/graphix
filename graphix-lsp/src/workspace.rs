@@ -3,12 +3,16 @@
 //! resolved as the module resolver would; files with no incoming edges
 //! are project roots and everything reachable from a root is its project.
 
-use crate::symbols::{self, Symbol};
+use crate::{
+    symbols::{self, Symbol},
+    uri::canonical_path,
+};
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_types::expr::{
-    Expr, ExprKind, MODULE_LAYOUTS, ModuleKind, Origin, SigKind, Source, parser,
+    Expr, ExprKind, MODULE_LAYOUTS, ModuleKind, Origin, SigKind, Source,
+    file_submodule_base, parser,
 };
 use poolshark::local::LPooled;
 use std::{
@@ -146,7 +150,7 @@ pub(crate) fn scan_files(
             }
             let Some(kind) = FileKind::of(entry.path()) else { continue };
             let Ok(meta) = entry.metadata() else { continue };
-            let path = entry.path().to_path_buf();
+            let path = canonical_path(entry.path());
             let modified = meta.modified().ok();
             let file = match known.get(&path) {
                 Some(f)
@@ -292,26 +296,28 @@ pub(crate) fn build_projects(
 }
 
 /// BFS from a hypothetical project root, mirroring the runtime's
-/// filesystem resolver: `mod foo` at scope `<rel>` resolves to
-/// `<base>/<rel>/foo.gx` (or `.gxi`, or `<base>/<rel>/foo/mod.gx`).
+/// filesystem resolver: symlinks are followed to their real files so each
+/// module's interface and submodules resolve beside the real file.
 fn bfs_from_root(
     root: &Path,
     files: &mut AHashMap<PathBuf, WorkspaceFile>,
     known: &AHashMap<PathBuf, WorkspaceFile>,
 ) -> AHashSet<PathBuf> {
-    let base = root.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let root_dir = root.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut out: AHashSet<PathBuf> = AHashSet::default();
-    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
-    while let Some((file, rel)) = stack.pop() {
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), root_dir)];
+    while let Some((file, submod_dir)) = stack.pop() {
         if !out.insert(file.clone()) {
             continue;
         }
-        // Pull in the file's `.gxi`/`.gx` sibling, loading it on demand if
-        // its directory was skipped during the scan.
+        // Pull in the file's `.gxi`/`.gx` sibling beside the real file,
+        // loading it on demand if its directory was skipped during the scan.
+        let gxi = canonical_path(&file.with_extension("gxi"));
+        let gx = canonical_path(&file.with_extension("gx"));
         if let Some(kind) = files.get(&file).map(|wf| wf.kind) {
             let (sibling, sib_kind) = match kind {
-                FileKind::Gx => (file.with_extension("gxi"), FileKind::Gxi),
-                FileKind::Gxi => (file.with_extension("gx"), FileKind::Gx),
+                FileKind::Gx => (gxi.clone(), FileKind::Gxi),
+                FileKind::Gxi => (gx.clone(), FileKind::Gx),
             };
             if files.contains_key(&sibling) {
                 out.insert(sibling);
@@ -321,8 +327,6 @@ fn bfs_from_root(
             }
         }
         // Resolve every external `mod foo` from the .gx or its .gxi sibling.
-        let gxi = file.with_extension("gxi");
-        let gx = file.with_extension("gx");
         let mut decls: LPooled<Vec<ArcStr>> = LPooled::take();
         for f in [&file, &gxi, &gx] {
             if let Some(wf) = files.get(f) {
@@ -330,9 +334,9 @@ fn bfs_from_root(
             }
         }
         for name in decls.iter() {
-            if let Some(target) = resolve_mod(&base, &rel, name, files, known) {
-                let new_rel = rel.join(name.as_str());
-                stack.push((target, new_rel));
+            if let Some(target) = resolve_mod(&submod_dir, name, files, known) {
+                let next_dir = file_submodule_base(&target);
+                stack.push((target, next_dir));
             }
         }
     }
@@ -367,20 +371,19 @@ pub fn detect_package_scope(root: &Path) -> Option<ArcStr> {
     Some(ArcStr::from(suffix.replace('-', "_")))
 }
 
-/// Resolve `mod name` declared at scope `<rel>` from project base
-/// `<base>` to its implementation, laid out as the resolver lays modules
-/// out (`MODULE_LAYOUTS`); its interface is the file beside it. Modules
-/// inside skipped directories are loaded and summarized on demand.
+/// Resolve `mod name` declared under `dir` to its canonical implementation
+/// file, laid out as the resolver lays modules out (`MODULE_LAYOUTS`); its
+/// interface is the file beside it. Modules inside skipped directories or
+/// symlink targets outside the scan root are loaded and summarized on demand.
 fn resolve_mod(
-    base: &Path,
-    rel: &Path,
+    dir: &Path,
     name: &str,
     files: &mut AHashMap<PathBuf, WorkspaceFile>,
     known: &AHashMap<PathBuf, WorkspaceFile>,
 ) -> Option<PathBuf> {
-    let dir = base.join(rel);
     for (imp, _) in MODULE_LAYOUTS {
-        let candidate = dir.join(format_compact!("{name}{imp}").as_str());
+        let candidate =
+            canonical_path(&dir.join(format_compact!("{name}{imp}").as_str()));
         if files.contains_key(&candidate) {
             return Some(candidate);
         }
@@ -492,21 +495,48 @@ mod tests {
         assert_eq!(m.files.keys().collect::<Vec<_>>(), [&root.join("main.gx")]);
     }
 
-    /// The resolver reads `mod util;` through a linked directory, so the
-    /// module is in its project under the linked path.
+    /// The resolver follows symlinks to the real module, so a module under a
+    /// linked directory is in its project under its canonical path (and a
+    /// symlink loop back to the project does not hang or duplicate it).
     #[cfg(unix)]
     #[test]
     fn a_module_under_a_linked_directory_is_in_its_project() {
         let dir = make_dir();
-        let root = dir.path().join("proj");
+        let base = canonical_path(dir.path());
+        let root = base.join("proj");
+        let real_util = base.join("shared").join("util").join("mod.gx");
         write(&root.join("main.gx"), "mod util;\nutil::v\n");
-        write(&dir.path().join("shared").join("util").join("mod.gx"), "let v = 1;\n");
+        write(&real_util, "let v = 1;\n");
         std::os::unix::fs::symlink("../shared/util", root.join("util")).unwrap();
         std::os::unix::fs::symlink("../../proj", root.join("util").join("loop")).unwrap();
         let m = scan(&[root.clone()], &WorkspaceModel::default());
         let roots: Vec<_> = m.projects.iter().map(|p| &p.root).collect();
         assert_eq!(roots, [&root.join("main.gx")]);
-        assert!(m.projects[0].files.contains(&root.join("util").join("mod.gx")));
+        assert!(m.projects[0].files.contains(&real_util));
+    }
+
+    /// A symlinked module file pulls its `.gxi` interface and submodules beside
+    /// the real file rather than beside the symlink.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_module_pulls_real_interface_and_submodules() {
+        let dir = make_dir();
+        let base = canonical_path(dir.path());
+        let proj = base.join("proj");
+        let shared = base.join("shared");
+        write(&proj.join("main.gx"), "mod common;\ncommon::x\n");
+        write(&shared.join("common.gx"), "mod sub;\nlet x = sub::v;\n");
+        write(&shared.join("common.gxi"), "val x: i64;\n");
+        write(&shared.join("common").join("sub.gx"), "let v = 1;\n");
+        std::os::unix::fs::symlink(shared.join("common.gx"), proj.join("common.gx"))
+            .unwrap();
+        let m = scan(&[proj.clone()], &WorkspaceModel::default());
+        let roots: Vec<_> = m.projects.iter().map(|p| &p.root).collect();
+        assert_eq!(roots, [&proj.join("main.gx")]);
+        let files = &m.projects[0].files;
+        assert!(files.contains(&shared.join("common.gx")));
+        assert!(files.contains(&shared.join("common.gxi")));
+        assert!(files.contains(&shared.join("common").join("sub.gx")));
     }
 
     #[test]

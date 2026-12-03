@@ -6,7 +6,7 @@ use crate::{
     query::{display_type, in_file},
     state::ServerState,
     text::zero_based,
-    uri::{path_to_uri, uri_to_path},
+    uri::{canonical_uri_path, path_to_uri},
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
@@ -99,7 +99,8 @@ impl ServerState {
     }
 
     pub fn document_symbols(&self, uri: &Uri) -> Vec<DocumentSymbol> {
-        let (Some(doc), Some(file)) = (self.document(uri), uri_to_path(uri)) else {
+        let (Some(doc), Some(file)) = (self.document(uri), canonical_uri_path(uri))
+        else {
             return vec![];
         };
         let lines = LineIndex::new(&doc.text);
@@ -146,10 +147,11 @@ impl ServerState {
     /// active document's project, else in every file.
     pub fn workspace_symbols(&self, query: &str) -> Vec<SymbolInformation> {
         let needle = query.to_ascii_lowercase();
-        let project = self.last_active.as_ref().and_then(uri_to_path).and_then(|p| {
-            let idx = self.workspace.file_to_projects.get(&p)?.first()?;
-            Some(&self.workspace.projects[*idx])
-        });
+        let project =
+            self.last_active.as_ref().and_then(canonical_uri_path).and_then(|p| {
+                let idx = self.workspace.file_to_projects.get(&p)?.first()?;
+                Some(&self.workspace.projects[*idx])
+            });
         let mut files: Vec<&PathBuf> = match project {
             Some(p) => p.files.iter().collect(),
             None => self.workspace.files.keys().collect(),

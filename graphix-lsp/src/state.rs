@@ -11,7 +11,7 @@ use crate::{
     position::{LineIndex, LineIndexes, PositionEncoding},
     symbols::Symbol,
     text::{extent, zero_based},
-    uri::{path_to_uri, uri_to_path},
+    uri::{canonical_path, canonical_uri_path, path_to_uri, uri_to_path},
     workspace::{
         FileKind, WorkspaceFile, WorkspaceModel, build_projects, detect_package_scope,
         load_file_fresh, scan_files, summarize,
@@ -22,7 +22,9 @@ use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_types::{
     env::Env,
-    expr::{BufferOverrides, MODULE_LAYOUTS, Origin, Source, parser},
+    expr::{
+        BufferOverrides, MODULE_LAYOUTS, Origin, Source, file_submodule_base, parser,
+    },
     ide::Ide,
 };
 use lsp_types::{
@@ -142,6 +144,8 @@ impl ServerState {
         snippet_support: bool,
         position_encoding: PositionEncoding,
     ) -> Self {
+        let workspace_roots: Vec<PathBuf> =
+            workspace_roots.into_iter().map(|p| canonical_path(&p)).collect();
         let disk_files =
             scan_files(&workspace_roots, &AHashMap::default(), &AHashSet::default());
         let workspace = build_projects(disk_files.clone(), &disk_files);
@@ -173,7 +177,9 @@ impl ServerState {
 
     /// The open document `uri` names.
     pub(crate) fn document(&self, uri: &Uri) -> Option<&Document> {
-        self.documents.get(&uri_to_path(uri)?)
+        canonical_uri_path(uri)
+            .and_then(|p| self.documents.get(&p))
+            .or_else(|| self.documents.values().find(|d| &d.uri == uri))
     }
 
     /// The roots a file is checked under: every project containing it,
@@ -181,7 +187,7 @@ impl ServerState {
     /// implementation, and is a root of its own only before it has one.
     fn roots_of(&self, path: &Path) -> Vec<PathBuf> {
         if path.extension().is_some_and(|e| e == "gxi") {
-            let gx = path.with_extension("gx");
+            let gx = canonical_path(&path.with_extension("gx"));
             let known = self.documents.contains_key(&gx)
                 || self.workspace.file_to_projects.contains_key(&gx)
                 || gx.exists();
@@ -250,26 +256,35 @@ impl ServerState {
         self.dirty.extend(stale);
     }
 
+    /// Whether every project containing `a` (at least one) also contains `b`.
+    fn in_same_project(&self, a: &Path, b: &Path) -> bool {
+        let Some(idxs) = self.workspace.file_to_projects.get(a) else {
+            return false;
+        };
+        !idxs.is_empty()
+            && idxs.iter().all(|i| self.workspace.projects[*i].files.contains(b))
+    }
+
     /// Whether any `mod name;` declared by `path` resolves to a file that now
-    /// exists on disk outside `self.workspace.files` (e.g. a newly created
-    /// symlink or file).
+    /// exists on disk outside `path`'s project (e.g. a newly created symlink
+    /// or file).
     fn has_newly_resolvable_mod(&self, path: &Path, mod_decls: &[ArcStr]) -> bool {
         if mod_decls.is_empty() {
             return false;
         }
         let parent = path.parent();
-        let stem_dir = path
-            .file_stem()
-            .filter(|s| *s != "mod")
-            .and_then(|s| parent.map(|p| p.join(s)));
+        let sub_dir = file_submodule_base(path);
         for name in mod_decls {
-            for dir in parent.into_iter().chain(stem_dir.as_deref()) {
+            for dir in parent.into_iter().chain(std::iter::once(sub_dir.as_path())) {
                 for (imp, _) in MODULE_LAYOUTS {
                     let candidate = dir.join(format_compact!("{name}{imp}").as_str());
-                    if !self.workspace.files.contains_key(&candidate)
-                        && candidate.is_file()
-                    {
-                        return true;
+                    if candidate.is_file() {
+                        let canon = canonical_path(&candidate);
+                        if !self.workspace.files.contains_key(&canon)
+                            || !self.in_same_project(path, &canon)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
@@ -286,7 +301,8 @@ impl ServerState {
     /// mark its roots dirty, and retire any roots no open document needs.
     pub fn set_document(&mut self, uri: Uri, text: String, version: i32) -> Diagnostics {
         self.last_active = Some(uri.clone());
-        let Some(path) = uri_to_path(&uri) else { return vec![] };
+        let Some(raw) = uri_to_path(&uri) else { return vec![] };
+        let path = canonical_path(&raw);
         let text = ArcStr::from(text);
         self.backend.buffer_overrides().lock().insert(path.clone(), text.clone());
         let kind = FileKind::of(&path).unwrap_or(FileKind::Gx);
@@ -294,17 +310,16 @@ impl ServerState {
             std::panic::catch_unwind(|| summarize(&path, kind, text.clone()))
                 .unwrap_or_default();
         let mut graph_changed = false;
-        if self.workspace_roots.is_empty()
-            && let Some(parent) = path.parent()
-            && self.ad_hoc_roots.insert(parent.to_path_buf())
-        {
-            let found = scan_files(
-                &[parent.to_path_buf()],
-                &self.disk_files,
-                &AHashSet::default(),
-            );
-            self.disk_files.extend(found);
-            graph_changed = true;
+        if self.workspace_roots.is_empty() {
+            for dir in [path.parent(), raw.parent()].into_iter().flatten() {
+                let dir = canonical_path(dir);
+                if self.ad_hoc_roots.insert(dir.clone()) {
+                    let found =
+                        scan_files(&[dir], &self.disk_files, &AHashSet::default());
+                    self.disk_files.extend(found);
+                    graph_changed = true;
+                }
+            }
         }
         if FileKind::of(&path).is_some() {
             let prev = self.workspace.files.get(&path);
@@ -338,7 +353,17 @@ impl ServerState {
     /// Stop tracking a document: remove its overlay, mark live roots that
     /// depended on it dirty, and retire any roots nothing open needs.
     pub fn close_document(&mut self, uri: &Uri) -> Diagnostics {
-        let Some(path) = uri_to_path(uri) else { return vec![] };
+        let Some(path) = (match canonical_uri_path(uri) {
+            Some(p) if self.documents.contains_key(&p) => Some(p),
+            other => self
+                .documents
+                .iter()
+                .find(|(_, d)| &d.uri == uri)
+                .map(|(p, _)| p.clone())
+                .or(other),
+        }) else {
+            return vec![];
+        };
         let old_roots = self.roots_of(&path);
         let closed = self.documents.remove(&path);
         self.backend.buffer_overrides().lock().remove(&path);
@@ -378,17 +403,17 @@ impl ServerState {
         }
         let needs_walk = changes.iter().any(|ev| {
             ev.typ != FileChangeType::CHANGED
-                || uri_to_path(&ev.uri).is_none_or(|p| FileKind::of(&p).is_none())
+                || canonical_uri_path(&ev.uri).is_none_or(|p| FileKind::of(&p).is_none())
         });
         if needs_walk {
             let explicit: AHashSet<PathBuf> =
-                changes.iter().filter_map(|ev| uri_to_path(&ev.uri)).collect();
+                changes.iter().filter_map(|ev| canonical_uri_path(&ev.uri)).collect();
             return self.rescan_disk(&explicit);
         }
         let mut graph_changed = false;
         let mut changed_non_open: Vec<PathBuf> = Vec::new();
         for ev in changes {
-            let Some(path) = uri_to_path(&ev.uri) else { continue };
+            let Some(path) = canonical_uri_path(&ev.uri) else { continue };
             let Some(kind) = FileKind::of(&path) else { continue };
             let open = self.documents.contains_key(&path);
             match load_file_fresh(&path, kind) {
@@ -495,7 +520,7 @@ impl ServerState {
     /// dirty for the next quiet moment. A live root that was never
     /// checked is dirty (`retire`), so dirty is what needs a check.
     pub fn flush_document(&mut self, uri: &Uri) -> Diagnostics {
-        let Some(path) = uri_to_path(uri) else { return vec![] };
+        let Some(path) = canonical_uri_path(uri) else { return vec![] };
         let stale: Vec<PathBuf> = self
             .roots_of(&path)
             .into_iter()
@@ -648,12 +673,13 @@ impl ServerState {
         let mut out: AHashMap<PathBuf, (ArcStr, Vec<Diagnostic>)> = AHashMap::default();
         let mut texts = LineIndexes::default();
         for w in checked.ide.warnings.iter() {
-            let Source::File(path) = &w.ori.source else { continue };
+            let Source::File(raw) = &w.ori.source else { continue };
+            let path = canonical_path(raw);
             let (start, end) = (zero_based(w.pos), zero_based(w.end));
             let end = if end > start { end } else { extent(&w.ori.text, start) };
             let lines = texts.of(&w.ori.text);
             let entry = out.entry(path.clone()).or_insert_with(|| {
-                let text = self.current_text(path).unwrap_or_else(|| w.ori.text.clone());
+                let text = self.current_text(&path).unwrap_or_else(|| w.ori.text.clone());
                 (text, Vec::new())
             });
             entry.1.push(Diagnostic {
@@ -675,7 +701,8 @@ impl ServerState {
     /// (the open buffer, else the disk).
     fn diagnostic(&self, err: &anyhow::Error, root: &Path) -> (PathBuf, Diagnostic) {
         let loc = error_location(err);
-        let path = loc.file.unwrap_or_else(|| root.to_path_buf());
+        let path =
+            loc.file.map(|p| canonical_path(&p)).unwrap_or_else(|| root.to_path_buf());
         let at = loc.position.unwrap_or_default();
         let range = |text: &ArcStr| {
             let lines = LineIndex::new(text);
